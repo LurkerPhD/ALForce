@@ -57,42 +57,18 @@ test/
 ## 3. 使用方式
 
 ```bash
-python run.py                          # 全部 365+ 测试
-python run.py add_reals stop_bare      # 指定测试（按名称）
-python run.py -v                       # 显示 Fortran/C++ 输出对比
-python run.py -j4                      # 4 个并行编译任务
+python run.py                          # 全部测试
+python run.py write_1                  # 指定测试
+python run.py -v                       # 并排显示差异
+python run.py -j4                      # 并行编译
 python run.py --filter "common"        # 按名称过滤
+python run.py --int8 --real8           # 匹配 Fortran -i8 -r8
 python run.py --clean                  # 清理后运行
-python run.py --keep                   # 保留构建产物
 ```
 
-### 输出示例
+### 对比方式
 
-```
-Phase 1: Converting Fortran → C++ (1 tests)
-  ✓ multi_common [multi]
-  Done: 1/1
-
-Phase 2: Building with CMake ...
-  Build: OK
-
-Phase 3: Running & comparing ...
-  PASS add_reals
-    ─────────────────────────────────────────────────────────────────
-    Fortran                        │ C++
-    ─────────────────────────────────────────────────────────────────
-    16.0                           │ 16.0
-    ─────────────────────────────────────────────────────────────────
-
-=======================================================
-  Results  (2.5s)
-=======================================================
-  Total:   2
-  PASS:    2
-  DIFF:    0
-  FAIL:    0
-=======================================================
-```
+严格逐行 `rstrip` 字符串比较，不做浮点容差。Fortran 的 `           0` 和 C++ 的 ` 0` 会被标记为 DIFF。
 
 ## 4. 测试策略
 

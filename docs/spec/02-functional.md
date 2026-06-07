@@ -17,11 +17,15 @@
 | `!DEC$` / `!DIR$` 指令 | 编译器指令（向量化、对齐） | 转为 C++ pragma 或注释 |
 | `IMPLICIT NONE` | 严格变量声明 | 无隐式声明，报错未声明变量 |
 | `INCLUDE` | 文件包含 | `#include`（展开后转换） |
-| `DATA` 语句 | 静态数据初始化 | `target[idx] = val;` 逐元素赋值，支持数组和标量 |
-| `COMMON` 块 | 全局共享内存 | 全局 `extern "C"` 结构体 |
+| `DATA` 语句 | 静态数据初始化 | 合并到声明中：`f2c_real rv[8] = {0.49, 0.51, ...};`，支持数组和标量 |
+| `COMMON` 块 | 全局共享内存 | 全局 `extern "C"` 结构体 + `CommonRegistry` 运行时 |
 | `EQUIVALENCE` | 内存别名映射 | `union` |
 | `ENTRY` | 多入口点 | 拆分为独立函数 + `static` 局部变量 |
 | `SAVE` | 静态变量保留 | `static` 变量 |
+| 隐含 DO 循环 | `(expr, i=1,n)` 在 I/O 中 | 展开为 `for` 循环 |
+| `WHERE` 构造 | 掩码数组赋值 | 展开为 if 条件 + 循环 |
+| `FORALL` 构造 | 并行数组赋值 | 展开为嵌套 for 循环 |
+| `ALLOCATABLE` | 动态数组 | `f2c_arrNd<T>` 描述符 + `allocate()`/`deallocate()` |
 
 ## 2. 核心转换功能
 
@@ -65,13 +69,15 @@ end                                 // do something
 
 #### 2.1.3 转换规则
 
-| Fortran | C++ 接口（void* 策略） | 函数体内部 |
+| Fortran | C++ 接口（`F2C_FUNC` 宏） | 函数体内部 |
 |---------|----------------------|-----------|
-| `SUBROUTINE sub(a,b)` | `extern "C" void sub_(void* a, void* b)` | `float& ra = *static_cast<float*>(a);` |
-| `FUNCTION f(x)` | `extern "C" void f_(void* _result, void* x)` | 返回值也通过 void* 传回 |
-| 字符串参数 | `void* msg, int len_msg` | `char* c_msg = static_cast<char*>(msg);` |
+| `SUBROUTINE sub(a,b)` | `void F2C_FUNC(sub, SUB)(void* a, void* b)` | `float& ra = *static_cast<float*>(a);` |
+| `FUNCTION f(x)` | `void F2C_FUNC(f, F)(void* _result, void* x)` | 返回值也通过 void* 传回 |
+| 字符串参数 | `void* msg, f2c_integer len_msg` | `f2c::f2c_string<N>& s = *static_cast<f2c::f2c_string<N>*>(msg);` |
 | 数组参数 | `void* arr` | `float* farr = static_cast<float*>(arr);` |
 | `OPTIONAL` 参数 | `void* x` | `if (x != nullptr) { ... }` |
+
+> **跨平台符号名**：使用 `F2C_FUNC(lower, UPPER)` 宏，Linux/gfortran 展开为 `lower_`，Windows/ifort 展开为 `UPPER`。
 
 #### 2.1.4 示例
 
@@ -289,16 +295,16 @@ struct f2c_arr2d {
 #### 2.6.1 运行时库结构
 
 ```
-deepf2c/runtime/
-├── common.h              # 统一入口：所有标准头 + f2c_* typedef
-├── intrinsics.h          # 标量内建函数封装（SIGN/DIM/MOD/NINT/ABS/MAX/MIN...）
-├── array.h               # 数组描述符 1D/2D/3D（切片、分配、形状查询）
-├── array_intrinsics.h    # 数组内建函数（SUM/MATMUL/TRANSPOSE/PACK/CSHIFT...）
-├── unit_manager.h        # 全局单例文件号管理器
-├── write.h               # WRITE 辅助（格式化输出 + 默认输出 + FORMAT 转换）
-├── common_manager.h      # COMMON 块注册管理器（跨文件共享内存）
-├── fortran_string.h      # Fortran 字符串类型（定长、空格填充、隐藏长度参数）
-└── stop.h                # STOP / PAUSE / ERROR STOP 运行时处理
+deepf2c/runtime/          # 9 个头文件，统一入口 common.h
+├── common.h              # f2c_* typedef、F2C_FUNC/F2C_IDX/F2C_FMT 宏、标准头
+├── intrinsics.h          # 标量内建函数（60+）：SIGN/DIM/NINT/ABS/MAX/MIN/三角函数/类型转换
+├── array.h               # 数组描述符 1D/2D/3D（切片、ALLOCATE、运算符重载、逻辑掩码）
+├── array_intrinsics.h    # 数组内建函数（17 个）：SUM/MATMUL/TRANSPOSE/PACK/CSHIFT/RESHAPE...
+├── unit_manager.h        # 文件号全局单例（OPEN/CLOSE/REWIND/BACKSPACE/ENDFILE）
+├── write.h               # FORMAT→printf 转换 + write_fmt/write_default/fprint
+├── common_manager.h      # COMMON 块注册表（declare/link/get/BLOCK DATA 初始化）
+├── fortran_string.h      # f2c_string<N> 模板类 + INDEX/LNBLNK/ICHAR/CHAR/ADJUSTL 等
+└── stop.h                # STOP/ERROR STOP/PAUSE
 ```
 
 生成的 C++ 代码只需一行 `#include "common.h"`，common.h 会级联包含所有其他运行时头文件。
@@ -352,11 +358,20 @@ f2c::write_end_record(fp);
 |---------|-----------|
 | `write(6,*) x` | `f2c::write_default(f2c::units().get_fp(6), x);` |
 | `write(6,'(f4.1)') val` | `f2c::write_fmt(f2c::units().get_fp(6), "(f4.1)", val);` |
-| `write(6,'(a)') c`（单字符） | `fprintf(fp, "%c\n", c);` — 避免 `%s`+`char` 的段错误 |
-| `write(6,'(8i3)') (nint(rv(i)),i=1,8)` | `for` 循环 + `fprintf(fp, "%3d", ...);` + 循环后 `fprintf(fp, "\n");` |
+| `write(6,'(a)') c`（单字符） | `f2c::fprint(6, "%c\n", c);` — 避免 `%s`+`char` 段错误 |
+| `write(6,'(8i3)') (nint(rv(i)),i=1,8)` | `for` 循环 + `f2c::fprint(6, "%3d", ...);` + 循环后 `f2c::fprint(6, "\n");` |
+| `print *, x` | `f2c::write_default(6, x);`（stdout=unit 6） |
 | `open(10, file='f.txt')` | `f2c::units().open_unit(10, "f.txt");` |
 | `close(10)` | `f2c::units().close_unit(10);` |
 | `rewind(10)` | `f2c::units().rewind_unit(10);` |
+
+##### 列表定向格式可配置
+
+| 标志 | 宏覆盖 | 效果 |
+|------|--------|------|
+| 默认 | `F2C_FMT_INTEGER="%12d"`, `F2C_FMT_REAL="%13.8f"` | gfortran 默认格式 |
+| `--int8` | `F2C_FMT_INTEGER="%21d"` | 匹配 `-fdefault-integer-8` |
+| `--real8` | `F2C_FMT_REAL="%21.16f"` | 匹配 `-fdefault-real-8` |
 
 ##### 隐含 DO 循环
 

@@ -46,6 +46,18 @@ struct f2c_dcomplex { f2c_double r, i; };
 #define F2C_IDX2(i, j, d1) (((j)-1)*(d1) + ((i)-1))
 #define F2C_IDX3(i, j, k, d1, d2) (((k)-1)*(d1)*(d2) + ((j)-1)*(d1) + ((i)-1))
 
+// ── List-directed output format macros (override with -D at compile time) ──
+// Match gfortran defaults: INTEGER→I12, REAL→F13.8, DOUBLE→1PE24.15E2
+#ifndef F2C_FMT_INTEGER
+  #define F2C_FMT_INTEGER "%12d"       // 12-char right-aligned (gfortran I12)
+#endif
+#ifndef F2C_FMT_REAL
+  #define F2C_FMT_REAL    "%13.8f"     // 13-char, 8 decimal places (gfortran F10.8)
+#endif
+#ifndef F2C_FMT_DOUBLE
+  #define F2C_FMT_DOUBLE  "%24.15E"    // 24-char scientific (gfortran 1PE24.15E2)
+#endif
+
 // ── Runtime includes ──
 #include "array.h"
 #include "array_intrinsics.h"

@@ -202,6 +202,32 @@ S6: GENERATE
 | AST 表示 | Python dataclass | 类型安全、JSON 可序列化 |
 | 代码生成 | 字符串模板 | 灵活、可调试 |
 | 中间格式 | JSON | 可读、可持久化、步骤间解耦 |
-| 测试 | gfortran + g++ 输出对比 | 直接验证正确性 |
+| 测试 | gfortran + g++ 输出逐行对比 | 严格字符串级别验证 |
 | CLI | argparse | Python 标准库，零依赖 |
-| I/O 转换 | C++ 运行时头文件库 | 封装 FORMAT 解析和文件管理，避免不稳定的 printf 直接映射 |
+| I/O 转换 | C++ 运行时头文件库 | 封装 FORMAT 解析/文件管理/列表定向格式 |
+| 跨平台符号 | `F2C_FUNC(lower, UPPER)` 宏 | 条件编译：Linux→`lower_`，Windows→`UPPER` |
+| 数组 | `f2c_arrNd<T>` 模板描述符 | 列优先、1基索引、切片视图、运算符重载 |
+| 字符 | `f2c_string<N>` 模板类 | 定长空格填充、Fortran 字符串语义 |
+
+## 9. 测试框架
+
+`run.py` — 基于 CMake 的三阶段测试框架：
+
+| 阶段 | 操作 |
+|------|------|
+| Phase 1 | `run_pipeline()` 将每个 `.f` 文件转换为 C++ |
+| Phase 2 | `generate_cmake()` + `build_cmake()` 分别编译 Fortran 和 C++ 版本 |
+| Phase 3 | 运行两个可执行文件，用 `compare()` 做严格逐行 `rstrip` 比较 |
+
+**CLI 标志**：
+| 标志 | 用途 |
+|------|------|
+| `-v` / `--verbose` | 失败时显示并排对比 |
+| `-j N` | 并行编译任务数 |
+| `--filter PAT` | 按名称模式筛选测试 |
+| `--int8` / `--real8` | 传递至管线以匹配 Fortran 编译标志 |
+| `--gfortran` | 使用 `_` 后缀（兼容 gfortran） |
+| `--clean` | 构建前清理 |
+| `--keep` | 测试后保留构建工件 |
+
+**通过的判定标准**：Fortran 和 C++ 输出的每一行，经 `rstrip()` 去除行尾空格后，必须逐字符完全相同。

@@ -40,7 +40,9 @@ _STEP_SCRIPTS = {
 
 
 def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
-             config_path: str = None, output_dir: str = "f2c_output", force: bool = False):
+             config_path: str = None, output_dir: str = "f2c_output", force: bool = False,
+             int8: bool = False, real8: bool = False,
+             gfortran: bool = False):
     """Run a single pipeline step."""
     script_path = _STEP_SCRIPTS.get(step_name, script)
     cmd = [sys.executable, script_path, "--work-dir", work_dir]
@@ -51,6 +53,12 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
         cmd.extend(["--config", config_path])
     if step_name == "generate":
         cmd.extend(["--output-dir", output_dir])
+        if int8:
+            cmd.append("--int8")
+        if real8:
+            cmd.append("--real8")
+        if gfortran:
+            cmd.append("--gfortran")
     if step_name == "package":
         cmd.extend(["--output-dir", output_dir])
     if force:
@@ -122,6 +130,9 @@ Examples:
     parser.add_argument("--dry-run", action="store_true", help="Show what would be done")
     parser.add_argument("--status", action="store_true", help="Show pipeline status")
     parser.add_argument("--clean", action="store_true", help="Clean intermediate files")
+    parser.add_argument("--int8", action="store_true", help="Assume INTEGER is 8 bytes (Fortran -i8)")
+    parser.add_argument("--real8", action="store_true", help="Assume REAL is 8 bytes (Fortran -r8)")
+    parser.add_argument("--gfortran", action="store_true", help="Append _ suffix to function names (gfortran compatibility)")
 
     args = parser.parse_args()
 
@@ -194,7 +205,10 @@ Examples:
                 paths=paths if step_name == "discover" else None,
                 config_path=args.config,
                 output_dir=args.output_dir,
-                force=args.force)
+                force=args.force,
+                int8=args.int8,
+                real8=args.real8,
+                gfortran=args.gfortran)
 
     print()
     print("Pipeline complete.")

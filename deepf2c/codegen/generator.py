@@ -25,7 +25,10 @@ class CppGenerator:
         self.platform = self.config.get("platform", "linux")
         self.fortran_compiler = self.config.get("fortran_compiler", "gfortran")
         self.name_case = self.config.get("name_case", "lower")
-        self.name_suffix = self.config.get("name_suffix", "_")
+        self.name_suffix = self.config.get("name_suffix", "")  # "_" for gfortran, "" for cross-platform
+        # Format configuration (matches Fortran compiler flags like -i8, -r8)
+        self.int_width = self.config.get("int_width", 4)    # 4 or 8
+        self.real_width = self.config.get("real_width", 4)  # 4 or 8
         self.output_lines: List[str] = []
         self.indent_level = 0
         self.current_function: str = ""
@@ -41,7 +44,9 @@ class CppGenerator:
 
             self.output_lines = []
             self._emit_header_comment(source_path)
-            self._emit_includes()
+
+            hdr_name = self._output_filename(source_path, ".h")
+            self._emit_includes(hdr_name)
 
             # Process units to emit declarations + body
             units = file_info.get("units", [])
@@ -138,8 +143,14 @@ class CppGenerator:
         self._emit(f"// Platform: {self.platform}, Compiler: {self.fortran_compiler}")
         self._emit()
 
-    def _emit_includes(self):
+    def _emit_includes(self, hdr_name: str = ""):
+        if self.int_width == 8:
+            self._emit('#define F2C_FMT_INTEGER "%21d"  // Fortran -i8: 64-bit integer')
+        if self.real_width == 8:
+            self._emit('#define F2C_FMT_REAL    "%21.16f"  // Fortran -r8: 64-bit real')
         self._emit('#include "common.h"')
+        if hdr_name:
+            self._emit(f'#include "{hdr_name}"')
         self._emit()
         self._emit('extern "C" {')
         self._emit()
@@ -165,21 +176,7 @@ class CppGenerator:
         name = prog.get("name", "main")
         self.current_function = "main"
 
-        # Emit forward declarations for subroutines called from PROGRAM
-        body = prog.get("body", [])
-        sub_names = []
-        for stmt in body:
-            if isinstance(stmt, dict) and stmt.get("__type__") == "Call":
-                n = stmt.get("name", "")
-                if n:
-                    sub_names.append(n)
-        if sub_names:
-            self._emit("// Forward declarations")
-            for n in sub_names:
-                self._emit(f"void {self._mangle_name(n)}();")
-            self._emit()
-
-        # Collect declarations from body
+        # Emit declarations from PROGRAM body at file scope
         body = prog.get("body", [])
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
@@ -222,7 +219,7 @@ class CppGenerator:
                 pname = p.get("name", "x")
                 param_names.add(pname.lower())
                 param_strs.append(f"void* _p_{pname}")
-                cast_lines.append(f"    f2c_real& {pname} = *static_cast<f2c_real*>(_p_{pname});")
+                cast_lines.append(f"f2c_real& {pname} = *static_cast<f2c_real*>(_p_{pname});")
 
         param_str = ", ".join(param_strs) if param_strs else ""
 
@@ -232,13 +229,13 @@ class CppGenerator:
 
         # ── Emit void* → typed reference casts ──
         if cast_lines:
-            self._emit("    // Restore typed references from void*")
+            self._emit("// Restore typed references from void*")
             for line in cast_lines:
                 self._emit(line)
             self._emit("")
 
         # Local variable declarations (skip those already handled as params)
-        self._emit("    // Local variables")
+        self._emit("// Local variables")
         body = sub.get("body", [])
         # Collect declared names and build DATA map
         declared = set()
@@ -276,9 +273,9 @@ class CppGenerator:
                 continue
             first = vname[0].lower() if vname else ''
             if first in 'ijklmn':
-                self._emit(f"    f2c_integer {vname} = {{0}};")
+                self._emit(f"f2c_integer {vname} = {{0}};")
             else:
-                self._emit(f"    f2c_real {vname} = {{0}};")
+                self._emit(f"f2c_real {vname} = {{0}};")
         # Emit explicit declarations (with DATA initializers merged in)
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
@@ -318,7 +315,7 @@ class CppGenerator:
             pname = p.get("name", "x")
             param_names.add(pname.lower())
             param_strs.append(f"void* _p_{pname}")
-            cast_lines.append(f"    f2c_real& {pname} = *static_cast<f2c_real*>(_p_{pname});")
+            cast_lines.append(f"f2c_real& {pname} = *static_cast<f2c_real*>(_p_{pname});")
 
         param_str = ", ".join(param_strs) if param_strs else ""
 
@@ -327,7 +324,7 @@ class CppGenerator:
         self.current_function = name.lower()
 
         if cast_lines:
-            self._emit("    // Restore typed references from void*")
+            self._emit("// Restore typed references from void*")
             for line in cast_lines:
                 self._emit(line)
             self._emit("")
@@ -487,65 +484,57 @@ class CppGenerator:
             fmt = stmt.get("fmt", "*")
             items = stmt.get("io_list", [])
 
-            if unit and unit != "*":
-                fp_expr = f"f2c::units().get_fp({unit})"
-            else:
-                fp_expr = "stdout"
-
             if fmt == "*":
                 # List-directed: one call per item
                 for item in items:
                     if isinstance(item, dict) and item.get("__type__") == "ImpliedDo":
-                        self._emit_implied_do(item, fp_expr)
+                        self._emit_implied_do(item, unit)
                     else:
                         expr = self._expr_str(item)
-                        self._emit(f'f2c::write_default({fp_expr}, {expr});')
-                self._emit(f'f2c::write_end_record({fp_expr});')
+                        self._emit(f'f2c::write_default({unit}, {expr});')
+                self._emit(f'f2c::write_end_record({unit});')
             else:
                 # Formatted: pass format string + args
                 fmt_cpp = fmt.strip("'\"")
-                # Special case: (a) format with single char → use %c
                 fmt_clean = fmt_cpp.strip("()").upper()
                 if fmt_clean == "A" and len(items) == 1:
                     expr = self._expr_str(items[0])
-                    self._emit(f'fprintf({fp_expr}, "%c\\n", {expr});')
+                    self._emit(f'f2c::fprint({unit}, "%c\\n", {expr});')
                 else:
-                    # Check for implied-DO in items
                     has_implied = any(isinstance(i, dict) and i.get("__type__") == "ImpliedDo" for i in items)
                     if has_implied:
-                        # Generate loop for implied-DO
                         for item in items:
                             if isinstance(item, dict) and item.get("__type__") == "ImpliedDo":
-                                self._emit_implied_do(item, fp_expr, fmt_cpp)
+                                self._emit_implied_do(item, unit, fmt_cpp)
                             else:
                                 args = self._expr_str(item)
-                                self._emit(f'f2c::write_fmt({fp_expr}, "{fmt_cpp}", {args});')
+                                self._emit(f'f2c::write_fmt({unit}, "{fmt_cpp}", {args});')
                     else:
                         args = ", ".join(self._expr_str(i) for i in items)
                         if args:
-                            self._emit(f'f2c::write_fmt({fp_expr}, "{fmt_cpp}", {args});')
+                            self._emit(f'f2c::write_fmt({unit}, "{fmt_cpp}", {args});')
                         else:
-                            self._emit(f'f2c::write_fmt({fp_expr}, "{fmt_cpp}");')
+                            self._emit(f'f2c::write_fmt({unit}, "{fmt_cpp}");')
 
         elif io_type == "PRINT":
             fmt = stmt.get("fmt", "*")
             items = stmt.get("io_list", [])
             if fmt == "*":
                 for item in items:
-                    self._emit(f'f2c::write_default(stdout, {self._expr_str(item)});')
-                self._emit(f'f2c::write_end_record(stdout);')
+                    self._emit(f'f2c::write_default(6, {self._expr_str(item)});')
+                self._emit(f'f2c::write_end_record(6);')
             else:
                 fmt_cpp = fmt.strip("'\"")
                 fmt_clean = fmt_cpp.strip("()").upper()
                 if fmt_clean == "A" and len(items) == 1:
                     expr = self._expr_str(items[0])
-                    self._emit(f'fprintf(stdout, "%c\\n", {expr});')
+                    self._emit(f'f2c::fprint(6, "%c\\n", {expr});')
                 else:
                     args = ", ".join(self._expr_str(i) for i in items)
                     if args:
-                        self._emit(f'f2c::write_fmt(stdout, "{fmt_cpp}", {args});')
+                        self._emit(f'f2c::write_fmt(6, "{fmt_cpp}", {args});')
                     else:
-                        self._emit(f'f2c::write_fmt(stdout, "{fmt_cpp}");')
+                        self._emit(f'f2c::write_fmt(6, "{fmt_cpp}");')
 
         elif io_type == "OPEN":
             fname = stmt.get("file", "")
@@ -563,7 +552,7 @@ class CppGenerator:
             unit = stmt.get("unit", 1)
             self._emit(f'f2c::units().rewind_unit({unit});')
 
-    def _emit_implied_do(self, item: dict, fp_expr: str, fmt: str = None):
+    def _emit_implied_do(self, item: dict, unit: int, fmt: str = None):
         """Emit an implied-DO loop for I/O: (expr, i=1,10)."""
         do_var = item.get("var", "i")
         start = self._expr_str(item.get("start", 1))
@@ -593,22 +582,22 @@ class CppGenerator:
                 width = m.group(3) or ''
                 pfmt = f'%{width}{c_char}'
                 body_str = self._expr_str(body)
-                self._emit(f'fprintf({fp_expr}, "{pfmt}", {body_str});')
+                self._emit(f'f2c::fprint({unit}, "{pfmt}", {body_str});')
                 # Add \n after the loop
                 need_newline = True
             else:
                 body_str = self._expr_str(body)
-                self._emit(f'f2c::write_fmt({fp_expr}, "{fmt}", {body_str});')
+                self._emit(f'f2c::write_fmt({unit}, "{fmt}", {body_str});')
                 need_newline = False
         else:
             # List-directed
             body_str = self._expr_str(body)
-            self._emit(f'f2c::write_default({fp_expr}, {body_str});')
+            self._emit(f'f2c::write_default({unit}, {body_str});')
 
         self.indent_level -= 1
         self._emit("}")
         if fmt and need_newline:
-            self._emit(f'fprintf({fp_expr}, "\\n");')
+            self._emit(f'f2c::fprint({unit}, "\\n");')
 
     def _emit_declaration(self, stmt: dict, skip_names: set = None, data_map: dict = None):
         """Emit C++ variable declarations, skipping parameter names. Merges DATA initializers."""
@@ -634,9 +623,13 @@ class CppGenerator:
                     init_str = " = {" + ", ".join(str(v) for v in init_vals) + "}"
                 else:
                     init_str = " = " + ", ".join(str(v) for v in init_vals)
+            elif var_type == "CHARACTER" and char_len > 1:
+                init_str = " = {}"      # f2c_string<> default
+            else:
+                init_str = " = {0}"     # numeric/char default
             if var_type == "CHARACTER" and char_len > 0:
                 if char_len == 1:
-                    self._emit(f"    char {vname}{init_str};")
+                    self._emit(f"char {vname}{init_str};")
                 elif dims:
                     dim_strs = []
                     for d in dims:
@@ -648,11 +641,11 @@ class CppGenerator:
                                 dim_strs.append("1")
                     if dim_strs:
                         total = " * ".join(dim_strs)
-                        self._emit(f"    f2c::f2c_string<{char_len}> {vname}[{total}] = {{}};")
+                        self._emit(f"f2c::f2c_string<{char_len}> {vname}[{total}] = {{}};")
                     else:
-                        self._emit(f"    f2c::f2c_string<{char_len}> {vname}[1] = {{}};")
+                        self._emit(f"f2c::f2c_string<{char_len}> {vname}[1] = {{}};")
                 else:
-                    self._emit(f"    f2c::f2c_string<{char_len}> {vname}{init_str};")
+                    self._emit(f"f2c::f2c_string<{char_len}> {vname}{init_str};")
             elif dims:
                 dim_strs = []
                 for d in dims:
@@ -668,11 +661,11 @@ class CppGenerator:
                             dim_strs.append(str(val))
                 if dim_strs:
                     total = " * ".join(dim_strs)
-                    self._emit(f"    {c_type} {vname}[{total}]{init_str};")
+                    self._emit(f"{c_type} {vname}[{total}]{init_str};")
                 else:
-                    self._emit(f"    {c_type} {vname}[1]{init_str};")
+                    self._emit(f"{c_type} {vname}[1]{init_str};")
             else:
-                self._emit(f"    {c_type} {vname}{init_str};")
+                self._emit(f"{c_type} {vname}{init_str};")
 
     def _emit_function_call(self, stmt: dict):
         name = stmt.get("name", "")
@@ -787,13 +780,8 @@ class CppGenerator:
     # ── Name mangling ─────────────────────────────────────────
 
     def _mangle_name(self, name: str) -> str:
-        """Apply Fortran compiler name mangling to produce linker symbol."""
-        n = name
-        if self.name_case == "lower":
-            n = n.lower()
-        elif self.name_case == "upper":
-            n = n.upper()
-        return f"{n}{self.name_suffix}"
+        """Return uppercase name — resolved by cross-platform macro in .h."""
+        return name.upper()
 
     def _output_filename(self, source_path: str, ext: str) -> str:
         """Generate output filename from source path."""
@@ -804,7 +792,7 @@ class CppGenerator:
     # ── Shared file generators ─────────────────────────────────
 
     def _generate_header(self, file_info: dict, analyze_result: dict) -> str:
-        """Generate a C++ header file."""
+        """Generate a C++ header with cross-platform symbol macros and declarations."""
         source_path = file_info.get("source_path", file_info.get("path", ""))
         base = source_path.replace("/", "_").replace(".", "_").upper()
         lines = [
@@ -812,14 +800,42 @@ class CppGenerator:
             f"#ifndef F2C_{base}_H",
             f"#define F2C_{base}_H",
             "",
-            '#include "abi_config.h"',
-            "",
-            "extern \"C\" {",
-            "// Function declarations from this file",
-            "}",
-            "",
-            f"#endif // F2C_{base}_H",
         ]
+        # Collect all functions and emit cross-platform #define macros
+        units = file_info.get("units", [])
+        funcs = [(u.get("name",""), u.get("__type__","")) for u in units
+                 if u.get("__type__") in ("Subroutine", "Function") and u.get("name")]
+        if funcs:
+            lines.append("// Cross-platform symbol mapping")
+            lines.append("#if defined(_WIN32) || defined(_WIN64)")
+            for name, _ in funcs:
+                upper = name.upper()
+                lines.append(f"#define {upper} {upper}")
+            lines.append("#else")
+            for name, _ in funcs:
+                upper = name.upper()
+                lines.append(f"#define {upper} {name.lower()}_")
+            lines.append("#endif")
+            lines.append("")
+        lines.append("extern \"C\" {")
+        for name, utype in funcs:
+            upper = name.upper()
+            unit = next((u for u in units if u.get("name") == name), None)
+            params = unit.get("params", []) if unit else []
+            param_strs = []
+            for p in params:
+                if p.get("type") == "alt_return":
+                    param_strs.append("int* _ret_label")
+                else:
+                    param_strs.append("void* _p_" + p.get("name", "x"))
+            pstr = ", ".join(param_strs) if param_strs else ""
+            if utype == "Subroutine":
+                lines.append(f"void {upper}({pstr});")
+            else:
+                lines.append(f"void {upper}(void* _result" + (f", {pstr}" if pstr else "") + ");")
+        lines.append("}")
+        lines.append("")
+        lines.append(f"#endif // F2C_{base}_H")
         return "\n".join(lines)
 
     def _generate_common_blocks_h(self, analyze_result: dict) -> str:

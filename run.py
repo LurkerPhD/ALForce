@@ -131,7 +131,9 @@ def resolve_tests(args: list[str]) -> list[TestCase]:
 
 # ── Pipeline ───────────────────────────────────────────────────
 
-def run_pipeline(test: TestCase, work_dir: str, gen_dir: str) -> bool:
+def run_pipeline(test: TestCase, work_dir: str, gen_dir: str,
+                 int8: bool = False, real8: bool = False,
+                 gfortran: bool = False) -> bool:
     """Convert all Fortran files in a test to C++."""
     pipe = os.path.join(PROJECT_ROOT, "deepf2c", "pipeline.py")
     ok = 0
@@ -139,10 +141,15 @@ def run_pipeline(test: TestCase, work_dir: str, gen_dir: str) -> bool:
         base = os.path.splitext(os.path.basename(fp))[0]
         cpp = os.path.join(gen_dir, f"{base}.cpp")
         try:
-            p = subprocess.run(
-                [sys.executable, pipe, fp,
-                 "--work-dir", work_dir, "--output-dir", gen_dir, "--force"],
-                capture_output=True, text=True, timeout=120)
+            cmd = [sys.executable, pipe, fp,
+                 "--work-dir", work_dir, "--output-dir", gen_dir, "--force"]
+            if int8:
+                cmd.append("--int8")
+            if real8:
+                cmd.append("--real8")
+            if gfortran:
+                cmd.append("--gfortran")
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
             if p.returncode == 0 and os.path.exists(cpp):
                 ok += 1
         except Exception:
@@ -166,13 +173,19 @@ def _cpp_sources(test: TestCase, gen_dir: str) -> list[str]:
 
 
 def generate_cmake(tests: list[TestCase], gen_dir: str,
-                   fort_dir: str, cpp_dir: str) -> str:
+                   fort_dir: str, cpp_dir: str,
+                   int8: bool = False, real8: bool = False) -> str:
+    fort_flags = '-std=legacy'
+    if int8:
+        fort_flags += ' -fdefault-integer-8'
+    if real8:
+        fort_flags += ' -fdefault-real-8'
     lines = [
         "cmake_minimum_required(VERSION 3.16)",
         "project(deepf2c_tests LANGUAGES C CXX Fortran)",
         "",
         "set(CMAKE_CXX_STANDARD 17)",
-        'set(CMAKE_Fortran_FLAGS "-std=legacy")',
+        f'set(CMAKE_Fortran_FLAGS "{fort_flags}")',
         'set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")',
         "",
         f'set(FORT_DIR "{fort_dir}")',
@@ -237,17 +250,6 @@ def compare(fort: str, cpp: str) -> tuple[bool, str]:
     cl = [l.rstrip() for l in cpp.splitlines() if l.strip()]
     if fl == cl:
         return True, ""
-    if len(fl) == len(cl):
-        ok = True
-        for a, b in zip(fl, cl):
-            if a == b: continue
-            try:
-                if abs(float(a) - float(b)) > 1e-5:
-                    ok = False; break
-            except ValueError:
-                ok = False; break
-        if ok:
-            return True, ""
     diff = difflib.unified_diff(fl, cl, fromfile="fortran", tofile="c++", lineterm="")
     return False, "\n".join(diff)
 
@@ -255,7 +257,9 @@ def compare(fort: str, cpp: str) -> tuple[bool, str]:
 # ── Main Runner ────────────────────────────────────────────────
 
 def run_tests(tests: list[TestCase], verbose: bool = False,
-              parallel: int = 1, filter_pat: str = "") -> list[TestResult]:
+              parallel: int = 1, filter_pat: str = "",
+              int8: bool = False, real8: bool = False,
+              gfortran: bool = False) -> list[TestResult]:
     if filter_pat:
         tests = [t for t in tests if filter_pat.lower() in t.name.lower()]
 
@@ -269,7 +273,7 @@ def run_tests(tests: list[TestCase], verbose: bool = False,
     print(f"\n{bold('Phase 1:')} Converting Fortran → C++ ({len(tests)} tests)")
     conv_ok = 0
     for t in tests:
-        ok = run_pipeline(t, pipe_work, gen_dir)
+        ok = run_pipeline(t, pipe_work, gen_dir, int8=int8, real8=real8, gfortran=gfortran)
         tag = green("✓") if ok else red("✗")
         extra = " [multi]" if t.is_multi_file else ""
         print(f"  {tag} {cyan(t.name)}{extra}")
@@ -278,7 +282,7 @@ def run_tests(tests: list[TestCase], verbose: bool = False,
 
     # Phase 2
     print(f"{bold('Phase 2:')} Building with CMake ...")
-    generate_cmake(tests, gen_dir, fort_dir, cpp_dir)
+    generate_cmake(tests, gen_dir, fort_dir, cpp_dir, int8=int8, real8=real8)
     ok = build_cmake(parallel)
     print(f"  Build: {'OK' if ok else red('FAILED')}\n")
 
@@ -365,6 +369,9 @@ def main():
     p.add_argument("--filter", default="")
     p.add_argument("--clean", default=False, action="store_true")
     p.add_argument("--keep", default=True, action="store_true")
+    p.add_argument("--int8", action="store_true", help="INTEGER is 8 bytes (Fortran -i8)")
+    p.add_argument("--real8", action="store_true", help="REAL is 8 bytes (Fortran -r8)")
+    p.add_argument("--gfortran", action="store_true", help="Use _ suffix (gfortran compatibility)")
     args = p.parse_args()
 
     if args.clean and os.path.exists(BUILD_DIR):
@@ -385,7 +392,9 @@ def main():
     print(f"Build: CMake  |  Compilers: gfortran + g++\n")
 
     t0 = time.time()
-    results = run_tests(tests, verbose=args.verbose, parallel=args.jobs)
+    results = run_tests(tests, verbose=args.verbose, parallel=args.jobs,
+                        int8=args.int8, real8=args.real8,
+                        gfortran=args.gfortran)
     elapsed = time.time() - t0
     print_summary(results, elapsed)
 

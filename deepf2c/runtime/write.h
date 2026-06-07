@@ -135,15 +135,18 @@ inline std::string fortran_format_to_printf(const char* fmt) {
 
 // ── Write helpers ───────────────────────────────────────────────
 
-// List-directed (default format) write
+// ── FILE*-level (internal, suffixed _fp) ────────────────────────
+
 template<typename T>
-inline void write_default(FILE* fp, T val) {
+inline void write_default_fp(FILE* fp, T val) {
     if constexpr (std::is_same_v<T, f2c_integer>) {
-        fprintf(fp, " %d", val);
+        fprintf(fp, F2C_FMT_INTEGER, val);
     } else if constexpr (std::is_same_v<T, f2c_real>) {
-        fprintf(fp, " %.*g", 7, (double)val);
+        fprintf(fp, F2C_FMT_REAL, (double)val);
     } else if constexpr (std::is_same_v<T, f2c_double>) {
-        fprintf(fp, " %.*g", 15, val);
+        fprintf(fp, F2C_FMT_DOUBLE, val);
+    } else if constexpr (std::is_same_v<T, f2c_logical>) {
+        fprintf(fp, "%12d", val);
     } else if constexpr (std::is_same_v<T, const char*> || std::is_same_v<T, char*>) {
         fprintf(fp, " %s", val);
     } else {
@@ -151,26 +154,47 @@ inline void write_default(FILE* fp, T val) {
     }
 }
 
-// End a list-directed write record (newline)
-inline void write_end_record(FILE* fp = stdout) {
+inline void write_end_record_fp(FILE* fp = stdout) {
     fprintf(fp, "\n");
 }
 
-// Formatted write with explicit format string
-inline void write_fmt(FILE* fp, const char* fmt, ...) {
+inline void write_fmt_fp(FILE* fp, const char* fmt, ...) {
     va_list args;
     va_start(args, fmt);
     vfprintf(fp, fortran_format_to_printf(fmt).c_str(), args);
     va_end(args);
 }
 
-// Write to unit by number
-inline void write_unit(int unit, const char* fmt, ...) {
+// ── Unit-based API (primary, matches Fortran write(unit, ...)) ──
+
+// Formatted: write(6, '(f4.1)') val
+inline void write_fmt(int unit, const char* fmt, ...) {
     FILE* fp = units().get_fp(unit);
     if (!fp) return;
     va_list args;
     va_start(args, fmt);
     vfprintf(fp, fortran_format_to_printf(fmt).c_str(), args);
+    va_end(args);
+}
+
+// List-directed: write(6, *) val
+template<typename T>
+inline void write_default(int unit, T val) {
+    write_default_fp(units().get_fp(unit), val);
+}
+
+// End of record (newline after list-directed output)
+inline void write_end_record(int unit) {
+    write_end_record_fp(units().get_fp(unit));
+}
+
+// Raw fprintf wrapper — for cases that bypass FORMAT conversion
+inline void fprint(int unit, const char* fmt, ...) {
+    FILE* fp = units().get_fp(unit);
+    if (!fp) return;
+    va_list args;
+    va_start(args, fmt);
+    vfprintf(fp, fmt, args);
     va_end(args);
 }
 

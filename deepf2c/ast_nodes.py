@@ -72,6 +72,7 @@ class ASTNode:
     line: int = 0
     col: int = 0
     source_file: str = ""
+    label: int = 0  # Fortran statement label (0 = no label)
 
 
 # ── Top-level program units ────────────────────────────────────────
@@ -156,8 +157,9 @@ class Declaration(ASTNode):
 class VariableInfo:
     """Information about a declared variable."""
     name: str = ""
-    dimension: list = field(default_factory=list)  # list of (lower, upper) or (upper,) tuples
-    initial_value: Any = None  # from DATA or initialization
+    dimension: list = field(default_factory=list)
+    initial_value: Any = None
+    char_length: int = 0  # for CHARACTER*N per-variable length
 
 
 @dataclass
@@ -258,6 +260,7 @@ class IoStatement(ASTNode):
     fmt: str = ""
     fmt_label: int = 0
     io_list: list = field(default_factory=list)
+    internal_file: Any = None  # for internal WRITE: write(char_var, fmt) items
     # Specifiers
     end_label: int = 0
     err_label: int = 0
@@ -389,6 +392,17 @@ class ArrayRef(ASTNode):
 
     def __post_init__(self):
         self.node_type = NodeType.ARRAY_REF
+
+
+@dataclass
+class SubstringRef(ASTNode):
+    """Character substring: var(start:end) or arr(i)(start:end)."""
+    target: Any = None  # Identifier or ArrayRef
+    start: Any = None   # lower bound expression (1-based, inclusive)
+    end: Any = None     # upper bound expression (1-based, inclusive)
+
+    def __post_init__(self):
+        self.node_type = NodeType.ARRAY_REF  # reuse existing type
 
 
 @dataclass

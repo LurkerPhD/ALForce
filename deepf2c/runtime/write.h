@@ -34,6 +34,7 @@ inline std::string fortran_format_to_printf(const char* fmt) {
         // Skip commas outside nested groups
         if (c == ',') { p++; continue; }
         if (c == '/') { result += "\n"; p++; continue; }
+        if (c == ':') { p++; continue; }  // colon: stop if no more items
         if (c == '$') { p++; continue; } // suppress newline
 
         // Repeat count
@@ -150,7 +151,8 @@ inline void write_default_fp(FILE* fp, T val) {
     } else if constexpr (std::is_same_v<T, const char*> || std::is_same_v<T, char*>) {
         fprintf(fp, " %s", val);
     } else {
-        fprintf(fp, " %g", (double)val);
+        // For f2c_string<N> types: use .data() and .capacity()
+        fprintf(fp, " %.*s", (int)val.capacity(), val.data());
     }
 }
 
@@ -196,6 +198,20 @@ inline void fprint(int unit, const char* fmt, ...) {
     va_start(args, fmt);
     vfprintf(fp, fmt, args);
     va_end(args);
+}
+
+// ── Unformatted (binary) I/O ────────────────────────────────────
+
+inline void write_unformatted(int unit, const void* data, size_t size) {
+    FILE* fp = units().get_fp(unit);
+    if (!fp) return;
+    fwrite(data, 1, size, fp);
+}
+
+inline void read_unformatted(int unit, void* data, size_t size) {
+    FILE* fp = units().get_fp(unit);
+    if (!fp) return;
+    fread(data, 1, size, fp);
 }
 
 } // namespace f2c

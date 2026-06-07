@@ -14,7 +14,7 @@ from deepf2c.ast_nodes import (
     Stop, IoStatement, Format, DataStmt, SelectCase,
     WhereConstruct, ForallConstruct,
     BinaryOp, UnaryOp, Literal, Identifier, ArrayRef, FunctionCall,
-    ImpliedDo,
+    SubstringRef, ImpliedDo,
     ASTNode, NodeType
 )
 
@@ -93,15 +93,17 @@ class FortranParser:
                 break
 
             # Check for LABEL
-            label = None
+            stmt_label = 0
             if self.peek().kind == TokenKind.LABEL:
-                label = self.advance().value
+                stmt_label = int(self.advance().value)
 
             tok = self.peek()
             if tok.kind != TokenKind.KEYWORD:
                 # Could be an assignment statement or implied program
                 stmt = self.parse_statement()
                 if stmt is not None:
+                    if stmt_label:
+                        stmt.label = stmt_label
                     # Wrap in implied program
                     prog = Program(name="implied_program", source_file=self.source_file)
                     prog.body.append(stmt)
@@ -176,11 +178,14 @@ class FortranParser:
                 break
 
             # Check for LABEL
+            label = 0
             if self.peek().kind == TokenKind.LABEL:
-                self.advance()  # skip label for now
+                label = int(self.advance().value)
 
             stmt = self.parse_statement()
             if stmt is not None:
+                if label:
+                    stmt.label = label
                 body.append(stmt)
             else:
                 self.skip_to_eol()
@@ -621,14 +626,27 @@ class FortranParser:
             indices = self._parse_expression_list()
             self.expect(TokenKind.DELIMITER, ")")
 
-            # Check for assignment: name(...) = expr
+            target = ArrayRef(name=name, indices=indices)
+
+            # Check for substring reference: name(indices)(start:end)
+            if self.match(TokenKind.DELIMITER, "("):
+                self.advance()
+                start = self.parse_expression()
+                if self.match(TokenKind.DELIMITER, ":"):
+                    self.advance()
+                    end = self.parse_expression()
+                else:
+                    end = start  # single char: (i:i)
+                self.expect(TokenKind.DELIMITER, ")")
+                target = SubstringRef(target=target, start=start, end=end)
+
+            # Check for assignment: target = expr
             if self.match(TokenKind.OPERATOR, "="):
                 self.advance()
                 value = self.parse_expression()
-                target = ArrayRef(name=name, indices=indices)
                 return Assignment(target=target, value=value)
             else:
-                # Function call
+                # Function call (no assignment after)
                 return FunctionCall(name=name, args=indices)
 
         # Check for assignment: name = expr
@@ -861,6 +879,16 @@ class FortranParser:
         elif kw in ("READ", "WRITE"):
             if self.match(TokenKind.DELIMITER, "("):
                 self.advance()
+                # Check for internal file write: write(char_var, fmt) items
+                internal_file = None
+                if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                    expr = self.parse_expression()
+                    if self.match(TokenKind.DELIMITER, ","):
+                        internal_file = expr
+                        self.advance()  # skip ,
+                    else:
+                        internal_file = expr
+
                 # Parse specifiers
                 while not self.match(TokenKind.DELIMITER, ")"):
                     if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
@@ -868,7 +896,7 @@ class FortranParser:
                         self.advance()
                     elif self.peek().kind == TokenKind.INTEGER_LIT:
                         io.unit = int(self.advance().value)
-                    elif self.peek().kind == TokenKind.IDENTIFIER:
+                    elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                         spec = self.advance().value.upper()
                         if self.match(TokenKind.OPERATOR, "="):
                             self.advance()
@@ -881,6 +909,9 @@ class FortranParser:
                         self.advance()
                 self.expect(TokenKind.DELIMITER, ")")
 
+                if internal_file is not None:
+                    io.internal_file = internal_file
+
             # Parse I/O list
             if self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
                 io.io_list = self._parse_io_list()
@@ -891,7 +922,7 @@ class FortranParser:
                 while not self.match(TokenKind.DELIMITER, ")"):
                     if self.peek().kind == TokenKind.INTEGER_LIT:
                         io.unit = int(self.advance().value)
-                    elif self.peek().kind == TokenKind.IDENTIFIER:
+                    elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                         spec = self.advance().value.upper()
                         if self.match(TokenKind.OPERATOR, "="):
                             self.advance()
@@ -910,7 +941,7 @@ class FortranParser:
                 while not self.match(TokenKind.DELIMITER, ")"):
                     if self.peek().kind == TokenKind.INTEGER_LIT:
                         io.unit = int(self.advance().value)
-                    elif self.peek().kind == TokenKind.IDENTIFIER:
+                    elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                         spec = self.advance().value.upper()
                         if self.match(TokenKind.OPERATOR, "="):
                             self.advance()
@@ -1057,7 +1088,18 @@ class FortranParser:
                 self.advance()
                 args = self._parse_expression_list()
                 self.expect(TokenKind.DELIMITER, ")")
-                return FunctionCall(name=name, args=args)
+                result = FunctionCall(name=name, args=args)
+                # Check for substring: name(args)(start:end)
+                if self.match(TokenKind.DELIMITER, "("):
+                    self.advance()
+                    start = self.parse_expression()
+                    end = start
+                    if self.match(TokenKind.DELIMITER, ":"):
+                        self.advance()
+                        end = self.parse_expression()
+                    self.expect(TokenKind.DELIMITER, ")")
+                    result = SubstringRef(target=result, start=start, end=end)
+                return result
             return Identifier(name=name)
         return None
 

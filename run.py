@@ -259,7 +259,8 @@ def compare(fort: str, cpp: str) -> tuple[bool, str]:
 def run_tests(tests: list[TestCase], verbose: bool = False,
               parallel: int = 1, filter_pat: str = "",
               int8: bool = False, real8: bool = False,
-              gfortran: bool = False) -> list[TestResult]:
+              gfortran: bool = False,
+              run_mode: str = "both") -> list[TestResult]:
     if filter_pat:
         tests = [t for t in tests if filter_pat.lower() in t.name.lower()]
 
@@ -287,6 +288,24 @@ def run_tests(tests: list[TestCase], verbose: bool = False,
     print(f"  Build: {'OK' if ok else red('FAILED')}\n")
 
     # Phase 3
+    if run_mode in ("fort", "cpp"):
+        print(f"{bold('Phase 3:')} Running {run_mode} version ...")
+        for t in tests:
+            fe = os.path.join(fort_dir, t.fort_target)
+            ce = os.path.join(cpp_dir, t.cpp_target)
+            exe = fe if run_mode == "fort" else ce
+            label = "Fortran" if run_mode == "fort" else "C++"
+            if not os.path.isfile(exe):
+                print(f"  {red('✗')} {t.name} — {label} exe missing")
+                continue
+            ok, out = run_exe(exe)
+            if ok:
+                print(f"  {cyan('── ' + label + ' output ──')}")
+                print(out, end="")
+            else:
+                print(f"  {red('✗')} {t.name} — {out}")
+        return results
+
     print(f"{bold('Phase 3:')} Running & comparing ...")
     for t in tests:
         r = TestResult(name=t.name)
@@ -372,6 +391,8 @@ def main():
     p.add_argument("--int8", action="store_true", help="INTEGER is 8 bytes (Fortran -i8)")
     p.add_argument("--real8", action="store_true", help="REAL is 8 bytes (Fortran -r8)")
     p.add_argument("--gfortran", action="store_true", help="Use _ suffix (gfortran compatibility)")
+    p.add_argument("--run", choices=["both", "fort", "cpp"], default="both",
+                   help="Which version to run: both (compare), fort (print Fortran output), cpp (print C++ output)")
     args = p.parse_args()
 
     if args.clean and os.path.exists(BUILD_DIR):
@@ -394,7 +415,8 @@ def main():
     t0 = time.time()
     results = run_tests(tests, verbose=args.verbose, parallel=args.jobs,
                         int8=args.int8, real8=args.real8,
-                        gfortran=args.gfortran)
+                        gfortran=args.gfortran,
+                        run_mode=args.run)
     elapsed = time.time() - t0
     print_summary(results, elapsed)
 

@@ -86,7 +86,7 @@ python steps/step3_parse.py --work-dir .f2c_work/ --force  # 单独重跑
 
 - **程序单元**: Program, Subroutine, Function, BlockData, Module
 - **语句**: Declaration, Assignment, Call, IfBlock, DoLoop, Goto, ComputedGoto, ArithmeticIf, Return, Stop, IoStatement, Format, DataStmt, SelectCase, WhereConstruct, ForallConstruct, Allocate, Deallocate
-- **表达式**: BinaryOp, UnaryOp, Literal, Identifier, ArrayRef, FunctionCall, IntrinsicCall, StringConcat, MemberAccess
+- **表达式**: BinaryOp, UnaryOp, Literal, Identifier, ArrayRef, SubstringRef, FunctionCall, IntrinsicCall, StringConcat, MemberAccess, ImpliedDo
 
 每个节点通过 `@dataclass` 定义，自动获得 `__init__`、`__repr__` 等方法。
 
@@ -115,7 +115,11 @@ FORTRAN_TO_C_TYPE = {
 6. **I/O → printf/fprintf**：FORMAT 解析、WRITE→fprintf、隐含 DO→for 循环、`(a)`+char→`%c`
 7. **DATA → 逐元素赋值**：`data rv /1,2,3/` → `rv[0]=1; rv[1]=2; rv[2]=3;`
 8. **字符类型**：`CHARACTER*1`→`char`，`CHARACTER*N`→`f2c_string<N>`
-9. **共享文件生成**：common_blocks.h/cpp、abi_config.h、column_major.h、CMakeLists.txt
+9. **子串 & 内部 WRITE**：`buf(i,j)(2:3)`→`SubstringRef` 展开；内部 WRITE→sprintf+逐字符拷贝
+10. **多维数组**：声明为 `a[2][3]` 保持维度分离，非扁平化 `a[6]`
+11. **标签 & ERR=**：`10 write(...)` 生成 `label_10:`；`err=20` 生成错误分支 goto
+12. **`(a)` 格式**：单字符用 `%c`，字符串用 `%s`，区分处理避免段错误
+13. **共享文件生成**：common_blocks.h/cpp、abi_config.h、column_major.h、CMakeLists.txt
 
 ## 7. C++ 运行时辅助库
 

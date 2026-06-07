@@ -11,7 +11,7 @@ from deepf2c.ast_nodes import (
     ASTNode, NodeType, Program, Subroutine, Function,
     Declaration, Assignment, Call, IfBlock, DoLoop,
     Goto, ComputedGoto, Return, Stop,
-    IoStatement, Literal, Identifier, ArrayRef,
+    IoStatement, Literal, Identifier, ArrayRef, SubstringRef,
     FunctionCall, VariableInfo,
     FORTRAN_TO_C_TYPE, FORTRAN_INTRINSIC_TO_C
 )
@@ -130,6 +130,13 @@ class CppGenerator:
             n = node.get("name", "")
             if n and n not in declared:
                 names.add(n)
+            for idx in node.get("indices", []):
+                self._collect_expr_names(idx, names, declared)
+        elif t == "SubstringRef":
+            self._collect_expr_names(node.get("target"), names, declared)
+        elif t == "FunctionCall":
+            for a in node.get("args", []):
+                self._collect_expr_names(a, names, declared)
 
     # ── Emit helpers ───────────────────────────────────────────
 
@@ -176,20 +183,41 @@ class CppGenerator:
         name = prog.get("name", "main")
         self.current_function = "main"
 
-        # Emit declarations from PROGRAM body at file scope
         body = prog.get("body", [])
-        for stmt in body:
-            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
-                self._emit_declaration(stmt)
 
         # Emit main() function with PROGRAM body
         self._emit(f"// PROGRAM {name}")
         self._emit("int main(int argc, char** argv) {")
         self.indent_level += 1
 
+        # Scan for implicit variables and emit inside main()
+        declared = set()
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                for vi in stmt.get("variables", []):
+                    if isinstance(vi, dict):
+                        declared.add(vi.get("name", "").lower())
+        implicit = set()
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
+                self._collect_stmt_names(stmt, implicit, declared)
+        # Emit implicit and explicit declarations inside main()
+        has_locals = implicit or any(isinstance(s, dict) and s.get("__type__") == "Declaration" for s in body)
+        if has_locals:
+            self._emit("// Local variables")
+        for vname in sorted(implicit):
+            first = vname[0].lower() if vname else ''
+            if first in 'ijklmn':
+                self._emit(f"f2c_integer {vname} = {{0}};")
+            else:
+                self._emit(f"f2c_real {vname} = {{0}};")
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                self._emit_declaration(stmt)
+
         # Emit body statements (non-declarations)
         for stmt in body:
-            if isinstance(stmt, dict) and stmt.get("__type__") != "Declaration":
+            if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
                 self._emit_statement(stmt)
 
         self._emit("return 0;")
@@ -354,6 +382,11 @@ class CppGenerator:
         if not isinstance(stmt, dict):
             return
 
+        # Emit label if present
+        label = stmt.get("label", 0)
+        if label:
+            self._emit(f"label_{label}:")
+
         stmt_type = stmt.get("__type__", "")
 
         if stmt_type == "Assignment":
@@ -483,6 +516,40 @@ class CppGenerator:
             unit = stmt.get("unit", 6)
             fmt = stmt.get("fmt", "*")
             items = stmt.get("io_list", [])
+            internal = stmt.get("internal_file")
+
+            if internal:
+                # Internal WRITE: write(char_var, fmt) items
+                fmt_cpp = fmt.strip("'\"")
+                args = ", ".join(self._expr_str(i) for i in items)
+                # Parse format to get output width
+                import re
+                width = 0
+                for m in re.finditer(r'([if])(\d+)', fmt_cpp, re.IGNORECASE):
+                    width += int(m.group(2))
+                # sprintf to temp buffer, then copy to substring
+                self._emit(f'char _f2c_tmp[256];')
+                self._emit(f'snprintf(_f2c_tmp, sizeof(_f2c_tmp), f2c::fortran_format_to_printf("{fmt_cpp}").c_str(), {args});')
+                # Handle SubstringRef target
+                if isinstance(internal, dict) and internal.get("__type__") == "SubstringRef":
+                    target = internal.get("target", {})
+                    start = self._expr_str(internal.get("start", 1))
+                    end = self._expr_str(internal.get("end", 1))
+                    tgt_cpp = self._expr_str(target)
+                    self._emit(f'for (f2c_integer _k = {start}, __j = 0; _k <= {end}; _k++, __j++) {{')
+                    self._emit(f'    {tgt_cpp}(_k) = _f2c_tmp[__j];')
+                    self._emit(f'}}')
+                else:
+                    tgt_str = self._expr_str(internal)
+                    self._emit(f'snprintf({tgt_str}.data(), {tgt_str}.capacity(), "%s", _f2c_tmp);')
+                return
+
+            if not fmt:
+                # Unformatted: write(unit) val1, val2, ...
+                for item in items:
+                    expr = self._expr_str(item)
+                    self._emit(f'f2c::write_unformatted({unit}, &{expr}, sizeof({expr}));')
+                return
 
             if fmt == "*":
                 # List-directed: one call per item
@@ -498,8 +565,16 @@ class CppGenerator:
                 fmt_cpp = fmt.strip("'\"")
                 fmt_clean = fmt_cpp.strip("()").upper()
                 if fmt_clean == "A" and len(items) == 1:
-                    expr = self._expr_str(items[0])
-                    self._emit(f'f2c::fprint({unit}, "%c\\n", {expr});')
+                    expr = items[0]
+                    # Only use %c for single char, %s for string literals
+                    if isinstance(expr, dict) and expr.get("lit_type") == "CHARACTER":
+                        raw = str(expr.get("value", ""))
+                        if len(raw) == 3:  # 'X' → single char
+                            self._emit(f'f2c::fprint({unit}, "%c\\n", {self._expr_str(expr)});')
+                        else:
+                            self._emit(f'f2c::fprint({unit}, "%s\\n", {self._expr_str(expr)});')
+                    else:
+                        self._emit(f'f2c::fprint({unit}, "%c\\n", {self._expr_str(expr)});')
                 else:
                     has_implied = any(isinstance(i, dict) and i.get("__type__") == "ImpliedDo" for i in items)
                     if has_implied:
@@ -527,8 +602,15 @@ class CppGenerator:
                 fmt_cpp = fmt.strip("'\"")
                 fmt_clean = fmt_cpp.strip("()").upper()
                 if fmt_clean == "A" and len(items) == 1:
-                    expr = self._expr_str(items[0])
-                    self._emit(f'f2c::fprint(6, "%c\\n", {expr});')
+                    expr = items[0]
+                    if isinstance(expr, dict) and expr.get("lit_type") == "CHARACTER":
+                        raw = str(expr.get("value", ""))
+                        if len(raw) == 3:
+                            self._emit(f'f2c::fprint(6, "%c\\n", {self._expr_str(expr)});')
+                        else:
+                            self._emit(f'f2c::fprint(6, "%s\\n", {self._expr_str(expr)});')
+                    else:
+                        self._emit(f'f2c::fprint(6, "%c\\n", {self._expr_str(expr)});')
                 else:
                     args = ", ".join(self._expr_str(i) for i in items)
                     if args:
@@ -551,6 +633,14 @@ class CppGenerator:
         elif io_type == "REWIND":
             unit = stmt.get("unit", 1)
             self._emit(f'f2c::units().rewind_unit({unit});')
+
+        # ERR=/END= error checks
+        err_label = stmt.get("err_label", 0)
+        end_label = stmt.get("end_label", 0)
+        if err_label and stmt.get("unit"):
+            self._emit(f"if (ferror(f2c::units().get_fp({stmt['unit']}))) goto label_{err_label};")
+        if end_label and stmt.get("unit"):
+            self._emit(f"if (feof(f2c::units().get_fp({stmt['unit']}))) goto label_{end_label};")
 
     def _emit_implied_do(self, item: dict, unit: int, fmt: str = None):
         """Emit an implied-DO loop for I/O: (expr, i=1,10)."""
@@ -640,8 +730,8 @@ class CppGenerator:
                             else:
                                 dim_strs.append("1")
                     if dim_strs:
-                        total = " * ".join(dim_strs)
-                        self._emit(f"f2c::f2c_string<{char_len}> {vname}[{total}] = {{}};")
+                        brackets = "".join(f"[{s}]" for s in dim_strs)
+                        self._emit(f"f2c::f2c_string<{char_len}> {vname}{brackets} = {{}};")
                     else:
                         self._emit(f"f2c::f2c_string<{char_len}> {vname}[1] = {{}};")
                 else:
@@ -660,8 +750,9 @@ class CppGenerator:
                         else:
                             dim_strs.append(str(val))
                 if dim_strs:
-                    total = " * ".join(dim_strs)
-                    self._emit(f"{c_type} {vname}[{total}]{init_str};")
+                    # Multi-dimensional: buf[2][3] not buf[2*3]
+                    brackets = "".join(f"[{s}]" for s in dim_strs)
+                    self._emit(f"{c_type} {vname}{brackets}{init_str};")
                 else:
                     self._emit(f"{c_type} {vname}[1]{init_str};")
             else:
@@ -723,6 +814,11 @@ class CppGenerator:
             if c_func in ("std::min", "std::max") and len(arg_strs) > 2:
                 return f"{c_func}({{{', '.join(arg_strs)}}})"
             return f"{c_func}({', '.join(arg_strs)})"
+        elif ntype == "SubstringRef":
+            target = self._expr_str(node.get("target"))
+            start = self._expr_str(node.get("start", 1))
+            end = self._expr_str(node.get("end", 1))
+            return f"/*{target}({start}:{end})*/"
         elif ntype == "BinaryOp":
             left = self._expr_str(node.get("left"))
             right = self._expr_str(node.get("right"))
@@ -732,6 +828,8 @@ class CppGenerator:
                       ".GT.": ">", ".GE.": ">=", ".AND.": "&&", ".OR.": "||",
                       ".EQV.": "==", ".NEQV.": "!=", ".NOT.": "!"}
             c_op = op_map.get(op.upper(), op)
+            if op == "**":
+                return f"std::pow({left}, {right})"
             return f"({left} {c_op} {right})"
         elif ntype == "UnaryOp":
             operand = self._expr_str(node.get("operand"))

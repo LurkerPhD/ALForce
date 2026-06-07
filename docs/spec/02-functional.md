@@ -26,6 +26,12 @@
 | `WHERE` 构造 | 掩码数组赋值 | 展开为 if 条件 + 循环 |
 | `FORALL` 构造 | 并行数组赋值 | 展开为嵌套 for 循环 |
 | `ALLOCATABLE` | 动态数组 | `f2c_arrNd<T>` 描述符 + `allocate()`/`deallocate()` |
+| 字符子串 | `var(start:end)` 或 `arr(i,j)(start:end)` | `SubstringRef` AST 节点 → `f2c_string<N>::operator()` |
+| 内部 WRITE | `write(char_var, fmt) items` | sprintf 到临时缓冲区 → 逐字符拷贝到子串 |
+| 多维数组 | `real a(2,3)` | C++ 多维 `a[2][3]`，保持维度分离 |
+| 语句标签 | `10 write(...)` 前导数字标签 | `label_10:` 生成，`GOTO 10`→`goto label_10;` |
+| `ERR=` 分支 | `write(10, fmt, err=20)` | 检测 write 返回值，失败时 `goto label_20` |
+| `OPEN` 命名参数 | `open(10, file='f.txt', status='old')` | 正确识别 KEYWORD 类型的 `FILE=`/`STATUS=` 等 |
 
 ## 2. 核心转换功能
 
@@ -364,6 +370,26 @@ f2c::write_end_record(fp);
 | `open(10, file='f.txt')` | `f2c::units().open_unit(10, "f.txt");` |
 | `close(10)` | `f2c::units().close_unit(10);` |
 | `rewind(10)` | `f2c::units().rewind_unit(10);` |
+
+##### 内部 WRITE（字符变量作 unit）
+
+```fortran
+! Fortran — 格式化输出写入字符变量
+character buf(2,3)*4
+write(buf(i,j)(2:3), '(i1,a1)') i, '*'
+```
+```cpp
+// C++ — sprintf 到临时缓冲区，再逐字符拷贝到子串
+char _f2c_tmp[256];
+snprintf(_f2c_tmp, sizeof(_f2c_tmp), "%1d%1c", i, '*');
+for (f2c_integer _k = 2, __j = 0; _k <= 3; _k++, __j++) {
+    buf[(i-1)][(j-1)](_k) = _f2c_tmp[__j];
+}
+```
+
+##### 字符子串
+
+Fortran 的 `s(2:3)` 和数组元素的 `buf(i,j)(2:3)` 解析为 `SubstringRef` AST 节点，生成器展开为 `f2c_string<N>::operator()(pos)` 逐字符调用。
 
 ##### 列表定向格式可配置
 

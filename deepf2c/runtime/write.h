@@ -1,0 +1,177 @@
+// ═══════════════════════════════════════════════════════════════
+// deepf2c runtime — Fortran FORMAT → C++ format conversion
+//
+// Converts Fortran format specifiers to C printf/scanf format strings.
+// Handles: I, F, E, D, A, L, X, /, repeat counts, nested groups.
+// ═══════════════════════════════════════════════════════════════
+#pragma once
+#include <string>
+#include <cstring>
+#include <cstdio>
+#include <cstdlib>
+
+namespace f2c {
+
+// ── Format conversion ──────────────────────────────────────────
+
+// Convert a Fortran FORMAT string to a C printf-style format.
+// e.g. "(I5, F10.3)"  →  "%5d %10.3f"
+//      "(I5,1X,F10.3)" → "%5d %10.3f"
+//      "(A)"           → "%s"
+//      "(L1)"          → "%d"
+inline std::string fortran_format_to_printf(const char* fmt) {
+    if (!fmt || !*fmt) return "%g\n";
+
+    std::string result;
+    const char* p = fmt;
+
+    // Skip leading '(' and trailing ')'
+    if (*p == '(') p++;
+
+    while (*p && *p != ')') {
+        char c = *p;
+
+        // Skip commas outside nested groups
+        if (c == ',') { p++; continue; }
+        if (c == '/') { result += "\n"; p++; continue; }
+        if (c == '$') { p++; continue; } // suppress newline
+
+        // Repeat count
+        int repeat = 0;
+        while (*p >= '0' && *p <= '9') {
+            repeat = repeat * 10 + (*p - '0');
+            p++;
+        }
+        if (repeat == 0) repeat = 1;
+        // If we parsed digits but next char isn't a format spec, backtrack
+        if (repeat > 1 && *p && !strchr("IFEDALXG", *p) && *p != '(') {
+            repeat = 1;
+            p = p - 1;  // TODO: proper backtrack
+        }
+
+        c = *p;
+        if (!c || c == ')' || c == ',') break;
+
+        switch (c) {
+            case 'I': case 'i': { // Integer
+                // Parse width: Iw or Iw.m
+                int w = 0;
+                p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                if (w == 0) w = 12;
+                for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "d";
+                break;
+            }
+            case 'F': case 'f': { // Float
+                int w = 0, d = 0;
+                p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
+                if (w == 0) w = 12; if (d == 0) d = 6;
+                for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "." + std::to_string(d) + "f";
+                break;
+            }
+            case 'E': case 'e': { // Scientific
+                int w = 0, d = 0;
+                p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
+                if (w == 0) w = 12; if (d == 0) d = 6;
+                for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "." + std::to_string(d) + "e";
+                break;
+            }
+            case 'D': case 'd': { // Double precision (same as E in printf)
+                int w = 0, d = 0;
+                p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
+                if (w == 0) w = 23; if (d == 0) d = 10;
+                for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "." + std::to_string(d) + "e";
+                break;
+            }
+            case 'A': case 'a': { // Character
+                int w = 0;
+                p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                for (int r = 0; r < repeat; r++) result += "%s";
+                break;
+            }
+            case 'L': case 'l': { // Logical
+                int w = 0;
+                p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                for (int r = 0; r < repeat; r++) result += "%d";
+                break;
+            }
+            case 'X': case 'x': { // Space
+                for (int r = 0; r < repeat; r++) result += " ";
+                p++;
+                break;
+            }
+            case 'G': case 'g': { // General
+                int w = 0, d = 0;
+                p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
+                for (int r = 0; r < repeat; r++) result += "%g";
+                break;
+            }
+            case '(': { // Nested group
+                p++;
+                break;
+            }
+            case ')': {
+                p++;
+                break;
+            }
+            default: {
+                // Literal character (e.g. '_' in quoted strings)
+                result += c;
+                p++;
+                break;
+            }
+        }
+    }
+
+    // Add newline (unless suppressed)
+    if (result.find('\n') == std::string::npos) {
+        result += "\n";
+    }
+    return result;
+}
+
+// ── Write helpers ───────────────────────────────────────────────
+
+// List-directed (default format) write
+template<typename T>
+inline void write_default(FILE* fp, T val) {
+    if constexpr (std::is_same_v<T, f2c_integer>) {
+        fprintf(fp, " %d", val);
+    } else if constexpr (std::is_same_v<T, f2c_real>) {
+        fprintf(fp, " %.*g", 7, (double)val);
+    } else if constexpr (std::is_same_v<T, f2c_double>) {
+        fprintf(fp, " %.*g", 15, val);
+    } else if constexpr (std::is_same_v<T, const char*> || std::is_same_v<T, char*>) {
+        fprintf(fp, " %s", val);
+    } else {
+        fprintf(fp, " %g", (double)val);
+    }
+}
+
+// End a list-directed write record (newline)
+inline void write_end_record(FILE* fp = stdout) {
+    fprintf(fp, "\n");
+}
+
+// Formatted write with explicit format string
+inline void write_fmt(FILE* fp, const char* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    vfprintf(fp, fortran_format_to_printf(fmt).c_str(), args);
+    va_end(args);
+}
+
+// Write to unit by number
+inline void write_unit(int unit, const char* fmt, ...) {
+    FILE* fp = units().get_fp(unit);
+    if (!fp) return;
+    va_list args;
+    va_start(args, fmt);
+    vfprintf(fp, fortran_format_to_printf(fmt).c_str(), args);
+    va_end(args);
+}
+
+} // namespace f2c

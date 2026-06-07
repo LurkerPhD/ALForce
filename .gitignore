@@ -1,0 +1,52 @@
+# ── Python ──
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+
+# ── Virtual environment ──
+.venv/
+venv/
+env/
+
+# ── IDE / Editor ──
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ── OS ──
+.DS_Store
+Thumbs.db
+
+# ── Project: pipeline intermediates ──
+.f2c_work/
+.f2c_test_work/
+
+# ── Project: generated output ──
+f2c_output/
+f2c_test_output/
+
+# ── Project: temp files ──
+*.tmp
+*.log
+fable_tmp_*
+
+# ── Project: compiled binaries (test artifacts) ──
+*.out
+*.exe
+*.so
+*.dll
+*.a
+
+# ── Coverage / testing ──
+.coverage
+htmlcov/
+.pytest_cache/
+
+
+build_test

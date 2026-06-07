@@ -1,0 +1,406 @@
+// ═══════════════════════════════════════════════════════════════
+// deepf2c runtime — Fortran String Type
+//
+// Fortran CHARACTER differs from C strings in fundamental ways:
+//   1. Fixed-length: CHARACTER*10 always occupies 10 bytes
+//   2. Space-padded: unused positions are filled with ' '
+//   3. Hidden length argument: passed as extra parameter in calls
+//   4. 1-based indexing for substrings: s(1:5)
+//
+// f2c_string<N> implements Fortran semantics in C++.
+// ═══════════════════════════════════════════════════════════════
+#pragma once
+#include <cstring>
+#include <string>
+#include <algorithm>
+#include <cstdio>
+#include <cctype>
+
+namespace f2c {
+
+// ── Fixed-length Fortran string ────────────────────────────────
+
+template<size_t N>
+class f2c_string {
+public:
+    // ── Constructors ──
+
+    f2c_string() {
+        // Space-pad to Fortran default
+        std::memset(data_, ' ', N);
+    }
+
+    f2c_string(const char* s) {
+        std::memset(data_, ' ', N);
+        if (s) {
+            size_t len = std::strlen(s);
+            size_t copy = len < N ? len : N;
+            std::memcpy(data_, s, copy);
+        }
+    }
+
+    f2c_string(const std::string& s) {
+        std::memset(data_, ' ', N);
+        size_t copy = s.size() < N ? s.size() : N;
+        std::memcpy(data_, s.data(), copy);
+    }
+
+    // ── Capacity ──
+
+    static constexpr size_t capacity() { return N; }
+
+    // LEN() — declared length (always N)
+    size_t len() const { return N; }
+
+    // LEN_TRIM() — length without trailing spaces
+    size_t len_trim() const {
+        size_t i = N;
+        while (i > 0 && data_[i-1] == ' ') i--;
+        return i;
+    }
+
+    // ── Element access ──
+
+    // 1-based indexing (Fortran convention)
+    char& operator()(size_t i) {
+        // i is 1-based
+        return data_[i - 1];
+    }
+
+    char operator()(size_t i) const {
+        return data_[i - 1];
+    }
+
+    char& at(size_t i) { return (*this)(i); }
+    char  at(size_t i) const { return (*this)(i); }
+
+    // ── Substring: s(i:j) ──
+    // Returns as std::string for convenience (Fortran substring is a value)
+
+    std::string substr(size_t i, size_t j) const {
+        // i, j are 1-based, inclusive
+        if (i < 1) i = 1;
+        if (j > N) j = N;
+        if (i > j) return "";
+        size_t start = i - 1;
+        size_t count = j - i + 1;
+        return std::string(data_ + start, count);
+    }
+
+    // s(i:) — from i to end
+    std::string substr_from(size_t i) const {
+        return substr(i, N);
+    }
+
+    // ── TRIM() — returns trimmed copy ──
+    f2c_string<N> trim() const {
+        f2c_string<N> result;
+        size_t lt = len_trim();
+        std::memcpy(result.data_, data_, lt);
+        // rest is already spaces from constructor
+        return result;
+    }
+
+    // ── Concatenation: s1 // s2 ──
+
+    template<size_t M>
+    f2c_string<N + M> operator+(const f2c_string<M>& other) const {
+        f2c_string<N + M> result;
+        std::memcpy(result.data_, data_, N);
+        std::memcpy(result.data_ + N, other.data_, M);
+        return result;
+    }
+
+    // ── Assignment ──
+
+    f2c_string& operator=(const char* s) {
+        std::memset(data_, ' ', N);
+        if (s) {
+            size_t len = std::strlen(s);
+            size_t copy = len < N ? len : N;
+            std::memcpy(data_, s, copy);
+        }
+        return *this;
+    }
+
+    f2c_string& operator=(const std::string& s) {
+        std::memset(data_, ' ', N);
+        size_t copy = s.size() < N ? s.size() : N;
+        std::memcpy(data_, s.data(), copy);
+        return *this;
+    }
+
+    // ── Comparison (Fortran lexical: LLT, LLE, LGT, LGE based on ASCII) ──
+
+    bool operator<(const f2c_string& other) const {
+        return std::strncmp(data_, other.data_, N) < 0;
+    }
+    bool operator<=(const f2c_string& other) const {
+        return std::strncmp(data_, other.data_, N) <= 0;
+    }
+    bool operator>(const f2c_string& other) const {
+        return std::strncmp(data_, other.data_, N) > 0;
+    }
+    bool operator>=(const f2c_string& other) const {
+        return std::strncmp(data_, other.data_, N) >= 0;
+    }
+    bool operator==(const f2c_string& other) const {
+        return std::strncmp(data_, other.data_, N) == 0;
+    }
+    bool operator!=(const f2c_string& other) const {
+        return !(*this == other);
+    }
+
+    // ── Conversion ──
+
+    // to C string (null-terminated, trailing spaces removed by TRIM semantics)
+    std::string to_string() const {
+        return std::string(data_, len_trim());
+    }
+
+    // Raw access (for passing to printf %s etc.)
+    const char* c_str() const {
+        // Warning: not null-terminated if N chars are full!
+        // For printf, use to_string().c_str() or ensure there's a null.
+        return data_;
+    }
+
+    // Get a null-terminated copy in a provided buffer
+    void c_str_copy(char* buf, size_t buf_size) const {
+        size_t lt = len_trim();
+        size_t copy = lt < buf_size - 1 ? lt : buf_size - 1;
+        std::memcpy(buf, data_, copy);
+        buf[copy] = '\0';
+    }
+
+    // ── Raw data access (for I/O and interop) ──
+    const char* data() const { return data_; }
+    char* data() { return data_; }
+
+private:
+    char data_[N];
+};
+
+// ── Convenience typedefs ──
+
+using f2c_char1  = f2c_string<1>;
+using f2c_char4  = f2c_string<4>;
+using f2c_char8  = f2c_string<8>;
+using f2c_char10 = f2c_string<10>;
+using f2c_char16 = f2c_string<16>;
+using f2c_char32 = f2c_string<32>;
+using f2c_char80 = f2c_string<80>;
+using f2c_char132 = f2c_string<132>;
+
+// ── ADJUSTL / ADJUSTR (F90 intrinsics) ──
+
+template<size_t N>
+f2c_string<N> f2c_adjustl(const f2c_string<N>& s) {
+    // Left-justify: strip leading spaces, pad right
+    f2c_string<N> result;
+    const char* src = s.data();
+    size_t i = 0, j = 0;
+
+    // Skip leading spaces
+    while (i < N && src[i] == ' ') i++;
+
+    // Copy remaining chars to result
+    while (i < N && j < N) {
+        result(j + 1) = src[i];  // 1-based write
+        i++; j++;
+    }
+    // Rest is already spaces from constructor
+    return result;
+}
+
+template<size_t N>
+f2c_string<N> f2c_adjstr(const f2c_string<N>& s) {
+    // Right-justify: strip trailing spaces, pad left
+    f2c_string<N> result;
+    size_t lt = s.len_trim();
+    size_t offset = N - lt;
+    for (size_t i = 0; i < lt; i++) {
+        result(offset + i + 1) = s.data()[i];
+    }
+    return result;
+}
+
+// ── INDEX(s, substring, back) — find substring position ──
+// Returns 0 if not found (Fortran convention)
+
+template<size_t N>
+f2c_integer f2c_index(const f2c_string<N>& s, const f2c_string<N>& sub, bool back = false) {
+    std::string haystack(s.data(), N);
+    std::string needle(sub.data(), sub.len_trim());
+
+    if (needle.empty()) return 1;  // Fortran: INDEX(s, '') = 1
+
+    size_t pos;
+    if (back) {
+        pos = haystack.rfind(needle);
+    } else {
+        pos = haystack.find(needle);
+    }
+
+    if (pos == std::string::npos) return 0;
+    return static_cast<f2c_integer>(pos + 1);  // 1-based
+}
+// Overload: f2c_string + const char*
+template<size_t N>
+f2c_integer f2c_index(const f2c_string<N>& s, const char* sub, bool back = false) {
+    if (!sub || !*sub) return 1;
+    size_t sublen = std::strlen(sub);
+    std::string haystack(s.data(), N);
+    std::string needle(sub, sublen);
+
+    size_t pos;
+    if (back) pos = haystack.rfind(needle);
+    else pos = haystack.find(needle);
+
+    if (pos == std::string::npos) return 0;
+    return static_cast<f2c_integer>(pos + 1);
+}
+// ── SCAN(s, set, back) — find first/last char in set ──
+
+template<size_t N>
+f2c_integer f2c_scan(const f2c_string<N>& s, const f2c_string<N>& set, bool back = false) {
+    const char* src = s.data();
+    const char* set_chars = set.data();
+    size_t set_len = set.len_trim();
+
+    if (set_len == 0) return 0;
+
+    if (back) {
+        for (size_t i = N; i > 0; i--) {
+            for (size_t j = 0; j < set_len; j++) {
+                if (src[i-1] == set_chars[j]) return static_cast<f2c_integer>(i);
+            }
+        }
+    } else {
+        for (size_t i = 0; i < N; i++) {
+            for (size_t j = 0; j < set_len; j++) {
+                if (src[i] == set_chars[j]) return static_cast<f2c_integer>(i + 1);
+            }
+        }
+    }
+    return 0;
+}
+
+// ── VERIFY(s, set, back) — find first char NOT in set ──
+
+template<size_t N>
+f2c_integer f2c_verify(const f2c_string<N>& s, const f2c_string<N>& set, bool back = false) {
+    const char* src = s.data();
+    const char* set_chars = set.data();
+    size_t set_len = set.len_trim();
+
+    if (set_len == 0) return 1;  // Fortran: VERIFY(s, '') = 1
+
+    if (back) {
+        for (size_t i = N; i > 0; i--) {
+            bool found = false;
+            for (size_t j = 0; j < set_len; j++) {
+                if (src[i-1] == set_chars[j]) { found = true; break; }
+            }
+            if (!found) return static_cast<f2c_integer>(i);
+        }
+    } else {
+        for (size_t i = 0; i < N; i++) {
+            bool found = false;
+            for (size_t j = 0; j < set_len; j++) {
+                if (src[i] == set_chars[j]) { found = true; break; }
+            }
+            if (!found) return static_cast<f2c_integer>(i + 1);
+        }
+    }
+    return 0;
+}
+
+// ── ICHAR / CHAR ──
+
+template<size_t N>
+f2c_integer f2c_ichar(const f2c_string<N>& s) {
+    return static_cast<f2c_integer>(static_cast<unsigned char>(s.data()[0]));
+}
+
+// Overload for plain char (CHARACTER*1 in generated code)
+inline f2c_integer f2c_ichar(char c) {
+    return static_cast<f2c_integer>(static_cast<unsigned char>(c));
+}
+
+inline f2c_string<1> f2c_char(f2c_integer i) {
+    f2c_string<1> result;
+    result(1) = static_cast<char>(i);
+    return result;
+}
+
+// Overload returning plain char for CHARACTER*1
+inline char f2c_char_to_char(f2c_integer i) {
+    return static_cast<char>(i);
+}
+
+// ── LGE / LGT / LLE / LLT (ASCII lexical comparison) ──
+
+template<size_t N, size_t M>
+bool f2c_lge(const f2c_string<N>& a, const f2c_string<M>& b) {
+    size_t min_n = N < M ? N : M;
+    int cmp = std::strncmp(a.data(), b.data(), min_n);
+    if (cmp != 0) return cmp > 0;
+    return N >= M;
+}
+
+template<size_t N, size_t M>
+bool f2c_lgt(const f2c_string<N>& a, const f2c_string<M>& b) {
+    size_t min_n = N < M ? N : M;
+    int cmp = std::strncmp(a.data(), b.data(), min_n);
+    if (cmp != 0) return cmp > 0;
+    return N > M;
+}
+
+template<size_t N, size_t M>
+bool f2c_lle(const f2c_string<N>& a, const f2c_string<M>& b) {
+    return !f2c_lgt(a, b);
+}
+
+template<size_t N, size_t M>
+bool f2c_llt(const f2c_string<N>& a, const f2c_string<M>& b) {
+    return !f2c_lge(a, b);
+}
+
+// ── LNBLNK(s) — last non-blank character position (1-based) ──
+// Works with both f2c_string<N> and raw char*
+
+template<size_t N>
+f2c_integer f2c_lnblnk(const f2c_string<N>& s) {
+    for (f2c_integer i = static_cast<f2c_integer>(N); i >= 1; i--) {
+        if (s.data()[i-1] != ' ') return i;
+    }
+    return 0;
+}
+
+// Overload for raw char* with explicit length (common in converted code)
+inline f2c_integer f2c_lnblnk(const char* s, f2c_integer len) {
+    for (f2c_integer i = len; i >= 1; i--) {
+        if (s[i-1] != ' ') return i;
+    }
+    return 0;
+}
+
+// ── INDEX / SCAN / VERIFY overloads for raw char* ──────────────
+// These work with raw C strings + explicit lengths,
+// matching the code generator's char[] output.
+
+inline f2c_integer f2c_index_raw(const char* s, f2c_integer slen,
+                                  const char* sub, f2c_integer sublen) {
+    if (sublen == 0) return 1;
+    for (f2c_integer i = 0; i <= slen - sublen; i++) {
+        bool match = true;
+        for (f2c_integer j = 0; j < sublen; j++) {
+            if (s[i+j] != sub[j]) { match = false; break; }
+        }
+        if (match) return i + 1;
+    }
+    return 0;
+}
+
+} // namespace f2c

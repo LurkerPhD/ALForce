@@ -1,0 +1,479 @@
+"""
+Fortran lexical analyzer (tokenizer).
+
+Handles both:
+- Fixed format (F77): columns 1-72 code, 73+ ignored, column 6 continuation
+- Free format (F90): & continuation, ! comments, no column restrictions
+
+Tokens produced:
+    KEYWORD, IDENTIFIER, INTEGER, REAL, DOUBLE, COMPLEX,
+    STRING, OPERATOR, DELIMITER, LABEL, COMMENT, EOL, EOF
+"""
+
+import re
+from enum import Enum, auto
+from dataclasses import dataclass, field
+from typing import List, Optional
+
+
+class TokenKind(Enum):
+    KEYWORD = auto()
+    IDENTIFIER = auto()
+    INTEGER_LIT = auto()
+    REAL_LIT = auto()
+    DOUBLE_LIT = auto()
+    COMPLEX_LIT = auto()
+    STRING_LIT = auto()
+    HOLLERITH = auto()
+    HEX_LIT = auto()
+    OPERATOR = auto()
+    DELIMITER = auto()
+    LABEL = auto()
+    EOL = auto()
+    EOF = auto()
+
+
+@dataclass
+class Token:
+    kind: TokenKind
+    value: str
+    line: int = 0
+    col: int = 0
+    source_file: str = ""
+
+    def __repr__(self):
+        return f"Token({self.kind.name}, '{self.value}', line={self.line}, col={self.col})"
+
+
+# ── Fortran keywords ───────────────────────────────────────────────
+
+FORTRAN_KEYWORDS = {
+    # Program units
+    "PROGRAM", "SUBROUTINE", "FUNCTION", "BLOCK", "DATA", "END",
+    "MODULE", "USE", "CONTAINS", "INTERFACE", "RECURSIVE",
+    # Types
+    "INTEGER", "REAL", "DOUBLE", "PRECISION", "COMPLEX", "LOGICAL",
+    "CHARACTER", "TYPE", "SEQUENCE", "KIND", "LEN",
+    # Declarations
+    "DIMENSION", "PARAMETER", "IMPLICIT", "NONE", "EXTERNAL",
+    "INTRINSIC", "SAVE", "COMMON", "EQUIVALENCE", "DATA", "ENTRY",
+    "POINTER", "TARGET", "ALLOCATABLE", "OPTIONAL", "INTENT",
+    "PUBLIC", "PRIVATE", "VOLATILE", "NAMELIST", "STRUCTURE", "RECORD",
+    # Control flow
+    "IF", "THEN", "ELSE", "ELSEIF", "ELSE", "ENDIF",
+    "DO", "WHILE", "ENDDO", "CONTINUE", "CYCLE", "EXIT",
+    "GOTO", "GO", "TO", "ASSIGN", "PAUSE",
+    "SELECT", "CASE", "DEFAULT", "ENDSELECT",
+    "WHERE", "ELSEWHERE", "ENDWHERE",
+    "FORALL", "ENDFORALL",
+    "RETURN", "STOP", "CALL",
+    # I/O
+    "READ", "WRITE", "PRINT", "OPEN", "CLOSE", "REWIND",
+    "BACKSPACE", "ENDFILE", "INQUIRE", "FORMAT",
+    # Attributes / specifiers
+    "IN", "OUT", "INOUT", "ONLY", "OPERATOR", "ASSIGNMENT",
+    "RESULT", "PURE", "ELEMENTAL", "STAT", "ALLOCATE", "DEALLOCATE",
+    "NULLIFY", "ASSOCIATED", "PRESENT",
+    # I/O specifiers
+    "UNIT", "FMT", "REC", "END", "ERR", "IOSTAT", "FILE",
+    "STATUS", "ACCESS", "FORM", "RECL", "BLANK", "POSITION",
+    "ACTION", "DELIM", "PAD", "ADVANCE", "NML", "NEXTREC",
+    "SIZE", "EOR", "ROUND", "IOMSG",
+    # Logical
+    "TRUE", "FALSE",
+    # Operators written as keywords
+    "EQ", "NE", "LT", "LE", "GT", "GE", "NOT", "AND", "OR",
+    "EQV", "NEQV",
+    # Namelist
+    "NAMELIST",
+}
+
+# Keywords that can also appear as identifiers in some contexts
+SOFT_KEYWORDS = {
+    "IN", "OUT", "INOUT", "STAT", "END", "ERR", "UNIT", "FMT",
+    "REC", "FILE", "STATUS", "ACCESS", "FORM", "RECL", "BLANK",
+    "POSITION", "ACTION", "DELIM", "PAD", "ADVANCE", "NML",
+}
+
+
+class FortranLexer:
+    """Lexer for Fortran 77/90 source code."""
+
+    def __init__(self, source: str, source_file: str = "", free_format: bool = False):
+        self.source = source
+        self.source_file = source_file
+        self.free_format = free_format
+        self.pos = 0
+        self.line = 1
+        self.col = 1
+        self.tokens: List[Token] = []
+        self._continuation = False
+
+    def tokenize(self) -> List[Token]:
+        """Tokenize the entire source and return token list."""
+        self.tokens = []
+        self.pos = 0
+        self.line = 1
+
+        if self.free_format:
+            self._tokenize_free_format()
+        else:
+            self._tokenize_fixed_format()
+
+        self.tokens.append(Token(TokenKind.EOF, "", self.line, self.col, self.source_file))
+        return self.tokens
+
+    # ── Fixed format tokenization ──────────────────────────────
+
+    def _tokenize_fixed_format(self):
+        """Tokenize F77 fixed-format source."""
+        lines = self.source.split("\n")
+
+        for raw_line in lines:
+            self.col = 1
+
+            # Skip empty lines
+            if not raw_line.strip():
+                self.line += 1
+                continue
+
+            line = raw_line
+
+            # Check for comment line: C, c, * in column 1
+            if len(line) >= 1 and line[0] in "Cc*" and not line.startswith("CALL "):
+                # Actually, only C/c/* when followed by space or at start of comment
+                first_char = line[0]
+                if first_char in "Cc*":
+                    rest = line[1:] if len(line) > 1 else ""
+                    if not rest or rest[0].isspace() or first_char == "*":
+                        # It's a comment line
+                        self.line += 1
+                        continue
+                    # Could be "CALL" or "CONTINUE" etc.
+
+            # Handle inline comments: ! anywhere
+            comment_pos = line.find("!")
+            if comment_pos >= 0:
+                # Check this is really a comment (not in a string)
+                line = line[:comment_pos]
+
+            # Trim to cols 1-72
+            if len(line) > 72:
+                line = line[:72]
+
+            # Check for continuation: non-blank in column 6
+            continuation = False
+            if len(line) >= 6 and line[5] not in " 0\t":
+                continuation = True
+
+            # Get statement label: cols 1-5
+            label_str = line[:5].strip()
+            if label_str.isdigit():
+                self.tokens.append(Token(TokenKind.LABEL, label_str, self.line, 1, self.source_file))
+
+            # Get statement text: cols 7-72
+            if len(line) >= 7:
+                stmt_text = line[6:]
+            else:
+                stmt_text = ""
+
+            if stmt_text:
+                self._tokenize_line(stmt_text, start_col=7)
+
+                # Add EOL if not a continuation
+                if not continuation:
+                    self.tokens.append(Token(TokenKind.EOL, "\n", self.line, 72, self.source_file))
+
+            self.line += 1
+
+    # ── Free format tokenization ───────────────────────────────
+
+    def _tokenize_free_format(self):
+        """Tokenize F90 free-format source."""
+        lines = self.source.split("\n")
+        buffer = ""
+
+        for raw_line in lines:
+            self.col = 1
+
+            # Handle & continuation: if line ends with &, continue to next
+            stripped = raw_line.strip()
+
+            # Skip empty lines
+            if not stripped:
+                if buffer:
+                    self._tokenize_line(buffer)
+                    self.tokens.append(Token(TokenKind.EOL, "\n", self.line, 1, self.source_file))
+                    buffer = ""
+                self.line += 1
+                continue
+
+            # Handle comments
+            if stripped.startswith("!"):
+                self.line += 1
+                continue
+
+            # Remove inline comments (but not inside strings)
+            cleaned = self._remove_inline_comments(stripped)
+
+            # Check for trailing &
+            if cleaned.endswith("&"):
+                buffer += cleaned[:-1]
+                self.line += 1
+                continue
+
+            # Check for leading & (continuation of previous line)
+            if stripped.startswith("&"):
+                buffer += cleaned[1:]
+                self._tokenize_line(buffer)
+                self.tokens.append(Token(TokenKind.EOL, "\n", self.line, 1, self.source_file))
+                buffer = ""
+                self.line += 1
+                continue
+
+            buffer += cleaned
+            self._tokenize_line(buffer)
+            self.tokens.append(Token(TokenKind.EOL, "\n", self.line, 1, self.source_file))
+            buffer = ""
+            self.line += 1
+
+        if buffer:
+            self._tokenize_line(buffer)
+            self.tokens.append(Token(TokenKind.EOL, "\n", self.line, 1, self.source_file))
+
+    def _remove_inline_comments(self, line: str) -> str:
+        """Remove inline ! comments, being careful of strings."""
+        result = []
+        in_string = False
+        string_char = ""
+        i = 0
+        while i < len(line):
+            c = line[i]
+            if in_string:
+                if c == string_char:
+                    # Check for doubled quote
+                    if i + 1 < len(line) and line[i + 1] == string_char:
+                        result.append(c)
+                        result.append(c)
+                        i += 2
+                        continue
+                    in_string = False
+                result.append(c)
+            elif c in "'\"":
+                in_string = True
+                string_char = c
+                result.append(c)
+            elif c == "!":
+                break
+            else:
+                result.append(c)
+            i += 1
+        return "".join(result).rstrip()
+
+    # ── Line-level tokenizer ───────────────────────────────────
+
+    def _tokenize_line(self, text: str, start_col: int = 1):
+        """Tokenize a single line of Fortran code."""
+        text = text.strip()
+        if not text:
+            return
+
+        i = 0
+        line = self.line
+        base_col = start_col
+
+        while i < len(text):
+            c = text[i]
+            col = base_col + i
+
+            # Skip whitespace
+            if c.isspace():
+                i += 1
+                continue
+
+            # String literals
+            if c in "'\"":
+                quote = c
+                j = i + 1
+                while j < len(text):
+                    if text[j] == quote:
+                        if j + 1 < len(text) and text[j + 1] == quote:
+                            j += 2  # escaped quote
+                            continue
+                        break
+                    j += 1
+                str_val = text[i:j + 1]
+                self.tokens.append(Token(TokenKind.STRING_LIT, str_val, line, col, self.source_file))
+                i = j + 1
+                continue
+
+            # Hollerith constants: <count>H<chars>
+            if c.isdigit():
+                j = i
+                while j < len(text) and text[j].isdigit():
+                    j += 1
+                if j < len(text) and text[j].upper() == "H":
+                    count = int(text[i:j])
+                    h_start = j + 1
+                    h_end = h_start + count
+                    if h_end <= len(text):
+                        h_val = text[i:h_end]
+                        self.tokens.append(Token(TokenKind.HOLLERITH, h_val, line, col, self.source_file))
+                        i = h_end
+                        continue
+
+            # Hexadecimal: Z'xxx' or X'xxx'
+            if c.upper() == "Z" and i + 1 < len(text) and text[i + 1] in "'\"":
+                quote = text[i + 1]
+                j = i + 2
+                while j < len(text) and text[j] != quote:
+                    j += 1
+                if j < len(text):
+                    hex_val = text[i:j + 1]
+                    self.tokens.append(Token(TokenKind.HEX_LIT, hex_val, line, col, self.source_file))
+                    i = j + 1
+                    continue
+
+            # Numbers (integer, real, double)
+            if c.isdigit() or (c == "." and i + 1 < len(text) and text[i + 1].isdigit()):
+                tok = self._lex_number(text, i, line, col)
+                self.tokens.append(tok)
+                # Find where we ended
+                val = tok.value
+                i += len(val)
+                continue
+
+            # Identifiers and keywords
+            if c.isalpha() or c == "_":
+                j = i
+                while j < len(text) and (text[j].isalnum() or text[j] == "_"):
+                    j += 1
+                word = text[i:j]
+                upper = word.upper()
+
+                # Check for .KEYWORD. operators
+                if upper in ("EQ", "NE", "LT", "LE", "GT", "GE", "NOT", "AND", "OR", "EQV", "NEQV"):
+                    # These can be both dotted operators and keywords
+                    # Check context: if preceded by . it's an operator
+                    pass
+
+                if upper in FORTRAN_KEYWORDS:
+                    self.tokens.append(Token(TokenKind.KEYWORD, upper, line, col, self.source_file))
+                else:
+                    self.tokens.append(Token(TokenKind.IDENTIFIER, word, line, col, self.source_file))
+                i = j
+                continue
+
+            # Dotted operators: .EQ. .NE. .AND. etc.
+            if c == "." and i + 1 < len(text) and text[i + 1].isalpha():
+                j = i + 1
+                while j < len(text) and (text[j].isalpha() or text[j] == "_"):
+                    j += 1
+                if j < len(text) and text[j] == ".":
+                    op = text[i:j + 1]
+                    self.tokens.append(Token(TokenKind.OPERATOR, op.upper(), line, col, self.source_file))
+                    i = j + 1
+                    continue
+                # Otherwise it might be just a dot (member access)
+                self.tokens.append(Token(TokenKind.DELIMITER, ".", line, col, self.source_file))
+                i += 1
+                continue
+
+            # Operators: **, //, ==, /=, <=, >=, <, >
+            if c in "+-*/=<>":
+                if c == "*" and i + 1 < len(text) and text[i + 1] == "*":  # **
+                    self.tokens.append(Token(TokenKind.OPERATOR, "**", line, col, self.source_file))
+                    i += 2
+                    continue
+                if c == "/" and i + 1 < len(text) and text[i + 1] == "/":  # //
+                    self.tokens.append(Token(TokenKind.OPERATOR, "//", line, col, self.source_file))
+                    i += 2
+                    continue
+                if c == "/" and i + 1 < len(text) and text[i + 1] == "=":  # /=
+                    self.tokens.append(Token(TokenKind.OPERATOR, "/=", line, col, self.source_file))
+                    i += 2
+                    continue
+                if c == "<" and i + 1 < len(text) and text[i + 1] == "=":  # <=
+                    self.tokens.append(Token(TokenKind.OPERATOR, "<=", line, col, self.source_file))
+                    i += 2
+                    continue
+                if c == ">" and i + 1 < len(text) and text[i + 1] == "=":  # >=
+                    self.tokens.append(Token(TokenKind.OPERATOR, ">=", line, col, self.source_file))
+                    i += 2
+                    continue
+                self.tokens.append(Token(TokenKind.OPERATOR, c, line, col, self.source_file))
+                i += 1
+                continue
+
+            # Delimiters
+            if c in "(),:;%":
+                self.tokens.append(Token(TokenKind.DELIMITER, c, line, col, self.source_file))
+                i += 1
+                continue
+
+            # Array constructor start: (/
+            if c == "(" and i + 1 < len(text) and text[i + 1] == "/":
+                self.tokens.append(Token(TokenKind.DELIMITER, "(/", line, col, self.source_file))
+                i += 2
+                continue
+
+            # Array constructor end: /)
+            if c == "/" and i + 1 < len(text) and text[i + 1] == ")":
+                self.tokens.append(Token(TokenKind.DELIMITER, "/)", line, col, self.source_file))
+                i += 2
+                continue
+
+            # Unknown
+            self.tokens.append(Token(TokenKind.DELIMITER, c, line, col, self.source_file))
+            i += 1
+
+    def _lex_number(self, text: str, start: int, line: int, col: int) -> Token:
+        """Lex a numeric literal (integer, real, double precision)."""
+        i = start
+        has_dot = False
+        has_exp = False
+        has_d = False
+
+        while i < len(text) and (text[i].isdigit() or text[i] == "."):
+            if text[i] == ".":
+                if has_dot:
+                    break
+                has_dot = True
+            i += 1
+
+        # Check for exponent: E+/- or D+/-
+        if i < len(text) and text[i].upper() in "ED":
+            if text[i].upper() == "D":
+                has_d = True
+            j = i + 1
+            if j < len(text) and text[j] in "+-":
+                j += 1
+            if j < len(text) and text[j].isdigit():
+                has_exp = True
+                i = j
+                while i < len(text) and text[i].isdigit():
+                    i += 1
+
+        # Check for kind suffix: _4, _8, etc.
+        if i < len(text) and text[i] == "_":
+            j = i + 1
+            while j < len(text) and (text[j].isdigit() or text[j].isalpha()):
+                j += 1
+            i = j
+
+        val = text[start:i]
+
+        if has_d:
+            return Token(TokenKind.DOUBLE_LIT, val, line, col, self.source_file)
+        elif has_dot or has_exp:
+            return Token(TokenKind.REAL_LIT, val, line, col, self.source_file)
+        else:
+            return Token(TokenKind.INTEGER_LIT, val, line, col, self.source_file)
+
+
+# ── Convenience function ───────────────────────────────────────────
+
+def tokenize(source: str, source_file: str = "", free_format: bool = False) -> List[Token]:
+    """Tokenize Fortran source code."""
+    lexer = FortranLexer(source, source_file, free_format)
+    return lexer.tokenize()

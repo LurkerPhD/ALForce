@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""
+Step 3: PARSE — Fortran lexical analysis and parsing.
+"""
+import sys, os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+import argparse
+from deepf2c.pipeline_utils import read_json, write_json, setup_logging
+from deepf2c.lexer.lexer import FortranLexer, tokenize
+from deepf2c.parser.parser import FortranParser, ParseError
+from deepf2c.ast_nodes import (
+    Program, Subroutine, Function, BlockData, Module,
+    Declaration, Assignment, Call, IfBlock, DoLoop,
+    Goto, Return, Stop, IoStatement, Format,
+    Literal, Identifier, ArrayRef, FunctionCall,
+    BinaryOp, UnaryOp,
+)
+
+
+def ast_to_dict(node) -> dict:
+    """Convert an AST node to a JSON-serializable dict."""
+    if node is None:
+        return None
+
+    if isinstance(node, list):
+        return [ast_to_dict(n) for n in node]
+
+    if not hasattr(node, "__dict__") and not isinstance(node, dict):
+        return node
+
+    result = {}
+    if hasattr(node, "__dataclass_fields__"):
+        result["__type__"] = type(node).__name__
+        for field_name in node.__dataclass_fields__:
+            value = getattr(node, field_name)
+            # Skip node_type (redundant with __type__)
+            if field_name == "node_type":
+                continue
+            if isinstance(value, (list, tuple)):
+                result[field_name] = [ast_to_dict(v) for v in value]
+            elif hasattr(value, "__dataclass_fields__"):
+                result[field_name] = ast_to_dict(value)
+            else:
+                result[field_name] = value
+    elif isinstance(node, dict):
+        return node
+
+    return result
+
+
+def parse_file(file_text: str, source_file: str, free_format: bool) -> dict:
+    """Parse a single Fortran file and return AST as dict."""
+    # Tokenize
+    lexer = FortranLexer(file_text, source_file, free_format)
+    tokens = lexer.tokenize()
+
+    # Parse
+    parser = FortranParser(tokens, source_file)
+    try:
+        units = parser.parse()
+    except ParseError as e:
+        return {
+            "status": "error",
+            "tokens": [],
+            "units": [],
+            "errors": [str(e)],
+            "warnings": [],
+        }
+
+    # Convert to dict
+    units_dict = [ast_to_dict(u) for u in units]
+
+    return {
+        "status": "ok",
+        "tokens": [{"kind": t.kind.name, "value": t.value, "line": t.line, "col": t.col}
+                    for t in tokens],
+        "units": units_dict,
+        "errors": [],
+        "warnings": [],
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Step 3: Parse Fortran files")
+    parser.add_argument("--work-dir", default=".f2c_work", help="Working directory")
+    parser.add_argument("--force", action="store_true", help="Force re-run")
+    args = parser.parse_args()
+
+    setup_logging(args.work_dir, "step3_parse")
+
+    # Read preprocessed files
+    preproc = read_json(args.work_dir, "preproc.json")
+
+    parse_result = {
+        "step": "parse",
+        "files": [],
+    }
+
+    for finfo in preproc["files"]:
+        file_id = finfo["id"]
+        source_path = finfo["source_path"]
+        text = finfo["preprocessed_text"]
+
+        # Determine format
+        is_free = source_path.endswith((".f90", ".F90", ".f95", ".F95", ".f03", ".F03", ".f08", ".F08"))
+
+        result = parse_file(text, source_path, is_free)
+        result["id"] = file_id
+        result["source_path"] = source_path
+        parse_result["files"].append(result)
+
+        status = "OK" if result["status"] == "ok" else "FAIL"
+        print(f"  [{status}] {source_path}")
+
+    write_json(args.work_dir, "parse.json", parse_result)
+
+    ok_count = sum(1 for f in parse_result["files"] if f["status"] == "ok")
+    print(f"Parsed {ok_count}/{len(parse_result['files'])} file(s) successfully")
+
+
+if __name__ == "__main__":
+    main()

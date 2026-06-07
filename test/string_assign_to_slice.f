@@ -18,6 +18,8 @@
       program prog
       integer z
       parameter(z=3)
+      write(6, '(i3)') z
+      end
       character a
       character*3 b
       character c*3

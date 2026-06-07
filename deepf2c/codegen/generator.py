@@ -1,0 +1,938 @@
+"""
+C++ code generator.
+
+Converts the internal AST (from semantic analysis) into C++ source code
+with proper ABI-compatible function signatures, type mappings, and
+COMMON block declarations.
+"""
+
+from typing import List
+from deepf2c.ast_nodes import (
+    ASTNode, NodeType, Program, Subroutine, Function,
+    Declaration, Assignment, Call, IfBlock, DoLoop,
+    Goto, ComputedGoto, Return, Stop,
+    IoStatement, Literal, Identifier, ArrayRef,
+    FunctionCall, VariableInfo,
+    FORTRAN_TO_C_TYPE, FORTRAN_INTRINSIC_TO_C
+)
+
+
+class CppGenerator:
+    """Generate C++ code from Fortran AST."""
+
+    def __init__(self, config: dict = None):
+        self.config = config or {}
+        self.platform = self.config.get("platform", "linux")
+        self.fortran_compiler = self.config.get("fortran_compiler", "gfortran")
+        self.name_case = self.config.get("name_case", "lower")
+        self.name_suffix = self.config.get("name_suffix", "_")
+        self.output_lines: List[str] = []
+        self.indent_level = 0
+        self.current_function: str = ""
+        self._current_param_names: set = set()
+
+    def generate(self, parse_result: dict, analyze_result: dict) -> dict:
+        """Generate C++ source files from parsed and analyzed AST."""
+        files_output = []
+
+        for file_info in parse_result.get("files", []):
+            file_id = file_info["id"]
+            source_path = file_info.get("source_path", file_info.get("path", ""))
+
+            self.output_lines = []
+            self._emit_header_comment(source_path)
+            self._emit_includes()
+
+            # Process units to emit declarations + body
+            units = file_info.get("units", [])
+            for unit in units:
+                self._emit_unit(unit)
+
+            # Close extern "C" block
+            self._emit("} // extern \"C\"")
+            self._emit()
+
+            cpp_source = "\n".join(self.output_lines)
+            header_source = self._generate_header(file_info, analyze_result)
+
+            cpp_filename = self._output_filename(source_path, ".cpp")
+            hdr_filename = self._output_filename(source_path, ".h")
+            files_output.append({
+                "file": cpp_filename, "header": hdr_filename,
+                "cpp_source": cpp_source, "header_source": header_source,
+            })
+
+        # Generate shared files (common_blocks + copy runtime)
+        common_h = self._generate_common_blocks_h(analyze_result)
+        common_cpp = self._generate_common_blocks_cpp(analyze_result)
+
+        return {
+            "files": files_output,
+            "shared": {
+                "common_blocks.h": common_h,
+                "common_blocks.cpp": common_cpp,
+            }
+        }
+
+    def _collect_names(self, unit: dict, names: set):
+        """Collect all identifier names used in assignments that need declaration."""
+        unit_type = unit.get("__type__", "")
+        body = unit.get("body", [])
+        declared = set()
+
+        # First pass: collect declared names
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                for vi in stmt.get("variables", []):
+                    if isinstance(vi, dict):
+                        declared.add(vi.get("name", ""))
+
+        # Second pass: collect used-but-undeclared names
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") != "Declaration":
+                self._collect_stmt_names(stmt, names, declared)
+
+    def _collect_stmt_names(self, stmt: dict, names: set, declared: set):
+        """Collect undeclared identifier names from a statement."""
+        if not isinstance(stmt, dict):
+            return
+        t = stmt.get("__type__", "")
+        if t == "Assignment":
+            tgt = stmt.get("target", {})
+            if isinstance(tgt, dict):
+                n = tgt.get("name", "")
+                if n and n not in declared:
+                    names.add(n)
+            val = stmt.get("value", {})
+            self._collect_expr_names(val, names, declared)
+        elif t == "FunctionCall":
+            for a in stmt.get("args", []):
+                self._collect_expr_names(a, names, declared)
+
+    def _collect_expr_names(self, node, names: set, declared: set):
+        """Collect variable names from an expression subtree."""
+        if not isinstance(node, dict):
+            return
+        t = node.get("__type__", "")
+        if t == "Identifier":
+            n = node.get("name", "")
+            if n and n not in declared:
+                names.add(n)
+        elif t == "BinaryOp":
+            self._collect_expr_names(node.get("left"), names, declared)
+            self._collect_expr_names(node.get("right"), names, declared)
+        elif t == "ArrayRef":
+            n = node.get("name", "")
+            if n and n not in declared:
+                names.add(n)
+
+    # ── Emit helpers ───────────────────────────────────────────
+
+    def _emit(self, line: str = ""):
+        indent = "    " * self.indent_level
+        self.output_lines.append(indent + line if line else "")
+
+    def _emit_header_comment(self, source_path: str):
+        src = source_path or "unknown.f"
+        self._emit(f"// Generated by deepf2c from: {src}")
+        self._emit(f"// Platform: {self.platform}, Compiler: {self.fortran_compiler}")
+        self._emit()
+
+    def _emit_includes(self):
+        self._emit('#include "common.h"')
+        self._emit()
+        self._emit('extern "C" {')
+        self._emit()
+
+    def _emit_unit(self, unit: dict):
+        """Emit a program unit (PROGRAM, SUBROUTINE, FUNCTION)."""
+        unit_type = unit.get("__type__", "")
+        name = unit.get("name", "")
+
+        if unit_type == "Program":
+            self._emit_program(unit)
+        elif unit_type == "Subroutine":
+            self._emit_subroutine(unit)
+        elif unit_type == "Function":
+            self._emit_function(unit)
+        else:
+            body = unit.get("body", [])
+            for stmt in body:
+                self._emit_statement(stmt)
+
+    def _emit_program(self, prog: dict):
+        """Emit main() function with PROGRAM body."""
+        name = prog.get("name", "main")
+        self.current_function = "main"
+
+        # Emit forward declarations for subroutines called from PROGRAM
+        body = prog.get("body", [])
+        sub_names = []
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Call":
+                n = stmt.get("name", "")
+                if n:
+                    sub_names.append(n)
+        if sub_names:
+            self._emit("// Forward declarations")
+            for n in sub_names:
+                self._emit(f"void {self._mangle_name(n)}();")
+            self._emit()
+
+        # Collect declarations from body
+        body = prog.get("body", [])
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                self._emit_declaration(stmt)
+
+        # Emit main() function with PROGRAM body
+        self._emit(f"// PROGRAM {name}")
+        self._emit("int main(int argc, char** argv) {")
+        self.indent_level += 1
+
+        # Emit body statements (non-declarations)
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") != "Declaration":
+                self._emit_statement(stmt)
+
+        self._emit("return 0;")
+        self.indent_level -= 1
+        self._emit("}")
+        self._emit()
+        self.current_function = ""
+
+    def _emit_subroutine(self, sub: dict):
+        """Emit a C++ void function for a SUBROUTINE — void* interface."""
+        name = sub.get("name", "unknown")
+        sym_name = self._mangle_name(name)
+        params = sub.get("params", [])
+        alt_returns = sub.get("alternate_returns", 0)
+
+        # ── Track parameter names to avoid re-declaration ──
+        param_names = set()
+
+        # ── Build void* parameter list ──
+        param_strs = []
+        cast_lines = []
+
+        for p in params:
+            if p.get("type") == "alt_return":
+                param_strs.append("int* _ret_label")
+            else:
+                pname = p.get("name", "x")
+                param_names.add(pname.lower())
+                param_strs.append(f"void* _p_{pname}")
+                cast_lines.append(f"    f2c_real& {pname} = *static_cast<f2c_real*>(_p_{pname});")
+
+        param_str = ", ".join(param_strs) if param_strs else ""
+
+        self._emit(f"void {sym_name}({param_str}) {{")
+        self.indent_level += 1
+        self.current_function = name.lower()
+
+        # ── Emit void* → typed reference casts ──
+        if cast_lines:
+            self._emit("    // Restore typed references from void*")
+            for line in cast_lines:
+                self._emit(line)
+            self._emit("")
+
+        # Local variable declarations (skip those already handled as params)
+        self._emit("    // Local variables")
+        body = sub.get("body", [])
+        # Collect declared names and build DATA map
+        declared = set()
+        data_map = {}  # varname -> [values from DATA statements]
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                for vi in stmt.get("variables", []):
+                    if isinstance(vi, dict):
+                        declared.add(vi.get("name", "").lower())
+            elif isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
+                for tgt in stmt.get("targets", []):
+                    if isinstance(tgt, dict):
+                        tgt_name = tgt.get("name", "")
+                        vals = []
+                        for v in stmt.get("values", []):
+                            if isinstance(v, dict):
+                                raw = v.get("value", 0)
+                                # Preserve string literals with quotes, strip Fortran '' → C++ ""
+                                if isinstance(raw, str) and raw.startswith("'"):
+                                    vals.append('"' + raw[1:-1] + '"')
+                                else:
+                                    vals.append(raw)
+                            else:
+                                vals.append(v)
+                        if tgt_name and vals:
+                            data_map[tgt_name.lower()] = vals
+        # Collect implicit (undeclared) names
+        implicit = set()
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
+                self._collect_stmt_names(stmt, implicit, declared | param_names)
+        # Emit implicit local declarations
+        for vname in sorted(implicit):
+            if vname.lower() in param_names:
+                continue
+            first = vname[0].lower() if vname else ''
+            if first in 'ijklmn':
+                self._emit(f"    f2c_integer {vname} = {{0}};")
+            else:
+                self._emit(f"    f2c_real {vname} = {{0}};")
+        # Emit explicit declarations (with DATA initializers merged in)
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                self._emit_declaration(stmt, skip_names=param_names, data_map=data_map)
+
+        self._emit("")
+        self._current_param_names = param_names
+
+        # Statement body (skip Declaration and DataStmt)
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
+                self._emit_statement(stmt)
+
+        self.indent_level -= 1
+        self._emit("}")
+        self._emit()
+        self.current_function = ""
+        self._current_param_names = set()
+
+    def _emit_function(self, func: dict):
+        """Emit a C++ function for a FUNCTION — void* interface."""
+        name = func.get("name", "unknown")
+        sym_name = self._mangle_name(name)
+        ret_type = func.get("return_type", "REAL")
+        c_ret = FORTRAN_TO_C_TYPE.get(ret_type, "float")
+
+        params = func.get("params", [])
+        param_strs = []
+        cast_lines = []
+        param_names = set()
+
+        # Hidden first param for return value
+        param_strs.append("void* _result")
+        cast_lines.append(f"    {c_ret}& _ret = *static_cast<{c_ret}*>(_result);")
+
+        for p in params:
+            pname = p.get("name", "x")
+            param_names.add(pname.lower())
+            param_strs.append(f"void* _p_{pname}")
+            cast_lines.append(f"    f2c_real& {pname} = *static_cast<f2c_real*>(_p_{pname});")
+
+        param_str = ", ".join(param_strs) if param_strs else ""
+
+        self._emit(f"void {sym_name}({param_str}) {{")
+        self.indent_level += 1
+        self.current_function = name.lower()
+
+        if cast_lines:
+            self._emit("    // Restore typed references from void*")
+            for line in cast_lines:
+                self._emit(line)
+            self._emit("")
+
+        self._emit(f"    {c_ret} _result_val = {{0}};")
+
+        body = func.get("body", [])
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                self._emit_declaration(stmt, skip_names=param_names)
+
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") != "Declaration":
+                self._emit_statement(stmt)
+
+        self._emit(f"    _ret = _result_val;  // copy result back through void*")
+        self.indent_level -= 1
+        self._emit("}")
+        self._emit()
+        self.current_function = ""
+        self.current_function = ""
+
+    # ── Statement emitters ────────────────────────────────────
+
+    def _emit_statement(self, stmt: dict):
+        """Emit a single statement."""
+        if not isinstance(stmt, dict):
+            return
+
+        stmt_type = stmt.get("__type__", "")
+
+        if stmt_type == "Assignment":
+            self._emit_assignment(stmt)
+        elif stmt_type == "Call":
+            self._emit_call(stmt)
+        elif stmt_type == "IfBlock":
+            self._emit_if(stmt)
+        elif stmt_type == "DoLoop":
+            self._emit_do(stmt)
+        elif stmt_type == "Goto":
+            self._emit_goto(stmt)
+        elif stmt_type == "Return":
+            self._emit_return(stmt)
+        elif stmt_type == "Stop":
+            self._emit_stop(stmt)
+        elif stmt_type == "IoStatement" or "io_type" in stmt:
+            self._emit_io(stmt)
+        elif stmt_type == "Declaration":
+            self._emit_declaration(stmt)
+        elif stmt_type == "FunctionCall":
+            self._emit_function_call(stmt)
+        elif stmt_type == "DataStmt":
+            self._emit_data(stmt)
+
+    def _emit_data(self, stmt: dict):
+        """Emit DATA statement initialization."""
+        targets = stmt.get("targets", [])
+        values = stmt.get("values", [])
+        if not targets or not values:
+            return
+        tgt_name = self._expr_str(targets[0]) if targets else ""
+        # If single target with multiple values, emit array assignments
+        if len(targets) == 1 and len(values) > 1:
+            for i, val in enumerate(values):
+                if tgt_name:
+                    self._emit(f"{tgt_name}[{i}] = {self._expr_str(val)};")
+        else:
+            # One-to-one or single assignment
+            for i, tgt in enumerate(targets):
+                if i < len(values):
+                    self._emit(f"{self._expr_str(tgt)} = {self._expr_str(values[i])};")
+
+    def _emit_assignment(self, stmt: dict):
+        target = stmt.get("target", {})
+        value = stmt.get("value", {})
+        tgt_str = self._expr_str(target)
+        val_str = self._expr_str(value)
+        # Fix: if assigning a single-char string literal to a scalar, use 'X'
+        if (isinstance(value, dict) and value.get("lit_type") == "CHARACTER"
+            and isinstance(target, dict) and target.get("__type__") == "Identifier"
+            and not target.get("indices")):
+            raw = str(value.get("value", ""))
+            if raw.startswith("'") and raw.endswith("'") and len(raw) == 3:
+                self._emit(f"{tgt_str} = '{raw[1]}';")
+                return
+        self._emit(f"{tgt_str} = {val_str};")
+
+    def _emit_call(self, stmt: dict):
+        name = stmt.get("name", "")
+        sym_name = self._mangle_name(name)
+        args = stmt.get("args", [])
+        arg_strs = []
+        for a in args:
+            if isinstance(a, dict) and a.get("__type__") == "Identifier":
+                arg_name = a["name"]
+                # void* interface: pass address as void*
+                arg_strs.append(f"static_cast<void*>(&{arg_name})")
+            elif isinstance(a, dict) and a.get("__type__") == "Literal":
+                arg_strs.append(self._expr_str(a))
+            else:
+                arg_strs.append(self._expr_str(a))
+        self._emit(f"{sym_name}({', '.join(arg_strs)});")
+
+    def _emit_if(self, stmt: dict):
+        cond = self._expr_str(stmt.get("condition", {}))
+        self._emit(f"if ({cond}) {{")
+        self.indent_level += 1
+        for s in stmt.get("then_body", []):
+            self._emit_statement(s)
+        self.indent_level -= 1
+        self._emit("}")
+
+    def _emit_do(self, stmt: dict):
+        var = stmt.get("var_name", "i")
+        start = self._expr_str(stmt.get("start", "1"))
+        end = self._expr_str(stmt.get("end", "1"))
+        step = self._expr_str(stmt.get("step", None)) or "1"
+
+        if stmt.get("is_do_while"):
+            cond = self._expr_str(stmt.get("while_condition", {}))
+            self._emit(f"while ({cond}) {{")
+        elif var:
+            self._emit(f"for (int {var} = {start}; {var} <= {end}; {var} += {step}) {{")
+        else:
+            self._emit("for (;;) {")
+
+        self.indent_level += 1
+        for s in stmt.get("body", []):
+            self._emit_statement(s)
+        self.indent_level -= 1
+        self._emit("}")
+
+    def _emit_goto(self, stmt: dict):
+        label = stmt.get("target_label", 0)
+        if stmt.get("is_assigned"):
+            self._emit(f"// assigned GOTO (target: {stmt.get('label_variable', '')})")
+        else:
+            self._emit(f"goto label_{label};")
+
+    def _emit_return(self, stmt: dict):
+        alt = stmt.get("alternate_index", 0)
+        if alt > 0 and self.current_function:
+            self._emit(f"*_ret_label = {alt};")
+        self._emit("return;")
+
+    def _emit_stop(self, stmt: dict):
+        msg = stmt.get("message", "")
+        if msg:
+            self._emit(f'fprintf(stderr, "{msg}\\n");')
+        self._emit("exit(0);")
+
+    def _emit_io(self, stmt: dict):
+        io_type = stmt.get("io_type", "WRITE")
+
+        if io_type == "WRITE":
+            unit = stmt.get("unit", 6)
+            fmt = stmt.get("fmt", "*")
+            items = stmt.get("io_list", [])
+
+            if unit and unit != "*":
+                fp_expr = f"f2c::units().get_fp({unit})"
+            else:
+                fp_expr = "stdout"
+
+            if fmt == "*":
+                # List-directed: one call per item
+                for item in items:
+                    if isinstance(item, dict) and item.get("__type__") == "ImpliedDo":
+                        self._emit_implied_do(item, fp_expr)
+                    else:
+                        expr = self._expr_str(item)
+                        self._emit(f'f2c::write_default({fp_expr}, {expr});')
+                self._emit(f'f2c::write_end_record({fp_expr});')
+            else:
+                # Formatted: pass format string + args
+                fmt_cpp = fmt.strip("'\"")
+                # Special case: (a) format with single char → use %c
+                fmt_clean = fmt_cpp.strip("()").upper()
+                if fmt_clean == "A" and len(items) == 1:
+                    expr = self._expr_str(items[0])
+                    self._emit(f'fprintf({fp_expr}, "%c\\n", {expr});')
+                else:
+                    # Check for implied-DO in items
+                    has_implied = any(isinstance(i, dict) and i.get("__type__") == "ImpliedDo" for i in items)
+                    if has_implied:
+                        # Generate loop for implied-DO
+                        for item in items:
+                            if isinstance(item, dict) and item.get("__type__") == "ImpliedDo":
+                                self._emit_implied_do(item, fp_expr, fmt_cpp)
+                            else:
+                                args = self._expr_str(item)
+                                self._emit(f'f2c::write_fmt({fp_expr}, "{fmt_cpp}", {args});')
+                    else:
+                        args = ", ".join(self._expr_str(i) for i in items)
+                        if args:
+                            self._emit(f'f2c::write_fmt({fp_expr}, "{fmt_cpp}", {args});')
+                        else:
+                            self._emit(f'f2c::write_fmt({fp_expr}, "{fmt_cpp}");')
+
+        elif io_type == "PRINT":
+            fmt = stmt.get("fmt", "*")
+            items = stmt.get("io_list", [])
+            if fmt == "*":
+                for item in items:
+                    self._emit(f'f2c::write_default(stdout, {self._expr_str(item)});')
+                self._emit(f'f2c::write_end_record(stdout);')
+            else:
+                fmt_cpp = fmt.strip("'\"")
+                fmt_clean = fmt_cpp.strip("()").upper()
+                if fmt_clean == "A" and len(items) == 1:
+                    expr = self._expr_str(items[0])
+                    self._emit(f'fprintf(stdout, "%c\\n", {expr});')
+                else:
+                    args = ", ".join(self._expr_str(i) for i in items)
+                    if args:
+                        self._emit(f'f2c::write_fmt(stdout, "{fmt_cpp}", {args});')
+                    else:
+                        self._emit(f'f2c::write_fmt(stdout, "{fmt_cpp}");')
+
+        elif io_type == "OPEN":
+            fname = stmt.get("file", "")
+            unit = stmt.get("unit", 1)
+            status = stmt.get("status", "UNKNOWN")
+            access = stmt.get("access", "SEQUENTIAL")
+            form = stmt.get("form", "FORMATTED")
+            self._emit(f'f2c::units().open_unit({unit}, "{fname}", "{access}", "{form}", "{status}");')
+
+        elif io_type == "CLOSE":
+            unit = stmt.get("unit", 1)
+            self._emit(f'f2c::units().close_unit({unit});')
+
+        elif io_type == "REWIND":
+            unit = stmt.get("unit", 1)
+            self._emit(f'f2c::units().rewind_unit({unit});')
+
+    def _emit_implied_do(self, item: dict, fp_expr: str, fmt: str = None):
+        """Emit an implied-DO loop for I/O: (expr, i=1,10)."""
+        do_var = item.get("var", "i")
+        start = self._expr_str(item.get("start", 1))
+        end = self._expr_str(item.get("end", 1))
+        step = item.get("step")
+        body = item.get("body")
+        need_newline = False
+
+        if step:
+            step_str = self._expr_str(step)
+            self._emit(f"for (f2c_integer {do_var} = {start}; {do_var} <= {end}; {do_var} += {step_str}) {{")
+        else:
+            self._emit(f"for (f2c_integer {do_var} = {start}; {do_var} <= {end}; {do_var}++) {{")
+        self.indent_level += 1
+
+        if fmt:
+            # Formatted output: strip repeat count, use per-element format
+            # (8i3) → i3 → %3d
+            inner_fmt = fmt.strip('() ')
+            import re
+            m = re.match(r'^(\d*)([ifedalgx])(\d*)', inner_fmt, re.IGNORECASE)
+            if m:
+                # Use plain fprintf for each element, add \n after loop
+                c_fmt_char = m.group(2).lower()
+                fmt_map = {'i': 'd', 'f': 'f', 'e': 'e', 'd': 'e', 'a': 's', 'l': 'd', 'g': 'g', 'x': 's'}
+                c_char = fmt_map.get(c_fmt_char, 'g')
+                width = m.group(3) or ''
+                pfmt = f'%{width}{c_char}'
+                body_str = self._expr_str(body)
+                self._emit(f'fprintf({fp_expr}, "{pfmt}", {body_str});')
+                # Add \n after the loop
+                need_newline = True
+            else:
+                body_str = self._expr_str(body)
+                self._emit(f'f2c::write_fmt({fp_expr}, "{fmt}", {body_str});')
+                need_newline = False
+        else:
+            # List-directed
+            body_str = self._expr_str(body)
+            self._emit(f'f2c::write_default({fp_expr}, {body_str});')
+
+        self.indent_level -= 1
+        self._emit("}")
+        if fmt and need_newline:
+            self._emit(f'fprintf({fp_expr}, "\\n");')
+
+    def _emit_declaration(self, stmt: dict, skip_names: set = None, data_map: dict = None):
+        """Emit C++ variable declarations, skipping parameter names. Merges DATA initializers."""
+        var_type = stmt.get("var_type", "")
+        if var_type in ("COMMON", "PARAMETER", ""):
+            return
+        if skip_names is None:
+            skip_names = set()
+        if data_map is None:
+            data_map = {}
+        c_type = FORTRAN_TO_C_TYPE.get(var_type, "float")
+        char_len = stmt.get("length", 0)  # for CHARACTER*N
+        for vi in stmt.get("variables", []):
+            vname = vi.get("name", "")
+            if vname.lower() in skip_names:
+                continue
+            dims = vi.get("dimension", [])
+            # Get DATA initializer values for this variable
+            init_vals = data_map.get(vname.lower(), [])
+            init_str = ""
+            if init_vals:
+                if len(init_vals) > 1 and dims:
+                    init_str = " = {" + ", ".join(str(v) for v in init_vals) + "}"
+                else:
+                    init_str = " = " + ", ".join(str(v) for v in init_vals)
+            if var_type == "CHARACTER" and char_len > 0:
+                if char_len == 1:
+                    self._emit(f"    char {vname}{init_str};")
+                elif dims:
+                    dim_strs = []
+                    for d in dims:
+                        if isinstance(d, list) and len(d) > 0:
+                            val = d[0]
+                            if isinstance(val, int):
+                                dim_strs.append(str(val))
+                            else:
+                                dim_strs.append("1")
+                    if dim_strs:
+                        total = " * ".join(dim_strs)
+                        self._emit(f"    f2c::f2c_string<{char_len}> {vname}[{total}] = {{}};")
+                    else:
+                        self._emit(f"    f2c::f2c_string<{char_len}> {vname}[1] = {{}};")
+                else:
+                    self._emit(f"    f2c::f2c_string<{char_len}> {vname}{init_str};")
+            elif dims:
+                dim_strs = []
+                for d in dims:
+                    if isinstance(d, list) and len(d) > 0:
+                        val = d[0]
+                        if isinstance(val, int):
+                            dim_strs.append(str(val))
+                        elif val == "*":
+                            dim_strs.append("1")
+                        elif val == ":":
+                            dim_strs.append("1")
+                        else:
+                            dim_strs.append(str(val))
+                if dim_strs:
+                    total = " * ".join(dim_strs)
+                    self._emit(f"    {c_type} {vname}[{total}]{init_str};")
+                else:
+                    self._emit(f"    {c_type} {vname}[1]{init_str};")
+            else:
+                self._emit(f"    {c_type} {vname}{init_str};")
+
+    def _emit_function_call(self, stmt: dict):
+        name = stmt.get("name", "")
+        c_func = FORTRAN_INTRINSIC_TO_C.get(name.upper(), name.lower())
+        args = ", ".join(self._expr_str(a) for a in stmt.get("args", []))
+        self._emit(f"{c_func}({args});")
+
+    # ── Expression helpers ────────────────────────────────────
+
+    def _expr_str(self, node) -> str:
+        """Convert an AST expression node to C++ string."""
+        if node is None:
+            return "0"
+        if isinstance(node, (int, float)):
+            return str(node)
+        if isinstance(node, str):
+            return node
+        if not isinstance(node, dict):
+            return str(node)
+
+        ntype = node.get("__type__", "")
+        if ntype == "Identifier":
+            return node.get("name", "?")
+        elif ntype == "Literal":
+            val = node.get("value", 0)
+            lit_type = node.get("lit_type", "INTEGER")
+            if lit_type == "CHARACTER":
+                # Fortran CHARACTER literals are always strings in C++
+                raw = str(val)
+                if raw.startswith("'") and raw.endswith("'"):
+                    return f'"{raw[1:-1]}"'
+                return raw
+            elif lit_type == "REAL" or lit_type == "DOUBLE":
+                return f"{float(val)}"
+            else:
+                return str(val)
+        elif ntype == "ArrayRef":
+            name = node.get("name", "")
+            indices = node.get("indices", [])
+            # Convert 1-based to 0-based
+            idx_strs = []
+            for idx in indices:
+                idx_strs.append(f"({self._expr_str(idx)} - 1)")
+            return f"{name}[{'][' .join(idx_strs)}]"
+        elif ntype == "FunctionCall":
+            name = node.get("name", "")
+            c_func = FORTRAN_INTRINSIC_TO_C.get(name.upper(), name.lower())
+            args = node.get("args", [])
+            arg_strs = [self._expr_str(a) for a in args]
+            # If not a known intrinsic, treat as array reference: rv(i) → rv[i-1]
+            if name.upper() not in FORTRAN_INTRINSIC_TO_C and name.upper() not in (n.upper() for n in ["CALL"]):
+                idx_strs = [f"({a} - 1)" for a in arg_strs]
+                return f"{name}[{'][' .join(idx_strs)}]"
+            # Handle multi-arg min/max: wrap in {} for initializer_list
+            if c_func in ("std::min", "std::max") and len(arg_strs) > 2:
+                return f"{c_func}({{{', '.join(arg_strs)}}})"
+            return f"{c_func}({', '.join(arg_strs)})"
+        elif ntype == "BinaryOp":
+            left = self._expr_str(node.get("left"))
+            right = self._expr_str(node.get("right"))
+            op = node.get("op", "+")
+            # Map Fortran operators to C++
+            op_map = {".EQ.": "==", ".NE.": "/=", ".LT.": "<", ".LE.": "<=",
+                      ".GT.": ">", ".GE.": ">=", ".AND.": "&&", ".OR.": "||",
+                      ".EQV.": "==", ".NEQV.": "!=", ".NOT.": "!"}
+            c_op = op_map.get(op.upper(), op)
+            return f"({left} {c_op} {right})"
+        elif ntype == "UnaryOp":
+            operand = self._expr_str(node.get("operand"))
+            op = node.get("op", "-")
+            if op.upper() == ".NOT.":
+                return f"!({operand})"
+            return f"({op}{operand})"
+
+        return "/*?*/"
+
+    def _convert_format(self, fmt_str: str) -> str:
+        """Convert Fortran FORMAT string to C printf format (simplified)."""
+        if not fmt_str or fmt_str == "*":
+            return '"%g\\n"'
+        # Strip quotes
+        fmt_str = fmt_str.strip("'\"")
+        # Basic conversions: I → %d, F → %f, E → %e, A → %s, X → space
+        result = []
+        i = 0
+        while i < len(fmt_str):
+            c = fmt_str[i]
+            if c == "(":
+                result.append('"')
+            elif c == ")":
+                result.append('"')
+            elif c == ",":
+                result.append(" ")
+            elif c.upper() == "I":
+                result.append("%d")
+            elif c.upper() == "F":
+                result.append("%f")
+            elif c.upper() == "E":
+                result.append("%e")
+            elif c.upper() == "A":
+                result.append("%s")
+            elif c.upper() == "X":
+                result.append(" ")
+            elif c.isdigit():
+                # Skip width specifiers for now
+                pass
+            else:
+                result.append(c)
+            i += 1
+        return '"' + "".join(result) + '\\n"'
+
+    # ── Name mangling ─────────────────────────────────────────
+
+    def _mangle_name(self, name: str) -> str:
+        """Apply Fortran compiler name mangling to produce linker symbol."""
+        n = name
+        if self.name_case == "lower":
+            n = n.lower()
+        elif self.name_case == "upper":
+            n = n.upper()
+        return f"{n}{self.name_suffix}"
+
+    def _output_filename(self, source_path: str, ext: str) -> str:
+        """Generate output filename from source path."""
+        import os
+        base = os.path.splitext(os.path.basename(source_path))[0]
+        return f"{base}{ext}"
+
+    # ── Shared file generators ─────────────────────────────────
+
+    def _generate_header(self, file_info: dict, analyze_result: dict) -> str:
+        """Generate a C++ header file."""
+        source_path = file_info.get("source_path", file_info.get("path", ""))
+        base = source_path.replace("/", "_").replace(".", "_").upper()
+        lines = [
+            f"// Generated by deepf2c from: {source_path}",
+            f"#ifndef F2C_{base}_H",
+            f"#define F2C_{base}_H",
+            "",
+            '#include "abi_config.h"',
+            "",
+            "extern \"C\" {",
+            "// Function declarations from this file",
+            "}",
+            "",
+            f"#endif // F2C_{base}_H",
+        ]
+        return "\n".join(lines)
+
+    def _generate_common_blocks_h(self, analyze_result: dict) -> str:
+        """Generate common_blocks.h."""
+        lines = [
+            "// Generated by deepf2c — COMMON block declarations",
+            "#pragma once",
+            "#include <cstdint>",
+            "",
+            "extern \"C\" {",
+            "",
+        ]
+        cbs = analyze_result.get("common_blocks", [])
+        for cb in cbs:
+            name = cb.get("name", "unnamed")
+            sym = cb.get("symbol_name", f"{name}_")
+            members = cb.get("members", [])
+            max_size = cb.get("max_size", 0)
+
+            struct_name = f"f2c_common_{name}" if name else "f2c_common_blank"
+            lines.append(f"// COMMON /{name}/ (symbol: {sym}, size: {max_size} bytes)")
+            lines.append(f"struct {struct_name} {{")
+            offset = 0
+            for m in members:
+                m_name = m.get("name", "x")
+                m_type = m.get("type", "float")
+                c_type = FORTRAN_TO_C_TYPE.get(m_type, "float")
+                lines.append(f"    {c_type} {m_name};  // offset {offset}")
+                offset += 4  # simplified
+            lines.append(f"}};")
+            lines.append(f"extern {struct_name} {sym};")
+            lines.append("")
+
+        lines.append("} // extern \"C\"")
+        return "\n".join(lines)
+
+    def _generate_common_blocks_cpp(self, analyze_result: dict) -> str:
+        """Generate common_blocks.cpp with COMMON block definitions."""
+        lines = [
+            "// Generated by deepf2c — COMMON block definitions",
+            '#include "common_blocks.h"',
+            "",
+        ]
+        cbs = analyze_result.get("common_blocks", [])
+        for cb in cbs:
+            name = cb.get("name", "unnamed")
+            sym = cb.get("symbol_name", f"{name}_")
+            struct_name = f"f2c_common_{name}" if name else "f2c_common_blank"
+            lines.append(f"{struct_name} {sym} = {{}};")
+
+        return "\n".join(lines)
+
+    def _generate_abi_config_h(self) -> str:
+        """Generate abi_config.h with configurable Fortran type typedefs."""
+        return """// Generated by deepf2c — ABI configuration
+// ═══════════════════════════════════════════════════════════════
+// Fortran type widths can be changed via compiler flags.
+// Adjust the typedefs below to match your Fortran compilation:
+//
+//   gfortran -fdefault-real-8    → using f2c_real = double;
+//   gfortran -fdefault-integer-8 → using f2c_integer = int64_t;
+//   ifort -r8                    → using f2c_real = double;
+//   ifort -i8                    → using f2c_integer = int64_t;
+// ═══════════════════════════════════════════════════════════════
+#pragma once
+#include <cstdint>
+
+// ── Platform export macros ──
+#if defined(_WIN32) || defined(_WIN64)
+  #ifdef F2C_EXPORTS
+    #define F2C_API __declspec(dllexport)
+  #else
+    #define F2C_API __declspec(dllimport)
+  #endif
+#else
+  #define F2C_API __attribute__((visibility("default")))
+#endif
+
+// ── Fortran type aliases (adjust to match compiler flags) ──
+// Default: matches gfortran/ifort defaults on x86_64 Linux
+
+using f2c_integer = int32_t;     // INTEGER, INTEGER*4
+using f2c_i2      = int16_t;     // INTEGER*2
+using f2c_i8      = int64_t;     // INTEGER*8
+using f2c_real    = float;       // REAL, REAL*4
+using f2c_double  = double;      // REAL*8, DOUBLE PRECISION
+using f2c_logical = int32_t;     // LOGICAL
+using f2c_l1      = int8_t;      // LOGICAL*1
+using f2c_l2      = int16_t;     // LOGICAL*2
+
+// Complex types (Fortran memory layout: {real, imag})
+struct f2c_complex  { f2c_real r, i; };
+struct f2c_dcomplex { f2c_double r, i; };
+
+// ── Intrinsic function wrappers ──
+inline f2c_real f2c_sign_real(f2c_real a, f2c_real b)   { return b >= 0 ? fabsf(a) : -fabsf(a); }
+inline f2c_double f2c_sign_double(f2c_double a, f2c_double b) { return b >= 0 ? fabs(a) : -fabs(a); }
+inline f2c_integer f2c_sign_int(f2c_integer a, f2c_integer b) { return b >= 0 ? abs(a) : -abs(a); }
+inline f2c_real f2c_dim_real(f2c_real a, f2c_real b)       { return a > b ? a - b : 0.0f; }
+inline f2c_double f2c_dim_double(f2c_double a, f2c_double b) { return a > b ? a - b : 0.0; }
+inline f2c_integer f2c_dim_int(f2c_integer a, f2c_integer b) { return a > b ? a - b : 0; }
+inline f2c_integer f2c_mod_int(f2c_integer a, f2c_integer b) { return a % b; }
+inline f2c_integer f2c_nint(f2c_real a) { return (f2c_integer)(a >= 0 ? a + 0.5f : a - 0.5f); }
+"""
+
+    def _generate_column_major_h(self) -> str:
+        """Generate column_major.h."""
+        return """// Generated by deepf2c — Column-major array access macros
+#pragma once
+
+// Fortran uses column-major order. These macros enable
+// 1-based indexing with column-major layout.
+
+#define F2C_IDX2(i, j, d1) (((j)-1)*(d1) + ((i)-1))
+#define F2C_IDX3(i, j, k, d1, d2) (((k)-1)*(d1)*(d2) + ((j)-1)*(d1) + ((i)-1))
+"""

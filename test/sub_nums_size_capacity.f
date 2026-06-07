@@ -7,6 +7,8 @@
 
       program prog
       external fun
-      call sub(fun)
+      x = 7.0
       y = fun(x)
+      write(6, '(f5.1)') y
+      call sub(fun)
       end

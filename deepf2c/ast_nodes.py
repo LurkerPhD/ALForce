@@ -1,0 +1,545 @@
+"""
+Fortran AST node definitions.
+
+These define the Abstract Syntax Tree structure for both Fortran and C++
+intermediate representations used throughout the pipeline.
+"""
+
+from dataclasses import dataclass, field
+from typing import Any, Optional
+from enum import Enum, auto
+
+
+class NodeType(Enum):
+    """Top-level node types."""
+    PROGRAM = auto()
+    SUBROUTINE = auto()
+    FUNCTION = auto()
+    BLOCK_DATA = auto()
+    MODULE = auto()
+    # Statements
+    DECLARATION = auto()
+    ASSIGNMENT = auto()
+    CALL = auto()
+    IF_BLOCK = auto()
+    DO_LOOP = auto()
+    DO_WHILE = auto()
+    GOTO = auto()
+    COMPUTED_GOTO = auto()
+    ASSIGNED_GOTO = auto()
+    ARITHMETIC_IF = auto()
+    RETURN = auto()
+    STOP = auto()
+    PAUSE = auto()
+    CONTINUE = auto()
+    CYCLE = auto()
+    EXIT = auto()
+    WRITE = auto()
+    READ = auto()
+    PRINT = auto()
+    OPEN = auto()
+    CLOSE = auto()
+    REWIND = auto()
+    BACKSPACE = auto()
+    ENDFILE = auto()
+    INQUIRE = auto()
+    FORMAT = auto()
+    DATA = auto()
+    ENTRY = auto()
+    WHERE = auto()
+    FORALL = auto()
+    SELECT_CASE = auto()
+    ALLOCATE = auto()
+    DEALLOCATE = auto()
+    # Expressions
+    BINARY_OP = auto()
+    UNARY_OP = auto()
+    LITERAL = auto()
+    IDENTIFIER = auto()
+    ARRAY_REF = auto()
+    FUNCTION_CALL = auto()
+    INTRINSIC_CALL = auto()
+    STRING_CONCAT = auto()
+    MEMBER_ACCESS = auto()
+
+
+# ── AST Node base ──────────────────────────────────────────────────
+
+@dataclass
+class ASTNode:
+    """Base class for all AST nodes."""
+    node_type: NodeType = field(default=NodeType.DECLARATION)
+    line: int = 0
+    col: int = 0
+    source_file: str = ""
+
+
+# ── Top-level program units ────────────────────────────────────────
+
+@dataclass
+class Program(ASTNode):
+    name: str = ""
+    body: list = field(default_factory=list)
+    contains: list = field(default_factory=list)  # internal procedures (F90)
+
+    def __post_init__(self):
+        self.node_type = NodeType.PROGRAM
+
+
+@dataclass
+class Subroutine(ASTNode):
+    name: str = ""
+    params: list = field(default_factory=list)
+    body: list = field(default_factory=list)
+    contains: list = field(default_factory=list)
+    entries: list = field(default_factory=list)
+    alternate_returns: int = 0  # number of * alternate return labels
+    is_recursive: bool = False
+    save_vars: list = field(default_factory=list)
+
+    def __post_init__(self):
+        self.node_type = NodeType.SUBROUTINE
+
+
+@dataclass
+class Function(ASTNode):
+    name: str = ""
+    params: list = field(default_factory=list)
+    body: list = field(default_factory=list)
+    contains: list = field(default_factory=list)
+    entries: list = field(default_factory=list)
+    return_type: str = ""  # INTEGER, REAL, etc.
+    return_kind: int = 0
+    is_recursive: bool = False
+
+    def __post_init__(self):
+        self.node_type = NodeType.FUNCTION
+
+
+@dataclass
+class BlockData(ASTNode):
+    name: str = ""  # empty for unnamed
+    body: list = field(default_factory=list)
+
+    def __post_init__(self):
+        self.node_type = NodeType.BLOCK_DATA
+
+
+@dataclass
+class Module(ASTNode):
+    name: str = ""
+    body: list = field(default_factory=list)
+    contains: list = field(default_factory=list)
+
+    def __post_init__(self):
+        self.node_type = NodeType.MODULE
+
+
+# ── Statements ─────────────────────────────────────────────────────
+
+@dataclass
+class Declaration(ASTNode):
+    """Variable/type declaration."""
+    var_type: str = ""       # INTEGER, REAL, DOUBLE PRECISION, COMPLEX, LOGICAL, CHARACTER, TYPE(name)
+    kind: int = 0            # KIND value (0 = default)
+    length: int = 0          # CHARACTER length
+    variables: list = field(default_factory=list)  # list of VariableInfo
+    attributes: list = field(default_factory=list)  # INTENT, OPTIONAL, SAVE, ALLOCATABLE, POINTER, TARGET, etc.
+    common_name: str = ""    # if in COMMON block
+    dimension: list = field(default_factory=list)  # dimension bounds
+
+    def __post_init__(self):
+        self.node_type = NodeType.DECLARATION
+
+
+@dataclass
+class VariableInfo:
+    """Information about a declared variable."""
+    name: str = ""
+    dimension: list = field(default_factory=list)  # list of (lower, upper) or (upper,) tuples
+    initial_value: Any = None  # from DATA or initialization
+
+
+@dataclass
+class Assignment(ASTNode):
+    target: Any = None       # ASTNode for the target (Identifier, ArrayRef)
+    value: Any = None        # ASTNode for the value expression
+
+    def __post_init__(self):
+        self.node_type = NodeType.ASSIGNMENT
+
+
+@dataclass
+class Call(ASTNode):
+    name: str = ""
+    args: list = field(default_factory=list)
+    alternate_return_labels: list = field(default_factory=list)  # * label indices
+
+    def __post_init__(self):
+        self.node_type = NodeType.CALL
+
+
+@dataclass
+class IfBlock(ASTNode):
+    condition: Any = None
+    then_body: list = field(default_factory=list)
+    else_if_blocks: list = field(default_factory=list)  # list of (condition, body) tuples
+    else_body: list = field(default_factory=list)
+
+    def __post_init__(self):
+        self.node_type = NodeType.IF_BLOCK
+
+
+@dataclass
+class DoLoop(ASTNode):
+    var_name: str = ""
+    start: Any = None
+    end: Any = None
+    step: Any = None
+    body: list = field(default_factory=list)
+    label: int = 0
+    is_do_while: bool = False
+    while_condition: Any = None
+
+    def __post_init__(self):
+        self.node_type = NodeType.DO_LOOP
+
+
+@dataclass
+class Goto(ASTNode):
+    target_label: int = 0
+    is_assigned: bool = False
+    label_variable: str = ""
+
+    def __post_init__(self):
+        self.node_type = NodeType.GOTO
+
+
+@dataclass
+class ComputedGoto(ASTNode):
+    labels: list = field(default_factory=list)
+    expression: Any = None
+
+    def __post_init__(self):
+        self.node_type = NodeType.COMPUTED_GOTO
+
+
+@dataclass
+class ArithmeticIf(ASTNode):
+    expression: Any = None
+    neg_label: int = 0
+    zero_label: int = 0
+    pos_label: int = 0
+
+    def __post_init__(self):
+        self.node_type = NodeType.ARITHMETIC_IF
+
+
+@dataclass
+class Return(ASTNode):
+    alternate_index: int = 0  # 0 = normal return, 1+ = alternate return
+
+    def __post_init__(self):
+        self.node_type = NodeType.RETURN
+
+
+@dataclass
+class Stop(ASTNode):
+    message: str = ""  # stop code or message
+
+    def __post_init__(self):
+        self.node_type = NodeType.STOP
+
+
+@dataclass
+class IoStatement(ASTNode):
+    io_type: str = ""  # READ, WRITE, PRINT, OPEN, CLOSE, etc.
+    unit: Any = None
+    fmt: str = ""
+    fmt_label: int = 0
+    io_list: list = field(default_factory=list)
+    # Specifiers
+    end_label: int = 0
+    err_label: int = 0
+    iostat_var: str = ""
+    rec: Any = None
+    file: str = ""
+    status: str = ""
+    access: str = ""
+    form: str = ""
+    recl: Any = None
+    blank: str = ""
+    position: str = ""
+    action: str = ""
+    delim: str = ""
+    pad: str = ""
+    advance: str = ""
+    nml_group: str = ""
+
+    def __post_init__(self):
+        self.node_type = NodeType.WRITE  # default, overridden by io_type
+
+
+@dataclass
+class Format(ASTNode):
+    label: int = 0
+    format_string: str = ""
+    items: list = field(default_factory=list)
+
+    def __post_init__(self):
+        self.node_type = NodeType.FORMAT
+
+
+@dataclass
+class DataStmt(ASTNode):
+    """DATA statement for static initialization."""
+    targets: list = field(default_factory=list)  # variable/array names
+    values: list = field(default_factory=list)    # initialization values
+    implied_do: Any = None  # (var, start, end, step) or None
+
+    def __post_init__(self):
+        self.node_type = NodeType.DATA
+
+
+@dataclass
+class SelectCase(ASTNode):
+    expression: Any = None
+    cases: list = field(default_factory=list)  # list of (case_expr, body)
+    default_body: list = field(default_factory=list)
+
+    def __post_init__(self):
+        self.node_type = NodeType.SELECT_CASE
+
+
+@dataclass
+class WhereConstruct(ASTNode):
+    mask_expr: Any = None
+    body: list = field(default_factory=list)
+    elsewhere_body: list = field(default_factory=list)
+
+    def __post_init__(self):
+        self.node_type = NodeType.WHERE
+
+
+@dataclass
+class ForallConstruct(ASTNode):
+    indices: list = field(default_factory=list)  # list of (var, start, end, step)
+    mask: Any = None
+    body: list = field(default_factory=list)
+
+    def __post_init__(self):
+        self.node_type = NodeType.FORALL
+
+
+@dataclass
+class ImpliedDo(ASTNode):
+    """Implied-DO: (expr, i=1,10) or (expr, i=1,10,2)."""
+    body: Any = None         # expression to repeat
+    var: str = ""            # loop variable
+    start: Any = None        # start value
+    end: Any = None          # end value
+    step: Any = None         # step (default 1)
+
+    def __post_init__(self):
+        self.node_type = NodeType.ARRAY_REF  # reuse existing type
+
+
+# ── Expressions ────────────────────────────────────────────────────
+
+@dataclass
+class BinaryOp(ASTNode):
+    op: str = ""    # + - * / ** .EQ. .NE. .LT. .LE. .GT. .GE. .AND. .OR. .EQV. .NEQV. //
+    left: Any = None
+    right: Any = None
+
+    def __post_init__(self):
+        self.node_type = NodeType.BINARY_OP
+
+
+@dataclass
+class UnaryOp(ASTNode):
+    op: str = ""    # - .NOT.
+    operand: Any = None
+
+    def __post_init__(self):
+        self.node_type = NodeType.UNARY_OP
+
+
+@dataclass
+class Literal(ASTNode):
+    value: Any = None
+    lit_type: str = ""  # INTEGER, REAL, DOUBLE, COMPLEX, LOGICAL, CHARACTER, HOLLERITH, HEX
+
+    def __post_init__(self):
+        self.node_type = NodeType.LITERAL
+
+
+@dataclass
+class Identifier(ASTNode):
+    name: str = ""
+
+    def __post_init__(self):
+        self.node_type = NodeType.IDENTIFIER
+
+
+@dataclass
+class ArrayRef(ASTNode):
+    name: str = ""
+    indices: list = field(default_factory=list)  # list of index expressions
+
+    def __post_init__(self):
+        self.node_type = NodeType.ARRAY_REF
+
+
+@dataclass
+class FunctionCall(ASTNode):
+    name: str = ""
+    args: list = field(default_factory=list)
+    is_intrinsic: bool = False
+
+    def __post_init__(self):
+        self.node_type = NodeType.FUNCTION_CALL
+
+
+# ── Type mapping utilities ─────────────────────────────────────────
+# All types use f2c_* typedef aliases so they can be reconfigured
+# to match Fortran compiler flags (-fdefault-real-8, -i8, -r8, etc.)
+
+FORTRAN_TO_C_TYPE = {
+    "INTEGER":     "f2c_integer",
+    "INTEGER*2":   "f2c_i2",
+    "INTEGER*4":   "f2c_integer",
+    "INTEGER*8":   "f2c_i8",
+    "REAL":        "f2c_real",
+    "REAL*4":      "f2c_real",
+    "REAL*8":      "f2c_double",
+    "DOUBLE PRECISION": "f2c_double",
+    "DOUBLEPRECISION":  "f2c_double",
+    "COMPLEX":     "f2c_complex",
+    "COMPLEX*8":   "f2c_complex",
+    "COMPLEX*16":  "f2c_dcomplex",
+    "LOGICAL":     "f2c_logical",
+    "LOGICAL*1":   "f2c_l1",
+    "LOGICAL*2":   "f2c_l2",
+    "LOGICAL*4":   "f2c_logical",
+    "CHARACTER":   "char",
+}
+
+FORTRAN_TO_C_SIZE = {
+    "INTEGER":     4,
+    "INTEGER*2":   2,
+    "INTEGER*4":   4,
+    "INTEGER*8":   8,
+    "REAL":        4,
+    "REAL*4":      4,
+    "REAL*8":      8,
+    "DOUBLE PRECISION": 8,
+    "COMPLEX":     8,
+    "COMPLEX*8":   8,
+    "COMPLEX*16":  16,
+    "LOGICAL":     4,
+    "LOGICAL*1":   1,
+    "LOGICAL*2":   2,
+    "LOGICAL*4":   4,
+}
+
+FORTRAN_INTRINSIC_TO_C = {
+    "ABS":    "std::abs",
+    "IABS":   "std::abs",
+    "DABS":   "std::fabs",
+    "CABS":   "std::abs",
+    "SQRT":   "std::sqrt",
+    "DSQRT":  "std::sqrt",
+    "CSQRT":  "std::sqrt",
+    "SIN":    "std::sin",
+    "DSIN":   "std::sin",
+    "COS":    "std::cos",
+    "DCOS":   "std::cos",
+    "TAN":    "std::tan",
+    "DTAN":   "std::tan",
+    "EXP":    "std::exp",
+    "DEXP":   "std::exp",
+    "LOG":    "std::log",
+    "DLOG":   "std::log",
+    "LOG10":  "std::log10",
+    "DLOG10": "std::log10",
+    "SIGN":   "f2c_sign_float",
+    "DSIGN":  "f2c_sign_double",
+    "ISIGN":  "f2c_sign_int",
+    "DIM":    "f2c_dim_float",
+    "IDIM":   "f2c_dim_int",
+    "DDIM":   "f2c_dim_double",
+    "MAX":    "std::max",
+    "MAX0":   "std::max",
+    "MAX1":   "std::max",
+    "AMAX0":  "std::max",
+    "AMAX1":  "std::max",
+    "DMAX1":  "std::max",
+    "MIN":    "std::min",
+    "MIN0":   "std::min",
+    "MIN1":   "std::min",
+    "AMIN0":  "std::min",
+    "AMIN1":  "std::min",
+    "DMIN1":  "std::min",
+    "MOD":    "f2c_mod_int",
+    "AMOD":   "std::fmod",
+    "DMOD":   "std::fmod",
+    "INT":    "static_cast<int32_t>",
+    "IFIX":   "static_cast<int32_t>",
+    "IDINT":  "static_cast<int32_t>",
+    "REAL":   "static_cast<float>",
+    "FLOAT":  "static_cast<float>",
+    "DBLE":   "static_cast<double>",
+    "DFLOAT": "static_cast<double>",
+    "CMPLX":  "f2c_cmplx_float",
+    "DCMPLX": "f2c_cmplx_double",
+    "CONJG":  "f2c_conjg_float",
+    "DCONJG": "f2c_conjg_double",
+    "AIMAG":  "f2c_aimag_float",
+    "NINT":   "f2c_nint",
+    "IDNINT": "f2c_nint",
+    "LEN":    "strlen",
+    "INDEX":  "f2c::f2c_index",
+    "ICHAR":  "f2c::f2c_ichar",
+    "CHAR":   "static_cast<char>",
+    "LNBLNK": "f2c::f2c_lnblnk",
+    "DACOS":  "f2c_acos_double",
+    "DASIN":  "f2c_asin_double",
+    "DATAN2": "f2c_atan2_double",
+    "DTAN":   "f2c_tan_double",
+    "LGE":    "f2c_lge",
+    "LGT":    "f2c_lgt",
+    "LLE":    "f2c_lle",
+    "LLT":    "f2c_llt",
+}
+
+# ── Symbol Table ───────────────────────────────────────────────────
+
+@dataclass
+class SymbolInfo:
+    """Information about a symbol (variable, function, subroutine)."""
+    name: str = ""
+    sym_type: str = ""        # VARIABLE, SUBROUTINE, FUNCTION, COMMON, PARAMETER
+    data_type: str = ""       # INTEGER, REAL, etc.
+    kind: int = 0
+    length: int = 0           # for CHARACTER
+    dimension: list = field(default_factory=list)
+    is_array: bool = False
+    is_external: bool = False
+    is_intrinsic: bool = False
+    is_parameter: bool = False
+    param_value: Any = None
+    common_name: str = ""
+    file_id: str = ""
+    line: int = 0
+
+
+@dataclass
+class CommonBlockInfo:
+    """Information about a COMMON block across all files."""
+    name: str = ""             # COMMON block name ("" for blank)
+    symbol_name: str = ""      # Linker symbol name
+    members: list = field(default_factory=list)  # list of SymbolInfo
+    max_size: int = 0
+    block_data_init: dict = field(default_factory=dict)
+    referenced_files: list = field(default_factory=list)

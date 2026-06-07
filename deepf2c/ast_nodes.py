@@ -159,7 +159,7 @@ class VariableInfo:
     name: str = ""
     dimension: list = field(default_factory=list)
     initial_value: Any = None
-    char_length: int = 0  # for CHARACTER*N per-variable length
+    char_len: int = 0  # CHARACTER length, per-variable (0 = use declaration's length)
 
 
 @dataclass

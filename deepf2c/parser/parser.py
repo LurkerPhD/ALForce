@@ -480,14 +480,13 @@ class FortranParser:
                         self.advance()
 
                 # Check for *length on individual variable: var*len
+                var_len = decl.length
                 if self.match(TokenKind.OPERATOR, "*"):
                     self.advance()
                     if self.peek().kind == TokenKind.INTEGER_LIT:
                         var_len = int(self.advance().value)
-                        if var_len > 0 and decl.length == 0:
-                            decl.length = var_len  # propagate to declaration level
 
-                vi = VariableInfo(name=name, dimension=dims)
+                vi = VariableInfo(name=name, dimension=dims, char_len=var_len)
                 decl.variables.append(vi)
             else:
                 break
@@ -1038,6 +1037,14 @@ class FortranParser:
             elif self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
                                        TokenKind.STRING_LIT, TokenKind.DOUBLE_LIT):
                 items.append(self.parse_literal())
+            elif self.match(TokenKind.OPERATOR, "-"):
+                # Negative number: -1.d111
+                self.advance()
+                if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
+                                         TokenKind.DOUBLE_LIT):
+                    lit = self.parse_literal()
+                    lit.value = -lit.value
+                    items.append(lit)
             else:
                 break
         return items

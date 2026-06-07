@@ -144,7 +144,7 @@ int main() {
 | `REAL*8` / `DOUBLE PRECISION` | `f2c_double` | 8 (`double`) | |
 | `COMPLEX` / `COMPLEX*8` | `f2c_complex` | 8 (`struct {f2c_real r,i;}`) | |
 | `COMPLEX*16` | `f2c_dcomplex` | 16 (`struct {f2c_double r,i;}`) | |
-| `LOGICAL` | `f2c_logical` | 4 (`int32_t`) | |
+| `LOGICAL` | `f2c_logical` | 4（struct `{int32_t val;}`） | **独立结构体**，模板可区分于 INTEGER，输出 T/F |
 | `CHARACTER` | `char` | 1 | |
 
 ### 2.3.1 配置 Fortran 编译参数
@@ -307,7 +307,7 @@ deepf2c/runtime/          # 9 个头文件，统一入口 common.h
 ├── array.h               # 数组描述符 1D/2D/3D（切片、ALLOCATE、运算符重载、逻辑掩码）
 ├── array_intrinsics.h    # 数组内建函数（17 个）：SUM/MATMUL/TRANSPOSE/PACK/CSHIFT/RESHAPE...
 ├── unit_manager.h        # 文件号全局单例（OPEN/CLOSE/REWIND/BACKSPACE/ENDFILE）
-├── write.h               # FORMAT→printf 转换 + write_fmt/write_default/fprint
+├── write.h               # FORMAT→printf 转换 + write_fmt + write_stmt（逗号运算符链式 I/O）
 ├── common_manager.h      # COMMON 块注册表（declare/link/get/BLOCK DATA 初始化）
 ├── fortran_string.h      # f2c_string<N> 模板类 + INDEX/LNBLNK/ICHAR/CHAR/ADJUSTL 等
 └── stop.h                # STOP/ERROR STOP/PAUSE
@@ -350,23 +350,31 @@ f2c::units().rewind_unit(10);                    // REWIND
 ##### 主 API
 
 ```cpp
+// 逗号运算符链式输出（推荐，代码更像 Fortran）
+f2c::write_stmt(6), a, b, c;     // write(6,*) a, b, c → 自动处理连续字符项无空格
+
 // 格式化输出（自动将 Fortran FORMAT → C printf 格式）
 f2c::write_fmt(fp, "(f4.1,1x,i2)", val, num);
 
-// 默认格式（list-directed *）
-f2c::write_default(fp, x);
-f2c::write_end_record(fp);
+// 底层 API（供回退使用）
+f2c::write_default(fp, x);        // 单变量默认格式
+f2c::write_default_nospace(fp, c); // 无前导空格的字符输出
+f2c::write_end_record(fp);        // 换行
 ```
+
+> **设计要点**：`write_list::operator,` 内部通过 `if constexpr` 检测类型是否为字符/字符串（`char`/`const char*`/`f2c_string<N>`），连续字符项自动去除前导空格，与 Fortran 语义一致。
 
 #### 2.6.4 WRITE 转换对照
 
 | Fortran | 生成的 C++ |
 |---------|-----------|
-| `write(6,*) x` | `f2c::write_default(f2c::units().get_fp(6), x);` |
-| `write(6,'(f4.1)') val` | `f2c::write_fmt(f2c::units().get_fp(6), "(f4.1)", val);` |
+| `write(6,*) x` | `f2c::write_stmt(6), x;` |
+| `write(6,*) a, b, c` | `f2c::write_stmt(6), a, b, c;` |
+| `write(6,*) 'hello', name` | `f2c::write_stmt(6), "hello", name;` |
+| `write(6,'(f4.1)') val` | `f2c::write_fmt(6, "(f4.1)", val);` |
 | `write(6,'(a)') c`（单字符） | `f2c::fprint(6, "%c\n", c);` — 避免 `%s`+`char` 段错误 |
 | `write(6,'(8i3)') (nint(rv(i)),i=1,8)` | `for` 循环 + `f2c::fprint(6, "%3d", ...);` + 循环后 `f2c::fprint(6, "\n");` |
-| `print *, x` | `f2c::write_default(6, x);`（stdout=unit 6） |
+| `print *, x` | `f2c::write_stmt(6), x;` |
 | `open(10, file='f.txt')` | `f2c::units().open_unit(10, "f.txt");` |
 | `close(10)` | `f2c::units().close_unit(10);` |
 | `rewind(10)` | `f2c::units().rewind_unit(10);` |

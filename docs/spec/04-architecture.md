@@ -112,7 +112,7 @@ FORTRAN_TO_C_TYPE = {
 3. **PROGRAM → main()**：将 Fortran PROGRAM 体包裹在 C++ main() 中
 4. **SUBROUTINE → void func()**：指针参数映射
 5. **FUNCTION → T func()**：返回值映射
-6. **I/O → printf/fprintf**：FORMAT 解析、WRITE→fprintf、隐含 DO→for 循环、`(a)`+char→`%c`
+6. **I/O → 逗号运算符链式调用**：`write(6,*) a, b, c` → `f2c::write_stmt(6), a, b, c;`；FORMAT 解析、隐含 DO→for 循环、`(a)`+char→`%c`；连续字符项自动去除前导空格（`write_list::operator,` 内部处理）
 7. **DATA → 逐元素赋值**：`data rv /1,2,3/` → `rv[0]=1; rv[1]=2; rv[2]=3;`
 8. **字符类型**：`CHARACTER*1`→`char`，`CHARACTER*N`→`f2c_string<N>`
 9. **子串 & 内部 WRITE**：`buf(i,j)(2:3)`→`SubstringRef` 展开；内部 WRITE→sprintf+逐字符拷贝
@@ -160,7 +160,7 @@ deepf2c/runtime/
 | `array.h` | `f2c_arr1d<T>` / `f2c_arr2d<T>` / `f2c_arr3d<T>` 数组描述符模板。支持 1基索引 `at(i,j)`、切片 `slice(i1,i2,step)` / `slice_row` / `slice_col`、ALLOCATE/DEALLOCATE、形状查询、**运算符重载**（`+` `-` `*` `/` 逐元素、`> < >= <= == !=` 逻辑掩码、`+=` `-=` `*=` `/=` 复合赋值、标量广播） |
 | `array_intrinsics.h` | 17 个数组内建函数：SUM/PRODUCT/MAXVAL/MINVAL/MAXLOC/MINLOC/DOT_PRODUCT/MATMUL/TRANSPOSE/ANY/ALL/COUNT/CSHIFT/EOSHIFT/PACK/UNPACK/RESHAPE |
 | `unit_manager.h` | `f2c::UnitManager` 单例，管理 unit→FILE* 映射，init_defaults()/open_unit()/close_unit()/rewind_unit()/backspace_unit()/endfile_unit()/get_fp() |
-| `write.h` | f2c::write_default / f2c::write_fmt / f2c::write_end_record / fortran_format_to_printf |
+| `write.h` | `f2c::write_default` / `f2c::write_default_nospace` / `f2c::write_fmt` / `f2c::write_end_record` / `fortran_format_to_printf` / **`f2c::write_list`**（逗号运算符链式 I/O） |
 | `common_manager.h` | `f2c::CommonRegistry` 单例，declare<T>()/link()/get<T>()/register_blockdata()/init_all_blockdata()，COMON 块 BLOCK DATA 初始化 |
 | `fortran_string.h` | `f2c::f2c_string<N>` 模板类，substr/trim/len_trim/operator+，ADJUSTL/INDEX/SCAN/ICHAR/CHAR/LGE/LNBLNK 等全部字符串内建函数。**含 `const char*` 和 `char` 重载**以兼容代码生成器产出的 `char[N]` 和 `char` 类型 |
 | `stop.h` | f2c::fortran_stop / fortran_error_stop / fortran_pause |
@@ -173,7 +173,8 @@ S6: GENERATE
   ┌─ .cpp 文件生成 (codegen/generator.py)
   │    ↓
   │  #include "common.h"   ← 生成的代码中包含（级联包含所有运行时）
-  │  f2c::write_fmt(...)
+  │  f2c::write_stmt(6), a, b, c;   ← 逗号运算符链式 I/O（类似 Fortran 的 write(6,*) a, b, c）
+  │  f2c::write_fmt(6, "(I5,F10.3)"), i, x;
   │  f2c::units().get_fp(6)
   │  f2c::common_registry::get<T>("foobar")
   │  f2c::f2c_string<10> c;

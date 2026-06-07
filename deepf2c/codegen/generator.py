@@ -174,6 +174,7 @@ class CppGenerator:
         elif unit_type == "Function":
             self._emit_function(unit)
         else:
+            self._char_vars = set()
             body = unit.get("body", [])
             for stmt in body:
                 self._emit_statement(stmt)
@@ -182,6 +183,7 @@ class CppGenerator:
         """Emit main() function with PROGRAM body."""
         name = prog.get("name", "main")
         self.current_function = "main"
+        self._char_vars = set()  # Track character variables for IO spacing
 
         body = prog.get("body", [])
 
@@ -192,11 +194,28 @@ class CppGenerator:
 
         # Scan for implicit variables and emit inside main()
         declared = set()
+        data_map = {}  # varname -> [values from DATA statements]
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                 for vi in stmt.get("variables", []):
                     if isinstance(vi, dict):
                         declared.add(vi.get("name", "").lower())
+            elif isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
+                for tgt in stmt.get("targets", []):
+                    if isinstance(tgt, dict):
+                        tgt_name = tgt.get("name", "")
+                        vals = []
+                        for v in stmt.get("values", []):
+                            if isinstance(v, dict):
+                                raw = v.get("value", 0)
+                                if isinstance(raw, str) and raw.startswith("'"):
+                                    vals.append('"' + raw[1:-1] + '"')
+                                else:
+                                    vals.append(raw)
+                            else:
+                                vals.append(v)
+                        if tgt_name and vals:
+                            data_map[tgt_name.lower()] = vals
         implicit = set()
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
@@ -213,7 +232,7 @@ class CppGenerator:
                 self._emit(f"f2c_real {vname} = {{0}};")
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
-                self._emit_declaration(stmt)
+                self._emit_declaration(stmt, data_map=data_map)
 
         # Emit body statements (non-declarations)
         for stmt in body:
@@ -230,6 +249,7 @@ class CppGenerator:
         """Emit a C++ void function for a SUBROUTINE — void* interface."""
         name = sub.get("name", "unknown")
         sym_name = self._mangle_name(name)
+        self._char_vars = set()  # Track character variables for IO spacing
         params = sub.get("params", [])
         alt_returns = sub.get("alternate_returns", 0)
 
@@ -327,6 +347,7 @@ class CppGenerator:
         """Emit a C++ function for a FUNCTION — void* interface."""
         name = func.get("name", "unknown")
         sym_name = self._mangle_name(name)
+        self._char_vars = set()  # Track character variables for IO spacing
         ret_type = func.get("return_type", "REAL")
         c_ret = FORTRAN_TO_C_TYPE.get(ret_type, "float")
 
@@ -552,14 +573,32 @@ class CppGenerator:
                 return
 
             if fmt == "*":
-                # List-directed: one call per item
-                for item in items:
-                    if isinstance(item, dict) and item.get("__type__") == "ImpliedDo":
-                        self._emit_implied_do(item, unit)
-                    else:
-                        expr = self._expr_str(item)
-                        self._emit(f'f2c::write_default({unit}, {expr});')
-                self._emit(f'f2c::write_end_record({unit});')
+                # List-directed: use comma-operator chaining for clean syntax
+                has_implied = any(isinstance(i, dict) and i.get("__type__") == "ImpliedDo" for i in items)
+                if has_implied:
+                    # Mixed: fall back to per-item calls
+                    prev_char = False
+                    first = True
+                    for item in items:
+                        if isinstance(item, dict) and item.get("__type__") == "ImpliedDo":
+                            self._emit_implied_do(item, unit)
+                            prev_char = False
+                        else:
+                            expr = self._expr_str(item)
+                            is_char = self._is_char_expression(item)
+                            if is_char and not first and prev_char:
+                                self._emit(f'f2c::write_default_nospace({unit}, {expr});')
+                            else:
+                                self._emit(f'f2c::write_default({unit}, {expr});')
+                            prev_char = is_char
+                            first = False
+                    self._emit(f'f2c::write_end_record({unit});')
+                elif items:
+                    # Generate: f2c::write_stmt(6), a, b, c;
+                    items_str = ", ".join(self._expr_str(i) for i in items)
+                    self._emit(f'f2c::write_stmt({unit}), {items_str};')
+                else:
+                    self._emit(f'f2c::write_end_record({unit});')
             else:
                 # Formatted: pass format string + args
                 fmt_cpp = fmt.strip("'\"")
@@ -595,9 +634,12 @@ class CppGenerator:
             fmt = stmt.get("fmt", "*")
             items = stmt.get("io_list", [])
             if fmt == "*":
-                for item in items:
-                    self._emit(f'f2c::write_default(6, {self._expr_str(item)});')
-                self._emit(f'f2c::write_end_record(6);')
+                # List-directed print: use comma-operator chaining
+                if items:
+                    items_str = ", ".join(self._expr_str(i) for i in items)
+                    self._emit(f'f2c::write_stmt(6), {items_str};')
+                else:
+                    self._emit(f'f2c::write_end_record(6);')
             else:
                 fmt_cpp = fmt.strip("'\"")
                 fmt_clean = fmt_cpp.strip("()").upper()
@@ -699,12 +741,18 @@ class CppGenerator:
         if data_map is None:
             data_map = {}
         c_type = FORTRAN_TO_C_TYPE.get(var_type, "float")
-        char_len = stmt.get("length", 0)  # for CHARACTER*N
+        char_len = stmt.get("length", 0)  # declaration-level fallback
+        # Track character variable names for IO list spacing
+        if var_type == "CHARACTER":
+            for vi in stmt.get("variables", []):
+                self._char_vars.add(vi.get("name", "").lower())
         for vi in stmt.get("variables", []):
             vname = vi.get("name", "")
             if vname.lower() in skip_names:
                 continue
             dims = vi.get("dimension", [])
+            # Per-variable character length takes priority
+            vi_char_len = vi.get("char_len", 0) or char_len
             # Get DATA initializer values for this variable
             init_vals = data_map.get(vname.lower(), [])
             init_str = ""
@@ -713,12 +761,12 @@ class CppGenerator:
                     init_str = " = {" + ", ".join(str(v) for v in init_vals) + "}"
                 else:
                     init_str = " = " + ", ".join(str(v) for v in init_vals)
-            elif var_type == "CHARACTER" and char_len > 1:
+            elif var_type == "CHARACTER" and vi_char_len > 1:
                 init_str = " = {}"      # f2c_string<> default
             else:
                 init_str = " = {0}"     # numeric/char default
-            if var_type == "CHARACTER" and char_len > 0:
-                if char_len == 1:
+            if var_type == "CHARACTER" and vi_char_len > 0:
+                if vi_char_len == 1:
                     self._emit(f"char {vname}{init_str};")
                 elif dims:
                     dim_strs = []
@@ -731,11 +779,11 @@ class CppGenerator:
                                 dim_strs.append("1")
                     if dim_strs:
                         brackets = "".join(f"[{s}]" for s in dim_strs)
-                        self._emit(f"f2c::f2c_string<{char_len}> {vname}{brackets} = {{}};")
+                        self._emit(f"f2c::f2c_string<{vi_char_len}> {vname}{brackets} = {{}};")
                     else:
-                        self._emit(f"f2c::f2c_string<{char_len}> {vname}[1] = {{}};")
+                        self._emit(f"f2c::f2c_string<{vi_char_len}> {vname}[1] = {{}};")
                 else:
-                    self._emit(f"f2c::f2c_string<{char_len}> {vname}{init_str};")
+                    self._emit(f"f2c::f2c_string<{vi_char_len}> {vname}{init_str};")
             elif dims:
                 dim_strs = []
                 for d in dims:
@@ -763,6 +811,24 @@ class CppGenerator:
         c_func = FORTRAN_INTRINSIC_TO_C.get(name.upper(), name.lower())
         args = ", ".join(self._expr_str(a) for a in stmt.get("args", []))
         self._emit(f"{c_func}({args});")
+
+    def _is_char_expression(self, node) -> bool:
+        """Check if an AST expression node is of character type."""
+        if not isinstance(node, dict):
+            return False
+        ntype = node.get("__type__", "")
+        if ntype == "StringLit":
+            return True
+        if ntype == "Literal":
+            return node.get("lit_type") == "CHARACTER"
+        if ntype in ("VariableRef", "Identifier"):
+            # Look up the variable name in our declarations
+            vname = node.get("name", "").lower()
+            return vname in self._char_vars
+        if ntype == "FunctionCall":
+            # Assume function calls return non-character for now
+            return False
+        return False
 
     # ── Expression helpers ────────────────────────────────────
 

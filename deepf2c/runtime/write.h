@@ -147,9 +147,11 @@ inline void write_default_fp(FILE* fp, T val) {
     } else if constexpr (std::is_same_v<T, f2c_double>) {
         fprintf(fp, F2C_FMT_DOUBLE, val);
     } else if constexpr (std::is_same_v<T, f2c_logical>) {
-        fprintf(fp, "%12d", val);
+        fprintf(fp, " %c", val.val ? 'T' : 'F');    // Fortran: T/F
     } else if constexpr (std::is_same_v<T, const char*> || std::is_same_v<T, char*>) {
         fprintf(fp, " %s", val);
+    } else if constexpr (std::is_same_v<T, char>) {
+        fprintf(fp, " %c", val);
     } else {
         // For f2c_string<N> types: use .data() and .capacity()
         fprintf(fp, " %.*s", (int)val.capacity(), val.data());
@@ -159,6 +161,70 @@ inline void write_default_fp(FILE* fp, T val) {
 inline void write_end_record_fp(FILE* fp = stdout) {
     fprintf(fp, "\n");
 }
+
+// ── Write without leading space for char/string (consecutive items) ──
+template<typename T>
+inline void write_default_nospace_fp(FILE* fp, T val) {
+    if constexpr (std::is_same_v<T, const char*> || std::is_same_v<T, char*>) {
+        fprintf(fp, "%s", val);
+    } else if constexpr (std::is_same_v<T, char>) {
+        fprintf(fp, "%c", val);
+    } else {
+        // f2c_string<N> — no leading space
+        fprintf(fp, "%.*s", (int)val.capacity(), val.data());
+    }
+}
+
+// ── Trait: detect f2c_string<N> types ──────────────────────────
+
+template<typename T> struct is_f2c_string : std::false_type {};
+template<size_t N> struct is_f2c_string<f2c_string<N>> : std::true_type {};
+
+// ── List-directed write with comma operator ─────────────────────
+// Usage: f2c::write_stmt(6), a, b, c;  // destructor calls write_end_record
+
+struct write_list {
+    FILE* fp;
+    bool first = true;
+    bool prev_char = false;
+
+    explicit write_list(int unit) : fp(units().get_fp(unit)) {}
+
+    write_list(const write_list&) = delete;
+    write_list& operator=(const write_list&) = delete;
+
+    ~write_list() {
+        if (fp) write_end_record_fp(fp);
+    }
+
+    template<typename T>
+    write_list& operator,(const T& val) {
+        if (!fp) return *this;
+        constexpr bool is_char = std::is_same_v<T, char> ||
+                                 std::is_same_v<T, const char*> ||
+                                 std::is_same_v<T, char*> ||
+                                 is_f2c_string<T>::value;
+        if constexpr (is_char) {
+            if (!first && prev_char) {
+                write_default_nospace_fp(fp, val);
+            } else {
+                write_default_fp(fp, val);
+            }
+            prev_char = true;
+        } else {
+            write_default_fp(fp, val);
+            prev_char = false;
+        }
+        first = false;
+        return *this;
+    }
+};
+
+inline write_list write_stmt(int unit) {
+    return write_list(unit);
+}
+
+// ── Format helpers ──────────────────────────────────────────────
 
 inline void write_fmt_fp(FILE* fp, const char* fmt, ...) {
     va_list args;
@@ -183,6 +249,12 @@ inline void write_fmt(int unit, const char* fmt, ...) {
 template<typename T>
 inline void write_default(int unit, T val) {
     write_default_fp(units().get_fp(unit), val);
+}
+
+// List-directed without leading space (consecutive character items)
+template<typename T>
+inline void write_default_nospace(int unit, T val) {
+    write_default_nospace_fp(units().get_fp(unit), val);
 }
 
 // End of record (newline after list-directed output)

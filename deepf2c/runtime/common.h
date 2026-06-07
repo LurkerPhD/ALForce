@@ -31,7 +31,17 @@ using f2c_i2      = int16_t;     // INTEGER*2
 using f2c_i8      = int64_t;     // INTEGER*8
 using f2c_real    = float;       // REAL, REAL*4
 using f2c_double  = double;      // REAL*8, DOUBLE PRECISION
-using f2c_logical = int32_t;     // LOGICAL
+
+// LOGICAL: distinct type for template dispatch (Fortran .TRUE. = -1, .FALSE. = 0)
+struct f2c_logical {
+    int32_t val;
+    constexpr f2c_logical() : val(0) {}
+    constexpr f2c_logical(int32_t v) : val(v) {}
+    constexpr operator int32_t() const { return val; }
+    constexpr operator bool() const { return val != 0; }
+    f2c_logical& operator=(int32_t v) { val = v; return *this; }
+};
+
 using f2c_l1      = int8_t;      // LOGICAL*1
 using f2c_l2      = int16_t;     // LOGICAL*2
 
@@ -62,7 +72,7 @@ struct f2c_dcomplex { f2c_double r, i; };
 #include "array.h"
 #include "array_intrinsics.h"
 #include "unit_manager.h"
+#include "fortran_string.h"   // before write.h: write_list needs f2c_string<>
 #include "write.h"
 #include "common_manager.h"
-#include "fortran_string.h"
 #include "stop.h"

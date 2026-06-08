@@ -1,13 +1,12 @@
-      subroutine sub
-      integer vals
-      common /com/ vals(2)
-      vals(1) = vals(2) + 1
+      program prog
+      common /com/ n(2)
+      write(6, *) n(1), n(2)
+      call sub(5)
+      write(6, *) n(2), n(1)
       end
 
-      program prog
-      integer vals
-      common /com/ vals(2)
-      vals(2) = 4
-      call sub
-      write(6, *) vals(1)
+      subroutine sub(num)
+      common /com/ n(2)
+      n(1) = num + 1
+      n(2) = num + 3
       end

@@ -1,17 +1,20 @@
+      subroutine sub(i, j)
+      if (i .lt. 2) then
+        if (j .lt. 2) then
+          write(6, '(a)') 'A'
+          goto 10
+        endif
+        write(6, '(a)') 'B'
+  10    continue
+      else
+        write(6, '(a)') 'C'
+      endif
+      end
+
       program prog
-      write(6, *) 'start'
-      goto 20
-   10 i = 3
-      write(6, *) 'stmt 10'
-      goto 30
-   20 continue
-      write(6, *) 'stmt 20'
-      i = 2
-   30 write(6, *) 'stmt 30', i
-      if (i .eq. 2) goto 10
-      do 40 j=1,2
-        if (j .eq. 2) goto 40
-        write(6, *) 'loop j is', j
-   40 continue
-      write(6, *) 'end'
+      do i=1,2
+        do j = 1,2
+          call sub(i, j)
+        enddo
+      enddo
       end

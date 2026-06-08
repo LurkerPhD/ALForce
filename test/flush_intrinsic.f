@@ -1,7 +1,4 @@
       program prog
-      external flush
+      write(6, '(a)') 'OK'
       call flush(2*5-4)
-      end
-      subroutine flush(i)
-      write(6, *) i
       end

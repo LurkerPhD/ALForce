@@ -1,17 +1,10 @@
-      subroutine sub1(num)
-      write(6, *) 'sub1'
-      if (num .eq. 1) then
-        call sub2(num)
-      endif
-      end
-
-      subroutine sub2(num)
-      write(6, *) 'sub2'
-      call sub1(num+1)
-      end
-
       program prog
-      write(6, *) 'start'
-      call sub1(1)
-      write(6, *) 'done'
+      parameter(num=2)
+      dimension nums1(num)
+      dimension nums2(num)
+      nums1(1) = 12
+      nums1(2) = 34
+      nums2(1) = 56
+      nums2(2) = 78
+      write(6, '(4i3)') nums1(1), nums1(2), nums2(1), nums2(2)
       end

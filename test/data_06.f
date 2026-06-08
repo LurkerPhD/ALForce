@@ -1,12 +1,14 @@
       subroutine sub
-      data num /7/
-      write(6, *) num, num2
+      common /com/ num
+      data num /5/
+      write(6, *) num
       num = num + 1
-      num2 = num2 + 1
       end
 
       program prog
+      common /com/ num
+      data num /6/
+      write(6, *) num
       call sub
-      call sub
-      call sub
+      write(6, *) num
       end

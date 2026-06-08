@@ -1,5 +1,13 @@
-      program prog
-      num = 102
-      write(6, 10) num, num+1, num+2, num+3, num+4, num+5
-   10 format(2(i4,x2i5/2h_^))
+      character s*5
+      s = 'Abc'
+      write(*, '(2a)') s, 'P'
+      write(*, '(2a)') s(1:4), 'Q'
+      write(*, '(2a)') s(1:3), 'R'
+      write(*, '(2a)') s(1:2), 'S'
+      write(*, '(2a)') s(1:len_trim(s)), 'T'
+      write(*, '(2a)') s(1:len_trim(s(1:4))), 'U'
+      write(*, '(2a)') s(1:len_trim(s(1:3))), 'V'
+      write(*, '(2a)') s(1:len_trim(s(1:2))), 'W'
+      s = ' '
+      write(*, '(2a)') s(1:len_trim(s)), 'X'
       end

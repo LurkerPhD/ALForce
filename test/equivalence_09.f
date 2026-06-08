@@ -1,11 +1,10 @@
       program prog
-      dimension nums(2)
-      equivalence (nums(1), n1), (nums(2), n2)
-      n1 = 12
-      n2 = 34
-      write(6, *) nums
-      nums(1) = 56
-      nums(2) = 78
-      write(6, *) n1
-      write(6, *) n2
+      common /scr/ nc
+      save ns
+      equivalence (nc, nce), (ns, nse), (nl, nle)
+      nc = 56
+      ns = 34
+      nl = 12
+      write(6, *) nc, ns, nl
+      write(6, *) nse, nle, nce
       end

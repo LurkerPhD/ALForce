@@ -1,11 +1,12 @@
-      program prog
-      common nums(2)
-      call sub
-      write(6, *) nums
+      subroutine sub1(num)
+      num = 12
       end
 
-      subroutine sub
-      common // nums(2)
-      nums(1) = 1856
-      nums(2) = 7893
+      subroutine sub2(num)
+      call sub1(num)
+      end
+
+      program prog
+      call sub2(num)
+      write(6, '(i2)') num
       end

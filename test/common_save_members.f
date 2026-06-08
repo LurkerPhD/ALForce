@@ -1,39 +1,32 @@
-      subroutine sub1init
-      common /cmn1/ num1, num2
-      num1 = 12
-      num2 = 34
-      end
-
-      subroutine sub2init
-      common /cmn2/ num2(2), num3
-      num2(1) = 56
-      num2(2) = 78
-      num3 = 90
-      end
-
-      subroutine sub1show
-      common /cmn1/ num1, num2
-      write(6, *) num1, num2
-      end
-
-      subroutine sub2show
-      common /cmn2/ num2(2), num3
-      j = 0
-   10 continue
-      if (j .eq. 1) goto 20
-      j = j + 1
-      do i=1,2
-        write(6, *) j, i, num2, num3
-      enddo
-      do i=3,4
-        write(6, *) j, i, num2, num3
-      enddo
-   20 continue
-      end
-
       program prog
-      call sub1init
-      call sub2init
-      call sub1show
-      call sub2show
+      save
+      integer si
+      character*5 sc
+      integer sai(2)
+      character*3 sas(2)
+      integer ci
+      character*8 cc
+      integer cai(2)
+      character*4 cas(2)
+      common /globals/ ci, cc, cai, cas
+      si = 12
+      ci = 34
+      sc = 'WeRtY'
+      cc = 'uIoPqWeR'
+      do i=1,2
+        sai(i) = i + 37
+        cai(i) = i + 41
+      enddo
+      sas(1) = 'xYz'
+      sas(2) = 'EfG'
+      cas(1) = 'uvWx'
+      cas(2) = 'PqrS'
+      write(6, *) si
+      write(6, *) sc
+      write(6, *) sai
+      write(6, *) sas
+      write(6, *) ci
+      write(6, *) cc
+      write(6, *) cai
+      write(6, *) cas
       end

@@ -1,8 +1,8 @@
       program prog
-      do i=-1,1
-        do j=-1,1
-          write(6, *) i, j, sign(i, j)
-        enddo
+      do i=1,2
+        if (i .eq. 2) then
+          stop
+        endif
+        write(6, '(a,i2)') 'iteration', i
       enddo
-      write(6, *) dsign(-1.d0, 1.d0)
       end

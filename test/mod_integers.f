@@ -1,7 +1,3 @@
-      program main
-      call sub_main()
-      end
-
-      subroutine sub_main
-      write(6, '(a)') 'sub_main'
+      program prog
+      write(6,*) mod(13, 5)
       end

@@ -1,7 +1,4 @@
       program prog
-      i = 1
-      write(6, '(4i2)') i, (i,i=2,3), i
-      write(6, '(2i2)') (i,i=5,6)
-      write(6, '(i2)') i
-      write(6, '(4i2)') (i,i=0,1), (j,j=3,4)
+      write(6, '(4i3)') ((i*10+j,i=1,2),j=3,4)
+      write(6, '(4i4)') (((i*100+j*10+k,i=1,2),j=3,4),k=5,6)
       end

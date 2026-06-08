@@ -1,30 +1,19 @@
       program prog
-      external exch_imp
-      call sub(exch_imp)
+      external ext_impl
+      call sub(ext_impl)
       end
 
-      subroutine sub(exch)
-      external exch
-      dimension nc(2)
-      dimension nm(2)
-      do i=1,2
-        nc(i) = 13*i
-      enddo
-      call sub2(nc, nm, exch)
-      write(6, *) nm
+      subroutine sub(ext)
+      external ext
+      call sub2(ext)
+      call ext(3)
       end
 
-      subroutine sub2(nc, nm, exch)
-      dimension nc(2)
-      dimension nm(2)
-      call exch(nc, nm)
+      subroutine sub2(ext)
+      external ext
+      call ext(4)
       end
 
-      subroutine exch_imp(nc, nm)
-      dimension nc(2)
-      dimension nm(2)
-      write(6, *) nc
-      do i=1,2
-        nm(i) = nc(i) + 19
-      enddo
+      subroutine ext_impl(num)
+      write(6, *) num
       end

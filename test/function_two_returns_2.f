@@ -4,7 +4,6 @@
         return
       endif
       fun = -i
-      return
       end
 
       program prog

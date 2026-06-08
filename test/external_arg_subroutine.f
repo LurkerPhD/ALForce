@@ -1,18 +1,18 @@
-      subroutine show1(i)
-      write(6, *) 10+i
+      subroutine sub1(num)
+      write(6, *) num
+      return
       end
 
-      subroutine show2(i)
-      write(6, *) 20+i
-      end
-
-      subroutine show(which, i)
-      external which
-      call which(i)
+      subroutine sub2(subr)
+      implicit none
+      external subr
+      call subr(2)
+      return
       end
 
       program prog
-      external show1, show2
-      call show(show1, 3)
-      call show(show2, 4)
+      implicit none
+      external sub1
+      call sub1(1)
+      call sub2(sub1)
       end

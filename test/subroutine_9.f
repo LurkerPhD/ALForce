@@ -1,13 +1,12 @@
-      subroutine sub(sz, nums)
+      subroutine sub(n2, nums)
       save
-      integer sz
-      dimension nums(sz)
-      do i=1,sz
-        write(6, *) nums(i)
-      enddo
+      parameter(n1=2)
+      integer nums(n1, n2)
+      write(6, *) nums
+      return
       end
 
       program prog
-      dimension nums(2)
-      call sub(2, nums)
+      dimension nums(2, 3)
+      call sub(3, nums)
       end

@@ -1,26 +1,46 @@
       program prog
-      call exercise_file_fmt
-      call exercise_internal_star
-      end
-
-      subroutine exercise_file_fmt
-      open(10, file='fable_tmp_acb2b385', status='unknown')
-      write(10, '(a)') 'U'
-      close(10)
-      open(10, file='fable_tmp_acb2b385')
-      read(10, '(i1)', err=10) num
-      write(6, '(a)') 'FAILURE exercise_file_fmt'
-      goto 20
-   10 write(6, '(a)') 'success exercise_file_fmt'
-   20 continue
-      end
-
-      subroutine exercise_internal_star
-      character str*5
-      str = '20. *'
-      read(str, *, err=10) val1, val2
-      write(6, '(a)') 'FAILURE exercise_internal_star'
-      goto 20
-   10 write(6, '(a)') 'success exercise_internal_star'
-   20 continue
+      double precision val
+      character buf*9
+      buf = '1234'
+      read(buf, fmt='(bnf3.0)') val
+      write(6, *) val
+      read(buf, fmt='(bnf3.1)') val
+      write(6, *) val
+      read(buf, fmt='(bnf3.2)') val
+      write(6, *) val
+      buf = '.234'
+      read(buf, fmt='(bnf3.2)') val
+      write(6, *) val
+      buf = '1.34'
+      read(buf, fmt='(bnf3.2)') val
+      write(6, *) val
+      buf = '12.4'
+      read(buf, fmt='(bnf3.2)') val
+      write(6, *) val
+      buf = '1 34'
+      read(buf, fmt='(bnf3.0)') val
+      write(6, *) val
+      read(buf, fmt='(bzf3.0)') val
+      write(6, *) val
+      buf = '1234'
+      read(buf, fmt='(1pbnf3.0)') val
+      write(6, *) val
+      read(buf, fmt='(2pbnf3.0)') val
+      write(6, *) val
+      read(buf, fmt='(-1pbnf3.0)') val
+      write(6, *) val
+      read(buf, fmt='(-2pbnf3.0)') val
+      write(6, *) val
+      buf = '1e34'
+      read(buf, fmt='(1pbnf3.0)') val
+      write(6, *) val
+      buf = '3 5 e 1 2'
+      read(buf, fmt='(bnf9.0)') val
+      write(6, *) val
+      read(buf, fmt='(bzf9.0)') val
+      write(6, *) val
+      read(buf, fmt='(bnf9.1)') val
+      write(6, *) val
+      read(buf, fmt='(bzf9.1)') val
+      write(6, *) val
       end

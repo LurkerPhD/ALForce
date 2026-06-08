@@ -1,4 +1,4 @@
       program prog
-      save
+      save num
       write(6, *) num
       end

@@ -1,6 +1,8 @@
-      program prog
-      real abc(2)
-      abc(1) = 10
-      abc(2) = 20
-      write(6, *) abc(1), abc(2)
+      block data globals
+      common /com/ i
+      data i /4/
+      end
+      external globals
+      common /com/ i
+      write(6, *) i
       end

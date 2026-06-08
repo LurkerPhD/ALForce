@@ -1,5 +1,5 @@
       program prog
-      dimension nums(2,3)
-      data ((nums(i,j),j=1,3),i=1,2) /1,2,3,4,5,6/
-      write(6, '(i1)') nums
+      character s2*2
+      data num, s2 /12, 'Xy'/
+      write(6, '(i2, x, a)') num, s2
       end

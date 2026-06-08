@@ -1,32 +1,44 @@
       program prog
-      complex c1, c2, c3
-      double complex cd1, cd2
+      complex*8 cnum_8
+      complex*16 cnum_16
+      complex*32 cnum_32
+    !   complex cnum_default
+    !   double complex cnum_double1
+    !   doublecomplex cnum_double2
 
-c     Complex literal and assignment
-      c1 = (1.0, 2.0)
-      c2 = (3.0, 4.0)
+      ! ===================================
+      ! 8字节长度comple（4字节实部+4字节虚部）
+      cnum_8=cmplx(1,2)
+      write(6, *) cnum_8
+      cnum_8=cmplx(3,4)
+      write(6, *) cnum_8
 
-c     Complex arithmetic
-      c3 = c1 + c2
-      write(6, '(2f6.1)') c3
+      cnum_8=dcmplx(1,2)
+      write(6, *) cnum_8
+      cnum_8=dcmplx(3,4)
+      write(6, *) cnum_8
+      ! ===================================
+      ! 16字节长度comple（8字节实部+8字节虚部）
+      cnum_16=cmplx(1,2)
+      write(6, *) cnum_16
+      cnum_16=cmplx(3,4)
+      write(6, *) cnum_16
 
-      c3 = c1 * c2
-      write(6, '(2f6.1)') c3
+      cnum_16=dcmplx(1,2)
+      write(6, *) cnum_16
+      cnum_16=dcmplx(3,4)
+      write(6, *) cnum_16
+      ! ===================================
+      ! 32字节长度comple（16字节实部+16字节虚部）
+      cnum_32=cmplx(1,2)
+      write(6, *) cnum_32
+      cnum_32=cmplx(3,4)
+      write(6, *) cnum_32
 
-c     Complex intrinsics
-      write(6, '(f6.2)') abs(c1)
-      write(6, '(2f6.1)') conjg(c1)
+      cnum_32=dcmplx(1,2)
+      write(6, *) cnum_32
+      cnum_32=dcmplx(3,4)
+      write(6, *) cnum_32
+      ! ===================================
 
-c     REAL and AIMAG
-      write(6, '(f6.1)') real(c1)
-      write(6, '(f6.1)') aimag(c1)
-
-c     CMPLX constructor
-      c3 = cmplx(5.0, 6.0)
-      write(6, '(2f6.1)') c3
-
-c     Double precision complex
-      cd1 = (1.0d0, 2.0d0)
-      cd2 = (3.0d0, 4.0d0)
-      write(6, '(2f8.4)') cd1 + cd2
       end

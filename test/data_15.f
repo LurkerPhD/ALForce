@@ -1,5 +1,6 @@
       program prog
-      data val /+.1/
-      data num /-2/
-      write(6, *) val, num
+      character*3 strings(2)
+      data (strings(ix),ix=1,2) / 2*'xyz' /
+      write(6, *) strings(1)
+      write(6, *) strings(2)
       end

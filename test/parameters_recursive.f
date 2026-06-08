@@ -1,10 +1,9 @@
       program prog
-      complex zero, one_two, three_four
-      parameter(zero=(0.0e+0,0.0e+0))
-      parameter(three=3)
-      parameter(four=three+1)
-      parameter(one_two=(1.0e+0,2.0e+0), three_four=(three,four))
-      write(6, *) zero
-      write(6, *) one_two
-      write(6, *) three_four
+      parameter(num1=2)
+      parameter(num2=num1+3)
+      dimension nums(num2)
+      do i=1,num2
+        nums(i) = i*12
+      enddo
+      write(6, '(i2)') nums
       end

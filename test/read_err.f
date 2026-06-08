@@ -1,53 +1,26 @@
-
-      logical function f(txt)
-      character*(*) txt
-      double precision value
-      character*(1) buf
-
-      open(10, file='fable_tmp_sio8miey', status='old')
-
-      read(10, '(d1.0)', err=100, end=200) value
-      write(*,*) 'value from file = ', value
-
-      rewind(10)
-
-      read(10, *, err=100, end=200) value
-      write(*,*) 'value from file = ', value
-
-      close(10)
-
-      read(txt, *, err=100, end=200) value
-      write(*,*) 'value from txt = ', value
-
-      write(buf, '(a1,$)') '7'
-      read(buf, '(d6.3)', err=100, end=200) value
-      write(*,*) 'value from buf = ', value
-
-      f = .true.
-      return
-
- 100  continue
-      print *, 'ERROR: err'
-      f = .false.
-      return
-
- 200  continue
-      print *, 'ERROR: end'
-      f = .false.
-      return
-
+      program prog
+      call exercise_file_fmt
+      call exercise_internal_star
       end
 
-      program read_err_end
-      logical f, ff
-      character*(1) zero
-
-      open(10, file='fable_tmp_sio8miey', status='unknown')
-      write(10, '(a1,$)') '0'
+      subroutine exercise_file_fmt
+      open(10, file='fable_tmp_acb2b385', status='unknown')
+      write(10, '(a)') 'U'
       close(10)
+      open(10, file='fable_tmp_acb2b385')
+      read(10, '(i1)', err=10) num
+      write(6, '(a)') 'FAILURE exercise_file_fmt'
+      goto 20
+   10 write(6, '(a)') 'success exercise_file_fmt'
+   20 continue
+      end
 
-      zero = '0'
-      ff = f(zero)
-      if(ff) write(*,*) 'OK'
-
+      subroutine exercise_internal_star
+      character str*5
+      str = '20. *'
+      read(str, *, err=10) val1, val2
+      write(6, '(a)') 'FAILURE exercise_internal_star'
+      goto 20
+   10 write(6, '(a)') 'success exercise_internal_star'
+   20 continue
       end

@@ -1,15 +1,19 @@
       program prog
-      do j=1,2
-        do i=1,2
-          if (j .eq. 1) then
-            goto (10, 20) i
-          else
-            goto (10, 20), i
-          endif
-10        write(6, *) 'statement 10', j
-          goto 30
-20        write(6, *) 'statement 20', j
-30        continue
-        enddo
-      enddo
+      assign 15 to i
+      i = 20
+      assign 10 to i
+      write(*,*) 'the value of i is', i
+      goto i (10, 15, 20)
+      goto i, (10, 15, 20)
+      goto 20
+      j = 1
+      goto (10, 20) j
+      goto (10, 20), j
+      goto i
+10    continue
+      write(*,*) 'jumped into label 10.'
+15    continue
+      write(*,*) 'jumped into label 15.'
+20    continue
+      write(*,*) 'jumped into label 20.'
       end

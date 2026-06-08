@@ -1,16 +1,20 @@
-      program prog
-      integer base_size
-      parameter(base_size=3)
-      dimension nums(base_size * 2)
-      call sub(nums)
-      write(6, *) nums
+      integer function ifuni
+      save num, num2
+      num = 1
+      num2 = -40
+      ifuni = num + num2
+      return
+      entry ifunc
+      num = num + num
+      num2 = num2 + 20
+      ifunc = num + num2
       end
 
-      subroutine sub(nums)
-      integer base_size
-      parameter(base_size=3)
-      dimension nums(base_size * 2)
-      do i=1,base_size*2
-        nums(i) = 61 + i * 7
-      enddo
+      program prog
+      write(6, *) ifuni()
+      write(6, *) ifunc()
+      write(6, *) ifunc()
+      write(6, *) ifuni()
+      write(6, *) ifunc()
+      write(6, *) ifunc()
       end

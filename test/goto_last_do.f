@@ -1,11 +1,17 @@
+      subroutine sub(num)
+      if (num .eq. 1) then
+        num = 2
+        goto 10
+      endif
+      num = 3
+   10 continue
+      do i=1,num
+        write(6, '(i2)') i
+      enddo
+      end
+
       program prog
-      assign 10 to i
-      goto i (10, 20)
-      goto i, (10, 20)
-      goto (10, 20) i
-      goto (10, 20), i
-10    write(6, '(a)') 'label 10'
-      goto 30
-20    write(6, '(a)') 'label 20'
-30    continue
+      num = 1
+      call sub(num)
+      call sub(num)
       end

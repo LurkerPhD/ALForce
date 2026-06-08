@@ -1,21 +1,47 @@
-      program prog
-c     Statement function: f(x) = x*x + 1
-      f(x) = x*x + 1.0
-c     Statement function with multiple args
-      g(a, b) = a*a + b*b
-c     Statement function using another statement function
-      h(x) = f(x) + g(x, x+1.0)
+        subroutine foo2
+            IMPLICIT INTEGER (A-Z)
+            IS1(NUM) = NUM/1000
+            IS2(NUM,I1) = (NUM - I1*1000) / 100
+            IS3(NUM,I1,I2) = (NUM - I1*1000 - I2*100) / 10
+            IS4(NUM,I1,I2,I3) = NUM - I1*1000 - I2*100 - I3*10
 
-      write(6, '(f5.1)') f(2.0)
-      write(6, '(f5.1)') g(3.0, 4.0)
-      write(6, '(f5.1)') h(1.0)
+            TEMP = 12345
+            I = IS1(TEMP)
+            J = IS2(TEMP,I)
+            K = IS3(TEMP,I,J)
+            L = IS4(TEMP,I,J,K)
 
-c     Statement function with INTEGER args
-      isum(i, j) = i + j
-      write(6, '(i3)') isum(10, 20)
+            print*, I, J, K, L
+        end
 
-c     Statement function with type conversion
-      dbl(x) = dble(x) * 2.0d0
-      write(6, '(f5.1)') dbl(3.0)
+        subroutine foo1
+            implicit none
+            REAL RADIUS, VOLUME , R, PI, SPHERE
+            PARAMETER ( PI=3.14159 ) 
+            SPHERE ( R ) = 4.0 * PI * (R**3) / 3.0 
+            RADIUS = 3.2
+            VOLUME = SPHERE( RADIUS ) 
 
-      end
+            print*, RADIUS, VOLUME
+        end
+        
+        subroutine foo3
+            IMPLICIT NONE
+            DOUBLE PRECISION ZERO       , ONE       , TEN
+            PARAMETER      ( ZERO = 0.D0, ONE = 1.D0, TEN = 10.D0 )
+            DOUBLE PRECISION DA1,DB1
+            DOUBLE PRECISION DHYPT
+            DHYPT(DA1,DB1) = MAX(DA1,DB1) *
+     *       SQRT( ONE + (MIN(DA1,DB1)/MAX(DA1,DB1))**2 )
+
+            write(*,'(10f10.4)') DHYPT( 123,996 )
+        end 
+        
+        program statement_function_example
+
+
+            call foo1
+            call foo2
+            call foo3
+     
+        end program statement_function_example

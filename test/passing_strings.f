@@ -1,18 +1,22 @@
-      subroutine sub(nums1, nums2)
-      dimension nums1(0:1)
-      dimension nums2(2:4, -1:2)
-      nums1(0) = 23
-      nums1(1) = 45
-      nums2(4,-1) = 67
-      do i=2,4
-        do j=0,2
-          nums2(i,j) = i*10+j
-        enddo
-      enddo
+      subroutine sub1(str)
+      character str*(*)
+      write(6, '(i1)') len(str)
+      write(6, '(a)') str
+      end
+
+      subroutine sub2(small)
+      character small*(*)
+      character big*2
+      big = small
+      write(6, '(3a)') '[', big, ']'
       end
 
       program prog
-      dimension nums(12)
-      call sub(nums, nums)
-      write(6, '(6i3)') (nums(i), i=1,12)
+      character str2*2
+      character str3*3
+      str2 = 'Pq'
+      str3 = 'rSt'
+      call sub1(str2)
+      call sub1(str3)
+      call sub2('a')
       end

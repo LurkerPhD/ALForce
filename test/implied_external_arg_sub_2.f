@@ -1,9 +1,11 @@
       subroutine sub1(sub)
-      call sub
+      implicit integer(s)
+      external sub
+      call sub(1)
       end
 
-      subroutine sub2
-      write(6, *) 'sub2'
+      subroutine sub2(num)
+      write(6, *) num
       end
 
       program prog

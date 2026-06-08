@@ -1,16 +1,27 @@
-      subroutine sub(str)
+      subroutine sub1(cstr, str)
+      character cstr*(*), str*(*)
+      write(6, '(3a)') '!', str, '@'
+      str = cstr
+      write(6, '(3a)') '#', str, '$'
+      str = cstr(2:3)
+      write(6, '(3a)') '%', str, '^'
+      str = cstr(3:3)
+      write(6, '(3a)') '&', str, '*'
+      str(2:2) = cstr(1:1)
+      write(6, '(3a)') '(', str, ')'
+      str(1:1) = cstr(2:4)
+      write(6, '(3a)') '-', str, '+'
+      str(1:2) = cstr(3:4)
+      end
+
+      subroutine sub2(str)
       character str*(*)
-      if (str(1:1) .eq. ' ') then
-        write(6, '(a)') 'str starts with a blank'
-      else
-        write(6, '(a)') 'str does not start with a blank'
-      endif
+      str = 'xy'
+      call sub1('aBcD', str)
+      write(6, '(3a)') '{', str, '}'
       end
 
       program prog
       character str2*2
-      str2 = ' '
-      call sub(str2)
-      str2 = 'x'
-      call sub(str2)
+      call sub2(str2)
       end

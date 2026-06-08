@@ -1,10 +1,13 @@
-      function fun(num)
-      integer fun
-      fun = num + 3
+      function ifun
+      ifun = 34
+      end
+
+      function jfun()
+      jfun = 56
+      write(6, *) jfun + 12
       end
 
       program prog
-      integer fun
-      num = fun(4)
-      write(6, *) num
+      write(6, *) ifun()
+      write(6, *) jfun()
       end

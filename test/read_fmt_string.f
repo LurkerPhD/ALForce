@@ -1,4 +1,6 @@
       program prog
-      read(5, '(i2,i3/i4,i5)') n1, n2, n3, n4
-      write(6, *) n1, n2, n3, n4
+      character buf*2
+   10 read(5, '(a)') buf
+      write(6, '(3a)') '[', buf, ']'
+      if (buf .ne. 'st') goto 10
       end

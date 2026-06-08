@@ -1,12 +1,10 @@
       program prog
-      common /com/ n(2)
-      write(6, *) n(1), n(2)
-      call sub(5)
-      write(6, *) n(2), n(1)
-      end
-
-      subroutine sub(num)
-      common /com/ n(2)
-      n(1) = num + 1
-      n(2) = num + 3
+      common /scr/ nums(4), numx
+      dimension numse(4)
+      equivalence(nums, numse)
+      do i=1,4
+        numse(i) = 10 + i
+      enddo
+      write(6, *) nums(2), nums(1), nums(4), numx
+      write(6, *) numse
       end

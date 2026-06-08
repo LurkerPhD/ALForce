@@ -1,14 +1,17 @@
-      subroutine sub(num_max)
-      if (num_max .gt. 41) then
-        num = 41
-      else
-        num = num_max
+      subroutine sub1(num)
+      write(6, *) 'sub1'
+      if (num .eq. 1) then
+        call sub2(num)
       endif
-      write(6, '(i2)') num
+      end
+
+      subroutine sub2(num)
+      write(6, *) 'sub2'
+      call sub1(num+1)
       end
 
       program prog
-      do i=39,42
-        call sub(i)
-      enddo
+      write(6, *) 'start'
+      call sub1(1)
+      write(6, *) 'done'
       end

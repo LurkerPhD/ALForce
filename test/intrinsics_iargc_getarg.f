@@ -1,17 +1,45 @@
+      subroutine sub1(n, buf)
+      character buf*(*)(*)
+      n = iargc()
+      do i=1,n
+        call getarg(i, buf(i))
+      enddo
+      end
+
+      subroutine sub2(n, buf)
+      implicit none
+      integer n
+      character buf*(*)(*)
+      integer i, j
+      n = iargc()
+      j = 1
+      do i=n,1,-1
+        call getarg(i, buf(j))
+        j = j + 1
+      enddo
+      end
+
+      subroutine sub3(n, buf)
+      implicit none
+      integer n
+      character buf*(*)(*)
+      integer i
+      integer iargc
+      n = iargc()
+      do i=2,n
+        call getarg(i, buf(i-1))
+      enddo
+      if (iargc() .ne. 0) then
+        call getarg(1, buf(n))
+      endif
+      end
+
       program prog
-      character*9 d
-      character*8 t
-      character*70 e
-      character*8 c
-      call date(d)
-      write(6, '(a)') d
-      call time(t)
-      write(6, '(a)') t
-      call getenv(' PATH ', e)
-      write(6, '(a)') e
-      call cpu_time(tm)
-      write(6, '(f6.2)') tm
-      c = 'echo YkD'
-      i = system(c)
-      write(6, *) i
+      character*4 buf(10)
+      call sub1(n, buf)
+      write(6, '(a)') 'A', (buf(i), i=1,n)
+      call sub2(n, buf)
+      write(6, '(a)') 'B', (buf(i), i=1,n)
+      call sub3(n, buf)
+      write(6, '(a)') 'C', (buf(i), i=1,n)
       end

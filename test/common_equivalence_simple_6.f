@@ -1,32 +1,35 @@
       program prog
-      common /all/ n1(2), n2(2,3)
-      dimension m1(8)
-      equivalence (m1, n1)
-      dimension m1a(2)
-      equivalence (m1a, n1(1))
-      dimension m1b(2)
-      equivalence (m1b(1), n1)
-      dimension m1c(2)
-      equivalence (m1c(1), n1(1))
-      dimension m2(6)
-      equivalence (m2, n2)
-      dimension m2a(6)
-      equivalence (m2a, n2(1,1))
-      dimension m2b(6)
-      equivalence (m2b(1), n2)
-      dimension m2c(6)
-      equivalence (m2c(1), n2(1,1))
-      do i=1,8
-        m1(i) = i+19
+      character*3 s3(2)
+      character*8 s8
+      common /com/ s3, s8
+      character*6 s6
+      equivalence(s3, s6)
+      character*2 s2(3)
+      equivalence(s3, s2)
+      character*4 s4(2)
+      equivalence(s8, s4)
+      character*8 s8e
+      equivalence(s8, s8e)
+      character*1 s1(5)
+      equivalence(s1, s3(2))
+      s3(1) = 'AbC'
+      s3(2) = 'dEf'
+      write(6, '(a)') s6
+      s6 = 'PqrStu'
+      do i=1,3
+        write(6, '(a)') s2(i)
       enddo
-      write(6, *) n1
-      write(6, *) n2
-      write(6, *) m1
-      write(6, *) m1a
-      write(6, *) m1b
-      write(6, *) m1c
-      write(6, *) m2
-      write(6, *) m2a
-      write(6, *) m2b
-      write(6, *) m2c
+      s2(1) = 'gH'
+      s2(2) = 'Ij'
+      s2(3) = 'kL'
+      do i=1,2
+        write(6, '(a)') s3(i)
+      enddo
+      s8e = 'AbcdefgH'
+      do i=1,2
+        write(6, '(a)') s4(i)
+      enddo
+      do i=1,5
+        write(6, '(a)') s1(i)
+      enddo
       end

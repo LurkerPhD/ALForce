@@ -1,60 +1,47 @@
-
-      logical function f(txt)
-      character*(*) txt
-      double precision value
+      program prog
       character*(3) buf33
-      character*(1) buf
-      integer*4 ios
+      character*(2) buf4(2)
+      integer*4 k, l, m(2)
+      integer ios, i
+      character*(2) buf
 
-      open(10, file='fable_tmp_sa1oosh4', status='old')
+      write(buf, '(a2)') "12"
 
-      read(10, '(d1.0)', err=100, end=200, iostat=ios) value
-      write(*,*) 'value from file = ', value, 'ios =', ios
+      read(buf, fmt='(a3)', iostat=ios, end=10, err=20) buf33
+      write(*,*) ios .lt. 0, ios .eq. 0, ios .gt. 0, '"', buf33, '"'
 
-      rewind(10)
+      read(buf, fmt='(a3)', iostat=ios, end=101, err=20)
+     @ (buf4(i), i=1,2)
+      write(*,*) 'ERROR: 1'
+      stop
+ 101  write(*,*) ios .lt. 0, ios .eq. 0, ios .gt. 0
 
-      read(10, *, err=100, end=200, iostat=ios) value
-      write(*,*) 'value from file = ', value, 'ios =', ios
+      read(buf, fmt='(i3)', iostat=ios, end=102, err=20) k, l
+      write(*,*) 'ERROR: 2'
+      stop
+ 102  write(*,*) ios .lt. 0, ios .eq. 0, ios .gt. 0
 
-      close(10)
+      read(buf, fmt='(i3)', end=103, err=20, iostat=ios)
+     @ (m(i), i=1,2)
+      write(*,*) 'ERROR: 3'
+      stop
+ 103  write(*,*) ios .lt. 0, ios .eq. 0, ios .gt. 0
 
-      read(txt, *, err=100, end=200, iostat=ios) value
-      write(*,*) 'value from txt = ', value, 'ios =', ios
+      write(buf, '(a2)') "0x"
 
-      write(buf, '(a1,$)') '7'
+      read(buf, fmt='(i2)', iostat=ios, end=10, err=204) k
+      write(*,*) 'ERROR: 4'
+      stop
+ 204  write(*,*) ios .lt. 0, ios .eq. 0, ios .gt. 0
 
-      read(buf, '(d6.3)', err=100, end=200, iostat=ios) value
-      write(*,*) 'value from buf = ', value, 'ios =', ios
+      write(*,*) 'OK'
+      goto 30
 
-      read(buf, '(a3)', err=100, end=200, iostat=ios) buf33
-      write(*,*) 'buf33 from buf = ', '"',buf33,'"', ' ios =', ios
+ 10   write(*,*) 'ERROR: in end='
+      goto 30
 
+ 20   write(*,*) 'ERROR: in err='
+      goto 30
 
-      f = .true.
-      return
-
- 100  continue
-      print *, 'ERROR: err'
-      f = .false.
-      return
-
- 200  continue
-      print *, 'ERROR: end'
-      f = .false.
-      return
-
-      end
-
-      program read_err_end
-      logical f, ff
-      character*(1) zero
-
-      open(10, file='fable_tmp_sa1oosh4', status='unknown')
-      write(10, '(a1,$)') '0'
-      close(10)
-
-      zero = '0'
-      ff = f(zero)
-      if(ff) write(*,*) 'OK'
-
+ 30   continue
       end

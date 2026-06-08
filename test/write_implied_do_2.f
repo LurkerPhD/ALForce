@@ -1,18 +1,7 @@
       program prog
-      integer nums(2)
-      nums(1) = 13
-      nums(2) = -24
-      write(6, '(2i4)') (nums(i), i=1,2)
-      write(6, '(3i4)') (nums(i), (nums(j), j=1,2), i=1,2)
-      write(6, '(5i4)') (
-     &  nums(i),
-     &    (nums(j), j=1,2),
-     &    (nums(j), j=1,2),
-     &      i=1,2)
-      write(6, '(7i4)') (
-     &  nums(i), (
-     &    nums(j), (
-     &      nums(k), k=1,2),
-     &        j=1,2),
-     &          i=1,2)
+      i = 1
+      write(6, '(4i2)') i, (i,i=2,3), i
+      write(6, '(2i2)') (i,i=5,6)
+      write(6, '(i2)') i
+      write(6, '(4i2)') (i,i=0,1), (j,j=3,4)
       end

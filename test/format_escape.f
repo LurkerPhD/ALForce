@@ -1,4 +1,4 @@
       program prog
-      write(6, '(a)') 'OK'
-      call flush(2*5-4)
+      write(6, 10)
+   10 format('Text with "quote" \ and \ backslashes.')
       end

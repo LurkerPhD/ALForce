@@ -1,5 +1,5 @@
       subroutine sub1(num)
-      num = 12
+      num =231
       end
 
       subroutine sub2(num)
@@ -8,5 +8,5 @@
 
       program prog
       call sub2(num)
-      write(6, '(i2)') num
+      write(6, '(i2)') num*2
       end

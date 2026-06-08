@@ -18,12 +18,17 @@
 
       subroutine sub2show
       common /cmn2/ num2(2), num3
+      j = 0
+   10 continue
+      if (j .eq. 1) goto 20
+      j = j + 1
       do i=1,2
-        write(6, *) i, num2, num3
+        write(6, *) j, i, num2, num3
       enddo
       do i=3,4
-        write(6, *) i, num2, num3
+        write(6, *) j, i, num2, num3
       enddo
+   20 continue
       end
 
       program prog

@@ -1,27 +1,20 @@
+      subroutine sub(nums_arg)
+      parameter(isz=2)
+      dimension nums_arg(isz)
+      dimension nums_cmn(isz)
+      common /scr/ nums_cmn
+      write(6, *) nums_arg
+      do i=1,2
+        nums_cmn(i) = nums_cmn(i) + i * 19
+      enddo
+      write(6, *) nums_cmn
+      end
+
       program prog
-      character sa*2, sb*3
-      logical la, lb
-      lb = .not. la
-      write(6, *) la .and. lb
-      write(6, *) la .or. lb
-      b = 1
-      write(6, *) a + b
-      write(6, *) a - b
-      write(6, *) a * b
-      write(6, *) a / b
-      sa = 'x'
-      sb = 'abc'
-      write(6, *) sa // sb
-      write(6, *) a .eq. b
-      write(6, *) a .ne. b
-      write(6, *) a .lt. b
-      write(6, *) a .le. b
-      write(6, *) a .gt. b
-      write(6, *) a .ge. b
-      write(6, *) a == b
-      write(6, *) a /= b
-      write(6, *) a < b
-      write(6, *) a <= b
-      write(6, *) a > b
-      write(6, *) a >= b
+      dimension nums(2)
+      do i=1,2
+        nums(i) = 17*i
+      enddo
+      call sub(nums)
+      call sub(nums)
       end

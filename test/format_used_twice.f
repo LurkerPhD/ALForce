@@ -1,7 +1,7 @@
       program prog
-      write(6, 1)
-1     format('abc' 'def')
-      write(6, 2)
-2     format('pqr'
-     & 'xyz')
+   10 format(i2)
+   20 format(i3)
+      write(6, 10) 12
+      write(6, 20) 345
+      write(6, 10) 67
       end

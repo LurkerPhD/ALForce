@@ -1,8 +1,7 @@
-      block data globals
+      block data
       common /com/ i
-      data i /4/
+      data i /3/
       end
-      external globals
       common /com/ i
       write(6, *) i
       end

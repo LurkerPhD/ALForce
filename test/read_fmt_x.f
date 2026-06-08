@@ -1,6 +1,6 @@
       program prog
-      character buf*2
-   10 read(5, '(a)') buf
-      write(6, '(3a)') '[', buf, ']'
-      if (buf .ne. 'st') goto 10
+      character buf2*2, buf3*3
+   10 read(5, '(a2,3x,a3)') buf2, buf3
+      write(6, '(5a)') '[', buf2, '][', buf3, ']'
+      if (buf2 .ne. ' ') goto 10
       end

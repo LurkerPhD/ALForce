@@ -1,10 +1,13 @@
       program prog
-      common /scr/ nums(2), numx
-      dimension numse(4)
-      equivalence(nums, numse)
-      do i=1,4
-        numse(i) = 10 + i
+      common /scr/ nc(2)
+      dimension nl(3)
+      equivalence (nc(2), nl(1))
+      do i=1,2
+        nc(i) = 20+i
       enddo
-      write(6, *) nums(2), nums(1), nums(4), numx
-      write(6, *) numse
+      do i=1,3
+        nl(i) = 30+i
+      enddo
+      write(6, *) nc
+      write(6, *) nl
       end

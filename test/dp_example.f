@@ -1,3 +1,9 @@
-      program prog
-      write(6, *) 1.2d2, 3.4e2, 5.6d2
+      program dp_example
+      integer array_size
+      parameter(array_size=10)
+      dimension array(array_size)
+      write(6, *) 'I can store up to', array_size, 'numbers'
+      do i=1,array_size
+        array(i) = i
+      enddo
       end

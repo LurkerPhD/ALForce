@@ -1,5 +1,12 @@
+      subroutine sub1(sub)
+      call sub
+      end
+
+      subroutine sub2
+      write(6, *) 'sub2'
+      end
+
       program prog
-      implicit double precision(a-h, o-z)
-      write(6, *) f
-      write(6, *) q
+      external sub2
+      call sub1(sub2)
       end

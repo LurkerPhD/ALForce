@@ -1,5 +1,4 @@
       program prog
-      write(6, *) 'now reading one line...'
-      read *
-      write(6, *) 'done'
+      read(5, *) num
+      write(6, *) num+1
       end

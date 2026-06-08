@@ -1,18 +1,12 @@
-      integer function ifuni(init)
-      save num
-      num = init
-      ifuni = num
-      return
-      entry ifunc(incr)
-      num = num + incr
-      ifunc = num
+      subroutine subi
+      write(6, *) 'subi'
+      entry subc
+      write(6, *) 'subc'
       end
 
       program prog
-      write(6, *) ifuni(3)
-      write(6, *) ifunc(2)
-      write(6, *) ifunc(7)
-      write(6, *) ifuni(-8)
-      write(6, *) ifunc(4)
-      write(6, *) ifunc(-3)
+      call subi
+      call subc
+      call subi
+      call subc
       end

@@ -1,9 +1,19 @@
       program prog
-      common /tab/ na, nb(2), nc(0:1), nd(-1:2, 3)
-      dimension nums(17)
-      equivalence (na, nums)
-      do i=1,17
-        nums(i) = 83 + i
-      enddo
-      write(6, *) na, nb, nc, nd
+      common /first/ n1, n2(2)
+      dimension nums(3)
+      equivalence(nums, n1)
+      equivalence(m2, n2)
+      n1 = 25
+      n2(1) = 93
+      n2(2) = 37
+      write(6, *) nums
+      call sub
+      write(6, *) nums
+      write(6, *) m2
+      end
+
+      subroutine sub
+      common /second/ n2
+      n2 = 54
+      write(6, *) n2
       end

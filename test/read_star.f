@@ -1,6 +1,9 @@
       program prog
       dimension nums(2)
-      nums(1) = 10
-      nums(2) = 20
-      write(6, '(2i3)') nums
+      read(5, *) num
+      write(6, *) num+1
+      read(5, *) val
+      write(6, *) val+1
+      read(5, *) nums
+      write(6, *) nums
       end

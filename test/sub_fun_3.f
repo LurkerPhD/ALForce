@@ -6,8 +6,7 @@
       end
 
       program prog
-      x = 5.0
-      y = fun(x)
-      write(6, '(f5.1)') y
+      external fun
       call sub(fun)
+      y = fun(x)
       end

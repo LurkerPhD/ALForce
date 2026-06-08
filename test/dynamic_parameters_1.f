@@ -1,9 +1,18 @@
-      program dp_example
-      integer array_size
-      parameter(array_size=10)
-      dimension array(array_size)
-      write(6, *) 'I can store up to', array_size, 'numbers'
-      do i=1,array_size
-        array(i) = i
+      program prog
+      integer root_size
+      parameter(root_size=3)
+      parameter(nums_size=2*root_size)
+      dimension nums(nums_size)
+      call sub(nums)
+      write(6, *) nums
+      end
+
+      subroutine sub(nums)
+      integer root_size
+      parameter(root_size=3)
+      parameter(nums_size=2*root_size)
+      dimension nums(nums_size)
+      do i=1,nums_size
+        nums(i) = 13+i
       enddo
       end

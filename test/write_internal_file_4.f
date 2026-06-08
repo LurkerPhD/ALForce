@@ -1,7 +1,9 @@
       program prog
-      character buf*6
-      num = -2
-      buf = 'AbCdEf'
-      write(buf(2:4), '(i3)') num
-      write(6, '(''num = ('',a,'')'')') buf
+      character buf*48
+      buf = 'abcdefghijklmnopqrstuvwx'
+      write(6, '(3a)') '[', buf, ']'
+      write(buf, *) 123
+      write(6, '(3a)') '[', buf, ']'
+      write(buf, *) 1000000, 2000000
+      write(6, '(3a)') '[', buf, ']'
       end

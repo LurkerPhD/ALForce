@@ -1,23 +1,36 @@
-      subroutine sub1(i)
-      i = 3
-      write(6, *) 'sub1', i
-      i = 7
+      subroutine sub1(num)
+      num = 9
       return
       end
 
-      subroutine sub2(i, j)
-      j = 4
-      write(6, *) 'sub2', i, j
-      i = 8
-      j = 5
+      subroutine sub2(nums, nums_size)
+      integer nums(*)
+      do i=1,nums_size
+        nums(i) = i * 10
+      enddo
+      return
+      end
+
+      subroutine sub3(nums, nums_size)
+      dimension nums(*)
+      do i=1,nums_size
+        nums(i) = i * 20
+      enddo
       return
       end
 
       program prog
-      write(6, *) 'first line in prog.'
-      call sub1(i)
-      write(6, *) 'prog', i
-      call sub2(i, j)
-      write(6, *) 'prog', i, j
-      write(6, *) 'last line in prog.'
+      integer nums(2)
+      call sub1(num)
+      write(6, *) 'num after sub1:', num
+      n = 1
+      call sub2(num, n)
+      write(6, *) 'num after sub2', num
+      call sub1(nums)
+      write(6, *) 'nums after sub1:', nums(1), nums(2)
+      n = 2
+      call sub2(nums, n)
+      write(6, *) 'nums after sub2:', nums(1), nums(2)
+      call sub3(nums, n)
+      write(6, *) 'nums after sub3:', nums(1), nums(2)
       end

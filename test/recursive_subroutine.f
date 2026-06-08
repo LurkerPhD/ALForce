@@ -1,8 +1,10 @@
-      program prog
-      real a(2)
-      real sum_a
-      a(1) = 3.0
-      a(2) = 4.0
-      sum_a = a(1) + a(2)
-      write(6, '(f5.1)') sum_a
+      program test
+      call sub(3)
+      end
+
+      recursive subroutine sub(i)
+      write(6,*) i
+      if (i .ne. 0) then
+        call sub(i-1)
+      endif
       end

@@ -1,14 +1,13 @@
       program prog
-      do ix=1,3
-        if (ix .eq. 1) then
-          write(6, *) 'ix is one.'
-        else
-          ix_sum = ix_sum + ix
-        endif
-        write(6, *) ix_sum
-      enddo
-      do ix=2,3
-        ix_sum_sq = ix * ix + ix_sum_sq
-      enddo
-      write(6, *) ix_sum_sq
+      parameter(n_data=10)
+      REAL data(n_data)
+      if (n_data .le. 100) then
+        write(6, *) 'branch 1.'
+      else
+        d_max = 0
+        DO i=1,n_data
+          d = data(i)
+          if (d_max .lt. d) d_max = d
+        enddo
+      endif
       end

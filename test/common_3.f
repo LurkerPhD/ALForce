@@ -1,14 +1,14 @@
       subroutine sub
-      common /com/ num, val
-      write(6, *) num
-      write(6, *) val
-      return
+      integer vals
+      common /com/ vals(2)
+      vals(1) = vals(2) + 1
       end
 
       program prog
-      common /com/ num
-      common /com/ val
-      num = 3
-      val = 9
+      integer vals  ! pointer(vals_ptr, vals(2))
+C     pointer(vals_ptr, vals(2))
+      common /com/ vals(2)
+      vals(2) = 4
       call sub
+      write(6, *) vals(1)
       end

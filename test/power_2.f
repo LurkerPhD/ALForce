@@ -1,20 +1,8 @@
       program prog
-      parameter(val=1.2**3.4)
-      write(6, '(f5.3)') val
-      x = 1.2 + 3.4**5.6 / 7.8
-      write(6, '(f5.1)') x
-      x = (1.2 + 3.4)**5.6 / 7.8
-      write(6, '(f5.1)') x
-      x = (1.2 + 3.4)**(5.6 / 7.8)
-      write(6, '(f5.3)') x
-      x = -1.3**2
-      write(6, '(f5.2)') x
-      x = (-1.3)**2
-      write(6, '(f4.2)') x
-      x = (-1.4)**1
-      write(6, '(f5.2)') x
-      x = (-1.5)**3
-      write(6, '(f5.2)') x
-      x = (-1.6)**4
-      write(6, '(f4.2)') x
+      dimension vals(4)
+      vals(1) = 1.2
+      vals(2) = vals(1)**2
+      vals(3) = 2**vals(2)
+      vals(4) = vals(2)**vals(3)
+      write(6, '(4f5.2)') (vals(i), i=1,4)
       end

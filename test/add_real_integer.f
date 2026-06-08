@@ -1,7 +1,5 @@
       program prog
-      double precision a, c
-      a = 123
-      i = 321
+            a =111
+            i=322
       c=a+i
-      print*, c
       end

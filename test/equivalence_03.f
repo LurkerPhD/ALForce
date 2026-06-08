@@ -1,7 +1,7 @@
       program prog
       dimension nums1(6)
       dimension nums2(2,3)
-      equivalence(nums1, nums2)
+      equivalence(nums1(1), nums2(1,1))
       do i=1,6
         nums1(i) = 10+i
       enddo

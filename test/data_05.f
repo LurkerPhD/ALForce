@@ -1,6 +1,6 @@
       subroutine sub
-      save num
       data num /7/
+      num2=333
       write(6, *) num, num2
       num = num + 1
       num2 = num2 + 1

@@ -1,54 +1,99 @@
+      subroutine try_integers
+      open(unit=1, form='unformatted', status='unknown')
+      tmp1 = 12
+      tmp2 = 34
+      write(1) tmp1, tmp2
+      tmp1 = 56
+      write(1) tmp1
+      tmp1 = 78
+      tmp2 = 90
+      write(1) tmp1, tmp2
+      close(1)
+      open(unit=1, form='unformatted', status='old')
+      read(1) num1, num2
+      write(6, *) num1, num2
+      read(1) num1
+      write(6, *) num1
+      read(1) num1, num2
+      write(6, *) num1, num2
+      close(1)
+      open(unit=1, form='unformatted', status='old')
+      read(1) num1
+      write(6, *) num1
+      read(1) num1
+      write(6, *) num1
+      read(1) num1
+      write(6, *) num1
+      close(1)
+      end
+
+      subroutine try_strings
+      character str2*2, str3*3, str8*8
+      open(unit=1, form='unformatted', status='unknown')
+      write(1) 'Ab', 'cDe'
+      write(1) 'f', 'Ghi'
+      write(1) 'JkLmnop', 'qrstuvw'
+      close(1)
+      open(unit=1, form='unformatted', status='old')
+      read(1) str2, str3
+      write(6, *) '[', str2, '], [', str3, ']'
+      read(1) str2
+      write(6, *) '[', str2, ']'
+      read(1) str2, str3
+      write(6, *) '[', str2, '], [', str3, ']'
+      close(1)
+      open(unit=1, form='unformatted', status='old')
+      read(1) str2
+      write(6, *) '[', str2, ']'
+      read(1) str2
+      write(6, *) '[', str2, ']'
+      read(1) str2
+      write(6, *) '[', str2, ']'
+      close(1)
+      if (.false.) then
+        open(unit=1, form='unformatted', status='old')
+        read(1) str8
+C         ifort: input statement requires too much data
+C         gfortran: Short record on unformatted read
+        write(6, *) '[', str8, ']'
+        close(1)
+      endif
+      end
+
+      subroutine try_mixed_integers
+      integer*4 i4o, i4a, i4b
+      integer*8 i8o, i8a, i8b
+      open(unit=1, form='unformatted', status='unknown')
+      i4o = 4321
+      i8o = 1234
+      i8o = i8o * 2**16
+      i8o = i8o * 2**16
+      i8o = i8o + 5678
+      write(1) i4o, i4o+1111
+      close(1)
+      open(unit=1, form='unformatted', status='old')
+      read(1) i4a, i4b
+      write(6, *) i4a, i4b
+      close(1)
+      open(unit=1, form='unformatted', status='old')
+      read(1) i8a
+      write(6, *) i8a
+      close(1)
+      open(unit=1, form='unformatted', status='unknown')
+      write(1) i8o
+      close(1)
+      open(unit=1, form='unformatted', status='old')
+      read(1) i8a
+      write(6, *) i8a
+      close(1)
+      open(unit=1, form='unformatted', status='old')
+      read(1) i4a, i4b
+      write(6, *) i4a, i4b
+      close(1)
+      end
+
       program prog
-      parameter(n1=110, n2=120, n3=130)
-      dimension field1(n1, n2, n3)
-      dimension field2(n1, n2, n3)
-      dimension field3(n1, n2, n3)
-      common /fields/ field1, field2, field3
-      dimension max_indices(3)
-      jr = 0
-      call set_random(jr, field1, n1*n2*n3)
-      call set_random(jr, field2, n1*n2*n3)
-      call set_random(jr, field3, n1*n2*n3)
-      i = 0
-      j = 0
-      k = 0
-      do iter=1,300
-        i = mod(i + iter * 13, n1) + 1
-        j = mod(j + iter * 17, n2) + 1
-        k = mod(k + iter * 19, n3) + 1
-        field1(i,j,k) = field2(i,j,k) * -1.3
-        call find_max_sq(max_indices)
-      enddo
-      write(6, *) max_indices
-      end
-
-      subroutine set_random(jr, a, n)
-      dimension a(*)
-      do i=1,n
-        jr = mod(jr*1366+150889, 714025)
-        a(i) = (mod(jr, 20000) - 10000) / 10000.0
-      enddo
-      end
-
-      subroutine find_max_sq(max_indices)
-      dimension max_indices(3)
-      parameter(n1=110, n2=120, n3=130)
-      dimension field1(n1, n2, n3)
-      dimension field2(n1, n2, n3)
-      dimension field3(n1, n2, n3)
-      common /fields/ field1, field2, field3
-      max_f = 0
-      do k=1,n3
-        do j=1,n2
-          do i=1,n1
-            f = ((field1(i,j,k) - field2(i,j,k)) * field3(i,j,k))**2
-            if (max_f .lt. f) then
-              max_f = f
-              max_indices(1) = i
-              max_indices(2) = j
-              max_indices(3) = k
-            endif
-          enddo
-        enddo
-      enddo
+      call try_integers
+      call try_strings
+      call try_mixed_integers
       end

@@ -1,9 +1,7 @@
-      function fun(num)
-      character*1 fun
-      fun = 'x'
-      if (num .eq. 1) fun(1:1) = 'y'
-      end
-
       program prog
-      write(6, *) fun(1)
+      integer vals
+      dimension vals(2)
+      dimension abc(4)
+      write(6, *) vals(1)
+      write(6, *) abc(3)
       end

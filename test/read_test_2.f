@@ -1,14 +1,15 @@
-      program test
-      character*(3) buf33
-      character*(1) buf
-      integer*4 ios
-      write(buf, '(a1,$)') '7'
-      read(buf, '(a3)', err=100, end=200, iostat=ios) buf33
-      write(*,*) 'buf33 from buf = ', '"',buf33,'"', ' ios =', ios
-      goto 999
- 100  print *, 'ERROR: err'
-      goto 999
- 200  print *, 'ERROR: end'
-      goto 999
- 999  continue
+      program prog
+      integer*4 k, l
+      character*(2) buf
+
+      write(buf, '(a2)') "12"
+
+      read(buf, fmt='(i3,i4)', end=10) k, l
+      write(*,*) k, l
+      write(*,*) 'OK'
+      goto 20
+
+ 10   write(*,*) 'ERROR: in end'
+
+ 20   continue
       end

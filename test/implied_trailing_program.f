@@ -1,5 +1,6 @@
-c1
-      integer num
-      write(6, *) num
+      subroutine sub
+      write(6, *) 'write sub'
       end
-c2
+
+      call sub
+      end

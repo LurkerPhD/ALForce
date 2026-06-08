@@ -1,6 +1,6 @@
       program prog
-      dimension nums1(2)
-      dimension nums2(2)
-      data (nums1(i), i=1,2), (nums2(i), i=1,2) /1,2,3,4/
-      write(6, *) (nums1(i), i=1,2), (nums2(i), i=1,2)
+      dimension nums(4)
+      data (nums(i), i=1,4,2) /12,34/
+      data (nums(i), i=2,4,2) /56,78/
+      write(6, '(4i3)') nums
       end

@@ -18,7 +18,12 @@
 
       subroutine sub2show
       common /cmn2/ num2(2), num3
-      write(6, *) num2, num3
+      do i=1,2
+        write(6, *) i, num2, num3
+      enddo
+      do i=3,4
+        write(6, *) i, num2, num3
+      enddo
       end
 
       program prog

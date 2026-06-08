@@ -1,6 +1,5 @@
       program prog
-      parameter(one=1)
-      complex cnum
-      data cnum /(one,2)/
-      write(6, '(2f5.1)') cnum
+      dimension nums(2,3)
+      data ((nums(i,j),j=1,3),i=1,2) /1,2,3,4,5,6/
+      write(6, '(i1)') nums
       end

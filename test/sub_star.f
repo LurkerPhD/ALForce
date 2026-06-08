@@ -1,13 +1,36 @@
-      subroutine sub(nums, nums_size, nums_capacity)
-      dimension nums(nums_capacity)
-      do i=1,nums_size
-        write(6, '(i3)') nums(i)
-      enddo
+      subroutine sub1(num, *)
+      if (num .eq. 1) return 1
+      return
+      end
+
+      subroutine sub2(num, *, *)
+      if (num .eq. 1) return 2
+      if (num .eq. 2) return 1
+      return
       end
 
       program prog
-      dimension nums(3)
-      nums(1) = 12
-      nums(2) = 34
-      call sub(nums, 2, 3)
+      do num=1, 2
+        call sub1(num, *11)
+        write(6, *) 'normal'
+        goto 19
+11      write(6, *) 'return 11'
+19      continue
+      enddo
+      do num=1, 3
+        call sub2(num, *21, *22)
+        write(6, *) 'normal'
+        goto 29
+21      write(6, *) 'return 21'
+        goto 29
+22      write(6, *) 'return 22'
+29      continue
+      enddo
+      do num=1, 2
+        call sub1(num, *31)
+        write(6, *) 'normal2'
+        goto 39
+31      write(6, *) 'return 31'
+39      continue
+      enddo
       end

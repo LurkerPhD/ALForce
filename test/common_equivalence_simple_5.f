@@ -1,19 +1,32 @@
       program prog
-      common /first/ n1, n2(2)
-      dimension nums(3)
-      equivalence(nums, n1)
-      equivalence(m2, n2)
-      n1 = 25
-      n2(1) = 93
-      n2(2) = 37
-      write(6, *) nums
-      call sub
-      write(6, *) nums
-      write(6, *) m2
-      end
-
-      subroutine sub
-      common /second/ n2
-      n2 = 54
+      common /all/ n1(2), n2(2,3)
+      dimension m1(8)
+      equivalence (m1, n1)
+      dimension m1a(2)
+      equivalence (m1a, n1(1))
+      dimension m1b(2)
+      equivalence (m1b(1), n1)
+      dimension m1c(2)
+      equivalence (m1c(1), n1(1))
+      dimension m2(6)
+      equivalence (m2, n2)
+      dimension m2a(6)
+      equivalence (m2a, n2(1,1))
+      dimension m2b(6)
+      equivalence (m2b(1), n2)
+      dimension m2c(6)
+      equivalence (m2c(1), n2(1,1))
+      do i=1,8
+        m1(i) = i+19
+      enddo
+      write(6, *) n1
       write(6, *) n2
+      write(6, *) m1
+      write(6, *) m1a
+      write(6, *) m1b
+      write(6, *) m1c
+      write(6, *) m2
+      write(6, *) m2a
+      write(6, *) m2b
+      write(6, *) m2c
       end

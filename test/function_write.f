@@ -1,13 +1,12 @@
-      integer function fun(i)
-      if (i .lt. 3) then
-        fun = i*4
-        return
-      endif
-      fun = -i
+      integer function fun(num)
+      write(6, *) num
+      fun = num + 7
       end
 
       program prog
       integer fun
-      write(6, *) fun(2)
-      write(6, *) fun(3)
+      num = 0
+      do i=1,3
+        num = fun(num)
+      enddo
       end

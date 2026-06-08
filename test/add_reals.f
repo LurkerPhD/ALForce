@@ -1,6 +1,6 @@
       program prog
-      a = 111
-      i = 222
-      c=a+i
-      print*, c
+
+            a=23
+            b=33
+      c=a+b
       end

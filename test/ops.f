@@ -1,17 +1,29 @@
       program prog
-      open(10, file='fable_tmp_7895777d',
-     &  form='unformatted',
-     &  status='unknown')
-      write(10) -123
-      close(10)
-      open(10, file='fable_tmp_7895777d',
-     &  form='unformatted',
-     &  status='old')
-      read(10) num
-      close(10)
-      if (num .ne. -123) then
-        write(6, '(a)') 'FAILURE int', num
-      else
-        write(6, '(a)') 'OK'
-      endif
+      character sa*2, sb*3
+      logical la, lb
+      la = .false.
+      lb = .not. la
+      write(6, *) la .and. lb
+      write(6, *) la .or. lb
+      b = 1
+      a = 3
+      write(6, *) a + b
+      write(6, *) a - b
+      write(6, *) a * b
+      write(6, *) a / b
+      sa = 'x'
+      sb = 'abc'
+      write(6, *) sa // sb
+      write(6, *) a .eq. b
+      write(6, *) a .ne. b
+      write(6, *) a .lt. b
+      write(6, *) a .le. b
+      write(6, *) a .gt. b
+      write(6, *) a .ge. b
+      write(6, *) a == b
+      write(6, *) a /= b
+      write(6, *) a < b
+      write(6, *) a <= b
+      write(6, *) a > b
+      write(6, *) a >= b
       end

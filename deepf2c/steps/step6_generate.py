@@ -2,7 +2,7 @@
 """
 Step 6: GENERATE — C++ code generation.
 """
-import sys, os, shutil
+import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 import argparse
@@ -63,18 +63,6 @@ def main():
         with open(fpath, "w") as f:
             f.write(content)
         outputs.append({"file": fpath, "size": len(content)})
-
-    # Copy runtime headers to output/runtime/
-    runtime_src_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "runtime")
-    runtime_dst_dir = os.path.join(args.output_dir, "runtime")
-    if os.path.isdir(runtime_src_dir):
-        os.makedirs(runtime_dst_dir, exist_ok=True)
-        for fn in os.listdir(runtime_src_dir):
-            if fn.endswith(".h"):
-                src = os.path.join(runtime_src_dir, fn)
-                dst = os.path.join(runtime_dst_dir, fn)
-                shutil.copy2(src, dst)
-                outputs.append({"file": dst, "size": os.path.getsize(dst)})
 
     generate_result = {
         "step": "generate",

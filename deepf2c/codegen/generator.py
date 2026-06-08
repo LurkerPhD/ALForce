@@ -68,16 +68,16 @@ class CppGenerator:
                 "cpp_source": cpp_source, "header_source": header_source,
             })
 
-        # Generate shared files (common_blocks + copy runtime)
-        common_h = self._generate_common_blocks_h(analyze_result)
-        common_cpp = self._generate_common_blocks_cpp(analyze_result)
+        # Generate shared files (only when COMMON blocks exist)
+        cbs = analyze_result.get("common_blocks", [])
+        shared = {}
+        if cbs:
+            shared["common_blocks.h"] = self._generate_common_blocks_h(analyze_result)
+            shared["common_blocks.cpp"] = self._generate_common_blocks_cpp(analyze_result)
 
         return {
             "files": files_output,
-            "shared": {
-                "common_blocks.h": common_h,
-                "common_blocks.cpp": common_cpp,
-            }
+            "shared": shared,
         }
 
     def _collect_names(self, unit: dict, names: set):

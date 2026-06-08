@@ -49,6 +49,7 @@
 | **ABI 适配层** | `abi/` | 调用约定、命名修饰、平台适配 |
 | **代码生成层** | `codegen/generator.py` | C++ 源码、头文件、CMakeLists.txt |
 | **调度器** | `pipeline.py` | 串联 7 个步骤，增量处理 |
+| **测试框架** | `run.py` | 5 Phase Python/CMake 混合，skip 传播 |
 
 ## 3. 管线步骤
 
@@ -128,13 +129,13 @@ FORTRAN_TO_C_TYPE = {
 Fortran 的多项语义无法简单地映射到单行 C 代码，因此采用运行时辅助库方案：
 
 - **I/O 语义**：FORMAT 格式字符串、文件号管理、ERR/END 分支、隐含 DO 循环
-- **字符串语义**：定长空格填充、INDEX/LNBLNK/ICHAR 等内建函数、`(a)` 格式与 `char` 类型的特殊处理
+- **字符串语义**：定长空格填充、INDEX/LNBLNK/ICHAR 等内建函数
 - **数组语义**：列主序、切片、ALLOCATABLE、整体运算
 - **COMMON 块**：跨文件共享内存、BLOCK DATA 初始化
 
 - 转换后的 C++ 代码只包含一层薄调用，复杂逻辑在辅助函数中
 - 辅助库以头文件（`.h`）形式提供，编译时内联，零额外链接开销
-- S6 生成步骤自动将 `runtime/*.h` 拷贝到输出目录
+- C++ 编译时通过 `-I <项目>/deepf2c` 包含路径直接引用，**不在每次转换时拷贝**
 
 ### 7.2 运行时库组件
 
@@ -185,7 +186,7 @@ S6: GENERATE
   │  f2c_arr1d<f2c_logical> mask = a > 2.5f;  // 比较掩码
   │  a += b;                                    // 原地复合赋值
   │
-  └─ 运行时文件拷贝 (step6_generate.py)
+  └─ 运行时文件引用 (编译时 -I deepf2c/)
        ↓
      f2c_output/runtime/
      ├── common.h
@@ -198,13 +199,7 @@ S6: GENERATE
      ├── fortran_string.h
      └── stop.h
 ```
-
-## 8. 关键技术选型
-
-| 组件 | 选型 | 理由 |
-|------|------|------|
-| 解析方法 | 手写递归下降 | 完整控制，无需外部依赖 |
-| AST 表示 | Python dataclass | 类型安全、JSON 可序列化 |
+> 运行时头文件在 C++ 编译时通过 `-I deepf2c/` 包含路径直接引用，不再拷贝。
 | 代码生成 | 字符串模板 | 灵活、可调试 |
 | 中间格式 | JSON | 可读、可持久化、步骤间解耦 |
 | 测试 | gfortran + g++ 输出逐行对比 | 严格字符串级别验证 |

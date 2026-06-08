@@ -34,6 +34,7 @@ class CppGenerator:
         self.current_function: str = ""
         self._current_param_names: set = set()
         self._tmp_counter: int = 0
+        self._pending_merge_decls: dict = {}  # name→ctype for merged decl+assignment
 
     def generate(self, parse_result: dict, analyze_result: dict) -> dict:
         """Generate C++ source files from parsed and analyzed AST."""
@@ -206,6 +207,106 @@ class CppGenerator:
             for stmt in body:
                 self._emit_statement(stmt)
 
+    def _get_implicit_type(self, unit: dict, vname: str) -> str:
+        """Resolve the C++ type for a variable using IMPLICIT rules from the source.
+        Falls back to the Fortran default: I-N → f2c_integer, others → f2c_real.
+        """
+        body = unit.get("body", [])
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("var_type") == "IMPLICIT":
+                rules = stmt.get("implicit_rules", None)
+                if rules is None:
+                    continue
+                if not rules:
+                    # IMPLICIT NONE — should not reach here, but treat as REAL
+                    return "f2c_real"
+                first = vname[0].lower() if vname else ''
+                fort_type = rules.get(first, "")
+                return FORTRAN_TO_C_TYPE.get(fort_type, "f2c_real")
+        # Fortran default
+        first = vname[0].lower() if vname else ''
+        if first in 'ijklmn':
+            return "f2c_integer"
+        return "f2c_real"
+
+    def _collect_first_uses(self, body: list, declared: set) -> dict[str, tuple[bool, int]]:
+        """Scan body in order.  Returns {name: (needs_init, first_stmt_index)}.
+        needs_init=True means first use is a read (needs = {0} initialiser)."""
+        first: dict[str, tuple[bool, int]] = {}
+        seen: set[str] = set()
+        stmt_idx = [0]  # boxed counter
+
+        def _visit_read(n: str):
+            if n and n not in declared and n not in seen:
+                first[n] = (True, stmt_idx[0])
+                seen.add(n)
+
+        def _visit_write(n: str):
+            if n and n not in declared and n not in seen:
+                first[n] = (False, stmt_idx[0])
+                seen.add(n)
+
+        def _scan_expr(node):
+            if not isinstance(node, dict):
+                return
+            t = node.get("__type__", "")
+            if t == "Identifier":
+                _visit_read(node.get("name", ""))
+            elif t == "ArrayRef":
+                _visit_read(node.get("name", ""))
+                for idx in node.get("indices", []):
+                    _scan_expr(idx)
+            elif t == "SubstringRef":
+                _scan_expr(node.get("target"))
+            elif t == "BinaryOp":
+                _scan_expr(node.get("left"))
+                _scan_expr(node.get("right"))
+            elif t == "FunctionCall":
+                for a in node.get("args", []):
+                    _scan_expr(a)
+
+        def _scan_stmt(stmt):
+            if not isinstance(stmt, dict):
+                return
+            t = stmt.get("__type__", "")
+            if t == "Assignment":
+                tgt = stmt.get("target", {})
+                if isinstance(tgt, dict):
+                    _visit_write(tgt.get("name", ""))
+                _scan_expr(stmt.get("value"))
+            elif t in ("FunctionCall", "Call"):
+                for a in stmt.get("args", []):
+                    _scan_expr(a)
+            elif t == "IoStatement" or "io_type" in stmt:
+                for item in stmt.get("io_list", []):
+                    _scan_expr(item)
+                ios = stmt.get("iostat_var", "")
+                if ios:
+                    _visit_write(ios.lower())
+            elif t == "DoLoop":
+                _scan_expr(stmt.get("start"))
+                _scan_expr(stmt.get("end"))
+                _scan_expr(stmt.get("step"))
+                _scan_expr(stmt.get("while_condition"))
+                for s in stmt.get("body", []):
+                    _scan_stmt(s)
+            elif t == "IfBlock":
+                _scan_expr(stmt.get("condition"))
+                for s in stmt.get("then_body", []):
+                    _scan_stmt(s)
+                for eb in stmt.get("else_if_blocks", []):
+                    for s in eb.get("body", []):
+                        _scan_stmt(s)
+                for s in stmt.get("else_body", []):
+                    _scan_stmt(s)
+
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
+                _scan_stmt(stmt)
+                stmt_idx[0] += 1
+
+        return first
+
     def _emit_program(self, prog: dict):
         """Emit main() function with PROGRAM body."""
         name = prog.get("name", "main")
@@ -248,24 +349,47 @@ class CppGenerator:
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
                 self._collect_stmt_names(stmt, implicit, declared)
-        # Emit implicit and explicit declarations inside main()
-        has_locals = implicit or any(isinstance(s, dict) and s.get("__type__") == "Declaration" for s in body)
-        if has_locals:
-            self._emit("// Local variables")
-        for vname in sorted(implicit):
-            first = vname[0].lower() if vname else ''
-            if first in 'ijklmn':
-                self._emit(f"f2c_integer {vname} = {{0}};")
-            else:
-                self._emit(f"f2c_real {vname} = {{0}};")
+        # First-use locations: {name: (needs_init, stmt_index)}
+        first_use_locs = self._collect_first_uses(body, declared)
+        # Vars whose first use is an assignment → merge declaration with value
+        self._pending_merge_decls: dict[str, str] = {}
+        for vname, (needs_init, _idx) in first_use_locs.items():
+            if not needs_init:
+                self._pending_merge_decls[vname] = self._get_implicit_type(prog, vname)
+
+        # Emit explicit declarations (with DATA initializers merged in)
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                 self._emit_declaration(stmt, data_map=data_map)
 
-        # Emit body statements (non-declarations)
+        if implicit:
+            self._emit("// Local variables")
+            self._emit()  # blank line — inline declarations follow
+
+        # Emit body statements, injecting implicit declarations at first-use points
+        stmt_index = 0
         for stmt in body:
-            if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
-                self._emit_statement(stmt)
+            if isinstance(stmt, dict) and stmt.get("__type__") in ("Declaration", "DataStmt"):
+                continue
+            # Inject implicit declarations that first appear at this index
+            for vname in sorted(implicit):
+                if vname in first_use_locs:
+                    needs_init, idx = first_use_locs[vname]
+                    if idx == stmt_index and not needs_init:
+                        # merged into _emit_assignment — skip separate declaration
+                        del first_use_locs[vname]
+                    elif idx == stmt_index:
+                        ctype = self._get_implicit_type(prog, vname)
+                        self._emit(f"{ctype} {vname} = {{0}};")
+                        del first_use_locs[vname]
+            self._emit_statement(stmt)
+            stmt_index += 1
+
+        # Any remaining implicit vars (shouldn't normally happen) — emit at end
+        for vname in sorted(implicit):
+            if vname in first_use_locs:
+                ctype = self._get_implicit_type(prog, vname)
+                self._emit(f"{ctype} {vname} = {{0}};")
 
         self._emit("return 0;")
         self.indent_level -= 1
@@ -344,15 +468,14 @@ class CppGenerator:
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
                 self._collect_stmt_names(stmt, implicit, declared | param_names)
-        # Emit implicit local declarations
-        for vname in sorted(implicit):
-            if vname.lower() in param_names:
-                continue
-            first = vname[0].lower() if vname else ''
-            if first in 'ijklmn':
-                self._emit(f"f2c_integer {vname} = {{0}};")
-            else:
-                self._emit(f"f2c_real {vname} = {{0}};")
+        # First-use locations
+        first_use_locs = self._collect_first_uses(body, declared | param_names)
+        # Vars whose first use is an assignment → merge declaration with value
+        self._pending_merge_decls: dict[str, str] = {}
+        for vname, (needs_init, _idx) in first_use_locs.items():
+            if not needs_init and vname.lower() not in param_names:
+                self._pending_merge_decls[vname] = self._get_implicit_type(sub, vname)
+
         # Emit explicit declarations (with DATA initializers merged in)
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
@@ -361,10 +484,31 @@ class CppGenerator:
         self._emit("")
         self._current_param_names = param_names
 
-        # Statement body (skip Declaration and DataStmt)
+        # Body with inline implicit declarations
+        stmt_index = 0
         for stmt in body:
-            if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
-                self._emit_statement(stmt)
+            if isinstance(stmt, dict) and stmt.get("__type__") in ("Declaration", "DataStmt"):
+                continue
+            for vname in sorted(implicit):
+                if vname.lower() in param_names:
+                    continue
+                if vname in first_use_locs:
+                    needs_init, idx = first_use_locs[vname]
+                    if idx == stmt_index and not needs_init:
+                        del first_use_locs[vname]
+                    elif idx == stmt_index:
+                        ctype = self._get_implicit_type(sub, vname)
+                        self._emit(f"{ctype} {vname} = {{0}};")
+                        del first_use_locs[vname]
+            self._emit_statement(stmt)
+            stmt_index += 1
+
+        for vname in sorted(implicit):
+            if vname.lower() in param_names:
+                continue
+            if vname in first_use_locs:
+                ctype = self._get_implicit_type(sub, vname)
+                self._emit(f"{ctype} {vname} = {{0}};")
 
         self.indent_level -= 1
         self._emit("}")
@@ -486,6 +630,21 @@ class CppGenerator:
         value = stmt.get("value", {})
         tgt_str = self._expr_str(target)
         val_str = self._expr_str(value)
+        tgt_name = target.get("name", "") if isinstance(target, dict) else ""
+
+        # Merge first-use implicit declaration with assignment value
+        if tgt_name in self._pending_merge_decls:
+            ctype = self._pending_merge_decls.pop(tgt_name)
+            if (isinstance(value, dict) and value.get("lit_type") == "CHARACTER"
+                and isinstance(target, dict) and target.get("__type__") == "Identifier"
+                and not target.get("indices")):
+                raw = str(value.get("value", ""))
+                if raw.startswith("'") and raw.endswith("'") and len(raw) == 3:
+                    self._emit(f"{ctype} {tgt_name} = '{raw[1]}';")
+                    return
+            self._emit(f"{ctype} {tgt_name} = {val_str};")
+            return
+
         # Fix: if assigning a single-char string literal to a scalar, use 'X'
         if (isinstance(value, dict) and value.get("lit_type") == "CHARACTER"
             and isinstance(target, dict) and target.get("__type__") == "Identifier"
@@ -988,7 +1147,7 @@ class CppGenerator:
             elif lit_type == "LOGICAL":
                 return "true" if val else "false"
             elif lit_type == "REAL" or lit_type == "DOUBLE":
-                return f"{float(val)}"
+                return str(val)
             else:
                 return str(val)
         elif ntype == "ArrayRef":

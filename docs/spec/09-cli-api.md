@@ -98,57 +98,52 @@ f2c_output/
 └── f2c_report.json         # 转换报告
 ```
 
-## 6. CMake 构建集成
+## 6. 测试运行器 `run.py`
 
-### 6.1 生成的 CMakeLists.txt 结构
+### 6.1 架构
 
-```cmake
-cmake_minimum_required(VERSION 3.16)
-project(deepf2c_output LANGUAGES C CXX)
+`run.py` 采用 **5 阶段混合 Python/CMake** 架构：
 
-set(CMAKE_CXX_STANDARD 17)
+| Phase | 描述 | 执行方 |
+|-------|------|--------|
+| 1 | CMake configure | cmake |
+| 2 | Build Fortran (逐个 cmake --build) | cmake |
+| 3 | Convert Fortran → C++ | Python (run.py 直接调用 run_pipeline.py) |
+| 4 | Build C++ (逐个 cmake --build) | cmake |
+| 5 | Run & compare | Python |
 
-# 共享的 C++ 源文件
-set(COMMON_SRCS common_blocks.cpp)
+Convert 不再作为 cmake target，由 run.py 直接管理，支持顺序流式输出或并行 `ThreadPoolExecutor`。
 
-# 每个转换后的文件作为一个可执行目标
-add_executable(my_module_ main.cpp sub1.cpp ${COMMON_SRCS})
-target_include_directories(my_module_ PRIVATE ${CMAKE_SOURCE_DIR})
-target_link_libraries(my_module_ m)
+### 6.2 命令行参数
+
+```bash
+python run.py [names...] [-j N] [--filter PAT] [--run MODE] [--int8] [--real8] [--gfortran] [--clean]
 ```
 
-### 6.2 与父项目集成
+| 参数 | 说明 |
+|------|------|
+| `names` | 指定测试名（默认全部） |
+| `-j N` / `--jobs N` | 并行度（Phase 2/4 逐个 `cmake --build -jN`，Phase 3 `ThreadPoolExecutor`） |
+| `--filter PAT` | 按名称子串过滤 |
+| `--run both/fort/cpp` | both=对比模式, fort/cpp=只运行并打印输出 |
+| `--int8` / `--real8` | Fortran 编译参数 |
+| `--gfortran` | gfortran `_` 后缀模式 |
+| `--clean` | 运行前删除 `build_test/` |
 
-```cmake
-# 父项目的 CMakeLists.txt 中
-add_subdirectory(f2c_output)
+### 6.3 生成结构
 
-# 链接生成的代码
-target_link_libraries(my_app PRIVATE my_module_)
+```
+build_test/
+├── test_run.log           # 日志（带 [HH:MM:SS] 时间戳）
+├── fort_exe/              # Fortran 可执行文件
+├── cpp_exe/               # C++ 可执行文件
+├── gen/<name>/            # 转换产物
+└── work/<name>/           # 管线中间文件
 ```
 
-### 6.3 测试框架的 CMake
+### 6.4 输出格式
 
-`run.py` 为每个测试案例生成两个 CMake target：
-
-```cmake
-# test/add_reals.f →
-add_executable(f2c_add_reals_fortran "test/add_reals.f")
-
-# test/multi_common/ (多文件) →
-add_executable(f2c_multi_common_fortran
-    "test/multi_common/main.f"
-    "test/multi_common/set.f"
-    "test/multi_common/show.f")
-
-add_executable(f2c_multi_common_cpp
-    "${GEN_DIR}/main.cpp"
-    "${GEN_DIR}/set.cpp"
-    "${GEN_DIR}/show.cpp"
-    "${GEN_DIR}/common_blocks.cpp")
-target_include_directories(f2c_multi_common_cpp PRIVATE "${GEN_DIR}")
-target_link_libraries(f2c_multi_common_cpp m)
-```
+所有 phase 遵循统一格式：标题含案例数 → SKIP 行集中顶部 → 逐项 `[i/n]` 结果 → 小结（成功/失败/跳过 + total），总和始终等于总案例数。子进程输出仅写日志不刷屏。
 
 ## 7. 转换报告格式
 

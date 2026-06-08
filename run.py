@@ -257,17 +257,11 @@ def run_tests(tests: list[TestCase],
     skip_reasons: dict[str, str] = {}
 
     for t in skipped_convert:
-        r = TestResult(name=t.name, skip_reason="convert blacklist")
-        results.append(r)
         skip_reasons[t.name] = "convert blacklist"
-        print(f"  {r.icon} {cyan(t.name)} (convert skip)")
-        log_write(f"  SKIP {t.name} (convert)")
+        results.append(TestResult(name=t.name, skip_reason="convert blacklist"))
     for t in skipped_build:
-        r = TestResult(name=t.name, skip_reason="build blacklist")
-        results.append(r)
         skip_reasons[t.name] = "build blacklist"
-        print(f"  {r.icon} {cyan(t.name)} (build skip)")
-        log_write(f"  SKIP {t.name} (build)")
+        results.append(TestResult(name=t.name, skip_reason="build blacklist"))
 
     # ── Phase 2: Fortran build ─────────────────────────────────
     need_fortran = run_mode in ("both", "fort")

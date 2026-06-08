@@ -568,12 +568,66 @@ class FortranParser:
         decl = Declaration(var_type="PARAMETER")
         return decl
 
-    def parse_implicit(self) -> ASTNode:
-        """Parse IMPLICIT statement."""
+    def parse_implicit(self) -> Declaration:
+        """Parse IMPLICIT statement.  Returns a Declaration node with
+        implicit_rules populated: {first_letter: Fortran_type}.
+
+        Examples:
+            IMPLICIT NONE                    → implicit_rules = {}   (marker)
+            IMPLICIT DOUBLE PRECISION (A-Z)  → {'a':'DOUBLE PRECISION', ...}
+            IMPLICIT INTEGER (I-N), REAL (A-H, O-Z)
+        """
         self.advance()  # IMPLICIT
         if self.match(TokenKind.KEYWORD, "NONE"):
             self.advance()
-        return ASTNode(NodeType.DECLARATION)
+            # IMPLICIT NONE is a special marker — empty dict means "strict"
+            return Declaration(var_type="IMPLICIT", implicit_rules={})
+
+        rules: dict = {}
+        while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
+            # Parse type: INTEGER, REAL, DOUBLE PRECISION, etc.
+            type_tok = self.advance()
+            var_type = type_tok.value.upper()
+            if var_type == "DOUBLE":
+                if self.match(TokenKind.KEYWORD, "PRECISION"):
+                    self.advance()
+                    var_type = "DOUBLE PRECISION"
+                elif self.match(TokenKind.KEYWORD, "COMPLEX"):
+                    self.advance()
+                    var_type = "DOUBLE COMPLEX"
+
+            # Parse optional kind: *4, *8
+            kind = 0
+            if self.match(TokenKind.OPERATOR, "*"):
+                self.advance()
+                if self.peek().kind == TokenKind.INTEGER_LIT:
+                    kind = int(self.advance().value)
+
+            # Parse letter range(s) in parens: (A-Z) or (A-H, O-Z)
+            if self.match(TokenKind.DELIMITER, "("):
+                self.advance()
+                while not self.match(TokenKind.DELIMITER, ")"):
+                    if self.match(TokenKind.DELIMITER, ","):
+                        self.advance()
+                        continue
+                    tok = self.advance()
+                    letter1 = tok.value.lower()
+                    if self.match(TokenKind.OPERATOR, "-"):
+                        self.advance()
+                        letter2 = self.advance().value.lower()
+                    else:
+                        letter2 = letter1
+                    for c in range(ord(letter1), ord(letter2) + 1):
+                        rules[chr(c)] = var_type
+                if self.match(TokenKind.DELIMITER, ")"):
+                    self.advance()
+
+            # Next rule or end
+            if not self.match(TokenKind.DELIMITER, ","):
+                break
+            self.advance()  # consume ','
+
+        return Declaration(var_type="IMPLICIT", implicit_rules=rules)
 
     def parse_save(self) -> ASTNode:
         """Parse SAVE statement."""
@@ -646,7 +700,10 @@ class FortranParser:
                         if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
                                                  TokenKind.DOUBLE_LIT):
                             lit = self.parse_literal()
-                            lit.value = -lit.value
+                            if isinstance(lit.value, str):
+                                lit.value = "-" + lit.value
+                            else:
+                                lit.value = -lit.value
                             ds.values.append(lit)
                     else:
                         self.advance()  # skip unrecognized
@@ -1423,11 +1480,10 @@ class FortranParser:
             except ValueError:
                 return Literal(value=tok.value, lit_type=lit_type)
         elif lit_type in ("REAL", "DOUBLE"):
-            try:
-                clean = tok.value.replace("D", "E").replace("d", "E")
-                return Literal(value=float(clean), lit_type=lit_type)
-            except ValueError:
-                return Literal(value=tok.value, lit_type=lit_type)
+            # Keep original string — converting to Python float would truncate.
+            # Fortran D/d exponents → C++ E/e for compatibility.
+            clean = tok.value.replace("D", "E").replace("d", "e")
+            return Literal(value=clean, lit_type=lit_type)
         else:
             return Literal(value=tok.value, lit_type=lit_type)
 

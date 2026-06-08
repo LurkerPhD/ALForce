@@ -1,0 +1,67 @@
+// ═══════════════════════════════════════════════════════════════
+// deepf2c runtime — Implied-DO construct
+//
+// Simulates Fortran implied-DO: (expr, var=start, end [, step])
+// Allows generated C++ to mirror Fortran structure:
+//
+//   Fortran:  write(6, '(2i4)') (nums(i), i=1,2)
+//   C++:      f2c::write_fmt(6, "(2i4)", f2c::ido(1,2, [&](int i){ return nums[i-1]; }));
+//
+// Nested implied-DO support:
+//   Fortran:  ((i*10+j, i=1,2), j=3,4)
+//   C++:      f2c::ido(3,4, [&](int j){
+//               return f2c::ido(1,2, [&](int i){ return i*10+j; });
+//             })
+// ═══════════════════════════════════════════════════════════════
+#pragma once
+
+namespace f2c {
+
+// ── Trait to detect implied_do (must be before implied_do) ────
+
+template<typename T> struct is_implied_do : std::false_type {};
+
+// ── Implied-DO range ───────────────────────────────────────────
+// Wraps a callable that produces values for each iteration
+
+template<typename Func>
+struct implied_do {
+    int start, end, step;
+    Func func;
+
+    implied_do(int s, int e, int st, Func f)
+        : start(s), end(e), step(st), func(f) {}
+
+    // Recursively flatten and call visitor for each leaf value
+    template<typename Visitor>
+    void for_each(Visitor&& visit) const {
+        for (int _i = start; _i <= end; _i += step) {
+            auto val = func(_i);
+            using result_t = decltype(val);
+            if constexpr (is_implied_do<std::decay_t<result_t>>::value) {
+                val.for_each(std::forward<Visitor>(visit));
+            } else {
+                visit(val);
+            }
+        }
+    }
+};
+
+// ── Helper to deduce template args ─────────────────────────────
+
+template<typename Func>
+inline implied_do<Func> ido(int start, int end, Func func) {
+    return implied_do<Func>(start, end, 1, func);
+}
+
+template<typename Func>
+inline implied_do<Func> ido(int start, int end, int step, Func func) {
+    return implied_do<Func>(start, end, step, func);
+}
+
+// ── Specialize is_implied_do for implied_do<F> ──────────────────
+
+template<typename F> struct is_implied_do<implied_do<F>> : std::true_type {};
+template<typename T> inline constexpr bool is_implied_do_v = is_implied_do<T>::value;
+
+} // namespace f2c

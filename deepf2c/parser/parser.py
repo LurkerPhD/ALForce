@@ -172,8 +172,15 @@ class FortranParser:
             # Check for END
             if self.match(TokenKind.KEYWORD, "END"):
                 self.advance()
-                # Could be END PROGRAM, END SUBROUTINE, etc. - just break
+                # Skip END PROGRAM / END SUBROUTINE etc.
                 if self.peek().kind == TokenKind.KEYWORD:
+                    self.advance()
+                # Skip optional program name
+                if self.peek().kind == TokenKind.IDENTIFIER:
+                    self.advance()
+                self.skip_to_eol()
+                # After END, skip any stray identifier/whitespace at unit boundary
+                while self.peek().kind == TokenKind.IDENTIFIER:
                     self.advance()
                 break
 
@@ -395,10 +402,14 @@ class FortranParser:
         type_token = self.advance()
         var_type = type_token.value.upper()
 
-        # Handle DOUBLE PRECISION
-        if var_type == "DOUBLE" and self.match(TokenKind.KEYWORD, "PRECISION"):
-            self.advance()
-            var_type = "DOUBLE PRECISION"
+        # Handle DOUBLE PRECISION / DOUBLE COMPLEX
+        if var_type == "DOUBLE":
+            if self.match(TokenKind.KEYWORD, "PRECISION"):
+                self.advance()
+                var_type = "DOUBLE PRECISION"
+            elif self.match(TokenKind.KEYWORD, "COMPLEX"):
+                self.advance()
+                var_type = "DOUBLE COMPLEX"
 
         # Handle CHARACTER*n
         length = 0
@@ -428,20 +439,56 @@ class FortranParser:
 
         # Handle *kind: INTEGER*4, REAL*8, etc.
         kind = 0
-        if self.match(TokenKind.OPERATOR, "*"):
+        # Handle type(kind=N): REAL(kind=4), INTEGER(kind=8), etc.
+        if self.match(TokenKind.DELIMITER, "("):
+            self.advance()  # consume '('
+            if self.peek().value.upper() == "KIND":
+                self.advance()  # KIND
+                if self.match(TokenKind.OPERATOR, "="):
+                    self.advance()  # =
+                if self.peek().kind == TokenKind.INTEGER_LIT:
+                    kind = int(self.advance().value)
+            # Skip to ')'
+            while not self.match(TokenKind.DELIMITER, ")"):
+                if self.peek().kind in (TokenKind.EOF, TokenKind.EOL):
+                    break
+                self.advance()
+            if self.match(TokenKind.DELIMITER, ")"):
+                self.advance()
+        elif self.match(TokenKind.OPERATOR, "*"):
             self.advance()
             if self.peek().kind == TokenKind.INTEGER_LIT:
                 kind = int(self.advance().value)
 
         decl = Declaration(var_type=var_type, kind=kind, length=length)
 
+        # Handle F90 attributes before :: (skip for now)
+        while self.match(TokenKind.DELIMITER, ","):
+            self.advance()  # consume ','
+            # Skip attribute like intent(in), dimension(:), parameter, etc.
+            if self.peek().kind == TokenKind.IDENTIFIER or self.peek().kind == TokenKind.KEYWORD:
+                self.advance()  # skip attribute name
+                # Skip attribute args, e.g. intent(in), dimension(:)
+                if self.match(TokenKind.DELIMITER, "("):
+                    self.advance()
+                    depth = 1
+                    while depth > 0 and self.peek().kind not in (TokenKind.EOF, TokenKind.EOL):
+                        t = self.peek()
+                        if t.kind == TokenKind.DELIMITER and t.value == "(":
+                            depth += 1
+                        elif t.kind == TokenKind.DELIMITER and t.value == ")":
+                            depth -= 1
+                        self.advance()
+
+        # Handle :: syntax (F90)
+        # Colon is tokenized as DELIMITER, not OPERATOR
+        if self.match(TokenKind.DELIMITER, ":"):
+            self.advance()
+            if self.match(TokenKind.DELIMITER, ":"):
+                self.advance()  # second ':'
+
         # Parse variable list
         self._parse_variable_list(decl)
-
-        # Handle :: syntax (F90) - skip for now
-        if self.match(TokenKind.OPERATOR, ":"):
-            self.advance()
-            self.advance()  # second :
 
         return decl
 
@@ -710,11 +757,69 @@ class FortranParser:
 
             if self.match(TokenKind.KEYWORD, "THEN"):
                 self.advance()
-                # Block IF
+                # Block IF: IF (cond) THEN ... [ELSEIF ...] [ELSE ...] ENDIF
                 if_block = IfBlock(condition=condition)
-                self._parse_remaining_into_body(if_block.then_body)
-                # Check for ELSEIF / ELSE
-                # Simplified: parse remaining
+
+                # Parse THEN body (until ELSEIF, ELSE, or ENDIF)
+                while self.peek().kind != TokenKind.EOF:
+                    self.skip_eol()
+                    if self.peek().kind == TokenKind.EOF:
+                        break
+                    v = self.peek().value.upper() if hasattr(self.peek(), 'value') else ""
+                    if self.match(TokenKind.KEYWORD, "ELSE"):
+                        self.advance()
+                        # Parse ELSE body
+                        while self.peek().kind != TokenKind.EOF:
+                            self.skip_eol()
+                            if self.peek().kind == TokenKind.EOF:
+                                break
+                            if self.match(TokenKind.KEYWORD, "END"):
+                                break
+                            # Check for ELSEIF inside ELSE? Unusual but possible
+                            if self.match(TokenKind.KEYWORD, "ELSE"):
+                                break
+                            stmt = self.parse_statement()
+                            if stmt: if_block.else_body.append(stmt)
+                        break
+                    elif self.match(TokenKind.KEYWORD, "ELSEIF") or \
+                         (self.match(TokenKind.KEYWORD, "ELSE") and
+                          (self._peek_next_value() or "").upper() == "IF"):
+                        if self.match(TokenKind.KEYWORD, "ELSE"):
+                            self.advance()  # ELSE
+                            self.advance()  # IF
+                        else:
+                            self.advance()  # ELSEIF
+                        # Parse ELSEIF condition
+                        self.expect(TokenKind.DELIMITER, "(")
+                        econd = self.parse_expression()
+                        self.expect(TokenKind.DELIMITER, ")")
+                        self.expect(TokenKind.KEYWORD, "THEN")
+                        eblock = IfBlock(condition=econd)
+                        if_block.else_if_blocks.append(eblock)
+                        # Parse this ELSEIF's body
+                        while self.peek().kind != TokenKind.EOF:
+                            self.skip_eol()
+                            if self.peek().kind == TokenKind.EOF:
+                                break
+                            if self.match(TokenKind.KEYWORD, "ELSE"):
+                                break
+                            if self.match(TokenKind.KEYWORD, "ELSEIF"):
+                                break
+                            if self.match(TokenKind.KEYWORD, "END"):
+                                break
+                            stmt = self.parse_statement()
+                            if stmt: eblock.then_body.append(stmt)
+                        # Don't break here — continue to ELSE/ELSEIF/ENDIF
+                    elif self.match(TokenKind.KEYWORD, "END"):
+                        self.advance()
+                        if self.peek().value.upper() == "IF":
+                            self.advance()
+                        self.skip_to_eol()
+                        break
+                    else:
+                        stmt = self.parse_statement()
+                        if stmt: if_block.then_body.append(stmt)
+
                 return if_block
             else:
                 # Logical IF: IF (cond) stmt
@@ -933,13 +1038,32 @@ class FortranParser:
                 self.expect(TokenKind.DELIMITER, ")")
 
         elif kw in ("REWIND", "BACKSPACE", "ENDFILE"):
+            # REWIND unit or REWIND(unit) or REWIND(unit=expr)
             if self.peek().kind == TokenKind.INTEGER_LIT:
                 io.unit = int(self.advance().value)
+            elif self.peek().kind == TokenKind.IDENTIFIER and not self.match(TokenKind.DELIMITER, "("):
+                io.unit = self.advance().value
             elif self.match(TokenKind.DELIMITER, "("):
                 self.advance()
+                # First arg may be unit expression without 'unit='
+                if self.peek().kind == TokenKind.INTEGER_LIT:
+                    io.unit = int(self.advance().value)
+                elif self.peek().kind == TokenKind.IDENTIFIER:
+                    saved = self.pos
+                    name = self.advance().value
+                    if self.match(TokenKind.OPERATOR, "="):
+                        # it's a specifier like unit=
+                        self.advance()
+                        self._parse_io_specifier_value(io, name.upper())
+                    else:
+                        # it's a unit expression
+                        io.unit = int(name) if name.isdigit() else name
                 while not self.match(TokenKind.DELIMITER, ")"):
                     if self.peek().kind == TokenKind.INTEGER_LIT:
-                        io.unit = int(self.advance().value)
+                        if not hasattr(io, 'unit') or io.unit is None:
+                            io.unit = int(self.advance().value)
+                        else:
+                            self.advance()
                     elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                         spec = self.advance().value.upper()
                         if self.match(TokenKind.OPERATOR, "="):
@@ -985,53 +1109,90 @@ class FortranParser:
             if self.match(TokenKind.DELIMITER, ","):
                 self.advance()
                 continue
-            # Implied-DO: (expr-list, i=1,10) or (expr, i=1,10,2)
+            # Try implied-DO first: (expr-list, var=start, end [, step])
             if self.match(TokenKind.DELIMITER, "("):
-                self.advance()  # (
-                # Try to parse as implied-DO: collect comma-separated expressions,
-                # then check for var=start,end[,step]
-                exprs = [self.parse_expression()]
-                while self.match(TokenKind.DELIMITER, ","):
-                    self.advance()
-                    # Check if next is var=... pattern (implied-DO control)
-                    if (self.peek().kind == TokenKind.IDENTIFIER and
-                        self.pos + 1 < len(self.tokens) and
-                        self.tokens[self.pos + 1].kind == TokenKind.OPERATOR and
-                        self.tokens[self.pos + 1].value == "="):
-                        # Implied-DO control: var=start, end [, step]
-                        do_var = self.advance().value
-                        self.advance()  # =
-                        do_start = self.parse_expression()
-                        self.expect(TokenKind.DELIMITER, ",")
-                        do_end = self.parse_expression()
-                        do_step = None
-                        if self.match(TokenKind.DELIMITER, ","):
-                            self.advance()
-                            do_step = self.parse_expression()
-                        self.expect(TokenKind.DELIMITER, ")")
-                        items.append(ImpliedDo(
-                            body=exprs[0] if len(exprs)==1 else exprs,
-                            var=do_var,
-                            start=do_start,
-                            end=do_end,
-                            step=do_step
-                        ))
-                        break
-                    else:
-                        exprs.append(self.parse_expression())
-                else:
-                    # No implied-DO found, just expressions in parens
-                    self.expect(TokenKind.DELIMITER, ")")
-                    items.extend(exprs)
+                result = self._try_parse_implied_do()
+                if result is not None:
+                    items.append(result)
+                    continue
+                # Not implied-DO, treat as parenthesized expression
+                self.advance()  # consume '('
+                expr = self.parse_expression()
+                self.expect(TokenKind.DELIMITER, ")")
+                items.append(expr)
                 continue
             if self.peek().kind == TokenKind.IDENTIFIER:
                 name = self.advance().value
-                # Check for function call: name(args)
+                # Check for name(...) — could be function call or array/slice ref
                 if self.match(TokenKind.DELIMITER, "("):
                     self.advance()
-                    args = self._parse_expression_list()
-                    self.expect(TokenKind.DELIMITER, ")")
-                    items.append(FunctionCall(name=name, args=args))
+                    if self.match(TokenKind.DELIMITER, ")"):
+                        # Empty args: call with no args
+                        self.advance()
+                        items.append(FunctionCall(name=name, args=[]))
+                    else:
+                        # Parse the first argument
+                        arg_or_idx = self.parse_expression()
+                        # Check for ':' → array slice, not function call
+                        if self.match(TokenKind.DELIMITER, ":"):
+                            self.advance()  # consume ':'
+                            indices = [arg_or_idx] if arg_or_idx else [Literal(value=1, lit_type="INTEGER")]
+                            hi = self.parse_expression()
+                            if hi is not None:
+                                indices.append(hi)
+                            # Check for stride: a(lo:hi:step)
+                            if self.match(TokenKind.DELIMITER, ":"):
+                                self.advance()
+                                step = self.parse_expression()
+                                if step is not None:
+                                    indices.append(step)
+                            # Handle multi-dimensional slices: a(1:2, 3:4)
+                            while self.match(TokenKind.DELIMITER, ","):
+                                self.advance()
+                                if self.match(TokenKind.DELIMITER, ":"):
+                                    self.advance()
+                                    hi2 = self.parse_expression()
+                                    indices.append(hi2 if hi2 is not None else None)
+                                else:
+                                    indices.append(self.parse_expression())
+                            self.expect(TokenKind.DELIMITER, ")")
+                            items.append(ArrayRef(name=name, indices=indices))
+                        elif self.match(TokenKind.DELIMITER, ","):
+                            # Could be function call: f(a, b) or array slice: a(i, :)
+                            # Peek past the comma to check
+                            self.advance()  # consume ','
+                            # Check for ':' after comma → array slice
+                            if self.match(TokenKind.DELIMITER, ":"):
+                                self.advance()  # consume ':'
+                                indices = [arg_or_idx] if arg_or_idx else [Literal(value=1, lit_type="INTEGER")]
+                                indices.append(None)  # ':' means whole dimension
+                                hi = self.parse_expression()
+                                if hi is not None:
+                                    indices[-1] = hi  # replace None with actual bound
+                                # Check for more indices: (i, :, j)
+                                while self.match(TokenKind.DELIMITER, ","):
+                                    self.advance()
+                                    if self.match(TokenKind.DELIMITER, ":"):
+                                        self.advance()
+                                        hi2 = self.parse_expression()
+                                        indices.append(hi2 if hi2 is not None else None)
+                                    else:
+                                        indices.append(self.parse_expression())
+                                self.expect(TokenKind.DELIMITER, ")")
+                                items.append(ArrayRef(name=name, indices=indices))
+                            else:
+                                # Function call with multiple args: f(a, b, c)
+                                args = [arg_or_idx] if arg_or_idx else []
+                                args.append(self.parse_expression())
+                                while self.match(TokenKind.DELIMITER, ","):
+                                    self.advance()
+                                    args.append(self.parse_expression())
+                                self.expect(TokenKind.DELIMITER, ")")
+                                items.append(FunctionCall(name=name, args=args))
+                        else:
+                            # Single arg function call: name(expr)
+                            self.expect(TokenKind.DELIMITER, ")")
+                            items.append(FunctionCall(name=name, args=[arg_or_idx] if arg_or_idx else []))
                 else:
                     items.append(Identifier(name=name))
             elif self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
@@ -1049,6 +1210,75 @@ class FortranParser:
                 break
         return items
 
+    def _try_parse_implied_do(self) -> Optional[ImpliedDo]:
+        """Try to parse (expr-list, var=start, end [, step]) as implied-DO.
+        Assumes '(' already matched. Returns None if not an implied-DO."""
+        saved_pos = self.pos - 1  # position before '('
+        self.advance()  # consume '('
+
+        # Parse the I/O items inside (could be expressions or nested implied-DOs)
+        body_items = []
+        while True:
+            # Try nested implied-DO
+            if self.match(TokenKind.DELIMITER, "("):
+                inner = self._try_parse_implied_do()
+                if inner is not None:
+                    body_items.append(inner)
+                else:
+                    # Not implied-DO, restore and treat as paren expr
+                    self.pos = saved_pos
+                    return None
+            elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.INTEGER_LIT,
+                                       TokenKind.REAL_LIT, TokenKind.DOUBLE_LIT,
+                                       TokenKind.STRING_LIT):
+                body_items.append(self.parse_expression())
+            elif self.match(TokenKind.OPERATOR, "-"):
+                self.advance()
+                if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
+                                         TokenKind.DOUBLE_LIT):
+                    lit = self.parse_literal()
+                    lit.value = -lit.value
+                    body_items.append(lit)
+                else:
+                    self.pos = saved_pos
+                    return None
+            else:
+                # Unexpected token, not an implied-DO
+                self.pos = saved_pos
+                return None
+
+            # After each item, check for ',' or 'var=...' (implied-DO control)
+            if self.match(TokenKind.DELIMITER, ","):
+                self.advance()  # consume ','
+                # Check if next is 'var=...' — implied-DO control
+                if (self.peek().kind == TokenKind.IDENTIFIER and
+                    self.pos + 1 < len(self.tokens) and
+                    self.tokens[self.pos + 1].kind == TokenKind.OPERATOR and
+                    self.tokens[self.pos + 1].value == "="):
+                    do_var = self.advance().value
+                    self.advance()  # '='
+                    do_start = self.parse_expression()
+                    self.expect(TokenKind.DELIMITER, ",")
+                    do_end = self.parse_expression()
+                    do_step = None
+                    if self.match(TokenKind.DELIMITER, ","):
+                        self.advance()
+                        do_step = self.parse_expression()
+                    self.expect(TokenKind.DELIMITER, ")")
+                    body_expr = body_items[0] if len(body_items) == 1 else body_items
+                    return ImpliedDo(body=body_expr, var=do_var,
+                                     start=do_start, end=do_end, step=do_step)
+                # Continue parsing more body items
+                continue
+            elif self.match(TokenKind.DELIMITER, ")"):
+                # Just a parenthesized expression list, not implied-DO
+                self.advance()  # consume ')'
+                self.pos = saved_pos
+                return None
+            else:
+                self.pos = saved_pos
+                return None
+
     def parse_format(self) -> Format:
         """Parse FORMAT statement."""
         self.advance()  # FORMAT
@@ -1058,8 +1288,31 @@ class FortranParser:
     # ── Expressions ────────────────────────────────────────────
 
     def parse_expression(self) -> Optional[ASTNode]:
-        """Parse an expression (handles binary operators)."""
-        left = self.parse_primary()
+        """Parse an expression (handles unary, binary operators, parenthesized exprs)."""
+        tok = self.peek()
+        # Handle parenthesized expression
+        if tok.kind == TokenKind.DELIMITER and tok.value == "(":
+            self.advance()
+            left = self.parse_expression()
+            if left is None:
+                return None
+            self.expect(TokenKind.DELIMITER, ")")
+        # Handle unary operators
+        elif tok.kind == TokenKind.OPERATOR and tok.value in ("-", "+"):
+            self.advance()
+            operand = self.parse_primary()
+            if operand is None:
+                return None
+            left = UnaryOp(op=tok.value, operand=operand)
+        elif tok.kind == TokenKind.OPERATOR and tok.value.upper() == ".NOT.":
+            self.advance()
+            operand = self.parse_primary()
+            if operand is None:
+                return None
+            left = UnaryOp(op=".NOT.", operand=operand)
+        else:
+            left = self.parse_primary()
+
         if left is None:
             return None
 
@@ -1073,7 +1326,7 @@ class FortranParser:
                          "+", "-", "*", "/", "**",
                          "==", "/=", "<=", ">=", "<", ">"):
                 self.advance()
-                right = self.parse_primary()
+                right = self.parse_expression()
                 if right:
                     left = BinaryOp(op=op_val, left=left, right=right)
                 else:
@@ -1086,6 +1339,13 @@ class FortranParser:
     def parse_primary(self) -> Optional[ASTNode]:
         """Parse a primary expression."""
         tok = self.peek()
+        # Logical literals: .TRUE., .FALSE.
+        if tok.kind == TokenKind.OPERATOR and tok.value.upper() in (".TRUE.", ".FALSE."):
+            self.advance()
+            return Literal(value=tok.value.upper() == ".TRUE.", lit_type="LOGICAL")
+        if tok.kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
+                        TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT):
+            return self.parse_literal()
         if tok.kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
                         TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT):
             return self.parse_literal()
@@ -1093,20 +1353,57 @@ class FortranParser:
             name = self.advance().value
             if self.match(TokenKind.DELIMITER, "("):
                 self.advance()
-                args = self._parse_expression_list()
-                self.expect(TokenKind.DELIMITER, ")")
-                result = FunctionCall(name=name, args=args)
-                # Check for substring: name(args)(start:end)
-                if self.match(TokenKind.DELIMITER, "("):
-                    self.advance()
-                    start = self.parse_expression()
-                    end = start
+                # Check for substring/array-slice: name(start:end) or name(start:end:stride)
+                # First, parse the first expression
+                first = self.parse_expression()
+                if first is None:
+                    self.expect(TokenKind.DELIMITER, ")")
+                    return FunctionCall(name=name, args=[])
+                # Check if this is a range (substring/slice) or function call
+                if self.match(TokenKind.DELIMITER, ":"):
+                    # Substring or array slice: name(lo:hi) or name(lo:hi:step)
+                    self.advance()  # consume ':'
+                    # Check for name(:hi) — lower bound omitted
+                    indices = []
+                    if first is not None:
+                        indices.append(first)
+                    else:
+                        indices.append(Literal(value=1, lit_type="INTEGER"))
+                    second = self.parse_expression()
+                    if second is not None:
+                        indices.append(second)
+                    # Check for stride: name(lo:hi:step)
                     if self.match(TokenKind.DELIMITER, ":"):
                         self.advance()
-                        end = self.parse_expression()
+                        third = self.parse_expression()
+                        if third is not None:
+                            indices.append(third)
                     self.expect(TokenKind.DELIMITER, ")")
-                    result = SubstringRef(target=result, start=start, end=end)
-                return result
+                    return ArrayRef(name=name, indices=indices)
+                elif self.match(TokenKind.DELIMITER, ","):
+                    # Function call with first arg already parsed
+                    self.advance()  # consume ','
+                    rest = self._parse_expression_list()
+                    args = [first] + rest
+                    self.expect(TokenKind.DELIMITER, ")")
+                    result = FunctionCall(name=name, args=args)
+                    # Check for substring: name(args)(start:end)
+                    if self.match(TokenKind.DELIMITER, "("):
+                        self.advance()
+                        start = self.parse_expression()
+                        end = start
+                        if self.match(TokenKind.DELIMITER, ":"):
+                            self.advance()
+                            end = self.parse_expression()
+                        self.expect(TokenKind.DELIMITER, ")")
+                        result = SubstringRef(target=result, start=start, end=end)
+                    return result
+                else:
+                    # Single arg function call or array ref: name(expr)
+                    self.expect(TokenKind.DELIMITER, ")")
+                    # Single expression could be function call or array element
+                    # The semantic analyzer will disambiguate
+                    return FunctionCall(name=name, args=[first])
             return Identifier(name=name)
         return None
 
@@ -1135,7 +1432,8 @@ class FortranParser:
             return Literal(value=tok.value, lit_type=lit_type)
 
     def _parse_expression_list(self) -> list:
-        """Parse a list of expressions separated by commas, stopping at ) or EOL."""
+        """Parse a list of expressions separated by commas, stopping at ) or EOL.
+        Also handles ':' for array slice ranges."""
         exprs = []
         depth = 0
         while self.peek().kind not in (TokenKind.EOF, TokenKind.EOL):
@@ -1153,12 +1451,31 @@ class FortranParser:
             if tok.kind == TokenKind.DELIMITER and tok.value == "," and depth == 0:
                 self.advance()
                 continue
+            # Handle ':' as array slice range separator
+            if tok.kind == TokenKind.DELIMITER and tok.value == ":" and depth == 0:
+                self.advance()
+                # ':' indicates this is an array slice, not a function call.
+                # Parse the upper bound (may be omitted for whole dimension)
+                if self.peek().kind not in (TokenKind.DELIMITER, TokenKind.EOF, TokenKind.EOL) \
+                   or (self.peek().kind == TokenKind.DELIMITER and self.peek().value not in (")", ",", ":")):
+                    exprs.append(self.parse_expression())
+                else:
+                    exprs.append(None)  # omitted bound, meaning whole dimension
+                continue
             # Handle dotted operators as values (not expression separators)
             if tok.kind == TokenKind.OPERATOR:
-                exprs.append(self.parse_expression())
+                expr = self.parse_expression()
+                if expr is not None:
+                    exprs.append(expr)
+                else:
+                    break  # avoid infinite loop on unparseable operators
             elif tok.kind in (TokenKind.IDENTIFIER, TokenKind.INTEGER_LIT,
                             TokenKind.REAL_LIT, TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT):
-                exprs.append(self.parse_primary())
+                expr = self.parse_primary()
+                if expr is not None:
+                    exprs.append(expr)
+                else:
+                    break
             else:
                 break
         return exprs

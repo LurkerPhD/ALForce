@@ -154,6 +154,14 @@ public:
         }
     }
 
+    // ── Get UnitInfo reference ──
+    UnitInfo& get_info(int unit) {
+        static UnitInfo empty;
+        auto it = units_.find(unit);
+        if (it != units_.end()) return it->second;
+        return empty;
+    }
+
     // ── Is unit connected? ──
     bool is_connected(int unit) {
         auto it = units_.find(unit);

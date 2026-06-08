@@ -112,7 +112,9 @@ inline f2c_double f2c_dble_complex(const f2c_complex& z) { return static_cast<f2
 // ── CMPLX / DCMPLX — construct complex ─────────────────────────
 
 inline f2c_complex  f2c_cmplx_real(f2c_real r, f2c_real i = 0)  { return {r, i}; }
+inline f2c_complex  f2c_cmplx_float(f2c_real r, f2c_real i = 0) { return {r, i}; }
 inline f2c_dcomplex f2c_dcmplx(f2c_double r, f2c_double i = 0)  { return {r, i}; }
+inline f2c_dcomplex f2c_cmplx_double(f2c_double r, f2c_double i = 0) { return {r, i}; }
 
 // ── CONJG — complex conjugate ──────────────────────────────────
 

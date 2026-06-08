@@ -64,13 +64,15 @@ def main():
             f.write(content)
         outputs.append({"file": fpath, "size": len(content)})
 
-    # Copy runtime headers to output
-    runtime_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "runtime")
-    if os.path.isdir(runtime_dir):
-        for fn in os.listdir(runtime_dir):
+    # Copy runtime headers to output/runtime/
+    runtime_src_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "runtime")
+    runtime_dst_dir = os.path.join(args.output_dir, "runtime")
+    if os.path.isdir(runtime_src_dir):
+        os.makedirs(runtime_dst_dir, exist_ok=True)
+        for fn in os.listdir(runtime_src_dir):
             if fn.endswith(".h"):
-                src = os.path.join(runtime_dir, fn)
-                dst = os.path.join(args.output_dir, fn)
+                src = os.path.join(runtime_src_dir, fn)
+                dst = os.path.join(runtime_dst_dir, fn)
                 shutil.copy2(src, dst)
                 outputs.append({"file": dst, "size": os.path.getsize(dst)})
 

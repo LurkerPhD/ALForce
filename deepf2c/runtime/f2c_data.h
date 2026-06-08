@@ -1,0 +1,74 @@
+// ═══════════════════════════════════════════════════════════════
+// deepf2c runtime — DATA statement initialization helper
+//
+// Fortran DATA: compile-time initialization, executed once before
+// any executable statements. Variables retain values across calls.
+//
+// Usage in generated C++:
+//   static f2c::data_var<f2c_integer> num = 7;  // DATA num /7/
+//   write(6, *) num;   // uses implicit conversion
+//   num = num + 1;     // regular assignment
+//
+// Multi-value array initialization:
+//   static f2c::data_arr<f2c_integer, 3> arr = {1, 2, 3};
+// ═══════════════════════════════════════════════════════════════
+#pragma once
+#include <cstddef>
+#include <utility>
+
+namespace f2c {
+
+// ── Single-value DATA variable ─────────────────────────────────
+
+template<typename T>
+struct data_var {
+    T val;
+
+    // Construction from value
+    data_var() : val{} {}
+    data_var(T v) : val(v) {}
+    data_var& operator=(T v) { val = v; return *this; }
+
+    // Implicit conversion for read access
+    operator T&() { return val; }
+    operator const T&() const { return val; }
+
+    // Assignment through the wrapper
+    template<typename U>
+    T& operator=(U&& v) { val = std::forward<U>(v); return val; }
+
+    // Arithmetic operators
+    T& operator+=(const T& v) { val += v; return *this; }
+    T& operator-=(const T& v) { val -= v; return *this; }
+    T& operator*=(const T& v) { val *= v; return *this; }
+    T& operator/=(const T& v) { val /= v; return *this; }
+
+    // Address-of for passing to functions
+    T* operator&() { return &val; }
+    const T* operator&() const { return &val; }
+
+    // Comparison
+    bool operator==(const T& v) const { return val == v; }
+    bool operator!=(const T& v) const { return val != v; }
+    bool operator<(const T& v) const { return val < v; }
+    bool operator<=(const T& v) const { return val <= v; }
+    bool operator>(const T& v) const { return val > v; }
+    bool operator>=(const T& v) const { return val >= v; }
+};
+
+// ── Array DATA initialization ──────────────────────────────────
+
+template<typename T, std::size_t N>
+struct data_arr {
+    T val[N];
+
+    // Array access
+    T& operator[](std::size_t i) { return val[i]; }
+    const T& operator[](std::size_t i) const { return val[i]; }
+
+    // Pointer decay (for I/O: sizeof(arr) etc.)
+    operator T*() { return val; }
+    operator const T*() const { return val; }
+};
+
+} // namespace f2c

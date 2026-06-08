@@ -33,6 +33,7 @@ class CppGenerator:
         self.indent_level = 0
         self.current_function: str = ""
         self._current_param_names: set = set()
+        self._tmp_counter: int = 0
 
     def generate(self, parse_result: dict, analyze_result: dict) -> dict:
         """Generate C++ source files from parsed and analyzed AST."""
@@ -113,6 +114,32 @@ class CppGenerator:
         elif t == "FunctionCall":
             for a in stmt.get("args", []):
                 self._collect_expr_names(a, names, declared)
+        elif t == "Call":
+            for a in stmt.get("args", []):
+                self._collect_expr_names(a, names, declared)
+        elif t == "IoStatement" or "io_type" in stmt:
+            for item in stmt.get("io_list", []):
+                self._collect_expr_names(item, names, declared)
+            # IOSTAT variable
+            ios = stmt.get("iostat_var", "")
+            if ios and ios not in declared:
+                names.add(ios.lower())
+        elif t == "DoLoop":
+            self._collect_expr_names(stmt.get("start"), names, declared)
+            self._collect_expr_names(stmt.get("end"), names, declared)
+            self._collect_expr_names(stmt.get("step"), names, declared)
+            self._collect_expr_names(stmt.get("while_condition"), names, declared)
+            for s in stmt.get("body", []):
+                self._collect_stmt_names(s, names, declared)
+        elif t == "IfBlock":
+            self._collect_expr_names(stmt.get("condition"), names, declared)
+            for s in stmt.get("then_body", []):
+                self._collect_stmt_names(s, names, declared)
+            for eb in stmt.get("else_if_blocks", []):
+                for s in eb.get("body", []):
+                    self._collect_stmt_names(s, names, declared)
+            for s in stmt.get("else_body", []):
+                self._collect_stmt_names(s, names, declared)
 
     def _collect_expr_names(self, node, names: set, declared: set):
         """Collect variable names from an expression subtree."""
@@ -155,7 +182,7 @@ class CppGenerator:
             self._emit('#define F2C_FMT_INTEGER "%21d"  // Fortran -i8: 64-bit integer')
         if self.real_width == 8:
             self._emit('#define F2C_FMT_REAL    "%21.16f"  // Fortran -r8: 64-bit real')
-        self._emit('#include "common.h"')
+        self._emit('#include "runtime/common.h"')
         if hdr_name:
             self._emit(f'#include "{hdr_name}"')
         self._emit()
@@ -184,6 +211,7 @@ class CppGenerator:
         name = prog.get("name", "main")
         self.current_function = "main"
         self._char_vars = set()  # Track character variables for IO spacing
+        self._tmp_counter = 0
 
         body = prog.get("body", [])
 
@@ -250,6 +278,7 @@ class CppGenerator:
         name = sub.get("name", "unknown")
         sym_name = self._mangle_name(name)
         self._char_vars = set()  # Track character variables for IO spacing
+        self._tmp_counter = 0
         params = sub.get("params", [])
         alt_returns = sub.get("alternate_returns", 0)
 
@@ -348,6 +377,7 @@ class CppGenerator:
         name = func.get("name", "unknown")
         sym_name = self._mangle_name(name)
         self._char_vars = set()  # Track character variables for IO spacing
+        self._tmp_counter = 0
         ret_type = func.get("return_type", "REAL")
         c_ret = FORTRAN_TO_C_TYPE.get(ret_type, "float")
 
@@ -471,15 +501,29 @@ class CppGenerator:
         sym_name = self._mangle_name(name)
         args = stmt.get("args", [])
         arg_strs = []
+        pre_lines = []  # temp var declarations needed before the call
+        lit_count = 0
         for a in args:
             if isinstance(a, dict) and a.get("__type__") == "Identifier":
                 arg_name = a["name"]
-                # void* interface: pass address as void*
                 arg_strs.append(f"static_cast<void*>(&{arg_name})")
             elif isinstance(a, dict) and a.get("__type__") == "Literal":
-                arg_strs.append(self._expr_str(a))
+                lit_type = a.get("lit_type", "INTEGER")
+                lit_val = self._expr_str(a)
+                lit_count += 1
+                tmp_name = f"_f2c_arg_{lit_count}"
+                if lit_type == "INTEGER":
+                    pre_lines.append(f"f2c_integer {tmp_name} = {lit_val};")
+                elif lit_type in ("REAL", "DOUBLE"):
+                    pre_lines.append(f"f2c_real {tmp_name} = {lit_val};")
+                else:
+                    pre_lines.append(f"f2c_integer {tmp_name} = {lit_val};")
+                arg_strs.append(f"static_cast<void*>(&{tmp_name})")
             else:
                 arg_strs.append(self._expr_str(a))
+        # Emit temp declarations before the call
+        for line in pre_lines:
+            self._emit(line)
         self._emit(f"{sym_name}({', '.join(arg_strs)});")
 
     def _emit_if(self, stmt: dict):
@@ -489,13 +533,33 @@ class CppGenerator:
         for s in stmt.get("then_body", []):
             self._emit_statement(s)
         self.indent_level -= 1
+
+        # ELSEIF blocks
+        for eif in stmt.get("else_if_blocks", []):
+            econd = self._expr_str(eif.get("condition", {}))
+            self._emit(f"}} else if ({econd}) {{")
+            self.indent_level += 1
+            for s in eif.get("then_body", []):
+                self._emit_statement(s)
+            self.indent_level -= 1
+
+        # ELSE block
+        else_body = stmt.get("else_body", [])
+        if else_body:
+            self._emit("} else {")
+            self.indent_level += 1
+            for s in else_body:
+                self._emit_statement(s)
+            self.indent_level -= 1
+
         self._emit("}")
 
     def _emit_do(self, stmt: dict):
         var = stmt.get("var_name", "i")
         start = self._expr_str(stmt.get("start", "1"))
         end = self._expr_str(stmt.get("end", "1"))
-        step = self._expr_str(stmt.get("step", None)) or "1"
+        step_val = stmt.get("step")
+        step = self._expr_str(step_val) if step_val is not None else "1"
 
         if stmt.get("is_do_while"):
             cond = self._expr_str(stmt.get("while_condition", {}))
@@ -534,10 +598,15 @@ class CppGenerator:
         io_type = stmt.get("io_type", "WRITE")
 
         if io_type == "WRITE":
-            unit = stmt.get("unit", 6)
+            unit = stmt.get("unit") or 6
             fmt = stmt.get("fmt", "*")
             items = stmt.get("io_list", [])
             internal = stmt.get("internal_file")
+            # Only treat as internal file if target is a CHARACTER variable
+            if internal and isinstance(internal, dict):
+                internal_name = internal.get("name", "")
+                if internal_name and internal_name.lower() not in self._char_vars:
+                    internal = None  # not a character variable, treat as unit number
 
             if internal:
                 # Internal WRITE: write(char_var, fmt) items
@@ -549,8 +618,10 @@ class CppGenerator:
                 for m in re.finditer(r'([if])(\d+)', fmt_cpp, re.IGNORECASE):
                     width += int(m.group(2))
                 # sprintf to temp buffer, then copy to substring
-                self._emit(f'char _f2c_tmp[256];')
-                self._emit(f'snprintf(_f2c_tmp, sizeof(_f2c_tmp), f2c::fortran_format_to_printf("{fmt_cpp}").c_str(), {args});')
+                self._tmp_counter += 1
+                tmp_name = f"_f2c_tmp_{self._tmp_counter}"
+                self._emit(f'char {tmp_name}[256];')
+                self._emit(f'snprintf({tmp_name}, sizeof({tmp_name}), f2c::fortran_format_to_printf("{fmt_cpp}").c_str(), {args});')
                 # Handle SubstringRef target
                 if isinstance(internal, dict) and internal.get("__type__") == "SubstringRef":
                     target = internal.get("target", {})
@@ -558,123 +629,155 @@ class CppGenerator:
                     end = self._expr_str(internal.get("end", 1))
                     tgt_cpp = self._expr_str(target)
                     self._emit(f'for (f2c_integer _k = {start}, __j = 0; _k <= {end}; _k++, __j++) {{')
-                    self._emit(f'    {tgt_cpp}(_k) = _f2c_tmp[__j];')
+                    self._emit(f'    {tgt_cpp}(_k) = {tmp_name}[__j];')
                     self._emit(f'}}')
+                elif isinstance(internal, dict) and internal.get("__type__") == "ArrayRef":
+                    # ArrayRef as internal file: buf(lo:hi) parsed as ArrayRef
+                    name = internal.get("name", "")
+                    indices = internal.get("indices", [])
+                    if name.lower() in self._char_vars and len(indices) >= 2:
+                        start = self._expr_str(indices[0])
+                        end = self._expr_str(indices[-1])
+                        self._emit(f'for (f2c_integer _k = {start}, __j = 0; _k <= {end}; _k++, __j++) {{')
+                        self._emit(f'    {name}(_k) = {tmp_name}[__j];')
+                        self._emit(f'}}')
+                    else:
+                        tgt_str = self._expr_str(internal)
+                        self._emit(f'snprintf({tgt_str}.data(), {tgt_str}.capacity(), "%s", {tmp_name});')
                 else:
                     tgt_str = self._expr_str(internal)
-                    self._emit(f'snprintf({tgt_str}.data(), {tgt_str}.capacity(), "%s", _f2c_tmp);')
+                    self._emit(f'snprintf({tgt_str}.data(), {tgt_str}.capacity(), "%s", {tmp_name});')
                 return
 
             if not fmt:
-                # Unformatted: write(unit) val1, val2, ...
-                for item in items:
-                    expr = self._expr_str(item)
-                    self._emit(f'f2c::write_unformatted({unit}, &{expr}, sizeof({expr}));')
+                # Unformatted: write(unit).unformatted(), val1, val2, ...
+                has_implied = any(isinstance(i, dict) and i.get("__type__") == "ImpliedDo" for i in items)
+                if has_implied:
+                    item_parts = []
+                    for item in items:
+                        if isinstance(item, dict) and item.get("__type__") == "ImpliedDo":
+                            item_parts.append(self._ido_expr(item))
+                        else:
+                            item_parts.append(self._expr_str(item))
+                    items_str = ", ".join(item_parts)
+                    self._emit(f'f2c::write({unit}).unformatted(), {items_str};')
+                elif items:
+                    items_str = ", ".join(self._expr_str(i) for i in items)
+                    self._emit(f'f2c::write({unit}).unformatted(), {items_str};')
                 return
 
             if fmt == "*":
-                # List-directed: use comma-operator chaining for clean syntax
+                # List-directed: f2c::write(unit), a, b, c;
                 has_implied = any(isinstance(i, dict) and i.get("__type__") == "ImpliedDo" for i in items)
                 if has_implied:
-                    # Mixed: fall back to per-item calls
-                    prev_char = False
-                    first = True
+                    item_parts = []
                     for item in items:
                         if isinstance(item, dict) and item.get("__type__") == "ImpliedDo":
-                            self._emit_implied_do(item, unit)
-                            prev_char = False
+                            item_parts.append(self._ido_expr(item))
                         else:
-                            expr = self._expr_str(item)
-                            is_char = self._is_char_expression(item)
-                            if is_char and not first and prev_char:
-                                self._emit(f'f2c::write_default_nospace({unit}, {expr});')
-                            else:
-                                self._emit(f'f2c::write_default({unit}, {expr});')
-                            prev_char = is_char
-                            first = False
-                    self._emit(f'f2c::write_end_record({unit});')
+                            item_parts.append(self._expr_str(item))
+                    items_str = ", ".join(item_parts)
+                    self._emit(f'f2c::write({unit}), {items_str};')
                 elif items:
-                    # Generate: f2c::write_stmt(6), a, b, c;
                     items_str = ", ".join(self._expr_str(i) for i in items)
-                    self._emit(f'f2c::write_stmt({unit}), {items_str};')
+                    self._emit(f'f2c::write({unit}), {items_str};')
                 else:
-                    self._emit(f'f2c::write_end_record({unit});')
+                    self._emit(f'f2c::write({unit});')
             else:
-                # Formatted: pass format string + args
+                # Formatted: f2c::write(unit, fmt), ... or f2c::write(unit, fmt).advance("NO"), ...
                 fmt_cpp = fmt.strip("'\"")
-                fmt_clean = fmt_cpp.strip("()").upper()
-                if fmt_clean == "A" and len(items) == 1:
-                    expr = items[0]
-                    # Only use %c for single char, %s for string literals
-                    if isinstance(expr, dict) and expr.get("lit_type") == "CHARACTER":
-                        raw = str(expr.get("value", ""))
-                        if len(raw) == 3:  # 'X' → single char
-                            self._emit(f'f2c::fprint({unit}, "%c\\n", {self._expr_str(expr)});')
+                advance = (stmt.get("advance") or "").upper()
+                has_implied = any(isinstance(i, dict) and i.get("__type__") == "ImpliedDo" for i in items)
+                w = f'f2c::write({unit}, "{fmt_cpp}")'
+                if advance == "NO": w += '.advance("NO")'
+                if has_implied:
+                    item_parts = []
+                    for item in items:
+                        if isinstance(item, dict) and item.get("__type__") == "ImpliedDo":
+                            item_parts.append(self._ido_expr(item))
                         else:
-                            self._emit(f'f2c::fprint({unit}, "%s\\n", {self._expr_str(expr)});')
-                    else:
-                        self._emit(f'f2c::fprint({unit}, "%c\\n", {self._expr_str(expr)});')
+                            item_parts.append(self._expr_str(item))
+                    items_str = ", ".join(item_parts)
+                    self._emit(f"{w}, {items_str};")
                 else:
-                    has_implied = any(isinstance(i, dict) and i.get("__type__") == "ImpliedDo" for i in items)
-                    if has_implied:
-                        for item in items:
-                            if isinstance(item, dict) and item.get("__type__") == "ImpliedDo":
-                                self._emit_implied_do(item, unit, fmt_cpp)
-                            else:
-                                args = self._expr_str(item)
-                                self._emit(f'f2c::write_fmt({unit}, "{fmt_cpp}", {args});')
+                    items_str = ", ".join(self._expr_str(i) for i in items)
+                    if items_str:
+                        self._emit(f"{w}, {items_str};")
                     else:
-                        args = ", ".join(self._expr_str(i) for i in items)
-                        if args:
-                            self._emit(f'f2c::write_fmt({unit}, "{fmt_cpp}", {args});')
-                        else:
-                            self._emit(f'f2c::write_fmt({unit}, "{fmt_cpp}");')
+                        self._emit(f"{w};")
 
         elif io_type == "PRINT":
             fmt = stmt.get("fmt", "*")
             items = stmt.get("io_list", [])
             if fmt == "*":
-                # List-directed print: use comma-operator chaining
                 if items:
                     items_str = ", ".join(self._expr_str(i) for i in items)
-                    self._emit(f'f2c::write_stmt(6), {items_str};')
+                    self._emit(f'f2c::write(6), {items_str};')
                 else:
-                    self._emit(f'f2c::write_end_record(6);')
+                    self._emit(f'f2c::write(6);')
             else:
                 fmt_cpp = fmt.strip("'\"")
-                fmt_clean = fmt_cpp.strip("()").upper()
-                if fmt_clean == "A" and len(items) == 1:
-                    expr = items[0]
-                    if isinstance(expr, dict) and expr.get("lit_type") == "CHARACTER":
-                        raw = str(expr.get("value", ""))
-                        if len(raw) == 3:
-                            self._emit(f'f2c::fprint(6, "%c\\n", {self._expr_str(expr)});')
-                        else:
-                            self._emit(f'f2c::fprint(6, "%s\\n", {self._expr_str(expr)});')
-                    else:
-                        self._emit(f'f2c::fprint(6, "%c\\n", {self._expr_str(expr)});')
+                items_str = ", ".join(self._expr_str(i) for i in items)
+                if items_str:
+                    self._emit(f'f2c::write(6, "{fmt_cpp}"), {items_str};')
                 else:
-                    args = ", ".join(self._expr_str(i) for i in items)
-                    if args:
-                        self._emit(f'f2c::write_fmt(6, "{fmt_cpp}", {args});')
-                    else:
-                        self._emit(f'f2c::write_fmt(6, "{fmt_cpp}");')
+                    self._emit(f'f2c::write(6, "{fmt_cpp}");')
 
         elif io_type == "OPEN":
             fname = stmt.get("file", "")
             unit = stmt.get("unit", 1)
-            status = stmt.get("status", "UNKNOWN")
-            access = stmt.get("access", "SEQUENTIAL")
-            form = stmt.get("form", "FORMATTED")
-            self._emit(f'f2c::units().open_unit({unit}, "{fname}", "{access}", "{form}", "{status}");')
+            status = stmt.get("status", "")
+            access = stmt.get("access", "")
+            form = stmt.get("form", "")
+            blank = stmt.get("blank", "")
+            recl = stmt.get("recl", "")
+            position = stmt.get("position", "")
+            parts = [f'f2c::open({unit})']
+            if fname: parts.append(f'.file("{fname}")')
+            if status: parts.append(f'.status("{status}")')
+            if access: parts.append(f'.access("{access}")')
+            if form: parts.append(f'.form("{form}")')
+            if blank: parts.append(f'.blank("{blank}")')
+            if position: parts.append(f'.position("{position}")')
+            if recl: parts.append(f'.recl({recl})')
+            self._emit(''.join(parts) + ';')
 
         elif io_type == "CLOSE":
             unit = stmt.get("unit", 1)
-            self._emit(f'f2c::units().close_unit({unit});')
+            status = stmt.get("status", "")
+            if status:
+                self._emit(f'f2c::close({unit}).status("{status}");')
+            else:
+                self._emit(f'f2c::close({unit});')
 
         elif io_type == "REWIND":
             unit = stmt.get("unit", 1)
-            self._emit(f'f2c::units().rewind_unit({unit});')
+            self._emit(f'f2c::rewind({unit});')
+
+        elif io_type == "BACKSPACE":
+            unit = stmt.get("unit", 1)
+            self._emit(f'f2c::backspace({unit});')
+
+        elif io_type == "ENDFILE":
+            unit = stmt.get("unit", 1)
+            self._emit(f'f2c::endfile({unit});')
+
+        elif io_type == "READ":
+            unit = stmt.get("unit") or 5
+            fmt = stmt.get("fmt", "*")
+            items = stmt.get("io_list", [])
+            if not fmt:
+                # Unformatted: read(unit) val1, val2, ...
+                items_str = ", ".join(self._expr_str(i) for i in items)
+                self._emit(f'f2c::read({unit}).unformatted(), {items_str};')
+            elif fmt == "*":
+                # List-directed
+                items_str = ", ".join(self._expr_str(i) for i in items)
+                self._emit(f'f2c::read({unit}), {items_str};')
+            else:
+                fmt_cpp = fmt.strip("'\"")
+                items_str = ", ".join(self._expr_str(i) for i in items)
+                self._emit(f'f2c::read({unit}, "{fmt_cpp}"), {items_str};')
 
         # ERR=/END= error checks
         err_label = stmt.get("err_label", 0)
@@ -685,62 +788,76 @@ class CppGenerator:
             self._emit(f"if (feof(f2c::units().get_fp({stmt['unit']}))) goto label_{end_label};")
 
     def _emit_implied_do(self, item: dict, unit: int, fmt: str = None):
-        """Emit an implied-DO loop for I/O: (expr, i=1,10)."""
+        """Emit f2c::ido() for implied-DO instead of expanding into for loops."""
         do_var = item.get("var", "i")
         start = self._expr_str(item.get("start", 1))
         end = self._expr_str(item.get("end", 1))
         step = item.get("step")
         body = item.get("body")
-        need_newline = False
+
+        # Build the body expression as a lambda
+        if isinstance(body, dict) and body.get("__type__") == "ImpliedDo":
+            # Nested implied-DO: emit inner ido inline
+            body_str = self._ido_expr(body)
+        elif isinstance(body, list):
+            # Multiple body items: comma-separated
+            parts = [self._ido_expr(b) if isinstance(b, dict) and b.get("__type__") == "ImpliedDo"
+                     else self._expr_str(b) for b in body]
+            body_str = ", ".join(p for p in parts if p)
+        else:
+            body_str = self._expr_str(body)
 
         if step:
             step_str = self._expr_str(step)
-            self._emit(f"for (f2c_integer {do_var} = {start}; {do_var} <= {end}; {do_var} += {step_str}) {{")
+            ido_call = f"f2c::ido({start}, {end}, {step_str}, [&](f2c_integer {do_var}) {{ return {body_str}; }})"
         else:
-            self._emit(f"for (f2c_integer {do_var} = {start}; {do_var} <= {end}; {do_var}++) {{")
-        self.indent_level += 1
+            ido_call = f"f2c::ido({start}, {end}, [&](f2c_integer {do_var}) {{ return {body_str}; }})"
 
+        # Emit as part of write statement
         if fmt:
-            # Formatted output: strip repeat count, use per-element format
-            # (8i3) → i3 → %3d
-            inner_fmt = fmt.strip('() ')
-            import re
-            m = re.match(r'^(\d*)([ifedalgx])(\d*)', inner_fmt, re.IGNORECASE)
-            if m:
-                # Use plain fprintf for each element, add \n after loop
-                c_fmt_char = m.group(2).lower()
-                fmt_map = {'i': 'd', 'f': 'f', 'e': 'e', 'd': 'e', 'a': 's', 'l': 'd', 'g': 'g', 'x': 's'}
-                c_char = fmt_map.get(c_fmt_char, 'g')
-                width = m.group(3) or ''
-                pfmt = f'%{width}{c_char}'
-                body_str = self._expr_str(body)
-                self._emit(f'f2c::fprint({unit}, "{pfmt}", {body_str});')
-                # Add \n after the loop
-                need_newline = True
-            else:
-                body_str = self._expr_str(body)
-                self._emit(f'f2c::write_fmt({unit}, "{fmt}", {body_str});')
-                need_newline = False
+            self._emit(f'f2c::write({unit}, "{fmt.strip(chr(39)+chr(34))}"), {ido_call};')
         else:
-            # List-directed
-            body_str = self._expr_str(body)
-            self._emit(f'f2c::write_default({unit}, {body_str});')
+            self._emit(f'f2c::write({unit}), {ido_call};')
 
-        self.indent_level -= 1
-        self._emit("}")
-        if fmt and need_newline:
-            self._emit(f'f2c::fprint({unit}, "\\n");')
+    def _ido_expr(self, item: dict) -> str:
+        """Generate f2c::ido() expression string for nested implied-DO."""
+        do_var = item.get("var", "i")
+        start = self._expr_str(item.get("start", 1))
+        end = self._expr_str(item.get("end", 1))
+        step = item.get("step")
+        body = item.get("body")
+
+        if isinstance(body, dict) and body.get("__type__") == "ImpliedDo":
+            body_str = self._ido_expr(body)
+        elif isinstance(body, list):
+            parts = [self._ido_expr(b) if isinstance(b, dict) and b.get("__type__") == "ImpliedDo"
+                     else self._expr_str(b) for b in body]
+            body_str = ", ".join(p for p in parts if p)
+        else:
+            body_str = self._expr_str(body)
+
+        if step:
+            step_str = self._expr_str(step)
+            return f"f2c::ido({start}, {end}, {step_str}, [&](f2c_integer {do_var}) {{ return {body_str}; }})"
+        else:
+            return f"f2c::ido({start}, {end}, [&](f2c_integer {do_var}) {{ return {body_str}; }})"
 
     def _emit_declaration(self, stmt: dict, skip_names: set = None, data_map: dict = None):
         """Emit C++ variable declarations, skipping parameter names. Merges DATA initializers."""
         var_type = stmt.get("var_type", "")
-        if var_type in ("COMMON", "PARAMETER", ""):
+        # COMMON: emit as local variables with implicit Fortran types
+        if var_type == "COMMON":
+            c_type = "f2c_real"
+        elif var_type == "PARAMETER":
             return
+        elif not var_type:
+            c_type = "f2c_real"
+        else:
+            c_type = FORTRAN_TO_C_TYPE.get(var_type, "float")
         if skip_names is None:
             skip_names = set()
         if data_map is None:
             data_map = {}
-        c_type = FORTRAN_TO_C_TYPE.get(var_type, "float")
         char_len = stmt.get("length", 0)  # declaration-level fallback
         # Track character variable names for IO list spacing
         if var_type == "CHARACTER":
@@ -751,23 +868,37 @@ class CppGenerator:
             if vname.lower() in skip_names:
                 continue
             dims = vi.get("dimension", [])
+            # For COMMON, determine per-variable type using Fortran implicit rules
+            if var_type == "COMMON":
+                first = vname[0].lower() if vname else ''
+                c_type = "f2c_integer" if first in 'ijklmn' else "f2c_real"
             # Per-variable character length takes priority
             vi_char_len = vi.get("char_len", 0) or char_len
             # Get DATA initializer values for this variable
             init_vals = data_map.get(vname.lower(), [])
             init_str = ""
+            is_static = False
+            data_wrapper = ""  # f2c::data_var<T> for DATA statements
             if init_vals:
-                if len(init_vals) > 1 and dims:
-                    init_str = " = {" + ", ".join(str(v) for v in init_vals) + "}"
-                else:
-                    init_str = " = " + ", ".join(str(v) for v in init_vals)
+                # Fortran DATA: one-time initialization → static f2c::data_var<T>
+                is_static = True
+                data_wrapper = "f2c::data_var"
+                init_str = " = " + ", ".join(str(v) for v in init_vals[:1])
+            elif var_type == "COMMON":
+                is_static = True
+                init_str = " = {0}"
             elif var_type == "CHARACTER" and vi_char_len > 1:
-                init_str = " = {}"      # f2c_string<> default
+                init_str = " = {}"
             else:
-                init_str = " = {0}"     # numeric/char default
+                init_str = " = {0}"
+            static_kw = "static " if is_static else ""
+            if data_wrapper:
+                type_str = f"{static_kw}{data_wrapper}<{c_type}>"
+            else:
+                type_str = f"{static_kw}{c_type}"
             if var_type == "CHARACTER" and vi_char_len > 0:
                 if vi_char_len == 1:
-                    self._emit(f"char {vname}{init_str};")
+                    self._emit(f"{type_str} {vname}{init_str};")
                 elif dims:
                     dim_strs = []
                     for d in dims:
@@ -798,13 +929,12 @@ class CppGenerator:
                         else:
                             dim_strs.append(str(val))
                 if dim_strs:
-                    # Multi-dimensional: buf[2][3] not buf[2*3]
                     brackets = "".join(f"[{s}]" for s in dim_strs)
-                    self._emit(f"{c_type} {vname}{brackets}{init_str};")
+                    self._emit(f"{type_str} {vname}{brackets}{init_str};")
                 else:
-                    self._emit(f"{c_type} {vname}[1]{init_str};")
+                    self._emit(f"{type_str} {vname}[1]{init_str};")
             else:
-                self._emit(f"{c_type} {vname}{init_str};")
+                self._emit(f"{type_str} {vname}{init_str};")
 
     def _emit_function_call(self, stmt: dict):
         name = stmt.get("name", "")
@@ -855,6 +985,8 @@ class CppGenerator:
                 if raw.startswith("'") and raw.endswith("'"):
                     return f'"{raw[1:-1]}"'
                 return raw
+            elif lit_type == "LOGICAL":
+                return "true" if val else "false"
             elif lit_type == "REAL" or lit_type == "DOUBLE":
                 return f"{float(val)}"
             else:
@@ -890,7 +1022,7 @@ class CppGenerator:
             right = self._expr_str(node.get("right"))
             op = node.get("op", "+")
             # Map Fortran operators to C++
-            op_map = {".EQ.": "==", ".NE.": "/=", ".LT.": "<", ".LE.": "<=",
+            op_map = {".EQ.": "==", ".NE.": "!=", ".LT.": "<", ".LE.": "<=",
                       ".GT.": ">", ".GE.": ">=", ".AND.": "&&", ".OR.": "||",
                       ".EQV.": "==", ".NEQV.": "!=", ".NOT.": "!"}
             c_op = op_map.get(op.upper(), op)
@@ -904,7 +1036,27 @@ class CppGenerator:
                 return f"!({operand})"
             return f"({op}{operand})"
 
+        if ntype == "ImpliedDo":
+            # Return body expression for snprintf args (simplified)
+            body = node.get("body")
+            if isinstance(body, dict):
+                return self._expr_str(body)
+            if isinstance(body, list) and body:
+                return ", ".join(self._expr_str(b) for b in body)
+
         return "/*?*/"
+
+    @staticmethod
+    def _fmt_to_printf(fmt: str) -> str:
+        """Convert single Fortran format spec like '(i4)' to printf '%4d'."""
+        import re
+        inner = fmt.strip("'\"() ")
+        m = re.match(r'^(\d*)([ifedalgx])(\d*)', inner, re.IGNORECASE)
+        if m:
+            c_char = {'i':'d','f':'f','e':'e','d':'e','a':'s','l':'d','g':'g','x':'s'}.get(m.group(2).lower(),'g')
+            width = m.group(3) or ''
+            return f'%{width}{c_char}'
+        return '%g'
 
     def _convert_format(self, fmt_str: str) -> str:
         """Convert Fortran FORMAT string to C printf format (simplified)."""

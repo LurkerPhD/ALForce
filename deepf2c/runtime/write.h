@@ -152,6 +152,10 @@ inline void write_default_fp(FILE* fp, T val) {
         fprintf(fp, " %s", val);
     } else if constexpr (std::is_same_v<T, char>) {
         fprintf(fp, " %c", val);
+    } else if constexpr (std::is_same_v<T, f2c_complex>) {
+        fprintf(fp, " (" F2C_FMT_REAL "," F2C_FMT_REAL ")", (double)val.r, (double)val.i);
+    } else if constexpr (std::is_same_v<T, f2c_dcomplex>) {
+        fprintf(fp, " (" F2C_FMT_DOUBLE "," F2C_FMT_DOUBLE ")", val.r, val.i);
     } else {
         // For f2c_string<N> types: use .data() and .capacity()
         fprintf(fp, " %.*s", (int)val.capacity(), val.data());
@@ -169,6 +173,10 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
         fprintf(fp, "%s", val);
     } else if constexpr (std::is_same_v<T, char>) {
         fprintf(fp, "%c", val);
+    } else if constexpr (std::is_same_v<T, f2c_complex>) {
+        fprintf(fp, "(" F2C_FMT_REAL "," F2C_FMT_REAL ")", (double)val.r, (double)val.i);
+    } else if constexpr (std::is_same_v<T, f2c_dcomplex>) {
+        fprintf(fp, "(" F2C_FMT_DOUBLE "," F2C_FMT_DOUBLE ")", val.r, val.i);
     } else {
         // f2c_string<N> — no leading space
         fprintf(fp, "%.*s", (int)val.capacity(), val.data());
@@ -180,110 +188,204 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
 template<typename T> struct is_f2c_string : std::false_type {};
 template<size_t N> struct is_f2c_string<f2c_string<N>> : std::true_type {};
 
-// ── List-directed write with comma operator ─────────────────────
-// Usage: f2c::write_stmt(6), a, b, c;  // destructor calls write_end_record
+// ═══════════════════════════════════════════════════════════════
+// Unified WRITE builder — handles all Fortran WRITE variants
+//
+//   Fortran                              → C++
+//   ────────────────────────────────────────────────────────────
+//   WRITE(6, *) a, b                     → f2c::write(6), a, b;
+//   WRITE(6, '(A)') 'Hello'              → f2c::write(6, "(A)"), "Hello";
+//   WRITE(6, '(A)', ADVANCE='NO') 'Hi '  → f2c::write(6, "(A)").advance("NO"), "Hi ";
+//   WRITE(10) a, b                       → f2c::write(10).unformatted(), a, b;
+//   WRITE(6, *)                          → f2c::write(6);        // newline
+//
+// All variants support implied-DO via f2c::ido(...).
+// ═══════════════════════════════════════════════════════════════
 
-struct write_list {
+struct write_builder {
     FILE* fp;
+    const char* fmt = nullptr;          // nullptr → list-directed
+    const char* advance_val = "YES";
+    bool is_unformatted = false;
+
+    // ── List-directed state ──
     bool first = true;
     bool prev_char = false;
+    int item_index = 0;                 // for consuming format specifiers in order
 
-    explicit write_list(int unit) : fp(units().get_fp(unit)) {}
+    // ── Formatted constructor ──
+    write_builder(FILE* f, const char* fm) : fp(f), fmt(fm) {}
 
-    write_list(const write_list&) = delete;
-    write_list& operator=(const write_list&) = delete;
+    // ── List-directed constructor ──
+    explicit write_builder(FILE* f) : fp(f) {}
 
-    ~write_list() {
-        if (fp) write_end_record_fp(fp);
+    write_builder(const write_builder&) = delete;
+    write_builder& operator=(const write_builder&) = delete;
+
+    // ── Chainable options ──
+    write_builder& advance(const char* v) { advance_val = v; return *this; }
+    write_builder& unformatted()          { is_unformatted = true; return *this; }
+
+    // ── Write a single formatted value by index ──
+    void write_one_fmt(const auto& val) {
+        if (!fp || !fmt) return;
+        std::string pf = fortran_format_to_printf(fmt);
+        while (!pf.empty() && (pf.back() == '\n' || pf.back() == '\r')) pf.pop_back();
+        // Extract the Nth format specifier
+        std::string specs[32]; int nspec = 0;
+        const char* s = pf.c_str();
+        while (*s && nspec < 32) {
+            if (*s == '%') {
+                const char* start = s++;
+                while (*s && !isalpha((unsigned char)*s)) s++;
+                if (*s) s++;
+                specs[nspec++] = std::string(start, s - start);
+            } else { s++; }
+        }
+        std::string use_fmt = (item_index < nspec) ? specs[item_index] : (nspec > 0 ? specs[0] : "%g");
+        item_index++;
+
+        if constexpr (std::is_same_v<std::decay_t<decltype(val)>, f2c_integer>)
+            fprintf(fp, use_fmt.c_str(), val);
+        else if constexpr (std::is_same_v<std::decay_t<decltype(val)>, f2c_real>)
+            fprintf(fp, use_fmt.c_str(), (double)val);
+        else if constexpr (std::is_same_v<std::decay_t<decltype(val)>, f2c_double>)
+            fprintf(fp, use_fmt.c_str(), val);
+        else if constexpr (std::is_same_v<std::decay_t<decltype(val)>, const char*> ||
+                           std::is_same_v<std::decay_t<decltype(val)>, char*>)
+            fprintf(fp, use_fmt.c_str(), val);
+        else if constexpr (is_f2c_string<std::decay_t<decltype(val)>>::value)
+            fprintf(fp, use_fmt.c_str(), val.data());
+        else
+            fprintf(fp, use_fmt.c_str(), val);
     }
 
-    template<typename T>
-    write_list& operator,(const T& val) {
-        if (!fp) return *this;
-        constexpr bool is_char = std::is_same_v<T, char> ||
-                                 std::is_same_v<T, const char*> ||
-                                 std::is_same_v<T, char*> ||
-                                 is_f2c_string<T>::value;
+    // ── Write a single list-directed value ──
+    void write_one_default(const auto& val) {
+        if (!fp) return;
+        constexpr bool is_char = std::is_same_v<std::decay_t<decltype(val)>, char> ||
+                                 std::is_same_v<std::decay_t<decltype(val)>, const char*> ||
+                                 std::is_same_v<std::decay_t<decltype(val)>, char*> ||
+                                 is_f2c_string<std::decay_t<decltype(val)>>::value;
         if constexpr (is_char) {
-            if (!first && prev_char) {
+            if (!first && prev_char)
                 write_default_nospace_fp(fp, val);
-            } else {
+            else
                 write_default_fp(fp, val);
-            }
             prev_char = true;
         } else {
             write_default_fp(fp, val);
             prev_char = false;
         }
         first = false;
+    }
+
+    // ── operator, for implied-DO (formatted mode) ──
+    template<typename F>
+    write_builder& operator,(const implied_do<F>& ido) {
+        if (!fp) return *this;
+        if (is_unformatted) {
+            ido.for_each([this](const auto& val) {
+                fwrite(&val, sizeof(std::decay_t<decltype(val)>), 1, fp);
+            });
+        } else if (fmt) {
+            // Formatted: extract single format spec and write each element
+            std::string pf = fortran_format_to_printf(fmt);
+            while (!pf.empty() && (pf.back() == '\n' || pf.back() == '\r')) pf.pop_back();
+            std::string single_fmt;
+            size_t pct = pf.find('%');
+            if (pct != std::string::npos) {
+                size_t end = pct + 1;
+                while (end < pf.size() && !isalpha((unsigned char)pf[end])) end++;
+                if (end < pf.size()) end++;
+                single_fmt = pf.substr(pct, end - pct);
+            } else {
+                single_fmt = "%g";
+            }
+            ido.for_each([this, &single_fmt](const auto& val) {
+                fprintf(fp, single_fmt.c_str(), val);
+            });
+        } else {
+            // List-directed
+            ido.for_each([this](const auto& val) {
+                write_default_fp(fp, val);
+            });
+            prev_char = false;
+            first = false;
+        }
         return *this;
+    }
+
+    // ── operator, for regular values ──
+    template<typename T>
+    write_builder& operator,(const T& val) {
+        if (!fp) return *this;
+        if (is_unformatted) {
+            fwrite(&val, sizeof(T), 1, fp);
+        } else if (fmt) {
+            write_one_fmt(val);
+        } else {
+            write_one_default(val);
+        }
+        return *this;
+    }
+
+    // ── Destructor: finalize output ──
+    ~write_builder() {
+        if (!fp) return;
+        if (is_unformatted) return;
+        if (!fmt) {
+            // List-directed: emit newline
+            write_end_record_fp(fp);
+        } else if (!advance_val || strcasecmp(advance_val, "NO") != 0) {
+            // Formatted with ADVANCE='YES': emit newline
+            fprintf(fp, "\n");
+        }
+        fflush(fp);
     }
 };
 
-inline write_list write_stmt(int unit) {
-    return write_list(unit);
+// ── Factory functions ──────────────────────────────────────────
+
+inline write_builder write(int unit) {
+    return write_builder(units().get_fp(unit));
 }
 
-// ── Format helpers ──────────────────────────────────────────────
-
-inline void write_fmt_fp(FILE* fp, const char* fmt, ...) {
-    va_list args;
-    va_start(args, fmt);
-    vfprintf(fp, fortran_format_to_printf(fmt).c_str(), args);
-    va_end(args);
+inline write_builder write(int unit, const char* fmt) {
+    return write_builder(units().get_fp(unit), fmt);
 }
 
-// ── Unit-based API (primary, matches Fortran write(unit, ...)) ──
-
-// Formatted: write(6, '(f4.1)') val
-inline void write_fmt(int unit, const char* fmt, ...) {
-    FILE* fp = units().get_fp(unit);
-    if (!fp) return;
-    va_list args;
-    va_start(args, fmt);
-    vfprintf(fp, fortran_format_to_printf(fmt).c_str(), args);
-    va_end(args);
-}
-
-// List-directed: write(6, *) val
-template<typename T>
-inline void write_default(int unit, T val) {
-    write_default_fp(units().get_fp(unit), val);
-}
-
-// List-directed without leading space (consecutive character items)
-template<typename T>
-inline void write_default_nospace(int unit, T val) {
-    write_default_nospace_fp(units().get_fp(unit), val);
-}
-
-// End of record (newline after list-directed output)
-inline void write_end_record(int unit) {
-    write_end_record_fp(units().get_fp(unit));
-}
-
-// Raw fprintf wrapper — for cases that bypass FORMAT conversion
-inline void fprint(int unit, const char* fmt, ...) {
-    FILE* fp = units().get_fp(unit);
-    if (!fp) return;
-    va_list args;
-    va_start(args, fmt);
-    vfprintf(fp, fmt, args);
-    va_end(args);
-}
-
-// ── Unformatted (binary) I/O ────────────────────────────────────
+// ── Unformatted WRITE helper ───────────────────────────────────
+// Usage: f2c::write(10).unformatted(), val;
+// The .unformatted() marks the builder; operator, writes binary.
 
 inline void write_unformatted(int unit, const void* data, size_t size) {
     FILE* fp = units().get_fp(unit);
-    if (!fp) return;
-    fwrite(data, 1, size, fp);
+    if (fp) fwrite(data, 1, size, fp);
 }
 
 inline void read_unformatted(int unit, void* data, size_t size) {
     FILE* fp = units().get_fp(unit);
-    if (!fp) return;
-    fread(data, 1, size, fp);
+    if (fp) fread(data, 1, size, fp);
+}
+
+} // namespace f2c
+
+// ── I/O support for f2c::data_var ──────────────────────────────
+// Unwrap data_var before formatting to avoid template mismatch
+
+#include "f2c_data.h"
+
+namespace f2c {
+
+template<typename T>
+inline void write_default_fp(FILE* fp, const data_var<T>& dv) {
+    write_default_fp(fp, static_cast<const T&>(dv));
+}
+
+template<typename T>
+inline void write_default_nospace_fp(FILE* fp, const data_var<T>& dv) {
+    write_default_nospace_fp(fp, static_cast<const T&>(dv));
 }
 
 } // namespace f2c

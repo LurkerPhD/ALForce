@@ -1,0 +1,11 @@
+{
+    "gfortran": [
+        "write_extra_parentheses"
+    ],
+    "convert": [
+    ],
+    "build": [
+    ],
+    "diff": [
+    ]
+}

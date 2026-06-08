@@ -52,6 +52,12 @@ struct f2c_dcomplex { f2c_double r, i; };
 // ── Intrinsic function wrappers ──
 #include "intrinsics.h"
 
+// ── Implied-DO construct ──
+#include "f2c_implied_do.h"
+
+// ── DATA initialization helper ──
+#include "f2c_data.h"
+
 // ── Column-major array access ──
 #define F2C_IDX2(i, j, d1) (((j)-1)*(d1) + ((i)-1))
 #define F2C_IDX3(i, j, k, d1, d2) (((k)-1)*(d1)*(d2) + ((j)-1)*(d1) + ((i)-1))
@@ -74,5 +80,6 @@ struct f2c_dcomplex { f2c_double r, i; };
 #include "unit_manager.h"
 #include "fortran_string.h"   // before write.h: write_list needs f2c_string<>
 #include "write.h"
+#include "io.h"
 #include "common_manager.h"
 #include "stop.h"

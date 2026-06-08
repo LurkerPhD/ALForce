@@ -432,6 +432,7 @@ FORTRAN_TO_C_TYPE = {
     "COMPLEX":     "f2c_complex",
     "COMPLEX*8":   "f2c_complex",
     "COMPLEX*16":  "f2c_dcomplex",
+    "DOUBLE COMPLEX": "f2c_dcomplex",
     "LOGICAL":     "f2c_logical",
     "LOGICAL*1":   "f2c_l1",
     "LOGICAL*2":   "f2c_l2",

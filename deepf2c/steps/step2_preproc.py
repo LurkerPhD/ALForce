@@ -9,12 +9,84 @@ import argparse
 from deepf2c.pipeline_utils import read_json, write_json, setup_logging, text_sha256
 
 
+def _is_fixed_format(filepath: str) -> bool:
+    """Determine if a Fortran file uses fixed format based on extension."""
+    import os
+    ext = os.path.splitext(filepath)[1].lower()
+    # .f90, .f95, .f03, .f08, .F90 etc are free format
+    return ext not in {'.f90', '.f95', '.f03', '.f08',
+                        '.F90', '.F95', '.F03', '.F08'}
+
+
+def _join_fixed_format(lines: list[str]) -> list[str]:
+    """Join fixed-format Fortran continuation lines.
+
+    Returns logical lines with 6-column padding preserved so the
+    fixed-format lexer can still apply column rules.
+    """
+    PAD = ' ' * 6
+    result = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if len(line) < 7:
+            result.append(PAD + line.rstrip('\n\r'))
+            i += 1
+            continue
+
+        cont_char = line[5] if len(line) > 5 else ' '
+        if cont_char not in (' ', '0', '\t') and result:
+            # Continuation: append statement area to previous logical line
+            stmt = line[6:].rstrip('\n\r') if len(line) > 6 else ''
+            result[-1] = result[-1].rstrip('\n\r') + stmt
+        else:
+            # New logical line: keep original line (with cols 1-6 preserved)
+            result.append(line.rstrip('\n\r'))
+
+        i += 1
+    return [l + '\n' for l in result]
+
+
+def _join_free_format(lines: list[str]) -> list[str]:
+    """Join free-format Fortran continuation lines.
+
+    Free format rules:
+    - Line ending with '&' (possibly with trailing whitespace and comment) continues
+    - Next line may start with '&' (stripped)
+    """
+    result = []
+    for line in lines:
+        stripped = line.rstrip('\n\r')
+        # Does this line end with '&'? (continuation marker)
+        # Ignore trailing comments (!) when checking for & continuation
+        comment_pos = stripped.find('!')
+        check_part = stripped[:comment_pos] if comment_pos >= 0 else stripped
+        if check_part.rstrip().endswith('&'):
+            # Continuation: strip trailing & and append to accumulator
+            if comment_pos >= 0:
+                # Keep the comment on this line
+                cont_part = check_part.rstrip()[:-1]  # remove &
+            else:
+                cont_part = check_part.rstrip()[:-1]
+            if result:
+                result[-1] = result[-1].rstrip('\n\r') + cont_part
+            else:
+                result.append(cont_part + '\n')
+        elif result and (stripped.lstrip().startswith('&')):
+            # Leading & on continuation line: strip it and append
+            leading_stripped = stripped.lstrip()
+            cont_part = leading_stripped[1:] if leading_stripped.startswith('&') else stripped
+            result[-1] = result[-1].rstrip('\n\r') + cont_part
+        else:
+            result.append(line)
+    return result
+
+
 def preprocess_file(filepath: str) -> dict:
     """Preprocess a single Fortran file."""
     with open(filepath, "r", encoding="utf-8", errors="replace") as f:
         raw_text = f.read()
 
-    # Basic preprocessing:
     # 1. Normalize line endings
     text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
 
@@ -30,12 +102,11 @@ def preprocess_file(filepath: str) -> dict:
     for line in text.split("\n"):
         stripped = line.strip()
         if stripped.upper().startswith("INCLUDE "):
-            # Extract filename
             parts = stripped.split("'")
             if len(parts) >= 3:
                 includes.append(parts[1])
 
-    # 4. Generate line map (1:1 for now, will change with INCLUDE expansion)
+    # 4. Generate line map (output line → source info)
     line_map = []
     for i, line in enumerate(text.split("\n"), 1):
         line_map.append({

@@ -1,0 +1,318 @@
+// ═══════════════════════════════════════════════════════════════
+// deepf2c runtime — Unified I/O builder API
+//
+// Fortran I/O statements are mapped to chainable C++ builders:
+//
+//   Fortran                         → C++
+//   ─────────────────────────────────────────────────────────
+//   OPEN(10, FILE='x.txt')          → f2c::open(10).file("x.txt");
+//   OPEN(10, FILE='x.txt',          → f2c::open(10).file("x.txt")
+//        STATUS='OLD')                     .status("OLD");
+//   CLOSE(10)                       → f2c::close(10);
+//   CLOSE(10, STATUS='DELETE')      → f2c::close(10).status("DELETE");
+//   REWIND(10)                      → f2c::rewind(10);
+//   BACKSPACE(10)                   → f2c::backspace(10);
+//   ENDFILE(10)                     → f2c::endfile(10);
+//   WRITE(10, '(A)') 'Hello'        → f2c::write(10, "(A)"), "Hello";
+//   READ(10, '(I5)') num            → f2c::read(10, "(I5)"), num;
+//   INQUIRE(FILE='x.txt', EXIST=ex) → f2c::inquire_file("x.txt").exist(ex);
+//
+// Each builder stores its parameters via chainable methods;
+// the destructor executes the actual I/O operation.
+// ═══════════════════════════════════════════════════════════════
+#pragma once
+#include "unit_manager.h"
+#include <cstring>
+#include <string>
+
+namespace f2c {
+
+// Forward declarations needed by this header
+template<typename Func> struct implied_do;
+
+// ── Format conversion: Fortran → scanf ────────────────────────
+inline std::string fortran_format_to_scanf(const char* fmt) {
+    if (!fmt || !*fmt) return "%d";
+    std::string result;
+    const char* p = fmt;
+    if (*p == '(') p++;
+    while (*p && *p != ')') {
+        if (*p == ',') { p++; continue; }
+        if (*p == '/') { p++; continue; }
+        if (*p == ':') { p++; continue; }
+        int repeat = 0;
+        while (*p >= '0' && *p <= '9') { repeat = repeat * 10 + (*p - '0'); p++; }
+        if (repeat == 0) repeat = 1;
+        char c = *p;
+        if (!c || c == ')' || c == ',') break;
+        switch (c) {
+            case 'I': case 'i':
+                { int w = 0; p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                  if (w == 0) w = 12;
+                  for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "d"; }
+                break;
+            case 'F': case 'f': case 'E': case 'e': case 'D': case 'd':
+                { int w = 0; p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                  if (*p == '.') { p++; while (*p >= '0' && *p <= '9') p++; }
+                  if (w == 0) w = 12;
+                  for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "lf"; }
+                break;
+            case 'A': case 'a':
+                { p++; for (int r = 0; r < repeat; r++) result += "%s"; }
+                break;
+            case 'L': case 'l':
+                { p++; for (int r = 0; r < repeat; r++) result += "%d"; }
+                break;
+            case 'X': case 'x': p++; break;
+            case 'G': case 'g':
+                { int w = 0; p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                  if (*p == '.') { p++; while (*p >= '0' && *p <= '9') p++; }
+                  for (int r = 0; r < repeat; r++) result += "%lg"; }
+                break;
+            default: p++; break;
+        }
+    }
+    return result;
+}
+
+// ═══════════════════════════════════════════════════════════════
+// OPEN builder
+// ═══════════════════════════════════════════════════════════════
+struct open_builder {
+    int unit;
+    const char* filename_ = nullptr;
+    const char* status_   = "UNKNOWN";
+    const char* access_   = "SEQUENTIAL";
+    const char* form_     = "FORMATTED";
+    const char* blank_    = nullptr;
+    const char* position_ = nullptr;
+    int recl_ = 0;
+
+    explicit open_builder(int u) : unit(u) {}
+    open_builder(const open_builder&) = delete;
+    open_builder& operator=(const open_builder&) = delete;
+
+    open_builder& file(const char* f)   { filename_ = f; return *this; }
+    open_builder& status(const char* s) { status_ = s;   return *this; }
+    open_builder& access(const char* a) { access_ = a;   return *this; }
+    open_builder& form(const char* f)   { form_ = f;     return *this; }
+    open_builder& blank(const char* b)  { blank_ = b;    return *this; }
+    open_builder& position(const char* p) { position_ = p; return *this; }
+    open_builder& recl(int r)           { recl_ = r;     return *this; }
+
+    ~open_builder() {
+        units().open_unit(unit, filename_ ? filename_ : "",
+                          access_, form_, status_,
+                          blank_, position_, recl_);
+    }
+};
+
+inline open_builder open(int unit) {
+    return open_builder(unit);
+}
+
+// ═══════════════════════════════════════════════════════════════
+// CLOSE builder
+// ═══════════════════════════════════════════════════════════════
+struct close_builder {
+    int unit;
+    const char* status_ = nullptr;
+
+    explicit close_builder(int u) : unit(u) {}
+    close_builder(const close_builder&) = delete;
+    close_builder& operator=(const close_builder&) = delete;
+
+    close_builder& status(const char* s) { status_ = s; return *this; }
+
+    ~close_builder() {
+        units().close_unit(unit, status_);
+    }
+};
+
+inline close_builder close(int unit) {
+    return close_builder(unit);
+}
+
+// ═══════════════════════════════════════════════════════════════
+// REWIND builder
+// ═══════════════════════════════════════════════════════════════
+struct rewind_builder {
+    int unit;
+    explicit rewind_builder(int u) : unit(u) {}
+    rewind_builder(const rewind_builder&) = delete;
+    rewind_builder& operator=(const rewind_builder&) = delete;
+    ~rewind_builder() { units().rewind_unit(unit); }
+};
+
+inline rewind_builder rewind(int unit) {
+    return rewind_builder(unit);
+}
+
+// ═══════════════════════════════════════════════════════════════
+// BACKSPACE builder
+// ═══════════════════════════════════════════════════════════════
+struct backspace_builder {
+    int unit;
+    explicit backspace_builder(int u) : unit(u) {}
+    backspace_builder(const backspace_builder&) = delete;
+    backspace_builder& operator=(const backspace_builder&) = delete;
+    ~backspace_builder() { units().backspace_unit(unit); }
+};
+
+inline backspace_builder backspace(int unit) {
+    return backspace_builder(unit);
+}
+
+// ═══════════════════════════════════════════════════════════════
+// ENDFILE builder
+// ═══════════════════════════════════════════════════════════════
+struct endfile_builder {
+    int unit;
+    explicit endfile_builder(int u) : unit(u) {}
+    endfile_builder(const endfile_builder&) = delete;
+    endfile_builder& operator=(const endfile_builder&) = delete;
+    ~endfile_builder() { units().endfile_unit(unit); }
+};
+
+inline endfile_builder endfile(int unit) {
+    return endfile_builder(unit);
+}
+
+// ═══════════════════════════════════════════════════════════════
+// READ builder — chainable like write_builder
+//
+//   Fortran:  READ(10, '(I5)') num
+//   C++:      f2c::read(10, "(I5)"), num;
+//
+//   Fortran:  READ(10, '(I5)', END=99) num
+//   C++:      f2c::read(10, "(I5)").end(99), num;
+//
+//   Fortran:  READ(10, *) a, b
+//   C++:      f2c::read_stmt(10), a, b;
+// ═══════════════════════════════════════════════════════════════
+struct read_builder {
+    FILE* fp;
+    const char* fmt = nullptr;           // nullptr → list-directed
+    bool is_unformatted = false;
+    int end_label = 0;
+    int err_label = 0;
+
+    // ── Formatted constructor ──
+    read_builder(FILE* f, const char* fm) : fp(f), fmt(fm) {}
+
+    // ── List-directed constructor ──
+    explicit read_builder(FILE* f) : fp(f) {}
+
+    read_builder(const read_builder&) = delete;
+    read_builder& operator=(const read_builder&) = delete;
+
+    read_builder& unformatted() { is_unformatted = true; return *this; }
+    read_builder& end(int lbl) { end_label = lbl; return *this; }
+    read_builder& err(int lbl) { err_label = lbl; return *this; }
+
+    // ── Comma operator: read each item ──
+    template<typename T>
+    read_builder& operator,(T& val) {
+        if (!fp) return *this;
+        if (is_unformatted) {
+            fread(&val, sizeof(T), 1, fp);
+        } else if (fmt) {
+            std::string sf = fortran_format_to_scanf(fmt);
+            fscanf(fp, sf.c_str(), &val);
+        } else {
+            // List-directed read
+            if constexpr (std::is_same_v<T, f2c_integer> || std::is_same_v<T, int>)
+                fscanf(fp, "%d", &val);
+            else if constexpr (std::is_same_v<T, f2c_real> || std::is_same_v<T, float>)
+                fscanf(fp, "%f", &val);
+            else if constexpr (std::is_same_v<T, f2c_double> || std::is_same_v<T, double>)
+                fscanf(fp, "%lf", &val);
+            else
+                fscanf(fp, "%s", &val);
+        }
+        return *this;
+    }
+
+    ~read_builder() {
+        if (fp && fmt) { int c = fgetc(fp); if (c != '\n' && c != EOF) ungetc(c, fp); }
+    }
+};
+
+// ── Factory functions ──
+inline read_builder read(int unit) {
+    return read_builder(units().get_fp(unit));
+}
+
+inline read_builder read(int unit, const char* fmt) {
+    return read_builder(units().get_fp(unit), fmt);
+}
+
+// ═══════════════════════════════════════════════════════════════
+// INQUIRE builders — by unit or by file
+//
+//   Fortran:  INQUIRE(FILE='x.txt', EXIST=ex)
+//   C++:      f2c::inquire_file("x.txt").exist(ex);
+//
+//   Fortran:  INQUIRE(UNIT=10, OPENED=op, NAME=nm)
+//   C++:      f2c::inquire(10).opened(op).name(nm);
+// ═══════════════════════════════════════════════════════════════
+struct inquire_unit_builder {
+    int unit;
+    bool* exist_   = nullptr;
+    bool* opened_  = nullptr;
+    int*  number_  = nullptr;
+    bool* named_   = nullptr;
+    char* name_    = nullptr;
+    int   name_len = 0;
+
+    explicit inquire_unit_builder(int u) : unit(u) {}
+    inquire_unit_builder(const inquire_unit_builder&) = delete;
+    inquire_unit_builder& operator=(const inquire_unit_builder&) = delete;
+
+    inquire_unit_builder& exist(bool& v)   { exist_  = &v; return *this; }
+    inquire_unit_builder& opened(bool& v)  { opened_ = &v; return *this; }
+    inquire_unit_builder& number(int& v)   { number_ = &v; return *this; }
+    inquire_unit_builder& named(bool& v)   { named_  = &v; return *this; }
+    inquire_unit_builder& name(char* buf, int len) { name_ = buf; name_len = len; return *this; }
+
+    ~inquire_unit_builder() {
+        auto& info = units().get_info(unit);
+        if (exist_)  *exist_  = (info.fp != nullptr);
+        if (opened_) *opened_ = info.is_open;
+        if (number_) *number_ = unit;
+        if (named_)  *named_  = !info.filename.empty();
+        if (name_ && name_len > 0) {
+            strncpy(name_, info.filename.c_str(), name_len);
+            name_[name_len - 1] = '\0';
+        }
+    }
+};
+
+inline inquire_unit_builder inquire(int unit) {
+    return inquire_unit_builder(unit);
+}
+
+struct inquire_file_builder {
+    const char* filename;
+    bool* exist_ = nullptr;
+
+    inquire_file_builder(const char* f) : filename(f) {}
+    inquire_file_builder(const inquire_file_builder&) = delete;
+    inquire_file_builder& operator=(const inquire_file_builder&) = delete;
+
+    inquire_file_builder& exist(bool& v) { exist_ = &v; return *this; }
+
+    ~inquire_file_builder() {
+        if (exist_) {
+            FILE* f = fopen(filename, "r");
+            *exist_ = (f != nullptr);
+            if (f) fclose(f);
+        }
+    }
+};
+
+inline inquire_file_builder inquire_file(const char* filename) {
+    return inquire_file_builder(filename);
+}
+
+} // namespace f2c

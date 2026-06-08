@@ -128,8 +128,9 @@ class FortranLexer:
     def _tokenize_fixed_format(self):
         """Tokenize F77 fixed-format source."""
         lines = self.source.split("\n")
+        n = len(lines)
 
-        for raw_line in lines:
+        for idx, raw_line in enumerate(lines):
             self.col = 1
 
             # Skip empty lines
@@ -151,10 +152,24 @@ class FortranLexer:
                         continue
                     # Could be "CALL" or "CONTINUE" etc.
 
-            # Handle inline comments: ! anywhere
-            comment_pos = line.find("!")
+            # Handle inline comments: ! (but NOT inside strings)
+            comment_pos = -1
+            in_string = False
+            sq = ""
+            for ci, ch in enumerate(line):
+                if in_string:
+                    if ch == sq:
+                        if ci + 1 < len(line) and line[ci + 1] == sq:
+                            # doubled quote → skip
+                            continue
+                        in_string = False
+                elif ch in "'\"":
+                    in_string = True
+                    sq = ch
+                elif ch == "!":
+                    comment_pos = ci
+                    break
             if comment_pos >= 0:
-                # Check this is really a comment (not in a string)
                 line = line[:comment_pos]
 
             # Trim to cols 1-72
@@ -180,8 +195,17 @@ class FortranLexer:
             if stmt_text:
                 self._tokenize_line(stmt_text, start_col=7)
 
-                # Add EOL if not a continuation
-                if not continuation:
+                # Check if the NEXT line is a continuation
+                next_is_cont = False
+                if idx + 1 < n:
+                    nl = lines[idx + 1]
+                    # Skip if next line is a comment (C/c/* in col 1, or starts with !)
+                    if nl and nl[0] not in "Cc*!":
+                        if len(nl) >= 6 and nl[5] not in " 0\t":
+                            next_is_cont = True
+
+                # Emit EOL only if current is not continuation AND next is not continuation
+                if not continuation and not next_is_cont:
                     self.tokens.append(Token(TokenKind.EOL, "\n", self.line, 72, self.source_file))
 
             self.line += 1

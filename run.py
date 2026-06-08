@@ -2,23 +2,21 @@
 """
 DeepF2C Test Runner — CMake-based test framework.
 
-Test discovery:
-  - test/<name>.f              → single-file test → f2c_<name>_fortran / f2c_<name>_cpp
-  - test/<name>/  (directory)  → multi-file test  → f2c_<name>_fortran / f2c_<name>_cpp
-    (directory must contain at least one .f file)
-
-For each test:
-  1. Fortran target: compile original .f files with gfortran → run → capture stdout
-  2. C++ target:     run deepf2c pipeline on all .f files → compile with g++ → run → capture stdout
-  3. Compare both outputs — must be IDENTICAL
+All build logic (conversion, Fortran compilation, C++ compilation) is handled by
+CMake via test/CMakeLists.txt.  This script only:
+  1. Calls cmake to configure
+  2. Calls cmake --build to compile targets
+  3. Runs executables and compares Fortran vs C++ output
+  4. Writes detailed logs to build_test/test_run.log
 
 Usage:
   python run.py                        # Run all tests
   python run.py <name> [<name> ...]    # Run specific tests
   python run.py -j4                    # Parallel build (4 jobs)
   python run.py --filter PATTERN       # Run tests matching pattern
-
-  Detailed diffs and outputs are always written to build_test/test_run.log
+  python run.py --run fort             # Only run Fortran version (print output)
+  python run.py --run cpp              # Only run C++ version (print output)
+  python run.py --clean                # Wipe build dir before running
 """
 
 import sys, subprocess, shutil, argparse, time, json
@@ -45,7 +43,6 @@ def bold(s):   return f"{B}{s}{Z}"
 
 @dataclass
 class TestCase:
-    """A single test case (file or directory)."""
     name: str
     fort_sources: list[Path]
     is_multi_file: bool = False
@@ -66,7 +63,7 @@ class TestResult:
     cpp_ok: bool = False
     match: Optional[bool] = None
     error: str = ""
-    skip_reason: str = ""    # non-empty → skipped due to blacklist
+    skip_reason: str = ""
 
     @property
     def skipped(self) -> bool:
@@ -87,7 +84,6 @@ class TestResult:
 # ── Blacklist ──────────────────────────────────────────────────
 
 def load_blacklist() -> dict[str, set[str]]:
-    """Load blacklist JSON → {category: {test_names}}."""
     if not BLACKLIST_PATH.exists():
         return {}
     with BLACKLIST_PATH.open() as f:
@@ -98,7 +94,6 @@ def load_blacklist() -> dict[str, set[str]]:
 # ── Discovery ──────────────────────────────────────────────────
 
 def discover_all_tests() -> list[TestCase]:
-    """Discover all test cases in test/."""
     tests: list[TestCase] = []
     seen: set[str] = set()
 
@@ -134,124 +129,45 @@ def resolve_tests(args: list[str]) -> list[TestCase]:
     return result
 
 
-# ── File link/copy helper ──────────────────────────────────────
+# ── CMake orchestration ────────────────────────────────────────
 
-def _link_or_copy(src: Path, dst: Path):
-    """Try to symlink src→dst, fall back to copy."""
-    try:
-        dst.symlink_to(src.resolve())
-    except OSError:
-        shutil.copy2(str(src), str(dst))
-
-
-# ── Pipeline ───────────────────────────────────────────────────
-
-def run_pipeline(test: TestCase, work_dir: Path, gen_dir: Path,
-                 int8: bool = False, real8: bool = False,
-                 gfortran: bool = False) -> tuple[bool, str]:
-    """Convert all Fortran files in a test to C++. Returns (success, error_message)."""
-    pipe = PROJECT_ROOT / "deepf2c" / "pipeline.py"
-    ok = 0
-    errors = []
-    for fp in test.fort_sources:
-        cpp = gen_dir / f"{fp.stem}.cpp"
-        try:
-            cmd = [sys.executable, str(pipe), str(fp),
-                   "--work-dir", str(work_dir), "--output-dir", str(gen_dir), "--force"]
-            if int8:    cmd.append("--int8")
-            if real8:   cmd.append("--real8")
-            if gfortran: cmd.append("--gfortran")
-            p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-            if p.returncode == 0 and cpp.exists():
-                ok += 1
-                _link_or_copy(fp, gen_dir / fp.name)
-            else:
-                err = p.stderr.strip() or p.stdout.strip() or f"exit code {p.returncode}"
-                errors.append(f"{fp}: {err[:500]}")
-        except subprocess.TimeoutExpired:
-            errors.append(f"{fp}: TIMEOUT (120s)")
-        except Exception as e:
-            errors.append(f"{fp}: {e}")
-    if errors:
-        return False, "\n".join(errors)
-    return True, ""
+def _cmake(cmd: list[str], log) -> bool:
+    """Run a cmake command, tee output to log.  Returns True on success."""
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if p.stdout.strip():
+        log(p.stdout.strip())
+    if p.stderr.strip():
+        log(p.stderr.strip())
+    return p.returncode == 0
 
 
-# ── CMake ──────────────────────────────────────────────────────
+def _build_targets(targets: list[str], jobs: int,
+                   fort_exe_dir: Path, cpp_exe_dir: Path,
+                   log) -> dict[str, bool]:
+    """Build a list of cmake targets in one call (passing -k to make
+    so individual failures don't abort the whole batch).  After the
+    build, checks which executables actually landed on disk and returns
+    a dict of {target_name: True/False}.
+    """
+    if not targets:
+        return {}
 
-def _cpp_sources(test: TestCase, gen_dir: Path) -> list[Path]:
-    srcs = []
-    for fp in test.fort_sources:
-        cpp = gen_dir / f"{fp.stem}.cpp"
-        if cpp.exists():
-            srcs.append(cpp)
-    common = gen_dir / "common_blocks.cpp"
-    if common.exists():
-        srcs.append(common)
-    return srcs
-
-
-def generate_cmake(tests: list[TestCase], gen_dir: Path,
-                   fort_dir: Path, cpp_dir: Path,
-                   int8: bool = False, real8: bool = False) -> Path:
-    fort_flags = '-std=legacy'
-    if int8:
-        fort_flags += ' -fdefault-integer-8'
-    if real8:
-        fort_flags += ' -fdefault-real-8'
-    lines = [
-        "cmake_minimum_required(VERSION 3.16)",
-        "project(deepf2c_tests LANGUAGES C CXX Fortran)",
-        "",
-        "set(CMAKE_CXX_STANDARD 17)",
-        f'set(CMAKE_Fortran_FLAGS "{fort_flags}")',
-        'set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")',
-        "",
-        f'set(FORT_DIR "{fort_dir}")',
-        f'set(CPP_DIR "{cpp_dir}")',
-        f'set(GEN_DIR "{gen_dir}")',
-        "",
+    # cmake --build <dir> --target A B C -- -k
+    batch = [
+        "cmake", "--build", str(BUILD_DIR),
     ]
-    for t in tests:
-        tag = " (multi-file)" if t.is_multi_file else ""
-        lines.append(f"# ── Test: {t.name}{tag}")
-        fs = " ".join(f'"{s}"' for s in t.fort_sources)
-        lines.append(f"add_executable({t.fort_target} {fs})")
-        lines.append(f"set_target_properties({t.fort_target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY \"{fort_dir}\")")
-        lines.append("")
-        cs = _cpp_sources(t, gen_dir)
-        if cs:
-            cpp_str = " ".join(f'"{s}"' for s in cs)
-            lines.append(f"add_executable({t.cpp_target} {cpp_str})")
-            lines.append(f"target_include_directories({t.cpp_target} PRIVATE \"{gen_dir}\")")
-            lines.append(f"target_link_libraries({t.cpp_target} m)")
-            lines.append(f"set_target_properties({t.cpp_target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY \"{cpp_dir}\")")
-            lines.append("")
+    if jobs > 1:
+        batch.extend(["-j", str(jobs)])
+    batch.extend(["--target"] + targets)
+    batch.extend(["--", "-k"])   # keep-going (make)
 
-    cmake_path = BUILD_DIR / "CMakeLists.txt"
-    BUILD_DIR.mkdir(parents=True, exist_ok=True)
-    cmake_path.write_text("\n".join(lines) + "\n")
-    return cmake_path
+    _cmake(batch, log)
 
-
-def build_cmake() -> tuple[bool, str]:
-    p = subprocess.run(["cmake", "-S", str(BUILD_DIR), "-B", str(BUILD_DIR),
-                        "-DCMAKE_BUILD_TYPE=Release"],
-                       capture_output=True, text=True)
-    if p.returncode != 0:
-        print(f"  cmake: {p.stderr[:500]}")
-        return False, p.stderr.strip() or p.stdout.strip()
-    return True, ""
-
-
-def build_target(target: str) -> tuple[bool, str]:
-    """Build a single CMake target. Returns (success, error_output)."""
-    p = subprocess.run(["cmake", "--build", str(BUILD_DIR), "--target", target],
-                       capture_output=True, text=True)
-    if p.returncode != 0:
-        err_lines = [l.strip() for l in p.stderr.splitlines() if "error:" in l.lower()]
-        return False, "\n".join(err_lines) if err_lines else p.stderr.strip()[:1000]
-    return True, ""
+    # Check which targets produced executables
+    result: dict[str, bool] = {}
+    for t in targets:
+        result[t] = (fort_exe_dir / t).is_file() or (cpp_exe_dir / t).is_file()
+    return result
 
 
 # ── Run & Compare ──────────────────────────────────────────────
@@ -267,7 +183,6 @@ def run_exe(path: Path, timeout: int = 10) -> tuple[bool, str]:
 
 
 def compare(fort: str, cpp: str) -> bool:
-    """Return True if Fortran and C++ stripped outputs match."""
     fl = [l.rstrip() for l in fort.splitlines() if l.strip()]
     cl = [l.rstrip() for l in cpp.splitlines() if l.strip()]
     return fl == cl
@@ -280,181 +195,158 @@ def run_tests(tests: list[TestCase],
               int8: bool = False, real8: bool = False,
               gfortran: bool = False,
               run_mode: str = "both") -> list[TestResult]:
+
     if filter_pat:
         tests = [t for t in tests if filter_pat.lower() in t.name.lower()]
 
+    # ── Blacklist ──────────────────────────────────────────────
     blacklist = load_blacklist()
-    bl_convert = blacklist.get("convert", set())
     bl_gfortran = blacklist.get("gfortran", set())
-    bl_convert.update(bl_gfortran)  # gfortran blacklist implies convert blacklist
-    bl_build = blacklist.get("build", set())
-    bl_diff = blacklist.get("diff", set())
+    bl_convert  = set(blacklist.get("convert", set())) | bl_gfortran
+    bl_build    = blacklist.get("build", set())
+    bl_diff     = blacklist.get("diff", set())
 
-    gen_dir = BUILD_DIR / "generated"
-    fort_dir = BUILD_DIR / "fort_exe"
-    cpp_dir = BUILD_DIR / "cpp_exe"
-    pipe_work = BUILD_DIR / ".f2c_work"
-    log_path = BUILD_DIR / "test_run.log"
+    fort_exe_dir = BUILD_DIR / "fort_exe"
+    cpp_exe_dir  = BUILD_DIR / "cpp_exe"
+    log_path     = BUILD_DIR / "test_run.log"
     results: list[TestResult] = []
 
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
-    log = log_path.open("w", encoding="utf-8", buffering=1)
+    log_fh = log_path.open("w", encoding="utf-8", buffering=1)
 
     def log_write(s: str = ""):
-        log.write(s + "\n")
-        log.flush()
+        log_fh.write(s + "\n")
+        log_fh.flush()
 
-    # Phase 1
-    skipped_convert = [t for t in tests if t.name in bl_convert]
-    active = [t for t in tests if t.name not in bl_convert]
-    print(f"\n{bold('Phase 1:')} Converting Fortran → C++ ({len(tests)} tests, {len(skipped_convert)} skipped)")
-    log_write(f"Phase 1: Converting Fortran → C++ ({len(tests)} tests, {len(skipped_convert)} skipped)")
+    # ── Phase 1: CMake configure ───────────────────────────────
+    print(f"\n{bold('Phase 1:')} CMake configure ...")
+    log_write("Phase 1: CMake configure")
     log_write("=" * 60)
+
+    cfg_cmd = [
+        "cmake", "-S", str(TEST_DIR), "-B", str(BUILD_DIR),
+        "-DCMAKE_BUILD_TYPE=Release",
+    ]
+    if int8:     cfg_cmd.append("-DINT8=ON")
+    if real8:    cfg_cmd.append("-DREAL8=ON")
+    if gfortran: cfg_cmd.append("-DGFORTRAN=ON")
+
+    if not _cmake(cfg_cmd, log_write):
+        print(f"  {red('CONFIGURE FAILED')} — see {log_path}")
+        log_fh.close()
+        return results
+    print(f"  {green('✓')} Configure done\n")
+
+    # ── Partition tests ────────────────────────────────────────
+    skipped_convert = [t for t in tests if t.name in bl_convert]
+    active          = [t for t in tests if t.name not in bl_convert]
+    skipped_build   = [t for t in active if t.name in bl_build]
+    build_tests     = [t for t in active if t.name not in bl_build]
+
+    # Report skipped immediately
     for t in skipped_convert:
         r = TestResult(name=t.name, skip_reason="convert blacklist")
         results.append(r)
-        print(f"  {r.icon} {cyan(t.name)}")
+        print(f"  {r.icon} {cyan(t.name)} (convert skip)")
         log_write(f"  SKIP {t.name} (convert)")
-    conv_ok = 0
-    conv_passed = set()
-    for t in active:
-        ok, err = run_pipeline(t, pipe_work, gen_dir, int8=int8, real8=real8, gfortran=gfortran)
-        tag = green("✓") if ok else red("✗")
-        extra = " [multi]" if t.is_multi_file else ""
-        print(f"  {tag} {cyan(t.name)}{extra}")
-        log_write(f"  {'OK' if ok else 'FAIL'} {t.name}{extra}")
-        if not ok and err:
-            log_write(f"    {err}")
-        if ok:
-            conv_ok += 1
-            conv_passed.add(t.name)
-    print(f"  Done: {conv_ok}/{len(active)}\n")
-    log_write(f"  Done: {conv_ok}/{len(active)}")
-    log_write()
-
-    # Phase 2
-    print(f"{bold('Phase 2:')} Building with CMake ...")
-    # Only include tests that passed conversion and not in build blacklist
-    skipped_build = [t for t in active if t.name in conv_passed and t.name in bl_build]
-    build_tests = [t for t in active if t.name in conv_passed and t.name not in bl_build]
-    # Tests that failed conversion: we already logged them in Phase 1
-    failed_conv = [t for t in active if t.name not in conv_passed]
-    for t in failed_conv:
-        log_write(f"  SKIP {t.name} (conversion failed)")
-    generate_cmake(build_tests, gen_dir, fort_dir, cpp_dir, int8=int8, real8=real8)
-    ok, build_err = build_cmake()
-    if not ok:
-        print(f"  Build: {red('CONFIGURE FAILED')}\n")
-        log_write(f"Phase 2: CMake configure FAILED")
-        log_write(build_err)
-        log.close()
-        return results
-
-    log_write(f"Phase 2: Building targets ...")
-    log_write("=" * 60)
     for t in skipped_build:
-        r = next((r for r in results if r.name == t.name), None)
-        if r is None:
-            r = TestResult(name=t.name, skip_reason="build blacklist")
-            results.append(r)
-        else:
-            r.skip_reason = "build blacklist"
-        print(f"  {r.icon} {cyan(t.name)}")
+        r = TestResult(name=t.name, skip_reason="build blacklist")
+        results.append(r)
+        print(f"  {r.icon} {cyan(t.name)} (build skip)")
         log_write(f"  SKIP {t.name} (build)")
-    build_ok = 0
-    build_fail = 0
-    build_passed = set()
-    for t in build_tests:
-        # Build Fortran target
-        fok, ferr = build_target(t.fort_target)
-        # Build C++ target
-        cok, cerr = build_target(t.cpp_target)
-        if fok and cok:
-            tag = green("✓")
-            build_ok += 1
-            build_passed.add(t.name)
-            log_write(f"  OK {t.name}")
-        else:
-            tag = red("✗")
-            build_fail += 1
-            parts = []
-            if not fok: parts.append(f"fort: {ferr[:200]}" if ferr else "fort: build failed")
-            if not cok: parts.append(f"cpp: {cerr[:200]}" if cerr else "cpp: build failed")
-            log_write(f"  FAIL {t.name} — {'; '.join(parts)}")
-        extra = " [multi]" if t.is_multi_file else ""
-        print(f"  {tag} {cyan(t.name)}{extra}")
-    print(f"  Done: {build_ok} built, {build_fail} failed, {len(skipped_build)} skipped\n")
-    log_write(f"  Done: {build_ok} built, {build_fail} failed, {len(skipped_build)} skipped")
-    log_write()
 
-    # Phase 3
+    # ── Phase 2: CMake build ───────────────────────────────────
+    n_build = len(build_tests)
+    print(f"{bold('Phase 2:')} CMake build ({n_build} tests)")
+    log_write(f"\nPhase 2: CMake build ({n_build} tests)")
+    log_write("=" * 60)
+
+    # Determine which targets to build
+    need_convert = run_mode in ("both", "cpp")
+    need_fortran = run_mode in ("both", "fort")
+    need_cpp     = run_mode in ("both", "cpp")
+
+    if need_convert and build_tests:
+        ct = [f"f2c_{t.name}_convert" for t in build_tests]
+        print(f"  Converting Fortran → C++  ({len(ct)} targets) ...")
+        log_write("--- convert ---")
+        _build_targets(ct, parallel, fort_exe_dir, cpp_exe_dir, log_write)
+
+    if need_fortran and build_tests:
+        ft = [f"f2c_{t.name}_fortran" for t in build_tests]
+        print(f"  Building Fortran executables  ({len(ft)} targets) ...")
+        log_write("--- fortran ---")
+        okmap = _build_targets(ft, parallel, fort_exe_dir, cpp_exe_dir, log_write)
+        n_ok = sum(1 for v in okmap.values() if v)
+        print(f"  {green('✓')} {n_ok}/{len(ft)} built")
+
+    if need_cpp and build_tests:
+        cpt = [f"f2c_{t.name}_cpp" for t in build_tests]
+        print(f"  Building C++ executables  ({len(cpt)} targets) ...")
+        log_write("--- cpp ---")
+        okmap = _build_targets(cpt, parallel, fort_exe_dir, cpp_exe_dir, log_write)
+        n_ok = sum(1 for v in okmap.values() if v)
+        print(f"  {green('✓')} {n_ok}/{len(cpt)} built")
+
+    print()
+
+    # ── Phase 3: Run & compare ─────────────────────────────────
     if run_mode in ("fort", "cpp"):
-        print(f"{bold('Phase 3:')} Running {run_mode} version ...")
-        log_write(f"Phase 3: Running {run_mode} version ...")
+        label = "Fortran" if run_mode == "fort" else "C++"
+        exe_dir = fort_exe_dir if run_mode == "fort" else cpp_exe_dir
+        target_suffix = "_fortran" if run_mode == "fort" else "_cpp"
+
+        print(f"{bold('Phase 3:')} Running {label} version ...")
+        log_write(f"\nPhase 3: Running {label} version")
         log_write("=" * 60)
+
         for t in build_tests:
-            if t.name not in build_passed:
-                continue
-            fe = fort_dir / t.fort_target
-            ce = cpp_dir / t.cpp_target
-            exe = fe if run_mode == "fort" else ce
-            label = "Fortran" if run_mode == "fort" else "C++"
-            if t.name in bl_diff:
-                r = TestResult(name=t.name, skip_reason="diff blacklist")
-                results.append(r)
-                print(f"  {r.icon} {cyan(t.name)}")
-                log_write(f"  SKIP {t.name} (diff)")
-                continue
-            if not exe.is_file():
-                print(f"  {red('✗')} {t.name} — {label} exe missing")
-                log_write(f"  FAIL {t.name} — {label} exe missing")
-                continue
-            ok, out = run_exe(exe)
-            if ok:
-                print(f"  {cyan('── ' + label + ' output ──')}")
+            exe = exe_dir / f"f2c_{t.name}{target_suffix}"
+            if exe.is_file():
+                _, out = run_exe(exe)
+                print(f"  {cyan('── ' + t.name + ' ──')}")
                 print(out, end="")
-                log_write(f"  OK {t.name}")
+                log_write(f"  {t.name}")
                 log_write(out)
             else:
-                print(f"  {red('✗')} {t.name} — {out}")
-                log_write(f"  FAIL {t.name} — {out}")
-        log.close()
+                print(f"  {red('✗')} {t.name} — exe missing")
+                log_write(f"  MISS {t.name}")
+        log_fh.close()
         return results
 
+    # both mode
     print(f"{bold('Phase 3:')} Running & comparing ...")
-    log_write(f"Phase 3: Running & comparing ...")
+    log_write(f"\nPhase 3: Running & comparing")
     log_write("=" * 60)
-    skipped_diff = 0
+
     for t in build_tests:
-        if t.name not in build_passed:
-            continue
         r = TestResult(name=t.name)
+
         if t.name in bl_diff:
             r.skip_reason = "diff blacklist"
             results.append(r)
-            skipped_diff += 1
             print(f"  {r.icon} {cyan(t.name)}")
             log_write(f"  SKIP {t.name} (diff)")
             continue
 
-        fe = fort_dir / t.fort_target
-        ce = cpp_dir / t.cpp_target
+        fe = fort_exe_dir / t.fort_target
+        ce = cpp_exe_dir  / t.cpp_target
 
         if not fe.is_file():
             r.error = "fort exe missing"
             results.append(r)
             print(f"  {r.icon} {t.name} — {r.error}")
-            log_write(f"  {r.name} — {r.error}")
+            log_write(f"  {t.name} — {r.error}")
             continue
         if not ce.is_file():
             r.error = "cpp exe missing"
             results.append(r)
             print(f"  {r.icon} {t.name} — {r.error}")
-            log_write(f"  {r.name} — {r.error}")
+            log_write(f"  {t.name} — {r.error}")
             continue
 
         r.fort_ok, fo = run_exe(fe)
-        r.cpp_ok, co = run_exe(ce)
+        r.cpp_ok,  co = run_exe(ce)
         r.match = compare(fo, co)
 
         print(f"  {r.icon} {t.name}", end="")
@@ -464,16 +356,13 @@ def run_tests(tests: list[TestCase],
         elif r.match is False:
             print(f" — {red('output differs')}")
             log_write(f"  DIFF {t.name}")
-            if not r.fort_ok:
-                log_write(f"    Fortran run error: {fo}")
-            if not r.cpp_ok:
-                log_write(f"    C++ run error: {co}")
+            if not r.fort_ok: log_write(f"    Fortran run error: {fo}")
+            if not r.cpp_ok:  log_write(f"    C++ run error: {co}")
 
-            # Side-by-side comparison
             fl = fo.strip().splitlines() if fo.strip() else ["(empty)"]
             cl = co.strip().splitlines() if co.strip() else ["(empty)"]
             max_lines = max(len(fl), len(cl))
-            log_write(f"  --- side-by-side ---")
+            log_write("  --- side-by-side ---")
             log_write(f"  {'Fortran'.ljust(30)} │ {'C++'}")
             log_write(f"  {'-' * 65}")
             for i in range(max_lines):
@@ -488,23 +377,23 @@ def run_tests(tests: list[TestCase],
         else:
             print(f" — {yellow(r.error)}")
             log_write(f"  FAIL {t.name} — {r.error}")
-            if not r.fort_ok:
-                log_write(f"    Fortran run error: {fo}")
-            if not r.cpp_ok:
-                log_write(f"    C++ run error: {co}")
+            if not r.fort_ok: log_write(f"    Fortran run error: {fo}")
+            if not r.cpp_ok:  log_write(f"    C++ run error: {co}")
 
         results.append(r)
-    log.close()
+
+    log_fh.close()
     return results
 
 
 def print_summary(results: list[TestResult], elapsed: float):
-    total = len(results)
+    total   = len(results)
     skipped = sum(1 for r in results if r.skipped)
-    passed = sum(1 for r in results if r.passed)
-    diff = sum(1 for r in results if r.match is False)
-    fail = total - passed - diff - skipped
+    passed  = sum(1 for r in results if r.passed)
+    diff    = sum(1 for r in results if r.match is False)
+    fail    = total - passed - diff - skipped
     log_path = BUILD_DIR / "test_run.log"
+
     print(f"\n{bold('=' * 55)}")
     print(f"  {bold('Results')}  ({elapsed:.1f}s)")
     print(f"{'=' * 55}")
@@ -515,6 +404,7 @@ def print_summary(results: list[TestResult], elapsed: float):
     print(f"  {red('DIFF')}:    {diff}")
     print(f"  {yellow('FAIL')}:    {fail}")
     print(f"{'=' * 55}")
+
     if fail + diff > 0:
         print(f"\n  Failing:")
         for r in results:
@@ -527,17 +417,21 @@ def print_summary(results: list[TestResult], elapsed: float):
 # ── CLI ────────────────────────────────────────────────────────
 
 def main():
-    p = argparse.ArgumentParser(description="DeepF2C Test Runner")
-    p.add_argument("names", nargs="*", help="Test names")
-    p.add_argument("-j", "--jobs", type=int, default=1)
-    p.add_argument("--filter", default="")
-    p.add_argument("--clean", default=False, action="store_true")
-    p.add_argument("--keep", default=True, action="store_true")
-    p.add_argument("--int8", action="store_true", help="INTEGER is 8 bytes (Fortran -i8)")
-    p.add_argument("--real8", action="store_true", help="REAL is 8 bytes (Fortran -r8)")
-    p.add_argument("--gfortran", action="store_true", help="Use _ suffix (gfortran compatibility)")
+    p = argparse.ArgumentParser(description="DeepF2C Test Runner (CMake-based)")
+    p.add_argument("names", nargs="*", help="Test names to run (default: all)")
+    p.add_argument("-j", "--jobs", type=int, default=1, help="Parallel build jobs")
+    p.add_argument("--filter", default="", help="Filter tests by name substring")
+    p.add_argument("--clean", action="store_true", help="Delete build dir before running")
+    p.add_argument("--keep", action="store_true", default=True,
+                   help="Keep build dir after running (default)")
+    p.add_argument("--int8", action="store_true",
+                   help="INTEGER is 8 bytes (-fdefault-integer-8)")
+    p.add_argument("--real8", action="store_true",
+                   help="REAL is 8 bytes (-fdefault-real-8)")
+    p.add_argument("--gfortran", action="store_true",
+                   help="Use _ suffix convention (gfortran compat)")
     p.add_argument("--run", choices=["both", "fort", "cpp"], default="both",
-                   help="Which version to run: both (compare), fort (print Fortran output), cpp (print C++ output)")
+                   help="both=compare, fort=print Fortran output, cpp=print C++ output")
     args = p.parse_args()
 
     if args.clean and BUILD_DIR.exists():
@@ -552,16 +446,15 @@ def main():
         return
 
     single = sum(1 for t in tests if not t.is_multi_file)
-    multi = sum(1 for t in tests if t.is_multi_file)
-    print(f"{bold('DeepF2C Test Runner')}")
+    multi  = sum(1 for t in tests if t.is_multi_file)
+    print(f"{bold('DeepF2C Test Runner (CMake)')}")
     print(f"Tests: {len(tests)} ({single} single-file, {multi} multi-file)")
-    print(f"Build: CMake  |  Compilers: gfortran + g++\n")
+    print(f"Build: CMake  |  Compilers: gfortran + g++")
 
     t0 = time.time()
     results = run_tests(tests, parallel=args.jobs,
                         int8=args.int8, real8=args.real8,
-                        gfortran=args.gfortran,
-                        run_mode=args.run)
+                        gfortran=args.gfortran, run_mode=args.run)
     elapsed = time.time() - t0
     print_summary(results, elapsed)
 

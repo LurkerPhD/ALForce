@@ -20,6 +20,9 @@ cmake_minimum_required(VERSION 3.16)
 project(deepf2c_tests LANGUAGES C CXX Fortran)
 
 set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_CXX_STANDARD_REQUIRED True)
+set(CMAKE_CXX_EXTENSIONS OFF)
 
 # ── Options ──────────────────────────────────────────────────
 option(INT8     "INTEGER is 8 bytes (Fortran -fdefault-integer-8)"  OFF)
@@ -27,7 +30,7 @@ option(REAL8    "REAL is 8 bytes (Fortran -fdefault-real-8)"        OFF)
 option(GFORTRAN "Use gfortran _ suffix convention"                  OFF)
 
 # ── Fortran compilation flags ─────────────────────────────────
-set(FORT_FLAGS "-std=legacy")
+set(FORT_FLAGS "-std=legacy -fcray-pointer")
 if(INT8)
     string(APPEND FORT_FLAGS " -fdefault-integer-8")
 endif()

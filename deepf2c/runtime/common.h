@@ -77,6 +77,38 @@ struct f2c_dcomplex { f2c_double r, i; };
 #define F2C_IDX2(i, j, d1) (((j)-1)*(d1) + ((i)-1))
 #define F2C_IDX3(i, j, k, d1, d2) (((k)-1)*(d1)*(d2) + ((j)-1)*(d1) + ((i)-1))
 
+// ── Fixed-size COMMON block array wrapper ─────────────────────
+// Wraps a C array with Fortran semantics: scalar broadcast assignment,
+// write_list compatibility (.data()/.capacity()), and 0-based [].
+
+namespace f2c {
+
+template<typename T, int N>
+struct f2c_common_arr {
+    T _d[N];
+
+    // Default-initialize to zero
+    f2c_common_arr() { for (int i = 0; i < N; i++) _d[i] = T{}; }
+
+    // Scalar broadcast: arr = 42 sets all elements
+    void operator=(T val) { for (int i = 0; i < N; i++) _d[i] = val; }
+
+    // 1-based Fortran indexing
+    T& operator()(int i) { return _d[(i) - 1]; }
+    const T& operator()(int i) const { return _d[(i) - 1]; }
+
+    // 0-based C++ indexing
+    T& operator[](int i) { return _d[i]; }
+    const T& operator[](int i) const { return _d[i]; }
+
+    // write.h compatibility: simulates f2c_string interface
+    int capacity() const { return N; }
+    const T* data() const { return _d; }
+    T* data() { return _d; }
+};
+
+} // namespace f2c
+
 // ── List-directed output format macros (override with -D at compile time) ──
 // Match gfortran defaults: INTEGER→I12, REAL→F13.8, DOUBLE→1PE24.15E2
 // Leading space matches Fortran list-directed spacing conventions.

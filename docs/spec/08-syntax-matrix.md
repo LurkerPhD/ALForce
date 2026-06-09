@@ -1,20 +1,20 @@
 # DeepF2C — 语法覆盖矩阵
 
-> 本文件列出 Fortran 77/90 的每一项语法特性及其 C++ 等效实现方案。
-> 共计 **180 项**，全部有对应测试案例。
+> 本文件列出 Fortran 77/90 语法特性及其当前 C++ 等效实现方案。
+> 当前仓库含 **648 个 Fortran 测试源文件**。矩阵状态以代码实现为准，而不是目标路线图。
 >
-> 状态: ✅ 已有测试 | 🔶 部分覆盖 | ⬜ 未覆盖
+> 状态: ✅ 已实现/有测试 | 🔶 部分实现或生成有限 | ⬜ 未实现/仅目标
 
 ## 1. F77 程序单元 (9 项)
 
 | # | 特性 | C++ 等效 | 测试 |
 |---|------|---------|------|
 | 1 | `PROGRAM` | `int main()` | 多文件 ✅ |
-| 2 | `SUBROUTINE` | `extern "C" void sub_(T* ...)` | `subroutine_*.f` ✅ |
-| 3 | `FUNCTION` | `extern "C" T func_(...)` | `function_*.f` ✅ |
-| 4 | `BLOCK DATA` | 全局静态初始化 | `blockdata_*.f` ✅ |
-| 5 | `ENTRY` | 拆分 + `static` 变量 | `entry_*.f` ✅ |
-| 6 | 语句函数 | `inline` lambda | `statement_function.f` ✅ |
+| 2 | `SUBROUTINE` | `extern "C" void sub_(void* ...)` | ✅ |
+| 3 | `FUNCTION` | 隐藏 `_result` + `void*` 参数 | ✅ |
+| 4 | `BLOCK DATA` | AST 可解析，COMMON 初始化生成有限 | 🔶 |
+| 5 | `ENTRY` | AST 节点存在，当前生成有限 | 🔶 |
+| 6 | 语句函数 | 当前解析/生成有限 | 🔶 |
 | 7 | `INCLUDE` | `#include` | `include_test.f` ✅ |
 | 8 | `EXTERNAL` | 前向声明 | `external_arg_*.f` ✅ |
 | 9 | `INTRINSIC` | `<cmath>` 映射 | `intrinsics_*.f` ✅ |
@@ -77,54 +77,54 @@
 
 | # | 特性 | C++ |
 |---|------|-----|
-| 85-95 | MODULE/USE/ONLY/重命名/PRIVATE/CONTAINS/INTERFACE/GENERIC/OPERATOR | `namespace`/`using`/`private:`/函数重载 |
+| 85-95 | MODULE/USE/ONLY/重命名/PRIVATE/CONTAINS/INTERFACE/GENERIC/OPERATOR | 词法/部分 AST 入口存在，C++ `namespace`/`using`/泛型生成未完整落地 |
 
 ## 7. F90 类型增强 (10 项)
 
 | # | 特性 | C++ |
 |---|------|-----|
-| 96-105 | KIND/TYPE/SEQUENCE/成员访问/默认初始化/数组/嵌套/LEN | `int64_t`/`struct`/`__packed__` |
+| 96-105 | KIND/TYPE/SEQUENCE/成员访问/默认初始化/数组/嵌套/LEN | KIND/CHAR LEN 部分解析；派生类型/成员访问生成未完整落地 |
 
 ## 8. F90 数组增强 (14 项)
 
 | # | 特性 | C++ |
 |---|------|-----|
-| 106-119 | 假定形状/自动数组/ALLOCATABLE/ALLOCATE/切片/构造器/数组运算/内在函数/RESHAPE/WHERE/FORALL | 描述符/VLA/`new[]`/循环展开 |
+| 106-119 | 假定形状/自动数组/ALLOCATABLE/ALLOCATE/切片/构造器/数组运算/内在函数/RESHAPE/WHERE/FORALL | 运行时具备数组描述符和数组内建函数；解析/生成按案例部分覆盖，复杂形状和全量 WHERE/FORALL 仍有限 |
 
 ## 9. F90 过程增强 (11 项)
 
 | # | 特性 | C++ |
 |---|------|-----|
-| 120-130 | INTENT/OPTIONAL/RECURSIVE/PURE/ELEMENTAL/内部过程/SAVE | `const T*`/`nullptr`/正常递归/`[[gnu::pure]]` |
+| 120-130 | INTENT/OPTIONAL/RECURSIVE/PURE/ELEMENTAL/内部过程/SAVE | 词法可识别多数属性；声明属性多为跳过/记录，生成语义有限 |
 
 ## 10. F90 指针 (7 项)
 
 | # | 特性 | C++ |
 |---|------|-----|
-| 131-137 | POINTER/TARGET/`=>`/NULLIFY/ASSOCIATED/指针数组/Cray Pointer | `T*`/`nullptr`/`reinterpret_cast` |
+| 131-137 | POINTER/TARGET/`=>`/NULLIFY/ASSOCIATED/指针数组/Cray Pointer | `POINTER` 作为声明入口可解析，完整 F90 指针语义和 Cray Pointer 生成需按测试继续补齐 |
 
 ## 11. F90 控制流 + I/O + 其他 (27 项)
 
 | # | 特性 | C++ |
 |---|------|-----|
-| 138-144 | SELECT CASE/命名 EXIT CYCLE/无限 DO | `switch`/`goto` |
-| 145-154 | ADVANCE/SIZE/EOR/NML/STREAM/POS/ACTION/DELIM/PAD/ROUND | C 文件操作 |
-| 155-164 | 自由格式/注释/续行/分号/空 DO/STRUCTURE/VOLATILE/Hollerith/十六进制 | 直接映射 |
+| 138-144 | SELECT CASE/命名 EXIT CYCLE/无限 DO | AST 节点存在；当前生成器主要覆盖 IF/DO/GOTO/CYCLE/EXIT，SELECT CASE 生成有限 |
+| 145-154 | ADVANCE/SIZE/EOR/NML/STREAM/POS/ACTION/DELIM/PAD/ROUND | I/O specifier 多数可解析；`ADVANCE='NO'`、OPEN 参数等部分生成，完整语义有限 |
+| 155-164 | 自由格式/注释/续行/分号/空 DO/STRUCTURE/VOLATILE/Hollerith/十六进制 | 自由/固定格式、注释、续行、Hollerith、十六进制词法支持；STRUCTURE/VOLATILE 生成有限 |
 
 ## 12. Cray Pointer 混用 (5 项)
 
 | # | 场景 | 测试 |
 |---|------|------|
-| 165-169 | 基础/COMMON中/EQUIVALENCE/三者混用/F90混用 | `cray_pointer_*.f` ✅ |
+| 165-169 | 基础/COMMON中/EQUIVALENCE/三者混用/F90混用 | 有测试文件；当前解析/生成按案例覆盖，非标准完整语义仍需验证 🔶 |
 
 ## 13. 实参/形参不吻合 (7 项)
 
 | # | 场景 | 测试 |
 |---|------|------|
-| 170-176 | 多余/不足/类型/标量数组/KIND/字符串/EXTERNAL | `arg_mismatch_*.f` ✅ |
+| 170-176 | 多余/不足/类型/标量数组/KIND/字符串/EXTERNAL | `void*` 接口用于容忍类型不匹配；实参数量和复杂字符串/EXTERNAL 场景仍需按案例验证 🔶 |
 
 ## 14. 多文件 COMMON (4 项)
 
 | # | 场景 | 测试 |
 |---|------|------|
-| 177-180 | 同布局/BLOCK DATA/不同布局/符号名 | `common_*multifile*.f` ✅ |
+| 177-180 | 同布局/BLOCK DATA/不同布局/符号名 | COMMON 变量可在文件作用域生成；跨文件 COMMON 合并在语义分析中仍是简化/预留实现 🔶 |

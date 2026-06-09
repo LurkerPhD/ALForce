@@ -132,7 +132,7 @@ FUNCTION make_complex(r, i)
 ```cpp
 // 隐藏首参数 + void* 接口
 extern "C" void make_complex_(void* __result, void* r, void* i) {
-    auto& res = *static_cast<f2c_complex_float*>(__result);
+    auto& res = *static_cast<f2c_complex*>(__result);
     float& rr = *static_cast<f2c_real*>(r);
     float& ri = *static_cast<f2c_real*>(i);
     res.r = rr;
@@ -202,7 +202,7 @@ if (_rl2 == 1) goto label_20;
   #define F2C_API __attribute__((visibility("default")))
 #endif
 
-extern "C" F2C_API void my_sub_(double* x, double* y);
+extern "C" F2C_API void MY_SUB(void* _p_x, void* _p_y);
 ```
 
 ## 6. COMMON 块 ABI 策略
@@ -234,11 +234,11 @@ struct mixed_max_t {
 ## 7. C++ 辅助类型定义
 
 ```cpp
-// abi_config.h — 自动生成
+// runtime/common.h — 由生成端宏配置，S6 复制到输出 runtime/ 目录
 
 // Complex 类型（与 Fortran 内存布局一致）
-struct f2c_complex_float  { float r, i; };
-struct f2c_complex_double { double r, i; };
+struct f2c_complex  { f2c_real r, i; };
+struct f2c_dcomplex { f2c_double r, i; };
 
 // Fortran 内建函数映射
 inline float  f2c_sign_float(float a, float b)  { return b>=0 ? fabsf(a) : -fabsf(a); }

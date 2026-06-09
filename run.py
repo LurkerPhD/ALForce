@@ -183,7 +183,7 @@ def _build_targets(targets: list[str], jobs: int,
 
 def run_exe(path: Path, timeout: int = 10) -> tuple[bool, str]:
     try:
-        p = subprocess.run([str(path)], cwd="/home/lurker/playground/deepf2cpp/build_test", capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run([str(path)], cwd = BUILD_DIR.as_posix(), capture_output=True, text=True, timeout=timeout)
         return True, p.stdout
     except subprocess.TimeoutExpired:
         return False, "TIMEOUT"
@@ -365,33 +365,40 @@ def run_tests(tests: list[TestCase],
             return cmd
 
         def _convert_one(tc: TestCase) -> tuple[str, bool, list[str]]:
-            p = subprocess.run(_build_cmd(tc), capture_output=True, text=True,
-                               env=_pipe_env)
-            lines = [l.rstrip() for l in p.stdout.splitlines() if l.strip()]
-            return tc.name, p.returncode == 0, lines
+            try:
+                p = subprocess.run(_build_cmd(tc), capture_output=True, text=True,
+                                   timeout=120, env=_pipe_env)
+                lines = [l.rstrip() for l in p.stdout.splitlines() if l.strip()]
+                return tc.name, p.returncode == 0, lines
+            except subprocess.TimeoutExpired:
+                return tc.name, False, ["TIMEOUT (120s)"]
 
         if parallel <= 1 or n_conv <= 1:
             for i, tc in enumerate(convert_tests, 1):
-                print(f"    [{i:>{wc}}/{n_conv}] {cyan(tc.name)} ...")
+                print(f"    [{i:>{wc}}/{n_conv}] {cyan(tc.name)} ...", end=" ", flush=True)
                 log_write(f"--- [{i}/{n_conv}] {tc.name} ---")
 
-                p = subprocess.Popen(_build_cmd(tc),
-                                     stdout=subprocess.PIPE,
-                                     stderr=subprocess.STDOUT,
-                                     text=True, bufsize=1,
-                                     env=_pipe_env)
-                for line in p.stdout:
-                    line = line.rstrip()
-                    if line:
-                        log_write(line)
-                rc = p.wait()
+                try:
+                    p = subprocess.run(_build_cmd(tc), capture_output=True, text=True,
+                                       timeout=120, env=_pipe_env)
+                    for line in p.stdout.splitlines():
+                        line = line.rstrip()
+                        if line:
+                            log_write(line)
+                    for line in p.stderr.splitlines():
+                        line = line.rstrip()
+                        if line:
+                            log_write(line)
 
-                if rc == 0:
-                    converted_ok.add(tc.name)
-                    print(f"    {green('✓')}")
-                else:
-                    print(f"    {red('FAIL')}")
-                    log_write(f"  CONVERT FAILED: {tc.name}")
+                    if p.returncode == 0:
+                        converted_ok.add(tc.name)
+                        print(f"{green('✓')}")
+                    else:
+                        print(f"{red('FAIL')}")
+                        log_write(f"  CONVERT FAILED: {tc.name}")
+                except subprocess.TimeoutExpired:
+                    print(f"{red('TIMEOUT')}")
+                    log_write(f"  CONVERT TIMEOUT (120s): {tc.name}")
         else:
             log_lock = threading.Lock()
             done = 0
@@ -526,10 +533,10 @@ def run_tests(tests: list[TestCase],
         r.cpp_ok,  co = run_exe(ce)
         r.match = compare(fo, co)
 
-        if r.match:
+        if r.passed:
             print(f"    [{i:>{w5}}/{len(build_tests)}] {green('PASS')} {t.name}")
             log_write(f"  PASS {t.name}")
-        else:
+        elif r.match is False:
             print(f"    [{i:>{w5}}/{len(build_tests)}] {red('DIFF')} {t.name}")
             log_write(f"  DIFF {t.name}")
             if not r.fort_ok: log_write(f"    Fortran run error: {fo}")
@@ -550,15 +557,22 @@ def run_tests(tests: list[TestCase],
                     log_write(f"  ✗ {fli.ljust(28)} │ ✗ {cli}")
             log_write(f"  {'-' * 65}")
             log_write()
+        else:
+            # match is True but one or both executables failed to run
+            r.error = f"fort={'OK' if r.fort_ok else fo[:80]}, cpp={'OK' if r.cpp_ok else co[:80]}"
+            print(f"    [{i:>{w5}}/{len(build_tests)}] {yellow('FAIL')} {t.name} — runtime error")
+            log_write(f"  FAIL {t.name} — {r.error}")
 
         results.append(r)
 
     # Phase 5 summary
     n_pass = sum(1 for r in results if r.passed)
     n_diff = sum(1 for r in results if r.match is False)
-    n_skip_ph5 = len(tests) - n_pass - n_diff
+    n_fail = sum(1 for r in results if r.error and not r.skipped and not r.passed and r.match is not False)
+    n_skip_ph5 = len(tests) - n_pass - n_diff - n_fail
     parts = [f"{green(str(n_pass))} pass"]
     if n_diff: parts.append(f"{red(str(n_diff))} diff")
+    if n_fail: parts.append(f"{yellow(str(n_fail))} fail")
     if n_skip_ph5: parts.append(f"{yellow(str(n_skip_ph5))} skipped")
     print(f"  {', '.join(parts)}  (total: {len(tests)})")
 

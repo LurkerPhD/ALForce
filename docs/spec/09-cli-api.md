@@ -59,7 +59,7 @@ python pipeline.py -c config.json            # JSON 配置文件
 | `target.cpp_standard` | `string` | ❌ | `c++17` | C++ 标准版本 |
 | `naming.case` | `string` | ❌ | `lower` | `lower` / `upper` / `as_is` |
 | `naming.suffix` | `string` | ❌ | `_` | `_` / `__` / `""` |
-| `options.generate_cmake` | `bool` | ❌ | `true` | 生成 CMakeLists.txt |
+| `options.generate_cmake` | `bool` | ❌ | `true` | 配置字段保留；当前管线生成器不直接输出 CMakeLists.txt |
 | `options.keep_comments` | `bool` | ❌ | `true` | 保留注释 |
 | `options.warn_arg_mismatch` | `bool` | ❌ | `true` | 参数不吻合警告 |
 
@@ -88,15 +88,15 @@ subprocess.run([sys.executable, "deepf2c/pipeline.py", "src/",
 
 ```
 f2c_output/
-├── common_blocks.h         # 全局 COMMON 块声明 (extern struct)
-├── common_blocks.cpp       # BLOCK DATA 初始化 + 变量定义
-├── abi_config.h            # ABI 配置宏、f2c_complex_* 类型、f2c_sign 等辅助函数
-├── column_major.h          # 列主序数组访问宏 F2C_IDX2 / F2C_IDX3
+├── common_blocks.h         # 有 COMMON 块时生成：全局 COMMON 块声明
+├── common_blocks.cpp       # 有 COMMON 块时生成：COMMON 块定义
 ├── <filename>.cpp          # 每个 Fortran 源文件 → 一个 C++ 文件
 ├── <filename>.h            # 对应的头文件（含 extern "C" 声明）
-├── CMakeLists.txt          # 构建配置
+├── runtime/                # S6 从 deepf2c/runtime 复制的运行时头文件
 └── f2c_report.json         # 转换报告
 ```
+
+当前生成器不直接写 `CMakeLists.txt`、`abi_config.h` 或 `column_major.h`；类型配置宏、列主序宏和运行时类型位于 `runtime/common.h`，并由生成的 `.cpp` 通过 `#include "runtime/common.h"` 引入。
 
 ## 6. 测试运行器 `run.py`
 
@@ -157,20 +157,12 @@ build_test/
         "cpp_compiler": "g++"
     },
     "summary": {
-        "total_files": 15,
-        "converted": 14,
-        "failed": 1,
-        "warnings": 23
+        "total_files": 30,
+        "converted": 30,
+        "failed": 0,
+        "warnings": 2
     },
-    "files": [
-        {
-            "input": "src/main.f",
-            "output": "f2c_output/main.cpp",
-            "header": "f2c_output/main.h",
-            "status": "ok",
-            "warnings": ["arg_mismatch: line 42"]
-        }
-    ],
+    "files": [],
     "common_blocks": [
         {
             "name": "shared_data",
@@ -187,6 +179,8 @@ build_test/
 }
 ```
 
+当前 `step7_package.py` 的 `files` 字段暂为空列表；输出文件清单记录在 `.f2c_work/generate.json` 的 `outputs` 中。
+
 ## 8. 中间文件目录（供调试）
 
 ```
@@ -195,7 +189,7 @@ build_test/
 ├── preproc.json        # S2: 预处理结果
 ├── parse.json          # S3: AST
 ├── analyze.json        # S4: 符号表 + COMMON 合并
-├── transform.json      # S5: C++ AST
+├── transform.json      # S5: pass-through 转换清单
 ├── generate.json       # S6: 生成文件清单
 ├── f2c_report.json     # S7: 最终报告
 ├── cache/              # 增量缓存 (SHA256)

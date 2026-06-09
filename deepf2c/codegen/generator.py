@@ -37,6 +37,7 @@ class CppGenerator:
         self._pending_merge_decls: dict = {}  # name→ctype for merged decl+assignment
         self._known_subroutines: set = set()  # track defined subroutine/function names
         self._declared_dims: dict[str, list] = {}  # name -> dimensions for declared variables
+        self._format_labels: dict[int, str] = {}
 
     def _c_type(self, fort_type: str) -> str:
         """Map Fortran type to C++ type, respecting int_width/real_width flags."""
@@ -68,6 +69,10 @@ class CppGenerator:
                 uname = unit.get("name", "")
                 if utype in ("Subroutine", "Function") and uname:
                     self._known_subroutines.add(uname.upper())
+
+            # Emit COMMON block variables at FILE SCOPE so all functions
+            # in this translation unit share the same instance.
+            self._emit_common_scope_vars(units)
 
             # Process units to emit declarations + body
             for unit in units:
@@ -249,6 +254,46 @@ class CppGenerator:
             return self._c_type("INTEGER")
         return self._c_type("REAL")
 
+    def _emit_common_scope_vars(self, units: list):
+        """Emit COMMON block variables at file scope so all functions in
+        this translation unit share the same instance.  Deduplicates by name."""
+        emitted: set[str] = set()
+        for unit in units:
+            body = unit.get("body", [])
+            for stmt in body:
+                if not isinstance(stmt, dict):
+                    continue
+                if stmt.get("var_type") != "COMMON":
+                    continue
+                for vi in stmt.get("variables", []):
+                    vname = vi.get("name", "")
+                    if not vname or vname.lower() in emitted:
+                        continue
+                    emitted.add(vname.lower())
+                    # Determine C type using Fortran implicit rules
+                    first = vname[0].lower() if vname else ''
+                    c_type = self._c_type("INTEGER") if first in 'ijklmn' else self._c_type("REAL")
+                    dims = vi.get("dimension", [])
+                    char_len = vi.get("char_len", 0) or stmt.get("length", 0)
+                    if char_len > 0:
+                        if dims:
+                            dim_strs = [str(d[0]) if isinstance(d, list) and d else "1" for d in dims]
+                            brackets = "".join(f"[{s}]" for s in dim_strs)
+                            self._emit(f"static f2c::f2c_string<{char_len}> {vname}{brackets} = {{}};")
+                        else:
+                            self._emit(f"static f2c::f2c_string<{char_len}> {vname} = {{}};")
+                    elif dims:
+                        dim_strs = [str(d[0]) if isinstance(d, list) and d else "1" for d in dims]
+                        # Total element count for fixed-size array wrapper
+                        total = 1
+                        for s in dim_strs:
+                            total *= int(s)
+                        self._emit(f"static f2c::f2c_common_arr<{c_type}, {total}> {vname};")
+                    else:
+                        self._emit(f"static {c_type} {vname} = {{0}};")
+        if emitted:
+            self._emit()
+
     def _collect_first_uses(self, body: list, declared: set) -> dict[str, tuple[bool, int]]:
         """Scan body in order.  Returns {name: (needs_init, first_stmt_index)}.
         needs_init=True means first use is a read (needs = {0} initialiser)."""
@@ -302,7 +347,7 @@ class CppGenerator:
                     _scan_expr(item)
                 ios = stmt.get("iostat_var", "")
                 if ios:
-                    _visit_write(ios.lower())
+                    _visit_read(ios.lower())
             elif t == "DoLoop":
                 _scan_expr(stmt.get("start"))
                 _scan_expr(stmt.get("end"))
@@ -335,6 +380,8 @@ class CppGenerator:
         self._tmp_counter = 0
 
         body = prog.get("body", [])
+        self._format_labels = {s.get("label", 0): s.get("format_string", "") for s in body
+                       if isinstance(s, dict) and s.get("__type__") == "Format" and s.get("label", 0)}
 
         # Emit main() function with PROGRAM body
         self._emit(f"// PROGRAM {name}")
@@ -389,7 +436,7 @@ class CppGenerator:
         # Emit body statements, injecting implicit declarations at first-use points
         stmt_index = 0
         for stmt in body:
-            if isinstance(stmt, dict) and stmt.get("__type__") in ("Declaration", "DataStmt"):
+            if isinstance(stmt, dict) and stmt.get("__type__") in ("Declaration", "DataStmt", "Format"):
                 continue
             # Inject implicit declarations that first appear at this index
             for vname in sorted(implicit):
@@ -458,6 +505,8 @@ class CppGenerator:
         # Local variable declarations (skip those already handled as params)
         self._emit("// Local variables")
         body = sub.get("body", [])
+        self._format_labels = {s.get("label", 0): s.get("format_string", "") for s in body
+                       if isinstance(s, dict) and s.get("__type__") == "Format" and s.get("label", 0)}
         # Collect declared names and build DATA map
         declared = set()
         data_map = {}  # varname -> [values from DATA statements]
@@ -507,7 +556,7 @@ class CppGenerator:
         # Body with inline implicit declarations
         stmt_index = 0
         for stmt in body:
-            if isinstance(stmt, dict) and stmt.get("__type__") in ("Declaration", "DataStmt"):
+            if isinstance(stmt, dict) and stmt.get("__type__") in ("Declaration", "DataStmt", "Format"):
                 continue
             for vname in sorted(implicit):
                 if vname.lower() in param_names:
@@ -780,9 +829,16 @@ class CppGenerator:
     def _emit_io(self, stmt: dict):
         io_type = stmt.get("io_type", "WRITE")
 
+        def io_value(value):
+            if isinstance(value, dict):
+                return self._expr_str(value)
+            return str(value)
+
         if io_type == "WRITE":
-            unit = stmt.get("unit") or 6
+            unit = io_value(stmt.get("unit") or 6)
             fmt = stmt.get("fmt", "*")
+            if stmt.get("fmt_label"):
+                fmt = self._format_labels.get(stmt.get("fmt_label"), fmt)
             items = stmt.get("io_list", [])
             internal = stmt.get("internal_file")
             # Only treat as internal file if target is a CHARACTER variable
@@ -794,7 +850,6 @@ class CppGenerator:
             if internal:
                 # Internal WRITE: write(char_var, fmt) items
                 fmt_cpp = fmt.strip("'\"")
-                args = ", ".join(self._expr_str(i) for i in items)
                 # Parse format to get output width
                 import re
                 width = 0
@@ -804,7 +859,21 @@ class CppGenerator:
                 self._tmp_counter += 1
                 tmp_name = f"_f2c_tmp_{self._tmp_counter}"
                 self._emit(f'char {tmp_name}[256];')
-                self._emit(f'snprintf({tmp_name}, sizeof({tmp_name}), f2c::fortran_format_to_printf("{fmt_cpp}").c_str(), {args});')
+                if any(isinstance(i, dict) and i.get("__type__") == "ImpliedDo" for i in items):
+                    self._emit(f'{tmp_name}[0] = \'\\0\';')
+                    self._emit(f'std::string _f2c_fmt = f2c::first_printf_spec("{fmt_cpp}");')
+                    for item in items:
+                        if isinstance(item, dict) and item.get("__type__") == "ImpliedDo":
+                            self._emit(f'{self._ido_expr(item)}.for_each([&](const auto& _v) {{')
+                            self._emit(f'    char _f2c_part[64];')
+                            self._emit(f'    snprintf(_f2c_part, sizeof(_f2c_part), _f2c_fmt.c_str(), _v);')
+                            self._emit(f'    strncat({tmp_name}, _f2c_part, sizeof({tmp_name}) - strlen({tmp_name}) - 1);')
+                            self._emit(f'}});')
+                        else:
+                            self._emit(f'{{ char _f2c_part[64]; snprintf(_f2c_part, sizeof(_f2c_part), _f2c_fmt.c_str(), {self._expr_str(item)}); strncat({tmp_name}, _f2c_part, sizeof({tmp_name}) - strlen({tmp_name}) - 1); }}')
+                else:
+                    args = ", ".join(self._expr_str(i) for i in items)
+                    self._emit(f'snprintf({tmp_name}, sizeof({tmp_name}), f2c::fortran_format_to_printf("{fmt_cpp}").c_str(), {args});')
                 # Handle SubstringRef target
                 if isinstance(internal, dict) and internal.get("__type__") == "SubstringRef":
                     target = internal.get("target", {})
@@ -917,7 +986,7 @@ class CppGenerator:
 
         elif io_type == "OPEN":
             fname = stmt.get("file", "")
-            unit = stmt.get("unit", 1)
+            unit = io_value(stmt.get("unit", 1))
             status = stmt.get("status", "")
             access = stmt.get("access", "")
             form = stmt.get("form", "")
@@ -925,7 +994,14 @@ class CppGenerator:
             recl = stmt.get("recl", "")
             position = stmt.get("position", "")
             parts = [f'f2c::open({unit})']
-            if fname: parts.append(f'.file("{fname}")')
+            if fname:
+                if isinstance(fname, dict):
+                    fexpr = self._expr_str(fname)
+                    parts.append(f'.file({fexpr}.to_string().c_str())')
+                elif str(fname).lower() in getattr(self, "_char_vars", set()):
+                    parts.append(f'.file({fname}.to_string().c_str())')
+                else:
+                    parts.append(f'.file("{fname}")')
             if status: parts.append(f'.status("{status}")')
             if access: parts.append(f'.access("{access}")')
             if form: parts.append(f'.form("{form}")')
@@ -935,7 +1011,7 @@ class CppGenerator:
             self._emit(''.join(parts) + ';')
 
         elif io_type == "CLOSE":
-            unit = stmt.get("unit", 1)
+            unit = io_value(stmt.get("unit", 1))
             status = stmt.get("status", "")
             if status:
                 self._emit(f'f2c::close({unit}).status("{status}");')
@@ -943,41 +1019,42 @@ class CppGenerator:
                 self._emit(f'f2c::close({unit});')
 
         elif io_type == "REWIND":
-            unit = stmt.get("unit", 1)
+            unit = io_value(stmt.get("unit", 1))
             self._emit(f'f2c::rewind({unit});')
 
         elif io_type == "BACKSPACE":
-            unit = stmt.get("unit", 1)
+            unit = io_value(stmt.get("unit", 1))
             self._emit(f'f2c::backspace({unit});')
 
         elif io_type == "ENDFILE":
-            unit = stmt.get("unit", 1)
+            unit = io_value(stmt.get("unit", 1))
             self._emit(f'f2c::endfile({unit});')
 
         elif io_type == "READ":
-            unit = stmt.get("unit") or 5
+            unit = io_value(stmt.get("unit") or 5)
             fmt = stmt.get("fmt", "*")
+            if stmt.get("fmt_label"):
+                fmt = self._format_labels.get(stmt.get("fmt_label"), fmt)
             items = stmt.get("io_list", [])
+            item_parts = [self._ido_expr(i) if isinstance(i, dict) and i.get("__type__") == "ImpliedDo" else self._expr_str(i) for i in items]
+            items_str = ", ".join(item_parts)
             if not fmt:
                 # Unformatted: read(unit) val1, val2, ...
-                items_str = ", ".join(self._expr_str(i) for i in items)
                 self._emit(f'f2c::read({unit}).unformatted(), {items_str};')
             elif fmt == "*":
                 # List-directed
-                items_str = ", ".join(self._expr_str(i) for i in items)
                 self._emit(f'f2c::read({unit}), {items_str};')
             else:
                 fmt_cpp = fmt.strip("'\"")
-                items_str = ", ".join(self._expr_str(i) for i in items)
                 self._emit(f'f2c::read({unit}, "{fmt_cpp}"), {items_str};')
 
         # ERR=/END= error checks
         err_label = stmt.get("err_label", 0)
         end_label = stmt.get("end_label", 0)
         if err_label and stmt.get("unit"):
-            self._emit(f"if (ferror(f2c::units().get_fp({stmt['unit']}))) goto label_{err_label};")
+            self._emit(f"if (ferror(f2c::units().get_fp({io_value(stmt['unit'])}))) goto label_{err_label};")
         if end_label and stmt.get("unit"):
-            self._emit(f"if (feof(f2c::units().get_fp({stmt['unit']}))) goto label_{end_label};")
+            self._emit(f"if (feof(f2c::units().get_fp({io_value(stmt['unit'])}))) goto label_{end_label};")
 
     def _emit_implied_do(self, item: dict, unit: int, fmt: str = None):
         """Emit f2c::ido() for implied-DO instead of expanding into for loops."""
@@ -995,7 +1072,7 @@ class CppGenerator:
             # Multiple body items: comma-separated
             parts = [self._ido_expr(b) if isinstance(b, dict) and b.get("__type__") == "ImpliedDo"
                      else self._expr_str(b) for b in body]
-            body_str = ", ".join(p for p in parts if p)
+            body_str = f"std::make_tuple({', '.join(p for p in parts if p)})"
         else:
             body_str = self._expr_str(body)
 
@@ -1024,7 +1101,7 @@ class CppGenerator:
         elif isinstance(body, list):
             parts = [self._ido_expr(b) if isinstance(b, dict) and b.get("__type__") == "ImpliedDo"
                      else self._expr_str(b) for b in body]
-            body_str = ", ".join(p for p in parts if p)
+            body_str = f"std::make_tuple({', '.join(p for p in parts if p)})"
         else:
             body_str = self._expr_str(body)
 
@@ -1037,10 +1114,17 @@ class CppGenerator:
     def _emit_declaration(self, stmt: dict, skip_names: set = None, data_map: dict = None):
         """Emit C++ variable declarations, skipping parameter names. Merges DATA initializers."""
         var_type = stmt.get("var_type", "")
-        # COMMON: emit as local variables with implicit Fortran types
+        # COMMON: variables are already emitted at file scope — skip
         if var_type == "COMMON":
-            c_type = self._c_type("REAL")
-        elif var_type == "PARAMETER":
+            return
+        if var_type == "PARAMETER":
+            for vi in stmt.get("variables", []):
+                vname = vi.get("name", "")
+                if not vname or vname.lower() in skip_names:
+                    continue
+                c_type = self._get_implicit_type({"body": []}, vname)
+                value = vi.get("initial_value", 0)
+                self._emit(f"constexpr {c_type} {vname} = {self._expr_str(value)};")
             return
         elif not var_type:
             c_type = self._c_type("REAL")
@@ -1189,13 +1273,30 @@ class CppGenerator:
         elif ntype == "ArrayRef":
             name = node.get("name", "")
             indices = node.get("indices", [])
+            rank = len(self._get_var_dim(name))
+            if name.lower() in getattr(self, "_char_vars", set()) and rank and len(indices) <= rank:
+                idx_strs = []
+                for idx in indices:
+                    if idx is not None:
+                        idx_strs.append(f"({self._expr_str(idx)} - 1)")
+                return f"{name}[{'][' .join(idx_strs)}]"
+            if name.lower() in getattr(self, "_char_vars", set()):
+                if len(indices) >= 2:
+                    start = self._expr_str(indices[0])
+                    end = self._expr_str(indices[1]) if indices[1] is not None else ""
+                    return f"{name}.substr_from({start})" if not end else f"{name}.substr({start}, {end})"
+                if len(indices) == 1:
+                    return f"{name}({self._expr_str(indices[0])})"
             # Convert 1-based to 0-based
             idx_strs = []
             for idx in indices:
-                idx_strs.append(f"({self._expr_str(idx)} - 1)")
+                if idx is not None:
+                    idx_strs.append(f"({self._expr_str(idx)} - 1)")
             return f"{name}[{'][' .join(idx_strs)}]"
         elif ntype == "FunctionCall":
             name = node.get("name", "")
+            if name.upper() == "TRIM" and node.get("args"):
+                return f"{self._expr_str(node.get('args', [])[0])}.trim()"
             c_func = FORTRAN_INTRINSIC_TO_C.get(name.upper(), name.lower())
             args = node.get("args", [])
             arg_strs = [self._expr_str(a) for a in args]

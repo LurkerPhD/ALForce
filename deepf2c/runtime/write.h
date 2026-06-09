@@ -46,7 +46,7 @@ inline std::string fortran_format_to_printf(const char* fmt) {
         }
         if (repeat == 0) repeat = 1;
         // If we parsed digits but next char isn't a format spec, backtrack
-        if (repeat > 1 && *p && !strchr("IFEDALXG", *p) && *p != '(') {
+        if (repeat > 1 && *p && !strchr("IFEDALXGifedalgx", *p) && *p != '(') {
             repeat = 1;
             p = p - 1;  // TODO: proper backtrack
         }
@@ -133,6 +133,17 @@ inline std::string fortran_format_to_printf(const char* fmt) {
         result += "\n";
     }
     return result;
+}
+
+inline std::string first_printf_spec(const char* fmt) {
+    std::string pf = fortran_format_to_printf(fmt);
+    while (!pf.empty() && (pf.back() == '\n' || pf.back() == '\r')) pf.pop_back();
+    size_t pct = pf.find('%');
+    if (pct == std::string::npos) return "%g";
+    size_t end = pct + 1;
+    while (end < pf.size() && !std::isalpha((unsigned char)pf[end])) end++;
+    if (end < pf.size()) end++;
+    return pf.substr(pct, end - pct);
 }
 
 // ── Write helpers ───────────────────────────────────────────────
@@ -262,6 +273,11 @@ struct write_builder {
             } else { s++; }
         }
         std::string use_fmt = (item_index < nspec) ? specs[item_index] : (nspec > 0 ? specs[0] : "%g");
+        if (nspec > 0 && item_index >= nspec) {
+            fprintf(fp, "\n");
+            item_index = 0;
+            use_fmt = specs[0];
+        }
         item_index++;
 
         if constexpr (std::is_same_v<std::decay_t<decltype(val)>, f2c_integer>)
@@ -273,8 +289,12 @@ struct write_builder {
         else if constexpr (std::is_same_v<std::decay_t<decltype(val)>, const char*> ||
                            std::is_same_v<std::decay_t<decltype(val)>, char*>)
             fprintf(fp, use_fmt.c_str(), val);
-        else if constexpr (is_f2c_string<std::decay_t<decltype(val)>>::value)
-            fprintf(fp, use_fmt.c_str(), val.data());
+        else if constexpr (is_f2c_string<std::decay_t<decltype(val)>>::value) {
+            if (!use_fmt.empty() && use_fmt.back() == 's')
+                fprintf(fp, "%.*s", (int)val.capacity(), val.data());
+            else
+                fprintf(fp, use_fmt.c_str(), val.data());
+        }
         else
             fprintf(fp, use_fmt.c_str(), val);
     }
@@ -308,21 +328,8 @@ struct write_builder {
                 fwrite(&val, sizeof(std::decay_t<decltype(val)>), 1, fp);
             });
         } else if (fmt) {
-            // Formatted: extract single format spec and write each element
-            std::string pf = fortran_format_to_printf(fmt);
-            while (!pf.empty() && (pf.back() == '\n' || pf.back() == '\r')) pf.pop_back();
-            std::string single_fmt;
-            size_t pct = pf.find('%');
-            if (pct != std::string::npos) {
-                size_t end = pct + 1;
-                while (end < pf.size() && !isalpha((unsigned char)pf[end])) end++;
-                if (end < pf.size()) end++;
-                single_fmt = pf.substr(pct, end - pct);
-            } else {
-                single_fmt = "%g";
-            }
-            ido.for_each([this, &single_fmt](const auto& val) {
-                fprintf(fp, single_fmt.c_str(), val);
+            ido.for_each([this](const auto& val) {
+                write_one_fmt(val);
             });
         } else {
             // List-directed
@@ -345,6 +352,37 @@ struct write_builder {
             write_one_fmt(val);
         } else {
             write_one_default(val);
+        }
+        return *this;
+    }
+
+    template<size_t N>
+    write_builder& operator,(const char (&val)[N]) {
+        if (!fp) return *this;
+        if (is_unformatted) {
+            fwrite(val, 1, N - 1, fp);
+        } else if (fmt) {
+            write_one_fmt(val);
+        } else {
+            write_one_default(val);
+        }
+        return *this;
+    }
+
+    template<typename T, size_t N>
+    write_builder& operator,(const T (&arr)[N]) {
+        for (size_t i = 0; i < N; ++i) {
+            (*this), arr[i];
+        }
+        return *this;
+    }
+
+    template<typename T, size_t N, size_t M>
+    write_builder& operator,(const T (&arr)[N][M]) {
+        for (size_t j = 0; j < M; ++j) {
+            for (size_t i = 0; i < N; ++i) {
+                (*this), arr[i][j];
+            }
         }
         return *this;
     }

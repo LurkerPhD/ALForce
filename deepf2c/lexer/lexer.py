@@ -204,8 +204,9 @@ class FortranLexer:
                         if len(nl) >= 6 and nl[5] not in " 0\t":
                             next_is_cont = True
 
-                # Emit EOL only if current is not continuation AND next is not continuation
-                if not continuation and not next_is_cont:
+                # Emit EOL at the end of a logical statement, including the
+                # final physical continuation line.
+                if not next_is_cont:
                     self.tokens.append(Token(TokenKind.EOL, "\n", self.line, 72, self.source_file))
 
             self.line += 1

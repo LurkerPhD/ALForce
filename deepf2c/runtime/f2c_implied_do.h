@@ -14,12 +14,31 @@
 //             })
 // ═══════════════════════════════════════════════════════════════
 #pragma once
+#include <tuple>
+#include <utility>
+#include <type_traits>
 
 namespace f2c {
 
 // ── Trait to detect implied_do (must be before implied_do) ────
 
 template<typename T> struct is_implied_do : std::false_type {};
+template<typename T> struct is_tuple : std::false_type {};
+template<typename... Ts> struct is_tuple<std::tuple<Ts...>> : std::true_type {};
+
+template<typename T, typename Visitor>
+inline void visit_implied_value(T&& val, Visitor&& visit) {
+    using value_t = std::decay_t<T>;
+    if constexpr (is_implied_do<value_t>::value) {
+        val.for_each(std::forward<Visitor>(visit));
+    } else if constexpr (is_tuple<value_t>::value) {
+        std::apply([&](auto&&... elems) {
+            (visit_implied_value(std::forward<decltype(elems)>(elems), visit), ...);
+        }, std::forward<T>(val));
+    } else {
+        visit(std::forward<T>(val));
+    }
+}
 
 // ── Implied-DO range ───────────────────────────────────────────
 // Wraps a callable that produces values for each iteration
@@ -37,12 +56,7 @@ struct implied_do {
     void for_each(Visitor&& visit) const {
         for (int _i = start; _i <= end; _i += step) {
             auto val = func(_i);
-            using result_t = decltype(val);
-            if constexpr (is_implied_do<std::decay_t<result_t>>::value) {
-                val.for_each(std::forward<Visitor>(visit));
-            } else {
-                visit(val);
-            }
+            visit_implied_value(val, visit);
         }
     }
 };

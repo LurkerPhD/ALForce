@@ -7,7 +7,9 @@
 | 标准 | 支持级别 | 文件后缀 |
 |------|---------|---------|
 | FORTRAN 77 (F77) | 完整支持 | `.f` `.for` `.f77` |
-| Fortran 90 (F90) | 完整支持 | `.f90` `.f95` `.f03` `.f08` |
+| Fortran 90 (F90) | 部分支持：自由格式、模块单元识别、部分声明/数组/I/O 构造 | `.f90` `.f95` `.f03` `.f08` |
+
+> 当前实现说明：词法层覆盖 F77 固定格式和 F90 自由格式；解析/生成层以 F77 常用语法和 F90 常用扩展为主。MODULE、派生类型、INTERFACE、泛型 OPERATOR 等在词法/AST 中有入口或节点，但当前生成器尚未完整实现 C++ 等效代码。
 
 ### 1.2 扩展语法支持
 
@@ -75,15 +77,15 @@ end                                 // do something
 
 #### 2.1.3 转换规则
 
-| Fortran | C++ 接口（`F2C_FUNC` 宏） | 函数体内部 |
+| Fortran | 当前 C++ 接口 | 函数体内部 |
 |---------|----------------------|-----------|
-| `SUBROUTINE sub(a,b)` | `void F2C_FUNC(sub, SUB)(void* a, void* b)` | `float& ra = *static_cast<float*>(a);` |
-| `FUNCTION f(x)` | `void F2C_FUNC(f, F)(void* _result, void* x)` | 返回值也通过 void* 传回 |
+| `SUBROUTINE sub(a,b)` | 头文件声明 `void SUB(void* _p_a, void* _p_b)`；非 Windows 平台 `#define SUB sub_` | `f2c_real& a = *static_cast<f2c_real*>(_p_a);` |
+| `FUNCTION f(x)` | 头文件声明 `void F(void* _result, void* _p_x)`；返回值通过隐藏结果指针传回 | 返回值也通过 void* 传回 |
 | 字符串参数 | `void* msg, f2c_integer len_msg` | `f2c::f2c_string<N>& s = *static_cast<f2c::f2c_string<N>*>(msg);` |
 | 数组参数 | `void* arr` | `float* farr = static_cast<float*>(arr);` |
 | `OPTIONAL` 参数 | `void* x` | `if (x != nullptr) { ... }` |
 
-> **跨平台符号名**：使用 `F2C_FUNC(lower, UPPER)` 宏，Linux/gfortran 展开为 `lower_`，Windows/ifort 展开为 `UPPER`。
+> **跨平台符号名**：当前生成器在 `.h` 中声明大写过程名，并在非 Windows 平台生成 `#define UPPER lower_`；Windows 平台保持 `#define UPPER UPPER`。
 
 #### 2.1.4 示例
 
@@ -133,7 +135,7 @@ int main() {
 
 ### 2.3 类型映射
 
-> **关键设计**：Fortran 类型宽度可通过编译参数控制。生成的 C++ 使用 `f2c_*` typedef 别名，用户可在 `abi_config.h` 中调整以匹配原始 Fortran 的编译选项。
+> **关键设计**：Fortran 类型宽度可通过编译参数控制。生成的 C++ 使用 `f2c_*` typedef 别名；当前实现通过生成端写入 `F2C_INTEGER_IS_I8` / `F2C_REAL_IS_DOUBLE` 宏，并由 `runtime/common.h` 调整类型别名以匹配原始 Fortran 的编译选项。
 
 | Fortran | C++ typedef | 默认宽度 | 说明 |
 |---------|-----------|---------|------|
@@ -150,17 +152,16 @@ int main() {
 ### 2.3.1 配置 Fortran 编译参数
 
 ```cpp
-// abi_config.h — 根据原始 Fortran 的编译参数调整
+// runtime/common.h — 根据生成端宏匹配原始 Fortran 的编译参数
 
-// 如果 Fortran 用 ifort -r8 编译，改为：
-// using f2c_real = double;
+// 如果 Fortran 用 ifort -r8 编译，生成端定义：
+// #define F2C_REAL_IS_DOUBLE
 
-// 如果 Fortran 用 gfortran -fdefault-integer-8 编译，改为：
-// using f2c_integer = int64_t;
+// 如果 Fortran 用 gfortran -fdefault-integer-8 编译，生成端定义：
+// #define F2C_INTEGER_IS_I8
 
-// 如果 Fortran 用 gfortran -fdefault-real-8 编译，改为：
-// using f2c_real    = double;
-// using f2c_complex = struct { double r, i; };
+// 如果 Fortran 用 gfortran -fdefault-real-8 编译，生成端定义：
+// #define F2C_REAL_IS_DOUBLE
 ```
 
 ### 2.4 控制流
@@ -301,19 +302,22 @@ struct f2c_arr2d {
 #### 2.6.1 运行时库结构
 
 ```
-deepf2c/runtime/          # 9 个头文件，统一入口 common.h
-├── common.h              # f2c_* typedef、F2C_FUNC/F2C_IDX/F2C_FMT 宏、标准头
+deepf2c/runtime/          # 12 个头文件，统一入口 common.h
+├── common.h              # f2c_* typedef、F2C_API/F2C_IDX/F2C_FMT 宏、标准头
 ├── intrinsics.h          # 标量内建函数（60+）：SIGN/DIM/NINT/ABS/MAX/MIN/三角函数/类型转换
 ├── array.h               # 数组描述符 1D/2D/3D（切片、ALLOCATE、运算符重载、逻辑掩码）
 ├── array_intrinsics.h    # 数组内建函数（17 个）：SUM/MATMUL/TRANSPOSE/PACK/CSHIFT/RESHAPE...
 ├── unit_manager.h        # 文件号全局单例（OPEN/CLOSE/REWIND/BACKSPACE/ENDFILE）
-├── write.h               # FORMAT→printf 转换 + write_fmt + write_stmt（逗号运算符链式 I/O）
+├── write.h               # FORMAT→printf 转换 + write builder（逗号运算符链式输出）
+├── io.h                  # OPEN/CLOSE/READ/INQUIRE 等链式 builder API
 ├── common_manager.h      # COMMON 块注册表（declare/link/get/BLOCK DATA 初始化）
+├── f2c_data.h            # DATA 一次性初始化包装器 data_var/data_arr
+├── f2c_implied_do.h      # I/O 隐含 DO 的 f2c::ido() 表达式包装器
 ├── fortran_string.h      # f2c_string<N> 模板类 + INDEX/LNBLNK/ICHAR/CHAR/ADJUSTL 等
 └── stop.h                # STOP/ERROR STOP/PAUSE
 ```
 
-生成的 C++ 代码只需一行 `#include "common.h"`，common.h 会级联包含所有其他运行时头文件。
+生成的 C++ 代码包含 `#include "runtime/common.h"`，S6 会把 `deepf2c/runtime/` 复制到输出目录下的 `runtime/`，`common.h` 再级联包含其他运行时头文件。
 
 #### 2.6.2 unit_manager — 文件号管理器
 
@@ -351,10 +355,15 @@ f2c::units().rewind_unit(10);                    // REWIND
 
 ```cpp
 // 逗号运算符链式输出（推荐，代码更像 Fortran）
-f2c::write_stmt(6), a, b, c;     // write(6,*) a, b, c → 自动处理连续字符项无空格
+f2c::write(6), a, b, c;          // write(6,*) a, b, c → 自动处理连续字符项无空格
 
 // 格式化输出（自动将 Fortran FORMAT → C printf 格式）
-f2c::write_fmt(fp, "(f4.1,1x,i2)", val, num);
+f2c::write(6, "(f4.1,1x,i2)"), val, num;
+
+// READ / OPEN / CLOSE 使用同一 builder 风格
+f2c::read(10, "(i5)"), num;
+f2c::open(10).file("f.txt").status("OLD");
+f2c::close(10);
 
 // 底层 API（供回退使用）
 f2c::write_default(fp, x);        // 单变量默认格式
@@ -368,16 +377,17 @@ f2c::write_end_record(fp);        // 换行
 
 | Fortran | 生成的 C++ |
 |---------|-----------|
-| `write(6,*) x` | `f2c::write_stmt(6), x;` |
-| `write(6,*) a, b, c` | `f2c::write_stmt(6), a, b, c;` |
-| `write(6,*) 'hello', name` | `f2c::write_stmt(6), "hello", name;` |
-| `write(6,'(f4.1)') val` | `f2c::write_fmt(6, "(f4.1)", val);` |
+| `write(6,*) x` | `f2c::write(6), x;` |
+| `write(6,*) a, b, c` | `f2c::write(6), a, b, c;` |
+| `write(6,*) 'hello', name` | `f2c::write(6), "hello", name;` |
+| `write(6,'(f4.1)') val` | `f2c::write(6, "(f4.1)"), val;` |
 | `write(6,'(a)') c`（单字符） | `f2c::fprint(6, "%c\n", c);` — 避免 `%s`+`char` 段错误 |
-| `write(6,'(8i3)') (nint(rv(i)),i=1,8)` | `for` 循环 + `f2c::fprint(6, "%3d", ...);` + 循环后 `f2c::fprint(6, "\n");` |
-| `print *, x` | `f2c::write_stmt(6), x;` |
-| `open(10, file='f.txt')` | `f2c::units().open_unit(10, "f.txt");` |
-| `close(10)` | `f2c::units().close_unit(10);` |
-| `rewind(10)` | `f2c::units().rewind_unit(10);` |
+| `write(6,'(8i3)') (nint(rv(i)),i=1,8)` | `f2c::write(6, "(8i3)"), f2c::ido(1, 8, [&](f2c_integer i){ ... });` |
+| `print *, x` | `f2c::write(6), x;` |
+| `read(10,'(i5)') n` | `f2c::read(10, "(i5)"), n;` |
+| `open(10, file='f.txt')` | `f2c::open(10).file("f.txt");` |
+| `close(10)` | `f2c::close(10);` |
+| `rewind(10)` | `f2c::rewind(10);` |
 
 ##### 内部 WRITE（字符变量作 unit）
 
@@ -534,7 +544,7 @@ namespace f2c {
 
 > Fortran 内建函数（INTRINSIC）有一大部分无法 1:1 映射到 C 标准库，需要运行时封装。以下从 `common.h` 中独立出来，成为 `intrinsics.h`。
 
-##### 已实现
+##### 已实现/已映射
 
 | Fortran 内建 | C++ 运行时 | 说明 |
 |-------------|-----------|------|
@@ -543,20 +553,20 @@ namespace f2c {
 | `MOD(a,b)` | `f2c_mod_int(a,b)` | 取模 |
 | `NINT(x)` | `f2c_nint(x)` | 最近整数 |
 | `ABS(x)` | `f2c_abs_*(x)` | 绝对值（按类型） |
+| `MAX/MIN` 及 F77 变体 | `std::max` / `std::min` | 多实参时生成 initializer-list 形式 |
+| `DBLE/FLOAT/REAL/INT/IFIX/IDINT` | `static_cast<...>` | 类型转换 |
+| `CMPLX/DCMPLX/CONJG/AIMAG` | `f2c_*` 复数辅助 | 复数构造、共轭、虚部 |
+| `INDEX/ICHAR/CHAR/LNBLNK` | `f2c::f2c_*` / `static_cast<char>` | 字符串/字符辅助 |
+| `LGE/LGT/LLE/LLT` | `f2c_l*` | 字符串字典序比较 |
+| `SQRT/SIN/COS/TAN/EXP/LOG/LOG10` 及 D 前缀 | `std::` 数学函数 | C++ 标准库映射 |
 
-##### 待实现
+##### 仍需补齐或验证
 
-| Fortran 内建 | 说明 | 优先级 |
-|-------------|------|--------|
-| `AINT(x)`, `ANINT(x)` | 截断/最近整数（返回实型） | 高 |
-| `MAX(a,b,...)`, `MIN(a,b,...)` | 多参数极值 | 高 |
-| `DBLE(x)`, `CMPLX(x,y)`, `DCMPLX(x,y)` | 类型转换 | 高 |
-| `CONJG(z)` | 复共轭 | 中 |
-| `ICHAR(c)`, `CHAR(i)` | 字符↔ASCII | 中 |
-| `INDEX(s,ss)`, `SCAN(s,set)` | 字符串搜索 | 中 |
-| `LGE/LGT/LLE/LLT(s1,s2)` | 字符串字典序比较 | 中 |
-| `EXP/LOG/LOG10/SQRT` | 数学函数（多类型重载） | 低（可直调 C 标准库） |
-| `SIN/COS/TAN/ASIN/ACOS/ATAN/ATAN2` | 三角函数 | 低（可直调 C 标准库） |
+| Fortran 内建 | 当前状态 |
+|-------------|----------|
+| `AINT(x)`, `ANINT(x)` | 运行时/映射表未完整覆盖 |
+| `SCAN(s,set)` | 文档目标存在，当前映射表未覆盖 |
+| 数组内建带 `DIM`/`MASK` 的完整语义 | 运行时有基础模板，代码生成覆盖需按测试继续补齐 |
 
 ### 2.7 MODULE 支持
 
@@ -569,3 +579,117 @@ namespace f2c {
 | `INTERFACE` 块 | 函数声明 |
 | `INTERFACE OPERATOR(+)` | `T operator+(...)` |
 | `CONTAINS` | 内部函数定义 |
+
+> 当前代码状态：`MODULE` AST 节点和相关关键字已存在，完整模块命名、`USE ONLY` 符号导入、接口块和模块过程代码生成仍属于后续完善范围。
+
+## 3. 测试驱动功能需求（`test/*.f`）
+
+### 3.1 扫描范围与排除规则
+
+本节来自 2026-06-09 对项目根目录 `test/` 下所有小写 `.f` 测试源码的扫描，作为后续开发的需求基线。
+
+| 项目 | 数量 / 规则 |
+|------|-------------|
+| `.f` 测试文件总数 | 586 |
+| 黑名单来源 | `run_blacklist.json` 的 `gfortran`、`convert`、`build`、`diff` 全部分类合并 |
+| 被排除 `.f` 文件 | 78 |
+| 纳入需求分析 `.f` 文件 | 508 |
+| 匹配方式 | 根目录单文件按文件 stem 匹配；子目录多文件案例按测试目录名或文件 stem 匹配 |
+
+### 3.2 程序单元与过程调用
+
+| Fortran 特性 | 测试覆盖 | C++ 等效实现需求 |
+|--------------|----------|------------------|
+| 主程序 `PROGRAM` / 隐式主程序 | 约 499 个文件 | 生成 `int main(int argc, char** argv)`；在 `main` 开头完成局部声明、DATA 初始化和运行时初始化；结尾返回 0 |
+| `SUBROUTINE` | 约 167 个文件 | 生成 `extern "C"` ABI 函数；公开符号使用当前大写声明 + 平台 `#define` 策略；形参统一接收 `void*` 并在函数体内恢复引用 |
+| `FUNCTION` | 约 25 个文件 | 对标量返回值生成隐藏 `_result` 指针参数；函数名赋值或局部结果变量最终写回 `_result` |
+| 过程实参 / 外部过程 `EXTERNAL` | 约 15 个文件 | 支持子程序/函数名作为实参传递；生成前向声明或函数指针包装，避免未声明符号导致 C++ 编译失败 |
+| 交替返回 `*` | 多个 `alternate_return_*` 用例 | 形参中为每个 `*` 生成返回标签指针；`RETURN n` 设置对应标签并返回；调用方按标签跳转 |
+| `ENTRY` 多入口 | 约 10 个文件 | 每个入口生成独立 ABI 函数；共享宿主过程的静态局部状态、DATA 初始化和 SAVE 变量 |
+| 内部过程 / `CONTAINS` 近似场景 | 少量测试 | 后续应将内部过程提升为静态辅助函数或 lambda，并保持宿主作用域可访问变量的语义 |
+
+### 3.3 类型、声明与常量
+
+| Fortran 特性 | 测试覆盖 | C++ 等效实现需求 |
+|--------------|----------|------------------|
+| `INTEGER`、`INTEGER*n` | 约 209 个文件 | 映射到 `f2c_integer`、`f2c_i2`、`f2c_i8`；受 `--int8` / `F2C_INTEGER_IS_I8` 控制默认宽度 |
+| `REAL`、`REAL*n` | 约 91 个文件 | 映射到 `f2c_real`、`f2c_double`；受 `--real8` / `F2C_REAL_IS_DOUBLE` 控制默认宽度 |
+| `DOUBLE PRECISION` | 约 29 个文件 | 映射到 `f2c_double`；格式化输出、READ 和数学内建函数必须保持双精度 |
+| `COMPLEX`、复数函数 | 约 30 个文件 | 映射到 `f2c_complex` / `f2c_dcomplex`；支持实部/虚部布局、复数参数、复数返回、`CMPLX`、`DCMPLX`、`CONJG`、`AIMAG` 等 |
+| `LOGICAL`、逻辑表达式 | 约 28 个文件 | 映射到 `f2c_logical`；支持 `.TRUE.` / `.FALSE.`、逻辑输出、`.AND.` / `.OR.` / `.NOT.` / `.EQV.` / `.NEQV.` |
+| `CHARACTER*n` / 字符串 | 约 116 个文件 | `CHARACTER*1` 映射为 `char`；更长定长字符串映射为 `f2c::f2c_string<N>`；按 Fortran 规则右侧空格填充、截断和比较 |
+| `PARAMETER` | 约 55 个文件 | 生成 `constexpr` 或 `const` 值；允许用于数组维度、FORMAT、表达式和 DATA 初始化 |
+| `IMPLICIT` / `IMPLICIT NONE` | 约 103 个文件 | 默认 I-N 为整数、其他为实数；自定义 `IMPLICIT type(range)` 覆盖首字母规则；`IMPLICIT NONE` 下未声明变量必须诊断 |
+| `SAVE` | 约 23 个文件 | 对局部变量生成 `static` 或等效持久存储；与 DATA、ENTRY、多次调用共同保持状态 |
+| `DATA` 标量/数组/字符串初始化 | 约 66 个文件 | 静态一次初始化；标量可用 `f2c::data_var<T>`，数组可用初始化列表、`f2c::data_arr<T,N>` 或显式逐元素赋值；不得在每次调用时重复初始化 |
+
+### 3.4 内存布局、COMMON 与别名
+
+| Fortran 特性 | 测试覆盖 | C++ 等效实现需求 |
+|--------------|----------|------------------|
+| `COMMON` 命名/无名共享块 | 约 70 个文件 | 同名 COMMON 在同一转换单元内共享存储；跨文件需要生成一致的 `common_blocks.h/cpp` 或运行时注册；空白 COMMON 使用稳定特殊名 |
+| `BLOCK DATA` 初始化 COMMON | 约 4 个文件 | 生成独立初始化单元；程序启动或首次访问前完成 COMMON 初始化；多 BLOCK DATA 不得重复覆盖用户运行期写入 |
+| `EQUIVALENCE` | 约 34 个文件 | 使用 `union`、字节缓冲区或 typed view 表达重叠存储；必须保持偏移、对齐、数组元素别名和 COMMON 中别名 |
+| Cray Pointer `POINTER (p, v)` | 约 11 个文件 | 指针变量保存地址整数或原始指针；pointee 使用 `reinterpret_cast<T*>` 访问；支持与 COMMON、数组、字符 pointee 混用 |
+| Hollerith 常量 | 约 15 个文件 | 按原始字节序解释为字符序列、整数或 DATA 初值；不得把 Hollerith 当作普通十进制数字 |
+| BOZ/十六进制常量 | 少量测试 | 支持 `B'...'`、`O'...'`、`Z'...'` / `X'...'` 形式，按上下文转换到整数、逻辑或 DATA 字节模式 |
+
+### 3.5 数组、下标、切片与隐含循环
+
+| Fortran 特性 | 测试覆盖 | C++ 等效实现需求 |
+|--------------|----------|------------------|
+| 显式数组和多维数组 | 大量测试 | 保持 Fortran 列主序语义；固定形状局部数组可生成 C++ 数组；访问时统一进行 1 基到 0 基转换 |
+| 可调数组 / 假定大小 `(*)` | 多个调用测试 | 形参保留指针 ABI；维度来自额外参数或调用约定；访问时使用声明维度计算偏移 |
+| 数组元素赋值和数组实参 | 大量测试 | 标量元素按引用传递；数组整体作为首元素地址或描述符传递；标量/数组实参不匹配时仍允许 `void*` ABI |
+| 字符子串和数组元素子串 | 约 47 个文件包含 `:` 形式 | `s(i:j)` 生成子串 view 或逐字符访问；`arr(i)(j:k)` 支持数组元素后再取子串 |
+| I/O 隐含 DO | 约 55 个文件 | 生成 `f2c::ido(start,end[,step], lambda)` 或显式循环；嵌套隐含 DO 必须按 Fortran 展开顺序输出/读取 |
+| 幂运算 `**` | 约 17 个文件 | 映射到 `std::pow`；整数幂、实数幂、复数幂按操作数类型分派 |
+| 数组内建和数组操作目标 | 部分测试被黑名单排除但仍作为路线需求 | `SUM`、`PRODUCT`、`MATMUL`、`RESHAPE`、`SIZE` 等应优先使用 `array_intrinsics.h`，并支持 `DIM` / `MASK` 后续扩展 |
+
+### 3.6 控制流与标签
+
+| Fortran 特性 | 测试覆盖 | C++ 等效实现需求 |
+|--------------|----------|------------------|
+| 块 IF / 逻辑 IF / ELSEIF / ELSE | 约 98 个文件 | 生成结构化 `if` / `else if` / `else`；单行逻辑 IF 包装成单语句块 |
+| 算术 IF | 约 3 个文件 | 对表达式结果生成 `<0`、`==0`、`>0` 三路跳转 |
+| `DO` 计数循环 | 约 120 个文件 | 生成 `for` 循环；支持显式步长、负步长和标签终止形式；循环变量更新遵守 Fortran 包含上界规则 |
+| `DO WHILE` | 约 4 个文件 | 生成 `while (cond)`；条件表达式按 Fortran 逻辑规则转换 |
+| `GOTO` / 标签 | 约 40 个文件 | 前导数字标签生成 `label_N:`；普通 `GOTO N` 生成 `goto label_N;` |
+| 计算 GOTO | 少量测试 | 生成 `switch` 或标签表；表达式越界时按 Fortran 语义不跳转 |
+| `ASSIGN` / 赋值 GOTO | 约 8 个文件 | 将标签变量建模为整数标签值；赋值 GOTO 按变量值分派到候选标签 |
+| `CONTINUE`、`RETURN`、`STOP`、`PAUSE` | 多个测试 | `CONTINUE` 为空语句；`RETURN` 保持过程返回；`STOP` / `PAUSE` 走 `stop.h` 运行时封装 |
+
+### 3.7 I/O、FORMAT 与文件单元
+
+| Fortran 特性 | 测试覆盖 | C++ 等效实现需求 |
+|--------------|----------|------------------|
+| `PRINT` / 列表定向输出 | 约 169 个文件 | 生成 `f2c::write(6), ...`；按 Fortran 列表定向间距、逻辑值、字符连续项规则输出 |
+| `WRITE` | 约 343 个文件 | 生成 `f2c::write(unit[, fmt])` builder；支持格式化、列表定向、unformatted、内部 WRITE 和隐含 DO |
+| `READ` | 约 41 个文件 | 生成 `f2c::read(unit[, fmt])` builder；支持列表定向、格式化、unformatted、END/ERR/IOSTAT 结果 |
+| `FORMAT` 标签和内联格式 | 约 320 个文件 | 解析 I/F/E/D/G/A/L/X/斜杠/重复计数/嵌套括号；转换为 printf/scanf 或运行时格式解释 |
+| 文件 `OPEN` / `CLOSE` | 约 34 个文件 | 生成 `f2c::open(unit).file(...).status(...).access(...).form(...).recl(...)` 和 `f2c::close(unit)` |
+| `REWIND` / `BACKSPACE` / `ENDFILE` | 约 11 个文件 | 生成 `f2c::rewind`、`f2c::backspace`、`f2c::endfile`；由 `UnitManager` 保持 unit 到 `FILE*` 映射 |
+| `INQUIRE` | 约 5 个文件 | 生成 `f2c::inquire(unit)` 或 `f2c::inquire_file(path)` builder；支持 `EXIST`、`OPENED`、`NAME`、`NUMBER` 等查询 |
+| `ERR=` / `END=` / `IOSTAT=` | 约 29 个文件 | I/O 后检测错误、EOF 和状态码；按标签跳转或写入 IOSTAT 变量 |
+| 内部 WRITE/READ | 约 21 个文件 | 对字符变量或子串作为 unit 的 I/O 生成临时缓冲区；写回时按固定长度和子串范围逐字符拷贝 |
+
+### 3.8 表达式、运算符和内建函数
+
+| Fortran 特性 | 测试覆盖 | C++ 等效实现需求 |
+|--------------|----------|------------------|
+| 算术表达式和混合类型运算 | 大量测试 | 按 Fortran 类型提升规则生成 C++ 表达式；整数除法、实数除法和双精度常量后缀必须区分 |
+| 关系/逻辑运算符 | 约 85 个文件 | `.EQ.`、`.NE.`、`.LT.`、`.LE.`、`.GT.`、`.GE.` 映射到比较；逻辑运算映射到布尔或 `f2c_logical` 兼容表达式 |
+| 字符串拼接 `//` | 约 10 个文件 | 使用 `f2c_string<N+M>` 或运行时拼接，保持定长空格填充后再拼接的语义 |
+| 数学内建函数 | 约 45 个文件 | `ABS`、`SQRT`、`SIN`、`COS`、`TAN`、`ATAN2`、`EXP`、`LOG` 等映射到 `std::` 或 `f2c_*` 包装 |
+| 类型转换内建 | 多个测试 | `INT`、`IFIX`、`IDINT`、`REAL`、`FLOAT`、`DBLE` 等按 Fortran 截断/舍入规则转换 |
+| 字符串内建 | 多个测试 | `LEN`、`INDEX`、`ICHAR`、`CHAR`、`LNBLNK`、`LGE/LGT/LLE/LLT` 使用 `fortran_string.h` 运行时 |
+| 位/整数内建目标 | 若干测试 | `IAND`、`IOR`、`IEOR`、`BTEST` 等应映射到定宽整数位运算，并保留 Fortran 逻辑结果 |
+
+### 3.9 非标准和方言兼容需求
+
+| Fortran 特性 | 测试覆盖 | C++ 等效实现需求 |
+|--------------|----------|------------------|
+| ifort 风格实参/形参不匹配 | 多个 `arg_mismatch_*` 用例 | ABI 层不得因 C++ 静态类型不一致而拒绝编译；调用方统一传地址，被调用方按自身声明解释 |
+| 结构体/RECORD 扩展 | 少量未黑名单 `.f` 涉及 | 后续支持时应映射为 C++ `struct`，保持字段顺序、嵌套和数组字段布局 |
+| 长行、注释、固定格式续行 | 多个测试 | 固定格式仅列 1-72 有效，列 6 续行，列 1 注释；自由格式 `&` 续行由 F90 路径处理 |
+| 直接访问、顺序访问、格式化/非格式化 I/O | 多个文件 I/O 测试 | `UnitManager` 必须保存 `ACCESS`、`FORM`、`RECL`、`POSITION` 等 open specifier 并影响后续 READ/WRITE |

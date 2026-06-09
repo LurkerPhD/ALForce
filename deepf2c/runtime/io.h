@@ -233,6 +233,14 @@ struct read_builder {
         return *this;
     }
 
+    template<typename Func>
+    read_builder& operator,(const implied_do<Func>& ido) {
+        ido.for_each([this](auto&& val) {
+            (*this), val;
+        });
+        return *this;
+    }
+
     ~read_builder() {
         if (fp && fmt) { int c = fgetc(fp); if (c != '\n' && c != EOF) ungetc(c, fp); }
     }

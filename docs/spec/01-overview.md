@@ -48,7 +48,7 @@
 ## 6. 项目仓库结构
 
 ```
-deepf2cpp/
+deepf2c/
 ├── docs/                     # 需求文档（本目录）
 │   ├── spec/                 # 规格说明（拆分后的需求文档）
 │   │   ├── 01-overview.md    # 本文：项目概述
@@ -62,8 +62,8 @@ deepf2cpp/
 │   │   └── 09-cli-api.md     # CLI/API/CMake 接口
 │   └── 需求文档.md           # 原始完整需求文档（历史）
 ├── deepf2c/                  # Python 工具链源码
-├── test/                     # 最小测试案例集（365+ 文件）
+├── test/                     # 最小测试案例集（648 个 Fortran 文件）
 ├── run.py                    # 测试运行器
 ├── run_pipeline.py           # 管线入口
-└── run_tests.py              # 旧版测试运行器
+└── run_blacklist.json        # 已知问题分类黑名单
 ```

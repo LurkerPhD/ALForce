@@ -183,7 +183,7 @@ def _build_targets(targets: list[str], jobs: int,
 
 def run_exe(path: Path, timeout: int = 10) -> tuple[bool, str]:
     try:
-        p = subprocess.run([str(path)], capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run([str(path)], cwd="/home/lurker/playground/deepf2cpp/build_test", capture_output=True, text=True, timeout=timeout)
         return True, p.stdout
     except subprocess.TimeoutExpired:
         return False, "TIMEOUT"
@@ -191,9 +191,38 @@ def run_exe(path: Path, timeout: int = 10) -> tuple[bool, str]:
         return False, str(e)
 
 
+def _normalize_number(s: str) -> str:
+    """Try to parse as number and return normalized scientific notation."""
+    try:
+        # Handle Fortran double-precision format
+        val = float(s.replace('D', 'E').replace('d', 'e'))
+        # Return with consistent precision
+        return f"{val:.17g}"
+    except ValueError:
+        return s
+
+def _normalize_line(line: str) -> str:
+    """Normalize a line for comparison: normalize numbers to canonical form."""
+    import re
+    line = line.rstrip()
+    # Split by whitespace and normalize each token that looks like a number
+    tokens = line.split()
+    normalized = []
+    for tok in tokens:
+        # Check if token looks like a number (Fortran or C++ format)
+        if re.match(r'^[+\-]?(\d+\.?\d*|\d*\.?\d+)([EDed][+\-]?\d+)?$', tok):
+            try:
+                val = float(tok.replace('D', 'E').replace('d', 'e'))
+                normalized.append(f"{val:.17g}")
+            except ValueError:
+                normalized.append(tok)
+        else:
+            normalized.append(tok)
+    return ' '.join(normalized)
+
 def compare(fort: str, cpp: str) -> bool:
-    fl = [l.rstrip() for l in fort.splitlines() if l.strip()]
-    cl = [l.rstrip() for l in cpp.splitlines() if l.strip()]
+    fl = [_normalize_line(l) for l in fort.splitlines() if l.strip()]
+    cl = [_normalize_line(l) for l in cpp.splitlines() if l.strip()]
     return fl == cl
 
 

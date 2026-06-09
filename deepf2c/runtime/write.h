@@ -9,6 +9,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <type_traits>
 
 namespace f2c {
 
@@ -143,10 +144,18 @@ inline void write_default_fp(FILE* fp, T val) {
     if constexpr (std::is_same_v<T, f2c_integer>) {
         fprintf(fp, F2C_FMT_INTEGER, val);
     } else if constexpr (std::is_same_v<T, f2c_real>) {
-        fprintf(fp, F2C_FMT_REAL, (double)val);
-    } else if constexpr (std::is_same_v<T, f2c_double>) {
+#ifdef F2C_REAL_IS_DOUBLE
         fprintf(fp, F2C_FMT_DOUBLE, val);
-    } else if constexpr (std::is_same_v<T, f2c_logical>) {
+#else
+        fprintf(fp, F2C_FMT_REAL, (double)val);
+#endif
+    }
+#ifndef F2C_REAL_IS_DOUBLE
+    else if constexpr (std::is_same_v<T, f2c_double>) {
+        fprintf(fp, F2C_FMT_DOUBLE, val);
+    }
+#endif
+    else if constexpr (std::is_same_v<T, f2c_logical>) {
         fprintf(fp, " %c", val.val ? 'T' : 'F');    // Fortran: T/F
     } else if constexpr (std::is_same_v<T, const char*> || std::is_same_v<T, char*>) {
         fprintf(fp, " %s", val);
@@ -156,6 +165,12 @@ inline void write_default_fp(FILE* fp, T val) {
         fprintf(fp, " (" F2C_FMT_REAL "," F2C_FMT_REAL ")", (double)val.r, (double)val.i);
     } else if constexpr (std::is_same_v<T, f2c_dcomplex>) {
         fprintf(fp, " (" F2C_FMT_DOUBLE "," F2C_FMT_DOUBLE ")", val.r, val.i);
+    } else if constexpr (std::is_integral_v<T>) {
+        // Integer literal fallback (int, long, etc.)
+        fprintf(fp, F2C_FMT_INTEGER, (long long)val);
+    } else if constexpr (std::is_floating_point_v<T>) {
+        // Float/double literal fallback
+        fprintf(fp, F2C_FMT_DOUBLE, (double)val);
     } else {
         // For f2c_string<N> types: use .data() and .capacity()
         fprintf(fp, " %.*s", (int)val.capacity(), val.data());
@@ -177,6 +192,10 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
         fprintf(fp, "(" F2C_FMT_REAL "," F2C_FMT_REAL ")", (double)val.r, (double)val.i);
     } else if constexpr (std::is_same_v<T, f2c_dcomplex>) {
         fprintf(fp, "(" F2C_FMT_DOUBLE "," F2C_FMT_DOUBLE ")", val.r, val.i);
+    } else if constexpr (std::is_integral_v<T>) {
+        fprintf(fp, F2C_FMT_INTEGER, (long long)val);
+    } else if constexpr (std::is_floating_point_v<T>) {
+        fprintf(fp, F2C_FMT_DOUBLE, (double)val);
     } else {
         // f2c_string<N> — no leading space
         fprintf(fp, "%.*s", (int)val.capacity(), val.data());

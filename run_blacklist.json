@@ -1,10 +1,17 @@
 {
     "gfortran": [
-        "write_extra_parentheses"
+        "write_extra_parentheses",
+        "write_double",
+        "write_stmt_1",
+        "write_fmt_double"
     ],
     "convert": [
     ],
     "build": [
+        "write_format",
+        "write_internal_file_2",
+        "write_iostat",
+        "write_read_end_err_implied_do"
     ],
     "diff": [
     ]

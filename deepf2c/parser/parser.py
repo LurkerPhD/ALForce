@@ -1261,7 +1261,10 @@ class FortranParser:
                 if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
                                          TokenKind.DOUBLE_LIT):
                     lit = self.parse_literal()
-                    lit.value = -lit.value
+                    if isinstance(lit.value, str):
+                        lit.value = "-" + lit.value
+                    else:
+                        lit.value = -lit.value
                     items.append(lit)
             else:
                 break
@@ -1294,7 +1297,10 @@ class FortranParser:
                 if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
                                          TokenKind.DOUBLE_LIT):
                     lit = self.parse_literal()
-                    lit.value = -lit.value
+                    if isinstance(lit.value, str):
+                        lit.value = "-" + lit.value
+                    else:
+                        lit.value = -lit.value
                     body_items.append(lit)
                 else:
                     self.pos = saved_pos
@@ -1344,13 +1350,15 @@ class FortranParser:
 
     # ── Expressions ────────────────────────────────────────────
 
-    def parse_expression(self) -> Optional[ASTNode]:
-        """Parse an expression (handles unary, binary operators, parenthesized exprs)."""
+    def parse_expression(self, *, stop_at_logical: bool = False) -> Optional[ASTNode]:
+        """Parse an expression (handles unary, binary operators, parenthesized exprs).
+        When stop_at_logical=True, stops before consuming .AND./.OR./.EQV./.NEQV.
+        """
         tok = self.peek()
         # Handle parenthesized expression
         if tok.kind == TokenKind.DELIMITER and tok.value == "(":
             self.advance()
-            left = self.parse_expression()
+            left = self.parse_expression(stop_at_logical=stop_at_logical)
             if left is None:
                 return None
             self.expect(TokenKind.DELIMITER, ")")
@@ -1377,13 +1385,19 @@ class FortranParser:
         while self.peek().kind == TokenKind.OPERATOR:
             op_tok = self.peek()
             op_val = op_tok.value.upper()
+            # In comparator context, stop at logical operators
+            if stop_at_logical and op_val in (".AND.", ".OR.", ".EQV.", ".NEQV."):
+                break
             # Only consume if it's a known binary operator
             if op_val in (".EQ.", ".NE.", ".LT.", ".LE.", ".GT.", ".GE.",
                          ".AND.", ".OR.", ".EQV.", ".NEQV.", "//",
                          "+", "-", "*", "/", "**",
                          "==", "/=", "<=", ">=", "<", ">"):
                 self.advance()
-                right = self.parse_expression()
+                # Is this a comparator? Right operand stops at .AND./.OR.
+                is_cmp = op_val in (".EQ.", ".NE.", ".LT.", ".LE.", ".GT.", ".GE.",
+                                    "==", "/=", "<=", ">=", "<", ">")
+                right = self.parse_expression(stop_at_logical=is_cmp)
                 if right:
                     left = BinaryOp(op=op_val, left=left, right=right)
                 else:

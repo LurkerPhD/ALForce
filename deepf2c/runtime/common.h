@@ -25,11 +25,26 @@
 
 // ── Fortran type aliases (adjust to match compiler flags) ──
 // Default: matches gfortran/ifort defaults on x86_64 Linux
+// When -DF2C_REAL_IS_DOUBLE is defined (to match -fdefault-real-8),
+// f2c_real becomes double instead of float.
+// When -DF2C_INTEGER_IS_I8 is defined (to match -fdefault-integer-8),
+// f2c_integer becomes int64_t instead of int32_t.
 
+#ifdef F2C_INTEGER_IS_I8
+using f2c_integer = int64_t;     // INTEGER, INTEGER*4 → int64_t (-i8)
+#else
 using f2c_integer = int32_t;     // INTEGER, INTEGER*4
+#endif
+
 using f2c_i2      = int16_t;     // INTEGER*2
 using f2c_i8      = int64_t;     // INTEGER*8
+
+#ifdef F2C_REAL_IS_DOUBLE
+using f2c_real    = double;      // REAL, REAL*4 → double (-r8)
+#else
 using f2c_real    = float;       // REAL, REAL*4
+#endif
+
 using f2c_double  = double;      // REAL*8, DOUBLE PRECISION
 
 // LOGICAL: distinct type for template dispatch (Fortran .TRUE. = -1, .FALSE. = 0)
@@ -64,14 +79,15 @@ struct f2c_dcomplex { f2c_double r, i; };
 
 // ── List-directed output format macros (override with -D at compile time) ──
 // Match gfortran defaults: INTEGER→I12, REAL→F13.8, DOUBLE→1PE24.15E2
+// Leading space matches Fortran list-directed spacing conventions.
 #ifndef F2C_FMT_INTEGER
-  #define F2C_FMT_INTEGER "%12d"       // 12-char right-aligned (gfortran I12)
+  #define F2C_FMT_INTEGER " %12d"       // 12-char right-aligned (gfortran I12)
 #endif
 #ifndef F2C_FMT_REAL
-  #define F2C_FMT_REAL    "%13.8f"     // 13-char, 8 decimal places (gfortran F10.8)
+  #define F2C_FMT_REAL    " %#.9g"      // list-directed: high precision
 #endif
 #ifndef F2C_FMT_DOUBLE
-  #define F2C_FMT_DOUBLE  "%24.15E"    // 24-char scientific (gfortran 1PE24.15E2)
+  #define F2C_FMT_DOUBLE  " %#.17g"     // list-directed: full double precision
 #endif
 
 // ── Runtime includes ──

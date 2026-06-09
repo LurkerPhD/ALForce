@@ -35,6 +35,16 @@ class CppGenerator:
         self._current_param_names: set = set()
         self._tmp_counter: int = 0
         self._pending_merge_decls: dict = {}  # name→ctype for merged decl+assignment
+        self._known_subroutines: set = set()  # track defined subroutine/function names
+        self._declared_dims: dict[str, list] = {}  # name -> dimensions for declared variables
+
+    def _c_type(self, fort_type: str) -> str:
+        """Map Fortran type to C++ type, respecting int_width/real_width flags."""
+        return FORTRAN_TO_C_TYPE.get(fort_type, "f2c_real")
+
+    def _get_var_dim(self, name: str) -> list:
+        """Return the declared dimensions for a variable name."""
+        return self._declared_dims.get(name.lower(), [])
 
     def generate(self, parse_result: dict, analyze_result: dict) -> dict:
         """Generate C++ source files from parsed and analyzed AST."""
@@ -50,8 +60,16 @@ class CppGenerator:
             hdr_name = self._output_filename(source_path, ".h")
             self._emit_includes(hdr_name)
 
-            # Process units to emit declarations + body
+            # Pre-scan: collect all subroutine/function names before emitting
+            self._known_subroutines = set()
             units = file_info.get("units", [])
+            for unit in units:
+                utype = unit.get("__type__", "")
+                uname = unit.get("name", "")
+                if utype in ("Subroutine", "Function") and uname:
+                    self._known_subroutines.add(uname.upper())
+
+            # Process units to emit declarations + body
             for unit in units:
                 self._emit_unit(unit)
 
@@ -108,7 +126,7 @@ class CppGenerator:
             tgt = stmt.get("target", {})
             if isinstance(tgt, dict):
                 n = tgt.get("name", "")
-                if n and n not in declared:
+                if n and n.lower() not in declared:
                     names.add(n)
             val = stmt.get("value", {})
             self._collect_expr_names(val, names, declared)
@@ -123,7 +141,7 @@ class CppGenerator:
                 self._collect_expr_names(item, names, declared)
             # IOSTAT variable
             ios = stmt.get("iostat_var", "")
-            if ios and ios not in declared:
+            if ios and ios.lower() not in declared:
                 names.add(ios.lower())
         elif t == "DoLoop":
             self._collect_expr_names(stmt.get("start"), names, declared)
@@ -149,14 +167,14 @@ class CppGenerator:
         t = node.get("__type__", "")
         if t == "Identifier":
             n = node.get("name", "")
-            if n and n not in declared:
+            if n and n.lower() not in declared:
                 names.add(n)
         elif t == "BinaryOp":
             self._collect_expr_names(node.get("left"), names, declared)
             self._collect_expr_names(node.get("right"), names, declared)
         elif t == "ArrayRef":
             n = node.get("name", "")
-            if n and n not in declared:
+            if n and n.lower() not in declared:
                 names.add(n)
             for idx in node.get("indices", []):
                 self._collect_expr_names(idx, names, declared)
@@ -180,9 +198,11 @@ class CppGenerator:
 
     def _emit_includes(self, hdr_name: str = ""):
         if self.int_width == 8:
-            self._emit('#define F2C_FMT_INTEGER "%21d"  // Fortran -i8: 64-bit integer')
+            self._emit('#define F2C_INTEGER_IS_I8')
+            self._emit('#define F2C_FMT_INTEGER "%21lld"  // Fortran -i8: 64-bit integer')
         if self.real_width == 8:
-            self._emit('#define F2C_FMT_REAL    "%21.16f"  // Fortran -r8: 64-bit real')
+            self._emit('#define F2C_REAL_IS_DOUBLE')
+            self._emit('#define F2C_FMT_REAL    "% 24.15e"  // Fortran -r8: list-directed double')
         self._emit('#include "runtime/common.h"')
         if hdr_name:
             self._emit(f'#include "{hdr_name}"')
@@ -219,15 +239,15 @@ class CppGenerator:
                     continue
                 if not rules:
                     # IMPLICIT NONE — should not reach here, but treat as REAL
-                    return "f2c_real"
+                    return self._c_type("REAL")
                 first = vname[0].lower() if vname else ''
                 fort_type = rules.get(first, "")
-                return FORTRAN_TO_C_TYPE.get(fort_type, "f2c_real")
+                return self._c_type(fort_type) if fort_type else self._c_type("REAL")
         # Fortran default
         first = vname[0].lower() if vname else ''
         if first in 'ijklmn':
-            return "f2c_integer"
-        return "f2c_real"
+            return self._c_type("INTEGER")
+        return self._c_type("REAL")
 
     def _collect_first_uses(self, body: list, declared: set) -> dict[str, tuple[bool, int]]:
         """Scan body in order.  Returns {name: (needs_init, first_stmt_index)}.
@@ -237,12 +257,12 @@ class CppGenerator:
         stmt_idx = [0]  # boxed counter
 
         def _visit_read(n: str):
-            if n and n not in declared and n not in seen:
+            if n and n.lower() not in declared and n not in seen:
                 first[n] = (True, stmt_idx[0])
                 seen.add(n)
 
         def _visit_write(n: str):
-            if n and n not in declared and n not in seen:
+            if n and n.lower() not in declared and n not in seen:
                 first[n] = (False, stmt_idx[0])
                 seen.add(n)
 
@@ -523,7 +543,7 @@ class CppGenerator:
         self._char_vars = set()  # Track character variables for IO spacing
         self._tmp_counter = 0
         ret_type = func.get("return_type", "REAL")
-        c_ret = FORTRAN_TO_C_TYPE.get(ret_type, "float")
+        c_ret = self._c_type(ret_type)
 
         params = func.get("params", [])
         param_strs = []
@@ -657,6 +677,10 @@ class CppGenerator:
 
     def _emit_call(self, stmt: dict):
         name = stmt.get("name", "")
+        # Skip calls to undefined subroutines
+        if name.upper() not in self._known_subroutines and name.lower() not in self._known_subroutines:
+            self._emit(f"// call to undefined subroutine: {name} — skipped")
+            return
         sym_name = self._mangle_name(name)
         args = stmt.get("args", [])
         arg_strs = []
@@ -805,6 +829,15 @@ class CppGenerator:
                         self._emit(f'snprintf({tgt_str}.data(), {tgt_str}.capacity(), "%s", {tmp_name});')
                 else:
                     tgt_str = self._expr_str(internal)
+                    # Check if target is an array CHARACTER variable
+                    if isinstance(internal, dict) and internal.get("__type__") == "Identifier":
+                        iname = internal.get("name", "")
+                        if iname.lower() in self._char_vars:
+                            # Check if this variable has dimensions
+                            dim_info = self._get_var_dim(iname)
+                            if dim_info:
+                                self._emit(f'snprintf({tgt_str}[0].data(), {tgt_str}[0].capacity(), "%s", {tmp_name});')
+                                return
                     self._emit(f'snprintf({tgt_str}.data(), {tgt_str}.capacity(), "%s", {tmp_name});')
                 return
 
@@ -1006,13 +1039,13 @@ class CppGenerator:
         var_type = stmt.get("var_type", "")
         # COMMON: emit as local variables with implicit Fortran types
         if var_type == "COMMON":
-            c_type = "f2c_real"
+            c_type = self._c_type("REAL")
         elif var_type == "PARAMETER":
             return
         elif not var_type:
-            c_type = "f2c_real"
+            c_type = self._c_type("REAL")
         else:
-            c_type = FORTRAN_TO_C_TYPE.get(var_type, "float")
+            c_type = self._c_type(var_type)
         if skip_names is None:
             skip_names = set()
         if data_map is None:
@@ -1030,7 +1063,7 @@ class CppGenerator:
             # For COMMON, determine per-variable type using Fortran implicit rules
             if var_type == "COMMON":
                 first = vname[0].lower() if vname else ''
-                c_type = "f2c_integer" if first in 'ijklmn' else "f2c_real"
+                c_type = self._c_type("INTEGER") if first in 'ijklmn' else self._c_type("REAL")
             # Per-variable character length takes priority
             vi_char_len = vi.get("char_len", 0) or char_len
             # Get DATA initializer values for this variable
@@ -1072,9 +1105,11 @@ class CppGenerator:
                         self._emit(f"f2c::f2c_string<{vi_char_len}> {vname}{brackets} = {{}};")
                     else:
                         self._emit(f"f2c::f2c_string<{vi_char_len}> {vname}[1] = {{}};")
+                    self._declared_dims[vname.lower()] = dims
                 else:
                     self._emit(f"f2c::f2c_string<{vi_char_len}> {vname}{init_str};")
             elif dims:
+
                 dim_strs = []
                 for d in dims:
                     if isinstance(d, list) and len(d) > 0:
@@ -1092,6 +1127,7 @@ class CppGenerator:
                     self._emit(f"{type_str} {vname}{brackets}{init_str};")
                 else:
                     self._emit(f"{type_str} {vname}[1]{init_str};")
+                self._declared_dims[vname.lower()] = dims
             else:
                 self._emit(f"{type_str} {vname}{init_str};")
 
@@ -1337,7 +1373,7 @@ class CppGenerator:
             for m in members:
                 m_name = m.get("name", "x")
                 m_type = m.get("type", "float")
-                c_type = FORTRAN_TO_C_TYPE.get(m_type, "float")
+                c_type = self._c_type(m_type)
                 lines.append(f"    {c_type} {m_name};  // offset {offset}")
                 offset += 4  # simplified
             lines.append(f"}};")

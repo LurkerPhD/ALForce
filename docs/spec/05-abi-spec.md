@@ -247,3 +247,29 @@ inline int    f2c_sign_int(int a, int b)         { return b>=0 ? abs(a) : -abs(a
 inline int    f2c_mod_int(int a, int b)          { return a % b; }
 inline int    f2c_nint(float a)                  { return (int)(a>=0 ? a+0.5f : a-0.5f); }
 ```
+
+## 6. 类型宽度宏 (`--int8` / `--real8`)
+
+### 6.1 宏定义
+
+| 宏 | 含义 | 影响 |
+|----|------|------|
+| `F2C_INTEGER_IS_I8` | Fortran `-fdefault-integer-8` | `f2c_integer` = `int64_t`（默认 `int32_t`） |
+| `F2C_REAL_IS_DOUBLE` | Fortran `-fdefault-real-8` | `f2c_real` = `double`（默认 `float`） |
+
+### 6.2 格式符适配
+
+| 场景 | 默认（int32） | `F2C_INTEGER_IS_I8` |
+|------|-------------|---------------------|
+| `fortran_format_to_scanf` `I` 格式 | `%d` | `%lld`（Linux LP64 `int64_t=long` 用 `%ld`） |
+| `fortran_format_to_scanf` `F/E/D/G` | `%f` / `%g` | `%lf` / `%lg`（`F2C_REAL_IS_DOUBLE`） |
+| `F2C_FMT_INTEGER`（printf） | `" %12d"` | `"%21ld"`（Linux）/ `"%21lld"`（Windows） |
+
+### 6.3 平台差异
+
+| 平台 | `int64_t` 对应类型 | printf/scanf 格式 |
+|------|-------------------|------------------|
+| Linux x86_64 (LP64) | `long` | `%ld` |
+| Windows (LLP64) | `long long` | `%lld` |
+
+生成器中 `_emit_includes()` 根据 `self.platform` 选择正确的格式宏。

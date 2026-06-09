@@ -264,12 +264,13 @@ def run_tests(tests: list[TestCase],
 
     cfg_cmd = [
         "cmake", "-S", str(TEST_DIR), "-B", str(BUILD_DIR),
-        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_BUILD_TYPE=Debug",
     ]
     if int8:     cfg_cmd.append("-DINT8=ON")
     if real8:    cfg_cmd.append("-DREAL8=ON")
     if gfortran: cfg_cmd.append("-DGFORTRAN=ON")
 
+    # print(f"  cmake command: {" ".join(cfg_cmd)}\n")
     if not _cmake(cfg_cmd, log_write):
         print(f"  {red('CONFIGURE FAILED')} — see {log_path}")
         log_fh.close()

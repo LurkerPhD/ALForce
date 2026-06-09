@@ -5,7 +5,7 @@
       open(unit=10, file='fable_tmp_33ecb352')
       write(unit=10, fmt='(i6)') -123
       close(unit=10)
-      buf = '    fable_tmp_33ecb352'
+      buf = 'fable_tmp_33ecb352'
       open(unit=10, file=buf, form='formatted')
       read(unit=10, fmt='(i6)') num
       close(unit=10)

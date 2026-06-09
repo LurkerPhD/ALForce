@@ -37,7 +37,8 @@ endif()
 if(REAL8)
     string(APPEND FORT_FLAGS " -fdefault-real-8")
 endif()
-set(CMAKE_Fortran_FLAGS "${FORT_FLAGS}")
+# Append to existing flags so CMAKE_BUILD_TYPE flags (e.g. -g for Debug) are preserved
+set(CMAKE_Fortran_FLAGS "${CMAKE_Fortran_FLAGS} ${FORT_FLAGS}")
 
 # ── Output directories ────────────────────────────────────────
 set(FORT_EXE_DIR "${CMAKE_BINARY_DIR}/fort_exe")
@@ -79,15 +80,23 @@ foreach(F ${FORT_SRCS})
 
     # ── 2) C++ executable ─────────────────────────────────────
     #       Conversion (Fortran → C++) is done by run.py before
-    #       cmake --build.  Shell glob used because the exact
-    #       .cpp file list is not known until the pipeline runs.
-    add_custom_target(f2c_${NAME}_cpp
+    #       cmake --build.  Sources are collected at build time
+    #       via a response file (avoids bash escaping & glob issues).
+    set(RSP_FILE "${GEN_DIR}/sources.rsp")
+    set(CPP_TARGET "${CPP_EXE_DIR}/f2c_${NAME}_cpp")
+
+    add_custom_command(
+        OUTPUT "${CPP_TARGET}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${CPP_EXE_DIR}"
-        COMMAND bash -c "\"${CMAKE_CXX_COMPILER}\" -std=c++17 \
-            -I\"${GEN_DIR}\" -I\"${PROJ_ROOT}/deepf2c\" \"${GEN_DIR}\"/*.cpp \
-            -o \"${CPP_EXE_DIR}/f2c_${NAME}_cpp\" -lm"
+        COMMAND bash -c "ls \"${GEN_DIR}\"/*.cpp 2>/dev/null | sort > \"${RSP_FILE}\""
+        COMMAND ${CMAKE_CXX_COMPILER} -std=c++17 -g
+                -I"${GEN_DIR}" -I"${PROJ_ROOT}/deepf2c"
+                "@${RSP_FILE}"
+                -o "${CPP_TARGET}" -lm
         COMMENT "[c++] ${NAME}"
+        VERBATIM
     )
+    add_custom_target(f2c_${NAME}_cpp DEPENDS "${CPP_TARGET}")
 
     # Wire into aggregate targets
     add_dependencies(all_fortran  f2c_${NAME}_fortran)

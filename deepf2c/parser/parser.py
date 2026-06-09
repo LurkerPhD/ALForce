@@ -116,6 +116,24 @@ class FortranParser:
 
             keyword = tok.value.upper()
 
+            # Check for type-prefixed FUNCTION (e.g., CHARACTER*4 FUNCTION, REAL FUNCTION, etc.)
+            if keyword in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER"):
+                # Look ahead: check if followed by FUNCTION (possibly with *n)
+                save_pos = self.pos
+                self.advance()  # skip type keyword
+                # Skip optional *n
+                if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
+                    self.advance()
+                    if self.peek().kind == TokenKind.INTEGER_LIT:
+                        self.advance()
+                # Check for FUNCTION keyword
+                if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "FUNCTION":
+                    # It's a type-prefixed FUNCTION — restore and parse type info
+                    self.pos = save_pos
+                    units.append(self._parse_typed_function())
+                    continue
+                self.pos = save_pos  # restore, not a function; fall through
+
             if keyword == "PROGRAM":
                 units.append(self.parse_program())
             elif keyword == "SUBROUTINE":
@@ -321,6 +339,61 @@ class FortranParser:
         self._parse_remaining_into_body(func.body)
         return func
 
+    def _parse_typed_function(self) -> Function:
+        """Parse a FUNCTION with a type prefix, e.g., CHARACTER*4 FUNCTION name(args)."""
+        # Cursor is at the type keyword (CHARACTER, INTEGER, REAL, etc.)
+        return_type = self.advance().value.upper()  # e.g., "CHARACTER"
+        return_kind = 0
+        return_length = 0
+
+        # Handle *n suffix (e.g., CHARACTER*4)
+        if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
+            self.advance()  # skip *
+            if self.peek().kind == TokenKind.INTEGER_LIT:
+                val = int(self.advance().value)
+                if return_type == "CHARACTER":
+                    return_length = val
+                else:
+                    return_kind = val
+        elif self.match(TokenKind.KEYWORD, "PRECISION") and return_type == "DOUBLE":
+            self.advance()
+            return_type = "DOUBLE PRECISION"
+
+        # Now expect FUNCTION keyword
+        if not (self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "FUNCTION"):
+            raise ParseError("Expected FUNCTION after type prefix", self.peek())
+        self.advance()  # skip FUNCTION
+
+        name = ""
+        if self.peek().kind == TokenKind.IDENTIFIER:
+            name = self.advance().value
+
+        # Parse parameters
+        params = []
+        if self.match(TokenKind.DELIMITER, "("):
+            self.advance()
+            while not self.match(TokenKind.DELIMITER, ")"):
+                if self.peek().kind == TokenKind.IDENTIFIER:
+                    params.append({"type": "variable", "name": self.advance().value})
+                elif self.match(TokenKind.DELIMITER, ","):
+                    self.advance()
+                else:
+                    break
+                if self.match(TokenKind.DELIMITER, ","):
+                    self.advance()
+            if self.match(TokenKind.DELIMITER, ")"):
+                self.advance()
+
+        self.skip_eol()
+
+        func = Function(name=name, params=params, return_type=return_type,
+                       return_kind=return_kind, source_file=self.source_file)
+        # Store character length if applicable
+        if return_length > 0:
+            func.return_type = f"CHARACTER*{return_length}"
+        self._parse_remaining_into_body(func.body)
+        return func
+
     def parse_block_data(self) -> BlockData:
         name = ""
         if self.peek().kind == TokenKind.IDENTIFIER:
@@ -363,8 +436,21 @@ class FortranParser:
 
         value = tok.value.upper() if tok.kind == TokenKind.KEYWORD else ""
 
-        # Assignments
+        # Assignments: handle both IDENTIFIER and KEYWORD-as-identifier (e.g., FMT, UNIT, STAT)
         if tok.kind == TokenKind.IDENTIFIER:
+            return self.parse_assignment_or_call()
+        if tok.kind == TokenKind.KEYWORD and value not in (
+            "INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER",
+            "DIMENSION", "COMMON", "PARAMETER", "IMPLICIT", "SAVE",
+            "EXTERNAL", "INTRINSIC", "DATA", "EQUIVALENCE", "POINTER",
+            "IF", "DO", "GOTO", "GO", "CALL", "RETURN", "STOP", "PAUSE",
+            "CONTINUE", "CYCLE", "EXIT", "END", "PROGRAM", "SUBROUTINE",
+            "FUNCTION", "BLOCK", "MODULE", "READ", "WRITE", "PRINT",
+            "OPEN", "CLOSE", "REWIND", "BACKSPACE", "ENDFILE", "INQUIRE",
+            "FORMAT", "WHERE", "FORALL", "SELECT", "ALLOCATE", "DEALLOCATE",
+            "ASSIGN", "ENTRY", "NAMELIST", "ELSE", "ELSEIF", "ENDIF",
+            "ENDDO", "CASE", "CONTAINS", "USE", "INCLUDE",
+        ):
             return self.parse_assignment_or_call()
 
         # Keyword statements
@@ -1098,6 +1184,29 @@ class FortranParser:
                 io.fmt_label = int(self.advance().value)
             elif self.peek().kind == TokenKind.STRING_LIT:
                 io.fmt = self.advance().value
+            elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                # Check if identifier is followed by '(' → function call as format
+                save_pos = self.pos
+                fmt_name = self.advance().value
+                if self.match(TokenKind.DELIMITER, "("):
+                    # Function call as format: print func(args), items
+                    self.pos = save_pos
+                    expr = self.parse_expression()
+                    # Serialize to JSON-compatible dict
+                    io.fmt_expr = {
+                        "__type__": "FunctionCall",
+                        "name": getattr(expr, "name", fmt_name),
+                        "args": [{"__type__": "Identifier", "name": a.name} 
+                                 if hasattr(a, "name") else {"__type__": "Literal", "value": a.value}
+                                 for a in getattr(expr, "args", [])]
+                    }
+                    io.fmt = getattr(expr, "name", fmt_name)
+                    if self.match(TokenKind.DELIMITER, ","):
+                        self.advance()
+                        io.io_list = self._parse_io_list()
+                else:
+                    # Variable format: print varname, items
+                    io.fmt = fmt_name
 
             if self.match(TokenKind.DELIMITER, ","):
                 self.advance()
@@ -1131,6 +1240,7 @@ class FortranParser:
                 while not self.match(TokenKind.DELIMITER, ")"):
                     if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
                         io.fmt = "*"
+                        io.unit = "*"   # mark unit as handled (default = 6)
                         self.advance()
                     elif self.peek().kind == TokenKind.INTEGER_LIT:
                         value = int(self.advance().value)
@@ -1354,8 +1464,34 @@ class FortranParser:
 
     # ── Expressions ────────────────────────────────────────────
 
-    def parse_expression(self, *, stop_at_logical: bool = False) -> Optional[ASTNode]:
-        """Parse an expression (handles unary, binary operators, parenthesized exprs).
+    # Operator precedence (higher = tighter binding)
+    # Fortran: ** > * / > + - (binary) > // > comparisons > .NOT. > .AND. > .OR. > .EQV./.NEQV.
+    _PREC = {
+        "**": 10,
+        "*": 9, "/": 9,
+        "+": 8, "-": 8,
+        "//": 7,
+        ".EQ.": 6, ".NE.": 6, ".LT.": 6, ".LE.": 6, ".GT.": 6, ".GE.": 6,
+        "==": 6, "/=": 6, "<=": 6, ">=": 6, "<": 6, ">": 6,
+        ".NOT.": 5,
+        ".AND.": 4,
+        ".OR.": 3,
+        ".EQV.": 2, ".NEQV.": 2,
+    }
+
+    # Logical operators that stop_at_logical should break on
+    _LOGICAL_OPS = {".AND.", ".OR.", ".EQV.", ".NEQV."}
+
+    # Comparison operators
+    _CMP_OPS = {".EQ.", ".NE.", ".LT.", ".LE.", ".GT.", ".GE.",
+                "==", "/=", "<=", ">=", "<", ">"}
+
+    def _get_prec(self, op: str) -> int:
+        return self._PREC.get(op.upper(), 0)
+
+    def parse_expression(self, *, stop_at_logical: bool = False,
+                         min_prec: int = 0) -> Optional[ASTNode]:
+        """Parse an expression using precedence climbing.
         When stop_at_logical=True, stops before consuming .AND./.OR./.EQV./.NEQV.
         """
         tok = self.peek()
@@ -1385,27 +1521,35 @@ class FortranParser:
         if left is None:
             return None
 
-        # Check for binary operator
+        # ── Precedence climbing for binary operators ──
         while self.peek().kind == TokenKind.OPERATOR:
             op_tok = self.peek()
             op_val = op_tok.value.upper()
-            # In comparator context, stop at logical operators
-            if stop_at_logical and op_val in (".AND.", ".OR.", ".EQV.", ".NEQV."):
+            prec = self._get_prec(op_val)
+
+            # Stop if precedence too low for this context
+            if prec < min_prec:
                 break
+
+            # In comparator context, stop at logical operators
+            if stop_at_logical and op_val in self._LOGICAL_OPS:
+                break
+
             # Only consume if it's a known binary operator
-            if op_val in (".EQ.", ".NE.", ".LT.", ".LE.", ".GT.", ".GE.",
-                         ".AND.", ".OR.", ".EQV.", ".NEQV.", "//",
-                         "+", "-", "*", "/", "**",
-                         "==", "/=", "<=", ">=", "<", ">"):
-                self.advance()
-                # Is this a comparator? Right operand stops at .AND./.OR.
-                is_cmp = op_val in (".EQ.", ".NE.", ".LT.", ".LE.", ".GT.", ".GE.",
-                                    "==", "/=", "<=", ">=", "<", ">")
-                right = self.parse_expression(stop_at_logical=is_cmp)
-                if right:
-                    left = BinaryOp(op=op_val, left=left, right=right)
-                else:
-                    break
+            if prec == 0:
+                break
+
+            self.advance()
+
+            # Right-associative for **, left for everything else
+            next_min_prec = prec if op_val == "**" else prec + 1
+
+            # Comparisons: right operand stops at .AND./.OR.
+            right_stop = op_val in self._CMP_OPS
+            right = self.parse_expression(stop_at_logical=right_stop,
+                                          min_prec=next_min_prec)
+            if right:
+                left = BinaryOp(op=op_val, left=left, right=right)
             else:
                 break
 

@@ -260,6 +260,7 @@ class IoStatement(ASTNode):
     unit: Any = None
     fmt: str = ""
     fmt_label: int = 0
+    fmt_expr: Any = None  # FunctionCall expression when format is a function call
     io_list: list = field(default_factory=list)
     internal_file: Any = None  # for internal WRITE: write(char_var, fmt) items
     # Specifiers

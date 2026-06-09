@@ -243,3 +243,20 @@ S6: GENERATE
 | `--keep` | 测试后保留构建工件 |
 
 **通过的判定标准**：Fortran 和 C++ 输出的每一行，经 `rstrip()` 去除行尾空格后，必须逐字符完全相同。
+
+## 10. 近期改进 (2026-06-10)
+
+### 解析器
+- **运算符优先级爬升**：从平铺式递归改为 Pratt parser，正确处理 `**` > `* /` > `+ -` > `//` > 比较 > 逻辑的优先级层次
+
+### 代码生成器
+- **嵌套 implied-DO 值捕获**：外层循环变量通过 `[&, j]` 显式值捕获传入内层 lambda，消除悬垂引用
+- **DIMENSION 隐式类型推断**：无显式类型的 DIMENSION 声明按首字母 I-N → INTEGER 规则
+- **Fortran 格式反转义**：`_fmt_str()` 将 `''` → `'` 后再传入运行时
+- **`f2c::sprintf` 内部 WRITE**：新构建器替代冗长的 temp buffer + snprintf + pop_back + 拷贝流程
+
+### Runtime
+- **`write_builder`**：析构函数输出 trailing 文字（如 `)`），f2c_string 用 `fwrite` 输出全宽字符
+- **`read_builder`**：f2c_string 用 `fread` 读取精确 N 字符（含空格）
+- **`fortran_format_to_scanf`**：格式符根据 `F2C_INTEGER_IS_I8`/`F2C_REAL_IS_DOUBLE` 宏适配
+- **`F2C_FMT_INTEGER`**：Linux LP64 用 `%21ld`，Windows LLP64 用 `%21lld`

@@ -75,6 +75,12 @@ public:
         else if (strcmp(status, "NEW") == 0) mode = "w";
         else if (strcmp(status, "SCRATCH") == 0) mode = "w+";
         else if (strcmp(status, "REPLACE") == 0) mode = "w";
+        else if (strcmp(status, "UNKNOWN") == 0) {
+            // UNKNOWN: try r+ (no truncate) first, fall back to w (create new)
+            FILE* test_fp = fopen(filename, "r");
+            if (test_fp) { fclose(test_fp); mode = "r+"; }
+            else { mode = "w"; }
+        }
 
         if (strcmp(form, "UNFORMATTED") == 0) {
             // Append 'b' for binary

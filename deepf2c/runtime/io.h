@@ -32,7 +32,11 @@ template<typename Func> struct implied_do;
 
 // ── Format conversion: Fortran → scanf ────────────────────────
 inline std::string fortran_format_to_scanf(const char* fmt) {
+#ifdef F2C_INTEGER_IS_I8
+    if (!fmt || !*fmt) return "%lld";
+#else
     if (!fmt || !*fmt) return "%d";
+#endif
     std::string result;
     const char* p = fmt;
     if (*p == '(') p++;
@@ -49,25 +53,46 @@ inline std::string fortran_format_to_scanf(const char* fmt) {
             case 'I': case 'i':
                 { int w = 0; p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                   if (w == 0) w = 12;
-                  for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "d"; }
+#ifdef F2C_INTEGER_IS_I8
+                  for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "lld";
+#else
+                  for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "d";
+#endif
+                }
                 break;
             case 'F': case 'f': case 'E': case 'e': case 'D': case 'd':
                 { int w = 0; p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                   if (*p == '.') { p++; while (*p >= '0' && *p <= '9') p++; }
                   if (w == 0) w = 12;
-                  for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "lf"; }
+#ifdef F2C_REAL_IS_DOUBLE
+                  for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "lf";
+#else
+                  for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "f";
+#endif
+                }
                 break;
             case 'A': case 'a':
                 { p++; for (int r = 0; r < repeat; r++) result += "%s"; }
                 break;
             case 'L': case 'l':
-                { p++; for (int r = 0; r < repeat; r++) result += "%d"; }
+                { p++;
+#ifdef F2C_INTEGER_IS_I8
+                  for (int r = 0; r < repeat; r++) result += "%lld";
+#else
+                  for (int r = 0; r < repeat; r++) result += "%d";
+#endif
+                }
                 break;
             case 'X': case 'x': p++; break;
             case 'G': case 'g':
                 { int w = 0; p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                   if (*p == '.') { p++; while (*p >= '0' && *p <= '9') p++; }
-                  for (int r = 0; r < repeat; r++) result += "%lg"; }
+#ifdef F2C_REAL_IS_DOUBLE
+                  for (int r = 0; r < repeat; r++) result += "%lg";
+#else
+                  for (int r = 0; r < repeat; r++) result += "%g";
+#endif
+                }
                 break;
             default: p++; break;
         }
@@ -80,7 +105,7 @@ inline std::string fortran_format_to_scanf(const char* fmt) {
 // ═══════════════════════════════════════════════════════════════
 struct open_builder {
     int unit;
-    const char* filename_ = nullptr;
+    std::string filename_;
     const char* status_   = "UNKNOWN";
     const char* access_   = "SEQUENTIAL";
     const char* form_     = "FORMATTED";
@@ -92,7 +117,31 @@ struct open_builder {
     open_builder(const open_builder&) = delete;
     open_builder& operator=(const open_builder&) = delete;
 
-    open_builder& file(const char* f)   { filename_ = f; return *this; }
+    // Store filename with automatic trim (Fortran space-padded strings)
+    open_builder& file(const char* f) {
+        if (f) {
+            filename_ = f;
+            trim_filename();
+        }
+        return *this;
+    }
+
+    // Overload for f2c_string<N> — handles non-null-terminated space-padded strings
+    template<size_t N>
+    open_builder& file(const f2c_string<N>& s) {
+        filename_.assign(s.data(), s.capacity());
+        trim_filename();
+        return *this;
+    }
+
+private:
+    void trim_filename() {
+        size_t start = filename_.find_first_not_of(' ');
+        if (start == std::string::npos) { filename_.clear(); return; }
+        size_t end = filename_.find_last_not_of(' ');
+        filename_ = filename_.substr(start, end - start + 1);
+    }
+public:
     open_builder& status(const char* s) { status_ = s;   return *this; }
     open_builder& access(const char* a) { access_ = a;   return *this; }
     open_builder& form(const char* f)   { form_ = f;     return *this; }
@@ -101,7 +150,7 @@ struct open_builder {
     open_builder& recl(int r)           { recl_ = r;     return *this; }
 
     ~open_builder() {
-        units().open_unit(unit, filename_ ? filename_ : "",
+        units().open_unit(unit, filename_.empty() ? "" : filename_.c_str(),
                           access_, form_, status_,
                           blank_, position_, recl_);
     }
@@ -217,11 +266,23 @@ struct read_builder {
         if (is_unformatted) {
             fread(&val, sizeof(T), 1, fp);
         } else if (fmt) {
-            std::string sf = fortran_format_to_scanf(fmt);
-            fscanf(fp, sf.c_str(), &val);
+            if constexpr (is_f2c_string<T>::value) {
+                // f2c_string<N>: read exactly N chars (Fortran A-format
+                // reads chars including spaces, unlike %s which skips them)
+                std::memset(val.data(), ' ', val.capacity());
+                size_t nread = fread(val.data(), 1, val.capacity(), fp);
+                // Already space-padded by memset if fewer chars were read
+                (void)nread;
+            } else {
+                std::string sf = fortran_format_to_scanf(fmt);
+                fscanf(fp, sf.c_str(), &val);
+            }
         } else {
             // List-directed read
-            if constexpr (std::is_same_v<T, f2c_integer> || std::is_same_v<T, int>)
+            if constexpr (is_f2c_string<T>::value) {
+                std::memset(val.data(), ' ', val.capacity());
+                fscanf(fp, "%s", val.data());
+            } else if constexpr (std::is_same_v<T, f2c_integer> || std::is_same_v<T, int>)
                 fscanf(fp, "%d", &val);
             else if constexpr (std::is_same_v<T, f2c_real> || std::is_same_v<T, float>)
                 fscanf(fp, "%f", &val);

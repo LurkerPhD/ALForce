@@ -29,7 +29,7 @@
 | `FORALL` 构造 | 并行数组赋值 | 展开为嵌套 for 循环 |
 | `ALLOCATABLE` | 动态数组 | `f2c_arrNd<T>` 描述符 + `allocate()`/`deallocate()` |
 | 字符子串 | `var(start:end)` 或 `arr(i,j)(start:end)` | `SubstringRef` AST 节点 → `f2c_string<N>::operator()` |
-| 内部 WRITE | `write(char_var, fmt) items` | sprintf 到临时缓冲区 → 逐字符拷贝到子串 |
+| 内部 WRITE | `write(char_var, fmt) items` | `f2c::sprintf(buf, fmt), items;` 构建器（runtime 格式化+空格填充） |
 | 多维数组 | `real a(2,3)` | C++ 多维 `a[2][3]`，保持维度分离 |
 | 语句标签 | `10 write(...)` 前导数字标签 | `label_10:` 生成，`GOTO 10`→`goto label_10;` |
 | `ERR=` 分支 | `write(10, fmt, err=20)` | 检测 write 返回值，失败时 `goto label_20` |
@@ -391,8 +391,18 @@ f2c::write_end_record(fp);        // 换行
 
 ##### 内部 WRITE（字符变量作 unit）
 
+**简单内部 WRITE**（新 `sprintf` 构建器，runtime 负责格式化）：
 ```fortran
 ! Fortran — 格式化输出写入字符变量
+write(buf, '(i3)') num
+```
+```cpp
+// C++ — f2c::sprintf 构建器，析构时自动空格填充到目标 f2c_string
+f2c::sprintf(buf, "(i3)"), num;
+```
+
+**子串内部 WRITE**（仍用 temp buffer，逐字符拷贝）：
+```fortran
 character buf(2,3)*4
 write(buf(i,j)(2:3), '(i1,a1)') i, '*'
 ```
@@ -664,14 +674,14 @@ namespace f2c {
 | Fortran 特性 | 测试覆盖 | C++ 等效实现需求 |
 |--------------|----------|------------------|
 | `PRINT` / 列表定向输出 | 约 169 个文件 | 生成 `f2c::write(6), ...`；按 Fortran 列表定向间距、逻辑值、字符连续项规则输出 |
-| `WRITE` | 约 343 个文件 | 生成 `f2c::write(unit[, fmt])` builder；支持格式化、列表定向、unformatted、内部 WRITE 和隐含 DO |
+| `WRITE` | 约 343 个文件 | 生成 `f2c::write(unit[, fmt])` builder；支持格式化、列表定向、unformatted、内部 WRITE（`f2c::sprintf`）和隐含 DO |
 | `READ` | 约 41 个文件 | 生成 `f2c::read(unit[, fmt])` builder；支持列表定向、格式化、unformatted、END/ERR/IOSTAT 结果 |
 | `FORMAT` 标签和内联格式 | 约 320 个文件 | 解析 I/F/E/D/G/A/L/X/斜杠/重复计数/嵌套括号；转换为 printf/scanf 或运行时格式解释 |
 | 文件 `OPEN` / `CLOSE` | 约 34 个文件 | 生成 `f2c::open(unit).file(...).status(...).access(...).form(...).recl(...)` 和 `f2c::close(unit)` |
 | `REWIND` / `BACKSPACE` / `ENDFILE` | 约 11 个文件 | 生成 `f2c::rewind`、`f2c::backspace`、`f2c::endfile`；由 `UnitManager` 保持 unit 到 `FILE*` 映射 |
 | `INQUIRE` | 约 5 个文件 | 生成 `f2c::inquire(unit)` 或 `f2c::inquire_file(path)` builder；支持 `EXIST`、`OPENED`、`NAME`、`NUMBER` 等查询 |
 | `ERR=` / `END=` / `IOSTAT=` | 约 29 个文件 | I/O 后检测错误、EOF 和状态码；按标签跳转或写入 IOSTAT 变量 |
-| 内部 WRITE/READ | 约 21 个文件 | 对字符变量或子串作为 unit 的 I/O 生成临时缓冲区；写回时按固定长度和子串范围逐字符拷贝 |
+| 内部 WRITE/READ | 约 21 个文件 | 简单目标用 `f2c::sprintf` 构建器（runtime 格式化，析构时空格填充）；子串目标仍用 temp buffer + 逐字符拷贝 |
 
 ### 3.8 表达式、运算符和内建函数
 
@@ -693,3 +703,25 @@ namespace f2c {
 | 结构体/RECORD 扩展 | 少量未黑名单 `.f` 涉及 | 后续支持时应映射为 C++ `struct`，保持字段顺序、嵌套和数组字段布局 |
 | 长行、注释、固定格式续行 | 多个测试 | 固定格式仅列 1-72 有效，列 6 续行，列 1 注释；自由格式 `&` 续行由 F90 路径处理 |
 | 直接访问、顺序访问、格式化/非格式化 I/O | 多个文件 I/O 测试 | `UnitManager` 必须保存 `ACCESS`、`FORM`、`RECL`、`POSITION` 等 open specifier 并影响后续 READ/WRITE |
+
+## 4. 近期实现进展 (2026-06-10)
+
+### 4.1 运算符优先级
+解析器已实现 Pratt 风格优先级爬升（`**` > `* /` > `+ -` > `//` > 比较 > `.NOT.` > `.AND.` > `.OR.` > `.EQV.`），`**` 右结合。解决了 `i*10+j` 被误解析为 `i*(10+j)` 的问题。
+
+### 4.2 嵌套隐含 DO
+- 内层 lambda 通过 `[&, j]` 显式值捕获外层循环变量，消除悬垂引用。
+- `ido_ref(start, end, step, var)` 用于 `(i,i=2,3)` 模式（循环变量即输出值）。
+
+### 4.3 内部 WRITE
+- 新 `f2c::sprintf(buf, fmt), items;` 构建器，runtime 负责格式化、去新行、空格填充。
+- 生成代码简洁：`f2c::sprintf(buf, "(i3)"), num;`
+
+### 4.4 I/O 格式转换
+- `fortran_format_to_printf`：修复 Fortran `''` 双引号反转义（`''` → `'`）。
+- `fortran_format_to_scanf`：根据 `F2C_INTEGER_IS_I8`/`F2C_REAL_IS_DOUBLE` 宏输出对应 scanf 格式符。
+- `write_builder` 析构函数输出 trailing 文字（如格式末尾的 `)`）。
+- `f2c_string` 格式输出使用 `fwrite(data, 1, capacity, fp)` 而非 `fprintf("%s")` 避免遇 `\0` 截断。
+
+### 4.5 DIMENSION 隐式类型
+`_emit_declaration` 对无显式类型的 DIMENSION 声明的变量按首字母 I-N → INTEGER 规则推断类型。

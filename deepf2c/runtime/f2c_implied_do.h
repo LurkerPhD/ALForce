@@ -76,6 +76,31 @@ inline implied_do<Func> ido(int start, int end, int step, Func func) {
 // ── Specialize is_implied_do for implied_do<F> ──────────────────
 
 template<typename F> struct is_implied_do<implied_do<F>> : std::true_type {};
+
+// ── Implied-DO that modifies external variable ──
+// For (i,i=2,3): for(i=2;i<=3;i++) emit the value of i via write chain
+
+template<typename T>
+struct implied_do_ref {
+    int start, end, step;
+    T& var;
+    implied_do_ref(int s, int e, int st, T& v) : start(s), end(e), step(st), var(v) {}
+
+    template<typename Visitor>
+    void for_each(Visitor&& visit) const {
+        for (var = static_cast<T>(start); var <= static_cast<T>(end); var += static_cast<T>(step)) {
+            visit(var);
+        }
+    }
+};
+
+template<typename T> struct is_implied_do<implied_do_ref<T>> : std::true_type {};
+
+template<typename T>
+inline implied_do_ref<T> ido_ref(int start, int end, int step, T& var) {
+    return implied_do_ref<T>(start, end, step, var);
+}
+
 template<typename T> inline constexpr bool is_implied_do_v = is_implied_do<T>::value;
 
 } // namespace f2c

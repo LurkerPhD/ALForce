@@ -753,8 +753,13 @@ class CppGenerator:
                 if vname in first_use_locs:
                     needs_init, idx = first_use_locs[vname]
                     if idx == stmt_index:
-                        ctype = self._get_implicit_type(prog, vname)
                         vlow = vname.lower()
+                        # Skip if already emitted (e.g. via _pending_merge_decls)
+                        if vlow in self._emitted_vars:
+                            del first_use_locs[vname]
+                            emitted_implicit.add(vname)
+                            continue
+                        ctype = self._get_implicit_type(prog, vname)
                         if not needs_init:
                             # Assignment context — merge with value
                             pass
@@ -772,9 +777,12 @@ class CppGenerator:
 
         # Any remaining implicit vars not emitted — declare now
         for vname in sorted(implicit):
-            if vname not in emitted_implicit and vname.lower() not in declared:
+            vlow = vname.lower()
+            if vlow in self._emitted_vars:
+                continue
+            if vname not in emitted_implicit and vlow not in declared:
                 ctype = self._get_implicit_type(prog, vname)
-                self._emit(f"{ctype} {vname.lower()} = {{0}};")
+                self._emit(f"{ctype} {vlow} = {{0}};")
         self._emit("return 0;")
         self.indent_level -= 1
         self._emit("}")
@@ -841,9 +849,9 @@ class CppGenerator:
                 # Check if this parameter is an array
                 if pname_low in param_dims or pname_low in param_array_usage:
                     # Array parameter: cast to pointer, not reference
-                    cast_lines.append(f"{ptype}* {pname} = static_cast<{ptype}*>(_p_{pname});")
+                    cast_lines.append(f"{ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
                 else:
-                    cast_lines.append(f"{ptype}& {pname} = *static_cast<{ptype}*>(_p_{pname});")
+                    cast_lines.append(f"{ptype}& {pname_low} = *static_cast<{ptype}*>(_p_{pname});")
         # Add extra params if calls pass more args than declared
         while p_idx + alt_count + extra_idx < actual_param_count:
             extra_idx += 1
@@ -965,9 +973,11 @@ class CppGenerator:
         for vname in sorted(implicit):
             if vname.lower() in param_names:
                 continue
+            vlow = vname.lower()
+            if vlow in self._emitted_vars:
+                continue
             if vname in first_use_locs:
                 ctype = self._get_implicit_type(sub, vname)
-                vlow = vname.lower()
                 data_vals = data_map.get(vlow, [])
                 if data_vals:
                     self._emit(f"static f2c::data_var<{ctype}> {vlow} = {data_vals[0]};")
@@ -1175,8 +1185,10 @@ class CppGenerator:
                 raw = str(value.get("value", ""))
                 if raw.startswith("'") and raw.endswith("'") and len(raw) == 3:
                     self._emit(f"{ctype} {tgt_key} = '{raw[1]}';")
+                    self._emitted_vars.add(tgt_key)
                     return
             self._emit(f"{ctype} {tgt_key} = {val_str};")
+            self._emitted_vars.add(tgt_key)
             return
 
         # Handle scalar-to-array assignment: arr = scalar (Fortran: set all elements)
@@ -1800,6 +1812,7 @@ class CppGenerator:
                     self._emit(f"f2c::fstring<{char_len}> {vlow} = {val_str};")
                 else:
                     self._emit(f"{c_type} {vlow} = {self._expr_str(value)};")
+                self._emitted_vars.add(vlow)
             return
         elif not var_type:
             c_type = self._c_type("REAL")

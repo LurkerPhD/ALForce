@@ -45,12 +45,6 @@ public:
         std::memcpy(data_, s.data(), copy);
     }
 
-    // Construct from single char
-    fstring(char c) {
-        std::memset(data_, ' ', N);
-        data_[0] = c;
-    }
-
     // ── Capacity ──
 
     static constexpr size_t capacity() { return N; }

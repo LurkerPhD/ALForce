@@ -2072,7 +2072,7 @@ class CppGenerator:
             elif var_type == "COMMON":
                 is_static = True
                 init_str = " = {0}"
-            elif var_type == "CHARACTER" and vi_char_len > 1:
+            elif var_type == "CHARACTER":
                 init_str = " = {}"
             else:
                 init_str = " = {0}"

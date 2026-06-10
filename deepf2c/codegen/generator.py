@@ -1328,6 +1328,17 @@ class CppGenerator:
             if raw.startswith("'") and raw.endswith("'") and len(raw) == 3:
                 self._emit(f"{tgt_str} = '{raw[1]}';")
                 return
+        # Fix: str(i) = cstr.substr(j, k) → str(i) = cstr(j) (single char assignment)
+        if '.substr(' in val_str and '(' in tgt_str and not '.substr' in tgt_str:
+            # Target is a single char (operator()), value is a substring
+            # Extract first char from the substring source
+            import re as _re
+            m = _re.search(r'(\w+)\.substr\(([^,]+)', val_str)
+            if m:
+                src_name = m.group(1)
+                src_start = m.group(2)
+                self._emit(f"{tgt_str} = {src_name}({src_start});")
+                return
         self._emit(f"{tgt_str} = {val_str};")
 
     def _emit_call(self, stmt: dict):
@@ -2328,6 +2339,44 @@ class CppGenerator:
             # If not a known intrinsic or user function, treat as array reference
             known_func = FORTRAN_INTRINSIC_TO_C.get(name.upper()) or name.upper() in getattr(self, '_known_subroutines', set())
             if not known_func:
+                # Check if this is a pointer-based array (has * dims) → flatten
+                arr_dims = self._get_var_dim(name)
+                needs_flatten_fn = False
+                if arr_dims and len(arg_strs) > 1:
+                    for d in arr_dims:
+                        if isinstance(d, list) and len(d) > 0:
+                            if d[0] == "*" or d[0] == ":":
+                                needs_flatten_fn = True
+                                break
+                            if isinstance(d[0], str) and not d[0].lstrip('-').isdigit():
+                                needs_flatten_fn = True
+                                break
+                if needs_flatten_fn:
+                    # Column-major flattening for pointer-based arrays
+                    flat_parts = []
+                    stride = 1
+                    for i, a in enumerate(arg_strs):
+                        idx = f"({a} - 1)"
+                        if stride == 1:
+                            flat_parts.append(idx)
+                        else:
+                            flat_parts.append(f"{idx} * {stride}")
+                        if i < len(arr_dims):
+                            d = arr_dims[i]
+                            try:
+                                if isinstance(d, list) and len(d) == 2 and d[1] != ":":
+                                    sz = int(d[1]) - int(d[0]) + 1
+                                elif isinstance(d, list) and len(d) > 0:
+                                    sz = int(d[0]) if str(d[0]).lstrip('-').isdigit() else 1
+                                else:
+                                    sz = 1
+                            except (ValueError, TypeError):
+                                sz = 1
+                            stride *= sz
+                        else:
+                            stride *= 1
+                    return f"{name}[{' + '.join(flat_parts)}]"
+                # 1-D array or scalar or stack array
                 idx_strs = [f"({a} - 1)" for a in arg_strs]
                 return f"{name}[{'][' .join(idx_strs)}]"
             # Handle multi-arg min/max: wrap in {} for initializer_list
@@ -2515,11 +2564,44 @@ class CppGenerator:
                         if m:
                             c_ret = f"f2c::fstring<{int(m.group(1))}>"
                     params = unit.get("params", [])
+                    # Collect dimension info from body declarations
+                    hdr_param_dims: dict[str, list] = {}
+                    hdr_param_types: dict[str, str] = {}
+                    for stmt in unit.get("body", []):
+                        if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                            vt = stmt.get("var_type", "")
+                            for vi in stmt.get("variables", []):
+                                if isinstance(vi, dict):
+                                    vn = vi.get("name", "").lower()
+                                    dd = vi.get("dimension", [])
+                                    if vn and dd:
+                                        hdr_param_dims[vn] = dd
+                                    if vt and vt not in ("", "IMPLICIT"):
+                                        hdr_param_types[vn] = vt
                     typed = []
                     for p in params:
                         pname = p.get("name", "x")
-                        ptype = self._get_implicit_type(unit, pname)
-                        typed.append(f"{ptype} {pname}")
+                        pname_low = pname.lower()
+                        vt = hdr_param_types.get(pname_low, "")
+                        if vt == "CHARACTER":
+                            cl = 1
+                            for stmt in unit.get("body", []):
+                                if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                                    for vi2 in stmt.get("variables", []):
+                                        if isinstance(vi2, dict) and vi2.get("name", "").lower() == pname_low:
+                                            cl = vi2.get("char_len", 0) or 1
+                                            break
+                            if cl <= 0: cl = 1
+                            ptype = f"f2c::fstring<{cl}>"
+                        elif vt:
+                            ptype = self._c_type(vt)
+                        else:
+                            ptype = self._get_implicit_type(unit, pname)
+                        if pname_low in hdr_param_dims:
+                            # Array parameter: use void* to accept any array type
+                            typed.append(f"void* {pname}")
+                        else:
+                            typed.append(f"{ptype} {pname}")
                     wrapper_params = ", ".join(typed) if typed else ""
                     upper = name.upper()
                     abi_name = name.lower() + "_"
@@ -2537,8 +2619,14 @@ class CppGenerator:
                         lines.append(f"    {abi_name}({', '.join(call_args)});")
                         lines.append(f"    return _result;")
                     else:
-                        # Scalar: call ABI entry directly and return its value
-                        call_args = [f"&{p.get('name', 'x')}" for p in params]
+                        # Scalar or array: call ABI entry directly and return its value
+                        call_args = []
+                        for p in params:
+                            pn = p.get('name', 'x')
+                            if pn.lower() in hdr_param_dims:
+                                call_args.append(pn)  # pointer, pass directly
+                            else:
+                                call_args.append(f"&{pn}")
                         lines.append(f"    return {abi_name}({', '.join(call_args)});")
                     lines.append(f"}}")
                 lines.append("")

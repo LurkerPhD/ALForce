@@ -308,7 +308,7 @@
 - [x] `test/subroutine_1.f`
 - [x] `test/subroutine_2.f`
 - [ ] ⚠ DIFF      `test/subroutine_3.f`
-- [ ] ❌ BUILD FAIL      `test/subroutine_4.f`
+- [ ] ⚠ DIFF      `test/subroutine_4.f`
 - [x]      `test/subroutine_5.f`
 - [ ] ❌ BUILD FAIL      `test/subroutine_6.f`
 - [x]      `test/subroutine_7.f`

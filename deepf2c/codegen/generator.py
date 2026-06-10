@@ -48,24 +48,31 @@ class CppGenerator:
         """Return the declared dimensions for a variable name."""
         return self._declared_dims.get(name.lower(), [])
 
-    def _scan_array_refs(self, stmt: dict, result_set: set):
-        """Recursively scan a statement for ArrayRef usages, adding variable names to result_set."""
+    def _scan_array_refs(self, stmt: dict, result_set: set, char_set: set = None):
+        """Recursively scan a statement for ArrayRef usages, adding variable names to result_set.
+        If char_set is provided, ArrayRef with range indices (indicating substring) are added to it."""
         if not isinstance(stmt, dict):
             return
         if stmt.get("__type__") == "ArrayRef":
             name = stmt.get("name", "").lower()
             if name:
                 result_set.add(name)
+                # If any index is a range [lo, hi], it's a substring → CHARACTER
+                if char_set is not None:
+                    for idx in stmt.get("indices", []):
+                        if isinstance(idx, list) and len(idx) >= 2:
+                            char_set.add(name)
+                            break
         # Recurse into nested structures
         for key, val in stmt.items():
             if key == "__type__":
                 continue
             if isinstance(val, dict):
-                self._scan_array_refs(val, result_set)
+                self._scan_array_refs(val, result_set, char_set)
             elif isinstance(val, list):
                 for item in val:
                     if isinstance(item, dict):
-                        self._scan_array_refs(item, result_set)
+                        self._scan_array_refs(item, result_set, char_set)
 
     def _count_call_args(self, body: list, result: dict):
         """Count actual arguments at each call site to determine param counts."""
@@ -827,9 +834,12 @@ class CppGenerator:
         # First pass: collect dimension/type info for parameters from body declarations
         # Also detect array parameters by scanning body for ArrayRef usage
         param_dims: dict[str, list] = {}
+        # Mark known CHARACTER names in _char_vars for ArrayRef codegen
+        self._char_vars = set()
         param_types: dict[str, str] = {}  # explicit type overrides
         param_char_lens: dict[str, int] = {}
         param_array_usage: set = set()
+        param_char_usage: set = set()  # substring access → CHARACTER type
         for stmt in sub.get("body", []):
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                 vt = stmt.get("var_type", "")
@@ -845,8 +855,14 @@ class CppGenerator:
                         cl = vi.get("char_len", 0) or stmt.get("length", 0)
                         if cl:
                             param_char_lens[vn] = cl
-            # Scan for ArrayRef usage to detect array parameters
-            self._scan_array_refs(stmt, param_array_usage)
+                        elif vt == "CHARACTER":
+                            param_char_lens[vn] = 1  # default length 1
+            # Scan for ArrayRef usage to detect array parameters and CHARACTER substrings
+            self._scan_array_refs(stmt, param_array_usage, param_char_usage)
+
+        # Add CHARACTER-detected names to _char_vars for ArrayRef codegen
+        for cn in param_char_usage:
+            self._char_vars.add(cn)
 
         # Determine actual parameter count from call sites
         sub_name = name.lower()
@@ -870,20 +886,23 @@ class CppGenerator:
                 param_names.add(pname_low)
                 p_idx += 1
                 # Use explicit type from declaration if available
-                if pname_low in param_types:
-                    vt = param_types[pname_low]
-                    if vt == "CHARACTER":
+                # Detect CHARACTER type: explicit decl, substring usage, or by body decl
+                is_char = (param_types.get(pname_low) == "CHARACTER" or 
+                          pname_low in param_char_usage)
+                if pname_low in param_types or is_char:
+                    if is_char:
                         cl = param_char_lens.get(pname_low, 1)
                         if cl <= 0: cl = 1
                         ptype = f"f2c::fstring<{cl}>"
                     else:
-                        ptype = self._c_type(vt)
+                        vt = param_types.get(pname_low, "")
+                        ptype = self._c_type(vt) if vt else self._get_implicit_type(sub, pname)
                 else:
                     ptype = self._get_implicit_type(sub, pname)
                 param_strs.append(f"void* _p_{pname}")
                 # Check if this parameter is a non-CHARACTER array
                 is_array_param = (pname_low in param_dims or 
-                    (pname_low in param_array_usage and param_types.get(pname_low) != "CHARACTER"))
+                    (pname_low in param_array_usage and not is_char)) and not is_char
                 if is_array_param:
                     # Array parameter: cast to pointer, not reference
                     cast_lines.append(f"{ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
@@ -2216,12 +2235,19 @@ class CppGenerator:
                             idx_strs.append(f"({self._expr_str(idx)} - 1)")
                 return f"{name}[{'][' .join(idx_strs)}]"
             if name.lower() in getattr(self, "_char_vars", set()):
-                if len(indices) >= 2:
-                    start = self._expr_str(indices[0])
-                    end = self._expr_str(indices[1]) if indices[1] is not None else ""
+                # Flatten range indices: if an index is [lo, hi], extract lo
+                flat_indices = []
+                for idx in indices:
+                    if isinstance(idx, list) and len(idx) >= 1:
+                        flat_indices.append(idx[0])  # use lower bound of range
+                    else:
+                        flat_indices.append(idx)
+                if len(flat_indices) >= 2:
+                    start = self._expr_str(flat_indices[0])
+                    end = self._expr_str(flat_indices[1]) if flat_indices[1] is not None else ""
                     return f"{name}.substr_from({start})" if not end else f"{name}.substr({start}, {end})"
-                if len(indices) == 1:
-                    return f"{name}({self._expr_str(indices[0])})"
+                if len(flat_indices) == 1:
+                    return f"{name}({self._expr_str(flat_indices[0])})"
             # Convert 1-based to 0-based
             idx_strs = []
             for idx in indices:

@@ -154,6 +154,10 @@ public:
     // Implicit conversion to const char* (for passing to C functions)
     operator const char*() const { return data_; }
 
+    // Bracket subscript (0-based, for generated code compatibility)
+    char& operator[](size_t i) { return data_[i]; }
+    const char& operator[](size_t i) const { return data_[i]; }
+
     // Assign from different-sized fstring (Fortran semantics: truncate/pad)
     template<size_t M>
     fstring& operator=(const fstring<M>& other) {

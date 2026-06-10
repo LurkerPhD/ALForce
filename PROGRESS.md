@@ -311,7 +311,7 @@
 - [ ] ❌ BUILD FAIL      `test/subroutine_4.f`
 - [x]      `test/subroutine_5.f`
 - [ ] ❌ BUILD FAIL      `test/subroutine_6.f`
-- [ ] ❌ BUILD FAIL      `test/subroutine_7.f`
+- [x]      `test/subroutine_7.f`
 - [ ] ⚠ DIFF      `test/subroutine_8.f`
 - [ ] ❌ BUILD FAIL      `test/subroutine_9.f`
 - [x] `test/subroutine_write_iunit.f`

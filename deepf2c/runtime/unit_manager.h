@@ -69,13 +69,13 @@ public:
         if (position) info.position = position;
         info.recl = recl;
 
-        // Determine fopen mode
+        // Determine fopen mode (case-insensitive comparison for status)
         const char* mode = "w";
-        if (strcmp(status, "OLD") == 0) mode = "r+";
-        else if (strcmp(status, "NEW") == 0) mode = "w";
-        else if (strcmp(status, "SCRATCH") == 0) mode = "w+";
-        else if (strcmp(status, "REPLACE") == 0) mode = "w";
-        else if (strcmp(status, "UNKNOWN") == 0) {
+        if (strcasecmp(status, "OLD") == 0) mode = "r+";
+        else if (strcasecmp(status, "NEW") == 0) mode = "w";
+        else if (strcasecmp(status, "SCRATCH") == 0) mode = "w+";
+        else if (strcasecmp(status, "REPLACE") == 0) mode = "w";
+        else if (strcasecmp(status, "UNKNOWN") == 0) {
             // UNKNOWN: try r+ (no truncate, existing file) first,
             // fall back to w+ (create new, readable)
             FILE* test_fp = fopen(filename, "r");
@@ -98,9 +98,9 @@ public:
 
         // Handle POSITION
         if (position) {
-            if (strcmp(position, "APPEND") == 0) {
+            if (strcasecmp(position, "APPEND") == 0) {
                 fseek(info.fp, 0, SEEK_END);
-            } else if (strcmp(position, "REWIND") == 0) {
+            } else if (strcasecmp(position, "REWIND") == 0) {
                 rewind(info.fp);
             }
         }

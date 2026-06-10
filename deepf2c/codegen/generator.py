@@ -48,6 +48,40 @@ class CppGenerator:
         """Return the declared dimensions for a variable name."""
         return self._declared_dims.get(name.lower(), [])
 
+    def _scan_array_refs(self, stmt: dict, result_set: set):
+        """Recursively scan a statement for ArrayRef usages, adding variable names to result_set."""
+        if not isinstance(stmt, dict):
+            return
+        if stmt.get("__type__") == "ArrayRef":
+            name = stmt.get("name", "").lower()
+            if name:
+                result_set.add(name)
+        # Recurse into nested structures
+        for key, val in stmt.items():
+            if key == "__type__":
+                continue
+            if isinstance(val, dict):
+                self._scan_array_refs(val, result_set)
+            elif isinstance(val, list):
+                for item in val:
+                    if isinstance(item, dict):
+                        self._scan_array_refs(item, result_set)
+
+    def _count_call_args(self, body: list, result: dict):
+        """Count actual arguments at each call site to determine param counts."""
+        for stmt in body:
+            if not isinstance(stmt, dict):
+                continue
+            if stmt.get("__type__") == "Call":
+                callee = stmt.get("name", "").lower()
+                nargs = len(stmt.get("args", []))
+                if callee and (callee not in result or nargs > result[callee]):
+                    result[callee] = nargs
+            # Recurse into nested bodies
+            for val in stmt.values():
+                if isinstance(val, dict) and "body" in val:
+                    self._count_call_args(val["body"] if isinstance(val["body"], list) else [], result)
+
     def generate(self, parse_result: dict, analyze_result: dict) -> dict:
         """Generate C++ source files from parsed and analyzed AST."""
         files_output = []
@@ -81,20 +115,39 @@ class CppGenerator:
 
             # Emit forward declarations for all subroutines/functions
             # so they can be called before their definitions.
+            # First, collect all call sites to determine actual param counts
+            call_arg_counts: dict[str, int] = {}
+            self._call_arg_counts = call_arg_counts  # store for later use in _emit_subroutine
+            for unit in units:
+                self._count_call_args(unit.get("body", []), call_arg_counts)
             for unit in units:
                 utype = unit.get("__type__", "")
                 uname = unit.get("name", "")
                 if utype == "Subroutine":
                     params = unit.get("params", [])
                     alt_returns = unit.get("alternate_returns", 0)
+                    # Use actual call arg count if larger than declared params
+                    actual_param_count = len(params)
+                    for p in params:
+                        if p.get("type") == "alt_return":
+                            actual_param_count -= 1
+                    uname_lower = uname.lower()
+                    if uname_lower in call_arg_counts:
+                        actual_param_count = max(actual_param_count, call_arg_counts[uname_lower])
                     param_strs = []
                     alt_count = 0
+                    p_idx = 0
                     for p in params:
                         if p.get("type") == "alt_return":
                             alt_count += 1
                             param_strs.append(f"int* _ret_label_{alt_count}")
                         else:
-                            param_strs.append("void* _p_" + p.get("name", "x"))
+                            p_idx += 1
+                            param_strs.append(f"void* _p_{p.get('name', 'x')}")
+                    # Add extra params if calls pass more args than declared
+                    while p_idx + alt_count < actual_param_count:
+                        p_idx += 1
+                        param_strs.append(f"void* _p_extra_{p_idx}")
                     fwd_params = ", ".join(param_strs)
                     self._emit(f"void {self._mangle_name(uname)}({fwd_params});")
                 elif utype == "Function":
@@ -745,23 +798,63 @@ class CppGenerator:
         param_strs = []
         cast_lines = []
 
+        # First pass: collect dimension info for parameters from body declarations
+        # Also detect array parameters by scanning body for ArrayRef usage
+        param_dims: dict[str, list] = {}
+        param_array_usage: set = set()
+        for stmt in sub.get("body", []):
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                for vi in stmt.get("variables", []):
+                    if isinstance(vi, dict):
+                        vn = vi.get("name", "").lower()
+                        dd = vi.get("dimension", [])
+                        if vn and dd:
+                            param_dims[vn] = dd
+                            # Also store in _declared_dims for ArrayRef resolution
+                            self._declared_dims[vn] = dd
+            # Scan for ArrayRef usage to detect array parameters
+            self._scan_array_refs(stmt, param_array_usage)
+
+        # Determine actual parameter count from call sites
+        sub_name = name.lower()
+        actual_param_count = len(params)
+        for p in params:
+            if p.get("type") == "alt_return":
+                actual_param_count -= 1
+        if sub_name in getattr(self, '_call_arg_counts', {}):
+            actual_param_count = max(actual_param_count, self._call_arg_counts[sub_name])
+
         alt_count = 0
+        p_idx = 0
+        extra_idx = 0
         for p in params:
             if p.get("type") == "alt_return":
                 alt_count += 1
                 param_strs.append(f"int* _ret_label_{alt_count}")
             else:
                 pname = p.get("name", "x")
-                param_names.add(pname.lower())
+                pname_low = pname.lower()
+                param_names.add(pname_low)
+                p_idx += 1
                 ptype = self._get_implicit_type(sub, pname)
                 param_strs.append(f"void* _p_{pname}")
-                cast_lines.append(f"{ptype}& {pname} = *static_cast<{ptype}*>(_p_{pname});")
+                # Check if this parameter is an array
+                if pname_low in param_dims or pname_low in param_array_usage:
+                    # Array parameter: cast to pointer, not reference
+                    cast_lines.append(f"{ptype}* {pname} = static_cast<{ptype}*>(_p_{pname});")
+                else:
+                    cast_lines.append(f"{ptype}& {pname} = *static_cast<{ptype}*>(_p_{pname});")
+        # Add extra params if calls pass more args than declared
+        while p_idx + alt_count + extra_idx < actual_param_count:
+            extra_idx += 1
+            param_strs.append(f"void* _p_extra_{extra_idx}")
 
         param_str = ", ".join(param_strs) if param_strs else ""
 
         self._emit(f"void {sym_name}({param_str}) {{")
         self.indent_level += 1
         self.current_function = name.lower()
+        self._is_function = False
 
         # ── Emit void* → typed reference casts ──
         if cast_lines:
@@ -935,19 +1028,39 @@ class CppGenerator:
             abi_return = c_ret
             abi_param_str = ", ".join(abi_param_strs)
 
+        # First pass: collect dimension info for parameters from body declarations
+        param_dims: dict[str, list] = {}
+        for stmt in func.get("body", []):
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                for vi in stmt.get("variables", []):
+                    if isinstance(vi, dict):
+                        vn = vi.get("name", "").lower()
+                        dd = vi.get("dimension", [])
+                        if vn and dd:
+                            param_dims[vn] = dd
+                            # Also store in _declared_dims for ArrayRef resolution
+                            self._declared_dims[vn] = dd
+
         # Cast lines for ABI entry
         cast_lines = []
         if is_char_return:
             cast_lines.append(f"    {c_ret}& _ret = *static_cast<{c_ret}*>(_result);")
         for p in params:
             pname = p.get("name", "x")
+            pname_low = pname.lower()
             ptype = self._get_implicit_type(func, pname)
-            cast_lines.append(f"    {ptype}& {pname} = *static_cast<{ptype}*>(_p_{pname});")
+            # Check if this parameter is an array
+            if pname_low in param_dims:
+                # Array parameter: cast to pointer, not reference
+                cast_lines.append(f"    {ptype}* {pname} = static_cast<{ptype}*>(_p_{pname});")
+            else:
+                cast_lines.append(f"    {ptype}& {pname} = *static_cast<{ptype}*>(_p_{pname});")
 
         self._emit(f"// ABI-compatible entry: {abi_name}")
         self._emit(f"extern \"C\" {abi_return} {abi_name}({abi_param_str}) {{")
         self.indent_level += 1
         self.current_function = name.lower()
+        self._is_function = True
 
         if cast_lines:
             self._emit("// Restore typed references from void*")
@@ -1113,7 +1226,7 @@ class CppGenerator:
             args = stmt.get("args", [])
             for a in args:
                 if isinstance(a, dict) and a.get("__type__") == "Identifier":
-                    self._emit(f"f2c::flush({a['name']});")
+                    self._emit(f"f2c::flush({a['name'].lower()});")
                 elif isinstance(a, dict) and a.get("__type__") == "Literal":
                     lit_val = self._expr_str(a)
                     self._emit(f"f2c::flush({lit_val});")
@@ -1130,7 +1243,7 @@ class CppGenerator:
         pre_lines = []  # temp var declarations needed before the call
         for a in args:
             if isinstance(a, dict) and a.get("__type__") == "Identifier":
-                arg_name = a["name"]
+                arg_name = a["name"].lower()
                 arg_strs.append(f"&{arg_name}")
             elif isinstance(a, dict) and a.get("__type__") == "Literal":
                 lit_type = a.get("lit_type", "INTEGER")
@@ -1185,19 +1298,23 @@ class CppGenerator:
         end = self._expr_str(stmt.get("end", "1"))
         step_val = stmt.get("step")
         step = self._expr_str(step_val) if step_val is not None else "1"
+        label = stmt.get("label", 0)  # Track label to avoid duplicates in body
 
         if stmt.get("is_do_while"):
             cond = self._expr_str(stmt.get("while_condition", {}))
             self._emit(f"while ({cond}) {{")
         elif var:
-            # DO variable: no 'int' prefix because it may already be declared
-            # in this scope (Fortran reuses the same variable).
             self._emit(f"for ({var} = {start}; {var} <= {end}; {var} += {step}) {{")
         else:
             self._emit("for (;;) {")
 
         self.indent_level += 1
         for s in stmt.get("body", []):
+            # Suppress label emission in body if it matches the loop label
+            # (avoids duplicate labels in patterns like "do 10 ... 10 continue")
+            if label and isinstance(s, dict) and s.get("label") == label:
+                s = dict(s)  # shallow copy
+                s["label"] = 0  # suppress the label
             self._emit_statement(s)
         self.indent_level -= 1
         self._emit("}")
@@ -1226,7 +1343,10 @@ class CppGenerator:
         alt = stmt.get("alternate_index", 0)
         if alt > 0 and self.current_function:
             self._emit(f"*_ret_label_{alt} = {alt};")
-        self._emit("return;")
+        if getattr(self, '_is_function', False):
+            self._emit("return _result_val;")
+        else:
+            self._emit("return;")
 
     def _emit_stop(self, stmt: dict):
         msg = stmt.get("message", "")
@@ -1679,7 +1799,7 @@ class CppGenerator:
                         char_len = 1
                     self._emit(f"f2c::fstring<{char_len}> {vlow} = {val_str};")
                 else:
-                    self._emit(f"constexpr {c_type} {vlow} = {self._expr_str(value)};")
+                    self._emit(f"{c_type} {vlow} = {self._expr_str(value)};")
             return
         elif not var_type:
             c_type = self._c_type("REAL")
@@ -1826,7 +1946,9 @@ class CppGenerator:
                             elif val == ":":
                                 dim_strs.append("1")
                             else:
-                                dim_strs.append(str(val))
+                                # Try to lower-case identifier names (PARAMETER values)
+                                # to match C++ variable naming (e.g. 'N' → 'n')
+                                dim_strs.append(str(val).lower())
                 if dim_strs:
                     brackets = "".join(f"[{s}]" for s in dim_strs)
                     self._emit(f"{type_str} {vname}{brackets}{init_str};")
@@ -1949,6 +2071,54 @@ class CppGenerator:
                         idx_strs.append(f"({self._expr_str(idx[0])} - 1)")
                     else:
                         idx_strs.append(f"({self._expr_str(idx)} - 1)")
+            # Check if this variable is a pointer-based array (array parameter)
+            # or has non-numeric dimensions (assumed-size) → flatten indices
+            dims = self._get_var_dim(name)
+            needs_flatten = False
+            if dims and len(dims) > 1 and len(idx_strs) > 1:
+                # Check if all dims are numeric (stack array) or has * (pointer-based)
+                for d in dims:
+                    if isinstance(d, list) and len(d) > 0:
+                        if d[0] == "*" or d[0] == ":":
+                            needs_flatten = True
+                            break
+                        if isinstance(d[0], str) and not d[0].lstrip('-').isdigit():
+                            needs_flatten = True
+                            break
+                if not needs_flatten:
+                    # All dims are numeric → use multi-dim indexing (stack array)
+                    return f"{name}[{'][' .join(idx_strs)}]"
+            if dims and len(idx_strs) > 1:
+                # Pointer-based or non-numeric dim array: flatten to linear index (column-major)
+                # Fortran column-major: a(i,j) → offset = (i-1) + (j-1)*dim1
+                flat_parts = []
+                stride = 1
+                for i, idx in enumerate(idx_strs):
+                    if stride == 1:
+                        flat_parts.append(f"({idx})")
+                    else:
+                        flat_parts.append(f"({idx}) * {stride}")
+                    if i < len(dims):
+                        d = dims[i]
+                        # Compute size of this dimension
+                        if isinstance(d, list) and len(d) == 2 and d[1] != ":":
+                            # Range [lo, hi] → size = hi - lo + 1
+                            try:
+                                sz = int(d[1]) - int(d[0]) + 1
+                            except (ValueError, TypeError):
+                                sz = 1
+                        elif isinstance(d, list) and len(d) > 0:
+                            try:
+                                sz = int(d[0]) if d[0] != "*" else 1
+                            except (ValueError, TypeError):
+                                sz = 1
+                        else:
+                            sz = 1
+                        stride *= sz
+                    else:
+                        # Extra indices beyond known dims (assumed-size trailing dims)
+                        stride *= 1  # unknown stride, use 1
+                return f"{name}[{' + '.join(flat_parts)}]"
             return f"{name}[{'][' .join(idx_strs)}]"
         elif ntype == "FunctionCall":
             name = node.get("name", "").lower()

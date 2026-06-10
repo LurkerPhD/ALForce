@@ -299,9 +299,9 @@
 
 #### CALL SUBROUTINE
 
-- [ ] ❌ BUILD FAIL      `test/call_subroutine_stmt_2.f`
-- [ ] ❌ BUILD FAIL      `test/call_subroutine_stmt_3.f`
-- [ ] ❌ BUILD FAIL      `test/call_subroutine_stmt_4.f`
+- [x]      `test/call_subroutine_stmt_2.f`
+- [x]      `test/call_subroutine_stmt_3.f`
+- [ ] ⚠ DIFF      `test/call_subroutine_stmt_4.f`
 
 #### SUBROUTINE
 
@@ -1025,9 +1025,9 @@
 #### 交替返回
 
 - [ ] ⚠ DIFF      `test/alter_return_in_entry.f`
-- [ ] ❌ BUILD FAIL      `test/alternate_return_3labels.f`
+- [x]      `test/alternate_return_3labels.f`
 - [ ] ❌ BUILD FAIL      `test/alternate_return_mixed.f`
-- [ ] ❌ BUILD FAIL      `test/alternate_return_save.f`
+- [ ] ⚠ DIFF      `test/alternate_return_save.f`
 
 
 ### 7.7 作用域

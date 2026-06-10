@@ -808,20 +808,27 @@ class CppGenerator:
         param_strs = []
         cast_lines = []
 
-        # First pass: collect dimension info for parameters from body declarations
+        # First pass: collect dimension/type info for parameters from body declarations
         # Also detect array parameters by scanning body for ArrayRef usage
         param_dims: dict[str, list] = {}
+        param_types: dict[str, str] = {}  # explicit type overrides
+        param_char_lens: dict[str, int] = {}
         param_array_usage: set = set()
         for stmt in sub.get("body", []):
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                vt = stmt.get("var_type", "")
                 for vi in stmt.get("variables", []):
                     if isinstance(vi, dict):
                         vn = vi.get("name", "").lower()
                         dd = vi.get("dimension", [])
                         if vn and dd:
                             param_dims[vn] = dd
-                            # Also store in _declared_dims for ArrayRef resolution
                             self._declared_dims[vn] = dd
+                        if vt and vt not in ("", "IMPLICIT"):
+                            param_types[vn] = vt
+                        cl = vi.get("char_len", 0) or stmt.get("length", 0)
+                        if cl:
+                            param_char_lens[vn] = cl
             # Scan for ArrayRef usage to detect array parameters
             self._scan_array_refs(stmt, param_array_usage)
 
@@ -846,10 +853,22 @@ class CppGenerator:
                 pname_low = pname.lower()
                 param_names.add(pname_low)
                 p_idx += 1
-                ptype = self._get_implicit_type(sub, pname)
+                # Use explicit type from declaration if available
+                if pname_low in param_types:
+                    vt = param_types[pname_low]
+                    if vt == "CHARACTER":
+                        cl = param_char_lens.get(pname_low, 1)
+                        if cl <= 0: cl = 1
+                        ptype = f"f2c::fstring<{cl}>"
+                    else:
+                        ptype = self._c_type(vt)
+                else:
+                    ptype = self._get_implicit_type(sub, pname)
                 param_strs.append(f"void* _p_{pname}")
-                # Check if this parameter is an array
-                if pname_low in param_dims or pname_low in param_array_usage:
+                # Check if this parameter is a non-CHARACTER array
+                is_array_param = (pname_low in param_dims or 
+                    (pname_low in param_array_usage and param_types.get(pname_low) != "CHARACTER"))
+                if is_array_param:
                     # Array parameter: cast to pointer, not reference
                     cast_lines.append(f"{ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
                 else:
@@ -1040,18 +1059,25 @@ class CppGenerator:
             abi_return = c_ret
             abi_param_str = ", ".join(abi_param_strs)
 
-        # First pass: collect dimension info for parameters from body declarations
+        # First pass: collect dimension/type info for parameters from body declarations
         param_dims: dict[str, list] = {}
+        param_f_types: dict[str, str] = {}
+        param_f_char_lens: dict[str, int] = {}
         for stmt in func.get("body", []):
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                vt = stmt.get("var_type", "")
                 for vi in stmt.get("variables", []):
                     if isinstance(vi, dict):
                         vn = vi.get("name", "").lower()
                         dd = vi.get("dimension", [])
                         if vn and dd:
                             param_dims[vn] = dd
-                            # Also store in _declared_dims for ArrayRef resolution
                             self._declared_dims[vn] = dd
+                        if vt and vt not in ("", "IMPLICIT"):
+                            param_f_types[vn] = vt
+                        cl = vi.get("char_len", 0) or stmt.get("length", 0)
+                        if cl:
+                            param_f_char_lens[vn] = cl
 
         # Cast lines for ABI entry
         cast_lines = []
@@ -1060,13 +1086,23 @@ class CppGenerator:
         for p in params:
             pname = p.get("name", "x")
             pname_low = pname.lower()
-            ptype = self._get_implicit_type(func, pname)
+            # Use explicit type from declaration if available
+            if pname_low in param_f_types:
+                vt = param_f_types[pname_low]
+                if vt == "CHARACTER":
+                    cl = param_f_char_lens.get(pname_low, 1)
+                    if cl <= 0: cl = 1
+                    ptype = f"f2c::fstring<{cl}>"
+                else:
+                    ptype = self._c_type(vt)
+            else:
+                ptype = self._get_implicit_type(func, pname)
             # Check if this parameter is an array
             if pname_low in param_dims:
                 # Array parameter: cast to pointer, not reference
-                cast_lines.append(f"    {ptype}* {pname} = static_cast<{ptype}*>(_p_{pname});")
+                cast_lines.append(f"    {ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
             else:
-                cast_lines.append(f"    {ptype}& {pname} = *static_cast<{ptype}*>(_p_{pname});")
+                cast_lines.append(f"    {ptype}& {pname_low} = *static_cast<{ptype}*>(_p_{pname});")
 
         self._emit(f"// ABI-compatible entry: {abi_name}")
         self._emit(f"extern \"C\" {abi_return} {abi_name}({abi_param_str}) {{")
@@ -1299,7 +1335,23 @@ class CppGenerator:
                     pre_lines.append(f"f2c_integer {tmp_name} = {lit_val};")
                 arg_strs.append(f"&{tmp_name}")
             else:
-                arg_strs.append(self._expr_str(a))
+                # Complex expression or literal: create temp var and pass address
+                expr_str = self._expr_str(a)
+                self._tmp_counter += 1
+                tmp_name = f"_f2c_arg_{self._tmp_counter}"
+                # Try to determine the type
+                if isinstance(a, dict):
+                    atype = a.get("__type__", "")
+                    if atype == "UnaryOp":
+                        inner = a.get("operand", {})
+                        if isinstance(inner, dict):
+                            lit_t = inner.get("lit_type", "INTEGER")
+                            cpp_t = "f2c_real" if lit_t in ("REAL", "DOUBLE") else "f2c_integer"
+                            pre_lines.append(f"{cpp_t} {tmp_name} = {expr_str};")
+                            arg_strs.append(f"&{tmp_name}")
+                            continue
+                pre_lines.append(f"f2c_integer {tmp_name} = {expr_str};")
+                arg_strs.append(f"&{tmp_name}")
         # Handle alternate return labels (*label syntax)
         # Interleave regular args with alt returns based on subroutine param order
         alt_returns = stmt.get("alternate_return_labels", [])

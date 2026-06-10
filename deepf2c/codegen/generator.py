@@ -1494,7 +1494,13 @@ class CppGenerator:
 
     def _emit_return(self, stmt: dict):
         alt = stmt.get("alternate_index", 0)
-        if alt > 0 and self.current_function:
+        # Only emit alternate return if index is within valid range
+        alt_count = 0
+        cur_name = self.current_function or ""
+        callee_params = getattr(self, '_subroutine_params', {}).get(cur_name, [])
+        if callee_params:
+            alt_count = sum(1 for p in callee_params if p.get("type") == "alt_return")
+        if alt > 0 and alt <= alt_count:
             self._emit(f"*_ret_label_{alt} = {alt};")
         if getattr(self, '_is_function', False):
             self._emit("return _result_val;")

@@ -327,8 +327,8 @@
 
 #### SUBROUTINE+FUNCTION
 
-- [ ] ❌ BUILD FAIL      `test/sub_fun_1.f`
-- [ ] ❌ BUILD FAIL      `test/sub_fun_3.f`
+- [x]      `test/sub_fun_1.f`
+- [x]      `test/sub_fun_3.f`
 
 
 ### 4.3 FUNCTION
@@ -339,12 +339,12 @@
 
 #### FUNCTION 复数返回
 
-- [ ] ❌ BUILD FAIL      `test/complex_func.f`
+- [ ] ⚠ DIFF      `test/complex_func.f`
 
 #### FUNCTION 多返回
 
-- [ ] ❌ BUILD FAIL      `test/function_two_returns_1.f`
-- [ ] ❌ BUILD FAIL      `test/function_two_returns_2.f`
+- [x]      `test/function_two_returns_1.f`
+- [x]      `test/function_two_returns_2.f`
 
 #### FUNCTION 字符参数
 
@@ -353,8 +353,8 @@
 #### FUNCTION 字符返回
 
 - [ ] `test/character_func.f` (⏳ GFORTRAN)
-- [ ] ❌ BUILD FAIL      `test/character_function.f`
-- [ ] ❌ BUILD FAIL      `test/character_function_2.f`
+- [ ] ⚠ DIFF      `test/character_function.f`
+- [ ] ⚠ DIFF      `test/character_function_2.f`
 - [ ] `test/character_function_3.f` (⏳ GFORTRAN)
 
 #### FUNCTION 无参

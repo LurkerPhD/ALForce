@@ -2207,15 +2207,19 @@ class CppGenerator:
             val = node.get("value", 0)
             lit_type = node.get("lit_type", "INTEGER")
             if lit_type == "CHARACTER":
-                # Fortran CHARACTER literals are always strings in C++
+                # Fortran CHARACTER literals
                 raw = str(val)
                 if raw.startswith("'") and raw.endswith("'"):
                     inner = raw[1:-1]
-                    # Escape backslashes first so they survive the next steps
+                    # Single character: use char literal
+                    if len(inner) == 1:
+                        c = inner[0]
+                        if c == "'":
+                            return r"'\''"
+                        return f"'{c}'"
+                    # Multi-character: use string literal
                     inner = inner.replace("\\", "\\\\")
-                    # Unescape Fortran doubled single-quotes → one single quote
                     inner = inner.replace("''", "'")
-                    # Escape double quotes for C++ string
                     inner = inner.replace('"', '\\"')
                     return f'"{inner}"'
                 return raw

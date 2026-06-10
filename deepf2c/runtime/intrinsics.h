@@ -225,4 +225,38 @@ inline f2c_complex f2c_csqrt(f2c_complex z) {
     return {r.real(), r.imag()};
 }
 
+// ── Degree-based trig functions ──────────────────────────────
+// Fortran has ATAND (atan in degrees), COSD (cos in degrees), etc.
+
+inline f2c_real atand(f2c_real x) {
+    return std::atan(x) * 180.0 / M_PI;
+}
+
+inline f2c_real cosd(f2c_real x) {
+    return std::cos(x * M_PI / 180.0);
+}
+
+inline f2c_real sind(f2c_real x) {
+    return std::sin(x * M_PI / 180.0);
+}
+
+inline f2c_real tand(f2c_real x) {
+    return std::tan(x * M_PI / 180.0);
+}
+
+// ── LOC(x) — address of variable (Cray pointer / LOC() intrinsic) ──
+template<typename T>
+inline f2c_integer loc(T& x) {
+    return reinterpret_cast<f2c_integer>(&x);
+}
+
+// ── MALLOC / FREE — Cray pointer allocation ────────────────────
+inline f2c_integer fortran_malloc(f2c_integer size) {
+    return reinterpret_cast<f2c_integer>(std::malloc(static_cast<size_t>(size)));
+}
+
+inline void fortran_free(f2c_integer ptr) {
+    std::free(reinterpret_cast<void*>(ptr));
+}
+
 } // namespace f2c

@@ -2139,7 +2139,8 @@ class CppGenerator:
             target = self._expr_str(node.get("target"))
             start = self._expr_str(node.get("start", 1))
             end = self._expr_str(node.get("end", 1))
-            return f"/*{target}({start}:{end})*/"
+            # Use fstring::substr() for read access
+            return f"({target}.substr({start}, {end}))"
         elif ntype == "BinaryOp":
             left = self._expr_str(node.get("left"))
             right = self._expr_str(node.get("right"))
@@ -2152,8 +2153,11 @@ class CppGenerator:
             if op == "**":
                 return f"std::pow({left}, {right})"
             if op == "//":
-                # Fortran string concatenation → use fstring::operator+
-                return f"({left} + {right})"
+                # Fortran string concatenation: wrap string literals in std::string
+                # to enable "abc" + "def" which is invalid in plain C++
+                l_wrapped = f"std::string({left})" if left.startswith('"') else left
+                r_wrapped = f"std::string({right})" if right.startswith('"') else right
+                return f"({l_wrapped} + {r_wrapped})"
             return f"({left} {c_op} {right})"
         elif ntype == "UnaryOp":
             operand = self._expr_str(node.get("operand"))

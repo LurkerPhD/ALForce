@@ -111,6 +111,20 @@ public:
         return result;
     }
 
+    // fstring + const char*
+    friend std::string operator+(const fstring& a, const char* b) {
+        std::string result(a.data(), a.len_trim());
+        result += b;
+        return result;
+    }
+
+    // const char* + fstring
+    friend std::string operator+(const char* a, const fstring& b) {
+        std::string result(a);
+        result.append(b.data(), b.len_trim());
+        return result;
+    }
+
     // ── Assignment ──
 
     // Assign from single char (Fortran: CHAR variable = char_expr)

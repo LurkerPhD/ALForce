@@ -66,8 +66,16 @@ using f2c_l1      = int8_t;      // LOGICAL*1
 using f2c_l2      = int16_t;     // LOGICAL*2
 
 // ── Complex types (Fortran memory layout) ──
-struct f2c_complex  { f2c_real r, i; };
 struct f2c_dcomplex { f2c_double r, i; };
+struct f2c_complex  {
+    f2c_real r, i;
+    // Allow implicit conversion from f2c_dcomplex (same memory layout with -r8)
+    f2c_complex& operator=(const f2c_dcomplex& o) {
+        r = static_cast<f2c_real>(o.r);
+        i = static_cast<f2c_real>(o.i);
+        return *this;
+    }
+};
 
 // ── Intrinsic function wrappers ──
 
@@ -76,6 +84,9 @@ struct f2c_dcomplex { f2c_double r, i; };
 
 // ── DATA initialization helper ──
 #include "f2c_data.h"
+
+// ── Intrinsic function wrappers ──
+#include "intrinsics.h"
 
 // ── Column-major array access ──
 #define F2C_IDX2(i, j, d1) (((j)-1)*(d1) + ((i)-1))
@@ -86,8 +97,6 @@ struct f2c_dcomplex { f2c_double r, i; };
 // write_list compatibility (.data()/.capacity()), and 0-based [].
 
 namespace f2c {
-
-#include "intrinsics.h"
 
 template<typename T, int N>
 struct common_arr {

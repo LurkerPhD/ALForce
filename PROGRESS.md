@@ -7,44 +7,6 @@
 
 ---
 
-## 全量测试状态 (2026-06-10 基线)
-
-### 新增FIX (迭代中)
-| 测试 | 状态 | 说明 |
-|------|------|------|
-| do_ix_num | ✅ PASS | PARAMETER initial_value 在声明合并中保留 |
-| data_06 | ✅ PASS | COMMON DATA 优先级: PROGRAM > SUBROUTINE |
-| dp_example | ✅ PASS | PARAMETER 显式类型 (INTEGER) 正确传递给 constexpr |
-| power | ✅ PASS | `**` 运算符 vs 一元 `-` 优先级: `-1.3**2` = `-(1.3**2)` |
-| logical_eqv_neqv | ✅ PASS | IO 列表中完整表达式解析(`(a.and.b).eqv..false.`) |
-| logical_ops | ✅ PASS | f2c_logical 运算符(!/&&/||/==/!=) + T/F 格式输出 |
-| save_2 | ✅ PASS | SAVE 变量 static 存储 + parser 正确解析 SAVE 变量列表 |
-| const_analysis_2 | ✅ PASS | 格式`(i2)`溢出时输出`**` |
-| dynamic_parameters_2 | ✅ PASS | PARAMETER+COMMON 数组联合 |
-| decl_and_data | ✅ PASS | 声明内联初始化`INTEGER var / 321 /` + Hollerith`4HPOOL` |
-| const_expressions_2 | ✅ PASS | PARAMETER 表达式链(隐式类型 I-N → INTEGER) |
-| character_assign_star2 | ✅ PASS | CHARACTER PARAMETER `f2c_string<N>` 正确输出 |
-| and | ✅ PASS | 位运算内建函数 AND → `f2c::f2c_and` |
-| or | ✅ PASS | 位运算内建函数 OR → `f2c::f2c_or` |
-| not | ✅ PASS | 位运算内建函数 NOT → `f2c::f2c_not` |
-| xor | ✅ PASS | IO列表内建函数inline调用修复 |
-| adjustl | ✅ PASS | 添加 ADJUSTL/ADJUSTR 到内建函数映射表 |
-| ceiling | ✅ PASS | 添加 f2c_ceiling/f2c_floor 运行时包装函数 |
-| floor | ✅ PASS | 同上 |
-| dim | ✅ PASS | 修复 DIM 映射 f2c_dim_float→f2c_dim_real |
-| dmax1 | ✅ PASS | 修复 PRINT IO 列表中多参 std::max/min initializer_list |
-
-| 类别 | 数量 |
-|------|------|
-| **PASS** | **154** |
-| **DIFF** (输出对比不一致) | **121** |
-| **BUILD FAIL** (C++编译失败) | **259** |
-| **CONVERT FAIL** (转换失败) | **137** |
-| **黑名单 (gfortran)** | **82** |
-| **总计** | ~726 (含多文件) |
-
----
-
 # Phase 1: 输出特性（最高优先级）
 
 > 测试通过依赖 Fortran vs C++ stdout 对比，输出特性必须最先确保正确。
@@ -52,22 +14,22 @@
 
 #### PRINT 基本
 
-- [ ] `test/print.f`
+- [ ] ❌ BUILD FAIL  `test/print.f`
 
 
 ### 1.2 WRITE 语句
 
 #### WRITE ADVANCE=
 
-- [ ] `test/write_advance.f`
+- [x] `test/write_advance.f`
 
 #### WRITE ERR=
 
-- [ ] `test/write_err.f`
+- [x] `test/write_err.f`
 
 #### WRITE IOSTAT=
 
-- [ ] `test/write_iostat.f`
+- [ ] ⚠ DIFF  `test/write_iostat.f`
 
 #### WRITE 格式化
 
@@ -75,13 +37,13 @@
 
 #### WRITE 列表定向
 
-- [x] `test/write_star.f`
-- [x] `test/write_star_real_star_4.f`
-- [ ] `test/write_star_real_star_8.f`
+- [ ] ❌ BUILD FAIL `test/write_star.f`
+- [ ] ⚠ DIFF `test/write_star_real_star_4.f`
+- [ ] ⚠ DIFF  `test/write_star_real_star_8.f`
 
 #### WRITE 基本
 
-- [ ] `test/write.f`
+- [ ] ❌ BUILD FAIL  `test/write.f`
 
 #### WRITE 格式化
 
@@ -90,14 +52,14 @@
 
 #### WRITE 混合I/O
 
-- [ ] `test/write_read_unformatted.f`
+- [ ] ❌ BUILD FAIL  `test/write_read_unformatted.f`
 
 #### WRITE 边缘场景
 
-- [ ] `test/write_cref.f`
+- [ ] ⚠ DIFF  `test/write_cref.f`
 - [ ] `test/write_extra_parentheses.f` (⏳ GFORTRAN)
-- [ ] `test/write_name.f`
-- [ ] `test/write_pow.f`
+- [ ] ⚠ DIFF  `test/write_name.f`
+- [x] `test/write_pow.f`
 - [ ] `test/write_stmt_1.f` (⏳ GFORTRAN)
 
 
@@ -110,7 +72,7 @@
 - [x] `test/write_implied_do_3.f`
 - [x] `test/write_implied_do_4.f`
 - [x] `test/write_implied_do_5.f`
-- [ ] `test/write_read_end_err_implied_do.f`
+- [ ] ⚠ DIFF  `test/write_read_end_err_implied_do.f`
 
 
 ### 1.4 内部WRITE
@@ -118,46 +80,46 @@
 #### 内部WRITE
 
 - [x] `test/write_internal_file.f`
-- [ ] `test/write_internal_file_2.f`
-- [ ] `test/write_internal_file_3.f`
-- [ ] `test/write_internal_file_4.f`
+- [ ] ❌ BUILD FAIL  `test/write_internal_file_2.f`
+- [x] `test/write_internal_file_3.f`
+- [ ] ⚠ DIFF  `test/write_internal_file_4.f`
 
 
 ### 1.5 FORMAT 语句
 
 #### FORMAT P/E缩放
 
-- [ ] `test/format_escape.f`
+- [ ] ❌ BUILD FAIL  `test/format_escape.f`
 - [ ] `test/format_pe.f` (⏳ GFORTRAN)
 
 #### FORMAT 基本
 
-- [ ] `test/format.f`
-- [ ] `test/formats.f`
+- [ ] ⚠ DIFF  `test/format.f`
+- [ ] ⚠ DIFF  `test/formats.f`
 
 #### FORMAT 复用
 
-- [ ] `test/format_used_twice.f`
+- [x] `test/format_used_twice.f`
 
 #### FORMAT 字符串空白
 
-- [ ] `test/format_str_blank_str.f`
+- [x] `test/format_str_blank_str.f`
 
 #### FORMAT 嵌套
 
-- [ ] `test/format_nested.f`
+- [x] `test/format_nested.f`
 
 #### FORMAT 引号
 
-- [ ] `test/format_quote_syndrome.f`
+- [x] `test/format_quote_syndrome.f`
 
 #### FORMAT 标签
 
-- [ ] `test/label_format.f`
+- [x] `test/label_format.f`
 
 #### FORMAT 语句
 
-- [ ] `test/format_stmt_1.f`
+- [x] `test/format_stmt_1.f`
 
 
 ---
@@ -168,33 +130,33 @@
 
 #### READ END/ERR/IOSTAT
 
-- [ ] `test/read_end.f`
-- [ ] `test/read_end_empty.f`
-- [ ] `test/read_end_err.f`
-- [ ] `test/read_end_err_star_double.f`
-- [ ] `test/read_err.f`
-- [ ] `test/read_fmt_past_end_of_line.f`
-- [ ] `test/read_iostat_end_err_1.f`
-- [ ] `test/read_iostat_end_err_2.f`
-- [ ] `test/read_iostat_from_file.f`
-- [ ] `test/read_iostat_from_string.f`
-- [ ] `test/read_rec_iostat.f`
-- [ ] `test/read_test_1_iostat.f`
+- [x] `test/read_end.f`
+- [ ] ❌ BUILD FAIL  `test/read_end_empty.f`
+- [x] `test/read_end_err.f`
+- [ ] ❌ BUILD FAIL  `test/read_end_err_star_double.f`
+- [ ] ❌ BUILD FAIL  `test/read_err.f`
+- [ ] ⚠ DIFF  `test/read_fmt_past_end_of_line.f`
+- [ ] ❌ BUILD FAIL  `test/read_iostat_end_err_1.f`
+- [ ] ❌ BUILD FAIL  `test/read_iostat_end_err_2.f`
+- [ ] ⚠ DIFF  `test/read_iostat_from_file.f`
+- [ ] ❌ BUILD FAIL  `test/read_iostat_from_string.f`
+- [ ] ⚠ DIFF  `test/read_rec_iostat.f`
+- [ ] ❌ BUILD FAIL  `test/read_test_1_iostat.f`
 
 #### READ 列表定向
 
-- [ ] `test/read_star.f`
-- [ ] `test/read_star_empty.f`
+- [ ] ❌ BUILD FAIL  `test/read_star.f`
+- [ ] ❌ BUILD FAIL  `test/read_star_empty.f`
 - [ ] `test/read_star_integer.f` (⊘ DIFF)
-- [ ] `test/read_star_print_star.f`
+- [ ] ❌ BUILD FAIL  `test/read_star_print_star.f`
 
 #### READ 基本
 
 - [ ] `test/read_format.f` (⊘ DIFF)
 - [ ] `test/read_i.f` (⏳ GFORTRAN)
-- [ ] `test/read_test_1.f`
-- [ ] `test/read_test_2.f`
-- [ ] `test/read_test_3.f`
+- [ ] ❌ BUILD FAIL  `test/read_test_1.f`
+- [ ] ❌ BUILD FAIL  `test/read_test_2.f`
+- [ ] ❌ BUILD FAIL  `test/read_test_3.f`
 
 #### READ 多行
 
@@ -202,7 +164,7 @@
 
 #### READ 字符转换
 
-- [ ] `test/read_char_to_integer.f`
+- [ ] ❌ BUILD FAIL  `test/read_char_to_integer.f`
 
 #### READ 格式化
 
@@ -214,7 +176,7 @@
 
 #### READ 隐含DO
 
-- [ ] `test/read_implied_do_1.f`
+- [ ] ❌ BUILD FAIL  `test/read_implied_do_1.f`
 
 #### READ 非格式化
 
@@ -229,24 +191,24 @@
 
 #### BACKSPACE
 
-- [ ] `test/backspace.f`
+- [x] `test/backspace.f`
 
 #### FLUSH
 
-- [ ] `test/flush.f`
-- [ ] `test/flush_external.f`
-- [ ] `test/flush_intrinsic.f`
+- [x] `test/flush.f`
+- [ ] ⚠ DIFF  `test/flush_external.f`
+- [x] `test/flush_intrinsic.f`
 
 #### INQUIRE
 
-- [ ] `test/inquire.f`
-- [ ] `test/inquire_extended.f`
-- [ ] `test/inquire_opened.f`
+- [ ] ❌ BUILD FAIL  `test/inquire.f`
+- [ ] ⚠ DIFF  `test/inquire_extended.f`
+- [ ] ⚠ DIFF  `test/inquire_opened.f`
 
 #### NAMELIST
 
-- [ ] `test/namelist.f`
-- [ ] `test/namelist_f90.f90`
+- [ ] ❌ BUILD FAIL  `test/namelist.f`
+- [ ] ❌ BUILD FAIL  `test/namelist_f90.f90`
 
 #### OPEN ACCESS/RECL
 
@@ -254,16 +216,16 @@
 
 #### OPEN ACTION
 
-- [ ] `test/open_action.f`
-- [ ] `test/open_position_action.f`
+- [ ] ❌ BUILD FAIL  `test/open_action.f`
+- [ ] ⚠ DIFF  `test/open_position_action.f`
 
 #### OPEN BLANK
 
-- [ ] `test/open_blank.f`
+- [x] `test/open_blank.f`
 
 #### OPEN DELIM
 
-- [ ] `test/open_delim.f`
+- [ ] ⚠ DIFF  `test/open_delim.f`
 
 #### OPEN PAD
 
@@ -271,19 +233,19 @@
 
 #### OPEN POSITION
 
-- [ ] `test/open_position.f`
+- [ ] ⚠ DIFF  `test/open_position.f`
 
 #### OPEN REPLACE
 
-- [ ] `test/open_replace.f`
+- [ ] ❌ BUILD FAIL  `test/open_replace.f`
 
 #### OPEN STATUS
 
-- [ ] `test/open_status.f`
+- [ ] ⚠ DIFF  `test/open_status.f`
 
 #### OPEN 基本
 
-- [ ] `test/openFile.f`
+- [ ] ❌ BUILD FAIL  `test/openFile.f`
 
 #### OPEN 读写
 
@@ -292,28 +254,28 @@
 
 #### OPEN 链式
 
-- [ ] `test/open_chain.f`
+- [ ] ⚠ DIFF  `test/open_chain.f`
 
 #### REWIND
 
-- [ ] `test/rewind.f`
+- [x] `test/rewind.f`
 
 #### STREAM I/O
 
-- [ ] `test/stream_io.f90`
+- [ ] ❌ BUILD FAIL  `test/stream_io.f90`
 
 #### 直接访问I/O
 
-- [ ] `test/direct_io1.f`
-- [ ] `test/direct_io2.f`
+- [ ] ❌ BUILD FAIL  `test/direct_io1.f`
+- [ ] ❌ BUILD FAIL  `test/direct_io2.f`
 
 #### 非推进I/O
 
-- [ ] `test/non_advancing_io.f90`
+- [x] `test/non_advancing_io.f90`
 
 #### 非格式化I/O
 
-- [ ] `test/unformatted_experiments.f`
+- [ ] ⚠ DIFF  `test/unformatted_experiments.f`
 
 
 ---
@@ -324,64 +286,64 @@
 
 #### PROGRAM 边缘
 
-- [ ] `test/comment_out_of_function.f`
+- [x] `test/comment_out_of_function.f`
 
 #### 隐含PROGRAM
 
-- [ ] `test/implied_program.f`
-- [ ] `test/implied_trailing_program.f`
+- [x] `test/implied_program.f`
+- [x] `test/implied_trailing_program.f`
 
 
 ### 4.2 SUBROUTINE
 
 #### CALL SUBROUTINE
 
-- [ ] `test/call_subroutine_stmt_2.f`
-- [ ] `test/call_subroutine_stmt_3.f`
-- [ ] `test/call_subroutine_stmt_4.f`
+- [ ] ❌ BUILD FAIL  `test/call_subroutine_stmt_2.f`
+- [ ] ❌ BUILD FAIL  `test/call_subroutine_stmt_3.f`
+- [ ] ❌ BUILD FAIL  `test/call_subroutine_stmt_4.f`
 
 #### SUBROUTINE
 
-- [ ] `test/subroutine_1.f`
-- [ ] `test/subroutine_2.f`
-- [ ] `test/subroutine_3.f`
-- [ ] `test/subroutine_4.f`
-- [ ] `test/subroutine_5.f`
-- [ ] `test/subroutine_6.f`
-- [ ] `test/subroutine_7.f`
-- [ ] `test/subroutine_8.f`
-- [ ] `test/subroutine_9.f`
-- [ ] `test/subroutine_write_iunit.f`
-- [ ] `test/subroutine_zero.f`
+- [x] `test/subroutine_1.f`
+- [x] `test/subroutine_2.f`
+- [ ] ❌ BUILD FAIL  `test/subroutine_3.f`
+- [ ] ❌ BUILD FAIL  `test/subroutine_4.f`
+- [ ] ❌ BUILD FAIL  `test/subroutine_5.f`
+- [ ] ❌ BUILD FAIL  `test/subroutine_6.f`
+- [ ] ❌ BUILD FAIL  `test/subroutine_7.f`
+- [ ] ❌ BUILD FAIL  `test/subroutine_8.f`
+- [ ] ⚠ DIFF  `test/subroutine_9.f`
+- [x] `test/subroutine_write_iunit.f`
+- [ ] ❌ BUILD FAIL  `test/subroutine_zero.f`
 
 #### SUBROUTINE *
 
-- [ ] `test/sub_star.f`
+- [ ] ❌ BUILD FAIL  `test/sub_star.f`
 
 #### SUBROUTINE 数组参数
 
-- [ ] `test/sub_nums_size_capacity.f`
+- [ ] ❌ BUILD FAIL  `test/sub_nums_size_capacity.f`
 
 #### SUBROUTINE+FUNCTION
 
-- [ ] `test/sub_fun_1.f`
-- [ ] `test/sub_fun_3.f`
+- [ ] ❌ BUILD FAIL  `test/sub_fun_1.f`
+- [ ] ❌ BUILD FAIL  `test/sub_fun_3.f`
 
 
 ### 4.3 FUNCTION
 
 #### FUNCTION 含I/O
 
-- [ ] `test/function_write.f`
+- [ ] ❌ BUILD FAIL  `test/function_write.f`
 
 #### FUNCTION 复数返回
 
-- [ ] `test/complex_func.f`
+- [ ] ❌ BUILD FAIL  `test/complex_func.f`
 
 #### FUNCTION 多返回
 
-- [ ] `test/function_two_returns_1.f`
-- [ ] `test/function_two_returns_2.f`
+- [ ] ❌ BUILD FAIL  `test/function_two_returns_1.f`
+- [ ] ❌ BUILD FAIL  `test/function_two_returns_2.f`
 
 #### FUNCTION 字符参数
 
@@ -390,82 +352,82 @@
 #### FUNCTION 字符返回
 
 - [ ] `test/character_func.f` (⏳ GFORTRAN)
-- [ ] `test/character_function.f`
-- [ ] `test/character_function_2.f`
+- [ ] ❌ BUILD FAIL  `test/character_function.f`
+- [ ] ❌ BUILD FAIL  `test/character_function_2.f`
 - [ ] `test/character_function_3.f` (⏳ GFORTRAN)
 
 #### FUNCTION 无参
 
 - [ ] `test/function_no_arg.f` (⏳ GFORTRAN)
-- [ ] `test/function_no_arg_with_common_in_expression.f`
+- [ ] ❌ CONVERT FAIL  `test/function_no_arg_with_common_in_expression.f`
 
 #### FUNCTION 条件中
 
-- [ ] `test/func_in_if_cond.f`
+- [x] `test/func_in_if_cond.f`
 
 #### FUNCTION 类型声明
 
-- [ ] `test/function_data_type_in_body.f`
+- [ ] ❌ BUILD FAIL  `test/function_data_type_in_body.f`
 
 #### FUNCTION 自调用
 
-- [ ] `test/function_calls_with_its_name_as_arg.f`
+- [ ] ❌ BUILD FAIL  `test/function_calls_with_its_name_as_arg.f`
 
 #### FUNCTION 返回字符
 
-- [ ] `test/return_char.f`
+- [ ] ❌ BUILD FAIL  `test/return_char.f`
 
 
 ### 4.4 BLOCK DATA
 
 #### BLOCK DATA
 
-- [ ] `test/blockdata_named.f`
-- [ ] `test/blockdata_unnamed.f`
+- [ ] ❌ BUILD FAIL  `test/blockdata_named.f`
+- [ ] ❌ BUILD FAIL  `test/blockdata_unnamed.f`
 
 
 ### 4.5 ENTRY
 
 #### ENTRY
 
-- [ ] `test/entry_and_format_label.f`
-- [ ] `test/entry_and_stmt.f`
-- [ ] `test/entry_data_hollerith_bug.f`
+- [x] `test/entry_and_format_label.f`
+- [ ] ❌ BUILD FAIL  `test/entry_and_stmt.f`
+- [ ] ❌ BUILD FAIL  `test/entry_data_hollerith_bug.f`
 - [ ] `test/entry_fun_1.f` (⏳ GFORTRAN)
-- [ ] `test/entry_fun_2.f`
-- [ ] `test/entry_fun_3.f`
-- [ ] `test/entry_have_goto.f`
-- [ ] `test/entry_sub_1.f`
-- [ ] `test/entry_sub_2.f`
-- [ ] `test/entry_sub_3.f`
+- [ ] ❌ BUILD FAIL  `test/entry_fun_2.f`
+- [ ] ❌ CONVERT FAIL  `test/entry_fun_3.f`
+- [ ] ⚠ DIFF  `test/entry_have_goto.f`
+- [ ] ⚠ DIFF  `test/entry_sub_1.f`
+- [ ] ⚠ DIFF  `test/entry_sub_2.f`
+- [ ] ❌ BUILD FAIL  `test/entry_sub_3.f`
 
 
 ### 4.6 EXTERNAL
 
 #### EXTERNAL 实参
 
-- [ ] `test/external_arg_function.f`
-- [ ] `test/external_arg_layers.f`
-- [ ] `test/external_arg_non_const.f`
-- [ ] `test/external_arg_pass_call.f`
-- [ ] `test/external_arg_simple.f`
-- [ ] `test/external_arg_subroutine.f`
+- [ ] ❌ BUILD FAIL  `test/external_arg_function.f`
+- [ ] ⚠ DIFF  `test/external_arg_layers.f`
+- [ ] ❌ BUILD FAIL  `test/external_arg_non_const.f`
+- [ ] ⚠ DIFF  `test/external_arg_pass_call.f`
+- [ ] ❌ BUILD FAIL  `test/external_arg_simple.f`
+- [ ] ⚠ DIFF  `test/external_arg_subroutine.f`
 
 #### 隐含EXTERNAL
 
-- [ ] `test/implied_external_arg_sub.f`
-- [ ] `test/implied_external_arg_sub_2.f`
+- [ ] ⚠ DIFF  `test/implied_external_arg_sub.f`
+- [ ] ⚠ DIFF  `test/implied_external_arg_sub_2.f`
 
 
 ### 4.7 INTRINSIC
 
 #### INTRINSIC
 
-- [ ] `test/using_intrinsics.f`
+- [ ] ❌ BUILD FAIL  `test/using_intrinsics.f`
 
 #### 内建 AINT/ANINT
 
-- [ ] `test/intrinsics_anint.f`
+- [ ] ❌ BUILD FAIL  `test/intrinsics_anint.f`
 
 #### 内建 IARGC
 
@@ -473,7 +435,7 @@
 
 #### 内建 LOG10
 
-- [ ] `test/intrinsics_dlog10.f`
+- [x] `test/intrinsics_dlog10.f`
 
 #### 内建 扩展
 
@@ -485,14 +447,14 @@
 
 #### 内建作实参
 
-- [ ] `test/intrinsics_as_actual_arg.f`
+- [ ] ❌ BUILD FAIL  `test/intrinsics_as_actual_arg.f`
 
 #### 内建函数调用
 
-- [ ] `test/intrinsic_func_iand.f`
-- [ ] `test/intrinsic_func_ishft.f`
-- [ ] `test/intrinsic_func_ishft_2.f`
-- [ ] `test/intrinsic_with_data_type.f`
+- [x] `test/intrinsic_func_iand.f`
+- [ ] ❌ BUILD FAIL  `test/intrinsic_func_ishft.f`
+- [ ] ❌ BUILD FAIL  `test/intrinsic_func_ishft_2.f`
+- [x] `test/intrinsic_with_data_type.f`
 
 
 ---
@@ -503,15 +465,15 @@
 
 #### INTEGER 基本
 
-- [ ] `test/integer.f`
+- [x] `test/integer.f`
 
 #### INTEGER 字符串
 
-- [ ] `test/integer_str.f`
+- [ ] ⚠ DIFF  `test/integer_str.f`
 
 #### INTEGER*2
 
-- [ ] `test/integer_star_2_array.f`
+- [x] `test/integer_star_2_array.f`
 
 #### INTEGER*8
 
@@ -519,7 +481,7 @@
 
 #### INTEGER↔CHARACTER
 
-- [ ] `test/integer_character.f`
+- [ ] ❌ BUILD FAIL  `test/integer_character.f`
 - [ ] `test/integer_eq_character.f` (⏳ GFORTRAN)
 
 
@@ -527,8 +489,8 @@
 
 #### REAL
 
-- [ ] `test/real_array_example.f`
-- [ ] `test/real_array_sum.f`
+- [ ] ❌ CONVERT FAIL  `test/real_array_example.f`
+- [x] `test/real_array_sum.f`
 - [ ] `test/real_hollerith.f` (⏳ GFORTRAN)
 
 
@@ -536,86 +498,86 @@
 
 #### DFLOAT
 
-- [ ] `test/dfloat.f`
+- [x] `test/dfloat.f`
 
 #### DOUBLE PRECISION
 
-- [ ] `test/double_literal.f`
-- [ ] `test/dp_example.f`
+- [x] `test/double_literal.f`
+- [x] `test/dp_example.f`
 
 
 ### 5.4 COMPLEX
 
 #### COMPLEX
 
-- [ ] `test/complex1.f`
-- [ ] `test/complex2.f`
-- [ ] `test/complex3.f`
+- [ ] ❌ BUILD FAIL  `test/complex1.f`
+- [ ] ❌ BUILD FAIL  `test/complex2.f`
+- [ ] ❌ BUILD FAIL  `test/complex3.f`
 
 #### COMPLEX bug
 
-- [ ] `test/complex_bug.f`
+- [ ] ❌ CONVERT FAIL  `test/complex_bug.f`
 
 #### COMPLEX 参数
 
-- [ ] `test/complex_arg_demo.f`
+- [ ] ❌ CONVERT FAIL  `test/complex_arg_demo.f`
 
 #### COMPLEX 基本
 
-- [ ] `test/complex.f`
-- [ ] `test/complex_basic.f90`
+- [ ] ⚠ DIFF  `test/complex.f`
+- [ ] ❌ CONVERT FAIL  `test/complex_basic.f90`
 
 #### COMPLEX 比较
 
-- [ ] `test/complex_compare_integer.f`
+- [ ] ❌ CONVERT FAIL  `test/complex_compare_integer.f`
 
 #### COMPLEX 示例
 
-- [ ] `test/complex_example.f`
+- [ ] ❌ CONVERT FAIL  `test/complex_example.f`
 
 #### COMPLEX 表达式
 
-- [ ] `test/compex2realdouble.f`
-- [ ] `test/compexOP.f`
-- [ ] `test/compexREAL.f`
+- [ ] ❌ BUILD FAIL  `test/compex2realdouble.f`
+- [ ] ❌ BUILD FAIL  `test/compexOP.f`
+- [ ] ❌ CONVERT FAIL  `test/compexREAL.f`
 
 #### COMPLEX 调用
 
-- [ ] `test/complex_called.f`
+- [ ] ❌ CONVERT FAIL  `test/complex_called.f`
 
 #### COMPLEX→标量
 
-- [ ] `test/complex_to_scalar.f`
+- [ ] ❌ CONVERT FAIL  `test/complex_to_scalar.f`
 
 
 ### 5.5 LOGICAL
 
 #### LOGICAL EQV/NEQV
 
-- [ ] `test/logical_eqv_neqv.f90`
+- [x] `test/logical_eqv_neqv.f90`
 
 #### LOGICAL 优先级
 
-- [ ] `test/neqv_priority.f`
+- [ ] ❌ CONVERT FAIL  `test/neqv_priority.f`
 
 #### LOGICAL 基本
 
-- [ ] `test/logical_ops.f`
+- [x] `test/logical_ops.f`
 
 #### LOGICAL 运算
 
-- [ ] `test/logical_a_or_b.f`
+- [x] `test/logical_a_or_b.f`
 
 #### LOGICAL*4
 
-- [ ] `test/logical_star_4.f`
+- [x] `test/logical_star_4.f`
 
 
 ### 5.6 CHARACTER
 
 #### CHARACTER 基本
 
-- [ ] `test/character_1_f90.f`
+- [ ] ❌ BUILD FAIL `test/character_1_f90.f`
 
 #### CHARACTER 常量
 
@@ -623,8 +585,8 @@
 
 #### CHARACTER 数组
 
-- [ ] `test/character_1_array_passing.f`
-- [ ] `test/character_array_in_common.f`
+- [ ] ⚠ DIFF  `test/character_1_array_passing.f`
+- [ ] ❌ BUILD FAIL  `test/character_array_in_common.f`
 
 #### CHARACTER 比较
 
@@ -632,7 +594,7 @@
 
 #### CHARACTER 赋值
 
-- [ ] `test/character_assign.f`
+- [ ] ❌ BUILD FAIL  `test/character_assign.f`
 - [ ] `test/character_assign_star1.f` (⏳ GFORTRAN)
 - [ ] `test/character_assign_star1_f90.f` (⏳ GFORTRAN)
 - [x] `test/character_assign_star2.f`
@@ -643,71 +605,71 @@
 
 #### 字符串+COMMON
 
-- [ ] `test/string_common_dims.f`
+- [x] `test/string_common_dims.f`
 
 #### 字符串数组
 
-- [ ] `test/string_array.f`
+- [ ] ❌ CONVERT FAIL  `test/string_array.f`
 - [ ] `test/string_array_declarations.f` (⏳ GFORTRAN)
 - [ ] `test/string_sub_array_passing.f` (⏳ GFORTRAN)
 
 #### 字符串赋值
 
-- [ ] `test/string_assign_to_slice.f`
+- [ ] ❌ BUILD FAIL  `test/string_assign_to_slice.f`
 
 
 ### 5.7 IMPLICIT
 
 #### IMPLICIT
 
-- [ ] `test/implicit_integer_a.f`
-- [ ] `test/implicit_ranges.f`
+- [x] `test/implicit_integer_a.f`
+- [x] `test/implicit_ranges.f`
 
 
 ### 5.8 PARAMETER
 
 #### PARAMETER
 
-- [ ] `test/parameter.f`
-- [ ] `test/parameter_0x.f`
-- [ ] `test/parameter_for_arg_and_cmn_dim.f`
-- [ ] `test/parameter_has_function.f`
-- [ ] `test/parameter_n.f`
-- [ ] `test/parameter_save.f`
-- [ ] `test/parameter_save_common.f`
-- [ ] `test/parameters_2.f`
-- [ ] `test/parameters_recursive.f`
-- [ ] `test/parameters_recursive_2.f`
+- [ ] ❌ BUILD FAIL  `test/parameter.f`
+- [x] `test/parameter_0x.f`
+- [ ] ⚠ DIFF  `test/parameter_for_arg_and_cmn_dim.f`
+- [ ] ❌ BUILD FAIL  `test/parameter_has_function.f`
+- [x] `test/parameter_n.f`
+- [ ] ❌ BUILD FAIL  `test/parameter_save.f`
+- [x] `test/parameter_save_common.f`
+- [ ] ❌ CONVERT FAIL  `test/parameters_2.f`
+- [x] `test/parameters_recursive.f`
+- [ ] ⚠ DIFF  `test/parameters_recursive_2.f`
 
 
 ### 5.9 DIMENSION
 
 #### DIMENSION
 
-- [ ] `test/dimensions.f`
+- [ ] ❌ BUILD FAIL  `test/dimensions.f`
 
 
 ### 5.10 类型声明
 
 #### 类型声明
 
-- [ ] `test/data_type_star.f`
+- [x] `test/data_type_star.f`
 - [ ] `test/data_types.f` (⏳ GFORTRAN)
 
 #### 类型声明 DOC
 
-- [ ] `test/doc_data_type_star.f`
+- [ ] ❌ CONVERT FAIL  `test/doc_data_type_star.f`
 
 
 ### 5.11 KIND
 
 #### KIND参数
 
-- [ ] `test/kind_parameter.f90`
+- [ ] ❌ CONVERT FAIL  `test/kind_parameter.f90`
 
 #### TYPE 关键词
 
-- [ ] `test/type.f`
+- [x] `test/type.f`
 
 
 ---
@@ -718,13 +680,13 @@
 
 #### COMMON 变体
 
-- [ ] `test/common_variants.f`
+- [ ] ⚠ DIFF  `test/common_variants.f`
 
 #### COMMON 命名冲突
 
-- [ ] `test/common_name_clash.f`
-- [ ] `test/common_name_clash_2.f`
-- [ ] `test/common_name_clash_3.f`
+- [ ] ⚠ DIFF  `test/common_name_clash.f`
+- [ ] ⚠ DIFF  `test/common_name_clash_2.f`
+- [ ] ❌ BUILD FAIL  `test/common_name_clash_3.f`
 
 #### COMMON 基本
 
@@ -734,40 +696,40 @@
 - [x] `test/common_3.f`
 - [x] `test/common_4.f`
 - [x] `test/common_5.f`
-- [ ] `test/commons_in_single_line.f`
-- [ ] `test/commonymous.f`
+- [x] `test/commons_in_single_line.f`
+- [ ] ❌ BUILD FAIL  `test/commonymous.f`
 
 #### COMMON 多文件
 
-- [ ] `test/common_multifile_a.f`
+- [x] `test/common_multifile_a.f`
 - [ ] `test/common_multifile_b.f` (⏳ GFORTRAN)
-- [ ] `test/common_multifile_layouts.f`
+- [ ] ⚠ DIFF  `test/common_multifile_layouts.f`
 
 #### COMMON 符号名
 
-- [ ] `test/common_symbol_names.f`
+- [ ] ⚠ DIFF  `test/common_symbol_names.f`
 
 #### COMMON 间接
 
-- [ ] `test/main_cmn_indirect.f`
+- [x] `test/main_cmn_indirect.f`
 
 #### COMMON+BLOCKDATA
 
-- [ ] `test/common_blockdata_multifile.f`
+- [ ] ❌ BUILD FAIL  `test/common_blockdata_multifile.f`
 
 #### COMMON+EQUIVALENCE
 
-- [ ] `test/common_equivalence_1.f`
-- [ ] `test/common_equivalence_2.f`
-- [ ] `test/common_equivalence_3.f`
-- [ ] `test/common_equivalence_4.f`
-- [ ] `test/common_equivalence_5.f`
-- [ ] `test/common_equivalence_simple_1.f`
-- [ ] `test/common_equivalence_simple_2.f`
-- [ ] `test/common_equivalence_simple_3.f`
-- [ ] `test/common_equivalence_simple_4.f`
-- [ ] `test/common_equivalence_simple_5.f`
-- [ ] `test/common_equivalence_simple_6.f`
+- [ ] ⚠ DIFF  `test/common_equivalence_1.f`
+- [ ] ⚠ DIFF  `test/common_equivalence_2.f`
+- [ ] ⚠ DIFF  `test/common_equivalence_3.f`
+- [ ] ⚠ DIFF  `test/common_equivalence_4.f`
+- [ ] ⚠ DIFF  `test/common_equivalence_5.f`
+- [ ] ⚠ DIFF  `test/common_equivalence_simple_1.f`
+- [ ] ⚠ DIFF  `test/common_equivalence_simple_2.f`
+- [ ] ⚠ DIFF  `test/common_equivalence_simple_3.f`
+- [ ] ⚠ DIFF  `test/common_equivalence_simple_4.f`
+- [ ] ⚠ DIFF  `test/common_equivalence_simple_5.f`
+- [ ] ❌ BUILD FAIL  `test/common_equivalence_simple_6.f`
 
 #### COMMON+POINTER
 
@@ -775,7 +737,7 @@
 
 #### COMMON+SAVE
 
-- [ ] `test/common_save_members.f`
+- [ ] ❌ BUILD FAIL  `test/common_save_members.f`
 
 #### COMMON=EQUIVALENCE名
 
@@ -786,62 +748,62 @@
 
 #### EQUIVALENCE 基本
 
-- [ ] `test/equivalence.f`
-- [ ] `test/equivalence_01.f`
-- [ ] `test/equivalence_02.f`
-- [ ] `test/equivalence_03.f`
-- [ ] `test/equivalence_04.f`
-- [ ] `test/equivalence_05.f`
+- [ ] ❌ BUILD FAIL  `test/equivalence.f`
+- [ ] ⚠ DIFF  `test/equivalence_01.f`
+- [ ] ⚠ DIFF  `test/equivalence_02.f`
+- [ ] ⚠ DIFF  `test/equivalence_03.f`
+- [ ] ⚠ DIFF  `test/equivalence_04.f`
+- [ ] ⚠ DIFF  `test/equivalence_05.f`
 - [ ] `test/equivalence_06.f` (⏳ GFORTRAN)
-- [ ] `test/equivalence_07.f`
-- [ ] `test/equivalence_08.f`
-- [ ] `test/equivalence_09.f`
-- [ ] `test/equivalence_10.f`
-- [ ] `test/equivalence_11.f`
-- [ ] `test/equivalence_12.f`
+- [ ] ⚠ DIFF  `test/equivalence_07.f`
+- [ ] ⚠ DIFF  `test/equivalence_08.f`
+- [ ] ⚠ DIFF  `test/equivalence_09.f`
+- [ ] ⚠ DIFF  `test/equivalence_10.f`
+- [ ] ⚠ DIFF  `test/equivalence_11.f`
+- [ ] ⚠ DIFF  `test/equivalence_12.f`
 - [ ] `test/equivalence_13.f` (⏳ GFORTRAN)
 - [ ] `test/equivalence_14.f` (⏳ GFORTRAN)
 
 #### EQUIVALENCE 混合类型
 
-- [ ] `test/equivalence_mixed.f`
+- [x] `test/equivalence_mixed.f`
 
 #### EQUIVALENCE 重复
 
-- [ ] `test/equivalence_repeated.f`
+- [ ] ⚠ DIFF  `test/equivalence_repeated.f`
 
 #### EQUIVALENCE+COMMON
 
-- [ ] `test/equivalence_with_common.f`
+- [x] `test/equivalence_with_common.f`
 
 #### EQUIVALENCE+DATA
 
-- [ ] `test/equivalence_data.f`
+- [ ] ❌ BUILD FAIL  `test/equivalence_data.f`
 
 
 ### 6.3 SAVE
 
 #### SAVE
 
-- [ ] `test/save_0.f`
-- [ ] `test/save_1.f`
-- [ ] `test/save_2.f`
-- [ ] `test/save_3.f`
+- [x] `test/save_0.f`
+- [x] `test/save_1.f`
+- [x] `test/save_2.f`
+- [x] `test/save_3.f`
 
 #### SAVE+EQUIVALENCE
 
-- [ ] `test/save_equivalence_1.f`
+- [ ] ❌ BUILD FAIL  `test/save_equivalence_1.f`
 
 
 ### 6.4 DATA
 
 #### DATA BYTE
 
-- [ ] `test/data_byte.f`
+- [ ] ⚠ DIFF  `test/data_byte.f`
 
 #### DATA 双精度
 
-- [ ] `test/data_double_from_double_and_float.f`
+- [ ] ❌ BUILD FAIL  `test/data_double_from_double_and_float.f`
 
 #### DATA 基本
 
@@ -851,36 +813,36 @@
 - [x] `test/data_04.f`
 - [x] `test/data_05.f`
 - [x] `test/data_06.f`
-- [x] `test/data_07.f`
+- [ ] ⚠ DIFF `test/data_07.f`
 - [ ] `test/data_08.f` (⏳ GFORTRAN)
 - [ ] `test/data_09.f` (⏳ GFORTRAN)
 - [ ] `test/data_10.f` (⏳ GFORTRAN)
 - [x] `test/data_11.f`
-- [ ] `test/data_12.f`
-- [ ] `test/data_13.f`
+- [ ] ⚠ DIFF  `test/data_12.f`
+- [ ] ⚠ DIFF  `test/data_13.f`
 - [x] `test/data_14.f`
-- [ ] `test/data_15.f`
-- [ ] `test/data_16.f`
-- [ ] `test/data_17.f`
+- [ ] ⚠ DIFF  `test/data_15.f`
+- [ ] ❌ BUILD FAIL  `test/data_16.f`
+- [ ] ❌ BUILD FAIL  `test/data_17.f`
 - [ ] `test/data_18.f` (⏳ GFORTRAN)
-- [ ] `test/data_19.f`
-- [ ] `test/data_20.f`
-- [ ] `test/data_21.f`
-- [ ] `test/data_22.f`
-- [ ] `test/data_23.f`
-- [ ] `test/data_24.f`
-- [ ] `test/data_25.f`
-- [ ] `test/data_26.f`
+- [ ] ❌ BUILD FAIL  `test/data_19.f`
+- [ ] ⚠ DIFF  `test/data_20.f`
+- [x] `test/data_21.f`
+- [ ] ⚠ DIFF  `test/data_22.f`
+- [ ] ⚠ DIFF  `test/data_23.f`
+- [ ] ⚠ DIFF  `test/data_24.f`
+- [ ] ⚠ DIFF  `test/data_25.f`
+- [x] `test/data_26.f`
 - [ ] `test/data_27.f` (⏳ GFORTRAN)
-- [ ] `test/data_28.f`
-- [ ] `test/data_29.f`
-- [ ] `test/data_30.f`
-- [ ] `test/data_31.f`
-- [ ] `test/data_32.f`
+- [ ] ⚠ DIFF  `test/data_28.f`
+- [ ] ⚠ DIFF  `test/data_29.f`
+- [ ] ❌ BUILD FAIL  `test/data_30.f`
+- [ ] ❌ BUILD FAIL  `test/data_31.f`
+- [ ] ❌ BUILD FAIL  `test/data_32.f`
 
 #### DATA 字符串
 
-- [ ] `test/data_string.f90`
+- [ ] ❌ BUILD FAIL  `test/data_string.f90`
 
 #### DATA 字符串数组
 
@@ -888,7 +850,7 @@
 
 #### DATA 类型转换
 
-- [ ] `test/data_trans.f`
+- [ ] ⚠ DIFF  `test/data_trans.f`
 
 #### DATA 隐含DO
 
@@ -896,7 +858,7 @@
 
 #### 声明+DATA
 
-- [ ] `test/decl_and_data.f`
+- [x] `test/decl_and_data.f`
 
 
 ---
@@ -907,29 +869,29 @@
 
 #### ASSIGN语句
 
-- [ ] `test/assign_goto.f`
-- [ ] `test/assign_stmt_1.f`
-- [ ] `test/assign_stmt_2.f`
+- [ ] ⚠ DIFF  `test/assign_goto.f`
+- [ ] ⚠ DIFF  `test/assign_stmt_1.f`
+- [ ] ⚠ DIFF  `test/assign_stmt_2.f`
 
 #### GOTO 回跳
 
-- [ ] `test/goto_back.f`
+- [x] `test/goto_back.f`
 
 #### GOTO 复杂
 
-- [ ] `test/goto_spaghetti.f`
+- [ ] ❌ BUILD FAIL  `test/goto_spaghetti.f`
 
 #### GOTO 形式
 
-- [ ] `test/goto_forms.f`
+- [ ] ❌ BUILD FAIL  `test/goto_forms.f`
 
 #### GOTO 标签位置
 
-- [ ] `test/goto_target_before_else.f`
+- [ ] ❌ BUILD FAIL  `test/goto_target_before_else.f`
 
 #### GOTO 跳出DO
 
-- [ ] `test/goto_last_do.f`
+- [x] `test/goto_last_do.f`
 
 #### 计算GOTO
 
@@ -937,44 +899,44 @@
 
 #### 语句+GOTO
 
-- [ ] `test/stmt_with_goto.f`
+- [ ] ❌ BUILD FAIL  `test/stmt_with_goto.f`
 
 #### 赋值GOTO
 
-- [ ] `test/goto_assigned_1.f`
-- [ ] `test/goto_assigned_2.f`
+- [ ] ⚠ DIFF  `test/goto_assigned_1.f`
+- [ ] ❌ BUILD FAIL  `test/goto_assigned_2.f`
 
 
 ### 7.2 IF
 
 #### IF 单行
 
-- [ ] `test/if_write.f`
+- [x] `test/if_write.f`
 
 #### IF 命名
 
-- [ ] `test/if_name_test.f`
+- [x] `test/if_name_test.f`
 
 #### IF 复杂
 
-- [ ] `test/if_spaghetti.f`
+- [ ] ⚠ DIFF  `test/if_spaghetti.f`
 
 #### IF-ELSE
 
-- [ ] `test/if_else_endif.f`
+- [x] `test/if_else_endif.f`
 
 #### IF-ELSEIF
 
-- [ ] `test/if_elseif_else_endif.f`
+- [x] `test/if_elseif_else_endif.f`
 
 #### IF-ENDIF
 
-- [ ] `test/if_endif.f`
+- [x] `test/if_endif.f`
 
 #### 算术IF
 
-- [ ] `test/if_arithmetic.f`
-- [ ] `test/if_cond_if_arithmetic.f`
+- [ ] ⚠ DIFF  `test/if_arithmetic.f`
+- [ ] ⚠ DIFF  `test/if_cond_if_arithmetic.f`
 
 
 ### 7.3 DO 循环
@@ -985,28 +947,28 @@
 
 #### DO STEP
 
-- [ ] `test/dostep.f`
+- [x] `test/dostep.f`
 
 #### DO WHILE
 
-- [ ] `test/do_while.f`
+- [ ] ❌ CONVERT FAIL  `test/do_while.f`
 
 #### DO 变量传递
 
-- [ ] `test/do_variable_passed.f`
+- [x] `test/do_variable_passed.f`
 
 #### DO 嵌套
 
-- [ ] `test/loop_do1.f`
-- [ ] `test/loop_do2.f`
+- [ ] ❌ CONVERT FAIL  `test/loop_do1.f`
+- [ ] ❌ CONVERT FAIL  `test/loop_do2.f`
 
 #### DO 无限
 
-- [ ] `test/do_infinite.f`
+- [x] `test/do_infinite.f`
 
 #### DO 标签
 
-- [ ] `test/do_label.f`
+- [ ] ❌ BUILD FAIL  `test/do_label.f`
 
 #### DO 空体
 
@@ -1014,74 +976,74 @@
 
 #### DO 索引
 
-- [ ] `test/do_ix_num.f`
+- [x] `test/do_ix_num.f`
 
 #### DO-ENDDO
 
-- [ ] `test/do_enddo.f`
+- [x] `test/do_enddo.f`
 
 #### EXIT/CYCLE 命名
 
-- [ ] `test/exit_cycle_named.f90`
+- [ ] ❌ CONVERT FAIL  `test/exit_cycle_named.f90`
 
 
 ### 7.4 STOP / PAUSE
 
 #### PAUSE
 
-- [ ] `test/pause.f`
-- [ ] `test/pause_demo.f`
+- [ ] ❌ FAIL (timeout)  `test/pause.f`
+- [ ] ❌ FAIL (timeout)  `test/pause_demo.f`
 
 #### STOP
 
-- [ ] `test/stop_bare.f`
-- [ ] `test/stop_integer.f`
-- [ ] `test/stop_string.f`
+- [x] `test/stop_bare.f`
+- [x] `test/stop_integer.f`
+- [x] `test/stop_string.f`
 
 
 ### 7.5 SELECT CASE
 
 #### CASE 变量名
 
-- [ ] `test/case_as_var.f`
+- [ ] ❌ BUILD FAIL  `test/case_as_var.f`
 
 #### SELECT CASE
 
-- [ ] `test/select_case.f90`
-- [ ] `test/select_case1.f`
-- [ ] `test/select_case2.f`
-- [ ] `test/select_case_example.f`
+- [ ] ❌ BUILD FAIL  `test/select_case.f90`
+- [ ] ❌ BUILD FAIL  `test/select_case1.f`
+- [ ] ❌ BUILD FAIL  `test/select_case2.f`
+- [ ] ❌ BUILD FAIL  `test/select_case_example.f`
 
 #### SELECT 嵌套
 
-- [ ] `test/nested_select_if_demo.f`
+- [ ] ❌ BUILD FAIL  `test/nested_select_if_demo.f`
 
 
 ### 7.6 交替返回
 
 #### 交替返回
 
-- [ ] `test/alter_return_in_entry.f`
-- [ ] `test/alternate_return_3labels.f`
-- [ ] `test/alternate_return_mixed.f`
-- [ ] `test/alternate_return_save.f`
+- [ ] ⚠ DIFF  `test/alter_return_in_entry.f`
+- [ ] ❌ BUILD FAIL  `test/alternate_return_3labels.f`
+- [ ] ❌ BUILD FAIL  `test/alternate_return_mixed.f`
+- [ ] ❌ BUILD FAIL  `test/alternate_return_save.f`
 
 
 ### 7.7 作用域
 
 #### 作用域
 
-- [ ] `test/scopes_1.f`
-- [ ] `test/scopes_2.f`
-- [ ] `test/scopes_3.f`
-- [ ] `test/scopes_4.f`
+- [x] `test/scopes_1.f`
+- [x] `test/scopes_2.f`
+- [x] `test/scopes_3.f`
+- [x] `test/scopes_4.f`
 
 
 ### 7.8 递归
 
 #### 递归子程序
 
-- [ ] `test/recursive_subroutine.f`
+- [ ] ❌ BUILD FAIL  `test/recursive_subroutine.f`
 - [ ] `test/recursive_subroutine_f90.f90` (⏳ GFORTRAN)
 
 
@@ -1093,93 +1055,93 @@
 
 #### 3D数组
 
-- [ ] `test/triple_3d.f`
-- [ ] `test/triple_3d_common.f`
+- [ ] ❌ BUILD FAIL  `test/triple_3d.f`
+- [ ] ❌ BUILD FAIL  `test/triple_3d_common.f`
 
 #### DOT_PRODUCT
 
-- [ ] `test/dot_product.f`
+- [ ] ❌ BUILD FAIL  `test/dot_product.f`
 
 #### MATMUL
 
-- [ ] `test/matmul.f`
-- [ ] `test/matmul_complex.f`
-- [ ] `test/matmul_real.f`
+- [ ] ❌ BUILD FAIL  `test/matmul.f`
+- [ ] ❌ CONVERT FAIL  `test/matmul_complex.f`
+- [ ] ❌ BUILD FAIL  `test/matmul_real.f`
 
 #### MAXVAL
 
-- [ ] `test/maxval.f`
+- [x] `test/maxval.f`
 
 #### TRANSPOSE
 
-- [ ] `test/transpose.f`
+- [ ] ❌ BUILD FAIL  `test/transpose.f`
 
 #### 切片
 
-- [ ] `test/slice1.f`
-- [ ] `test/slice2.f`
+- [ ] ❌ BUILD FAIL  `test/slice1.f`
+- [ ] ⚠ DIFF  `test/slice2.f`
 
 #### 切片 开放范围
 
-- [ ] `test/slice_open_range.f`
+- [ ] ❌ BUILD FAIL  `test/slice_open_range.f`
 
 #### 数组 假定大小
 
-- [ ] `test/array_origin.f`
+- [ ] ❌ BUILD FAIL  `test/array_origin.f`
 
 #### 数组 浮点
 
-- [ ] `test/arr_float_2.f`
+- [ ] ⚠ DIFF  `test/arr_float_2.f`
 
 #### 数组+COMMON
 
-- [ ] `test/array_in_common_startwith_0.f`
+- [ ] ⚠ DIFF  `test/array_in_common_startwith_0.f`
 
 #### 数组+内建
 
-- [ ] `test/array_in_abs.f`
+- [ ] ❌ BUILD FAIL  `test/array_in_abs.f`
 
 #### 数组传参
 
-- [ ] `test/passing_arrays.f`
-- [ ] `test/passing_arrays_2.f`
+- [ ] ❌ BUILD FAIL  `test/passing_arrays.f`
+- [ ] ❌ BUILD FAIL  `test/passing_arrays_2.f`
 
 #### 数组元素赋值
 
-- [ ] `test/assign_to_array_elements.f`
+- [x] `test/assign_to_array_elements.f`
 
 #### 数组切片传参
 
-- [ ] `test/pass_array_slice.f`
+- [ ] ❌ CONVERT FAIL  `test/pass_array_slice.f`
 
 #### 数组声明
 
-- [ ] `test/array_declaration_1.f`
-- [ ] `test/array_declaration_2.f`
-- [ ] `test/array_declaration_3.f`
+- [ ] ❌ BUILD FAIL  `test/array_declaration_1.f`
+- [ ] ❌ BUILD FAIL  `test/array_declaration_2.f`
+- [ ] ❌ BUILD FAIL  `test/array_declaration_3.f`
 
 #### 数组示例
 
-- [ ] `test/array_example.f`
+- [ ] ❌ BUILD FAIL  `test/array_example.f`
 
 #### 数组赋值
 
-- [ ] `test/array_assign.f`
+- [ ] ❌ BUILD FAIL  `test/array_assign.f`
 
 #### 数组运算
 
-- [ ] `test/array_operations.f`
+- [ ] ❌ BUILD FAIL  `test/array_operations.f`
 
 
 ### 8.2 F90 数组增强
 
 #### ALLOCATABLE
 
-- [ ] `test/allocatable.f`
+- [ ] ❌ BUILD FAIL  `test/allocatable.f`
 
 #### F90数组声明
 
-- [ ] `test/f90_array.f`
+- [ ] ❌ BUILD FAIL  `test/f90_array.f`
 
 #### FORALL
 
@@ -1191,7 +1153,7 @@
 
 #### WHERE
 
-- [ ] `test/where_construct.f90`
+- [ ] ❌ CONVERT FAIL  `test/where_construct.f90`
 
 #### 假定形状数组
 
@@ -1215,7 +1177,7 @@
 
 #### 自动数组
 
-- [ ] `test/automatic_array.f90`
+- [ ] ❌ CONVERT FAIL  `test/automatic_array.f90`
 
 
 ---
@@ -1226,52 +1188,52 @@
 
 #### 2整型
 
-- [ ] `test/2int.f`
+- [ ] ❌ BUILD FAIL  `test/2int.f`
 
 #### 加法 实型
 
-- [ ] `test/add_reals.f`
+- [x] `test/add_reals.f`
 
 #### 双精度+整型
 
-- [ ] `test/add_dp_integer.f`
+- [x] `test/add_dp_integer.f`
 
 #### 字符串加数
 
-- [ ] `test/str_addends_begin.f`
+- [ ] ❌ BUILD FAIL  `test/str_addends_begin.f`
 
 #### 字符串拼接
 
-- [ ] `test/add_strings.f`
+- [ ] ⚠ DIFF  `test/add_strings.f`
 
 #### 字符串拼接 //
 
-- [ ] `test/string_concat.f`
+- [ ] ❌ BUILD FAIL  `test/string_concat.f`
 
 #### 字符串比较
 
-- [ ] `test/string_compare.f`
+- [ ] ❌ BUILD FAIL  `test/string_compare.f`
 
 #### 字符串续行
 
-- [ ] `test/string_spanning_continuation_lines.f`
+- [ ] ❌ BUILD FAIL  `test/string_spanning_continuation_lines.f`
 
 #### 常量表达式
 
-- [ ] `test/const_expressions.f`
-- [ ] `test/const_expressions_2.f`
+- [ ] ❌ CONVERT FAIL  `test/const_expressions.f`
+- [x] `test/const_expressions_2.f`
 
 #### 整型字面量比较
 
-- [ ] `test/int_literal_eq_int_literal.f`
+- [ ] ⚠ DIFF  `test/int_literal_eq_int_literal.f`
 
 #### 混合类型+
 
-- [ ] `test/add_real_integer.f`
+- [x] `test/add_real_integer.f`
 
 #### 运算符综合
 
-- [ ] `test/ops.f`
+- [ ] ❌ BUILD FAIL  `test/ops.f`
 
 
 ### 9.2 逻辑运算
@@ -1288,15 +1250,15 @@
 
 #### 关系运算
 
-- [ ] `test/equal_operands.f`
+- [ ] ❌ CONVERT FAIL  `test/equal_operands.f`
 
 
 ### 9.4 幂运算
 
 #### 幂运算 **
 
-- [ ] `test/power.f`
-- [ ] `test/power_2.f`
+- [x] `test/power.f`
+- [x] `test/power_2.f`
 
 
 ---
@@ -1308,30 +1270,30 @@
 #### ABS/SIGN/DIM/EXP
 
 - [ ] `test/cabs.f` (⏳ GFORTRAN)
-- [ ] `test/dim.f`
-- [ ] `test/exp.f`
-- [ ] `test/sign.f`
+- [x] `test/dim.f`
+- [ ] ❌ BUILD FAIL  `test/exp.f`
+- [ ] ⚠ DIFF  `test/sign.f`
 
 #### DIM+PARAMETER
 
-- [ ] `test/dim_with_parameter.f`
+- [x] `test/dim_with_parameter.f`
 
 #### IDIM/DDIM
 
 - [ ] `test/ddim.f` (⏳ GFORTRAN)
-- [ ] `test/idim.f`
+- [x] `test/idim.f`
 
 #### MAX/MIN 系列
 
-- [ ] `test/dmax1.f`
-- [ ] `test/max0.f`
-- [ ] `test/max_op.f`
-- [ ] `test/min0.f`
-- [ ] `test/std_max.f`
+- [x] `test/dmax1.f`
+- [x] `test/max0.f`
+- [x] `test/max_op.f`
+- [x] `test/min0.f`
+- [x] `test/std_max.f`
 
 #### MOD
 
-- [ ] `test/mod_integers.f`
+- [x] `test/mod_integers.f`
 
 
 ### 10.2 三角函数
@@ -1339,99 +1301,99 @@
 #### 三角函数
 
 - [ ] `test/atan2.f` (⏳ GFORTRAN)
-- [ ] `test/atand.f`
-- [ ] `test/cosd.f`
-- [ ] `test/sind.f`
+- [ ] ❌ BUILD FAIL  `test/atand.f`
+- [ ] ❌ BUILD FAIL  `test/cosd.f`
+- [ ] ❌ BUILD FAIL  `test/sind.f`
 
 #### 双曲函数
 
-- [ ] `test/cosh.f`
+- [ ] ❌ CONVERT FAIL  `test/cosh.f`
 
 #### 双精度三角函数
 
-- [ ] `test/dcos.f`
-- [ ] `test/dsin_example.f`
-- [ ] `test/dtanh.f`
+- [x] `test/dcos.f`
+- [x] `test/dsin_example.f`
+- [ ] ❌ BUILD FAIL  `test/dtanh.f`
 
 #### 复数数学函数
 
-- [ ] `test/ccos.f`
-- [ ] `test/cexp.f`
-- [ ] `test/clog.f`
-- [ ] `test/csqrt.f`
+- [ ] ❌ CONVERT FAIL  `test/ccos.f`
+- [ ] ❌ BUILD FAIL  `test/cexp.f`
+- [ ] ❌ CONVERT FAIL  `test/clog.f`
+- [ ] ❌ CONVERT FAIL  `test/csqrt.f`
 
 
 ### 10.3 字符串内建
 
 #### 字符串内建
 
-- [ ] `test/adjustl.f`
-- [ ] `test/adjustr.f`
-- [ ] `test/len_trim.f`
-- [ ] `test/trim.f`
+- [x] `test/adjustl.f`
+- [ ] ❌ BUILD FAIL  `test/adjustr.f`
+- [ ] ❌ BUILD FAIL  `test/len_trim.f`
+- [ ] ❌ BUILD FAIL  `test/trim.f`
 
 
 ### 10.4 位操作内建
 
 #### IEOR/字符串操作
 
-- [ ] `test/fem_ieor.f`
-- [ ] `test/fem_str_operator.f`
+- [ ] ❌ CONVERT FAIL  `test/fem_ieor.f`
+- [ ] ❌ BUILD FAIL  `test/fem_str_operator.f`
 
 #### 位操作内建
 
 - [x] `test/btest.f`
-- [ ] `test/iand.f`
-- [ ] `test/ibclr.f`
-- [ ] `test/ibset.f`
-- [ ] `test/ieor.f`
-- [ ] `test/ior.f`
+- [ ] ❌ CONVERT FAIL  `test/iand.f`
+- [ ] ❌ BUILD FAIL  `test/ibclr.f`
+- [ ] ❌ BUILD FAIL  `test/ibset.f`
+- [x] `test/ieor.f`
+- [x] `test/ior.f`
 
 
 ### 10.5 类型转换内建
 
 #### 类型转换内建
 
-- [ ] `test/comp_to_real.f`
-- [ ] `test/conjg.f`
+- [ ] ❌ BUILD FAIL  `test/comp_to_real.f`
+- [ ] ❌ CONVERT FAIL  `test/conjg.f`
 - [ ] `test/dcmplx.f` (⏳ GFORTRAN)
 - [ ] `test/dimag.f` (⏳ GFORTRAN)
 - [ ] `test/dint.f` (⏳ GFORTRAN)
 - [ ] `test/dreal.f` (⏳ GFORTRAN)
-- [ ] `test/ifix.f`
-- [ ] `test/imag.f`
-- [ ] `test/toreal.f`
+- [x] `test/ifix.f`
+- [ ] ❌ CONVERT FAIL  `test/imag.f`
+- [ ] ❌ BUILD FAIL  `test/toreal.f`
 
 
 ### 10.6 杂项内建
 
 #### TRANSFER
 
-- [ ] `test/transfer1.f`
-- [ ] `test/transfer2.f`
-- [ ] `test/transfer3.f`
-- [ ] `test/transfer_with_literal.f`
+- [ ] ❌ BUILD FAIL  `test/transfer1.f`
+- [ ] ❌ BUILD FAIL  `test/transfer2.f`
+- [ ] ❌ BUILD FAIL  `test/transfer3.f`
+- [ ] ❌ BUILD FAIL  `test/transfer_with_literal.f`
 
 #### 杂项内建
 
-- [ ] `test/ceiling.f`
-- [ ] `test/erf.f`
-- [ ] `test/errno.f`
-- [ ] `test/floor.f`
-- [ ] `test/huge.f`
+- [x] `test/ceiling.f`
+- [ ] ❌ BUILD FAIL  `test/erf.f`
+- [ ] ❌ BUILD FAIL  `test/errno.f`
+- [x] `test/floor.f`
+- [ ] ❌ BUILD FAIL  `test/huge.f`
 
 #### 特殊内建
 
-- [ ] `test/msig.f`
+- [x] `test/msig.f`
 - [ ] `test/sbut11.f` (⏳ GFORTRAN)
-- [ ] `test/sf.f`
+- [ ] ❌ BUILD FAIL  `test/sf.f`
 
 #### 系统内建
 
-- [ ] `test/loc.f`
-- [ ] `test/random_number.f`
-- [ ] `test/sizeof.f`
-- [ ] `test/time.f`
+- [ ] ❌ BUILD FAIL  `test/loc.f`
+- [ ] ⚠ DIFF  `test/random_number.f`
+- [ ] ❌ BUILD FAIL  `test/sizeof.f`
+- [x] `test/time.f`
 - [ ] `test/wall_time.f` (⏳ GFORTRAN)
 
 
@@ -1444,15 +1406,15 @@
 #### Cray Pointer
 
 - [ ] `test/cray_f90_pointer_mix.f90`
-- [ ] `test/cray_pointer1.f`
-- [ ] `test/cray_pointer2.f`
-- [ ] `test/cray_pointer3.f`
-- [ ] `test/cray_pointer4.f`
-- [ ] `test/cray_pointer5.f`
-- [ ] `test/cray_pointer6.f`
-- [ ] `test/cray_pointer_basic.f`
-- [ ] `test/cray_pointer_common.f`
-- [ ] `test/cray_pointer_common_equivalence.f`
+- [ ] ❌ BUILD FAIL  `test/cray_pointer1.f`
+- [ ] ❌ BUILD FAIL  `test/cray_pointer2.f`
+- [ ] ❌ BUILD FAIL  `test/cray_pointer3.f`
+- [ ] ❌ BUILD FAIL  `test/cray_pointer4.f`
+- [ ] ❌ BUILD FAIL  `test/cray_pointer5.f`
+- [ ] ❌ BUILD FAIL  `test/cray_pointer6.f`
+- [ ] ❌ BUILD FAIL  `test/cray_pointer_basic.f`
+- [ ] ❌ BUILD FAIL  `test/cray_pointer_common.f`
+- [ ] ❌ BUILD FAIL  `test/cray_pointer_common_equivalence.f`
 - [ ] `test/cray_pointer_equivalence.f`
 
 #### Cray Pointer 传参
@@ -1477,15 +1439,15 @@
 
 #### F90 POINTER 操作
 
-- [ ] `test/f90_pointer_allocate.f`
-- [ ] `test/f90_pointer_associate.f`
-- [ ] `test/f90_pointer_deallocate.f`
-- [ ] `test/f90_pointer_nullify.f`
-- [ ] `test/f90_pointer_slice.f`
+- [ ] ❌ BUILD FAIL  `test/f90_pointer_allocate.f`
+- [ ] ❌ BUILD FAIL  `test/f90_pointer_associate.f`
+- [ ] ❌ BUILD FAIL  `test/f90_pointer_deallocate.f`
+- [ ] ❌ BUILD FAIL  `test/f90_pointer_nullify.f`
+- [ ] ❌ BUILD FAIL  `test/f90_pointer_slice.f`
 
 #### F90 POINTER/TARGET
 
-- [ ] `test/pointer_target.f90`
+- [ ] ❌ BUILD FAIL  `test/pointer_target.f90`
 
 
 ### 11.3 Hollerith / 十六进制 / BOZ
@@ -1497,12 +1459,12 @@
 #### Hollerith
 
 - [ ] `test/hollerith.f` (⏳ GFORTRAN)
-- [ ] `test/hollerith_data.f`
-- [ ] `test/hollerith_data2.f`
-- [ ] `test/hollerith_disruptor.f`
+- [ ] ⚠ DIFF  `test/hollerith_data.f`
+- [ ] ❌ BUILD FAIL  `test/hollerith_data2.f`
+- [ ] ❌ BUILD FAIL  `test/hollerith_disruptor.f`
 - [ ] `test/hollerith_literal.f` (⏳ GFORTRAN)
-- [ ] `test/hollerith_repeat.f`
-- [ ] `test/hollerith_space.f`
+- [ ] ❌ BUILD FAIL  `test/hollerith_repeat.f`
+- [ ] ⚠ DIFF  `test/hollerith_space.f`
 
 #### 十六进制
 
@@ -1513,7 +1475,7 @@
 
 #### 参数不匹配 其他
 
-- [ ] `test/mismatch_args.f`
+- [ ] ❌ BUILD FAIL  `test/mismatch_args.f`
 
 #### 参数数量不匹配
 
@@ -1522,27 +1484,27 @@
 #### 实参/形参不匹配
 
 - [ ] `test/arg_mismatch_external.f` (⏳ GFORTRAN)
-- [ ] `test/arg_mismatch_extra.f`
-- [ ] `test/arg_mismatch_fewer.f`
-- [ ] `test/arg_mismatch_kind.f`
-- [ ] `test/arg_mismatch_scalar_array.f`
-- [ ] `test/arg_mismatch_string.f`
-- [ ] `test/arg_mismatch_type.f`
+- [ ] ❌ BUILD FAIL  `test/arg_mismatch_extra.f`
+- [ ] ❌ BUILD FAIL  `test/arg_mismatch_fewer.f`
+- [ ] ⚠ DIFF  `test/arg_mismatch_kind.f`
+- [ ] ❌ BUILD FAIL  `test/arg_mismatch_scalar_array.f`
+- [ ] ❌ BUILD FAIL  `test/arg_mismatch_string.f`
+- [ ] ⚠ DIFF  `test/arg_mismatch_type.f`
 
 #### 缺少参数
 
-- [ ] `test/lack_para.f`
+- [ ] ❌ BUILD FAIL  `test/lack_para.f`
 
 
 ### 11.5 动态参数
 
 #### 动态参数
 
-- [ ] `test/dynamic_parameters_1.f`
-- [ ] `test/dynamic_parameters_2.f`
-- [ ] `test/dynamic_parameters_3.f`
-- [ ] `test/dynamic_parameters_4.f`
-- [ ] `test/dynamic_parameters_5.f`
+- [ ] ❌ BUILD FAIL  `test/dynamic_parameters_1.f`
+- [x] `test/dynamic_parameters_2.f`
+- [ ] ❌ CONVERT FAIL  `test/dynamic_parameters_3.f`
+- [ ] ❌ BUILD FAIL  `test/dynamic_parameters_4.f`
+- [ ] ❌ BUILD FAIL  `test/dynamic_parameters_5.f`
 
 
 ---
@@ -1553,45 +1515,45 @@
 
 #### F90 多模块
 
-- [ ] `test/f90_module1.f90`
-- [ ] `test/f90_module2.f90`
-- [ ] `test/f90_module3.f90`
-- [ ] `test/f90_module_for_each_entry.f90`
+- [ ] ❌ BUILD FAIL  `test/f90_module1.f90`
+- [ ] ❌ BUILD FAIL  `test/f90_module2.f90`
+- [ ] ❌ BUILD FAIL  `test/f90_module3.f90`
+- [ ] ❌ CONVERT FAIL  `test/f90_module_for_each_entry.f90`
 
 #### MODULE PRIVATE/PUBLIC
 
-- [ ] `test/module_access.f90`
+- [ ] ❌ BUILD FAIL  `test/module_access.f90`
 
 #### MODULE 基本
 
-- [ ] `test/module_simple.f90`
+- [ ] ❌ BUILD FAIL  `test/module_simple.f90`
 
 #### MODULE+CONTAINS
 
-- [ ] `test/module_contains.f90`
+- [ ] ❌ BUILD FAIL  `test/module_contains.f90`
 
 #### USE
 
-- [ ] `test/use_module.f`
+- [ ] ⚠ DIFF  `test/use_module.f`
 
 #### USE ONLY
 
-- [ ] `test/module_use_only.f90`
+- [ ] ❌ BUILD FAIL  `test/module_use_only.f90`
 
 #### USE 重命名
 
-- [ ] `test/module_use_rename.f90`
+- [ ] ❌ BUILD FAIL  `test/module_use_rename.f90`
 
 
 ### 12.2 派生类型
 
 #### F90 STRUCT
 
-- [ ] `test/f90_struct.f`
+- [ ] ❌ CONVERT FAIL  `test/f90_struct.f`
 
 #### SEQUENCE TYPE
 
-- [ ] `test/sequence_type.f90`
+- [ ] ❌ BUILD FAIL  `test/sequence_type.f90`
 
 #### STRUCTURE/RECORD
 
@@ -1603,112 +1565,112 @@
 
 #### 派生类型 嵌套
 
-- [ ] `test/derived_type_nested.f90`
+- [ ] ❌ CONVERT FAIL  `test/derived_type_nested.f90`
 
 #### 派生类型 默认初始化
 
-- [ ] `test/derived_type_default_init.f90`
+- [ ] ❌ BUILD FAIL  `test/derived_type_default_init.f90`
 
 
 ### 12.3 F90 声明增强
 
 #### F90 CHARACTER
 
-- [ ] `test/f90_character_dim_and_size.f90`
+- [ ] ⚠ DIFF  `test/f90_character_dim_and_size.f90`
 
 #### F90 初始化数据对象
 
-- [ ] `test/f90_initialized_data_objects.f90`
+- [ ] ❌ BUILD FAIL  `test/f90_initialized_data_objects.f90`
 
 #### F90 声明初始化
 
-- [ ] `test/f90_assign_at_declare.f`
+- [ ] ⚠ DIFF  `test/f90_assign_at_declare.f`
 
 #### F90 多属性声明
 
-- [ ] `test/f90_multi_attribute.f90`
-- [ ] `test/f90_multi_attribute2.f90`
+- [ ] ⚠ DIFF  `test/f90_multi_attribute.f90`
+- [ ] ⚠ DIFF  `test/f90_multi_attribute2.f90`
 
 #### F90 字符声明初始化
 
-- [ ] `test/f90_assign_char_at_decl.f90`
+- [ ] ⚠ DIFF  `test/f90_assign_char_at_decl.f90`
 
 #### F90 数组声明初始化
 
-- [ ] `test/f90_assign_array_at_decl.f90`
-- [ ] `test/f90_assign_character_array_at_decl.f90`
+- [ ] ⚠ DIFF  `test/f90_assign_array_at_decl.f90`
+- [ ] ❌ BUILD FAIL  `test/f90_assign_character_array_at_decl.f90`
 
 #### VOLATILE
 
-- [ ] `test/volatile.f90`
+- [ ] ❌ CONVERT FAIL  `test/volatile.f90`
 
 
 ### 12.4 F90 自由格式
 
 #### F90 .NE. token
 
-- [ ] `test/f90_ne_token.f`
+- [x] `test/f90_ne_token.f`
 
 #### F90 分号
 
-- [ ] `test/f90_semicolon.f90`
-- [ ] `test/semicolon.f90`
+- [x] `test/f90_semicolon.f90`
+- [x] `test/semicolon.f90`
 
 #### F90 分隔行
 
-- [ ] `test/f90_seperate_line.f90`
+- [x] `test/f90_seperate_line.f90`
 
 #### F90 多行字符串
 
-- [ ] `test/f90_multi_line_string.f90`
+- [x] `test/f90_multi_line_string.f90`
 
 #### F90 多行续行
 
-- [ ] `test/f90_multi_lines_sub_name.f90`
+- [ ] ⚠ DIFF  `test/f90_multi_lines_sub_name.f90`
 
 #### F90 注释
 
-- [ ] `test/f90_line_breaker_and_comment.f90`
+- [ ] ⚠ DIFF  `test/f90_line_breaker_and_comment.f90`
 
 #### F90 自由格式
 
-- [ ] `test/f90_no_head_space.f90`
+- [ ] ❌ BUILD FAIL  `test/f90_no_head_space.f90`
 
 
 ### 12.5 F90 I/O 增强
 
 #### F90 OPEN
 
-- [ ] `test/f90_open_pad.f90`
+- [ ] ⚠ DIFF  `test/f90_open_pad.f90`
 
 
 ### 12.6 F90 过程增强
 
 #### CONTAINS
 
-- [ ] `test/contains_conflict_name.f`
+- [ ] ❌ BUILD FAIL  `test/contains_conflict_name.f`
 - [ ] `test/contains_func_in_func.f` (⏳ GFORTRAN)
-- [ ] `test/contains_func_in_if.f`
-- [ ] `test/contains_func_in_sub.f`
-- [ ] `test/contains_func_in_sub2.f`
+- [ ] ❌ BUILD FAIL  `test/contains_func_in_if.f`
+- [ ] ❌ BUILD FAIL  `test/contains_func_in_sub.f`
+- [ ] ❌ BUILD FAIL  `test/contains_func_in_sub2.f`
 - [ ] `test/contains_sub_in_func.f` (⏳ GFORTRAN)
-- [ ] `test/contains_sub_in_if.f`
-- [ ] `test/contains_sub_in_if2.f`
-- [ ] `test/contains_sub_in_if_loc.f`
-- [ ] `test/contains_sub_in_sub.f`
-- [ ] `test/contains_sub_in_sub2.f`
+- [ ] ⚠ DIFF  `test/contains_sub_in_if.f`
+- [ ] ❌ BUILD FAIL  `test/contains_sub_in_if2.f`
+- [ ] ❌ BUILD FAIL  `test/contains_sub_in_if_loc.f`
+- [ ] ❌ BUILD FAIL  `test/contains_sub_in_sub.f`
+- [ ] ❌ BUILD FAIL  `test/contains_sub_in_sub2.f`
 
 #### ELEMENTAL
 
-- [ ] `test/elemental_function.f90`
+- [ ] ❌ BUILD FAIL  `test/elemental_function.f90`
 
 #### F90 函数含CONTAINS
 
-- [ ] `test/f90_func_contains_func.f90`
+- [ ] ❌ BUILD FAIL  `test/f90_func_contains_func.f90`
 
 #### GENERIC
 
-- [ ] `test/generic_interface.f90`
+- [ ] ⚠ DIFF  `test/generic_interface.f90`
 
 #### INTENT
 
@@ -1716,31 +1678,31 @@
 
 #### INTERFACE
 
-- [ ] `test/interface.f`
+- [ ] ❌ BUILD FAIL  `test/interface.f`
 
 #### INTERFACE块
 
-- [ ] `test/interface_block.f90`
+- [ ] ❌ BUILD FAIL  `test/interface_block.f90`
 
 #### OPERATOR重载
 
-- [ ] `test/operator_overload.f90`
+- [ ] ❌ CONVERT FAIL  `test/operator_overload.f90`
 
 #### OPTIONAL
 
-- [ ] `test/optional_arg.f90`
+- [ ] ❌ BUILD FAIL  `test/optional_arg.f90`
 
 #### PURE
 
-- [ ] `test/pure_function.f90`
+- [ ] ❌ BUILD FAIL  `test/pure_function.f90`
 
 #### 内部过程
 
-- [ ] `test/internal_procedure.f90`
+- [ ] ❌ BUILD FAIL  `test/internal_procedure.f90`
 
 #### 重载
 
-- [ ] `test/overload.f`
+- [ ] ❌ BUILD FAIL  `test/overload.f`
 
 
 ---
@@ -1751,15 +1713,15 @@
 
 #### CALL AMIN1
 
-- [ ] `test/call_amin1_para.f`
+- [x] `test/call_amin1_para.f`
 
 #### CALL Fortran或
 
-- [ ] `test/call_fortran_or_para.f`
+- [ ] ❌ CONVERT FAIL  `test/call_fortran_or_para.f`
 
 #### CALL MATMUL
 
-- [ ] `test/call_matmul_para.f`
+- [ ] ❌ BUILD FAIL  `test/call_matmul_para.f`
 
 #### CALL MOD
 
@@ -1771,7 +1733,7 @@
 
 #### CALL 循环
 
-- [ ] `test/call_wloop_para.f`
+- [ ] ❌ BUILD FAIL  `test/call_wloop_para.f`
 
 #### CALL 无返回值函数
 
@@ -1779,7 +1741,7 @@
 
 #### CALL 网格
 
-- [ ] `test/call_grids3_para.f`
+- [ ] ❌ CONVERT FAIL  `test/call_grids3_para.f`
 
 #### INCLUDE
 
@@ -1787,78 +1749,78 @@
 
 #### INCLUDE 测试
 
-- [ ] `test/include_test.f`
+- [ ] ⚠ DIFF  `test/include_test.f`
 
 #### Tab综合征
 
-- [ ] `test/tab_syndrome.f`
+- [ ] ⚠ DIFF  `test/tab_syndrome.f`
 
 #### 传参 字符
 
-- [ ] `test/pass_character.f`
+- [ ] ⚠ DIFF  `test/pass_character.f`
 
 #### 传参 整型→字符
 
-- [ ] `test/pass_int_for_char.f`
+- [x] `test/pass_int_for_char.f`
 
 #### 依赖环
 
-- [ ] `test/dependency_cycle.f`
+- [ ] ❌ BUILD FAIL  `test/dependency_cycle.f`
 
 #### 分号
 
-- [ ] `test/semicolon_example.f`
+- [ ] ❌ BUILD FAIL  `test/semicolon_example.f`
 
 #### 分隔行
 
-- [ ] `test/seperate_line.f`
+- [ ] ⚠ DIFF  `test/seperate_line.f`
 
 #### 初始化示例
 
-- [ ] `test/init_example.f`
+- [ ] ⚠ DIFF  `test/init_example.f`
 
 #### 合并声明
 
-- [ ] `test/combine_decl_1.f`
+- [ ] ⚠ DIFF  `test/combine_decl_1.f`
 
 #### 向量差
 
-- [ ] `test/vector_difference.f`
+- [ ] ❌ CONVERT FAIL  `test/vector_difference.f`
 
 #### 声明位置
 
-- [ ] `test/decl_before_if.f`
+- [ ] ❌ BUILD FAIL  `test/decl_before_if.f`
 
 #### 常量分析
 
-- [ ] `test/const_analysis_1.f`
-- [ ] `test/const_analysis_2.f`
+- [x] `test/const_analysis_1.f`
+- [x] `test/const_analysis_2.f`
 
 #### 整型初始化
 
-- [ ] `test/int_initialized_of_long.f`
+- [ ] ⚠ DIFF  `test/int_initialized_of_long.f`
 
 #### 文件输入
 
-- [ ] `test/getfilein.f`
+- [ ] ⚠ DIFF  `test/getfilein.f`
 
 #### 未用参数
 
-- [ ] `test/unused_arg_implicit_none.f`
-- [ ] `test/unused_args.f`
+- [x] `test/unused_arg_implicit_none.f`
+- [x] `test/unused_args.f`
 
 #### 标识符
 
-- [ ] `test/identifier_lack.f`
-- [ ] `test/identifier_prefix.f`
+- [ ] ❌ BUILD FAIL  `test/identifier_lack.f`
+- [ ] ❌ CONVERT FAIL  `test/identifier_prefix.f`
 
 #### 注释
 
-- [ ] `test/comments.f`
+- [ ] ❌ BUILD FAIL  `test/comments.f`
 
 #### 混淆变量名
 
-- [ ] `test/confusing_var_names.f`
+- [x] `test/confusing_var_names.f`
 
 #### 语句函数
 
@@ -1866,26 +1828,26 @@
 
 #### 转换配方
 
-- [ ] `test/conv_recipe.f`
+- [ ] ❌ BUILD FAIL  `test/conv_recipe.f`
 
 #### 长行
 
-- [ ] `test/long_lines.f`
+- [ ] ❌ BUILD FAIL  `test/long_lines.f`
 
 
 ### 13.2 未分类
 
 #### 未分类
 
-- [ ] `test/RealFem.f`
-- [ ] `test/SizeAndSize.f`
-- [ ] `test/dmaxANDdmint.f`
-- [ ] `test/double2compexdouble.f`
-- [ ] `test/fem_str_operator1.f`
-- [ ] `test/invalidOctalDigit.f`
-- [ ] `test/param_with_bracket.f`
-- [ ] `test/passing_const_var.f`
-- [ ] `test/passing_strings.f`
+- [x] `test/RealFem.f`
+- [ ] ❌ BUILD FAIL  `test/SizeAndSize.f`
+- [ ] ❌ BUILD FAIL  `test/dmaxANDdmint.f`
+- [ ] ❌ CONVERT FAIL  `test/double2compexdouble.f`
+- [ ] ❌ BUILD FAIL  `test/fem_str_operator1.f`
+- [x] `test/invalidOctalDigit.f`
+- [ ] ❌ BUILD FAIL  `test/param_with_bracket.f`
+- [ ] ⚠ DIFF  `test/passing_const_var.f`
+- [ ] ❌ BUILD FAIL  `test/passing_strings.f`
 - [ ] `test/sizeRev.f` (⏳ GFORTRAN)
 - [ ] `test/strings_size_dim.f` (⏳ GFORTRAN)
 - [ ] `test/strings_size_dim_data.f` (⏳ GFORTRAN)

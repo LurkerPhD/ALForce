@@ -88,9 +88,11 @@ class CppGenerator:
                     params = unit.get("params", [])
                     alt_returns = unit.get("alternate_returns", 0)
                     param_strs = []
+                    alt_count = 0
                     for p in params:
                         if p.get("type") == "alt_return":
-                            param_strs.append("int* _ret_label")
+                            alt_count += 1
+                            param_strs.append(f"int* _ret_label_{alt_count}")
                         else:
                             param_strs.append("void* _p_" + p.get("name", "x"))
                     fwd_params = ", ".join(param_strs)
@@ -743,9 +745,11 @@ class CppGenerator:
         param_strs = []
         cast_lines = []
 
+        alt_count = 0
         for p in params:
             if p.get("type") == "alt_return":
-                param_strs.append("int* _ret_label")
+                alt_count += 1
+                param_strs.append(f"int* _ret_label_{alt_count}")
             else:
                 pname = p.get("name", "x")
                 param_names.add(pname.lower())
@@ -1193,7 +1197,7 @@ class CppGenerator:
     def _emit_return(self, stmt: dict):
         alt = stmt.get("alternate_index", 0)
         if alt > 0 and self.current_function:
-            self._emit(f"*_ret_label = {alt};")
+            self._emit(f"*_ret_label_{alt} = {alt};")
         self._emit("return;")
 
     def _emit_stop(self, stmt: dict):
@@ -1708,10 +1712,20 @@ class CppGenerator:
                 else:
                     init_str = " = " + str(inline_init)
             elif init_vals:
-                # Fortran DATA: one-time initialization → static f2c::data_var<T>
-                is_static = True
-                data_wrapper = "f2c::data_var"
-                init_str = " = " + ", ".join(str(v) for v in init_vals[:1])
+                # Fortran DATA: one-time initialization
+                # For CHARACTER types, pass DATA value directly to fstring<N>
+                if var_type == "CHARACTER":
+                    is_static = True
+                    # Check if the init value is a string literal
+                    first_val = str(init_vals[0]) if init_vals else ""
+                    if first_val.startswith('"'):
+                        init_str = " = " + first_val
+                    else:
+                        init_str = " = " + ", ".join(str(v) for v in init_vals[:1])
+                else:
+                    is_static = True
+                    data_wrapper = "f2c::data_var"
+                    init_str = " = " + ", ".join(str(v) for v in init_vals[:1])
             elif var_type == "COMMON":
                 is_static = True
                 init_str = " = {0}"
@@ -1725,9 +1739,27 @@ class CppGenerator:
             else:
                 type_str = f"{static_kw}{c_type}"
             self._emitted_vars.add(vname)
-            if var_type == "CHARACTER" and vi_char_len > 0:
-                if vi_char_len == 1:
-                    self._emit(f"{type_str} {vname}{init_str};")
+            # Handle negative or zero char_len (parser couldn't determine length)
+            # Use init value length as fallback, or default to 1
+            if vi_char_len <= 0:
+                # Try to determine length from init value
+                inferred_len = 1
+                if init_str and init_str.startswith(" = \""):
+                    # Count characters in the string literal (between quotes)
+                    inner = init_str[4:-1]  # strip ' = "' and trailing '"'
+                    inferred_len = len(inner)
+                effective_char_len = max(inferred_len, 1)
+            else:
+                effective_char_len = vi_char_len
+
+            if var_type == "CHARACTER":
+                # Always use fstring<N> for CHARACTER variables with string init
+                if init_str and init_str.startswith(" = \""):
+                    # Determine string length from init value
+                    inner = init_str[4:-1]
+                    slen = len(inner)
+                    actual_len = max(effective_char_len, slen)
+                    self._emit(f"static f2c::fstring<{actual_len}> {vname}{init_str};")
                 elif dims:
                     dim_strs = []
                     for d in dims:
@@ -1743,12 +1775,12 @@ class CppGenerator:
                                     dim_strs.append("1")
                     if dim_strs:
                         brackets = "".join(f"[{s}]" for s in dim_strs)
-                        self._emit(f"f2c::fstring<{vi_char_len}> {vname}{brackets} = {{}};")
+                        self._emit(f"f2c::fstring<{effective_char_len}> {vname}{brackets} = {{}};")
                     else:
-                        self._emit(f"f2c::fstring<{vi_char_len}> {vname}[1] = {{}};")
+                        self._emit(f"f2c::fstring<{effective_char_len}> {vname}[1] = {{}};")
                     self._declared_dims[vname.lower()] = dims
                 else:
-                    self._emit(f"f2c::fstring<{vi_char_len}> {vname}{init_str};")
+                    self._emit(f"f2c::fstring<{effective_char_len}> {vname}{init_str};")
             elif dims:
 
                 dim_strs = []
@@ -2035,9 +2067,11 @@ class CppGenerator:
                 params = unit.get("params", []) if unit else []
                 ret_type = unit.get("return_type", "") if unit else ""
                 param_strs = []
+                alt_count_hdr = 0
                 for p in params:
                     if p.get("type") == "alt_return":
-                        param_strs.append("int* _ret_label")
+                        alt_count_hdr += 1
+                        param_strs.append(f"int* _ret_label_{alt_count_hdr}")
                     else:
                         param_strs.append("void* _p_" + p.get("name", "x"))
                 pstr = ", ".join(param_strs) if param_strs else ""

@@ -5,17 +5,6 @@
 
 **状态标记**: ⊘ EXCLUDED（黑名单排除） | ⏳ BLOCKED（gfortran黑名单，待ifort验证） | `[ ]` 未通过 | `[x]` 已PASS
 
-**当前统计**: PASS=167 | DIFF=146 | FAIL=3 | C++ BUILD=316/517 | BUILD FAIL=200 | CONVERT FAIL=45
-
----
-
-# 最近修复记录（第5轮）
-- PARAMETER变量加入`_emitted_vars`防止重复声明
-- `_pending_merge_decls`合并声明加入`_emitted_vars`
-- 隐式变量声明时检查`_emitted_vars`跳过已发射变量
-- 子程序参数名统一小写(避免N/n不匹配)
-- 函数体添加隐式变量声明(`_emit_function`)
-- 修复: `call_subroutine_stmt_2` redeclaration, `subroutine_3/8` → DIFF
 
 ---
 

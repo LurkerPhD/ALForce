@@ -118,6 +118,7 @@ class CppGenerator:
             # First, collect all call sites to determine actual param counts
             call_arg_counts: dict[str, int] = {}
             self._call_arg_counts = call_arg_counts  # store for later use in _emit_subroutine
+            self._subroutine_params: dict[str, list] = {}  # for _emit_call arg ordering
             for unit in units:
                 self._count_call_args(unit.get("body", []), call_arg_counts)
             for unit in units:
@@ -125,6 +126,7 @@ class CppGenerator:
                 uname = unit.get("name", "")
                 if utype == "Subroutine":
                     params = unit.get("params", [])
+                    self._subroutine_params[uname.lower()] = params
                     alt_returns = unit.get("alternate_returns", 0)
                     # Use actual call arg count if larger than declared params
                     actual_param_count = len(params)
@@ -1298,10 +1300,54 @@ class CppGenerator:
                 arg_strs.append(f"&{tmp_name}")
             else:
                 arg_strs.append(self._expr_str(a))
-        # Emit temp declarations before the call
+        # Handle alternate return labels (*label syntax)
+        # Interleave regular args with alt returns based on subroutine param order
+        alt_returns = stmt.get("alternate_return_labels", [])
+        alt_vars = {}
+        alt_labels = []
+        for i, lbl in enumerate(alt_returns):
+            alt_var = f"_alt_ret_{self._tmp_counter}_{i}"
+            self._tmp_counter += 1
+            pre_lines.append(f"int {alt_var} = 0;")
+            alt_vars[i] = alt_var
+            alt_labels.append((alt_var, lbl))
+
+        # Build final arg list in proper order using subroutine params
+        callee_params = getattr(self, '_subroutine_params', {}).get(name.lower(), [])
+        if callee_params:
+            all_arg_strs = []
+            alt_idx = 0
+            arg_idx = 0
+            for p in callee_params:
+                if p.get("type") == "alt_return":
+                    if alt_idx < len(alt_returns):
+                        all_arg_strs.append(f"&{alt_vars[alt_idx]}")
+                        alt_idx += 1
+                else:
+                    if arg_idx < len(arg_strs):
+                        all_arg_strs.append(arg_strs[arg_idx])
+                        arg_idx += 1
+            # Append any remaining args (shouldn't happen, but safety)
+            all_arg_strs.extend(arg_strs[arg_idx:])
+            while alt_idx < len(alt_returns):
+                all_arg_strs.append(f"&{alt_vars[alt_idx]}")
+                alt_idx += 1
+        else:
+            # Fallback: regular args first, then alt returns
+            all_arg_strs = arg_strs + [f"&{v}" for v in alt_vars.values()]
+
+        # Wrap in block scope to avoid goto-jumps-over-init errors
+        if pre_lines or alt_labels:
+            self._emit("{")
+            self.indent_level += 1
         for line in pre_lines:
             self._emit(line)
-        self._emit(f"{sym_name}({', '.join(arg_strs)});")
+        self._emit(f"{sym_name}({', '.join(all_arg_strs)});")
+        for alt_var, lbl in alt_labels:
+            self._emit(f"if ({alt_var}) goto label_{lbl};")
+        if pre_lines or alt_labels:
+            self.indent_level -= 1
+            self._emit("}")
 
     def _emit_if(self, stmt: dict):
         cond = self._expr_str(stmt.get("condition", {}))

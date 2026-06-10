@@ -1082,13 +1082,40 @@ class CppGenerator:
         self._emit(result_decl)
 
         body = func.get("body", [])
+        # Explicit declarations
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                 self._emit_declaration(stmt, skip_names=param_names)
 
+        # Collect implicit (undeclared) variable names from body
+        implicit = set()
         for stmt in body:
-            if isinstance(stmt, dict) and stmt.get("__type__") != "Declaration":
-                self._emit_statement(stmt)
+            if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
+                self._collect_stmt_names(stmt, implicit, param_names)
+        first_use_locs = self._collect_first_uses(body, param_names)
+
+        # Emit body with inline implicit declarations
+        stmt_index = 0
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") in ("Declaration", "DataStmt", "Format"):
+                continue
+            for vname in sorted(implicit):
+                if vname in first_use_locs:
+                    needs_init, idx = first_use_locs[vname]
+                    if idx == stmt_index:
+                        vlow = vname.lower()
+                        if vlow in self._emitted_vars:
+                            del first_use_locs[vname]
+                            continue
+                        ctype = self._get_implicit_type(func, vname)
+                        if not needs_init:
+                            # Handled by _pending_merge_decls
+                            pass
+                        else:
+                            self._emit(f"{ctype} {vlow} = {{0}};")
+                        del first_use_locs[vname]
+            self._emit_statement(stmt)
+            stmt_index += 1
 
         if is_char_return:
             self._emit(f"    _ret = _result_val;  // copy result back through void*")

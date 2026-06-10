@@ -64,15 +64,6 @@ def main():
             f.write(content)
         outputs.append({"file": fpath, "size": len(content)})
 
-    # Copy runtime headers so generated .cpp can #include "runtime/common.h"
-    runtime_src = os.path.join(os.path.dirname(__file__), "..", "runtime")
-    runtime_dst = os.path.join(args.output_dir, "runtime")
-    if os.path.isdir(runtime_src):
-        import shutil
-        if os.path.isdir(runtime_dst):
-            shutil.rmtree(runtime_dst)
-        shutil.copytree(runtime_src, runtime_dst)
-
     generate_result = {
         "step": "generate",
         "outputs": outputs,

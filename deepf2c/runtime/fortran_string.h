@@ -106,8 +106,8 @@ public:
     template<size_t M>
     fstring<N + M> operator+(const fstring<M>& other) const {
         fstring<N + M> result;
-        std::memcpy(result.data_, data_, N);
-        std::memcpy(result.data_ + N, other.data_, M);
+        std::memcpy(result.data(), this->data(), N);
+        std::memcpy(result.data() + N, other.data(), M);
         return result;
     }
 
@@ -127,6 +127,15 @@ public:
         std::memset(data_, ' ', N);
         size_t copy = s.size() < N ? s.size() : N;
         std::memcpy(data_, s.data(), copy);
+        return *this;
+    }
+
+    // Assign from different-sized fstring (Fortran semantics: truncate/pad)
+    template<size_t M>
+    fstring& operator=(const fstring<M>& other) {
+        std::memset(data_, ' ', N);
+        size_t copy = M < N ? M : N;
+        std::memcpy(data_, other.data(), copy);
         return *this;
     }
 

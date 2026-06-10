@@ -392,6 +392,15 @@ class CppGenerator:
         def _resolve_dim(d):
             """Resolve a dimension entry to an integer value string."""
             if isinstance(d, list) and len(d) > 0:
+                if len(d) == 2 and d[1] != ":":
+                    # lower:upper → size = upper - lower + 1
+                    lo = d[0]
+                    hi = d[1]
+                    if isinstance(lo, str) and lo.lower() in param_map:
+                        lo = int(param_map[lo.lower()])
+                    if isinstance(hi, str) and hi.lower() in param_map:
+                        hi = int(param_map[hi.lower()])
+                    return str(int(hi) - int(lo) + 1)
                 val = d[0]
                 if isinstance(val, str) and val.lower() in param_map:
                     return param_map[val.lower()]
@@ -1367,7 +1376,11 @@ class CppGenerator:
                             sym = FORTRAN_INTRINSIC_TO_C[fn.upper()]
                             args = i.get("args", [])
                             arg_strs = [self._expr_str(a) for a in args]
-                            parts.append(f"{sym}({', '.join(arg_strs)})")
+                            # Handle multi-arg min/max: wrap in {} for initializer_list
+                            if sym in ("std::min", "std::max") and len(arg_strs) > 2:
+                                parts.append(f"{sym}({{{', '.join(arg_strs)}}})")
+                            else:
+                                parts.append(f"{sym}({', '.join(arg_strs)})")
                         elif fn.upper() in self._known_subroutines:
                             # User-defined subroutine ABI call
                             sym = self._mangle_name(fn)
@@ -1719,11 +1732,15 @@ class CppGenerator:
                     dim_strs = []
                     for d in dims:
                         if isinstance(d, list) and len(d) > 0:
-                            val = d[0]
-                            if isinstance(val, int):
-                                dim_strs.append(str(val))
+                            if len(d) >= 2 and d[1] != ":":
+                                sz = int(d[1]) - int(d[0]) + 1
+                                dim_strs.append(str(sz))
                             else:
-                                dim_strs.append("1")
+                                val = d[0]
+                                if isinstance(val, int):
+                                    dim_strs.append(str(val))
+                                else:
+                                    dim_strs.append("1")
                     if dim_strs:
                         brackets = "".join(f"[{s}]" for s in dim_strs)
                         self._emit(f"f2c::fstring<{vi_char_len}> {vname}{brackets} = {{}};")
@@ -1737,15 +1754,19 @@ class CppGenerator:
                 dim_strs = []
                 for d in dims:
                     if isinstance(d, list) and len(d) > 0:
-                        val = d[0]
-                        if isinstance(val, int):
-                            dim_strs.append(str(val))
-                        elif val == "*":
-                            dim_strs.append("1")
-                        elif val == ":":
-                            dim_strs.append("1")
+                        if len(d) >= 2 and d[1] != ":":
+                            sz = int(d[1]) - int(d[0]) + 1
+                            dim_strs.append(str(sz))
                         else:
-                            dim_strs.append(str(val))
+                            val = d[0]
+                            if isinstance(val, int):
+                                dim_strs.append(str(val))
+                            elif val == "*":
+                                dim_strs.append("1")
+                            elif val == ":":
+                                dim_strs.append("1")
+                            else:
+                                dim_strs.append(str(val))
                 if dim_strs:
                     brackets = "".join(f"[{s}]" for s in dim_strs)
                     self._emit(f"{type_str} {vname}{brackets}{init_str};")
@@ -1823,7 +1844,14 @@ class CppGenerator:
                 # Fortran CHARACTER literals are always strings in C++
                 raw = str(val)
                 if raw.startswith("'") and raw.endswith("'"):
-                    return f'"{raw[1:-1]}"'
+                    inner = raw[1:-1]
+                    # Escape backslashes first so they survive the next steps
+                    inner = inner.replace("\\", "\\\\")
+                    # Unescape Fortran doubled single-quotes → one single quote
+                    inner = inner.replace("''", "'")
+                    # Escape double quotes for C++ string
+                    inner = inner.replace('"', '\\"')
+                    return f'"{inner}"'
                 return raw
             elif lit_type == "LOGICAL":
                 return "f2c_logical(-1)" if val else "f2c_logical(0)"
@@ -1885,6 +1913,9 @@ class CppGenerator:
             c_op = op_map.get(op.upper(), op)
             if op == "**":
                 return f"std::pow({left}, {right})"
+            if op == "//":
+                # Fortran string concatenation → use fstring::operator+
+                return f"({left} + {right})"
             return f"({left} {c_op} {right})"
         elif ntype == "UnaryOp":
             operand = self._expr_str(node.get("operand"))
@@ -2160,14 +2191,18 @@ struct f2c_complex  { f2c_real r, i; };
 struct f2c_dcomplex { f2c_double r, i; };
 
 // ── Intrinsic function wrappers ──
-inline f2c_real f2c_sign_real(f2c_real a, f2c_real b)   { return b >= 0 ? fabsf(a) : -fabsf(a); }
-inline f2c_double f2c_sign_double(f2c_double a, f2c_double b) { return b >= 0 ? fabs(a) : -fabs(a); }
-inline f2c_integer f2c_sign_int(f2c_integer a, f2c_integer b) { return b >= 0 ? abs(a) : -abs(a); }
-inline f2c_real f2c_dim_real(f2c_real a, f2c_real b)       { return a > b ? a - b : 0.0f; }
-inline f2c_double f2c_dim_double(f2c_double a, f2c_double b) { return a > b ? a - b : 0.0; }
-inline f2c_integer f2c_dim_int(f2c_integer a, f2c_integer b) { return a > b ? a - b : 0; }
-inline f2c_integer f2c_mod_int(f2c_integer a, f2c_integer b) { return a % b; }
-inline f2c_integer f2c_nint(f2c_real a) { return (f2c_integer)(a >= 0 ? a + 0.5f : a - 0.5f); }
+namespace f2c {
+
+inline f2c_real sign_real(f2c_real a, f2c_real b)   { return b >= 0 ? fabsf(a) : -fabsf(a); }
+inline f2c_double sign_double(f2c_double a, f2c_double b) { return b >= 0 ? fabs(a) : -fabs(a); }
+inline f2c_integer sign_int(f2c_integer a, f2c_integer b) { return b >= 0 ? abs(a) : -abs(a); }
+inline f2c_real dim_real(f2c_real a, f2c_real b)       { return a > b ? a - b : 0.0f; }
+inline f2c_double dim_double(f2c_double a, f2c_double b) { return a > b ? a - b : 0.0; }
+inline f2c_integer dim_int(f2c_integer a, f2c_integer b) { return a > b ? a - b : 0; }
+inline f2c_integer mod_int(f2c_integer a, f2c_integer b) { return a % b; }
+inline f2c_integer nint(f2c_real a) { return (f2c_integer)(a >= 0 ? a + 0.5f : a - 0.5f); }
+
+} // namespace f2c
 """
 
     def _generate_column_major_h(self) -> str:

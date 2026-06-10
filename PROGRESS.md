@@ -28,6 +28,11 @@
 | or | ✅ PASS | 位运算内建函数 OR → `f2c::f2c_or` |
 | not | ✅ PASS | 位运算内建函数 NOT → `f2c::f2c_not` |
 | xor | ✅ PASS | IO列表内建函数inline调用修复 |
+| adjustl | ✅ PASS | 添加 ADJUSTL/ADJUSTR 到内建函数映射表 |
+| ceiling | ✅ PASS | 添加 f2c_ceiling/f2c_floor 运行时包装函数 |
+| floor | ✅ PASS | 同上 |
+| dim | ✅ PASS | 修复 DIM 映射 f2c_dim_float→f2c_dim_real |
+| dmax1 | ✅ PASS | 修复 PRINT IO 列表中多参 std::max/min initializer_list |
 
 | 类别 | 数量 |
 |------|------|
@@ -37,148 +42,6 @@
 | **CONVERT FAIL** (转换失败) | **137** |
 | **黑名单 (gfortran)** | **82** |
 | **总计** | ~726 (含多文件) |
-
-### PASS (127个)
-```
-RealFem, add_dp_integer, add_real_integer, add_reals, assign_to_array_elements,
-and, backspace, btest, call_amin1_para, call_mod, character_1_f90,
-comment_out_of_function, common_0, common_1, common_2, common_3, common_4, common_5,
-common_multifile_a, commons_in_single_line, confusing_var_names, const_analysis_1,
-cycle_exit, data_01, data_02, data_03, data_04, data_05, data_07, data_11, data_14,
-data_21, data_type_star, dcos, dfloat, do_empty, do_enddo, do_infinite,
-do_variable_passed, dostep, double_literal, dsin_example, entry_and_format_label,
-equivalence_mixed, equivalence_with_common, f90_multi_line_string, f90_ne_token,
-f90_semicolon, f90_seperate_line, flush, flush_intrinsic, format_nested,
-format_quote_syndrome, format_stmt_1, format_str_blank_str, format_used_twice,
-func_in_if_cond, goto_back, goto_computed, goto_last_do, idim, if_else_endif,
-if_elseif_else_endif, if_endif, if_name_test, if_write, ifix, implicit_integer_a,
-implicit_ranges, implied_program, implied_trailing_program, integer,
-integer_star_2_array, intrinsic_with_data_type, intrinsics_dlog10, invalidOctalDigit,
-label_format, logical_a_or_b, logical_star_4, main_cmn_indirect, max0, max_op,
-maxval, min0, mod_integers, msig, non_advancing_io, open_blank, open_write_read,
-open_write_read_2, pass_int_for_char, power_2, read_end, read_end_err,
-real_array_sum, rewind, save_0, save_1, save_3, scopes_1, scopes_2, semicolon,
-std_max, stop_bare, stop_integer, stop_string, string_common_dims, subroutine_1,
-subroutine_2, subroutine_write_iunit, time, type, unused_arg_implicit_none,
-unused_args, write_1, write_advance, write_err, write_format_with_colon,
-write_implied_do_1, write_implied_do_2, write_implied_do_3, write_implied_do_4,
-write_implied_do_5, write_internal_file, write_internal_file_3, write_pow,
-write_real, write_star
-```
-
-### DIFF (121个 - 输出不一致)
-```
-alter_return_in_entry, arg_mismatch_kind, arg_mismatch_type, arr_float_2,
-assign_goto, assign_stmt_1, assign_stmt_2, character_assign_star2, combine_decl_1,
-common_equivalence_1~5, common_equivalence_simple_1/2/4/5,
-common_multifile_layouts, common_name_clash, common_name_clash_2,
-common_symbol_names, common_variants, const_analysis_2, const_expressions_2,
-contains_sub_in_if, data_06, data_12, data_13, data_15, data_20, data_22~26,
-data_28, data_29, data_byte, data_trans, decl_and_data, do_ix_num, dp_example,
-dynamic_parameters_2, entry_have_goto, entry_sub_1, entry_sub_2,
-equivalence_01~05/07~12, external_arg_layers, external_arg_pass_call,
-external_arg_subroutine, f90_assign_array_at_decl, f90_assign_at_declare,
-f90_assign_char_at_decl, f90_character_dim_and_size, f90_line_breaker_and_comment,
-f90_multi_attribute, f90_multi_attribute2, f90_multi_lines_sub_name, flush_external,
-format, formats, generic_interface, getfilein, goto_assigned_1, hollerith_data,
-hollerith_space, if_arithmetic, if_cond_if_arithmetic, if_spaghetti,
-implied_external_arg_sub, implied_external_arg_sub_2, include_test, init_example,
-inquire_extended, inquire_opened, int_initialized_of_long, int_literal_eq_int_literal,
-integer_str, logical_eqv_neqv, logical_ops, multi_common, open_chain, open_delim,
-open_position_action, open_status, parameter_0x, parameter_for_arg_and_cmn_dim,
-parameter_has_function, parameter_n, pass_character, passing_const_var, power,
-random_number, read_fmt_past_end_of_line, read_iostat_from_file, read_rec_iostat,
-save_2, seperate_line, slice2, subroutine_9, tab_syndrome, unformatted_experiments,
-write_cref, write_internal_file_4, write_iostat, write_name,
-write_read_end_err_implied_do, write_read_unformatted, write_star_real_star_4,
-write_star_real_star_8
-```
-
-### BUILD FAIL (259个 - C++编译失败)
-```
-2int, SizeAndSize, add_strings, adjustl, adjustr, allocatable,
-alternate_return_3labels/mixed/save, arg_mismatch_extra/fewer/scalar_array/string,
-array_assign, array_declaration_1/2/3, array_example, array_in_abs, array_operations,
-array_origin, atand, blockdata_named/unnamed, call_matmul_para,
-call_subroutine_stmt_2/3/4, call_wloop_para, case_as_var, ceiling, cexp,
-character_1_array_passing, character_array_in_common, character_assign,
-character_function, character_function_2, comments, common_blockdata_multifile,
-common_equivalence_simple_6, common_name_clash_3, common_save_members, commonymous,
-comp_to_real, compex2realdouble, compexOP, complex, complex1/2/3, complex_func,
-const_expressions, contains_conflict_name, contains_func_in_if,
-contains_func_in_sub/sub2, contains_sub_in_if2, contains_sub_in_if_loc,
-contains_sub_in_sub/sub2, conv_recipe, cosd, cray_pointer1~6, cray_pointer_basic,
-cray_pointer_common, cray_pointer_common_equivalence, data_16/17/19/30/31/32,
-data_double_from_double_and_float, data_string, decl_before_if, dependency_cycle,
-derived_type_default_init, dim, dim_with_parameter, dimensions, direct_io1/2, dmax1,
-dmaxANDdmint, do_label, dot_product, dtanh, dynamic_parameters_1/4/5,
-elemental_function, entry_and_stmt, entry_data_hollerith_bug, entry_fun_2, entry_sub_3,
-equivalence, equivalence_data, equivalence_repeated, erf, errno, exp,
-external_arg_function, external_arg_non_const, external_arg_simple, f90_array,
-f90_assign_character_array_at_decl, f90_func_contains_func,
-f90_initialized_data_objects, f90_module1/2/3, f90_no_head_space, f90_open_pad,
-f90_pointer_allocate/associate/deallocate/nullify/slice, fem_str_operator,
-fem_str_operator1, floor, format_escape, function_calls_with_its_name_as_arg,
-function_data_type_in_body, function_two_returns_1/2, function_write, goto_assigned_2,
-goto_forms, goto_spaghetti, goto_target_before_else, hollerith_data2,
-hollerith_disruptor, hollerith_repeat, huge, ibclr, ibset, identifier_lack, ieor,
-inquire, integer_character, interface, interface_block, internal_procedure,
-intrinsic_func_iand/ishft/ishft_2, intrinsics_anint, intrinsics_as_actual_arg, ior,
-lack_para, len_trim, loc, long_lines, matmul, matmul_real, mismatch_args,
-module_access, module_contains, module_simple, module_use_only, module_use_rename,
-namelist, namelist_f90, nested_select_if_demo, openFile, open_action,
-open_position, open_replace, ops, optional_arg, overload, param_with_bracket,
-parameter, parameter_save, parameter_save_common, parameters_recursive,
-parameters_recursive_2, passing_arrays, passing_arrays_2, passing_strings,
-pointer_target, print, pure_function, read_char_to_integer, read_end_empty,
-read_end_err_star_double, read_err, read_implied_do_1, read_iostat_end_err_1/2,
-read_iostat_from_string, read_star, read_star_empty, read_star_integer,
-read_star_print_star, read_test_1, read_test_1_iostat, read_test_2, read_test_3,
-recursive_subroutine, return_char, save_equivalence_1, scopes_3/4,
-select_case, select_case1/2, select_case_example, semicolon_example, sequence_type,
-sf, sign, sind, sizeof, slice1, slice_open_range, stmt_with_goto, str_addends_begin,
-stream_io, string_assign_to_slice, string_compare, string_concat,
-string_spanning_continuation_lines, sub_fun_1/3, sub_nums_size_capacity, sub_star,
-subroutine_3/4/5/6/7/8, subroutine_zero, sum, toreal, transfer1/2/3,
-transfer_with_literal, transpose, trim, triple_3d, triple_3d_common, use_module,
-using_intrinsics, write, write_format, write_internal_file_2
-```
-
-### CONVERT FAIL (137个 - 转换/解析失败)
-```
-addIntSize, arg_mismatch_external, array_constructor, array_in_common_startwith_0,
-array_intrinsics, array_ops, array_slice, assumed_shape_array, atan2,
-automatic_array, boz, cabs, call_fortran_or_para, call_func_var_pointer,
-call_grids3_para, calling_conversion_check, ccos, clog, common_equivalence_simple_3,
-compexREAL, complex_arg_demo, complex_basic, complex_bug, complex_called,
-complex_compare_integer, complex_example, complex_to_scalar, conjg, cosh,
-cray_f90_pointer_mix, cray_pointer_equivalence, csqrt, derived_type_nested, do_while,
-doc_data_type_star, double2compexdouble, dynamic_parameters_3, entry_fun_3,
-equal_operands, exit_cycle_named, f90_module_for_each_entry, f90_struct, fem_ieor,
-function_no_arg_with_common_in_expression, iand, identifier_prefix, imag,
-kind_parameter, loop_do1/2, matmul_complex, neqv_priority, operator_overload,
-parameters_2, pass_array_slice, real_array_example, string_array, vector_difference,
-volatile, where_construct, comm_EQ_name, common_pointer, const_char2char,
-contains_func_in_func, contains_sub_in_func, data_08/09/10, entry_fun_1, entry_fun_4,
-equivalence_in_common, equivalence_in_common_2, f2c_gfortran_const, f2c_gfortran_type,
-fortran_allocated, fortran_bit_size, fortran_digits, fortran_epsilon, fortran_huge,
-fortran_maxexponent, fortran_minexponent, fortran_precision, fortran_radix,
-fortran_range, fortran_tiny, func_side_effect_with_common, function_char_result,
-function_implicit_interface, function_not_in_interface,
-function_not_in_interface_multi_args, function_type_mismatch,
-function_type_mismatch_2, global_char_variable_n, global_variable_n, goto_block_if,
-impDO_kiss, implicit_character, implicit_character_long, implicit_none_and_common,
-implicit_to_explicit_promote, implicit_variable_rn, interface_function_has_save,
-interface_in_contains, interface_subroutine, internal_read, intrinsic_in_interface,
-intrinsic_switch, kind_not_integer, known_intrinsic_no_decl,
-line_continuation_raplace, maxloc, minloc, multi_byte_char, open_read_only,
-parameter_3, passing_array_to_function, passing_function, passing_subroutine,
-pause_demo, pointer_f90, print, private_public, product, pure_function_arguments,
-read_fmt_real, read_fmt_slash, read_fmt_string, read_fmt_x, read_format, read_lines,
-read_star_integer, save_module, save_variable, select_type, shape, sin, sqrt,
-statement_function, strlen, strlen_in_common, strlen_in_common_2, submodule,
-sum_array, sync_all, tan, tanh
-```
 
 ---
 

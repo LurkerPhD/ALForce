@@ -70,7 +70,6 @@ struct f2c_complex  { f2c_real r, i; };
 struct f2c_dcomplex { f2c_double r, i; };
 
 // ── Intrinsic function wrappers ──
-#include "intrinsics.h"
 
 // ── Implied-DO construct ──
 #include "f2c_implied_do.h"
@@ -87,6 +86,8 @@ struct f2c_dcomplex { f2c_double r, i; };
 // write_list compatibility (.data()/.capacity()), and 0-based [].
 
 namespace f2c {
+
+#include "intrinsics.h"
 
 template<typename T, int N>
 struct common_arr {

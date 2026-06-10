@@ -43,6 +43,29 @@ def cyan(s):   return f"{C}{s}{Z}"
 def bold(s):   return f"{B}{s}{Z}"
 
 
+def _deploy_artifacts(output_dir: Path, fort_sources: list[Path]):
+    """After conversion: symlink runtime headers and original .f source(s)."""
+    runtime_src = PROJECT_ROOT / "deepf2c" / "runtime"
+    runtime_dst = output_dir / "runtime"
+    if runtime_src.is_dir():
+        if runtime_dst.is_dir() and not runtime_dst.is_symlink():
+            shutil.rmtree(runtime_dst)
+        elif runtime_dst.is_symlink():
+            runtime_dst.unlink()
+        try:
+            os.symlink(os.path.abspath(str(runtime_src)), str(runtime_dst))
+        except OSError:
+            shutil.copytree(str(runtime_src), str(runtime_dst))
+    for src in fort_sources:
+        if src.is_file():
+            dst_link = output_dir / src.name
+            if not dst_link.exists():
+                try:
+                    os.symlink(os.path.abspath(str(src)), str(dst_link))
+                except OSError:
+                    pass
+
+
 @dataclass
 class TestCase:
     name: str
@@ -393,6 +416,7 @@ def run_tests(tests: list[TestCase],
 
                     if p.returncode == 0:
                         converted_ok.add(tc.name)
+                        _deploy_artifacts(BUILD_DIR / "gen" / tc.name, tc.fort_sources)
                         print(f"{green('✓')}")
                     else:
                         print(f"{red('FAIL')}")
@@ -414,6 +438,10 @@ def run_tests(tests: list[TestCase],
                             log_write(line)
                     if ok:
                         converted_ok.add(name)
+                        # Need to look up the test case for fort_sources
+                        _tc = next((t for t in convert_tests if t.name == name), None)
+                        if _tc:
+                            _deploy_artifacts(BUILD_DIR / "gen" / name, _tc.fort_sources)
                     print(f"    [{done:>{wc}}/{n_conv}] {cyan(name)} ... "
                           f"{green('✓') if ok else red('FAIL')}")
                     if not ok:

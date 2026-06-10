@@ -639,11 +639,34 @@ class FortranParser:
                             self.advance()
                             dims.append(["*"])
                         elif self.peek().kind == TokenKind.IDENTIFIER:
-                            dims.append([self.advance().value])
+                            lower = self.advance().value
+                            if self.match(TokenKind.DELIMITER, ":"):
+                                self.advance()
+                                # assumed-shape or upper bound
+                                if self.match(TokenKind.DELIMITER, ",") or self.match(TokenKind.DELIMITER, ")"):
+                                    dims.append([lower, ":"])
+                                elif self.peek().kind == TokenKind.INTEGER_LIT:
+                                    dims.append([lower, int(self.advance().value)])
+                                elif self.peek().kind == TokenKind.IDENTIFIER:
+                                    dims.append([lower, self.advance().value])
+                                else:
+                                    dims.append([lower, ":"])
+                            else:
+                                dims.append([lower])
                         elif self.peek().kind == TokenKind.INTEGER_LIT:
-                            dims.append([int(self.advance().value)])
+                            lower = int(self.advance().value)
+                            if self.match(TokenKind.DELIMITER, ":"):
+                                self.advance()
+                                if self.peek().kind == TokenKind.INTEGER_LIT:
+                                    dims.append([lower, int(self.advance().value)])
+                                elif self.peek().kind == TokenKind.IDENTIFIER:
+                                    dims.append([lower, self.advance().value])
+                                else:
+                                    dims.append([lower, ":"])
+                            else:
+                                dims.append([lower])
                         elif self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":":
-                            # Assumed shape (:)
+                            # assumed-shape dimension
                             self.advance()
                             dims.append([":"])
                         else:

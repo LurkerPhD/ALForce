@@ -1099,7 +1099,6 @@ class CppGenerator:
         args = stmt.get("args", [])
         arg_strs = []
         pre_lines = []  # temp var declarations needed before the call
-        lit_count = 0
         for a in args:
             if isinstance(a, dict) and a.get("__type__") == "Identifier":
                 arg_name = a["name"]
@@ -1107,8 +1106,8 @@ class CppGenerator:
             elif isinstance(a, dict) and a.get("__type__") == "Literal":
                 lit_type = a.get("lit_type", "INTEGER")
                 lit_val = self._expr_str(a)
-                lit_count += 1
-                tmp_name = f"_f2c_arg_{lit_count}"
+                self._tmp_counter += 1
+                tmp_name = f"_f2c_arg_{self._tmp_counter}"
                 if lit_type == "INTEGER":
                     pre_lines.append(f"f2c_integer {tmp_name} = {lit_val};")
                 elif lit_type in ("REAL", "DOUBLE"):

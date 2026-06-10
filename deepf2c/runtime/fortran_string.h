@@ -113,6 +113,13 @@ public:
 
     // ── Assignment ──
 
+    // Assign from single char (Fortran: CHAR variable = char_expr)
+    fstring& operator=(char c) {
+        std::memset(data_, ' ', N);
+        data_[0] = c;
+        return *this;
+    }
+
     fstring& operator=(const char* s) {
         std::memset(data_, ' ', N);
         if (s) {
@@ -129,6 +136,9 @@ public:
         std::memcpy(data_, s.data(), copy);
         return *this;
     }
+
+    // Implicit conversion to const char* (for passing to C functions)
+    operator const char*() const { return data_; }
 
     // Assign from different-sized fstring (Fortran semantics: truncate/pad)
     template<size_t M>

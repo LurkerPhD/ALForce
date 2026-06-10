@@ -77,6 +77,30 @@ struct f2c_complex  {
     }
 };
 
+// f2c_complex arithmetic with scalars
+inline f2c_complex operator+(f2c_complex a, f2c_complex b) { return {a.r + b.r, a.i + b.i}; }
+inline f2c_complex operator-(f2c_complex a, f2c_complex b) { return {a.r - b.r, a.i - b.i}; }
+inline f2c_complex operator*(f2c_complex a, f2c_complex b) { return {a.r*b.r - a.i*b.i, a.r*b.i + a.i*b.r}; }
+inline f2c_complex operator/(f2c_complex a, f2c_complex b) {
+    f2c_real d = b.r*b.r + b.i*b.i;
+    return {(a.r*b.r + a.i*b.i)/d, (a.i*b.r - a.r*b.i)/d};
+}
+inline f2c_complex operator+(f2c_complex a, f2c_real s) { return {a.r + s, a.i}; }
+inline f2c_complex operator-(f2c_complex a, f2c_real s) { return {a.r - s, a.i}; }
+inline f2c_complex operator*(f2c_complex a, f2c_real s) { return {a.r * s, a.i * s}; }
+inline f2c_complex operator/(f2c_complex a, f2c_real s) { return {a.r / s, a.i / s}; }
+inline f2c_complex operator+(f2c_real s, f2c_complex a) { return {s + a.r, a.i}; }
+inline f2c_complex operator-(f2c_real s, f2c_complex a) { return {s - a.r, -a.i}; }
+inline f2c_complex operator*(f2c_real s, f2c_complex a) { return {s * a.r, s * a.i}; }
+// f2c_complex with integer scalars (includes int via promotion)
+inline f2c_complex operator+(f2c_complex a, int s) { return {a.r + static_cast<f2c_real>(s), a.i}; }
+inline f2c_complex operator-(f2c_complex a, int s) { return {a.r - static_cast<f2c_real>(s), a.i}; }
+inline f2c_complex operator*(f2c_complex a, int s) { return {a.r * static_cast<f2c_real>(s), a.i * static_cast<f2c_real>(s)}; }
+inline f2c_complex operator/(f2c_complex a, int s) { return {a.r / static_cast<f2c_real>(s), a.i / static_cast<f2c_real>(s)}; }
+inline f2c_complex operator+(int s, f2c_complex a) { return {static_cast<f2c_real>(s) + a.r, a.i}; }
+inline f2c_complex operator-(int s, f2c_complex a) { return {static_cast<f2c_real>(s) - a.r, -a.i}; }
+inline f2c_complex operator*(int s, f2c_complex a) { return {static_cast<f2c_real>(s) * a.r, static_cast<f2c_real>(s) * a.i}; }
+
 // ── Intrinsic function wrappers ──
 
 // ── Implied-DO construct ──

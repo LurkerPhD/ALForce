@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <algorithm>
+#include <complex>
 
 namespace f2c {
 
@@ -193,5 +194,35 @@ inline f2c_integer idint(f2c_double a)         { return static_cast<f2c_integer>
 inline f2c_real    sngl(f2c_double a)          { return static_cast<f2c_real>(a); }
 inline f2c_integer int_real(f2c_real a)        { return static_cast<f2c_integer>(a); }
 inline f2c_integer int_double(f2c_double a)    { return static_cast<f2c_integer>(a); }
+
+// ── Complex math (CEXP, CCOS, CSIN, CLOG, CSQRT) ────────────
+// These use std::complex<double> for the actual math, then convert back.
+// With -r8, f2c_complex and f2c_dcomplex both use double components.
+
+inline f2c_complex f2c_cexp(f2c_complex z) {
+    std::complex<f2c_real> cz(z.r, z.i);
+    auto r = std::exp(cz);
+    return {r.real(), r.imag()};
+}
+inline f2c_complex f2c_ccos(f2c_complex z) {
+    std::complex<f2c_real> cz(z.r, z.i);
+    auto r = std::cos(cz);
+    return {r.real(), r.imag()};
+}
+inline f2c_complex f2c_csin(f2c_complex z) {
+    std::complex<f2c_real> cz(z.r, z.i);
+    auto r = std::sin(cz);
+    return {r.real(), r.imag()};
+}
+inline f2c_complex f2c_clog(f2c_complex z) {
+    std::complex<f2c_real> cz(z.r, z.i);
+    auto r = std::log(cz);
+    return {r.real(), r.imag()};
+}
+inline f2c_complex f2c_csqrt(f2c_complex z) {
+    std::complex<f2c_real> cz(z.r, z.i);
+    auto r = std::sqrt(cz);
+    return {r.real(), r.imag()};
+}
 
 } // namespace f2c

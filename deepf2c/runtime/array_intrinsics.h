@@ -1,7 +1,7 @@
 // ═══════════════════════════════════════════════════════════════
 // deepf2c runtime — Array Intrinsic Functions
 //
-// Fortran 90 array intrinsics operating on f2c_arr1d/2d/3d.
+// Fortran 90 array intrinsics operating on arr1d/2d/3d.
 // Includes: SUM, PRODUCT, MAXVAL, MINVAL, MAXLOC, MINLOC,
 //           DOT_PRODUCT, MATMUL, TRANSPOSE, ANY, ALL, COUNT,
 //           CSHIFT, EOSHIFT, PACK, UNPACK, RESHAPE.
@@ -18,7 +18,7 @@ namespace f2c {
 // ── SUM ─────────────────────────────────────────────────────────
 
 template<typename T>
-T sum(const f2c_arr1d<T>& arr) {
+T sum(const arr1d<T>& arr) {
     T s = T(0);
     for (f2c_integer i = 0; i < arr.extent; i++) {
         s += arr.data[static_cast<size_t>(i) * arr.stride];
@@ -27,9 +27,9 @@ T sum(const f2c_arr1d<T>& arr) {
 }
 
 template<typename T>
-f2c_arr1d<T> sum_dim1(const f2c_arr2d<T>& arr) {
+arr1d<T> sum_dim1(const arr2d<T>& arr) {
     // Sum over dimension 1: result is 1D of size ext2
-    f2c_arr1d<T> result;
+    arr1d<T> result;
     result.allocate(arr.ext2);
     for (f2c_integer j = 0; j < arr.ext2; j++) {
         T s = T(0);
@@ -42,8 +42,8 @@ f2c_arr1d<T> sum_dim1(const f2c_arr2d<T>& arr) {
 }
 
 template<typename T>
-f2c_arr1d<T> sum_dim2(const f2c_arr2d<T>& arr) {
-    f2c_arr1d<T> result;
+arr1d<T> sum_dim2(const arr2d<T>& arr) {
+    arr1d<T> result;
     result.allocate(arr.ext1);
     for (f2c_integer i = 0; i < arr.ext1; i++) {
         T s = T(0);
@@ -58,7 +58,7 @@ f2c_arr1d<T> sum_dim2(const f2c_arr2d<T>& arr) {
 // ── PRODUCT ──────────────────────────────────────────────────────
 
 template<typename T>
-T product(const f2c_arr1d<T>& arr) {
+T product(const arr1d<T>& arr) {
     T p = T(1);
     for (f2c_integer i = 0; i < arr.extent; i++) {
         p *= arr.data[static_cast<size_t>(i) * arr.stride];
@@ -69,7 +69,7 @@ T product(const f2c_arr1d<T>& arr) {
 // ── MAXVAL / MINVAL ─────────────────────────────────────────────
 
 template<typename T>
-T maxval(const f2c_arr1d<T>& arr) {
+T maxval(const arr1d<T>& arr) {
     if (arr.extent == 0) return -std::numeric_limits<T>::max();
     T m = arr.data[0];
     for (f2c_integer i = 1; i < arr.extent; i++) {
@@ -80,7 +80,7 @@ T maxval(const f2c_arr1d<T>& arr) {
 }
 
 template<typename T>
-T minval(const f2c_arr1d<T>& arr) {
+T minval(const arr1d<T>& arr) {
     if (arr.extent == 0) return std::numeric_limits<T>::max();
     T m = arr.data[0];
     for (f2c_integer i = 1; i < arr.extent; i++) {
@@ -94,7 +94,7 @@ T minval(const f2c_arr1d<T>& arr) {
 // Returns 1-based index.
 
 template<typename T>
-f2c_integer maxloc(const f2c_arr1d<T>& arr) {
+f2c_integer maxloc(const arr1d<T>& arr) {
     if (arr.extent == 0) return 1;
     T m = arr.data[0];
     f2c_integer pos = 1;
@@ -106,7 +106,7 @@ f2c_integer maxloc(const f2c_arr1d<T>& arr) {
 }
 
 template<typename T>
-f2c_integer minloc(const f2c_arr1d<T>& arr) {
+f2c_integer minloc(const arr1d<T>& arr) {
     if (arr.extent == 0) return 1;
     T m = arr.data[0];
     f2c_integer pos = 1;
@@ -120,7 +120,7 @@ f2c_integer minloc(const f2c_arr1d<T>& arr) {
 // ── DOT_PRODUCT ─────────────────────────────────────────────────
 
 template<typename T>
-T dot_product(const f2c_arr1d<T>& a, const f2c_arr1d<T>& b) {
+T dot_product(const arr1d<T>& a, const arr1d<T>& b) {
     T s = T(0);
     f2c_integer n = a.extent < b.extent ? a.extent : b.extent;
     for (f2c_integer i = 0; i < n; i++) {
@@ -133,14 +133,14 @@ T dot_product(const f2c_arr1d<T>& a, const f2c_arr1d<T>& b) {
 // C(m,n) = A(m,k) * B(k,n) — all column-major.
 
 template<typename T>
-f2c_arr2d<T> matmul(const f2c_arr2d<T>& a, const f2c_arr2d<T>& b) {
+arr2d<T> matmul(const arr2d<T>& a, const arr2d<T>& b) {
     f2c_integer m = a.ext1;  // rows of A
     f2c_integer k = a.ext2;  // cols of A = rows of B
     f2c_integer n = b.ext2;  // cols of B
     // Note: Fortran MATMUL: A(m,k) * B(k,n) where
     // A's first dim = m, second = k; B's first dim = k, second = n
 
-    f2c_arr2d<T> c;
+    arr2d<T> c;
     c.allocate(m, n);
 
     for (f2c_integer j = 0; j < n; j++) {        // columns of C
@@ -161,8 +161,8 @@ f2c_arr2d<T> matmul(const f2c_arr2d<T>& a, const f2c_arr2d<T>& b) {
 // ── TRANSPOSE ───────────────────────────────────────────────────
 
 template<typename T>
-f2c_arr2d<T> transpose(const f2c_arr2d<T>& a) {
-    f2c_arr2d<T> result;
+arr2d<T> transpose(const arr2d<T>& a) {
+    arr2d<T> result;
     result.allocate(a.ext2, a.ext1);  // swapped extents
     for (f2c_integer i = 0; i < a.ext1; i++) {
         for (f2c_integer j = 0; j < a.ext2; j++) {
@@ -176,21 +176,21 @@ f2c_arr2d<T> transpose(const f2c_arr2d<T>& a) {
 
 // ── ANY / ALL / COUNT — logical array reductions ────────────────
 
-inline bool any(const f2c_arr1d<bool>& mask) {
+inline bool any(const arr1d<bool>& mask) {
     for (f2c_integer i = 0; i < mask.extent; i++) {
         if (mask.data[i]) return true;
     }
     return false;
 }
 
-inline bool all(const f2c_arr1d<bool>& mask) {
+inline bool all(const arr1d<bool>& mask) {
     for (f2c_integer i = 0; i < mask.extent; i++) {
         if (!mask.data[i]) return false;
     }
     return true;
 }
 
-inline f2c_integer count(const f2c_arr1d<bool>& mask) {
+inline f2c_integer count(const arr1d<bool>& mask) {
     f2c_integer c = 0;
     for (f2c_integer i = 0; i < mask.extent; i++) {
         if (mask.data[i]) c++;
@@ -199,19 +199,19 @@ inline f2c_integer count(const f2c_arr1d<bool>& mask) {
 }
 
 // Also support f2c_logical arrays (int32_t, nonzero = true)
-inline bool any_logical(const f2c_arr1d<f2c_logical>& mask) {
+inline bool any_logical(const arr1d<f2c_logical>& mask) {
     for (f2c_integer i = 0; i < mask.extent; i++) {
         if (mask.data[i]) return true;
     }
     return false;
 }
-inline bool all_logical(const f2c_arr1d<f2c_logical>& mask) {
+inline bool all_logical(const arr1d<f2c_logical>& mask) {
     for (f2c_integer i = 0; i < mask.extent; i++) {
         if (!mask.data[i]) return false;
     }
     return true;
 }
-inline f2c_integer count_logical(const f2c_arr1d<f2c_logical>& mask) {
+inline f2c_integer count_logical(const arr1d<f2c_logical>& mask) {
     f2c_integer c = 0;
     for (f2c_integer i = 0; i < mask.extent; i++) {
         if (mask.data[i]) c++;
@@ -223,8 +223,8 @@ inline f2c_integer count_logical(const f2c_arr1d<f2c_logical>& mask) {
 // Circular shift of array elements.
 
 template<typename T>
-f2c_arr1d<T> cshift(const f2c_arr1d<T>& arr, f2c_integer shift) {
-    f2c_arr1d<T> result;
+arr1d<T> cshift(const arr1d<T>& arr, f2c_integer shift) {
+    arr1d<T> result;
     result.allocate(arr.extent);
     f2c_integer n = arr.extent;
     if (n == 0) return result;
@@ -244,9 +244,9 @@ f2c_arr1d<T> cshift(const f2c_arr1d<T>& arr, f2c_integer shift) {
 // End-off shift: shift elements, fill with boundary value.
 
 template<typename T>
-f2c_arr1d<T> eoshift(const f2c_arr1d<T>& arr, f2c_integer shift,
+arr1d<T> eoshift(const arr1d<T>& arr, f2c_integer shift,
                      T boundary = T(0)) {
-    f2c_arr1d<T> result;
+    arr1d<T> result;
     result.allocate(arr.extent);
     f2c_integer n = arr.extent;
 
@@ -265,7 +265,7 @@ f2c_arr1d<T> eoshift(const f2c_arr1d<T>& arr, f2c_integer shift,
 // Pack elements where mask is true into a 1D array.
 
 template<typename T>
-f2c_arr1d<T> pack(const f2c_arr1d<T>& arr, const f2c_arr1d<bool>& mask) {
+arr1d<T> pack(const arr1d<T>& arr, const arr1d<bool>& mask) {
     f2c_integer n = arr.extent < mask.extent ? arr.extent : mask.extent;
 
     // First pass: count
@@ -274,7 +274,7 @@ f2c_arr1d<T> pack(const f2c_arr1d<T>& arr, const f2c_arr1d<bool>& mask) {
         if (mask.data[i]) cnt++;
     }
 
-    f2c_arr1d<T> result;
+    arr1d<T> result;
     result.allocate(cnt);
 
     // Second pass: fill
@@ -291,10 +291,10 @@ f2c_arr1d<T> pack(const f2c_arr1d<T>& arr, const f2c_arr1d<bool>& mask) {
 // Unpack 1D vector into array under mask control.
 
 template<typename T>
-f2c_arr2d<T> unpack(const f2c_arr1d<T>& vec,
-                    const f2c_arr2d<bool>& mask,
-                    const f2c_arr2d<T>& field) {
-    f2c_arr2d<T> result;
+arr2d<T> unpack(const arr1d<T>& vec,
+                    const arr2d<bool>& mask,
+                    const arr2d<T>& field) {
+    arr2d<T> result;
     result.allocate(mask.ext1, mask.ext2);
 
     f2c_integer vi = 0;
@@ -318,9 +318,9 @@ f2c_arr2d<T> unpack(const f2c_arr1d<T>& vec,
 // Reshape a 1D source into 2D (column-major fill order).
 
 template<typename T>
-f2c_arr2d<T> reshape(const f2c_arr1d<T>& src,
+arr2d<T> reshape(const arr1d<T>& src,
                      f2c_integer d1, f2c_integer d2) {
-    f2c_arr2d<T> result;
+    arr2d<T> result;
     result.allocate(d1, d2);
 
     f2c_integer total = d1 * d2;

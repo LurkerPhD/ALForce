@@ -10,6 +10,11 @@
 #include <cstring>
 #include <unordered_map>
 #include <string>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace f2c {
 
@@ -178,17 +183,36 @@ public:
     }
 
     // ── ENDFILE ──
+    // Fortran ENDFILE writes an endfile record at the current position
+    // and positions the file after it.  Data before the endfile record
+    // is preserved; data after is discarded (truncation).
+    // After ENDFILE, a REWIND or BACKSPACE must precede any READ.
     void endfile_unit(int unit) {
         FILE* fp = get_fp(unit);
-        if (fp) {
-            fclose(fp);
-            // Reopen for writing (truncate)
+        if (!fp) return;
+        long pos = ftell(fp);
+        if (pos < 0) return;
+        int fd = fileno(fp);
+        if (fd < 0) return;
+        // Flush pending output before truncating
+        fflush(fp);
+#ifdef _WIN32
+        _chsize_s(fd, pos);
+#else
+        if (ftruncate(fd, pos) != 0) {
+            // ftruncate failed — reopen in "w+" as fallback
             auto it = units_.find(unit);
             if (it != units_.end()) {
-                fp = fopen(it->second.filename.c_str(), "w");
+                fclose(fp);
+                fp = fopen(it->second.filename.c_str(), "w+");
                 it->second.fp = fp;
             }
         }
+#endif
+        // Clear EOF/error flags and reposition so that
+        // subsequent REWIND + READ will detect EOF correctly.
+        clearerr(fp);
+        fseek(fp, 0, SEEK_SET);
     }
 
     // ── Get UnitInfo reference ──

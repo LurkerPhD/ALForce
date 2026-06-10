@@ -35,6 +35,8 @@ inline std::string fortran_format_to_printf(const char* fmt) {
             while (*p && *p != ')') {
                 char c = *p;
 
+                // Skip whitespace (spaces between format specifiers)
+                if (c == ' ' || c == '\t') { p++; continue; }
                 // Skip commas
                 if (c == ',') { p++; continue; }
                 // Slash: newline
@@ -125,7 +127,7 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                     }
                     case 'L': case 'l': {
                         p++; while (*p >= '0' && *p <= '9') p++;
-                        for (int r = 0; r < repeat; r++) result += "%d";
+                        for (int r = 0; r < repeat; r++) result += "%c";
                         break;
                     }
                     case 'X': case 'x': {
@@ -142,7 +144,11 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                     }
                     case '(': {
                         p++; // skip '('
-                        parse_group(repeat);
+                        const char* group_start = p; // save position for repeats
+                        for (int r = 0; r < repeat; r++) {
+                            p = group_start; // reset to group start for each repeat
+                            parse_group(1);  // process one iteration
+                        }
                         break;
                     }
                     default: {
@@ -180,6 +186,10 @@ inline std::string first_printf_spec(const char* fmt) {
 
 // ── FILE*-level (internal, suffixed _fp) ────────────────────────
 
+// ── Traits for type detection ─────────────────────────────────
+template<typename U> struct is_common_arr : std::false_type {};
+template<typename U, int N> struct is_common_arr<f2c::common_arr<U, N>> : std::true_type {};
+
 template<typename T>
 inline void write_default_fp(FILE* fp, T val) {
     if constexpr (std::is_same_v<T, f2c_integer>) {
@@ -213,11 +223,18 @@ inline void write_default_fp(FILE* fp, T val) {
 #else
         fprintf(fp, F2C_FMT_INTEGER, (int)val);
 #endif
+    } else if constexpr (std::is_same_v<T, bool>) {
+        fprintf(fp, " %c", val ? 'T' : 'F');
     } else if constexpr (std::is_floating_point_v<T>) {
         // Float/double literal fallback
         fprintf(fp, F2C_FMT_DOUBLE, (double)val);
+    } else if constexpr (is_common_arr<T>::value) {
+        // common_arr<T,N>: print each element space-separated
+        for (int _i = 0; _i < val.capacity(); _i++) {
+            write_default_fp(fp, val.data()[_i]);
+        }
     } else {
-        // For f2c_string<N> types: use .data() and .capacity()
+        // For fstring<N> types: use .data() and .capacity()
         fprintf(fp, " %.*s", (int)val.capacity(), val.data());
     }
 }
@@ -237,6 +254,8 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
         fprintf(fp, "(" F2C_FMT_REAL "," F2C_FMT_REAL ")", (double)val.r, (double)val.i);
     } else if constexpr (std::is_same_v<T, f2c_dcomplex>) {
         fprintf(fp, "(" F2C_FMT_DOUBLE "," F2C_FMT_DOUBLE ")", val.r, val.i);
+    } else if constexpr (std::is_same_v<T, bool>) {
+        fprintf(fp, "%c", val ? 'T' : 'F');
     } else if constexpr (std::is_integral_v<T>) {
 #ifdef F2C_INTEGER_IS_I8
         fprintf(fp, F2C_FMT_INTEGER, (int64_t)val);
@@ -246,15 +265,15 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
     } else if constexpr (std::is_floating_point_v<T>) {
         fprintf(fp, F2C_FMT_DOUBLE, (double)val);
     } else {
-        // f2c_string<N> — no leading space
+        // fstring<N> — no leading space
         fprintf(fp, "%.*s", (int)val.capacity(), val.data());
     }
 }
 
-// ── Trait: detect f2c_string<N> types ──────────────────────────
+// ── Trait: detect fstring<N> types ──────────────────────────
 
-template<typename T> struct is_f2c_string : std::false_type {};
-template<size_t N> struct is_f2c_string<f2c_string<N>> : std::true_type {};
+template<typename T> struct is_fstring : std::false_type {};
+template<size_t N> struct is_fstring<fstring<N>> : std::true_type {};
 
 // ═══════════════════════════════════════════════════════════════
 // Unified WRITE builder — handles all Fortran WRITE variants
@@ -339,14 +358,33 @@ struct write_builder {
             else if (item_index > 0 && !spec_prefixes[item_index].empty())
                 fprintf(fp, "%s", spec_prefixes[item_index].c_str());
             auto fmt_spec = specs[item_index];
-            // Type-aware fprintf
-            if constexpr (std::is_same_v<std::decay_t<T>, f2c_integer>)
-                fprintf(fp, fmt_spec.c_str(), val);
+            // Logical format (%c): convert to 'T'/'F'
+            if (fmt_spec.find("%c") != std::string::npos) {
+                if constexpr (std::is_same_v<T, f2c_logical>)
+                    fprintf(fp, "%c", val.val ? 'T' : 'F');
+                else if constexpr (std::is_integral_v<T> || std::is_same_v<T, bool>)
+                    fprintf(fp, "%c", val ? 'T' : 'F');
+                else
+                    fprintf(fp, fmt_spec.c_str(), val);
+            }
+            // Type-aware fprintf with Fortran-style overflow check
+            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_integer>) {
+                // Check for format overflow: if value doesn't fit, print '***'
+                char _buf[64]; int _w = 0;
+                sscanf(fmt_spec.c_str(), "%%%d", &_w);
+                if (_w > 0) {
+                    int _n = snprintf(_buf, sizeof(_buf), fmt_spec.c_str(), val);
+                    if (_n > _w) { for (int _i=0;_i<_w;_i++) fputc('*',fp); }
+                    else { fputs(_buf, fp); }
+                } else {
+                    fprintf(fp, fmt_spec.c_str(), val);
+                }
+            }
             else if constexpr (std::is_same_v<std::decay_t<T>, f2c_real>)
                 fprintf(fp, fmt_spec.c_str(), (double)val);
             else if constexpr (std::is_same_v<std::decay_t<T>, f2c_double>)
                 fprintf(fp, fmt_spec.c_str(), val);
-            else if constexpr (is_f2c_string<std::decay_t<T>>::value) {
+            else if constexpr (is_fstring<std::decay_t<T>>::value) {
                 // Fortran CHARACTER: output exactly capacity() chars (fixed-width, space-padded)
                 fwrite(val.data(), 1, val.capacity(), fp);
             }
@@ -365,7 +403,7 @@ struct write_builder {
                 fprintf(fp, specs[0].c_str(), (double)val);
             else if constexpr (std::is_same_v<std::decay_t<T>, f2c_double>)
                 fprintf(fp, specs[0].c_str(), val);
-            else if constexpr (is_f2c_string<std::decay_t<T>>::value) {
+            else if constexpr (is_fstring<std::decay_t<T>>::value) {
                 fwrite(val.data(), 1, val.capacity(), fp);
             }
             else
@@ -384,7 +422,7 @@ struct write_builder {
         constexpr bool is_char = std::is_same_v<std::decay_t<decltype(val)>, char> ||
                                  std::is_same_v<std::decay_t<decltype(val)>, const char*> ||
                                  std::is_same_v<std::decay_t<decltype(val)>, char*> ||
-                                 is_f2c_string<std::decay_t<decltype(val)>>::value;
+                                 is_fstring<std::decay_t<decltype(val)>>::value;
         if constexpr (is_char) {
             if (!first && prev_char)
                 write_default_nospace_fp(fp, val);
@@ -490,6 +528,15 @@ struct write_builder {
             // List-directed: emit newline
             write_end_record_fp(fp);
         } else {
+            if (!fmt_parsed) {
+                // No items were written (format has only literal text).
+                // Convert the format now and output it.
+                pf_full = fortran_format_to_printf(fmt);
+                while (!pf_full.empty() && (pf_full.back() == '\n' || pf_full.back() == '\r'))
+                    pf_full.pop_back();
+                fmt_parsed = true;
+                trailing = pf_full;  // all text is trailing (no specs)
+            }
             // Output trailing literal text (e.g. ')' after last %s)
             if (fmt_parsed && !trailing.empty())
                 fprintf(fp, "%s", trailing.c_str());
@@ -521,16 +568,16 @@ inline write_builder write(int unit, const char* fmt) {
 // C++:      f2c::sprintf(buf, "(i3)"), num;
 //
 // Formats each value into a temp buffer, then assigns to the
-// target f2c_string<N> (which space-pads).  No trailing newline.
+// target fstring<N> (which space-pads).  No trailing newline.
 
 template<size_t N>
 struct sprintf_builder {
-    f2c_string<N>& target;
+    fstring<N>& target;
     const char* fmt;
     char _buf[512];
     size_t _pos;
 
-    sprintf_builder(f2c_string<N>& t, const char* f)
+    sprintf_builder(fstring<N>& t, const char* f)
         : target(t), fmt(f), _pos(0) { _buf[0] = '\0'; }
 
     sprintf_builder(const sprintf_builder&) = delete;
@@ -570,16 +617,16 @@ struct sprintf_builder {
 };
 
 template<size_t N>
-inline sprintf_builder<N> sprintf(f2c_string<N>& target, const char* fmt) {
+inline sprintf_builder<N> sprintf(fstring<N>& target, const char* fmt) {
     return sprintf_builder<N>(target, fmt);
 }
 
 // ── Single-format sprintf (variadic) ──
 // Formats values according to Fortran format, strips trailing newline,
-// writes result into an f2c_string<N> target.
+// writes result into an fstring<N> target.
 // Usage: f2c::sprintf_to(buf, "(i1,a1)", i, "*");
 template<size_t N, typename... Args>
-inline void sprintf_to(f2c_string<N>& target, const char* fmt, Args... args) {
+inline void sprintf_to(fstring<N>& target, const char* fmt, Args... args) {
     std::string pf = fortran_format_to_printf(fmt);
     while (!pf.empty() && (pf.back() == '\n' || pf.back() == '\r'))
         pf.pop_back();
@@ -593,7 +640,7 @@ inline void sprintf_to(f2c_string<N>& target, const char* fmt, Args... args) {
 // Usage: f2c::sprintf_to(buf(2:3), "(i1,a1)", i, "*");
 // In C++: f2c::sprintf_sub(buf, start, end, fmt, args...);
 template<size_t N, typename... Args>
-inline void sprintf_sub(f2c_string<N>& target, int start, int end, const char* fmt, Args... args) {
+inline void sprintf_sub(fstring<N>& target, int start, int end, const char* fmt, Args... args) {
     std::string pf = fortran_format_to_printf(fmt);
     while (!pf.empty() && (pf.back() == '\n' || pf.back() == '\r'))
         pf.pop_back();

@@ -125,9 +125,9 @@ struct open_builder {
         return *this;
     }
 
-    // Overload for f2c_string<N> — handles non-null-terminated space-padded strings
+    // Overload for fstring<N> — handles non-null-terminated space-padded strings
     template<size_t N>
-    open_builder& file(const f2c_string<N>& s) {
+    open_builder& file(const fstring<N>& s) {
         filename_.assign(s.data(), s.capacity());
         trim_filename();
         return *this;
@@ -227,6 +227,14 @@ inline endfile_builder endfile(int unit) {
 }
 
 // ═══════════════════════════════════════════════════════════════
+// FLUSH — Fortran CALL FLUSH(unit) → fflush(fp)
+// ═══════════════════════════════════════════════════════════════
+inline void flush(int unit) {
+    FILE* fp = units().get_fp(unit);
+    if (fp) fflush(fp);
+}
+
+// ═══════════════════════════════════════════════════════════════
 // READ builder — chainable like write_builder
 //
 //   Fortran:  READ(10, '(I5)') num
@@ -265,8 +273,8 @@ struct read_builder {
         if (is_unformatted) {
             fread(&val, sizeof(T), 1, fp);
         } else if (fmt) {
-            if constexpr (is_f2c_string<T>::value) {
-                // f2c_string<N>: read exactly N chars (Fortran A-format
+            if constexpr (is_fstring<T>::value) {
+                // fstring<N>: read exactly N chars (Fortran A-format
                 // reads chars including spaces, unlike %s which skips them)
                 std::memset(val.data(), ' ', val.capacity());
                 size_t nread = fread(val.data(), 1, val.capacity(), fp);
@@ -278,7 +286,7 @@ struct read_builder {
             }
         } else {
             // List-directed read
-            if constexpr (is_f2c_string<T>::value) {
+            if constexpr (is_fstring<T>::value) {
                 std::memset(val.data(), ' ', val.capacity());
                 fscanf(fp, "%s", val.data());
             } else if constexpr (std::is_same_v<T, f2c_integer> || std::is_same_v<T, int>)

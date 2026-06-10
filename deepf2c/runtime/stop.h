@@ -65,17 +65,20 @@ namespace f2c {
 // Fortran: PAUSE 42
 inline void fortran_pause(const char* msg = nullptr) {
     if (msg && msg[0] != '\0') {
-        fprintf(stderr, "PAUSE %s\n", msg);
+        fprintf(stdout, "PAUSE %s\n", msg);
     } else {
-        fprintf(stderr, "PAUSE\n");
+        fprintf(stdout, "PAUSE\n");
     }
-    fprintf(stderr, "Press Enter to continue...\n");
-    fflush(stderr);
+    fprintf(stdout, "To resume execution, type go.  Other input will terminate the job.\n");
+    fflush(stdout);
 
-    // Read a line from stdin (if available)
-    int c;
-    while ((c = getchar()) != '\n' && c != EOF) {
-        // consume input
+    char buf[256] = {};
+    if (fgets(buf, sizeof(buf), stdin)) {
+        size_t len = strlen(buf);
+        while (len > 0 && (buf[len-1] == '\n' || buf[len-1] == '\r')) buf[--len] = '\0';
+        if (strcmp(buf, "go") != 0 && strcmp(buf, "") != 0) {
+            std::exit(0);
+        }
     }
 }
 

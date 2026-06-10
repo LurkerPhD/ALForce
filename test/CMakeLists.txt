@@ -84,9 +84,12 @@ foreach(F ${FORT_SRCS})
     #       via a response file (avoids bash escaping & glob issues).
     set(RSP_FILE "${GEN_DIR}/sources.rsp")
     set(CPP_TARGET "${CPP_EXE_DIR}/f2c_${NAME}_cpp")
+    # Collect runtime headers so cmake rebuilds when they change
+    file(GLOB_RECURSE RUNTIME_HDRS "${PROJ_ROOT}/deepf2c/runtime/*.h")
 
     add_custom_command(
         OUTPUT "${CPP_TARGET}"
+        DEPENDS ${RUNTIME_HDRS}
         COMMAND ${CMAKE_COMMAND} -E make_directory "${CPP_EXE_DIR}"
         COMMAND bash -c "ls \"${GEN_DIR}\"/*.cpp 2>/dev/null | sort > \"${RSP_FILE}\""
         COMMAND ${CMAKE_CXX_COMPILER} -std=c++17 -g

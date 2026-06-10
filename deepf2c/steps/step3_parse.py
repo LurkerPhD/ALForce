@@ -30,12 +30,17 @@ def ast_to_dict(node) -> dict:
         return node
 
     result = {}
+
+    # Handle dataclass nodes
     if hasattr(node, "__dataclass_fields__"):
-        result["__type__"] = type(node).__name__
+        # Use __type__ if set in __dict__ (e.g. PAUSE), else use class name
+        result["__type__"] = node.__dict__.get("__type__", type(node).__name__)
         for field_name in node.__dataclass_fields__:
             value = getattr(node, field_name)
-            # Skip node_type (redundant with __type__)
+            # Serialize node_type as integer value
             if field_name == "node_type":
+                if value is not None:
+                    result["node_type"] = value.value if hasattr(value, 'value') else value
                 continue
             if isinstance(value, (list, tuple)):
                 result[field_name] = [ast_to_dict(v) for v in value]
@@ -43,6 +48,19 @@ def ast_to_dict(node) -> dict:
                 result[field_name] = ast_to_dict(value)
             else:
                 result[field_name] = value
+
+    # Handle plain ASTNode or other objects with __dict__
+    elif hasattr(node, "__dict__"):
+        for key, value in node.__dict__.items():
+            if key == "node_type":
+                result["node_type"] = value.value if hasattr(value, 'value') else value
+            elif isinstance(value, (list, tuple)):
+                result[key] = [ast_to_dict(v) for v in value]
+            elif hasattr(value, "__dataclass_fields__") or hasattr(value, "__dict__"):
+                result[key] = ast_to_dict(value)
+            else:
+                result[key] = value
+
     elif isinstance(node, dict):
         return node
 

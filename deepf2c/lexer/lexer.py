@@ -172,6 +172,16 @@ class FortranLexer:
             if comment_pos >= 0:
                 line = line[:comment_pos]
 
+            # Expand tabs (Fortran fixed-form: tabs advance to next 8-column boundary)
+            if '\t' in line:
+                expanded = ""
+                for ch in line:
+                    if ch == '\t':
+                        expanded += ' ' * (8 - (len(expanded) % 8))
+                    else:
+                        expanded += ch
+                line = expanded
+
             # Trim to cols 1-72
             if len(line) > 72:
                 line = line[:72]

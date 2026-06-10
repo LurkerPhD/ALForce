@@ -38,6 +38,7 @@ class CppGenerator:
         self._known_subroutines: set = set()  # track defined subroutine/function names
         self._declared_dims: dict[str, list] = {}  # name -> dimensions for declared variables
         self._format_labels: dict[int, str] = {}
+        self._emitted_vars: set = set()  # track variable names already emitted to avoid duplicates
 
     def _c_type(self, fort_type: str) -> str:
         """Map Fortran type to C++ type, respecting int_width/real_width flags."""
@@ -70,9 +71,13 @@ class CppGenerator:
                 if utype in ("Subroutine", "Function") and uname:
                     self._known_subroutines.add(uname.upper())
 
+            # Build file-level data_map by scanning all units for DataStmt
+            # (used for COMMON variable DATA initialization and also passed to units)
+            file_data_map = self._build_data_map(units)
+
             # Emit COMMON block variables at FILE SCOPE so all functions
             # in this translation unit share the same instance.
-            self._emit_common_scope_vars(units)
+            self._emit_common_scope_vars(units, data_map=file_data_map)
 
             # Emit forward declarations for all subroutines/functions
             # so they can be called before their definitions.
@@ -80,7 +85,16 @@ class CppGenerator:
                 utype = unit.get("__type__", "")
                 uname = unit.get("name", "")
                 if utype == "Subroutine":
-                    self._emit(f"void {self._mangle_name(uname)}();")
+                    params = unit.get("params", [])
+                    alt_returns = unit.get("alternate_returns", 0)
+                    param_strs = []
+                    for p in params:
+                        if p.get("type") == "alt_return":
+                            param_strs.append("int* _ret_label")
+                        else:
+                            param_strs.append("void* _p_" + p.get("name", "x"))
+                    fwd_params = ", ".join(param_strs)
+                    self._emit(f"void {self._mangle_name(uname)}({fwd_params});")
                 elif utype == "Function":
                     # TODO: handle function return type for forward decl
                     self._emit(f"f2c_integer {self._mangle_name(uname)}();")
@@ -162,6 +176,10 @@ class CppGenerator:
             if ios and ios.lower() not in declared:
                 names.add(ios.lower())
         elif t == "DoLoop":
+            # The DO loop variable itself is implicitly declared
+            var = stmt.get("var_name", "")
+            if var and var.lower() not in declared:
+                names.add(var)
             self._collect_expr_names(stmt.get("start"), names, declared)
             self._collect_expr_names(stmt.get("end"), names, declared)
             self._collect_expr_names(stmt.get("step"), names, declared)
@@ -283,9 +301,103 @@ class CppGenerator:
             return self._c_type("INTEGER")
         return self._c_type("REAL")
 
-    def _emit_common_scope_vars(self, units: list):
+    def _build_data_map(self, units: list) -> dict:
+        """Scan all units' body for DataStmt and build {varname: [values]} map."""
+        data_map = {}
+        # Collect DATA from all units, preferring PROGRAM over SUBROUTINE for COMMON vars
+        program_data = {}
+        sub_data = {}
+        for unit in units:
+            utype = unit.get("__type__", "")
+            target_map = program_data if utype == "Program" else sub_data
+            for stmt in unit.get("body", []):
+                if not isinstance(stmt, dict):
+                    continue
+                if stmt.get("__type__") != "DataStmt":
+                    continue
+                targets = stmt.get("targets", [])
+                values = stmt.get("values", [])
+                if len(targets) == 1 and len(values) > 1:
+                    tgt = targets[0]
+                    if isinstance(tgt, dict):
+                        tgt_name = tgt.get("name", "")
+                        if tgt_name:
+                            vals = []
+                            for v in values:
+                                if isinstance(v, dict):
+                                    raw = v.get("value", 0)
+                                    if isinstance(raw, str) and raw.startswith("'"):
+                                        vals.append('"' + raw[1:-1] + '"')
+                                    else:
+                                        vals.append(raw)
+                                else:
+                                    vals.append(v)
+                            if vals:
+                                target_map[tgt_name.lower()] = vals
+                else:
+                    for i, tgt in enumerate(targets):
+                        if not isinstance(tgt, dict):
+                            continue
+                        tgt_name = tgt.get("name", "")
+                        if not tgt_name:
+                            continue
+                        vals = []
+                        if i < len(values):
+                            v = values[i]
+                            if isinstance(v, dict):
+                                raw = v.get("value", 0)
+                                if isinstance(raw, str) and raw.startswith("'"):
+                                    vals.append('"' + raw[1:-1] + '"')
+                                else:
+                                    vals.append(raw)
+                            else:
+                                vals.append(v)
+                        if vals:
+                            target_map[tgt_name.lower()] = vals
+        # Merge: program DATA takes priority over subroutine DATA for COMMON
+        data_map = {}
+        data_map.update(sub_data)
+        data_map.update(program_data)  # program overrides
+        return data_map
+
+    def _emit_common_scope_vars(self, units: list, data_map: dict = None):
         """Emit COMMON block variables at file scope so all functions in
-        this translation unit share the same instance.  Deduplicates by name."""
+        this translation unit share the same instance.  Deduplicates by name.
+        Uses data_map for DATA initializer values if available."""
+        if data_map is None:
+            data_map = {}
+        # Build dimension map from all declarations (COMMON decls may lack dims)
+        dim_map = {}
+        param_map = {}  # varname -> parameter value
+        for unit in units:
+            for stmt in unit.get("body", []):
+                if not isinstance(stmt, dict):
+                    continue
+                for vi in stmt.get("variables", []):
+                    if not isinstance(vi, dict):
+                        continue
+                    dn = vi.get("name", "").lower()
+                    dd = vi.get("dimension", [])
+                    if dn and dd:
+                        dim_map[dn] = dd
+                # Collect PARAMETER values for dimension resolution
+                if stmt.get("var_type") == "PARAMETER":
+                    for vi in stmt.get("variables", []):
+                        if isinstance(vi, dict):
+                            pn = vi.get("name", "").lower()
+                            pv = vi.get("initial_value")
+                            if isinstance(pv, dict) and pv.get("__type__") == "Literal":
+                                param_map[pn] = str(pv.get("value", 0))
+
+        def _resolve_dim(d):
+            """Resolve a dimension entry to an integer value string."""
+            if isinstance(d, list) and len(d) > 0:
+                val = d[0]
+                if isinstance(val, str) and val.lower() in param_map:
+                    return param_map[val.lower()]
+                return str(val)
+            return "1"
+
         emitted: set[str] = set()
         for unit in units:
             body = unit.get("body", [])
@@ -302,22 +414,29 @@ class CppGenerator:
                     # Determine C type using Fortran implicit rules
                     first = vname[0].lower() if vname else ''
                     c_type = self._c_type("INTEGER") if first in 'ijklmn' else self._c_type("REAL")
-                    dims = vi.get("dimension", [])
+                    dims = dim_map.get(vname.lower(), vi.get("dimension", []))
                     char_len = vi.get("char_len", 0) or stmt.get("length", 0)
+                    data_vals = data_map.get(vname.lower(), [])
                     if char_len > 0:
                         if dims:
-                            dim_strs = [str(d[0]) if isinstance(d, list) and d else "1" for d in dims]
+                            dim_strs = [_resolve_dim(d) for d in dims]
                             brackets = "".join(f"[{s}]" for s in dim_strs)
-                            self._emit(f"static f2c::f2c_string<{char_len}> {vname}{brackets} = {{}};")
+                            self._emit(f"static f2c::fstring<{char_len}> {vname}{brackets} = {{}};")
                         else:
-                            self._emit(f"static f2c::f2c_string<{char_len}> {vname} = {{}};")
+                            self._emit(f"static f2c::fstring<{char_len}> {vname} = {{}};")
                     elif dims:
-                        dim_strs = [str(d[0]) if isinstance(d, list) and d else "1" for d in dims]
+                        dim_strs = [_resolve_dim(d) for d in dims]
                         # Total element count for fixed-size array wrapper
                         total = 1
                         for s in dim_strs:
                             total *= int(s)
-                        self._emit(f"static f2c::f2c_common_arr<{c_type}, {total}> {vname};")
+                        if data_vals and len(data_vals) > 0:
+                            val_str = ", ".join(str(v) for v in data_vals)
+                            self._emit(f"static f2c::common_arr<{c_type}, {total}> {vname}{{{{{val_str}}}}};")
+                        else:
+                            self._emit(f"static f2c::common_arr<{c_type}, {total}> {vname};")
+                    elif data_vals:
+                        self._emit(f"static {c_type} {vname} = {{{data_vals[0]}}};")
                     else:
                         self._emit(f"static {c_type} {vname} = {{0}};")
         if emitted:
@@ -388,6 +507,11 @@ class CppGenerator:
                 if ios:
                     _visit_read(ios.lower())
             elif t == "DoLoop":
+                # The DO loop variable is SET by the loop, but it still needs
+                # an explicit declaration (= {0}) before the loop — treat as read.
+                var = stmt.get("var_name", "")
+                if var:
+                    _visit_read(var)
                 _scan_expr(stmt.get("start"))
                 _scan_expr(stmt.get("end"))
                 _scan_expr(stmt.get("step"))
@@ -411,12 +535,80 @@ class CppGenerator:
 
         return first
 
+    def _merge_declarations(self, body: list) -> list:
+        """Merge declarations that are split across statements.
+        E.g. 'REAL a, b' + 'DIMENSION b(3)' → one merged declaration for b.
+        Returns a list of merged declaration dicts.
+        """
+        merged = {}  # varname.lower() -> dict with type, dims, char_len
+        types = {}   # varname.lower() -> var_type (INTEGER, REAL, etc.)
+
+        for stmt in body:
+            if not isinstance(stmt, dict) or stmt.get("__type__") != "Declaration":
+                continue
+            var_type = stmt.get("var_type", "")
+            char_len = stmt.get("length", 0)
+            for vi in stmt.get("variables", []):
+                vname = vi.get("name", "").lower()
+                if not vname:
+                    continue
+                dims = vi.get("dimension", [])
+                if vname not in merged:
+                    # For PARAMETER, don't propagate statement-level var_type to variable
+                    vi_type = vi.get("var_type") or ""
+                    if not vi_type and var_type != "PARAMETER":
+                        vi_type = var_type or ""
+                    merged[vname] = {"name": vi.get("name", ""), "dimension": dims,
+                                     "char_len": 0, "initial_value": vi.get("initial_value"),
+                                     "var_type": vi_type}
+                    types[vname] = var_type
+                else:
+                    # Merge dimensions: if new decl has dims but old didn't, add them
+                    if dims and not merged[vname]["dimension"]:
+                        merged[vname]["dimension"] = dims
+                    # Update char_len if new decl has it
+                    if char_len > 0:
+                        merged[vname]["char_len"] = char_len
+                    # Preserve initial_value if not already set
+                    if merged[vname].get("initial_value") is None:
+                        merged[vname]["initial_value"] = vi.get("initial_value")
+                    # Save explicit type (e.g. INTEGER from "integer array_size")
+                    vi_vt = vi.get("var_type") or ""
+                    if vi_vt and vi_vt not in ("", "PARAMETER"):
+                        merged[vname]["var_type"] = vi_vt
+                    # PARAMETER takes priority over other declaration types
+                    if var_type == "PARAMETER":
+                        types[vname] = "PARAMETER"
+                # Track per-variable char_len
+                vi_char_len = vi.get("char_len", 0)
+                if vi_char_len:
+                    merged[vname]["char_len"] = vi_char_len
+
+        # Return as declaration statements
+        # Group by type to emit compact declarations
+        result = []
+        seen_types = {}
+        for vname, info in merged.items():
+            vtype = types.get(vname, "")
+            key = (vtype, str(info["dimension"]), info["char_len"])
+            if key not in seen_types:
+                seen_types[key] = {
+                    "__type__": "Declaration",
+                    "var_type": vtype,
+                    "length": info["char_len"],
+                    "variables": []
+                }
+                result.append(seen_types[key])
+            seen_types[key]["variables"].append(info)
+        return result
+
     def _emit_program(self, prog: dict):
         """Emit main() function with PROGRAM body."""
         name = prog.get("name", "main")
         self.current_function = "main"
         self._char_vars = set()  # Track character variables for IO spacing
         self._tmp_counter = 0
+        self._emitted_vars = set()
 
         body = prog.get("body", [])
         self._format_labels = {s.get("label", 0): s.get("format_string", "") for s in body
@@ -436,21 +628,27 @@ class CppGenerator:
                     if isinstance(vi, dict):
                         declared.add(vi.get("name", "").lower())
             elif isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
-                for tgt in stmt.get("targets", []):
-                    if isinstance(tgt, dict):
-                        tgt_name = tgt.get("name", "")
-                        vals = []
-                        for v in stmt.get("values", []):
-                            if isinstance(v, dict):
-                                raw = v.get("value", 0)
-                                if isinstance(raw, str) and raw.startswith("'"):
-                                    vals.append('"' + raw[1:-1] + '"')
-                                else:
-                                    vals.append(raw)
+                targets = stmt.get("targets", [])
+                values = stmt.get("values", [])
+                for i, tgt in enumerate(targets):
+                    if not isinstance(tgt, dict):
+                        continue
+                    tgt_name = tgt.get("name", "")
+                    if not tgt_name:
+                        continue
+                    vals = []
+                    if i < len(values):
+                        v = values[i]
+                        if isinstance(v, dict):
+                            raw = v.get("value", 0)
+                            if isinstance(raw, str) and raw.startswith("'"):
+                                vals.append('"' + raw[1:-1] + '"')
                             else:
-                                vals.append(v)
-                        if tgt_name and vals:
-                            data_map[tgt_name.lower()] = vals
+                                vals.append(raw)
+                        else:
+                            vals.append(v)
+                    if vals:
+                        data_map[tgt_name.lower()] = vals
         implicit = set()
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
@@ -463,10 +661,19 @@ class CppGenerator:
             if not needs_init:
                 self._pending_merge_decls[vname.lower()] = self._get_implicit_type(prog, vname)
 
-        # Emit explicit declarations (with DATA initializers merged in)
+        # Collect COMMON variable names to skip local declarations
+        common_names = set()
         for stmt in body:
-            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
-                self._emit_declaration(stmt, data_map=data_map)
+            if isinstance(stmt, dict) and stmt.get("var_type") == "COMMON":
+                for vi in stmt.get("variables", []):
+                    if isinstance(vi, dict):
+                        common_names.add(vi.get("name", "").lower())
+
+        # Emit explicit declarations (with DATA initializers merged in)
+        # First, merge dimension info across declarations (e.g. REAL a,b + DIMENSION b(3))
+        merged_decls = self._merge_declarations(body)
+        for stmt in merged_decls:
+            self._emit_declaration(stmt, skip_names=common_names, data_map=data_map)
 
         if implicit:
             self._emit("// Local variables")
@@ -488,7 +695,12 @@ class CppGenerator:
                             # Assignment context — merge with value
                             pass
                         else:
-                            self._emit(f"{ctype} {vlow} = {{0}};")
+                            # Check if this variable has a DATA initializer
+                            data_vals = data_map.get(vlow, [])
+                            if data_vals:
+                                self._emit(f"static f2c::data_var<{ctype}> {vlow} = {data_vals[0]};")
+                            else:
+                                self._emit(f"{ctype} {vlow} = {{0}};")
                         del first_use_locs[vname]
                         emitted_implicit.add(vname)
             self._emit_statement(stmt)
@@ -511,6 +723,7 @@ class CppGenerator:
         sym_name = self._mangle_name(name)
         self._char_vars = set()  # Track character variables for IO spacing
         self._tmp_counter = 0
+        self._emitted_vars = set()
         params = sub.get("params", [])
         alt_returns = sub.get("alternate_returns", 0)
 
@@ -549,7 +762,8 @@ class CppGenerator:
         body = sub.get("body", [])
         self._format_labels = {s.get("label", 0): s.get("format_string", "") for s in body
                        if isinstance(s, dict) and s.get("__type__") == "Format" and s.get("label", 0)}
-        # Collect declared names and build DATA map
+        # Collect SAVE'd variable names, declared names, and build DATA map
+        save_names = set()
         declared = set()
         data_map = {}  # varname -> [values from DATA statements]
         for stmt in body:
@@ -557,23 +771,36 @@ class CppGenerator:
                 for vi in stmt.get("variables", []):
                     if isinstance(vi, dict):
                         declared.add(vi.get("name", "").lower())
+                # Collect SAVE variable names
+                if stmt.get("var_type") == "SAVE":
+                    for vi in stmt.get("variables", []):
+                        if isinstance(vi, dict):
+                            vn = vi.get("name", "").lower()
+                            if vn:
+                                save_names.add(vn)
             elif isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
-                for tgt in stmt.get("targets", []):
-                    if isinstance(tgt, dict):
-                        tgt_name = tgt.get("name", "")
-                        vals = []
-                        for v in stmt.get("values", []):
-                            if isinstance(v, dict):
-                                raw = v.get("value", 0)
-                                # Preserve string literals with quotes, strip Fortran '' → C++ ""
-                                if isinstance(raw, str) and raw.startswith("'"):
-                                    vals.append('"' + raw[1:-1] + '"')
-                                else:
-                                    vals.append(raw)
+                targets = stmt.get("targets", [])
+                values = stmt.get("values", [])
+                for i, tgt in enumerate(targets):
+                    if not isinstance(tgt, dict):
+                        continue
+                    tgt_name = tgt.get("name", "")
+                    if not tgt_name:
+                        continue
+                    vals = []
+                    if i < len(values):
+                        v = values[i]
+                        if isinstance(v, dict):
+                            raw = v.get("value", 0)
+                            # Preserve string literals with quotes, strip Fortran '' → C++ ""
+                            if isinstance(raw, str) and raw.startswith("'"):
+                                vals.append('"' + raw[1:-1] + '"')
                             else:
-                                vals.append(v)
-                        if tgt_name and vals:
-                            data_map[tgt_name.lower()] = vals
+                                vals.append(raw)
+                        else:
+                            vals.append(v)
+                    if vals:
+                        data_map[tgt_name.lower()] = vals
         # Collect implicit (undeclared) names
         implicit = set()
         for stmt in body:
@@ -587,10 +814,20 @@ class CppGenerator:
             if not needs_init and vname.lower() not in param_names:
                 self._pending_merge_decls[vname.lower()] = self._get_implicit_type(sub, vname)
 
-        # Emit explicit declarations (with DATA initializers merged in)
+        # Collect COMMON variable names to skip local declarations
+        common_names = set()
         for stmt in body:
-            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
-                self._emit_declaration(stmt, skip_names=param_names, data_map=data_map)
+            if isinstance(stmt, dict) and stmt.get("var_type") == "COMMON":
+                for vi in stmt.get("variables", []):
+                    if isinstance(vi, dict):
+                        common_names.add(vi.get("name", "").lower())
+
+        # Emit explicit declarations (with DATA initializers merged in)
+        merged_decls = self._merge_declarations(body)
+        sub_skip = param_names | common_names
+        for stmt in merged_decls:
+            self._emit_declaration(stmt, skip_names=sub_skip, data_map=data_map,
+                                   save_names=save_names)
 
         self._emit("")
         self._current_param_names = param_names
@@ -609,7 +846,12 @@ class CppGenerator:
                         del first_use_locs[vname]
                     elif idx == stmt_index:
                         ctype = self._get_implicit_type(sub, vname)
-                        self._emit(f"{ctype} {vname} = {{0}};")
+                        vlow = vname.lower()
+                        data_vals = data_map.get(vlow, [])
+                        if data_vals:
+                            self._emit(f"static f2c::data_var<{ctype}> {vlow} = {data_vals[0]};")
+                        else:
+                            self._emit(f"{ctype} {vlow} = {{0}};")
                         del first_use_locs[vname]
             self._emit_statement(stmt)
             stmt_index += 1
@@ -619,7 +861,12 @@ class CppGenerator:
                 continue
             if vname in first_use_locs:
                 ctype = self._get_implicit_type(sub, vname)
-                self._emit(f"{ctype} {vname} = {{0}};")
+                vlow = vname.lower()
+                data_vals = data_map.get(vlow, [])
+                if data_vals:
+                    self._emit(f"static f2c::data_var<{ctype}> {vlow} = {data_vals[0]};")
+                else:
+                    self._emit(f"{ctype} {vlow} = {{0}};")
 
         self.indent_level -= 1
         self._emit("}")
@@ -651,7 +898,7 @@ class CppGenerator:
             m = _re.match(r'CHARACTER\*(\d+)', ret_type.upper())
             if m:
                 char_ret_len = int(m.group(1))
-                c_ret = f"f2c::f2c_string<{char_ret_len}>"
+                c_ret = f"f2c::fstring<{char_ret_len}>"
             else:
                 c_ret = "char"
 
@@ -739,12 +986,20 @@ class CppGenerator:
             self._emit_if(stmt)
         elif stmt_type == "DoLoop":
             self._emit_do(stmt)
+        elif stmt_type == "ComputedGoto":
+            self._emit_computed_goto(stmt)
         elif stmt_type == "Goto":
             self._emit_goto(stmt)
         elif stmt_type == "Return":
             self._emit_return(stmt)
         elif stmt_type == "Stop":
             self._emit_stop(stmt)
+        elif stmt.get("node_type") == 20:  # NodeType.CYCLE
+            self._emit("continue;")
+        elif stmt.get("node_type") == 21:  # NodeType.EXIT
+            self._emit("break;")
+        elif stmt_type == "PAUSE" or stmt.get("node_type") == 18:  # NodeType.PAUSE
+            self._emit(f'f2c::fortran_pause();')
         elif stmt_type == "IoStatement" or "io_type" in stmt:
             self._emit_io(stmt)
         elif stmt_type == "Declaration":
@@ -810,8 +1065,21 @@ class CppGenerator:
 
     def _emit_call(self, stmt: dict):
         name = stmt.get("name", "")
+        name_upper = name.upper()
+        # Handle intrinsic subroutines
+        if name_upper == "FLUSH":
+            args = stmt.get("args", [])
+            for a in args:
+                if isinstance(a, dict) and a.get("__type__") == "Identifier":
+                    self._emit(f"f2c::flush({a['name']});")
+                elif isinstance(a, dict) and a.get("__type__") == "Literal":
+                    lit_val = self._expr_str(a)
+                    self._emit(f"f2c::flush({lit_val});")
+                else:
+                    self._emit(f"f2c::flush({self._expr_str(a)});")
+            return
         # Skip calls to undefined subroutines
-        if name.upper() not in self._known_subroutines and name.lower() not in self._known_subroutines:
+        if name_upper not in self._known_subroutines and name.lower() not in self._known_subroutines:
             self._emit(f"// call to undefined subroutine: {name} — skipped")
             return
         sym_name = self._mangle_name(name)
@@ -881,7 +1149,9 @@ class CppGenerator:
             cond = self._expr_str(stmt.get("while_condition", {}))
             self._emit(f"while ({cond}) {{")
         elif var:
-            self._emit(f"for (int {var} = {start}; {var} <= {end}; {var} += {step}) {{")
+            # DO variable: no 'int' prefix because it may already be declared
+            # in this scope (Fortran reuses the same variable).
+            self._emit(f"for ({var} = {start}; {var} <= {end}; {var} += {step}) {{")
         else:
             self._emit("for (;;) {")
 
@@ -890,6 +1160,19 @@ class CppGenerator:
             self._emit_statement(s)
         self.indent_level -= 1
         self._emit("}")
+
+    def _emit_computed_goto(self, stmt: dict):
+        """Emit computed GOTO as a switch statement."""
+        labels = stmt.get("labels", [])
+        expr = stmt.get("expression", {})
+        expr_str = self._expr_str(expr) if isinstance(expr, dict) else str(expr)
+        if labels and expr_str:
+            self._emit(f"switch ({expr_str}) {{")
+            self.indent_level += 1
+            for idx, lbl in enumerate(labels):
+                self._emit(f"case {idx + 1}: goto label_{lbl};")
+            self.indent_level -= 1
+            self._emit("}")
 
     def _emit_goto(self, stmt: dict):
         label = stmt.get("target_label", 0)
@@ -1079,9 +1362,15 @@ class CppGenerator:
                         parts.append(self._ido_expr(i))
                     elif isinstance(i, dict) and i.get("__type__") == "FunctionCall":
                         fn = i.get("name", "")
-                        if fn.upper() in FORTRAN_INTRINSIC_TO_C or fn.upper() in self._known_subroutines:
-                            # Generate inline ABI call for user-defined functions
-                            sym = self._mangle_name(fn) if fn.upper() in self._known_subroutines else FORTRAN_INTRINSIC_TO_C[fn.upper()]
+                        if fn.upper() in FORTRAN_INTRINSIC_TO_C:
+                            # Fortran intrinsic: use inline call (returns value directly)
+                            sym = FORTRAN_INTRINSIC_TO_C[fn.upper()]
+                            args = i.get("args", [])
+                            arg_strs = [self._expr_str(a) for a in args]
+                            parts.append(f"{sym}({', '.join(arg_strs)})")
+                        elif fn.upper() in self._known_subroutines:
+                            # User-defined subroutine ABI call
+                            sym = self._mangle_name(fn)
                             args = i.get("args", [])
                             arg_strs = []
                             for a in args:
@@ -1315,8 +1604,10 @@ class CppGenerator:
         else:
             return f"f2c::ido({start}, {end}, {capture}(f2c_integer {do_var}) {{ return {body_str}; }})"
 
-    def _emit_declaration(self, stmt: dict, skip_names: set = None, data_map: dict = None):
-        """Emit C++ variable declarations, skipping parameter names. Merges DATA initializers."""
+    def _emit_declaration(self, stmt: dict, skip_names: set = None, data_map: dict = None,
+                          save_names: set = None):
+        """Emit C++ variable declarations, skipping parameter names. Merges DATA initializers.
+        save_names: set of variable names that need 'static' storage (Fortran SAVE)."""
         var_type = stmt.get("var_type", "")
         # COMMON: variables are already emitted at file scope — skip
         if var_type == "COMMON":
@@ -1326,9 +1617,24 @@ class CppGenerator:
                 vname = vi.get("name", "")
                 if not vname or vname.lower() in skip_names:
                     continue
-                c_type = self._get_implicit_type({"body": []}, vname)
+                vlow = vname.lower()
+                # Use explicit type if available, otherwise implicit rules
+                vi_explicit_type = vi.get("var_type", "")
+                if vi_explicit_type:
+                    c_type = self._c_type(vi_explicit_type)
+                else:
+                    c_type = self._get_implicit_type({"body": []}, vname)
                 value = vi.get("initial_value", 0)
-                self._emit(f"constexpr {c_type} {vname} = {self._expr_str(value)};")
+                # Handle CHARACTER PARAMETER: value like 'helLo' → fstring<N>
+                if vi_explicit_type == "CHARACTER" or (isinstance(value, dict) and
+                    value.get("lit_type") == "CHARACTER"):
+                    val_str = self._expr_str(value)
+                    char_len = vi.get("char_len", 0) or len(val_str) - 2  # strip quotes
+                    if char_len < 1:
+                        char_len = 1
+                    self._emit(f"f2c::fstring<{char_len}> {vlow} = {val_str};")
+                else:
+                    self._emit(f"constexpr {c_type} {vlow} = {self._expr_str(value)};")
             return
         elif not var_type:
             c_type = self._c_type("REAL")
@@ -1338,6 +1644,8 @@ class CppGenerator:
             skip_names = set()
         if data_map is None:
             data_map = {}
+        if save_names is None:
+            save_names = set()
         char_len = stmt.get("length", 0)  # declaration-level fallback
         # Track character variable names for IO list spacing
         if var_type == "CHARACTER":
@@ -1346,6 +1654,9 @@ class CppGenerator:
         for vi in stmt.get("variables", []):
             vname = vi.get("name", "").lower()
             if vname in skip_names:
+                continue
+            # Skip already-emitted variables (e.g. REAL a,b + DIMENSION a(3))
+            if vname in self._emitted_vars:
                 continue
             # Skip: variable name matches a known function/subroutine defined in this file
             if vname.upper() in self._known_subroutines:
@@ -1361,12 +1672,29 @@ class CppGenerator:
                 c_type = self._c_type("INTEGER") if first in 'ijklmn' else self._c_type("REAL")
             # Per-variable character length takes priority
             vi_char_len = vi.get("char_len", 0) or char_len
+            # Get inline initializer (e.g. INTEGER var / 321 /)
+            inline_init = vi.get("initial_value")
             # Get DATA initializer values for this variable
             init_vals = data_map.get(vname.lower(), [])
             init_str = ""
-            is_static = False
+            is_static = (vname.lower() in save_names)
             data_wrapper = ""  # f2c::data_var<T> for DATA statements
-            if init_vals:
+            if inline_init is not None and inline_init != "None":
+                # Inline initialization from declaration
+                is_static = True
+                if isinstance(inline_init, dict) and inline_init.get("__type__") == "Literal":
+                    raw = inline_init.get("value", 0)
+                    if isinstance(raw, str) and raw.startswith("'"):
+                        init_str = " = " + '"' + raw[1:-1] + '"'
+                    elif isinstance(raw, str) and raw[0].isdigit() and 'H' in raw.upper():
+                        # Hollerith constant: 4HPOOL → extract text after H
+                        h_text = raw[raw.upper().index('H') + 1:]
+                        init_str = ' = "' + h_text + '"'
+                    else:
+                        init_str = " = " + self._expr_str(inline_init)
+                else:
+                    init_str = " = " + str(inline_init)
+            elif init_vals:
                 # Fortran DATA: one-time initialization → static f2c::data_var<T>
                 is_static = True
                 data_wrapper = "f2c::data_var"
@@ -1383,6 +1711,7 @@ class CppGenerator:
                 type_str = f"{static_kw}{data_wrapper}<{c_type}>"
             else:
                 type_str = f"{static_kw}{c_type}"
+            self._emitted_vars.add(vname)
             if var_type == "CHARACTER" and vi_char_len > 0:
                 if vi_char_len == 1:
                     self._emit(f"{type_str} {vname}{init_str};")
@@ -1397,12 +1726,12 @@ class CppGenerator:
                                 dim_strs.append("1")
                     if dim_strs:
                         brackets = "".join(f"[{s}]" for s in dim_strs)
-                        self._emit(f"f2c::f2c_string<{vi_char_len}> {vname}{brackets} = {{}};")
+                        self._emit(f"f2c::fstring<{vi_char_len}> {vname}{brackets} = {{}};")
                     else:
-                        self._emit(f"f2c::f2c_string<{vi_char_len}> {vname}[1] = {{}};")
+                        self._emit(f"f2c::fstring<{vi_char_len}> {vname}[1] = {{}};")
                     self._declared_dims[vname.lower()] = dims
                 else:
-                    self._emit(f"f2c::f2c_string<{vi_char_len}> {vname}{init_str};")
+                    self._emit(f"f2c::fstring<{vi_char_len}> {vname}{init_str};")
             elif dims:
 
                 dim_strs = []
@@ -1459,7 +1788,10 @@ class CppGenerator:
         """Convert a Fortran format string to C++ format string.
         Strips outer quotes and unescapes Fortran doubled quotes ('' → ').
         """
-        s = fmt.strip("'\"")
+        s = fmt
+        # Strip exactly one pair of outer quotes (not all leading/trailing quotes)
+        if len(s) >= 2 and s[0] in ("'", '"') and s[-1] == s[0]:
+            s = s[1:-1]
         # Unescape Fortran doubled quotes: '' → '  and  "" → "
         s = s.replace("''", "'").replace('""', '"')
         return s
@@ -1703,7 +2035,7 @@ class CppGenerator:
                         import re as _re
                         m = _re.match(r'CHARACTER\*(\d+)', ret_type.upper())
                         if m:
-                            c_ret = f"f2c::f2c_string<{int(m.group(1))}>"
+                            c_ret = f"f2c::fstring<{int(m.group(1))}>"
                     params = unit.get("params", [])
                     typed = []
                     for p in params:

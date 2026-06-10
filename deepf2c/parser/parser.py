@@ -659,6 +659,25 @@ class FortranParser:
                         var_len = int(self.advance().value)
 
                 vi = VariableInfo(name=name, dimension=dims, char_len=var_len)
+                # Check for inline DATA initializer: name / value /
+                if (self.match(TokenKind.DELIMITER, "/") or
+                    self.match(TokenKind.OPERATOR, "/")):
+                    self.advance()
+                    # Parse the initializer value
+                    if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
+                                             TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT):
+                        val_node = self.parse_literal()
+                        vi.initial_value = val_node
+                    elif self.peek().kind == TokenKind.HOLLERITH:
+                        h_val = self.advance().value
+                        vi.initial_value = Literal(value=h_val, lit_type="CHARACTER")
+                    elif self.peek().kind == TokenKind.IDENTIFIER:
+                        name_val = self.advance().value
+                        vi.initial_value = name_val
+                    # Expect closing /
+                    if (self.match(TokenKind.DELIMITER, "/") or
+                        self.match(TokenKind.OPERATOR, "/")):
+                        self.advance()
                 decl.variables.append(vi)
             else:
                 break
@@ -773,10 +792,35 @@ class FortranParser:
         return Declaration(var_type="IMPLICIT", implicit_rules=rules)
 
     def parse_save(self) -> ASTNode:
-        """Parse SAVE statement."""
+        """Parse SAVE statement.
+        Returns a Declaration node with is_saved flag on each variable.
+        """
         self.advance()
-        self.skip_to_eol()
-        return ASTNode(NodeType.DECLARATION)
+        if self.match(TokenKind.EOL) or self.match(TokenKind.EOF):
+            self.skip_to_eol()
+            # SAVE without list means save all eligible variables
+            return ASTNode(NodeType.DECLARATION)
+        # SAVE with list: save a, b, c
+        from deepf2c.ast_nodes import Declaration as DeclNode
+        vars_list = []
+        while not self.match(TokenKind.EOL) and not self.match(TokenKind.EOF):
+            if self.match(TokenKind.DELIMITER, ","):
+                self.advance()
+                continue
+            tok = self.peek()
+            if tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                self.advance()
+                var_name = tok.value.lower() if tok.kind == TokenKind.KEYWORD else tok.value
+                vars_list.append({"name": var_name, "dimension": [],
+                                  "initial_value": None, "char_len": 0,
+                                  "var_type": "", "is_saved": True})
+            else:
+                break
+        node = DeclNode()
+        node.__dict__["__type__"] = "Declaration"
+        node.__dict__["var_type"] = "SAVE"
+        node.__dict__["variables"] = vars_list
+        return node
 
     def parse_external(self) -> ASTNode:
         """Parse EXTERNAL statement."""
@@ -1161,7 +1205,9 @@ class FortranParser:
         """Parse PAUSE statement."""
         self.advance()
         self.skip_to_eol()
-        return ASTNode(NodeType.PAUSE)
+        node = ASTNode(NodeType.PAUSE)
+        node.__dict__["__type__"] = "PAUSE"
+        return node
 
     def parse_assign(self) -> ASTNode:
         """Parse ASSIGN statement."""
@@ -1368,11 +1414,11 @@ class FortranParser:
                 if result is not None:
                     items.append(result)
                     continue
-                # Not implied-DO, treat as parenthesized expression
-                self.advance()  # consume '('
+                # Not implied-DO: parse full expression starting with '('
+                # Use parse_expression directly to handle binary operators after ')'
                 expr = self.parse_expression()
-                self.expect(TokenKind.DELIMITER, ")")
-                items.append(expr)
+                if expr is not None:
+                    items.append(expr)
                 continue
             expr = self.parse_expression()
             if expr is not None:
@@ -1457,11 +1503,22 @@ class FortranParser:
     def parse_format(self) -> Format:
         """Parse FORMAT statement."""
         self.advance()  # FORMAT
-        parts = []
+        tokens = []
         while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
-            parts.append(self.advance().value)
+            tokens.append(self.advance())
         self.skip_to_eol()
-        return Format(format_string="".join(str(p) for p in parts))
+        # Reconstruct format string, preserving space between adjacent
+        # STRING_LIT tokens so that 'abc' 'def' stays as 'abc' 'def'
+        # instead of being joined into 'abc''def' (which would be
+        # interpreted as an escaped quote by the format converter).
+        parts = []
+        for i, tok in enumerate(tokens):
+            parts.append(str(tok.value))
+            if (tok.kind == TokenKind.STRING_LIT
+                    and i + 1 < len(tokens)
+                    and tokens[i + 1].kind == TokenKind.STRING_LIT):
+                parts.append(" ")
+        return Format(format_string="".join(parts))
 
     # ── Expressions ────────────────────────────────────────────
 
@@ -1506,7 +1563,9 @@ class FortranParser:
         # Handle unary operators
         elif tok.kind == TokenKind.OPERATOR and tok.value in ("-", "+"):
             self.advance()
-            operand = self.parse_primary()
+            # In Fortran, ** binds tighter than unary -/+:  -1.3**2 = -(1.3**2)
+            # Parse the operand with the SAME min_prec so ** binds inside it
+            operand = self.parse_expression(min_prec=min_prec)
             if operand is None:
                 return None
             left = UnaryOp(op=tok.value, operand=operand)

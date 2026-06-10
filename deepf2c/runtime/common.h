@@ -53,8 +53,13 @@ struct f2c_logical {
     constexpr f2c_logical() : val(0) {}
     constexpr f2c_logical(int32_t v) : val(v) {}
     constexpr operator int32_t() const { return val; }
-    constexpr operator bool() const { return val != 0; }
+    explicit constexpr operator bool() const { return val != 0; }
     f2c_logical& operator=(int32_t v) { val = v; return *this; }
+    f2c_logical operator!() const { return f2c_logical(val ? 0 : -1); }
+    friend f2c_logical operator&&(f2c_logical a, f2c_logical b) { return f2c_logical(a.val && b.val ? -1 : 0); }
+    friend f2c_logical operator||(f2c_logical a, f2c_logical b) { return f2c_logical(a.val || b.val ? -1 : 0); }
+    friend f2c_logical operator==(f2c_logical a, f2c_logical b) { return f2c_logical(a.val == b.val ? -1 : 0); }
+    friend f2c_logical operator!=(f2c_logical a, f2c_logical b) { return f2c_logical(a.val != b.val ? -1 : 0); }
 };
 
 using f2c_l1      = int8_t;      // LOGICAL*1
@@ -84,11 +89,18 @@ struct f2c_dcomplex { f2c_double r, i; };
 namespace f2c {
 
 template<typename T, int N>
-struct f2c_common_arr {
+struct common_arr {
     T _d[N];
 
     // Default-initialize to zero
-    f2c_common_arr() { for (int i = 0; i < N; i++) _d[i] = T{}; }
+    common_arr() { for (int i = 0; i < N; i++) _d[i] = T{}; }
+
+    // Aggregate initialization from DATA: common_arr<int,3> v{{1,2,3}};
+    common_arr(std::initializer_list<T> il) {
+        int i = 0;
+        for (auto& x : il) { if (i < N) _d[i++] = x; }
+        for (; i < N; i++) _d[i] = T{};
+    }
 
     // Scalar broadcast: arr = 42 sets all elements
     void operator=(T val) { for (int i = 0; i < N; i++) _d[i] = val; }
@@ -101,11 +113,33 @@ struct f2c_common_arr {
     T& operator[](int i) { return _d[i]; }
     const T& operator[](int i) const { return _d[i]; }
 
-    // write.h compatibility: simulates f2c_string interface
+    // write.h compatibility: simulates string interface
     int capacity() const { return N; }
     const T* data() const { return _d; }
     T* data() { return _d; }
 };
+
+// Fortran bitwise intrinsics: AND, OR, XOR, NOT, IAND, IOR, IEOR
+inline f2c_integer bit_and(f2c_integer a, f2c_integer b) { return a & b; }
+inline f2c_integer bit_or(f2c_integer a, f2c_integer b) { return a | b; }
+inline f2c_integer bit_xor(f2c_integer a, f2c_integer b) { return a ^ b; }
+inline f2c_integer bit_not(f2c_integer a) { return ~a; }
+inline f2c_integer bit_iand(f2c_integer a, f2c_integer b) { return a & b; }
+inline f2c_integer bit_ior(f2c_integer a, f2c_integer b) { return a | b; }
+inline f2c_integer bit_ieor(f2c_integer a, f2c_integer b) { return a ^ b; }
+
+// Fortran BTEST(i, pos): test bit at position pos
+inline f2c_logical btest(f2c_integer i, f2c_integer pos) {
+    return f2c_logical((i >> pos) & 1);
+}
+
+// Fortran MAXVAL(arr): maximum value in an array
+template<typename T, std::size_t N>
+inline T maxval(const T (&arr)[N]) {
+    T m = arr[0];
+    for (std::size_t i = 1; i < N; i++) if (arr[i] > m) m = arr[i];
+    return m;
+}
 
 } // namespace f2c
 
@@ -126,7 +160,7 @@ struct f2c_common_arr {
 #include "array.h"
 #include "array_intrinsics.h"
 #include "unit_manager.h"
-#include "fortran_string.h"   // before write.h: write_list needs f2c_string<>
+#include "fortran_string.h"   // before write.h: write_list needs fstring<N>
 #include "write.h"
 #include "io.h"
 #include "common_manager.h"

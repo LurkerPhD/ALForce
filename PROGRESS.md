@@ -309,7 +309,7 @@
 - [x] `test/subroutine_2.f`
 - [ ] ⚠ DIFF      `test/subroutine_3.f`
 - [ ] ❌ BUILD FAIL      `test/subroutine_4.f`
-- [ ] ❌ BUILD FAIL      `test/subroutine_5.f`
+- [x]      `test/subroutine_5.f`
 - [ ] ❌ BUILD FAIL      `test/subroutine_6.f`
 - [ ] ❌ BUILD FAIL      `test/subroutine_7.f`
 - [ ] ⚠ DIFF      `test/subroutine_8.f`
@@ -1026,7 +1026,7 @@
 
 - [ ] ⚠ DIFF      `test/alter_return_in_entry.f`
 - [x]      `test/alternate_return_3labels.f`
-- [ ] ❌ BUILD FAIL      `test/alternate_return_mixed.f`
+- [x]      `test/alternate_return_mixed.f`
 - [ ] ⚠ DIFF      `test/alternate_return_save.f`
 
 

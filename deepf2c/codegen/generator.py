@@ -153,8 +153,21 @@ class CppGenerator:
                     fwd_params = ", ".join(param_strs)
                     self._emit(f"void {self._mangle_name(uname)}({fwd_params});")
                 elif utype == "Function":
-                    # TODO: handle function return type for forward decl
-                    self._emit(f"f2c_integer {self._mangle_name(uname)}();")
+                    # Collect for emission after extern "C" block
+                    if not hasattr(self, '_func_fwd_decls'):
+                        self._func_fwd_decls = []
+                    fparams = unit.get("params", [])
+                    fwd_ps = []
+                    for p in fparams:
+                        if p.get("type") == "alt_return":
+                            continue
+                        pname = p.get("name", "x")
+                        ptype = self._get_implicit_type(unit, pname)
+                        fwd_ps.append(f"{ptype} {pname}")
+                    fwd_pstr = ", ".join(fwd_ps)
+                    ret_type = unit.get("return_type", "REAL")
+                    c_ret = self._c_type(ret_type)
+                    self._func_fwd_decls.append(f"{c_ret} {self._mangle_name(uname)}({fwd_pstr});")
             if any(unit.get("__type__") in ("Subroutine", "Function") for unit in units):
                 self._emit()
 
@@ -164,6 +177,9 @@ class CppGenerator:
 
             # Close extern "C" block
             self._emit("} // extern \"C\"")
+            # Emit C++ wrapper forward declarations (outside extern C)
+            for decl in getattr(self, '_func_fwd_decls', []):
+                self._emit(decl)
             self._emit()
 
             cpp_source = "\n".join(self.output_lines)
@@ -2100,8 +2116,8 @@ class CppGenerator:
         name = stmt.get("name", "")
         c_func = FORTRAN_INTRINSIC_TO_C.get(name.upper(), "")
         if not c_func:
-            # User-defined function: call C++ wrapper (uppercase name, returns value)
-            c_func = name.upper()
+            # User-defined function: use mangled name (lowercase + _ suffix)
+            c_func = self._mangle_name(name)
         args = ", ".join(self._expr_str(a) for a in stmt.get("args", []))
         self._emit(f"{c_func}({args});")
 
@@ -2265,13 +2281,18 @@ class CppGenerator:
             c_func = FORTRAN_INTRINSIC_TO_C.get(name.upper(), name)
             args = node.get("args", [])
             arg_strs = [self._expr_str(a) for a in args]
-            # If not a known intrinsic, treat as array reference: rv(i) → rv[i-1]
-            if name.upper() not in FORTRAN_INTRINSIC_TO_C and name.upper() not in (n.upper() for n in ["CALL"]):
+            # If not a known intrinsic or user function, treat as array reference
+            known_func = FORTRAN_INTRINSIC_TO_C.get(name.upper()) or name.upper() in getattr(self, '_known_subroutines', set())
+            if not known_func:
                 idx_strs = [f"({a} - 1)" for a in arg_strs]
                 return f"{name}[{'][' .join(idx_strs)}]"
             # Handle multi-arg min/max: wrap in {} for initializer_list
             if c_func in ("std::min", "std::max") and len(arg_strs) > 2:
                 return f"{c_func}({{{', '.join(arg_strs)}}})"
+            # User-defined function: use wrapper (uppercase name, pass args by value)
+            if name.upper() in getattr(self, '_known_subroutines', set()):
+                c_func = self._mangle_name(name)
+                return f"{c_func}({', '.join(arg_strs)})"
             return f"{c_func}({', '.join(arg_strs)})"
         elif ntype == "SubstringRef":
             target = self._expr_str(node.get("target"))

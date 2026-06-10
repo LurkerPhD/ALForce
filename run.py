@@ -10,13 +10,15 @@ Workflow:
   Phase 5 — Run & compare           (executables, managed by run.py)
 
 Usage:
-  python run.py                        # Run all tests
+  python run.py                        # Run all tests, all phases
   python run.py <name> [<name> ...]    # Run specific tests
   python run.py -j4                    # Parallel build (4 jobs)
   python run.py --filter PATTERN       # Run tests matching pattern
   python run.py --run fort             # Only run Fortran version (print output)
   python run.py --run cpp              # Only run C++ version (print output)
   python run.py --clean                # Wipe build dir before running
+  python run.py --phases 1,2,3         # Only run configure + fort_build + convert
+  python run.py --phases 5             # Only run & compare (skip build)
 """
 
 import sys, subprocess, shutil, argparse, time, json
@@ -156,17 +158,17 @@ def resolve_tests(args: list[str]) -> list[TestCase]:
 
 # ── CMake orchestration ────────────────────────────────────────
 
-def _cmake(cmd: list[str], log) -> bool:
-    """Run a cmake command, streaming stdout/stderr to both screen
-    and log in real-time.  Returns True on success."""
+def _cmake(cmd: list[str]) -> tuple[bool, list[str]]:
+    """Run a cmake command. Returns (success, output_lines)."""
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          text=True, bufsize=1)
+    lines = []
     for line in p.stdout:
         line = line.rstrip()
         if line:
-            log(line)
+            lines.append(line)
     p.wait()
-    return p.returncode == 0
+    return p.returncode == 0, lines
 
 
 def _build_targets(targets: list[str], jobs: int,
@@ -184,20 +186,23 @@ def _build_targets(targets: list[str], jobs: int,
 
     for i, t in enumerate(targets, start=start):
         print(f"    [{i:>{w}}/{n}] {cyan(t)} ...", end=" ", flush=True)
-        log(f"--- [{i}/{n}] {t} ---")
 
         cmd = ["cmake", "--build", str(BUILD_DIR)]
         if jobs > 1:
             cmd.extend(["-j", str(jobs)])
         cmd.extend(["--target", t])
-        ok = _cmake(cmd, log)
+        ok, lines = _cmake(cmd)
 
         exe_ok = (fort_exe_dir / t).is_file() or (cpp_exe_dir / t).is_file()
         result[t] = ok and exe_ok
 
         print(f"{green('✓') if result[t] else red('FAIL')}")
-        if not result[t]:
+        if result[t]:
+            log(f"  ✓ {t}")
+        else:
             log(f"  BUILD FAILED: {t}")
+            for line in lines:
+                log(f"    {line}")
 
     return result
 
@@ -255,10 +260,14 @@ def run_tests(tests: list[TestCase],
               parallel: int = 1, filter_pat: str = "",
               int8: bool = False, real8: bool = False,
               gfortran: bool = False,
-              run_mode: str = "both") -> list[TestResult]:
+              run_mode: str = "both",
+              phases: set[int] | None = None) -> list[TestResult]:
 
     if filter_pat:
         tests = [t for t in tests if filter_pat.lower() in t.name.lower()]
+
+    if phases is None:
+        phases = {1, 2, 3, 4, 5}
 
     # ── Blacklist ──────────────────────────────────────────────
     blacklist = load_blacklist()
@@ -281,24 +290,32 @@ def run_tests(tests: list[TestCase],
         log_fh.flush()
 
     # ── Phase 1: CMake configure ───────────────────────────────
-    print(f"\n{bold('Phase 1:')} CMake configure ...")
-    log_write("Phase 1: CMake configure")
-    log_write("=" * 60)
+    if 1 in phases:
+        print(f"\n{bold('Phase 1:')} CMake configure ...")
+        log_write("Phase 1: CMake configure")
+        log_write("=" * 60)
 
-    cfg_cmd = [
-        "cmake", "-S", str(TEST_DIR), "-B", str(BUILD_DIR),
-        "-DCMAKE_BUILD_TYPE=Debug",
-    ]
-    if int8:     cfg_cmd.append("-DINT8=ON")
-    if real8:    cfg_cmd.append("-DREAL8=ON")
-    if gfortran: cfg_cmd.append("-DGFORTRAN=ON")
+        cfg_cmd = [
+            "cmake", "-S", str(TEST_DIR), "-B", str(BUILD_DIR),
+            "-DCMAKE_BUILD_TYPE=Debug",
+        ]
+        if int8:     cfg_cmd.append("-DINT8=ON")
+        if real8:    cfg_cmd.append("-DREAL8=ON")
+        if gfortran: cfg_cmd.append("-DGFORTRAN=ON")
 
-    # print(f"  cmake command: {" ".join(cfg_cmd)}\n")
-    if not _cmake(cfg_cmd, log_write):
-        print(f"  {red('CONFIGURE FAILED')} — see {log_path}")
-        log_fh.close()
-        return results
-    print(f"  {green('✓')} Configure done\n")
+        # print(f"  cmake command: {" ".join(cfg_cmd)}\n")
+        cfg_ok, cfg_lines = _cmake(cfg_cmd)
+        if not cfg_ok:
+            print(f"  {red('CONFIGURE FAILED')} — see {log_path}")
+            log_write(f"  CONFIGURE FAILED")
+            for line in cfg_lines:
+                log_write(f"    {line}")
+            log_fh.close()
+            return results
+        print(f"  {green('✓')} Configure done\n")
+    else:
+        log_write(f"\nPhase 1: SKIPPED (--phases excludes 1)")
+        print(f"{bold('Phase 1:')} {yellow('SKIPPED')}")
 
     # ── Partition tests ────────────────────────────────────────
     skipped_convert = [t for t in tests if t.name in bl_convert]
@@ -324,29 +341,35 @@ def run_tests(tests: list[TestCase],
     converted_ok: set[str] = set()
 
     n_build = len(build_tests)
-    print(f"{bold('Phase 2:')} Build Fortran executables ({n_build} tests)")
-    log_write(f"\nPhase 2: Fortran build ({n_build} tests)")
-    log_write("=" * 60)
 
-    # Report Phase 1 skips at top of Phase 2
-    for t in skipped_convert:
-        print(f"  {yellow('SKIP')} {cyan(t.name)} (convert blacklist)")
-    for t in skipped_build:
-        print(f"  {yellow('SKIP')} {cyan(t.name)} (build blacklist)")
+    if 2 in phases:
+        print(f"{bold('Phase 2:')} Build Fortran executables ({n_build} tests)")
+        log_write(f"\nPhase 2: Fortran build ({n_build} tests)")
+        log_write("=" * 60)
 
-    if need_fortran and build_tests:
-        ft = [f"f2c_{t.name}_fortran" for t in build_tests]
-        log_write("--- fortran ---")
-        ft_ok = _build_targets(ft, parallel, fort_exe_dir, cpp_exe_dir, log_write)
-        fortran_ok = {t.removeprefix("f2c_").removesuffix("_fortran") for t, ok in ft_ok.items() if ok}
-        n_fok = len(fortran_ok)
-        n_ffail = n_build - n_fok
-        n_fskip = len(tests) - n_build
-        parts = [f"{green(str(n_fok))} built"]
-        if n_ffail: parts.append(f"{red(str(n_ffail))} failed")
-        if n_fskip: parts.append(f"{yellow(str(n_fskip))} skipped")
-        print(f"  {', '.join(parts)}  (total: {len(tests)})")
-    print()
+        # Report Phase 1 skips at top of Phase 2
+        for t in skipped_convert:
+            print(f"  {yellow('SKIP')} {cyan(t.name)} (convert blacklist)")
+        for t in skipped_build:
+            print(f"  {yellow('SKIP')} {cyan(t.name)} (build blacklist)")
+
+        if need_fortran and build_tests:
+            ft = [f"f2c_{t.name}_fortran" for t in build_tests]
+            ft_ok = _build_targets(ft, parallel, fort_exe_dir, cpp_exe_dir, log_write)
+            fortran_ok = {t.removeprefix("f2c_").removesuffix("_fortran") for t, ok in ft_ok.items() if ok}
+            n_fok = len(fortran_ok)
+            n_ffail = n_build - n_fok
+            n_fskip = len(tests) - n_build
+            parts = [f"{green(str(n_fok))} built"]
+            if n_ffail: parts.append(f"{red(str(n_ffail))} failed")
+            if n_fskip: parts.append(f"{yellow(str(n_fskip))} skipped")
+            print(f"  {', '.join(parts)}  (total: {len(tests)})")
+        print()
+    else:
+        # Phase skipped — assume all fortran already built
+        fortran_ok = {t.name for t in build_tests}
+        log_write(f"\nPhase 2: SKIPPED (--phases excludes 2)")
+        print(f"{bold('Phase 2:')} {yellow('SKIPPED')}")
 
     # ── Phase 3: Convert (only for tests where Fortran built) ──
     # Fortran build failures propagate as skips
@@ -356,7 +379,7 @@ def run_tests(tests: list[TestCase],
 
     convert_tests = [t for t in build_tests if t.name not in skip_reasons]
 
-    if need_convert and convert_tests:
+    if 3 in phases and need_convert and convert_tests:
         n_conv = len(convert_tests)
         wc = len(str(n_conv))
         print(f"{bold('Phase 3:')} Convert Fortran → C++ ({n_conv} tests)")
@@ -400,27 +423,26 @@ def run_tests(tests: list[TestCase],
         if parallel <= 1 or n_conv <= 1:
             for i, tc in enumerate(convert_tests, 1):
                 print(f"    [{i:>{wc}}/{n_conv}] {cyan(tc.name)} ...", end=" ", flush=True)
-                log_write(f"--- [{i}/{n_conv}] {tc.name} ---")
 
                 try:
                     p = subprocess.run(_build_cmd(tc), capture_output=True, text=True,
                                        timeout=120, env=_pipe_env)
-                    for line in p.stdout.splitlines():
-                        line = line.rstrip()
-                        if line:
-                            log_write(line)
-                    for line in p.stderr.splitlines():
-                        line = line.rstrip()
-                        if line:
-                            log_write(line)
-
                     if p.returncode == 0:
                         converted_ok.add(tc.name)
                         _deploy_artifacts(BUILD_DIR / "gen" / tc.name, tc.fort_sources)
                         print(f"{green('✓')}")
+                        log_write(f"  PASS {tc.name}")
                     else:
                         print(f"{red('FAIL')}")
                         log_write(f"  CONVERT FAILED: {tc.name}")
+                        for line in p.stdout.splitlines():
+                            line = line.rstrip()
+                            if line:
+                                log_write(f"    {line}")
+                        for line in p.stderr.splitlines():
+                            line = line.rstrip()
+                            if line:
+                                log_write(f"    [stderr] {line}")
                 except subprocess.TimeoutExpired:
                     print(f"{red('TIMEOUT')}")
                     log_write(f"  CONVERT TIMEOUT (120s): {tc.name}")
@@ -432,20 +454,21 @@ def run_tests(tests: list[TestCase],
                 for f in as_completed(futures):
                     name, ok, lines = f.result()
                     done += 1
-                    with log_lock:
-                        log_write(f"--- [{done}/{n_conv}] {name} ---")
-                        for line in lines:
-                            log_write(line)
                     if ok:
                         converted_ok.add(name)
-                        # Need to look up the test case for fort_sources
                         _tc = next((t for t in convert_tests if t.name == name), None)
                         if _tc:
                             _deploy_artifacts(BUILD_DIR / "gen" / name, _tc.fort_sources)
                     print(f"    [{done:>{wc}}/{n_conv}] {cyan(name)} ... "
                           f"{green('✓') if ok else red('FAIL')}")
-                    if not ok:
-                        log_write(f"  CONVERT FAILED: {name}")
+                    if ok:
+                        with log_lock:
+                            log_write(f"  PASS {name}")
+                    else:
+                        with log_lock:
+                            log_write(f"  CONVERT FAILED: {name}")
+                            for line in lines:
+                                log_write(f"    {line}")
         n_cok = len(converted_ok)
         n_cfail = n_conv - n_cok
         n_cskip = len(tests) - n_conv
@@ -454,6 +477,11 @@ def run_tests(tests: list[TestCase],
         if n_cskip: parts.append(f"{yellow(str(n_cskip))} skipped")
         print(f"  {', '.join(parts)}  (total: {len(tests)})")
         print()
+    elif 3 not in phases:
+        # Phase skipped — assume all already converted
+        converted_ok = {t.name for t in build_tests if t.name not in skip_reasons}
+        log_write(f"\nPhase 3: SKIPPED (--phases excludes 3)")
+        print(f"{bold('Phase 3:')} {yellow('SKIPPED')}")
 
     # ── Phase 4: C++ build (only for tests that converted) ─────
     # Conversion failures propagate as skips
@@ -463,7 +491,7 @@ def run_tests(tests: list[TestCase],
 
     cpp_tests = [t for t in build_tests if t.name not in skip_reasons]
 
-    if need_cpp and cpp_tests:
+    if 4 in phases and need_cpp and cpp_tests:
         cpt = [f"f2c_{t.name}_cpp" for t in cpp_tests]
         print(f"{bold('Phase 4:')} Build C++ executables ({len(cpt)} tests)")
         log_write(f"\nPhase 4: C++ build ({len(cpt)} tests)")
@@ -478,7 +506,6 @@ def run_tests(tests: list[TestCase],
                 if t.name not in {r.name for r in results}:
                     results.append(TestResult(name=t.name, skip_reason=reason))
 
-        log_write("--- cpp ---")
         cpp_ok = _build_targets(cpt, parallel, fort_exe_dir, cpp_exe_dir, log_write)
         n_cok = sum(1 for v in cpp_ok.values() if v)
         n_cfail = len(cpt) - n_cok
@@ -488,6 +515,16 @@ def run_tests(tests: list[TestCase],
         if n_cppskip: parts.append(f"{yellow(str(n_cppskip))} skipped")
         print(f"  {', '.join(parts)}  (total: {len(tests)})")
         print()
+    elif 4 not in phases:
+        log_write(f"\nPhase 4: SKIPPED (--phases excludes 4)")
+        print(f"{bold('Phase 4:')} {yellow('SKIPPED')}")
+
+    # ── Phase 5: Run & compare ─────────────────────────────────
+    if 5 not in phases:
+        log_write(f"\nPhase 5: SKIPPED (--phases excludes 5)")
+        print(f"{bold('Phase 5:')} {yellow('SKIPPED')}")
+        log_fh.close()
+        return results
 
     # ── Phase 5: Run & compare ─────────────────────────────────
     if run_mode in ("fort", "cpp"):
@@ -649,10 +686,24 @@ def main():
                    help="Use _ suffix convention (gfortran compat)")
     p.add_argument("--run", choices=["both", "fort", "cpp"], default="both",
                    help="both=compare, fort=print Fortran output, cpp=print C++ output")
+    p.add_argument("--phases", default="1,2,3,4,5",
+                   help="Comma-separated phase numbers to run (1=configure,2=fort_build,"
+                        "3=convert,4=cpp_build,5=compare, default: all)")
     args = p.parse_args()
 
     if args.clean and BUILD_DIR.exists():
         shutil.rmtree(BUILD_DIR)
+
+    # Parse phases
+    try:
+        phase_set = {int(s.strip()) for s in args.phases.split(",")}
+        invalid = phase_set - {1, 2, 3, 4, 5}
+        if invalid:
+            print(f"{red('ERROR')}: invalid phase(s): {sorted(invalid)} (must be 1-5)")
+            sys.exit(1)
+    except ValueError:
+        print(f"{red('ERROR')}: --phases must be comma-separated numbers, got: {args.phases}")
+        sys.exit(1)
 
     tests = resolve_tests(args.names)
     if args.filter:
@@ -667,11 +718,13 @@ def main():
     print(f"{bold('DeepF2C Test Runner')}")
     print(f"Tests: {len(tests)} ({single} single-file, {multi} multi-file)")
     print(f"Pipeline: run_pipeline.py  |  Compilers: gfortran + g++")
+    print(f"Phases: {','.join(str(p) for p in sorted(phase_set))}")
 
     t0 = time.time()
     results = run_tests(tests, parallel=args.jobs,
                         int8=args.int8, real8=args.real8,
-                        gfortran=args.gfortran, run_mode=args.run)
+                        gfortran=args.gfortran, run_mode=args.run,
+                        phases=phase_set)
     elapsed = time.time() - t0
     print_summary(results, elapsed)
 

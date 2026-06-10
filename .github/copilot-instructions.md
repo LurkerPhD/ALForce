@@ -19,8 +19,9 @@ python3 run.py -j8 --int8 --real8 --clean
 # Filter tests by name pattern
 python3 run.py --filter common
 
-# Verbose diff output on failures
-python3 run.py -v
+# Control which phases to run (1=configure,2=fort_build,3=convert,4=cpp_build,5=compare)
+python3 run.py --phases 1,2,3    # Only build convert, skip C++ build & compare
+python3 run.py --phases 5        # Only run & compare (skip all builds)
 
 # Quick parser-only test across all test files (no compilation)
 python3 test_parse.py
@@ -64,6 +65,8 @@ Steps are incremental — `check_step_done()` in `pipeline_utils.py` skips compl
 - **`parser/parser.py`** — Recursive-descent parser producing Fortran AST
 - **`semantic/analyzer.py`** — Cross-file symbol table, COMMON block merging, EQUIVALENCE analysis
 - **`codegen/generator.py`** — The main workhorse: converts AST to C++ source, mapping Fortran types, I/O, arrays, and control flow
+- **`transformer/`** — AST transformation layer (Fortran AST → C++ AST)
+- **`abi/`** — ABI adaptation layer (calling conventions, name mangling)
 - **`runtime/`** — Header-only C++ library (`common.h`, `intrinsics.h`, `array.h`, `write.h`, `io.h`, `fortran_string.h`, etc.) that implements Fortran semantics the generated code depends on
 - **`ast_nodes.py`** — `@dataclass` AST node definitions plus type/intrinsic mapping tables (`FORTRAN_TO_C_TYPE`, `FORTRAN_INTRINSIC_TO_C`)
 
@@ -96,9 +99,10 @@ The project is test-driven. The standard iteration cycle:
 1. Run `python3 run.py -j8 --real8 --int8 --clean` to get baseline failures
 2. Pick one failing (non-blacklisted) test case to fix
 3. Modify pipeline/parser/codegen/runtime code to make it PASS
-4. Always use `--clean` when re-testing to avoid stale build artifacts
-5. After 10 newly-PASSed tests, run full regression with `python3 run.py`
-6. Update `PROGRESS.md` and `docs/spec/` after each fix
+4. **Never run full `run.py` for testing a fix** — always test with a single case or small subset. Always use `--clean`
+5. After each PASS, update `PROGRESS.md` checkbox and add a note to `docs/spec/`
+6. After 10 newly-PASSed tests, run a full regression with `python3 run.py`
+7. After each meaningful fix, make a git commit with a descriptive message
 
 ### Priority Rules
 
@@ -125,3 +129,10 @@ All Fortran types map to `f2c_*` typedefs defined in `runtime/common.h` (e.g., `
 - `[ ]` — Not yet passing
 - `[x]` — PASS
 - `❌ BUILD FAIL` / `⚠ DIFF` — Failure type annotation
+
+### Code Change Constraints
+
+- **No boilerplate in generated code** — don't insert large helper blocks into `.cpp` output. Encapsulate complex Fortran semantics in the `runtime/` header library instead.
+- **Generated C++ must mirror Fortran structure** — the `.cpp` should be a direct, line-by-line analog of the original `.f`.
+- **F77 before F90** — always fix fixed-format issues before tackling free-format/modern syntax.
+- **Test subset, not full** — only run single or few test cases during development, never the whole suite. Use `python3 run.py <name> --clean` with `--filter` or explicit name args.

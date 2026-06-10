@@ -912,6 +912,9 @@ class FortranParser:
                     if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
                                              TokenKind.STRING_LIT, TokenKind.DOUBLE_LIT):
                         ds.values.append(self.parse_literal())
+                    elif self.peek().kind == TokenKind.HOLLERITH:
+                        h_val = self.advance().value
+                        ds.values.append(Literal(value=h_val, lit_type="HOLLERITH"))
                     elif self.match(TokenKind.OPERATOR, "-"):
                         # Negative number: -0.49 → negate literal value
                         self.advance()
@@ -1327,10 +1330,13 @@ class FortranParser:
                         else:
                             io.fmt_label = value
                     elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                        spec = self.advance().value.upper()
+                        ident_value = self.advance().value
+                        spec = ident_value.upper()
                         if self.match(TokenKind.OPERATOR, "="):
                             self.advance()
                             self._parse_io_specifier_value(io, spec)
+                        elif internal_file is not None:
+                            io.fmt = ident_value  # second bare identifier = format variable
                     elif self.peek().kind == TokenKind.STRING_LIT:
                         io.fmt = self.advance().value
                     elif self.match(TokenKind.DELIMITER, ","):

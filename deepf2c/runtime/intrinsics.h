@@ -247,16 +247,17 @@ inline f2c_real tand(f2c_real x) {
 // ── LOC(x) — address of variable (Cray pointer / LOC() intrinsic) ──
 template<typename T>
 inline f2c_integer loc(T& x) {
-    return reinterpret_cast<f2c_integer>(&x);
+    return static_cast<f2c_integer>(reinterpret_cast<uintptr_t>(&x));
 }
 
 // ── MALLOC / FREE — Cray pointer allocation ────────────────────
 inline f2c_integer fortran_malloc(f2c_integer size) {
-    return reinterpret_cast<f2c_integer>(std::malloc(static_cast<size_t>(size)));
+    return static_cast<f2c_integer>(reinterpret_cast<uintptr_t>(
+        std::malloc(static_cast<size_t>(size))));
 }
 
 inline void fortran_free(f2c_integer ptr) {
-    std::free(reinterpret_cast<void*>(ptr));
+    std::free(reinterpret_cast<void*>(static_cast<uintptr_t>(ptr)));
 }
 
 } // namespace f2c

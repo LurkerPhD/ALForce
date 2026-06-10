@@ -115,6 +115,7 @@ class CppGenerator:
             # Build file-level data_map by scanning all units for DataStmt
             # (used for COMMON variable DATA initialization and also passed to units)
             file_data_map = self._build_data_map(units)
+            self._file_data_map = file_data_map
 
             # Emit COMMON block variables at FILE SCOPE so all functions
             # in this translation unit share the same instance.
@@ -174,6 +175,15 @@ class CppGenerator:
                     fwd_pstr = ", ".join(fwd_ps)
                     ret_type = unit.get("return_type", "REAL")
                     c_ret = self._c_type(ret_type)
+                    # Handle CHARACTER*N return for forward decls
+                    char_ret_len = 0
+                    if ret_type.upper().startswith("CHARACTER"):
+                        import re as _re
+                        m = _re.match(r'CHARACTER\*(\d+)', ret_type.upper())
+                        if m:
+                            c_ret = f"f2c::fstring<{m.group(1)}>"
+                        else:
+                            c_ret = "char"
                     self._func_fwd_decls.append(f"{c_ret} {self._mangle_name(uname)}({fwd_pstr});")
             if any(unit.get("__type__") in ("Subroutine", "Function") for unit in units):
                 self._emit()
@@ -406,7 +416,10 @@ class CppGenerator:
                             for v in values:
                                 if isinstance(v, dict):
                                     raw = v.get("value", 0)
-                                    if isinstance(raw, str) and raw.startswith("'"):
+                                    lit_type = v.get("lit_type", "")
+                                    if lit_type == "HOLLERITH":
+                                        vals.append(("HOLLERITH", raw))
+                                    elif isinstance(raw, str) and raw.startswith("'"):
                                         vals.append('"' + raw[1:-1] + '"')
                                     else:
                                         vals.append(raw)
@@ -426,7 +439,10 @@ class CppGenerator:
                             v = values[i]
                             if isinstance(v, dict):
                                 raw = v.get("value", 0)
-                                if isinstance(raw, str) and raw.startswith("'"):
+                                lit_type = v.get("lit_type", "")
+                                if lit_type == "HOLLERITH":
+                                    vals.append(("HOLLERITH", raw))
+                                elif isinstance(raw, str) and raw.startswith("'"):
                                     vals.append('"' + raw[1:-1] + '"')
                                 else:
                                     vals.append(raw)
@@ -618,7 +634,7 @@ class CppGenerator:
                     _scan_stmt(s)
 
         for stmt in body:
-            if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
+            if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt", "Format"):
                 _scan_stmt(stmt)
                 stmt_idx[0] += 1
 
@@ -730,7 +746,10 @@ class CppGenerator:
                         v = values[i]
                         if isinstance(v, dict):
                             raw = v.get("value", 0)
-                            if isinstance(raw, str) and raw.startswith("'"):
+                            lit_type = v.get("lit_type", "")
+                            if lit_type == "HOLLERITH":
+                                vals.append(("HOLLERITH", raw))
+                            elif isinstance(raw, str) and raw.startswith("'"):
                                 vals.append('"' + raw[1:-1] + '"')
                             else:
                                 vals.append(raw)
@@ -792,7 +811,7 @@ class CppGenerator:
                             # Check if this variable has a DATA initializer
                             data_vals = data_map.get(vlow, [])
                             if data_vals:
-                                self._emit(f"static f2c::data_var<{ctype}> {vlow} = {data_vals[0]};")
+                                self._emit(f"static f2c::data_var<{ctype}> {vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
                             else:
                                 self._emit(f"{ctype} {vlow} = {{0}};")
                         del first_use_locs[vname]
@@ -962,8 +981,11 @@ class CppGenerator:
                         v = values[i]
                         if isinstance(v, dict):
                             raw = v.get("value", 0)
+                            lit_type = v.get("lit_type", "")
+                            if lit_type == "HOLLERITH":
+                                vals.append(("HOLLERITH", raw))
                             # Preserve string literals with quotes, strip Fortran '' → C++ ""
-                            if isinstance(raw, str) and raw.startswith("'"):
+                            elif isinstance(raw, str) and raw.startswith("'"):
                                 vals.append('"' + raw[1:-1] + '"')
                             else:
                                 vals.append(raw)
@@ -1019,7 +1041,7 @@ class CppGenerator:
                         vlow = vname.lower()
                         data_vals = data_map.get(vlow, [])
                         if data_vals:
-                            self._emit(f"static f2c::data_var<{ctype}> {vlow} = {data_vals[0]};")
+                            self._emit(f"static f2c::data_var<{ctype}> {vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
                         else:
                             self._emit(f"{ctype} {vlow} = {{0}};")
                         del first_use_locs[vname]
@@ -1036,7 +1058,7 @@ class CppGenerator:
                 ctype = self._get_implicit_type(sub, vname)
                 data_vals = data_map.get(vlow, [])
                 if data_vals:
-                    self._emit(f"static f2c::data_var<{ctype}> {vlow} = {data_vals[0]};")
+                    self._emit(f"static f2c::data_var<{ctype}> {vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
                 else:
                     self._emit(f"{ctype} {vlow} = {{0}};")
 
@@ -1554,7 +1576,11 @@ class CppGenerator:
         def io_value(value):
             if isinstance(value, dict):
                 return self._expr_str(value)
-            return str(value)
+            s = str(value)
+            # Unit specifiers can be variable names — lowercase
+            if s.lstrip('-').isdigit() or s == "*":
+                return s
+            return s.lower()
 
         if io_type == "WRITE":
             unit_raw = stmt.get("unit")
@@ -1568,6 +1594,16 @@ class CppGenerator:
                 fmt = self._format_labels.get(stmt.get("fmt_label"), fmt)
             # Convert Hollerith format
             fmt = self._convert_hollerith(fmt)
+            # If fmt is a bare identifier (not *, not string, not paren format),
+            # look up its DATA-initialized Hollerith value for the format.
+            if fmt and fmt != "*" and not fmt.startswith("(") and not fmt.startswith("'"):
+                data_vals = self._file_data_map.get(fmt.lower(), [])
+                if data_vals:
+                    dv = data_vals[0]
+                    if isinstance(dv, tuple) and dv[0] == "HOLLERITH":
+                        chars = self._hollerith_to_chars(dv[1])
+                        # e.g. "4H(a) " → chars = "(a) " → fmt = "'(a)'"
+                        fmt = "'(" + chars.rstrip() + ")'"
             items = stmt.get("io_list", [])
             internal = stmt.get("internal_file")
             # Only treat as internal file if target is a CHARACTER variable
@@ -1749,6 +1785,14 @@ class CppGenerator:
                 fmt = self._format_labels.get(stmt.get("fmt_label"), fmt)
             # Convert Hollerith format: (3hXuW) → (XuW)
             fmt = self._convert_hollerith(fmt)
+            # If fmt is a bare identifier, resolve Hollerith DATA
+            if fmt and fmt != "*" and not fmt.startswith("(") and not fmt.startswith("'"):
+                data_vals = self._file_data_map.get(fmt.lower(), [])
+                if data_vals:
+                    dv = data_vals[0]
+                    if isinstance(dv, tuple) and dv[0] == "HOLLERITH":
+                        chars = self._hollerith_to_chars(dv[1])
+                        fmt = "'(" + chars.rstrip() + ")'"
             if fmt == "*":
                 if items:
                     self._emit(f'f2c::write(6), {_print_items_str(items)};')
@@ -1869,6 +1913,14 @@ class CppGenerator:
             if stmt.get("fmt_label"):
                 fmt = self._format_labels.get(stmt.get("fmt_label"), fmt)
             fmt = self._convert_hollerith(fmt)
+            # If fmt is a bare identifier, resolve Hollerith DATA
+            if fmt and fmt != "*" and not fmt.startswith("(") and not fmt.startswith("'"):
+                data_vals = self._file_data_map.get(fmt.lower(), [])
+                if data_vals:
+                    dv = data_vals[0]
+                    if isinstance(dv, tuple) and dv[0] == "HOLLERITH":
+                        chars = self._hollerith_to_chars(dv[1])
+                        fmt = "'(" + chars.rstrip() + ")'"
             items = stmt.get("io_list", [])
             item_parts = [self._ido_expr(i) if isinstance(i, dict) and i.get("__type__") == "ImpliedDo" else self._expr_str(i) for i in items]
             items_str = ", ".join(item_parts)
@@ -2060,15 +2112,22 @@ class CppGenerator:
                 if var_type == "CHARACTER":
                     is_static = True
                     # Check if the init value is a string literal
-                    first_val = str(init_vals[0]) if init_vals else ""
-                    if first_val.startswith('"'):
+                    first_val = init_vals[0]
+                    if isinstance(first_val, tuple) and first_val[0] == "HOLLERITH":
+                        chars = self._hollerith_to_chars(first_val[1])
+                        init_str = " = \"" + chars + "\""
+                    elif isinstance(first_val, str) and first_val.startswith('"'):
                         init_str = " = " + first_val
                     else:
                         init_str = " = " + ", ".join(str(v) for v in init_vals[:1])
                 else:
                     is_static = True
                     data_wrapper = "f2c::data_var"
-                    init_str = " = " + ", ".join(str(v) for v in init_vals[:1])
+                    first_val = init_vals[0]
+                    if isinstance(first_val, tuple) and first_val[0] == "HOLLERITH":
+                        init_str = " = " + self._hollerith_to_int_str(first_val[1])
+                    else:
+                        init_str = " = " + ", ".join(str(v) for v in init_vals[:1])
             elif var_type == "COMMON":
                 is_static = True
                 init_str = " = {0}"
@@ -2146,6 +2205,9 @@ class CppGenerator:
                                 dim_strs.append(str(val).lower())
                 if dim_strs:
                     brackets = "".join(f"[{s}]" for s in dim_strs)
+                    # Array init needs braces: arr[2] = {1, 2};
+                    if init_str.startswith(" = ") and not init_str.startswith(" = {"):
+                        init_str = " = {" + init_str[3:] + "}"
                     self._emit(f"{type_str} {vname}{brackets}{init_str};")
                 else:
                     self._emit(f"{type_str} {vname}[1]{init_str};")
@@ -2192,6 +2254,8 @@ class CppGenerator:
             s = s[1:-1]
         # Unescape Fortran doubled quotes: '' → '  and  "" → "
         s = s.replace("''", "'").replace('""', '"')
+        # Escape special characters for C++ string literals
+        s = s.replace("\\", "\\\\").replace('"', '\\"')
         return s
 
     def _expr_str(self, node) -> str:
@@ -2444,6 +2508,49 @@ class CppGenerator:
         if inner and not has_fmt and '/' not in inner and ',' not in inner:
             return f"'{inner}'"
         return result
+
+    @staticmethod
+    def _hollerith_to_int_str(h_str: str) -> str:
+        """Convert Hollerith string like '4H(a) ' to a C++ integer literal.
+        Packs the H characters into a little-endian 32-bit integer."""
+        import re
+        m = re.match(r'(\d+)H(.*)', h_str, re.IGNORECASE)
+        if not m:
+            return '0'
+        count = int(m.group(1))
+        chars = m.group(2)[:count]
+        # Pad with spaces on the right
+        chars = chars.ljust(count, ' ')
+        # Use only first 4 bytes for 32-bit integer
+        chars = chars[:4].ljust(4, ' ')
+        # Pack little-endian: first char = LSB
+        val = ord(chars[0]) | (ord(chars[1]) << 8) | (ord(chars[2]) << 16) | (ord(chars[3]) << 24)
+        return str(val)
+
+    @staticmethod
+    def _hollerith_to_chars(h_str: str) -> str:
+        """Extract the character content from a Hollerith string like '4H(a) ' -> '(a) '"""
+        import re
+        m = re.match(r'(\d+)H(.*)', h_str, re.IGNORECASE)
+        if not m:
+            return ''
+        count = int(m.group(1))
+        chars = m.group(2)[:count]
+        return chars.ljust(count, ' ')
+
+    @staticmethod
+    def _data_value_to_cpp(raw, ctype: str) -> str:
+        """Convert a DATA raw value to C++ literal, handling HOLLERITH tuples."""
+        if isinstance(raw, tuple) and len(raw) == 2 and raw[0] == "HOLLERITH":
+            h_str = raw[1]
+            chars = Generator._hollerith_to_chars(h_str)
+            # If target is integer type, emit integer literal
+            if 'char' not in ctype.lower() and 'fstring' not in ctype.lower():
+                return Generator._hollerith_to_int_str(h_str)
+            else:
+                # String type: emit as C string literal
+                return '"' + chars + '"'
+        return str(raw)
 
     @staticmethod
     def _fmt_to_printf(fmt: str) -> str:

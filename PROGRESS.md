@@ -15,7 +15,7 @@
 
 #### PRINT 基本
 
-- [ ] ❌ BUILD FAIL      `test/print.f`
+- [x] PASS      `test/print.f`
 
 
 ### 1.2 WRITE 语句
@@ -44,7 +44,7 @@
 
 #### WRITE 基本
 
-- [ ] ❌ BUILD FAIL      `test/write.f`
+- [x] PASS      `test/write.f`
 
 #### WRITE 格式化
 
@@ -90,7 +90,7 @@
 
 #### FORMAT P/E缩放
 
-- [ ] ❌ BUILD FAIL      `test/format_escape.f`
+- [x] PASS      `test/format_escape.f`
 - [ ] `test/format_pe.f` (⏳ GFORTRAN)
 
 #### FORMAT 基本
@@ -335,7 +335,7 @@
 
 #### FUNCTION 含I/O
 
-- [ ] ❌ BUILD FAIL      `test/function_write.f`
+- [x] PASS      `test/function_write.f`
 
 #### FUNCTION 复数返回
 

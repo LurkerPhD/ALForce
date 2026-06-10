@@ -1366,6 +1366,11 @@ class CppGenerator:
                     pre_lines.append(f"f2c_integer {tmp_name} = {lit_val};")
                 elif lit_type in ("REAL", "DOUBLE"):
                     pre_lines.append(f"f2c_real {tmp_name} = {lit_val};")
+                elif lit_type == "CHARACTER":
+                    raw = str(a.get("value", ""))
+                    str_len = len(raw) - 2 if raw.startswith("'") else len(raw)
+                    if str_len < 1: str_len = 1
+                    pre_lines.append(f"f2c::fstring<{str_len}> {tmp_name} = {lit_val};")
                 else:
                     pre_lines.append(f"f2c_integer {tmp_name} = {lit_val};")
                 arg_strs.append(f"&{tmp_name}")
@@ -2245,6 +2250,9 @@ class CppGenerator:
                 if len(flat_indices) >= 2:
                     start = self._expr_str(flat_indices[0])
                     end = self._expr_str(flat_indices[1]) if flat_indices[1] is not None else ""
+                    # Single character range: use operator() instead of substr
+                    if end and start == end:
+                        return f"{name}({start})"
                     return f"{name}.substr_from({start})" if not end else f"{name}.substr({start}, {end})"
                 if len(flat_indices) == 1:
                     return f"{name}({self._expr_str(flat_indices[0])})"

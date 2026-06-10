@@ -1066,6 +1066,35 @@ class CppGenerator:
             self._emit(f"{ctype} {tgt_key} = {val_str};")
             return
 
+        # Handle scalar-to-array assignment: arr = scalar (Fortran: set all elements)
+        if (isinstance(target, dict) and target.get("__type__") == "Identifier"
+                and not target.get("indices")):
+            dims = self._get_var_dim(tgt_key)
+            if dims:
+                # Compute total element count
+                total = 1
+                flats = "".join("[0]" for _ in dims)
+                for d in dims:
+                    if isinstance(d, list) and len(d) > 0:
+                        if len(d) >= 2 and d[1] != ":":
+                            sz = int(d[1]) - int(d[0]) + 1
+                        else:
+                            sz = int(d[0]) if isinstance(d[0], (int, str)) and str(d[0]).lstrip('-').isdigit() else 1
+                        total *= sz
+                # Check if value is also an array variable → array copy
+                val_name = value.get("name", "") if isinstance(value, dict) else ""
+                val_dims = self._get_var_dim(val_name.lower()) if val_name else []
+                if val_dims:
+                    # Array-to-array copy: target = source
+                    val_flats = "".join("[0]" for _ in val_dims)
+                    self._emit(f"std::copy(&{val_str}{val_flats}, &{val_str}{val_flats} + {total}, &{tgt_str}{flats});")
+                elif val_str:
+                    # Scalar-to-array fill
+                    self._emit(f"std::fill(&{tgt_str}{flats}, &{tgt_str}{flats} + {total}, {val_str});")
+                else:
+                    self._emit(f"std::fill(&{tgt_str}{flats}, &{tgt_str}{flats} + {total}, 0);")
+                return
+
         # Fix: if assigning a single-char string literal to a scalar, use 'X'
         if (isinstance(value, dict) and value.get("lit_type") == "CHARACTER"
             and isinstance(target, dict) and target.get("__type__") == "Identifier"
@@ -1898,7 +1927,11 @@ class CppGenerator:
                 idx_strs = []
                 for idx in indices:
                     if idx is not None:
-                        idx_strs.append(f"({self._expr_str(idx)} - 1)")
+                        # Handle range [lo, hi] - use lower bound
+                        if isinstance(idx, list) and len(idx) == 2:
+                            idx_strs.append(f"({self._expr_str(idx[0])} - 1)")
+                        else:
+                            idx_strs.append(f"({self._expr_str(idx)} - 1)")
                 return f"{name}[{'][' .join(idx_strs)}]"
             if name.lower() in getattr(self, "_char_vars", set()):
                 if len(indices) >= 2:
@@ -1911,7 +1944,11 @@ class CppGenerator:
             idx_strs = []
             for idx in indices:
                 if idx is not None:
-                    idx_strs.append(f"({self._expr_str(idx)} - 1)")
+                    # Handle range [lo, hi] - use lower bound
+                    if isinstance(idx, list) and len(idx) == 2:
+                        idx_strs.append(f"({self._expr_str(idx[0])} - 1)")
+                    else:
+                        idx_strs.append(f"({self._expr_str(idx)} - 1)")
             return f"{name}[{'][' .join(idx_strs)}]"
         elif ntype == "FunctionCall":
             name = node.get("name", "").lower()

@@ -628,6 +628,18 @@ class FortranParser:
                 name_tok = self.advance()
                 name = name_tok.value.lower() if name_tok.kind == TokenKind.KEYWORD else name_tok.value
                 dims = []
+                # Helper to parse a dimension bound (may be negative)
+                def _parse_dim_bound():
+                    sign = 1
+                    if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "-":
+                        sign = -1
+                        self.advance()
+                    if self.peek().kind == TokenKind.INTEGER_LIT:
+                        return sign * int(self.advance().value)
+                    elif self.peek().kind == TokenKind.IDENTIFIER:
+                        val = self.advance().value
+                        return f"-{val}" if sign == -1 else val
+                    return None
                 # Check for array dimensions: name(dim1, dim2, ...)
                 if self.match(TokenKind.DELIMITER, "("):
                     self.advance()
@@ -645,24 +657,20 @@ class FortranParser:
                                 # assumed-shape or upper bound
                                 if self.match(TokenKind.DELIMITER, ",") or self.match(TokenKind.DELIMITER, ")"):
                                     dims.append([lower, ":"])
-                                elif self.peek().kind == TokenKind.INTEGER_LIT:
-                                    dims.append([lower, int(self.advance().value)])
-                                elif self.peek().kind == TokenKind.IDENTIFIER:
-                                    dims.append([lower, self.advance().value])
                                 else:
-                                    dims.append([lower, ":"])
+                                    upper = _parse_dim_bound()
+                                    dims.append([lower, upper if upper is not None else ":"])
                             else:
                                 dims.append([lower])
-                        elif self.peek().kind == TokenKind.INTEGER_LIT:
-                            lower = int(self.advance().value)
+                        elif self.peek().kind == TokenKind.INTEGER_LIT or \
+                             (self.peek().kind == TokenKind.OPERATOR and self.peek().value in ("-", "+")):
+                            lower = _parse_dim_bound()
+                            if lower is None:
+                                break
                             if self.match(TokenKind.DELIMITER, ":"):
                                 self.advance()
-                                if self.peek().kind == TokenKind.INTEGER_LIT:
-                                    dims.append([lower, int(self.advance().value)])
-                                elif self.peek().kind == TokenKind.IDENTIFIER:
-                                    dims.append([lower, self.advance().value])
-                                else:
-                                    dims.append([lower, ":"])
+                                upper = _parse_dim_bound()
+                                dims.append([lower, upper if upper is not None else ":"])
                             else:
                                 dims.append([lower])
                         elif self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":":
@@ -1772,12 +1780,17 @@ class FortranParser:
             if tok.kind == TokenKind.DELIMITER and tok.value == ":" and depth == 0:
                 self.advance()
                 # ':' indicates this is an array slice, not a function call.
+                # Replace the last entry (lower bound) with a range pair [lo, hi]
+                lo = exprs[-1] if exprs else None
+                if exprs:
+                    exprs.pop()
                 # Parse the upper bound (may be omitted for whole dimension)
                 if self.peek().kind not in (TokenKind.DELIMITER, TokenKind.EOF, TokenKind.EOL) \
                    or (self.peek().kind == TokenKind.DELIMITER and self.peek().value not in (")", ",", ":")):
-                    exprs.append(self.parse_expression())
+                    hi = self.parse_expression()
                 else:
-                    exprs.append(None)  # omitted bound, meaning whole dimension
+                    hi = None  # omitted bound, meaning whole dimension
+                exprs.append([lo, hi])  # Store range as a pair
                 continue
             # Handle dotted operators as values (not expression separators)
             if tok.kind == TokenKind.OPERATOR:

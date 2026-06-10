@@ -73,8 +73,9 @@ class FortranParser:
         return None
 
     def skip_eol(self):
-        """Skip EOL tokens."""
-        while self.peek().kind == TokenKind.EOL:
+        """Skip EOL tokens and semicolons (statement separators)."""
+        while self.peek().kind == TokenKind.EOL or \
+              (self.peek().kind == TokenKind.DELIMITER and self.peek().value == ";"):
             self.advance()
 
     def skip_to_eol(self):

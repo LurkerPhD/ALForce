@@ -33,7 +33,7 @@ f2c_test_output/
 
 # ── Project: temp files ──
 *.tmp
-*.log
+# *.log
 fable_tmp_*
 
 # ── Project: compiled binaries (test artifacts) ──

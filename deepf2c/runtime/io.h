@@ -31,13 +31,22 @@ namespace f2c {
 template<typename Func> struct implied_do;
 
 // ── Format conversion: Fortran → scanf ────────────────────────
+// Use platform-appropriate format specifiers.
+// On LP64 (Linux/Mac), int64_t = long → %ld.
+// On LLP64 (Windows),  int64_t = long long → %lld.
 inline std::string fortran_format_to_scanf(const char* fmt) {
 #ifdef F2C_INTEGER_IS_I8
-    if (!fmt || !*fmt) return "%lld";
+    if (!fmt || !*fmt) return "%ld";
 #else
     if (!fmt || !*fmt) return "%d";
 #endif
     std::string result;
+    // Determine the correct integer scanf format for this platform
+#ifdef F2C_INTEGER_IS_I8
+    std::string int_fmt = "%ld";  // LP64: long = 64-bit
+#else
+    std::string int_fmt = "%d";
+#endif
     const char* p = fmt;
     if (*p == '(') p++;
     while (*p && *p != ')') {
@@ -53,11 +62,7 @@ inline std::string fortran_format_to_scanf(const char* fmt) {
             case 'I': case 'i':
                 { int w = 0; p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                   if (w == 0) w = 12;
-#ifdef F2C_INTEGER_IS_I8
-                  for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "lld";
-#else
-                  for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "d";
-#endif
+                  for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + int_fmt.substr(1);
                 }
                 break;
             case 'F': case 'f': case 'E': case 'e': case 'D': case 'd':
@@ -75,13 +80,7 @@ inline std::string fortran_format_to_scanf(const char* fmt) {
                 { p++; for (int r = 0; r < repeat; r++) result += "%s"; }
                 break;
             case 'L': case 'l':
-                { p++;
-#ifdef F2C_INTEGER_IS_I8
-                  for (int r = 0; r < repeat; r++) result += "%lld";
-#else
-                  for (int r = 0; r < repeat; r++) result += "%d";
-#endif
-                }
+                { p++; for (int r = 0; r < repeat; r++) result += int_fmt; }
                 break;
             case 'X': case 'x': p++; break;
             case 'G': case 'g':
@@ -283,7 +282,11 @@ struct read_builder {
                 std::memset(val.data(), ' ', val.capacity());
                 fscanf(fp, "%s", val.data());
             } else if constexpr (std::is_same_v<T, f2c_integer> || std::is_same_v<T, int>)
+#ifdef F2C_INTEGER_IS_I8
+                fscanf(fp, "%ld", &val);
+#else
                 fscanf(fp, "%d", &val);
+#endif
             else if constexpr (std::is_same_v<T, f2c_real> || std::is_same_v<T, float>)
                 fscanf(fp, "%f", &val);
             else if constexpr (std::is_same_v<T, f2c_double> || std::is_same_v<T, double>)

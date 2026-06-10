@@ -1,0 +1,28 @@
+该项目是一个未完工的Fortran转cpp代码的py脚本，开发主体为deepf2c下的runtime和py脚本。
+docs/spec下为初步的需求文档，需要在开发中不断和代码功能同步。
+test下为六百多F77和F90的最小案例，通常会表现一个或多个Fortran语法特性，为了测试，每个案例会用输出的方式来表现本案例的行为。
+我们开发的目的就是尽可能多的把这六百多个案例转为等效的cpp版本，每个案例这两个版本的输出完全一致则认为该算例PASS。
+以测试命令 python3 run.py -j8 --real8 --int8 --clean 为基准，先提取出所有未能PASS的案例列表，然后根据这个列表逐个解决，每个案例PASS之后再处理下一个，直到所有非黑名单的案例全部PASS。
+优先处理IO案例，因为测试主要依靠输出对比。
+先处理F77语法，最后再处理F90语法。
+黑名单中的案例在开发迭代中不考虑，是因为其他原因导致的无法完成。
+开发中要以“cpp代码和原fortran代码尽量相似”为首要前提，不允许cpp中出现大段插入原先fortran代码中没有辅助代码，这些辅助代码最好是以runtime中辅助类的形式予以封装。
+每PASS十个案例再进行一次回归测试检查。
+一切以cpp版和fortran版对比测试为交付标准，用测试驱动迭代。每次迭代后，将新增功能和进度同步到docs/spec和PROGRESS.md里面。根据以上需求做一个计划。
+
+I/O相关(36): backspace, flush, format, formats, format_nested, format_quote_syndrome,
+              format_str_blank_str, getfilein, init_example, inquire_extended, inquire_opened,
+              label_format, open_blank, open_chain, open_delim, open_position_action, open_status,
+              read_fmt_past_end_of_line, read_iostat_from_file, read_rec_iostat, rewind,
+              unformatted_experiments, write_cref, write_format, write_internal_file_2,
+              write_internal_file_4, write_name, write_read_end_err_implied_do,
+              write_read_unformatted, write_star_real_star_4, write_star_real_star_8,
+              pause, pause_demo, include_test
+COMMON/EQUIVALENCE(17): common_equivalence_*, common_multifile_a, common_multifile_layouts,
+                         common_save_members, common_symbol_names, common_variants, commons_in_single_line
+DATA(19): data_01~07, data_11~15, data_20, data_22~24, data_26, data_28, data_29, data_byte, data_trans
+控制流(13): assign_goto, assign_stmt_1/2, cycle_exit, do_empty, do_infinite,
+             goto_assigned_1, goto_computed, if_cond_if_arithmetic, if_spaghetti, seperate_line
+其他(33): alter_return_in_entry, arr_float_2, character_array_in_common, decl_and_data,
+           entry_have_goto, entry_sub_1, equivalence_*, f90_*, hollerith_*,
+           if_*, int_*, logical_*, random_number, save_2, slice2, tab_syndrome, etc.

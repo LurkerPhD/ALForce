@@ -76,10 +76,11 @@ public:
         else if (strcmp(status, "SCRATCH") == 0) mode = "w+";
         else if (strcmp(status, "REPLACE") == 0) mode = "w";
         else if (strcmp(status, "UNKNOWN") == 0) {
-            // UNKNOWN: try r+ (no truncate) first, fall back to w (create new)
+            // UNKNOWN: try r+ (no truncate, existing file) first,
+            // fall back to w+ (create new, readable)
             FILE* test_fp = fopen(filename, "r");
             if (test_fp) { fclose(test_fp); mode = "r+"; }
-            else { mode = "w"; }
+            else { mode = "w+"; }
         }
 
         if (strcmp(form, "UNFORMATTED") == 0) {
@@ -93,6 +94,7 @@ public:
         if (!info.fp) {
             return false;  // OPEN failed
         }
+        clearerr(info.fp);
 
         // Handle POSITION
         if (position) {
@@ -141,9 +143,38 @@ public:
     }
 
     // ── BACKSPACE ──
+    // Fortran BACKSPACE: move back by one record.
+    // For formatted sequential files, records are separated by newlines.
+    // We scan backwards from current position-1 to find the last newline
+    // (trailing the just-read record), then continue backwards to find
+    // the preceding newline that starts the record boundary.
+    // Finally position just after that preceding newline.
     void backspace_unit(int unit) {
         FILE* fp = get_fp(unit);
-        if (fp) fseek(fp, -1L, SEEK_CUR);
+        if (!fp) return;
+        clearerr(fp);
+        long pos = ftell(fp);
+        if (pos <= 0) return;
+        // Step 1: scan backwards from pos-1 to find the trailing newline
+        // of the current record (if any)
+        long first_nl = -1;
+        long i;
+        for (i = pos - 1; i >= 0; i--) {
+            fseek(fp, i, SEEK_SET);
+            int c = fgetc(fp);
+            if (c == '\n') { first_nl = i; break; }
+        }
+        // Step 2: continue scanning backwards from first_nl-1 to find
+        // the preceding newline (start of this record's boundary)
+        long second_nl = -1;
+        for (i = first_nl - 1; i >= 0; i--) {
+            fseek(fp, i, SEEK_SET);
+            int c = fgetc(fp);
+            if (c == '\n') { second_nl = i; break; }
+        }
+        // Position just after the preceding newline (or at beginning)
+        fseek(fp, second_nl + 1, SEEK_SET);
+        clearerr(fp);  // prevent ferror from triggering on err= branches
     }
 
     // ── ENDFILE ──

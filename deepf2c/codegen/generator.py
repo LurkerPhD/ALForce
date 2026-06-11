@@ -68,6 +68,7 @@ class CppGenerator:
         self._do_vars: set = set()  # do-loop variables (declared inline in for-init)
         self._pointee_map: dict[str, str] = {}  # pointee_name → pointer_name (cray pointer)
         self._pointee_dims: dict[str, list] = {}  # pointee_name → dimension list
+        self._common_var_names: set = set()  # names in COMMON blocks (current scope)
 
     def _array_dim_size(self, dim_info, name: str) -> str:
         """Compute the size of a single dimension as a string expression."""
@@ -136,7 +137,10 @@ class CppGenerator:
 
     def _is_ptr_based_array(self, name: str) -> bool:
         """Check if a variable is a pointer-based array (parameter or * dim).
-        Pointer-based arrays are passed as raw pointers, not stack arrays."""
+        Pointer-based arrays are passed as raw pointers, not stack arrays.
+        Cray pointer pointees are also pointer-based."""
+        if name.lower() in self._pointee_map:
+            return True
         dims = self._get_var_dim(name)
         if not dims:
             return False
@@ -1573,6 +1577,7 @@ class CppGenerator:
                 for vi in stmt.get("variables", []):
                     if isinstance(vi, dict):
                         common_names.add(vi.get("name", "").lower())
+        self._common_var_names = common_names
 
         # Emit explicit declarations (with DATA initializers merged in)
         # First, merge dimension info across declarations (e.g. REAL a,b + DIMENSION b(3))
@@ -1909,6 +1914,7 @@ class CppGenerator:
                 for vi in stmt.get("variables", []):
                     if isinstance(vi, dict):
                         common_names.add(vi.get("name", "").lower())
+        self._common_var_names = common_names
 
         merged_decls = self._merge_declarations(body)
         sub_skip = param_names | common_names | self._do_vars | parent_vars
@@ -2227,15 +2233,14 @@ class CppGenerator:
             if not needs_init and vname.lower() not in param_names and vname.lower() not in self._do_vars:
                 self._pending_merge_decls[vname.lower()] = self._get_implicit_type(sub, vname)
 
-        # Collect COMMON variable names to skip local declarations
         common_names = set()
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("var_type") == "COMMON":
                 for vi in stmt.get("variables", []):
                     if isinstance(vi, dict):
                         common_names.add(vi.get("name", "").lower())
+        self._common_var_names = common_names
 
-        # Emit explicit declarations (with DATA initializers merged in)
         merged_decls = self._merge_declarations(body)
         sub_skip = param_names | common_names | self._do_vars
         for stmt in merged_decls:
@@ -2617,6 +2622,7 @@ class CppGenerator:
                 for vi in stmt.get("variables", []):
                     if isinstance(vi, dict):
                         common_names.add(vi.get("name", "").lower())
+        self._common_var_names = common_names
         # Explicit declarations
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
@@ -3042,6 +3048,11 @@ class CppGenerator:
             args = stmt.get("args", [])
             for a in args:
                 self._emit(f"f2c::flush({self._expr_str(a)});")
+            return
+        if name_upper == "FREE" and name_upper not in self._known_subroutines:
+            args = stmt.get("args", [])
+            if args:
+                self._emit(f"f2c::fortran_free({self._expr_str(args[0])});")
             return
         # Skip calls to undefined subroutines
         if name_upper not in self._known_subroutines and name.lower() not in self._known_subroutines:
@@ -4235,7 +4246,8 @@ class CppGenerator:
             dims = pair.get("dims", [])
 
             # Emit the pointer variable (always f2c_integer - holds address)
-            if ptr_name not in self._emitted_vars:
+            # Skip if it's a COMMON variable (already declared as reference)
+            if ptr_name not in self._emitted_vars and ptr_name not in self._common_var_names:
                 self._emit(f"f2c_integer {_safe_ident(ptr_name)};")
                 self._emitted_vars.add(ptr_name)
                 self._local_var_types[ptr_name] = "f2c_integer"

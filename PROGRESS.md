@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 108 |
+| ❌ C++编译失败 (build) | 107 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 230 |
+| ✅ 已完成 (PASS) | 231 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -21,7 +21,7 @@
 > C++编译失败或build问题
 
 [x] cray_pointer4 (C++编译失败)
-[ ] cray_pointer5 (C++编译失败)
+[x] cray_pointer5 (C++编译失败)
 [ ] cray_pointer6 (C++编译失败)
 [ ] cray_pointer_basic (C++编译失败)
 [ ] data_17 (C++编译失败)

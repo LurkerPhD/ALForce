@@ -2628,6 +2628,12 @@ class CppGenerator:
                     aname = arg0.get("name", "").lower()
                     if aname in getattr(self, '_char_vars', set()) or aname in self._current_char_params:
                         return f"{aname}.capacity()"
+            if name.upper() == "LEN_TRIM" and node.get("args"):
+                arg0 = node.get("args")[0]
+                if isinstance(arg0, dict) and arg0.get("__type__") == "Identifier":
+                    aname = arg0.get("name", "").lower()
+                    return f"{aname}.len_trim()"
+                return f"{self._expr_str(arg0)}.len_trim()"
             c_func = FORTRAN_INTRINSIC_TO_C.get(name.upper(), name)
             args = node.get("args", [])
             arg_strs = [self._expr_str(a) for a in args]

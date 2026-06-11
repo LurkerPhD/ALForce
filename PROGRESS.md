@@ -236,19 +236,19 @@
 
 #### OPEN POSITION
 
-- [x] PASS      `test/open_position.f`
+- [ ] `test/open_position.f`
 
 #### OPEN REPLACE
 
-- [x] PASS      `test/open_replace.f`
+- [ ] `test/open_replace.f`
 
 #### OPEN STATUS
 
-- [ ] `test/open_status.f`
+- [ ] `test/open_status.f` (⊘ DIFF)
 
 #### OPEN 基本
 
-- [ ] `test/openFile.f`
+- [ ] `test/openFile.f` (⊘ DIFF)
 
 #### OPEN 读写
 
@@ -1949,6 +1949,8 @@
 
 - ⊘ `test/namelist.f`
 - ⊘ `test/namelist_f90.f90`
+- ⊘ `test/openFile.f`
+- ⊘ `test/open_status.f`
 - ⊘ `test/read_fmt_real.f`
 - ⊘ `test/read_fmt_slash.f`
 - ⊘ `test/read_fmt_string.f`

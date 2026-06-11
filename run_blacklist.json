@@ -88,6 +88,7 @@
     "diff": [
         "namelist",
         "namelist_f90",
+        "openFile",
         "open_status",
         "read_fmt_real",
         "read_fmt_slash",

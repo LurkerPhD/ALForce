@@ -19,7 +19,7 @@
 [ ] alternate_return_save (输出不一致: C++已修复为整数类型, Fortran源文件因隐式类型不匹配运行时报错)
 [x] and
 [ ] arg_mismatch_external (convert黑名单)
-[ ] arg_mismatch_extra (C++编译失败)
+[x] arg_mismatch_extra
 [ ] arg_mismatch_fewer (C++编译失败)
 [ ] arg_mismatch_kind (输出不一致)
 [ ] arg_mismatch_scalar_array (C++编译失败)
@@ -650,9 +650,9 @@
 
 | 状态 | 数量 |
 |------|------|
-| ✅ PASS | 209 |
+| ✅ PASS | 210 |
 | ⚠ 输出不一致 (DIFF) | 151 |
-| ❌ C++编译失败 (build) | 144 |
+| ❌ C++编译失败 (build) | 143 |
 | ❌ convert失败 | 45 |
 | ⊘ gfortran黑名单 | 1 |
 | ⊘ convert黑名单 | 81 |

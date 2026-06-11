@@ -2176,6 +2176,16 @@ class CppGenerator:
             # Fallback: regular args first, then alt returns
             all_arg_strs = arg_strs + [f"&{v}" for v in alt_vars.values()]
 
+        # Pad with nullptr if function signature has extra params (from calls with more args)
+        sub_name = name.lower()
+        if callee_params and sub_name in getattr(self, '_call_arg_counts', {}):
+            max_call_args = self._call_arg_counts[sub_name]
+            declared_non_alt = len([p for p in callee_params if p.get("type") != "alt_return"])
+            if max_call_args > declared_non_alt:
+                expected_args = len(callee_params) + (max_call_args - declared_non_alt)
+                if len(all_arg_strs) < expected_args:
+                    all_arg_strs.extend(["nullptr"] * (expected_args - len(all_arg_strs)))
+
         # Wrap in block scope to avoid goto-jumps-over-init errors
         if pre_lines or alt_labels:
             self._emit("{")

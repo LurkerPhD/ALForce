@@ -1,11 +1,6 @@
 该项目是一个未完工的Fortran转cpp代码的py脚本，开发主体为deepf2c下的runtime和py脚本。
-1. 目标：tests下是所有的案例，但是run_blacklist.json中的对应案例是要排除在外的，不在本次开发考虑范围内。开发的目标就是deepf2c可以将所有的.f案例都转为cpp，并且fortran版本和cpp版本的输出一致。
-2. 当前进度在PROGRESS.md中，从中识别每个案例是否PASS，如果失败是哪一步失败，失败原因
-3. 然后将diff/build fail/convert fail的所有算例做成列表
-4. 按照列表一个个的解决，PASS之后再解决下一个，前提是：
-  a. 不允许在cpp版本中生成过多辅助代码，如果需要辅助代码，将其封装成辅助类放入runtime，使得cpp代码和原fortran代码尽量保持一致
-  b. 先解决F77问题，再解决F90问题
-  c. python3 run.py 是测试脚本，但不允许直接使用它来做全量测试，只允许指定单个或若干个算例进行子集测试，每次都要使用--clean来删除上次的运行结果
-5. 每新增一个PASS，将功能更新到 docs/spec；将进度更新到 PROGRESS.md的checkbox中，并在结尾做下统计
-6. 每10个新增PASS之后，做一次回归测试
-7. 每次完整的功能更新后，自动做一次git提交，自动写合适的 commit message
+1. 目标：deepf2c可以将指定的.f案例转为cpp，并且编译出的fortran版本和cpp版本的输出一致。
+2. 不允许在cpp版本中生成过多辅助代码，如果需要辅助代码，将其封装成辅助类放入runtime，使得cpp代码和原fortran代码尽量保持一致
+3. python3 run.py --int8 --real8 --clean $TARGET 是测试脚本，但不允许直接使用它来做全量测试，只允许指定单个或若干个算例进行子集测试，每次都要使用--clean来删除上次的运行结果
+4. 每新增一个PASS，将功能更新到 docs/spec；将进度更新到 PROGRESS.md的checkbox中，并在结尾做下统计
+5. 每次完整的功能更新后，自动做一次git提交，自动写合适的 commit message

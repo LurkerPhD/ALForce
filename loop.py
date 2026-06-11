@@ -16,6 +16,7 @@ import sys
 import re
 import time
 import argparse
+import os
 from datetime import datetime
 
 # ========== 配置区 ==========
@@ -77,11 +78,16 @@ def load_prompt_template(prompt_path):
 def parse_checkboxes(md_path):
     """
     解析 PROGRESS.md，提取所有 checkbox 行
-    
+     
+    新格式：
+      [x] testname           — 已PASS
+      [ ] testname (原因)    — 失败带原因
+      [ ] testname            — 失败不带原因
+     
     返回格式：
     [
-        {"status": "done", "text": "已完成的任务描述", "line_num": 10},
-        {"status": "pending", "text": "未完成的任务描述", "line_num": 15},
+        {"status": "done", "text": "testname", "reason": "", "line_num": 10},
+        {"status": "pending", "text": "testname", "reason": "输出不一致", "line_num": 15},
         ...
     ]
     """
@@ -93,23 +99,32 @@ def parse_checkboxes(md_path):
         sys.exit(1)
     
     checkboxes = []
-    checkbox_pattern = re.compile(r'^.*?-\s*\[([ xX])\]\s*(.+)$')
+    checkbox_pattern = re.compile(r'^.*?\[([ xX])\]\s+(.+)$')
     
     for idx, line in enumerate(lines, start=1):
-        match = checkbox_pattern.match(line.strip())
+        stripped = line.strip()
+        # 跳过统计表行和分隔线
+        if stripped.startswith('|') or stripped.startswith('---'):
+            continue
+        match = checkbox_pattern.match(stripped)
         if match:
             status_char = match.group(1).lower()
-            task_text = match.group(2).strip()
-
-            if "⏳ GFORTRAN" in task_text:
-                continue
+            raw_text = match.group(2).strip()
+            
+            # 提取测试名和原因： "testname (原因)" → name="testname", reason="原因"
+            reason = ""
+            text = raw_text
+            paren = raw_text.rfind('(')
+            if paren > 0 and raw_text.endswith(')'):
+                text = raw_text[:paren].strip()
+                reason = raw_text[paren+1:-1].strip()
             
             status = "done" if status_char == 'x' else "pending"
             checkboxes.append({
                 "status": status,
-                "text": task_text,
+                "text": text,
+                "reason": reason,
                 "line_num": idx,
-                "raw_line": line.rstrip()
             })
     
     return checkboxes
@@ -236,8 +251,21 @@ def main():
     failed_tasks = []
     
     for idx, task in enumerate(pending_tasks, start=1):
-        # 构造完整的 prompt
-        full_prompt = f"{prompt_template}\n\n处理案例: {task['text']}"
+        # 构造完整的 prompt：使用干净的测试名（不含括号原因）
+        test_name = task['text']
+        if test_name.endswith('.f') or test_name.endswith('.f90'):
+            test_path = test_name
+        else:
+            # 检查 test/ 下是否存在
+            test_dir = os.path.join(os.path.dirname(os.path.abspath(progress_file)), 'test')
+            if os.path.exists(os.path.join(test_dir, f"{test_name}.f")):
+                test_path = f"test/{test_name}.f"
+            elif os.path.exists(os.path.join(test_dir, f"{test_name}.f90")):
+                test_path = f"test/{test_name}.f90"
+            else:
+                test_path = test_name
+        prompt_task = f"[ ] `{test_path}`" + (f" ({task['reason']})" if task['reason'] else "")
+        full_prompt = f"{prompt_template}\n\n处理案例: {prompt_task}"
         
         # 执行或预览
         if dry_run:

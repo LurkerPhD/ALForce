@@ -608,6 +608,7 @@ FORTRAN_INTRINSIC_TO_C = {
     "COSD":        "f2c::cosd",
     "SIND":        "f2c::sind",
     "TAND":        "f2c::tand",
+    "ASSOCIATED":  "f2c::associated",
     "LOC":         "f2c::loc",
     "MALLOC":      "f2c::fortran_malloc",
     "FREE":        "f2c::fortran_free",

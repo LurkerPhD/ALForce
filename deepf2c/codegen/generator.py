@@ -261,7 +261,15 @@ class CppGenerator:
             iname = node.get("name", "").lower()
             dims = self._get_var_dim(iname)
             if dims:
-                size_expr = self._array_size_expr(dims)
+                # Check for deferred-shape dims ([:]) — use .size() for std::vector
+                is_deferred = any(
+                    isinstance(d, list) and len(d) == 1 and d[0] == ":"
+                    for d in dims
+                )
+                if is_deferred:
+                    size_expr = f"{iname}.size()"
+                else:
+                    size_expr = self._array_size_expr(dims)
                 return f"f2c::ido(1, {size_expr}, [&](f2c_integer _f2c_fi) {{ return {iname}[(_f2c_fi - 1)]; }})"
         return expr
 

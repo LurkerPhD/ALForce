@@ -269,6 +269,13 @@ inline f2c_complex f2c_csqrt(f2c_complex z) {
     return {r.real(), r.imag()};
 }
 
+// ── ASSOCIATED — Fortran pointer/allocatable association check ──
+// Returns .TRUE. if the vector (representing an allocated pointer) is non-empty.
+template<typename T>
+inline f2c_logical associated(const std::vector<T>& v) {
+    return f2c_logical(!v.empty() ? -1 : 0);
+}
+
 // ── Degree-based trig functions ──────────────────────────────
 // Fortran has ATAND (atan in degrees), COSD (cos in degrees), etc.
 

@@ -14,8 +14,8 @@
 [x] array_assign
 [x] allocatable_f90
 [x] alter_return_in_entry (入口+交替返回)
-[ ] alternate_return_3labels (C++编译失败)
-[ ] alternate_return_mixed (C++编译失败)
+[x] alternate_return_3labels
+[x] alternate_return_mixed
 [ ] alternate_return_save (输出不一致)
 [x] and
 [ ] arg_mismatch_external (convert黑名单)
@@ -650,9 +650,9 @@
 
 | 状态 | 数量 |
 |------|------|
-| ✅ PASS | 207 |
+| ✅ PASS | 209 |
 | ⚠ 输出不一致 (DIFF) | 151 |
-| ❌ C++编译失败 (build) | 146 |
+| ❌ C++编译失败 (build) | 144 |
 | ❌ convert失败 | 45 |
 | ⊘ gfortran黑名单 | 1 |
 | ⊘ convert黑名单 | 81 |

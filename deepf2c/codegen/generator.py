@@ -66,6 +66,38 @@ class CppGenerator:
         self._local_var_types: dict[str, str] = {}  # var_name → cpp_type_str for the current scope
         self._stmt_funcs: dict[str, tuple] = {}  # name → (param_names_list, expr_node)
 
+    def _array_dim_size(self, dim_info, name: str) -> str:
+        """Compute the size of a single dimension as a string expression."""
+        if isinstance(dim_info, list) and len(dim_info) >= 2:
+            lo = dim_info[0]
+            hi = dim_info[1]
+            if isinstance(hi, (int, str)) and str(hi).isdigit():
+                return str(int(hi) - int(lo) + 1)
+            elif isinstance(hi, str):
+                return f"({hi} - {lo} + 1)"
+            return str(hi)
+        if isinstance(dim_info, list) and len(dim_info) == 1:
+            val = dim_info[0]
+            if isinstance(val, str) and val == ":":
+                return "1"
+            if isinstance(val, (int, str)):
+                return str(val)
+        return "1"
+
+    def _compute_total_size(self, dims: list) -> int:
+        """Compute the total number of elements from dimension info."""
+        total = 1
+        for d in dims:
+            if isinstance(d, list) and len(d) > 0:
+                if len(d) >= 2 and d[1] != ":" and d[1] is not None:
+                    sz = int(d[1]) - int(d[0]) + 1
+                elif d[0] == ":":
+                    sz = 1
+                else:
+                    sz = int(d[0]) if isinstance(d[0], (int, str)) and str(d[0]).lstrip('-').isdigit() else 1
+                total *= sz
+        return total
+
     def _c_type(self, fort_type: str) -> str:
         """Map Fortran type to C++ type, respecting int_width/real_width flags."""
         return FORTRAN_TO_C_TYPE.get(fort_type, "f2c_real")
@@ -2172,7 +2204,7 @@ class CppGenerator:
                 if total <= 1 and len(vals) > 1:
                     total = len(vals)
                 if total > 0:
-                    flats = "".join("[0]" for _ in dims)
+                    flats = "[0]"
                     elem_type = self._get_implicit_type({"body": []}, tgt_key)
                     self._emit(f"{{ {elem_type} const _f2c_tmp[] = {{{items}}}; std::copy(&_f2c_tmp[0], &_f2c_tmp[0] + {total}, &{tgt_str}{flats}); }}")
                 else:
@@ -2209,7 +2241,7 @@ class CppGenerator:
             if dims and not is_allocatable_var:
                 # Compute total element count
                 total = 1
-                flats = "".join("[0]" for _ in dims)
+                flats = "[0]"
                 for d in dims:
                     if isinstance(d, list) and len(d) > 0:
                         if len(d) >= 2 and d[1] != ":" and d[1] is not None:
@@ -2224,12 +2256,13 @@ class CppGenerator:
                 val_dims = self._get_var_dim(val_name.lower()) if val_name else []
                 if val_dims:
                     # Array-to-array copy: target = source
-                    val_flats = "".join("[0]" for _ in val_dims)
+                    val_flats = "[0]"
                     self._emit(f"std::copy(&{val_str}{val_flats}, &{val_str}{val_flats} + {total}, &{tgt_str}{flats});")
                 elif val_str:
                     # Check if the value expression involves array identifiers
-                    # (function calls, binary ops with arrays → need arr1d wrappers)
-                    if isinstance(value, dict) and value.get("__type__") in ("BinaryOp", "FunctionCall"):
+                    # Only trigger arr1d wrapper for BinaryOp (array arithmetic),
+                    # not for FunctionCall (intrinsics handle arr1d natively).
+                    if isinstance(value, dict) and value.get("__type__") == "BinaryOp":
                         # Collect unique array variable names referenced in the value tree
                         arr_vars = set()
                         def _collect_arr_ids(n):
@@ -2246,31 +2279,74 @@ class CppGenerator:
                                     _collect_arr_ids(v)
                         _collect_arr_ids(value)
                         if arr_vars:
-                            # Generate arr1d wrapper variables
-                            ctype = self._c_type("f2c_r8") if self.real_width == 8 else "f2c_r8"
+                            # Generate arr1d wrapper variables - compute total size from ALL dimensions
                             for vn in sorted(arr_vars):
+                                fnm = _safe_ident(vn)
+                                vtype = self._local_var_types.get(vn, "f2c_real")
                                 dims = self._get_var_dim(vn)
                                 sz = 1
                                 for d in dims:
                                     if isinstance(d, list) and len(d) > 0:
                                         if len(d) >= 2 and d[1] != ":" and d[1] is not None:
-                                            sz = int(d[1]) - int(d[0]) + 1
-                                        else:
-                                            sz = int(d[0]) if isinstance(d[0], (int, str)) and str(d[0]).lstrip('-').isdigit() else 1
-                                # Determine element type (REAL*8 → f2c_r8, REAL → f2c_real, etc.)
-                                self._emit(f"f2c::arr1d<f2c_r8> _aw_{vn}({_safe_ident(vn)}, {sz});")
+                                            sz *= int(d[1]) - int(d[0]) + 1
+                                        elif isinstance(d[0], str) and d[0] != "*":
+                                            try:
+                                                sz *= int(d[0])
+                                            except ValueError:
+                                                pass
+                                self._emit(f"f2c::arr1d<{vtype}> _aw_{vn}({fnm}, {sz});")
                             # Replace array identifiers in the expression with arr1d wrappers
                             wrap_val_str = val_str
                             for vn in sorted(arr_vars, key=len, reverse=True):
                                 safe = _safe_ident(vn)
-                                wrap_val_str = wrap_val_str.replace(safe, f"_aw_{vn}")
+                                # Use word-boundary replacement to avoid partial matches
+                                import re as _re2
+                                wrap_val_str = _re2.sub(r'\b' + _re2.escape(safe) + r'\b', f"_aw_{vn}", wrap_val_str)
                             # Generate the wrapper result and copy back
                             self._emit(f"auto _f2c_arr_res = ({wrap_val_str});")
                             self._emit(f"std::copy(_f2c_arr_res.data, _f2c_arr_res.data + {total}, &{tgt_str}{flats});")
                         else:
                             self._emit(f"std::fill(&{tgt_str}{flats}, &{tgt_str}{flats} + {total}, {val_str});")
-                    else:
-                        self._emit(f"std::fill(&{tgt_str}{flats}, &{tgt_str}{flats} + {total}, {val_str});")
+                    elif isinstance(value, dict) and value.get("__type__") == "FunctionCall":
+                        # Function call RHS involving arrays — wrap arrays in arr1d/arr2d views
+                        arr_vars = set()
+                        def _collect_arr_ids2(n):
+                            if isinstance(n, dict):
+                                if n.get("__type__") == "Identifier":
+                                    nm = n.get("name", "").lower()
+                                    if self._get_var_dim(nm):
+                                        arr_vars.add(nm)
+                                for v in n.values():
+                                    if isinstance(v, (dict, list)):
+                                        _collect_arr_ids2(v)
+                            elif isinstance(n, list):
+                                for v in n:
+                                    _collect_arr_ids2(v)
+                        _collect_arr_ids2(value)
+                        if arr_vars:
+                            for vn in sorted(arr_vars):
+                                fnm = _safe_ident(vn)
+                                vtype = self._local_var_types.get(vn, "f2c_real")
+                                dims = self._get_var_dim(vn)
+                                if len(dims) == 2:
+                                    d1 = self._array_dim_size(dims[0], fnm)
+                                    d2 = self._array_dim_size(dims[1], fnm)
+                                    self._emit(f"f2c::arr2d<{vtype}> _aw_{vn}({fnm}, {d1}, {d2});")
+                                elif len(dims) == 1:
+                                    d1 = self._array_dim_size(dims[0], fnm)
+                                    self._emit(f"f2c::arr1d<{vtype}> _aw_{vn}({fnm}, {d1});")
+                                else:
+                                    sz = self._compute_total_size(dims)
+                                    self._emit(f"f2c::arr1d<{vtype}> _aw_{vn}({fnm}, {sz});")
+                            wrap_val_str = val_str
+                            for vn in sorted(arr_vars, key=len, reverse=True):
+                                safe = _safe_ident(vn)
+                                import re as _re3
+                                wrap_val_str = _re3.sub(r'\b' + _re3.escape(safe) + r'\b', f"_aw_{vn}", wrap_val_str)
+                            self._emit(f"auto _f2c_arr_res = ({wrap_val_str});")
+                            self._emit(f"std::copy(_f2c_arr_res.data, _f2c_arr_res.data + {total}, &{tgt_str}{flats});")
+                        else:
+                            self._emit(f"std::fill(&{tgt_str}{flats}, &{tgt_str}{flats} + {total}, {val_str});")
                 else:
                     self._emit(f"std::fill(&{tgt_str}{flats}, &{tgt_str}{flats} + {total}, 0);")
                 return

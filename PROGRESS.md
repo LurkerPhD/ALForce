@@ -9,9 +9,9 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 135 |
+| ❌ C++编译失败 (build) | 134 |
 | ❌ convert失败 | 45 |
-| ⚠ 输出不一致 (DIFF) | 150 |
+| ⚠ 输出不一致 (DIFF) | 151 |
 | ⊘ 黑名单 (blacklist) | 98 |
 | ✅ 已完成 (PASS) | 217 |
 | **总计** | **645** |
@@ -20,7 +20,6 @@
 
 > C++编译失败或build问题
 
-[ ] call_matmul_para (C++编译失败)
 [ ] call_subroutine_stmt_2 (C++编译失败)
 [ ] call_subroutine_stmt_3 (C++编译失败)
 [ ] call_subroutine_stmt_4 (C++编译失败)
@@ -219,6 +218,7 @@
 [ ] assign_goto (输出不一致)
 [ ] assign_stmt_1 (输出不一致)
 [ ] assign_stmt_2 (输出不一致)
+[ ] call_matmul_para (输出不一致)
 [ ] cexp (输出不一致)
 [ ] character_1_array_passing (输出不一致)
 [ ] character_1_f90 (输出不一致)

@@ -584,6 +584,8 @@ FORTRAN_INTRINSIC_TO_C = {
     "BTEST":       "f2c::btest",
     "MAXVAL":      "f2c::maxval",
     "DOT_PRODUCT": "f2c::dot_product",
+    "MATMUL":      "f2c::matmul",
+    "TRANSPOSE":   "f2c::transpose",
     "ADJUSTL":     "f2c::adjustl",
     "ADJUSTR":     "f2c::adjstr",
     "ATAN":        "std::atan",

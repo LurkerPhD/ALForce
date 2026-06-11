@@ -64,6 +64,7 @@ class CppGenerator:
         self._char_star_params: dict[str, set] = {}  # sub_name → set of param indices that are CHARACTER*(*)
         self._subroutine_decl_types: dict[str, dict[int, str]] = {}  # sub_name → {param_idx: cpp_type_str}
         self._local_var_types: dict[str, str] = {}  # var_name → cpp_type_str for the current scope
+        self._stmt_funcs: dict[str, tuple] = {}  # name → (param_names_list, expr_node)
 
     def _c_type(self, fort_type: str) -> str:
         """Map Fortran type to C++ type, respecting int_width/real_width flags."""
@@ -2126,6 +2127,17 @@ class CppGenerator:
         value = stmt.get("value", {})
         tgt_str = self._expr_str(target)
 
+        # Detect statement function definition: target is ArrayRef with all-Identifier indices
+        # and no declared dimension for the name
+        if (isinstance(target, dict) and target.get("__type__") == "ArrayRef"
+                and not self._get_var_dim(target.get("name", "").lower())):
+            indices = target.get("indices", [])
+            if indices and all(isinstance(i, dict) and i.get("__type__") == "Identifier" for i in indices):
+                sf_name = target.get("name", "").lower()
+                sf_params = [i.get("name", "").lower() for i in indices]
+                self._stmt_funcs[sf_name] = (sf_params, value)
+                return  # Skip code generation, statement function will be inlined at call sites
+
         # If assigning to the current function name, use _result_val
         if (isinstance(target, dict) and target.get("__type__") == "Identifier"
                 and target.get("name", "").lower() == self.current_function):
@@ -3622,6 +3634,20 @@ class CppGenerator:
             return f"{name}[{'][' .join(idx_strs)}]"
         elif ntype == "FunctionCall":
             name = node.get("name", "").lower()
+            # Statement function inlining
+            if name in self._stmt_funcs:
+                sf_params, sf_expr = self._stmt_funcs[name]
+                args = node.get("args", [])
+                param_map = {}
+                for i, p in enumerate(sf_params):
+                    if i < len(args):
+                        param_map[p] = args[i]
+                result = self._expr_str(sf_expr)
+                for p in sf_params:
+                    if p in param_map:
+                        arg_str = self._expr_str(param_map[p])
+                        result = result.replace(p, f"({arg_str})")
+                return result
             if name.upper() == "TRIM" and node.get("args"):
                 return f"{self._expr_str(node.get('args', [])[0])}.trim()"
             if name.upper() == "LEN" and node.get("args"):

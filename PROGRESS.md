@@ -9,18 +9,17 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 136 |
+| ❌ C++编译失败 (build) | 135 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 150 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 216 |
+| ✅ 已完成 (PASS) | 217 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
 
 > C++编译失败或build问题
 
-[ ] call_grids3_para (C++编译失败)
 [ ] call_matmul_para (C++编译失败)
 [ ] call_subroutine_stmt_2 (C++编译失败)
 [ ] call_subroutine_stmt_3 (C++编译失败)
@@ -499,6 +498,7 @@
 [x] blockdata_named
 [x] blockdata_unnamed
 [x] call_amin1_para
+[x] call_grids3_para
 [x] call_mod
 [x] call_wloop_para
 [x] ceiling

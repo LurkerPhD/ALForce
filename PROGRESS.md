@@ -257,7 +257,7 @@
 
 #### OPEN 链式
 
-- [ ] `test/open_chain.f`
+- [x] PASS      `test/open_chain.f`
 
 #### REWIND
 

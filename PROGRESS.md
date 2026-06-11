@@ -53,7 +53,7 @@
 
 #### WRITE 混合I/O
 
-- [ ] ⚠ DIFF      `test/write_read_unformatted.f`
+- [x] PASS      `test/write_read_unformatted.f`
 
 #### WRITE 边缘场景
 

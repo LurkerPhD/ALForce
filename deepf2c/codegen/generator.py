@@ -647,6 +647,7 @@ class CppGenerator:
         """
         merged = {}  # varname.lower() -> dict with type, dims, char_len
         types = {}   # varname.lower() -> var_type (INTEGER, REAL, etc.)
+        kinds = {}   # varname.lower() -> kind (2 for INTEGER*2, etc.)
 
         for stmt in body:
             if not isinstance(stmt, dict) or stmt.get("__type__") != "Declaration":
@@ -667,6 +668,7 @@ class CppGenerator:
                                      "char_len": 0, "initial_value": vi.get("initial_value"),
                                      "var_type": vi_type}
                     types[vname] = var_type
+                    kinds[vname] = stmt.get("kind", 0) or vi.get("kind", 0)
                 else:
                     # Merge dimensions: if new decl has dims but old didn't, add them
                     if dims and not merged[vname]["dimension"]:
@@ -695,11 +697,13 @@ class CppGenerator:
         seen_types = {}
         for vname, info in merged.items():
             vtype = types.get(vname, "")
-            key = (vtype, str(info["dimension"]), info["char_len"])
+            vkind = kinds.get(vname, 0)
+            key = (vtype, vkind, str(info["dimension"]), info["char_len"])
             if key not in seen_types:
                 seen_types[key] = {
                     "__type__": "Declaration",
                     "var_type": vtype,
+                    "kind": vkind,
                     "length": info["char_len"],
                     "variables": []
                 }
@@ -2072,6 +2076,16 @@ class CppGenerator:
         elif not var_type:
             c_type = self._c_type("REAL")
         else:
+            # Handle kind-suffixed types: INTEGER*2, REAL*4, etc.
+            kind = stmt.get("kind", 0)
+            if kind:
+                kind_map = {"INTEGER": {2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
+                            "REAL": {4: "REAL*4", 8: "REAL*8"},
+                            "LOGICAL": {2: "LOGICAL*2", 4: "LOGICAL*4"},
+                            "COMPLEX": {8: "COMPLEX", 16: "COMPLEX"}}
+                mapped = kind_map.get(var_type, {}).get(kind)
+                if mapped:
+                    var_type = mapped
             c_type = self._c_type(var_type)
         if skip_names is None:
             skip_names = set()

@@ -81,6 +81,8 @@ inline std::string fortran_list_real(double val) {
             std::string s(buf);
             if (dec_places == 0 && s.find('.') == std::string::npos) s += '.';
             int num_part_len = SigDigits + 1;
+            // Account for negative sign: -7.40000010 is 11 chars (not 10)
+            if (val < 0) num_part_len += 1;
             if (static_cast<int>(s.size()) > num_part_len) {
                 s = s.substr(0, num_part_len);
             } else {
@@ -294,9 +296,36 @@ inline void write_default_fp(FILE* fp, T val) {
     } else if constexpr (std::is_same_v<T, char>) {
         fprintf(fp, " %c", val);
     } else if constexpr (std::is_same_v<T, f2c_complex>) {
-        fprintf(fp, " (" F2C_FMT_REAL "," F2C_FMT_REAL ")", (double)val.r, (double)val.i);
+        // Fortran format: leading space, then (re,im) with no inner spaces
+        // Format each component using fortran_list_real and strip field padding
+        {
+            std::string rs = fortran_list_real<9>((double)val.r);
+            std::string is = fortran_list_real<9>((double)val.i);
+            // Strip leading spaces
+            size_t rs_start = rs.find_first_not_of(' ');
+            size_t is_start = is.find_first_not_of(' ');
+            if (rs_start != std::string::npos) rs = rs.substr(rs_start);
+            if (is_start != std::string::npos) is = is.substr(is_start);
+            // Strip trailing spaces
+            while (!rs.empty() && rs.back() == ' ') rs.pop_back();
+            while (!is.empty() && is.back() == ' ') is.pop_back();
+            fprintf(fp, " (%s,%s)", rs.c_str(), is.c_str());
+        }
     } else if constexpr (std::is_same_v<T, f2c_dcomplex>) {
-        fprintf(fp, " (" F2C_FMT_DOUBLE "," F2C_FMT_DOUBLE ")", val.r, val.i);
+        {
+            std::string rs = fortran_list_real<17>((double)val.r);
+            std::string is = fortran_list_real<17>((double)val.i);
+            size_t rs_start = rs.find_first_not_of(' ');
+            size_t is_start = is.find_first_not_of(' ');
+            if (rs_start != std::string::npos) rs = rs.substr(rs_start);
+            if (is_start != std::string::npos) is = is.substr(is_start);
+            while (!rs.empty() && rs.back() == ' ') rs.pop_back();
+            while (!is.empty() && is.back() == ' ') is.pop_back();
+            fprintf(fp, " (%s,%s)", rs.c_str(), is.c_str());
+        }
+    } else if constexpr (std::is_same_v<T, f2c_i2>) {
+        // INTEGER*2: 6-char field (gfortran I6)
+        fprintf(fp, " %6d", (int)val);
     } else if constexpr (std::is_integral_v<T>) {
         // Integer literal fallback: cast to match F2C_FMT_INTEGER
 #ifdef F2C_INTEGER_IS_I8
@@ -332,9 +361,29 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
     } else if constexpr (std::is_same_v<T, char>) {
         fprintf(fp, "%c", val);
     } else if constexpr (std::is_same_v<T, f2c_complex>) {
-        fprintf(fp, "(" F2C_FMT_REAL "," F2C_FMT_REAL ")", (double)val.r, (double)val.i);
+        {
+            std::string rs = fortran_list_real<9>((double)val.r);
+            std::string is = fortran_list_real<9>((double)val.i);
+            size_t rs_start = rs.find_first_not_of(' ');
+            size_t is_start = is.find_first_not_of(' ');
+            if (rs_start != std::string::npos) rs = rs.substr(rs_start);
+            if (is_start != std::string::npos) is = is.substr(is_start);
+            while (!rs.empty() && rs.back() == ' ') rs.pop_back();
+            while (!is.empty() && is.back() == ' ') is.pop_back();
+            fprintf(fp, "(%s,%s)", rs.c_str(), is.c_str());
+        }
     } else if constexpr (std::is_same_v<T, f2c_dcomplex>) {
-        fprintf(fp, "(" F2C_FMT_DOUBLE "," F2C_FMT_DOUBLE ")", val.r, val.i);
+        {
+            std::string rs = fortran_list_real<17>((double)val.r);
+            std::string is = fortran_list_real<17>((double)val.i);
+            size_t rs_start = rs.find_first_not_of(' ');
+            size_t is_start = is.find_first_not_of(' ');
+            if (rs_start != std::string::npos) rs = rs.substr(rs_start);
+            if (is_start != std::string::npos) is = is.substr(is_start);
+            while (!rs.empty() && rs.back() == ' ') rs.pop_back();
+            while (!is.empty() && is.back() == ' ') is.pop_back();
+            fprintf(fp, "(%s,%s)", rs.c_str(), is.c_str());
+        }
     } else if constexpr (std::is_same_v<T, bool>) {
         fprintf(fp, "%c", val ? 'T' : 'F');
     } else if constexpr (std::is_integral_v<T>) {

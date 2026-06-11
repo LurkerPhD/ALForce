@@ -1,12 +1,12 @@
 [x] 2int
 [x] RealFem
 [x] SizeAndSize
-[ ] addIntSize (convert黑名单)
+[ ] addIntSize (gfortran黑名单)
 [x] add_dp_integer
 [x] add_real_integer
 [x] add_reals
 [x] add_strings
-[ ] adjustl (输出不一致)
+[x] adjustl
 [x] adjustr
 [ ] allocatable (C++编译失败)
 [ ] alter_return_in_entry (输出不一致)
@@ -644,3 +644,4 @@
 [x] xor
 
 ---
+

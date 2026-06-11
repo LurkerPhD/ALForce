@@ -507,10 +507,11 @@ inline void write_default_fp(FILE* fp, T val) {
         write_default_fp(fp, val.data()[_i]);
     }
 } else if constexpr (is_fstring<T>::value) {
-    // fstring<N>: output trimmed (trailing spaces removed)
+    // fstring<N>: output full width (trailing spaces preserved)
+    // Strip trailing null bytes only (zeros, not spaces)
     fprintf(fp, " ");
     size_t _len = val.capacity();
-    while (_len > 0 && (val.data()[_len-1] == ' ' || val.data()[_len-1] == '\0')) _len--;
+    while (_len > 0 && val.data()[_len-1] == '\0') _len--;
     if (_len > 0) fwrite(val.data(), 1, _len, fp);
 } else if constexpr (std::is_same_v<T, std::string> || std::is_same_v<T, const std::string>) {
     // std::string: use size(), not capacity()
@@ -854,7 +855,10 @@ struct write_builder {
             }
             bool is_apostrophe = (delim == "APOSTROPHE" || delim == "apostrophe");
             bool is_quote = (delim == "QUOTE" || delim == "quote");
-            fprintf(fp, " ");
+            // Don't add separator space when previous item was also character type
+            // (Fortran list-directed doesn't separate consecutive character items)
+            if (!prev_char || first)
+                fprintf(fp, " ");
             if (is_apostrophe || is_quote) {
                 char q = is_apostrophe ? '\'' : '"';
                 fputc(q, fp);
@@ -863,10 +867,8 @@ struct write_builder {
                 fwrite(val.data(), 1, val.capacity(), fp);
                 fputc(q, fp);
             } else {
-                // No delim: write trimmed content
-                size_t len = val.capacity();
-                while (len > 0 && (val.data()[len-1] == ' ' || val.data()[len-1] == '\0')) len--;
-                if (len > 0) fwrite(val.data(), 1, len, fp);
+                // Fortran list-directed: output full width including trailing spaces
+                fwrite(val.data(), 1, val.capacity(), fp);
             }
             prev_char = true;
         } else {

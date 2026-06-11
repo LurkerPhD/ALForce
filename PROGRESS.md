@@ -9,9 +9,9 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 131 |
+| ❌ C++编译失败 (build) | 130 |
 | ❌ convert失败 | 45 |
-| ⚠ 输出不一致 (DIFF) | 151 |
+| ⚠ 输出不一致 (DIFF) | 152 |
 | ⊘ 黑名单 (blacklist) | 98 |
 | ✅ 已完成 (PASS) | 220 |
 | **总计** | **645** |
@@ -20,7 +20,6 @@
 
 > C++编译失败或build问题
 
-[ ] case_as_var (C++编译失败)
 [ ] character_assign (C++编译失败)
 [ ] comments (C++编译失败)
 [ ] common_blockdata_multifile (C++编译失败)
@@ -216,6 +215,7 @@
 [ ] assign_stmt_1 (输出不一致)
 [ ] assign_stmt_2 (输出不一致)
 [ ] call_matmul_para (输出不一致)
+[ ] case_as_var (输出不一致)
 [ ] cexp (输出不一致)
 [ ] character_1_array_passing (输出不一致)
 [ ] character_1_f90 (输出不一致)

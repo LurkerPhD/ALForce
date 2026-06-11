@@ -1945,6 +1945,7 @@ class CppGenerator:
             action = stmt.get("action", "")
             position = stmt.get("position", "")
             delim = stmt.get("delim", "")
+            open_iostat = stmt.get("iostat_var", "")
             parts = [f'f2c::open({unit})']
             if fname:
                 if isinstance(fname, dict):
@@ -1962,6 +1963,7 @@ class CppGenerator:
             if blank: parts.append(f'.blank("{blank}")')
             if position: parts.append(f'.position("{position}")')
             if recl: parts.append(f'.recl({recl})')
+            if open_iostat: parts.append(f'.iostat({open_iostat})')
             self._emit(''.join(parts) + ';')
 
         elif io_type == "CLOSE":

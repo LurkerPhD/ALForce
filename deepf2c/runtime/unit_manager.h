@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cctype>
 #include <unordered_map>
 #include <string>
 #ifdef _WIN32
@@ -98,11 +99,35 @@ public:
             mode = "w";
         } else if (action_lower == "READWRITE") {
             mode = "r+";
-        } else if (strcasecmp(status, "OLD") == 0) mode = "r+";
-        else if (strcasecmp(status, "NEW") == 0) mode = "w+";
-        else if (strcasecmp(status, "SCRATCH") == 0) mode = "w+";
-        else if (strcasecmp(status, "REPLACE") == 0) mode = "w+";
-        else if (strcasecmp(status, "UNKNOWN") == 0) {
+        } else if (strcasecmp(status, "OLD") == 0) {
+            // OLD: file must exist. fopen will fail for non-existent files.
+            mode = "r+";
+        } else if (strcasecmp(status, "NEW") == 0) {
+            // NEW: file must NOT exist. Check with fopen() first.
+            if (filename) {
+                FILE* _test = fopen(filename, "r");
+                bool _exists = (_test != nullptr);
+                if (_test) fclose(_test);
+                if (_exists) {
+                    info.is_open = false;
+                    units_[unit] = info;
+                    return false;
+                }
+            }
+            mode = "w+";
+        } else if (strcasecmp(status, "SCRATCH") == 0) {
+            // SCRATCH: auto-generated temp file name if none provided
+            if (!filename || !*filename) {
+                static int _scratch_counter = 0;
+                _scratch_counter++;
+                info.filename = std::string("/tmp/f2c_scratch_") + std::to_string(getpid()) + "_" + std::to_string(_scratch_counter);
+                filename = info.filename.c_str();
+            }
+            info.status = "SCRATCH";
+            mode = "w+";
+        } else if (strcasecmp(status, "REPLACE") == 0) {
+            mode = "w+";
+        } else if (strcasecmp(status, "UNKNOWN") == 0) {
             // UNKNOWN: try r+ (no truncate, existing file) first,
             // fall back to w+ (create new, readable)
             FILE* test_fp = fopen(filename, "r");
@@ -149,8 +174,13 @@ public:
         it->second.is_open = false;
         it->second.fp = nullptr;
 
-        if (del_status && strcmp(del_status, "DELETE") == 0) {
-            remove(it->second.filename.c_str());
+        // SCRATCH files: auto-delete on close
+        std::string status_upper = it->second.status;
+        for (auto& c : status_upper) c = toupper((unsigned char)c);
+        if (status_upper == "SCRATCH" ||
+            (del_status && strcmp(del_status, "DELETE") == 0)) {
+            if (!it->second.filename.empty() && ::access(it->second.filename.c_str(), F_OK) == 0)
+                remove(it->second.filename.c_str());
         }
     }
 

@@ -113,10 +113,13 @@ struct open_builder {
     const char* action_   = nullptr;
     const char* delim_    = nullptr;
     int recl_ = 0;
+    f2c_integer* iostat_ptr_ = nullptr;
 
     explicit open_builder(int u) : unit(u) {}
     open_builder(const open_builder&) = delete;
     open_builder& operator=(const open_builder&) = delete;
+
+    open_builder& iostat(f2c_integer& v) { iostat_ptr_ = &v; return *this; }
 
     // Store filename with automatic trim (Fortran space-padded strings)
     open_builder& file(const char* f) {
@@ -153,9 +156,21 @@ public:
     open_builder& delim(const char* d)  { delim_ = d;   return *this; }
 
     ~open_builder() {
-        units().open_unit(unit, filename_.empty() ? "" : filename_.c_str(),
-                          access_, form_, status_, action_,
-                          blank_, position_, recl_, delim_);
+        bool _ok = units().open_unit(unit, filename_.empty() ? "" : filename_.c_str(),
+                                     access_, form_, status_, action_,
+                                     blank_, position_, recl_, delim_);
+        if (iostat_ptr_) {
+            if (!_ok) {
+                // OPEN failed: set iostat based on status
+                std::string _s = status_ ? status_ : "";
+                for (auto& _c : _s) _c = toupper((unsigned char)_c);
+                if (_s == "NEW") *iostat_ptr_ = 17;        // file exists
+                else if (_s == "OLD") *iostat_ptr_ = 2;    // file not found
+                else *iostat_ptr_ = 5001;                   // general error
+            } else {
+                *iostat_ptr_ = 0;
+            }
+        }
     }
 };
 

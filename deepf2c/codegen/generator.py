@@ -3875,10 +3875,16 @@ class CppGenerator:
             # Handle multi-arg min/max: wrap in {} for initializer_list
             if c_func in ("std::min", "std::max") and len(arg_strs) > 2:
                 return f"{c_func}({{{', '.join(arg_strs)}}})"
-            # User-defined function: use wrapper (uppercase name, pass args by value)
+            # User-defined function: pass args via void* ABI convention
             if name.upper() in getattr(self, '_known_subroutines', set()):
-                c_func = self._mangle_name(name)
-                return f"{c_func}({', '.join(arg_strs)})"
+                c_func = name.lower() + "_"
+                call_args = []
+                for a in arg_strs:
+                    tmp_name = f"_f2c_tmp_{self._tmp_counter}"
+                    self._tmp_counter += 1
+                    self._emit(f"f2c_integer {tmp_name} = {a};")
+                    call_args.append(f"&{tmp_name}")
+                return f"{c_func}({', '.join(call_args)})"
             return f"{c_func}({', '.join(arg_strs)})"
         elif ntype == "SubstringRef":
             target = self._expr_str(node.get("target"))

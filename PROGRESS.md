@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 116 |
+| ❌ C++编译失败 (build) | 115 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 161 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 225 |
+| ✅ 已完成 (PASS) | 226 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -21,7 +21,6 @@
 > C++编译失败或build问题
 
 [ ] contains_func_in_sub (C++编译失败)
-[ ] contains_func_in_sub2 (C++编译失败)
 [ ] contains_sub_in_if2 (C++编译失败)
 [ ] contains_sub_in_sub (C++编译失败)
 [ ] contains_sub_in_sub2 (C++编译失败)
@@ -516,6 +515,7 @@
 [x] const_analysis_1
 [x] const_analysis_2
 [x] const_expressions_2
+[x] contains_func_in_sub2
 [x] cosd
 [x] cycle_exit
 [x] data_01

@@ -87,7 +87,24 @@ inline f2c_real    abs(const f2c_complex& z)  { return abs_complex(z); }
 inline f2c_double  abs(const f2c_dcomplex& z) { return abs_dcomplex(z); }
 
 // ── MAX / MIN (varargs-like via overloads) ─────────────────────
-// For >2 args, callers chain or use initializer_list variants.
+// 2-arg base functions + variadic 3+ arg templates.
+// Variadic overloads use an array initializer with an extra sentinel
+// so the array is never zero-sized even when Args... is empty.
+
+template<typename T, typename... Args>
+inline T _max_variadic(T r, T v, Args... rest) {
+    T arr[] = {static_cast<T>(rest)..., T{}};
+    T result = r > v ? r : v;
+    for (std::size_t i = 0; i < sizeof...(rest); i++) if (arr[i] > result) result = arr[i];
+    return result;
+}
+template<typename T, typename... Args>
+inline T _min_variadic(T r, T v, Args... rest) {
+    T arr[] = {static_cast<T>(rest)..., T{}};
+    T result = r < v ? r : v;
+    for (std::size_t i = 0; i < sizeof...(rest); i++) if (arr[i] < result) result = arr[i];
+    return result;
+}
 
 inline f2c_integer max_int(f2c_integer a, f2c_integer b)     { return a > b ? a : b; }
 inline f2c_real    max_real(f2c_real a, f2c_real b)          { return a > b ? a : b; }
@@ -95,6 +112,14 @@ inline f2c_double  max_double(f2c_double a, f2c_double b)    { return a > b ? a 
 inline f2c_integer min_int(f2c_integer a, f2c_integer b)     { return a < b ? a : b; }
 inline f2c_real    min_real(f2c_real a, f2c_real b)          { return a < b ? a : b; }
 inline f2c_double  min_double(f2c_double a, f2c_double b)    { return a < b ? a : b; }
+
+// Variadic 3+ arg overloads
+template<typename... Args> inline f2c_integer max_int(f2c_integer a, f2c_integer b, Args... rest) { return _max_variadic(a, b, rest...); }
+template<typename... Args> inline f2c_real    max_real(f2c_real a, f2c_real b, Args... rest)      { return _max_variadic(a, b, rest...); }
+template<typename... Args> inline f2c_double  max_double(f2c_double a, f2c_double b, Args... rest){ return _max_variadic(a, b, rest...); }
+template<typename... Args> inline f2c_integer min_int(f2c_integer a, f2c_integer b, Args... rest) { return _min_variadic(a, b, rest...); }
+template<typename... Args> inline f2c_real    min_real(f2c_real a, f2c_real b, Args... rest)      { return _min_variadic(a, b, rest...); }
+template<typename... Args> inline f2c_double  min_double(f2c_double a, f2c_double b, Args... rest){ return _min_variadic(a, b, rest...); }
 
 // ── MAX0, MIN0, MAX1, MIN1 etc. (F77 type-specific variants) ──
 // MAX0(i,j,...) = MAX of integers, returns integer
@@ -112,6 +137,18 @@ inline f2c_integer max1(f2c_real a, f2c_real b)        { return (f2c_integer)(a 
 inline f2c_integer min1(f2c_real a, f2c_real b)        { return (f2c_integer)(a < b ? a : b); }
 inline f2c_double  dmax1(f2c_double a, f2c_double b)   { return a > b ? a : b; }
 inline f2c_double  dmin1(f2c_double a, f2c_double b)   { return a < b ? a : b; }
+
+// Variadic 3+ arg overloads for F77 variants
+template<typename... Args> inline f2c_integer max0(f2c_integer a, f2c_integer b, Args... rest) { return _max_variadic(a, b, rest...); }
+template<typename... Args> inline f2c_integer min0(f2c_integer a, f2c_integer b, Args... rest) { return _min_variadic(a, b, rest...); }
+template<typename... Args> inline f2c_real    amax0(f2c_real a, f2c_real b, Args... rest)      { return _max_variadic(a, b, rest...); }
+template<typename... Args> inline f2c_real    amin0(f2c_real a, f2c_real b, Args... rest)      { return _min_variadic(a, b, rest...); }
+template<typename... Args> inline f2c_real    amax1(f2c_real a, f2c_real b, Args... rest)      { return _max_variadic(a, b, rest...); }
+template<typename... Args> inline f2c_real    amin1(f2c_real a, f2c_real b, Args... rest)      { return _min_variadic(a, b, rest...); }
+template<typename... Args> inline f2c_integer max1(f2c_real a, f2c_real b, Args... rest)       { return (f2c_integer)_max_variadic(a, b, rest...); }
+template<typename... Args> inline f2c_integer min1(f2c_real a, f2c_real b, Args... rest)       { return (f2c_integer)_min_variadic(a, b, rest...); }
+template<typename... Args> inline f2c_double  dmax1(f2c_double a, f2c_double b, Args... rest)  { return _max_variadic(a, b, rest...); }
+template<typename... Args> inline f2c_double  dmin1(f2c_double a, f2c_double b, Args... rest)  { return _min_variadic(a, b, rest...); }
 
 // ── DBLE(x) — convert to double precision ──────────────────────
 

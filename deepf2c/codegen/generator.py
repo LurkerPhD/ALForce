@@ -3378,7 +3378,7 @@ class CppGenerator:
                         char_len = 1
                     self._emit(f"f2c::fstring<{char_len}> {vlow} = {val_str};")
                 else:
-                    self._emit(f"{c_type} {vlow} = {self._expr_str(value)};")
+                    self._emit(f"constexpr {c_type} {vlow} = {self._expr_str(value)};")
                 self._emitted_vars.add(vlow)
             return
         elif not var_type:
@@ -3486,10 +3486,11 @@ class CppGenerator:
             else:
                 init_str = " = {0}"
             static_kw = "static " if is_static else ""
+            constexpr_kw = "constexpr " if False else ""
             if data_wrapper:
-                type_str = f"{static_kw}{data_wrapper}<{c_type}>"
+                type_str = f"{static_kw}{constexpr_kw}{data_wrapper}<{c_type}>"
             else:
-                type_str = f"{static_kw}{c_type}"
+                type_str = f"{static_kw}{constexpr_kw}{c_type}"
             self._emitted_vars.add(vname)
             # Track variable type for call-site type mismatch detection
             if c_type and vname and vname != '_':

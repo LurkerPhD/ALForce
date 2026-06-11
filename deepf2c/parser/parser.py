@@ -364,7 +364,7 @@ class FortranParser:
                     self.advance()
                     alt_returns += 1
                     params.append({"type": "alt_return", "index": alt_returns})
-                elif self.peek().kind == TokenKind.IDENTIFIER:
+                elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                     params.append({"type": "variable", "name": self.advance().value})
                 elif self.match(TokenKind.DELIMITER, ","):
                     self.advance()

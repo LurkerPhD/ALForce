@@ -4081,8 +4081,28 @@ class CppGenerator:
             elif isinstance(a, dict) and a.get("__type__") == "ArrayRef":
                 # Array reference argument: pass address of element directly
                 # instead of extracting value into a temp scalar
-                expr_str = self._expr_str(a)
-                arg_strs.append(f"&{expr_str}")
+                arr_name = a.get("name", "").lower()
+                indices = a.get("indices", [])
+                # Check if this is a character substring (CHARACTER variable with indices)
+                is_char_substr = (
+                    arr_name in getattr(self, "_module_var_types", {}) and
+                    self._module_var_types.get(arr_name, ("", False))[0] == "f2c_string"
+                ) or arr_name in getattr(self, "_char_vars", set())
+                if is_char_substr and indices:
+                    # Character substring: pass address of the first character
+                    # Fortran ABI: BULKNB_cards(3:10) passes pointer to char at position 3
+                    first_idx = indices[0]
+                    if isinstance(first_idx, dict):
+                        idx_expr = self._expr_str(first_idx)
+                    else:
+                        idx_expr = str(first_idx)
+                    # The module variable uses f2c::fstring<N> built-in data()
+                    # Convert 1-based to 0-based: (idx - 1) for character position
+                    safe_name = _safe_ident(arr_name)
+                    arg_strs.append(f"&{safe_name}.data()[({idx_expr} - 1)]")
+                else:
+                    expr_str = self._expr_str(a)
+                    arg_strs.append(f"&{expr_str}")
             elif isinstance(a, dict) and a.get("__type__") == "FunctionCall":
                 # Fortran parser may emit arr(i) as FunctionCall not ArrayRef
                 fn_name = a.get("name", "").lower()

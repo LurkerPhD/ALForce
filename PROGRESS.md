@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 79 |
+| ❌ C++编译失败 (build) | 78 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 163 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 260 |
+| ✅ 已完成 (PASS) | 261 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -47,7 +47,6 @@
 [x] f90_module1 (C++编译失败)
 [x] f90_module2 (C++编译失败)
 [x] f90_module3 (C++编译失败)
-[ ] f90_module_for_each_entry (C++编译失败)
 [ ] f90_no_head_space (C++编译失败)
 [ ] f90_open_pad (C++编译失败)
 [ ] f90_pointer_allocate (C++编译失败)
@@ -553,6 +552,7 @@
 [x] erf
 [x] exp
 [x] f90_multi_line_string
+[x] f90_module_for_each_entry
 [x] f90_ne_token
 [x] f90_semicolon
 [x] f90_seperate_line

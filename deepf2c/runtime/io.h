@@ -812,16 +812,28 @@ struct inquire_file_builder {
     inquire_file_builder& number(f2c_integer& v) { number_ = reinterpret_cast<int*>(&v); return *this; }
     inquire_file_builder& name(char* buf, int len) { name_buf = buf; name_len = len; return *this; }
 
+    // Normalize a file path by resolving ".." and "." segments
+    static std::string _norm_path(const std::string& p) {
+#ifdef _POSIX_C_SOURCE
+        char* rp = realpath(p.c_str(), nullptr);
+        if (rp) { std::string s(rp); free(rp); return s; }
+#endif
+        return p;
+    }
+
     ~inquire_file_builder() {
         bool found = false;
         int unit_num = -1;
+        std::string query_path = _norm_path(filename ? filename : "");
         // Scan all open units to find the one with matching filename
         for (auto& up : units().all_units()) {
-            if (up.second.is_open && !up.second.filename.empty() &&
-                up.second.filename == std::string(filename ? filename : "")) {
-                found = true;
-                unit_num = up.first;
-                break;
+            if (up.second.is_open && !up.second.filename.empty()) {
+                std::string open_path = _norm_path(up.second.filename);
+                if (open_path == query_path) {
+                    found = true;
+                    unit_num = up.first;
+                    break;
+                }
             }
         }
         if (!found) {

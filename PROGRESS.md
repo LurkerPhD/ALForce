@@ -206,7 +206,7 @@
 
 - [x] PASS      `test/inquire.f`
 - [x] PASS      `test/inquire_extended.f`
-- [ ] `test/inquire_opened.f`
+- [x] PASS      `test/inquire_opened.f`
 
 #### NAMELIST
 

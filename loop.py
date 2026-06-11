@@ -102,16 +102,20 @@ def main():
         print(f"\n{'='*60}")
         print(f"[{datetime.now():%H:%M:%S}] 任务 {idx}/{len(todo)}: {fp}{r}")
         print(f"{'='*60}")
-        cmd = ["copilot", "-p", prompt, "--allow-all-tools"]
+        cmd = ["copilot", "-p", prompt, "--allow-all-tools", "--resume"]
         print(f"执行指令： {" ".join(cmd)}")
 
-        rc = subprocess.run(cmd,
-            env={
-                "HOME": os.environ["HOME"],
-                "PATH": os.environ["PATH"],
-                "SHELL": "/bin/sh"  # 强制 copilot 使用 sh
-            }
-        ).returncode
+        env=os.environ.copy()
+        env["COPILOT_PROVIDER_TYPE"]="anthropic"
+        env["COPILOT_PROVIDER_BASE_URL"]="https://api.deepseek.com/anthropic"
+        env["COPILOT_PROVIDER_API_KEY"]="sk-3616ac9fb60c4d05b01a87f164cd43be"
+        env["COPILOT_MODEL"]="deepseek-v4-pro"
+        env["COPILOT_MODEL"]="deepseek-v4-flash"
+        env["COPILOT_PROVIDER_MAX_PROMPT_TOKENS"]="840000"
+        env["COPILOT_PROVIDER_MAX_OUTPUT_TOKENS"]="128000"
+        env["COPILOT_OFFLINE"]="true"
+
+        rc = subprocess.run(cmd, env=env).returncode
 
         if rc == 0:
             ok += 1

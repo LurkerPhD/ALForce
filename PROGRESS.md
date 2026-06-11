@@ -204,7 +204,7 @@
 
 #### INQUIRE
 
-- [ ] `test/inquire.f`
+- [x] PASS      `test/inquire.f`
 - [ ] `test/inquire_extended.f`
 - [ ] `test/inquire_opened.f`
 

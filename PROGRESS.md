@@ -9,9 +9,9 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 139 |
+| ❌ C++编译失败 (build) | 138 |
 | ❌ convert失败 | 45 |
-| ⚠ 输出不一致 (DIFF) | 149 |
+| ⚠ 输出不一致 (DIFF) | 150 |
 | ⊘ 黑名单 (blacklist) | 98 |
 | ✅ 已完成 (PASS) | 214 |
 | **总计** | **645** |
@@ -20,7 +20,6 @@
 
 > C++编译失败或build问题
 
-[ ] array_operations (C++编译失败)
 [ ] blockdata_named (C++编译失败)
 [ ] blockdata_unnamed (C++编译失败)
 [ ] call_grids3_para (C++编译失败)
@@ -218,6 +217,7 @@
 [ ] arg_mismatch_type (输出不一致)
 [ ] array_example (输出不一致)
 [ ] array_in_common_startwith_0 (输出不一致)
+[ ] array_operations (Fortran运行时崩溃)
 [ ] array_origin (输出不一致)
 [ ] assign_goto (输出不一致)
 [ ] assign_stmt_1 (输出不一致)

@@ -2215,8 +2215,50 @@ class CppGenerator:
                     val_flats = "".join("[0]" for _ in val_dims)
                     self._emit(f"std::copy(&{val_str}{val_flats}, &{val_str}{val_flats} + {total}, &{tgt_str}{flats});")
                 elif val_str:
-                    # Scalar-to-array fill
-                    self._emit(f"std::fill(&{tgt_str}{flats}, &{tgt_str}{flats} + {total}, {val_str});")
+                    # Check if the value expression involves array identifiers
+                    # (function calls, binary ops with arrays → need arr1d wrappers)
+                    if isinstance(value, dict) and value.get("__type__") in ("BinaryOp", "FunctionCall"):
+                        # Collect unique array variable names referenced in the value tree
+                        arr_vars = set()
+                        def _collect_arr_ids(n):
+                            if isinstance(n, dict):
+                                if n.get("__type__") == "Identifier":
+                                    nm = n.get("name", "").lower()
+                                    if self._get_var_dim(nm):
+                                        arr_vars.add(nm)
+                                for v in n.values():
+                                    if isinstance(v, (dict, list)):
+                                        _collect_arr_ids(v)
+                            elif isinstance(n, list):
+                                for v in n:
+                                    _collect_arr_ids(v)
+                        _collect_arr_ids(value)
+                        if arr_vars:
+                            # Generate arr1d wrapper variables
+                            ctype = self._c_type("f2c_r8") if self.real_width == 8 else "f2c_r8"
+                            for vn in sorted(arr_vars):
+                                dims = self._get_var_dim(vn)
+                                sz = 1
+                                for d in dims:
+                                    if isinstance(d, list) and len(d) > 0:
+                                        if len(d) >= 2 and d[1] != ":" and d[1] is not None:
+                                            sz = int(d[1]) - int(d[0]) + 1
+                                        else:
+                                            sz = int(d[0]) if isinstance(d[0], (int, str)) and str(d[0]).lstrip('-').isdigit() else 1
+                                # Determine element type (REAL*8 → f2c_r8, REAL → f2c_real, etc.)
+                                self._emit(f"f2c::arr1d<f2c_r8> _aw_{vn}({_safe_ident(vn)}, {sz});")
+                            # Replace array identifiers in the expression with arr1d wrappers
+                            wrap_val_str = val_str
+                            for vn in sorted(arr_vars, key=len, reverse=True):
+                                safe = _safe_ident(vn)
+                                wrap_val_str = wrap_val_str.replace(safe, f"_aw_{vn}")
+                            # Generate the wrapper result and copy back
+                            self._emit(f"auto _f2c_arr_res = ({wrap_val_str});")
+                            self._emit(f"std::copy(_f2c_arr_res.data, _f2c_arr_res.data + {total}, &{tgt_str}{flats});")
+                        else:
+                            self._emit(f"std::fill(&{tgt_str}{flats}, &{tgt_str}{flats} + {total}, {val_str});")
+                    else:
+                        self._emit(f"std::fill(&{tgt_str}{flats}, &{tgt_str}{flats} + {total}, {val_str});")
                 else:
                     self._emit(f"std::fill(&{tgt_str}{flats}, &{tgt_str}{flats} + {total}, 0);")
                 return

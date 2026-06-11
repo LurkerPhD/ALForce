@@ -2180,7 +2180,7 @@ class FortranParser:
                     break  # avoid infinite loop on unparseable operators
             elif tok.kind in (TokenKind.IDENTIFIER, TokenKind.INTEGER_LIT,
                             TokenKind.REAL_LIT, TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT):
-                expr = self.parse_primary()
+                expr = self.parse_expression()
                 if expr is not None:
                     exprs.append(expr)
                 else:

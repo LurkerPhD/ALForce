@@ -76,15 +76,16 @@ class CppGenerator:
         self._pointee_dims: dict[str, list] = {}  # pointee_name → dimension list
         self._common_var_names: set = set()  # names in COMMON blocks (current scope)
         self._external_func_params: dict[str, dict] = {}  # scope_name -> {param_name: {void_ptr, ret_type, n_args}}
-        self._current_func_call_names: set = set()  # names used as FunctionCall in current scope
+        self._current_func_call_names: set = set()  # names used as FunctionCall/Call in current scope
+        self._external_names: set = set()  # names declared EXTERNAL in the current scope
 
     def _collect_func_call_names(self, body: list) -> set:
-        """Collect names used as FunctionCall targets and return them."""
+        """Collect names used as FunctionCall or Call targets and return them."""
         names = set()
         for stmt in body if isinstance(body, list) else []:
             if isinstance(stmt, dict):
                 tt = stmt.get("__type__", "")
-                if tt == "FunctionCall":
+                if tt in ("FunctionCall", "Call"):
                     n = stmt.get("name", "").lower()
                     if n:
                         names.add(n)
@@ -252,12 +253,13 @@ class CppGenerator:
 
     def _write_item_expr(self, node) -> str:
         """Convert a write/print io_list item to C++ expression string.
-        Expands bare array identifiers to f2c::ido loops for pointer-based arrays."""
+        Expands bare array identifiers to f2c::ido loops for pointer-based arrays
+        or declared-dimension arrays."""
         expr = self._expr_str(node)
         if isinstance(node, dict) and node.get("__type__") == "Identifier":
             iname = node.get("name", "").lower()
-            if self._is_ptr_based_array(iname):
-                dims = self._get_var_dim(iname)
+            dims = self._get_var_dim(iname)
+            if dims:
                 size_expr = self._array_size_expr(dims)
                 return f"f2c::ido(1, {size_expr}, [&](f2c_integer _f2c_fi) {{ return {iname}[(_f2c_fi - 1)]; }})"
         return expr
@@ -2565,14 +2567,28 @@ class CppGenerator:
             self._char_vars.add(cn)
 
         # ── Detect external function parameters ──
-        # Scan body for FunctionCall nodes whose name matches a parameter.
+        # Scan body for FunctionCall/Call nodes whose name matches a parameter.
         # In Fortran, if a parameter is called as `func(args)` in the body,
         # it's an external function (callback) parameter.
         func_call_names_in_body = self._collect_func_call_names(sub.get("body", []))
+        # Also collect parameter names that appear as arguments to other calls
+        # (forwarded external function parameters).
+        call_arg_names: set = set()
+        for stmt in sub.get("body", []):
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Call":
+                for a in stmt.get("args", []):
+                    if isinstance(a, dict) and a.get("__type__") == "Identifier":
+                        call_arg_names.add(a["name"].lower())
         external_param_names: set = set()
         for p in params:
             pname_low = p.get("name", "").lower()
             if pname_low in func_call_names_in_body:
+                external_param_names.add(pname_low)
+            elif (pname_low in call_arg_names and 
+                  pname_low not in param_dims and
+                  param_types.get(pname_low) != "CHARACTER"):
+                # Parameter is passed as an argument to another call and is not
+                # a declared array or character — likely an external function ref
                 external_param_names.add(pname_low)
         self._current_func_call_names = func_call_names_in_body
 
@@ -2632,7 +2648,7 @@ class CppGenerator:
                         nonlocal n_args
                         for s in stmts if isinstance(stmts, list) else []:
                             if isinstance(s, dict):
-                                if s.get("__type__") == "FunctionCall" and s.get("name", "").lower() == pname_low:
+                                if s.get("__type__") in ("FunctionCall", "Call") and s.get("name", "").lower() == pname_low:
                                     n_args = max(n_args, len(s.get("args", [])))
                                 for _k in ("value", "body", "args", "io_list"):
                                     _v = s.get(_k)
@@ -2642,9 +2658,12 @@ class CppGenerator:
                                         _scan_func_args([_v])
                     _scan_func_args(sub.get("body", []))
                     scope_key = name.lower()
+                    # External function parameters passed as subroutine arguments
+                    # have void return type (Fortran subroutine → no return value)
+                    ef_ret_type = "void"
                     self._external_func_params.setdefault(scope_key, {})[pname_low] = {
                         "void_ptr": f"_p_{pname}",
-                        "ret_type": ptype,
+                        "ret_type": ef_ret_type,
                         "n_args": n_args,
                     }
                 else:
@@ -3827,7 +3846,24 @@ class CppGenerator:
 
     def _emit_call(self, stmt: dict):
         name = stmt.get("name", "")
+        name_lower = name.lower()
         name_upper = name.upper()
+        # Check if this is a call through an external function parameter (callback)
+        current_scope = self.current_function
+        if current_scope and name_lower in self._external_func_params.get(current_scope, {}):
+            ef_info = self._external_func_params[current_scope][name_lower]
+            void_ptr = ef_info["void_ptr"]
+            ret_type = ef_info["ret_type"]
+            n_args = ef_info.get("n_args", len(stmt.get("args", [])))
+            void_args = ", ".join(["void*"] * n_args)
+            func_ty = f"{ret_type} (*)({void_args})"
+            args = stmt.get("args", [])
+            call_args = []
+            for a in args:
+                _, addr = self._get_arg_temp_decl(a)
+                call_args.append(addr)
+            self._emit(f"reinterpret_cast<{func_ty}>({void_ptr})({', '.join(call_args)});")
+            return
         # Handle intrinsic subroutines (skip if user-defined sub overrides)
         if name_upper == "FLUSH" and name_upper not in self._known_subroutines:
             args = stmt.get("args", [])
@@ -3839,8 +3875,8 @@ class CppGenerator:
             if args:
                 self._emit(f"f2c::fortran_free({self._expr_str(args[0])});")
             return
-        # Skip calls to undefined subroutines
-        if name_upper not in self._known_subroutines and name.lower() not in self._known_subroutines:
+        # Skip calls to undefined subroutines (but not external function params)
+        if name_upper not in self._known_subroutines and name_lower not in self._known_subroutines:
             self._emit(f"// call to undefined subroutine: {name} — skipped")
             return
         sym_name = self._mangle_name(name)
@@ -3852,10 +3888,29 @@ class CppGenerator:
         for a_idx, a in enumerate(args):
             if isinstance(a, dict) and a.get("__type__") == "Identifier":
                 arg_name = a["name"].lower()
+                # Check if this is an external function parameter being forwarded
+                current_scope = self.current_function
+                if current_scope and arg_name in self._external_func_params.get(current_scope, {}):
+                    ef_info = self._external_func_params[current_scope][arg_name]
+                    arg_strs.append(ef_info["void_ptr"])  # forward void* directly
+                    continue
+                # Check if this identifier is a subroutine/function name declared EXTERNAL
+                # (must not be a parameter of the current function)
+                if arg_name in self._external_names and arg_name not in self._current_param_names:
+                    mangled = self._mangle_name(arg_name)
+                    arg_strs.append(f"reinterpret_cast<void*>({mangled})")
+                    continue
                 # Check if this identifier is a function being passed as callback
                 # (it was used as a FunctionCall target in the current scope)
                 if arg_name in self._current_func_call_names:
-                    arg_strs.append(f"reinterpret_cast<void*>({arg_name}_)")
+                    mangled = self._mangle_name(arg_name)
+                    arg_strs.append(f"reinterpret_cast<void*>({mangled})")
+                    continue
+                # Check if this is an external function parameter being forwarded
+                current_scope = self.current_function
+                if current_scope and arg_name in self._external_func_params.get(current_scope, {}):
+                    ef_info = self._external_func_params[current_scope][arg_name]
+                    arg_strs.append(ef_info["void_ptr"])  # forward void* directly
                     continue
                 # If callee expects CHARACTER*(*) at this position (by index),
                 # wrap the fstring<N> in a std::string temporary for ABI compat
@@ -4927,6 +4982,13 @@ class CppGenerator:
         var_type = stmt.get("var_type", "")
         # COMMON: variables are already emitted at file scope — skip
         if var_type == "COMMON":
+            return
+        # EXTERNAL: collect subroutine names, no variable declaration needed
+        if var_type == "EXTERNAL":
+            for vi in stmt.get("variables", []):
+                vname = vi.get("name", "").lower()
+                if vname:
+                    self._external_names.add(vname)
             return
         if var_type == "PARAMETER":
             for vi in stmt.get("variables", []):

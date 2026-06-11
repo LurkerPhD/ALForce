@@ -1325,10 +1325,25 @@ class FortranParser:
         return node
 
     def parse_external(self) -> ASTNode:
-        """Parse EXTERNAL statement."""
-        self.advance()
-        self.skip_to_eol()
-        return ASTNode(NodeType.DECLARATION)
+        """Parse EXTERNAL statement.
+        Returns a Declaration node with var_type='EXTERNAL' and variables
+        containing the names of external subroutines/functions."""
+        self.advance()  # EXTERNAL
+        decl = Declaration(var_type="EXTERNAL")
+        # Parse comma-separated list of external names (no dimensions)
+        while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
+            if self.match(TokenKind.DELIMITER, ","):
+                self.advance()
+                continue
+            tok = self.peek()
+            if tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                name_tok = self.advance()
+                name = name_tok.value.lower() if name_tok.kind == TokenKind.KEYWORD else name_tok.value
+                vi = VariableInfo(name=name)
+                decl.variables.append(vi)
+            else:
+                self.advance()  # skip unexpected tokens
+        return decl
 
     def parse_intrinsic(self) -> ASTNode:
         """Parse INTRINSIC statement."""

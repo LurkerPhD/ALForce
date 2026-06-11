@@ -3586,7 +3586,75 @@ class CppGenerator:
             self.indent_level -= 1
             self._emit("}")
 
+    def _collect_var_refs(self, stmt: dict, names: set):
+        """Collect variable names referenced in a statement tree."""
+        if not isinstance(stmt, dict):
+            return
+        t = stmt.get("__type__", "")
+        if t == "Assignment":
+            tgt = stmt.get("target", {})
+            if isinstance(tgt, dict):
+                n = tgt.get("name", "")
+                if n:
+                    names.add(n.lower())
+            self._collect_expr_var_refs(stmt.get("value", {}), names)
+        elif t == "IfBlock":
+            for s in stmt.get("then_body", []):
+                self._collect_var_refs(s, names)
+            for eb in stmt.get("else_if_blocks", []):
+                for s in eb.get("then_body", []):
+                    self._collect_var_refs(s, names)
+            for s in stmt.get("else_body", []):
+                self._collect_var_refs(s, names)
+        elif t == "DoLoop":
+            for s in stmt.get("body", []):
+                self._collect_var_refs(s, names)
+        elif t == "Call":
+            for a in stmt.get("args", []):
+                self._collect_expr_var_refs(a, names)
+        elif t == "FunctionCall":
+            for a in stmt.get("args", []):
+                self._collect_expr_var_refs(a, names)
+        elif t == "IoStatement" or "io_type" in stmt:
+            for item in stmt.get("io_list", []):
+                self._collect_expr_var_refs(item, names)
+
+    def _collect_expr_var_refs(self, node, names: set):
+        """Collect variable names from an expression subtree."""
+        if not isinstance(node, dict):
+            return
+        t = node.get("__type__", "")
+        if t == "Identifier":
+            n = node.get("name", "")
+            if n:
+                names.add(n.lower())
+        elif t == "BinaryOp":
+            self._collect_expr_var_refs(node.get("left"), names)
+            self._collect_expr_var_refs(node.get("right"), names)
+        elif t == "ArrayRef":
+            n = node.get("name", "")
+            if n:
+                names.add(n.lower())
+            for idx in node.get("indices", []):
+                self._collect_expr_var_refs(idx, names)
+
     def _emit_if(self, stmt: dict):
+        # Hoist declarations for implicit variables assigned inside if-branches
+        # but also referenced outside that branch, to avoid C++ scope errors.
+        branch_names = set()
+        for s in stmt.get("then_body", []):
+            self._collect_var_refs(s, branch_names)
+        for s in stmt.get("else_body", []):
+            self._collect_var_refs(s, branch_names)
+        for eif in stmt.get("else_if_blocks", []):
+            for s in eif.get("then_body", []):
+                self._collect_var_refs(s, branch_names)
+        for vlow in sorted(branch_names):
+            if vlow in self._pending_merge_decls:
+                ctype = self._pending_merge_decls.pop(vlow)
+                self._emit(f"{ctype} {_safe_ident(vlow)} = {{0}};")
+                self._emitted_vars.add(vlow)
+
         cond = self._expr_str(stmt.get("condition", {}))
         self._emit(f"if ({cond}) {{")
         self.indent_level += 1

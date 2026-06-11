@@ -559,11 +559,12 @@ class FortranParser:
             "FORMAT", "WHERE", "FORALL", "SELECT", "ALLOCATE", "DEALLOCATE",
             "ASSIGN", "ENTRY", "NAMELIST", "ELSE", "ELSEIF", "ENDIF",
             "ENDDO", "CASE", "CONTAINS", "USE", "INCLUDE",
+            "DOUBLECOMPLEX",
         ):
             return self.parse_assignment_or_call()
 
         # Keyword statements
-        if value in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER"):
+        if value in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "DOUBLECOMPLEX"):
             return self.parse_declaration()
         elif value == "DIMENSION":
             return self.parse_dimension()
@@ -653,6 +654,9 @@ class FortranParser:
             elif self.match(TokenKind.KEYWORD, "COMPLEX"):
                 self.advance()
                 var_type = "DOUBLE COMPLEX"
+        elif var_type == "DOUBLECOMPLEX":
+            var_type = "DOUBLE COMPLEX"
+
 
         # Handle CHARACTER*n or CHARACTER(LEN=N)
         length = 0

@@ -227,6 +227,11 @@ class CppGenerator:
                 uname = unit.get("name", "")
                 if utype in ("Subroutine", "Function") and uname:
                     self._known_subroutines.add(uname.upper())
+                    # Also register contained subprograms
+                    for sub in unit.get("contains", []):
+                        sname = sub.get("name", "")
+                        if sname:
+                            self._known_subroutines.add(sname.upper())
                 # Also scan module-contained subprograms
                 if utype == "Module":
                     for sub in unit.get("contains", []):
@@ -257,8 +262,8 @@ class CppGenerator:
             self._subroutine_params: dict[str, list] = {}  # for _emit_call arg ordering
             for unit in units:
                 self._count_call_args(unit.get("body", []), call_arg_counts)
-                # Also count call args in module-contained subprograms
-                if unit.get("__type__") == "Module":
+                # Also count call args in contained subprograms
+                if unit.get("__type__") in ("Module", "Subroutine", "Function"):
                     for sub in unit.get("contains", []):
                         self._count_call_args(sub.get("body", []), call_arg_counts)
             for unit in units:
@@ -642,6 +647,14 @@ class CppGenerator:
                 self._emit()
                 for entry in unit.get("entries", []):
                     self._emit_subroutine_entry(entry, unit)
+            # Emit contained subprograms
+            for sub in unit.get("contains", []):
+                if sub.get("__type__") == "Subroutine":
+                    self._emit()
+                    self._emit_subroutine(sub)
+                elif sub.get("__type__") == "Function":
+                    self._emit()
+                    self._emit_function(sub)
         elif unit_type == "Function":
             self._emit_function(unit)
             # Emit entry ABI wrappers after function body
@@ -649,6 +662,14 @@ class CppGenerator:
                 self._emit()
                 for entry in unit.get("entries", []):
                     self._emit_subroutine_entry(entry, unit)
+            # Emit contained subprograms
+            for sub in unit.get("contains", []):
+                if sub.get("__type__") == "Subroutine":
+                    self._emit()
+                    self._emit_subroutine(sub)
+                elif sub.get("__type__") == "Function":
+                    self._emit()
+                    self._emit_function(sub)
         elif unit_type == "Module":
             # Module: emit body declarations and any contained subprograms
             self._char_vars = set()
@@ -3838,6 +3859,16 @@ class CppGenerator:
                         else:
                             stride *= 1
                     return f"{name}[{' + '.join(flat_parts)}]"
+                # If no declared dimensions, it's a function call not an array ref
+                if not arr_dims:
+                    # For ABI-compatible calls, pass args via void* (need temp vars)
+                    call_args = []
+                    for a in arg_strs:
+                        tmp_name = f"_f2c_tmp_{self._tmp_counter}"
+                        self._tmp_counter += 1
+                        self._emit(f"f2c_integer {tmp_name} = {a};")
+                        call_args.append(f"&{tmp_name}")
+                    return f"{self._mangle_name(name)}({', '.join(call_args)})"
                 # 1-D array or scalar or stack array
                 idx_strs = [f"({a} - {self._dim_lower_bound(i, name)})" for i, a in enumerate(arg_strs)]
                 return f"{name}[{'][' .join(idx_strs)}]"
@@ -4046,9 +4077,9 @@ class CppGenerator:
         units = file_info.get("units", [])
         funcs = [(u.get("name",""), u.get("__type__","")) for u in units
                  if u.get("__type__") in ("Subroutine", "Function") and u.get("name")]
-        # Also add module-contained subprograms
+        # Also add module-contained and subroutine-contained subprograms
         for u in units:
-            if u.get("__type__") == "Module":
+            if u.get("__type__") in ("Module", "Subroutine", "Function"):
                 for sub in u.get("contains", []):
                     sname = sub.get("name", "")
                     stype = sub.get("__type__", "")
@@ -4062,7 +4093,7 @@ class CppGenerator:
                 unit = next((u for u in units if u.get("name") == name), None)
                 if unit is None:
                     for u in units:
-                        if u.get("__type__") == "Module":
+                        if u.get("__type__") in ("Module", "Subroutine", "Function"):
                             unit = next((s for s in u.get("contains", []) if s.get("name") == name), None)
                             if unit:
                                 break

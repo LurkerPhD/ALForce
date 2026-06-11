@@ -204,7 +204,7 @@ class FortranParser:
                 break
 
             # Check for CONTAINS — stop body parsing; subroutine/function parser handles it
-            if self.match(TokenKind.KEYWORD, "CONTAINS"):
+            if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "CONTAINS":
                 break
 
             # Check for LABEL
@@ -323,6 +323,23 @@ class FortranParser:
                 elif kw == "FUNCTION":
                     sub.contains.append(self.parse_function())
                     self.skip_eol()
+                elif kw in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "DOUBLECOMPLEX"):
+                    # Type-prefixed function: INTEGER FUNCTION foo(...)
+                    # Peek past the type to check for FUNCTION
+                    save = self.pos
+                    self.advance()
+                    is_func = False
+                    if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "FUNCTION":
+                        is_func = True
+                    self.pos = save
+                    if is_func:
+                        # Parse as a type-prefixed function
+                        sub.contains.append(self._parse_typed_function())
+                        self.skip_eol()
+                    else:
+                        self.advance()
+                        self.skip_to_eol()
+                        self.skip_eol()
                 else:
                     self.advance()
                     self.skip_to_eol()

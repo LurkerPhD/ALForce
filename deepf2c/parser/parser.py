@@ -889,7 +889,7 @@ class FortranParser:
         while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
             # Parse variable list
             targets = []
-            while self.peek().kind == TokenKind.IDENTIFIER:
+            while self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                 targets.append(Identifier(name=self.advance().value))
                 if self.match(TokenKind.DELIMITER, ","):
                     self.advance()

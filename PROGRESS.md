@@ -59,7 +59,7 @@
 
 - [x] PASS      `test/write_cref.f`
 - [ ] `test/write_extra_parentheses.f` (⏳ GFORTRAN)
-- [ ] ⚠ DIFF      `test/write_name.f`
+- [x] PASS      `test/write_name.f`
 - [x] `test/write_pow.f`
 - [ ] `test/write_stmt_1.f` (⏳ GFORTRAN)
 

@@ -165,7 +165,7 @@ def run_copilot(task_prompt, task_index, total_tasks, task_text, dry_run=False):
         "copilot",
         "-p", task_prompt,
         "--allow-all-tools",
-        '--continue'
+        "--continue"
     ]
     
     try:
@@ -237,8 +237,15 @@ def main():
         print("🎉 所有任务都已完成！无事可做。")
         return
     
+    # ── 跳过黑名单案例 ──
+    before = len(pending_tasks)
+    pending_tasks = [t for t in pending_tasks if "黑名单" not in t["reason"]]
+    skipped = before - len(pending_tasks)
+    
     print(f"\n共发现 {len(all_tasks)} 个 checkbox")
     print(f"其中已完成: {len(all_tasks) - len(pending_tasks)} 个")
+    if skipped:
+        print(f"⏭️  黑名单跳过: {skipped} 个")
     print(f"待处理: {len(pending_tasks)} 个")
     
     if dry_run:

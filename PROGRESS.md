@@ -9,9 +9,9 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 127 |
+| ❌ C++编译失败 (build) | 126 |
 | ❌ convert失败 | 45 |
-| ⚠ 输出不一致 (DIFF) | 154 |
+| ⚠ 输出不一致 (DIFF) | 155 |
 | ⊘ 黑名单 (blacklist) | 98 |
 | ✅ 已完成 (PASS) | 221 |
 | **总计** | **645** |
@@ -20,7 +20,6 @@
 
 > C++编译失败或build问题
 
-[ ] common_equivalence_simple_6 (C++编译失败)
 [ ] common_name_clash_3 (C++编译失败)
 [ ] common_save_members (C++编译失败)
 [ ] commonymous (C++编译失败)
@@ -232,6 +231,7 @@
 [ ] common_equivalence_simple_3 (输出不一致)
 [ ] common_equivalence_simple_4 (输出不一致)
 [ ] common_equivalence_simple_5 (输出不一致)
+[ ] common_equivalence_simple_6 (输出不一致)
 [ ] common_multifile_layouts (输出不一致)
 [ ] common_name_clash (输出不一致)
 [ ] common_name_clash_2 (输出不一致)

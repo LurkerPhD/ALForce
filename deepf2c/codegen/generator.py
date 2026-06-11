@@ -100,10 +100,7 @@ class CppGenerator:
             self.output_lines = []
             self._emit_header_comment(source_path)
 
-            hdr_name = self._output_filename(source_path, ".h")
-            self._emit_includes(hdr_name)
-
-            # Pre-scan: collect all subroutine/function names before emitting
+            # Pre-scan: collect all subroutine/function names
             self._known_subroutines = set()
             units = file_info.get("units", [])
             for unit in units:
@@ -111,6 +108,12 @@ class CppGenerator:
                 uname = unit.get("name", "")
                 if utype in ("Subroutine", "Function") and uname:
                     self._known_subroutines.add(uname.upper())
+
+            # Build COMMON block info early (needed for includes)
+            self._build_common_block_info(units)
+
+            hdr_name = self._output_filename(source_path, ".h")
+            self._emit_includes(hdr_name)
 
             # Build file-level data_map by scanning all units for DataStmt
             # (used for COMMON variable DATA initialization and also passed to units)
@@ -210,11 +213,10 @@ class CppGenerator:
             })
 
         # Generate shared files (only when COMMON blocks exist)
-        cbs = analyze_result.get("common_blocks", [])
         shared = {}
-        if cbs:
-            shared["common_blocks.h"] = self._generate_common_blocks_h(analyze_result)
-            shared["common_blocks.cpp"] = self._generate_common_blocks_cpp(analyze_result)
+        if getattr(self, '_common_block_info', None):
+            shared["common_blocks.h"] = self._generate_common_blocks_h()
+            shared["common_blocks.cpp"] = self._generate_common_blocks_cpp()
 
         return {
             "files": files_output,
@@ -346,6 +348,9 @@ class CppGenerator:
             self._emit('#define F2C_REAL_IS_DOUBLE')
             self._emit('#define F2C_FMT_REAL    "% 24.15e"  // Fortran -r8: list-directed double')
         self._emit('#include "runtime/common.h"')
+        # Include common_blocks.h if COMMON blocks exist (emitted during generate())
+        if getattr(self, '_common_block_info', None):
+            self._emit('#include "common_blocks.h"')
         if hdr_name:
             self._emit(f'#include "{hdr_name}"')
         self._emit()
@@ -363,6 +368,47 @@ class CppGenerator:
             self._emit_subroutine(unit)
         elif unit_type == "Function":
             self._emit_function(unit)
+        elif unit_type == "BlockData":
+            # BLOCK DATA: emit initialization code that runs at startup
+            # to initialize the extern C COMMON buffers.
+            body = unit.get("body", [])
+            # Scan for COMMON variable names and DATA
+            common_names_bd = set()
+            data_stmts = []
+            for stmt in body:
+                if isinstance(stmt, dict) and stmt.get("var_type") == "COMMON":
+                    for vi in stmt.get("variables", []):
+                        if isinstance(vi, dict):
+                            common_names_bd.add(vi.get("name", "").lower())
+                elif isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
+                    data_stmts.append(stmt)
+            if common_names_bd and data_stmts:
+                self._emit("// BLOCK DATA initialization for COMMON blocks")
+                self._emit("__attribute__((constructor)) static void _f2c_blockdata_init() {")
+                self.indent_level += 1
+                for ds in data_stmts:
+                    targets = ds.get("targets", [])
+                    values = ds.get("values", [])
+                    for i, tgt in enumerate(targets):
+                        if not isinstance(tgt, dict): continue
+                        tgt_name = tgt.get("name", "").lower()
+                        if tgt_name not in common_names_bd: continue
+                        info = self._common_var_lookup.get(tgt_name, {})
+                        sym = info.get('sym', '')
+                        offset = info.get('offset', 0)
+                        vt = info.get('type', 'INTEGER')
+                        c_type = self._c_type(vt)
+                        tgt_str = self._expr_str(tgt)
+                        if len(targets) == 1 and len(values) > 1:
+                            for j, val in enumerate(values):
+                                if tgt_str:
+                                    self._emit(f"*reinterpret_cast<{c_type}*>({sym} + {offset + j * info.get('elem_size', 8)}) = {self._expr_str(val)};")
+                        elif i < len(values):
+                            val_str = self._expr_str(values[i])
+                            self._emit(f"*reinterpret_cast<{c_type}*>({sym} + {offset}) = {val_str};")
+                self.indent_level -= 1
+                self._emit("}")
+                self._emit()
         else:
             self._char_vars = set()
             body = unit.get("body", [])
@@ -456,119 +502,236 @@ class CppGenerator:
         data_map.update(program_data)  # program overrides
         return data_map
 
-    def _emit_common_scope_vars(self, units: list, data_map: dict = None):
-        """Emit COMMON block variables at file scope so all functions in
-        this translation unit share the same instance.  Deduplicates by name.
-        Uses data_map for DATA initializer values if available."""
-        if data_map is None:
-            data_map = {}
-        # Build dimension map and type map from all declarations (COMMON decls may lack dims/types)
-        dim_map = {}
-        type_map = {}   # varname -> (var_type, char_len, kind)
-        param_map = {}  # varname -> parameter value
+    @staticmethod
+    def _fortran_type_size(fort_type: str, kind: int = 0, char_len: int = 0) -> int:
+        """Return byte size of a Fortran type, respecting kind and -i8/-r8 defaults.
+        
+        With -i8: INTEGER → 8 bytes, INTEGER*4 → 4 bytes, etc.
+        With -r8: REAL → 8 bytes, REAL*4 → 4 bytes, etc.
+        """
+        t = fort_type.upper()
+        if t == "CHARACTER":
+            return max(1, char_len) if char_len > 0 else 1
+        if t == "DOUBLE PRECISION" or t == "DOUBLE":
+            return 8
+        if t == "COMPLEX":
+            return 16  # 2 * f2c_real (-r8: 2*8=16)
+        if t == "LOGICAL":
+            kind_map = {1: 1, 2: 2, 4: 4, 8: 8}
+            return kind_map.get(kind, 4)
+        if t == "INTEGER":
+            kind_map = {2: 2, 4: 4, 8: 8}
+            return kind_map.get(kind, 8)  # default 8 with -i8
+        if t == "REAL":
+            kind_map = {4: 4, 8: 8}
+            return kind_map.get(kind, 8)  # default 8 with -r8
+        if t == "INTEGER*2":  return 2
+        if t == "INTEGER*4":  return 4
+        if t == "INTEGER*8":  return 8
+        if t == "REAL*4":     return 4
+        if t == "REAL*8":     return 8
+        if t == "LOGICAL*1":  return 1
+        if t == "LOGICAL*2":  return 2
+        if t == "LOGICAL*4":  return 4
+        if "COMPLEX" in t:    return 16
+        return 8  # default fallback (f2c_real with -r8)
+
+    def _common_block_name(self, raw_name: str) -> str:
+        """Return the Fortran ABI symbol name for a COMMON block.
+        Named: 'com' → 'com_'.  Blank: '' → '__BLNK__' (or appropriate)."""
+        if raw_name:
+            return raw_name.lower() + "_"
+        return "__BLNK__"
+
+    def _build_common_block_info(self, units: list) -> dict:
+        """Build {block_name: {members: [...], total_size: int}} from unit bodies.
+        Also builds {varname_lower: (block_name, offset, type, dims)} for lookups."""
+        # Collect COMMON declarations across all units
+        block_members: dict[str, list] = {}
+        seen_vars: dict[str, set] = {}  # block_name -> set of variable names seen
         for unit in units:
             for stmt in unit.get("body", []):
-                if not isinstance(stmt, dict):
-                    continue
-                vt = stmt.get("var_type", "")
-                char_len = stmt.get("length", 0)
-                kind = stmt.get("kind", 0)
+                if not isinstance(stmt, dict): continue
+                if stmt.get("var_type") != "COMMON": continue
+                cname = stmt.get("common_name", "")
+                if cname not in block_members:
+                    block_members[cname] = []
+                    seen_vars[cname] = set()
                 for vi in stmt.get("variables", []):
-                    if not isinstance(vi, dict):
-                        continue
-                    dn = vi.get("name", "").lower()
-                    dd = vi.get("dimension", [])
-                    if dn and dd:
-                        dim_map[dn] = dd
-                    # Collect type info from non-COMMON declarations
-                    if vt != "COMMON" and dn:
-                        vi_ch = vi.get("char_len", 0) or char_len
-                        vi_vt = vi.get("var_type", "") or vt
-                        type_map[dn] = (vi_vt, vi_ch, kind or vi.get("kind", 0))
-                # Collect PARAMETER values for dimension resolution
+                    if isinstance(vi, dict):
+                        vn = vi.get("name", "").lower()
+                        if vn and vn not in seen_vars[cname]:
+                            seen_vars[cname].add(vn)
+                            block_members[cname].append(vi)
+
+        # Compute per-variable type info by merging with actual declarations
+        type_map = {}   # varname -> (var_type, char_len, kind, dims)
+        dim_map = {}
+        param_map = {}  # varname -> parameter value (for dimension resolution)
+        for unit in units:
+            for stmt in unit.get("body", []):
+                if not isinstance(stmt, dict): continue
+                vt = stmt.get("var_type", "")
+                # DIMENSION statement produces var_type="" with dimension in variables
+                has_dim = False
+                for vi in stmt.get("variables", []):
+                    if isinstance(vi, dict) and vi.get("dimension", []):
+                        has_dim = True
+                        break
+                if vt == "PARAMETER":
                     for vi in stmt.get("variables", []):
                         if isinstance(vi, dict):
                             pn = vi.get("name", "").lower()
                             pv = vi.get("initial_value")
                             if isinstance(pv, dict) and pv.get("__type__") == "Literal":
                                 param_map[pn] = str(pv.get("value", 0))
+                if has_dim or vt not in ("COMMON", "PARAMETER", "SAVE", ""):
+                    char_len = stmt.get("length", 0)
+                    kind = stmt.get("kind", 0)
+                    for vi in stmt.get("variables", []):
+                        if isinstance(vi, dict):
+                            vn = vi.get("name", "").lower()
+                            if not vn: continue
+                            dd = vi.get("dimension", [])
+                            if dd:
+                                dim_map[vn] = dd
+                            if vt not in ("", "COMMON", "PARAMETER", "SAVE"):
+                                vi_ch = vi.get("char_len", 0) or char_len
+                                vi_vt = vi.get("var_type", "") or vt
+                                type_map[vn] = (vi_vt, vi_ch, kind or vi.get("kind", 0))
 
-        def _resolve_dim(d):
-            """Resolve a dimension entry to an integer value string."""
+        def _resolve_dim(d) -> int:
+            """Resolve a dimension entry to an integer value."""
             if isinstance(d, list) and len(d) > 0:
                 if len(d) == 2 and d[1] != ":":
-                    # lower:upper → size = upper - lower + 1
-                    lo = d[0]
-                    hi = d[1]
+                    lo = d[0]; hi = d[1]
                     if isinstance(lo, str) and lo.lower() in param_map:
                         lo = int(param_map[lo.lower()])
                     if isinstance(hi, str) and hi.lower() in param_map:
                         hi = int(param_map[hi.lower()])
-                    return str(int(hi) - int(lo) + 1)
+                    return int(hi) - int(lo) + 1
                 val = d[0]
                 if isinstance(val, str) and val.lower() in param_map:
-                    return param_map[val.lower()]
-                return str(val)
-            return "1"
+                    return int(param_map[val.lower()])
+                if isinstance(val, dict) and val.get("__type__") == "Identifier":
+                    nm = val.get("name", "").lower()
+                    if nm in param_map:
+                        return int(param_map[nm])
+                try: return int(val)
+                except (ValueError, TypeError): return 1
+            return 1
 
-        emitted: set[str] = set()
-        for unit in units:
-            body = unit.get("body", [])
-            for stmt in body:
-                if not isinstance(stmt, dict):
-                    continue
-                if stmt.get("var_type") != "COMMON":
-                    continue
-                for vi in stmt.get("variables", []):
-                    vname = vi.get("name", "")
-                    if not vname or vname.lower() in emitted:
-                        continue
-                    emitted.add(vname.lower())
-                    # Determine C type from actual declaration (not implicit rules)
-                    ti = type_map.get(vname.lower(), None)
-                    if ti:
-                        c_type_name, char_len, kind = ti
-                        # Handle kind-suffixed types
-                        if kind:
-                            kind_map = {"INTEGER": {2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
-                                        "REAL": {4: "REAL*4", 8: "REAL*8"},
-                                        "LOGICAL": {2: "LOGICAL*2", 4: "LOGICAL*4"}}
-                            mapped = kind_map.get(c_type_name, {}).get(kind)
-                            if mapped:
-                                c_type_name = mapped
-                        c_type = self._c_type(c_type_name)
+        # Compute offsets
+        result = {}
+        var_lookup = {}  # varname_lower -> {block_name, offset, type, dims}
+        for bname, members in block_members.items():
+            sym_name = self._common_block_name(bname)
+            offset = 0
+            for vi in members:
+                vn = vi.get("name", "").lower()
+                if not vn: continue
+                ti = type_map.get(vn, None)
+                if ti:
+                    vt_name, char_len, kind = ti
+                else:
+                    # Implicit rules
+                    first = vn[0] if vn else 'x'
+                    vt_name = "INTEGER" if first in 'ijklmn' else "REAL"
+                    char_len = 0
+                    kind = 0
+                # Check char_len from COMMON decl
+                if char_len <= 0:
+                    char_len = vi.get("char_len", 0)
+                if char_len <= 0:
+                    char_len = 0  # will use _fortran_type_size defaults
+                dd = dim_map.get(vn, vi.get("dimension", []))
+                # Compute element count
+                elem_count = 1
+                for d in dd:
+                    elem_count *= _resolve_dim(d)
+                elem_size = self._fortran_type_size(vt_name, kind, char_len)
+                total_size = elem_size * elem_count
+                var_lookup[vn] = {
+                    'block': bname,
+                    'sym': sym_name,
+                    'offset': offset,
+                    'type': vt_name,
+                    'kind': kind,
+                    'char_len': char_len,
+                    'dims': dd,
+                    'elem_size': elem_size,
+                    'elem_count': elem_count,
+                    'total_size': total_size,
+                }
+                offset += total_size
+            result[bname] = {
+                'sym': sym_name,
+                'total_size': offset,
+                'members': members,
+            }
+        self._common_var_lookup = var_lookup
+        self._common_block_info = result
+        return result
+
+    def _emit_common_scope_vars(self, units: list, data_map: dict = None):
+        """Legacy: no longer emits file-scope statics.
+        
+        COMMON block info is now built in _build_common_block_info() called
+        during generate(). Local references are emitted per-function via
+        _emit_common_refs()."""
+        pass
+
+    def _emit_common_refs(self, common_names: set, body: list):
+        """Emit local references for COMMON variables used in this function.
+        
+        Called at the start of each function body to create typed references
+        into the extern "C" char[] buffer (the Fortran ABI symbol).
+        
+        Example:
+            // COMMON /com/ (8 bytes)
+            f2c_integer& num = *reinterpret_cast<f2c_integer*>(com_ + 0);
+        """
+        if not common_names or not hasattr(self, '_common_var_lookup'):
+            return
+        # Group by COMMON block
+        blocks_used: dict[str, list] = {}
+        for vn in sorted(common_names):
+            info = self._common_var_lookup.get(vn)
+            if info:
+                bname = info['block']
+                if bname not in blocks_used:
+                    blocks_used[bname] = []
+                blocks_used[bname].append(vn)
+        for bname, vnames in blocks_used.items():
+            binfo = self._common_block_info.get(bname, {})
+            sym = binfo.get('sym', f'{bname}_')
+            total = binfo.get('total_size', 0)
+            self._emit(f"// COMMON /{bname}/ ({total} bytes)")
+            for vn in vnames:
+                info = self._common_var_lookup.get(vn, {})
+                offset = info.get('offset', 0)
+                vt = info.get('type', 'INTEGER')
+                kind = info.get('kind', 0)
+                char_len = info.get('char_len', 0)
+                dims = info.get('dims', [])
+                elem_count = info.get('elem_count', 1)
+                elem_size = info.get('elem_size', 8)
+                total_size = info.get('total_size', elem_size)
+                # Determine C++ type for the reference
+                if char_len > 0:
+                    # CHARACTER variable
+                    if dims:
+                        dim_str = ''.join(f'[{d}]' for d in dims)
+                        self._emit(f"f2c::fstring<{char_len}>& {vn} = *reinterpret_cast<f2c::fstring<{char_len}>({dim_str})*>({sym} + {offset});")
                     else:
-                        # Fallback to Fortran implicit rules
-                        first = vname[0].lower() if vname else ''
-                        c_type = self._c_type("INTEGER") if first in 'ijklmn' else self._c_type("REAL")
-                        char_len = 0
-                    dims = dim_map.get(vname.lower(), vi.get("dimension", []))
-                    if char_len <= 0:
-                        char_len = vi.get("char_len", 0) or stmt.get("length", 0)
-                    data_vals = data_map.get(vname.lower(), [])
-                    if char_len > 0:
-                        if dims:
-                            dim_strs = [_resolve_dim(d) for d in dims]
-                            brackets = "".join(f"[{s}]" for s in dim_strs)
-                            self._emit(f"static f2c::fstring<{char_len}> {vname}{brackets} = {{}};")
-                        else:
-                            self._emit(f"static f2c::fstring<{char_len}> {vname} = {{}};")
-                    elif dims:
-                        dim_strs = [_resolve_dim(d) for d in dims]
-                        # Total element count for fixed-size array wrapper
-                        total = 1
-                        for s in dim_strs:
-                            total *= int(s)
-                        if data_vals and len(data_vals) > 0:
-                            val_str = ", ".join(str(v) for v in data_vals)
-                            self._emit(f"static f2c::common_arr<{c_type}, {total}> {vname}{{{{{val_str}}}}};")
-                        else:
-                            self._emit(f"static f2c::common_arr<{c_type}, {total}> {vname};")
-                    elif data_vals:
-                        self._emit(f"static {c_type} {vname} = {{{data_vals[0]}}};")
-                    else:
-                        self._emit(f"static {c_type} {vname} = {{0}};")
-        if emitted:
+                        self._emit(f"f2c::fstring<{char_len}>& {vn} = *reinterpret_cast<f2c::fstring<{char_len}>*>({sym} + {offset});")
+                elif elem_count > 1 or dims:
+                    # Array variable — use common_arr wrapper
+                    c_type = self._c_type(vt)
+                    self._emit(f"f2c::common_arr<{c_type}, {elem_count}>& {vn} = *reinterpret_cast<f2c::common_arr<{c_type}, {elem_count}>*>({sym} + {offset});")
+                else:
+                    c_type = self._c_type(vt)
+                    self._emit(f"{c_type}& {vn} = *reinterpret_cast<{c_type}*>({sym} + {offset});")
             self._emit()
 
     def _collect_first_uses(self, body: list, declared: set) -> dict[str, tuple[bool, int]]:
@@ -811,6 +974,33 @@ class CppGenerator:
         for stmt in merged_decls:
             self._emit_declaration(stmt, skip_names=common_names, data_map=data_map)
 
+        # Emit COMMON variable local references into the extern C buffer
+        self._emit_common_refs(common_names, body)
+        # Emit DATA assignments for COMMON variables
+        if common_names and data_map:
+            common_data_emitted = False
+            for stmt in body:
+                if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
+                    targets = stmt.get("targets", [])
+                    values = stmt.get("values", [])
+                    for i, tgt in enumerate(targets):
+                        if not isinstance(tgt, dict): continue
+                        tgt_name = tgt.get("name", "").lower()
+                        if tgt_name not in common_names: continue
+                        if not common_data_emitted:
+                            self._emit("// DATA initialization for COMMON variables")
+                            common_data_emitted = True
+                        tgt_str = self._expr_str(tgt)
+                        if len(targets) == 1 and len(values) > 1:
+                            for j, val in enumerate(values):
+                                if tgt_str:
+                                    self._emit(f"{tgt_str}[{j}] = {self._expr_str(val)};")
+                        elif i < len(values):
+                            val_str = self._expr_str(values[i])
+                            self._emit(f"{tgt_str} = {val_str};")
+            if common_data_emitted:
+                self._emit()
+
         if implicit:
             self._emit("// Local variables")
             self._emit()  # blank line — inline declarations follow
@@ -1050,6 +1240,33 @@ class CppGenerator:
             self._emit_declaration(stmt, skip_names=sub_skip, data_map=data_map,
                                    save_names=save_names)
 
+        # Emit COMMON variable local references into the extern C buffer
+        self._emit_common_refs(common_names, body)
+        # Emit DATA assignments for COMMON variables (initial values)
+        if common_names and data_map:
+            common_data_emitted = False
+            for stmt in body:
+                if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
+                    targets = stmt.get("targets", [])
+                    values = stmt.get("values", [])
+                    for i, tgt in enumerate(targets):
+                        if not isinstance(tgt, dict): continue
+                        tgt_name = tgt.get("name", "").lower()
+                        if tgt_name not in common_names: continue
+                        if not common_data_emitted:
+                            self._emit("// DATA initialization for COMMON variables")
+                            common_data_emitted = True
+                        tgt_str = self._expr_str(tgt)
+                        if len(targets) == 1 and len(values) > 1:
+                            for j, val in enumerate(values):
+                                if tgt_str:
+                                    self._emit(f"{tgt_str}[{j}] = {self._expr_str(val)};")
+                        elif i < len(values):
+                            val_str = self._expr_str(values[i])
+                            self._emit(f"{tgt_str} = {val_str};")
+            if common_data_emitted:
+                self._emit()
+
         self._emit("")
         self._current_param_names = param_names
 
@@ -1220,10 +1437,39 @@ class CppGenerator:
         self._emit(result_decl)
 
         body = func.get("body", [])
+        # Collect COMMON variable names to skip local declarations
+        common_names = set()
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("var_type") == "COMMON":
+                for vi in stmt.get("variables", []):
+                    if isinstance(vi, dict):
+                        common_names.add(vi.get("name", "").lower())
         # Explicit declarations
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
-                self._emit_declaration(stmt, skip_names=param_names)
+                self._emit_declaration(stmt, skip_names=param_names | common_names)
+
+        # Emit COMMON variable local references into the extern C buffer
+        self._emit_common_refs(common_names, body)
+        # Emit DATA for COMMON variables in function body
+        if common_names:
+            common_data_emitted = False
+            for stmt in body:
+                if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
+                    targets = stmt.get("targets", [])
+                    values = stmt.get("values", [])
+                    for i, tgt in enumerate(targets):
+                        if not isinstance(tgt, dict): continue
+                        tgt_name = tgt.get("name", "").lower()
+                        if tgt_name not in common_names: continue
+                        if not common_data_emitted:
+                            self._emit("// DATA initialization for COMMON variables")
+                            common_data_emitted = True
+                        if i < len(values):
+                            val_str = self._expr_str(values[i])
+                            self._emit(f"{tgt_name} = {val_str};")
+            if common_data_emitted:
+                self._emit()
 
         # Collect implicit (undeclared) variable names from body
         implicit = set()
@@ -3009,54 +3255,47 @@ class CppGenerator:
         lines.append(f"#endif // F2C_{base}_H")
         return "\n".join(lines)
 
-    def _generate_common_blocks_h(self, analyze_result: dict) -> str:
-        """Generate common_blocks.h."""
+    def _generate_common_blocks_h(self) -> str:
+        """Generate common_blocks.h with extern \"C\" char arrays.
+        
+        Each COMMON block gets an extern \"C\" char[] symbol matching the
+        Fortran linker convention (name → name_).  The char array is the
+        shared memory region that C++ and gfortran object files both link to.
+        """
         lines = [
-            "// Generated by deepf2c — COMMON block declarations",
+            "// Generated by deepf2c — COMMON block extern declarations",
             "#pragma once",
-            "#include <cstdint>",
-            "",
-            "extern \"C\" {",
+            '#include <cstdint>',
             "",
         ]
-        cbs = analyze_result.get("common_blocks", [])
-        for cb in cbs:
-            name = cb.get("name", "unnamed")
-            sym = cb.get("symbol_name", f"{name}_")
-            members = cb.get("members", [])
-            max_size = cb.get("max_size", 0)
-
-            struct_name = f"f2c_common_{name}" if name else "f2c_common_blank"
-            lines.append(f"// COMMON /{name}/ (symbol: {sym}, size: {max_size} bytes)")
-            lines.append(f"struct {struct_name} {{")
-            offset = 0
-            for m in members:
-                m_name = m.get("name", "x")
-                m_type = m.get("type", "float")
-                c_type = self._c_type(m_type)
-                lines.append(f"    {c_type} {m_name};  // offset {offset}")
-                offset += 4  # simplified
-            lines.append(f"}};")
-            lines.append(f"extern {struct_name} {sym};")
+        for bname, binfo in self._common_block_info.items():
+            sym = binfo.get('sym', f'{bname}_')
+            total = binfo.get('total_size', 0)
+            lines.append(f"// COMMON /{bname}/ ({total} bytes)")
+            lines.append('extern "C" {')
+            lines.append(f"    extern char {sym}[{total}];")
+            lines.append("} // extern \"C\"")
             lines.append("")
-
-        lines.append("} // extern \"C\"")
         return "\n".join(lines)
 
-    def _generate_common_blocks_cpp(self, analyze_result: dict) -> str:
-        """Generate common_blocks.cpp with COMMON block definitions."""
+    def _generate_common_blocks_cpp(self) -> str:
+        """Generate common_blocks.cpp with COMMON block buffer definitions.
+        
+        Defines the extern \"C\" char arrays that back each COMMON block.
+        Zero-initialized by default; DATA initializers are emitted in
+        the translation unit that owns them.
+        """
         lines = [
             "// Generated by deepf2c — COMMON block definitions",
             '#include "common_blocks.h"',
             "",
         ]
-        cbs = analyze_result.get("common_blocks", [])
-        for cb in cbs:
-            name = cb.get("name", "unnamed")
-            sym = cb.get("symbol_name", f"{name}_")
-            struct_name = f"f2c_common_{name}" if name else "f2c_common_blank"
-            lines.append(f"{struct_name} {sym} = {{}};")
-
+        for bname, binfo in self._common_block_info.items():
+            sym = binfo.get('sym', f'{bname}_')
+            total = binfo.get('total_size', 0)
+            lines.append(f"// COMMON /{bname}/ ({total} bytes)")
+            lines.append(f"char {sym}[{total}] = {{0}};")
+            lines.append("")
         return "\n".join(lines)
 
     def _generate_abi_config_h(self) -> str:

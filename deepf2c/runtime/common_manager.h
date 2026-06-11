@@ -221,4 +221,34 @@ bool f2c_common_link(const std::string& name, T* ptr) {
     return CommonRegistry::instance().link<T>(name, ptr);
 }
 
+// ── Raw COMMON block buffer wrapper (byte-level offset access) ──
+//
+// Wraps an extern "C" char array (the Fortran ABI symbol) and provides
+// typed offset-based access.  The symbol (e.g. com_, myblock_) is a global
+// extern "C" char[N] that matches Fortran's COMMON block memory layout.
+//
+// Usage in generated code:
+//   extern "C" char com_[8];       // COMMON /com/ (8 bytes)
+//   f2c::common_block _com_block_(com_, sizeof(com_));
+//   f2c_integer& num = _com_block_.at<f2c_integer>(0);
+//
+struct common_block {
+    char* data;
+    size_t size;
+
+    common_block() : data(nullptr), size(0) {}
+    common_block(char* d, size_t s) : data(d), size(s) {}
+
+    // Typed access at byte offset (read/write via reference)
+    template<typename T>
+    T& at(size_t byte_offset) {
+        return *reinterpret_cast<T*>(data + byte_offset);
+    }
+
+    template<typename T>
+    const T& at(size_t byte_offset) const {
+        return *reinterpret_cast<const T*>(data + byte_offset);
+    }
+};
+
 } // namespace f2c

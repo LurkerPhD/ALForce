@@ -65,6 +65,7 @@ class CppGenerator:
         self._subroutine_decl_types: dict[str, dict[int, str]] = {}  # sub_name → {param_idx: cpp_type_str}
         self._local_var_types: dict[str, str] = {}  # var_name → cpp_type_str for the current scope
         self._stmt_funcs: dict[str, tuple] = {}  # name → (param_names_list, expr_node)
+        self._do_vars: set = set()  # do-loop variables (declared inline in for-init)
 
     def _array_dim_size(self, dim_info, name: str) -> str:
         """Compute the size of a single dimension as a string expression."""
@@ -538,10 +539,10 @@ class CppGenerator:
             if ios and ios.lower() not in declared:
                 names.add(ios.lower())
         elif t == "DoLoop":
-            # The DO loop variable itself is implicitly declared
+            # The DO loop variable is declared inline in the for-loop init
             var = stmt.get("var_name", "")
-            if var and var.lower() not in declared:
-                names.add(var)
+            if var:
+                self._do_vars.add(var.lower())
             self._collect_expr_names(stmt.get("start"), names, declared)
             self._collect_expr_names(stmt.get("end"), names, declared)
             self._collect_expr_names(stmt.get("step"), names, declared)
@@ -1353,7 +1354,7 @@ class CppGenerator:
         # Vars whose first use is an assignment → merge declaration with value
         self._pending_merge_decls: dict[str, str] = {}
         for vname, (needs_init, _idx) in first_use_locs.items():
-            if not needs_init:
+            if not needs_init and vname.lower() not in self._do_vars:
                 self._pending_merge_decls[vname.lower()] = self._get_implicit_type(prog, vname)
 
         # Collect COMMON variable names to skip local declarations
@@ -1368,7 +1369,7 @@ class CppGenerator:
         # First, merge dimension info across declarations (e.g. REAL a,b + DIMENSION b(3))
         merged_decls = self._merge_declarations(body)
         for stmt in merged_decls:
-            self._emit_declaration(stmt, skip_names=common_names, data_map=data_map)
+            self._emit_declaration(stmt, skip_names=common_names | self._do_vars, data_map=data_map)
 
         # Emit COMMON variable local references into the extern C buffer
         self._emit_common_refs(common_names, body)
@@ -1412,6 +1413,11 @@ class CppGenerator:
                     needs_init, idx = first_use_locs[vname]
                     if idx == stmt_index:
                         vlow = vname.lower()
+                        # Skip do-loop variables — declared inline in for-init
+                        if vlow in self._do_vars:
+                            del first_use_locs[vname]
+                            emitted_implicit.add(vname)
+                            continue
                         # Skip if already emitted (e.g. via _pending_merge_decls)
                         if vlow in self._emitted_vars:
                             del first_use_locs[vname]
@@ -1441,7 +1447,7 @@ class CppGenerator:
             vlow = vname.lower()
             if vlow in self._emitted_vars:
                 continue
-            if vname not in emitted_implicit and vlow not in declared:
+            if vname not in emitted_implicit and vlow not in declared and vlow not in self._do_vars:
                 ctype = self._get_implicit_type(prog, vname)
                 self._emit(f"{ctype} {vlow} = {{0}};")
         self._emit("return 0;")
@@ -1459,6 +1465,7 @@ class CppGenerator:
         self._tmp_counter = 0
         self._emitted_vars = set()
         self._local_var_types = {}
+        self._do_vars = set()
         params = sub.get("params", [])
         alt_returns = sub.get("alternate_returns", 0)
 
@@ -1640,7 +1647,7 @@ class CppGenerator:
         # Vars whose first use is an assignment → merge declaration with value
         self._pending_merge_decls: dict[str, str] = {}
         for vname, (needs_init, _idx) in first_use_locs.items():
-            if not needs_init and vname.lower() not in param_names:
+            if not needs_init and vname.lower() not in param_names and vname.lower() not in self._do_vars:
                 self._pending_merge_decls[vname.lower()] = self._get_implicit_type(sub, vname)
 
         # Collect COMMON variable names to skip local declarations
@@ -1653,7 +1660,7 @@ class CppGenerator:
 
         # Emit explicit declarations (with DATA initializers merged in)
         merged_decls = self._merge_declarations(body)
-        sub_skip = param_names | common_names
+        sub_skip = param_names | common_names | self._do_vars
         for stmt in merged_decls:
             self._emit_declaration(stmt, skip_names=sub_skip, data_map=data_map,
                                    save_names=save_names)
@@ -1694,7 +1701,7 @@ class CppGenerator:
             if isinstance(stmt, dict) and stmt.get("__type__") in ("Declaration", "DataStmt", "Format"):
                 continue
             for vname in sorted(implicit):
-                if vname.lower() in param_names:
+                if vname.lower() in param_names or vname.lower() in self._do_vars:
                     continue
                 if vname in first_use_locs:
                     needs_init, idx = first_use_locs[vname]
@@ -1716,7 +1723,7 @@ class CppGenerator:
             stmt_index += 1
 
         for vname in sorted(implicit):
-            if vname.lower() in param_names:
+            if vname.lower() in param_names or vname.lower() in self._do_vars:
                 continue
             vlow = vname.lower()
             if vlow in self._emitted_vars:
@@ -2594,7 +2601,10 @@ class CppGenerator:
             cond = self._expr_str(stmt.get("while_condition", {}))
             self._emit(f"while ({cond}) {{")
         elif var:
-            self._emit(f"for ({var} = {start}; {var} <= {end}; {var} += {step}) {{")
+            if var in self._do_vars:
+                self._emit(f"for (f2c_integer {var} = {start}; {var} <= {end}; {var} += {step}) {{")
+            else:
+                self._emit(f"for ({var} = {start}; {var} <= {end}; {var} += {step}) {{")
         else:
             self._emit("for (;;) {")
 

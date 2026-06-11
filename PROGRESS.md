@@ -167,7 +167,7 @@
 
 #### READ 字符转换
 
-- [ ] `test/read_char_to_integer.f`
+- [x] PASS      `test/read_char_to_integer.f`
 
 #### READ 格式化
 

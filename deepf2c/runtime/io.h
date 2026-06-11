@@ -468,16 +468,23 @@ struct read_builder {
                     }
                     _record_offset += w;
                 } else {
-                    // Fortran: numeric formats (I, F, E, D, G) read exactly
-                    // w characters. If fewer are available, pad right with spaces.
+                    // Determine if this format spec is A (character) format.
+                    // Check r_specs[item_index]: if it ends in 'c' or 's', it's A format.
+                    bool is_a_format = false;
+                    {
+                        const std::string& sp = r_specs[item_index];
+                        if (!sp.empty()) {
+                            char last = sp.back();
+                            is_a_format = (last == 'c' || last == 's');
+                        }
+                    }
                     int w = _spec_widths[item_index];
-                    if (w <= 0) w = 12;
+                    if (w <= 0) w = is_a_format ? 1 : 12;
                     int avail = std::max(0, (int)strlen(_record_buf) - _record_offset);
                     int copy = std::min(w, avail);
                     char field[128];
                     if (w > 0 && w < (int)sizeof(field)) {
                         std::memcpy(field, _record_buf + _record_offset, copy);
-                        // Pad remainder with spaces
                         std::memset(field + copy, ' ', w - copy);
                         field[w] = '\0';
                     } else {
@@ -485,25 +492,32 @@ struct read_builder {
                     }
                     int n = 0;
                     if constexpr (std::is_integral_v<T>) {
-                        char* end = nullptr;
-                        long v = std::strtol(field, &end, 10);
-                        // Fortran: entire field must be consumed or trailing spaces
-                        bool complete = true;
-                        if (end == field) {
-                            complete = false; // no digits consumed
-                        } else {
-                            // Check remaining chars are all spaces
-                            for (const char* p = end; *p; p++) {
-                                if (*p != ' ') { complete = false; break; }
-                            }
-                        }
-                        if (complete) {
-                            val = static_cast<T>(v);
+                        if (is_a_format) {
+                            // Fortran A format into integer: copy raw bytes
+                            // directly into the variable (Hollerith semantics).
+                            // Pad rightmost with spaces to fill the type.
+                            std::memcpy(&val, field, std::min((int)sizeof(T), w));
+                            if ((int)sizeof(T) > w)
+                                std::memset((char*)&val + w, ' ', sizeof(T) - w);
                             n = 1;
                             _record_offset += w;
                         } else {
-                            _record_offset += w;
-                            if (item_index == 0) read_error = true;
+                            char* end = nullptr;
+                            long v = std::strtol(field, &end, 10);
+                            bool complete = (end != field);
+                            if (complete) {
+                                for (const char* p = end; *p; p++) {
+                                    if (*p != ' ') { complete = false; break; }
+                                }
+                            }
+                            if (complete) {
+                                val = static_cast<T>(v);
+                                n = 1;
+                                _record_offset += w;
+                            } else {
+                                _record_offset += w;
+                                if (item_index == 0) read_error = true;
+                            }
                         }
                     } else if constexpr (std::is_floating_point_v<T>) {
                         char* end = nullptr;

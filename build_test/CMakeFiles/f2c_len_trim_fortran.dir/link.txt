@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_len_trim_fortran.dir/len_trim.f.o -o fort_exe/f2c_len_trim_fortran 

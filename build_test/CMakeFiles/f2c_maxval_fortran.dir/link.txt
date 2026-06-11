@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_maxval_fortran.dir/maxval.f.o -o fort_exe/f2c_maxval_fortran 

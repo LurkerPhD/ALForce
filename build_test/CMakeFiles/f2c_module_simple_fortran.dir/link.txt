@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_module_simple_fortran.dir/module_simple.f90.o -o fort_exe/f2c_module_simple_fortran 

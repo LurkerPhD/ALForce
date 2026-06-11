@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_transfer_with_literal_fortran.dir/transfer_with_literal.f.o -o fort_exe/f2c_transfer_with_literal_fortran 

@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_cabs_fortran.dir/cabs.f.o -o fort_exe/f2c_cabs_fortran 

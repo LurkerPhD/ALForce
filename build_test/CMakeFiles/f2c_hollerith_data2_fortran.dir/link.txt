@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_hollerith_data2_fortran.dir/hollerith_data2.f.o -o fort_exe/f2c_hollerith_data2_fortran 

@@ -1,2 +1,0 @@
-# Empty dependencies file for f2c_pointee_undeclared_fortran.
-# This may be replaced when dependencies are built.

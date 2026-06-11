@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_cray_pointer_common_equivalence_fortran.dir/cray_pointer_common_equivalence.f.o -o fort_exe/f2c_cray_pointer_common_equivalence_fortran 

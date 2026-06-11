@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_read_end_err_star_double_fortran.dir/read_end_err_star_double.f.o -o fort_exe/f2c_read_end_err_star_double_fortran 

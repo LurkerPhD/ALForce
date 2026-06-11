@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_comp_to_real_fortran.dir/comp_to_real.f.o -o fort_exe/f2c_comp_to_real_fortran 

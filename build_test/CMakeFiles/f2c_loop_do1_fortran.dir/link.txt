@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_loop_do1_fortran.dir/loop_do1.f.o -o fort_exe/f2c_loop_do1_fortran 

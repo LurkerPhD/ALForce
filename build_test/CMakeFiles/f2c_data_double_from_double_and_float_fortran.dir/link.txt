@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_data_double_from_double_and_float_fortran.dir/data_double_from_double_and_float.f.o -o fort_exe/f2c_data_double_from_double_and_float_fortran 

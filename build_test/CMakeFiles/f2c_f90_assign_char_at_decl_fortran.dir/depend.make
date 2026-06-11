@@ -1,2 +1,0 @@
-# Empty dependencies file for f2c_f90_assign_char_at_decl_fortran.
-# This may be replaced when dependencies are built.

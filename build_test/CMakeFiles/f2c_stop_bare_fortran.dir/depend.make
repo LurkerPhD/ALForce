@@ -1,2 +1,0 @@
-# Empty dependencies file for f2c_stop_bare_fortran.
-# This may be replaced when dependencies are built.

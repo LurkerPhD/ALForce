@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_recursive_subroutine_f90_fortran.dir/recursive_subroutine_f90.f90.o -o fort_exe/f2c_recursive_subroutine_f90_fortran 

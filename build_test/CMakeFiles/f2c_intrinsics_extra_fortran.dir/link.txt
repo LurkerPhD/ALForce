@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_intrinsics_extra_fortran.dir/intrinsics_extra.f.o -o fort_exe/f2c_intrinsics_extra_fortran 

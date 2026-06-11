@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_pass_int_for_char_fortran.dir/pass_int_for_char.f.o -o fort_exe/f2c_pass_int_for_char_fortran 

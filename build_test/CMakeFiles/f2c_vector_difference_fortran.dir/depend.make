@@ -1,2 +1,0 @@
-# Empty dependencies file for f2c_vector_difference_fortran.
-# This may be replaced when dependencies are built.

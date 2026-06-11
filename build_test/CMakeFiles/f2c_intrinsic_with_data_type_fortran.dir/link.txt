@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_intrinsic_with_data_type_fortran.dir/intrinsic_with_data_type.f.o -o fort_exe/f2c_intrinsic_with_data_type_fortran 

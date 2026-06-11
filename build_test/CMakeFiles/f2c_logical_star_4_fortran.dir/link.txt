@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_logical_star_4_fortran.dir/logical_star_4.f.o -o fort_exe/f2c_logical_star_4_fortran 

@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_stream_io_fortran.dir/stream_io.f90.o -o fort_exe/f2c_stream_io_fortran 

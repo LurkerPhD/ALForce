@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_common_save_members_fortran.dir/common_save_members.f.o -o fort_exe/f2c_common_save_members_fortran 

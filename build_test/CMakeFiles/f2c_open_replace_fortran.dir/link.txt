@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_open_replace_fortran.dir/open_replace.f.o -o fort_exe/f2c_open_replace_fortran 

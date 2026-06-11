@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_derived_type_nested_fortran.dir/derived_type_nested.f90.o -o fort_exe/f2c_derived_type_nested_fortran 

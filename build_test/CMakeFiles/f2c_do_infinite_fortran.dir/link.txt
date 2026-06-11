@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_do_infinite_fortran.dir/do_infinite.f.o -o fort_exe/f2c_do_infinite_fortran 

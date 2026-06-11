@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_arg_mismatch_type_fortran.dir/arg_mismatch_type.f.o -o fort_exe/f2c_arg_mismatch_type_fortran 

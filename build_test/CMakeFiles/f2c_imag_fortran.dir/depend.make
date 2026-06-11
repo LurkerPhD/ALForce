@@ -1,2 +1,0 @@
-# Empty dependencies file for f2c_imag_fortran.
-# This may be replaced when dependencies are built.

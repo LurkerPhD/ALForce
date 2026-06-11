@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_fem_ieor_fortran.dir/fem_ieor.f.o -o fort_exe/f2c_fem_ieor_fortran 

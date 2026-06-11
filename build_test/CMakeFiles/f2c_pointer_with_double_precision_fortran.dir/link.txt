@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_pointer_with_double_precision_fortran.dir/pointer_with_double_precision.f.o -o fort_exe/f2c_pointer_with_double_precision_fortran 

@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_open_pad_iostat_fortran.dir/open_pad_iostat.f.o -o fort_exe/f2c_open_pad_iostat_fortran 

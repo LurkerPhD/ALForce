@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_dependency_cycle_fortran.dir/dependency_cycle.f.o -o fort_exe/f2c_dependency_cycle_fortran 

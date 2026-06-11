@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_exit_cycle_named_fortran.dir/exit_cycle_named.f90.o -o fort_exe/f2c_exit_cycle_named_fortran 

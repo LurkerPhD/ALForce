@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_format_used_twice_fortran.dir/format_used_twice.f.o -o fort_exe/f2c_format_used_twice_fortran 

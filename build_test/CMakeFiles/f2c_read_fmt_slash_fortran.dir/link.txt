@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_read_fmt_slash_fortran.dir/read_fmt_slash.f.o -o fort_exe/f2c_read_fmt_slash_fortran 

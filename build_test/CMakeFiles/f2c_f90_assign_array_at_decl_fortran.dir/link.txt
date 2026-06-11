@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_f90_assign_array_at_decl_fortran.dir/f90_assign_array_at_decl.f90.o -o fort_exe/f2c_f90_assign_array_at_decl_fortran 

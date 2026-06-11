@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_equivalence_07_fortran.dir/equivalence_07.f.o -o fort_exe/f2c_equivalence_07_fortran 

@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_read_test_3_fortran.dir/read_test_3.f.o -o fort_exe/f2c_read_test_3_fortran 

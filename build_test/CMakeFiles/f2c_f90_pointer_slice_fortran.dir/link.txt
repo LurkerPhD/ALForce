@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_f90_pointer_slice_fortran.dir/f90_pointer_slice.f.o -o fort_exe/f2c_f90_pointer_slice_fortran 

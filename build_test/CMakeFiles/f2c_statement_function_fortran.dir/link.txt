@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_statement_function_fortran.dir/statement_function.f.o -o fort_exe/f2c_statement_function_fortran 

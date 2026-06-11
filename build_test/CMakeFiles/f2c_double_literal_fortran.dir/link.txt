@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_double_literal_fortran.dir/double_literal.f.o -o fort_exe/f2c_double_literal_fortran 

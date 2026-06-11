@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_real_array_example_fortran.dir/real_array_example.f.o -o fort_exe/f2c_real_array_example_fortran 

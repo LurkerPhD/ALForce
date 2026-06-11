@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_stop_bare_fortran.dir/stop_bare.f.o -o fort_exe/f2c_stop_bare_fortran 

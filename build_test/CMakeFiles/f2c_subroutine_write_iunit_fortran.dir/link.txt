@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_subroutine_write_iunit_fortran.dir/subroutine_write_iunit.f.o -o fort_exe/f2c_subroutine_write_iunit_fortran 

@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_read_unformatted_str_arr_fortran.dir/read_unformatted_str_arr.f.o -o fort_exe/f2c_read_unformatted_str_arr_fortran 

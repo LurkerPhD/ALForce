@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_call_subroutine_stmt_4_fortran.dir/call_subroutine_stmt_4.f.o -o fort_exe/f2c_call_subroutine_stmt_4_fortran 

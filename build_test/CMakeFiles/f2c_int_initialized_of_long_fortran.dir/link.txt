@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_int_initialized_of_long_fortran.dir/int_initialized_of_long.f.o -o fort_exe/f2c_int_initialized_of_long_fortran 

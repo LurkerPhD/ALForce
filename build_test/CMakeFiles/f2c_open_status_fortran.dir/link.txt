@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_open_status_fortran.dir/open_status.f.o -o fort_exe/f2c_open_status_fortran 

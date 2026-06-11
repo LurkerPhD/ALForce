@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_function_no_arg_with_common_in_expression_fortran.dir/function_no_arg_with_common_in_expression.f.o -o fort_exe/f2c_function_no_arg_with_common_in_expression_fortran 

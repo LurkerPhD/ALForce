@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_f90_multi_lines_sub_name_fortran.dir/f90_multi_lines_sub_name.f90.o -o fort_exe/f2c_f90_multi_lines_sub_name_fortran 

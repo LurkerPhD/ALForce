@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_contains_conflict_name_fortran.dir/contains_conflict_name.f.o -o fort_exe/f2c_contains_conflict_name_fortran 

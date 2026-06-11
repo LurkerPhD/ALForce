@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_contains_func_in_sub_fortran.dir/contains_func_in_sub.f.o -o fort_exe/f2c_contains_func_in_sub_fortran 

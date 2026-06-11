@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_if_name_test_fortran.dir/if_name_test.f.o -o fort_exe/f2c_if_name_test_fortran 

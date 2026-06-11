@@ -1,1 +1,0 @@
-/home/lurker/playground/deepf2cpp/test/write_star_real_star_4.f

@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_neqv_priority_fortran.dir/neqv_priority.f.o -o fort_exe/f2c_neqv_priority_fortran 

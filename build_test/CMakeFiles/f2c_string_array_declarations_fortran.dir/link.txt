@@ -1,1 +1,0 @@
-/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_string_array_declarations_fortran.dir/string_array_declarations.f.o -o fort_exe/f2c_string_array_declarations_fortran 

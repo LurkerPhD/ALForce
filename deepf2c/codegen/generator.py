@@ -884,6 +884,14 @@ class CppGenerator:
                                 vi_ch = vi.get("char_len", 0) or stmt.get("length", 0)
                                 vi_vt = vi.get("var_type", "") or vt
                                 bd_type_map[vn] = (vi_vt, vi_ch, stmt.get("kind", 0) or vi.get("kind", 0))
+                    # Also collect dimensions from COMMON declarations (dimension stored there)
+                    if vt == "COMMON":
+                        for vi in stmt.get("variables", []):
+                            if isinstance(vi, dict):
+                                vn = vi.get("name", "").lower()
+                                dd = vi.get("dimension", [])
+                                if dd and vn not in bd_dim_map:
+                                    bd_dim_map[vn] = dd
                 # Compute per-variable offset from COMMON declarations
                 bd_offsets = {}
                 for stmt in body:
@@ -928,26 +936,62 @@ class CppGenerator:
                 self._emit("// BLOCK DATA initialization for COMMON blocks")
                 self._emit("__attribute__((constructor)) static void _f2c_blockdata_init() {")
                 self.indent_level += 1
+                # Emit typed pointers for COMMON variables used in DATA
+                bd_ptr_map = {}
+                for vn in common_names_bd:
+                    info = bd_offsets.get(vn, {})
+                    if not info: continue
+                    vt = info.get('type', 'INTEGER')
+                    c_type = self._c_type(vt)
+                    ptr_name = f"_bd_p_{vn}"
+                    bd_ptr_map[vn] = ptr_name
+                    self._emit(f"{c_type}* {ptr_name} = reinterpret_cast<{c_type}*>({bd_sym} + {info['offset']});")
                 for ds in data_stmts:
                     targets = ds.get("targets", [])
                     values = ds.get("values", [])
-                    for i, tgt in enumerate(targets):
-                        if not isinstance(tgt, dict): continue
-                        tgt_name = tgt.get("name", "").lower()
-                        if tgt_name not in common_names_bd: continue
-                        info = bd_offsets.get(tgt_name, {})
-                        offset = info.get('offset', 0)
-                        vt = info.get('type', 'INTEGER')
-                        elem_size = info.get('elem_size', 8)
-                        c_type = self._c_type(vt)
-                        tgt_str = self._expr_str(tgt)
-                        if len(targets) == 1 and len(values) > 1:
-                            for j, val in enumerate(values):
-                                if tgt_str:
-                                    self._emit(f"*reinterpret_cast<{c_type}*>({bd_sym} + {offset + j * elem_size}) = {self._expr_str(val)};")
-                        elif i < len(values):
-                            val_str = self._expr_str(values[i])
-                            self._emit(f"*reinterpret_cast<{c_type}*>({bd_sym} + {offset}) = {val_str};")
+                    # Check for ImpliedDo targets
+                    has_implied = any(
+                        isinstance(t, dict) and t.get("__type__") == "ImpliedDo"
+                        for t in targets
+                    )
+                    if has_implied:
+                        for tgt in targets:
+                            if not isinstance(tgt, dict): continue
+                            if tgt.get("__type__") != "ImpliedDo": continue
+                            # Get innermost variable name
+                            inner_name = self._ido_innermost_name(tgt)
+                            if inner_name not in bd_ptr_map: continue
+                            ptr_name = bd_ptr_map[inner_name]
+                            info = bd_offsets.get(inner_name, {})
+                            val_type = self._c_type(info.get('type', 'INTEGER'))
+                            val_strs = [self._expr_str(v) for v in values]
+                            val_array = f"_bd_v_{inner_name}"
+                            self._emit("{")
+                            self.indent_level += 1
+                            self._emit("f2c_integer _bd_vi = 0;")
+                            self._emit(f"const {val_type} {val_array}[] = {{{', '.join(val_strs)}}};")
+                            self._emit_blockdata_ido(tgt, val_array, "_bd_vi", bd_ptr_map, bd_dim_map)
+                            self.indent_level -= 1
+                            self._emit("}")
+                    else:
+                        # Simple (non-ImpliedDo) targets — existing handling
+                        for i, tgt in enumerate(targets):
+                            if not isinstance(tgt, dict): continue
+                            tgt_name = tgt.get("name", "").lower()
+                            if tgt_name not in common_names_bd: continue
+                            info = bd_offsets.get(tgt_name, {})
+                            offset = info.get('offset', 0)
+                            vt = info.get('type', 'INTEGER')
+                            elem_size = info.get('elem_size', 8)
+                            c_type = self._c_type(vt)
+                            tgt_str = self._expr_str(tgt)
+                            if len(targets) == 1 and len(values) > 1:
+                                for j, val in enumerate(values):
+                                    if tgt_str:
+                                        self._emit(f"*reinterpret_cast<{c_type}*>({bd_sym} + {offset + j * elem_size}) = {self._expr_str(val)};")
+                            elif i < len(values):
+                                val_str = self._expr_str(values[i])
+                                self._emit(f"*reinterpret_cast<{c_type}*>({bd_sym} + {offset}) = {val_str};")
                 self.indent_level -= 1
                 self._emit("}")
                 self._emit()
@@ -956,6 +1000,83 @@ class CppGenerator:
             body = unit.get("body", [])
             for stmt in body:
                 self._emit_statement(stmt)
+
+    def _ido_innermost_name(self, ido: dict) -> str:
+        """Extract the innermost variable name from a (possibly nested) ImpliedDo."""
+        body = ido.get("body")
+        if isinstance(body, dict) and body.get("__type__") == "ImpliedDo":
+            return self._ido_innermost_name(body)
+        if isinstance(body, dict):
+            return body.get("name", "").lower()
+        return ""
+
+    def _emit_blockdata_ido(self, ido: dict, val_array: str, counter: str,
+                            bd_ptr_map: dict, dim_map: dict):
+        """Emit nested for loops for an ImpliedDo target in BLOCK DATA.
+
+        Always emits a for loop for the current ImpliedDo.  If the body is
+        another ImpliedDo (nested), recurses.  Otherwise emits the actual
+        array assignment (leaf), reading from val_array[counter].
+        """
+        body = ido.get("body")
+        var = ido.get("var", "i")
+        start = self._expr_str(ido.get("start"))
+        end = self._expr_str(ido.get("end"))
+
+        # Every ImpliedDo generates a for loop
+        self._emit(f"for (f2c_integer {var} = {start}; {var} <= {end}; {var} += 1) {{")
+        self.indent_level += 1
+
+        if isinstance(body, dict) and body.get("__type__") == "ImpliedDo":
+            # Nested: recurse (inner loops and/or leaf)
+            self._emit_blockdata_ido(body, val_array, counter, bd_ptr_map, dim_map)
+        else:
+            # Leaf: body is FunctionCall (e.g. skip(i,j)) or Identifier
+            if isinstance(body, dict):
+                name = body.get("name", "").lower()
+                ptr = bd_ptr_map.get(name, "")
+                if ptr:
+                    args = body.get("args", [])
+                    dd = dim_map.get(name, [])
+
+                    # Build column-major index expression
+                    if args and len(args) > 1 and len(dd) >= 2:
+                        # Compute strides for each dimension
+                        dim_sizes = []
+                        for d in dd:
+                            if isinstance(d, list) and len(d) >= 2:
+                                dim_sizes.append(int(d[1]) - int(d[0]) + 1)
+                            elif isinstance(d, list) and len(d) == 1:
+                                try:
+                                    dim_sizes.append(int(d[0]))
+                                except (ValueError, TypeError):
+                                    dim_sizes.append(1)
+                            else:
+                                try:
+                                    dim_sizes.append(int(d))
+                                except (ValueError, TypeError):
+                                    dim_sizes.append(1)
+                        strides = [1]
+                        for ds in dim_sizes[:-1]:
+                            strides.append(strides[-1] * ds)
+                        idx_parts = []
+                        for ai, arg in enumerate(args):
+                            arg_expr = self._expr_str(arg)
+                            term = f"({arg_expr} - 1)"
+                            if ai > 0 and strides[ai] != 1:
+                                term = f"{term} * {strides[ai]}"
+                            idx_parts.append(term)
+                        idx_str = " + ".join(idx_parts)
+                    elif args:
+                        idx_str = f"({self._expr_str(args[0])} - 1)"
+                    else:
+                        idx_str = "0"
+
+                    self._emit(f"{ptr}[{idx_str}] = {val_array}[{counter}];")
+                    self._emit(f"{counter}++;")
+
+        self.indent_level -= 1
+        self._emit("}")
 
     def _get_implicit_type(self, unit: dict, vname: str) -> str:
         """Resolve the C++ type for a variable using IMPLICIT rules from the source.

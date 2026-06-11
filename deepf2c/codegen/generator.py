@@ -1944,6 +1944,7 @@ class CppGenerator:
             recl = stmt.get("recl", "")
             action = stmt.get("action", "")
             position = stmt.get("position", "")
+            delim = stmt.get("delim", "")
             parts = [f'f2c::open({unit})']
             if fname:
                 if isinstance(fname, dict):
@@ -1955,6 +1956,7 @@ class CppGenerator:
                     parts.append(f'.file("{fname}")')
             if action: parts.append(f'.action("{action}")')
             if status: parts.append(f'.status("{status}")')
+            if delim: parts.append(f'.delim("{delim}")')
             if access: parts.append(f'.access("{access}")')
             if form: parts.append(f'.form("{form}")')
             if blank: parts.append(f'.blank("{blank}")')

@@ -809,13 +809,35 @@ struct write_builder {
         if (!fp) return;
         constexpr bool is_char = std::is_same_v<std::decay_t<decltype(val)>, char> ||
                                  std::is_same_v<std::decay_t<decltype(val)>, const char*> ||
-                                 std::is_same_v<std::decay_t<decltype(val)>, char*> ||
-                                 is_fstring<std::decay_t<decltype(val)>>::value;
+                                 std::is_same_v<std::decay_t<decltype(val)>, char*>;
         if constexpr (is_char) {
             if (!first && prev_char)
                 write_default_nospace_fp(fp, val);
             else
                 write_default_fp(fp, val);
+            prev_char = true;
+        } else if constexpr (is_fstring<std::decay_t<T>>::value) {
+            // fstring<N>: check DELIM setting from unit info
+            std::string delim;
+            if (unit_num > 0) {
+                try { delim = units().get_info(unit_num).delim; } catch (...) {}
+            }
+            bool is_apostrophe = (delim == "APOSTROPHE" || delim == "apostrophe");
+            bool is_quote = (delim == "QUOTE" || delim == "quote");
+            fprintf(fp, " ");
+            if (is_apostrophe || is_quote) {
+                char q = is_apostrophe ? '\'' : '"';
+                fputc(q, fp);
+                // Write full content including trailing spaces (Fortran includes
+                // the full field width when delim is set)
+                fwrite(val.data(), 1, val.capacity(), fp);
+                fputc(q, fp);
+            } else {
+                // No delim: write trimmed content
+                size_t len = val.capacity();
+                while (len > 0 && val.data()[len-1] == ' ') len--;
+                if (len > 0) fwrite(val.data(), 1, len, fp);
+            }
             prev_char = true;
         } else {
             write_default_fp(fp, val);

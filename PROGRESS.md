@@ -228,7 +228,7 @@
 
 #### OPEN DELIM
 
-- [ ] `test/open_delim.f`
+- [x] PASS      `test/open_delim.f`
 
 #### OPEN PAD
 

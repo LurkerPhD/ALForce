@@ -111,6 +111,7 @@ struct open_builder {
     const char* blank_    = nullptr;
     const char* position_ = nullptr;
     const char* action_   = nullptr;
+    const char* delim_    = nullptr;
     int recl_ = 0;
 
     explicit open_builder(int u) : unit(u) {}
@@ -149,11 +150,12 @@ public:
     open_builder& position(const char* p) { position_ = p; return *this; }
     open_builder& action(const char* a) { action_ = a;   return *this; }
     open_builder& recl(int r)           { recl_ = r;     return *this; }
+    open_builder& delim(const char* d)  { delim_ = d;   return *this; }
 
     ~open_builder() {
         units().open_unit(unit, filename_.empty() ? "" : filename_.c_str(),
                           access_, form_, status_, action_,
-                          blank_, position_, recl_);
+                          blank_, position_, recl_, delim_);
     }
 };
 

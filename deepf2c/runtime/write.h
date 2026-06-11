@@ -782,6 +782,14 @@ struct write_builder {
                 // Fortran CHARACTER: output exactly capacity() chars (fixed-width, space-padded)
                 fwrite(val.data(), 1, val.capacity(), fp);
             }
+            else if constexpr (std::is_same_v<std::decay_t<T>, std::string>) {
+                // std::string from caller-side temp (string concat, etc.)
+                // Use c_str() for %s format
+                if (fmt_spec.size() >= 2 && fmt_spec.front() == '%' && fmt_spec.back() == 's')
+                    fprintf(fp, fmt_spec.c_str(), val.c_str());
+                else
+                    fprintf(fp, fmt_spec.c_str(), val.c_str());
+            }
             else
                 fprintf(fp, fmt_spec.c_str(), val);
         } else if (nspec > 0) {

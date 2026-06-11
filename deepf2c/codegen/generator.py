@@ -1191,7 +1191,9 @@ class CppGenerator:
                         if cl:
                             param_char_lens[vn] = cl
                         elif vt == "CHARACTER":
-                            param_char_lens[vn] = 1  # default length 1
+                            # Keep cl = 0 for assumed-length (*) — second pass
+                            # will handle it (std::string instead of fstring<1>)
+                            param_char_lens[vn] = 0
             # Scan for ArrayRef usage to detect array parameters and CHARACTER substrings
             self._scan_array_refs(stmt, param_array_usage, param_char_usage)
 
@@ -1227,8 +1229,11 @@ class CppGenerator:
                 if pname_low in param_types or is_char:
                     if is_char:
                         cl = param_char_lens.get(pname_low, 1)
-                        if cl <= 0: cl = 1
-                        ptype = f"f2c::fstring<{cl}>"
+                        if cl <= 0:
+                            # CHARACTER*(*) assumed-length → use std::string
+                            ptype = "std::string"
+                        else:
+                            ptype = f"f2c::fstring<{cl}>"
                     else:
                         vt = param_types.get(pname_low, "")
                         ptype = self._c_type(vt) if vt else self._get_implicit_type(sub, pname)
@@ -1789,6 +1794,8 @@ class CppGenerator:
                 expr_str = self._expr_str(a)
                 self._tmp_counter += 1
                 tmp_name = f"_f2c_arg_{self._tmp_counter}"
+                # Detect string concatenation (BinaryOp with //)
+                is_string_concat = (isinstance(a, dict) and a.get("__type__") == "BinaryOp" and a.get("op", "").upper() == "//")
                 # Try to determine the type
                 if isinstance(a, dict):
                     atype = a.get("__type__", "")
@@ -1800,8 +1807,17 @@ class CppGenerator:
                             pre_lines.append(f"{cpp_t} {tmp_name} = {expr_str};")
                             arg_strs.append(f"&{tmp_name}")
                             continue
-                pre_lines.append(f"f2c_integer {tmp_name} = {expr_str};")
-                arg_strs.append(f"&{tmp_name}")
+                if is_string_concat:
+                    # String concatenation: store in std::string; callee
+                    # CHARACTER*(*) parameter casts to std::string&
+                    # Use two-step: auto temp for fstring result, then std::string copy
+                    concat_tmp = f"_f2c_cat_{self._tmp_counter}"
+                    pre_lines.append(f"auto {concat_tmp} = {expr_str};")
+                    pre_lines.append(f"std::string {tmp_name}({concat_tmp}.data(), {concat_tmp}.capacity());")
+                    arg_strs.append(f"&{tmp_name}")
+                else:
+                    pre_lines.append(f"f2c_integer {tmp_name} = {expr_str};")
+                    arg_strs.append(f"&{tmp_name}")
         # Handle alternate return labels (*label syntax)
         # Interleave regular args with alt returns based on subroutine param order
         alt_returns = stmt.get("alternate_return_labels", [])

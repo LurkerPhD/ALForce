@@ -5,7 +5,7 @@
 [x] add_dp_integer
 [x] add_real_integer
 [x] add_reals
-[ ] add_strings (C++编译失败)
+[x] add_strings
 [ ] adjustl (输出不一致)
 [x] adjustr
 [ ] allocatable (C++编译失败)
@@ -644,15 +644,3 @@
 [x] xor
 
 ---
-
-| 状态 | 数量 |
-|------|------|
-| ✅ PASS | 200 |
-| ⚠ 输出不一致 | 154 |
-| ❌ C++编译失败 | 148 |
-| ❌ convert失败 | 45 |
-| ⊘ convert黑名单 | 82 |
-| ⊘ diff黑名单 | 15 |
-| ⊘ gfortran黑名单 | 0 |
-| ⊘ 其他跳过 | 0 |
-| **总计** | **644** |

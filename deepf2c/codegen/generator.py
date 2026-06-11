@@ -483,6 +483,35 @@ class CppGenerator:
                                 rt = sub.get("return_type", "REAL")
                                 self._func_ret_types[sname.lower()] = self._c_type(rt)
 
+            # Build file-level module variable names so program units know
+            # which names refer to module-level variables (not local implicits).
+            self._module_var_names = set()
+            self._module_var_types = {}  # name.lower() -> (c_type, is_parameter)
+            for unit in units:
+                if unit.get("__type__") == "Module":
+                    for stmt in unit.get("body", []):
+                        if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                            vt = stmt.get("var_type", "")
+                            for vi in stmt.get("variables", []):
+                                if isinstance(vi, dict):
+                                    vn = vi.get("name", "").lower()
+                                    if vn:
+                                        self._module_var_names.add(vn)
+                                        is_param = (vt == "PARAMETER")
+                                        # Determine C type
+                                        vi_type = vi.get("var_type", "") or vt
+                                        if vi_type in ("", "PARAMETER", "INTEGER"):
+                                            c_type = "f2c_integer"
+                                        elif vi_type in ("REAL", "DOUBLE PRECISION", "DOUBLE"):
+                                            c_type = self._c_type("REAL")
+                                        elif vi_type == "LOGICAL":
+                                            c_type = "f2c_logical"
+                                        elif vi_type == "CHARACTER":
+                                            c_type = "f2c_string"
+                                        else:
+                                            c_type = self._c_type(vi_type) if vi_type else "f2c_integer"
+                                        self._module_var_types[vn] = (c_type, is_param)
+
             # Build COMMON block info early (needed for includes)
             self._build_common_block_info(units)
 
@@ -964,11 +993,20 @@ class CppGenerator:
                 for entry in unit.get("entries", []):
                     self._emit_subroutine_entry(entry, unit)
         elif unit_type == "Module":
-            # Module: emit body declarations and any contained subprograms
+            # Module: emit body declarations (with DATA initializers merged in)
+            # and any contained subprograms
             self._char_vars = set()
             body = unit.get("body", [])
+            data_map = getattr(self, '_file_data_map', {})
             for stmt in body:
-                self._emit_statement(stmt)
+                if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                    self._emit_declaration(stmt, data_map=data_map)
+                elif isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
+                    # DATA values already merged into declarations via data_map;
+                    # skip standalone assignments at file scope (invalid C++).
+                    pass
+                else:
+                    self._emit_statement(stmt)
             for sub in unit.get("contains", []):
                 if sub.get("__type__") == "Subroutine":
                     self._emit_subroutine(sub)
@@ -1876,6 +1914,9 @@ class CppGenerator:
 
         # Scan for implicit variables and emit inside main()
         declared = set()
+        # Module-level variables are already declared at file scope — don't redeclare locally
+        module_vars = getattr(self, '_module_var_names', set())
+        declared.update(v.lower() for v in module_vars)
         data_map = {}  # varname -> [values from DATA statements]
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":

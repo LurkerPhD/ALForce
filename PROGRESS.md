@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 82 |
+| ❌ C++编译失败 (build) | 81 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 163 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 257 |
+| ✅ 已完成 (PASS) | 258 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -44,7 +44,7 @@
 [x] external_arg_non_const (C++编译失败)
 [x] f90_func_contains_func (C++编译失败)
 [x] f90_initialized_data_objects (C++编译失败)
-[ ] f90_module1 (C++编译失败)
+[x] f90_module1 (C++编译失败)
 [ ] f90_module2 (C++编译失败)
 [ ] f90_module3 (C++编译失败)
 [ ] f90_module_for_each_entry (C++编译失败)

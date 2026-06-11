@@ -691,6 +691,12 @@ class FortranParser:
                     elif self.peek().kind == TokenKind.IDENTIFIER:
                         length = -1  # variable length
                         self.advance()
+                elif self.peek().kind == TokenKind.INTEGER_LIT:
+                    # CHARACTER(N) shorthand without LEN=
+                    length = int(self.advance().value)
+                elif self.peek().kind == TokenKind.IDENTIFIER:
+                    length = -1  # variable length
+                    self.advance()
                 if self.match(TokenKind.DELIMITER, ")"):
                     self.advance()
 

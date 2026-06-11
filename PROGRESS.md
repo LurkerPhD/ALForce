@@ -9,18 +9,17 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 130 |
+| ❌ C++编译失败 (build) | 129 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 152 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 220 |
+| ✅ 已完成 (PASS) | 221 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
 
 > C++编译失败或build问题
 
-[ ] character_assign (C++编译失败)
 [ ] comments (C++编译失败)
 [ ] common_blockdata_multifile (C++编译失败)
 [ ] common_equivalence_simple_6 (C++编译失败)
@@ -502,6 +501,7 @@
 [x] call_subroutine_stmt_4
 [x] call_wloop_para
 [x] ceiling
+[x] character_assign
 [x] character_assign_star2
 [x] comment_out_of_function
 [x] common_0

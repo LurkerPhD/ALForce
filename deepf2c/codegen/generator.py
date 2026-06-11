@@ -4260,6 +4260,12 @@ class CppGenerator:
                 self._emit(f"{pointee_type}* {_safe_ident(pointee_name)} = nullptr;")
                 self._emitted_vars.add(pointee_name)
 
+            # If the pointer is a COMMON variable, initialize pointee from it
+            # (COMMON vars are references, not regular variables, so no assignment
+            #  statement exists to trigger the pointee auto-update in _emit_assignment)
+            if ptr_name in self._common_var_names:
+                self._emit(f"{_safe_ident(pointee_name)} = reinterpret_cast<{pointee_type}*>(*reinterpret_cast<f2c_integer*>(&{_safe_ident(ptr_name)}));")
+
             # Record pointee dimensions for expression flattening
             if dims:
                 self._declared_dims[pointee_name] = dims

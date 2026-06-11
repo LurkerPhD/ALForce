@@ -116,6 +116,14 @@ class CppGenerator:
 
     def _c_type(self, fort_type: str) -> str:
         """Map Fortran type to C++ type, respecting int_width/real_width flags."""
+        # Handle TYPE(name) → return the struct name
+        if fort_type.upper().startswith("TYPE("):
+            # Extract the type name from TYPE(name)
+            import re
+            m = re.match(r'TYPE\((\w+)\)', fort_type, re.IGNORECASE)
+            if m:
+                return m.group(1)
+            return "f2c_integer"  # fallback
         # With --real8, bare COMPLEX (no kind) is promoted to COMPLEX*16 by gfortran
         if self.real_width == 8 and fort_type == "COMPLEX":
             return FORTRAN_TO_C_TYPE.get("COMPLEX*16", "f2c_dcomplex")
@@ -3041,6 +3049,8 @@ class CppGenerator:
             self._emit_io(stmt)
         elif stmt_type == "Declaration":
             self._emit_declaration(stmt)
+        elif stmt_type == "TypeDeclaration":
+            self._emit_type_declaration(stmt)
         elif stmt_type == "PointerStmt":
             self._emit_pointer_stmt(stmt)
         elif stmt_type == "FunctionCall":
@@ -4397,6 +4407,84 @@ class CppGenerator:
         else:
             return f"f2c::ido({start}, {end}, {capture}(f2c_integer {do_var}) {{ return {body_str}; }})"
 
+    def _emit_type_declaration(self, stmt: dict):
+        """Emit a C++ struct for a Fortran TYPE :: name ... END TYPE declaration."""
+        name = stmt.get("name", "")
+        members = stmt.get("members", [])
+        is_sequence = stmt.get("is_sequence", False)
+
+        if not name:
+            return
+
+        self._emit(f"struct {name} {{")
+        self.indent_level += 1
+        for m in members:
+            mtype = m.get("var_type", "INTEGER")
+            mkind = m.get("kind", 0)
+            mname = m.get("name", "")
+            mdims = m.get("dimension", [])
+            minit = m.get("initial_value", None)
+
+            # Determine the C++ field type
+            if mkind:
+                kind_map = {"INTEGER": {2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
+                            "REAL": {4: "REAL*4", 8: "REAL*8"},
+                            "LOGICAL": {2: "LOGICAL*2", 4: "LOGICAL*4"},
+                            "COMPLEX": {8: "COMPLEX*8", 16: "COMPLEX*16"}}
+                mapped = kind_map.get(mtype, {}).get(mkind)
+                if mapped:
+                    mtype = mapped
+            ctype = self._c_type(mtype)
+
+            # Handle array members: flags(3) → f2c_integer flags[3]
+            dim_str = ""
+            if mdims:
+                dim_strs = []
+                for d in mdims:
+                    if isinstance(d, list) and len(d) == 1:
+                        dim_strs.append(str(d[0]))
+                    elif isinstance(d, list) and len(d) == 2:
+                        if isinstance(d[0], int) and isinstance(d[1], int):
+                            dim_strs.append(str(d[1] - d[0] + 1))
+                        elif isinstance(d[1], int):
+                            dim_strs.append(str(d[1]))
+                        else:
+                            dim_strs.append(str(d[1]))
+                    else:
+                        dim_strs.append(str(d))
+                dim_str = "[" + "][".join(dim_strs) + "]"
+
+            # Handle initial value
+            init_str = ""
+            if minit is not None:
+                if isinstance(minit, dict):
+                    if minit.get("__type__") == "FunctionCall":
+                        args = minit.get("args", [])
+                        val_strs = []
+                        for arg in args:
+                            if isinstance(arg, dict) and arg.get("__type__") == "BinaryOp" and arg.get("op") == "=":
+                                val_strs.append(self._expr_str(arg.get("right")))
+                            else:
+                                val_strs.append(self._expr_str(arg))
+                        init_str = "{" + ", ".join(val_strs) + "}"
+                    elif minit.get("__type__") == "Literal":
+                        init_str = "{" + self._expr_str(minit) + "}"
+                    elif minit.get("__type__") == "ArrayConstructor":
+                        vals = minit.get("values", [])
+                        val_strs = [self._expr_str(v) for v in vals]
+                        init_str = "{" + ", ".join(val_strs) + "}"
+                else:
+                    init_str = "{" + str(minit) + "}"
+
+            field_str = f"{ctype} {mname}{dim_str}"
+            if init_str:
+                field_str += f" = {init_str}"
+            self._emit(f"{field_str};")
+
+        self.indent_level -= 1
+        self._emit("};")
+        self._emit()
+
     def _emit_declaration(self, stmt: dict, skip_names: set = None, data_map: dict = None,
                           save_names: set = None):
         """Emit C++ variable declarations, skipping parameter names. Merges DATA initializers.
@@ -4519,7 +4607,22 @@ class CppGenerator:
                     else:
                         init_str = " = " + self._expr_str(inline_init)
                 else:
-                    init_str = " = " + str(inline_init)
+                    # Handle dict-like inline_init (e.g. FunctionCall for struct constructor)
+                    if isinstance(inline_init, dict) and inline_init.get("__type__") == "FunctionCall":
+                        args = inline_init.get("args", [])
+                        val_strs = []
+                        for arg in args:
+                            if isinstance(arg, dict) and arg.get("__type__") == "BinaryOp" and arg.get("op") == "=":
+                                val_strs.append(self._expr_str(arg.get("right")))
+                            else:
+                                val_strs.append(self._expr_str(arg))
+                        init_str = " = {" + ", ".join(val_strs) + "}"
+                    elif isinstance(inline_init, dict) and inline_init.get("__type__") == "ArrayConstructor":
+                        vals = inline_init.get("values", [])
+                        val_strs = [self._expr_str(v) for v in vals]
+                        init_str = " = {" + ", ".join(val_strs) + "}"
+                    else:
+                        init_str = " = " + str(inline_init)
             elif init_vals:
                 # Fortran DATA: one-time initialization
                 # For CHARACTER types, pass DATA value directly to fstring<N>
@@ -4568,6 +4671,9 @@ class CppGenerator:
                 is_static = True
                 init_str = " = {0}"
             elif var_type == "CHARACTER":
+                init_str = " = {}"
+            elif var_type.upper().startswith("TYPE("):
+                # Derived type: use empty initializer to preserve struct default values
                 init_str = " = {}"
             else:
                 init_str = " = {0}"
@@ -4958,6 +5064,25 @@ class CppGenerator:
                         pass  # assumed-size: zero stride for trailing dims
                 return f"{name}[{' + '.join(flat_parts)}]"
             return f"{name}[{'][' .join(idx_strs)}]"
+        elif ntype == "MemberAccess":
+            target = node.get("target", {})
+            member = node.get("member", "")
+            target_str = self._expr_str(target)
+            return f"{target_str}.{member}"
+        elif ntype == "MemberArrayRef":
+            # Member array access: s%flags(1) → s.flags[0]
+            target_name = node.get("target_name", "")
+            member = node.get("member", "")
+            indices = node.get("indices", [])
+            idx_strs = []
+            for i, idx in enumerate(indices):
+                if idx is not None:
+                    lb = 1  # Fortran default lower bound
+                    if isinstance(idx, list) and len(idx) == 2:
+                        idx_strs.append(f"({self._expr_str(idx[0])} - {lb})")
+                    else:
+                        idx_strs.append(f"({self._expr_str(idx)} - {lb})")
+            return f"{target_name}.{member}[{'][' .join(idx_strs)}]"
         elif ntype == "FunctionCall":
             name = node.get("name", "").lower()
             # Statement function inlining

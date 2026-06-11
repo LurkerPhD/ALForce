@@ -15,6 +15,7 @@ from deepf2c.ast_nodes import (
     WhereConstruct, ForallConstruct,
     BinaryOp, UnaryOp, Literal, Identifier, ArrayRef, FunctionCall,
     SubstringRef, ImpliedDo, Allocate, Deallocate, ArrayConstructor,
+    MemberAccess, TypeDeclaration, TypeMember,
     ASTNode, NodeType
 )
 
@@ -161,6 +162,9 @@ class FortranParser:
                     raise ParseError("Expected BLOCK DATA", tok)
             elif keyword == "MODULE":
                 units.append(self.parse_module())
+            elif keyword == "TYPE":
+                # TYPE :: name ... END TYPE
+                units.append(self.parse_type_block())
             elif keyword == "END":
                 self.advance()  # skip END at top level (implied program end)
                 break
@@ -206,6 +210,20 @@ class FortranParser:
             # Check for CONTAINS — stop body parsing; subroutine/function parser handles it
             if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "CONTAINS":
                 break
+
+            # Check for TYPE :: name ... END TYPE block inside body
+            if (self.peek().kind == TokenKind.KEYWORD and
+                self.peek().value.upper() == "TYPE"):
+                saved_pos = self.pos
+                self.advance()  # consume TYPE
+                if (self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":"):
+                    # TYPE :: name — it's a type block
+                    self.pos = saved_pos
+                    tdecl = self.parse_type_block()
+                    body.append(tdecl)
+                    continue
+                # Not TYPE ::, restore and fall through to parse_statement
+                self.pos = saved_pos
 
             # Check for LABEL
             label = 0
@@ -563,6 +581,18 @@ class FortranParser:
                         self.skip_eol()
                 continue
 
+            # Check for TYPE :: name ... END TYPE block inside module
+            if (self.peek().kind == TokenKind.KEYWORD and
+                self.peek().value.upper() == "TYPE"):
+                saved_pos = self.pos
+                self.advance()  # consume TYPE
+                if (self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":"):
+                    self.pos = saved_pos
+                    tdecl = self.parse_type_block()
+                    body.append(tdecl)
+                    continue
+                self.pos = saved_pos
+
             # Check for LABEL
             label = 0
             if self.peek().kind == TokenKind.LABEL:
@@ -578,6 +608,82 @@ class FortranParser:
 
         mod.contains = contains
         return mod
+
+    def parse_type_block(self) -> ASTNode:
+        """Parse TYPE :: name ... END TYPE block."""
+        self.advance()  # consume TYPE
+        # Skip :: 
+        if self.match(TokenKind.DELIMITER, ":"):
+            self.advance()
+            if self.match(TokenKind.DELIMITER, ":"):
+                self.advance()
+        # Read type name
+        name = ""
+        if self.peek().kind == TokenKind.IDENTIFIER:
+            name = self.advance().value
+        self.skip_to_eol()
+
+        tdecl = TypeDeclaration(name=name, source_file=self.source_file)
+        is_sequence = False
+
+        # Parse members until END TYPE
+        while self.peek().kind != TokenKind.EOF:
+            self.skip_eol()
+            if self.peek().kind == TokenKind.EOF:
+                break
+            # Check for END TYPE
+            if self.match(TokenKind.KEYWORD, "END"):
+                self.advance()
+                if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "TYPE":
+                    self.advance()
+                # Skip optional type name
+                if self.peek().kind == TokenKind.IDENTIFIER:
+                    self.advance()
+                self.skip_to_eol()
+                break
+            # Check for SEQUENCE
+            if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "SEQUENCE":
+                self.advance()
+                is_sequence = True
+                self.skip_to_eol()
+                continue
+            # PRIVATE / PUBLIC members (F90)
+            if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() in ("PRIVATE", "PUBLIC"):
+                self.advance()
+                self.skip_to_eol()
+                continue
+            # CONTAINS (type-bound procedures)
+            if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "CONTAINS":
+                # Skip the remaining type body
+                while self.peek().kind != TokenKind.EOF:
+                    if self.match(TokenKind.KEYWORD, "END"):
+                        break
+                    self.skip_to_eol()
+                    self.skip_eol()
+                break
+            # Parse member declaration (INTEGER, REAL, etc.)
+            tok = self.peek()
+            if tok.kind == TokenKind.KEYWORD and tok.value.upper() in (
+                "INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER",
+                "DOUBLECOMPLEX", "TYPE"
+            ):
+                mem_decl = self.parse_declaration()
+                if mem_decl is not None:
+                    for vi in getattr(mem_decl, "variables", []):
+                        member = TypeMember(
+                            name=vi.name,
+                            var_type=mem_decl.var_type,
+                            kind=mem_decl.kind,
+                            char_len=vi.char_len or mem_decl.length,
+                            dimension=list(vi.dimension) if vi.dimension else [],
+                            initial_value=vi.initial_value,
+                        )
+                        tdecl.members.append(member)
+            else:
+                self.skip_to_eol()
+
+        tdecl.is_sequence = is_sequence
+        return tdecl
 
     # ── Statements ─────────────────────────────────────────────
 
@@ -613,13 +719,13 @@ class FortranParser:
             "OPEN", "CLOSE", "REWIND", "BACKSPACE", "ENDFILE", "INQUIRE",
             "FORMAT", "WHERE", "FORALL", "SELECT", "ALLOCATE", "DEALLOCATE",
             "ASSIGN", "ENTRY", "NAMELIST", "ELSE", "ELSEIF", "ENDIF",
-            "ENDDO", "CASE", "CONTAINS", "USE", "INCLUDE",
+            "ENDDO", "CASE", "CONTAINS", "USE", "INCLUDE", "TYPE",
             "DOUBLECOMPLEX",
         ):
             return self.parse_assignment_or_call()
 
         # Keyword statements
-        if value in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "DOUBLECOMPLEX"):
+        if value in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "TYPE", "DOUBLECOMPLEX"):
             return self.parse_declaration()
         elif value == "DIMENSION":
             return self.parse_dimension()
@@ -717,7 +823,7 @@ class FortranParser:
     # ── Declarations ───────────────────────────────────────────
 
     def parse_declaration(self) -> Declaration:
-        """Parse type declaration: INTEGER, REAL, DOUBLE PRECISION, etc."""
+        """Parse type declaration: INTEGER, REAL, DOUBLE PRECISION, TYPE(name), etc."""
         type_token = self.advance()
         var_type = type_token.value.upper()
 
@@ -732,6 +838,15 @@ class FortranParser:
         elif var_type == "DOUBLECOMPLEX":
             var_type = "DOUBLE COMPLEX"
 
+        # Handle TYPE(name) — parse the type name and reset var_type
+        if var_type == "TYPE" and self.match(TokenKind.DELIMITER, "("):
+            self.advance()  # consume (
+            type_name = ""
+            if self.peek().kind == TokenKind.IDENTIFIER:
+                type_name = self.advance().value
+            if self.match(TokenKind.DELIMITER, ")"):
+                self.advance()
+            var_type = f"TYPE({type_name})"
 
         # Handle CHARACTER*n or CHARACTER(LEN=N)
         length = 0
@@ -782,7 +897,8 @@ class FortranParser:
         # Handle *kind: INTEGER*4, REAL*8, etc.
         kind = 0
         # Handle type(kind=N): REAL(kind=4), INTEGER(kind=8), etc.
-        if self.match(TokenKind.DELIMITER, "("):
+        # Skip for TYPE(name) — already consumed the (name) part above
+        if not var_type.startswith("TYPE(") and self.match(TokenKind.DELIMITER, "("):
             self.advance()  # consume '('
             if self.peek().value.upper() == "KIND":
                 self.advance()  # KIND
@@ -964,6 +1080,13 @@ class FortranParser:
                     if (self.match(TokenKind.DELIMITER, "/") or
                         self.match(TokenKind.OPERATOR, "/")):
                         self.advance()
+                # Check for F90 inline initializer: name = value
+                # (e.g., TYPE(config) :: cfg2 = config(mode=2, ...))
+                if self.match(TokenKind.OPERATOR, "="):
+                    self.advance()  # consume =
+                    val_node = self.parse_expression()
+                    if val_node is not None:
+                        vi.initial_value = val_node
                 decl.variables.append(vi)
             else:
                 break
@@ -1386,14 +1509,45 @@ class FortranParser:
     def parse_assignment_or_call(self) -> ASTNode:
         """Parse an assignment or CALL statement."""
         name = self.advance().value  # variable or function name
+        target = None
 
-        # Check for array reference: name(...)
+        # Build initial target (Identifier or MemberAccess chain)
+        if self.match(TokenKind.DELIMITER, "%"):
+            # name%member — member access
+            self.advance()  # consume %
+            member = ""
+            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                member = self.advance().value
+            cur = MemberAccess(target=Identifier(name=name), member=member)
+            # Handle chained member access: a%b%c
+            while self.match(TokenKind.DELIMITER, "%"):
+                self.advance()
+                m = ""
+                if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                    m = self.advance().value
+                cur = MemberAccess(target=cur, member=m)
+            target = cur
+        else:
+            target = Identifier(name=name)
+
+        # Check for array reference: target(...) — also applies to member access like s%flags(1)
         if self.match(TokenKind.DELIMITER, "("):
             self.advance()
             indices = self._parse_expression_list()
             self.expect(TokenKind.DELIMITER, ")")
 
-            target = ArrayRef(name=name, indices=indices)
+            # Create appropriate target based on type
+            target_type = type(target).__name__
+            if target_type == "Identifier":
+                target = ArrayRef(name=name, indices=indices)
+            elif target_type == "MemberAccess":
+                # Build a dict-based representation for member array access
+                target = {
+                    "__type__": "MemberArrayRef",
+                    "member": target.member,
+                    "indices": indices,
+                    "target_name": name,
+                }
 
             # Check for substring reference: name(indices)(start:end)
             if self.match(TokenKind.DELIMITER, "("):
@@ -1405,7 +1559,10 @@ class FortranParser:
                 else:
                     end = start  # single char: (i:i)
                 self.expect(TokenKind.DELIMITER, ")")
-                target = SubstringRef(target=target, start=start, end=end)
+                if isinstance(target, dict):
+                    target["__type__"] = "SubstringRef"
+                    target["start"] = start
+                    target["end"] = end
 
             # Check for assignment: target = expr
             if self.match(TokenKind.OPERATOR, "="):
@@ -1414,16 +1571,18 @@ class FortranParser:
                 return Assignment(target=target, value=value)
             else:
                 # Function call (no assignment after)
-                return FunctionCall(name=name, args=indices)
+                if isinstance(target, dict) and target.get("__type__") == "ArrayRef":
+                    return FunctionCall(name=name, args=indices)
+                return target
 
-        # Check for assignment: name = expr
+        # Check for assignment: target = expr
         if self.match(TokenKind.OPERATOR, "="):
             self.advance()
             value = self.parse_expression()
-            return Assignment(target=Identifier(name=name), value=value)
+            return Assignment(target=target, value=value)
 
-        # Just a bare identifier
-        return Identifier(name=name)
+        # Just a bare identifier/member-access
+        return target
 
     # ── CALL ───────────────────────────────────────────────────
 
@@ -2169,6 +2328,7 @@ class FortranParser:
 
     # Operator precedence (higher = tighter binding)
     # Fortran: ** > * / > + - (binary) > // > comparisons > .NOT. > .AND. > .OR. > .EQV./.NEQV.
+    # = at lowest precedence for keyword=value in struct constructors
     _PREC = {
         "**": 10,
         "*": 9, "/": 9,
@@ -2180,6 +2340,7 @@ class FortranParser:
         ".AND.": 4,
         ".OR.": 3,
         ".EQV.": 2, ".NEQV.": 2,
+        "=": 1,
     }
 
     # Logical operators that stop_at_logical should break on
@@ -2257,6 +2418,14 @@ class FortranParser:
                 left = BinaryOp(op=op_val, left=left, right=right)
             else:
                 break
+
+        # Handle Fortran % member access: expr%member (repeated for chaining)
+        while self.match(TokenKind.DELIMITER, "%"):
+            self.advance()  # consume %
+            member_name = ""
+            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                member_name = self.advance().value
+            left = MemberAccess(target=left, member=member_name)
 
         return left
 

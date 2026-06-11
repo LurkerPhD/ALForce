@@ -61,6 +61,7 @@ class NodeType(Enum):
     INTRINSIC_CALL = auto()
     STRING_CONCAT = auto()
     MEMBER_ACCESS = auto()
+    TYPE_DECLARATION = auto()
 
 
 # ── AST Node base ──────────────────────────────────────────────────
@@ -453,6 +454,16 @@ class SubstringRef(ASTNode):
 
 
 @dataclass
+class MemberAccess(ASTNode):
+    """Fortran % member access: target%member"""
+    target: Any = None
+    member: str = ""
+
+    def __post_init__(self):
+        self.node_type = NodeType.MEMBER_ACCESS
+
+
+@dataclass
 class FunctionCall(ASTNode):
     name: str = ""
     args: list = field(default_factory=list)
@@ -641,3 +652,27 @@ class CommonBlockInfo:
     max_size: int = 0
     block_data_init: dict = field(default_factory=dict)
     referenced_files: list = field(default_factory=list)
+
+
+# ── Derived Type Support ──────────────────────────────────────────
+
+@dataclass
+class TypeMember:
+    """Information about a member of a derived type (TYPE block)."""
+    name: str = ""
+    var_type: str = ""       # INTEGER, REAL, etc.
+    kind: int = 0
+    char_len: int = 0
+    dimension: list = field(default_factory=list)
+    initial_value: Any = None
+
+
+@dataclass
+class TypeDeclaration(ASTNode):
+    """Fortran derived type definition: TYPE :: name ... END TYPE"""
+    name: str = ""
+    members: list = field(default_factory=list)  # list of TypeMember
+    is_sequence: bool = False
+
+    def __post_init__(self):
+        self.node_type = NodeType.TYPE_DECLARATION

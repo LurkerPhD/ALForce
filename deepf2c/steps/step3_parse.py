@@ -14,7 +14,7 @@ from deepf2c.ast_nodes import (
     Declaration, Assignment, Call, IfBlock, DoLoop,
     Goto, Return, Stop, IoStatement, Format,
     Literal, Identifier, ArrayRef, FunctionCall,
-    BinaryOp, UnaryOp,
+    BinaryOp, UnaryOp, MemberAccess, TypeDeclaration, TypeMember,
 )
 
 
@@ -45,6 +45,8 @@ def ast_to_dict(node) -> dict:
             if isinstance(value, (list, tuple)):
                 result[field_name] = [ast_to_dict(v) for v in value]
             elif hasattr(value, "__dataclass_fields__"):
+                result[field_name] = ast_to_dict(value)
+            elif isinstance(value, dict):
                 result[field_name] = ast_to_dict(value)
             else:
                 result[field_name] = value

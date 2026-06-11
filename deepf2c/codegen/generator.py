@@ -6,7 +6,7 @@ with proper ABI-compatible function signatures, type mappings, and
 COMMON block declarations.
 """
 
-from typing import List
+from typing import List, Set
 from deepf2c.ast_nodes import (
     ASTNode, NodeType, Program, Subroutine, Function,
     Declaration, Assignment, Call, IfBlock, DoLoop,
@@ -15,6 +15,28 @@ from deepf2c.ast_nodes import (
     FunctionCall, VariableInfo, Allocate, Deallocate, ArrayConstructor,
     FORTRAN_TO_C_TYPE, FORTRAN_INTRINSIC_TO_C
 )
+
+# C++ reserved keywords — any Fortran variable matching one of these
+# must be renamed to avoid compilation errors.
+CXX_KEYWORDS: Set[str] = {
+    "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor",
+    "bool", "break", "case", "catch", "char", "class", "compl", "const",
+    "constexpr", "const_cast", "continue", "decltype", "default", "delete",
+    "do", "double", "dynamic_cast", "else", "enum", "explicit", "export",
+    "extern", "false", "float", "for", "friend", "goto", "if", "inline",
+    "int", "long", "mutable", "namespace", "new", "noexcept", "not",
+    "not_eq", "nullptr", "operator", "or", "or_eq", "override", "private",
+    "protected", "public", "register", "reinterpret_cast", "return",
+    "short", "signed", "sizeof", "static", "static_assert", "static_cast",
+    "struct", "switch", "template", "this", "throw", "true", "try",
+    "typedef", "typeid", "typename", "union", "unsigned", "using",
+    "virtual", "void", "volatile", "while", "xor", "xor_eq",
+}
+
+
+def _safe_ident(name: str) -> str:
+    """Append an underscore if *name* is a C++ reserved keyword."""
+    return name + "_" if name in CXX_KEYWORDS else name
 
 
 class CppGenerator:
@@ -39,6 +61,7 @@ class CppGenerator:
         self._declared_dims: dict[str, list] = {}  # name -> dimensions for declared variables
         self._format_labels: dict[int, str] = {}
         self._emitted_vars: set = set()  # track variable names already emitted to avoid duplicates
+        self._char_star_params: dict[str, set] = {}  # sub_name → set of param indices that are CHARACTER*(*)
 
     def _c_type(self, fort_type: str) -> str:
         """Map Fortran type to C++ type, respecting int_width/real_width flags."""
@@ -1420,6 +1443,9 @@ class CppGenerator:
                         if cl <= 0:
                             # CHARACTER*(*) assumed-length → use std::string
                             ptype = "std::string"
+                            # Record parameter index for caller-side std::string wrapping
+                            star_set = self._char_star_params.setdefault(name.lower(), set())
+                            star_set.add(p_idx - 1)  # 0-based index
                         else:
                             ptype = f"f2c::fstring<{cl}>"
                     else:
@@ -2080,10 +2106,10 @@ class CppGenerator:
                 and not target.get("indices")):
                 raw = str(value.get("value", ""))
                 if raw.startswith("'") and raw.endswith("'") and len(raw) == 3:
-                    self._emit(f"{ctype} {tgt_key} = '{raw[1]}';")
+                    self._emit(f"{ctype} {_safe_ident(tgt_key)} = '{raw[1]}';")
                     self._emitted_vars.add(tgt_key)
                     return
-            self._emit(f"{ctype} {tgt_key} = {val_str};")
+            self._emit(f"{ctype} {_safe_ident(tgt_key)} = {val_str};")
             self._emitted_vars.add(tgt_key)
             return
 
@@ -2164,10 +2190,20 @@ class CppGenerator:
         args = stmt.get("args", [])
         arg_strs = []
         pre_lines = []  # temp var declarations needed before the call
-        for a in args:
+        # Check which callee params are CHARACTER*(*) to apply std::string wrapping
+        char_star_param_indices = self._char_star_params.get(name.lower(), set())
+        for a_idx, a in enumerate(args):
             if isinstance(a, dict) and a.get("__type__") == "Identifier":
                 arg_name = a["name"].lower()
-                arg_strs.append(f"&{arg_name}")
+                # If callee expects CHARACTER*(*) at this position (by index),
+                # wrap the fstring<N> in a std::string temporary for ABI compat
+                if a_idx in char_star_param_indices:
+                    self._tmp_counter += 1
+                    tmp_name = f"_f2c_cs_{self._tmp_counter}"
+                    pre_lines.append(f"std::string {tmp_name}({_safe_ident(arg_name)}.data(), {_safe_ident(arg_name)}.capacity());")
+                    arg_strs.append(f"&{tmp_name}")
+                else:
+                    arg_strs.append(f"&{_safe_ident(arg_name)}")
             elif isinstance(a, dict) and a.get("__type__") == "ArrayRef":
                 # Array reference argument: pass address of element directly
                 # instead of extracting value into a temp scalar
@@ -3203,7 +3239,7 @@ class CppGenerator:
                     inner = init_str[4:-1]
                     slen = len(inner)
                     actual_len = max(effective_char_len, slen)
-                    self._emit(f"static f2c::fstring<{actual_len}> {vname}{init_str};")
+                    self._emit(f"static f2c::fstring<{actual_len}> {_safe_ident(vname)}{init_str};")
                 elif dims:
                     dim_strs = []
                     for d in dims:
@@ -3223,12 +3259,12 @@ class CppGenerator:
                             brackets = f"[{total}]"
                         else:
                             brackets = "".join(f"[{s}]" for s in dim_strs)
-                        self._emit(f"f2c::fstring<{effective_char_len}> {vname}{brackets} = {{}};")
+                        self._emit(f"f2c::fstring<{effective_char_len}> {_safe_ident(vname)}{brackets} = {{}};")
                     else:
-                        self._emit(f"f2c::fstring<{effective_char_len}> {vname}[1] = {{}};")
+                        self._emit(f"f2c::fstring<{effective_char_len}> {_safe_ident(vname)}[1] = {{}};")
                     self._declared_dims[vname.lower()] = dims
                 else:
-                    self._emit(f"f2c::fstring<{effective_char_len}> {vname}{init_str};")
+                    self._emit(f"f2c::fstring<{effective_char_len}> {_safe_ident(vname)}{init_str};")
             elif dims:
                 # Check if this is an ALLOCATABLE or deferred-shape array
                 attrs = stmt.get("attributes", [])
@@ -3244,7 +3280,7 @@ class CppGenerator:
                 
                 if is_allocatable or is_deferred:
                     # Use std::vector for allocatable arrays
-                    self._emit(f"std::vector<{type_str}> {vname};")
+                    self._emit(f"std::vector<{type_str}> {_safe_ident(vname)};")
                     self._declared_dims[vname.lower()] = dims
                 else:
                     dim_strs = []
@@ -3275,12 +3311,12 @@ class CppGenerator:
                         # Array init needs braces: arr[2] = {1, 2};
                         if init_str.startswith(" = ") and not init_str.startswith(" = {"):
                             init_str = " = {" + init_str[3:] + "}"
-                        self._emit(f"{type_str} {vname}{brackets}{init_str};")
+                        self._emit(f"{type_str} {_safe_ident(vname)}{brackets}{init_str};")
                     else:
-                        self._emit(f"{type_str} {vname}[1]{init_str};")
+                        self._emit(f"{type_str} {_safe_ident(vname)}[1]{init_str};")
                     self._declared_dims[vname.lower()] = dims
             else:
-                self._emit(f"{type_str} {vname}{init_str};")
+                self._emit(f"{type_str} {_safe_ident(vname)}{init_str};")
 
     def _emit_function_call(self, stmt: dict):
         name = stmt.get("name", "")
@@ -3339,7 +3375,7 @@ class CppGenerator:
         ntype = node.get("__type__", "")
         if ntype == "Identifier":
             name = node.get("name", "?").lower()
-            return name
+            return _safe_ident(name)
         elif ntype == "Literal":
             val = node.get("value", 0)
             lit_type = node.get("lit_type", "INTEGER")
@@ -3373,6 +3409,7 @@ class CppGenerator:
                 return str(val)
         elif ntype == "ArrayRef":
             name = node.get("name", "").lower()
+            name = _safe_ident(name)
             indices = node.get("indices", [])
             rank = len(self._get_var_dim(name))
             if name.lower() in getattr(self, "_char_vars", set()) and rank and len(indices) <= rank:

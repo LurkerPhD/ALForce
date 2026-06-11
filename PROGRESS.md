@@ -1492,7 +1492,7 @@
 - [ ] `test/arg_mismatch_fewer.f` (⊘ DIFF)
 - [ ] `test/arg_mismatch_kind.f` (⊘ DIFF)
 - [x] `test/arg_mismatch_scalar_array.f`
-- [ ] `test/arg_mismatch_string.f`
+- [x] `test/arg_mismatch_string.f`
 - [ ] `test/arg_mismatch_type.f`
 
 #### 缺少参数
@@ -1976,8 +1976,8 @@
 
 | 状态 | 数量 | 说明 |
 |------|------|------|
-| `[x]` PASS | 1 | 编译通过且输出一致 |
-| `[ ]` Pending | 643 | 尚未通过 |
+| `[x]` PASS | 2 | 编译通过且输出一致 |
+| `[ ]` Pending | 642 | 尚未通过 |
 | ⊘ gfortran | 82 | gfortran不支持（ifort专有语法） |
 | ⊘ DIFF | 17 | 输出差异（交互式I/O等） |
 | **Total** | **644** | |

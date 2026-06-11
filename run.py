@@ -211,7 +211,9 @@ def _build_targets(targets: list[str], jobs: int,
 
 def run_exe(path: Path, timeout: int = 10) -> tuple[bool, str]:
     try:
-        p = subprocess.run([str(path)], cwd = BUILD_DIR.as_posix(), capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run([str(path)], cwd = BUILD_DIR.as_posix(),
+                          capture_output=True, text=True, timeout=timeout,
+                          stdin=subprocess.DEVNULL)
         return True, p.stdout
     except subprocess.TimeoutExpired:
         return False, "TIMEOUT"

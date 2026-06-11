@@ -2016,6 +2016,14 @@ class CppGenerator:
                 fmt_cpp = self._fmt_str(fmt)
                 self._emit(f'f2c::read({unit}, "{fmt_cpp}"){iostat_suffix}{items_part};')
 
+        # ERR=/END= error checks (skip for internal file reads)
+        err_label = stmt.get("err_label", 0)
+        end_label = stmt.get("end_label", 0)
+        if err_label and stmt.get("unit") and not stmt.get("internal_file"):
+            self._emit(f"if (ferror(f2c::units().get_fp({io_value(stmt['unit'])}))) goto label_{err_label};")
+        if end_label and stmt.get("unit") and not stmt.get("internal_file"):
+            self._emit(f"if (feof(f2c::units().get_fp({io_value(stmt['unit'])}))) goto label_{end_label};")
+
     def _read_expand_implied_do(self, item: dict) -> list:
         """Expand a READ ImpliedDo into a list of expression strings with
         literal index values substituted. This ensures read values go
@@ -2050,12 +2058,6 @@ class CppGenerator:
                     expr = re.sub(r'\b' + re.escape(var) + r'\b', str(idx), expr)
                     results.append(expr)
         return results
-        err_label = stmt.get("err_label", 0)
-        end_label = stmt.get("end_label", 0)
-        if err_label and stmt.get("unit") and not stmt.get("internal_file"):
-            self._emit(f"if (ferror(f2c::units().get_fp({io_value(stmt['unit'])}))) goto label_{err_label};")
-        if end_label and stmt.get("unit") and not stmt.get("internal_file"):
-            self._emit(f"if (feof(f2c::units().get_fp({io_value(stmt['unit'])}))) goto label_{end_label};")
 
     def _emit_implied_do(self, item: dict, unit: int, fmt: str = None):
         """Emit f2c::ido() for implied-DO instead of expanding into for loops."""

@@ -132,7 +132,7 @@
 #### READ END/ERR/IOSTAT
 
 - [x] `test/read_end.f`
-- [ ] ⚠ DIFF      `test/read_end_empty.f`
+- [x] PASS      `test/read_end_empty.f`
 - [x] `test/read_end_err.f`
 - [ ] ❌ BUILD FAIL      `test/read_end_err_star_double.f`
 - [ ] ⚠ DIFF      `test/read_err.f`

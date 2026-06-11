@@ -372,12 +372,21 @@ struct read_builder {
 
     ~read_builder() {
         if (fp) {
+            if (fmt) {
+                // For empty-format READ (just advance record), consume until newline
+                std::string sf = fortran_format_to_scanf(fmt);
+                if (sf.empty()) {
+                    int c;
+                    do { c = fgetc(fp); } while (c != '\n' && c != EOF);
+                } else {
+                    int c = fgetc(fp); if (c != '\n' && c != EOF) ungetc(c, fp);
+                }
+            }
             if (iostat_ptr) {
                 if (feof(fp)) *iostat_ptr = -1;
                 else if (ferror(fp)) *iostat_ptr = 5007;
                 else *iostat_ptr = 0;
             }
-            if (fmt) { int c = fgetc(fp); if (c != '\n' && c != EOF) ungetc(c, fp); }
             if (owns_fp) fclose(fp);
         } else {
             if (iostat_ptr) *iostat_ptr = 5007;

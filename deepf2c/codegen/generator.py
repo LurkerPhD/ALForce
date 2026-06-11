@@ -116,6 +116,9 @@ class CppGenerator:
 
     def _c_type(self, fort_type: str) -> str:
         """Map Fortran type to C++ type, respecting int_width/real_width flags."""
+        # With --real8, bare COMPLEX (no kind) is promoted to COMPLEX*16 by gfortran
+        if self.real_width == 8 and fort_type == "COMPLEX":
+            return FORTRAN_TO_C_TYPE.get("COMPLEX*16", "f2c_dcomplex")
         return FORTRAN_TO_C_TYPE.get(fort_type, "f2c_real")
 
     def _get_var_dim(self, name: str) -> list:
@@ -4143,7 +4146,7 @@ class CppGenerator:
                     if isinstance(first_val, tuple) and first_val[0] == "HOLLERITH":
                         init_str = " = " + self._hollerith_to_int_str(first_val[1])
                     else:
-                        init_str = " = " + ", ".join(str(v) for v in init_vals[:1])
+                        init_str = " = " + self._data_value_to_cpp(first_val, c_type)
             elif var_type == "COMMON":
                 is_static = True
                 init_str = " = {0}"
@@ -4449,6 +4452,11 @@ class CppGenerator:
                 return str(val) + "f"
             elif lit_type == "DOUBLE":
                 return str(val)
+            elif lit_type == "COMPLEX":
+                # Complex literal: value is (re, im) tuple/list (may be list after JSON round-trip)
+                if isinstance(val, (tuple, list)) and len(val) == 2:
+                    return "f2c_complex{" + str(val[0]) + ", " + str(val[1]) + "}"
+                return str(val)
             else:
                 return str(val)
         elif ntype == "ArrayRef":
@@ -4744,7 +4752,7 @@ class CppGenerator:
 
     @staticmethod
     def _data_value_to_cpp(raw, ctype: str) -> str:
-        """Convert a DATA raw value to C++ literal, handling HOLLERITH tuples."""
+        """Convert a DATA raw value to C++ literal, handling HOLLERITH tuples and complex literals."""
         if isinstance(raw, tuple) and len(raw) == 2 and raw[0] == "HOLLERITH":
             h_str = raw[1]
             chars = Generator._hollerith_to_chars(h_str)
@@ -4754,6 +4762,9 @@ class CppGenerator:
             else:
                 # String type: emit as C string literal
                 return '"' + chars + '"'
+        # Handle complex literal (re, im) tuple/list (may be list after JSON round-trip)
+        if isinstance(raw, (tuple, list)) and len(raw) == 2 and not isinstance(raw[0], str):
+            return ctype + "{" + str(raw[0]) + ", " + str(raw[1]) + "}"
         return str(raw)
 
     @staticmethod

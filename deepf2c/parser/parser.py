@@ -1260,6 +1260,26 @@ class FortranParser:
                             else:
                                 lit.value = -lit.value
                             ds.values.append(lit)
+                    elif self.match(TokenKind.DELIMITER, "("):
+                        # Complex literal: (real, imag) in DATA statement
+                        self.advance()  # consume (
+                        if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
+                                                 TokenKind.DOUBLE_LIT):
+                            re_lit = self.parse_literal()
+                            if self.match(TokenKind.DELIMITER, ","):
+                                self.advance()  # consume ,
+                                if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
+                                                         TokenKind.DOUBLE_LIT):
+                                    im_lit = self.parse_literal()
+                                    if self.match(TokenKind.DELIMITER, ")"):
+                                        self.advance()  # consume )
+                                        ds.values.append(Literal(
+                                            value=(re_lit.value, im_lit.value),
+                                            lit_type="COMPLEX"
+                                        ))
+                                        continue
+                        # If we get here it wasn't a complex literal
+                        self.advance()  # skip unrecognized (
                     else:
                         self.advance()  # skip unrecognized
                 continue

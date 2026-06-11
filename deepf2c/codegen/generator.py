@@ -1255,6 +1255,9 @@ class CppGenerator:
                             # Check if this variable has a DATA initializer
                             data_vals = data_map.get(vlow, [])
                             if data_vals:
+                                # If implicit type is REAL but DATA value is integer, prefer INTEGER
+                                if isinstance(data_vals[0], int) and ctype == self._c_type("REAL"):
+                                    ctype = self._c_type("INTEGER")
                                 self._emit(f"static f2c::data_var<{ctype}> {vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
                             else:
                                 self._emit(f"{ctype} {vlow} = {{0}};")
@@ -1518,6 +1521,9 @@ class CppGenerator:
                         vlow = vname.lower()
                         data_vals = data_map.get(vlow, [])
                         if data_vals:
+                            # If implicit type is REAL but DATA value is integer, prefer INTEGER
+                            if isinstance(data_vals[0], int) and ctype == self._c_type("REAL"):
+                                ctype = self._c_type("INTEGER")
                             self._emit(f"static f2c::data_var<{ctype}> {vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
                         else:
                             self._emit(f"{ctype} {vlow} = {{0}};")
@@ -1535,6 +1541,9 @@ class CppGenerator:
                 ctype = self._get_implicit_type(sub, vname)
                 data_vals = data_map.get(vlow, [])
                 if data_vals:
+                    # If implicit type is REAL but DATA value is integer, prefer INTEGER
+                    if isinstance(data_vals[0], int) and ctype == self._c_type("REAL"):
+                        ctype = self._c_type("INTEGER")
                     self._emit(f"static f2c::data_var<{ctype}> {vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
                 else:
                     self._emit(f"{ctype} {vlow} = {{0}};")
@@ -2993,6 +3002,10 @@ class CppGenerator:
             if var_type == "COMMON":
                 first = vname[0].lower() if vname else ''
                 c_type = self._c_type("INTEGER") if first in 'ijklmn' else self._c_type("REAL")
+            elif var_type == "SAVE":
+                # SAVE with no explicit type: use Fortran implicit rules
+                first = vname[0].lower() if vname else ''
+                c_type = self._c_type("INTEGER") if first in 'ijklmn' else self._c_type("REAL")
             elif not var_type:
                 # DIMENSION-only (no explicit type): use Fortran implicit rules
                 first = vname[0].lower() if vname else ''
@@ -3039,6 +3052,9 @@ class CppGenerator:
                     is_static = True
                     data_wrapper = "f2c::data_var"
                     first_val = init_vals[0]
+                    # If implicit type is REAL but DATA value is integer, prefer INTEGER
+                    if isinstance(first_val, int) and c_type == self._c_type("REAL"):
+                        c_type = self._c_type("INTEGER")
                     if isinstance(first_val, tuple) and first_val[0] == "HOLLERITH":
                         init_str = " = " + self._hollerith_to_int_str(first_val[1])
                     else:

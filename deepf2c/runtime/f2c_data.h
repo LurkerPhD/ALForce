@@ -22,6 +22,7 @@ namespace f2c {
 
 template<typename T>
 struct data_var {
+    using value_type = T;
     T val;
 
     // Construction from value
@@ -70,5 +71,10 @@ struct data_arr {
     operator T*() { return val; }
     operator const T*() const { return val; }
 };
+
+// ── Trait to detect data_var<T> at compile time ──────────────────
+
+template<typename T> struct is_data_var : std::false_type {};
+template<typename T> struct is_data_var<data_var<T>> : std::true_type {};
 
 } // namespace f2c

@@ -16,7 +16,7 @@
 [x] alter_return_in_entry (入口+交替返回)
 [x] alternate_return_3labels
 [x] alternate_return_mixed
-[ ] alternate_return_save (输出不一致)
+[ ] alternate_return_save (输出不一致: C++已修复为整数类型, Fortran源文件因隐式类型不匹配运行时报错)
 [x] and
 [ ] arg_mismatch_external (convert黑名单)
 [ ] arg_mismatch_extra (C++编译失败)

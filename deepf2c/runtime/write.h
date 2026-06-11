@@ -14,6 +14,7 @@
 #include <functional>
 #include <algorithm>
 #include <unistd.h>
+#include "f2c_data.h"
 
 namespace f2c {
 
@@ -737,6 +738,10 @@ struct write_builder {
                 else
                     fprintf(fp, fmt_spec.c_str(), val);
             }
+            // f2c::data_var<T>: unwrap and re-dispatch with underlying type
+            else if constexpr (is_data_var<std::decay_t<T>>::value) {
+                write_one_fmt(static_cast<const typename std::decay_t<T>::value_type&>(val));
+            }
             // Type-aware fprintf with Fortran-style overflow check
             else if constexpr (std::is_same_v<std::decay_t<T>, f2c_integer>) {
                 // Check for %s format (Hollerith byte output with A format)
@@ -800,7 +805,10 @@ struct write_builder {
             if (!spec_prefixes[0].empty())
                 fprintf(fp, "%s", spec_prefixes[0].c_str());
             // Type-aware fprintf for recycled spec
-            if constexpr (std::is_same_v<std::decay_t<T>, f2c_integer>) {
+            if constexpr (is_data_var<std::decay_t<T>>::value) {
+                write_one_fmt(static_cast<const typename std::decay_t<T>::value_type&>(val));
+            }
+            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_integer>) {
                 bool _is_char_fmt2 = specs[0].size() >= 2 && 
                     specs[0].front() == '%' && specs[0].back() == 's';
                 if (_is_char_fmt2) {

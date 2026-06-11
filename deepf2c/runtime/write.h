@@ -158,8 +158,20 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                     p++;
                 }
                 if (repeat == 0) repeat = 1;
+                // Handle scale factor: nP (e.g. 1pe21.13 → e21.13)
+                if (*p && toupper((unsigned char)*p) == 'P') {
+                    p++; // skip P (scale factor, ignored for output)
+                    // Now re-parse the next specifier
+                    num_start = p;
+                    repeat = 0;
+                    while (*p >= '0' && *p <= '9') {
+                        repeat = repeat * 10 + (*p - '0');
+                        p++;
+                    }
+                    if (repeat == 0) repeat = 1;
+                }
                 // If digits were followed by non-format char, backtrack
-                if (p > num_start && *p && !strchr("IFEDALGXifedalgx(", *p)) {
+                if (p > num_start && *p && !strchr("IFEEDALGXifedalgx(", *p)) {
                     p = num_start;
                     repeat = 1;
                     // fall through to default
@@ -186,10 +198,17 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                     }
                     case 'E': case 'e': {
                         int w = 0, d = 0;
-                        p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                        p++; 
+                        // Handle two-letter codes: ES, EN, es, en
+                        // (scientific notation, S=engineering, N=standard)
+                        // Skip the 'S'/'N' suffix (both map to same printf format)
+                        if (*p && toupper((unsigned char)*p) == 'S') p++;
+                        else if (*p && toupper((unsigned char)*p) == 'N') p++;
+                        while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                         if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
                         if (w == 0) w = 12; if (d == 0) d = 6;
-                        for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "." + std::to_string(d) + "e";
+                        // Use %E (uppercase) for Fortran compatibility
+                        for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "." + std::to_string(d) + "E";
                         break;
                     }
                     case 'D': case 'd': {
@@ -197,7 +216,7 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                         p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                         if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
                         if (w == 0) w = 23; if (d == 0) d = 10;
-                        for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "." + std::to_string(d) + "e";
+                        for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "." + std::to_string(d) + "E";
                         break;
                     }
                     case 'A': case 'a': {

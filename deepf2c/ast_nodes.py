@@ -62,6 +62,7 @@ class NodeType(Enum):
     STRING_CONCAT = auto()
     MEMBER_ACCESS = auto()
     TYPE_DECLARATION = auto()
+    INTERFACE = auto()
 
 
 # ── AST Node base ──────────────────────────────────────────────────
@@ -679,3 +680,13 @@ class TypeDeclaration(ASTNode):
 
     def __post_init__(self):
         self.node_type = NodeType.TYPE_DECLARATION
+
+
+@dataclass
+class InterfaceBlock(ASTNode):
+    """Fortran INTERFACE block: INTERFACE [name] ... END INTERFACE"""
+    name: str = ""
+    procedures: list = field(default_factory=list)  # list of specific procedure names
+
+    def __post_init__(self):
+        self.node_type = NodeType.INTERFACE

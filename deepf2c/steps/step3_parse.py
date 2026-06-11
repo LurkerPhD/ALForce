@@ -10,7 +10,7 @@ from deepf2c.pipeline_utils import read_json, write_json, setup_logging
 from deepf2c.lexer.lexer import FortranLexer, tokenize
 from deepf2c.parser.parser import FortranParser, ParseError
 from deepf2c.ast_nodes import (
-    Program, Subroutine, Function, BlockData, Module,
+    Program, Subroutine, Function, BlockData, Module, InterfaceBlock,
     Declaration, Assignment, Call, IfBlock, DoLoop,
     Goto, Return, Stop, IoStatement, Format,
     Literal, Identifier, ArrayRef, FunctionCall,

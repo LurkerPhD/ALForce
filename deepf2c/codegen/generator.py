@@ -487,8 +487,16 @@ class CppGenerator:
             # which names refer to module-level variables (not local implicits).
             self._module_var_names = set()
             self._module_var_types = {}  # name.lower() -> (c_type, is_parameter)
+            self._interface_map = {}  # generic_name.upper() -> [specific_procedure_names]
             for unit in units:
                 if unit.get("__type__") == "Module":
+                    # Extract interface blocks
+                    for stmt in unit.get("body", []):
+                        if isinstance(stmt, dict) and stmt.get("__type__") == "InterfaceBlock":
+                            gen_name = stmt.get("name", "")
+                            procs = stmt.get("procedures", [])
+                            if gen_name:
+                                self._interface_map[gen_name.upper()] = procs
                     for stmt in unit.get("body", []):
                         if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                             vt = stmt.get("var_type", "")
@@ -2754,7 +2762,9 @@ class CppGenerator:
                        if isinstance(s, dict) and s.get("__type__") == "Format" and s.get("label", 0)}
         # Collect SAVE'd variable names, declared names, and build DATA map
         save_names = set()
-        declared = set()
+        # Module-level variables are already declared at file scope — don't redeclare locally
+        _sub_module_vars = getattr(self, '_module_var_names', set())
+        declared = set(v.lower() for v in _sub_module_vars)
         data_map = {}  # varname -> [values from DATA statements]
         # Detect bare SAVE (SAVE without variable list): all local vars are saved.
         # The parser emits SAVE as ASTNode (same as EXTERNAL), so we detect it
@@ -2947,7 +2957,7 @@ class CppGenerator:
                 if not has_complex and stmt.get("values"):
                     continue
             for vname in sorted(implicit):
-                if vname.lower() in param_names or vname.lower() in self._do_vars or vname.lower() in equiv_names:
+                if vname.lower() in param_names or vname.lower() in self._do_vars or vname.lower() in equiv_names or vname.lower() in _sub_module_vars:
                     continue
                 if vname in first_use_locs:
                     needs_init, idx = first_use_locs[vname]
@@ -2969,7 +2979,7 @@ class CppGenerator:
             stmt_index += 1
 
         for vname in sorted(implicit):
-            if vname.lower() in param_names or vname.lower() in self._do_vars or vname.lower() in equiv_names:
+            if vname.lower() in param_names or vname.lower() in self._do_vars or vname.lower() in equiv_names or vname.lower() in _sub_module_vars:
                 continue
             vlow = vname.lower()
             if vlow in self._emitted_vars:
@@ -3364,10 +3374,12 @@ class CppGenerator:
 
         # Collect implicit (undeclared) variable names from main body
         implicit = set()
+        _func_module_vars = getattr(self, '_module_var_names', set())
+        _func_skip_set = param_names | set(v.lower() for v in _func_module_vars)
         for stmt in main_body:
             if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
-                self._collect_stmt_names(stmt, implicit, param_names)
-        first_use_locs = self._collect_first_uses(main_body, param_names)
+                self._collect_stmt_names(stmt, implicit, _func_skip_set)
+        first_use_locs = self._collect_first_uses(main_body, _func_skip_set)
 
         # Emit body with inline implicit declarations
         stmt_index = 0
@@ -3900,6 +3912,68 @@ class CppGenerator:
                     pointee_type = self._local_var_types.get(pointee_name, "f2c_integer")
                     self._emit(f"{_safe_ident(pointee_name)} = ({pointee_type}*){_safe_ident(tgt_key)};")
 
+    def _resolve_generic_call(self, stmt: dict, specific_procs: list) -> bool:
+        """Resolve a generic interface call to a specific procedure based on arg types.
+        Returns True if resolved and call was emitted, False otherwise."""
+        args = stmt.get("args", [])
+        if not args or not specific_procs:
+            return False
+
+        # Determine argument types by looking up local variable types
+        arg_types = []
+        for a in args:
+            if isinstance(a, dict) and a.get("__type__") == "Identifier":
+                aname = a.get("name", "").lower()
+                atype = self._local_var_types.get(aname, "")
+                arg_types.append(atype)
+            else:
+                arg_types.append("")
+
+        # Match against each specific procedure's parameter types
+        for proc_name in specific_procs:
+            proc_lower = proc_name.lower()
+            # Get the parameter types for this procedure
+            proc_params = self._subroutine_params.get(proc_lower, [])
+            if len(proc_params) != len(args):
+                continue
+            match = True
+            for i, p in enumerate(proc_params):
+                pname = p.get("name", "").lower()
+                # Get the declared type of this parameter
+                ptype_map = self._subroutine_decl_types.get(proc_lower, {})
+                ptype = ptype_map.get(i, "")
+                # If we can't determine the parameter type, skip this candidate
+                if not ptype:
+                    match = False
+                    break
+                # Check if arg type matches param type
+                if i < len(arg_types) and arg_types[i]:
+                    if arg_types[i] != ptype:
+                        match = False
+                        break
+            if match:
+                # Emit call to the resolved specific procedure
+                sym = self._mangle_name(proc_name)
+                arg_strs = []
+                for a in args:
+                    arg_strs.append(f"&{self._expr_str(a)}")
+                self._emit(f"{sym}({', '.join(arg_strs)});")
+                return True
+
+        # If no match by type, fall back: use the first procedure with matching param count
+        for proc_name in specific_procs:
+            proc_lower = proc_name.lower()
+            proc_params = self._subroutine_params.get(proc_lower, [])
+            if len(proc_params) == len(args):
+                sym = self._mangle_name(proc_name)
+                arg_strs = []
+                for a in args:
+                    arg_strs.append(f"&{self._expr_str(a)}")
+                self._emit(f"{sym}({', '.join(arg_strs)});")
+                return True
+
+        return False
+
     def _emit_call(self, stmt: dict):
         name = stmt.get("name", "")
         name_lower = name.lower()
@@ -3933,6 +4007,14 @@ class CppGenerator:
             return
         # Skip calls to undefined subroutines (but not external function params)
         if name_upper not in self._known_subroutines and name_lower not in self._known_subroutines:
+            # Check if this is a generic interface name — resolve to specific procedure
+            interface_map = getattr(self, '_interface_map', {})
+            if name_upper in interface_map:
+                specific_procs = interface_map[name_upper]
+                # Try to resolve based on argument types
+                resolved = self._resolve_generic_call(stmt, specific_procs)
+                if resolved:
+                    return  # _resolve_generic_call already emitted the call
             self._emit(f"// call to undefined subroutine: {name} — skipped")
             return
         sym_name = self._mangle_name(name)
@@ -4556,17 +4638,22 @@ class CppGenerator:
                             else:
                                 parts.append(f"{sym}({', '.join(arg_strs)})")
                         elif fn.upper() in self._known_subroutines:
-                            # User-defined subroutine ABI call
-                            sym = self._mangle_name(fn)
-                            args = i.get("args", [])
-                            arg_strs = []
-                            for a in args:
-                                arg_strs.append(f"&{self._expr_str(a)}")
-                            self._tmp_counter += 1
-                            tmp = f"_f2c_ret_{self._tmp_counter}"
-                            self._emit(f"f2c_real {tmp} = {{0}};")
-                            self._emit(f"{sym}(&{tmp}, {', '.join(arg_strs)});")
-                            parts.append(tmp)
+                            # Check if this is a function (has return value) vs subroutine
+                            if fn.lower() in getattr(self, '_func_ret_types', {}):
+                                # Function with return value — use expression call
+                                parts.append(self._expr_str(i))
+                            else:
+                                # User-defined subroutine ABI call
+                                sym = self._mangle_name(fn)
+                                args = i.get("args", [])
+                                arg_strs = []
+                                for a in args:
+                                    arg_strs.append(f"&{self._expr_str(a)}")
+                                self._tmp_counter += 1
+                                tmp = f"_f2c_ret_{self._tmp_counter}"
+                                self._emit(f"f2c_real {tmp} = {{0}};")
+                                self._emit(f"{sym}(&{tmp}, {', '.join(arg_strs)});")
+                                parts.append(tmp)
                         else:
                             parts.append(self._expr_str(i))
                     else:

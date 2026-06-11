@@ -617,9 +617,18 @@ class FortranParser:
             if self.peek().kind == TokenKind.EOF:
                 break
 
-            # Check for END MODULE
+            # Check for END MODULE (not END INTERFACE, END TYPE, etc.)
             if self.match(TokenKind.KEYWORD, "END"):
                 self.advance()
+                # If followed by INTERFACE, TYPE, IF, SELECT, DO, WHERE, FORALL, BLOCK,
+                # or other block-end keywords, this is NOT the module's END
+                if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() in \
+                   ("INTERFACE", "TYPE", "IF", "SELECT", "DO", "WHERE", "FORALL", "BLOCK"):
+                    # This is END INTERFACE, END TYPE, etc. — not the module end.
+                    # Skip the keyword and continue module body parsing.
+                    self.advance()
+                    self.skip_to_eol()
+                    continue
                 if self.peek().kind == TokenKind.KEYWORD:
                     self.advance()
                 if self.peek().kind == TokenKind.IDENTIFIER:
@@ -786,6 +795,47 @@ class FortranParser:
         tdecl.is_sequence = is_sequence
         return tdecl
 
+    def parse_interface(self) -> ASTNode:
+        """Parse INTERFACE [name] ... END INTERFACE block."""
+        self.advance()  # consume INTERFACE
+        name = ""
+        # Check for named interface (INTERFACE name)
+        if self.peek().kind == TokenKind.IDENTIFIER:
+            name = self.advance().value
+        self.skip_to_eol()
+
+        from deepf2c.ast_nodes import InterfaceBlock
+        iface = InterfaceBlock(name=name, source_file=self.source_file)
+
+        # Parse body until END INTERFACE
+        while self.peek().kind != TokenKind.EOF:
+            self.skip_eol()
+            if self.peek().kind == TokenKind.EOF:
+                break
+            # Check for END INTERFACE
+            if self.match(TokenKind.KEYWORD, "END"):
+                self.advance()
+                if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "INTERFACE":
+                    self.advance()
+                if self.peek().kind == TokenKind.IDENTIFIER:
+                    self.advance()
+                self.skip_to_eol()
+                break
+            # MODULE PROCEDURE name
+            if (self.match(TokenKind.KEYWORD, "MODULE") and
+                self.pos + 1 < len(self.tokens) and
+                self.tokens[self.pos + 1].kind == TokenKind.IDENTIFIER and
+                self.tokens[self.pos + 1].value.upper() == "PROCEDURE"):
+                self.advance()  # MODULE
+                self.advance()  # PROCEDURE
+                if self.peek().kind == TokenKind.IDENTIFIER:
+                    proc_name = self.advance().value
+                    iface.procedures.append(proc_name)
+                self.skip_to_eol()
+            else:
+                self.skip_to_eol()
+        return iface
+
     # ── Statements ─────────────────────────────────────────────
 
     def parse_statement(self) -> Optional[ASTNode]:
@@ -810,6 +860,11 @@ class FortranParser:
         # Assignments: handle both IDENTIFIER and KEYWORD-as-identifier (e.g., FMT, UNIT, STAT)
         if tok.kind == TokenKind.IDENTIFIER:
             return self.parse_assignment_or_call()
+
+        # Handle INTERFACE blocks
+        if value == "INTERFACE":
+            return self.parse_interface()
+
         if tok.kind == TokenKind.KEYWORD and value not in (
             "INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER",
             "DIMENSION", "COMMON", "PARAMETER", "IMPLICIT", "SAVE",

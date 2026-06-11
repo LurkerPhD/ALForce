@@ -359,6 +359,15 @@ struct read_builder {
     read_builder& iostat(f2c_integer& v) { iostat_ptr = &v; return *this; }
 
     // ── Comma operator: read each item ──
+    // ── Array read (Fortran DIMENSION) ──
+    template<typename T, size_t N>
+    read_builder& operator,(T (&arr)[N]) {
+        for (size_t i = 0; i < N; ++i) {
+            (*this), arr[i];
+        }
+        return *this;
+    }
+
     template<typename T>
     read_builder& operator,(T& val) {
         if (!fp) {

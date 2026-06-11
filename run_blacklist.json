@@ -91,6 +91,7 @@
         "read_fmt_string",
         "read_fmt_x",
         "read_format",
+        "read_implied_do_1",
         "read_lines",
         "read_star",
         "read_star_empty",

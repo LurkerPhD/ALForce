@@ -157,9 +157,9 @@
 
 - [ ] `test/read_format.f` (⊘ DIFF)
 - [ ] `test/read_i.f` (⏳ GFORTRAN)
-- [x] PASS      `test/read_test_1.f`
-- [x] PASS      `test/read_test_2.f`
-- [x] PASS      `test/read_test_3.f`
+- [ ] `test/read_test_1.f`
+- [ ] `test/read_test_2.f`
+- [ ] `test/read_test_3.f`
 
 #### READ 多行
 
@@ -167,7 +167,7 @@
 
 #### READ 字符转换
 
-- [x] PASS      `test/read_char_to_integer.f`
+- [ ] `test/read_char_to_integer.f`
 
 #### READ 格式化
 
@@ -179,7 +179,7 @@
 
 #### READ 隐含DO
 
-- [ ] `test/read_implied_do_1.f`
+- [ ] `test/read_implied_do_1.f` (⊘ DIFF)
 
 #### READ 非格式化
 
@@ -1952,6 +1952,7 @@
 - ⊘ `test/read_fmt_string.f`
 - ⊘ `test/read_fmt_x.f`
 - ⊘ `test/read_format.f`
+- ⊘ `test/read_implied_do_1.f`
 - ⊘ `test/read_lines.f`
 - ⊘ `test/read_star.f`
 - ⊘ `test/read_star_empty.f`

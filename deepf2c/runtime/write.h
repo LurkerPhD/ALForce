@@ -96,6 +96,44 @@ inline std::string fortran_list_real(double val) {
     }
 }
 
+// ── Fortran E/D format ──────────────────────────────────────────
+// Formats a value using Fortran E-format convention:
+// mantissa has 0 before decimal: 0.ddd×10^exp
+// exp_char: 'E' for E format, 'D' for D format
+// width: total field width, decimals: digits after decimal
+// scale_factor: P scale factor (kP: multiply mantissa by 10^k, reduce exponent by k)
+inline std::string fortran_e_format(double val, int width, int decimals, char exp_char, int scale_factor = 0) {
+    char buf[64];
+    double absv = std::fabs(val);
+    if (absv == 0.0) {
+        std::snprintf(buf, sizeof(buf), "0.%0*d%c+00", decimals, 0, exp_char);
+        std::string s(buf);
+        int pad = width - static_cast<int>(s.size());
+        if (pad > 0) s = std::string(pad, ' ') + s;
+        return s;
+    }
+    // Compute exponent for Fortran E format (mantissa in [0.1, 1.0))
+    double dec_exp = std::floor(std::log10(absv));
+    double mant = val / std::pow(10.0, dec_exp + 1.0);
+    int e_val = static_cast<int>(dec_exp) + 1;
+    // Apply P scale factor
+    if (scale_factor != 0) {
+        mant *= std::pow(10.0, scale_factor);
+        e_val -= scale_factor;
+        if (std::fabs(mant) >= 1.0) { mant /= 10.0; e_val += 1; }
+        if (std::fabs(mant) < 0.1 && std::fabs(mant) > 0) { mant *= 10.0; e_val -= 1; }
+    }
+    std::snprintf(buf, sizeof(buf), "%.*f", decimals, mant);
+    std::string mant_str(buf);
+    char exp_buf[16];
+    if (e_val < 0) std::snprintf(exp_buf, sizeof(exp_buf), "-%02d", -e_val);
+    else std::snprintf(exp_buf, sizeof(exp_buf), "+%02d", e_val);
+    std::string result = mant_str + exp_char + exp_buf;
+    if (static_cast<int>(result.size()) < width)
+        result = std::string(width - result.size(), ' ') + result;
+    return result;
+}
+
 // Convert a Fortran FORMAT string to a C printf-style format.
 // e.g. "(I5, F10.3)"  →  "%5d %10.3f"
 //      "(4('one',i2,:))" → "one%2done%2done%2done%2d"
@@ -200,15 +238,14 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                         int w = 0, d = 0;
                         p++; 
                         // Handle two-letter codes: ES, EN, es, en
-                        // (scientific notation, S=engineering, N=standard)
-                        // Skip the 'S'/'N' suffix (both map to same printf format)
                         if (*p && toupper((unsigned char)*p) == 'S') p++;
                         else if (*p && toupper((unsigned char)*p) == 'N') p++;
                         while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                         if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
                         if (w == 0) w = 12; if (d == 0) d = 6;
-                        // Use %E (uppercase) for Fortran compatibility
-                        for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "." + std::to_string(d) + "E";
+                        // Emit marker: \x01E<w>.<d> for custom Fortran E format
+                        // Use concatenation to avoid \x01E being parsed as single hex escape
+                        for (int r = 0; r < repeat; r++) result += "\x01" "E" + std::to_string(w) + "." + std::to_string(d);
                         break;
                     }
                     case 'D': case 'd': {
@@ -216,29 +253,64 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                         p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                         if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
                         if (w == 0) w = 23; if (d == 0) d = 10;
-                        for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "." + std::to_string(d) + "E";
+                        for (int r = 0; r < repeat; r++) result += "\x01" "D" + std::to_string(w) + "." + std::to_string(d);
                         break;
                     }
                     case 'A': case 'a': {
-                        p++; while (*p >= '0' && *p <= '9') p++;
-                        for (int r = 0; r < repeat; r++) result += "%s";
+                        int w = 0;
+                        p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                        if (w == 0) {
+                            for (int r = 0; r < repeat; r++) result += "%s";
+                        } else {
+                            for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "s";
+                        }
                         break;
                     }
                     case 'L': case 'l': {
-                        p++; while (*p >= '0' && *p <= '9') p++;
-                        for (int r = 0; r < repeat; r++) result += "%c";
+                        int w = 0;
+                        p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                        if (w == 0) w = 1;
+                        for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "c";
                         break;
                     }
                     case 'X': case 'x': {
-                        for (int r = 0; r < repeat; r++) result += " ";
+                        // X = spaces: nX outputs n spaces
+                        // The repeat already captured the count (since nX is special)
+                        if (repeat > 0) {
+                            for (int r = 0; r < repeat; r++) result += " ";
+                        } else {
+                            result += " ";
+                        }
                         p++;
+                        break;
+                    }
+                    case 'H': case 'h': {
+                        // Hollerith: nH followed by n literal characters
+                        int hcount = repeat;  // repeat has the count from nH
+                        p++; // skip H
+                        for (int r = 0; r < hcount && *p; r++) {
+                            result += *p;
+                            p++;
+                        }
+                        break;
+                    }
+                    case 'Z': case 'z': {
+                        int w = 0, d = 0;
+                        p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                        if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
+                        if (w == 0) w = 1;
+                        for (int r = 0; r < repeat; r++) {
+                            if (d > 0) result += "%0" + std::to_string(w) + "X";
+                            else result += "%" + std::to_string(w) + "X";
+                        }
                         break;
                     }
                     case 'G': case 'g': {
                         int w = 0, d = 0;
                         p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                         if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
-                        for (int r = 0; r < repeat; r++) result += "%g";
+                        if (w == 0) w = 12; if (d == 0) d = 6;
+                        for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "." + std::to_string(d) + "G";
                         break;
                     }
                     case '(': {
@@ -492,10 +564,11 @@ struct write_builder {
             pf_full = fortran_format_to_printf(fmt);
             while (!pf_full.empty() && (pf_full.back() == '\n' || pf_full.back() == '\r'))
                 pf_full.pop_back();
-            // Extract format specifiers
+            // Extract format specifiers (both printf %-specs and custom markers)
             std::string current_prefix;
             const char* s = pf_full.c_str();
-            while (*s && *s != '%') current_prefix += *s++;
+            // First collect any prefix before first % or \x01
+            while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01) current_prefix += *s++;
             while (*s && nspec < 32) {
                 if (*s == '%') {
                     const char* start = s++;
@@ -503,6 +576,16 @@ struct write_builder {
                     if (*s) s++;
                     spec_prefixes[nspec] = current_prefix;
                     specs[nspec] = std::string(start, s - start);
+                    current_prefix.clear();
+                    nspec++;
+            } else if (static_cast<unsigned char>(*s) == 0x01) {
+                    s++; // skip \x01 marker
+                    char spec_type = *s++; // E or D
+                    // Read until non-digit/dot
+                    const char* start = s;
+                    while (*s && (*s == '.' || (*s >= '0' && *s <= '9'))) s++;
+                    spec_prefixes[nspec] = current_prefix;
+                    specs[nspec] = std::string("\x01") + spec_type + std::string(start, s - start);
                     current_prefix.clear();
                     nspec++;
                 } else {
@@ -519,6 +602,20 @@ struct write_builder {
             else if (item_index > 0 && !spec_prefixes[item_index].empty())
                 fprintf(fp, "%s", spec_prefixes[item_index].c_str());
             auto fmt_spec = specs[item_index];
+            // Custom Fortran E/D format marker
+            if (fmt_spec.size() >= 2 && static_cast<unsigned char>(fmt_spec[0]) == 0x01 && (fmt_spec[1] == 'E' || fmt_spec[1] == 'D')) {
+                int w = 0, d = 0;
+                sscanf(fmt_spec.c_str() + 2, "%d.%d", &w, &d);
+                if (w == 0) w = 12; if (d == 0) d = 6;
+                if constexpr (std::is_floating_point_v<std::decay_t<T>> || std::is_same_v<std::decay_t<T>, f2c_real> || std::is_same_v<std::decay_t<T>, f2c_double>) {
+                    std::string s = fortran_e_format((double)val, w, d, fmt_spec[1]);
+                    fprintf(fp, "%s", s.c_str());
+                } else {
+                    fprintf(fp, "%s", fmt_spec.c_str() + 2);
+                }
+                item_index++;
+                return;
+            }
             // Logical format (%c): convert to 'T'/'F'
             if (fmt_spec.find("%c") != std::string::npos) {
                 if constexpr (std::is_same_v<T, f2c_logical>)

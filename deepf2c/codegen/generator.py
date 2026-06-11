@@ -71,6 +71,19 @@ class CppGenerator:
         """Return the declared dimensions for a variable name."""
         return self._declared_dims.get(name.lower(), [])
 
+    def _dim_lower_bound(self, dim_idx: int, name: str) -> int:
+        """Extract the Fortran lower bound for dimension dim_idx of variable name.
+        Returns 1 by default (standard Fortran 1-based indexing)."""
+        dims = self._get_var_dim(name)
+        if dim_idx < len(dims):
+            d = dims[dim_idx]
+            if isinstance(d, list) and len(d) >= 2:
+                try:
+                    return int(d[0])
+                except (ValueError, TypeError):
+                    pass
+        return 1  # default Fortran lower bound
+
     def _is_ptr_based_array(self, name: str) -> bool:
         """Check if a variable is a pointer-based array (parameter or * dim).
         Pointer-based arrays are passed as raw pointers, not stack arrays."""
@@ -864,9 +877,15 @@ class CppGenerator:
                     elem_cnt = 1
                     for d in dd:
                         if isinstance(d, list) and len(d) >= 2:
-                            lo = int(d[0]) if str(d[0]).isdigit() else 1
-                            hi = int(d[1]) if str(d[1]).isdigit() else 1
+                            lo = int(d[0]) if str(d[0]).lstrip('-').isdigit() else 1
+                            hi = int(d[1]) if str(d[1]).lstrip('-').isdigit() else 1
                             elem_cnt *= (hi - lo + 1)
+                        elif isinstance(d, list) and len(d) == 1:
+                            # Single-element list [n] means 1:n → size = n
+                            try:
+                                elem_cnt *= int(d[0])
+                            except (ValueError, TypeError):
+                                pass
                         else:
                             try: elem_cnt *= int(d)
                             except (ValueError, TypeError): pass
@@ -995,7 +1014,8 @@ class CppGenerator:
                     var_types[vn] = (vt_name, char_len, kind)
                     var_dims_resolved[vn] = resolved
                     if vn not in self._declared_dims and resolved:
-                        self._declared_dims[vn] = resolved
+                        # Store original dims (e.g. [[0, 2]]) to preserve lower bounds
+                        self._declared_dims[vn] = dd
                 offset += elem_sz * elem_cnt
             block_offsets[bname] = offset
         
@@ -3417,13 +3437,14 @@ class CppGenerator:
             rank = len(self._get_var_dim(name))
             if name.lower() in getattr(self, "_char_vars", set()) and rank and len(indices) <= rank:
                 idx_strs = []
-                for idx in indices:
+                for i, idx in enumerate(indices):
                     if idx is not None:
+                        lb = self._dim_lower_bound(i, name)
                         # Handle range [lo, hi] - use lower bound
                         if isinstance(idx, list) and len(idx) == 2:
-                            idx_strs.append(f"({self._expr_str(idx[0])} - 1)")
+                            idx_strs.append(f"({self._expr_str(idx[0])} - {lb})")
                         else:
-                            idx_strs.append(f"({self._expr_str(idx)} - 1)")
+                            idx_strs.append(f"({self._expr_str(idx)} - {lb})")
                 return f"{name}[{'][' .join(idx_strs)}]"
             if name.lower() in getattr(self, "_char_vars", set()):
                 # Flatten range indices: if an index is [lo, hi], extract lo
@@ -3442,17 +3463,18 @@ class CppGenerator:
                     return f"{name}.substr_from({start})" if not end else f"{name}.substr({start}, {end})"
                 if len(flat_indices) == 1:
                     return f"{name}({self._expr_str(flat_indices[0])})"
-            # Convert 1-based to 0-based
+            # Convert Fortran-based to 0-based using per-dimension lower bound
             idx_strs = []
-            for idx in indices:
+            dims = self._get_var_dim(name)
+            for i, idx in enumerate(indices):
                 if idx is not None:
+                    lb = self._dim_lower_bound(i, name)
                     # Handle range [lo, hi] - use lower bound
                     if isinstance(idx, list) and len(idx) == 2:
-                        idx_strs.append(f"({self._expr_str(idx[0])} - 1)")
+                        idx_strs.append(f"({self._expr_str(idx[0])} - {lb})")
                     else:
-                        idx_strs.append(f"({self._expr_str(idx)} - 1)")
+                        idx_strs.append(f"({self._expr_str(idx)} - {lb})")
             # Always flatten multi-D arrays to column-major for Fortran ABI compat
-            dims = self._get_var_dim(name)
             if dims and len(idx_strs) > 1:
                 # Pointer-based or non-numeric dim array: flatten to linear index (column-major)
                 # Fortran column-major: a(i,j) → offset = (i-1) + (j-1)*dim1
@@ -3524,7 +3546,8 @@ class CppGenerator:
                     flat_parts = []
                     stride = 1
                     for i, a in enumerate(arg_strs):
-                        idx = f"({a} - 1)"
+                        lb = self._dim_lower_bound(i, name)
+                        idx = f"({a} - {lb})"
                         if stride == 1:
                             flat_parts.append(idx)
                         else:
@@ -3545,7 +3568,7 @@ class CppGenerator:
                             stride *= 1
                     return f"{name}[{' + '.join(flat_parts)}]"
                 # 1-D array or scalar or stack array
-                idx_strs = [f"({a} - 1)" for a in arg_strs]
+                idx_strs = [f"({a} - {self._dim_lower_bound(i, name)})" for i, a in enumerate(arg_strs)]
                 return f"{name}[{'][' .join(idx_strs)}]"
             # Handle multi-arg min/max: wrap in {} for initializer_list
             if c_func in ("std::min", "std::max") and len(arg_strs) > 2:

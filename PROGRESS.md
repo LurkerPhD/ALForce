@@ -1098,7 +1098,7 @@
 
 #### 数组+COMMON
 
-- [ ] `test/array_in_common_startwith_0.f`
+- [x] `test/array_in_common_startwith_0.f`
 
 #### 数组+内建
 
@@ -1976,8 +1976,8 @@
 
 | 状态 | 数量 | 说明 |
 |------|------|------|
-| `[x]` PASS | 4 | 编译通过且输出一致 |
-| `[ ]` Pending | 640 | 尚未通过 |
+| `[x]` PASS | 5 | 编译通过且输出一致 |
+| `[ ]` Pending | 639 | 尚未通过 |
 | ⊘ gfortran | 82 | gfortran不支持（ifort专有语法） |
 | ⊘ DIFF | 17 | 输出差异（交互式I/O等） |
 | **Total** | **644** | |

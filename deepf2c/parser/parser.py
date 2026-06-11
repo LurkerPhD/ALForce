@@ -636,15 +636,33 @@ class FortranParser:
         elif value == "INTRINSIC":
             return self.parse_intrinsic()
         elif value == "DATA":
-            # Peek past the keyword: if followed by '(', it's an array reference
-            # data(i,j) = ..., not a DATA statement
-            # Save position, advance, check, restore if not DATA statement
+            # Look ahead to distinguish:
+            #   DATA (vars, i=1,N) /vals/  → implied-DO (DATA statement)
+            #   data(i,j) = expr           → array assignment
             saved = self.pos
             self.advance()  # consume DATA
-            is_array_ref = (self.peek().kind == TokenKind.DELIMITER and self.peek().value == "(")
-            self.pos = saved  # restore position
-            if is_array_ref:
-                return self.parse_assignment_or_call()
+            if self.peek().kind == TokenKind.DELIMITER and self.peek().value == "(":
+                # Scan forward to find matching ')' and check what follows
+                depth = 1
+                look_pos = self.pos + 1
+                while depth > 0 and look_pos < len(self.tokens):
+                    t = self.tokens[look_pos]
+                    if t.kind == TokenKind.DELIMITER:
+                        if t.value == "(":
+                            depth += 1
+                        elif t.value == ")":
+                            depth -= 1
+                    look_pos += 1
+                if depth == 0 and look_pos < len(self.tokens):
+                    after = self.tokens[look_pos]
+                    # )/ → DATA implied-DO; )= → array assignment data(i,j)=...
+                    if after.kind in (TokenKind.DELIMITER, TokenKind.OPERATOR) and after.value == "/":
+                        self.pos = saved
+                        return self.parse_data()
+                    if after.kind == TokenKind.OPERATOR and after.value == "=":
+                        self.pos = saved
+                        return self.parse_assignment_or_call()
+            self.pos = saved
             return self.parse_data()
         elif value == "EQUIVALENCE":
             return self.parse_equivalence()
@@ -1221,12 +1239,51 @@ class FortranParser:
         # nlist is a list of variable names (or implied-DO)
         # clist is a list of values enclosed in //
         while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
-            # Parse variable list
+            # Parse variable list: handles identifiers, array subscripts, and implied-DO
             targets = []
-            while self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                targets.append(Identifier(name=self.advance().value))
+            while True:
+                if self.match(TokenKind.DELIMITER, "("):
+                    # Try implied-DO: (numsi(i), i=1,2)
+                    ido = self._try_parse_implied_do()
+                    if ido is not None:
+                        targets.append(ido)
+                    else:
+                        # Not an implied-DO, skip the (
+                        break
+                elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                    name = self.advance().value
+                    # Check for array subscript: numsj(1)
+                    if self.match(TokenKind.DELIMITER, "("):
+                        self.advance()  # consume (
+                        indices = []
+                        while True:
+                            if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
+                                                     TokenKind.DOUBLE_LIT):
+                                val = self.parse_literal()
+                                indices.append(val)
+                            elif self.peek().kind == TokenKind.IDENTIFIER:
+                                indices.append({"__type__": "Identifier", "name": self.advance().value})
+                            elif self.match(TokenKind.DELIMITER, ","):
+                                self.advance()
+                                continue
+                            elif self.match(TokenKind.DELIMITER, ")"):
+                                self.advance()
+                                break
+                            else:
+                                break
+                        targets.append({"__type__": "ArrayRef", "name": name, "indices": indices})
+                    else:
+                        targets.append(Identifier(name=name))
+                else:
+                    break
+                # Comma between targets: DATA a, b, c /...
                 if self.match(TokenKind.DELIMITER, ","):
                     self.advance()
+                    # Peek ahead: if next is /, end of target list
+                    if (self.match(TokenKind.DELIMITER, "/") or
+                        self.match(TokenKind.OPERATOR, "/")):
+                        self.pos -= 1  # un-consume /
+                        break
                 else:
                     break
             if targets:
@@ -1243,12 +1300,25 @@ class FortranParser:
                     if self.match(TokenKind.DELIMITER, ","):
                         self.advance()
                         continue
+                    # Handle repeat count: n*val
+                    repeat_count = 1
+                    if self.peek().kind == TokenKind.INTEGER_LIT:
+                        saved_pos = self.pos
+                        lit = self.advance()
+                        if self.match(TokenKind.OPERATOR, "*"):
+                            self.advance()
+                            repeat_count = int(lit.value)
+                        else:
+                            self.pos = saved_pos  # not a repeat count
                     if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
                                              TokenKind.STRING_LIT, TokenKind.DOUBLE_LIT):
-                        ds.values.append(self.parse_literal())
+                        val_node = self.parse_literal()
+                        for _ in range(repeat_count):
+                            ds.values.append(val_node)
                     elif self.peek().kind == TokenKind.HOLLERITH:
                         h_val = self.advance().value
-                        ds.values.append(Literal(value=h_val, lit_type="HOLLERITH"))
+                        for _ in range(repeat_count):
+                            ds.values.append(Literal(value=h_val, lit_type="HOLLERITH"))
                     elif self.match(TokenKind.OPERATOR, "-"):
                         # Negative number: -0.49 → negate literal value
                         self.advance()
@@ -1259,42 +1329,46 @@ class FortranParser:
                                 lit.value = "-" + lit.value
                             else:
                                 lit.value = -lit.value
-                            ds.values.append(lit)
+                            for _ in range(repeat_count):
+                                ds.values.append(lit)
                     elif self.match(TokenKind.DELIMITER, "("):
                         # Complex literal: (real, imag) in DATA statement
                         # real/imag may be numeric literals or identifiers (PARAMETER refs)
-                        self.advance()  # consume (
+                        self.advance()  # consume ( already matched
                         re_val, im_val = None, None
+                        # Handle optional sign before real part: (+1.2, ...) or (-1.2, ...)
+                        re_sign = ""
+                        if self.match(TokenKind.OPERATOR, "+") or self.match(TokenKind.OPERATOR, "-"):
+                            re_sign = self.advance().value
                         if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
                                                  TokenKind.DOUBLE_LIT):
-                            re_val = self.parse_literal().value
+                            re_lit = self.parse_literal()
+                            re_val = (re_sign + str(re_lit.value)) if re_sign else re_lit.value
                         elif self.peek().kind == TokenKind.IDENTIFIER:
                             re_val = self.advance().value  # PARAMETER name
                         if re_val is not None and self.match(TokenKind.DELIMITER, ","):
                             self.advance()  # consume ,
+                            # Handle optional sign before imag part: (..., +3.4) or (..., -3.4)
+                            im_sign = ""
+                            if self.match(TokenKind.OPERATOR, "+") or self.match(TokenKind.OPERATOR, "-"):
+                                im_sign = self.advance().value
                             if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
                                                      TokenKind.DOUBLE_LIT):
-                                im_val = self.parse_literal().value
+                                im_lit = self.parse_literal()
+                                im_val = (im_sign + str(im_lit.value)) if im_sign else im_lit.value
                             elif self.peek().kind == TokenKind.IDENTIFIER:
                                 im_val = self.advance().value  # PARAMETER name
                             if im_val is not None and self.match(TokenKind.DELIMITER, ")"):
                                 self.advance()  # consume )
-                                ds.values.append(Literal(
-                                    value=(re_val, im_val),
-                                    lit_type="COMPLEX"
-                                ))
+                                lit_type = "DOUBLE_COMPLEX" if ("d" in str(re_val).lower() or "d" in str(im_val).lower()) else "COMPLEX"
+                                for _ in range(repeat_count):
+                                    ds.values.append(Literal(
+                                        value=(re_val, im_val),
+                                        lit_type=lit_type
+                                    ))
                                 continue
                         # If we get here it wasn't a complex literal — skip rest of (..)
-                        depth = 1
-                        while depth > 0 and self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
-                            if self.match(TokenKind.DELIMITER, "("):
-                                self.advance()
-                                depth += 1
-                            elif self.match(TokenKind.DELIMITER, ")"):
-                                self.advance()
-                                depth -= 1
-                            else:
-                                self.advance()
+                        self._skip_paren_block()
                     else:
                         self.advance()  # skip unrecognized
                 continue
@@ -1984,6 +2058,19 @@ class FortranParser:
             else:
                 break
         return items
+
+    def _skip_paren_block(self):
+        """Skip balanced parentheses from current position."""
+        depth = 1
+        while depth > 0 and self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
+            if self.match(TokenKind.DELIMITER, "("):
+                self.advance()
+                depth += 1
+            elif self.match(TokenKind.DELIMITER, ")"):
+                self.advance()
+                depth -= 1
+            else:
+                self.advance()
 
     def _try_parse_implied_do(self) -> Optional[ImpliedDo]:
         """Try to parse (expr-list, var=start, end [, step]) as implied-DO.

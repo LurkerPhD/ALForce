@@ -737,8 +737,10 @@ struct write_builder {
                     fprintf(fp, fmt_spec.c_str(), val);
             }
             // f2c::data_var<T>: unwrap and re-dispatch with underlying type
+            // Note: recursive write_one_fmt already increments item_index, so return here
             else if constexpr (is_data_var<std::decay_t<T>>::value) {
                 write_one_fmt(static_cast<const typename std::decay_t<T>::value_type&>(val));
+                return;
             }
             // Type-aware fprintf with Fortran-style overflow check
             else if constexpr (std::is_same_v<std::decay_t<T>, f2c_integer>) {
@@ -805,6 +807,7 @@ struct write_builder {
             // Type-aware fprintf for recycled spec
             if constexpr (is_data_var<std::decay_t<T>>::value) {
                 write_one_fmt(static_cast<const typename std::decay_t<T>::value_type&>(val));
+                return;
             }
             else if constexpr (std::is_same_v<std::decay_t<T>, f2c_integer>) {
                 bool _is_char_fmt2 = specs[0].size() >= 2 && 

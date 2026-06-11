@@ -980,7 +980,8 @@ class CppGenerator:
         return self._c_type("REAL")
 
     def _build_data_map(self, units: list) -> dict:
-        """Scan all units' body for DataStmt and build {varname: [values]} map."""
+        """Scan all units' body for DataStmt and build {varname: [values]} map.
+        Only handles simple Identifier targets (no ArrayRef, no ImpliedDo)."""
         data_map = {}
         # Collect DATA from all units, preferring PROGRAM over SUBROUTINE for COMMON vars
         program_data = {}
@@ -995,6 +996,15 @@ class CppGenerator:
                     continue
                 targets = stmt.get("targets", [])
                 values = stmt.get("values", [])
+                # Skip if any target is ImpliedDo or ArrayRef (handled by _emit_data)
+                has_complex = False
+                for t in targets:
+                    tt = t.get("__type__", "") if isinstance(t, dict) else type(t).__name__
+                    if tt in ("ImpliedDo", "ArrayRef"):
+                        has_complex = True
+                        break
+                if has_complex:
+                    continue
                 if len(targets) == 1 and len(values) > 1:
                     tgt = targets[0]
                     if isinstance(tgt, dict):
@@ -1547,28 +1557,59 @@ class CppGenerator:
             elif isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
                 targets = stmt.get("targets", [])
                 values = stmt.get("values", [])
-                for i, tgt in enumerate(targets):
-                    if not isinstance(tgt, dict):
-                        continue
-                    tgt_name = tgt.get("name", "")
-                    if not tgt_name:
-                        continue
-                    vals = []
-                    if i < len(values):
-                        v = values[i]
-                        if isinstance(v, dict):
-                            raw = v.get("value", 0)
-                            lit_type = v.get("lit_type", "")
-                            if lit_type == "HOLLERITH":
-                                vals.append(("HOLLERITH", raw))
-                            elif isinstance(raw, str) and raw.startswith("'"):
-                                vals.append(self._fort_string_to_cpp(raw))
+                # Skip complex targets (ImpliedDo, ArrayRef) — handled by _emit_data
+                has_complex = False
+                for t in targets:
+                    tt = t.get("__type__", "") if isinstance(t, dict) else type(t).__name__
+                    if tt in ("ImpliedDo", "ArrayRef"):
+                        has_complex = True
+                        break
+                if has_complex:
+                    continue
+                if len(targets) == 1 and len(values) > 1:
+                    # Single target with multiple values: array fill
+                    tgt = targets[0]
+                    if isinstance(tgt, dict):
+                        tgt_name = tgt.get("name", "")
+                        if tgt_name:
+                            vals = []
+                            for v in values:
+                                if isinstance(v, dict):
+                                    raw = v.get("value", 0)
+                                    lit_type = v.get("lit_type", "")
+                                    if lit_type == "HOLLERITH":
+                                        vals.append(("HOLLERITH", raw))
+                                    elif isinstance(raw, str) and raw.startswith("'"):
+                                        vals.append(self._fort_string_to_cpp(raw))
+                                    else:
+                                        vals.append(raw)
+                                else:
+                                    vals.append(v)
+                            if vals:
+                                data_map[tgt_name.lower()] = vals
+                else:
+                    for i, tgt in enumerate(targets):
+                        if not isinstance(tgt, dict):
+                            continue
+                        tgt_name = tgt.get("name", "")
+                        if not tgt_name:
+                            continue
+                        vals = []
+                        if i < len(values):
+                            v = values[i]
+                            if isinstance(v, dict):
+                                raw = v.get("value", 0)
+                                lit_type = v.get("lit_type", "")
+                                if lit_type == "HOLLERITH":
+                                    vals.append(("HOLLERITH", raw))
+                                elif isinstance(raw, str) and raw.startswith("'"):
+                                    vals.append(self._fort_string_to_cpp(raw))
+                                else:
+                                    vals.append(raw)
                             else:
-                                vals.append(raw)
-                        else:
-                            vals.append(v)
-                    if vals:
-                        data_map[tgt_name.lower()] = vals
+                                vals.append(v)
+                        if vals:
+                            data_map[tgt_name.lower()] = vals
         implicit = set()
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
@@ -1627,12 +1668,47 @@ class CppGenerator:
             self._emit("// Local variables")
             self._emit()  # blank line — inline declarations follow
 
+        # Pre-declare implicit variables referenced in complex DATA statements
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
+                targets = stmt.get("targets", [])
+                has_complex = any(
+                    t.get("__type__", "") in ("ImpliedDo", "ArrayRef") if isinstance(t, dict) else False
+                    for t in targets
+                )
+                if not has_complex:
+                    continue
+                for tgt in targets:
+                    tgt_name = tgt.get("name", "") if isinstance(tgt, dict) else ""
+                    if tgt_name and tgt_name.lower() not in declared and tgt_name.lower() not in common_names:
+                        vlow = tgt_name.lower()
+                        if vlow not in self._emitted_vars:
+                            ctype = self._get_implicit_type(prog, tgt_name)
+                            self._emit(f"{ctype} {vlow} = {{0}};")
+                            self._emitted_vars.add(vlow)
+                            declared.add(vlow)
+
+        # Emit complex DATA statements (ImpliedDo, ArrayRef) after all declarations
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
+                targets = stmt.get("targets", [])
+                has_complex = any(
+                    t.get("__type__", "") in ("ImpliedDo", "ArrayRef") if isinstance(t, dict) else False
+                    for t in targets
+                )
+                if has_complex:
+                    self._emit_data(stmt)
+
         # Emit body statements, injecting implicit declarations at first-use points
         stmt_index = 0
         emitted_implicit: set[str] = set()
         for stmt in body:
-            if isinstance(stmt, dict) and stmt.get("__type__") in ("Declaration", "DataStmt", "Format"):
+            if isinstance(stmt, dict) and stmt.get("__type__") in ("Declaration", "Format"):
                 continue
+            # DATA: skip simple ones (handled via data_map), complex already emitted
+            if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
+                if stmt.get("values"):
+                    continue
             for vname in sorted(implicit):
                 if vname in first_use_locs:
                     needs_init, idx = first_use_locs[vname]
@@ -1881,28 +1957,59 @@ class CppGenerator:
             elif isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
                 targets = stmt.get("targets", [])
                 values = stmt.get("values", [])
-                for i, tgt in enumerate(targets):
-                    if not isinstance(tgt, dict):
-                        continue
-                    tgt_name = tgt.get("name", "")
-                    if not tgt_name:
-                        continue
-                    vals = []
-                    if i < len(values):
-                        v = values[i]
-                        if isinstance(v, dict):
-                            raw = v.get("value", 0)
-                            lit_type = v.get("lit_type", "")
-                            if lit_type == "HOLLERITH":
-                                vals.append(("HOLLERITH", raw))
-                            elif isinstance(raw, str) and raw.startswith("'"):
-                                vals.append(self._fort_string_to_cpp(raw))
+                # Skip complex targets (ImpliedDo, ArrayRef) — handled by _emit_data
+                has_complex = False
+                for t in targets:
+                    tt = t.get("__type__", "") if isinstance(t, dict) else type(t).__name__
+                    if tt in ("ImpliedDo", "ArrayRef"):
+                        has_complex = True
+                        break
+                if has_complex:
+                    continue
+                if len(targets) == 1 and len(values) > 1:
+                    # Single target with multiple values: array fill
+                    tgt = targets[0]
+                    if isinstance(tgt, dict):
+                        tgt_name = tgt.get("name", "")
+                        if tgt_name:
+                            vals = []
+                            for v in values:
+                                if isinstance(v, dict):
+                                    raw = v.get("value", 0)
+                                    lit_type = v.get("lit_type", "")
+                                    if lit_type == "HOLLERITH":
+                                        vals.append(("HOLLERITH", raw))
+                                    elif isinstance(raw, str) and raw.startswith("'"):
+                                        vals.append(self._fort_string_to_cpp(raw))
+                                    else:
+                                        vals.append(raw)
+                                else:
+                                    vals.append(v)
+                            if vals:
+                                data_map[tgt_name.lower()] = vals
+                else:
+                    for i, tgt in enumerate(targets):
+                        if not isinstance(tgt, dict):
+                            continue
+                        tgt_name = tgt.get("name", "")
+                        if not tgt_name:
+                            continue
+                        vals = []
+                        if i < len(values):
+                            v = values[i]
+                            if isinstance(v, dict):
+                                raw = v.get("value", 0)
+                                lit_type = v.get("lit_type", "")
+                                if lit_type == "HOLLERITH":
+                                    vals.append(("HOLLERITH", raw))
+                                elif isinstance(raw, str) and raw.startswith("'"):
+                                    vals.append(self._fort_string_to_cpp(raw))
+                                else:
+                                    vals.append(raw)
                             else:
-                                vals.append(raw)
-                        else:
-                            vals.append(v)
-                    if vals:
-                        data_map[tgt_name.lower()] = vals
+                                vals.append(v)
+                        if vals:
+                            data_map[tgt_name.lower()] = vals
 
         # Include parent_vars so host-associated variables are not re-declared
         # Include the function name so it redirects to _result_val, not merged as local
@@ -1963,8 +2070,17 @@ class CppGenerator:
         # Body with inline implicit declarations
         stmt_index = 0
         for stmt in body:
-            if isinstance(stmt, dict) and stmt.get("__type__") in ("Declaration", "DataStmt", "Format"):
+            if isinstance(stmt, dict) and stmt.get("__type__") in ("Declaration", "Format"):
                 continue
+            # DATA: skip simple ones (handled via data_map), emit complex ones
+            if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
+                targets = stmt.get("targets", [])
+                has_complex = any(
+                    t.get("__type__", "") in ("ImpliedDo", "ArrayRef") if isinstance(t, dict) else False
+                    for t in targets
+                )
+                if not has_complex and stmt.get("values"):
+                    continue
             for vname in sorted(implicit):
                 if vname.lower() in param_names or vname.lower() in self._do_vars:
                     continue
@@ -2212,29 +2328,59 @@ class CppGenerator:
             elif isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
                 targets = stmt.get("targets", [])
                 values = stmt.get("values", [])
-                for i, tgt in enumerate(targets):
-                    if not isinstance(tgt, dict):
-                        continue
-                    tgt_name = tgt.get("name", "")
-                    if not tgt_name:
-                        continue
-                    vals = []
-                    if i < len(values):
-                        v = values[i]
-                        if isinstance(v, dict):
-                            raw = v.get("value", 0)
-                            lit_type = v.get("lit_type", "")
-                            if lit_type == "HOLLERITH":
-                                vals.append(("HOLLERITH", raw))
-                            # Preserve string literals with quotes, strip Fortran '' → C++ ""
-                            elif isinstance(raw, str) and raw.startswith("'"):
-                                vals.append(self._fort_string_to_cpp(raw))
+                # Skip complex targets (ImpliedDo, ArrayRef) — handled by _emit_data
+                has_complex = False
+                for t in targets:
+                    tt = t.get("__type__", "") if isinstance(t, dict) else type(t).__name__
+                    if tt in ("ImpliedDo", "ArrayRef"):
+                        has_complex = True
+                        break
+                if has_complex:
+                    continue
+                if len(targets) == 1 and len(values) > 1:
+                    # Single target with multiple values: array fill
+                    tgt = targets[0]
+                    if isinstance(tgt, dict):
+                        tgt_name = tgt.get("name", "")
+                        if tgt_name:
+                            vals = []
+                            for v in values:
+                                if isinstance(v, dict):
+                                    raw = v.get("value", 0)
+                                    lit_type = v.get("lit_type", "")
+                                    if lit_type == "HOLLERITH":
+                                        vals.append(("HOLLERITH", raw))
+                                    elif isinstance(raw, str) and raw.startswith("'"):
+                                        vals.append(self._fort_string_to_cpp(raw))
+                                    else:
+                                        vals.append(raw)
+                                else:
+                                    vals.append(v)
+                            if vals:
+                                data_map[tgt_name.lower()] = vals
+                else:
+                    for i, tgt in enumerate(targets):
+                        if not isinstance(tgt, dict):
+                            continue
+                        tgt_name = tgt.get("name", "")
+                        if not tgt_name:
+                            continue
+                        vals = []
+                        if i < len(values):
+                            v = values[i]
+                            if isinstance(v, dict):
+                                raw = v.get("value", 0)
+                                lit_type = v.get("lit_type", "")
+                                if lit_type == "HOLLERITH":
+                                    vals.append(("HOLLERITH", raw))
+                                elif isinstance(raw, str) and raw.startswith("'"):
+                                    vals.append(self._fort_string_to_cpp(raw))
+                                else:
+                                    vals.append(raw)
                             else:
-                                vals.append(raw)
-                        else:
-                            vals.append(v)
-                    if vals:
-                        data_map[tgt_name.lower()] = vals
+                                vals.append(v)
+                        if vals:
+                            data_map[tgt_name.lower()] = vals
         # Collect implicit (undeclared) names
         implicit = set()
         for stmt in body:
@@ -2303,8 +2449,17 @@ class CppGenerator:
         # Body with inline implicit declarations
         stmt_index = 0
         for stmt in body:
-            if isinstance(stmt, dict) and stmt.get("__type__") in ("Declaration", "DataStmt", "Format"):
+            if isinstance(stmt, dict) and stmt.get("__type__") in ("Declaration", "Format"):
                 continue
+            # DATA: skip simple ones (handled via data_map), emit complex ones
+            if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
+                targets = stmt.get("targets", [])
+                has_complex = any(
+                    t.get("__type__", "") in ("ImpliedDo", "ArrayRef") if isinstance(t, dict) else False
+                    for t in targets
+                )
+                if not has_complex and stmt.get("values"):
+                    continue
             for vname in sorted(implicit):
                 if vname.lower() in param_names or vname.lower() in self._do_vars:
                     continue
@@ -2689,8 +2844,17 @@ class CppGenerator:
         # Emit body with inline implicit declarations
         stmt_index = 0
         for stmt in body:
-            if isinstance(stmt, dict) and stmt.get("__type__") in ("Declaration", "DataStmt", "Format"):
+            if isinstance(stmt, dict) and stmt.get("__type__") in ("Declaration", "Format"):
                 continue
+            # DATA: skip simple ones, emit complex ones (ImpliedDo, ArrayRef)
+            if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
+                targets = stmt.get("targets", [])
+                has_complex = any(
+                    t.get("__type__", "") in ("ImpliedDo", "ArrayRef") if isinstance(t, dict) else False
+                    for t in targets
+                )
+                if not has_complex and stmt.get("values"):
+                    continue
             for vname in sorted(implicit):
                 if vname in first_use_locs:
                     needs_init, idx = first_use_locs[vname]
@@ -2768,13 +2932,58 @@ class CppGenerator:
             self._emit_deallocate(stmt)
 
     def _emit_data(self, stmt: dict):
-        """Emit DATA statement initialization."""
+        """Emit DATA statement initialization.
+        Handles Identifier, ArrayRef, and ImpliedDo targets."""
         targets = stmt.get("targets", [])
         values = stmt.get("values", [])
         if not targets or not values:
             return
         tgt_name = self._expr_str(targets[0]) if targets else ""
-        # If single target with multiple values, emit array assignments
+        # Check for ImpliedDo targets: expand to loop or inline assignments
+        has_implied = False
+        for t in targets:
+            tt = t.get("__type__", "") if isinstance(t, dict) else ""
+            if tt == "ImpliedDo":
+                has_implied = True
+                break
+        if has_implied and len(targets) == 1:
+            # Single ImpliedDo: (expr, var=start, end) /vals/ → for loop
+            ido = targets[0]
+            body = ido.get("body")
+            var = ido.get("var", "i")
+            start = self._expr_str(ido.get("start"))
+            end = self._expr_str(ido.get("end"))
+            step = ido.get("step")
+            step_str = ", " + self._expr_str(step) if step is not None else ""
+            self._emit(f"// DATA implied-DO ({var}={start},{end})")
+            if len(values) == 1:
+                # Single value repeats for all iterations
+                self._emit(f"for (f2c_integer {var} = {start}; {var} <= {end}; {var} += 1{step_str}) {{")
+                self._emit(f"    {self._expr_str(body)} = {self._expr_str(values[0])};")
+                self._emit(f"}}")
+            else:
+                # Map each value to a specific iteration
+                self._emit(f"{{")
+                self._emit(f"    f2c_integer _di_{var} = {start};")
+                for i, val in enumerate(values):
+                    self._emit(f"    {{ f2c_integer {var} = _di_{var}; {self._expr_str(body)} = {self._expr_str(val)}; }}")
+                    if i < len(values) - 1:
+                        self._emit(f"    _di_{var} += 1;")
+                self._emit(f"}}")
+            return
+        # Check for ArrayRef targets: individual element assignments
+        has_arrayref = False
+        for t in targets:
+            tt = t.get("__type__", "") if isinstance(t, dict) else ""
+            if tt == "ArrayRef":
+                has_arrayref = True
+                break
+        if has_arrayref:
+            for i, tgt in enumerate(targets):
+                if i < len(values):
+                    self._emit(f"{self._expr_str(tgt)} = {self._expr_str(values[i])};")
+            return
+        # Simple Identifier targets
         if len(targets) == 1 and len(values) > 1:
             for i, val in enumerate(values):
                 if tgt_name:
@@ -4127,9 +4336,19 @@ class CppGenerator:
                 # For CHARACTER types, pass DATA value directly to fstring<N>
                 if var_type == "CHARACTER":
                     is_static = True
-                    # Check if the init value is a string literal
                     first_val = init_vals[0]
-                    if isinstance(first_val, tuple) and first_val[0] == "HOLLERITH":
+                    if len(init_vals) > 1 and dims:
+                        # Array with multiple DATA values: build braced init list
+                        val_strs = []
+                        for v in init_vals:
+                            if isinstance(v, tuple) and v[0] == "HOLLERITH":
+                                val_strs.append('"' + self._hollerith_to_chars(v[1]) + '"')
+                            elif isinstance(v, str) and v.startswith('"'):
+                                val_strs.append(v)
+                            else:
+                                val_strs.append(str(v))
+                        init_str = " = {" + ", ".join(val_strs) + "}"
+                    elif isinstance(first_val, tuple) and first_val[0] == "HOLLERITH":
                         chars = self._hollerith_to_chars(first_val[1])
                         init_str = " = \"" + chars + "\""
                     elif isinstance(first_val, str) and first_val.startswith('"'):
@@ -4145,6 +4364,15 @@ class CppGenerator:
                         c_type = self._c_type("INTEGER")
                     if isinstance(first_val, tuple) and first_val[0] == "HOLLERITH":
                         init_str = " = " + self._hollerith_to_int_str(first_val[1])
+                    elif len(init_vals) > 1 and dims:
+                        # Array with multiple DATA values: build braced init list
+                        val_strs = []
+                        for v in init_vals:
+                            if isinstance(v, tuple) and v[0] == "HOLLERITH":
+                                val_strs.append(self._hollerith_to_int_str(v[1]))
+                            else:
+                                val_strs.append(self._data_value_to_cpp(v, c_type))
+                        init_str = " = {" + ", ".join(val_strs) + "}"
                     else:
                         init_str = " = " + self._data_value_to_cpp(first_val, c_type)
             elif var_type == "COMMON":
@@ -4180,11 +4408,29 @@ class CppGenerator:
             if var_type == "CHARACTER":
                 # Always use fstring<N> for CHARACTER variables with string init
                 if init_str and init_str.startswith(" = \""):
-                    # Determine string length from init value
-                    inner = init_str[4:-1]
-                    slen = len(inner)
-                    actual_len = max(effective_char_len, slen)
-                    self._emit(f"static f2c::fstring<{actual_len}> {_safe_ident(vname)}{init_str};")
+                    # Use declared character length, not DATA value length
+                    # (Fortran truncates/pads to declared length)
+                    self._emit(f"static f2c::fstring<{effective_char_len}> {_safe_ident(vname)}{init_str};")
+                elif init_str and init_str.startswith(" = {") and dims:
+                    # Array with braced init list (multiple DATA values)
+                    dim_strs = []
+                    for d in dims:
+                        if isinstance(d, list) and len(d) > 0:
+                            if len(d) >= 2 and d[1] != ":":
+                                sz = int(d[1]) - int(d[0]) + 1
+                                dim_strs.append(str(sz))
+                            else:
+                                val = d[0]
+                                if isinstance(val, int):
+                                    dim_strs.append(str(val))
+                                else:
+                                    dim_strs.append("1")
+                    if dim_strs:
+                        brackets = "".join(f"[{s}]" for s in dim_strs)
+                        self._emit(f"f2c::fstring<{effective_char_len}> {_safe_ident(vname)}{brackets}{init_str};")
+                    else:
+                        self._emit(f"f2c::fstring<{effective_char_len}> {_safe_ident(vname)}[1]{init_str};")
+                    self._declared_dims[vname.lower()] = dims
                 elif dims:
                     dim_strs = []
                     for d in dims:

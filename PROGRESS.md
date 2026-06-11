@@ -9,9 +9,9 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 103 |
+| ❌ C++编译失败 (build) | 102 |
 | ❌ convert失败 | 45 |
-| ⚠ 输出不一致 (DIFF) | 164 |
+| ⚠ 输出不一致 (DIFF) | 165 |
 | ⊘ 黑名单 (blacklist) | 98 |
 | ✅ 已完成 (PASS) | 235 |
 | **总计** | **645** |
@@ -26,7 +26,6 @@
 [x] cray_pointer_basic
 [x] data_17 (C++编译失败)
 [x] data_19 (C++编译失败)
-[ ] data_32 (C++编译失败)
 [ ] data_double_from_double_and_float (C++编译失败)
 [ ] data_string (C++编译失败)
 [ ] decl_before_if (C++编译失败)
@@ -196,6 +195,7 @@
 [ ] call_matmul_para (输出不一致)
 [ ] case_as_var (输出不一致)
 [ ] cexp (输出不一致)
+[ ] data_32 (DIFF)
 [ ] character_1_array_passing (输出不一致)
 [ ] character_1_f90 (输出不一致)
 [ ] character_array_in_common (输出不一致)

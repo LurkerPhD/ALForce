@@ -473,7 +473,7 @@ FORTRAN_TO_C_TYPE = {
     "INTEGER*8":   "f2c_i8",
     "REAL":        "f2c_real",
     "REAL*4":      "f2c_r4",
-    "REAL*8":      "f2c_double",
+    "REAL*8":      "f2c_r8",
     "DOUBLE PRECISION": "f2c_double",
     "DOUBLEPRECISION":  "f2c_double",
     "COMPLEX":     "f2c_complex",

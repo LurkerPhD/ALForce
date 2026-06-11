@@ -49,6 +49,7 @@ using f2c_real    = float;       // REAL (default kind)
 #endif
 
 using f2c_r4      = float;       // REAL*4 (always 4 bytes)
+using f2c_r8      = double;      // REAL*8 (always 8 bytes)
 #ifdef F2C_REAL_IS_DOUBLE
 using f2c_double  = long double; // REAL*8, DOUBLE PRECISION → 16 bytes (matches gfortran -fdefault-real-8)
 #else

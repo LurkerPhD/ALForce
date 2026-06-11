@@ -62,6 +62,8 @@ class CppGenerator:
         self._format_labels: dict[int, str] = {}
         self._emitted_vars: set = set()  # track variable names already emitted to avoid duplicates
         self._char_star_params: dict[str, set] = {}  # sub_name → set of param indices that are CHARACTER*(*)
+        self._subroutine_decl_types: dict[str, dict[int, str]] = {}  # sub_name → {param_idx: cpp_type_str}
+        self._local_var_types: dict[str, str] = {}  # var_name → cpp_type_str for the current scope
 
     def _c_type(self, fort_type: str) -> str:
         """Map Fortran type to C++ type, respecting int_width/real_width flags."""
@@ -231,6 +233,29 @@ class CppGenerator:
                 if utype == "Subroutine":
                     params = unit.get("params", [])
                     self._subroutine_params[uname.lower()] = params
+                    # Extract parameter types from body declarations
+                    param_type_map: dict[str, str] = {}
+                    _kind_map = {"INTEGER": {2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
+                                 "REAL": {4: "REAL*4", 8: "REAL*8"},
+                                 "LOGICAL": {2: "LOGICAL*2", 4: "LOGICAL*4"},
+                                 "COMPLEX": {8: "COMPLEX*8", 16: "COMPLEX*16"}}
+                    for stmt in unit.get("body", []):
+                        if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                            vt = stmt.get("var_type", "")
+                            kind = stmt.get("kind", 0)
+                            mapped = _kind_map.get(vt, {}).get(kind)
+                            if mapped:
+                                vt = mapped
+                            if vt and vt not in ("", "IMPLICIT"):
+                                for vi in stmt.get("variables", []):
+                                    if isinstance(vi, dict):
+                                        vn = vi.get("name", "").lower()
+                                        # Check if variable is a subroutine parameter
+                                        for pi, p in enumerate(params):
+                                            if p.get("name", "").lower() == vn and p.get("type") != "alt_return":
+                                                cpp_type = self._c_type(vt)
+                                                self._subroutine_decl_types.setdefault(uname.lower(), {})[pi] = cpp_type
+                                                break
                     # Register entry points
                     for entry in unit.get("entries", []):
                         ename = entry.get("name", "")
@@ -299,6 +324,27 @@ class CppGenerator:
                         if stype == "Subroutine":
                             params = sub.get("params", [])
                             self._subroutine_params[sname.lower()] = params
+                            # Extract parameter types from body declarations
+                            _kind_map = {"INTEGER": {2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
+                                         "REAL": {4: "REAL*4", 8: "REAL*8"},
+                                         "LOGICAL": {2: "LOGICAL*2", 4: "LOGICAL*4"},
+                                         "COMPLEX": {8: "COMPLEX*8", 16: "COMPLEX*16"}}
+                            for stmt in sub.get("body", []):
+                                if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                                    vt = stmt.get("var_type", "")
+                                    kind = stmt.get("kind", 0)
+                                    mapped = _kind_map.get(vt, {}).get(kind)
+                                    if mapped:
+                                        vt = mapped
+                                    if vt and vt not in ("", "IMPLICIT"):
+                                        for vi in stmt.get("variables", []):
+                                            if isinstance(vi, dict):
+                                                vn = vi.get("name", "").lower()
+                                                for pi, p in enumerate(params):
+                                                    if p.get("name", "").lower() == vn and p.get("type") != "alt_return":
+                                                        cpp_type = self._c_type(vt)
+                                                        self._subroutine_decl_types.setdefault(sname.lower(), {})[pi] = cpp_type
+                                                        break
                             alt_returns = sub.get("alternate_returns", 0)
                             actual_param_count = len(params)
                             for p in params:
@@ -1221,6 +1267,7 @@ class CppGenerator:
         self._char_vars = set()  # Track character variables for IO spacing
         self._tmp_counter = 0
         self._emitted_vars = set()
+        self._local_var_types = {}
 
         body = prog.get("body", [])
         self._format_labels = {s.get("label", 0): s.get("format_string", "") for s in body
@@ -1378,6 +1425,7 @@ class CppGenerator:
         self._current_char_params = set()
         self._tmp_counter = 0
         self._emitted_vars = set()
+        self._local_var_types = {}
         params = sub.get("params", [])
         alt_returns = sub.get("alternate_returns", 0)
 
@@ -1473,6 +1521,7 @@ class CppGenerator:
                         ptype = self._c_type(vt) if vt else self._get_implicit_type(sub, pname)
                 else:
                     ptype = self._get_implicit_type(sub, pname)
+                self._local_var_types[pname_low] = ptype
                 param_strs.append(f"void* _p_{pname}")
                 # Check if this parameter is a non-CHARACTER array
                 is_array_param = (pname_low in param_dims or 
@@ -2223,7 +2272,26 @@ class CppGenerator:
                     pre_lines.append(f"std::string {tmp_name}({_safe_ident(arg_name)}.data(), {_safe_ident(arg_name)}.capacity());")
                     arg_strs.append(f"&{tmp_name}")
                 else:
-                    arg_strs.append(f"&{_safe_ident(arg_name)}")
+                    # Handle type mismatch between argument and callee param
+                    callee_param_types = self._subroutine_decl_types.get(name.lower(), {})
+                    expected_ctype = callee_param_types.get(a_idx, "")
+                    if expected_ctype and arg_name in self._local_var_types:
+                        arg_ctype = self._local_var_types[arg_name]
+                        if arg_ctype != expected_ctype and expected_ctype not in ("void*", ""):
+                            self._tmp_counter += 1
+                            tmp_name = f"_f2c_conv_{self._tmp_counter}"
+                            # For larger→smaller: memcpy (byte-level, matches Fortran ABI)
+                            # For smaller→larger: value promotion (avoids reading adjacent memory)
+                            if arg_ctype in ("f2c_i8", "f2c_double", "f2c_r8") and \
+                               expected_ctype in ("f2c_i4", "f2c_r4"):
+                                pre_lines.append(f"{expected_ctype} {tmp_name}; std::memcpy(&{tmp_name}, &{_safe_ident(arg_name)}, sizeof({expected_ctype}));")
+                            else:
+                                pre_lines.append(f"{expected_ctype} {tmp_name} = static_cast<{expected_ctype}>({_safe_ident(arg_name)});")
+                            arg_strs.append(f"&{tmp_name}")
+                        else:
+                            arg_strs.append(f"&{_safe_ident(arg_name)}")
+                    else:
+                        arg_strs.append(f"&{_safe_ident(arg_name)}")
             elif isinstance(a, dict) and a.get("__type__") == "ArrayRef":
                 # Array reference argument: pass address of element directly
                 # instead of extracting value into a temp scalar
@@ -3239,6 +3307,9 @@ class CppGenerator:
             else:
                 type_str = f"{static_kw}{c_type}"
             self._emitted_vars.add(vname)
+            # Track variable type for call-site type mismatch detection
+            if c_type and vname and vname != '_':
+                self._local_var_types[vname] = c_type
             # Handle negative or zero char_len (parser couldn't determine length)
             # Use init value length as fallback, or default to 1
             if vi_char_len <= 0:
@@ -4013,7 +4084,8 @@ using f2c_integer = int32_t;     // INTEGER, INTEGER*4
 using f2c_i2      = int16_t;     // INTEGER*2
 using f2c_i8      = int64_t;     // INTEGER*8
 using f2c_real    = float;       // REAL, REAL*4
-using f2c_double  = double;      // REAL*8, DOUBLE PRECISION
+using f2c_r8      = double;      // REAL*8 (always 8 bytes)
+using f2c_double  = double;      // DOUBLE PRECISION (may be long double with -fdefault-real-8)
 using f2c_logical = int32_t;     // LOGICAL
 using f2c_l1      = int8_t;      // LOGICAL*1
 using f2c_l2      = int16_t;     // LOGICAL*2

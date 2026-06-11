@@ -110,6 +110,17 @@ inline f2c_complex operator+(int s, f2c_complex a) { return {static_cast<f2c_rea
 inline f2c_complex operator-(int s, f2c_complex a) { return {static_cast<f2c_real>(s) - a.r, -a.i}; }
 inline f2c_complex operator*(int s, f2c_complex a) { return {static_cast<f2c_real>(s) * a.r, static_cast<f2c_real>(s) * a.i}; }
 
+#ifdef F2C_REAL_IS_DOUBLE
+// f2c_complex with f2c_double (long double when -r8) — avoids ambiguity with f2c_real (double)
+inline f2c_complex operator+(f2c_complex a, f2c_double s) { return {static_cast<f2c_real>(a.r + s), static_cast<f2c_real>(a.i)}; }
+inline f2c_complex operator-(f2c_complex a, f2c_double s) { return {static_cast<f2c_real>(a.r - s), static_cast<f2c_real>(a.i)}; }
+inline f2c_complex operator*(f2c_complex a, f2c_double s) { return {static_cast<f2c_real>(a.r * s), static_cast<f2c_real>(a.i * s)}; }
+inline f2c_complex operator/(f2c_complex a, f2c_double s) { return {static_cast<f2c_real>(a.r / s), static_cast<f2c_real>(a.i / s)}; }
+inline f2c_complex operator+(f2c_double s, f2c_complex a) { return {static_cast<f2c_real>(s + a.r), static_cast<f2c_real>(a.i)}; }
+inline f2c_complex operator-(f2c_double s, f2c_complex a) { return {static_cast<f2c_real>(s - a.r), static_cast<f2c_real>(-a.i)}; }
+inline f2c_complex operator*(f2c_double s, f2c_complex a) { return {static_cast<f2c_real>(s * a.r), static_cast<f2c_real>(s * a.i)}; }
+#endif
+
 // f2c_dcomplex arithmetic with scalars
 inline f2c_dcomplex operator+(f2c_dcomplex a, f2c_dcomplex b) { return {a.r + b.r, a.i + b.i}; }
 inline f2c_dcomplex operator-(f2c_dcomplex a, f2c_dcomplex b) { return {a.r - b.r, a.i - b.i}; }

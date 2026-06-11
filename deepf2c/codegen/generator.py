@@ -3369,7 +3369,7 @@ class CppGenerator:
                 kind_map = {"INTEGER": {2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
                             "REAL": {4: "REAL*4", 8: "REAL*8"},
                             "LOGICAL": {2: "LOGICAL*2", 4: "LOGICAL*4"},
-                            "COMPLEX": {8: "COMPLEX", 16: "COMPLEX"}}
+                            "COMPLEX": {8: "COMPLEX*8", 16: "COMPLEX*16"}}
                 mapped = kind_map.get(var_type, {}).get(kind)
                 if mapped:
                     var_type = mapped

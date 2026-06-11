@@ -209,7 +209,7 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                     if (repeat == 0) repeat = 1;
                 }
                 // If digits were followed by non-format char, backtrack
-                if (p > num_start && *p && !strchr("IFEEDALGXifedalgx(", *p)) {
+                if (p > num_start && *p && !strchr("IFEEDALGXZifedalgxzHh(", *p)) {
                     p = num_start;
                     repeat = 1;
                     // fall through to default
@@ -220,10 +220,14 @@ inline std::string fortran_format_to_printf(const char* fmt) {
 
                 switch (c) {
                     case 'I': case 'i': {
-                        int w = 0;
+                        int w = 0, d = -1;
                         p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                        if (*p == '.') { p++; d = 0; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
                         if (w == 0) w = 12;
-                        for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "d";
+                        for (int r = 0; r < repeat; r++) {
+                            if (d >= 0) result += "%" + std::to_string(w) + "." + std::to_string(d) + "d";
+                            else result += "%" + std::to_string(w) + "d";
+                        }
                         break;
                     }
                     case 'F': case 'f': {
@@ -300,7 +304,7 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                         if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
                         if (w == 0) w = 1;
                         for (int r = 0; r < repeat; r++) {
-                            if (d > 0) result += "%0" + std::to_string(w) + "X";
+                            if (d > 0) result += "%" + std::to_string(w) + "." + std::to_string(d) + "X";
                             else result += "%" + std::to_string(w) + "X";
                         }
                         break;
@@ -541,7 +545,14 @@ struct write_builder {
     f2c_integer* iostat_ptr = nullptr;
 
     // ── Formatted constructor ──
-    write_builder(FILE* f, const char* fm, int u = 0) : fp(f), fmt(fm), unit_num(u) {}
+    write_builder(FILE* f, const char* fm, int u = 0) : fp(f), fmt(fm), unit_num(u) {
+        // Check if format contains $ (suppress trailing newline)
+        if (fm) {
+            for (const char* p = fm; *p; p++) {
+                if (*p == '$') { advance_val = "NO"; break; }
+            }
+        }
+    }
 
     // ── List-directed constructor ──
     explicit write_builder(FILE* f, int u = 0) : fp(f), unit_num(u) {}
@@ -617,11 +628,12 @@ struct write_builder {
                 return;
             }
             // Logical format (%c): convert to 'T'/'F'
-            if (fmt_spec.find("%c") != std::string::npos) {
+            // Check for %c, %1c, %8c etc (width between % and c)
+            if (fmt_spec.size() >= 2 && fmt_spec.front() == '%' && fmt_spec.back() == 'c') {
                 if constexpr (std::is_same_v<T, f2c_logical>)
-                    fprintf(fp, "%c", val.val ? 'T' : 'F');
+                    fprintf(fp, fmt_spec.c_str(), val.val ? 'T' : 'F');
                 else if constexpr (std::is_integral_v<T> || std::is_same_v<T, bool>)
-                    fprintf(fp, "%c", val ? 'T' : 'F');
+                    fprintf(fp, fmt_spec.c_str(), val ? 'T' : 'F');
                 else
                     fprintf(fp, fmt_spec.c_str(), val);
             }

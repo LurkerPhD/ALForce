@@ -141,16 +141,10 @@ class FortranLexer:
             line = raw_line
 
             # Check for comment line: C, c, * in column 1
-            if len(line) >= 1 and line[0] in "Cc*" and not line.startswith("CALL "):
-                # Actually, only C/c/* when followed by space or at start of comment
-                first_char = line[0]
-                if first_char in "Cc*":
-                    rest = line[1:] if len(line) > 1 else ""
-                    if not rest or rest[0].isspace() or first_char == "*":
-                        # It's a comment line
-                        self.line += 1
-                        continue
-                    # Could be "CALL" or "CONTINUE" etc.
+            # In F77 fixed format, C/c/* in column 1 ALWAYS indicates a comment line.
+            if len(line) >= 1 and line[0] in "Cc*":
+                self.line += 1
+                continue
 
             # Handle inline comments: ! (but NOT inside strings)
             comment_pos = -1

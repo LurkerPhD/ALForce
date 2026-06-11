@@ -1639,8 +1639,15 @@ class CppGenerator:
             fmt = stmt.get("fmt", "*")
             if stmt.get("fmt_label"):
                 fmt = self._format_labels.get(stmt.get("fmt_label"), fmt)
-            # Convert Hollerith format
-            fmt = self._convert_hollerith(fmt)
+            # Strip outer quotes, convert Hollerith inside, re-quote if converted
+            _inner = fmt.strip("'\"") if fmt else ""
+            if _inner and _inner != fmt:
+                _converted = self._convert_hollerith(_inner)
+                if _converted != _inner:
+                    fmt = "'" + _converted + "'"
+                # else no Hollerith found, keep original fmt
+            else:
+                fmt = self._convert_hollerith(fmt)
             # IOSTAT variable
             iostat_var = stmt.get("iostat_var", "")
             iostat_suffix = f'.iostat({iostat_var})' if iostat_var else ''
@@ -2423,6 +2430,9 @@ class CppGenerator:
             elif lit_type == "LOGICAL":
                 return "f2c_logical(-1)" if val else "f2c_logical(0)"
             elif lit_type == "REAL":
+                # With --real8, f2c_real is double, so use bare literal (no f suffix)
+                if self.real_width == 8:
+                    return str(val)
                 return str(val) + "f"
             elif lit_type == "DOUBLE":
                 return str(val)
@@ -2619,16 +2629,29 @@ class CppGenerator:
 
     @staticmethod
     def _convert_hollerith(fmt: str) -> str:
-        """Convert Hollerith format specifiers like (3hXuW) to 'XuW'."""
+        """Convert Hollerith format specifiers like (3hXuW) to 'XuW'.
+        Only converts simple (non-nested) formats — nested groups like 2(3hdef)
+        are left for the runtime Hollerith handler to process."""
         import re
         if not re.search(r'\d+h', fmt, re.IGNORECASE):
             return fmt  # No Hollerith pattern, return unchanged
+        # Count parentheses: if nested, skip conversion (let runtime handle it)
+        depth = 0
+        for ch in fmt:
+            if ch == '(': depth += 1
+            elif ch == ')': depth -= 1
+            if depth > 1:
+                return fmt  # Nested parentheses — don't convert
         def _hollerith_repl(m):
             count = int(m.group(1))
             rest = m.group(2)
             return rest[:count] + rest[count:]
         result = re.sub(r'(\d+)h(.*)', _hollerith_repl, fmt, flags=re.IGNORECASE)
-        inner = result.strip('()')
+        # Only strip ONE outer pair of parentheses
+        if result.startswith('(') and result.endswith(')'):
+            inner = result[1:-1]
+        else:
+            inner = result
         has_fmt = bool(re.search(r'\d+[ifedalgx]|[ifedalg]\d+', inner, re.IGNORECASE))
         if inner and not has_fmt and '/' not in inner and ',' not in inner:
             return f"'{inner}'"

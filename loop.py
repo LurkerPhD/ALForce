@@ -7,9 +7,8 @@ Copilot Task Runner - 逐条处理 PROGRESS.md 中的未完成任务
 2. 找出所有未完成的 checkbox（格式：[ ] 任务描述）
 3. 跳过已完成的 checkbox（[x]）
 4. 按顺序逐个调用 copilot -p 处理
-5. 支持断点续跑（通过已完成状态文件）
-6. 自动限流控制（每次调用后等待）
-7. 支持 --dry-run 模式，仅预览不实际执行
+5. 自动限流控制（每次调用后等待）
+6. 支持 --dry-run 模式，仅预览不实际执行
 """
 
 import subprocess
@@ -17,13 +16,11 @@ import sys
 import re
 import time
 import argparse
-from pathlib import Path
 from datetime import datetime
 
 # ========== 配置区 ==========
 PROGRESS_FILE = "PROGRESS.md"      # 进度文件路径
 PROMPT_FILE = "prompt.txt"         # 提示词模板文件路径
-DONE_RECORD_FILE = "tasks_done.txt"  # 记录已完成任务的索引（用于断点续跑）
 WAIT_SECONDS = 5                   # 每次调用后的等待时间（秒），避免限流
 # ===========================
 
@@ -37,7 +34,6 @@ def parse_arguments():
 示例：
   python3 copilot_runner.py              # 正常执行
   python3 copilot_runner.py --dry-run    # 预览模式，不实际执行
-  python3 copilot_runner.py --reset      # 重置进度，重新处理所有任务
   python3 copilot_runner.py --wait 60    # 设置等待时间为60秒
         """
     )
@@ -45,11 +41,6 @@ def parse_arguments():
         '--dry-run',
         action='store_true',
         help='预览模式：只显示将要执行的任务，不实际调用 copilot'
-    )
-    parser.add_argument(
-        '--reset',
-        action='store_true',
-        help='重置进度：清空已完成任务记录，重新处理所有未完成任务'
     )
     parser.add_argument(
         '--wait',
@@ -124,30 +115,6 @@ def parse_checkboxes(md_path):
     return checkboxes
 
 
-def load_done_indices(done_file):
-    """加载已完成的任务索引（用于断点续跑）"""
-    if not Path(done_file).exists():
-        return set()
-    
-    with open(done_file, 'r', encoding='utf-8') as f:
-        return {int(line.strip()) for line in f if line.strip().isdigit()}
-
-
-def save_done_index(done_file, index):
-    """保存已完成的任务索引"""
-    with open(done_file, 'a', encoding='utf-8') as f:
-        f.write(f"{index}\n")
-
-
-def reset_progress(done_file):
-    """重置进度：清空已完成任务记录文件"""
-    if Path(done_file).exists():
-        Path(done_file).unlink()
-        print(f"✅ 已重置进度文件: {done_file}")
-    else:
-        print(f"ℹ️ 进度文件不存在，无需重置")
-
-
 def preview_task(task_index, total_tasks, task_text, full_prompt):
     """预览任务（dry-run 模式）"""
     print(f"\n{'='*60}")
@@ -183,7 +150,7 @@ def run_copilot(task_prompt, task_index, total_tasks, task_text, dry_run=False):
         "copilot",
         "-p", task_prompt,
         "--allow-all-tools",
-        '--resume=battle'
+        '--continue'
     ]
     
     try:
@@ -229,15 +196,6 @@ def main():
     wait_seconds = args.wait
     dry_run = args.dry_run
     
-    # 处理重置进度
-    if args.reset:
-        reset_progress(DONE_RECORD_FILE)
-        if dry_run:
-            print("预览模式：已重置进度文件（模拟）")
-        if not dry_run and not args.dry_run:
-            # 如果只是重置，可以继续执行，或者退出让用户重新运行
-            print("进度已重置，继续执行任务...")
-    
     mode_str = "🔍 预览模式（DRY-RUN）" if dry_run else "🚀 执行模式"
     print(f"{mode_str}")
     print(f"进度文件: {progress_file}")
@@ -273,28 +231,11 @@ def main():
         for idx, task in enumerate(pending_tasks, start=1):
             print(f"  [{idx}] {task['text'][:80]}{'...' if len(task['text']) > 80 else ''}")
     
-    # 3. 加载断点记录（dry-run 模式下也加载，用于预览哪些会被跳过）
-    done_indices = load_done_indices(DONE_RECORD_FILE)
-    
-    if done_indices:
-        print(f"\n📌 已完成的断点记录: {sorted(done_indices)}")
-        print(f"   这些任务将被跳过")
-    
-    # 4. 逐个处理未完成的任务（跳过已记录的）
+    # 3. 逐个处理未完成的任务
     processed_count = 0
     failed_tasks = []
-    skipped_count = 0
     
     for idx, task in enumerate(pending_tasks, start=1):
-        # 检查断点：如果这个任务已完成过，跳过
-        if idx in done_indices:
-            if not dry_run:
-                print(f"⏭️ 跳过已完成的任务 {idx}/{len(pending_tasks)}: {task['text'][:50]}...")
-            else:
-                print(f"\n[预览] 跳过已完成的任务 {idx}: {task['text'][:50]}...")
-            skipped_count += 1
-            continue
-        
         # 构造完整的 prompt
         full_prompt = f"{prompt_template}\n\n处理案例: {task['text']}"
         
@@ -310,7 +251,6 @@ def main():
             success = run_copilot(full_prompt, idx, len(pending_tasks), task['text'], dry_run=False)
             
             if success:
-                save_done_index(DONE_RECORD_FILE, idx)
                 processed_count += 1
             else:
                 failed_tasks.append({
@@ -329,7 +269,6 @@ def main():
     if dry_run:
         print("🔍 预览完成！")
         print(f"预览任务数: {processed_count} 个")
-        print(f"跳过（已完成）: {skipped_count} 个")
         print(f"待处理总数: {len(pending_tasks)} 个")
         print("\n如需实际执行，请去掉 --dry-run 参数重新运行：")
         print("  python3 copilot_runner.py")
@@ -342,10 +281,6 @@ def main():
             print("\n❌ 失败的任务列表：")
             for ft in failed_tasks:
                 print(f"  [{ft['index']}] {ft['text'][:80]}...")
-            print(f"\n重新运行脚本将自动重试这些失败的任务（因为未记录到 tasks_done.txt）")
-        
-        print(f"\n断点记录文件: {DONE_RECORD_FILE}")
-        print(f"如需重新处理所有任务，请运行: python3 copilot_runner.py --reset")
     
     print("="*60)
 
@@ -354,5 +289,5 @@ if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
-        print("\n\n⚠️ 用户中断执行。已完成的任务已保存，重新运行将继续处理未完成的任务。")
+        print("\n\n⚠️ 用户中断执行。")
         sys.exit(0)

@@ -69,11 +69,8 @@ inline std::string fortran_format_to_scanf(const char* fmt) {
                 { int w = 0; p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                   if (*p == '.') { p++; while (*p >= '0' && *p <= '9') p++; }
                   if (w == 0) w = 12;
-#ifdef F2C_REAL_IS_DOUBLE
+                  // Always use %lf for scanf (double* pointer), regardless of F2C_REAL_IS_DOUBLE
                   for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "lf";
-#else
-                  for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "f";
-#endif
                 }
                 break;
             case 'A': case 'a':
@@ -86,11 +83,8 @@ inline std::string fortran_format_to_scanf(const char* fmt) {
             case 'G': case 'g':
                 { int w = 0; p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                   if (*p == '.') { p++; while (*p >= '0' && *p <= '9') p++; }
-#ifdef F2C_REAL_IS_DOUBLE
+                  // Always use %lg for scanf (double* pointer)
                   for (int r = 0; r < repeat; r++) result += "%lg";
-#else
-                  for (int r = 0; r < repeat; r++) result += "%g";
-#endif
                 }
                 break;
             default: p++; break;
@@ -260,6 +254,7 @@ struct read_builder {
     // ── Parsed formatted read state ──
     int item_index = 0;
     int n_specs = 0;
+    int r_decimals[32] = {0};   // decimal places for each spec (for E/D/F scaling)
     std::string r_specs[32];             // individual scanf specifiers like "%3d"
     bool specs_parsed = false;
 
@@ -328,16 +323,37 @@ struct read_builder {
                         if (*s == '%') {
                             const char* start = s++;
                             while (*s && !std::isalpha((unsigned char)*s)) s++;
-                            if (*s) s++;
+                            if (*s) {
+                                // Extract width and decimals from spec
+                                std::string spec_only(start + 1, s - start - 1);
+                                size_t dot = spec_only.find('.');
+                                if (dot != std::string::npos)
+                                    r_decimals[n_specs] = atoi(spec_only.c_str() + dot + 1);
+                                s++;
+                            }
                             r_specs[n_specs++] = std::string(start, s - start);
                         } else {
-                            s++;  // skip non-% characters between specs
+                            s++;
                         }
                     }
                 }
                 // Use the next specifier for this item
                 if (item_index < n_specs) {
-                    fscanf(fp, r_specs[item_index].c_str(), &val);
+                    int n = fscanf(fp, r_specs[item_index].c_str(), &val);
+                    // Fortran D/E/F/G format: integer inputs without decimal point
+                    // are scaled: D6.3 with input "7" → 0.007
+                    if (n >= 1 && r_decimals[item_index] > 0) {
+                        if constexpr (std::is_floating_point_v<T>) {
+                            double dval = static_cast<double>(val);
+                            if (dval == std::trunc(dval) && dval != 0.0) {
+                                double scale = 1.0;
+                                for (int _i = 0; _i < r_decimals[item_index]; _i++)
+                                    scale *= 10.0;
+                                val = static_cast<T>(dval / scale);
+                            }
+                        }
+                    }
+                    (void)n;
                 }
                 ++item_index;
             }

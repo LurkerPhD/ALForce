@@ -1328,25 +1328,26 @@ class FortranParser:
             if self.match(TokenKind.DELIMITER, "("):
                 self.advance()
                 # Check for internal file write: write(char_var, fmt) items
-                internal_file = None
+                # Save position of first argument for later disambiguation
+                _first_expr = None
+                _first_was_comma = False
                 if (self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and
                     not (self.pos + 1 < len(self.tokens) and
                          self.tokens[self.pos + 1].kind == TokenKind.OPERATOR and
                          self.tokens[self.pos + 1].value == "=")):
-                    expr = self.parse_expression()
+                    _first_expr = self.parse_expression()
                     if self.match(TokenKind.DELIMITER, ","):
-                        internal_file = expr
-                        if isinstance(expr, Identifier):
-                            io.unit = expr.name
-                        elif isinstance(expr, Literal):
-                            io.unit = expr.value
+                        _first_was_comma = True
+                        if isinstance(_first_expr, Identifier):
+                            io.unit = _first_expr.name
+                        elif isinstance(_first_expr, Literal):
+                            io.unit = _first_expr.value
                         self.advance()  # skip ,
                     else:
-                        internal_file = expr
-                        if isinstance(expr, Identifier):
-                            io.unit = expr.name
-                        elif isinstance(expr, Literal):
-                            io.unit = expr.value
+                        if isinstance(_first_expr, Identifier):
+                            io.unit = _first_expr.name
+                        elif isinstance(_first_expr, Literal):
+                            io.unit = _first_expr.value
 
                 # Parse specifiers
                 while not self.match(TokenKind.DELIMITER, ")"):
@@ -1367,8 +1368,8 @@ class FortranParser:
                         if self.match(TokenKind.OPERATOR, "="):
                             self.advance()
                             self._parse_io_specifier_value(io, spec)
-                        elif internal_file is not None:
-                            io.fmt = ident_value  # second bare identifier = format variable
+                        else:
+                            io.fmt = ident_value  # bare identifier as format variable
                     elif self.peek().kind == TokenKind.STRING_LIT:
                         io.fmt = self.advance().value
                     elif self.match(TokenKind.DELIMITER, ","):
@@ -1376,6 +1377,18 @@ class FortranParser:
                     else:
                         self.advance()
                 self.expect(TokenKind.DELIMITER, ")")
+
+                # Disambiguate internal vs file I/O: only internal if
+                # fmt is a string literal (not * and not integer label)
+                # AND the first argument was an identifier followed by ,
+                # AND there was no explicit unit= specifier.
+                internal_file = None
+                if _first_expr is not None and _first_was_comma:
+                    is_string_fmt = bool(io.fmt) and (io.fmt.startswith("'") or io.fmt.startswith('"'))
+                    if is_string_fmt and not io.iostat_var and not io.err_label and not io.end_label:
+                        # Likely internal file: write(char_var, "fmt")
+                        internal_file = _first_expr
+                    # else: regular file I/O with variable unit number
 
                 if internal_file is not None:
                     io.internal_file = internal_file
@@ -1405,14 +1418,14 @@ class FortranParser:
             # REWIND unit or REWIND(unit) or REWIND(unit=expr)
             if self.peek().kind == TokenKind.INTEGER_LIT:
                 io.unit = int(self.advance().value)
-            elif self.peek().kind == TokenKind.IDENTIFIER and not self.match(TokenKind.DELIMITER, "("):
+            elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and not self.match(TokenKind.DELIMITER, "("):
                 io.unit = self.advance().value
             elif self.match(TokenKind.DELIMITER, "("):
                 self.advance()
                 # First arg may be unit expression without 'unit='
                 if self.peek().kind == TokenKind.INTEGER_LIT:
                     io.unit = int(self.advance().value)
-                elif self.peek().kind == TokenKind.IDENTIFIER:
+                elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                     saved = self.pos
                     name = self.advance().value
                     if self.match(TokenKind.OPERATOR, "="):
@@ -1424,7 +1437,7 @@ class FortranParser:
                         io.unit = int(name) if name.isdigit() else name
                 while not self.match(TokenKind.DELIMITER, ")"):
                     if self.peek().kind == TokenKind.INTEGER_LIT:
-                        if not hasattr(io, 'unit') or io.unit is None:
+                        if io.unit is None:
                             io.unit = int(self.advance().value)
                         else:
                             self.advance()

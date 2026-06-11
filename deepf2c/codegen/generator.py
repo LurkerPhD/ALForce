@@ -1971,7 +1971,9 @@ class CppGenerator:
                 self._emit(f'f2c::close({unit});')
 
         elif io_type == "REWIND":
-            unit = io_value(stmt.get("unit", 1))
+            unit_raw = stmt.get("unit")
+            if unit_raw is None: unit_raw = 1
+            unit = io_value(unit_raw)
             self._emit(f'f2c::rewind({unit});')
 
         elif io_type == "BACKSPACE":

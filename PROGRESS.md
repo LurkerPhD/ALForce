@@ -219,7 +219,7 @@
 
 #### OPEN ACTION
 
-- [ ] `test/open_action.f`
+- [x] PASS      `test/open_action.f`
 - [ ] `test/open_position_action.f`
 
 #### OPEN BLANK

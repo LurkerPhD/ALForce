@@ -158,7 +158,7 @@
 - [ ] `test/read_format.f` (⊘ DIFF)
 - [ ] `test/read_i.f` (⏳ GFORTRAN)
 - [x] PASS      `test/read_test_1.f`
-- [ ] `test/read_test_2.f`
+- [x] PASS      `test/read_test_2.f`
 - [ ] `test/read_test_3.f`
 
 #### READ 多行

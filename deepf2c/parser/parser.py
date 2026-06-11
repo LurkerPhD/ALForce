@@ -94,9 +94,9 @@ class FortranParser:
             if self.peek().kind == TokenKind.EOF:
                 break
 
-            # Check for LABEL
+            # Check for LABEL (fixed-format LABEL or free-format INTEGER_LIT)
             stmt_label = 0
-            if self.peek().kind == TokenKind.LABEL:
+            if self.peek().kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
                 stmt_label = int(self.advance().value)
 
             tok = self.peek()
@@ -262,9 +262,9 @@ class FortranParser:
                 # Not TYPE ::, restore and fall through to parse_statement
                 self.pos = saved_pos
 
-            # Check for LABEL
+            # Check for LABEL (fixed-format LABEL or free-format INTEGER_LIT)
             label = 0
-            if self.peek().kind == TokenKind.LABEL:
+            if self.peek().kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
                 label = int(self.advance().value)
 
             stmt = self.parse_statement()
@@ -297,7 +297,7 @@ class FortranParser:
                 break
 
             label = 0
-            if self.peek().kind == TokenKind.LABEL:
+            if self.peek().kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
                 label = int(self.advance().value)
 
             stmt = self.parse_statement()
@@ -703,9 +703,9 @@ class FortranParser:
                     continue
                 self.pos = saved_pos
 
-            # Check for LABEL
+            # Check for LABEL (fixed-format LABEL or free-format INTEGER_LIT)
             label = 0
-            if self.peek().kind == TokenKind.LABEL:
+            if self.peek().kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
                 label = int(self.advance().value)
 
             stmt = self.parse_statement()

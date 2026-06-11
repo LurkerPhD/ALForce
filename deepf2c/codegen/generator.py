@@ -462,13 +462,17 @@ class CppGenerator:
         Uses data_map for DATA initializer values if available."""
         if data_map is None:
             data_map = {}
-        # Build dimension map from all declarations (COMMON decls may lack dims)
+        # Build dimension map and type map from all declarations (COMMON decls may lack dims/types)
         dim_map = {}
+        type_map = {}   # varname -> (var_type, char_len, kind)
         param_map = {}  # varname -> parameter value
         for unit in units:
             for stmt in unit.get("body", []):
                 if not isinstance(stmt, dict):
                     continue
+                vt = stmt.get("var_type", "")
+                char_len = stmt.get("length", 0)
+                kind = stmt.get("kind", 0)
                 for vi in stmt.get("variables", []):
                     if not isinstance(vi, dict):
                         continue
@@ -476,8 +480,12 @@ class CppGenerator:
                     dd = vi.get("dimension", [])
                     if dn and dd:
                         dim_map[dn] = dd
+                    # Collect type info from non-COMMON declarations
+                    if vt != "COMMON" and dn:
+                        vi_ch = vi.get("char_len", 0) or char_len
+                        vi_vt = vi.get("var_type", "") or vt
+                        type_map[dn] = (vi_vt, vi_ch, kind or vi.get("kind", 0))
                 # Collect PARAMETER values for dimension resolution
-                if stmt.get("var_type") == "PARAMETER":
                     for vi in stmt.get("variables", []):
                         if isinstance(vi, dict):
                             pn = vi.get("name", "").lower()
@@ -516,11 +524,27 @@ class CppGenerator:
                     if not vname or vname.lower() in emitted:
                         continue
                     emitted.add(vname.lower())
-                    # Determine C type using Fortran implicit rules
-                    first = vname[0].lower() if vname else ''
-                    c_type = self._c_type("INTEGER") if first in 'ijklmn' else self._c_type("REAL")
+                    # Determine C type from actual declaration (not implicit rules)
+                    ti = type_map.get(vname.lower(), None)
+                    if ti:
+                        c_type_name, char_len, kind = ti
+                        # Handle kind-suffixed types
+                        if kind:
+                            kind_map = {"INTEGER": {2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
+                                        "REAL": {4: "REAL*4", 8: "REAL*8"},
+                                        "LOGICAL": {2: "LOGICAL*2", 4: "LOGICAL*4"}}
+                            mapped = kind_map.get(c_type_name, {}).get(kind)
+                            if mapped:
+                                c_type_name = mapped
+                        c_type = self._c_type(c_type_name)
+                    else:
+                        # Fallback to Fortran implicit rules
+                        first = vname[0].lower() if vname else ''
+                        c_type = self._c_type("INTEGER") if first in 'ijklmn' else self._c_type("REAL")
+                        char_len = 0
                     dims = dim_map.get(vname.lower(), vi.get("dimension", []))
-                    char_len = vi.get("char_len", 0) or stmt.get("length", 0)
+                    if char_len <= 0:
+                        char_len = vi.get("char_len", 0) or stmt.get("length", 0)
                     data_vals = data_map.get(vname.lower(), [])
                     if char_len > 0:
                         if dims:
@@ -1574,6 +1598,25 @@ class CppGenerator:
             self._emit(f'fprintf(stderr, "{msg}\\n");')
         self._emit("exit(0);")
 
+    def _internal_target_expr(self, node) -> str:
+        """Convert an internal-file target expression to C++.
+        For CHARACTER arrays, returns name[0] instead of name
+        since sprintf/write-to-internal requires a single fstring target."""
+        if isinstance(node, dict):
+            t = node.get("__type__", "")
+            if t == "Identifier":
+                name = node.get("name", "").lower()
+                if name in getattr(self, "_char_vars", set()):
+                    dims = self._get_var_dim(name)
+                    if dims:
+                        return f"{name}[0]"
+            elif t == "ArrayRef":
+                # Already has indices, _expr_str handles it
+                return self._expr_str(node)
+            elif t == "SubstringRef":
+                return self._expr_str(node)
+        return self._expr_str(node)
+
     def _emit_io(self, stmt: dict):
         io_type = stmt.get("io_type", "WRITE")
 
@@ -1621,9 +1664,12 @@ class CppGenerator:
 
             if internal:
                 # Internal WRITE: write(char_var, fmt) items
-                fmt_cpp = self._fmt_str(fmt)
+                if fmt == "*":
+                    fmt_cpp = ""
+                else:
+                    fmt_cpp = self._fmt_str(fmt)
                 # Determine the target expression
-                tgt_str = self._expr_str(internal) if isinstance(internal, dict) else str(internal)
+                tgt_str = self._internal_target_expr(internal) if isinstance(internal, dict) else str(internal)
                 is_substring = isinstance(internal, dict) and internal.get("__type__") == "SubstringRef"
                 is_arrayslice = isinstance(internal, dict) and internal.get("__type__") == "ArrayRef"
                 has_implied = any(isinstance(i, dict) and i.get("__type__") == "ImpliedDo" for i in items)
@@ -1689,7 +1735,11 @@ class CppGenerator:
                         else:
                             item_parts.append(self._expr_str(item))
                     items_str = ", ".join(item_parts)
-                    self._emit(f'f2c::sprintf({tgt_str}, "{fmt_cpp}"), {items_str};')
+                    if fmt == "*":
+                        # List-directed internal WRITE: emit list-directed write
+                        self._emit(f'f2c::sprintf({tgt_str}), {items_str};')
+                    else:
+                        self._emit(f'f2c::sprintf({tgt_str}, "{fmt_cpp}"), {items_str};')
                 return
 
             if not fmt:
@@ -1947,7 +1997,7 @@ class CppGenerator:
             items_part = f", {items_str}" if items_str else ""
             if internal_file:
                 # Internal file READ: read_str(buf, fmt), items;
-                tgt_str = self._expr_str(internal_file) if isinstance(internal_file, dict) else str(internal_file)
+                tgt_str = self._internal_target_expr(internal_file) if isinstance(internal_file, dict) else str(internal_file)
                 if fmt == "*":
                     self._emit(f'f2c::read_str({tgt_str}){iostat_suffix}{items_part};')
                 elif not fmt:
@@ -2347,11 +2397,6 @@ class CppGenerator:
         ntype = node.get("__type__", "")
         if ntype == "Identifier":
             name = node.get("name", "?").lower()
-            # CHARACTER array variable used by name: use first element
-            if name in getattr(self, "_char_vars", set()):
-                dims = self._get_var_dim(name)
-                if dims:
-                    return f"{name}[0]"
             return name
         elif ntype == "Literal":
             val = node.get("value", 0)

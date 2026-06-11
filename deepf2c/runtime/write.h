@@ -729,6 +729,10 @@ struct sprintf_builder {
     const char* fmt;
     char _buf[512];
     size_t _pos;
+    bool parsed = false;
+    int nspec = 0;
+    int spec_idx = 0;
+    std::string specs[32];
 
     sprintf_builder(fstring<N>& t, const char* f)
         : target(t), fmt(f), _pos(0) { _buf[0] = '\0'; }
@@ -736,18 +740,54 @@ struct sprintf_builder {
     sprintf_builder(const sprintf_builder&) = delete;
     sprintf_builder& operator=(const sprintf_builder&) = delete;
 
-    // ── Format a single value ──
-    template<typename T>
-    sprintf_builder& operator,(const T& val) {
-        if (!fmt) return *this;  // list-directed internal unsupported for now
+    void parse_format() {
+        if (parsed) return;
+        parsed = true;
         std::string pf = fortran_format_to_printf(fmt);
         while (!pf.empty() && (pf.back() == '\n' || pf.back() == '\r'))
             pf.pop_back();
+        // Split into individual format specifiers (starting with %)
+        // Preserve literal text before/between specifiers
+        const char* s = pf.c_str();
+        // First, collect any literal prefix before the first %
+        std::string prefix;
+        while (*s && *s != '%') { prefix += *s; s++; }
+        while (*s && nspec < 32) {
+            if (*s == '%') {
+                const char* start = s;
+                s++;
+                while (*s && !std::isalpha((unsigned char)*s)) s++;
+                if (*s) s++;
+                // Combine prefix with specifier
+                specs[nspec++] = prefix + std::string(start, s - start);
+                prefix.clear();
+                // Collect any literal text after this spec
+                while (*s && *s != '%') { prefix += *s; s++; }
+            }
+        }
+        // If there's remaining trailing text, it's already handled
+        (void)prefix;
+    }
+
+    // ── Format a single value (consumes one specifier) ──
+    template<typename T>
+    sprintf_builder& operator,(const T& val) {
+        if (!fmt) return *this;
+        parse_format();
         char part[128];
-        snprintf(part, sizeof(part), pf.c_str(), val);
-        size_t avail = sizeof(_buf) - _pos - 1;
+        if (spec_idx < nspec) {
+            snprintf(part, sizeof(part), specs[spec_idx].c_str(), val);
+            spec_idx++;
+        } else {
+            // Wrap around or fallback
+            spec_idx = 0;
+            snprintf(part, sizeof(part), specs[0].c_str(), val);
+            spec_idx = 1;  // consume after re-using
+        }
+        // Append to buffer
         size_t clen = strlen(part);
-        if (clen > avail) clen = avail;
+        if (clen > sizeof(_buf) - _pos - 1)
+            clen = sizeof(_buf) - _pos - 1;
         memcpy(_buf + _pos, part, clen);
         _pos += clen;
         _buf[_pos] = '\0';
@@ -763,6 +803,15 @@ struct sprintf_builder {
         return *this;
     }
 
+    // ── Implied-DO ref (for (i,i=1,N): uses external var) ──
+    template<typename T>
+    sprintf_builder& operator,(const implied_do_ref<T>& ido) {
+        ido.for_each([this](const auto& val) {
+            (*this), val;
+        });
+        return *this;
+    }
+
     // ── Destructor: copy to target ──
     ~sprintf_builder() {
         target = _buf;
@@ -772,6 +821,70 @@ struct sprintf_builder {
 template<size_t N>
 inline sprintf_builder<N> sprintf(fstring<N>& target, const char* fmt) {
     return sprintf_builder<N>(target, fmt);
+}
+
+// ── List-directed sprintf (no format string) ──
+// For internal WRITE with list-directed formatting.
+// Formats each value using write_default_fp into a temp buffer,
+// then copies result to the target fstring.
+template<size_t N>
+struct sprintf_list_builder {
+    fstring<N>& target;
+    char _buf[512];
+    size_t _pos;
+
+    sprintf_list_builder(fstring<N>& t) : target(t), _pos(0) { _buf[0] = '\0'; }
+
+    sprintf_list_builder(const sprintf_list_builder&) = delete;
+    sprintf_list_builder& operator=(const sprintf_list_builder&) = delete;
+
+    template<typename T>
+    sprintf_list_builder& operator,(const T& val) {
+        // Format using snprintf into a temp string, then append
+        char tmp[128];
+        if constexpr (std::is_same_v<T, f2c_integer>) {
+            snprintf(tmp, sizeof(tmp), F2C_FMT_INTEGER, val);
+        } else if constexpr (std::is_same_v<T, f2c_real>) {
+            std::string s = fortran_list_real<9>((double)val);
+            snprintf(tmp, sizeof(tmp), "%s", s.c_str());
+        } else {
+            snprintf(tmp, sizeof(tmp), " %d", (int)val);
+        }
+        size_t clen = strlen(tmp);
+        if (clen > sizeof(_buf) - _pos - 1)
+            clen = sizeof(_buf) - _pos - 1;
+        memcpy(_buf + _pos, tmp, clen);
+        _pos += clen;
+        _buf[_pos] = '\0';
+        return *this;
+    }
+
+    ~sprintf_list_builder() {
+        target = _buf;
+    }
+
+    // ── Implied-DO ──
+    template<typename Func>
+    sprintf_list_builder& operator,(const implied_do<Func>& ido) {
+        ido.for_each([this](const auto& val) {
+            (*this), val;
+        });
+        return *this;
+    }
+
+    // ── Implied-DO ref ──
+    template<typename T>
+    sprintf_list_builder& operator,(const implied_do_ref<T>& ido) {
+        ido.for_each([this](const auto& val) {
+            (*this), val;
+        });
+        return *this;
+    }
+};
+
+template<size_t N>
+inline sprintf_list_builder<N> sprintf(fstring<N>& target) {
+    return sprintf_list_builder<N>(target);
 }
 
 // ── Single-format sprintf (variadic) ──

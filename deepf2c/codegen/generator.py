@@ -352,9 +352,9 @@ class CppGenerator:
                         else:
                             c_ret = "char"
                     self._func_fwd_decls.append(f"{c_ret} {self._mangle_name(uname)}({fwd_pstr});")
-            # Forward declarations for module-contained subprograms
+            # Forward declarations for module-contained and subroutine-contained subprograms
             for unit in units:
-                if unit.get("__type__") == "Module":
+                if unit.get("__type__") in ("Module", "Subroutine", "Function"):
                     for sub in unit.get("contains", []):
                         stype = sub.get("__type__")
                         sname = sub.get("name", "")

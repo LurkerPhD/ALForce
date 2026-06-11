@@ -9,9 +9,9 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 114 |
+| ❌ C++编译失败 (build) | 113 |
 | ❌ convert失败 | 45 |
-| ⚠ 输出不一致 (DIFF) | 162 |
+| ⚠ 输出不一致 (DIFF) | 163 |
 | ⊘ 黑名单 (blacklist) | 98 |
 | ✅ 已完成 (PASS) | 226 |
 | **总计** | **645** |
@@ -21,7 +21,6 @@
 > C++编译失败或build问题
 
 [ ] contains_func_in_sub (C++编译失败)
-[ ] contains_sub_in_sub (C++编译失败)
 [ ] contains_sub_in_sub2 (C++编译失败)
 [ ] cray_pointer2 (C++编译失败)
 [ ] cray_pointer4 (C++编译失败)
@@ -236,6 +235,7 @@
 [ ] complex_func (输出不一致)
 [ ] contains_sub_in_if (输出不一致)
 [ ] contains_sub_in_if2 (输出不一致)
+[ ] contains_sub_in_sub (输出不一致)
 [ ] contains_sub_in_if_loc (输出不一致)
 [ ] conv_recipe (输出不一致)
 [ ] cray_pointer1 (输出不一致)

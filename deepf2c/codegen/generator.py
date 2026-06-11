@@ -75,6 +75,34 @@ class CppGenerator:
         self._pointee_map: dict[str, str] = {}  # pointee_name → pointer_name (cray pointer)
         self._pointee_dims: dict[str, list] = {}  # pointee_name → dimension list
         self._common_var_names: set = set()  # names in COMMON blocks (current scope)
+        self._external_func_params: dict[str, dict] = {}  # scope_name -> {param_name: {void_ptr, ret_type, n_args}}
+        self._current_func_call_names: set = set()  # names used as FunctionCall in current scope
+
+    def _collect_func_call_names(self, body: list) -> set:
+        """Collect names used as FunctionCall targets and return them."""
+        names = set()
+        for stmt in body if isinstance(body, list) else []:
+            if isinstance(stmt, dict):
+                tt = stmt.get("__type__", "")
+                if tt == "FunctionCall":
+                    n = stmt.get("name", "").lower()
+                    if n:
+                        names.add(n)
+                # Recurse into nested structures
+                for key in ("value", "target", "body", "args", "io_list", "else_body"):
+                    val = stmt.get(key)
+                    if isinstance(val, dict):
+                        sub = self._collect_func_call_names([val])
+                        names.update(sub)
+                    elif isinstance(val, list):
+                        sub = self._collect_func_call_names(val)
+                        names.update(sub)
+                # Check Assignment value (expression)
+                if tt == "Assignment":
+                    val = stmt.get("value")
+                    if isinstance(val, dict):
+                        names.update(self._collect_func_call_names([val]))
+        return names
 
     def _array_dim_size(self, dim_info, name: str) -> str:
         """Compute the size of a single dimension as a string expression."""
@@ -1829,6 +1857,7 @@ class CppGenerator:
         self._local_var_types = {}
         self._pointee_map = {}
         self._pointee_dims = {}
+        self._current_func_call_names = self._collect_func_call_names(prog.get("body", []))
 
         body = prog.get("body", [])
         self._scan_pointer_decls(body)
@@ -2535,6 +2564,18 @@ class CppGenerator:
         for cn in param_char_usage:
             self._char_vars.add(cn)
 
+        # ── Detect external function parameters ──
+        # Scan body for FunctionCall nodes whose name matches a parameter.
+        # In Fortran, if a parameter is called as `func(args)` in the body,
+        # it's an external function (callback) parameter.
+        func_call_names_in_body = self._collect_func_call_names(sub.get("body", []))
+        external_param_names: set = set()
+        for p in params:
+            pname_low = p.get("name", "").lower()
+            if pname_low in func_call_names_in_body:
+                external_param_names.add(pname_low)
+        self._current_func_call_names = func_call_names_in_body
+
         # Determine actual parameter count from call sites
         sub_name = name.lower()
         actual_param_count = len(params)
@@ -2582,14 +2623,39 @@ class CppGenerator:
                     ptype = "f2c_integer"
                 self._local_var_types[pname_low] = ptype
                 param_strs.append(f"void* _p_{pname}")
-                # Check if this parameter is a non-CHARACTER array
-                is_array_param = (pname_low in param_dims or 
-                    (pname_low in param_array_usage and not is_char)) and not is_char
-                if is_array_param:
-                    # Array parameter: cast to pointer, not reference
-                    cast_lines.append(f"{ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
+                # Check if this parameter is an external function (callback)
+                if pname_low in external_param_names:
+                    # External function parameter: store info for callee-side call generation.
+                    # Don't emit typed reference cast — _p_<name> is a function pointer, not data.
+                    n_args = 0
+                    def _scan_func_args(stmts):
+                        nonlocal n_args
+                        for s in stmts if isinstance(stmts, list) else []:
+                            if isinstance(s, dict):
+                                if s.get("__type__") == "FunctionCall" and s.get("name", "").lower() == pname_low:
+                                    n_args = max(n_args, len(s.get("args", [])))
+                                for _k in ("value", "body", "args", "io_list"):
+                                    _v = s.get(_k)
+                                    if isinstance(_v, list):
+                                        _scan_func_args(_v)
+                                    elif isinstance(_v, dict):
+                                        _scan_func_args([_v])
+                    _scan_func_args(sub.get("body", []))
+                    scope_key = name.lower()
+                    self._external_func_params.setdefault(scope_key, {})[pname_low] = {
+                        "void_ptr": f"_p_{pname}",
+                        "ret_type": ptype,
+                        "n_args": n_args,
+                    }
                 else:
-                    cast_lines.append(f"{ptype}& {pname_low} = *static_cast<{ptype}*>(_p_{pname});")
+                    # Check if this parameter is a non-CHARACTER array
+                    is_array_param = (pname_low in param_dims or 
+                        (pname_low in param_array_usage and not is_char)) and not is_char
+                    if is_array_param:
+                        # Array parameter: cast to pointer, not reference
+                        cast_lines.append(f"{ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
+                    else:
+                        cast_lines.append(f"{ptype}& {pname_low} = *static_cast<{ptype}*>(_p_{pname});")
         # Add extra params if calls pass more args than declared
         while p_idx + alt_count + extra_idx < actual_param_count:
             extra_idx += 1
@@ -2628,6 +2694,25 @@ class CppGenerator:
         save_names = set()
         declared = set()
         data_map = {}  # varname -> [values from DATA statements]
+        # Detect bare SAVE (SAVE without variable list): all local vars are saved.
+        # The parser emits SAVE as ASTNode (same as EXTERNAL), so we detect it
+        # by finding an ASTNode appearing after the last Declaration but before
+        # the first executable statement.
+        has_bare_save = False
+        last_decl_idx = -1
+        for idx, stmt in enumerate(body):
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration" and \
+               stmt.get("var_type", "") not in ("", "IMPLICIT", "EXTERNAL"):
+                last_decl_idx = idx
+        if last_decl_idx >= 0 and last_decl_idx + 1 < len(body):
+            for idx in range(last_decl_idx + 1, len(body)):
+                stmt = body[idx]
+                tt = stmt.get("__type__", "") if isinstance(stmt, dict) else ""
+                if tt == "ASTNode":
+                    has_bare_save = True
+                    break
+                elif tt not in ("", "Declaration"):
+                    break
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                 for vi in stmt.get("variables", []):
@@ -2723,6 +2808,16 @@ class CppGenerator:
         for vname, (needs_init, _idx) in first_use_locs.items():
             if not needs_init and vname.lower() not in param_names and vname.lower() not in self._do_vars and vname.lower() not in equiv_names:
                 self._pending_merge_decls[vname.lower()] = self._get_implicit_type(sub, vname)
+
+        # If bare SAVE (no variable list), mark all local variables as SAVE'd
+        if has_bare_save:
+            for vn in declared:
+                if vn not in param_names and vn not in common_names and vn not in equiv_names:
+                    save_names.add(vn)
+            # Also add implicit variables
+            for vn in implicit:
+                if vn not in param_names and vn not in common_names and vn not in equiv_names:
+                    save_names.add(vn)
 
         merged_decls = self._merge_declarations(body)
         sub_skip = param_names | common_names | equiv_names | self._do_vars
@@ -2977,6 +3072,7 @@ class CppGenerator:
         self._pointee_map = {}
         self._pointee_dims = {}
         self._used_labels = set()
+        self._current_func_call_names = self._collect_func_call_names(func.get("body", []))
         self._scan_pointer_decls(func.get("body", []))
         ret_type = func.get("return_type", "REAL")
         c_ret = self._c_type(ret_type)
@@ -3756,6 +3852,11 @@ class CppGenerator:
         for a_idx, a in enumerate(args):
             if isinstance(a, dict) and a.get("__type__") == "Identifier":
                 arg_name = a["name"].lower()
+                # Check if this identifier is a function being passed as callback
+                # (it was used as a FunctionCall target in the current scope)
+                if arg_name in self._current_func_call_names:
+                    arg_strs.append(f"reinterpret_cast<void*>({arg_name}_)")
+                    continue
                 # If callee expects CHARACTER*(*) at this position (by index),
                 # wrap the fstring<N> in a std::string temporary for ABI compat
                 if a_idx in char_star_param_indices:
@@ -5184,6 +5285,23 @@ class CppGenerator:
             if rst:
                 self._emit(f"{rst};")
             return
+        # Check if this is a call through an external function parameter (callback)
+        current_scope = self.current_function
+        if current_scope and name_lower in self._external_func_params.get(current_scope, {}):
+            ef_info = self._external_func_params[current_scope][name_lower]
+            void_ptr = ef_info["void_ptr"]
+            ret_type = ef_info["ret_type"]
+            n_args = ef_info.get("n_args", len(stmt.get("args", [])))
+            void_args = ", ".join(["void*"] * n_args)
+            func_ty = f"{ret_type} (*)({void_args})"
+            # Generate temp vars for args and call through function pointer
+            args = stmt.get("args", [])
+            call_args = []
+            for a in args:
+                _, addr = self._get_arg_temp_decl(a)
+                call_args.append(addr)
+            self._emit(f"reinterpret_cast<{func_ty}>({void_ptr})({', '.join(call_args)});")
+            return
         c_func = FORTRAN_INTRINSIC_TO_C.get(name.upper(), "")
         if not c_func:
             # User-defined function: use mangled name (lowercase + _ suffix)
@@ -5566,6 +5684,23 @@ class CppGenerator:
                     return f"{name}[{' + '.join(flat_parts)}]"
                 # If no declared dimensions, it's a function call not an array ref
                 if not arr_dims:
+                    current_scope = self.current_function
+                    # Check if this is a call through an external function parameter (callback)
+                    if current_scope and name in self._external_func_params.get(current_scope, {}):
+                        ef_info = self._external_func_params[current_scope][name]
+                        void_ptr = ef_info["void_ptr"]
+                        ret_type = ef_info["ret_type"]
+                        n_args = ef_info.get("n_args", len(args))
+                        void_args = ", ".join(["void*"] * n_args)
+                        func_ty = f"{ret_type} (*)({void_args})"
+                        # For ABI-compatible calls, pass args via void* (need temp vars)
+                        call_args = []
+                        for i, a in enumerate(arg_strs):
+                            orig_arg = args[i] if i < len(args) else {}
+                            decl, addr = self._get_arg_temp_decl(orig_arg)
+                            self._emit(decl)
+                            call_args.append(addr)
+                        return f"reinterpret_cast<{func_ty}>({void_ptr})({', '.join(call_args)})"
                     # For ABI-compatible calls, pass args via void* (need temp vars)
                     call_args = []
                     for i, a in enumerate(arg_strs):

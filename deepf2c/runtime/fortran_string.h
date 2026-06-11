@@ -27,7 +27,9 @@ public:
 
     fstring() {
         // Space-pad to Fortran default
-        std::memset(data_, ' ', N);
+        // Match gfortran behavior: stack CHARACTER vars are not initialized
+        // (zero-filled by default on Linux stack)
+        std::memset(data_, 0, N);
     }
 
     fstring(const char* s) {

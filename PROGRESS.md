@@ -57,7 +57,7 @@
 
 #### WRITE 边缘场景
 
-- [ ] ⚠ DIFF      `test/write_cref.f`
+- [x] PASS      `test/write_cref.f`
 - [ ] `test/write_extra_parentheses.f` (⏳ GFORTRAN)
 - [ ] ⚠ DIFF      `test/write_name.f`
 - [x] `test/write_pow.f`

@@ -338,15 +338,17 @@ inline void write_default_fp(FILE* fp, T val) {
     } else if constexpr (std::is_floating_point_v<T>) {
         // Float/double literal fallback
         fprintf(fp, F2C_FMT_DOUBLE, (double)val);
-    } else if constexpr (is_common_arr<T>::value) {
-        // common_arr<T,N>: print each element space-separated
-        for (int _i = 0; _i < val.capacity(); _i++) {
-            write_default_fp(fp, val.data()[_i]);
-        }
-    } else {
-        // For fstring<N> types: use .data() and .capacity()
-        fprintf(fp, " %.*s", (int)val.capacity(), val.data());
+} else if constexpr (is_common_arr<T>::value) {
+    // common_arr<T,N>: print each element space-separated
+    for (int _i = 0; _i < val.capacity(); _i++) {
+        write_default_fp(fp, val.data()[_i]);
     }
+} else {
+    // For fstring<N> and other types with .data() / .capacity():
+    // Output raw bytes via fwrite (handles null bytes, matching Fortran)
+    fprintf(fp, " ");
+    fwrite(val.data(), 1, val.capacity(), fp);
+}
 }
 
 inline void write_end_record_fp(FILE* fp = stdout) {
@@ -394,9 +396,14 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
 #endif
     } else if constexpr (std::is_floating_point_v<T>) {
         fprintf(fp, F2C_FMT_DOUBLE, (double)val);
+    } else if constexpr (is_common_arr<T>::value) {
+        // common_arr<T,N>: print each element space-separated
+        for (int _i = 0; _i < val.capacity(); _i++) {
+            write_default_nospace_fp(fp, val.data()[_i]);
+        }
     } else {
-        // fstring<N> — no leading space
-        fprintf(fp, "%.*s", (int)val.capacity(), val.data());
+        // fstring<N> — no leading space, use fwrite for null byte safety
+        fwrite(val.data(), 1, val.capacity(), fp);
     }
 }
 

@@ -144,60 +144,17 @@ def preview_task(task_index, total_tasks, task_text, full_prompt):
     print(f"{'='*60}")
 
 
-def run_copilot(task_prompt, task_index, total_tasks, task_text, dry_run=False):
-    """调用 copilot -p 执行单个任务"""
+def run_copilot(task_prompt, task_index, total_tasks, task_text):
+    """直接运行 copilot -p，输出到终端，进程结束后返回。"""
     print(f"\n{'='*60}")
-    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]")
-    
-    if dry_run:
-        print(f"[预览模式] 任务 {task_index}/{total_tasks}:")
-        print(f"  {task_text[:100]}{'...' if len(task_text) > 100 else ''}")
-        print(f"Prompt 长度: {len(task_prompt)} 字符")
-        print(f"{'='*60}")
-        return True
-    
-    print(f"正在处理任务 {task_index}/{total_tasks}:")
-    print(f"  {task_text[:100]}{'...' if len(task_text) > 100 else ''}")
-    print(f"完整 Prompt: {task_prompt[:200]}...")
+    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] "
+          f"任务 {task_index}/{total_tasks}: {task_text}")
     print(f"{'='*60}")
-    
-    cmd = [
-        "copilot",
-        "-p", task_prompt,
-        "--allow-all-tools",
-        "--resume"
-    ]
-    
-    try:
-        # 使用 Popen 实时输出
-        process = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1
-        )
-        
-        # 实时打印输出
-        for line in process.stdout:
-            print(line, end='', flush=True)
-        
-        return_code = process.wait()
-        
-        if return_code == 0:
-            print(f"\n✅ 任务 {task_index} 完成")
-            return True
-        else:
-            print(f"\n❌ 任务 {task_index} 失败，退出码: {return_code}")
-            return False
-            
-    except FileNotFoundError:
-        print("错误：找不到 'copilot' 命令。请确保已安装 GitHub Copilot CLI")
-        print("安装命令: npm install -g @github/copilot")
-        sys.exit(1)
-    except Exception as e:
-        print(f"执行出错: {e}")
-        return False
+
+    result = subprocess.run(
+        ["copilot", "-p", task_prompt],
+    )
+    return result.returncode == 0
 
 
 def main():
@@ -276,25 +233,24 @@ def main():
         
         # 执行或预览
         if dry_run:
-            # preview_task(idx, len(pending_tasks), task['text'], full_prompt)
             processed_count += 1
-            # dry-run 模式下也模拟等待，但时间很短
             if idx < len(pending_tasks):
-                print(f"\n⏳ 预览模式：处理案例: {task['text']}, 模拟等待 1 秒...")
+                print(f"\n⏳ 预览模式：处理案例: {task['text']}")
                 time.sleep(1)
         else:
-            success = run_copilot(full_prompt, idx, len(pending_tasks), task['text'], dry_run=False)
+            try:
+                success = run_copilot(full_prompt, idx, len(pending_tasks), task['text'])
+            except FileNotFoundError:
+                print("错误：找不到 'copilot' 命令。请确保已安装 GitHub Copilot CLI")
+                sys.exit(1)
             
             if success:
                 processed_count += 1
             else:
-                failed_tasks.append({
-                    "index": idx,
-                    "text": task['text']
-                })
+                failed_tasks.append({"index": idx, "text": task['text']})
                 print(f"\n⚠️ 任务 {idx} 失败，继续处理下一个...")
             
-            # 等待，避免限流（最后一个任务不需要等待）
+            # 等待，避免限流
             if idx < len(pending_tasks):
                 print(f"\n⏳ 等待 {wait_seconds} 秒后继续...")
                 time.sleep(wait_seconds)
@@ -326,3 +282,4 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         print("\n\n⚠️ 用户中断执行。")
         sys.exit(0)
+

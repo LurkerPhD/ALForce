@@ -138,7 +138,7 @@
 - [x] PASS      `test/read_err.f`
 - [x] PASS      `test/read_fmt_past_end_of_line.f`
 - [x] PASS      `test/read_iostat_end_err_1.f`
-- [ ] ❌ BUILD FAIL      `test/read_iostat_end_err_2.f`
+- [x] PASS      `test/read_iostat_end_err_2.f`
 - [ ] ⚠ DIFF      `test/read_iostat_from_file.f`
 - [ ] ❌ BUILD FAIL      `test/read_iostat_from_string.f`
 - [ ] ⚠ DIFF      `test/read_rec_iostat.f`

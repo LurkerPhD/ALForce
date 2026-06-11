@@ -2639,6 +2639,12 @@ class CppGenerator:
                 l_wrapped = f"std::string({left})" if left.startswith('"') else left
                 r_wrapped = f"std::string({right})" if right.startswith('"') else right
                 return f"({l_wrapped} + {r_wrapped})"
+            # Relational/logical operators produce LOGICAL in Fortran.
+            # Wrap in f2c_logical so WRITE prints T/F instead of 0/1.
+            _log_ops = {".EQ.", ".NE.", ".LT.", ".LE.", ".GT.", ".GE.",
+                         ".EQV.", ".NEQV."}
+            if op.upper() in _log_ops:
+                return f"f2c_logical({left} {c_op} {right})"
             return f"({left} {c_op} {right})"
         elif ntype == "UnaryOp":
             operand = self._expr_str(node.get("operand"))

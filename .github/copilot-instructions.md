@@ -4,6 +4,8 @@
 
 DeepF2C is a Fortran-to-C++ transpiler that targets **ABI-level compatibility** — generated C++ can call and be called by untranslated Fortran code. It supports F77 fixed-format and F90 free-format, with a focus on incremental migration.
 
+**Requirements**: Python 3.8+, g++ 8+, gfortran or ifort, CMake 3.14+.
+
 ## Build, Test, and Lint Commands
 
 ```bash
@@ -22,6 +24,10 @@ python3 run.py --filter common
 # Control which phases to run (1=configure,2=fort_build,3=convert,4=cpp_build,5=compare)
 python3 run.py --phases 1,2,3    # Only build convert, skip C++ build & compare
 python3 run.py --phases 5        # Only run & compare (skip all builds)
+
+# Debug: run Fortran or C++ version only and print stdout
+python3 run.py --run fort add_reals
+python3 run.py --run cpp add_reals
 
 # Quick parser-only test across all test files (no compilation)
 python3 test_parse.py
@@ -61,14 +67,14 @@ Steps are incremental — `check_step_done()` in `pipeline_utils.py` skips compl
 
 ### Key Modules
 
-- **`lexer/lexer.py`** — Dual-mode tokenizer (F77 fixed-format + F90 free-format)
-- **`parser/parser.py`** — Recursive-descent parser producing Fortran AST
-- **`semantic/analyzer.py`** — Cross-file symbol table, COMMON block merging, EQUIVALENCE analysis
-- **`codegen/generator.py`** — The main workhorse: converts AST to C++ source, mapping Fortran types, I/O, arrays, and control flow
-- **`transformer/`** — AST transformation layer (Fortran AST → C++ AST)
-- **`abi/`** — ABI adaptation layer (calling conventions, name mangling)
-- **`runtime/`** — Header-only C++ library (`common.h`, `intrinsics.h`, `array.h`, `write.h`, `io.h`, `fortran_string.h`, etc.) that implements Fortran semantics the generated code depends on
-- **`ast_nodes.py`** — `@dataclass` AST node definitions plus type/intrinsic mapping tables (`FORTRAN_TO_C_TYPE`, `FORTRAN_INTRINSIC_TO_C`)
+- **`ast_nodes.py`** — `@dataclass` AST node definitions plus type/intrinsic mapping tables (`FORTRAN_TO_C_TYPE`, `FORTRAN_INTRINSIC_TO_C`). All AST nodes subclass `ASTNode` with a `node_type: NodeType` enum field.
+- **`lexer/lexer.py`** — Dual-mode tokenizer (F77 fixed-format + F90 free-format). File extension determines format: `.f`/`.for`/`.f77` → fixed, `.f90`/`.f95`/`.f03`/`.f08` → free.
+- **`parser/parser.py`** — Recursive-descent parser using **Pratt parser** (operator-precedence climbing) for expressions.
+- **`semantic/analyzer.py`** — Cross-file symbol table, COMMON block merging, EQUIVALENCE analysis, type inference.
+- **`codegen/generator.py`** — The main workhorse. Uses the **`void*` parameter strategy** for ABI compatibility: all Fortran subprogram parameters are passed as `void*` and cast internally via `static_cast`. Functions wrapped in `extern "C"` blocks. C++ reserved keywords escaped via `_safe_ident(name)` which appends `_` (e.g., Fortran `and` → C++ `and_`).
+- **`transformer/`** — AST transformation layer (Fortran AST → C++ AST — currently a placeholder).
+- **`abi/`** — ABI adaptation layer (reserved for future platform-specific logic).
+- **`runtime/`** — Header-only C++ library. All generated `.cpp` files `#include "runtime/common.h"`. Encapsulates column-major array access (`F2C_IDX2(i,j,d1)` macro), `f2c_string<N>` for fixed-length Fortran strings, I/O chaining (`f2c::write(6), a, b, c;`), and 60+ intrinsic wrappers.
 
 ### Test Framework
 
@@ -81,15 +87,19 @@ Steps are incremental — `check_step_done()` in `pipeline_utils.py` skips compl
 
 Test cases are single `.f` / `.f90` files or multi-file directories under `test/`. Build artifacts go to `build_test/`.
 
+### Key Documentation
+
+Detailed design docs live in `docs/spec/`. Recommended reading order: `01-overview.md` → `04-architecture.md` → `05-abi-spec.md` → `08-syntax-matrix.md` → `09-cli-api.md`. Numbered spec files (e.g., `42-my-fix.md`) document fixes for individual test cases.
+
 ### Blacklist System
 
-`run_blacklist.json` categorizes failing tests:
+`run_blacklist.json` categorizes failing tests with four keys:
 - **`gfortran`** — Cannot compile with gfortran; blocked, skip
 - **`convert`** — Pipeline conversion failure
 - **`build`** — C++ compilation failure
 - **`diff`** — Output mismatch
 
-Only non-blacklisted tests are in scope for development.
+Only non-blacklisted tests are in scope for development. Tests should be moved out of `gfortran` into one of the other categories when they become parseable/targetable.
 
 ## Key Conventions
 
@@ -100,7 +110,7 @@ The project is test-driven. The standard iteration cycle:
 2. Pick one failing (non-blacklisted) test case to fix
 3. Modify pipeline/parser/codegen/runtime code to make it PASS
 4. **Never run full `run.py` for testing a fix** — always test with a single case or small subset. Always use `--clean`
-5. After each PASS, update `PROGRESS.md` checkbox and add a note to `docs/spec/`
+5. After each PASS, update `PROGRESS.md` checkbox manually and add a note to `docs/spec/` as a numbered spec file (e.g., `42-my-fix.md`)
 6. After 10 newly-PASSed tests, run a full regression with `python3 run.py`
 7. After each meaningful fix, make a git commit with a descriptive message
 
@@ -113,6 +123,17 @@ The project is test-driven. The standard iteration cycle:
 
 Generated C++ code must closely mirror the original Fortran structure — no large blocks of boilerplate inserted into `.cpp` files. All complex Fortran semantics (string handling, I/O formatting, COMMON blocks, arrays) are encapsulated in the `runtime/` header library. Generated code calls into this library minimally.
 
+Key characteristics of generated C++:
+- Functions wrapped in `extern "C" { ... }` for ABI compatibility
+- All parameters passed as `void*` (cast internally via `static_cast`)
+- Variables use `f2c_*` typedefs (e.g., `f2c_real`, `f2c_integer`, `f2c_logical`)
+- I/O uses comma-operator chaining: `f2c::write(6), a, b, c;`
+- C++ reserved keywords escaped with `_safe_ident()` (e.g., Fortran `and` → C++ `and_`)
+- Column-major array access via `F2C_IDX2(i, j, d1)` macro (Fortran 1-based → C 0-based)
+- `CHARACTER*N` → `f2c_string<N>`, `CHARACTER*1` → `char`
+- Arrays keep separate dimensions (`a[2][3]`) rather than flattening to `a[6]`
+- FORMAT labels generate proper format-string parsing; `(A)` with char uses `%c`, with strings uses `%s`
+
 ### Intermediate JSON Format
 
 Pipeline steps communicate exclusively through JSON files in the work directory. Each step reads the previous step's output file by name (e.g., `parse.json`, `analyze.json`). The AST is serialized to JSON via `ast_to_dict()` in `step3_parse.py`, using `__type__` fields to preserve node types during round-tripping.
@@ -123,20 +144,17 @@ All Fortran types map to `f2c_*` typedefs defined in `runtime/common.h` (e.g., `
 
 ### Status Tracking
 
-`PROGRESS.md` is the authoritative progress tracker with a per-test-case checklist. Use these status markers:
-- `⊘ EXCLUDED` — Blacklisted
-- `⏳ BLOCKED` — Gfortran-blacklisted, waiting on ifort support
-- `[ ]` — Not yet passing
-- `[x]` — PASS
-- `❌ BUILD FAIL` / `⚠ DIFF` — Failure type annotation
-
-`PROGRESS.md` is auto-generated by `gen_progress.py` which reads `run_blacklist.json` and the `test/` directory listing. Do not manually edit the file structure — update `run_blacklist.json` and regenerate.
+`PROGRESS.md` is a flat checklist with 645+ test items, grouped into sections by status:
+- `❌ C++编译失败 (build)` — Items with `(C++编译失败)` or `(build)` annotation
+- `❌ convert失败` — Items with `(convert失败)` annotation
+- `⚠ 输出不一致 (DIFF)` — Items with `(输出不一致)` or `(DIFF)` annotation
+- `⊘ 黑名单` — Items with any `黑名单` annotation (gfortran/convert/diff)
+- `✅ 已完成 (PASS)` — Items marked `[x]`
 
 ### Code Change Constraints
 
 - **No boilerplate in generated code** — don't insert large helper blocks into `.cpp` output. Encapsulate complex Fortran semantics in the `runtime/` header library instead.
 - **Generated C++ must mirror Fortran structure** — the `.cpp` should be a direct, line-by-line analog of the original `.f`.
-- **F77 before F90** — always fix fixed-format issues before tackling free-format/modern syntax.
 - **Test subset, not full** — only run single or few test cases during development, never the whole suite. Use `python3 run.py <name> --clean` with `--filter` or explicit name args.
 
 ### Test Case Requirements
@@ -197,3 +215,10 @@ All test run output goes to `build_test/test_run.log` with `[HH:MM:SS]` timestam
 ### Copilot Task Runner (Meta-Tooling)
 
 `loop.py` is a Copilot Task Runner that iterates through `PROGRESS.md` pending items and calls `copilot -p` for each one. It supports `--dry-run`, `--reset`, `--wait N`, `--progress-file PATH`, and `--prompt-file PATH` options. This is used for batch-processing test cases and should not be confused with the core test runner (`run.py`).
+
+### Key Code Patterns
+
+- **C++ keyword avoidance**: `_safe_ident(name)` in `codegen/generator.py` appends `_` to any Fortran identifier matching a C++ reserved keyword (e.g., `and` → `and_`, `or` → `or_`, `not` → `not_`)
+- **Column-major indexing**: `F2C_IDX2(i, j, d1) = ((j)-1)*(d1) + ((i)-1)` — used throughout runtime for Fortran memory layout
+- **Format detection**: `pipeline_utils.py` defines `FREE_FORMAT_EXTENSIONS` — files with `.f90`/`.f95`/`.f03`/`.f08` (or uppercase variants) are parsed with free-format rules; all others use fixed-format rules
+- **Fortran extension support**: `pipeline_utils.py` defines `FORTRAN_EXTENSIONS` set covering `.f`, `.for`, `.f77`, `.f90`, `.f95`, `.f03`, `.f08`, `.ftn` plus uppercase variants

@@ -83,7 +83,7 @@
 - [x] `test/write_internal_file.f`
 - [x] PASS      `test/write_internal_file_2.f`
 - [x] `test/write_internal_file_3.f`
-- [ ] ⚠ DIFF      `test/write_internal_file_4.f`
+- [x] PASS      `test/write_internal_file_4.f`
 
 
 ### 1.5 FORMAT 语句

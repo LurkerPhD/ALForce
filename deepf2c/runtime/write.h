@@ -526,6 +526,13 @@ struct write_builder {
                 fprintf(fp, fmt_spec.c_str(), (double)val);
             else if constexpr (std::is_same_v<std::decay_t<T>, f2c_double>)
                 fprintf(fp, fmt_spec.c_str(), val);
+            else if constexpr (std::is_same_v<std::decay_t<T>, char>) {
+                // Single char: format with %c, not %s (ptr)
+                if (fmt_spec.find("%s") != std::string::npos)
+                    fprintf(fp, "%c", val);
+                else
+                    fprintf(fp, fmt_spec.c_str(), val);
+            }
             else if constexpr (is_fstring<std::decay_t<T>>::value) {
                 // Fortran CHARACTER: output exactly capacity() chars (fixed-width, space-padded)
                 fwrite(val.data(), 1, val.capacity(), fp);
@@ -842,8 +849,10 @@ struct sprintf_list_builder {
     sprintf_list_builder& operator,(const T& val) {
         // Format using snprintf into a temp string, then append
         char tmp[128];
-        if constexpr (std::is_same_v<T, f2c_integer>) {
-            snprintf(tmp, sizeof(tmp), F2C_FMT_INTEGER, val);
+        if constexpr (std::is_same_v<T, f2c_integer> || std::is_integral_v<T>) {
+            // Fortran list-directed internal write uses I12 format without leading space
+            // F2C_FMT_INTEGER has leading space which is correct for stdout but not for internal
+            snprintf(tmp, sizeof(tmp), "%12d", (int)val);
         } else if constexpr (std::is_same_v<T, f2c_real>) {
             std::string s = fortran_list_real<9>((double)val);
             snprintf(tmp, sizeof(tmp), "%s", s.c_str());

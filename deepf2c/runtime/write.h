@@ -740,7 +740,8 @@ struct write_builder {
                 fprintf(fp, fmt_spec.c_str(), val);
             else if constexpr (std::is_same_v<std::decay_t<T>, char>) {
                 // Single char: format with %c, not %s (ptr)
-                if (fmt_spec.find("%s") != std::string::npos)
+                // Check for %s, %1s, %8s etc — any %[width]s format
+                if (fmt_spec.size() >= 2 && fmt_spec.front() == '%' && fmt_spec.back() == 's')
                     fprintf(fp, "%c", val);
                 else
                     fprintf(fp, fmt_spec.c_str(), val);
@@ -994,14 +995,24 @@ struct sprintf_builder {
         if (!fmt) return *this;
         parse_format();
         char part[128];
+        const char* spec = nullptr;
         if (spec_idx < nspec) {
-            snprintf(part, sizeof(part), specs[spec_idx].c_str(), val);
+            spec = specs[spec_idx].c_str();
             spec_idx++;
         } else {
-            // Wrap around or fallback
             spec_idx = 0;
-            snprintf(part, sizeof(part), specs[0].c_str(), val);
-            spec_idx = 1;  // consume after re-using
+            spec = specs[0].c_str();
+            spec_idx = 1;
+        }
+        // Handle char + %s format: use %c to avoid undefined behavior
+        if constexpr (std::is_same_v<std::decay_t<T>, char>) {
+            std::string s = spec;
+            if (s.size() >= 2 && s.front() == '%' && s.back() == 's')
+                snprintf(part, sizeof(part), "%c", val);
+            else
+                snprintf(part, sizeof(part), spec, val);
+        } else {
+            snprintf(part, sizeof(part), spec, val);
         }
         // Append to buffer
         size_t clen = strlen(part);

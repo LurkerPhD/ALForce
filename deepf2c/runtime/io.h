@@ -66,11 +66,12 @@ inline std::string fortran_format_to_scanf(const char* fmt) {
                 }
                 break;
             case 'F': case 'f': case 'E': case 'e': case 'D': case 'd':
-                { int w = 0; p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
-                  if (*p == '.') { p++; while (*p >= '0' && *p <= '9') p++; }
+                { int w = 0, d = 0; p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                  if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
                   if (w == 0) w = 12;
-                  // Always use %lf for scanf (double* pointer), regardless of F2C_REAL_IS_DOUBLE
-                  for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "lf";
+                  // Use %wlf for scanf. The decimal count is stored separately
+                  // in the spec string using a custom suffix: %wlf_DEC
+                  for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "lf_" + std::to_string(d);
                 }
                 break;
             case 'A': case 'a':
@@ -81,10 +82,9 @@ inline std::string fortran_format_to_scanf(const char* fmt) {
                 break;
             case 'X': case 'x': p++; break;
             case 'G': case 'g':
-                { int w = 0; p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
-                  if (*p == '.') { p++; while (*p >= '0' && *p <= '9') p++; }
-                  // Always use %lg for scanf (double* pointer)
-                  for (int r = 0; r < repeat; r++) result += "%lg";
+                { int w = 0, d = 0; p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                  if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
+                  for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "." + std::to_string(d) + "lg";
                 }
                 break;
             default: p++; break;
@@ -324,14 +324,24 @@ struct read_builder {
                             const char* start = s++;
                             while (*s && !std::isalpha((unsigned char)*s)) s++;
                             if (*s) {
-                                // Extract width and decimals from spec
-                                std::string spec_only(start + 1, s - start - 1);
-                                size_t dot = spec_only.find('.');
-                                if (dot != std::string::npos)
-                                    r_decimals[n_specs] = atoi(spec_only.c_str() + dot + 1);
-                                s++;
+                                // Handle length modifiers (l/L): include the actual format letter
+                                if (*s == 'l' || *s == 'L') {
+                                    s += 2; // skip l + format letter (e.g., lf, lg, lX)
+                                } else {
+                                    s++; // skip single format letter
+                                }
                             }
-                            r_specs[n_specs++] = std::string(start, s - start);
+                            const char* spec_end = s;
+                            // Parse decimal count from _N suffix (e.g., %6lf_3 → 3)
+                            if (*s == '_') {
+                                s++;
+                                r_decimals[n_specs] = 0;
+                                while (*s >= '0' && *s <= '9') {
+                                    r_decimals[n_specs] = r_decimals[n_specs] * 10 + (*s - '0');
+                                    s++;
+                                }
+                            }
+                            r_specs[n_specs++] = std::string(start, spec_end - start);
                         } else {
                             s++;
                         }
@@ -353,27 +363,39 @@ struct read_builder {
                             }
                         }
                     }
+                    // Clear EOF/error flags after a successful read
+                    // This prevents false feof() triggers after reading the last item
+                    if (n >= 1) clearerr(fp);
                     (void)n;
                 }
                 ++item_index;
             }
         } else {
             // List-directed read
+            int n = 0;
             if constexpr (is_fstring<T>::value) {
                 std::memset(val.data(), ' ', val.capacity());
-                fscanf(fp, "%s", val.data());
+                n = fscanf(fp, "%s", val.data());
             } else if constexpr (std::is_same_v<T, f2c_integer> || std::is_same_v<T, int>)
 #ifdef F2C_INTEGER_IS_I8
-                fscanf(fp, "%ld", &val);
+                n = fscanf(fp, "%ld", &val);
 #else
-                fscanf(fp, "%d", &val);
+                n = fscanf(fp, "%d", &val);
 #endif
-            else if constexpr (std::is_same_v<T, f2c_real> || std::is_same_v<T, float>)
-                fscanf(fp, "%f", &val);
+            else if constexpr (std::is_same_v<T, f2c_real>)
+#ifdef F2C_REAL_IS_DOUBLE
+                n = fscanf(fp, "%lf", &val);
+#else
+                n = fscanf(fp, "%f", &val);
+#endif
+            else if constexpr (std::is_same_v<T, float>)
+                n = fscanf(fp, "%f", &val);
             else if constexpr (std::is_same_v<T, f2c_double> || std::is_same_v<T, double>)
-                fscanf(fp, "%lf", &val);
+                n = fscanf(fp, "%lf", &val);
             else
-                fscanf(fp, "%s", &val);
+                n = fscanf(fp, "%s", &val);
+            // Clear EOF after successful read to avoid false feof()
+            if (n >= 1) clearerr(fp);
         }
         return *this;
     }
@@ -394,8 +416,17 @@ struct read_builder {
                 if (sf.empty()) {
                     int c;
                     do { c = fgetc(fp); } while (c != '\n' && c != EOF);
+                    // Clear EOF: an empty-format read that fully consumed the
+                    // record should not falsely trigger feof on the next check
+                    clearerr(fp);
                 } else {
-                    int c = fgetc(fp); if (c != '\n' && c != EOF) ungetc(c, fp);
+                    int c = fgetc(fp);
+                    if (c == EOF) {
+                        // Record fully consumed — clear EOF to avoid false feof
+                        clearerr(fp);
+                    } else if (c != '\n') {
+                        ungetc(c, fp);
+                    }
                 }
             }
             if (iostat_ptr) {

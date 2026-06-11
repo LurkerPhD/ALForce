@@ -141,7 +141,7 @@
 - [x] PASS      `test/read_iostat_end_err_2.f`
 - [x] PASS      `test/read_iostat_from_file.f`
 - [x] PASS      `test/read_iostat_from_string.f`
-- [ ] ⚠ DIFF      `test/read_rec_iostat.f`
+- [x] PASS      `test/read_rec_iostat.f`
 - [ ] ❌ BUILD FAIL      `test/read_test_1_iostat.f`
 
 #### READ 列表定向

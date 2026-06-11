@@ -255,6 +255,8 @@ struct read_builder {
     int err_label = 0;
     f2c_integer* iostat_ptr = nullptr;
     bool read_error = false;             // set when fscanf fails (triggers err=)
+    bool end_of_file = false;            // set when fp is null (triggers end=)
+    int rec_num = 0;                     // direct access record number (0 = sequential)
 
     // ── Parsed formatted read state ──
     int item_index = 0;
@@ -281,6 +283,7 @@ struct read_builder {
         : fp(other.fp), owns_fp(other.owns_fp), fmt(other.fmt),
           is_unformatted(other.is_unformatted), end_label(other.end_label),
           err_label(other.err_label), iostat_ptr(other.iostat_ptr), read_error(other.read_error),
+          end_of_file(other.end_of_file), rec_num(other.rec_num),
           item_index(other.item_index), n_specs(other.n_specs), specs_parsed(other.specs_parsed),
           _record_offset(other._record_offset), _x_skip(other._x_skip) {
         std::memcpy(_record_buf, other._record_buf, sizeof(_record_buf));
@@ -295,6 +298,9 @@ struct read_builder {
             is_unformatted = other.is_unformatted;
             end_label = other.end_label; err_label = other.err_label;
             iostat_ptr = other.iostat_ptr;
+            read_error = other.read_error;
+            end_of_file = other.end_of_file;
+            rec_num = other.rec_num;
             item_index = other.item_index; n_specs = other.n_specs;
             specs_parsed = other.specs_parsed;
             _record_offset = other._record_offset;
@@ -345,6 +351,8 @@ struct read_builder {
     }
 
     bool ok() const { return !read_error; }
+    bool was_eof() const { return end_of_file; }
+    read_builder& rec(int r) { rec_num = r; return *this; }
     read_builder& unformatted() { is_unformatted = true; return *this; }
     read_builder& end(int lbl) { end_label = lbl; return *this; }
     read_builder& err(int lbl) { err_label = lbl; return *this; }
@@ -353,7 +361,13 @@ struct read_builder {
     // ── Comma operator: read each item ──
     template<typename T>
     read_builder& operator,(T& val) {
-        if (!fp) return *this;
+        if (!fp) {
+            // No file attached: if rec= was set, it's an error (direct access
+            // on unopened unit). Otherwise it's end-of-file (sequential).
+            read_error = (rec_num != 0);
+            end_of_file = (rec_num == 0);
+            return *this;
+        }
         if (is_unformatted) {
             fread(&val, sizeof(T), 1, fp);
         } else if (fmt) {
@@ -406,8 +420,8 @@ struct read_builder {
                 _record_buf[0] = '\0';
                 _record_offset = 0;
                 if (!fgets(_record_buf, sizeof(_record_buf), fp)) {
-                    // EOF or error — leave read_error false so destructor
-                    // sets iostat based on feof/ferror
+                    // EOF or error: set end_of_file for was_eof() check
+                    end_of_file = feof(fp) != 0;
                     return *this;
                 }
                 // Clear EOF: a successful record read should not falsely
@@ -585,8 +599,8 @@ struct read_builder {
             if (iostat_ptr) {
                 if (read_error) {
                     // Format mismatch or field parse failure: iostat > 0
-                    *iostat_ptr = 5005;
-                } else if (was_eof) {
+                    *iostat_ptr = (rec_num != 0) ? 5001 : 5005;
+                } else if (end_of_file || was_eof) {
                     // End-of-file: iostat < 0
                     *iostat_ptr = -1;
                 } else if (ferror(fp)) {
@@ -597,7 +611,7 @@ struct read_builder {
             }
             if (owns_fp) fclose(fp);
         } else {
-            if (iostat_ptr) *iostat_ptr = 5007;
+            if (iostat_ptr) *iostat_ptr = (rec_num != 0) ? 5001 : -1;
         }
     }
 };

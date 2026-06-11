@@ -1993,6 +1993,8 @@ class CppGenerator:
                         fmt = "'(" + chars.rstrip() + ")'"
             iostat_var = stmt.get("iostat_var", "")
             iostat_suffix = f'.iostat({iostat_var})' if iostat_var else ''
+            rec_val = stmt.get("rec", 0)
+            rec_suffix = f'.rec({rec_val})' if rec_val else ''
             items = stmt.get("io_list", [])
             # For READ with implied-DO items, expand them inline so read
             # values go directly into the target variables (not temp copies)
@@ -2043,23 +2045,25 @@ class CppGenerator:
                 else:
                     fmt_cpp = self._fmt_str(fmt)
                     self._emit(f'auto _f2c_rd = f2c::read({unit}, "{fmt_cpp}");')
+                if rec_val:
+                    self._emit(f'_f2c_rd{rec_suffix};')
                 if iostat_var:
                     self._emit(f'_f2c_rd.iostat({iostat_var});')
                 self._emit(f'_f2c_rd{items_part};')
                 if err_label:
                     self._emit(f'if (!_f2c_rd.ok()) goto label_{err_label};')
                 if end_label:
-                    self._emit(f'if (feof(_f2c_rd.fp)) goto label_{end_label};')
+                    self._emit(f'if (_f2c_rd.was_eof() || (_f2c_rd.fp && feof(_f2c_rd.fp))) goto label_{end_label};')
                 self._emit("}")
             elif not fmt:
                 # Unformatted: read(unit) val1, val2, ...
-                self._emit(f'f2c::read({unit}).unformatted(){iostat_suffix}{items_part};')
+                self._emit(f'f2c::read({unit}){rec_suffix}.unformatted(){iostat_suffix}{items_part};')
             elif fmt == "*":
                 # List-directed
-                self._emit(f'f2c::read({unit}){iostat_suffix}{items_part};')
+                self._emit(f'f2c::read({unit}){rec_suffix}{iostat_suffix}{items_part};')
             else:
                 fmt_cpp = self._fmt_str(fmt)
-                self._emit(f'f2c::read({unit}, "{fmt_cpp}"){iostat_suffix}{items_part};')
+                self._emit(f'f2c::read({unit}, "{fmt_cpp}"){rec_suffix}{iostat_suffix}{items_part};')
 
     def _read_expand_implied_do(self, item: dict) -> list:
         """Expand a READ ImpliedDo into a list of expression strings with

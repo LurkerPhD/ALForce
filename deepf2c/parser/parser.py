@@ -1336,11 +1336,90 @@ class FortranParser:
         self.skip_to_eol()
         return ASTNode(NodeType.DECLARATION)
 
-    def parse_equivalence(self) -> ASTNode:
-        """Parse EQUIVALENCE statement."""
-        self.advance()
+    def parse_equivalence(self) -> dict:
+        """Parse EQUIVALENCE statement.
+
+        Fortran:  EQUIVALENCE (a, b), (c(9), d), ...
+        Each parenthesized group contains variables sharing memory.
+        Returns dict with __type__="Equivalence" and groups=[...].
+        """
+        self.advance()  # consume EQUIVALENCE keyword
+        groups = []
+        while not self.match(TokenKind.EOL) and not self.match(TokenKind.EOF):
+            # Expect '(' to start a group
+            if not self.match(TokenKind.DELIMITER, "("):
+                break
+            self.advance()  # consume '('
+            group_vars = []
+            # Parse variables within this group until ')'
+            while not self.match(TokenKind.DELIMITER, ")"):
+                if self.match(TokenKind.DELIMITER, ","):
+                    self.advance()
+                    continue
+                # Parse a variable name (could be IDENTIFIER or KEYWORD like OUT)
+                tok = self.peek()
+                if tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                    self.advance()
+                    vname = tok.value
+                    indices = []
+                    # Check for array indices: name(idx1, idx2, ...)
+                    if self.match(TokenKind.DELIMITER, "("):
+                        self.advance()  # consume '('
+                        # Parse index expressions
+                        depth = 1
+                        idx_tokens = []
+                        while depth > 0 and not self.match(TokenKind.EOF):
+                            t = self.peek()
+                            if t.kind == TokenKind.DELIMITER and t.value == "(":
+                                depth += 1
+                                idx_tokens.append(t)
+                                self.advance()
+                            elif t.kind == TokenKind.DELIMITER and t.value == ")":
+                                depth -= 1
+                                if depth > 0:
+                                    idx_tokens.append(t)
+                                self.advance()
+                            elif t.kind == TokenKind.EOL:
+                                break
+                            else:
+                                idx_tokens.append(t)
+                                self.advance()
+                        # For now, parse simple integer indices from the tokens
+                        # and leave complex expressions as raw values
+                        current = ""
+                        for t in idx_tokens:
+                            if t.kind == TokenKind.DELIMITER and t.value == ",":
+                                try:
+                                    indices.append(int(current.strip()))
+                                except ValueError:
+                                    indices.append(current.strip())
+                                current = ""
+                            else:
+                                current += t.value
+                        if current.strip():
+                            try:
+                                indices.append(int(current.strip()))
+                            except ValueError:
+                                indices.append(current.strip())
+                    group_vars.append({
+                        "name": vname,
+                        "indices": indices
+                    })
+                else:
+                    break
+            self.expect(TokenKind.DELIMITER, ")")
+            if group_vars:
+                groups.append(group_vars)
+            # Expect ',' or EOL after ')'
+            if self.match(TokenKind.DELIMITER, ","):
+                self.advance()
         self.skip_to_eol()
-        return ASTNode(NodeType.DECLARATION)
+        return {
+            "__type__": "Equivalence",
+            "groups": groups,
+            "line": self.peek().line,
+            "col": self.peek().col,
+        }
 
     def parse_pointer(self) -> dict:
         """Parse POINTER statement: POINTER (ptr, pointee(dims)) [, (ptr, pointee(dims)) ...]."""

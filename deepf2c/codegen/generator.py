@@ -1313,6 +1313,85 @@ class CppGenerator:
             return raw_name.lower() + "_"
         return "__BLNK__"
 
+    def _collect_equivalence_info(self, body: list, common_names: set) -> dict:
+        """Scan body for Equivalence nodes and map alias variables to COMMON array elements.
+
+        Returns {alias_var_name: (array_name, [indices], type_name)}
+        where type_name is the Fortran type of the alias variable.
+        """
+        equiv_map = {}
+        for stmt in body:
+            if not isinstance(stmt, dict):
+                continue
+            if stmt.get("__type__") != "Equivalence":
+                continue
+            for group in stmt.get("groups", []):
+                if not group or len(group) < 2:
+                    continue
+                # Find which variable in this group is a COMMON array element
+                array_var = None
+                array_indices = None
+                for var in group:
+                    vname = var.get("name", "").lower()
+                    indices = var.get("indices", [])
+                    if indices and vname in common_names:
+                        array_var = vname
+                        array_indices = indices
+                        break
+                if array_var is None:
+                    continue  # No COMMON array element found in this group
+                # All other non-indexed variables in this group alias the array element
+                for var in group:
+                    vname = var.get("name", "").lower()
+                    indices = var.get("indices", [])
+                    if not indices and vname != array_var and vname not in common_names:
+                        equiv_map[vname] = (array_var, array_indices)
+        return equiv_map
+
+    def _emit_equivalence_refs(self, equiv_map: dict, scope_unit: dict):
+        """Emit C++ reference declarations for EQUIVALENCE aliases."""
+        if not equiv_map:
+            return
+        # Pre-scan scope body for explicit variable types
+        body = scope_unit.get("body", [])
+        explicit_types = {}  # varname -> C++ type
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                vt = stmt.get("var_type", "")
+                if vt in ("COMMON", "PARAMETER", "IMPLICIT", "SAVE", "DATA", ""):
+                    continue
+                kind = stmt.get("kind", 0)
+                if kind:
+                    _kind_map = {"INTEGER": {2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
+                                 "REAL": {4: "REAL*4", 8: "REAL*8"},
+                                 "LOGICAL": {2: "LOGICAL*2", 4: "LOGICAL*4"},
+                                 "COMPLEX": {8: "COMPLEX*8", 16: "COMPLEX*16"}}
+                    mapped = _kind_map.get(vt, {}).get(kind)
+                    if mapped:
+                        vt = mapped
+                for vi in stmt.get("variables", []):
+                    if isinstance(vi, dict):
+                        vn = vi.get("name", "").lower()
+                        if vn:
+                            ctype = self._c_type(vt) if vt else ""
+                            if ctype:
+                                explicit_types[vn] = ctype
+        self._emit("// EQUIVALENCE aliases")
+        for vname in sorted(equiv_map):
+            arr_name, indices = equiv_map[vname]
+            safe_name = _safe_ident(vname)
+            safe_arr = _safe_ident(arr_name)
+            # Use explicit type if available, otherwise implicit rules
+            c_type = explicit_types.get(vname, self._get_implicit_type(scope_unit, vname))
+            # Build subscript: Fortran 1-based → C 0-based
+            sub_strs = []
+            for i, idx in enumerate(indices):
+                lb = self._dim_lower_bound(i, arr_name) if i < len(self._get_var_dim(arr_name)) else 1
+                sub_strs.append(f"({idx} - {lb})")
+            subscript = "][".join(sub_strs)
+            self._emit(f"{c_type}& {safe_name} = {safe_arr}[{subscript}];")
+        self._emit()
+
     def _build_common_block_info(self, units: list) -> dict:
         """Build {block_name: {sym: symbol, total_size: int}} for each COMMON block.
         
@@ -1828,18 +1907,6 @@ class CppGenerator:
                                 vals.append(v)
                         if vals:
                             data_map[tgt_name.lower()] = vals
-        implicit = set()
-        for stmt in body:
-            if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
-                self._collect_stmt_names(stmt, implicit, declared)
-        # First-use locations: {name: (needs_init, stmt_index)}
-        first_use_locs = self._collect_first_uses(body, declared)
-        # Vars whose first use is an assignment → merge declaration with value
-        self._pending_merge_decls: dict[str, str] = {}
-        for vname, (needs_init, _idx) in first_use_locs.items():
-            if not needs_init and vname.lower() not in self._do_vars:
-                self._pending_merge_decls[vname.lower()] = self._get_implicit_type(prog, vname)
-
         # Collect COMMON variable names to skip local declarations
         common_names = set()
         for stmt in body:
@@ -1849,14 +1916,32 @@ class CppGenerator:
                         common_names.add(vi.get("name", "").lower())
         self._common_var_names = common_names
 
+        # Collect EQUIVALENCE info: variables aliased to COMMON array elements
+        equiv_map = self._collect_equivalence_info(body, common_names)
+        equiv_names = set(equiv_map.keys())
+
+        implicit = set()
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
+                self._collect_stmt_names(stmt, implicit, declared)
+        # First-use locations: {name: (needs_init, stmt_index)}
+        first_use_locs = self._collect_first_uses(body, declared)
+        # Vars whose first use is an assignment → merge declaration with value
+        self._pending_merge_decls: dict[str, str] = {}
+        for vname, (needs_init, _idx) in first_use_locs.items():
+            if not needs_init and vname.lower() not in self._do_vars and vname.lower() not in equiv_names:
+                self._pending_merge_decls[vname.lower()] = self._get_implicit_type(prog, vname)
+
         # Emit explicit declarations (with DATA initializers merged in)
         # First, merge dimension info across declarations (e.g. REAL a,b + DIMENSION b(3))
         merged_decls = self._merge_declarations(body)
         for stmt in merged_decls:
-            self._emit_declaration(stmt, skip_names=common_names | self._do_vars, data_map=data_map)
+            self._emit_declaration(stmt, skip_names=common_names | equiv_names | self._do_vars, data_map=data_map)
 
         # Emit COMMON variable local references into the extern C buffer
         self._emit_common_refs(common_names, body)
+        # Emit EQUIVALENCE alias references
+        self._emit_equivalence_refs(equiv_map, prog)
         # Emit DATA assignments for COMMON variables
         if common_names and data_map:
             common_data_emitted = False
@@ -1898,7 +1983,7 @@ class CppGenerator:
                     continue
                 for tgt in targets:
                     tgt_name = tgt.get("name", "") if isinstance(tgt, dict) else ""
-                    if tgt_name and tgt_name.lower() not in declared and tgt_name.lower() not in common_names:
+                    if tgt_name and tgt_name.lower() not in declared and tgt_name.lower() not in common_names and tgt_name.lower() not in equiv_names:
                         vlow = tgt_name.lower()
                         if vlow not in self._emitted_vars:
                             ctype = self._get_implicit_type(prog, tgt_name)
@@ -1937,6 +2022,11 @@ class CppGenerator:
                             del first_use_locs[vname]
                             emitted_implicit.add(vname)
                             continue
+                        # Skip EQUIVALENCE aliases — declared as references
+                        if vlow in equiv_names:
+                            del first_use_locs[vname]
+                            emitted_implicit.add(vname)
+                            continue
                         # Skip if already emitted (e.g. via _pending_merge_decls)
                         if vlow in self._emitted_vars:
                             del first_use_locs[vname]
@@ -1965,6 +2055,8 @@ class CppGenerator:
         for vname in sorted(implicit):
             vlow = vname.lower()
             if vlow in self._emitted_vars:
+                continue
+            if vlow in equiv_names:
                 continue
             if vname not in emitted_implicit and vlow not in declared and vlow not in self._do_vars:
                 ctype = self._get_implicit_type(prog, vname)
@@ -2238,12 +2330,6 @@ class CppGenerator:
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
                 self._collect_stmt_names(stmt, implicit, implicit_skip)
-        first_use_locs = self._collect_first_uses(body, implicit_skip)
-        self._pending_merge_decls = {}
-        for vname, (needs_init, _idx) in first_use_locs.items():
-            if not needs_init and vname.lower() not in param_names and vname.lower() not in self._do_vars:
-                self._pending_merge_decls[vname.lower()] = self._get_implicit_type(sub, vname)
-
         common_names = set()
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("var_type") == "COMMON":
@@ -2252,12 +2338,23 @@ class CppGenerator:
                         common_names.add(vi.get("name", "").lower())
         self._common_var_names = common_names
 
+        # Collect EQUIVALENCE info (needed before _pending_merge_decls)
+        equiv_map = self._collect_equivalence_info(body, common_names)
+        equiv_names = set(equiv_map.keys())
+
+        first_use_locs = self._collect_first_uses(body, implicit_skip)
+        self._pending_merge_decls = {}
+        for vname, (needs_init, _idx) in first_use_locs.items():
+            if not needs_init and vname.lower() not in param_names and vname.lower() not in self._do_vars and vname.lower() not in equiv_names:
+                self._pending_merge_decls[vname.lower()] = self._get_implicit_type(sub, vname)
+
         merged_decls = self._merge_declarations(body)
-        sub_skip = param_names | common_names | self._do_vars | parent_vars
+        sub_skip = param_names | common_names | equiv_names | self._do_vars | parent_vars
         for stmt in merged_decls:
             self._emit_declaration(stmt, skip_names=sub_skip, data_map=data_map,
                                    save_names=save_names)
         self._emit_common_refs(common_names, body)
+        self._emit_equivalence_refs(equiv_map, sub)
         if common_names and data_map:
             common_data_emitted = False
             for stmt in body:
@@ -2300,7 +2397,7 @@ class CppGenerator:
                 if not has_complex and stmt.get("values"):
                     continue
             for vname in sorted(implicit):
-                if vname.lower() in param_names or vname.lower() in self._do_vars:
+                if vname.lower() in param_names or vname.lower() in self._do_vars or vname.lower() in equiv_names:
                     continue
                 if vname in first_use_locs:
                     needs_init, idx = first_use_locs[vname]
@@ -2321,7 +2418,7 @@ class CppGenerator:
             stmt_index += 1
 
         for vname in sorted(implicit):
-            if vname.lower() in param_names or vname.lower() in self._do_vars:
+            if vname.lower() in param_names or vname.lower() in self._do_vars or vname.lower() in equiv_names:
                 continue
             vlow = vname.lower()
             if vlow in self._emitted_vars:
@@ -2600,6 +2697,17 @@ class CppGenerator:
                                 vals.append(v)
                         if vals:
                             data_map[tgt_name.lower()] = vals
+        # Collect COMMON and EQUIVALENCE info (needed before _pending_merge_decls)
+        common_names = set()
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("var_type") == "COMMON":
+                for vi in stmt.get("variables", []):
+                    if isinstance(vi, dict):
+                        common_names.add(vi.get("name", "").lower())
+        self._common_var_names = common_names
+        equiv_map = self._collect_equivalence_info(body, common_names)
+        equiv_names = set(equiv_map.keys())
+
         # Collect implicit (undeclared) names
         implicit = set()
         for stmt in body:
@@ -2610,25 +2718,19 @@ class CppGenerator:
         # Vars whose first use is an assignment → merge declaration with value
         self._pending_merge_decls: dict[str, str] = {}
         for vname, (needs_init, _idx) in first_use_locs.items():
-            if not needs_init and vname.lower() not in param_names and vname.lower() not in self._do_vars:
+            if not needs_init and vname.lower() not in param_names and vname.lower() not in self._do_vars and vname.lower() not in equiv_names:
                 self._pending_merge_decls[vname.lower()] = self._get_implicit_type(sub, vname)
 
-        common_names = set()
-        for stmt in body:
-            if isinstance(stmt, dict) and stmt.get("var_type") == "COMMON":
-                for vi in stmt.get("variables", []):
-                    if isinstance(vi, dict):
-                        common_names.add(vi.get("name", "").lower())
-        self._common_var_names = common_names
-
         merged_decls = self._merge_declarations(body)
-        sub_skip = param_names | common_names | self._do_vars
+        sub_skip = param_names | common_names | equiv_names | self._do_vars
         for stmt in merged_decls:
             self._emit_declaration(stmt, skip_names=sub_skip, data_map=data_map,
                                    save_names=save_names)
 
         # Emit COMMON variable local references into the extern C buffer
         self._emit_common_refs(common_names, body)
+        # Emit EQUIVALENCE alias references
+        self._emit_equivalence_refs(equiv_map, sub)
         # Emit DATA assignments for COMMON variables (initial values)
         if common_names and data_map:
             common_data_emitted = False
@@ -2680,7 +2782,7 @@ class CppGenerator:
                 if not has_complex and stmt.get("values"):
                     continue
             for vname in sorted(implicit):
-                if vname.lower() in param_names or vname.lower() in self._do_vars:
+                if vname.lower() in param_names or vname.lower() in self._do_vars or vname.lower() in equiv_names:
                     continue
                 if vname in first_use_locs:
                     needs_init, idx = first_use_locs[vname]
@@ -2702,7 +2804,7 @@ class CppGenerator:
             stmt_index += 1
 
         for vname in sorted(implicit):
-            if vname.lower() in param_names or vname.lower() in self._do_vars:
+            if vname.lower() in param_names or vname.lower() in self._do_vars or vname.lower() in equiv_names:
                 continue
             vlow = vname.lower()
             if vlow in self._emitted_vars:
@@ -3026,10 +3128,15 @@ class CppGenerator:
                     if isinstance(vi, dict):
                         common_names.add(vi.get("name", "").lower())
         self._common_var_names = common_names
+
+        # Collect EQUIVALENCE info
+        equiv_map = self._collect_equivalence_info(body, common_names)
+        equiv_names = set(equiv_map.keys())
+
         # Explicit declarations
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
-                skip_decl = param_names | common_names
+                skip_decl = param_names | common_names | equiv_names
                 if body_entries:
                     skip_decl = skip_decl | _entry_save_names
                 self._emit_declaration(stmt, skip_names=skip_decl)
@@ -3041,6 +3148,8 @@ class CppGenerator:
 
         # Emit COMMON variable local references into the extern C buffer
         self._emit_common_refs(common_names, body)
+        # Emit EQUIVALENCE alias references
+        self._emit_equivalence_refs(equiv_map, func)  # func is available in this scope
         # Emit DATA for COMMON variables in function body
         if common_names:
             common_data_emitted = False
@@ -3107,7 +3216,7 @@ class CppGenerator:
                     needs_init, idx = first_use_locs[vname]
                     if idx == stmt_index:
                         vlow = vname.lower()
-                        if vlow in self._emitted_vars:
+                        if vlow in self._emitted_vars or vlow in equiv_names:
                             del first_use_locs[vname]
                             continue
                         ctype = self._get_implicit_type(func, vname)

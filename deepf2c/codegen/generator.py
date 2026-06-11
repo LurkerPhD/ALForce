@@ -78,6 +78,7 @@ class CppGenerator:
         self._external_func_params: dict[str, dict] = {}  # scope_name -> {param_name: {void_ptr, ret_type, n_args}}
         self._current_func_call_names: set = set()  # names used as FunctionCall/Call in current scope
         self._external_names: set = set()  # names declared EXTERNAL in the current scope
+        self._contained_lambda_names: set = set()  # names of subprograms emitted as lambdas in the current scope
 
     def _collect_func_call_names(self, body: list) -> set:
         """Collect names used as FunctionCall or Call targets and return them."""
@@ -2498,6 +2499,7 @@ class CppGenerator:
             contained_subs = []
         name = sub.get("name", "unknown")
         sym_name = self._mangle_name(name)
+        self._contained_lambda_names = set()  # Reset for each scope
         self._char_vars = set()  # Track character variables for IO spacing
         self._current_char_params = set()
         self._tmp_counter = 0
@@ -2880,6 +2882,11 @@ class CppGenerator:
         if contained_subs:
             # Collect parent's local variable names to prevent re-declaration in lambdas
             parent_local_vars = declared | param_names | common_names
+            # Register contained lambda names so call sites use correct mangled name
+            for cs in contained_subs:
+                cs_name = cs.get("name", "").lower()
+                if cs_name:
+                    self._contained_lambda_names.add(cs_name)
             for cs in contained_subs:
                 self._emit_contained_subprogram_as_lambda(cs, parent_vars=parent_local_vars)
             self._emit("")
@@ -3084,6 +3091,7 @@ class CppGenerator:
         name = func.get("name", "unknown")
         sym_name = self._mangle_name(name)       # e.g., DYNFMT
         abi_name = sym_name.lower() + "_"         # e.g., dynfmt_
+        self._contained_lambda_names = set()  # Reset for each scope
         self._char_vars = set()
         self._tmp_counter = 0
         self._emitted_vars = set()
@@ -3298,6 +3306,11 @@ class CppGenerator:
                     for _vi in _s.get("variables", []):
                         if isinstance(_vi, dict):
                             parent_local_vars.add(_vi.get("name", "").lower())
+            # Register contained lambda names so call sites use correct mangled name
+            for cs in contained_subs:
+                cs_name = cs.get("name", "").lower()
+                if cs_name:
+                    self._contained_lambda_names.add(cs_name)
             for cs in contained_subs:
                 self._emit_contained_subprogram_as_lambda(cs, parent_vars=parent_local_vars)
             self._emit("")
@@ -5773,6 +5786,9 @@ class CppGenerator:
                     # Add parent host variable addresses for contained subprogram calls
                     host_args = self._get_call_host_args(name)
                     call_args.extend(host_args)
+                    # Contained subprograms are lambdas — use mangled (uppercase) name
+                    if name.lower() in self._contained_lambda_names:
+                        return f"{self._mangle_name(name)}({', '.join(call_args)})"
                     return f"{name.lower() + '_'}({', '.join(call_args)})"
                 # 1-D array or multi-D array: flatten to linear index for Fortran ABI compat
                 idx_strs = [f"({a} - {self._dim_lower_bound(i, name)})" for i, a in enumerate(arg_strs)]
@@ -5807,7 +5823,11 @@ class CppGenerator:
                     elem_size = self._find_elemental_array_size(args)
                     if elem_size > 0:
                         return self._emit_elemental_loop(name, args, elem_size)
-                c_func = name.lower() + "_"
+                # Contained subprograms are lambdas — use mangled (uppercase) name
+                if name.lower() in self._contained_lambda_names:
+                    c_func = self._mangle_name(name)
+                else:
+                    c_func = name.lower() + "_"
                 call_args = []
                 for i, a in enumerate(arg_strs):
                     orig_arg = args[i] if i < len(args) else {}

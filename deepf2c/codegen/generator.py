@@ -2377,11 +2377,29 @@ class CppGenerator:
                 src_start = m.group(2)
                 self._emit(f"{tgt_str} = {src_name}({src_start});")
                 return
-        # Fix: dcmplx(a,b) or cmplx(a,b) assigned to a real variable → extract real part
-        if 'f2c::cmplx_' in val_str:
+        # Fix: complex-valued expression assigned to a real variable → extract real part
+        if isinstance(value, dict):
             vt = self._local_var_types.get(tgt_key, "")
-            if vt not in ("f2c_complex", "f2c_dcomplex", "f2c::f2c_complex", "f2c::f2c_dcomplex"):
-                val_str = f"({val_str}).r"
+            is_real_target = vt and vt not in ("f2c_complex", "f2c_dcomplex", "f2c::f2c_complex", "f2c::f2c_dcomplex")
+            if is_real_target:
+                # Check if value involves complex references (variables, cmplx/conjg calls)
+                def _has_complex_ref(n):
+                    if isinstance(n, dict):
+                        if n.get("__type__") == "Identifier":
+                            nm = n.get("name", "").lower()
+                            vt2 = self._local_var_types.get(nm)
+                            if vt2 in ("f2c_dcomplex", "f2c::f2c_dcomplex", "f2c_complex", "f2c::f2c_complex"):
+                                return True
+                        for v in n.values():
+                            if isinstance(v, (dict, list)) and _has_complex_ref(v):
+                                return True
+                    elif isinstance(n, list):
+                        for v in n:
+                            if _has_complex_ref(v):
+                                return True
+                    return False
+                if _has_complex_ref(value) or 'f2c::cmplx_' in val_str or 'f2c::dconjg' in val_str or 'f2c::conjg' in val_str:
+                    val_str = f"({val_str}).r"
         self._emit(f"{tgt_str} = {val_str};")
 
     def _emit_call(self, stmt: dict):
@@ -3569,6 +3587,13 @@ class CppGenerator:
         if not c_func:
             # User-defined function: use mangled name (lowercase + _ suffix)
             c_func = self._mangle_name(name)
+        # Special case: CONJG with dcomplex argument → use dconjg
+        if name.upper() == "CONJG" and stmt.get("args"):
+            arg0 = stmt["args"][0]
+            if isinstance(arg0, dict):
+                aname = arg0.get("name", "").lower()
+                if self._local_var_types.get(aname) in ("f2c_dcomplex", "f2c::f2c_dcomplex"):
+                    c_func = "f2c::dconjg"
         args = ", ".join(self._expr_str(a) for a in stmt.get("args", []))
         self._emit(f"{c_func}({args});")
 
@@ -3764,6 +3789,13 @@ class CppGenerator:
                 return f"{self._expr_str(arg0)}.len_trim()"
             c_func = FORTRAN_INTRINSIC_TO_C.get(name.upper(), name)
             args = node.get("args", [])
+            # Special case: CONJG with dcomplex argument → use dconjg
+            if name.upper() == "CONJG" and args:
+                arg0 = args[0]
+                if isinstance(arg0, dict):
+                    aname = arg0.get("name", "").lower()
+                    if self._local_var_types.get(aname) in ("f2c_dcomplex", "f2c::f2c_dcomplex"):
+                        c_func = "f2c::dconjg"
             arg_strs = [self._expr_str(a) for a in args]
             # If not a known intrinsic or user function, treat as array reference
             known_func = FORTRAN_INTRINSIC_TO_C.get(name.upper()) or name.upper() in getattr(self, '_known_subroutines', set())

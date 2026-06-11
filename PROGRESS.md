@@ -9,9 +9,9 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 122 |
+| ❌ C++编译失败 (build) | 121 |
 | ❌ convert失败 | 45 |
-| ⚠ 输出不一致 (DIFF) | 155 |
+| ⚠ 输出不一致 (DIFF) | 156 |
 | ⊘ 黑名单 (blacklist) | 98 |
 | ✅ 已完成 (PASS) | 225 |
 | **总计** | **645** |
@@ -20,7 +20,6 @@
 
 > C++编译失败或build问题
 
-[ ] compex2realdouble (C++编译失败)
 [ ] compexOP (C++编译失败)
 [ ] complex1 (C++编译失败)
 [ ] complex2 (C++编译失败)
@@ -221,6 +220,7 @@
 [ ] common_equivalence_3 (输出不一致)
 [ ] common_equivalence_4 (输出不一致)
 [ ] common_equivalence_5 (输出不一致)
+[ ] compex2realdouble (输出不一致)
 [ ] common_blockdata_multifile (输出不一致)
 [ ] common_equivalence_simple_1 (输出不一致)
 [ ] common_equivalence_simple_2 (输出不一致)

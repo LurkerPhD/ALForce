@@ -110,6 +110,26 @@ inline f2c_complex operator+(int s, f2c_complex a) { return {static_cast<f2c_rea
 inline f2c_complex operator-(int s, f2c_complex a) { return {static_cast<f2c_real>(s) - a.r, -a.i}; }
 inline f2c_complex operator*(int s, f2c_complex a) { return {static_cast<f2c_real>(s) * a.r, static_cast<f2c_real>(s) * a.i}; }
 
+// f2c_dcomplex arithmetic with scalars
+inline f2c_dcomplex operator+(f2c_dcomplex a, f2c_dcomplex b) { return {a.r + b.r, a.i + b.i}; }
+inline f2c_dcomplex operator-(f2c_dcomplex a, f2c_dcomplex b) { return {a.r - b.r, a.i - b.i}; }
+inline f2c_dcomplex operator*(f2c_dcomplex a, f2c_dcomplex b) { return {a.r*b.r - a.i*b.i, a.r*b.i + a.i*b.r}; }
+inline f2c_dcomplex operator/(f2c_dcomplex a, f2c_dcomplex b) {
+    f2c_double d = b.r*b.r + b.i*b.i;
+    return {(a.r*b.r + a.i*b.i)/d, (a.i*b.r - a.r*b.i)/d};
+}
+inline f2c_dcomplex operator+(f2c_dcomplex a, f2c_double s) { return {a.r + s, a.i}; }
+inline f2c_dcomplex operator-(f2c_dcomplex a, f2c_double s) { return {a.r - s, a.i}; }
+inline f2c_dcomplex operator*(f2c_dcomplex a, f2c_double s) { return {a.r * s, a.i * s}; }
+inline f2c_dcomplex operator/(f2c_dcomplex a, f2c_double s) { return {a.r / s, a.i / s}; }
+inline f2c_dcomplex operator+(f2c_double s, f2c_dcomplex a) { return {s + a.r, a.i}; }
+inline f2c_dcomplex operator-(f2c_double s, f2c_dcomplex a) { return {s - a.r, -a.i}; }
+inline f2c_dcomplex operator*(f2c_double s, f2c_dcomplex a) { return {s * a.r, s * a.i}; }
+inline f2c_dcomplex operator+(f2c_dcomplex a, int s) { return {a.r + static_cast<f2c_double>(s), a.i}; }
+inline f2c_dcomplex operator-(f2c_dcomplex a, int s) { return {a.r - static_cast<f2c_double>(s), a.i}; }
+inline f2c_dcomplex operator*(f2c_dcomplex a, int s) { return {a.r * static_cast<f2c_double>(s), a.i * static_cast<f2c_double>(s)}; }
+inline f2c_dcomplex operator/(f2c_dcomplex a, int s) { return {a.r / static_cast<f2c_double>(s), a.i / static_cast<f2c_double>(s)}; }
+
 // ── Intrinsic function wrappers ──
 
 // ── Implied-DO construct ──

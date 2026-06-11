@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 87 |
+| ❌ C++编译失败 (build) | 86 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 163 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 252 |
+| ✅ 已完成 (PASS) | 253 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -40,7 +40,6 @@
 [x] entry_sub_3 (C++编译失败)
 [x] equivalence (已完成)
 [x] errno (C++编译失败)
-[ ] exp (C++编译失败)
 [ ] external_arg_function (C++编译失败)
 [ ] external_arg_non_const (C++编译失败)
 [ ] f90_func_contains_func (C++编译失败)
@@ -552,6 +551,7 @@
 [x] equivalence_mixed
 [x] equivalence_with_common
 [x] erf
+[x] exp
 [x] f90_multi_line_string
 [x] f90_ne_token
 [x] f90_semicolon

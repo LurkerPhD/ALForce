@@ -6,6 +6,7 @@ with proper ABI-compatible function signatures, type mappings, and
 COMMON block declarations.
 """
 
+import re
 from typing import List, Set
 from deepf2c.ast_nodes import (
     ASTNode, NodeType, Program, Subroutine, Function,
@@ -5498,7 +5499,14 @@ class CppGenerator:
                 for p in sf_params:
                     if p in param_map:
                         arg_str = self._expr_str(param_map[p])
-                        result = result.replace(p, f"({arg_str})")
+                        # Use word-boundary replacement to avoid corrupting identifiers
+                        # that contain the parameter name as a substring (e.g. param 'x'
+                        # inside "exp" should not become "e(x)p")
+                        result = re.sub(
+                            r'(?<!\w)' + re.escape(p) + r'(?!\w)',
+                            f"({arg_str})",
+                            result
+                        )
                 return result
             if name.upper() == "TRIM" and node.get("args"):
                 return f"{self._expr_str(node.get('args', [])[0])}.trim()"

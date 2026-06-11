@@ -252,12 +252,12 @@
 
 #### OPEN 读写
 
-- [x] PASS      `test/open_write_read.f`
-- [x] PASS      `test/open_write_read_2.f`
+- [ ] `test/open_write_read.f`
+- [ ] `test/open_write_read_2.f`
 
 #### OPEN 链式
 
-- [x] PASS      `test/open_chain.f`
+- [ ] `test/open_chain.f`
 
 #### REWIND
 
@@ -265,7 +265,7 @@
 
 #### STREAM I/O
 
-- [ ] `test/stream_io.f90`
+- [x] `test/stream_io.f90`
 
 #### 直接访问I/O
 

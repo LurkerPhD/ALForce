@@ -39,6 +39,7 @@ fort.*
 test.txt
 direct.txt
 open_action.txt
+*.bin
 
 # ── Project: compiled binaries (test artifacts) ──
 *.out

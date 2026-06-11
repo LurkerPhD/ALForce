@@ -6,7 +6,12 @@ program test_stream_io
   integer :: i
 
   fname = 'fable_tmp_stream_test'
-  values = (/10, 20, 30, 40, 50/)
+  ! Initialize values individually (no array constructor yet)
+  values(1) = 10
+  values(2) = 20
+  values(3) = 30
+  values(4) = 40
+  values(5) = 50
 
   ! Write binary stream
   open(1, file=fname, access='stream', form='unformatted', status='replace')
@@ -23,7 +28,7 @@ program test_stream_io
 
   ! Stream with POS= (positioning)
   open(1, file=fname, access='stream', form='unformatted', status='old')
-  ! Write to position 5 (0-based in bytes, but 1-based in Fortran)
+  ! Read from position 5 (1-based in Fortran)
   read(1, pos=5) read_vals(2)
   close(1)
   write(6, '(i4)') read_vals(2)

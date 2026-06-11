@@ -2038,6 +2038,8 @@ class CppGenerator:
             iostat_suffix = f'.iostat({iostat_var})' if iostat_var else ''
             rec_val = stmt.get("rec", 0)
             rec_suffix = f'.rec({rec_val})' if rec_val else ''
+            pos_val = stmt.get("pos", 0)
+            pos_suffix = f'.pos({pos_val})' if pos_val else ''
             items = stmt.get("io_list", [])
             # For READ with implied-DO items, expand them inline so read
             # values go directly into the target variables (not temp copies)
@@ -2104,6 +2106,8 @@ class CppGenerator:
                     self._emit(f'auto _f2c_rd = f2c::read({unit}, "{fmt_cpp}");')
                 if rec_val:
                     self._emit(f'_f2c_rd{rec_suffix};')
+                if pos_val:
+                    self._emit(f'_f2c_rd{pos_suffix};')
                 if iostat_var:
                     self._emit(f'_f2c_rd.iostat({iostat_var});')
                 self._emit(f'_f2c_rd{items_part};')
@@ -2114,13 +2118,13 @@ class CppGenerator:
                 self._emit("}")
             elif not fmt:
                 # Unformatted: read(unit) val1, val2, ...
-                self._emit(f'f2c::read({unit}){rec_suffix}.unformatted(){iostat_suffix}{items_part};')
+                self._emit(f'f2c::read({unit}){rec_suffix}{pos_suffix}.unformatted(){iostat_suffix}{items_part};')
             elif fmt == "*":
                 # List-directed
-                self._emit(f'f2c::read({unit}){rec_suffix}{iostat_suffix}{items_part};')
+                self._emit(f'f2c::read({unit}){rec_suffix}{pos_suffix}{iostat_suffix}{items_part};')
             else:
                 fmt_cpp = self._fmt_str(fmt)
-                self._emit(f'f2c::read({unit}, "{fmt_cpp}"){rec_suffix}{iostat_suffix}{items_part};')
+                self._emit(f'f2c::read({unit}, "{fmt_cpp}"){rec_suffix}{pos_suffix}{iostat_suffix}{items_part};')
 
     def _read_expand_implied_do(self, item: dict) -> list:
         """Expand a READ ImpliedDo into a list of expression strings with

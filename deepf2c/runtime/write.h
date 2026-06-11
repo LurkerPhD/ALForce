@@ -751,9 +751,16 @@ struct write_builder {
                     char _buf[64]; int _w = 0;
                     sscanf(fmt_spec.c_str(), "%%%d", &_w);
                     if (_w > 0) {
-                        int _n = snprintf(_buf, sizeof(_buf), fmt_spec.c_str(), val);
-                        if (_n > _w) { for (int _i=0;_i<_w;_i++) fputc('*',fp); }
-                        else { fputs(_buf, fp); }
+                        // Use std::to_string for overflow check (avoids %d 32-bit truncation)
+                        std::string _s = std::to_string(val);
+                        int _n = (int)_s.size();
+                        if (_n > _w) {
+                            for (int _i=0;_i<_w;_i++) fputc('*',fp);
+                        } else {
+                            // Right-justify with spaces
+                            for (int _i=_n;_i<_w;_i++) fputc(' ',fp);
+                            fputs(_s.c_str(), fp);
+                        }
                     } else {
                         fprintf(fp, fmt_spec.c_str(), val);
                     }
@@ -861,6 +868,24 @@ struct write_builder {
         first = false;
     }
 
+    // ── Array write (Fortran DIMENSION) ──
+    template<typename T, size_t N>
+    write_builder& operator,(const T (&arr)[N]) {
+        if (!fp) return *this;
+        if (is_unformatted) {
+            fwrite(arr, sizeof(T), N, fp);
+        } else if (fmt) {
+            for (size_t _i = 0; _i < N; ++_i) {
+                write_one_fmt(arr[_i]);
+            }
+        } else {
+            for (size_t _i = 0; _i < N; ++_i) {
+                write_one_default(arr[_i]);
+            }
+        }
+        return *this;
+    }
+
     // ── operator, for implied-DO with external var ref ──
     template<typename T>
     write_builder& operator,(const implied_do_ref<T>& ido) {
@@ -923,14 +948,6 @@ struct write_builder {
             write_one_fmt(val);
         } else {
             write_one_default(val);
-        }
-        return *this;
-    }
-
-    template<typename T, size_t N>
-    write_builder& operator,(const T (&arr)[N]) {
-        for (size_t i = 0; i < N; ++i) {
-            (*this), arr[i];
         }
         return *this;
     }

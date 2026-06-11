@@ -101,7 +101,13 @@ public:
             mode = "r+";
         } else if (strcasecmp(status, "OLD") == 0) {
             // OLD: file must exist. fopen will fail for non-existent files.
-            mode = "r+";
+            // For ACCESS='STREAM' with FORM='UNFORMATTED', use "rb"
+            if (strcasecmp(access, "STREAM") == 0) mode = "rb";
+            else mode = "r+";
+        } else if (strcasecmp(status, "REPLACE") == 0) {
+            // REPLACE: create new or replace existing
+            if (strcasecmp(access, "STREAM") == 0) mode = "w+b";
+            else mode = "w+";
         } else if (strcasecmp(status, "NEW") == 0) {
             // NEW: file must NOT exist. Check with fopen() first.
             if (filename) {
@@ -127,18 +133,25 @@ public:
             mode = "w+";
         } else if (strcasecmp(status, "REPLACE") == 0) {
             mode = "w+";
-        } else if (strcasecmp(status, "UNKNOWN") == 0) {
-            // UNKNOWN: try r+ (no truncate, existing file) first,
-            // fall back to w+ (create new, readable)
-            FILE* test_fp = fopen(filename, "r");
-            if (test_fp) { fclose(test_fp); mode = "r+"; }
-            else { mode = "w+"; }
+        } else if (strcasecmp(status, "UNKNOWN") == 0 || strcasecmp(status, "") == 0 || status == nullptr) {
+            // For ACCESS='STREAM', use binary mode
+            if (strcasecmp(access, "STREAM") == 0) {
+                FILE* test_fp2 = fopen(filename, "r");
+                if (test_fp2) { fclose(test_fp2); mode = "r+b"; }
+                else { mode = "w+b"; }
+            } else {
+                FILE* test_fp2 = fopen(filename, "r");
+                if (test_fp2) { fclose(test_fp2); mode = "r+"; }
+                else { mode = "w+"; }
+            }
         }
 
         if (strcmp(form, "UNFORMATTED") == 0) {
-            // Append 'b' for binary
-            std::string bmode = std::string(mode) + "b";
-            info.fp = fopen(filename, bmode.c_str());
+            // Append 'b' for binary if not already present
+            std::string fmode = mode;
+            if (fmode.find('b') == std::string::npos)
+                fmode += "b";
+            info.fp = fopen(filename, fmode.c_str());
         } else {
             info.fp = fopen(filename, mode);
         }

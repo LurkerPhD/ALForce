@@ -372,6 +372,11 @@ struct read_builder {
     bool ok() const { return !read_error; }
     bool was_eof() const { return end_of_file; }
     read_builder& rec(int r) { rec_num = r; return *this; }
+    read_builder& pos(f2c_integer p) { 
+        // Fortran stream POS= is 1-based byte position → C: seek to (p-1)
+        if (fp && p > 0) { fseeko(fp, (off_t)(p - 1), SEEK_SET); clearerr(fp); }
+        return *this; 
+    }
     read_builder& unformatted() { is_unformatted = true; return *this; }
     read_builder& end(int lbl) { end_label = lbl; return *this; }
     read_builder& err(int lbl) { err_label = lbl; return *this; }
@@ -381,8 +386,17 @@ struct read_builder {
     // ── Array read (Fortran DIMENSION) ──
     template<typename T, size_t N>
     read_builder& operator,(T (&arr)[N]) {
-        for (size_t i = 0; i < N; ++i) {
-            (*this), arr[i];
+        if (!fp) {
+            read_error = (rec_num != 0);
+            end_of_file = (rec_num == 0);
+            return *this;
+        }
+        if (is_unformatted) {
+            fread(arr, sizeof(T), N, fp);
+        } else {
+            for (size_t _i = 0; _i < N; ++_i) {
+                (*this), arr[_i];
+            }
         }
         return *this;
     }

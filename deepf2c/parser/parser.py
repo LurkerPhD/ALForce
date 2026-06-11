@@ -533,7 +533,7 @@ class FortranParser:
                 self.advance()
                 var_type = "DOUBLE COMPLEX"
 
-        # Handle CHARACTER*n
+        # Handle CHARACTER*n or CHARACTER(LEN=N)
         length = 0
         if var_type == "CHARACTER":
             if self.match(TokenKind.OPERATOR, "*"):
@@ -558,6 +558,20 @@ class FortranParser:
                         self.advance()
                     if self.match(TokenKind.DELIMITER, ")"):
                         self.advance()
+            elif self.match(TokenKind.DELIMITER, "("):
+                # Handle character(len=N) without *
+                self.advance()  # consume (
+                if self.peek().value.upper() == "LEN":
+                    self.advance()  # LEN
+                    if self.match(TokenKind.OPERATOR, "="):
+                        self.advance()
+                    if self.peek().kind == TokenKind.INTEGER_LIT:
+                        length = int(self.advance().value)
+                    elif self.peek().kind == TokenKind.IDENTIFIER:
+                        length = -1  # variable length
+                        self.advance()
+                if self.match(TokenKind.DELIMITER, ")"):
+                    self.advance()
 
         # Handle *kind: INTEGER*4, REAL*8, etc.
         kind = 0
@@ -1462,6 +1476,7 @@ class FortranParser:
             "RECL": "recl", "BLANK": "blank", "POSITION": "position",
             "ACTION": "action", "DELIM": "delim", "PAD": "pad",
             "ADVANCE": "advance", "NML": "nml_group",
+            "POS": "pos",
         }
         attr = spec_map.get(spec, spec.lower())
         setattr(io, attr, val)

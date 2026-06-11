@@ -268,6 +268,7 @@ class IoStatement(ASTNode):
     err_label: int = 0
     iostat_var: str = ""
     rec: Any = None
+    pos: Any = None  # stream I/O position (POS=)
     file: str = ""
     status: str = ""
     access: str = ""

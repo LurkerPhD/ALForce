@@ -66,6 +66,7 @@ class CppGenerator:
         self._local_var_types: dict[str, str] = {}  # var_name → cpp_type_str for the current scope
         self._stmt_funcs: dict[str, tuple] = {}  # name → (param_names_list, expr_node)
         self._do_vars: set = set()  # do-loop variables (declared inline in for-init)
+        self._used_labels: set = set()  # labels already emitted in current function scope
         self._pointee_map: dict[str, str] = {}  # pointee_name → pointer_name (cray pointer)
         self._pointee_dims: dict[str, list] = {}  # pointee_name → dimension list
         self._common_var_names: set = set()  # names in COMMON blocks (current scope)
@@ -2292,6 +2293,7 @@ class CppGenerator:
         self._do_vars = set()
         self._pointee_map = {}
         self._pointee_dims = {}
+        self._used_labels = set()
         self._scan_pointer_decls(sub.get("body", []))
         params = sub.get("params", [])
         alt_returns = sub.get("alternate_returns", 0)
@@ -2669,6 +2671,7 @@ class CppGenerator:
         self._current_char_params = set()
         self._tmp_counter = 0
         self._emitted_vars = set()
+        self._used_labels = set()
         ealt_returns = entry.get("alternate_returns", 0)
 
         # ── Track parameter names ──
@@ -2785,6 +2788,7 @@ class CppGenerator:
         self._local_var_types = {}
         self._pointee_map = {}
         self._pointee_dims = {}
+        self._used_labels = set()
         self._scan_pointer_decls(func.get("body", []))
         ret_type = func.get("return_type", "REAL")
         c_ret = self._c_type(ret_type)
@@ -3022,10 +3026,13 @@ class CppGenerator:
         if not isinstance(stmt, dict):
             return
 
-        # Emit label if present
+        # Emit label if present (skip duplicates — valid in Fortran for nested
+        # DO loops sharing the same label, e.g. "do 20 … do 20 … 20 continue")
         label = stmt.get("label", 0)
         if label:
-            self._emit(f"label_{label}:")
+            if label not in self._used_labels:
+                self._used_labels.add(label)
+                self._emit(f"label_{label}:")
 
         stmt_type = stmt.get("__type__", "")
 

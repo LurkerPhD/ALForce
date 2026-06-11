@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 96 |
+| ❌ C++编译失败 (build) | 95 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 165 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 241 |
+| ✅ 已完成 (PASS) | 242 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -32,7 +32,7 @@
 [x] derived_type_default_init (C++编译失败)
 [x] dimensions (C++编译失败)
 [x] dmaxANDdmint (C++编译失败)
-[ ] do_label (C++编译失败)
+[x] do_label (C++编译失败)
 [ ] dot_product (C++编译失败)
 [ ] dynamic_parameters_4 (C++编译失败)
 [ ] elemental_function (C++编译失败)

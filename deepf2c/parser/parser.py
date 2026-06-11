@@ -268,7 +268,12 @@ class FortranParser:
                 if label:
                     stmt.label = label
                 body.append(stmt)
-                if end_label and label == end_label:
+                # Terminate when we hit the end label, either as a standalone
+                # LABEL token or as a nested DO loop's label (e.g. shared-label
+                # pattern: "do 20 … do 20 … 20 continue" — the inner DO's label
+                # matches the outer loop's termination label).
+                stmt_label = getattr(stmt, 'label', 0) or 0
+                if end_label and (label == end_label or stmt_label == end_label):
                     break
             else:
                 self.skip_to_eol()

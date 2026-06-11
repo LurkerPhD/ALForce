@@ -699,7 +699,6 @@ def print_summary(results: list[TestResult], elapsed: float, phase_stats: dict |
     print(header)
     print(sep_hr)
 
-    tot_total = tot_ok = tot_diff = tot_fail = tot_skip = 0
     for key in phase_order:
         s = phase_stats.get(key) if phase_stats else None
         if s is None:
@@ -711,11 +710,6 @@ def print_summary(results: list[TestResult], elapsed: float, phase_stats: dict |
         fail_col = s.get("fail", 0)
         skip_col = s.get("skip", 0)
         t = s.get("time", 0)
-        tot_total += total
-        tot_ok   += ok_col
-        tot_diff += diff_col
-        tot_fail += fail_col
-        tot_skip += skip_col
         t_str = f"{t:>6.1f}s" if t else "      "
 
         print(f"  {label:<18} "
@@ -726,14 +720,21 @@ def print_summary(results: list[TestResult], elapsed: float, phase_stats: dict |
               f"{yellow(f'{skip_col:>7}')} "
               f"{t_str:>8}")
 
+    # Overall row: computed from final results, NOT summed across phases
+    o_total   = len(results)
+    o_skipped = sum(1 for r in results if r.skipped)
+    o_passed  = sum(1 for r in results if r.passed)
+    o_diff    = sum(1 for r in results if r.match is False)
+    o_fail    = o_total - o_passed - o_diff - o_skipped
     t_str_total = f"{elapsed:>6.1f}s"
+
     print(sep_hr)
     print(f"  {'Overall':<18} "
-          f"{tot_total:>7} "
-          f"{green(f'{tot_ok:>7}')} "
-          f"{red(f'{tot_diff:>7}')} "
-          f"{yellow(f'{tot_fail:>7}')} "
-          f"{yellow(f'{tot_skip:>7}')} "
+          f"{o_total:>7} "
+          f"{green(f'{o_passed:>7}')} "
+          f"{red(f'{o_diff:>7}')} "
+          f"{yellow(f'{o_fail:>7}')} "
+          f"{yellow(f'{o_skipped:>7}')} "
           f"{t_str_total:>8}")
     print(f"  {bold(sep)}")
     print(f"\n  Detailed log: {log_path}")
@@ -748,7 +749,6 @@ def print_summary(results: list[TestResult], elapsed: float, phase_stats: dict |
             lf.write(header + "\n")
             lf.write(sep_hr + "\n")
 
-            tot_total = tot_ok = tot_diff = tot_fail = tot_skip = 0
             for key in phase_order:
                 s = phase_stats.get(key) if phase_stats else None
                 if s is None:
@@ -760,11 +760,6 @@ def print_summary(results: list[TestResult], elapsed: float, phase_stats: dict |
                 fail_col = s.get("fail", 0)
                 skip_col = s.get("skip", 0)
                 t = s.get("time", 0)
-                tot_total += total
-                tot_ok   += ok_col
-                tot_diff += diff_col
-                tot_fail += fail_col
-                tot_skip += skip_col
                 t_str = f"{t:>6.1f}s" if t else "      "
 
                 lf.write(f"  {label:<18} {total:>7} {ok_col:>7} {diff_col:>7} "
@@ -772,8 +767,8 @@ def print_summary(results: list[TestResult], elapsed: float, phase_stats: dict |
 
             t_str_total = f"{elapsed:>6.1f}s"
             lf.write(sep_hr + "\n")
-            lf.write(f"  {'Overall':<18} {tot_total:>7} {tot_ok:>7} {tot_diff:>7} "
-                     f"{tot_fail:>7} {tot_skip:>7} {t_str_total:>8}\n")
+            lf.write(f"  {'Overall':<18} {o_total:>7} {o_passed:>7} {o_diff:>7} "
+                     f"{o_fail:>7} {o_skipped:>7} {t_str_total:>8}\n")
             lf.write("=" * 80 + "\n")
     except OSError:
         pass

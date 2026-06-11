@@ -299,7 +299,53 @@ class FortranParser:
         sub = Subroutine(name=name, params=params, alternate_returns=alt_returns,
                         source_file=self.source_file)
         self._parse_remaining_into_body(sub.body)
+        self._extract_entries(sub)
         return sub
+
+    def _extract_entries(self, unit):
+        """Post-process body to extract ENTRY nodes into the entries list.
+        
+        ENTRY statements are parsed as Subroutine nodes in the body.
+        This method moves them to unit.entries.
+        
+        - Entries WITH params (e.g., 'entry bar(*, *, a)'): their trailing body
+          statements (until next label or entry) are extracted into the entry's
+          body and removed from the parent.
+        - Entries WITHOUT params (e.g., 'entry foo2'): they are just aliases.
+          No body is extracted; the parent body stays intact. The entry wrapper
+          will call the parent function.
+        """
+        body = unit.body
+        new_body = []
+        entries = []
+        i = 0
+        while i < len(body):
+            stmt = body[i]
+            if isinstance(stmt, Subroutine) and stmt.name and stmt.source_file == "":
+                has_params = bool(stmt.params and 
+                    any(p.get("type") != "alt_return" for p in stmt.params))
+                if has_params:
+                    # Entry WITH params: extract body statements
+                    entry_body = []
+                    i += 1
+                    while i < len(body):
+                        next_stmt = body[i]
+                        if isinstance(next_stmt, Subroutine) and next_stmt.name and next_stmt.source_file == "":
+                            break
+                        if hasattr(next_stmt, 'label') and next_stmt.label:
+                            break
+                        entry_body.append(next_stmt)
+                        i += 1
+                    stmt.body = entry_body
+                else:
+                    # Entry without params: just an alias, body stays in parent
+                    i += 1
+                entries.append(stmt)
+            else:
+                new_body.append(stmt)
+                i += 1
+        unit.body = new_body
+        unit.entries = entries
 
     def parse_function(self) -> Function:
         self.advance()  # FUNCTION
@@ -338,6 +384,7 @@ class FortranParser:
         func = Function(name=name, params=params, return_type=return_type,
                        source_file=self.source_file)
         self._parse_remaining_into_body(func.body)
+        self._extract_entries(func)
         return func
 
     def _parse_typed_function(self) -> Function:
@@ -995,10 +1042,43 @@ class FortranParser:
         return ASTNode(NodeType.DECLARATION)
 
     def parse_entry(self) -> ASTNode:
-        """Parse ENTRY statement."""
-        self.advance()
+        """Parse ENTRY statement with optional parameters and alternate returns."""
+        self.advance()  # consume ENTRY keyword
+        name = ""
+        params = []
+        alt_returns = 0
+        if self.peek().kind == TokenKind.IDENTIFIER:
+            name = self.advance().value
+        if self.peek().kind == TokenKind.DELIMITER and self.peek().value == "(":
+            self.advance()  # consume (
+            params, alt_returns = self._parse_entry_params(")")
+            if self.peek().kind == TokenKind.DELIMITER and self.peek().value == ")":
+                self.advance()
         self.skip_to_eol()
-        return ASTNode(NodeType.ENTRY)
+        entry = Subroutine(
+            name=name,
+            params=params,
+            alternate_returns=alt_returns,
+        )
+        return entry
+
+    def _parse_entry_params(self, closing_delim):
+        """Parse parameter list with alternate return * markers.
+        Returns (params_list, alt_return_count)."""
+        params = []
+        alt_returns = 0
+        while self.peek().kind != TokenKind.EOF and self.peek().value != closing_delim:
+            if self.peek().value == "*" and self.peek().kind == TokenKind.OPERATOR:
+                alt_returns += 1
+                params.append({"type": "alt_return", "name": ""})
+                self.advance()
+            elif self.peek().kind == TokenKind.IDENTIFIER:
+                params.append({"type": "param", "name": self.advance().value})
+            elif self.peek().value == ",":
+                self.advance()
+            else:
+                self.advance()
+        return params, alt_returns
 
     # ── DATA ───────────────────────────────────────────────────
 
@@ -1127,6 +1207,10 @@ class FortranParser:
                         if self.peek().kind == TokenKind.DELIMITER and \
                            self.peek().value in (")", ","):
                             alt_labels.append(lbl)
+                            # Consume optional comma after alternate return label
+                            if self.peek().kind == TokenKind.DELIMITER and \
+                               self.peek().value == ",":
+                                self.advance()
                             continue
                     self.pos = save
                 # Regular argument: use parse_expression to handle
@@ -1402,12 +1486,21 @@ class FortranParser:
         return Goto(target_label=0)
 
     def parse_return(self) -> Return:
-        """Parse RETURN statement."""
+        """Parse RETURN statement.
+        
+        Supports:
+          RETURN              → normal return
+          RETURN 1            → alternate return with integer literal index
+          RETURN var          → alternate return with variable expression
+        """
         self.advance()
         alt = 0
+        alt_var = ""
         if self.peek().kind == TokenKind.INTEGER_LIT:
             alt = int(self.advance().value)
-        return Return(alternate_index=alt)
+        elif self.peek().kind == TokenKind.IDENTIFIER:
+            alt_var = self.advance().value
+        return Return(alternate_index=alt, alternate_var=alt_var)
 
     def parse_stop(self) -> Stop:
         """Parse STOP statement."""

@@ -148,6 +148,13 @@ class CppGenerator:
                 if utype == "Subroutine":
                     params = unit.get("params", [])
                     self._subroutine_params[uname.lower()] = params
+                    # Register entry points
+                    for entry in unit.get("entries", []):
+                        ename = entry.get("name", "")
+                        if ename:
+                            self._known_subroutines.add(ename.upper())
+                            ep = entry.get("params", [])
+                            self._subroutine_params[ename.lower()] = ep
                     alt_returns = unit.get("alternate_returns", 0)
                     # Use actual call arg count if larger than declared params
                     actual_param_count = len(params)
@@ -254,6 +261,41 @@ class CppGenerator:
                                 else:
                                     c_ret = "char"
                             self._func_fwd_decls.append(f"{c_ret} {self._mangle_name(sname)}({fwd_pstr});")
+            # Forward declarations for entry points
+            for unit in units:
+                for entry in unit.get("entries", []):
+                    ename = entry.get("name", "")
+                    if not ename:
+                        continue
+                    eparams = entry.get("params", [])
+                    has_params = bool(eparams and any(p.get("type") != "alt_return" for p in eparams))
+                    if not has_params:
+                        self._emit(f"void {self._mangle_name(ename)}();")
+                        continue
+                    ealt_returns = entry.get("alternate_returns", 0)
+                    e_actual_count = len(eparams)
+                    for p in eparams:
+                        if p.get("type") == "alt_return":
+                            e_actual_count -= 1
+                    ename_lower = ename.lower()
+                    if ename_lower in call_arg_counts:
+                        e_actual_count = max(e_actual_count, call_arg_counts[ename_lower])
+                    eparam_strs = []
+                    e_alt_count = 0
+                    e_p_idx = 0
+                    for p in eparams:
+                        if p.get("type") == "alt_return":
+                            e_alt_count += 1
+                            eparam_strs.append(f"int* _ret_label_{e_alt_count}")
+                        else:
+                            e_p_idx += 1
+                            eparam_strs.append(f"void* _p_{p.get('name', 'x')}")
+                    while e_p_idx + e_alt_count < e_actual_count:
+                        e_p_idx += 1
+                        eparam_strs.append(f"void* _p_extra_{e_p_idx}")
+                    e_fwd_params = ", ".join(eparam_strs)
+                    self._emit(f"void {self._mangle_name(ename)}({e_fwd_params});")
+
             if any(unit.get("__type__") in ("Subroutine", "Function") for unit in units):
                 self._emit()
 
@@ -432,8 +474,18 @@ class CppGenerator:
             self._emit_program(unit)
         elif unit_type == "Subroutine":
             self._emit_subroutine(unit)
+            # Emit entry ABI wrappers after subroutine body
+            if unit.get("entries"):
+                self._emit()
+                for entry in unit.get("entries", []):
+                    self._emit_subroutine_entry(entry, unit)
         elif unit_type == "Function":
             self._emit_function(unit)
+            # Emit entry ABI wrappers after function body
+            if unit.get("entries"):
+                self._emit()
+                for entry in unit.get("entries", []):
+                    self._emit_subroutine_entry(entry, unit)
         elif unit_type == "Module":
             # Module: emit body declarations and any contained subprograms
             self._char_vars = set()
@@ -1493,6 +1545,121 @@ class CppGenerator:
         self.current_function = ""
         self._current_param_names = set()
 
+    def _emit_subroutine_entry(self, entry: dict, parent: dict):
+        """Emit an ABI wrapper for an ENTRY point into a subroutine/function.
+
+        The entry uses the entry's own params (with alt return support)
+        and its own body. Variables declared in the parent body are shared.
+        If the entry has no params, it is an alias that calls the parent.
+        """
+        ename = entry.get("name", "unknown")
+        sym_name = self._mangle_name(ename)
+        eparams = entry.get("params", [])
+        has_params = bool(eparams and any(p.get("type") != "alt_return" for p in eparams))
+
+        if not has_params:
+            # No-param entry: just an alias that calls the parent function
+            parent_name = parent.get("name", "unknown")
+            parent_sym = self._mangle_name(parent_name)
+            self._emit(f"// Entry alias: {ename}")
+            self._emit(f"void {sym_name}() {{")
+            self.indent_level += 1
+            self._emit(f"{parent_sym}();")
+            self.indent_level -= 1
+            self._emit("}")
+            self._emit()
+            return
+
+        self._char_vars = set()
+        self._current_char_params = set()
+        self._tmp_counter = 0
+        self._emitted_vars = set()
+        ealt_returns = entry.get("alternate_returns", 0)
+
+        # ── Track parameter names ──
+        param_names: set = set()
+
+        # ── Build void* parameter list ──
+        param_strs = []
+        cast_lines = []
+
+        alt_count = 0
+        p_idx = 0
+        # Build parent declaration type map for type lookup
+        parent_decl_types = {}
+        for stmt in parent.get("body", []):
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                vt = stmt.get("var_type", "")
+                if vt not in ("COMMON", "PARAMETER", ""):
+                    for vi in stmt.get("variables", []):
+                        if isinstance(vi, dict):
+                            vn = vi.get("name", "").lower()
+                            if vn:
+                                parent_decl_types[vn] = vt
+        for p in eparams:
+            if p.get("type") == "alt_return":
+                alt_count += 1
+                param_strs.append(f"int* _ret_label_{alt_count}")
+            else:
+                pname = p.get("name", "x")
+                pname_low = pname.lower()
+                param_names.add(pname_low)
+                p_idx += 1
+                # Check parent declarations first, then fall back to implicit type
+                parent_type = parent_decl_types.get(pname_low, "")
+                if parent_type:
+                    ptype = self._c_type(parent_type)
+                else:
+                    ptype = self._get_implicit_type(entry, pname)
+                param_strs.append(f"void* _p_{pname}")
+                cast_lines.append(f"{ptype}& {pname_low} = *static_cast<{ptype}*>(_p_{pname});")
+
+        param_str = ", ".join(param_strs) if param_strs else ""
+
+        self._emit(f"// Entry: {ename}")
+        self._emit(f"void {sym_name}({param_str}) {{")
+        self.indent_level += 1
+        self.current_function = ename.lower()
+        self._is_function = False
+
+        # ── Emit void* → typed reference casts ──
+        if cast_lines:
+            self._emit("// Restore typed references from void*")
+            for line in cast_lines:
+                self._emit(line)
+            self._emit("")
+
+        # ── Local variable declarations from parent ──
+        parent_body = parent.get("body", [])
+        parent_decls = []
+        for stmt in parent_body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                vt = stmt.get("var_type", "")
+                if vt in ("COMMON", "PARAMETER", ""):
+                    continue
+                for vi in stmt.get("variables", []):
+                    vn = vi.get("name", "").lower()
+                    if vn and vn not in param_names:
+                        parent_decls.append(stmt)
+        if parent_decls:
+            self._emit("// Local variables (shared from parent)")
+            for decl in parent_decls:
+                self._emit_declaration(decl)
+
+        # ── Emit entry body ──
+        entry_body = entry.get("body", [])
+        for stmt in entry_body:
+            self._emit_statement(stmt)
+
+        # ── Emit return if last statement is not a Return ──
+        if entry_body and entry_body[-1].get("__type__") != "Return":
+            self._emit("return;")
+
+        self.indent_level -= 1
+        self._emit("}")
+        self._emit()
+        self.current_function = ""
+
     def _emit_function(self, func: dict):
         """Emit ABI-compatible C++ for a Fortran FUNCTION.
         
@@ -2090,14 +2257,28 @@ class CppGenerator:
 
     def _emit_return(self, stmt: dict):
         alt = stmt.get("alternate_index", 0)
+        alt_var = stmt.get("alternate_var", "")
         # Only emit alternate return if index is within valid range
         alt_count = 0
         cur_name = self.current_function or ""
         callee_params = getattr(self, '_subroutine_params', {}).get(cur_name, [])
         if callee_params:
             alt_count = sum(1 for p in callee_params if p.get("type") == "alt_return")
-        if alt > 0 and alt <= alt_count:
-            self._emit(f"*_ret_label_{alt} = {alt};")
+        if alt_count > 0:
+            if alt > 0 and alt <= alt_count:
+                # Literal alternate return index
+                self._emit(f"*_ret_label_{alt} = {alt};")
+            elif alt_var:
+                # Variable-based alternate return: emit a switch on the variable
+                self._emit(f"switch ({alt_var.lower()}) {{")
+                self.indent_level += 1
+                for i in range(1, alt_count + 1):
+                    if i < alt_count:
+                        self._emit(f"case {i}: *_ret_label_{i} = 1; break;")
+                    else:
+                        self._emit(f"default: *_ret_label_{i} = 1; break;")
+                self.indent_level -= 1
+                self._emit("}")
         if getattr(self, '_is_function', False):
             self._emit("return _result_val;")
         else:
@@ -3451,6 +3632,24 @@ class CppGenerator:
                     # Direct return for scalars
                     c_ret = self._c_type(ret_type)
                     lines.append(f"{c_ret} {abi_name}({pstr});")
+            # Add entry point declarations
+            for u in units:
+                for entry in u.get("entries", []):
+                    ename = entry.get("name", "")
+                    if not ename:
+                        continue
+                    eparams = entry.get("params", [])
+                    eparam_strs = []
+                    e_alt_count = 0
+                    for p in eparams:
+                        if p.get("type") == "alt_return":
+                            e_alt_count += 1
+                            eparam_strs.append(f"int* _ret_label_{e_alt_count}")
+                        else:
+                            eparam_strs.append("void* _p_" + p.get("name", "x"))
+                    epstr = ", ".join(eparam_strs) if eparam_strs else ""
+                    eabi_name = ename.lower() + "_"
+                    lines.append(f"void {eabi_name}({epstr});")
             lines.append("}")
             lines.append("")
 

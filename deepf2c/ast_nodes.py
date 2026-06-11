@@ -241,6 +241,7 @@ class ArithmeticIf(ASTNode):
 @dataclass
 class Return(ASTNode):
     alternate_index: int = 0  # 0 = normal return, 1+ = alternate return
+    alternate_var: str = ""   # variable name for runtime alternate return (e.g., 'return a')
 
     def __post_init__(self):
         self.node_type = NodeType.RETURN

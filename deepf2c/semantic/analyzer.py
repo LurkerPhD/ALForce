@@ -80,6 +80,13 @@ class SemanticAnalyzer:
                     self.symbols[pname.lower()] = SymbolInfo(
                         name=pname, sym_type="VARIABLE", file_id=file_id
                     )
+            # Register entry points as subroutines
+            for entry in unit.get("entries", []):
+                ename = entry.get("name", "")
+                if ename:
+                    self.symbols[ename.lower()] = SymbolInfo(
+                        name=ename, sym_type="SUBROUTINE", file_id=file_id
+                    )
         elif unit_type == "Function":
             self.symbols[name.lower()] = SymbolInfo(
                 name=name, sym_type="FUNCTION",

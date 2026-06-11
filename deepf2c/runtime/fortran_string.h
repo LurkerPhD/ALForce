@@ -189,6 +189,13 @@ public:
     bool operator!=(const fstring& other) const {
         return !(*this == other);
     }
+    // Compare with const char* (Fortran: str6 .ne. '  -123')
+    bool operator==(const char* s) const {
+        return std::strncmp(data_, s ? s : "", N) == 0;
+    }
+    bool operator!=(const char* s) const {
+        return !(*this == s);
+    }
 
     // ── Conversion ──
 

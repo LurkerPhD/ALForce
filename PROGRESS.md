@@ -252,8 +252,8 @@
 
 #### OPEN 读写
 
-- [ ] `test/open_write_read.f`
-- [ ] `test/open_write_read_2.f`
+- [x] PASS      `test/open_write_read.f`
+- [x] PASS      `test/open_write_read_2.f`
 
 #### OPEN 链式
 

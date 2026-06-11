@@ -408,17 +408,9 @@ class CppGenerator:
             # Build COMMON block info early (needed for includes)
             self._build_common_block_info(units)
 
-            # Pre-compute parent host variables for all contained subprograms
-            # Maps contained sub name -> list of (varname, ctype, is_array)
-            self._contained_parent_vars: dict[str, list] = {}
-            for unit in units:
-                if unit.get("__type__") in ("Subroutine", "Function"):
-                    for sub in unit.get("contains", []):
-                        sname = sub.get("name", "").lower()
-                        if sname:
-                            host_vars = self._get_parent_host_vars_for_contained(sub, unit)
-                            if host_vars:
-                                self._contained_parent_vars[sname] = host_vars
+            # Note: parent host variables for contained subprograms are no longer
+            # pre-computed here because contained subprograms are now emitted as
+            # lambdas with [&] capture — host variables are automatically accessible.
 
             hdr_name = self._output_filename(source_path, ".h")
             self._emit_includes(hdr_name)
@@ -530,9 +522,10 @@ class CppGenerator:
                         else:
                             c_ret = "char"
                     self._func_fwd_decls.append(f"{c_ret} {self._mangle_name(uname)}({fwd_pstr});")
-            # Forward declarations for module-contained and subroutine-contained subprograms
+            # Forward declarations for module-contained subprograms only
+            # (subroutine/function contained subprograms are now lambdas)
             for unit in units:
-                if unit.get("__type__") in ("Module", "Subroutine", "Function"):
+                if unit.get("__type__") in ("Module",):
                     for sub in unit.get("contains", []):
                         stype = sub.get("__type__")
                         sname = sub.get("name", "")
@@ -584,12 +577,6 @@ class CppGenerator:
                                 p_idx += 1
                                 param_strs.append(f"void* _p_extra_{p_idx}")
                             fwd_params = ", ".join(param_strs)
-                            # Add parent host variable parameters for contained subprograms
-                            host_vars = getattr(self, '_contained_parent_vars', {}).get(sname.lower(), [])
-                            for hv_name, hv_ctype, hv_is_array in host_vars:
-                                param_strs.append(f"void* _p_host_{hv_name}")
-                            if host_vars:
-                                fwd_params = ", ".join(param_strs)
                             self._emit(f"void {self._mangle_name(sname)}({fwd_params});")
                         elif stype == "Function":
                             if not hasattr(self, '_func_fwd_decls'):
@@ -825,37 +812,19 @@ class CppGenerator:
         if unit_type == "Program":
             self._emit_program(unit)
         elif unit_type == "Subroutine":
-            self._emit_subroutine(unit)
+            self._emit_subroutine(unit, contained_subs=unit.get("contains", []))
             # Emit entry ABI wrappers after subroutine body
             if unit.get("entries"):
                 self._emit()
                 for entry in unit.get("entries", []):
                     self._emit_subroutine_entry(entry, unit)
-            # Emit contained subprograms
-            for sub in unit.get("contains", []):
-                sub_host_vars = getattr(self, '_contained_parent_vars', {}).get(sub.get("name", "").lower(), [])
-                if sub.get("__type__") == "Subroutine":
-                    self._emit()
-                    self._emit_subroutine(sub, parent_host_vars=sub_host_vars)
-                elif sub.get("__type__") == "Function":
-                    self._emit()
-                    self._emit_function(sub, parent_host_vars=sub_host_vars)
         elif unit_type == "Function":
-            self._emit_function(unit)
+            self._emit_function(unit, contained_subs=unit.get("contains", []))
             # Emit entry ABI wrappers after function body
             if unit.get("entries"):
                 self._emit()
                 for entry in unit.get("entries", []):
                     self._emit_subroutine_entry(entry, unit)
-            # Emit contained subprograms
-            for sub in unit.get("contains", []):
-                sub_host_vars = getattr(self, '_contained_parent_vars', {}).get(sub.get("name", "").lower(), [])
-                if sub.get("__type__") == "Subroutine":
-                    self._emit()
-                    self._emit_subroutine(sub, parent_host_vars=sub_host_vars)
-                elif sub.get("__type__") == "Function":
-                    self._emit()
-                    self._emit_function(sub, parent_host_vars=sub_host_vars)
         elif unit_type == "Module":
             # Module: emit body declarations and any contained subprograms
             self._char_vars = set()
@@ -1696,10 +1665,352 @@ class CppGenerator:
         self._emit()
         self.current_function = ""
 
-    def _emit_subroutine(self, sub: dict, parent_host_vars: list = None):
+    def _emit_contained_subprogram_as_lambda(self, sub: dict, parent_vars: set = None):
+        """Emit a CONTAINS subprogram as a C++ lambda with [&] capture.
+
+        Host variables are automatically accessible via capture, so no
+        explicit void* host-var parameters are needed.
+        Works for both Subroutine and Function contained types.
+
+        parent_vars: set of parent function variable names to skip re-declaration.
+        """
+        if parent_vars is None:
+            parent_vars = set()
+        # Save parent state before modifying for lambda body
+        saved_char_vars = self._char_vars
+        saved_current_char_params = self._current_char_params
+        saved_tmp_counter = self._tmp_counter
+        saved_emitted_vars = self._emitted_vars.copy()
+        saved_local_var_types = self._local_var_types.copy()
+        saved_do_vars = self._do_vars.copy()
+        saved_pointee_map = self._pointee_map.copy()
+        saved_pointee_dims = self._pointee_dims.copy()
+        saved_format_labels = getattr(self, '_format_labels', {})
+
+        name = sub.get("name", "unknown")
+        sym_name = self._mangle_name(name)
+        stype = sub.get("__type__", "")
+
+        # Reset state for lambda body (like _emit_subroutine/_emit_function)
+        self._char_vars = set()
+        self._current_char_params = set()
+        self._tmp_counter = 0
+        self._emitted_vars = set()
+        self._local_var_types = {}
+        self._do_vars = set()
+        self._pointee_map = {}
+        self._pointee_dims = {}
+        self._format_labels = {}
+        self._scan_pointer_decls(sub.get("body", []))
+
+        params = sub.get("params", [])
+        param_names: set = set()
+        param_dims: dict[str, list] = {}
+        param_types: dict[str, str] = {}
+        param_char_lens: dict[str, int] = {}
+        param_array_usage: set = set()
+        param_char_usage: set = set()
+
+        # Extract parameter info from body declarations
+        for stmt in sub.get("body", []):
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                vt = stmt.get("var_type", "")
+                kind = stmt.get("kind", 0)
+                _kind_map = {"INTEGER": {2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
+                             "REAL": {4: "REAL*4", 8: "REAL*8"},
+                             "LOGICAL": {2: "LOGICAL*2", 4: "LOGICAL*4"},
+                             "COMPLEX": {8: "COMPLEX*8", 16: "COMPLEX*16"}}
+                if kind:
+                    mapped = _kind_map.get(vt, {}).get(kind)
+                    if mapped:
+                        vt = mapped
+                for vi in stmt.get("variables", []):
+                    if isinstance(vi, dict):
+                        vn = vi.get("name", "").lower()
+                        dd = vi.get("dimension", [])
+                        if vn and dd:
+                            param_dims[vn] = dd
+                            self._declared_dims[vn] = dd
+                        if vt and vt not in ("", "IMPLICIT"):
+                            param_types[vn] = vt
+                        cl = vi.get("char_len", 0) or stmt.get("length", 0)
+                        if cl:
+                            param_char_lens[vn] = cl
+                        elif vt == "CHARACTER":
+                            param_char_lens[vn] = 0
+            self._scan_array_refs(stmt, param_array_usage, param_char_usage)
+
+        for cn in param_char_usage:
+            self._char_vars.add(cn)
+
+        # Build void* param list (OWN params only — no host vars)
+        param_strs = []
+        cast_lines = []
+
+        alt_count = 0
+        p_idx = 0
+        sub_name_lower = name.lower()
+        actual_param_count = len(params)
+        for p in params:
+            if p.get("type") == "alt_return":
+                actual_param_count -= 1
+        if sub_name_lower in getattr(self, '_call_arg_counts', {}):
+            actual_param_count = max(actual_param_count, self._call_arg_counts[sub_name_lower])
+
+        extra_idx = 0
+        for p in params:
+            if p.get("type") == "alt_return":
+                alt_count += 1
+                param_strs.append(f"int* _ret_label_{alt_count}")
+            else:
+                pname = p.get("name", "x")
+                pname_low = pname.lower()
+                param_names.add(pname_low)
+                p_idx += 1
+                is_char = (param_types.get(pname_low) == "CHARACTER" or
+                          pname_low in param_char_usage)
+                if pname_low in param_types or is_char:
+                    if is_char:
+                        cl = param_char_lens.get(pname_low, 1)
+                        if cl <= 0:
+                            ptype = "std::string"
+                            star_set = self._char_star_params.setdefault(name.lower(), set())
+                            star_set.add(p_idx - 1)
+                        else:
+                            ptype = f"f2c::fstring<{cl}>"
+                    else:
+                        vt = param_types.get(pname_low, "")
+                        ptype = self._c_type(vt) if vt else self._get_implicit_type(sub, pname)
+                else:
+                    ptype = self._get_implicit_type(sub, pname)
+                self._local_var_types[pname_low] = ptype
+                param_strs.append(f"void* _p_{pname}")
+                is_array_param = (pname_low in param_dims or
+                    (pname_low in param_array_usage and not is_char)) and not is_char
+                if is_array_param:
+                    cast_lines.append(f"{ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
+                else:
+                    cast_lines.append(f"{ptype}& {pname_low} = *static_cast<{ptype}*>(_p_{pname});")
+
+        while p_idx + alt_count + extra_idx < actual_param_count:
+            extra_idx += 1
+            param_strs.append(f"void* _p_extra_{extra_idx}")
+
+        param_str = ", ".join(param_strs) if param_strs else ""
+
+        # Determine return type and emit lambda signature
+        # Use sym_name (mangled name) as lambda name so call sites match
+        if stype == "Function":
+            ret_type = sub.get("return_type", "REAL")
+            c_ret = self._c_type(ret_type)
+            if ret_type.upper().startswith("CHARACTER"):
+                import re as _re
+                m = _re.match(r'CHARACTER\*(\d+)', ret_type.upper())
+                if m:
+                    c_ret = f"f2c::fstring<{m.group(1)}>"
+                else:
+                    c_ret = "char"
+            lambda_sig = f"auto {sym_name} = [&]({param_str}) -> {c_ret} {{"
+        else:
+            lambda_sig = f"auto {sym_name} = [&]({param_str}) -> void {{"
+
+        self._emit(lambda_sig)
+        self.indent_level += 1
+        self.current_function = name.lower()
+        self._is_function = (stype == "Function")
+
+        # Emit void* -> typed reference casts
+        if cast_lines:
+            self._emit("// Restore typed references from void*")
+            for line in cast_lines:
+                self._emit(line)
+            self._emit("")
+
+        # For functions, declare _result_val
+        if stype == "Function":
+            ret_type = sub.get("return_type", "REAL")
+            c_ret = self._c_type(ret_type)
+            if ret_type.upper().startswith("CHARACTER"):
+                import re as _re
+                m = _re.match(r'CHARACTER\*(\d+)', ret_type.upper())
+                if m:
+                    c_ret = f"f2c::fstring<{m.group(1)}>"
+                else:
+                    c_ret = "char"
+            self._emit(f"{c_ret} _result_val = {{0}};")
+
+        # Local variable declarations
+        self._emit("// Local variables")
+        body = sub.get("body", [])
+        self._format_labels = {s.get("label", 0): s.get("format_string", "") for s in body
+                       if isinstance(s, dict) and s.get("__type__") == "Format" and s.get("label", 0)}
+        save_names = set()
+        declared = set()
+        data_map = {}
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                for vi in stmt.get("variables", []):
+                    if isinstance(vi, dict):
+                        declared.add(vi.get("name", "").lower())
+                if stmt.get("var_type") == "SAVE":
+                    for vi in stmt.get("variables", []):
+                        if isinstance(vi, dict):
+                            vn = vi.get("name", "").lower()
+                            if vn:
+                                save_names.add(vn)
+            elif isinstance(stmt, dict) and stmt.get("__type__") == "PointerStmt":
+                for pair in stmt.get("pairs", []):
+                    declared.add(pair.get("pointer", "").lower())
+                    declared.add(pair.get("pointee", "").lower())
+            elif isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
+                targets = stmt.get("targets", [])
+                values = stmt.get("values", [])
+                for i, tgt in enumerate(targets):
+                    if not isinstance(tgt, dict):
+                        continue
+                    tgt_name = tgt.get("name", "")
+                    if not tgt_name:
+                        continue
+                    vals = []
+                    if i < len(values):
+                        v = values[i]
+                        if isinstance(v, dict):
+                            raw = v.get("value", 0)
+                            lit_type = v.get("lit_type", "")
+                            if lit_type == "HOLLERITH":
+                                vals.append(("HOLLERITH", raw))
+                            elif isinstance(raw, str) and raw.startswith("'"):
+                                vals.append(self._fort_string_to_cpp(raw))
+                            else:
+                                vals.append(raw)
+                        else:
+                            vals.append(v)
+                    if vals:
+                        data_map[tgt_name.lower()] = vals
+
+        # Include parent_vars so host-associated variables are not re-declared
+        implicit_skip = declared | param_names | parent_vars
+        implicit = set()
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
+                self._collect_stmt_names(stmt, implicit, implicit_skip)
+        first_use_locs = self._collect_first_uses(body, declared | param_names)
+        self._pending_merge_decls = {}
+        for vname, (needs_init, _idx) in first_use_locs.items():
+            if not needs_init and vname.lower() not in param_names and vname.lower() not in self._do_vars:
+                self._pending_merge_decls[vname.lower()] = self._get_implicit_type(sub, vname)
+
+        common_names = set()
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("var_type") == "COMMON":
+                for vi in stmt.get("variables", []):
+                    if isinstance(vi, dict):
+                        common_names.add(vi.get("name", "").lower())
+
+        merged_decls = self._merge_declarations(body)
+        sub_skip = param_names | common_names | self._do_vars | parent_vars
+        for stmt in merged_decls:
+            self._emit_declaration(stmt, skip_names=sub_skip, data_map=data_map,
+                                   save_names=save_names)
+        self._emit_common_refs(common_names, body)
+        if common_names and data_map:
+            common_data_emitted = False
+            for stmt in body:
+                if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
+                    targets = stmt.get("targets", [])
+                    values = stmt.get("values", [])
+                    for i, tgt in enumerate(targets):
+                        if not isinstance(tgt, dict): continue
+                        tgt_name = tgt.get("name", "").lower()
+                        if tgt_name not in common_names: continue
+                        if not common_data_emitted:
+                            self._emit("// DATA initialization for COMMON variables")
+                            common_data_emitted = True
+                        tgt_str = self._expr_str(tgt)
+                        if len(targets) == 1 and len(values) > 1:
+                            for j, val in enumerate(values):
+                                if tgt_str:
+                                    self._emit(f"{tgt_str}[{j}] = {self._expr_str(val)};")
+                        elif i < len(values):
+                            val_str = self._expr_str(values[i])
+                            self._emit(f"{tgt_str} = {val_str};")
+            if common_data_emitted:
+                self._emit()
+
+        self._emit("")
+        self._current_param_names = param_names
+
+        # Body with inline implicit declarations
+        stmt_index = 0
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") in ("Declaration", "DataStmt", "Format"):
+                continue
+            for vname in sorted(implicit):
+                if vname.lower() in param_names or vname.lower() in self._do_vars:
+                    continue
+                if vname in first_use_locs:
+                    needs_init, idx = first_use_locs[vname]
+                    if idx == stmt_index and not needs_init:
+                        del first_use_locs[vname]
+                    elif idx == stmt_index:
+                        ctype = self._get_implicit_type(sub, vname)
+                        vlow = vname.lower()
+                        data_vals = data_map.get(vlow, [])
+                        if data_vals:
+                            if isinstance(data_vals[0], int) and ctype == self._c_type("REAL"):
+                                ctype = self._c_type("INTEGER")
+                            self._emit(f"static f2c::data_var<{ctype}> {vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
+                        else:
+                            self._emit(f"{ctype} {vlow} = {{0}};")
+                        del first_use_locs[vname]
+            self._emit_statement(stmt)
+            stmt_index += 1
+
+        for vname in sorted(implicit):
+            if vname.lower() in param_names or vname.lower() in self._do_vars:
+                continue
+            vlow = vname.lower()
+            if vlow in self._emitted_vars:
+                continue
+            if vname in first_use_locs:
+                ctype = self._get_implicit_type(sub, vname)
+                data_vals = data_map.get(vlow, [])
+                if data_vals:
+                    if isinstance(data_vals[0], int) and ctype == self._c_type("REAL"):
+                        ctype = self._c_type("INTEGER")
+                    self._emit(f"static f2c::data_var<{ctype}> {vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
+                else:
+                    self._emit(f"{ctype} {vlow} = {{0}};")
+
+        # For functions, emit return statement
+        if stype == "Function":
+            ret_type = sub.get("return_type", "REAL")
+            is_char_return = ret_type.upper().startswith("CHARACTER")
+            if is_char_return:
+                self._emit(f"    _ret = _result_val;  // copy result back through void*")
+            self._emit(f"return _result_val;")
+
+        self.indent_level -= 1
+        self._emit("};")
+        self._emit()
+
+        # Restore parent state
+        self._char_vars = saved_char_vars
+        self._current_char_params = saved_current_char_params
+        self._tmp_counter = saved_tmp_counter
+        self._emitted_vars = saved_emitted_vars
+        self._local_var_types = saved_local_var_types
+        self._do_vars = saved_do_vars
+        self._pointee_map = saved_pointee_map
+        self._pointee_dims = saved_pointee_dims
+        self._format_labels = saved_format_labels
+
+    def _emit_subroutine(self, sub: dict, parent_host_vars: list = None, contained_subs: list = None):
         """Emit a C++ void function for a SUBROUTINE — void* interface."""
         if parent_host_vars is None:
             parent_host_vars = []
+        if contained_subs is None:
+            contained_subs = []
         name = sub.get("name", "unknown")
         sym_name = self._mangle_name(name)
         self._char_vars = set()  # Track character variables for IO spacing
@@ -1958,6 +2269,14 @@ class CppGenerator:
         self._emit("")
         self._current_param_names = param_names
 
+        # Emit contained subprograms as lambdas with [&] capture
+        if contained_subs:
+            # Collect parent's local variable names to prevent re-declaration in lambdas
+            parent_local_vars = declared | param_names | common_names
+            for cs in contained_subs:
+                self._emit_contained_subprogram_as_lambda(cs, parent_vars=parent_local_vars)
+            self._emit("")
+
         # Body with inline implicit declarations
         stmt_index = 0
         for stmt in body:
@@ -2132,7 +2451,7 @@ class CppGenerator:
         self._emit()
         self.current_function = ""
 
-    def _emit_function(self, func: dict, parent_host_vars: list = None):
+    def _emit_function(self, func: dict, parent_host_vars: list = None, contained_subs: list = None):
         """Emit ABI-compatible C++ for a Fortran FUNCTION.
         
         Two conventions:
@@ -2142,6 +2461,8 @@ class CppGenerator:
         """
         if parent_host_vars is None:
             parent_host_vars = []
+        if contained_subs is None:
+            contained_subs = []
         name = func.get("name", "unknown")
         sym_name = self._mangle_name(name)       # e.g., DYNFMT
         abi_name = sym_name.lower() + "_"         # e.g., dynfmt_
@@ -2319,6 +2640,20 @@ class CppGenerator:
                             self._emit(f"{tgt_name} = {val_str};")
             if common_data_emitted:
                 self._emit()
+
+        # Emit contained subprograms as lambdas with [&] capture
+        if contained_subs:
+            # Collect parent's declared variable names to prevent re-declaration in lambdas
+            parent_local_vars = set(param_names) | common_names
+            # Also collect explicitly declared names from parent body
+            for _s in body:
+                if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                    for _vi in _s.get("variables", []):
+                        if isinstance(_vi, dict):
+                            parent_local_vars.add(_vi.get("name", "").lower())
+            for cs in contained_subs:
+                self._emit_contained_subprogram_as_lambda(cs, parent_vars=parent_local_vars)
+            self._emit("")
 
         # Collect implicit (undeclared) variable names from body
         implicit = set()
@@ -4001,16 +4336,9 @@ class CppGenerator:
     def _get_call_host_args(self, callee_name: str) -> list:
         """Get parent host variable address expressions for a contained subprogram call.
 
-        For arrays, passes the name (pointer decay). For scalars, passes &name.
+        Now returns empty since contained subprograms are lambdas with [&] capture.
         """
-        host_vars = getattr(self, '_contained_parent_vars', {}).get(callee_name.lower(), [])
-        host_args = []
-        for hv_name, hv_ctype, hv_is_array in host_vars:
-            if hv_is_array:
-                host_args.append(_safe_ident(hv_name))
-            else:
-                host_args.append(f"&{_safe_ident(hv_name)}")
-        return host_args
+        return []
 
     def _expr_str(self, node) -> str:
         """Convert an AST expression node to C++ string."""
@@ -4446,9 +4774,10 @@ class CppGenerator:
         units = file_info.get("units", [])
         funcs = [(u.get("name",""), u.get("__type__","")) for u in units
                  if u.get("__type__") in ("Subroutine", "Function") and u.get("name")]
-        # Also add module-contained and subroutine-contained subprograms
+        # Also add module-contained subprograms (subroutine/function contained
+        # are lambdas, not standalone ABI functions)
         for u in units:
-            if u.get("__type__") in ("Module", "Subroutine", "Function"):
+            if u.get("__type__") in ("Module",):
                 for sub in u.get("contains", []):
                     sname = sub.get("name", "")
                     stype = sub.get("__type__", "")
@@ -4476,10 +4805,6 @@ class CppGenerator:
                         param_strs.append(f"int* _ret_label_{alt_count_hdr}")
                     else:
                         param_strs.append("void* _p_" + p.get("name", "x"))
-                # Add parent host variable parameters for contained subprograms
-                host_vars = getattr(self, '_contained_parent_vars', {}).get(name.lower(), [])
-                for hv_name, hv_ctype, hv_is_array in host_vars:
-                    param_strs.append(f"void* _p_host_{hv_name}")
                 pstr = ", ".join(param_strs) if param_strs else ""
                 abi_name = name.lower() + "_"
                 if utype == "Subroutine":

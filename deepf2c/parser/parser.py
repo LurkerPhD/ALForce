@@ -413,7 +413,68 @@ class FortranParser:
         self.skip_eol()
 
         mod = Module(name=name, source_file=self.source_file)
-        self._parse_remaining_into_body(mod.body)
+
+        # Parse module body, handling F90 CONTAINS section manually.
+        # This is similar to _parse_remaining_into_body but also extracts
+        # contained subprograms after CONTAINS.
+        body = mod.body
+        contains = []
+        while self.peek().kind != TokenKind.EOF:
+            self.skip_eol()
+            if self.peek().kind == TokenKind.EOF:
+                break
+
+            # Check for END MODULE
+            if self.match(TokenKind.KEYWORD, "END"):
+                self.advance()
+                if self.peek().kind == TokenKind.KEYWORD:
+                    self.advance()
+                if self.peek().kind == TokenKind.IDENTIFIER:
+                    self.advance()
+                self.skip_to_eol()
+                while self.peek().kind == TokenKind.IDENTIFIER:
+                    self.advance()
+                break
+
+            # Check for CONTAINS
+            if self.match(TokenKind.KEYWORD, "CONTAINS"):
+                self.advance()
+                self.skip_to_eol()
+                self.skip_eol()
+                while self.peek().kind not in (TokenKind.EOF,):
+                    if self.match(TokenKind.KEYWORD, "END"):
+                        break
+                    if self.peek().kind != TokenKind.KEYWORD:
+                        self.skip_to_eol()
+                        self.skip_eol()
+                        continue
+                    kw = self.peek().value.upper()
+                    if kw == "SUBROUTINE":
+                        contains.append(self.parse_subroutine())
+                        self.skip_eol()
+                    elif kw == "FUNCTION":
+                        contains.append(self.parse_function())
+                        self.skip_eol()
+                    else:
+                        self.advance()
+                        self.skip_to_eol()
+                        self.skip_eol()
+                continue
+
+            # Check for LABEL
+            label = 0
+            if self.peek().kind == TokenKind.LABEL:
+                label = int(self.advance().value)
+
+            stmt = self.parse_statement()
+            if stmt is not None:
+                if label:
+                    stmt.label = label
+                body.append(stmt)
+            else:
+                self.skip_to_eol()
+
+        mod.contains = contains
         return mod
 
     # ── Statements ─────────────────────────────────────────────
@@ -1092,7 +1153,7 @@ class FortranParser:
         stat_var = ""
         while not self.match(TokenKind.DELIMITER, ")"):
             # Check for STAT=
-            if self.peek().kind == TokenKind.IDENTIFIER and \
+            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and \
                self.peek().value.upper() == "STAT":
                 self.advance()  # STAT
                 self.expect(TokenKind.OPERATOR, "=")
@@ -1130,7 +1191,7 @@ class FortranParser:
         allocations = []
         stat_var = ""
         while not self.match(TokenKind.DELIMITER, ")"):
-            if self.peek().kind == TokenKind.IDENTIFIER and \
+            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and \
                self.peek().value.upper() == "STAT":
                 self.advance()
                 self.expect(TokenKind.OPERATOR, "=")

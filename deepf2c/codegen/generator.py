@@ -108,6 +108,12 @@ class CppGenerator:
                 uname = unit.get("name", "")
                 if utype in ("Subroutine", "Function") and uname:
                     self._known_subroutines.add(uname.upper())
+                # Also scan module-contained subprograms
+                if utype == "Module":
+                    for sub in unit.get("contains", []):
+                        sname = sub.get("name", "")
+                        if sname:
+                            self._known_subroutines.add(sname.upper())
 
             # Build COMMON block info early (needed for includes)
             self._build_common_block_info(units)
@@ -132,6 +138,10 @@ class CppGenerator:
             self._subroutine_params: dict[str, list] = {}  # for _emit_call arg ordering
             for unit in units:
                 self._count_call_args(unit.get("body", []), call_arg_counts)
+                # Also count call args in module-contained subprograms
+                if unit.get("__type__") == "Module":
+                    for sub in unit.get("contains", []):
+                        self._count_call_args(sub.get("body", []), call_arg_counts)
             for unit in units:
                 utype = unit.get("__type__", "")
                 uname = unit.get("name", "")
@@ -188,6 +198,62 @@ class CppGenerator:
                         else:
                             c_ret = "char"
                     self._func_fwd_decls.append(f"{c_ret} {self._mangle_name(uname)}({fwd_pstr});")
+            # Forward declarations for module-contained subprograms
+            for unit in units:
+                if unit.get("__type__") == "Module":
+                    for sub in unit.get("contains", []):
+                        stype = sub.get("__type__")
+                        sname = sub.get("name", "")
+                        if not sname:
+                            continue
+                        if stype == "Subroutine":
+                            params = sub.get("params", [])
+                            self._subroutine_params[sname.lower()] = params
+                            alt_returns = sub.get("alternate_returns", 0)
+                            actual_param_count = len(params)
+                            for p in params:
+                                if p.get("type") == "alt_return":
+                                    actual_param_count -= 1
+                            sname_lower = sname.lower()
+                            if sname_lower in call_arg_counts:
+                                actual_param_count = max(actual_param_count, call_arg_counts[sname_lower])
+                            param_strs = []
+                            alt_count = 0
+                            p_idx = 0
+                            for p in params:
+                                if p.get("type") == "alt_return":
+                                    alt_count += 1
+                                    param_strs.append(f"int* _ret_label_{alt_count}")
+                                else:
+                                    p_idx += 1
+                                    param_strs.append(f"void* _p_{p.get('name', 'x')}")
+                            while p_idx + alt_count < actual_param_count:
+                                p_idx += 1
+                                param_strs.append(f"void* _p_extra_{p_idx}")
+                            fwd_params = ", ".join(param_strs)
+                            self._emit(f"void {self._mangle_name(sname)}({fwd_params});")
+                        elif stype == "Function":
+                            if not hasattr(self, '_func_fwd_decls'):
+                                self._func_fwd_decls = []
+                            fparams = sub.get("params", [])
+                            fwd_ps = []
+                            for p in fparams:
+                                if p.get("type") == "alt_return":
+                                    continue
+                                pname = p.get("name", "x")
+                                ptype = self._get_implicit_type(sub, pname)
+                                fwd_ps.append(f"{ptype} {pname}")
+                            fwd_pstr = ", ".join(fwd_ps)
+                            ret_type = sub.get("return_type", "REAL")
+                            c_ret = self._c_type(ret_type)
+                            if ret_type.upper().startswith("CHARACTER"):
+                                import re as _re
+                                m = _re.match(r'CHARACTER\*(\d+)', ret_type.upper())
+                                if m:
+                                    c_ret = f"f2c::fstring<{m.group(1)}>"
+                                else:
+                                    c_ret = "char"
+                            self._func_fwd_decls.append(f"{c_ret} {self._mangle_name(sname)}({fwd_pstr});")
             if any(unit.get("__type__") in ("Subroutine", "Function") for unit in units):
                 self._emit()
 
@@ -368,6 +434,17 @@ class CppGenerator:
             self._emit_subroutine(unit)
         elif unit_type == "Function":
             self._emit_function(unit)
+        elif unit_type == "Module":
+            # Module: emit body declarations and any contained subprograms
+            self._char_vars = set()
+            body = unit.get("body", [])
+            for stmt in body:
+                self._emit_statement(stmt)
+            for sub in unit.get("contains", []):
+                if sub.get("__type__") == "Subroutine":
+                    self._emit_subroutine(sub)
+                elif sub.get("__type__") == "Function":
+                    self._emit_function(sub)
         elif unit_type == "BlockData":
             # BLOCK DATA: emit initialization code that runs at startup
             # to initialize the extern C COMMON buffers.
@@ -1683,8 +1760,9 @@ class CppGenerator:
             var_name = alloc.get("name", "").lower()
             shape = alloc.get("shape", [])
             if shape:
-                # Single shape expression: allocate(var(size))
-                size_expr = self._expr_str(shape[0])
+                # Multiply all shape dimensions: allocate(mat(2,3)) → resize(6)
+                size_exprs = [self._expr_str(s) for s in shape]
+                size_expr = " * ".join(f"({s})" for s in size_exprs) if len(size_exprs) > 1 else size_exprs[0]
                 self._emit(f"{var_name}.resize({size_expr});")
             else:
                 # No shape: allocate(var) without explicit size
@@ -1721,7 +1799,7 @@ class CppGenerator:
                 self._emit(f"{ctype} {tgt_str} = {{{items}}};")
                 self._emitted_vars.add(tgt_key)
             else:
-                # Already declared C array — use temp array + copy
+                # Already declared C array / vector — use temp array + copy
                 dims = self._get_var_dim(tgt_key)
                 total = 1
                 for d in dims:
@@ -1729,10 +1807,13 @@ class CppGenerator:
                         if len(d) >= 2 and d[1] != ":" and d[1] is not None:
                             sz = int(d[1]) - int(d[0]) + 1
                         elif d[0] == ":":
-                            sz = 1
+                            sz = 1  # deferred shape; will use actual value count
                         else:
                             sz = int(d[0]) if isinstance(d[0], (int, str)) and str(d[0]).lstrip('-').isdigit() else 1
                         total *= sz
+                # For deferred-shape (vector) targets, use the actual value count
+                if total <= 1 and len(vals) > 1:
+                    total = len(vals)
                 if total > 0:
                     flats = "".join("[0]" for _ in dims)
                     elem_type = self._get_implicit_type({"body": []}, tgt_key)
@@ -3329,11 +3410,26 @@ class CppGenerator:
         units = file_info.get("units", [])
         funcs = [(u.get("name",""), u.get("__type__","")) for u in units
                  if u.get("__type__") in ("Subroutine", "Function") and u.get("name")]
+        # Also add module-contained subprograms
+        for u in units:
+            if u.get("__type__") == "Module":
+                for sub in u.get("contains", []):
+                    sname = sub.get("name", "")
+                    stype = sub.get("__type__", "")
+                    if sname and stype in ("Subroutine", "Function"):
+                        funcs.append((sname, stype))
         if funcs:
             lines.append("// ABI entry points (extern \"C\", void* convention)")
             lines.append("extern \"C\" {")
             for name, utype in funcs:
+                # Look up unit in top-level or module contains
                 unit = next((u for u in units if u.get("name") == name), None)
+                if unit is None:
+                    for u in units:
+                        if u.get("__type__") == "Module":
+                            unit = next((s for s in u.get("contains", []) if s.get("name") == name), None)
+                            if unit:
+                                break
                 params = unit.get("params", []) if unit else []
                 ret_type = unit.get("return_type", "") if unit else ""
                 param_strs = []

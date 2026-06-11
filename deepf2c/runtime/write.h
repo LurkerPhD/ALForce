@@ -120,10 +120,19 @@ inline std::string fortran_e_format(double val, int width, int decimals, char ex
     if (scale_factor != 0) {
         mant *= std::pow(10.0, scale_factor);
         e_val -= scale_factor;
+        // Do NOT re-normalize after P scaling
+    } else {
+        // No scale: ensure mantissa in [0.1, 1.0)
         if (std::fabs(mant) >= 1.0) { mant /= 10.0; e_val += 1; }
         if (std::fabs(mant) < 0.1 && std::fabs(mant) > 0) { mant *= 10.0; e_val -= 1; }
     }
-    std::snprintf(buf, sizeof(buf), "%.*f", decimals, mant);
+    // Adjust decimals for positive scale (mantissa has more digits before decimal)
+    int effective_decimals = decimals;
+    if (scale_factor > 0) {
+        effective_decimals = decimals - scale_factor + 1;
+        if (effective_decimals < 0) effective_decimals = 0;
+    }
+    std::snprintf(buf, sizeof(buf), "%.*f", effective_decimals, mant);
     std::string mant_str(buf);
     char exp_buf[16];
     if (e_val < 0) std::snprintf(exp_buf, sizeof(exp_buf), "-%02d", -e_val);
@@ -134,6 +143,36 @@ inline std::string fortran_e_format(double val, int width, int decimals, char ex
     return result;
 }
 
+// ── Fortran G format: Gw.d → F(w-4).(d-1) + 4 trailing spaces, or Ew.d ──
+inline std::string fortran_g_format(double val, int width, int decimals) {
+    double absv = std::fabs(val);
+    if (absv == 0.0) {
+        int fw = width - 4, fd = decimals - 1;
+        if (fd < 0) fd = 0;
+        if (fw < fd + 2) fw = fd + 2;
+        char buf[64];
+        snprintf(buf, sizeof(buf), "%*.*f", fw, fd, 0.0);
+        std::string s(buf);
+        if ((int)s.size() > width - 4) s = s.substr(0, width - 4);
+        s.append(width - (int)s.size(), ' ');
+        return s;
+    }
+    double lower = std::pow(10.0, -(decimals));
+    double upper = std::pow(10.0, decimals);
+    if (absv >= lower && absv < upper) {
+        int fw = width - 4, fd = decimals - 1;
+        if (fd < 0) fd = 0;
+        if (fw < fd + 2) fw = fd + 2;
+        char buf[64];
+        snprintf(buf, sizeof(buf), "%*.*f", fw, fd, val);
+        std::string s(buf);
+        if ((int)s.size() > width - 4) s = s.substr(0, width - 4);
+        s.append(width - (int)s.size(), ' ');
+        return s;
+    }
+    return fortran_e_format(val, width, decimals, 'E');
+}
+
 // Convert a Fortran FORMAT string to a C printf-style format.
 // e.g. "(I5, F10.3)"  →  "%5d %10.3f"
 //      "(4('one',i2,:))" → "one%2done%2done%2done%2d"
@@ -142,6 +181,7 @@ inline std::string fortran_format_to_printf(const char* fmt) {
 
     std::string result;
     const char* p = fmt;
+    int current_scale = 0; // P scale factor for E/D format
 
     // Skip leading '(' and trailing ')'
     if (*p == '(') p++;
@@ -196,9 +236,10 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                     p++;
                 }
                 if (repeat == 0) repeat = 1;
-                // Handle scale factor: nP (e.g. 1pe21.13 → e21.13)
+                // Handle scale factor: nP, +nP, -nP (e.g. 1pe21.13, +2pe9.2)
                 if (*p && toupper((unsigned char)*p) == 'P') {
-                    p++; // skip P (scale factor, ignored for output)
+                    current_scale = repeat; // store the scale factor
+                    p++; // skip P
                     // Now re-parse the next specifier
                     num_start = p;
                     repeat = 0;
@@ -207,7 +248,24 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                         p++;
                     }
                     if (repeat == 0) repeat = 1;
+                    continue; // re-start the while loop with the new position
+                } else if (*p == '+' || *p == '-') {
+                    // Try to parse as signed P scale factor: +kP or -kP
+                    const char* after = p + 1;
+                    int sv = 0, sign = (*p == '-') ? -1 : 1;
+                    while (*after >= '0' && *after <= '9') { sv = sv * 10 + (*after - '0'); after++; }
+                    if (sv > 0 && *after && toupper((unsigned char)*after) == 'P') {
+                        current_scale = sign * sv;
+                        p = after + 1; // skip past P (point to next format spec start)
+                        // Do NOT re-parse repeat here — let the while loop do it
+                        continue; // re-start the while loop to parse the next spec
+                    }
+                    // else fall through to switch(default) which outputs the sign as literal
+                } else if (*p && strchr("IFAGXZifagxzL", *p)) {
+                    // Non-E/D output format letter: reset scale factor
+                    current_scale = 0;
                 }
+                // E/D format preserves the scale (it was set by the previous nP)
                 // If digits were followed by non-format char, backtrack
                 if (p > num_start && *p && !strchr("IFEEDALGXZifedalgxzHh(", *p)) {
                     p = num_start;
@@ -247,9 +305,9 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                         while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                         if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
                         if (w == 0) w = 12; if (d == 0) d = 6;
-                        // Emit marker: \x01E<w>.<d> for custom Fortran E format
-                        // Use concatenation to avoid \x01E being parsed as single hex escape
-                        for (int r = 0; r < repeat; r++) result += "\x01" "E" + std::to_string(w) + "." + std::to_string(d);
+                        for (int r = 0; r < repeat; r++) {
+                            result += "\x01" "E" + std::to_string(w) + "." + std::to_string(d) + "," + std::to_string(current_scale);
+                        }
                         break;
                     }
                     case 'D': case 'd': {
@@ -257,7 +315,9 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                         p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                         if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
                         if (w == 0) w = 23; if (d == 0) d = 10;
-                        for (int r = 0; r < repeat; r++) result += "\x01" "D" + std::to_string(w) + "." + std::to_string(d);
+                        for (int r = 0; r < repeat; r++) {
+                            result += "\x01" "D" + std::to_string(w) + "." + std::to_string(d) + "," + std::to_string(current_scale);
+                        }
                         break;
                     }
                     case 'A': case 'a': {
@@ -314,7 +374,10 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                         p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                         if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
                         if (w == 0) w = 12; if (d == 0) d = 6;
-                        for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "." + std::to_string(d) + "G";
+                        for (int r = 0; r < repeat; r++) {
+                            // Use custom \x01G marker for Fortran G format
+                            result += "\x01" "G" + std::to_string(w) + "." + std::to_string(d);
+                        }
                         break;
                     }
                     case '(': {
@@ -591,10 +654,16 @@ struct write_builder {
                     nspec++;
             } else if (static_cast<unsigned char>(*s) == 0x01) {
                     s++; // skip \x01 marker
-                    char spec_type = *s++; // E or D
-                    // Read until non-digit/dot
+                    char spec_type = *s++; // E, D, or G
+                    // Read width.digits[,scale] (scale is optional for E/D)
                     const char* start = s;
                     while (*s && (*s == '.' || (*s >= '0' && *s <= '9'))) s++;
+                    if (*s == ',') {
+                        // Include scale factor in the spec
+                        s++;
+                        if (*s == '-') s++; // negative scale
+                        while (*s && *s >= '0' && *s <= '9') s++;
+                    }
                     spec_prefixes[nspec] = current_prefix;
                     specs[nspec] = std::string("\x01") + spec_type + std::string(start, s - start);
                     current_prefix.clear();
@@ -613,16 +682,31 @@ struct write_builder {
             else if (item_index > 0 && !spec_prefixes[item_index].empty())
                 fprintf(fp, "%s", spec_prefixes[item_index].c_str());
             auto fmt_spec = specs[item_index];
-            // Custom Fortran E/D format marker
-            if (fmt_spec.size() >= 2 && static_cast<unsigned char>(fmt_spec[0]) == 0x01 && (fmt_spec[1] == 'E' || fmt_spec[1] == 'D')) {
+            // Custom Fortran G format marker
+            if (fmt_spec.size() >= 2 && static_cast<unsigned char>(fmt_spec[0]) == 0x01 && fmt_spec[1] == 'G') {
                 int w = 0, d = 0;
                 sscanf(fmt_spec.c_str() + 2, "%d.%d", &w, &d);
                 if (w == 0) w = 12; if (d == 0) d = 6;
                 if constexpr (std::is_floating_point_v<std::decay_t<T>> || std::is_same_v<std::decay_t<T>, f2c_real> || std::is_same_v<std::decay_t<T>, f2c_double>) {
-                    std::string s = fortran_e_format((double)val, w, d, fmt_spec[1]);
+                    std::string s = fortran_g_format((double)val, w, d);
                     fprintf(fp, "%s", s.c_str());
                 } else {
-                    fprintf(fp, "%s", fmt_spec.c_str() + 2);
+                    fprintf(fp, "%*s", w, "");
+                }
+                item_index++;
+                return;
+            }
+            // Custom Fortran E/D format marker
+            // Format: \x01E<w>.<d>,<scale>  or  \x01D<w>.<d>,<scale>
+            if (fmt_spec.size() >= 2 && static_cast<unsigned char>(fmt_spec[0]) == 0x01 && (fmt_spec[1] == 'E' || fmt_spec[1] == 'D')) {
+                int w = 0, d = 0, scale = 0;
+                sscanf(fmt_spec.c_str() + 2, "%d.%d,%d", &w, &d, &scale);
+                if (w == 0) w = 12; if (d == 0) d = 6;
+                if constexpr (std::is_floating_point_v<std::decay_t<T>> || std::is_same_v<std::decay_t<T>, f2c_real> || std::is_same_v<std::decay_t<T>, f2c_double>) {
+                    std::string s = fortran_e_format((double)val, w, d, fmt_spec[1], scale);
+                    fprintf(fp, "%s", s.c_str());
+                } else {
+                    fprintf(fp, "%*s", w, "");
                 }
                 item_index++;
                 return;

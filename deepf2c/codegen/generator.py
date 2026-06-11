@@ -2011,12 +2011,14 @@ class CppGenerator:
                 if _has_err:
                     self._emit("{")
                     if fmt == "*":
-                        self._emit(f'auto _f2c_rd = f2c::read_str({tgt_str}){iostat_suffix};')
+                        self._emit(f'auto _f2c_rd = f2c::read_str({tgt_str});')
                     elif not fmt:
-                        self._emit(f'auto _f2c_rd = f2c::read_str({tgt_str}){iostat_suffix};')
+                        self._emit(f'auto _f2c_rd = f2c::read_str({tgt_str});')
                     else:
                         fmt_cpp = self._fmt_str(fmt)
-                        self._emit(f'auto _f2c_rd = f2c::read_str({tgt_str}, "{fmt_cpp}"){iostat_suffix};')
+                        self._emit(f'auto _f2c_rd = f2c::read_str({tgt_str}, "{fmt_cpp}");')
+                    if iostat_var:
+                        self._emit(f'_f2c_rd.iostat({iostat_var});')
                     self._emit(f'_f2c_rd{items_part};')
                     if err_label:
                         self._emit(f'if (!_f2c_rd.ok()) goto label_{err_label};')
@@ -2035,12 +2037,14 @@ class CppGenerator:
                 # File read with err=/end=: capture read_builder to check ok()
                 self._emit("{")
                 if fmt == "*" or not fmt:
-                    self._emit(f'auto _f2c_rd = f2c::read({unit}){iostat_suffix};')
+                    self._emit(f'auto _f2c_rd = f2c::read({unit});')
                     if not fmt:
                         self._emit(f'_f2c_rd.unformatted();')
                 else:
                     fmt_cpp = self._fmt_str(fmt)
-                    self._emit(f'auto _f2c_rd = f2c::read({unit}, "{fmt_cpp}"){iostat_suffix};')
+                    self._emit(f'auto _f2c_rd = f2c::read({unit}, "{fmt_cpp}");')
+                if iostat_var:
+                    self._emit(f'_f2c_rd.iostat({iostat_var});')
                 self._emit(f'_f2c_rd{items_part};')
                 if err_label:
                     self._emit(f'if (!_f2c_rd.ok()) goto label_{err_label};')

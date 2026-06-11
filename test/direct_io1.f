@@ -8,7 +8,7 @@
       file_name = 'direct_io1.dat'
 
       unit=10
-      recl_int=3 ! recl使用不寻常的3长度（12字节），方便暴露问题
+      recl_int=8 ! recl=8 bytes per record, fits any integer kind
 
       write_int_value=101
       

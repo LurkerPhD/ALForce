@@ -1405,10 +1405,15 @@ class FortranParser:
                     if self.peek().kind == TokenKind.INTEGER_LIT:
                         io.unit = int(self.advance().value)
                     elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                        spec = self.advance().value.upper()
+                        saved = self.pos
+                        name = self.advance().value
                         if self.match(TokenKind.OPERATOR, "="):
                             self.advance()
-                            self._parse_io_specifier_value(io, spec)
+                            self._parse_io_specifier_value(io, name.upper())
+                        else:
+                            # Bare name without = is the unit value
+                            self.pos = saved
+                            io.unit = self.advance().value
                     elif self.match(TokenKind.DELIMITER, ","):
                         self.advance()
                     else:

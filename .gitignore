@@ -40,6 +40,7 @@ test.txt
 direct.txt
 open_action.txt
 *.bin
+*.dat
 
 # ── Project: compiled binaries (test artifacts) ──
 *.out

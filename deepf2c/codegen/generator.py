@@ -2705,7 +2705,7 @@ class CppGenerator:
             # Map Fortran operators to C++
             op_map = {".EQ.": "==", ".NE.": "!=", ".LT.": "<", ".LE.": "<=",
                       ".GT.": ">", ".GE.": ">=", ".AND.": "&&", ".OR.": "||",
-                      ".EQV.": "==", ".NEQV.": "!=", ".NOT.": "!"}
+                      ".EQV.": "==", ".NEQV.": "!=", ".NOT.": "!", "/=": "!="}
             c_op = op_map.get(op.upper(), op)
             if op == "**":
                 # Match Fortran integer-power semantics (binary exponentiation)
@@ -2719,7 +2719,7 @@ class CppGenerator:
             # Relational/logical operators produce LOGICAL in Fortran.
             # Wrap in f2c_logical so WRITE prints T/F instead of 0/1.
             _log_ops = {".EQ.", ".NE.", ".LT.", ".LE.", ".GT.", ".GE.",
-                         ".EQV.", ".NEQV."}
+                         ".EQV.", ".NEQV.", "/="}
             if op.upper() in _log_ops:
                 return f"f2c_logical({left} {c_op} {right})"
             return f"({left} {c_op} {right})"

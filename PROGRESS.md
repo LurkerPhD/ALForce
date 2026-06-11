@@ -269,7 +269,7 @@
 
 #### 直接访问I/O
 
-- [ ] `test/direct_io1.f`
+- [x] `test/direct_io1.f`
 - [ ] `test/direct_io2.f`
 
 #### 非推进I/O

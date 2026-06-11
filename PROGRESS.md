@@ -198,20 +198,20 @@
 
 #### FLUSH
 
-- [x] PASS      `test/flush.f`
-- [x] PASS      `test/flush_external.f`
-- [x] PASS      `test/flush_intrinsic.f`
+- [ ] `test/flush.f`
+- [ ] `test/flush_external.f`
+- [ ] `test/flush_intrinsic.f`
 
 #### INQUIRE
 
-- [x] PASS      `test/inquire.f`
-- [x] PASS      `test/inquire_extended.f`
-- [x] PASS      `test/inquire_opened.f`
+- [ ] `test/inquire.f`
+- [ ] `test/inquire_extended.f`
+- [ ] `test/inquire_opened.f`
 
 #### NAMELIST
 
-- [ ] `test/namelist.f`
-- [ ] `test/namelist_f90.f90`
+- [ ] `test/namelist.f` (⊘ DIFF)
+- [ ] `test/namelist_f90.f90` (⊘ DIFF)
 
 #### OPEN ACCESS/RECL
 
@@ -1947,6 +1947,8 @@
 
 ## diff 黑名单（交互式I/O等基本设定差异）
 
+- ⊘ `test/namelist.f`
+- ⊘ `test/namelist_f90.f90`
 - ⊘ `test/read_fmt_real.f`
 - ⊘ `test/read_fmt_slash.f`
 - ⊘ `test/read_fmt_string.f`

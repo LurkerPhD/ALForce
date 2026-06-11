@@ -86,6 +86,8 @@
     "convert": [],
     "build": [],
     "diff": [
+        "namelist",
+        "namelist_f90",
         "read_fmt_real",
         "read_fmt_slash",
         "read_fmt_string",

@@ -240,7 +240,7 @@
 
 #### OPEN REPLACE
 
-- [ ] `test/open_replace.f`
+- [x] PASS      `test/open_replace.f`
 
 #### OPEN STATUS
 

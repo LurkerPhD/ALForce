@@ -9,9 +9,9 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 119 |
+| ❌ C++编译失败 (build) | 118 |
 | ❌ convert失败 | 45 |
-| ⚠ 输出不一致 (DIFF) | 158 |
+| ⚠ 输出不一致 (DIFF) | 159 |
 | ⊘ 黑名单 (blacklist) | 98 |
 | ✅ 已完成 (PASS) | 225 |
 | **总计** | **645** |
@@ -20,7 +20,6 @@
 
 > C++编译失败或build问题
 
-[ ] complex2 (C++编译失败)
 [ ] contains_conflict_name (C++编译失败)
 [ ] contains_func_in_if (C++编译失败)
 [ ] contains_func_in_sub (C++编译失败)
@@ -234,6 +233,7 @@
 [ ] compexOP (输出不一致)
 [ ] complex (输出不一致)
 [ ] complex1 (输出不一致)
+[ ] complex2 (输出不一致)
 [ ] complex3 (输出不一致)
 [ ] complex_func (输出不一致)
 [ ] contains_sub_in_if (输出不一致)

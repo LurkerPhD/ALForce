@@ -1394,17 +1394,11 @@ class CppGenerator:
     def _emit_call(self, stmt: dict):
         name = stmt.get("name", "")
         name_upper = name.upper()
-        # Handle intrinsic subroutines
-        if name_upper == "FLUSH":
+        # Handle intrinsic subroutines (skip if user-defined sub overrides)
+        if name_upper == "FLUSH" and name_upper not in self._known_subroutines:
             args = stmt.get("args", [])
             for a in args:
-                if isinstance(a, dict) and a.get("__type__") == "Identifier":
-                    self._emit(f"f2c::flush({a['name'].lower()});")
-                elif isinstance(a, dict) and a.get("__type__") == "Literal":
-                    lit_val = self._expr_str(a)
-                    self._emit(f"f2c::flush({lit_val});")
-                else:
-                    self._emit(f"f2c::flush({self._expr_str(a)});")
+                self._emit(f"f2c::flush({self._expr_str(a)});")
             return
         # Skip calls to undefined subroutines
         if name_upper not in self._known_subroutines and name.lower() not in self._known_subroutines:

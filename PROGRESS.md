@@ -198,9 +198,9 @@
 
 #### FLUSH
 
-- [ ] `test/flush.f`
-- [ ] `test/flush_external.f`
-- [ ] `test/flush_intrinsic.f`
+- [x] PASS      `test/flush.f`
+- [x] PASS      `test/flush_external.f`
+- [x] PASS      `test/flush_intrinsic.f`
 
 #### INQUIRE
 

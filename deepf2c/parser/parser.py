@@ -995,25 +995,24 @@ class FortranParser:
         if self.match(TokenKind.DELIMITER, "("):
             self.advance()
             while not self.match(TokenKind.DELIMITER, ")"):
-                if self.match(TokenKind.OPERATOR, "*"):
+                # Alternate return: CALL sub(*label)
+                if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
+                    save = self.pos
                     self.advance()
                     if self.peek().kind == TokenKind.INTEGER_LIT:
-                        alt_labels.append(int(self.advance().value))
-                    else:
-                        alt_labels.append(-1)  # placeholder
-                elif self.peek().kind == TokenKind.IDENTIFIER:
-                    args.append(Identifier(name=self.advance().value))
-                elif self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT):
-                    args.append(self.parse_literal())
-                elif self.match(TokenKind.DELIMITER, ","):
-                    self.advance()
-                    continue
+                        lbl = int(self.advance().value)
+                        if self.peek().kind == TokenKind.DELIMITER and \
+                           self.peek().value in (")", ","):
+                            alt_labels.append(lbl)
+                            continue
+                    self.pos = save
+                # Regular argument: use parse_expression to handle
+                # identifiers, literals, binary ops (2*5-4), etc.
+                expr = self.parse_expression()
+                if expr is not None:
+                    args.append(expr)
                 else:
-                    expr = self.parse_expression()
-                    if expr is not None:
-                        args.append(expr)
-                    else:
-                        break
+                    break
                 if self.match(TokenKind.DELIMITER, ","):
                     self.advance()
             if self.match(TokenKind.DELIMITER, ")"):

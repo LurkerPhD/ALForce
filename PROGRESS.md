@@ -9,18 +9,17 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 132 |
+| ❌ C++编译失败 (build) | 131 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 151 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 219 |
+| ✅ 已完成 (PASS) | 220 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
 
 > C++编译失败或build问题
 
-[ ] call_subroutine_stmt_4 (C++编译失败)
 [ ] case_as_var (C++编译失败)
 [ ] character_assign (C++编译失败)
 [ ] comments (C++编译失败)
@@ -500,6 +499,7 @@
 [x] call_mod
 [x] call_subroutine_stmt_2
 [x] call_subroutine_stmt_3
+[x] call_subroutine_stmt_4
 [x] call_wloop_para
 [x] ceiling
 [x] character_assign_star2

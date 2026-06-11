@@ -723,15 +723,25 @@ struct write_builder {
             }
             // Type-aware fprintf with Fortran-style overflow check
             else if constexpr (std::is_same_v<std::decay_t<T>, f2c_integer>) {
-                // Check for format overflow: if value doesn't fit, print '***'
-                char _buf[64]; int _w = 0;
-                sscanf(fmt_spec.c_str(), "%%%d", &_w);
-                if (_w > 0) {
-                    int _n = snprintf(_buf, sizeof(_buf), fmt_spec.c_str(), val);
-                    if (_n > _w) { for (int _i=0;_i<_w;_i++) fputc('*',fp); }
-                    else { fputs(_buf, fp); }
+                // Check for %s format (Hollerith byte output with A format)
+                bool _is_char_fmt = fmt_spec.size() >= 2 && 
+                    fmt_spec.front() == '%' && fmt_spec.back() == 's';
+                if (_is_char_fmt) {
+                    char _hbuf[64]; int _hblen = (int)sizeof(f2c_integer);
+                    std::memcpy(_hbuf, &val, _hblen);
+                    // Write raw bytes (space-padded from read), strip trailing nulls
+                    while (_hblen > 0 && _hbuf[_hblen-1] == '\0') _hblen--;
+                    if (_hblen > 0) fwrite(_hbuf, 1, _hblen, fp);
                 } else {
-                    fprintf(fp, fmt_spec.c_str(), val);
+                    char _buf[64]; int _w = 0;
+                    sscanf(fmt_spec.c_str(), "%%%d", &_w);
+                    if (_w > 0) {
+                        int _n = snprintf(_buf, sizeof(_buf), fmt_spec.c_str(), val);
+                        if (_n > _w) { for (int _i=0;_i<_w;_i++) fputc('*',fp); }
+                        else { fputs(_buf, fp); }
+                    } else {
+                        fprintf(fp, fmt_spec.c_str(), val);
+                    }
                 }
             }
             else if constexpr (std::is_same_v<std::decay_t<T>, f2c_real>)
@@ -759,8 +769,18 @@ struct write_builder {
             if (!spec_prefixes[0].empty())
                 fprintf(fp, "%s", spec_prefixes[0].c_str());
             // Type-aware fprintf for recycled spec
-            if constexpr (std::is_same_v<std::decay_t<T>, f2c_integer>)
-                fprintf(fp, specs[0].c_str(), val);
+            if constexpr (std::is_same_v<std::decay_t<T>, f2c_integer>) {
+                bool _is_char_fmt2 = specs[0].size() >= 2 && 
+                    specs[0].front() == '%' && specs[0].back() == 's';
+                if (_is_char_fmt2) {
+                    char _hbuf[64]; int _hblen2 = (int)sizeof(f2c_integer);
+                    std::memcpy(_hbuf, &val, _hblen2);
+                    while (_hblen2 > 0 && _hbuf[_hblen2-1] == '\0') _hblen2--;
+                    if (_hblen2 > 0) fwrite(_hbuf, 1, _hblen2, fp);
+                } else {
+                    fprintf(fp, specs[0].c_str(), val);
+                }
+            }
             else if constexpr (std::is_same_v<std::decay_t<T>, f2c_real>)
                 fprintf(fp, specs[0].c_str(), (double)val);
             else if constexpr (std::is_same_v<std::decay_t<T>, f2c_double>)

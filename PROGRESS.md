@@ -220,7 +220,7 @@
 #### OPEN ACTION
 
 - [ ] `test/open_action.f` (⊘ DIFF)
-- [ ] `test/open_position_action.f`
+- [x] PASS      `test/open_position_action.f`
 
 #### OPEN BLANK
 

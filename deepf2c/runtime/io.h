@@ -77,8 +77,10 @@ inline std::string fortran_format_to_scanf(const char* fmt) {
                 break;
             case 'A': case 'a':
                 { int w = 0; p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
-                  if (w == 0) w = 1;
-                  for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "c";
+                  for (int r = 0; r < repeat; r++) {
+                    if (w == 0) result += "%c";  // no width: read to end of record
+                    else result += "%" + std::to_string(w) + "c";
+                  }
                 }
                 break;
             case 'L': case 'l':
@@ -479,7 +481,7 @@ struct read_builder {
                         }
                     }
                     int w = _spec_widths[item_index];
-                    if (w <= 0) w = is_a_format ? 1 : 12;
+                    if (w <= 0) w = is_a_format ? 32 : 12;  // A format default width (no width = read up to variable size)
                     int avail = std::max(0, (int)strlen(_record_buf) - _record_offset);
                     int copy = std::min(w, avail);
                     char field[128];
@@ -495,12 +497,17 @@ struct read_builder {
                         if (is_a_format) {
                             // Fortran A format into integer: copy raw bytes
                             // directly into the variable (Hollerith semantics).
-                            // Pad rightmost with spaces to fill the type.
-                            std::memcpy(&val, field, std::min((int)sizeof(T), w));
-                            if ((int)sizeof(T) > w)
-                                std::memset((char*)&val + w, ' ', sizeof(T) - w);
+                            // When w > 0: copy w bytes (explicit width), capped at sizeof(T)
+                            // When w == 0: copy up to sizeof(T) bytes (no width specified)
+                            int _cpy_sz = w > 0 ? std::min(w, (int)sizeof(T)) : (int)sizeof(T);
+                            int _rec_avail = std::max(0, (int)strlen(_record_buf) - _record_offset);
+                            _cpy_sz = std::min(_cpy_sz, _rec_avail);
+                            if (_cpy_sz > 0)
+                                std::memcpy(&val, _record_buf + _record_offset, _cpy_sz);
+                            if (_cpy_sz < (int)sizeof(T))
+                                std::memset((char*)&val + _cpy_sz, ' ', sizeof(T) - _cpy_sz);
                             n = 1;
-                            _record_offset += w;
+                            _record_offset += (w > 0 ? w : _cpy_sz);
                         } else {
                             char* end = nullptr;
                             long v = std::strtol(field, &end, 10);

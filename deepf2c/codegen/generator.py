@@ -1310,6 +1310,15 @@ class CppGenerator:
         for stmt in sub.get("body", []):
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                 vt = stmt.get("var_type", "")
+                kind = stmt.get("kind", 0)
+                if kind:
+                    _kind_map = {"INTEGER": {2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
+                                 "REAL": {4: "REAL*4", 8: "REAL*8"},
+                                 "LOGICAL": {2: "LOGICAL*2", 4: "LOGICAL*4"},
+                                 "COMPLEX": {8: "COMPLEX*8", 16: "COMPLEX*16"}}
+                    mapped = _kind_map.get(vt, {}).get(kind)
+                    if mapped:
+                        vt = mapped
                 for vi in stmt.get("variables", []):
                     if isinstance(vi, dict):
                         vn = vi.get("name", "").lower()
@@ -1599,6 +1608,15 @@ class CppGenerator:
         for stmt in parent.get("body", []):
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                 vt = stmt.get("var_type", "")
+                kind = stmt.get("kind", 0)
+                if kind:
+                    _kind_map = {"INTEGER": {2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
+                                 "REAL": {4: "REAL*4", 8: "REAL*8"},
+                                 "LOGICAL": {2: "LOGICAL*2", 4: "LOGICAL*4"},
+                                 "COMPLEX": {8: "COMPLEX*8", 16: "COMPLEX*16"}}
+                    mapped = _kind_map.get(vt, {}).get(kind)
+                    if mapped:
+                        vt = mapped
                 if vt not in ("COMMON", "PARAMETER", ""):
                     for vi in stmt.get("variables", []):
                         if isinstance(vi, dict):
@@ -1738,6 +1756,15 @@ class CppGenerator:
         for stmt in func.get("body", []):
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                 vt = stmt.get("var_type", "")
+                kind = stmt.get("kind", 0)
+                if kind:
+                    _kind_map = {"INTEGER": {2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
+                                 "REAL": {4: "REAL*4", 8: "REAL*8"},
+                                 "LOGICAL": {2: "LOGICAL*2", 4: "LOGICAL*4"},
+                                 "COMPLEX": {8: "COMPLEX*8", 16: "COMPLEX*16"}}
+                    mapped = _kind_map.get(vt, {}).get(kind)
+                    if mapped:
+                        vt = mapped
                 for vi in stmt.get("variables", []):
                     if isinstance(vi, dict):
                         vn = vi.get("name", "").lower()
@@ -3705,6 +3732,15 @@ class CppGenerator:
                     for stmt in unit.get("body", []):
                         if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                             vt = stmt.get("var_type", "")
+                            kind = stmt.get("kind", 0)
+                            if kind:
+                                _kind_map = {"INTEGER": {2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
+                                             "REAL": {4: "REAL*4", 8: "REAL*8"},
+                                             "LOGICAL": {2: "LOGICAL*2", 4: "LOGICAL*4"},
+                                             "COMPLEX": {8: "COMPLEX*8", 16: "COMPLEX*16"}}
+                                mapped = _kind_map.get(vt, {}).get(kind)
+                                if mapped:
+                                    vt = mapped
                             for vi in stmt.get("variables", []):
                                 if isinstance(vi, dict):
                                     vn = vi.get("name", "").lower()

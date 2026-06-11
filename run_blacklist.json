@@ -87,6 +87,7 @@
     "build": [],
     "diff": [
         "arg_mismatch_fewer",
+        "arg_mismatch_kind",
         "namelist",
         "namelist_f90",
         "openFile",

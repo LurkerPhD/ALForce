@@ -33,20 +33,22 @@
 // f2c_integer becomes int64_t instead of int32_t.
 
 #ifdef F2C_INTEGER_IS_I8
-using f2c_integer = int64_t;     // INTEGER, INTEGER*4 → int64_t (-i8)
+using f2c_integer = int64_t;     // INTEGER (default kind) → int64_t (-i8)
 #else
-using f2c_integer = int32_t;     // INTEGER, INTEGER*4
+using f2c_integer = int32_t;     // INTEGER (default kind)
 #endif
 
 using f2c_i2      = int16_t;     // INTEGER*2
+using f2c_i4      = int32_t;     // INTEGER*4 (always 4 bytes)
 using f2c_i8      = int64_t;     // INTEGER*8
 
 #ifdef F2C_REAL_IS_DOUBLE
-using f2c_real    = double;      // REAL, REAL*4 → double (-r8)
+using f2c_real    = double;      // REAL (default kind) → double (-r8)
 #else
-using f2c_real    = float;       // REAL, REAL*4
+using f2c_real    = float;       // REAL (default kind)
 #endif
 
+using f2c_r4      = float;       // REAL*4 (always 4 bytes)
 using f2c_double  = double;      // REAL*8, DOUBLE PRECISION
 
 // LOGICAL: distinct type for template dispatch (Fortran .TRUE. = -1, .FALSE. = 0)

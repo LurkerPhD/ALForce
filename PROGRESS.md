@@ -135,7 +135,7 @@
 - [x] PASS      `test/read_end_empty.f`
 - [x] `test/read_end_err.f`
 - [x] PASS      `test/read_end_err_star_double.f`
-- [ ] ⚠ DIFF      `test/read_err.f`
+- [x] PASS      `test/read_err.f`
 - [ ] ⚠ DIFF      `test/read_fmt_past_end_of_line.f`
 - [ ] ❌ BUILD FAIL      `test/read_iostat_end_err_1.f`
 - [ ] ❌ BUILD FAIL      `test/read_iostat_end_err_2.f`

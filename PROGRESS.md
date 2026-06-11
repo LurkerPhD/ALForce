@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 92 |
+| ❌ C++编译失败 (build) | 91 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 165 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 245 |
+| ✅ 已完成 (PASS) | 246 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -35,7 +35,7 @@
 [x] do_label (C++编译失败)
 [x] dynamic_parameters_4 (C++编译失败)
 [x] elemental_function
-[ ] entry_and_stmt (C++编译失败)
+[x] entry_and_stmt (C++编译失败)
 [ ] entry_fun_2 (C++编译失败)
 [ ] entry_sub_3 (C++编译失败)
 [ ] equivalence (C++编译失败)

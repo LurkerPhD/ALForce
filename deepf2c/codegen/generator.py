@@ -48,6 +48,53 @@ class CppGenerator:
         """Return the declared dimensions for a variable name."""
         return self._declared_dims.get(name.lower(), [])
 
+    def _is_ptr_based_array(self, name: str) -> bool:
+        """Check if a variable is a pointer-based array (parameter or * dim).
+        Pointer-based arrays are passed as raw pointers, not stack arrays."""
+        dims = self._get_var_dim(name)
+        if not dims:
+            return False
+        for d in dims:
+            if isinstance(d, list) and len(d) > 0:
+                val = d[0]
+                if isinstance(val, str) and val in ("*", ":"):
+                    return True
+                if isinstance(val, str) and not val.lstrip('-').isdigit():
+                    return True
+        return False
+
+    def _array_size_expr(self, dims: list) -> str:
+        """Compute total element count expression from dimension info.
+        dims: [["m"], ["n"]] or [[6]] or [["lo", "hi"]]
+        Returns a string expression like "(m) * (n)" or "6".
+        """
+        parts = []
+        for d in dims:
+            if isinstance(d, list) and len(d) >= 1:
+                if len(d) == 1:
+                    # Simple upper bound: size = upper (Fortran is 1-based)
+                    parts.append(f"({self._expr_str(d[0])})")
+                elif len(d) >= 2 and d[1] != ":":
+                    # Range [lo, hi]: size = hi - lo + 1
+                    lo = self._expr_str(d[0])
+                    hi = self._expr_str(d[1])
+                    parts.append(f"({hi} - {lo} + 1)")
+        if not parts:
+            return "1"
+        return " * ".join(parts)
+
+    def _write_item_expr(self, node) -> str:
+        """Convert a write/print io_list item to C++ expression string.
+        Expands bare array identifiers to f2c::ido loops for pointer-based arrays."""
+        expr = self._expr_str(node)
+        if isinstance(node, dict) and node.get("__type__") == "Identifier":
+            iname = node.get("name", "").lower()
+            if self._is_ptr_based_array(iname):
+                dims = self._get_var_dim(iname)
+                size_expr = self._array_size_expr(dims)
+                return f"f2c::ido(1, {size_expr}, [&](f2c_integer _f2c_fi) {{ return {iname}[(_f2c_fi - 1)]; }})"
+        return expr
+
     def _scan_array_refs(self, stmt: dict, result_set: set, char_set: set = None):
         """Recursively scan a statement for ArrayRef usages, adding variable names to result_set.
         If char_set is provided, ArrayRef with range indices (indicating substring) are added to it."""
@@ -2121,6 +2168,27 @@ class CppGenerator:
             if isinstance(a, dict) and a.get("__type__") == "Identifier":
                 arg_name = a["name"].lower()
                 arg_strs.append(f"&{arg_name}")
+            elif isinstance(a, dict) and a.get("__type__") == "ArrayRef":
+                # Array reference argument: pass address of element directly
+                # instead of extracting value into a temp scalar
+                expr_str = self._expr_str(a)
+                arg_strs.append(f"&{expr_str}")
+            elif isinstance(a, dict) and a.get("__type__") == "FunctionCall":
+                # Fortran parser may emit arr(i) as FunctionCall not ArrayRef
+                fn_name = a.get("name", "").lower()
+                arr_dims = self._get_var_dim(fn_name)
+                if arr_dims:
+                    # This is an array reference disguised as FunctionCall
+                    # Pass the address of the element directly
+                    expr_str = self._expr_str(a)
+                    arg_strs.append(f"&{expr_str}")
+                else:
+                    # Real function call: create temp for the result value
+                    expr_str = self._expr_str(a)
+                    self._tmp_counter += 1
+                    tmp_name = f"_f2c_arg_{self._tmp_counter}"
+                    pre_lines.append(f"f2c_integer {tmp_name} = {expr_str};")
+                    arg_strs.append(f"&{tmp_name}")
             elif isinstance(a, dict) and a.get("__type__") == "Literal":
                 lit_type = a.get("lit_type", "INTEGER")
                 lit_val = self._expr_str(a)
@@ -2429,7 +2497,7 @@ class CppGenerator:
 
                 if (is_substring or is_arrayslice) and not has_implied:
                     # Substring without ImpliedDo: use sprintf_sub runtime helper
-                    args_list = [self._expr_str(i) for i in items]
+                    args_list = [self._write_item_expr(i) for i in items]
                     all_args = ", ".join(args_list)
                     if is_substring:
                         target_node = internal.get("target", {})
@@ -2459,7 +2527,7 @@ class CppGenerator:
                             self._emit(f'    strncat({tmp_name}, _f2c_part{idx}, sizeof({tmp_name}) - strlen({tmp_name}) - 1);')
                             self._emit(f'}});')
                         else:
-                            args = self._expr_str(item)
+                            args = self._write_item_expr(item)
                             self._emit(f'char _f2c_part{idx}[64];')
                             self._emit(f'snprintf(_f2c_part{idx}, sizeof(_f2c_part{idx}), _f2c_fmt.c_str(), {args});')
                             self._emit(f'strncat({tmp_name}, _f2c_part{idx}, sizeof({tmp_name}) - strlen({tmp_name}) - 1);')
@@ -2486,7 +2554,7 @@ class CppGenerator:
                         if isinstance(item, dict) and item.get("__type__") == "ImpliedDo":
                             item_parts.append(self._ido_expr(item))
                         else:
-                            item_parts.append(self._expr_str(item))
+                            item_parts.append(self._write_item_expr(item))
                     items_str = ", ".join(item_parts)
                     if fmt == "*":
                         # List-directed internal WRITE: emit list-directed write
@@ -2504,11 +2572,11 @@ class CppGenerator:
                         if isinstance(item, dict) and item.get("__type__") == "ImpliedDo":
                             item_parts.append(self._ido_expr(item))
                         else:
-                            item_parts.append(self._expr_str(item))
+                            item_parts.append(self._write_item_expr(item))
                     items_str = ", ".join(item_parts)
                     self._emit(f'f2c::write({unit}).unformatted(){iostat_suffix}, {items_str};')
                 elif items:
-                    items_str = ", ".join(self._expr_str(i) for i in items)
+                    items_str = ", ".join(self._write_item_expr(i) for i in items)
                     self._emit(f'f2c::write({unit}).unformatted(){iostat_suffix}, {items_str};')
                 return
 
@@ -2521,11 +2589,11 @@ class CppGenerator:
                         if isinstance(item, dict) and item.get("__type__") == "ImpliedDo":
                             item_parts.append(self._ido_expr(item))
                         else:
-                            item_parts.append(self._expr_str(item))
+                            item_parts.append(self._write_item_expr(item))
                     items_str = ", ".join(item_parts)
                     self._emit(f'f2c::write({unit}){iostat_suffix}, {items_str};')
                 elif items:
-                    items_str = ", ".join(self._expr_str(i) for i in items)
+                    items_str = ", ".join(self._write_item_expr(i) for i in items)
                     self._emit(f'f2c::write({unit}){iostat_suffix}, {items_str};')
                 else:
                     self._emit(f'f2c::write({unit}){iostat_suffix};')
@@ -2543,11 +2611,11 @@ class CppGenerator:
                         if isinstance(item, dict) and item.get("__type__") == "ImpliedDo":
                             item_parts.append(self._ido_expr(item))
                         else:
-                            item_parts.append(self._expr_str(item))
+                            item_parts.append(self._write_item_expr(item))
                     items_str = ", ".join(item_parts)
                     self._emit(f"{w}, {items_str};")
                 else:
-                    items_str = ", ".join(self._expr_str(i) for i in items)
+                    items_str = ", ".join(self._write_item_expr(i) for i in items)
                     if items_str:
                         self._emit(f"{w}, {items_str};")
                     else:
@@ -2589,7 +2657,7 @@ class CppGenerator:
                         else:
                             parts.append(self._expr_str(i))
                     else:
-                        parts.append(self._expr_str(i))
+                        parts.append(self._write_item_expr(i))
                 return ", ".join(parts)
             # Resolve format label references (same as WRITE)
             if stmt.get("fmt_label"):
@@ -3150,7 +3218,11 @@ class CppGenerator:
                                 else:
                                     dim_strs.append("1")
                     if dim_strs:
-                        brackets = "".join(f"[{s}]" for s in dim_strs)
+                        if len(dim_strs) > 1:
+                            total = " * ".join(dim_strs)
+                            brackets = f"[{total}]"
+                        else:
+                            brackets = "".join(f"[{s}]" for s in dim_strs)
                         self._emit(f"f2c::fstring<{effective_char_len}> {vname}{brackets} = {{}};")
                     else:
                         self._emit(f"f2c::fstring<{effective_char_len}> {vname}[1] = {{}};")
@@ -3194,7 +3266,12 @@ class CppGenerator:
                                     # to match C++ variable naming (e.g. 'N' → 'n')
                                     dim_strs.append(str(val).lower())
                     if dim_strs:
-                        brackets = "".join(f"[{s}]" for s in dim_strs)
+                        if len(dim_strs) > 1:
+                            # Multi-D array: flatten to 1D (column-major for ABI compat)
+                            total = " * ".join(dim_strs)
+                            brackets = f"[{total}]"
+                        else:
+                            brackets = "".join(f"[{s}]" for s in dim_strs)
                         # Array init needs braces: arr[2] = {1, 2};
                         if init_str.startswith(" = ") and not init_str.startswith(" = {"):
                             init_str = " = {" + init_str[3:] + "}"
@@ -3334,23 +3411,8 @@ class CppGenerator:
                         idx_strs.append(f"({self._expr_str(idx[0])} - 1)")
                     else:
                         idx_strs.append(f"({self._expr_str(idx)} - 1)")
-            # Check if this variable is a pointer-based array (array parameter)
-            # or has non-numeric dimensions (assumed-size) → flatten indices
+            # Always flatten multi-D arrays to column-major for Fortran ABI compat
             dims = self._get_var_dim(name)
-            needs_flatten = False
-            if dims and len(dims) > 1 and len(idx_strs) > 1:
-                # Check if all dims are numeric (stack array) or has * (pointer-based)
-                for d in dims:
-                    if isinstance(d, list) and len(d) > 0:
-                        if d[0] == "*" or d[0] == ":":
-                            needs_flatten = True
-                            break
-                        if isinstance(d[0], str) and not d[0].lstrip('-').isdigit():
-                            needs_flatten = True
-                            break
-                if not needs_flatten:
-                    # All dims are numeric → use multi-dim indexing (stack array)
-                    return f"{name}[{'][' .join(idx_strs)}]"
             if dims and len(idx_strs) > 1:
                 # Pointer-based or non-numeric dim array: flatten to linear index (column-major)
                 # Fortran column-major: a(i,j) → offset = (i-1) + (j-1)*dim1

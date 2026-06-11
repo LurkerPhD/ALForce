@@ -2377,6 +2377,11 @@ class CppGenerator:
                 src_start = m.group(2)
                 self._emit(f"{tgt_str} = {src_name}({src_start});")
                 return
+        # Fix: dcmplx(a,b) or cmplx(a,b) assigned to a real variable → extract real part
+        if 'f2c::cmplx_' in val_str:
+            vt = self._local_var_types.get(tgt_key, "")
+            if vt not in ("f2c_complex", "f2c_dcomplex", "f2c::f2c_complex", "f2c::f2c_dcomplex"):
+                val_str = f"({val_str}).r"
         self._emit(f"{tgt_str} = {val_str};")
 
     def _emit_call(self, stmt: dict):

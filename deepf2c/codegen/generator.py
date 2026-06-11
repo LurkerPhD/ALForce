@@ -4787,6 +4787,7 @@ class CppGenerator:
             if access: parts.append(f'.access("{access}")')
             if form: parts.append(f'.form("{form}")')
             if blank: parts.append(f'.blank("{blank}")')
+            if stmt.get("pad", ""): parts.append(f'.pad("{stmt["pad"]}")')
             if position: parts.append(f'.position("{position}")')
             if recl: parts.append(f'.recl({recl})')
             if open_iostat: parts.append(f'.iostat({open_iostat})')

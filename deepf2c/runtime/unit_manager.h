@@ -35,6 +35,7 @@ struct UnitInfo {
     int internal_len = 0;
     std::string action;  // READ / WRITE / READWRITE
     std::string delim;   // NONE / APOSTROPHE / QUOTE
+    std::string pad;     // YES / NO
 };
 
 class UnitManager {
@@ -66,7 +67,8 @@ public:
                    const char* blank = nullptr,
                    const char* position = nullptr,
                    int recl = 0,
-                   const char* delim = nullptr) {
+                   const char* delim = nullptr,
+                   const char* pad = nullptr) {
         if (units_.count(unit) && units_[unit].is_open) {
             close_unit(unit);
         }
@@ -81,6 +83,7 @@ public:
         info.recl = recl;
         if (action) info.action = action;
         if (delim) info.delim = delim;
+        if (pad) info.pad = pad;
 
         // Determine fopen mode based on action first, then fallback to status
         const char* mode = "w";

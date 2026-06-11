@@ -37,6 +37,7 @@ f2c_test_output/
 fable_tmp_*
 fort.*
 test.txt
+direct.txt
 
 # ── Project: compiled binaries (test artifacts) ──
 *.out

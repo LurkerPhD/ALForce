@@ -277,6 +277,15 @@ inline f2c_integer loc(T& x) {
     return static_cast<f2c_integer>(reinterpret_cast<uintptr_t>(&x));
 }
 
+// Pointer overload: return the pointer value itself (the address it holds),
+// not the address of the pointer variable.  This matches Fortran LOC semantics
+// where array parameters (decayed to pointers in C++) should return the data
+// address rather than the pointer variable's address.
+template<typename T>
+inline f2c_integer loc(T* x) {
+    return static_cast<f2c_integer>(reinterpret_cast<uintptr_t>(x));
+}
+
 // ── MALLOC / FREE — Cray pointer allocation ────────────────────
 inline f2c_integer fortran_malloc(f2c_integer size) {
     return static_cast<f2c_integer>(reinterpret_cast<uintptr_t>(

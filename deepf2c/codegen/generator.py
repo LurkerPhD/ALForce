@@ -1463,8 +1463,16 @@ class CppGenerator:
                     if pointee_name in merged:
                         if dims and not merged[pointee_name]["dimension"]:
                             merged[pointee_name]["dimension"] = dims
-                    # If not in merged, it's an implicitly-declared variable — will be handled
-                    # by the implicit var collection; still record dims for the pointee
+                    else:
+                        # Pointee not explicitly declared — add implicit declaration
+                        # so that its type is registered via implicit rules
+                        merged[pointee_name] = {"name": pair.get("pointee", ""),
+                                                "dimension": dims,
+                                                "char_len": 0,
+                                                "initial_value": None,
+                                                "var_type": ""}
+                        types[pointee_name] = ""
+                        kinds[pointee_name] = 0
 
         # Return as declaration statements
         # Group by type to emit compact declarations
@@ -2130,6 +2138,10 @@ class CppGenerator:
                         ptype = self._c_type(vt) if vt else self._get_implicit_type(sub, pname)
                 else:
                     ptype = self._get_implicit_type(sub, pname)
+                # Cray pointer variable parameters are always integer (address-holding)
+                ptr_vals = set(self._pointee_map.values())
+                if pname_low in ptr_vals:
+                    ptype = "f2c_integer"
                 self._local_var_types[pname_low] = ptype
                 param_strs.append(f"void* _p_{pname}")
                 # Check if this parameter is a non-CHARACTER array
@@ -3225,6 +3237,16 @@ class CppGenerator:
         for line in pre_lines:
             self._emit(line)
         self._emit(f"{sym_name}({', '.join(all_arg_strs)});")
+        # After a subroutine call, update pointees for Cray pointer args
+        ptr_vals = set(self._pointee_map.values())
+        for a in args:
+            if isinstance(a, dict) and a.get("__type__") == "Identifier":
+                aname = a.get("name", "").lower()
+                if aname in ptr_vals:
+                    for pn, pv in self._pointee_map.items():
+                        if pv == aname:
+                            pt = self._local_var_types.get(pn, "f2c_integer")
+                            self._emit(f"{_safe_ident(pn)} = reinterpret_cast<{pt}*>({_safe_ident(aname)});")
         for alt_var, lbl in alt_labels:
             self._emit(f"if ({alt_var}) goto label_{lbl};")
         if pre_lines or alt_labels:
@@ -4247,10 +4269,13 @@ class CppGenerator:
 
             # Emit the pointer variable (always f2c_integer - holds address)
             # Skip if it's a COMMON variable (already declared as reference)
+            # Skip if it's a subroutine parameter (already declared via cast)
             if ptr_name not in self._emitted_vars and ptr_name not in self._common_var_names:
-                self._emit(f"f2c_integer {_safe_ident(ptr_name)};")
-                self._emitted_vars.add(ptr_name)
-                self._local_var_types[ptr_name] = "f2c_integer"
+                # Also skip if already declared (e.g. as subroutine parameter)
+                if ptr_name not in self._local_var_types:
+                    self._emit(f"f2c_integer {_safe_ident(ptr_name)};")
+                    self._emitted_vars.add(ptr_name)
+                    self._local_var_types[ptr_name] = "f2c_integer"
 
             # Determine the pointee's C type from previously registered info
             pointee_type = self._local_var_types.get(pointee_name, "f2c_integer")
@@ -4294,6 +4319,15 @@ class CppGenerator:
                     c_func = "f2c::dconjg"
         args = ", ".join(self._expr_str(a) for a in stmt.get("args", []))
         self._emit(f"{c_func}({args});")
+        # After a subroutine call, update pointees for Cray pointer args that were modified
+        if not FORTRAN_INTRINSIC_TO_C.get(name.upper()):
+            for a in stmt.get("args", []):
+                if isinstance(a, dict) and a.get("__type__") == "Identifier":
+                    aname = a.get("name", "").lower()
+                    for pn, pv in list(self._pointee_map.items()):
+                        if pv == aname:
+                            pt = self._local_var_types.get(pn, "f2c_integer")
+                            self._emit(f"{_safe_ident(pn)} = reinterpret_cast<{pt}*>({_safe_ident(aname)});")
 
     def _is_char_expression(self, node) -> bool:
         """Check if an AST expression node is of character type."""
@@ -4378,6 +4412,9 @@ class CppGenerator:
         ntype = node.get("__type__", "")
         if ntype == "Identifier":
             name = node.get("name", "?").lower()
+            # Scalar pointees: dereference the pointer when used in expressions
+            if name in self._pointee_map and name not in self._pointee_dims:
+                return f"*{_safe_ident(name)}"
             return _safe_ident(name)
         elif ntype == "Literal":
             val = node.get("value", 0)

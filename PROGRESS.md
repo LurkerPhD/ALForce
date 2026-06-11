@@ -8,7 +8,8 @@
 [x] add_strings
 [x] adjustl
 [x] adjustr
-[ ] allocatable (C++编译失败)
+[x] allocatable
+[ ] allocatable_f90 (C++编译失败)
 [ ] alter_return_in_entry (输出不一致)
 [ ] alternate_return_3labels (C++编译失败)
 [ ] alternate_return_mixed (C++编译失败)
@@ -644,4 +645,17 @@
 [x] xor
 
 ---
+
+## 统计
+
+| 状态 | 数量 |
+|------|------|
+| ✅ PASS | 203 |
+| ⚠ 输出不一致 (DIFF) | 153 |
+| ❌ C++编译失败 (build) | 147 |
+| ❌ convert失败 | 45 |
+| ⊘ gfortran黑名单 | 1 |
+| ⊘ convert黑名单 | 81 |
+| ⊘ diff黑名单 | 15 |
+| **总计** | **645** |
 

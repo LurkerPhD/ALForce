@@ -896,6 +896,24 @@ struct write_builder {
         return *this;
     }
 
+    // ── operator, for std::vector (allocatable arrays) ──
+    template<typename T>
+    write_builder& operator,(const std::vector<T>& vec) {
+        if (!fp) return *this;
+        if (is_unformatted) {
+            fwrite(vec.data(), sizeof(T), vec.size(), fp);
+        } else if (fmt) {
+            for (size_t _i = 0; _i < vec.size(); ++_i) {
+                write_one_fmt(vec[_i]);
+            }
+        } else {
+            for (size_t _i = 0; _i < vec.size(); ++_i) {
+                write_one_default(vec[_i]);
+            }
+        }
+        return *this;
+    }
+
     // ── operator, for implied-DO with external var ref ──
     template<typename T>
     write_builder& operator,(const implied_do_ref<T>& ido) {

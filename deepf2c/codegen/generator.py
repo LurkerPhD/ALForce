@@ -12,7 +12,7 @@ from deepf2c.ast_nodes import (
     Declaration, Assignment, Call, IfBlock, DoLoop,
     Goto, ComputedGoto, Return, Stop,
     IoStatement, Literal, Identifier, ArrayRef, SubstringRef,
-    FunctionCall, VariableInfo,
+    FunctionCall, VariableInfo, Allocate, Deallocate, ArrayConstructor,
     FORTRAN_TO_C_TYPE, FORTRAN_INTRINSIC_TO_C
 )
 
@@ -1654,6 +1654,10 @@ class CppGenerator:
             self._emit_function_call(stmt)
         elif stmt_type == "DataStmt":
             self._emit_data(stmt)
+        elif stmt_type == "Allocate":
+            self._emit_allocate(stmt)
+        elif stmt_type == "Deallocate":
+            self._emit_deallocate(stmt)
 
     def _emit_data(self, stmt: dict):
         """Emit DATA statement initialization."""
@@ -1673,6 +1677,27 @@ class CppGenerator:
                 if i < len(values):
                     self._emit(f"{self._expr_str(tgt)} = {self._expr_str(values[i])};")
 
+    def _emit_allocate(self, stmt: dict):
+        """Emit ALLOCATE statement."""
+        for alloc in stmt.get("allocations", []):
+            var_name = alloc.get("name", "").lower()
+            shape = alloc.get("shape", [])
+            if shape:
+                # Single shape expression: allocate(var(size))
+                size_expr = self._expr_str(shape[0])
+                self._emit(f"{var_name}.resize({size_expr});")
+            else:
+                # No shape: allocate(var) without explicit size
+                self._emit(f"{var_name}.resize(1);")
+
+    def _emit_deallocate(self, stmt: dict):
+        """Emit DEALLOCATE statement."""
+        for alloc_name in stmt.get("allocations", []):
+            aname = alloc_name.lower() if isinstance(alloc_name, str) else ""
+            if aname:
+                self._emit(f"{aname}.clear();")
+                self._emit(f"{aname}.shrink_to_fit();")
+
     def _emit_assignment(self, stmt: dict):
         target = stmt.get("target", {})
         value = stmt.get("value", {})
@@ -1685,6 +1710,13 @@ class CppGenerator:
         val_str = self._expr_str(value)
         tgt_name = target.get("name", "") if isinstance(target, dict) else ""
         tgt_key = tgt_name.lower()
+
+        # Handle ArrayConstructor: name = {val1, val2, ...}
+        if isinstance(value, dict) and value.get("__type__") == "ArrayConstructor":
+            vals = value.get("values", [])
+            items = ", ".join(self._expr_str(v) for v in vals)
+            self._emit(f"{tgt_str} = {{{items}}};")
+            return
 
         # Merge first-use implicit declaration with assignment value
         if tgt_key in self._pending_merge_decls:
@@ -1702,17 +1734,27 @@ class CppGenerator:
             return
 
         # Handle scalar-to-array assignment: arr = scalar (Fortran: set all elements)
+        # Skip for std::vector variables (allocatable arrays)
         if (isinstance(target, dict) and target.get("__type__") == "Identifier"
                 and not target.get("indices")):
             dims = self._get_var_dim(tgt_key)
+            # Check if allocatable (deferred-shape dim with ":")
+            is_allocatable_var = False
             if dims:
+                for d in dims:
+                    if isinstance(d, list) and len(d) == 1 and d[0] == ":":
+                        is_allocatable_var = True
+                        break
+            if dims and not is_allocatable_var:
                 # Compute total element count
                 total = 1
                 flats = "".join("[0]" for _ in dims)
                 for d in dims:
                     if isinstance(d, list) and len(d) > 0:
-                        if len(d) >= 2 and d[1] != ":":
+                        if len(d) >= 2 and d[1] != ":" and d[1] is not None:
                             sz = int(d[1]) - int(d[0]) + 1
+                        elif d[0] == ":":
+                            sz = 1  # placeholder for deferred-shape
                         else:
                             sz = int(d[0]) if isinstance(d[0], (int, str)) and str(d[0]).lstrip('-').isdigit() else 1
                         total *= sz
@@ -2772,34 +2814,50 @@ class CppGenerator:
                 else:
                     self._emit(f"f2c::fstring<{effective_char_len}> {vname}{init_str};")
             elif dims:
-
-                dim_strs = []
+                # Check if this is an ALLOCATABLE or deferred-shape array
+                attrs = stmt.get("attributes", [])
+                is_allocatable = "ALLOCATABLE" in [a.upper() if isinstance(a, str) else "" for a in attrs]
+                
+                # Detect deferred-shape / allocatable dims: [":"] or [[":"]]
+                is_deferred = False
                 for d in dims:
-                    if isinstance(d, list) and len(d) > 0:
-                        if len(d) >= 2 and d[1] != ":":
-                            sz = int(d[1]) - int(d[0]) + 1
-                            dim_strs.append(str(sz))
-                        else:
-                            val = d[0]
-                            if isinstance(val, int):
-                                dim_strs.append(str(val))
-                            elif val == "*":
-                                dim_strs.append("1")
-                            elif val == ":":
-                                dim_strs.append("1")
-                            else:
-                                # Try to lower-case identifier names (PARAMETER values)
-                                # to match C++ variable naming (e.g. 'N' → 'n')
-                                dim_strs.append(str(val).lower())
-                if dim_strs:
-                    brackets = "".join(f"[{s}]" for s in dim_strs)
-                    # Array init needs braces: arr[2] = {1, 2};
-                    if init_str.startswith(" = ") and not init_str.startswith(" = {"):
-                        init_str = " = {" + init_str[3:] + "}"
-                    self._emit(f"{type_str} {vname}{brackets}{init_str};")
+                    if isinstance(d, list) and len(d) == 1 and d[0] == ":":
+                        is_deferred = True
+                    elif isinstance(d, list) and len(d) >= 2 and d[1] == ":":
+                        is_deferred = True
+                
+                if is_allocatable or is_deferred:
+                    # Use std::vector for allocatable arrays
+                    self._emit(f"std::vector<{type_str}> {vname};")
+                    self._declared_dims[vname.lower()] = dims
                 else:
-                    self._emit(f"{type_str} {vname}[1]{init_str};")
-                self._declared_dims[vname.lower()] = dims
+                    dim_strs = []
+                    for d in dims:
+                        if isinstance(d, list) and len(d) > 0:
+                            if len(d) >= 2 and d[1] != ":":
+                                sz = int(d[1]) - int(d[0]) + 1
+                                dim_strs.append(str(sz))
+                            else:
+                                val = d[0]
+                                if isinstance(val, int):
+                                    dim_strs.append(str(val))
+                                elif val == "*":
+                                    dim_strs.append("1")
+                                elif val == ":":
+                                    dim_strs.append("1")
+                                else:
+                                    # Try to lower-case identifier names (PARAMETER values)
+                                    # to match C++ variable naming (e.g. 'N' → 'n')
+                                    dim_strs.append(str(val).lower())
+                    if dim_strs:
+                        brackets = "".join(f"[{s}]" for s in dim_strs)
+                        # Array init needs braces: arr[2] = {1, 2};
+                        if init_str.startswith(" = ") and not init_str.startswith(" = {"):
+                            init_str = " = {" + init_str[3:] + "}"
+                        self._emit(f"{type_str} {vname}{brackets}{init_str};")
+                    else:
+                        self._emit(f"{type_str} {vname}[1]{init_str};")
+                    self._declared_dims[vname.lower()] = dims
             else:
                 self._emit(f"{type_str} {vname}{init_str};")
 

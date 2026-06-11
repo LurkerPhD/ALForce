@@ -351,6 +351,36 @@ class ForallConstruct(ASTNode):
 
 
 @dataclass
+class Allocate(ASTNode):
+    """ALLOCATE statement."""
+    allocations: list = field(default_factory=list)  # list of {"name": var_name, "shape": [exprs]}
+    stat_var: str = ""  # STAT= variable name
+
+    def __post_init__(self):
+        self.node_type = NodeType.ALLOCATE
+
+
+@dataclass
+class Deallocate(ASTNode):
+    """DEALLOCATE statement."""
+    allocations: list = field(default_factory=list)  # list of variable names
+    stat_var: str = ""
+
+    def __post_init__(self):
+        self.node_type = NodeType.DEALLOCATE
+
+
+@dataclass
+class ArrayConstructor(ASTNode):
+    """Array constructor: (/1, 2, 3, 4, 5/)."""
+    values: list = field(default_factory=list)
+
+    def __post_init__(self):
+        self.node_type = NodeType.LITERAL  # treat as literal expression
+
+
+
+@dataclass
 class ImpliedDo(ASTNode):
     """Implied-DO: (expr, i=1,10) or (expr, i=1,10,2)."""
     body: Any = None         # expression to repeat

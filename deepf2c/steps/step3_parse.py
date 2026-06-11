@@ -23,7 +23,7 @@ def ast_to_dict(node) -> dict:
     if node is None:
         return None
 
-    if isinstance(node, list):
+    if isinstance(node, (list, tuple)):
         return [ast_to_dict(n) for n in node]
 
     if not hasattr(node, "__dict__") and not isinstance(node, dict):
@@ -62,7 +62,8 @@ def ast_to_dict(node) -> dict:
                 result[key] = value
 
     elif isinstance(node, dict):
-        return node
+        # Recursively process dict values to handle nested AST nodes
+        return {k: ast_to_dict(v) for k, v in node.items()}
 
     return result
 

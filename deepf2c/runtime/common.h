@@ -11,6 +11,8 @@
 #include <cmath>
 #include <cstring>
 #include <cstdarg>
+#include <vector>
+#include <algorithm>
 
 // ── Platform export macros ──
 #if defined(_WIN32) || defined(_WIN64)

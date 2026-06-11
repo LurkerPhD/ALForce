@@ -409,6 +409,20 @@ class FortranLexer:
                 continue
 
             # Operators: **, //, ==, /=, <=, >=, <, >
+
+            # Array constructor start: (/
+            if c == "(" and i + 1 < len(text) and text[i + 1] == "/":
+                self.tokens.append(Token(TokenKind.DELIMITER, "(/", line, col, self.source_file))
+                i += 2
+                continue
+
+            # Array constructor end: /)
+            if c == "/" and i + 1 < len(text) and text[i + 1] == ")":
+                self.tokens.append(Token(TokenKind.DELIMITER, "/)", line, col, self.source_file))
+                i += 2
+                continue
+
+
             if c in "+-*/=<>":
                 if c == "*" and i + 1 < len(text) and text[i + 1] == "*":  # **
                     self.tokens.append(Token(TokenKind.OPERATOR, "**", line, col, self.source_file))
@@ -438,18 +452,6 @@ class FortranLexer:
             if c in "(),:;%":
                 self.tokens.append(Token(TokenKind.DELIMITER, c, line, col, self.source_file))
                 i += 1
-                continue
-
-            # Array constructor start: (/
-            if c == "(" and i + 1 < len(text) and text[i + 1] == "/":
-                self.tokens.append(Token(TokenKind.DELIMITER, "(/", line, col, self.source_file))
-                i += 2
-                continue
-
-            # Array constructor end: /)
-            if c == "/" and i + 1 < len(text) and text[i + 1] == ")":
-                self.tokens.append(Token(TokenKind.DELIMITER, "/)", line, col, self.source_file))
-                i += 2
                 continue
 
             # Unknown
@@ -498,7 +500,6 @@ class FortranLexer:
             return Token(TokenKind.REAL_LIT, val, line, col, self.source_file)
         else:
             return Token(TokenKind.INTEGER_LIT, val, line, col, self.source_file)
-
 
 # ── Convenience function ───────────────────────────────────────────
 

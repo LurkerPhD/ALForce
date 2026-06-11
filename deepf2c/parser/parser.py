@@ -14,7 +14,7 @@ from deepf2c.ast_nodes import (
     Stop, IoStatement, Format, DataStmt, SelectCase,
     WhereConstruct, ForallConstruct,
     BinaryOp, UnaryOp, Literal, Identifier, ArrayRef, FunctionCall,
-    SubstringRef, ImpliedDo,
+    SubstringRef, ImpliedDo, Allocate, Deallocate, ArrayConstructor,
     ASTNode, NodeType
 )
 
@@ -489,6 +489,10 @@ class FortranParser:
             return self.parse_stop()
         elif value == "PAUSE":
             return self.parse_pause()
+        elif value == "ALLOCATE":
+            return self.parse_allocate()
+        elif value == "DEALLOCATE":
+            return self.parse_deallocate()
         elif value == "CONTINUE":
             self.advance()
             return ASTNode(NodeType.CONTINUE)
@@ -598,23 +602,58 @@ class FortranParser:
 
         decl = Declaration(var_type=var_type, kind=kind, length=length)
 
-        # Handle F90 attributes before :: (skip for now)
+        # Handle F90 attributes before :: 
+        captured_attrs = []
         while self.match(TokenKind.DELIMITER, ","):
             self.advance()  # consume ','
-            # Skip attribute like intent(in), dimension(:), parameter, etc.
+            # Capture attribute like intent(in), dimension(:), allocatable, parameter, etc.
             if self.peek().kind == TokenKind.IDENTIFIER or self.peek().kind == TokenKind.KEYWORD:
-                self.advance()  # skip attribute name
-                # Skip attribute args, e.g. intent(in), dimension(:)
+                attr_name = self.advance().value
+                attr_upper = attr_name.upper()
+                # Capture ALLOCATABLE attribute
+                if attr_upper == "ALLOCATABLE":
+                    captured_attrs.append(attr_upper)
+                # Capture DIMENSION attribute: dimension(d1, d2, ...)
                 if self.match(TokenKind.DELIMITER, "("):
                     self.advance()
-                    depth = 1
-                    while depth > 0 and self.peek().kind not in (TokenKind.EOF, TokenKind.EOL):
-                        t = self.peek()
-                        if t.kind == TokenKind.DELIMITER and t.value == "(":
-                            depth += 1
-                        elif t.kind == TokenKind.DELIMITER and t.value == ")":
-                            depth -= 1
-                        self.advance()
+                    if attr_upper == "DIMENSION":
+                        # Parse dimension bounds
+                        dims = []
+                        while not self.match(TokenKind.DELIMITER, ")"):
+                            if self.match(TokenKind.DELIMITER, ","):
+                                self.advance()
+                                continue
+                            if self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":":
+                                self.advance()
+                                dims.append([":"])
+                            else:
+                                bound = self.parse_expression()
+                                if bound is not None:
+                                    if self.match(TokenKind.DELIMITER, ":"):
+                                        self.advance()
+                                        upper = self.parse_expression()
+                                        dims.append([bound, upper if upper is not None else ":"])
+                                    else:
+                                        dims.append([bound])
+                                else:
+                                    break
+                            if self.match(TokenKind.DELIMITER, ","):
+                                self.advance()
+                        self.expect(TokenKind.DELIMITER, ")")
+                        if dims:
+                            decl.dimension = dims
+                    else:
+                        # Skip attribute args for non-dimension attributes
+                        depth = 1
+                        while depth > 0 and self.peek().kind not in (TokenKind.EOF, TokenKind.EOL):
+                            t = self.peek()
+                            if t.kind == TokenKind.DELIMITER and t.value == "(":
+                                depth += 1
+                            elif t.kind == TokenKind.DELIMITER and t.value == ")":
+                                depth -= 1
+                            self.advance()
+        if captured_attrs:
+            decl.attributes = captured_attrs
 
         # Handle :: syntax (F90)
         # Colon is tokenized as DELIMITER, not OPERATOR
@@ -1033,6 +1072,68 @@ class FortranParser:
                 self.advance()
 
         return Call(name=name, args=args, alternate_return_labels=alt_labels)
+
+    # ── ALLOCATE / DEALLOCATE ──────────────────────────────────
+
+    def parse_allocate(self) -> Allocate:
+        """Parse ALLOCATE statement: ALLOCATE(var(sizes), ... [, STAT=status])"""
+        self.advance()  # consume ALLOCATE
+        self.expect(TokenKind.DELIMITER, "(")
+        allocations = []
+        stat_var = ""
+        while not self.match(TokenKind.DELIMITER, ")"):
+            # Check for STAT=
+            if self.peek().kind == TokenKind.IDENTIFIER and \
+               self.peek().value.upper() == "STAT":
+                self.advance()  # STAT
+                self.expect(TokenKind.OPERATOR, "=")
+                stat_tok = self.advance()
+                stat_var = str(stat_tok.value)
+                break
+            # Parse allocation: varname or varname(size_expr)
+            alloc_name = ""
+            alloc_shape = []
+            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                alloc_name = self.advance().value
+                if self.match(TokenKind.DELIMITER, "("):
+                    self.advance()
+                    while not self.match(TokenKind.DELIMITER, ")"):
+                        if self.match(TokenKind.DELIMITER, ","):
+                            self.advance()
+                            continue
+                        expr = self.parse_expression()
+                        if expr is not None:
+                            alloc_shape.append(expr)
+                        else:
+                            break
+                    self.expect(TokenKind.DELIMITER, ")")
+            allocations.append({"name": alloc_name, "shape": alloc_shape})
+            if self.match(TokenKind.DELIMITER, ","):
+                self.advance()
+        if self.match(TokenKind.DELIMITER, ")"):
+            self.advance()
+        return Allocate(allocations=allocations, stat_var=stat_var)
+
+    def parse_deallocate(self) -> Deallocate:
+        """Parse DEALLOCATE statement: DEALLOCATE(var, ... [, STAT=status])"""
+        self.advance()  # consume DEALLOCATE
+        self.expect(TokenKind.DELIMITER, "(")
+        allocations = []
+        stat_var = ""
+        while not self.match(TokenKind.DELIMITER, ")"):
+            if self.peek().kind == TokenKind.IDENTIFIER and \
+               self.peek().value.upper() == "STAT":
+                self.advance()
+                self.expect(TokenKind.OPERATOR, "=")
+                stat_var = self.parse_expression()
+                break
+            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                allocations.append(self.advance().value)
+            if self.match(TokenKind.DELIMITER, ","):
+                self.advance()
+        if self.match(TokenKind.DELIMITER, ")"):
+            self.advance()
+        return Deallocate(allocations=allocations, stat_var=stat_var)
 
     # ── Control flow ───────────────────────────────────────────
 
@@ -1828,6 +1929,24 @@ class FortranParser:
                     # The semantic analyzer will disambiguate
                     return FunctionCall(name=name, args=[first])
             return Identifier(name=name)
+        # Array constructor: (/1, 2, 3, 4, 5/)
+        if tok.kind == TokenKind.DELIMITER and tok.value == "(/":
+            self.advance()  # consume (/
+            values = []
+            while not (self.peek().kind == TokenKind.DELIMITER and self.peek().value == "/)"):
+                if self.match(TokenKind.DELIMITER, ","):
+                    self.advance()
+                    continue
+                expr = self.parse_expression()
+                if expr is not None:
+                    values.append(expr)
+                else:
+                    break
+                if self.match(TokenKind.DELIMITER, ","):
+                    self.advance()
+            if self.match(TokenKind.DELIMITER, "/)"):
+                self.advance()
+            return ArrayConstructor(values=values)
         return None
 
     def parse_literal(self) -> Literal:

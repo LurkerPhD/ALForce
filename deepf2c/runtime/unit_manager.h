@@ -27,6 +27,7 @@ struct UnitInfo {
     std::string blank;       // NULL / ZERO
     std::string position;    // ASIS / REWIND / APPEND
     int recl = 0;            // record length for DIRECT access
+    int nextrec = 0;         // next record number for DIRECT access
     bool is_open = false;
     bool is_internal = false;
     char* internal_buf = nullptr;
@@ -257,6 +258,9 @@ public:
         for (char c : act) a += (c >= 'a' && c <= 'z') ? c - 32 : c;
         return a != "READ";
     }
+
+    // ── Access all units (for INQUIRE by filename) ──
+    const std::unordered_map<int, UnitInfo>& all_units() const { return units_; }
 
 private:
     UnitManager() { init_defaults(); }

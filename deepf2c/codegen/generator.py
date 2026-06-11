@@ -1997,6 +1997,7 @@ class CppGenerator:
             for spec_attr, spec_key in [
                 ("exist_var", "exist"), ("opened_var", "opened"),
                 ("named_var", "named"), ("number_var", "number"),
+                ("recl_var", "recl"), ("nextrec_var", "nextrec"),
             ]:
                 vn = stmt.get(spec_attr)
                 if vn and isinstance(vn, dict):
@@ -2005,7 +2006,7 @@ class CppGenerator:
             for spec_attr, spec_key in [
                 ("name_var", "name"), ("sequential_var", "sequential"),
                 ("direct_var", "direct"), ("access_var", "access"),
-                ("blank_var", "blank"),
+                ("blank_var", "blank"), ("formatted_var", "formatted"),
             ]:
                 vn = stmt.get(spec_attr)
                 if vn and isinstance(vn, dict):

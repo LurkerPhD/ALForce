@@ -1489,12 +1489,15 @@ class FortranParser:
             "NAMED": "named_var", "SEQUENTIAL": "sequential_var",
             "DIRECT": "direct_var", "NUMBER": "number_var",
             "ACCESS": "access_var", "BLANK": "blank_var",
+            "RECL": "recl_var", "NEXTREC": "nextrec_var",
+            "FORMATTED": "formatted_var",
         }
         attr = spec_map.get(spec, spec.lower())
         # INQUIRE variable specifiers: store as Identifier dict
         if attr in ("name_var", "exist_var", "opened_var", "named_var",
                      "sequential_var", "direct_var", "number_var",
-                     "access_var", "blank_var"):
+                     "access_var", "blank_var", "recl_var", "nextrec_var",
+                     "formatted_var"):
             if isinstance(val, str) and not val.startswith("'"):
                 setattr(io, attr, {"__type__": "Identifier", "name": val})
             else:

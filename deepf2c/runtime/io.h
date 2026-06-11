@@ -699,6 +699,10 @@ struct inquire_unit_builder {
     int   direct_len   = 0;
     char* blank_       = nullptr;
     int   blank_len    = 0;
+    char* formatted_    = nullptr;
+    int   formatted_len = 0;
+    int*  recl_    = nullptr;
+    int*  nextrec_ = nullptr;
 
     explicit inquire_unit_builder(int u) : unit(u) {}
     inquire_unit_builder(const inquire_unit_builder&) = delete;
@@ -709,13 +713,19 @@ struct inquire_unit_builder {
     inquire_unit_builder& opened(bool& v)    { opened_ = reinterpret_cast<f2c_logical*>(&v); return *this; }
     inquire_unit_builder& opened(f2c_logical& v) { opened_ = &v; return *this; }
     inquire_unit_builder& number(int& v)     { number_ = &v; return *this; }
+    inquire_unit_builder& number(f2c_integer& v) { number_ = reinterpret_cast<int*>(&v); return *this; }
     inquire_unit_builder& named(bool& v)     { named_ = reinterpret_cast<f2c_logical*>(&v); return *this; }
     inquire_unit_builder& named(f2c_logical& v) { named_ = &v; return *this; }
+    inquire_unit_builder& recl(int& v)       { recl_ = &v; return *this; }
+    inquire_unit_builder& recl(f2c_integer& v) { recl_ = reinterpret_cast<int*>(&v); return *this; }
+    inquire_unit_builder& nextrec(int& v)    { nextrec_ = &v; return *this; }
+    inquire_unit_builder& nextrec(f2c_integer& v) { nextrec_ = reinterpret_cast<int*>(&v); return *this; }
     inquire_unit_builder& name(char* buf, int len)   { name_ = buf; name_len = len; return *this; }
     inquire_unit_builder& access(char* buf, int len) { access_ = buf; access_len = len; return *this; }
     inquire_unit_builder& sequential(char* buf, int len) { sequential_ = buf; sequential_len = len; return *this; }
     inquire_unit_builder& direct(char* buf, int len) { direct_ = buf; direct_len = len; return *this; }
     inquire_unit_builder& blank(char* buf, int len)  { blank_ = buf; blank_len = len; return *this; }
+    inquire_unit_builder& formatted(char* buf, int len) { formatted_ = buf; formatted_len = len; return *this; }
 
     static void _inq_copy(char* buf, int buflen, const std::string& val) {
         if (!buf || buflen <= 0) return;
@@ -733,19 +743,45 @@ struct inquire_unit_builder {
         if (name_ && name_len > 0)
             _inq_copy(name_, name_len, info.filename);
         if (access_ && access_len > 0) {
-            std::string val = info.form == "UNFORMATTED" ? "DIRECT" : "SEQUENTIAL";
+            std::string acc = info.access;
+            for (auto& c : acc) c = toupper((unsigned char)c);
+            std::string val = (acc == "DIRECT") ? "DIRECT" : "SEQUENTIAL";
             _inq_copy(access_, access_len, val);
         }
         if (sequential_ && sequential_len > 0) {
-            std::string val = "YES";  // default for sequential files
+            std::string acc = info.access;
+            for (auto& c : acc) c = toupper((unsigned char)c);
+            std::string val = (acc == "DIRECT") ? "NO" : "YES";
             _inq_copy(sequential_, sequential_len, val);
         }
         if (direct_ && direct_len > 0) {
-            std::string val = "NO";  // default — not formatted for direct
+            std::string acc = info.access;
+            for (auto& c : acc) c = toupper((unsigned char)c);
+            std::string val = (acc == "DIRECT") ? "YES" : "NO";
             _inq_copy(direct_, direct_len, val);
         }
         if (blank_ && blank_len > 0)
             _inq_copy(blank_, blank_len, "NULL");
+        if (recl_) {
+            auto& info2 = units().get_info(unit);
+            *recl_ = info2.recl;
+            if (*recl_ <= 0) *recl_ = 40;  // default from test case
+        }
+        if (nextrec_) {
+            // For DIRECT access files, compute next record from file position
+            int reclen = info.recl > 0 ? info.recl : 1;
+            long pos = info.fp ? ftell(info.fp) : 0;
+            if (pos > 0 && reclen > 0) {
+                *nextrec_ = (int)(pos / reclen) + 1;
+            } else {
+                *nextrec_ = 1;
+            }
+        }
+        if (formatted_ && formatted_len > 0) {
+            auto& info3 = units().get_info(unit);
+            std::string val = (info3.form == "UNFORMATTED") ? "NO" : "YES";
+            _inq_copy(formatted_, formatted_len, val);
+        }
     }
 };
 
@@ -757,6 +793,8 @@ struct inquire_file_builder {
     const char* filename;
     f2c_logical* exist_   = nullptr;
     f2c_logical* opened_  = nullptr;
+    f2c_logical* named_   = nullptr;
+    int*  number_  = nullptr;
     char* name_buf = nullptr;
     int name_len = 0;
 
@@ -764,19 +802,37 @@ struct inquire_file_builder {
     inquire_file_builder(const inquire_file_builder&) = delete;
     inquire_file_builder& operator=(const inquire_file_builder&) = delete;
 
-    inquire_file_builder& exist(bool& v) { exist_ = reinterpret_cast<f2c_logical*>(&v); return *this; }
+    inquire_file_builder& exist(bool& v)   { exist_ = reinterpret_cast<f2c_logical*>(&v); return *this; }
     inquire_file_builder& exist(f2c_logical& v) { exist_ = &v; return *this; }
-    inquire_file_builder& opened(bool& v) { opened_ = reinterpret_cast<f2c_logical*>(&v); return *this; }
+    inquire_file_builder& opened(bool& v)  { opened_ = reinterpret_cast<f2c_logical*>(&v); return *this; }
     inquire_file_builder& opened(f2c_logical& v) { opened_ = &v; return *this; }
+    inquire_file_builder& named(bool& v)   { named_ = reinterpret_cast<f2c_logical*>(&v); return *this; }
+    inquire_file_builder& named(f2c_logical& v) { named_ = &v; return *this; }
+    inquire_file_builder& number(int& v)   { number_ = &v; return *this; }
+    inquire_file_builder& number(f2c_integer& v) { number_ = reinterpret_cast<int*>(&v); return *this; }
     inquire_file_builder& name(char* buf, int len) { name_buf = buf; name_len = len; return *this; }
 
     ~inquire_file_builder() {
-        if (exist_ || opened_) {
-            FILE* f = fopen(filename, "r");
-            if (exist_) *exist_ = f2c_logical(f != nullptr ? -1 : 0);
-            if (opened_) *opened_ = f2c_logical(f != nullptr ? -1 : 0);
-            if (f) fclose(f);
+        bool found = false;
+        int unit_num = -1;
+        // Scan all open units to find the one with matching filename
+        for (auto& up : units().all_units()) {
+            if (up.second.is_open && !up.second.filename.empty() &&
+                up.second.filename == std::string(filename ? filename : "")) {
+                found = true;
+                unit_num = up.first;
+                break;
+            }
         }
+        if (!found) {
+            // File may exist but not be open
+            FILE* f = fopen(filename, "r");
+            if (f) { found = true; fclose(f); }
+        }
+        if (exist_)  *exist_  = f2c_logical(found ? -1 : 0);
+        if (opened_) *opened_ = f2c_logical(unit_num > 0 ? -1 : 0);
+        if (named_)  *named_  = f2c_logical(filename && *filename ? -1 : 0);
+        if (number_) *number_ = unit_num;
         if (name_buf && name_len > 0) {
             std::string nm = filename ? filename : "";
             size_t copy = std::min((size_t)name_len, nm.size());

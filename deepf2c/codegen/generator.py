@@ -1619,6 +1619,8 @@ class CppGenerator:
 
     def _emit_io(self, stmt: dict):
         io_type = stmt.get("io_type", "WRITE")
+        err_label = stmt.get("err_label", 0)
+        end_label = stmt.get("end_label", 0)
 
         def io_value(value):
             if isinstance(value, dict):
@@ -2002,17 +2004,49 @@ class CppGenerator:
                     item_parts.append(self._expr_str(item))
             items_str = ", ".join(item_parts)
             items_part = f", {items_str}" if items_str else ""
+            _has_err = bool(err_label or end_label)
             if internal_file:
                 # Internal file READ: read_str(buf, fmt), items;
                 tgt_str = self._internal_target_expr(internal_file) if isinstance(internal_file, dict) else str(internal_file)
-                if fmt == "*":
-                    self._emit(f'f2c::read_str({tgt_str}){iostat_suffix}{items_part};')
-                elif not fmt:
-                    fmt_cpp = self._fmt_str(fmt)
-                    self._emit(f'f2c::read_str({tgt_str}){iostat_suffix}{items_part};')
+                if _has_err:
+                    self._emit("{")
+                    if fmt == "*":
+                        self._emit(f'auto _f2c_rd = f2c::read_str({tgt_str}){iostat_suffix};')
+                    elif not fmt:
+                        self._emit(f'auto _f2c_rd = f2c::read_str({tgt_str}){iostat_suffix};')
+                    else:
+                        fmt_cpp = self._fmt_str(fmt)
+                        self._emit(f'auto _f2c_rd = f2c::read_str({tgt_str}, "{fmt_cpp}"){iostat_suffix};')
+                    self._emit(f'_f2c_rd{items_part};')
+                    if err_label:
+                        self._emit(f'if (!_f2c_rd.ok()) goto label_{err_label};')
+                    if end_label:
+                        self._emit(f'if (feof(_f2c_rd.fp)) goto label_{end_label};')
+                    self._emit("}")
+                else:
+                    if fmt == "*":
+                        self._emit(f'f2c::read_str({tgt_str}){iostat_suffix}{items_part};')
+                    elif not fmt:
+                        self._emit(f'f2c::read_str({tgt_str}){iostat_suffix}{items_part};')
+                    else:
+                        fmt_cpp = self._fmt_str(fmt)
+                        self._emit(f'f2c::read_str({tgt_str}, "{fmt_cpp}"){iostat_suffix}{items_part};')
+            elif _has_err:
+                # File read with err=/end=: capture read_builder to check ok()
+                self._emit("{")
+                if fmt == "*" or not fmt:
+                    self._emit(f'auto _f2c_rd = f2c::read({unit}){iostat_suffix};')
+                    if not fmt:
+                        self._emit(f'_f2c_rd.unformatted();')
                 else:
                     fmt_cpp = self._fmt_str(fmt)
-                    self._emit(f'f2c::read_str({tgt_str}, "{fmt_cpp}"){iostat_suffix}{items_part};')
+                    self._emit(f'auto _f2c_rd = f2c::read({unit}, "{fmt_cpp}"){iostat_suffix};')
+                self._emit(f'_f2c_rd{items_part};')
+                if err_label:
+                    self._emit(f'if (!_f2c_rd.ok()) goto label_{err_label};')
+                if end_label:
+                    self._emit(f'if (feof(_f2c_rd.fp)) goto label_{end_label};')
+                self._emit("}")
             elif not fmt:
                 # Unformatted: read(unit) val1, val2, ...
                 self._emit(f'f2c::read({unit}).unformatted(){iostat_suffix}{items_part};')
@@ -2022,14 +2056,6 @@ class CppGenerator:
             else:
                 fmt_cpp = self._fmt_str(fmt)
                 self._emit(f'f2c::read({unit}, "{fmt_cpp}"){iostat_suffix}{items_part};')
-
-        # ERR=/END= error checks (skip for internal file reads)
-        err_label = stmt.get("err_label", 0)
-        end_label = stmt.get("end_label", 0)
-        if err_label and stmt.get("unit") and not stmt.get("internal_file"):
-            self._emit(f"if (ferror(f2c::units().get_fp({io_value(stmt['unit'])}))) goto label_{err_label};")
-        if end_label and stmt.get("unit") and not stmt.get("internal_file"):
-            self._emit(f"if (feof(f2c::units().get_fp({io_value(stmt['unit'])}))) goto label_{end_label};")
 
     def _read_expand_implied_do(self, item: dict) -> list:
         """Expand a READ ImpliedDo into a list of expression strings with

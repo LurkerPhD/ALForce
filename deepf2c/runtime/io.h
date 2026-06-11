@@ -250,6 +250,7 @@ struct read_builder {
     int end_label = 0;
     int err_label = 0;
     f2c_integer* iostat_ptr = nullptr;
+    bool read_error = false;             // set when fscanf fails (triggers err=)
 
     // ── Parsed formatted read state ──
     int item_index = 0;
@@ -269,7 +270,7 @@ struct read_builder {
     read_builder(read_builder&& other) noexcept
         : fp(other.fp), owns_fp(other.owns_fp), fmt(other.fmt),
           is_unformatted(other.is_unformatted), end_label(other.end_label),
-          err_label(other.err_label), iostat_ptr(other.iostat_ptr),
+          err_label(other.err_label), iostat_ptr(other.iostat_ptr), read_error(other.read_error),
           item_index(other.item_index), n_specs(other.n_specs), specs_parsed(other.specs_parsed) {
         for (int i = 0; i < other.n_specs; i++) r_specs[i] = std::move(other.r_specs[i]);
         other.fp = nullptr;
@@ -290,6 +291,7 @@ struct read_builder {
         return *this;
     }
 
+    bool ok() const { return !read_error; }
     read_builder& unformatted() { is_unformatted = true; return *this; }
     read_builder& end(int lbl) { end_label = lbl; return *this; }
     read_builder& err(int lbl) { err_label = lbl; return *this; }
@@ -363,9 +365,13 @@ struct read_builder {
                             }
                         }
                     }
-                    // Clear EOF/error flags after a successful read
-                    // This prevents false feof() triggers after reading the last item
-                    if (n >= 1) clearerr(fp);
+                    if (n >= 1) {
+                        // Clear EOF/error flags after a successful read
+                        clearerr(fp);
+                    } else if (n == 0 && !feof(fp)) {
+                        // Format mismatch: set error for err= label
+                        read_error = true;
+                    }
                     (void)n;
                 }
                 ++item_index;
@@ -394,8 +400,8 @@ struct read_builder {
                 n = fscanf(fp, "%lf", &val);
             else
                 n = fscanf(fp, "%s", &val);
-            // Clear EOF after successful read to avoid false feof()
             if (n >= 1) clearerr(fp);
+            else if (n == 0 && !feof(fp)) read_error = true;
         }
         return *this;
     }

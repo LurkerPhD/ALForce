@@ -96,7 +96,7 @@
 #### FORMAT 基本
 
 - [x] PASS      `test/format.f`
-- [ ] ⚠ DIFF      `test/formats.f`
+- [x] PASS      `test/formats.f`
 
 #### FORMAT 复用
 

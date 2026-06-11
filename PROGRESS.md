@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 98 |
+| ❌ C++编译失败 (build) | 97 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 165 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 239 |
+| ✅ 已完成 (PASS) | 240 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -30,7 +30,7 @@
 [x] data_string (C++编译失败)
 [x] decl_before_if (C++编译失败)
 [x] derived_type_default_init (C++编译失败)
-[ ] dimensions (C++编译失败)
+[x] dimensions (C++编译失败)
 [ ] dmaxANDdmint (C++编译失败)
 [ ] do_label (C++编译失败)
 [ ] dot_product (C++编译失败)

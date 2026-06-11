@@ -999,18 +999,24 @@ class FortranParser:
                 name_tok = self.advance()
                 name = name_tok.value.lower() if name_tok.kind == TokenKind.KEYWORD else name_tok.value
                 dims = []
-                # Helper to parse a dimension bound (may be negative)
-                def _parse_dim_bound():
-                    sign = 1
-                    if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "-":
-                        sign = -1
-                        self.advance()
-                    if self.peek().kind == TokenKind.INTEGER_LIT:
-                        return sign * int(self.advance().value)
-                    elif self.peek().kind == TokenKind.IDENTIFIER:
-                        val = self.advance().value
-                        return f"-{val}" if sign == -1 else val
-                    return None
+                # Helper to read a dimension bound expression until a delimiter
+                def _read_dim_expr():
+                    """Read tokens of a dimension bound expression until a delimiter
+                    (',' ')' ':') is encountered. Returns int for integer values,
+                    str for compound expressions like 'sz-2'."""
+                    parts = []
+                    while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
+                        tok = self.peek()
+                        if tok.kind == TokenKind.DELIMITER and tok.value in (",", ")", ":"):
+                            break
+                        parts.append(self.advance().value)
+                    if not parts:
+                        return None
+                    combined = "".join(parts)
+                    try:
+                        return int(combined)
+                    except ValueError:
+                        return combined
                 # Check for array dimensions: name(dim1, dim2, ...)
                 if self.match(TokenKind.DELIMITER, "("):
                     self.advance()
@@ -1018,38 +1024,20 @@ class FortranParser:
                         if self.match(TokenKind.DELIMITER, ","):
                             self.advance()
                             continue
-                        if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
-                            self.advance()
-                            dims.append(["*"])
-                        elif self.peek().kind == TokenKind.IDENTIFIER:
-                            lower = self.advance().value
-                            if self.match(TokenKind.DELIMITER, ":"):
-                                self.advance()
-                                # assumed-shape or upper bound
-                                if self.match(TokenKind.DELIMITER, ",") or self.match(TokenKind.DELIMITER, ")"):
-                                    dims.append([lower, ":"])
-                                else:
-                                    upper = _parse_dim_bound()
-                                    dims.append([lower, upper if upper is not None else ":"])
-                            else:
-                                dims.append([lower])
-                        elif self.peek().kind == TokenKind.INTEGER_LIT or \
-                             (self.peek().kind == TokenKind.OPERATOR and self.peek().value in ("-", "+")):
-                            lower = _parse_dim_bound()
-                            if lower is None:
-                                break
-                            if self.match(TokenKind.DELIMITER, ":"):
-                                self.advance()
-                                upper = _parse_dim_bound()
-                                dims.append([lower, upper if upper is not None else ":"])
-                            else:
-                                dims.append([lower])
-                        elif self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":":
-                            # assumed-shape dimension
+                        if self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":":
+                            # assumed-shape dimension (no explicit lower bound)
                             self.advance()
                             dims.append([":"])
                         else:
-                            break
+                            bound = _read_dim_expr()
+                            if bound is None:
+                                break
+                            if self.match(TokenKind.DELIMITER, ":"):
+                                self.advance()
+                                upper = _read_dim_expr()
+                                dims.append([bound, upper if upper is not None else ":"])
+                            else:
+                                dims.append([bound])
                     if self.match(TokenKind.DELIMITER, ")"):
                         self.advance()
 

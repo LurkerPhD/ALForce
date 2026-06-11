@@ -75,6 +75,8 @@ class CppGenerator:
         if isinstance(dim_info, list) and len(dim_info) >= 2:
             lo = dim_info[0]
             hi = dim_info[1]
+            if hi == ":" or hi == "*" or hi is None:
+                return "1"
             if isinstance(hi, (int, str)) and str(hi).isdigit():
                 return str(int(hi) - int(lo) + 1)
             elif isinstance(hi, str):
@@ -82,7 +84,7 @@ class CppGenerator:
             return str(hi)
         if isinstance(dim_info, list) and len(dim_info) == 1:
             val = dim_info[0]
-            if isinstance(val, str) and val == ":":
+            if isinstance(val, str) and val in (":", "*"):
                 return "1"
             if isinstance(val, (int, str)):
                 return str(val)
@@ -93,9 +95,9 @@ class CppGenerator:
         total = 1
         for d in dims:
             if isinstance(d, list) and len(d) > 0:
-                if len(d) >= 2 and d[1] != ":" and d[1] is not None:
+                if len(d) >= 2 and d[1] not in (":", "*", None):
                     sz = int(d[1]) - int(d[0]) + 1
-                elif d[0] == ":":
+                elif d[0] in (":", "*"):
                     sz = 1
                 else:
                     sz = int(d[0]) if isinstance(d[0], (int, str)) and str(d[0]).lstrip('-').isdigit() else 1
@@ -162,6 +164,10 @@ class CppGenerator:
                     return True
                 if isinstance(val, str) and not val.lstrip('-').isdigit():
                     return True
+                if len(d) >= 2:
+                    hi = d[1]
+                    if isinstance(hi, str) and hi in ("*", ":"):
+                        return True
         return False
 
     def _dim_stride_str(self, dim_info, name: str = "") -> str:
@@ -170,7 +176,7 @@ class CppGenerator:
         if isinstance(dim_info, list) and len(dim_info) >= 2:
             lo = dim_info[0]
             hi = dim_info[1]
-            if hi == ":" or hi is None:
+            if hi == ":" or hi == "*" or hi is None:
                 return "1"
             lo_s = str(lo).lower()
             hi_s = str(hi).lower()
@@ -201,7 +207,7 @@ class CppGenerator:
                 if len(d) == 1:
                     # Simple upper bound: size = upper (Fortran is 1-based)
                     parts.append(f"({self._expr_str(d[0])})")
-                elif len(d) >= 2 and d[1] != ":":
+                elif len(d) >= 2 and d[1] not in (":", "*", None):
                     # Range [lo, hi]: size = hi - lo + 1
                     lo = self._expr_str(d[0])
                     hi = self._expr_str(d[1])

@@ -30,7 +30,7 @@ option(REAL8    "REAL is 8 bytes (Fortran -fdefault-real-8)"        OFF)
 option(GFORTRAN "Use gfortran _ suffix convention"                  OFF)
 
 # ── Fortran compilation flags ─────────────────────────────────
-set(FORT_FLAGS "-std=legacy -fcray-pointer")
+set(FORT_FLAGS "-std=legacy -fcray-pointer -fallow-invalid-boz -fdec")
 if(INT8)
     string(APPEND FORT_FLAGS " -fdefault-integer-8")
 endif()
@@ -77,6 +77,10 @@ foreach(F ${FORT_SRCS})
     set_target_properties(f2c_${NAME}_fortran PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${FORT_EXE_DIR}"
     )
+    # Per-file flags: some .f90 files use fixed-form constructs (DEC extensions)
+    if("${NAME}" STREQUAL "structure_record")
+        set_source_files_properties("${F}" PROPERTIES COMPILE_FLAGS "-ffixed-form")
+    endif()
 
     # ── 2) C++ executable ─────────────────────────────────────
     #       Conversion (Fortran → C++) is done by run.py before

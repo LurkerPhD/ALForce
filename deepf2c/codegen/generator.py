@@ -1889,12 +1889,15 @@ class CppGenerator:
                         data_map[tgt_name.lower()] = vals
 
         # Include parent_vars so host-associated variables are not re-declared
+        # Include the function name so it redirects to _result_val, not merged as local
         implicit_skip = declared | param_names | parent_vars
+        if stype == "Function":
+            implicit_skip.add(name.lower())
         implicit = set()
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
                 self._collect_stmt_names(stmt, implicit, implicit_skip)
-        first_use_locs = self._collect_first_uses(body, declared | param_names)
+        first_use_locs = self._collect_first_uses(body, implicit_skip)
         self._pending_merge_decls = {}
         for vname, (needs_init, _idx) in first_use_locs.items():
             if not needs_init and vname.lower() not in param_names and vname.lower() not in self._do_vars:
@@ -4565,7 +4568,7 @@ class CppGenerator:
                 return f"{c_func}({{{', '.join(arg_strs)}}})"
             # User-defined function: pass args via void* ABI convention
             if name.upper() in getattr(self, '_known_subroutines', set()):
-                c_func = name.lower() + "_"
+                c_func = self._mangle_name(name)
                 call_args = []
                 for i, a in enumerate(arg_strs):
                     orig_arg = args[i] if i < len(args) else {}

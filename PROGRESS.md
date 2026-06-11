@@ -219,7 +219,7 @@
 
 #### OPEN ACTION
 
-- [x] PASS      `test/open_action.f`
+- [ ] `test/open_action.f` (⊘ DIFF)
 - [ ] `test/open_position_action.f`
 
 #### OPEN BLANK
@@ -1949,6 +1949,7 @@
 
 - ⊘ `test/namelist.f`
 - ⊘ `test/namelist_f90.f90`
+- ⊘ `test/open_action.f`
 - ⊘ `test/read_fmt_real.f`
 - ⊘ `test/read_fmt_slash.f`
 - ⊘ `test/read_fmt_string.f`

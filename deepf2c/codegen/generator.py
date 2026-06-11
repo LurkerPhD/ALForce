@@ -516,6 +516,15 @@ class CppGenerator:
                             self._known_subroutines.add(ename.upper())
                             ep = entry.get("params", [])
                             self._subroutine_params[ename.lower()] = ep
+                    # Also register entry points embedded as Subroutine nodes in Function body
+                    if utype == "Function":
+                        for stmt in unit.get("body", []):
+                            if isinstance(stmt, dict) and stmt.get("__type__") == "Subroutine":
+                                ename = stmt.get("name", "")
+                                if ename:
+                                    self._known_subroutines.add(ename.upper())
+                                    ep = stmt.get("params", [])
+                                    self._subroutine_params[ename.lower()] = ep
                     alt_returns = unit.get("alternate_returns", 0)
                     # Use actual call arg count if larger than declared params
                     actual_param_count = len(params)
@@ -681,6 +690,33 @@ class CppGenerator:
                         eparam_strs.append(f"void* _p_extra_{e_p_idx}")
                     e_fwd_params = ", ".join(eparam_strs)
                     self._emit(f"void {self._mangle_name(ename)}({e_fwd_params});")
+            # Forward declarations for entry Subroutine nodes inside Function body
+            for unit in units:
+                if unit.get("__type__") == "Function":
+                    # Determine return type for function entries
+                    _f_ret_type = unit.get("return_type", "REAL")
+                    _f_c_ret = self._c_type(_f_ret_type)
+                    if _f_ret_type.upper().startswith("CHARACTER"):
+                        import re as _re
+                        _m = _re.match(r'CHARACTER\*(\d+)', _f_ret_type.upper())
+                        if _m:
+                            _f_c_ret = f"f2c::fstring<{_m.group(1)}>"
+                        else:
+                            _f_c_ret = "char"
+                    for stmt in unit.get("body", []):
+                        if isinstance(stmt, dict) and stmt.get("__type__") == "Subroutine":
+                            ename = stmt.get("name", "")
+                            if not ename:
+                                continue
+                            eparams = stmt.get("params", [])
+                            has_params = bool(eparams and any(p.get("type") != "alt_return" for p in eparams))
+                            eabi_name = ename.lower() + "_"
+                            if not has_params:
+                                self._emit(f"{_f_c_ret} {eabi_name}();")
+                                continue
+                            eparam_strs = [f"void* _p_{p.get('name', 'x')}" for p in eparams]
+                            e_fwd_params = ", ".join(eparam_strs)
+                            self._emit(f"{_f_c_ret} {eabi_name}({e_fwd_params});")
 
             if any(unit.get("__type__") in ("Subroutine", "Function") for unit in units):
                 self._emit()
@@ -866,7 +902,28 @@ class CppGenerator:
                 for entry in unit.get("entries", []):
                     self._emit_subroutine_entry(entry, unit)
         elif unit_type == "Function":
-            self._emit_function(unit, contained_subs=unit.get("contains", []))
+            # Check for body entry Subroutine nodes and emit file-scope statics for shared SAVE'd variables
+            _func_body = unit.get("body", [])
+            _has_body_entries = any(isinstance(s, dict) and s.get("__type__") == "Subroutine" for s in _func_body)
+            _fse_save_names = set()
+            _fse_save_types = {}
+            if _has_body_entries:
+                for _s in _func_body:
+                    if isinstance(_s, dict) and _s.get("__type__") == "Declaration" and _s.get("var_type") == "SAVE":
+                        for _vi in _s.get("variables", []):
+                            if isinstance(_vi, dict):
+                                _vn = _vi.get("name", "").lower()
+                                if _vn:
+                                    _fse_save_names.add(_vn)
+                                    _first = _vn[0] if _vn else 'x'
+                                    _fse_save_types[_vn] = self._c_type("INTEGER") if _first in 'ijklmn' else self._c_type("REAL")
+                if _fse_save_names:
+                    self._emit(f"// Shared SAVE'd variables for {name} entries")
+                    for _vn in sorted(_fse_save_names):
+                        self._emit(f"static {_fse_save_types[_vn]} _f2c_save_{name.lower()}_{_vn} = {{0}};")
+                    self._emit()
+            self._emit_function(unit, contained_subs=unit.get("contains", []),
+                                _body_entry_save_names=_fse_save_names, _body_entry_save_types=_fse_save_types)
             # Emit entry ABI wrappers after function body
             if unit.get("entries"):
                 self._emit()
@@ -2792,7 +2849,8 @@ class CppGenerator:
         self._emit()
         self.current_function = ""
 
-    def _emit_function(self, func: dict, parent_host_vars: list = None, contained_subs: list = None):
+    def _emit_function(self, func: dict, parent_host_vars: list = None, contained_subs: list = None,
+                       _body_entry_save_names: set = None, _body_entry_save_types: dict = None):
         """Emit ABI-compatible C++ for a Fortran FUNCTION.
         
         Two conventions:
@@ -2949,6 +3007,17 @@ class CppGenerator:
         self._emit(result_decl)
 
         body = func.get("body", [])
+
+        # Detect entry Subroutine nodes in body (Fortran ENTRY)
+        body_entries = []
+        for i, stmt in enumerate(body):
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Subroutine":
+                body_entries.append((i, stmt))
+
+        # Use passed file-scope save vars (emitted by _emit_unit before this function)
+        _entry_save_names = _body_entry_save_names if _body_entry_save_names is not None else set()
+        _entry_save_types = _body_entry_save_types if _body_entry_save_types is not None else {}
+
         # Collect COMMON variable names to skip local declarations
         common_names = set()
         for stmt in body:
@@ -2960,7 +3029,15 @@ class CppGenerator:
         # Explicit declarations
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
-                self._emit_declaration(stmt, skip_names=param_names | common_names)
+                skip_decl = param_names | common_names
+                if body_entries:
+                    skip_decl = skip_decl | _entry_save_names
+                self._emit_declaration(stmt, skip_names=skip_decl)
+
+        # Emit reference aliases for file-scope shared SAVE'd variables (used by entries)
+        if _entry_save_names:
+            for vn in sorted(_entry_save_names):
+                self._emit(f"auto& {vn} = _f2c_save_{name.lower()}_{vn};")
 
         # Emit COMMON variable local references into the extern C buffer
         self._emit_common_refs(common_names, body)
@@ -2998,17 +3075,23 @@ class CppGenerator:
                 self._emit_contained_subprogram_as_lambda(cs, parent_vars=parent_local_vars)
             self._emit("")
 
-        # Collect implicit (undeclared) variable names from body
+        # Determine the body segment for the main function (before first entry, if any)
+        if body_entries:
+            main_body = body[:body_entries[0][0]]
+        else:
+            main_body = body
+
+        # Collect implicit (undeclared) variable names from main body
         implicit = set()
-        for stmt in body:
+        for stmt in main_body:
             if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
                 self._collect_stmt_names(stmt, implicit, param_names)
-        first_use_locs = self._collect_first_uses(body, param_names)
+        first_use_locs = self._collect_first_uses(main_body, param_names)
 
         # Emit body with inline implicit declarations
         stmt_index = 0
-        for stmt in body:
-            if isinstance(stmt, dict) and stmt.get("__type__") in ("Declaration", "Format"):
+        for stmt in main_body:
+            if isinstance(stmt, dict) and stmt.get("__type__") in ("Declaration", "Format", "Subroutine"):
                 continue
             # DATA: skip simple ones, emit complex ones (ImpliedDo, ArrayRef)
             if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
@@ -3042,6 +3125,101 @@ class CppGenerator:
         self._emit("}")
         self._emit()
 
+        # Emit entry wrapper functions for body-contained ENTRY points
+        if body_entries:
+            self._emit_function_body_entries(func, body_entries, body, _entry_save_names, _entry_save_types)
+
+        self.current_function = ""
+
+    def _emit_function_body_entries(self, func, body_entries, full_body, entry_save_names, entry_save_types):
+        """Emit wrapper functions for ENTRY Subroutine nodes inside a Function body.
+
+        Each entry shares SAVE'd variables with the parent function via file-scope statics.
+        """
+        name = func.get("name", "unknown")
+        ret_type = func.get("return_type", "REAL")
+        c_ret = self._c_type(ret_type)
+        is_char_return = ret_type.upper().startswith("CHARACTER")
+        if is_char_return:
+            import re as _re
+            m = _re.match(r'CHARACTER\*(\d+)', ret_type.upper())
+            if m:
+                c_ret = f"f2c::fstring<{m.group(1)}>"
+            else:
+                c_ret = "char"
+
+        for idx, (pos, entry_stmt) in enumerate(body_entries):
+            ename = entry_stmt.get("name", "")
+            if not ename:
+                continue
+            eparams = entry_stmt.get("params", [])
+            # Determine body segment: from after this entry to next entry (or end)
+            next_pos = body_entries[idx + 1][0] if idx + 1 < len(body_entries) else len(full_body)
+            entry_body = full_body[pos + 1:next_pos]
+
+            sym_name = ename.lower() + "_"
+
+            # Build void* param list
+            param_strs = [f"void* _p_{p.get('name', 'x')}" for p in eparams]
+            param_str = ", ".join(param_strs) if param_strs else ""
+
+            # Emit entry function
+            self._char_vars = set()
+            self._current_char_params = set()
+            self._tmp_counter = 0
+            self._emitted_vars = set()
+            self._used_labels = set()
+            self._emit(f"// ENTRY: {ename}")
+            self._emit(f"extern \"C\" {c_ret} {sym_name}({param_str}) {{")
+            self.indent_level += 1
+            self.current_function = ename.lower()
+            self._is_function = True
+
+            # Cast entry params from void*
+            for p in eparams:
+                pname = p.get("name", "x")
+                ptype = self._get_implicit_type(func, pname)
+                self._emit(f"{ptype}& {pname.lower()} = *static_cast<{ptype}*>(_p_{pname});")
+
+            # Declare _result_val
+            self._emit(f"{c_ret} _result_val = {{0}};")
+
+            # Add reference aliases for shared SAVE'd variables
+            for vn in sorted(entry_save_names):
+                self._emit(f"auto& {vn} = _f2c_save_{name.lower()}_{vn};")
+
+            # Collect implicit variables from entry body
+            _implicit = set()
+            _param_names_entry = {p.get("name", "").lower() for p in eparams}
+            _skip = _param_names_entry | entry_save_names
+            for _s in entry_body:
+                if isinstance(_s, dict) and _s.get("__type__") not in ("Declaration", "DataStmt", "Subroutine"):
+                    self._collect_stmt_names(_s, _implicit, _skip)
+            _first_use = self._collect_first_uses(entry_body, _skip)
+            _idx = 0
+            for _s in entry_body:
+                if isinstance(_s, dict) and _s.get("__type__") in ("Declaration", "Format", "Subroutine"):
+                    continue
+                # Emit implicit declarations before first use
+                for _vn in sorted(_implicit):
+                    if _vn in _first_use:
+                        _ni, _fidx = _first_use[_vn]
+                        if _fidx == _idx:
+                            if _vn.lower() not in self._emitted_vars:
+                                _ct = self._get_implicit_type(func, _vn)
+                                if _ni:
+                                    self._emit(f"{_ct} {_vn.lower()} = {{0}};")
+                            del _first_use[_vn]
+                self._emit_statement(_s)
+                _idx += 1
+
+            if is_char_return:
+                self._emit(f"_ret = _result_val;")
+            else:
+                self._emit(f"return _result_val;")
+            self.indent_level -= 1
+            self._emit("}")
+            self._emit("")
         self.current_function = ""
 
     # ── Statement emitters ────────────────────────────────────
@@ -5588,6 +5766,28 @@ class CppGenerator:
                     epstr = ", ".join(eparam_strs) if eparam_strs else ""
                     eabi_name = ename.lower() + "_"
                     lines.append(f"void {eabi_name}({epstr});")
+            # Add entry point declarations for Subroutine nodes inside Function body
+            for u in units:
+                if u.get("__type__") == "Function":
+                    _f_rt = u.get("return_type", "REAL")
+                    _f_crt = self._c_type(_f_rt)
+                    if _f_rt.upper().startswith("CHARACTER"):
+                        import re as _re
+                        _m = _re.match(r'CHARACTER\*(\d+)', _f_rt.upper())
+                        if _m:
+                            _f_crt = f"f2c::fstring<{_m.group(1)}>"
+                        else:
+                            _f_crt = "char"
+                    for stmt in u.get("body", []):
+                        if isinstance(stmt, dict) and stmt.get("__type__") == "Subroutine":
+                            ename = stmt.get("name", "")
+                            if not ename:
+                                continue
+                            eparams = stmt.get("params", [])
+                            eparam_strs = ["void* _p_" + p.get("name", "x") for p in eparams]
+                            epstr = ", ".join(eparam_strs) if eparam_strs else ""
+                            eabi_name = ename.lower() + "_"
+                            lines.append(f"{_f_crt} {eabi_name}({epstr});")
             lines.append("}")
             lines.append("")
 

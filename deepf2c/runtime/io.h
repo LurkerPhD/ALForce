@@ -435,6 +435,7 @@ struct read_builder {
                 if (!fgets(_record_buf, sizeof(_record_buf), fp)) {
                     // EOF or error: set end_of_file for was_eof() check
                     end_of_file = feof(fp) != 0;
+                    if (end_of_file && iostat_ptr) *iostat_ptr = -1;
                     return *this;
                 }
                 // Clear EOF: a successful record read should not falsely

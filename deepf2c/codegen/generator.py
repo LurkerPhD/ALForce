@@ -2049,6 +2049,20 @@ class CppGenerator:
             items_part = f", {items_str}" if items_str else ""
             _has_err = bool(err_label or end_label)
             if internal_file:
+                # Disambiguate internal vs file read: if the unit variable
+                # is not a CHARACTER variable, it's a file read (not internal).
+                _is_char_unit = False
+                if isinstance(internal_file, dict):
+                    _iname = internal_file.get("name", "").lower()
+                    if _iname in self._char_vars:
+                        _is_char_unit = True
+                elif isinstance(internal_file, str):
+                    if internal_file.lower() in self._char_vars:
+                        _is_char_unit = True
+                if not _is_char_unit and isinstance(internal_file, (dict, str)):
+                    # INTEGER unit variable → treat as file read, not internal
+                    internal_file = None
+            if internal_file:
                 # Internal file READ: read_str(buf, fmt), items;
                 tgt_str = self._internal_target_expr(internal_file) if isinstance(internal_file, dict) else str(internal_file)
                 if _has_err:

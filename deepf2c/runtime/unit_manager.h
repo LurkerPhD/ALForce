@@ -99,9 +99,9 @@ public:
         } else if (action_lower == "READWRITE") {
             mode = "r+";
         } else if (strcasecmp(status, "OLD") == 0) mode = "r+";
-        else if (strcasecmp(status, "NEW") == 0) mode = "w";
+        else if (strcasecmp(status, "NEW") == 0) mode = "w+";
         else if (strcasecmp(status, "SCRATCH") == 0) mode = "w+";
-        else if (strcasecmp(status, "REPLACE") == 0) mode = "w";
+        else if (strcasecmp(status, "REPLACE") == 0) mode = "w+";
         else if (strcasecmp(status, "UNKNOWN") == 0) {
             // UNKNOWN: try r+ (no truncate, existing file) first,
             // fall back to w+ (create new, readable)

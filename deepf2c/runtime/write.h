@@ -13,6 +13,7 @@
 #include <type_traits>
 #include <functional>
 #include <algorithm>
+#include <unistd.h>
 
 namespace f2c {
 
@@ -428,6 +429,10 @@ inline std::string first_printf_spec(const char* fmt) {
 template<typename U> struct is_common_arr : std::false_type {};
 template<typename U, int N> struct is_common_arr<f2c::common_arr<U, N>> : std::true_type {};
 
+// ── Trait: detect fstring<N> types ──────────────────────────
+template<typename T> struct is_fstring : std::false_type {};
+template<size_t N> struct is_fstring<fstring<N>> : std::true_type {};
+
 template<typename T>
 inline void write_default_fp(FILE* fp, T val) {
     if constexpr (std::is_same_v<T, f2c_integer>) {
@@ -501,11 +506,21 @@ inline void write_default_fp(FILE* fp, T val) {
     for (int _i = 0; _i < val.capacity(); _i++) {
         write_default_fp(fp, val.data()[_i]);
     }
-} else {
-    // For fstring<N> and other types with .data() / .capacity():
-    // Output raw bytes via fwrite (handles null bytes, matching Fortran)
+} else if constexpr (is_fstring<T>::value) {
+    // fstring<N>: output trimmed (trailing spaces removed)
     fprintf(fp, " ");
-    fwrite(val.data(), 1, val.capacity(), fp);
+    size_t _len = val.capacity();
+    while (_len > 0 && (val.data()[_len-1] == ' ' || val.data()[_len-1] == '\0')) _len--;
+    if (_len > 0) fwrite(val.data(), 1, _len, fp);
+} else if constexpr (std::is_same_v<T, std::string> || std::is_same_v<T, const std::string>) {
+    // std::string: use size(), not capacity()
+    fprintf(fp, " %s", val.c_str());
+} else {
+    // For other types with .data() / .capacity():
+    fprintf(fp, " ");
+    // Use size() for std::string, capacity() otherwise
+    size_t _sz = val.size();
+    if (_sz > 0) fwrite(val.data(), 1, _sz, fp);
 }
 }
 
@@ -559,16 +574,16 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
         for (int _i = 0; _i < val.capacity(); _i++) {
             write_default_nospace_fp(fp, val.data()[_i]);
         }
+    } else if constexpr (is_fstring<T>::value) {
+        // fstring<N>: output trimmed (trailing spaces removed)
+        size_t _len = val.capacity();
+        while (_len > 0 && (val.data()[_len-1] == ' ' || val.data()[_len-1] == '\0')) _len--;
+        if (_len > 0) fwrite(val.data(), 1, _len, fp);
     } else {
-        // fstring<N> — no leading space, use fwrite for null byte safety
+        // fallback
         fwrite(val.data(), 1, val.capacity(), fp);
     }
 }
-
-// ── Trait: detect fstring<N> types ──────────────────────────
-
-template<typename T> struct is_fstring : std::false_type {};
-template<size_t N> struct is_fstring<fstring<N>> : std::true_type {};
 
 // ═══════════════════════════════════════════════════════════════
 // Unified WRITE builder — handles all Fortran WRITE variants
@@ -835,7 +850,7 @@ struct write_builder {
             } else {
                 // No delim: write trimmed content
                 size_t len = val.capacity();
-                while (len > 0 && val.data()[len-1] == ' ') len--;
+                while (len > 0 && (val.data()[len-1] == ' ' || val.data()[len-1] == '\0')) len--;
                 if (len > 0) fwrite(val.data(), 1, len, fp);
             }
             prev_char = true;
@@ -967,6 +982,12 @@ struct write_builder {
         }
         // Check if write errors occurred
         if (ferror(fp) && iostat_ptr) *iostat_ptr = 5007;
+        // Truncate file to current position after write (Fortran semantics:
+        // sequential write to existing file truncates remaining old content)
+        if (fp != stdout && fp != stderr && unit_num > 0) {
+            long _pos = ftell(fp);
+            if (_pos > 0) ftruncate(fileno(fp), _pos);
+        }
     }
 };
 

@@ -23,6 +23,7 @@
 #pragma once
 #include "unit_manager.h"
 #include <cstring>
+#include <cstdlib>
 #include <string>
 
 namespace f2c {
@@ -75,7 +76,10 @@ inline std::string fortran_format_to_scanf(const char* fmt) {
                 }
                 break;
             case 'A': case 'a':
-                { p++; for (int r = 0; r < repeat; r++) result += "%s"; }
+                { int w = 0; p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                  if (w == 0) w = 1;
+                  for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "c";
+                }
                 break;
             case 'L': case 'l':
                 { p++; for (int r = 0; r < repeat; r++) result += int_fmt; }
@@ -263,6 +267,7 @@ struct read_builder {
     // ── Record-based read state ──
     char _record_buf[1024];
     int _record_offset = 0;
+    int _x_skip = 0;                 // cumulative X-skip (pre-computed from format)
 
     // ── Formatted constructor ──
     read_builder(FILE* f, const char* fm) : fp(f), fmt(fm) { _record_buf[0] = '\0'; }
@@ -277,7 +282,7 @@ struct read_builder {
           is_unformatted(other.is_unformatted), end_label(other.end_label),
           err_label(other.err_label), iostat_ptr(other.iostat_ptr), read_error(other.read_error),
           item_index(other.item_index), n_specs(other.n_specs), specs_parsed(other.specs_parsed),
-          _record_offset(other._record_offset) {
+          _record_offset(other._record_offset), _x_skip(other._x_skip) {
         std::memcpy(_record_buf, other._record_buf, sizeof(_record_buf));
         for (int i = 0; i < other.n_specs; i++) r_specs[i] = std::move(other.r_specs[i]);
         other.fp = nullptr;
@@ -293,6 +298,7 @@ struct read_builder {
             item_index = other.item_index; n_specs = other.n_specs;
             specs_parsed = other.specs_parsed;
             _record_offset = other._record_offset;
+            _x_skip = other._x_skip;
             std::memcpy(_record_buf, other._record_buf, sizeof(_record_buf));
             for (int i = 0; i < other.n_specs; i++) r_specs[i] = std::move(other.r_specs[i]);
             other.fp = nullptr; other.owns_fp = false;
@@ -355,20 +361,20 @@ struct read_builder {
             // (one fgets line = one Fortran formatted record)
             if (!specs_parsed) {
                 specs_parsed = true;
-                // Compute total X-skip count from the format string
-                _record_offset = 0;
+                // Pre-compute cumulative X-skip count from format string
+                _x_skip = 0;
                 {
                     const char* fp = fmt;
                     while (*fp) {
                         if (*fp == '(' || *fp == ')' || *fp == ',' || *fp == ' ') { fp++; continue; }
-                        if (*fp == '/') { fp++; _record_offset = 9999; break; } // would need new record
+                        if (*fp == '/') { fp++; _x_skip = 9999; break; } // would need new record
                         int repeat = 0;
                         while (*fp >= '0' && *fp <= '9') { repeat = repeat * 10 + (*fp - '0'); fp++; }
                         if (repeat == 0) repeat = 1;
                         if (!*fp) break;
                         char c = *fp;
                         if (c == 'x' || c == 'X') {
-                            _record_offset += repeat;
+                            _x_skip += repeat;
                             fp++;
                         } else if (c == 'p' || c == 'P') {
                             fp++; // scale factor, ignore for now
@@ -393,11 +399,15 @@ struct read_builder {
                 // Build scanf format specs for data items
                 _parse_format_specs();
             }
-            // Load one record (line) from file on first call
+            // Load a record (line) on first call. Fortran reads ONE record
+            // per READ statement; remaining items read from the same record
+            // with padding (PAD='YES' default).
             if (item_index == 0) {
                 _record_buf[0] = '\0';
+                _record_offset = 0;
                 if (!fgets(_record_buf, sizeof(_record_buf), fp)) {
-                    read_error = true;
+                    // EOF or error — leave read_error false so destructor
+                    // sets iostat based on feof/ferror
                     return *this;
                 }
                 // Clear EOF: a successful record read should not falsely
@@ -406,33 +416,89 @@ struct read_builder {
                 size_t len = strlen(_record_buf);
                 if (len > 0 && _record_buf[len-1] == '\n')
                     _record_buf[len-1] = '\0';
+                // Apply pre-computed X-skip offset
+                _record_offset = _x_skip;
             }
             // Read the next value
             if (item_index < n_specs) {
                 if constexpr (is_fstring<T>::value) {
-                    // A format: copy N chars from current buffer offset
+                    // A format: Fortran reads UP TO w chars from the record
+                    // into the field. The field may be shorter than w if the
+                    // record has fewer characters available.
+                    //   field_len > len(variable): take rightmost len chars
+                    //   field_len <= len(variable): left-justify, pad with spaces
                     int w = _spec_widths[item_index];
-                    if (w <= 0) w = (int)val.capacity();
+                    int cap = (int)val.capacity();
+                    if (w <= 0) w = cap;
                     int avail = std::max(0, (int)strlen(_record_buf) - _record_offset);
-                    int nch = std::min(w, avail);
-                    std::memset(val.data(), ' ', val.capacity());
-                    int copy = std::min(nch, (int)val.capacity());
-                    if (copy > 0)
-                        std::memcpy(val.data(), _record_buf + _record_offset, copy);
+                    int field_len = std::min(w, avail);
+                    std::memset(val.data(), ' ', cap);
+                    if (field_len <= cap) {
+                        // Left-justify: copy field to start of variable
+                        if (field_len > 0)
+                            std::memcpy(val.data(), _record_buf + _record_offset, field_len);
+                    } else {
+                        // field_len > cap: take rightmost cap chars
+                        int skip = field_len - cap;
+                        if (cap > 0)
+                            std::memcpy(val.data(), _record_buf + _record_offset + skip, cap);
+                    }
                     _record_offset += w;
                 } else {
-                    // Use sscanf from _record_buf + _record_offset
-                    int consumed = 0;
-                    char full_fmt[128];
-                    snprintf(full_fmt, sizeof(full_fmt), "%s%%n",
-                             r_specs[item_index].c_str());
-                    int n = sscanf(_record_buf + _record_offset, full_fmt, &val, &consumed);
-                    if (n >= 1) {
-                        if (consumed > 0) _record_offset += consumed;
-                        else _record_offset += (_spec_widths[item_index] > 0) ? _spec_widths[item_index] : 12;
-                        // D/E/F/G integer input scaling
-                        if (r_decimals[item_index] > 0) {
-                            if constexpr (std::is_floating_point_v<T>) {
+                    // Fortran: numeric formats (I, F, E, D, G) read exactly
+                    // w characters. If fewer are available, pad right with spaces.
+                    int w = _spec_widths[item_index];
+                    if (w <= 0) w = 12;
+                    int avail = std::max(0, (int)strlen(_record_buf) - _record_offset);
+                    int copy = std::min(w, avail);
+                    char field[128];
+                    if (w > 0 && w < (int)sizeof(field)) {
+                        std::memcpy(field, _record_buf + _record_offset, copy);
+                        // Pad remainder with spaces
+                        std::memset(field + copy, ' ', w - copy);
+                        field[w] = '\0';
+                    } else {
+                        field[0] = '\0';
+                    }
+                    int n = 0;
+                    if constexpr (std::is_integral_v<T>) {
+                        char* end = nullptr;
+                        long v = std::strtol(field, &end, 10);
+                        // Fortran: entire field must be consumed or trailing spaces
+                        bool complete = true;
+                        if (end == field) {
+                            complete = false; // no digits consumed
+                        } else {
+                            // Check remaining chars are all spaces
+                            for (const char* p = end; *p; p++) {
+                                if (*p != ' ') { complete = false; break; }
+                            }
+                        }
+                        if (complete) {
+                            val = static_cast<T>(v);
+                            n = 1;
+                            _record_offset += w;
+                        } else {
+                            _record_offset += w;
+                            if (item_index == 0) read_error = true;
+                        }
+                    } else if constexpr (std::is_floating_point_v<T>) {
+                        char* end = nullptr;
+                        double v = std::strtod(field, &end);
+                        bool complete = true;
+                        if (end == field) {
+                            complete = false;
+                        } else {
+                            for (const char* p = end; *p; p++) {
+                                if (*p != ' ') { complete = false; break; }
+                            }
+                        }
+                        if (complete) {
+                            val = static_cast<T>(v);
+                            n = 1;
+                            _record_offset += w;
+                            // D/E/F/G integer input scaling
+                            if (r_decimals[item_index] > 0) {
                                 double dval = static_cast<double>(val);
                                 if (dval == std::trunc(dval) && dval != 0.0) {
                                     double scale = 1.0;
@@ -441,15 +507,18 @@ struct read_builder {
                                     val = static_cast<T>(dval / scale);
                                 }
                             }
+                        } else {
+                            _record_offset += w;
+                            if (item_index == 0) read_error = true;
                         }
-                    } else {
-                        // Spec failed: set error (for err= labels) and zero the value
-                        // (gfortran zeroes remaining variables on record exhaustion)
-                        if (item_index == 0) read_error = true;
+                    }
+                    if (n < 1 && item_index > 0) {
+                        // Zero on subsequent specs (Fortran record exhaustion)
                         if constexpr (std::is_integral_v<T>)
                             val = 0;
                         else if constexpr (std::is_floating_point_v<T>)
                             val = 0;
+                        _record_offset += w;
                     }
                 }
                 ++item_index;
@@ -494,19 +563,19 @@ struct read_builder {
 
     ~read_builder() {
         if (fp) {
+            // Capture EOF state BEFORE any fgetc/clearerr calls in the
+            // destructor (those destroy the EOF flag).
+            bool was_eof = feof(fp) != 0;
             if (fmt) {
                 // For empty-format READ (just advance record), consume until newline
                 std::string sf = fortran_format_to_scanf(fmt);
                 if (sf.empty()) {
                     int c;
                     do { c = fgetc(fp); } while (c != '\n' && c != EOF);
-                    // Clear EOF: an empty-format read that fully consumed the
-                    // record should not falsely trigger feof on the next check
                     clearerr(fp);
                 } else {
                     int c = fgetc(fp);
                     if (c == EOF) {
-                        // Record fully consumed — clear EOF to avoid false feof
                         clearerr(fp);
                     } else if (c != '\n') {
                         ungetc(c, fp);
@@ -514,9 +583,17 @@ struct read_builder {
                 }
             }
             if (iostat_ptr) {
-                if (feof(fp)) *iostat_ptr = -1;
-                else if (ferror(fp)) *iostat_ptr = 5007;
-                else *iostat_ptr = 0;
+                if (read_error) {
+                    // Format mismatch or field parse failure: iostat > 0
+                    *iostat_ptr = 5005;
+                } else if (was_eof) {
+                    // End-of-file: iostat < 0
+                    *iostat_ptr = -1;
+                } else if (ferror(fp)) {
+                    *iostat_ptr = 5007;
+                } else {
+                    *iostat_ptr = 0;
+                }
             }
             if (owns_fp) fclose(fp);
         } else {

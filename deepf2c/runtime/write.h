@@ -447,12 +447,10 @@ inline void write_default_fp(FILE* fp, T val) {
         fprintf(fp, "%s", s.c_str());
 #endif
     }
-#ifndef F2C_REAL_IS_DOUBLE
     else if constexpr (std::is_same_v<T, f2c_double>) {
         std::string s = fortran_list_real<17>((double)val);
         fprintf(fp, "%s", s.c_str());
     }
-#endif
     else if constexpr (std::is_same_v<T, f2c_logical>) {
         fprintf(fp, " %c", val.val ? 'T' : 'F');    // Fortran: T/F
     } else if constexpr (std::is_same_v<T, const char*> || std::is_same_v<T, char*>) {
@@ -775,7 +773,7 @@ struct write_builder {
             else if constexpr (std::is_same_v<std::decay_t<T>, f2c_real>)
                 fprintf(fp, fmt_spec.c_str(), (double)val);
             else if constexpr (std::is_same_v<std::decay_t<T>, f2c_double>)
-                fprintf(fp, fmt_spec.c_str(), val);
+                fprintf(fp, fmt_spec.c_str(), (double)val);
             else if constexpr (std::is_same_v<std::decay_t<T>, char>) {
                 // Single char: format with %c, not %s (ptr)
                 // Check for %s, %1s, %8s etc — any %[width]s format
@@ -823,7 +821,7 @@ struct write_builder {
             else if constexpr (std::is_same_v<std::decay_t<T>, f2c_real>)
                 fprintf(fp, specs[0].c_str(), (double)val);
             else if constexpr (std::is_same_v<std::decay_t<T>, f2c_double>)
-                fprintf(fp, specs[0].c_str(), val);
+                fprintf(fp, specs[0].c_str(), (double)val);
             else if constexpr (is_fstring<std::decay_t<T>>::value) {
                 fwrite(val.data(), 1, val.capacity(), fp);
             }

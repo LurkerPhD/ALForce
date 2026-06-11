@@ -49,7 +49,11 @@ using f2c_real    = float;       // REAL (default kind)
 #endif
 
 using f2c_r4      = float;       // REAL*4 (always 4 bytes)
-using f2c_double  = double;      // REAL*8, DOUBLE PRECISION
+#ifdef F2C_REAL_IS_DOUBLE
+using f2c_double  = long double; // REAL*8, DOUBLE PRECISION → 16 bytes (matches gfortran -fdefault-real-8)
+#else
+using f2c_double  = double;      // REAL*8, DOUBLE PRECISION (8 bytes)
+#endif
 
 // LOGICAL: distinct type for template dispatch (Fortran .TRUE. = -1, .FALSE. = 0)
 struct f2c_logical {

@@ -80,12 +80,9 @@ inline f2c_double  abs_dcomplex(const f2c_dcomplex& z) {
 }
 
 // Generic abs overloads (called by generated code via "f2c::abs")
-// With -r8, f2c_real and f2c_double are both double → guard against duplicate overload.
 inline f2c_integer abs(f2c_integer a)    { return abs_int(a); }
 inline f2c_real    abs(f2c_real a)       { return abs_real(a); }
-#ifndef F2C_REAL_IS_DOUBLE
 inline f2c_double  abs(f2c_double a)     { return abs_double(a); }
-#endif
 inline f2c_real    abs(const f2c_complex& z)  { return abs_complex(z); }
 inline f2c_double  abs(const f2c_dcomplex& z) { return abs_dcomplex(z); }
 

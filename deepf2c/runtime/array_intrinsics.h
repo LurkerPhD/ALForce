@@ -141,6 +141,17 @@ T dot_product(const arr1d<T>& a, const arr1d<T>& b) {
     return s;
 }
 
+// Raw C array overload for convenience (e.g. local fixed-size arrays)
+template<typename T, std::size_t N1, std::size_t N2>
+inline T dot_product(const T (&a)[N1], const T (&b)[N2]) {
+    T s = T(0);
+    std::size_t n = N1 < N2 ? N1 : N2;
+    for (std::size_t i = 0; i < n; i++) {
+        s += a[i] * b[i];
+    }
+    return s;
+}
+
 // ── MATMUL ──────────────────────────────────────────────────────
 // C(m,n) = A(m,k) * B(k,n) — all column-major.
 

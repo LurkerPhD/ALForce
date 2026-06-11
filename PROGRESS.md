@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 95 |
+| ❌ C++编译失败 (build) | 94 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 165 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 242 |
+| ✅ 已完成 (PASS) | 243 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -33,7 +33,6 @@
 [x] dimensions (C++编译失败)
 [x] dmaxANDdmint (C++编译失败)
 [x] do_label (C++编译失败)
-[ ] dot_product (C++编译失败)
 [ ] dynamic_parameters_4 (C++编译失败)
 [ ] elemental_function (C++编译失败)
 [ ] entry_and_stmt (C++编译失败)
@@ -542,6 +541,7 @@
 [x] do_infinite
 [x] do_ix_num
 [x] do_variable_passed
+[x] dot_product (C++编译失败)
 [x] dostep
 [x] double_literal
 [x] dp_example

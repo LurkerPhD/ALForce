@@ -648,6 +648,8 @@ class FortranParser:
             return self.parse_data()
         elif value == "EQUIVALENCE":
             return self.parse_equivalence()
+        elif value == "POINTER":
+            return self.parse_pointer()
         elif value == "IF":
             return self.parse_if()
         elif value == "DO":
@@ -1109,6 +1111,66 @@ class FortranParser:
         self.advance()
         self.skip_to_eol()
         return ASTNode(NodeType.DECLARATION)
+
+    def parse_pointer(self) -> dict:
+        """Parse POINTER statement: POINTER (ptr, pointee(dims)) [, (ptr, pointee(dims)) ...]."""
+        self.advance()  # consume POINTER keyword
+        pairs = []
+        while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
+            if self.match(TokenKind.DELIMITER, ","):
+                self.advance()
+                continue
+            # Parse (ptr_var, pointee_var(dim1, dim2, ...))
+            if not self.match(TokenKind.DELIMITER, "("):
+                break
+            self.advance()  # consume (
+            ptr_name = self.advance().value  # pointer variable name
+            self.expect(TokenKind.DELIMITER, ",")  # consumes ,
+            pointee_name = self.advance().value
+            dims = []
+            if self.match(TokenKind.DELIMITER, "("):
+                self.advance()  # consume (
+                # Parse dimension list
+                while not self.match(TokenKind.DELIMITER, ")"):
+                    if self.match(TokenKind.DELIMITER, ","):
+                        self.advance()
+                        continue
+                    if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
+                        self.advance()
+                        dims.append(["*"])
+                    elif self.peek().kind == TokenKind.IDENTIFIER:
+                        lower = self.advance().value
+                        if self.match(TokenKind.DELIMITER, ":"):
+                            self.advance()
+                            if self.match(TokenKind.DELIMITER, ",") or self.match(TokenKind.DELIMITER, ")"):
+                                dims.append([lower, ":"])
+                            else:
+                                upper = self.advance().value
+                                dims.append([lower, upper])
+                        else:
+                            dims.append([lower])
+                    elif self.peek().kind == TokenKind.INTEGER_LIT:
+                        lower = int(self.advance().value)
+                        if self.match(TokenKind.DELIMITER, ":"):
+                            self.advance()
+                            upper = self.advance().value if self.peek().kind == TokenKind.INTEGER_LIT else None
+                            dims.append([lower, upper])
+                        else:
+                            dims.append([lower])
+                    elif self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":":
+                        self.advance()
+                        dims.append([":"])
+                    else:
+                        break
+                self.expect(TokenKind.DELIMITER, ")")  # consumes inner )
+            self.expect(TokenKind.DELIMITER, ")")  # consumes outer )
+            pairs.append({
+                "pointer": ptr_name,
+                "pointee": pointee_name,
+                "dims": dims,
+            })
+        self.skip_to_eol()
+        return {"__type__": "PointerStmt", "pairs": pairs}
 
     def parse_entry(self) -> ASTNode:
         """Parse ENTRY statement with optional parameters and alternate returns."""

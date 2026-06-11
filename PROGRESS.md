@@ -9,18 +9,17 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 110 |
+| ❌ C++编译失败 (build) | 109 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 228 |
+| ✅ 已完成 (PASS) | 229 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
 
 > C++编译失败或build问题
 
-[ ] cray_pointer2 (C++编译失败)
 [ ] cray_pointer4 (C++编译失败)
 [ ] cray_pointer5 (C++编译失败)
 [ ] cray_pointer6 (C++编译失败)
@@ -517,6 +516,7 @@
 [x] contains_func_in_sub2
 [x] contains_sub_in_sub2
 [x] cosd
+[x] cray_pointer2
 [x] cycle_exit
 [x] data_01
 [x] data_02

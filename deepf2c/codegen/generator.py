@@ -66,6 +66,8 @@ class CppGenerator:
         self._local_var_types: dict[str, str] = {}  # var_name → cpp_type_str for the current scope
         self._stmt_funcs: dict[str, tuple] = {}  # name → (param_names_list, expr_node)
         self._do_vars: set = set()  # do-loop variables (declared inline in for-init)
+        self._pointee_map: dict[str, str] = {}  # pointee_name → pointer_name (cray pointer)
+        self._pointee_dims: dict[str, list] = {}  # pointee_name → dimension list
 
     def _array_dim_size(self, dim_info, name: str) -> str:
         """Compute the size of a single dimension as a string expression."""
@@ -146,6 +148,32 @@ class CppGenerator:
                 if isinstance(val, str) and not val.lstrip('-').isdigit():
                     return True
         return False
+
+    def _dim_stride_str(self, dim_info, name: str = "") -> str:
+        """Return a string expression for the size of one Fortran dimension.
+        Handles both numeric dimensions and parameter-based symbolic dimensions."""
+        if isinstance(dim_info, list) and len(dim_info) >= 2:
+            lo = dim_info[0]
+            hi = dim_info[1]
+            if hi == ":" or hi is None:
+                return "1"
+            lo_s = str(lo).lower()
+            hi_s = str(hi).lower()
+            try:
+                return str(int(hi) - int(lo) + 1)
+            except (ValueError, TypeError):
+                return f"({hi_s} - {lo_s} + 1)"
+        if isinstance(dim_info, list) and len(dim_info) == 1:
+            val = dim_info[0]
+            if val == "*" or val == ":":
+                return "1"
+            s = str(val).lower()
+            try:
+                int(s)
+                return s
+            except ValueError:
+                return s
+        return "1"
 
     def _array_size_expr(self, dims: list) -> str:
         """Compute total element count expression from dimension info.
@@ -1412,46 +1440,58 @@ class CppGenerator:
         kinds = {}   # varname.lower() -> kind (2 for INTEGER*2, etc.)
 
         for stmt in body:
-            if not isinstance(stmt, dict) or stmt.get("__type__") != "Declaration":
+            if not isinstance(stmt, dict):
                 continue
-            var_type = stmt.get("var_type", "")
-            char_len = stmt.get("length", 0)
-            for vi in stmt.get("variables", []):
-                vname = vi.get("name", "").lower()
-                if not vname:
-                    continue
-                dims = vi.get("dimension", [])
-                if vname not in merged:
-                    # For PARAMETER, don't propagate statement-level var_type to variable
-                    vi_type = vi.get("var_type") or ""
-                    if not vi_type and var_type != "PARAMETER":
-                        vi_type = var_type or ""
-                    merged[vname] = {"name": vi.get("name", ""), "dimension": dims,
-                                     "char_len": 0, "initial_value": vi.get("initial_value"),
-                                     "var_type": vi_type}
-                    types[vname] = var_type
-                    kinds[vname] = stmt.get("kind", 0) or vi.get("kind", 0)
-                else:
-                    # Merge dimensions: if new decl has dims but old didn't, add them
-                    if dims and not merged[vname]["dimension"]:
-                        merged[vname]["dimension"] = dims
-                    # Update char_len if new decl has it
-                    if char_len > 0:
-                        merged[vname]["char_len"] = char_len
-                    # Preserve initial_value if not already set
-                    if merged[vname].get("initial_value") is None:
-                        merged[vname]["initial_value"] = vi.get("initial_value")
-                    # Save explicit type (e.g. INTEGER from "integer array_size")
-                    vi_vt = vi.get("var_type") or ""
-                    if vi_vt and vi_vt not in ("", "PARAMETER"):
-                        merged[vname]["var_type"] = vi_vt
-                    # PARAMETER takes priority over other declaration types
-                    if var_type == "PARAMETER":
-                        types[vname] = "PARAMETER"
-                # Track per-variable char_len
-                vi_char_len = vi.get("char_len", 0)
-                if vi_char_len:
-                    merged[vname]["char_len"] = vi_char_len
+            stmt_type = stmt.get("__type__", "")
+            if stmt_type == "Declaration":
+                var_type = stmt.get("var_type", "")
+                char_len = stmt.get("length", 0)
+                for vi in stmt.get("variables", []):
+                    vname = vi.get("name", "").lower()
+                    if not vname:
+                        continue
+                    dims = vi.get("dimension", [])
+                    if vname not in merged:
+                        # For PARAMETER, don't propagate statement-level var_type to variable
+                        vi_type = vi.get("var_type") or ""
+                        if not vi_type and var_type != "PARAMETER":
+                            vi_type = var_type or ""
+                        merged[vname] = {"name": vi.get("name", ""), "dimension": dims,
+                                         "char_len": 0, "initial_value": vi.get("initial_value"),
+                                         "var_type": vi_type}
+                        types[vname] = var_type
+                        kinds[vname] = stmt.get("kind", 0) or vi.get("kind", 0)
+                    else:
+                        # Merge dimensions: if new decl has dims but old didn't, add them
+                        if dims and not merged[vname]["dimension"]:
+                            merged[vname]["dimension"] = dims
+                        # Update char_len if new decl has it
+                        if char_len > 0:
+                            merged[vname]["char_len"] = char_len
+                        # Preserve initial_value if not already set
+                        if merged[vname].get("initial_value") is None:
+                            merged[vname]["initial_value"] = vi.get("initial_value")
+                        # Save explicit type (e.g. INTEGER from "integer array_size")
+                        vi_vt = vi.get("var_type") or ""
+                        if vi_vt and vi_vt not in ("", "PARAMETER"):
+                            merged[vname]["var_type"] = vi_vt
+                        # PARAMETER takes priority over other declaration types
+                        if var_type == "PARAMETER":
+                            types[vname] = "PARAMETER"
+                    # Track per-variable char_len
+                    vi_char_len = vi.get("char_len", 0)
+                    if vi_char_len:
+                        merged[vname]["char_len"] = vi_char_len
+            elif stmt_type == "PointerStmt":
+                # Merge pointee dimensions from pointer statements
+                for pair in stmt.get("pairs", []):
+                    pointee_name = pair.get("pointee", "").lower()
+                    dims = pair.get("dims", [])
+                    if pointee_name in merged:
+                        if dims and not merged[pointee_name]["dimension"]:
+                            merged[pointee_name]["dimension"] = dims
+                    # If not in merged, it's an implicitly-declared variable — will be handled
+                    # by the implicit var collection; still record dims for the pointee
 
         # Return as declaration statements
         # Group by type to emit compact declarations
@@ -1473,6 +1513,18 @@ class CppGenerator:
             seen_types[key]["variables"].append(info)
         return result
 
+    def _scan_pointer_decls(self, body: list):
+        """Scan body for PointerStmt items and build the pointee map."""
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "PointerStmt":
+                for pair in stmt.get("pairs", []):
+                    ptr_name = pair.get("pointer", "").lower()
+                    pointee_name = pair.get("pointee", "").lower()
+                    dims = pair.get("dims", [])
+                    self._pointee_map[pointee_name] = ptr_name
+                    if dims:
+                        self._pointee_dims[pointee_name] = dims
+
     def _emit_program(self, prog: dict):
         """Emit main() function with PROGRAM body."""
         name = prog.get("name", "main")
@@ -1481,6 +1533,11 @@ class CppGenerator:
         self._tmp_counter = 0
         self._emitted_vars = set()
         self._local_var_types = {}
+        self._pointee_map = {}
+        self._pointee_dims = {}
+
+        body = prog.get("body", [])
+        self._scan_pointer_decls(body)
 
         body = prog.get("body", [])
         self._format_labels = {s.get("label", 0): s.get("format_string", "") for s in body
@@ -1499,6 +1556,10 @@ class CppGenerator:
                 for vi in stmt.get("variables", []):
                     if isinstance(vi, dict):
                         declared.add(vi.get("name", "").lower())
+            elif isinstance(stmt, dict) and stmt.get("__type__") == "PointerStmt":
+                for pair in stmt.get("pairs", []):
+                    declared.add(pair.get("pointer", "").lower())
+                    declared.add(pair.get("pointee", "").lower())
             elif isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
                 targets = stmt.get("targets", [])
                 values = stmt.get("values", [])
@@ -1647,6 +1708,9 @@ class CppGenerator:
         self._emitted_vars = set()
         self._local_var_types = {}
         self._do_vars = set()
+        self._pointee_map = {}
+        self._pointee_dims = {}
+        self._scan_pointer_decls(sub.get("body", []))
         params = sub.get("params", [])
         alt_returns = sub.get("alternate_returns", 0)
 
@@ -1806,6 +1870,10 @@ class CppGenerator:
                             vn = vi.get("name", "").lower()
                             if vn:
                                 save_names.add(vn)
+            elif isinstance(stmt, dict) and stmt.get("__type__") == "PointerStmt":
+                for pair in stmt.get("pairs", []):
+                    declared.add(pair.get("pointer", "").lower())
+                    declared.add(pair.get("pointee", "").lower())
             elif isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
                 targets = stmt.get("targets", [])
                 values = stmt.get("values", [])
@@ -2080,6 +2148,10 @@ class CppGenerator:
         self._char_vars = set()
         self._tmp_counter = 0
         self._emitted_vars = set()
+        self._local_var_types = {}
+        self._pointee_map = {}
+        self._pointee_dims = {}
+        self._scan_pointer_decls(func.get("body", []))
         ret_type = func.get("return_type", "REAL")
         c_ret = self._c_type(ret_type)
 
@@ -2325,6 +2397,8 @@ class CppGenerator:
             self._emit_io(stmt)
         elif stmt_type == "Declaration":
             self._emit_declaration(stmt)
+        elif stmt_type == "PointerStmt":
+            self._emit_pointer_stmt(stmt)
         elif stmt_type == "FunctionCall":
             self._emit_function_call(stmt)
         elif stmt_type == "DataStmt":
@@ -2614,6 +2688,13 @@ class CppGenerator:
                 if _has_complex_ref(value) or 'f2c::cmplx_' in val_str or 'f2c::dconjg' in val_str or 'f2c::conjg' in val_str:
                     val_str = f"({val_str}).r"
         self._emit(f"{tgt_str} = {val_str};")
+
+        # If the target is a Cray pointer variable, update associated pointees
+        if tgt_key and tgt_key in self._pointee_map.values():
+            for pointee_name, ptr_name in self._pointee_map.items():
+                if ptr_name == tgt_key:
+                    pointee_type = self._local_var_types.get(pointee_name, "f2c_integer")
+                    self._emit(f"{_safe_ident(pointee_name)} = ({pointee_type}*){_safe_ident(tgt_key)};")
 
     def _emit_call(self, stmt: dict):
         name = stmt.get("name", "")
@@ -3613,6 +3694,24 @@ class CppGenerator:
             if vname.upper() in self._known_subroutines:
                 continue
             dims = vi.get("dimension", [])
+            # Skip pointee variables (their declaration is handled by PointerStmt)
+            if vname in self._pointee_map:
+                pointee_dims = self._pointee_dims.get(vname, dims)
+                if pointee_dims:
+                    self._declared_dims[vname] = pointee_dims
+                else:
+                    self._declared_dims[vname] = dims
+                # Determine C type from var_type or implicit rules
+                vi_type = vi.get("var_type", "")
+                if not vi_type:
+                    vi_type = var_type if var_type not in ("COMMON", "SAVE") else ""
+                if not vi_type:
+                    first = vname[0].lower() if vname else ''
+                    vi_type = "INTEGER" if first in 'ijklmn' else "REAL"
+                c_type = self._c_type(vi_type)
+                self._local_var_types[vname] = c_type
+                # Don't add to _emitted_vars — PointerStmt handler emits the pointee pointer
+                continue
             # For COMMON, determine per-variable type using Fortran implicit rules
             if var_type == "COMMON":
                 first = vname[0].lower() if vname else ''
@@ -3789,6 +3888,31 @@ class CppGenerator:
                     self._declared_dims[vname.lower()] = dims
             else:
                 self._emit(f"{type_str} {_safe_ident(vname)}{init_str};")
+
+    def _emit_pointer_stmt(self, stmt: dict):
+        """Emit C++ declarations for Cray POINTER statements."""
+        for pair in stmt.get("pairs", []):
+            ptr_name = pair.get("pointer", "").lower()
+            pointee_name = pair.get("pointee", "").lower()
+            dims = pair.get("dims", [])
+
+            # Emit the pointer variable (always f2c_integer - holds address)
+            if ptr_name not in self._emitted_vars:
+                self._emit(f"f2c_integer {_safe_ident(ptr_name)};")
+                self._emitted_vars.add(ptr_name)
+                self._local_var_types[ptr_name] = "f2c_integer"
+
+            # Determine the pointee's C type from previously registered info
+            pointee_type = self._local_var_types.get(pointee_name, "f2c_integer")
+
+            # Emit the pointee as a pointer variable (it doesn't own storage)
+            if pointee_name not in self._emitted_vars:
+                self._emit(f"{pointee_type}* {_safe_ident(pointee_name)} = nullptr;")
+                self._emitted_vars.add(pointee_name)
+
+            # Record pointee dimensions for expression flattening
+            if dims:
+                self._declared_dims[pointee_name] = dims
 
     def _emit_function_call(self, stmt: dict):
         name = stmt.get("name", "")
@@ -3987,35 +4111,22 @@ class CppGenerator:
                         idx_strs.append(f"({self._expr_str(idx)} - {lb})")
             # Always flatten multi-D arrays to column-major for Fortran ABI compat
             if dims and len(idx_strs) > 1:
-                # Pointer-based or non-numeric dim array: flatten to linear index (column-major)
-                # Fortran column-major: a(i,j) → offset = (i-1) + (j-1)*dim1
+                # Flatten to linear index (column-major) using string-based stride
+                # Fortran column-major: a(i,j) → offset = (i-1) + (j-1)*d1
                 flat_parts = []
-                stride = 1
+                stride_parts = []
                 for i, idx in enumerate(idx_strs):
-                    if stride == 1:
+                    if not stride_parts:
                         flat_parts.append(f"({idx})")
                     else:
-                        flat_parts.append(f"({idx}) * {stride}")
+                        stride_expr = " * ".join(stride_parts)
+                        flat_parts.append(f"({idx}) * ({stride_expr})")
                     if i < len(dims):
-                        d = dims[i]
-                        # Compute size of this dimension
-                        if isinstance(d, list) and len(d) == 2 and d[1] != ":":
-                            # Range [lo, hi] → size = hi - lo + 1
-                            try:
-                                sz = int(d[1]) - int(d[0]) + 1
-                            except (ValueError, TypeError):
-                                sz = 1
-                        elif isinstance(d, list) and len(d) > 0:
-                            try:
-                                sz = int(d[0]) if d[0] != "*" else 1
-                            except (ValueError, TypeError):
-                                sz = 1
-                        else:
-                            sz = 1
-                        stride *= sz
+                        sz_str = self._dim_stride_str(dims[i], name)
+                        if sz_str != "1":
+                            stride_parts.append(sz_str)
                     else:
-                        # Extra indices beyond known dims (assumed-size trailing dims)
-                        stride *= 1  # unknown stride, use 1
+                        pass  # assumed-size: zero stride for trailing dims
                 return f"{name}[{' + '.join(flat_parts)}]"
             return f"{name}[{'][' .join(idx_strs)}]"
         elif ntype == "FunctionCall":
@@ -4076,28 +4187,19 @@ class CppGenerator:
                 if needs_flatten_fn:
                     # Column-major flattening for pointer-based arrays
                     flat_parts = []
-                    stride = 1
+                    stride_parts = []
                     for i, a in enumerate(arg_strs):
                         lb = self._dim_lower_bound(i, name)
                         idx = f"({a} - {lb})"
-                        if stride == 1:
+                        if not stride_parts:
                             flat_parts.append(idx)
                         else:
-                            flat_parts.append(f"{idx} * {stride}")
+                            stride_expr = " * ".join(stride_parts)
+                            flat_parts.append(f"{idx} * ({stride_expr})")
                         if i < len(arr_dims):
-                            d = arr_dims[i]
-                            try:
-                                if isinstance(d, list) and len(d) == 2 and d[1] != ":":
-                                    sz = int(d[1]) - int(d[0]) + 1
-                                elif isinstance(d, list) and len(d) > 0:
-                                    sz = int(d[0]) if str(d[0]).lstrip('-').isdigit() else 1
-                                else:
-                                    sz = 1
-                            except (ValueError, TypeError):
-                                sz = 1
-                            stride *= sz
-                        else:
-                            stride *= 1
+                            sz_str = self._dim_stride_str(arr_dims[i], name)
+                            if sz_str != "1":
+                                stride_parts.append(sz_str)
                     return f"{name}[{' + '.join(flat_parts)}]"
                 # If no declared dimensions, it's a function call not an array ref
                 if not arr_dims:
@@ -4112,8 +4214,23 @@ class CppGenerator:
                     host_args = self._get_call_host_args(name)
                     call_args.extend(host_args)
                     return f"{self._mangle_name(name)}({', '.join(call_args)})"
-                # 1-D array or scalar or stack array
+                # 1-D array or multi-D array: flatten to linear index for Fortran ABI compat
                 idx_strs = [f"({a} - {self._dim_lower_bound(i, name)})" for i, a in enumerate(arg_strs)]
+                if len(idx_strs) > 1:
+                    dims = self._get_var_dim(name)
+                    flat_parts = []
+                    stride_parts = []
+                    for i, idx in enumerate(idx_strs):
+                        if not stride_parts:
+                            flat_parts.append(idx)
+                        else:
+                            stride_expr = " * ".join(stride_parts)
+                            flat_parts.append(f"{idx} * ({stride_expr})")
+                        if i < len(dims):
+                            sz_str = self._dim_stride_str(dims[i], name)
+                            if sz_str != "1":
+                                stride_parts.append(sz_str)
+                    return f"{name}[{' + '.join(flat_parts)}]"
                 return f"{name}[{'][' .join(idx_strs)}]"
             # Handle multi-arg min/max: wrap in {} for initializer_list
             if c_func in ("std::min", "std::max") and len(arg_strs) > 2:

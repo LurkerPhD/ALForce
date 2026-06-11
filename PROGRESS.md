@@ -39,8 +39,8 @@
 #### WRITE 列表定向
 
 - [x]  `test/write_star.f`
-- [ ] ⚠ DIFF     `test/write_star_real_star_4.f`
-- [ ] ⚠ DIFF      `test/write_star_real_star_8.f`
+- [x] PASS     `test/write_star_real_star_4.f`
+- [x] PASS      `test/write_star_real_star_8.f`
 
 #### WRITE 基本
 

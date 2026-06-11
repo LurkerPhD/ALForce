@@ -2321,7 +2321,9 @@ class CppGenerator:
                 return raw
             elif lit_type == "LOGICAL":
                 return "f2c_logical(-1)" if val else "f2c_logical(0)"
-            elif lit_type == "REAL" or lit_type == "DOUBLE":
+            elif lit_type == "REAL":
+                return str(val) + "f"
+            elif lit_type == "DOUBLE":
                 return str(val)
             else:
                 return str(val)
@@ -2488,7 +2490,8 @@ class CppGenerator:
                       ".EQV.": "==", ".NEQV.": "!=", ".NOT.": "!"}
             c_op = op_map.get(op.upper(), op)
             if op == "**":
-                return f"std::pow({left}, {right})"
+                # Match Fortran integer-power semantics (binary exponentiation)
+                return f"f2c::pow_int({left}, {right})"
             if op == "//":
                 # Fortran string concatenation: wrap string literals in std::string
                 # to enable "abc" + "def" which is invalid in plain C++

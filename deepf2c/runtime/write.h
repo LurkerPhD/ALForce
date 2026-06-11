@@ -9,12 +9,90 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <type_traits>
 #include <functional>
+#include <algorithm>
 
 namespace f2c {
 
-// ── Format conversion ──────────────────────────────────────────
+// ── Fortran list-directed real formatting ─────────────────────
+// Matches gfortran's list-directed REAL output format.
+// sig_digits: 9 for real(4), 17 for double
+// Field width: 17 for real(4), 26 for double
+// E exponent digits: 2 for real(4), 3 for double
+template<int SigDigits = 9>
+inline std::string fortran_list_real(double val) {
+    constexpr int FieldWidth = (SigDigits == 17) ? 26 : 17;
+    constexpr int ExpDigits = (SigDigits == 17) ? 3 : 2;
+    char buf[64];
+    double absv = std::fabs(val);
+
+    if (absv == 0.0) {
+        std::string s = "  " + std::string(1, '0') + "." + std::string(SigDigits - 1, '0') + "    ";
+        return s;
+    }
+
+    // gfortran thresholds: E for |val|<0.1 or |val|>=10^SigDigits
+    double hi_thresh = std::pow(10.0, SigDigits);
+    bool use_e = (absv < 0.1) || (absv >= hi_thresh);
+
+    if (use_e) {
+        // E format: compute normalized mantissa and decimal exponent
+        double dec_exp = std::floor(std::log10(absv));
+        double mant = val / std::pow(10.0, dec_exp);
+        while (std::fabs(mant) < 1.0) { dec_exp -= 1.0; mant = val / std::pow(10.0, dec_exp); }
+        while (std::fabs(mant) >= 10.0) { dec_exp += 1.0; mant = val / std::pow(10.0, dec_exp); }
+
+        // Format mantissa with (SigDigits-1) decimal places
+        std::snprintf(buf, sizeof(buf), "%.*f", SigDigits - 1, mant);
+        std::string mant_str(buf);
+
+        // Format exponent: always show sign, at least ExpDigits digits
+        int e_val = static_cast<int>(dec_exp);
+        char exp_buf[16];
+        if (e_val < 0) {
+            std::snprintf(exp_buf, sizeof(exp_buf), "-%0*d", ExpDigits, -e_val);
+        } else {
+            std::snprintf(exp_buf, sizeof(exp_buf), "+%0*d", ExpDigits, e_val);
+        }
+
+        std::string result = mant_str + "E" + exp_buf;
+        if (static_cast<int>(result.size()) < FieldWidth) {
+            result = std::string(FieldWidth - result.size(), ' ') + result;
+        }
+        return result;
+
+    } else {
+        // F format: exactly SigDigits significant digits
+        if (absv < 1.0) {
+            std::snprintf(buf, sizeof(buf), "%.*f", SigDigits, val);
+            std::string s(buf);
+            s = s.substr(0, std::min<size_t>(SigDigits + 2, s.size()));
+            while (static_cast<int>(s.size()) < SigDigits + 2) s += '0';
+            int leading = 2;
+            int trailing = FieldWidth - leading - static_cast<int>(s.size());
+            if (trailing < 0) trailing = 0;
+            return std::string(leading, ' ') + s + std::string(trailing, ' ');
+        } else {
+            int num_int_digits = static_cast<int>(std::floor(std::log10(absv))) + 1;
+            int dec_places = std::max(0, SigDigits - num_int_digits);
+            std::snprintf(buf, sizeof(buf), "%.*f", dec_places, val);
+            std::string s(buf);
+            if (dec_places == 0 && s.find('.') == std::string::npos) s += '.';
+            int num_part_len = SigDigits + 1;
+            if (static_cast<int>(s.size()) > num_part_len) {
+                s = s.substr(0, num_part_len);
+            } else {
+                while (static_cast<int>(s.size()) < num_part_len) s += '0';
+            }
+            int leading = 3;
+            int trailing = FieldWidth - leading - num_part_len;
+            if (trailing < 0) trailing = 0;
+            return std::string(leading, ' ') + s + std::string(trailing, ' ');
+        }
+    }
+}
 
 // Convert a Fortran FORMAT string to a C printf-style format.
 // e.g. "(I5, F10.3)"  →  "%5d %10.3f"
@@ -196,14 +274,17 @@ inline void write_default_fp(FILE* fp, T val) {
         fprintf(fp, F2C_FMT_INTEGER, val);
     } else if constexpr (std::is_same_v<T, f2c_real>) {
 #ifdef F2C_REAL_IS_DOUBLE
-        fprintf(fp, F2C_FMT_DOUBLE, val);
+        std::string s = fortran_list_real<17>((double)val);
+        fprintf(fp, "%s", s.c_str());
 #else
-        fprintf(fp, F2C_FMT_REAL, (double)val);
+        std::string s = fortran_list_real<9>((double)val);
+        fprintf(fp, "%s", s.c_str());
 #endif
     }
 #ifndef F2C_REAL_IS_DOUBLE
     else if constexpr (std::is_same_v<T, f2c_double>) {
-        fprintf(fp, F2C_FMT_DOUBLE, val);
+        std::string s = fortran_list_real<17>((double)val);
+        fprintf(fp, "%s", s.c_str());
     }
 #endif
     else if constexpr (std::is_same_v<T, f2c_logical>) {

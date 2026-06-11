@@ -244,6 +244,26 @@ inline f2c_real tand(f2c_real x) {
     return std::tan(x * M_PI / 180.0);
 }
 
+// ── Fortran-style exponentiation: x**n with integer n ─────────
+// Uses binary exponentiation (exponentiation by squaring) to
+// match gfortran's __powidf2 / __powisf2 behavior.
+// Fortran starts with y = x if n odd, else y = 0 (not 1),
+// which affects rounding at intermediate steps.
+template<typename T>
+inline T pow_int(T x, f2c_integer m) {
+    if (m == 0) return static_cast<T>(1.0);
+    bool neg = m < 0;
+    f2c_integer n = (neg ? -m : m);
+    T y = (n & 1) ? x : static_cast<T>(0);
+    n >>= 1;
+    while (n) {
+        x = x * x;
+        if (n & 1) y = y ? y * x : x;
+        n >>= 1;
+    }
+    return neg ? static_cast<T>(1.0) / y : y;
+}
+
 // ── LOC(x) — address of variable (Cray pointer / LOC() intrinsic) ──
 template<typename T>
 inline f2c_integer loc(T& x) {

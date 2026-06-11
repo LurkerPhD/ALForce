@@ -225,7 +225,7 @@ def _normalize_number(s: str) -> str:
         # Handle Fortran double-precision format
         val = float(s.replace('D', 'E').replace('d', 'e'))
         # Return with consistent precision
-        return f"{val:.17g}"
+        return f"{val:.15g}"
     except ValueError:
         return s
 
@@ -238,10 +238,10 @@ def _normalize_line(line: str) -> str:
     normalized = []
     for tok in tokens:
         # Check if token looks like a number (Fortran or C++ format)
-        if re.match(r'^[+\-]?(\d+\.?\d*|\d*\.?\d+)([EDed][+\-]?\d+)?$', tok):
+        if re.match(r'^[+\-]?(\d+\.?\d*|\d*\.?\d+)([EDed][+\-]?\d+)?\.*$', tok):
             try:
                 val = float(tok.replace('D', 'E').replace('d', 'e'))
-                normalized.append(f"{val:.17g}")
+                normalized.append(f"{val:.15g}")
             except ValueError:
                 normalized.append(tok)
         else:

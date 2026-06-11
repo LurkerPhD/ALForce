@@ -1,5 +1,6 @@
 c     Alternative return with SAVE state tracking calls
       subroutine sub_state(n, *)
+      integer call_count
       save call_count
       data call_count /0/
       call_count = call_count + 1

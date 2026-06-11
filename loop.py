@@ -105,7 +105,13 @@ def main():
         cmd = ["copilot", "-p", prompt, "--allow-all-tools"]
         print(f"执行指令： {" ".join(cmd)}")
 
-        rc = subprocess.run(cmd).returncode
+        rc = subprocess.run(cmd,
+            env={
+                "HOME": os.environ["HOME"],
+                "PATH": os.environ["PATH"],
+                "SHELL": "/bin/sh"  # 强制 copilot 使用 sh
+            }
+        ).returncode
 
         if rc == 0:
             ok += 1

@@ -15,6 +15,18 @@
 
 namespace f2c {
 
+// ── ABS(array) — element-wise absolute value ────────────────────
+// Returns an owning arr1d<T> with the absolute values of each element.
+template<typename T, std::size_t N>
+inline arr1d<T> abs(const T (&arr)[N]) {
+    arr1d<T> result;
+    result.allocate(static_cast<f2c_integer>(N));
+    for (f2c_integer i = 0; i < static_cast<f2c_integer>(N); i++) {
+        result.data[i] = f2c::abs(arr[i]);
+    }
+    return result;
+}
+
 // ── SUM ─────────────────────────────────────────────────────────
 
 template<typename T>

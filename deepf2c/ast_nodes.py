@@ -505,8 +505,8 @@ FORTRAN_TO_C_SIZE = {
 }
 
 FORTRAN_INTRINSIC_TO_C = {
-    "ABS":    "std::abs",
-    "IABS":   "std::abs",
+    "ABS":    "f2c::abs",
+    "IABS":   "f2c::abs",
     "DABS":   "std::fabs",
     "SQRT":   "std::sqrt",
     "DSQRT":  "std::sqrt",

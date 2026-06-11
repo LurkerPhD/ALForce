@@ -78,7 +78,7 @@ FORTRAN_KEYWORDS = {
     "UNIT", "FMT", "REC", "END", "ERR", "IOSTAT", "FILE",
     "STATUS", "ACCESS", "FORM", "RECL", "BLANK", "POSITION",
     "ACTION", "DELIM", "PAD", "ADVANCE", "NML", "NEXTREC",
-    "SIZE", "EOR", "ROUND", "IOMSG",
+    "EOR", "ROUND", "IOMSG",
     # Logical
     "TRUE", "FALSE",
     # Operators written as keywords

@@ -3368,6 +3368,9 @@ class CppGenerator:
         if isinstance(node, (int, float)):
             return str(node)
         if isinstance(node, str):
+            # Lowercase bare identifier strings (dimension bounds like "N")
+            if node and (node[0].isalpha() or node[0] == '_'):
+                return node.lower()
             return node
         if not isinstance(node, dict):
             return str(node)

@@ -4763,8 +4763,11 @@ class CppGenerator:
                 # String type: emit as C string literal
                 return '"' + chars + '"'
         # Handle complex literal (re, im) tuple/list (may be list after JSON round-trip)
-        if isinstance(raw, (tuple, list)) and len(raw) == 2 and not isinstance(raw[0], str):
-            return ctype + "{" + str(raw[0]) + ", " + str(raw[1]) + "}"
+        # Elements can be numbers or strings (PARAMETER identifiers)
+        if isinstance(raw, (tuple, list)) and len(raw) == 2:
+            # Skip HOLLERITH tuples (handled above)
+            if not (isinstance(raw[0], str) and raw[0] == "HOLLERITH"):
+                return ctype + "{" + str(raw[0]) + ", " + str(raw[1]) + "}"
         return str(raw)
 
     @staticmethod

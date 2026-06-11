@@ -1262,24 +1262,39 @@ class FortranParser:
                             ds.values.append(lit)
                     elif self.match(TokenKind.DELIMITER, "("):
                         # Complex literal: (real, imag) in DATA statement
+                        # real/imag may be numeric literals or identifiers (PARAMETER refs)
                         self.advance()  # consume (
+                        re_val, im_val = None, None
                         if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
                                                  TokenKind.DOUBLE_LIT):
-                            re_lit = self.parse_literal()
-                            if self.match(TokenKind.DELIMITER, ","):
-                                self.advance()  # consume ,
-                                if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
-                                                         TokenKind.DOUBLE_LIT):
-                                    im_lit = self.parse_literal()
-                                    if self.match(TokenKind.DELIMITER, ")"):
-                                        self.advance()  # consume )
-                                        ds.values.append(Literal(
-                                            value=(re_lit.value, im_lit.value),
-                                            lit_type="COMPLEX"
-                                        ))
-                                        continue
-                        # If we get here it wasn't a complex literal
-                        self.advance()  # skip unrecognized (
+                            re_val = self.parse_literal().value
+                        elif self.peek().kind == TokenKind.IDENTIFIER:
+                            re_val = self.advance().value  # PARAMETER name
+                        if re_val is not None and self.match(TokenKind.DELIMITER, ","):
+                            self.advance()  # consume ,
+                            if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
+                                                     TokenKind.DOUBLE_LIT):
+                                im_val = self.parse_literal().value
+                            elif self.peek().kind == TokenKind.IDENTIFIER:
+                                im_val = self.advance().value  # PARAMETER name
+                            if im_val is not None and self.match(TokenKind.DELIMITER, ")"):
+                                self.advance()  # consume )
+                                ds.values.append(Literal(
+                                    value=(re_val, im_val),
+                                    lit_type="COMPLEX"
+                                ))
+                                continue
+                        # If we get here it wasn't a complex literal — skip rest of (..)
+                        depth = 1
+                        while depth > 0 and self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
+                            if self.match(TokenKind.DELIMITER, "("):
+                                self.advance()
+                                depth += 1
+                            elif self.match(TokenKind.DELIMITER, ")"):
+                                self.advance()
+                                depth -= 1
+                            else:
+                                self.advance()
                     else:
                         self.advance()  # skip unrecognized
                 continue

@@ -906,6 +906,10 @@ class FortranParser:
             if self.peek().kind == TokenKind.IDENTIFIER:
                 common_name = self.advance().value
             self.expect(TokenKind.OPERATOR, "/")
+        elif self.match(TokenKind.OPERATOR, "//"):
+            # Blank COMMON: common // name
+            self.advance()
+            common_name = ""  # blank COMMON
 
         decl = Declaration(var_type="COMMON")
         decl.common_name = common_name

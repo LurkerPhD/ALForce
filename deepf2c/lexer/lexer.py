@@ -199,14 +199,19 @@ class FortranLexer:
             if stmt_text:
                 self._tokenize_line(stmt_text, start_col=7)
 
-                # Check if the NEXT line is a continuation
+                # Check if the NEXT non-comment line is a continuation
                 next_is_cont = False
-                if idx + 1 < n:
-                    nl = lines[idx + 1]
-                    # Skip if next line is a comment (C/c/* in col 1, or starts with !)
-                    if nl and nl[0] not in "Cc*!":
-                        if len(nl) >= 6 and nl[5] not in " 0\t":
-                            next_is_cont = True
+                scan_idx = idx + 1
+                while scan_idx < n:
+                    scan_line = lines[scan_idx]
+                    if scan_line and scan_line[0] in "Cc*!":
+                        # Comment line — skip, continue scanning for continuation
+                        scan_idx += 1
+                        continue
+                    # Non-comment line: check for continuation marker at column 6
+                    if len(scan_line) >= 6 and scan_line[5] not in " 0\t":
+                        next_is_cont = True
+                    break
 
                 # Emit EOL at the end of a logical statement, including the
                 # final physical continuation line.

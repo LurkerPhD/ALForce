@@ -3541,6 +3541,15 @@ class CppGenerator:
 
     def _emit_function_call(self, stmt: dict):
         name = stmt.get("name", "")
+        # Check if this is actually an array reference disguised as FunctionCall
+        name_lower = name.lower()
+        arr_dims = self._get_var_dim(name_lower)
+        if arr_dims:
+            # This is an array reference, not a function call
+            rst = self._expr_str(stmt)
+            if rst:
+                self._emit(f"{rst};")
+            return
         c_func = FORTRAN_INTRINSIC_TO_C.get(name.upper(), "")
         if not c_func:
             # User-defined function: use mangled name (lowercase + _ suffix)

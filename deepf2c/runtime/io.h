@@ -110,6 +110,7 @@ struct open_builder {
     const char* form_     = "FORMATTED";
     const char* blank_    = nullptr;
     const char* position_ = nullptr;
+    const char* action_   = nullptr;
     int recl_ = 0;
 
     explicit open_builder(int u) : unit(u) {}
@@ -146,11 +147,12 @@ public:
     open_builder& form(const char* f)   { form_ = f;     return *this; }
     open_builder& blank(const char* b)  { blank_ = b;    return *this; }
     open_builder& position(const char* p) { position_ = p; return *this; }
+    open_builder& action(const char* a) { action_ = a;   return *this; }
     open_builder& recl(int r)           { recl_ = r;     return *this; }
 
     ~open_builder() {
         units().open_unit(unit, filename_.empty() ? "" : filename_.c_str(),
-                          access_, form_, status_,
+                          access_, form_, status_, action_,
                           blank_, position_, recl_);
     }
 };
@@ -248,10 +250,18 @@ inline void flush(int unit) {
 // ═══════════════════════════════════════════════════════════════
 struct read_builder {
     FILE* fp;
+    bool owns_fp = false;
     const char* fmt = nullptr;           // nullptr → list-directed
     bool is_unformatted = false;
     int end_label = 0;
     int err_label = 0;
+    f2c_integer* iostat_ptr = nullptr;
+
+    // ── Parsed formatted read state ──
+    int item_index = 0;
+    int n_specs = 0;
+    std::string r_specs[32];             // individual scanf specifiers like "%3d"
+    bool specs_parsed = false;
 
     // ── Formatted constructor ──
     read_builder(FILE* f, const char* fm) : fp(f), fmt(fm) {}
@@ -261,10 +271,34 @@ struct read_builder {
 
     read_builder(const read_builder&) = delete;
     read_builder& operator=(const read_builder&) = delete;
+    read_builder(read_builder&& other) noexcept
+        : fp(other.fp), owns_fp(other.owns_fp), fmt(other.fmt),
+          is_unformatted(other.is_unformatted), end_label(other.end_label),
+          err_label(other.err_label), iostat_ptr(other.iostat_ptr),
+          item_index(other.item_index), n_specs(other.n_specs), specs_parsed(other.specs_parsed) {
+        for (int i = 0; i < other.n_specs; i++) r_specs[i] = std::move(other.r_specs[i]);
+        other.fp = nullptr;
+        other.owns_fp = false;
+    }
+    read_builder& operator=(read_builder&& other) noexcept {
+        if (this != &other) {
+            if (owns_fp && fp) fclose(fp);
+            fp = other.fp; owns_fp = other.owns_fp; fmt = other.fmt;
+            is_unformatted = other.is_unformatted;
+            end_label = other.end_label; err_label = other.err_label;
+            iostat_ptr = other.iostat_ptr;
+            item_index = other.item_index; n_specs = other.n_specs;
+            specs_parsed = other.specs_parsed;
+            for (int i = 0; i < other.n_specs; i++) r_specs[i] = std::move(other.r_specs[i]);
+            other.fp = nullptr; other.owns_fp = false;
+        }
+        return *this;
+    }
 
     read_builder& unformatted() { is_unformatted = true; return *this; }
     read_builder& end(int lbl) { end_label = lbl; return *this; }
     read_builder& err(int lbl) { err_label = lbl; return *this; }
+    read_builder& iostat(f2c_integer& v) { iostat_ptr = &v; return *this; }
 
     // ── Comma operator: read each item ──
     template<typename T>
@@ -279,10 +313,33 @@ struct read_builder {
                 std::memset(val.data(), ' ', val.capacity());
                 size_t nread = fread(val.data(), 1, val.capacity(), fp);
                 // Already space-padded by memset if fewer chars were read
+                // Clear EOF flag: a successful read that consumes remaining
+                // data should not set iostat = -1; the NEXT read will hit EOF
                 (void)nread;
+                if (nread > 0) clearerr(fp);
             } else {
-                std::string sf = fortran_format_to_scanf(fmt);
-                fscanf(fp, sf.c_str(), &val);
+                // Parse format into individual scanf specifiers if not already done
+                if (!specs_parsed) {
+                    specs_parsed = true;
+                    std::string full = fortran_format_to_scanf(fmt);
+                    // Split by % to get individual specifiers
+                    const char* s = full.c_str();
+                    while (*s && n_specs < 32) {
+                        if (*s == '%') {
+                            const char* start = s++;
+                            while (*s && !std::isalpha((unsigned char)*s)) s++;
+                            if (*s) s++;
+                            r_specs[n_specs++] = std::string(start, s - start);
+                        } else {
+                            s++;  // skip non-% characters between specs
+                        }
+                    }
+                }
+                // Use the next specifier for this item
+                if (item_index < n_specs) {
+                    fscanf(fp, r_specs[item_index].c_str(), &val);
+                }
+                ++item_index;
             }
         } else {
             // List-directed read
@@ -314,13 +371,49 @@ struct read_builder {
     }
 
     ~read_builder() {
-        if (fp && fmt) { int c = fgetc(fp); if (c != '\n' && c != EOF) ungetc(c, fp); }
+        if (fp) {
+            if (iostat_ptr) {
+                if (feof(fp)) *iostat_ptr = -1;
+                else if (ferror(fp)) *iostat_ptr = 5007;
+                else *iostat_ptr = 0;
+            }
+            if (fmt) { int c = fgetc(fp); if (c != '\n' && c != EOF) ungetc(c, fp); }
+            if (owns_fp) fclose(fp);
+        } else {
+            if (iostat_ptr) *iostat_ptr = 5007;
+        }
     }
 };
 
 // ── Factory functions ──
 inline read_builder read(int unit) {
     return read_builder(units().get_fp(unit));
+}
+
+// Read from internal file (CHARACTER variable)
+template<size_t N>
+inline read_builder read_str(const fstring<N>& buf, const char* fmt = nullptr) {
+    FILE* fp = fmemopen((void*)buf.data(), buf.capacity(), "r");
+    if (fmt) {
+        read_builder r(fp, fmt); r.owns_fp = true;
+        // NRVO should elide the copy in C++17
+        return r;
+    } else {
+        read_builder r(fp); r.owns_fp = true;
+        return r;
+    }
+}
+
+// Read from internal file - std::string overload (for substrings)
+inline read_builder read_str(const std::string& buf, const char* fmt = nullptr) {
+    FILE* fp = fmemopen((void*)buf.data(), buf.size(), "r");
+    if (fmt) {
+        read_builder r(fp, fmt); r.owns_fp = true;
+        return r;
+    } else {
+        read_builder r(fp); r.owns_fp = true;
+        return r;
+    }
 }
 
 inline read_builder read(int unit, const char* fmt) {

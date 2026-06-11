@@ -31,6 +31,7 @@ struct UnitInfo {
     bool is_internal = false;
     char* internal_buf = nullptr;
     int internal_len = 0;
+    std::string action;  // READ / WRITE / READWRITE
 };
 
 class UnitManager {
@@ -58,6 +59,7 @@ public:
                    const char* access = "SEQUENTIAL",
                    const char* form = "FORMATTED",
                    const char* status = "UNKNOWN",
+                   const char* action = nullptr,
                    const char* blank = nullptr,
                    const char* position = nullptr,
                    int recl = 0) {
@@ -73,10 +75,26 @@ public:
         if (blank) info.blank = blank;
         if (position) info.position = position;
         info.recl = recl;
+        if (action) info.action = action;
 
-        // Determine fopen mode (case-insensitive comparison for status)
+        // Determine fopen mode based on action first, then fallback to status
         const char* mode = "w";
-        if (strcasecmp(status, "OLD") == 0) mode = "r+";
+        std::string action_lower;
+        if (action) {
+            action_lower = action;
+            for (auto& c : action_lower) c = (c >= 'a' && c <= 'z') ? c - 32 : c;
+        }
+        // If action is explicitly set, use it to determine mode
+        if (action_lower == "READ") {
+            // Try "r" first, fall back to opening
+            FILE* test_fp = fopen(filename, "r");
+            if (test_fp) { fclose(test_fp); mode = "r"; }
+            else { mode = "r"; }  // Will fail, which is correct for error reporting
+        } else if (action_lower == "WRITE") {
+            mode = "w";
+        } else if (action_lower == "READWRITE") {
+            mode = "r+";
+        } else if (strcasecmp(status, "OLD") == 0) mode = "r+";
         else if (strcasecmp(status, "NEW") == 0) mode = "w";
         else if (strcasecmp(status, "SCRATCH") == 0) mode = "w+";
         else if (strcasecmp(status, "REPLACE") == 0) mode = "w";
@@ -227,6 +245,17 @@ public:
     bool is_connected(int unit) {
         auto it = units_.find(unit);
         return it != units_.end() && it->second.is_open;
+    }
+
+    // ── Can write to unit? ──
+    bool can_write(int unit) {
+        auto it = units_.find(unit);
+        if (it == units_.end() || !it->second.is_open) return false;
+        std::string& act = it->second.action;
+        if (act.empty()) return true;  // no action set → assume writable
+        std::string a;
+        for (char c : act) a += (c >= 'a' && c <= 'z') ? c - 32 : c;
+        return a != "READ";
     }
 
 private:

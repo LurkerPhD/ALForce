@@ -1321,7 +1321,8 @@ class FortranParser:
                 while not self.match(TokenKind.DELIMITER, ")"):
                     if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
                         io.fmt = "*"
-                        io.unit = "*"   # mark unit as handled (default = 6)
+                        if io.unit is None:
+                            io.unit = "*"   # mark unit as handled (default = 6)
                         self.advance()
                     elif self.peek().kind == TokenKind.INTEGER_LIT:
                         value = int(self.advance().value)

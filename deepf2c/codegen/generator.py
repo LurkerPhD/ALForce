@@ -1594,6 +1594,9 @@ class CppGenerator:
                 fmt = self._format_labels.get(stmt.get("fmt_label"), fmt)
             # Convert Hollerith format
             fmt = self._convert_hollerith(fmt)
+            # IOSTAT variable
+            iostat_var = stmt.get("iostat_var", "")
+            iostat_suffix = f'.iostat({iostat_var})' if iostat_var else ''
             # If fmt is a bare identifier (not *, not string, not paren format),
             # look up its DATA-initialized Hollerith value for the format.
             if fmt and fmt != "*" and not fmt.startswith("(") and not fmt.startswith("'"):
@@ -1696,10 +1699,10 @@ class CppGenerator:
                         else:
                             item_parts.append(self._expr_str(item))
                     items_str = ", ".join(item_parts)
-                    self._emit(f'f2c::write({unit}).unformatted(), {items_str};')
+                    self._emit(f'f2c::write({unit}).unformatted(){iostat_suffix}, {items_str};')
                 elif items:
                     items_str = ", ".join(self._expr_str(i) for i in items)
-                    self._emit(f'f2c::write({unit}).unformatted(), {items_str};')
+                    self._emit(f'f2c::write({unit}).unformatted(){iostat_suffix}, {items_str};')
                 return
 
             if fmt == "*":
@@ -1713,18 +1716,19 @@ class CppGenerator:
                         else:
                             item_parts.append(self._expr_str(item))
                     items_str = ", ".join(item_parts)
-                    self._emit(f'f2c::write({unit}), {items_str};')
+                    self._emit(f'f2c::write({unit}){iostat_suffix}, {items_str};')
                 elif items:
                     items_str = ", ".join(self._expr_str(i) for i in items)
-                    self._emit(f'f2c::write({unit}), {items_str};')
+                    self._emit(f'f2c::write({unit}){iostat_suffix}, {items_str};')
                 else:
-                    self._emit(f'f2c::write({unit});')
+                    self._emit(f'f2c::write({unit}){iostat_suffix};')
             else:
                 # Formatted: f2c::write(unit, fmt), ... or f2c::write(unit, fmt).advance("NO"), ...
                 fmt_cpp = self._fmt_str(fmt)
                 advance = (stmt.get("advance") or "").upper()
                 has_implied = any(isinstance(i, dict) and i.get("__type__") == "ImpliedDo" for i in items)
                 w = f'f2c::write({unit}, "{fmt_cpp}")'
+                if iostat_var: w += f'.iostat({iostat_var})'
                 if advance == "NO": w += '.advance("NO")'
                 if has_implied:
                     item_parts = []
@@ -1869,6 +1873,7 @@ class CppGenerator:
             form = stmt.get("form", "")
             blank = stmt.get("blank", "")
             recl = stmt.get("recl", "")
+            action = stmt.get("action", "")
             position = stmt.get("position", "")
             parts = [f'f2c::open({unit})']
             if fname:
@@ -1879,6 +1884,7 @@ class CppGenerator:
                     parts.append(f'.file({fname})')
                 else:
                     parts.append(f'.file("{fname}")')
+            if action: parts.append(f'.action("{action}")')
             if status: parts.append(f'.status("{status}")')
             if access: parts.append(f'.access("{access}")')
             if form: parts.append(f'.form("{form}")')
@@ -1909,6 +1915,7 @@ class CppGenerator:
 
         elif io_type == "READ":
             unit = io_value(stmt.get("unit") or 5)
+            internal_file = stmt.get("internal_file")
             fmt = stmt.get("fmt", "*")
             if stmt.get("fmt_label"):
                 fmt = self._format_labels.get(stmt.get("fmt_label"), fmt)
@@ -1921,25 +1928,39 @@ class CppGenerator:
                     if isinstance(dv, tuple) and dv[0] == "HOLLERITH":
                         chars = self._hollerith_to_chars(dv[1])
                         fmt = "'(" + chars.rstrip() + ")'"
+            iostat_var = stmt.get("iostat_var", "")
+            iostat_suffix = f'.iostat({iostat_var})' if iostat_var else ''
             items = stmt.get("io_list", [])
             item_parts = [self._ido_expr(i) if isinstance(i, dict) and i.get("__type__") == "ImpliedDo" else self._expr_str(i) for i in items]
             items_str = ", ".join(item_parts)
-            if not fmt:
+            items_part = f", {items_str}" if items_str else ""
+            if internal_file:
+                # Internal file READ: read_str(buf, fmt), items;
+                tgt_str = self._expr_str(internal_file) if isinstance(internal_file, dict) else str(internal_file)
+                if fmt == "*":
+                    self._emit(f'f2c::read_str({tgt_str}){iostat_suffix}{items_part};')
+                elif not fmt:
+                    fmt_cpp = self._fmt_str(fmt)
+                    self._emit(f'f2c::read_str({tgt_str}){iostat_suffix}{items_part};')
+                else:
+                    fmt_cpp = self._fmt_str(fmt)
+                    self._emit(f'f2c::read_str({tgt_str}, "{fmt_cpp}"){iostat_suffix}{items_part};')
+            elif not fmt:
                 # Unformatted: read(unit) val1, val2, ...
-                self._emit(f'f2c::read({unit}).unformatted(), {items_str};')
+                self._emit(f'f2c::read({unit}).unformatted(){iostat_suffix}{items_part};')
             elif fmt == "*":
                 # List-directed
-                self._emit(f'f2c::read({unit}), {items_str};')
+                self._emit(f'f2c::read({unit}){iostat_suffix}{items_part};')
             else:
                 fmt_cpp = self._fmt_str(fmt)
-                self._emit(f'f2c::read({unit}, "{fmt_cpp}"), {items_str};')
+                self._emit(f'f2c::read({unit}, "{fmt_cpp}"){iostat_suffix}{items_part};')
 
-        # ERR=/END= error checks
+        # ERR=/END= error checks (skip for internal file reads)
         err_label = stmt.get("err_label", 0)
         end_label = stmt.get("end_label", 0)
-        if err_label and stmt.get("unit"):
+        if err_label and stmt.get("unit") and not stmt.get("internal_file"):
             self._emit(f"if (ferror(f2c::units().get_fp({io_value(stmt['unit'])}))) goto label_{err_label};")
-        if end_label and stmt.get("unit"):
+        if end_label and stmt.get("unit") and not stmt.get("internal_file"):
             self._emit(f"if (feof(f2c::units().get_fp({io_value(stmt['unit'])}))) goto label_{end_label};")
 
     def _emit_implied_do(self, item: dict, unit: int, fmt: str = None):

@@ -30,7 +30,7 @@
 
 #### WRITE IOSTAT=
 
-- [ ] ⚠ DIFF      `test/write_iostat.f`
+- [x] PASS      `test/write_iostat.f`
 
 #### WRITE 格式化
 
@@ -81,7 +81,7 @@
 #### 内部WRITE
 
 - [x] `test/write_internal_file.f`
-- [ ] ❌ BUILD FAIL      `test/write_internal_file_2.f`
+- [ ] ⚠ DIFF      `test/write_internal_file_2.f`
 - [x] `test/write_internal_file_3.f`
 - [ ] ⚠ DIFF      `test/write_internal_file_4.f`
 
@@ -132,10 +132,10 @@
 #### READ END/ERR/IOSTAT
 
 - [x] `test/read_end.f`
-- [ ] ❌ BUILD FAIL      `test/read_end_empty.f`
+- [ ] ⚠ DIFF      `test/read_end_empty.f`
 - [x] `test/read_end_err.f`
 - [ ] ❌ BUILD FAIL      `test/read_end_err_star_double.f`
-- [ ] ❌ BUILD FAIL      `test/read_err.f`
+- [ ] ⚠ DIFF      `test/read_err.f`
 - [ ] ⚠ DIFF      `test/read_fmt_past_end_of_line.f`
 - [ ] ❌ BUILD FAIL      `test/read_iostat_end_err_1.f`
 - [ ] ❌ BUILD FAIL      `test/read_iostat_end_err_2.f`
@@ -147,9 +147,9 @@
 #### READ 列表定向
 
 - [ ] ❌ BUILD FAIL      `test/read_star.f`
-- [ ] ❌ BUILD FAIL      `test/read_star_empty.f`
+- [ ] ⚠ DIFF      `test/read_star_empty.f`
 - [ ] ❌ BUILD FAIL   `test/read_star_integer.f` (⊘ DIFF)
-- [ ] ❌ BUILD FAIL      `test/read_star_print_star.f`
+- [ ] ⚠ DIFF      `test/read_star_print_star.f`
 
 #### READ 基本
 
@@ -165,7 +165,7 @@
 
 #### READ 字符转换
 
-- [ ] ❌ BUILD FAIL      `test/read_char_to_integer.f`
+- [ ] ⚠ DIFF      `test/read_char_to_integer.f`
 
 #### READ 格式化
 

@@ -291,6 +291,7 @@ template<size_t N> struct is_fstring<fstring<N>> : std::true_type {};
 
 struct write_builder {
     FILE* fp;
+    int unit_num = 0;
     const char* fmt = nullptr;          // nullptr → list-directed
     const char* advance_val = "YES";
     bool is_unformatted = false;
@@ -308,11 +309,14 @@ struct write_builder {
     int nspec = 0;
     std::string trailing;                // literal text after last spec
 
+    // ── IOSTAT ──
+    f2c_integer* iostat_ptr = nullptr;
+
     // ── Formatted constructor ──
-    write_builder(FILE* f, const char* fm) : fp(f), fmt(fm) {}
+    write_builder(FILE* f, const char* fm, int u = 0) : fp(f), fmt(fm), unit_num(u) {}
 
     // ── List-directed constructor ──
-    explicit write_builder(FILE* f) : fp(f) {}
+    explicit write_builder(FILE* f, int u = 0) : fp(f), unit_num(u) {}
 
     write_builder(const write_builder&) = delete;
     write_builder& operator=(const write_builder&) = delete;
@@ -320,6 +324,7 @@ struct write_builder {
     // ── Chainable options ──
     write_builder& advance(const char* v) { advance_val = v; return *this; }
     write_builder& unformatted()          { is_unformatted = true; return *this; }
+    write_builder& iostat(f2c_integer& v) { iostat_ptr = &v; return *this; }
 
     // ── Write a single formatted value by index ──
     template<typename T>
@@ -522,8 +527,13 @@ struct write_builder {
 
     // ── Destructor: finalize output ──
     ~write_builder() {
-        if (!fp) return;
-        if (is_unformatted) return;
+        if (!fp) { if (iostat_ptr) *iostat_ptr = 5007; return; }
+        // Check write access
+        if (!units().can_write(unit_num)) {
+            if (iostat_ptr) *iostat_ptr = 5007;
+            return;  // silently skip writes to read-only units
+        }
+        if (is_unformatted) { if (iostat_ptr) *iostat_ptr = 0; return; }
         if (!fmt) {
             // List-directed: emit newline
             write_end_record_fp(fp);
@@ -545,18 +555,24 @@ struct write_builder {
                 fprintf(fp, "\n");
             }
         }
-        fflush(fp);
+        if (fflush(fp) != 0) {
+            if (iostat_ptr) *iostat_ptr = 5007;
+        } else {
+            if (iostat_ptr) *iostat_ptr = 0;
+        }
+        // Check if write errors occurred
+        if (ferror(fp) && iostat_ptr) *iostat_ptr = 5007;
     }
 };
 
 // ── Factory functions ──────────────────────────────────────────
 
 inline write_builder write(int unit) {
-    return write_builder(units().get_fp(unit));
+    return write_builder(units().get_fp(unit), unit);
 }
 
 inline write_builder write(int unit, const char* fmt) {
-    return write_builder(units().get_fp(unit), fmt);
+    return write_builder(units().get_fp(unit), fmt, unit);
 }
 
 // ── Unformatted WRITE helper ───────────────────────────────────

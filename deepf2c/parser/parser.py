@@ -118,6 +118,43 @@ class FortranParser:
 
             keyword = tok.value.upper()
 
+            # Handle ELEMENTAL/PURE/RECURSIVE prefixes at top level
+            if keyword in ("ELEMENTAL", "PURE", "RECURSIVE"):
+                is_elemental, is_recursive = self._skip_func_prefixes()
+                if self.peek().kind != TokenKind.KEYWORD:
+                    continue
+                keyword = self.peek().value.upper()
+                # Handle the function/subroutine after the prefix
+                if keyword in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER"):
+                    save_pos = self.pos
+                    self.advance()
+                    if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
+                        self.advance()
+                        if self.peek().kind == TokenKind.INTEGER_LIT:
+                            self.advance()
+                    if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "FUNCTION":
+                        self.pos = save_pos
+                        func = self._parse_typed_function()
+                        func.is_elemental = is_elemental
+                        func.is_recursive = func.is_recursive or is_recursive
+                        units.append(func)
+                        continue
+                    self.pos = save_pos
+                elif keyword == "FUNCTION":
+                    func = self.parse_function()
+                    func.is_elemental = is_elemental
+                    func.is_recursive = func.is_recursive or is_recursive
+                    units.append(func)
+                    continue
+                elif keyword == "SUBROUTINE":
+                    sub = self.parse_subroutine()
+                    sub.is_elemental = is_elemental
+                    sub.is_recursive = sub.is_recursive or is_recursive
+                    units.append(sub)
+                    continue
+                else:
+                    continue
+
             # Check for type-prefixed FUNCTION (e.g., CHARACTER*4 FUNCTION, REAL FUNCTION, etc.)
             if keyword in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER"):
                 # Look ahead: check if followed by FUNCTION (possibly with *n)
@@ -280,6 +317,24 @@ class FortranParser:
 
     # ── Program units ──────────────────────────────────────────
 
+    def _skip_func_prefixes(self):
+        """Consume ELEMENTAL, PURE, RECURSIVE prefixes before FUNCTION/SUBROUTINE.
+        Returns (is_elemental, is_recursive).
+        """
+        is_elemental = False
+        is_recursive = False
+        while self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() in ("ELEMENTAL", "PURE", "RECURSIVE"):
+            kw = self.peek().value.upper()
+            if kw == "ELEMENTAL":
+                is_elemental = True
+                self.advance()
+            elif kw == "RECURSIVE":
+                is_recursive = True
+                self.advance()
+            else:  # PURE: just consume, no flag yet
+                self.advance()
+        return is_elemental, is_recursive
+
     def parse_program(self) -> Program:
         self.advance()  # PROGRAM
         name = ""
@@ -339,12 +394,22 @@ class FortranParser:
                     self.skip_to_eol()
                     self.skip_eol()
                     continue
+                # Skip ELEMENTAL/PURE/RECURSIVE prefixes
+                is_elemental, is_recursive = self._skip_func_prefixes()
+                if self.peek().kind != TokenKind.KEYWORD:
+                    continue
                 kw = self.peek().value.upper()
                 if kw == "SUBROUTINE":
-                    sub.contains.append(self.parse_subroutine())
+                    child = self.parse_subroutine()
+                    child.is_elemental = is_elemental
+                    child.is_recursive = child.is_recursive or is_recursive
+                    sub.contains.append(child)
                     self.skip_eol()
                 elif kw == "FUNCTION":
-                    sub.contains.append(self.parse_function())
+                    child = self.parse_function()
+                    child.is_elemental = is_elemental
+                    child.is_recursive = child.is_recursive or is_recursive
+                    sub.contains.append(child)
                     self.skip_eol()
                 elif kw in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "DOUBLECOMPLEX"):
                     # Type-prefixed function: INTEGER FUNCTION foo(...)
@@ -357,7 +422,10 @@ class FortranParser:
                     self.pos = save
                     if is_func:
                         # Parse as a type-prefixed function
-                        sub.contains.append(self._parse_typed_function())
+                        child = self._parse_typed_function()
+                        child.is_elemental = is_elemental
+                        child.is_recursive = child.is_recursive or is_recursive
+                        sub.contains.append(child)
                         self.skip_eol()
                     else:
                         self.advance()
@@ -573,13 +641,41 @@ class FortranParser:
                         self.skip_to_eol()
                         self.skip_eol()
                         continue
+                    # Skip ELEMENTAL/PURE/RECURSIVE prefixes
+                    is_elemental, is_recursive = self._skip_func_prefixes()
+                    if self.peek().kind != TokenKind.KEYWORD:
+                        continue
                     kw = self.peek().value.upper()
                     if kw == "SUBROUTINE":
-                        contains.append(self.parse_subroutine())
+                        sub = self.parse_subroutine()
+                        sub.is_elemental = is_elemental
+                        sub.is_recursive = sub.is_recursive or is_recursive
+                        contains.append(sub)
                         self.skip_eol()
                     elif kw == "FUNCTION":
-                        contains.append(self.parse_function())
+                        func = self.parse_function()
+                        func.is_elemental = is_elemental
+                        func.is_recursive = func.is_recursive or is_recursive
+                        contains.append(func)
                         self.skip_eol()
+                    elif kw in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "DOUBLECOMPLEX"):
+                        # Type-prefixed FUNCTION: INTEGER FUNCTION foo(...)
+                        save = self.pos
+                        self.advance()
+                        is_func = False
+                        if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "FUNCTION":
+                            is_func = True
+                        self.pos = save
+                        if is_func:
+                            func = self._parse_typed_function()
+                            func.is_elemental = is_elemental
+                            func.is_recursive = func.is_recursive or is_recursive
+                            contains.append(func)
+                            self.skip_eol()
+                        else:
+                            self.advance()
+                            self.skip_to_eol()
+                            self.skip_eol()
                     else:
                         self.advance()
                         self.skip_to_eol()

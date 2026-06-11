@@ -58,6 +58,8 @@ class CppGenerator:
         self._tmp_counter: int = 0
         self._pending_merge_decls: dict = {}  # name→ctype for merged decl+assignment
         self._known_subroutines: set = set()  # track defined subroutine/function names
+        self._elemental_funcs: set = set()  # track ELEMENTAL function names
+        self._func_ret_types: dict = {}  # function name -> C++ return type
         self._declared_dims: dict[str, list] = {}  # name -> dimensions for declared variables
         self._format_labels: dict[int, str] = {}
         self._emitted_vars: set = set()  # track variable names already emitted to avoid duplicates
@@ -400,6 +402,16 @@ class CppGenerator:
         """Generate C++ source files from parsed and analyzed AST."""
         files_output = []
 
+        # Load analysis data
+        self._elemental_funcs = set()
+        global_syms = analyze_result.get("global_symbols", {})
+        for f in global_syms.get("functions", []):
+            if f.get("is_elemental"):
+                self._elemental_funcs.add(f["name"].lower())
+        for s in global_syms.get("subroutines", []):
+            if s.get("is_elemental"):
+                self._elemental_funcs.add(s["name"].lower())
+
         for file_info in parse_result.get("files", []):
             file_id = file_info["id"]
             source_path = file_info.get("source_path", file_info.get("path", ""))
@@ -407,25 +419,35 @@ class CppGenerator:
             self.output_lines = []
             self._emit_header_comment(source_path)
 
-            # Pre-scan: collect all subroutine/function names
+            # Pre-scan: collect all subroutine/function names and return types
             self._known_subroutines = set()
+            self._func_ret_types = {}
             units = file_info.get("units", [])
             for unit in units:
                 utype = unit.get("__type__", "")
                 uname = unit.get("name", "")
                 if utype in ("Subroutine", "Function") and uname:
                     self._known_subroutines.add(uname.upper())
+                    if utype == "Function":
+                        rt = unit.get("return_type", "REAL")
+                        self._func_ret_types[uname.lower()] = self._c_type(rt)
                     # Also register contained subprograms
                     for sub in unit.get("contains", []):
                         sname = sub.get("name", "")
                         if sname:
                             self._known_subroutines.add(sname.upper())
+                            if sub.get("__type__") == "Function":
+                                rt = sub.get("return_type", "REAL")
+                                self._func_ret_types[sname.lower()] = self._c_type(rt)
                 # Also scan module-contained subprograms
                 if utype == "Module":
                     for sub in unit.get("contains", []):
                         sname = sub.get("name", "")
                         if sname:
                             self._known_subroutines.add(sname.upper())
+                            if sub.get("__type__") == "Function":
+                                rt = sub.get("return_type", "REAL")
+                                self._func_ret_types[sname.lower()] = self._c_type(rt)
 
             # Build COMMON block info early (needed for includes)
             self._build_common_block_info(units)
@@ -603,6 +625,9 @@ class CppGenerator:
                         elif stype == "Function":
                             if not hasattr(self, '_func_fwd_decls'):
                                 self._func_fwd_decls = []
+                            # Skip ELEMENTAL functions — they are called via ABI entry directly
+                            if sub.get("is_elemental", False) or sname.lower() in self._elemental_funcs:
+                                continue
                             fparams = sub.get("params", [])
                             fwd_ps = []
                             for p in fparams:
@@ -3314,6 +3339,12 @@ class CppGenerator:
                         else:
                             self._emit(f"std::fill(&{tgt_str}{flats}, &{tgt_str}{flats} + {total}, {val_str});")
                     elif isinstance(value, dict) and value.get("__type__") == "FunctionCall":
+                        fn_name = value.get("name", "").lower()
+                        # If this is an ELEMENTAL function call already handled via loop,
+                        # the result is a temp array — direct std::copy without arr1d wrappers
+                        if fn_name in self._elemental_funcs and val_str.startswith("_f2c_el_"):
+                            self._emit(f"std::copy(&{val_str}[0], &{val_str}[0] + {total}, &{tgt_str}{flats});")
+                            return
                         # Function call RHS involving arrays — wrap arrays in arr1d/arr2d views
                         arr_vars = set()
                         def _collect_arr_ids2(n):
@@ -4928,6 +4959,12 @@ class CppGenerator:
         """
         tmp_name = f"_f2c_tmp_{self._tmp_counter}"
         self._tmp_counter += 1
+        # Handle array identifier: pass address of first element directly
+        if isinstance(arg_node, dict) and arg_node.get("__type__") == "Identifier":
+            aname = arg_node.get("name", "").lower()
+            dims = self._get_var_dim(aname)
+            if dims and len(dims) > 0:
+                return ("", f"&{_safe_ident(aname)}[0]")
         if isinstance(arg_node, dict) and arg_node.get("__type__") == "Literal":
             lit_type = arg_node.get("lit_type", "INTEGER")
             lit_val = self._expr_str(arg_node)
@@ -4951,6 +4988,68 @@ class CppGenerator:
         Now returns empty since contained subprograms are lambdas with [&] capture.
         """
         return []
+
+    def _find_elemental_array_size(self, args: list) -> int:
+        """Check if any argument to an ELEMENTAL function is an array.
+        Returns the size of the first array argument found, or 0 if none.
+        """
+        for a in args:
+            if isinstance(a, dict) and a.get("__type__") == "Identifier":
+                aname = a.get("name", "").lower()
+                dims = self._get_var_dim(aname)
+                if dims and len(dims) > 0:
+                    d = dims[0]
+                    if isinstance(d, list) and len(d) > 0:
+                        sz = d[0]
+                        if isinstance(sz, int) and sz > 0:
+                            return sz
+                        # If dimension is symbolic (e.g., PARAMETER), try to resolve
+                        if isinstance(sz, str) and sz in self._param_values:
+                            return int(self._param_values[sz])
+        return 0
+
+    def _emit_elemental_loop(self, name: str, args: list, array_size: int) -> str:
+        """Emit a loop for an ELEMENTAL function call with array arguments.
+        Returns the name of the temp result array.
+        """
+        # Use ABI entry point (lowercase + _ suffix) for direct void* calling
+        abi_name = name.lower() + "_"
+        # Determine return type
+        func_type = self._func_ret_types.get(name.lower(), "f2c_real")
+        self._tmp_counter += 1
+        li = self._tmp_counter
+        tmp_result = f"_f2c_el_{li}"
+        # Emit temp result array
+        self._emit(f"{func_type} {tmp_result}[{array_size}] = {{0}};")
+        # Emit loop
+        self._emit(f"for (f2c_integer _f2c_i{li} = 0; _f2c_i{li} < {array_size}; _f2c_i{li}++) {{")
+        call_arg_strs = []
+        for j, a in enumerate(args):
+            if isinstance(a, dict) and a.get("__type__") == "Identifier":
+                an = a.get("name", "").lower()
+                dims = self._get_var_dim(an)
+                if dims and len(dims) > 0:
+                    # Array arg: index element in the loop
+                    call_arg_strs.append(f"&{_safe_ident(an)}[_f2c_i{li}]")
+                else:
+                    # Scalar arg: create temp
+                    self._tmp_counter += 1
+                    tj = self._tmp_counter
+                    decl, addr = self._get_arg_temp_decl(a)
+                    if decl:
+                        self._emit(f"    {decl}")
+                    call_arg_strs.append(addr)
+            else:
+                # Non-identifier arg (literal, expression): create temp
+                self._tmp_counter += 1
+                tj = self._tmp_counter
+                decl, addr = self._get_arg_temp_decl(a)
+                if decl:
+                    self._emit(f"    {decl}")
+                call_arg_strs.append(addr)
+        self._emit(f"    {tmp_result}[_f2c_i{li}] = {abi_name}({', '.join(call_arg_strs)});")
+        self._emit(f"}}")
+        return tmp_result
 
     def _expr_str(self, node) -> str:
         """Convert an AST expression node to C++ string."""
@@ -5180,7 +5279,7 @@ class CppGenerator:
                     # Add parent host variable addresses for contained subprogram calls
                     host_args = self._get_call_host_args(name)
                     call_args.extend(host_args)
-                    return f"{self._mangle_name(name)}({', '.join(call_args)})"
+                    return f"{name.lower() + '_'}({', '.join(call_args)})"
                 # 1-D array or multi-D array: flatten to linear index for Fortran ABI compat
                 idx_strs = [f"({a} - {self._dim_lower_bound(i, name)})" for i, a in enumerate(arg_strs)]
                 if len(idx_strs) > 1:
@@ -5199,12 +5298,22 @@ class CppGenerator:
                                 stride_parts.append(sz_str)
                     return f"{name}[{' + '.join(flat_parts)}]"
                 return f"{name}[{'][' .join(idx_strs)}]"
+            # Handle ELEMENTAL functions with array arguments (element-wise application)
+            if name.lower() in self._elemental_funcs:
+                elem_size = self._find_elemental_array_size(args)
+                if elem_size > 0:
+                    return self._emit_elemental_loop(name, args, elem_size)
             # Handle multi-arg min/max: wrap in {} for initializer_list
             if c_func in ("std::min", "std::max") and len(arg_strs) > 2:
                 return f"{c_func}({{{', '.join(arg_strs)}}})"
             # User-defined function: pass args via void* ABI convention
             if name.upper() in getattr(self, '_known_subroutines', set()):
-                c_func = self._mangle_name(name)
+                # Handle ELEMENTAL functions with array arguments
+                if name.lower() in self._elemental_funcs:
+                    elem_size = self._find_elemental_array_size(args)
+                    if elem_size > 0:
+                        return self._emit_elemental_loop(name, args, elem_size)
+                c_func = name.lower() + "_"
                 call_args = []
                 for i, a in enumerate(arg_strs):
                     orig_arg = args[i] if i < len(args) else {}

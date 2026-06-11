@@ -72,7 +72,8 @@ class SemanticAnalyzer:
             pass
         elif unit_type == "Subroutine":
             self.symbols[name.lower()] = SymbolInfo(
-                name=name, sym_type="SUBROUTINE", file_id=file_id
+                name=name, sym_type="SUBROUTINE", file_id=file_id,
+                is_elemental=unit.get("is_elemental", False)
             )
             for p in unit.get("params", []):
                 if p.get("type") == "variable":
@@ -90,8 +91,13 @@ class SemanticAnalyzer:
         elif unit_type == "Function":
             self.symbols[name.lower()] = SymbolInfo(
                 name=name, sym_type="FUNCTION",
-                data_type=unit.get("return_type", ""), file_id=file_id
+                data_type=unit.get("return_type", ""), file_id=file_id,
+                is_elemental=unit.get("is_elemental", False)
             )
+
+        # Recurse into CONTAINS (module-contained or internally-contained subprograms)
+        for child in unit.get("contains", []):
+            self._collect_symbols(child, file_id)
 
         # Process body for type declarations
         body = unit.get("body", [])
@@ -148,6 +154,7 @@ class SemanticAnalyzer:
                 "name": sym.name, "type": sym.data_type,
                 "file_id": sym.file_id, "common_name": sym.common_name,
                 "is_array": sym.is_array,
+                "is_elemental": sym.is_elemental,
             }
             if sym.sym_type == "SUBROUTINE":
                 result["subroutines"].append(entry)

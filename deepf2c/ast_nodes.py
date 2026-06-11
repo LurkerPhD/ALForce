@@ -97,6 +97,7 @@ class Subroutine(ASTNode):
     entries: list = field(default_factory=list)
     alternate_returns: int = 0  # number of * alternate return labels
     is_recursive: bool = False
+    is_elemental: bool = False
     save_vars: list = field(default_factory=list)
 
     def __post_init__(self):
@@ -113,6 +114,7 @@ class Function(ASTNode):
     return_type: str = ""  # INTEGER, REAL, etc.
     return_kind: int = 0
     is_recursive: bool = False
+    is_elemental: bool = False
 
     def __post_init__(self):
         self.node_type = NodeType.FUNCTION
@@ -637,6 +639,7 @@ class SymbolInfo:
     is_external: bool = False
     is_intrinsic: bool = False
     is_parameter: bool = False
+    is_elemental: bool = False
     param_value: Any = None
     common_name: str = ""
     file_id: str = ""

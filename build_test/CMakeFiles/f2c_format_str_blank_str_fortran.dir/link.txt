@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_format_str_blank_str_fortran.dir/format_str_blank_str.f.o -o fort_exe/f2c_format_str_blank_str_fortran 

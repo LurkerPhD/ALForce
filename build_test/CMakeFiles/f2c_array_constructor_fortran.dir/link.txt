@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_array_constructor_fortran.dir/array_constructor.f90.o -o fort_exe/f2c_array_constructor_fortran 

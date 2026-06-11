@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_call_no_var_func_fortran.dir/call_no_var_func.f.o -o fort_exe/f2c_call_no_var_func_fortran 

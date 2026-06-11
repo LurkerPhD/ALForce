@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_arg_mismatch_scalar_array_fortran.dir/arg_mismatch_scalar_array.f.o -o fort_exe/f2c_arg_mismatch_scalar_array_fortran 

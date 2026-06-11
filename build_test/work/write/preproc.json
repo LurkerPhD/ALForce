@@ -1,0 +1,75 @@
+{
+  "step": "preproc",
+  "files": [
+    {
+      "preprocessed_text": "      program prog\n\n      INTEGER NOUT\n      INTEGER  OPT(1)\n      CHARACTER(4) :: STR\n\n      DATA  OPT/4H(a) /\n      DATA NOUT /6/\n  \n      PRINT *, 'OPT = ', OPT\n      WRITE(NOUT, OPT) 'Hello from Fortran 77!'\n      END",
+      "includes": [],
+      "line_map": [
+        {
+          "output_line": 1,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write.f",
+          "source_line": 1
+        },
+        {
+          "output_line": 2,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write.f",
+          "source_line": 2
+        },
+        {
+          "output_line": 3,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write.f",
+          "source_line": 3
+        },
+        {
+          "output_line": 4,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write.f",
+          "source_line": 4
+        },
+        {
+          "output_line": 5,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write.f",
+          "source_line": 5
+        },
+        {
+          "output_line": 6,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write.f",
+          "source_line": 6
+        },
+        {
+          "output_line": 7,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write.f",
+          "source_line": 7
+        },
+        {
+          "output_line": 8,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write.f",
+          "source_line": 8
+        },
+        {
+          "output_line": 9,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write.f",
+          "source_line": 9
+        },
+        {
+          "output_line": 10,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write.f",
+          "source_line": 10
+        },
+        {
+          "output_line": 11,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write.f",
+          "source_line": 11
+        },
+        {
+          "output_line": 12,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write.f",
+          "source_line": 12
+        }
+      ],
+      "encoding": "ascii",
+      "warnings": [],
+      "id": "f001",
+      "source_path": "/home/lurker/playground/deepf2cpp/test/write.f"
+    }
+  ]
+}

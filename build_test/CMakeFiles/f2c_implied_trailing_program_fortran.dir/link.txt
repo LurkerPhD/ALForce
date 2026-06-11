@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_implied_trailing_program_fortran.dir/implied_trailing_program.f.o -o fort_exe/f2c_implied_trailing_program_fortran 

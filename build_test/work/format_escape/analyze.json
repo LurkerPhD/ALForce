@@ -1,0 +1,11 @@
+{
+  "global_symbols": {
+    "subroutines": [],
+    "functions": [],
+    "variables": []
+  },
+  "common_blocks": [],
+  "call_graph": [],
+  "warnings": [],
+  "step": "analyze"
+}

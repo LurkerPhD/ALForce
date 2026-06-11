@@ -1,0 +1,2 @@
+# Empty dependencies file for f2c_exp_fortran.
+# This may be replaced when dependencies are built.

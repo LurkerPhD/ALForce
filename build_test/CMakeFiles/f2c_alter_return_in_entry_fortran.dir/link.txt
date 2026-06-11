@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_alter_return_in_entry_fortran.dir/alter_return_in_entry.f.o -o fort_exe/f2c_alter_return_in_entry_fortran 

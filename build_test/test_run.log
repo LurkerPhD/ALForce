@@ -1,0 +1,74 @@
+[10:35:22] Phase 1: CMake configure
+[10:35:22] ============================================================
+[10:35:25] 
+Phase 2: Fortran build (9 tests)
+[10:35:25] ============================================================
+[10:35:25]   ✓ f2c_write_fortran
+[10:35:25]   ✓ f2c_write_iostat_fortran
+[10:35:26]   ✓ f2c_write_read_unformatted_fortran
+[10:35:26]   ✓ f2c_write_cref_fortran
+[10:35:26]   ✓ f2c_write_name_fortran
+[10:35:27]   ✓ f2c_write_star_real_star_4_fortran
+[10:35:27]   ✓ f2c_write_star_real_star_8_fortran
+[10:35:27]   ✓ f2c_format_escape_fortran
+[10:35:27]   ✓ f2c_print_fortran
+[10:35:27] 
+Phase 3: Convert (9 tests)
+[10:35:27] ============================================================
+[10:35:28]   PASS write
+[10:35:28]   PASS write_iostat
+[10:35:28]   PASS write_read_unformatted
+[10:35:29]   PASS write_cref
+[10:35:29]   PASS write_name
+[10:35:29]   PASS write_star_real_star_4
+[10:35:29]   PASS write_star_real_star_8
+[10:35:30]   PASS format_escape
+[10:35:30]   PASS print
+[10:35:30] 
+Phase 4: C++ build (9 tests)
+[10:35:30] ============================================================
+[10:35:31]   ✓ f2c_write_cpp
+[10:35:31]   BUILD FAILED: f2c_write_iostat_cpp
+[10:35:31]     [c++] write_iostat
+[10:35:31]     /home/lurker/playground/deepf2cpp/build_test/gen/write_iostat/write_iostat.cpp: In function ‘void PRINT_FILE(void*)’:
+[10:35:31]     /home/lurker/playground/deepf2cpp/build_test/gen/write_iostat/write_iostat.cpp:22:22: error: no matching function for call to ‘read_str(f2c_integer&, const char [4])’
+[10:35:31]        22 |         f2c::read_str(unit_number, "(A)").iostat(ios), line;
+[10:35:31]           |         ~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~
+[10:35:31]     In file included from /home/lurker/playground/deepf2cpp/build_test/gen/write_iostat/runtime/common.h:199,
+[10:35:31]                      from /home/lurker/playground/deepf2cpp/build_test/gen/write_iostat/write_iostat.cpp:4:
+[10:35:31]     /home/lurker/playground/deepf2cpp/build_test/gen/write_iostat/runtime/io.h:395:21: note: candidate: ‘template<long unsigned int N> f2c::read_builder f2c::read_str(const fstring<N>&, const char*)’
+[10:35:31]       395 | inline read_builder read_str(const fstring<N>& buf, const char* fmt = nullptr) {
+[10:35:31]           |                     ^~~~~~~~
+[10:35:31]     /home/lurker/playground/deepf2cpp/build_test/gen/write_iostat/runtime/io.h:395:21: note:   template argument deduction/substitution failed:
+[10:35:31]     /home/lurker/playground/deepf2cpp/build_test/gen/write_iostat/write_iostat.cpp:22:22: note:   mismatched types ‘const f2c::fstring<N>’ and ‘f2c_integer’ {aka ‘int’}
+[10:35:31]        22 |         f2c::read_str(unit_number, "(A)").iostat(ios), line;
+[10:35:31]           |         ~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~
+[10:35:31]     /home/lurker/playground/deepf2cpp/build_test/gen/write_iostat/runtime/io.h:408:21: note: candidate: ‘f2c::read_builder f2c::read_str(const std::string&, const char*)’
+[10:35:31]       408 | inline read_builder read_str(const std::string& buf, const char* fmt = nullptr) {
+[10:35:31]           |                     ^~~~~~~~
+[10:35:31]     /home/lurker/playground/deepf2cpp/build_test/gen/write_iostat/runtime/io.h:408:49: note:   no known conversion for argument 1 from ‘f2c_integer’ {aka ‘int’} to ‘const std::string&’ {aka ‘const std::__cxx11::basic_string<char>&’}
+[10:35:31]       408 | inline read_builder read_str(const std::string& buf, const char* fmt = nullptr) {
+[10:35:31]           |                              ~~~~~~~~~~~~~~~~~~~^~~
+[10:35:31]     gmake[3]: *** [CMakeFiles/f2c_write_iostat_cpp.dir/build.make:86: cpp_exe/f2c_write_iostat_cpp] Error 1
+[10:35:31]     gmake[2]: *** [CMakeFiles/Makefile2:36336: CMakeFiles/f2c_write_iostat_cpp.dir/all] Error 2
+[10:35:31]     gmake[1]: *** [CMakeFiles/Makefile2:36343: CMakeFiles/f2c_write_iostat_cpp.dir/rule] Error 2
+[10:35:31]     gmake: *** [Makefile:16621: f2c_write_iostat_cpp] Error 2
+[10:35:32]   ✓ f2c_write_read_unformatted_cpp
+[10:35:32]   ✓ f2c_write_cref_cpp
+[10:35:32]   ✓ f2c_write_name_cpp
+[10:35:33]   ✓ f2c_write_star_real_star_4_cpp
+[10:35:34]   ✓ f2c_write_star_real_star_8_cpp
+[10:35:35]   ✓ f2c_format_escape_cpp
+[10:35:35]   ✓ f2c_print_cpp
+[10:35:35] 
+Phase 5: Run & compare (8 tests)
+[10:35:35] ============================================================
+[10:35:35]   SKIP write_iostat (cpp exe missing)
+[10:35:35]   PASS write
+[10:35:35]   PASS write_read_unformatted
+[10:35:35]   PASS write_cref
+[10:35:35]   PASS write_name
+[10:35:35]   PASS write_star_real_star_4
+[10:35:35]   PASS write_star_real_star_8
+[10:35:35]   PASS format_escape
+[10:35:35]   PASS print

@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_inquire_opened_fortran.dir/inquire_opened.f.o -o fort_exe/f2c_inquire_opened_fortran 

@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_power_2_fortran.dir/power_2.f.o -o fort_exe/f2c_power_2_fortran 

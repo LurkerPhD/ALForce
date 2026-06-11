@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_array_in_common_startwith_0_fortran.dir/array_in_common_startwith_0.f.o -o fort_exe/f2c_array_in_common_startwith_0_fortran 

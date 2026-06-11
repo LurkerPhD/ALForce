@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_cray_pointer1_fortran.dir/cray_pointer1.f.o -o fort_exe/f2c_cray_pointer1_fortran 

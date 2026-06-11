@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_external_arg_pass_call_fortran.dir/external_arg_pass_call.f.o -o fort_exe/f2c_external_arg_pass_call_fortran 

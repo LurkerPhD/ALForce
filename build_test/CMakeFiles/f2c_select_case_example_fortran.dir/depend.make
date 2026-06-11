@@ -1,0 +1,2 @@
+# Empty dependencies file for f2c_select_case_example_fortran.
+# This may be replaced when dependencies are built.

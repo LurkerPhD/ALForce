@@ -1,0 +1,101 @@
+{
+  "global_symbols": {
+    "subroutines": [
+      {
+        "name": "exercise_write",
+        "type": "",
+        "file_id": "f001",
+        "common_name": "",
+        "is_array": false
+      },
+      {
+        "name": "exercise_read",
+        "type": "",
+        "file_id": "f001",
+        "common_name": "",
+        "is_array": false
+      }
+    ],
+    "functions": [],
+    "variables": [
+      {
+        "name": "c",
+        "type": "CHARACTER",
+        "file_id": "f001",
+        "common_name": "",
+        "is_array": false
+      },
+      {
+        "name": "s",
+        "type": "CHARACTER",
+        "file_id": "f001",
+        "common_name": "",
+        "is_array": false
+      },
+      {
+        "name": "l",
+        "type": "LOGICAL",
+        "file_id": "f001",
+        "common_name": "",
+        "is_array": false
+      },
+      {
+        "name": "i",
+        "type": "INTEGER",
+        "file_id": "f001",
+        "common_name": "",
+        "is_array": false
+      },
+      {
+        "name": "i2",
+        "type": "INTEGER",
+        "file_id": "f001",
+        "common_name": "",
+        "is_array": false
+      },
+      {
+        "name": "r",
+        "type": "REAL",
+        "file_id": "f001",
+        "common_name": "",
+        "is_array": false
+      },
+      {
+        "name": "d",
+        "type": "DOUBLE PRECISION",
+        "file_id": "f001",
+        "common_name": "",
+        "is_array": false
+      },
+      {
+        "name": "rc",
+        "type": "COMPLEX",
+        "file_id": "f001",
+        "common_name": "",
+        "is_array": false
+      },
+      {
+        "name": "dc",
+        "type": "DOUBLE COMPLEX",
+        "file_id": "f001",
+        "common_name": "",
+        "is_array": false
+      }
+    ]
+  },
+  "common_blocks": [],
+  "call_graph": [
+    {
+      "caller": "prog",
+      "callee": "exercise_write",
+      "caller_file": "f001"
+    },
+    {
+      "caller": "prog",
+      "callee": "exercise_read",
+      "caller_file": "f001"
+    }
+  ],
+  "warnings": [],
+  "step": "analyze"
+}

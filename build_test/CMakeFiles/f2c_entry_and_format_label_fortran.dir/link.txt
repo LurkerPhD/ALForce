@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_entry_and_format_label_fortran.dir/entry_and_format_label.f.o -o fort_exe/f2c_entry_and_format_label_fortran 

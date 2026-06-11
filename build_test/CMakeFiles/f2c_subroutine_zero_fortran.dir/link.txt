@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_subroutine_zero_fortran.dir/subroutine_zero.f.o -o fort_exe/f2c_subroutine_zero_fortran 

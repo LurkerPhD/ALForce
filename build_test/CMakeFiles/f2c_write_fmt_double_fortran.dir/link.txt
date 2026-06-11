@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_write_fmt_double_fortran.dir/write_fmt_double.f.o -o fort_exe/f2c_write_fmt_double_fortran 

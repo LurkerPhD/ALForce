@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_integer_star_2_array_fortran.dir/integer_star_2_array.f.o -o fort_exe/f2c_integer_star_2_array_fortran 

@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_common_symbol_names_fortran.dir/common_symbol_names.f.o -o fort_exe/f2c_common_symbol_names_fortran 

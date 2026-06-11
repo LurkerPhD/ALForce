@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_data_28_fortran.dir/data_28.f.o -o fort_exe/f2c_data_28_fortran 

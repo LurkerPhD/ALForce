@@ -1,0 +1,14 @@
+{
+  "step": "generate",
+  "outputs": [
+    {
+      "file": "/home/lurker/playground/deepf2cpp/build_test/gen/write_name/write_name.cpp",
+      "size": 431
+    },
+    {
+      "file": "/home/lurker/playground/deepf2cpp/build_test/gen/write_name/write_name.h",
+      "size": 311
+    }
+  ],
+  "total_output_size": 742
+}

@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_generic_interface_fortran.dir/generic_interface.f90.o -o fort_exe/f2c_generic_interface_fortran 

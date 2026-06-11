@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_select_case1_fortran.dir/select_case1.f.o -o fort_exe/f2c_select_case1_fortran 

@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_write_implied_do_3_fortran.dir/write_implied_do_3.f.o -o fort_exe/f2c_write_implied_do_3_fortran 

@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_alternate_return_3labels_fortran.dir/alternate_return_3labels.f.o -o fort_exe/f2c_alternate_return_3labels_fortran 

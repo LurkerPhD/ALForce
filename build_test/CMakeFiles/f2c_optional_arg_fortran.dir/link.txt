@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_optional_arg_fortran.dir/optional_arg.f90.o -o fort_exe/f2c_optional_arg_fortran 

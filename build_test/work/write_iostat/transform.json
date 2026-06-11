@@ -1,0 +1,10 @@
+{
+  "step": "transform",
+  "files": [
+    {
+      "id": "f001",
+      "source_path": "/home/lurker/playground/deepf2cpp/test/write_iostat.f",
+      "status": "ok"
+    }
+  ]
+}

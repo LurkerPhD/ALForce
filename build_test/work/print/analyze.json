@@ -1,0 +1,27 @@
+{
+  "global_symbols": {
+    "subroutines": [],
+    "functions": [
+      {
+        "name": "dynfmt",
+        "type": "CHARACTER*4",
+        "file_id": "f001",
+        "common_name": "",
+        "is_array": false
+      }
+    ],
+    "variables": [
+      {
+        "name": "fmt",
+        "type": "CHARACTER",
+        "file_id": "f001",
+        "common_name": "",
+        "is_array": false
+      }
+    ]
+  },
+  "common_blocks": [],
+  "call_graph": [],
+  "warnings": [],
+  "step": "analyze"
+}

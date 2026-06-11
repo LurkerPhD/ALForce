@@ -1,0 +1,14 @@
+{
+  "step": "generate",
+  "outputs": [
+    {
+      "file": "/home/lurker/playground/deepf2cpp/build_test/gen/write_iostat/write_iostat.cpp",
+      "size": 1667
+    },
+    {
+      "file": "/home/lurker/playground/deepf2cpp/build_test/gen/write_iostat/write_iostat.h",
+      "size": 426
+    }
+  ],
+  "total_output_size": 2093
+}

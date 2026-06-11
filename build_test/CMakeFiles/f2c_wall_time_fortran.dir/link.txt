@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_wall_time_fortran.dir/wall_time.f.o -o fort_exe/f2c_wall_time_fortran 

@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_f90_character_dim_and_size_fortran.dir/f90_character_dim_and_size.f90.o -o fort_exe/f2c_f90_character_dim_and_size_fortran 

@@ -1,0 +1,61 @@
+{
+  "global_symbols": {
+    "subroutines": [
+      {
+        "name": "print_file",
+        "type": "",
+        "file_id": "f001",
+        "common_name": "",
+        "is_array": false
+      }
+    ],
+    "functions": [],
+    "variables": [
+      {
+        "name": "unit_number",
+        "type": "INTEGER",
+        "file_id": "f001",
+        "common_name": "",
+        "is_array": false
+      },
+      {
+        "name": "line",
+        "type": "CHARACTER",
+        "file_id": "f001",
+        "common_name": "",
+        "is_array": false
+      },
+      {
+        "name": "unit",
+        "type": "INTEGER",
+        "file_id": "f001",
+        "common_name": "",
+        "is_array": false
+      },
+      {
+        "name": "io_stat",
+        "type": "INTEGER",
+        "file_id": "f001",
+        "common_name": "",
+        "is_array": false
+      },
+      {
+        "name": "filename",
+        "type": "CHARACTER",
+        "file_id": "f001",
+        "common_name": "",
+        "is_array": false
+      }
+    ]
+  },
+  "common_blocks": [],
+  "call_graph": [
+    {
+      "caller": "write_iostat_example",
+      "callee": "print_file",
+      "caller_file": "f001"
+    }
+  ],
+  "warnings": [],
+  "step": "analyze"
+}

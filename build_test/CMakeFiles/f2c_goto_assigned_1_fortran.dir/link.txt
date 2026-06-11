@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_goto_assigned_1_fortran.dir/goto_assigned_1.f.o -o fort_exe/f2c_goto_assigned_1_fortran 

@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_write_extra_parentheses_fortran.dir/write_extra_parentheses.f.o -o fort_exe/f2c_write_extra_parentheses_fortran 

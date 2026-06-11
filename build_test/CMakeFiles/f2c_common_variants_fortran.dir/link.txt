@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_common_variants_fortran.dir/common_variants.f.o -o fort_exe/f2c_common_variants_fortran 

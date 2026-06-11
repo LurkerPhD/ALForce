@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_read_iostat_from_file_fortran.dir/read_iostat_from_file.f.o -o fort_exe/f2c_read_iostat_from_file_fortran 

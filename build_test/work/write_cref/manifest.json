@@ -1,0 +1,22 @@
+{
+  "step": "discover",
+  "version": "0.1.0",
+  "config": {
+    "paths_input": [
+      "/home/lurker/playground/deepf2cpp/test/write_cref.f"
+    ],
+    "json_config_file": null
+  },
+  "files": [
+    {
+      "id": "f001",
+      "path": "/home/lurker/playground/deepf2cpp/test/write_cref.f",
+      "abs_path": "/home/lurker/playground/deepf2cpp/test/write_cref.f",
+      "format": "fixed",
+      "size_bytes": 906,
+      "sha256": "13f556a325d9a61dcfaaf4ab0a5e30d40702be08724d01e7eb0e83260f825a05"
+    }
+  ],
+  "total_count": 1,
+  "skipped": []
+}

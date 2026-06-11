@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_function_data_type_in_body_fortran.dir/function_data_type_in_body.f.o -o fort_exe/f2c_function_data_type_in_body_fortran 

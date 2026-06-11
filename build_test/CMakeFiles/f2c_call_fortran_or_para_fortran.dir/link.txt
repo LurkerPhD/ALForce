@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_call_fortran_or_para_fortran.dir/call_fortran_or_para.f.o -o fort_exe/f2c_call_fortran_or_para_fortran 

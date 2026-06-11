@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_pointee_undeclared_fortran.dir/pointee_undeclared.f.o -o fort_exe/f2c_pointee_undeclared_fortran 

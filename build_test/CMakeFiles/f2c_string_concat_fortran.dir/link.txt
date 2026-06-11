@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_string_concat_fortran.dir/string_concat.f.o -o fort_exe/f2c_string_concat_fortran 

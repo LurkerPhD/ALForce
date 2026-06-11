@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_read_star_print_star_fortran.dir/read_star_print_star.f.o -o fort_exe/f2c_read_star_print_star_fortran 

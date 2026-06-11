@@ -1,0 +1,22 @@
+{
+  "step": "discover",
+  "version": "0.1.0",
+  "config": {
+    "paths_input": [
+      "/home/lurker/playground/deepf2cpp/test/write_star_real_star_8.f"
+    ],
+    "json_config_file": null
+  },
+  "files": [
+    {
+      "id": "f001",
+      "path": "/home/lurker/playground/deepf2cpp/test/write_star_real_star_8.f",
+      "abs_path": "/home/lurker/playground/deepf2cpp/test/write_star_real_star_8.f",
+      "format": "fixed",
+      "size_bytes": 255,
+      "sha256": "17381f96bc17850d3670b3b09bbea6c7dd985758f7970fe4d7adee7bc2702413"
+    }
+  ],
+  "total_count": 1,
+  "skipped": []
+}

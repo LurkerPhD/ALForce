@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_parameter_has_function_fortran.dir/parameter_has_function.f.o -o fort_exe/f2c_parameter_has_function_fortran 

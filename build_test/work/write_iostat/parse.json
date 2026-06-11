@@ -1,0 +1,2431 @@
+{
+  "step": "parse",
+  "files": [
+    {
+      "status": "ok",
+      "tokens": [
+        {
+          "kind": "KEYWORD",
+          "value": "SUBROUTINE",
+          "line": 1,
+          "col": 7
+        },
+        {
+          "kind": "IDENTIFIER",
+          "value": "print_file",
+          "line": 1,
+          "col": 18
+        },
+        {
+          "kind": "DELIMITER",
+          "value": "(",
+          "line": 1,
+          "col": 28
+        },
+        {
+          "kind": "IDENTIFIER",
+          "value": "unit_number",
+          "line": 1,
+          "col": 29
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ")",
+          "line": 1,
+          "col": 40
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 1,
+          "col": 72
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "INTEGER",
+          "line": 2,
+          "col": 7
+        },
+        {
+          "kind": "IDENTIFIER",
+          "value": "unit_number",
+          "line": 2,
+          "col": 15
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 2,
+          "col": 72
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "CHARACTER",
+          "line": 3,
+          "col": 7
+        },
+        {
+          "kind": "OPERATOR",
+          "value": "*",
+          "line": 3,
+          "col": 16
+        },
+        {
+          "kind": "INTEGER_LIT",
+          "value": "30",
+          "line": 3,
+          "col": 17
+        },
+        {
+          "kind": "IDENTIFIER",
+          "value": "line",
+          "line": 3,
+          "col": 20
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 3,
+          "col": 72
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "REWIND",
+          "line": 6,
+          "col": 7
+        },
+        {
+          "kind": "DELIMITER",
+          "value": "(",
+          "line": 6,
+          "col": 13
+        },
+        {
+          "kind": "IDENTIFIER",
+          "value": "unit_number",
+          "line": 6,
+          "col": 14
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ")",
+          "line": 6,
+          "col": 25
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 6,
+          "col": 72
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "PRINT",
+          "line": 7,
+          "col": 7
+        },
+        {
+          "kind": "OPERATOR",
+          "value": "*",
+          "line": 7,
+          "col": 13
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 7,
+          "col": 72
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "DO",
+          "line": 8,
+          "col": 7
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "WHILE",
+          "line": 8,
+          "col": 10
+        },
+        {
+          "kind": "DELIMITER",
+          "value": "(",
+          "line": 8,
+          "col": 15
+        },
+        {
+          "kind": "OPERATOR",
+          "value": ".TRUE.",
+          "line": 8,
+          "col": 16
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ")",
+          "line": 8,
+          "col": 22
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 8,
+          "col": 72
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "READ",
+          "line": 9,
+          "col": 7
+        },
+        {
+          "kind": "DELIMITER",
+          "value": "(",
+          "line": 9,
+          "col": 11
+        },
+        {
+          "kind": "IDENTIFIER",
+          "value": "unit_number",
+          "line": 9,
+          "col": 12
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ",",
+          "line": 9,
+          "col": 23
+        },
+        {
+          "kind": "STRING_LIT",
+          "value": "'(A)'",
+          "line": 9,
+          "col": 25
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ",",
+          "line": 9,
+          "col": 30
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "IOSTAT",
+          "line": 9,
+          "col": 32
+        },
+        {
+          "kind": "OPERATOR",
+          "value": "=",
+          "line": 9,
+          "col": 38
+        },
+        {
+          "kind": "IDENTIFIER",
+          "value": "ios",
+          "line": 9,
+          "col": 39
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ")",
+          "line": 9,
+          "col": 42
+        },
+        {
+          "kind": "IDENTIFIER",
+          "value": "line",
+          "line": 9,
+          "col": 44
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 9,
+          "col": 72
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "IF",
+          "line": 10,
+          "col": 7
+        },
+        {
+          "kind": "DELIMITER",
+          "value": "(",
+          "line": 10,
+          "col": 10
+        },
+        {
+          "kind": "IDENTIFIER",
+          "value": "ios",
+          "line": 10,
+          "col": 11
+        },
+        {
+          "kind": "OPERATOR",
+          "value": ".NE.",
+          "line": 10,
+          "col": 15
+        },
+        {
+          "kind": "INTEGER_LIT",
+          "value": "0",
+          "line": 10,
+          "col": 20
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ")",
+          "line": 10,
+          "col": 21
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "THEN",
+          "line": 10,
+          "col": 23
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 10,
+          "col": 72
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "RETURN",
+          "line": 11,
+          "col": 7
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 11,
+          "col": 72
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "ELSE",
+          "line": 12,
+          "col": 7
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 12,
+          "col": 72
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "PRINT",
+          "line": 13,
+          "col": 7
+        },
+        {
+          "kind": "OPERATOR",
+          "value": "*",
+          "line": 13,
+          "col": 13
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ",",
+          "line": 13,
+          "col": 14
+        },
+        {
+          "kind": "IDENTIFIER",
+          "value": "trim",
+          "line": 13,
+          "col": 16
+        },
+        {
+          "kind": "DELIMITER",
+          "value": "(",
+          "line": 13,
+          "col": 20
+        },
+        {
+          "kind": "IDENTIFIER",
+          "value": "line",
+          "line": 13,
+          "col": 21
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ")",
+          "line": 13,
+          "col": 25
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 13,
+          "col": 72
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "END",
+          "line": 14,
+          "col": 7
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "IF",
+          "line": 14,
+          "col": 11
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 14,
+          "col": 72
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "END",
+          "line": 15,
+          "col": 7
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "DO",
+          "line": 15,
+          "col": 11
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 15,
+          "col": 72
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "PRINT",
+          "line": 16,
+          "col": 7
+        },
+        {
+          "kind": "OPERATOR",
+          "value": "*",
+          "line": 16,
+          "col": 13
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 16,
+          "col": 72
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "END",
+          "line": 18,
+          "col": 7
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "SUBROUTINE",
+          "line": 18,
+          "col": 11
+        },
+        {
+          "kind": "IDENTIFIER",
+          "value": "print_file",
+          "line": 18,
+          "col": 22
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 18,
+          "col": 72
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "PROGRAM",
+          "line": 20,
+          "col": 7
+        },
+        {
+          "kind": "IDENTIFIER",
+          "value": "write_iostat_example",
+          "line": 20,
+          "col": 15
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 20,
+          "col": 72
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "IMPLICIT",
+          "line": 21,
+          "col": 7
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "NONE",
+          "line": 21,
+          "col": 16
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 21,
+          "col": 72
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "INTEGER",
+          "line": 24,
+          "col": 7
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "UNIT",
+          "line": 24,
+          "col": 15
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ",",
+          "line": 24,
+          "col": 19
+        },
+        {
+          "kind": "IDENTIFIER",
+          "value": "io_stat",
+          "line": 24,
+          "col": 21
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 24,
+          "col": 72
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "CHARACTER",
+          "line": 25,
+          "col": 7
+        },
+        {
+          "kind": "OPERATOR",
+          "value": "*",
+          "line": 25,
+          "col": 16
+        },
+        {
+          "kind": "INTEGER_LIT",
+          "value": "20",
+          "line": 25,
+          "col": 17
+        },
+        {
+          "kind": "IDENTIFIER",
+          "value": "filename",
+          "line": 25,
+          "col": 20
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 25,
+          "col": 72
+        },
+        {
+          "kind": "IDENTIFIER",
+          "value": "io_stat",
+          "line": 27,
+          "col": 7
+        },
+        {
+          "kind": "OPERATOR",
+          "value": "=",
+          "line": 27,
+          "col": 15
+        },
+        {
+          "kind": "INTEGER_LIT",
+          "value": "0",
+          "line": 27,
+          "col": 17
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 27,
+          "col": 72
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "UNIT",
+          "line": 28,
+          "col": 7
+        },
+        {
+          "kind": "OPERATOR",
+          "value": "=",
+          "line": 28,
+          "col": 12
+        },
+        {
+          "kind": "INTEGER_LIT",
+          "value": "10",
+          "line": 28,
+          "col": 14
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 28,
+          "col": 72
+        },
+        {
+          "kind": "IDENTIFIER",
+          "value": "filename",
+          "line": 30,
+          "col": 7
+        },
+        {
+          "kind": "OPERATOR",
+          "value": "=",
+          "line": 30,
+          "col": 16
+        },
+        {
+          "kind": "STRING_LIT",
+          "value": "'write_iostat.txt'",
+          "line": 30,
+          "col": 18
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 30,
+          "col": 72
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "OPEN",
+          "line": 33,
+          "col": 7
+        },
+        {
+          "kind": "DELIMITER",
+          "value": "(",
+          "line": 33,
+          "col": 11
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "UNIT",
+          "line": 33,
+          "col": 12
+        },
+        {
+          "kind": "OPERATOR",
+          "value": "=",
+          "line": 33,
+          "col": 16
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "UNIT",
+          "line": 33,
+          "col": 17
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ",",
+          "line": 33,
+          "col": 21
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "FILE",
+          "line": 33,
+          "col": 23
+        },
+        {
+          "kind": "OPERATOR",
+          "value": "=",
+          "line": 33,
+          "col": 27
+        },
+        {
+          "kind": "IDENTIFIER",
+          "value": "filename",
+          "line": 33,
+          "col": 28
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ",",
+          "line": 33,
+          "col": 36
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "STATUS",
+          "line": 33,
+          "col": 38
+        },
+        {
+          "kind": "OPERATOR",
+          "value": "=",
+          "line": 33,
+          "col": 44
+        },
+        {
+          "kind": "STRING_LIT",
+          "value": "'replace'",
+          "line": 33,
+          "col": 45
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ",",
+          "line": 33,
+          "col": 54
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "ACTION",
+          "line": 34,
+          "col": 7
+        },
+        {
+          "kind": "OPERATOR",
+          "value": "=",
+          "line": 34,
+          "col": 13
+        },
+        {
+          "kind": "STRING_LIT",
+          "value": "'WRITE'",
+          "line": 34,
+          "col": 14
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ")",
+          "line": 34,
+          "col": 21
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 34,
+          "col": 72
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "PRINT",
+          "line": 35,
+          "col": 7
+        },
+        {
+          "kind": "OPERATOR",
+          "value": "*",
+          "line": 35,
+          "col": 13
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ",",
+          "line": 35,
+          "col": 14
+        },
+        {
+          "kind": "STRING_LIT",
+          "value": "'File opened for writing: '",
+          "line": 35,
+          "col": 16
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ",",
+          "line": 35,
+          "col": 43
+        },
+        {
+          "kind": "IDENTIFIER",
+          "value": "filename",
+          "line": 35,
+          "col": 45
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 35,
+          "col": 72
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "WRITE",
+          "line": 36,
+          "col": 7
+        },
+        {
+          "kind": "DELIMITER",
+          "value": "(",
+          "line": 36,
+          "col": 12
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "UNIT",
+          "line": 36,
+          "col": 13
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ",",
+          "line": 36,
+          "col": 17
+        },
+        {
+          "kind": "OPERATOR",
+          "value": "*",
+          "line": 36,
+          "col": 19
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ",",
+          "line": 36,
+          "col": 20
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "IOSTAT",
+          "line": 36,
+          "col": 22
+        },
+        {
+          "kind": "OPERATOR",
+          "value": "=",
+          "line": 36,
+          "col": 28
+        },
+        {
+          "kind": "IDENTIFIER",
+          "value": "io_stat",
+          "line": 36,
+          "col": 29
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ")",
+          "line": 36,
+          "col": 36
+        },
+        {
+          "kind": "STRING_LIT",
+          "value": "'This is a test write.'",
+          "line": 36,
+          "col": 38
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 36,
+          "col": 72
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "PRINT",
+          "line": 37,
+          "col": 7
+        },
+        {
+          "kind": "OPERATOR",
+          "value": "*",
+          "line": 37,
+          "col": 13
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ",",
+          "line": 37,
+          "col": 14
+        },
+        {
+          "kind": "STRING_LIT",
+          "value": "\"write iostat: \"",
+          "line": 37,
+          "col": 16
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ",",
+          "line": 37,
+          "col": 32
+        },
+        {
+          "kind": "IDENTIFIER",
+          "value": "io_stat",
+          "line": 37,
+          "col": 34
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 37,
+          "col": 72
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "CLOSE",
+          "line": 39,
+          "col": 7
+        },
+        {
+          "kind": "DELIMITER",
+          "value": "(",
+          "line": 39,
+          "col": 12
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "UNIT",
+          "line": 39,
+          "col": 13
+        },
+        {
+          "kind": "OPERATOR",
+          "value": "=",
+          "line": 39,
+          "col": 17
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "UNIT",
+          "line": 39,
+          "col": 18
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ")",
+          "line": 39,
+          "col": 22
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 39,
+          "col": 72
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "OPEN",
+          "line": 42,
+          "col": 7
+        },
+        {
+          "kind": "DELIMITER",
+          "value": "(",
+          "line": 42,
+          "col": 11
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "UNIT",
+          "line": 42,
+          "col": 12
+        },
+        {
+          "kind": "OPERATOR",
+          "value": "=",
+          "line": 42,
+          "col": 16
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "UNIT",
+          "line": 42,
+          "col": 17
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ",",
+          "line": 42,
+          "col": 21
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "FILE",
+          "line": 42,
+          "col": 23
+        },
+        {
+          "kind": "OPERATOR",
+          "value": "=",
+          "line": 42,
+          "col": 27
+        },
+        {
+          "kind": "IDENTIFIER",
+          "value": "filename",
+          "line": 42,
+          "col": 28
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ",",
+          "line": 42,
+          "col": 36
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "STATUS",
+          "line": 42,
+          "col": 38
+        },
+        {
+          "kind": "OPERATOR",
+          "value": "=",
+          "line": 42,
+          "col": 44
+        },
+        {
+          "kind": "STRING_LIT",
+          "value": "'old'",
+          "line": 42,
+          "col": 45
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ",",
+          "line": 42,
+          "col": 50
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "ACTION",
+          "line": 43,
+          "col": 7
+        },
+        {
+          "kind": "OPERATOR",
+          "value": "=",
+          "line": 43,
+          "col": 13
+        },
+        {
+          "kind": "STRING_LIT",
+          "value": "'READ'",
+          "line": 43,
+          "col": 14
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ",",
+          "line": 43,
+          "col": 20
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "POSITION",
+          "line": 43,
+          "col": 22
+        },
+        {
+          "kind": "OPERATOR",
+          "value": "=",
+          "line": 43,
+          "col": 30
+        },
+        {
+          "kind": "STRING_LIT",
+          "value": "'asis'",
+          "line": 43,
+          "col": 31
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ")",
+          "line": 43,
+          "col": 37
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 43,
+          "col": 72
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "PRINT",
+          "line": 44,
+          "col": 7
+        },
+        {
+          "kind": "OPERATOR",
+          "value": "*",
+          "line": 44,
+          "col": 13
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ",",
+          "line": 44,
+          "col": 14
+        },
+        {
+          "kind": "STRING_LIT",
+          "value": "'File opened for reading: '",
+          "line": 44,
+          "col": 16
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ",",
+          "line": 44,
+          "col": 43
+        },
+        {
+          "kind": "IDENTIFIER",
+          "value": "filename",
+          "line": 44,
+          "col": 45
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 44,
+          "col": 72
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "WRITE",
+          "line": 46,
+          "col": 7
+        },
+        {
+          "kind": "DELIMITER",
+          "value": "(",
+          "line": 46,
+          "col": 12
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "UNIT",
+          "line": 46,
+          "col": 13
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ",",
+          "line": 46,
+          "col": 17
+        },
+        {
+          "kind": "OPERATOR",
+          "value": "*",
+          "line": 46,
+          "col": 19
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ",",
+          "line": 46,
+          "col": 20
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "IOSTAT",
+          "line": 46,
+          "col": 22
+        },
+        {
+          "kind": "OPERATOR",
+          "value": "=",
+          "line": 46,
+          "col": 28
+        },
+        {
+          "kind": "IDENTIFIER",
+          "value": "io_stat",
+          "line": 46,
+          "col": 29
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ")",
+          "line": 46,
+          "col": 36
+        },
+        {
+          "kind": "STRING_LIT",
+          "value": "'This is a test read.'",
+          "line": 46,
+          "col": 38
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 46,
+          "col": 72
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "PRINT",
+          "line": 47,
+          "col": 7
+        },
+        {
+          "kind": "OPERATOR",
+          "value": "*",
+          "line": 47,
+          "col": 13
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ",",
+          "line": 47,
+          "col": 14
+        },
+        {
+          "kind": "STRING_LIT",
+          "value": "\"write2 iostat: \"",
+          "line": 47,
+          "col": 16
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ",",
+          "line": 47,
+          "col": 33
+        },
+        {
+          "kind": "IDENTIFIER",
+          "value": "io_stat",
+          "line": 47,
+          "col": 35
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 47,
+          "col": 72
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "IF",
+          "line": 48,
+          "col": 7
+        },
+        {
+          "kind": "DELIMITER",
+          "value": "(",
+          "line": 48,
+          "col": 10
+        },
+        {
+          "kind": "INTEGER_LIT",
+          "value": "0",
+          "line": 48,
+          "col": 11
+        },
+        {
+          "kind": "OPERATOR",
+          "value": ".NE.",
+          "line": 48,
+          "col": 13
+        },
+        {
+          "kind": "IDENTIFIER",
+          "value": "io_stat",
+          "line": 48,
+          "col": 18
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ")",
+          "line": 48,
+          "col": 25
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "PRINT",
+          "line": 48,
+          "col": 27
+        },
+        {
+          "kind": "OPERATOR",
+          "value": "*",
+          "line": 48,
+          "col": 33
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ",",
+          "line": 48,
+          "col": 34
+        },
+        {
+          "kind": "STRING_LIT",
+          "value": "'cannot write content of readonly file!'",
+          "line": 49,
+          "col": 7
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 49,
+          "col": 72
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "CALL",
+          "line": 50,
+          "col": 7
+        },
+        {
+          "kind": "IDENTIFIER",
+          "value": "print_file",
+          "line": 50,
+          "col": 12
+        },
+        {
+          "kind": "DELIMITER",
+          "value": "(",
+          "line": 50,
+          "col": 22
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "UNIT",
+          "line": 50,
+          "col": 23
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ")",
+          "line": 50,
+          "col": 27
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 50,
+          "col": 72
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "CLOSE",
+          "line": 52,
+          "col": 7
+        },
+        {
+          "kind": "DELIMITER",
+          "value": "(",
+          "line": 52,
+          "col": 12
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "UNIT",
+          "line": 52,
+          "col": 13
+        },
+        {
+          "kind": "OPERATOR",
+          "value": "=",
+          "line": 52,
+          "col": 17
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "UNIT",
+          "line": 52,
+          "col": 18
+        },
+        {
+          "kind": "DELIMITER",
+          "value": ")",
+          "line": 52,
+          "col": 22
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 52,
+          "col": 72
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "END",
+          "line": 54,
+          "col": 7
+        },
+        {
+          "kind": "KEYWORD",
+          "value": "PROGRAM",
+          "line": 54,
+          "col": 11
+        },
+        {
+          "kind": "EOL",
+          "value": "\n",
+          "line": 54,
+          "col": 72
+        },
+        {
+          "kind": "EOF",
+          "value": "",
+          "line": 56,
+          "col": 1
+        }
+      ],
+      "units": [
+        {
+          "__type__": "Subroutine",
+          "node_type": 2,
+          "line": 0,
+          "col": 0,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_iostat.f",
+          "label": 0,
+          "name": "print_file",
+          "params": [
+            {
+              "type": "variable",
+              "name": "unit_number"
+            }
+          ],
+          "body": [
+            {
+              "__type__": "Declaration",
+              "node_type": 6,
+              "line": 0,
+              "col": 0,
+              "source_file": "",
+              "label": 0,
+              "var_type": "INTEGER",
+              "kind": 0,
+              "length": 0,
+              "variables": [
+                {
+                  "__type__": "VariableInfo",
+                  "name": "unit_number",
+                  "dimension": [],
+                  "initial_value": null,
+                  "char_len": 0
+                }
+              ],
+              "attributes": [],
+              "common_name": "",
+              "dimension": [],
+              "implicit_rules": {}
+            },
+            {
+              "__type__": "Declaration",
+              "node_type": 6,
+              "line": 0,
+              "col": 0,
+              "source_file": "",
+              "label": 0,
+              "var_type": "CHARACTER",
+              "kind": 0,
+              "length": 30,
+              "variables": [
+                {
+                  "__type__": "VariableInfo",
+                  "name": "line",
+                  "dimension": [],
+                  "initial_value": null,
+                  "char_len": 30
+                }
+              ],
+              "attributes": [],
+              "common_name": "",
+              "dimension": [],
+              "implicit_rules": {}
+            },
+            {
+              "__type__": "IoStatement",
+              "node_type": 22,
+              "line": 0,
+              "col": 0,
+              "source_file": "",
+              "label": 0,
+              "io_type": "REWIND",
+              "unit": "unit_number",
+              "fmt": "",
+              "fmt_label": 0,
+              "fmt_expr": null,
+              "io_list": [],
+              "internal_file": null,
+              "end_label": 0,
+              "err_label": 0,
+              "iostat_var": "",
+              "rec": null,
+              "file": "",
+              "status": "",
+              "access": "",
+              "form": "",
+              "recl": null,
+              "blank": "",
+              "position": "",
+              "action": "",
+              "delim": "",
+              "pad": "",
+              "advance": "",
+              "nml_group": ""
+            },
+            {
+              "__type__": "IoStatement",
+              "node_type": 22,
+              "line": 0,
+              "col": 0,
+              "source_file": "",
+              "label": 0,
+              "io_type": "PRINT",
+              "unit": null,
+              "fmt": "*",
+              "fmt_label": 0,
+              "fmt_expr": null,
+              "io_list": [],
+              "internal_file": null,
+              "end_label": 0,
+              "err_label": 0,
+              "iostat_var": "",
+              "rec": null,
+              "file": "",
+              "status": "",
+              "access": "",
+              "form": "",
+              "recl": null,
+              "blank": "",
+              "position": "",
+              "action": "",
+              "delim": "",
+              "pad": "",
+              "advance": "",
+              "nml_group": ""
+            },
+            {
+              "__type__": "DoLoop",
+              "node_type": 10,
+              "line": 0,
+              "col": 0,
+              "source_file": "",
+              "label": 0,
+              "var_name": "",
+              "start": null,
+              "end": null,
+              "step": null,
+              "body": [
+                {
+                  "__type__": "IoStatement",
+                  "node_type": 22,
+                  "line": 0,
+                  "col": 0,
+                  "source_file": "",
+                  "label": 0,
+                  "io_type": "READ",
+                  "unit": "unit_number",
+                  "fmt": "'(A)'",
+                  "fmt_label": 0,
+                  "fmt_expr": null,
+                  "io_list": [
+                    {
+                      "__type__": "Identifier",
+                      "node_type": 42,
+                      "line": 0,
+                      "col": 0,
+                      "source_file": "",
+                      "label": 0,
+                      "name": "line"
+                    }
+                  ],
+                  "internal_file": {
+                    "__type__": "Identifier",
+                    "node_type": 42,
+                    "line": 0,
+                    "col": 0,
+                    "source_file": "",
+                    "label": 0,
+                    "name": "unit_number"
+                  },
+                  "end_label": 0,
+                  "err_label": 0,
+                  "iostat_var": "ios",
+                  "rec": null,
+                  "file": "",
+                  "status": "",
+                  "access": "",
+                  "form": "",
+                  "recl": null,
+                  "blank": "",
+                  "position": "",
+                  "action": "",
+                  "delim": "",
+                  "pad": "",
+                  "advance": "",
+                  "nml_group": ""
+                },
+                {
+                  "__type__": "IfBlock",
+                  "node_type": 9,
+                  "line": 0,
+                  "col": 0,
+                  "source_file": "",
+                  "label": 0,
+                  "condition": {
+                    "__type__": "BinaryOp",
+                    "node_type": 39,
+                    "line": 0,
+                    "col": 0,
+                    "source_file": "",
+                    "label": 0,
+                    "op": ".NE.",
+                    "left": {
+                      "__type__": "Identifier",
+                      "node_type": 42,
+                      "line": 0,
+                      "col": 0,
+                      "source_file": "",
+                      "label": 0,
+                      "name": "ios"
+                    },
+                    "right": {
+                      "__type__": "Literal",
+                      "node_type": 41,
+                      "line": 0,
+                      "col": 0,
+                      "source_file": "",
+                      "label": 0,
+                      "value": 0,
+                      "lit_type": "INTEGER"
+                    }
+                  },
+                  "then_body": [
+                    {
+                      "__type__": "Return",
+                      "node_type": 16,
+                      "line": 0,
+                      "col": 0,
+                      "source_file": "",
+                      "label": 0,
+                      "alternate_index": 0
+                    }
+                  ],
+                  "else_if_blocks": [],
+                  "else_body": [
+                    {
+                      "__type__": "IoStatement",
+                      "node_type": 22,
+                      "line": 0,
+                      "col": 0,
+                      "source_file": "",
+                      "label": 0,
+                      "io_type": "PRINT",
+                      "unit": null,
+                      "fmt": "*",
+                      "fmt_label": 0,
+                      "fmt_expr": null,
+                      "io_list": [
+                        {
+                          "__type__": "FunctionCall",
+                          "node_type": 44,
+                          "line": 0,
+                          "col": 0,
+                          "source_file": "",
+                          "label": 0,
+                          "name": "trim",
+                          "args": [
+                            {
+                              "__type__": "Identifier",
+                              "node_type": 42,
+                              "line": 0,
+                              "col": 0,
+                              "source_file": "",
+                              "label": 0,
+                              "name": "line"
+                            }
+                          ],
+                          "is_intrinsic": false
+                        }
+                      ],
+                      "internal_file": null,
+                      "end_label": 0,
+                      "err_label": 0,
+                      "iostat_var": "",
+                      "rec": null,
+                      "file": "",
+                      "status": "",
+                      "access": "",
+                      "form": "",
+                      "recl": null,
+                      "blank": "",
+                      "position": "",
+                      "action": "",
+                      "delim": "",
+                      "pad": "",
+                      "advance": "",
+                      "nml_group": ""
+                    }
+                  ]
+                }
+              ],
+              "is_do_while": true,
+              "while_condition": {
+                "__type__": "Literal",
+                "node_type": 41,
+                "line": 0,
+                "col": 0,
+                "source_file": "",
+                "label": 0,
+                "value": true,
+                "lit_type": "LOGICAL"
+              }
+            },
+            {
+              "__type__": "IoStatement",
+              "node_type": 22,
+              "line": 0,
+              "col": 0,
+              "source_file": "",
+              "label": 0,
+              "io_type": "PRINT",
+              "unit": null,
+              "fmt": "*",
+              "fmt_label": 0,
+              "fmt_expr": null,
+              "io_list": [],
+              "internal_file": null,
+              "end_label": 0,
+              "err_label": 0,
+              "iostat_var": "",
+              "rec": null,
+              "file": "",
+              "status": "",
+              "access": "",
+              "form": "",
+              "recl": null,
+              "blank": "",
+              "position": "",
+              "action": "",
+              "delim": "",
+              "pad": "",
+              "advance": "",
+              "nml_group": ""
+            }
+          ],
+          "contains": [],
+          "entries": [],
+          "alternate_returns": 0,
+          "is_recursive": false,
+          "save_vars": []
+        },
+        {
+          "__type__": "Program",
+          "node_type": 1,
+          "line": 0,
+          "col": 0,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_iostat.f",
+          "label": 0,
+          "name": "write_iostat_example",
+          "body": [
+            {
+              "__type__": "Declaration",
+              "node_type": 6,
+              "line": 0,
+              "col": 0,
+              "source_file": "",
+              "label": 0,
+              "var_type": "IMPLICIT",
+              "kind": 0,
+              "length": 0,
+              "variables": [],
+              "attributes": [],
+              "common_name": "",
+              "dimension": [],
+              "implicit_rules": {}
+            },
+            {
+              "__type__": "Declaration",
+              "node_type": 6,
+              "line": 0,
+              "col": 0,
+              "source_file": "",
+              "label": 0,
+              "var_type": "INTEGER",
+              "kind": 0,
+              "length": 0,
+              "variables": [
+                {
+                  "__type__": "VariableInfo",
+                  "name": "unit",
+                  "dimension": [],
+                  "initial_value": null,
+                  "char_len": 0
+                },
+                {
+                  "__type__": "VariableInfo",
+                  "name": "io_stat",
+                  "dimension": [],
+                  "initial_value": null,
+                  "char_len": 0
+                }
+              ],
+              "attributes": [],
+              "common_name": "",
+              "dimension": [],
+              "implicit_rules": {}
+            },
+            {
+              "__type__": "Declaration",
+              "node_type": 6,
+              "line": 0,
+              "col": 0,
+              "source_file": "",
+              "label": 0,
+              "var_type": "CHARACTER",
+              "kind": 0,
+              "length": 20,
+              "variables": [
+                {
+                  "__type__": "VariableInfo",
+                  "name": "filename",
+                  "dimension": [],
+                  "initial_value": null,
+                  "char_len": 20
+                }
+              ],
+              "attributes": [],
+              "common_name": "",
+              "dimension": [],
+              "implicit_rules": {}
+            },
+            {
+              "__type__": "Assignment",
+              "node_type": 7,
+              "line": 0,
+              "col": 0,
+              "source_file": "",
+              "label": 0,
+              "target": {
+                "__type__": "Identifier",
+                "node_type": 42,
+                "line": 0,
+                "col": 0,
+                "source_file": "",
+                "label": 0,
+                "name": "io_stat"
+              },
+              "value": {
+                "__type__": "Literal",
+                "node_type": 41,
+                "line": 0,
+                "col": 0,
+                "source_file": "",
+                "label": 0,
+                "value": 0,
+                "lit_type": "INTEGER"
+              }
+            },
+            {
+              "__type__": "Assignment",
+              "node_type": 7,
+              "line": 0,
+              "col": 0,
+              "source_file": "",
+              "label": 0,
+              "target": {
+                "__type__": "Identifier",
+                "node_type": 42,
+                "line": 0,
+                "col": 0,
+                "source_file": "",
+                "label": 0,
+                "name": "UNIT"
+              },
+              "value": {
+                "__type__": "Literal",
+                "node_type": 41,
+                "line": 0,
+                "col": 0,
+                "source_file": "",
+                "label": 0,
+                "value": 10,
+                "lit_type": "INTEGER"
+              }
+            },
+            {
+              "__type__": "Assignment",
+              "node_type": 7,
+              "line": 0,
+              "col": 0,
+              "source_file": "",
+              "label": 0,
+              "target": {
+                "__type__": "Identifier",
+                "node_type": 42,
+                "line": 0,
+                "col": 0,
+                "source_file": "",
+                "label": 0,
+                "name": "filename"
+              },
+              "value": {
+                "__type__": "Literal",
+                "node_type": 41,
+                "line": 0,
+                "col": 0,
+                "source_file": "",
+                "label": 0,
+                "value": "'write_iostat.txt'",
+                "lit_type": "CHARACTER"
+              }
+            },
+            {
+              "__type__": "IoStatement",
+              "node_type": 22,
+              "line": 0,
+              "col": 0,
+              "source_file": "",
+              "label": 0,
+              "io_type": "OPEN",
+              "unit": "unit",
+              "fmt": "",
+              "fmt_label": 0,
+              "fmt_expr": null,
+              "io_list": [],
+              "internal_file": null,
+              "end_label": 0,
+              "err_label": 0,
+              "iostat_var": "",
+              "rec": null,
+              "file": "filename",
+              "status": "replace",
+              "access": "",
+              "form": "",
+              "recl": null,
+              "blank": "",
+              "position": "",
+              "action": "WRITE",
+              "delim": "",
+              "pad": "",
+              "advance": "",
+              "nml_group": ""
+            },
+            {
+              "__type__": "IoStatement",
+              "node_type": 22,
+              "line": 0,
+              "col": 0,
+              "source_file": "",
+              "label": 0,
+              "io_type": "PRINT",
+              "unit": null,
+              "fmt": "*",
+              "fmt_label": 0,
+              "fmt_expr": null,
+              "io_list": [
+                {
+                  "__type__": "Literal",
+                  "node_type": 41,
+                  "line": 0,
+                  "col": 0,
+                  "source_file": "",
+                  "label": 0,
+                  "value": "'File opened for writing: '",
+                  "lit_type": "CHARACTER"
+                },
+                {
+                  "__type__": "Identifier",
+                  "node_type": 42,
+                  "line": 0,
+                  "col": 0,
+                  "source_file": "",
+                  "label": 0,
+                  "name": "filename"
+                }
+              ],
+              "internal_file": null,
+              "end_label": 0,
+              "err_label": 0,
+              "iostat_var": "",
+              "rec": null,
+              "file": "",
+              "status": "",
+              "access": "",
+              "form": "",
+              "recl": null,
+              "blank": "",
+              "position": "",
+              "action": "",
+              "delim": "",
+              "pad": "",
+              "advance": "",
+              "nml_group": ""
+            },
+            {
+              "__type__": "IoStatement",
+              "node_type": 22,
+              "line": 0,
+              "col": 0,
+              "source_file": "",
+              "label": 0,
+              "io_type": "WRITE",
+              "unit": "unit",
+              "fmt": "*",
+              "fmt_label": 0,
+              "fmt_expr": null,
+              "io_list": [
+                {
+                  "__type__": "Literal",
+                  "node_type": 41,
+                  "line": 0,
+                  "col": 0,
+                  "source_file": "",
+                  "label": 0,
+                  "value": "'This is a test write.'",
+                  "lit_type": "CHARACTER"
+                }
+              ],
+              "internal_file": {
+                "__type__": "Identifier",
+                "node_type": 42,
+                "line": 0,
+                "col": 0,
+                "source_file": "",
+                "label": 0,
+                "name": "unit"
+              },
+              "end_label": 0,
+              "err_label": 0,
+              "iostat_var": "io_stat",
+              "rec": null,
+              "file": "",
+              "status": "",
+              "access": "",
+              "form": "",
+              "recl": null,
+              "blank": "",
+              "position": "",
+              "action": "",
+              "delim": "",
+              "pad": "",
+              "advance": "",
+              "nml_group": ""
+            },
+            {
+              "__type__": "IoStatement",
+              "node_type": 22,
+              "line": 0,
+              "col": 0,
+              "source_file": "",
+              "label": 0,
+              "io_type": "PRINT",
+              "unit": null,
+              "fmt": "*",
+              "fmt_label": 0,
+              "fmt_expr": null,
+              "io_list": [
+                {
+                  "__type__": "Literal",
+                  "node_type": 41,
+                  "line": 0,
+                  "col": 0,
+                  "source_file": "",
+                  "label": 0,
+                  "value": "\"write iostat: \"",
+                  "lit_type": "CHARACTER"
+                },
+                {
+                  "__type__": "Identifier",
+                  "node_type": 42,
+                  "line": 0,
+                  "col": 0,
+                  "source_file": "",
+                  "label": 0,
+                  "name": "io_stat"
+                }
+              ],
+              "internal_file": null,
+              "end_label": 0,
+              "err_label": 0,
+              "iostat_var": "",
+              "rec": null,
+              "file": "",
+              "status": "",
+              "access": "",
+              "form": "",
+              "recl": null,
+              "blank": "",
+              "position": "",
+              "action": "",
+              "delim": "",
+              "pad": "",
+              "advance": "",
+              "nml_group": ""
+            },
+            {
+              "__type__": "IoStatement",
+              "node_type": 22,
+              "line": 0,
+              "col": 0,
+              "source_file": "",
+              "label": 0,
+              "io_type": "CLOSE",
+              "unit": "unit",
+              "fmt": "",
+              "fmt_label": 0,
+              "fmt_expr": null,
+              "io_list": [],
+              "internal_file": null,
+              "end_label": 0,
+              "err_label": 0,
+              "iostat_var": "",
+              "rec": null,
+              "file": "",
+              "status": "",
+              "access": "",
+              "form": "",
+              "recl": null,
+              "blank": "",
+              "position": "",
+              "action": "",
+              "delim": "",
+              "pad": "",
+              "advance": "",
+              "nml_group": ""
+            },
+            {
+              "__type__": "IoStatement",
+              "node_type": 22,
+              "line": 0,
+              "col": 0,
+              "source_file": "",
+              "label": 0,
+              "io_type": "OPEN",
+              "unit": "unit",
+              "fmt": "",
+              "fmt_label": 0,
+              "fmt_expr": null,
+              "io_list": [],
+              "internal_file": null,
+              "end_label": 0,
+              "err_label": 0,
+              "iostat_var": "",
+              "rec": null,
+              "file": "filename",
+              "status": "old",
+              "access": "",
+              "form": "",
+              "recl": null,
+              "blank": "",
+              "position": "asis",
+              "action": "READ",
+              "delim": "",
+              "pad": "",
+              "advance": "",
+              "nml_group": ""
+            },
+            {
+              "__type__": "IoStatement",
+              "node_type": 22,
+              "line": 0,
+              "col": 0,
+              "source_file": "",
+              "label": 0,
+              "io_type": "PRINT",
+              "unit": null,
+              "fmt": "*",
+              "fmt_label": 0,
+              "fmt_expr": null,
+              "io_list": [
+                {
+                  "__type__": "Literal",
+                  "node_type": 41,
+                  "line": 0,
+                  "col": 0,
+                  "source_file": "",
+                  "label": 0,
+                  "value": "'File opened for reading: '",
+                  "lit_type": "CHARACTER"
+                },
+                {
+                  "__type__": "Identifier",
+                  "node_type": 42,
+                  "line": 0,
+                  "col": 0,
+                  "source_file": "",
+                  "label": 0,
+                  "name": "filename"
+                }
+              ],
+              "internal_file": null,
+              "end_label": 0,
+              "err_label": 0,
+              "iostat_var": "",
+              "rec": null,
+              "file": "",
+              "status": "",
+              "access": "",
+              "form": "",
+              "recl": null,
+              "blank": "",
+              "position": "",
+              "action": "",
+              "delim": "",
+              "pad": "",
+              "advance": "",
+              "nml_group": ""
+            },
+            {
+              "__type__": "IoStatement",
+              "node_type": 22,
+              "line": 0,
+              "col": 0,
+              "source_file": "",
+              "label": 0,
+              "io_type": "WRITE",
+              "unit": "unit",
+              "fmt": "*",
+              "fmt_label": 0,
+              "fmt_expr": null,
+              "io_list": [
+                {
+                  "__type__": "Literal",
+                  "node_type": 41,
+                  "line": 0,
+                  "col": 0,
+                  "source_file": "",
+                  "label": 0,
+                  "value": "'This is a test read.'",
+                  "lit_type": "CHARACTER"
+                }
+              ],
+              "internal_file": {
+                "__type__": "Identifier",
+                "node_type": 42,
+                "line": 0,
+                "col": 0,
+                "source_file": "",
+                "label": 0,
+                "name": "unit"
+              },
+              "end_label": 0,
+              "err_label": 0,
+              "iostat_var": "io_stat",
+              "rec": null,
+              "file": "",
+              "status": "",
+              "access": "",
+              "form": "",
+              "recl": null,
+              "blank": "",
+              "position": "",
+              "action": "",
+              "delim": "",
+              "pad": "",
+              "advance": "",
+              "nml_group": ""
+            },
+            {
+              "__type__": "IoStatement",
+              "node_type": 22,
+              "line": 0,
+              "col": 0,
+              "source_file": "",
+              "label": 0,
+              "io_type": "PRINT",
+              "unit": null,
+              "fmt": "*",
+              "fmt_label": 0,
+              "fmt_expr": null,
+              "io_list": [
+                {
+                  "__type__": "Literal",
+                  "node_type": 41,
+                  "line": 0,
+                  "col": 0,
+                  "source_file": "",
+                  "label": 0,
+                  "value": "\"write2 iostat: \"",
+                  "lit_type": "CHARACTER"
+                },
+                {
+                  "__type__": "Identifier",
+                  "node_type": 42,
+                  "line": 0,
+                  "col": 0,
+                  "source_file": "",
+                  "label": 0,
+                  "name": "io_stat"
+                }
+              ],
+              "internal_file": null,
+              "end_label": 0,
+              "err_label": 0,
+              "iostat_var": "",
+              "rec": null,
+              "file": "",
+              "status": "",
+              "access": "",
+              "form": "",
+              "recl": null,
+              "blank": "",
+              "position": "",
+              "action": "",
+              "delim": "",
+              "pad": "",
+              "advance": "",
+              "nml_group": ""
+            },
+            {
+              "__type__": "IfBlock",
+              "node_type": 9,
+              "line": 0,
+              "col": 0,
+              "source_file": "",
+              "label": 0,
+              "condition": {
+                "__type__": "BinaryOp",
+                "node_type": 39,
+                "line": 0,
+                "col": 0,
+                "source_file": "",
+                "label": 0,
+                "op": ".NE.",
+                "left": {
+                  "__type__": "Literal",
+                  "node_type": 41,
+                  "line": 0,
+                  "col": 0,
+                  "source_file": "",
+                  "label": 0,
+                  "value": 0,
+                  "lit_type": "INTEGER"
+                },
+                "right": {
+                  "__type__": "Identifier",
+                  "node_type": 42,
+                  "line": 0,
+                  "col": 0,
+                  "source_file": "",
+                  "label": 0,
+                  "name": "io_stat"
+                }
+              },
+              "then_body": [
+                {
+                  "__type__": "IoStatement",
+                  "node_type": 22,
+                  "line": 0,
+                  "col": 0,
+                  "source_file": "",
+                  "label": 0,
+                  "io_type": "PRINT",
+                  "unit": null,
+                  "fmt": "*",
+                  "fmt_label": 0,
+                  "fmt_expr": null,
+                  "io_list": [
+                    {
+                      "__type__": "Literal",
+                      "node_type": 41,
+                      "line": 0,
+                      "col": 0,
+                      "source_file": "",
+                      "label": 0,
+                      "value": "'cannot write content of readonly file!'",
+                      "lit_type": "CHARACTER"
+                    }
+                  ],
+                  "internal_file": null,
+                  "end_label": 0,
+                  "err_label": 0,
+                  "iostat_var": "",
+                  "rec": null,
+                  "file": "",
+                  "status": "",
+                  "access": "",
+                  "form": "",
+                  "recl": null,
+                  "blank": "",
+                  "position": "",
+                  "action": "",
+                  "delim": "",
+                  "pad": "",
+                  "advance": "",
+                  "nml_group": ""
+                }
+              ],
+              "else_if_blocks": [],
+              "else_body": []
+            },
+            {
+              "__type__": "Call",
+              "node_type": 8,
+              "line": 0,
+              "col": 0,
+              "source_file": "",
+              "label": 0,
+              "name": "print_file",
+              "args": [
+                {
+                  "__type__": "Identifier",
+                  "node_type": 42,
+                  "line": 0,
+                  "col": 0,
+                  "source_file": "",
+                  "label": 0,
+                  "name": "unit"
+                }
+              ],
+              "alternate_return_labels": []
+            },
+            {
+              "__type__": "IoStatement",
+              "node_type": 22,
+              "line": 0,
+              "col": 0,
+              "source_file": "",
+              "label": 0,
+              "io_type": "CLOSE",
+              "unit": "unit",
+              "fmt": "",
+              "fmt_label": 0,
+              "fmt_expr": null,
+              "io_list": [],
+              "internal_file": null,
+              "end_label": 0,
+              "err_label": 0,
+              "iostat_var": "",
+              "rec": null,
+              "file": "",
+              "status": "",
+              "access": "",
+              "form": "",
+              "recl": null,
+              "blank": "",
+              "position": "",
+              "action": "",
+              "delim": "",
+              "pad": "",
+              "advance": "",
+              "nml_group": ""
+            }
+          ],
+          "contains": []
+        }
+      ],
+      "errors": [],
+      "warnings": [],
+      "id": "f001",
+      "source_path": "/home/lurker/playground/deepf2cpp/test/write_iostat.f"
+    }
+  ]
+}

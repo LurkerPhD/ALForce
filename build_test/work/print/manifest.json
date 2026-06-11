@@ -1,0 +1,22 @@
+{
+  "step": "discover",
+  "version": "0.1.0",
+  "config": {
+    "paths_input": [
+      "/home/lurker/playground/deepf2cpp/test/print.f"
+    ],
+    "json_config_file": null
+  },
+  "files": [
+    {
+      "id": "f001",
+      "path": "/home/lurker/playground/deepf2cpp/test/print.f",
+      "abs_path": "/home/lurker/playground/deepf2cpp/test/print.f",
+      "format": "fixed",
+      "size_bytes": 561,
+      "sha256": "4d3c8b9ccaccb38fc81d19b6c3c5b30b951d53a45a83db5d7e2bdb6589eb13da"
+    }
+  ],
+  "total_count": 1,
+  "skipped": []
+}

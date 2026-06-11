@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_alternate_return_save_fortran.dir/alternate_return_save.f.o -o fort_exe/f2c_alternate_return_save_fortran 

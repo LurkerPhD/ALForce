@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_dp_example_fortran.dir/dp_example.f.o -o fort_exe/f2c_dp_example_fortran 

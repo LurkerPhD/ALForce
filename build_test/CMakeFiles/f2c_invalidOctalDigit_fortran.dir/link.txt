@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_invalidOctalDigit_fortran.dir/invalidOctalDigit.f.o -o fort_exe/f2c_invalidOctalDigit_fortran 

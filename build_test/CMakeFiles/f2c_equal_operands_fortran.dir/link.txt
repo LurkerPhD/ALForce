@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_equal_operands_fortran.dir/equal_operands.f.o -o fort_exe/f2c_equal_operands_fortran 

@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_random_number_fortran.dir/random_number.f.o -o fort_exe/f2c_random_number_fortran 

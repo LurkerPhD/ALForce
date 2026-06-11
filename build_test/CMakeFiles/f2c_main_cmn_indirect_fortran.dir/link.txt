@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_main_cmn_indirect_fortran.dir/main_cmn_indirect.f.o -o fort_exe/f2c_main_cmn_indirect_fortran 

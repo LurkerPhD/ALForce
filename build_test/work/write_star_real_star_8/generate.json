@@ -1,0 +1,14 @@
+{
+  "step": "generate",
+  "outputs": [
+    {
+      "file": "/home/lurker/playground/deepf2cpp/build_test/gen/write_star_real_star_8/write_star_real_star_8.cpp",
+      "size": 607
+    },
+    {
+      "file": "/home/lurker/playground/deepf2cpp/build_test/gen/write_star_real_star_8/write_star_real_star_8.h",
+      "size": 359
+    }
+  ],
+  "total_output_size": 966
+}

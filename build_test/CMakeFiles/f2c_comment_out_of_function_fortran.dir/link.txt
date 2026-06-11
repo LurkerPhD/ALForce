@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_comment_out_of_function_fortran.dir/comment_out_of_function.f.o -o fort_exe/f2c_comment_out_of_function_fortran 

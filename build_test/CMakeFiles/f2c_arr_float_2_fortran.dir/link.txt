@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_arr_float_2_fortran.dir/arr_float_2.f.o -o fort_exe/f2c_arr_float_2_fortran 

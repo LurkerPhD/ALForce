@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_func_in_if_cond_fortran.dir/func_in_if_cond.f.o -o fort_exe/f2c_func_in_if_cond_fortran 

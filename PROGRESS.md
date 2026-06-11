@@ -73,7 +73,7 @@
 - [x] `test/write_implied_do_3.f`
 - [x] `test/write_implied_do_4.f`
 - [x] `test/write_implied_do_5.f`
-- [ ] ⚠ DIFF      `test/write_read_end_err_implied_do.f`
+- [x] PASS      `test/write_read_end_err_implied_do.f`
 
 
 ### 1.4 内部WRITE

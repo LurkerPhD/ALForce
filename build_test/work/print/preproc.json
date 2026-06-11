@@ -1,0 +1,150 @@
+{
+  "step": "preproc",
+  "files": [
+    {
+      "preprocessed_text": "      program prog\n      character fmt*7\n      external dynfmt\n      character*4 dynfmt\n      print *, 12, 'Zpq'\n   10 format(i2,a3)\n      print 10, 34, 'Jel'\n      print '(a3,i2)', 'OwM', 56\n      fmt = '(a4,i1)'\n      print fmt, 'TvDp', 7\n      do i=1,2\n        print dynfmt(i), i+8\n      enddo\n      print *\n   20 format(3hXuW)\n      print 20\n      print '(i2,i3)', (i*3,i=3,4)\n      end\n\n      character*4 function dynfmt(i)\n      if (i .eq. 1) then\n        dynfmt = '(i1)'\n      else\n        dynfmt = '(i2)'\n      endif\n      end\n",
+      "includes": [],
+      "line_map": [
+        {
+          "output_line": 1,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/print.f",
+          "source_line": 1
+        },
+        {
+          "output_line": 2,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/print.f",
+          "source_line": 2
+        },
+        {
+          "output_line": 3,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/print.f",
+          "source_line": 3
+        },
+        {
+          "output_line": 4,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/print.f",
+          "source_line": 4
+        },
+        {
+          "output_line": 5,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/print.f",
+          "source_line": 5
+        },
+        {
+          "output_line": 6,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/print.f",
+          "source_line": 6
+        },
+        {
+          "output_line": 7,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/print.f",
+          "source_line": 7
+        },
+        {
+          "output_line": 8,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/print.f",
+          "source_line": 8
+        },
+        {
+          "output_line": 9,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/print.f",
+          "source_line": 9
+        },
+        {
+          "output_line": 10,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/print.f",
+          "source_line": 10
+        },
+        {
+          "output_line": 11,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/print.f",
+          "source_line": 11
+        },
+        {
+          "output_line": 12,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/print.f",
+          "source_line": 12
+        },
+        {
+          "output_line": 13,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/print.f",
+          "source_line": 13
+        },
+        {
+          "output_line": 14,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/print.f",
+          "source_line": 14
+        },
+        {
+          "output_line": 15,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/print.f",
+          "source_line": 15
+        },
+        {
+          "output_line": 16,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/print.f",
+          "source_line": 16
+        },
+        {
+          "output_line": 17,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/print.f",
+          "source_line": 17
+        },
+        {
+          "output_line": 18,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/print.f",
+          "source_line": 18
+        },
+        {
+          "output_line": 19,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/print.f",
+          "source_line": 19
+        },
+        {
+          "output_line": 20,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/print.f",
+          "source_line": 20
+        },
+        {
+          "output_line": 21,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/print.f",
+          "source_line": 21
+        },
+        {
+          "output_line": 22,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/print.f",
+          "source_line": 22
+        },
+        {
+          "output_line": 23,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/print.f",
+          "source_line": 23
+        },
+        {
+          "output_line": 24,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/print.f",
+          "source_line": 24
+        },
+        {
+          "output_line": 25,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/print.f",
+          "source_line": 25
+        },
+        {
+          "output_line": 26,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/print.f",
+          "source_line": 26
+        },
+        {
+          "output_line": 27,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/print.f",
+          "source_line": 27
+        }
+      ],
+      "encoding": "ascii",
+      "warnings": [],
+      "id": "f001",
+      "source_path": "/home/lurker/playground/deepf2cpp/test/print.f"
+    }
+  ]
+}

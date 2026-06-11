@@ -1,0 +1,65 @@
+{
+  "step": "preproc",
+  "files": [
+    {
+      "preprocessed_text": "      program prog\n      double precision val\n      do ie=-30,30\n        if ((ie .ge. -4 .and. ie .le. 17) .or. mod(ie, 10) .eq. 0) then\n          val = 1.2345678901234567D0*10.D0**ie\n          write(6, *) val\n        endif\n      enddo\n      end\n",
+      "includes": [],
+      "line_map": [
+        {
+          "output_line": 1,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_star_real_star_8.f",
+          "source_line": 1
+        },
+        {
+          "output_line": 2,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_star_real_star_8.f",
+          "source_line": 2
+        },
+        {
+          "output_line": 3,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_star_real_star_8.f",
+          "source_line": 3
+        },
+        {
+          "output_line": 4,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_star_real_star_8.f",
+          "source_line": 4
+        },
+        {
+          "output_line": 5,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_star_real_star_8.f",
+          "source_line": 5
+        },
+        {
+          "output_line": 6,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_star_real_star_8.f",
+          "source_line": 6
+        },
+        {
+          "output_line": 7,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_star_real_star_8.f",
+          "source_line": 7
+        },
+        {
+          "output_line": 8,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_star_real_star_8.f",
+          "source_line": 8
+        },
+        {
+          "output_line": 9,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_star_real_star_8.f",
+          "source_line": 9
+        },
+        {
+          "output_line": 10,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_star_real_star_8.f",
+          "source_line": 10
+        }
+      ],
+      "encoding": "ascii",
+      "warnings": [],
+      "id": "f001",
+      "source_path": "/home/lurker/playground/deepf2cpp/test/write_star_real_star_8.f"
+    }
+  ]
+}

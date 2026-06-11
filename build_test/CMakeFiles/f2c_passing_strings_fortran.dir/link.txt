@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_passing_strings_fortran.dir/passing_strings.f.o -o fort_exe/f2c_passing_strings_fortran 

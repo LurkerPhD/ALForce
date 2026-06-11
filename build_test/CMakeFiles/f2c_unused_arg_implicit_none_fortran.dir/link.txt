@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_unused_arg_implicit_none_fortran.dir/unused_arg_implicit_none.f.o -o fort_exe/f2c_unused_arg_implicit_none_fortran 

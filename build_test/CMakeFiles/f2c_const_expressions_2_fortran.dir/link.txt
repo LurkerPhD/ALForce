@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_const_expressions_2_fortran.dir/const_expressions_2.f.o -o fort_exe/f2c_const_expressions_2_fortran 

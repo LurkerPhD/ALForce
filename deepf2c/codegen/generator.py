@@ -1935,7 +1935,14 @@ class CppGenerator:
             iostat_var = stmt.get("iostat_var", "")
             iostat_suffix = f'.iostat({iostat_var})' if iostat_var else ''
             items = stmt.get("io_list", [])
-            item_parts = [self._ido_expr(i) if isinstance(i, dict) and i.get("__type__") == "ImpliedDo" else self._expr_str(i) for i in items]
+            # For READ with implied-DO items, expand them inline so read
+            # values go directly into the target variables (not temp copies)
+            item_parts = []
+            for item in items:
+                if isinstance(item, dict) and item.get("__type__") == "ImpliedDo":
+                    item_parts.extend(self._read_expand_implied_do(item))
+                else:
+                    item_parts.append(self._expr_str(item))
             items_str = ", ".join(item_parts)
             items_part = f", {items_str}" if items_str else ""
             if internal_file:
@@ -1959,7 +1966,40 @@ class CppGenerator:
                 fmt_cpp = self._fmt_str(fmt)
                 self._emit(f'f2c::read({unit}, "{fmt_cpp}"){iostat_suffix}{items_part};')
 
-        # ERR=/END= error checks (skip for internal file reads)
+    def _read_expand_implied_do(self, item: dict) -> list:
+        """Expand a READ ImpliedDo into a list of expression strings with
+        literal index values substituted. This ensures read values go
+        directly into the target variables instead of temp copies."""
+        var = item.get("var", "i")
+        start = self._expr_str(item.get("start", 1))
+        end = self._expr_str(item.get("end", 1))
+        body = item.get("body")
+        try:
+            s_val = int(start) if start.lstrip('-').isdigit() else None
+            e_val = int(end) if end.lstrip('-').isdigit() else None
+        except (ValueError, AttributeError):
+            return [self._ido_expr(item)]  # fallback: use ido
+        if s_val is None or e_val is None:
+            return [self._ido_expr(item)]
+        step = item.get("step")
+        step_val = int(self._expr_str(step)) if step else 1
+        results = []
+        for idx in range(s_val, e_val + 1, step_val):
+            # Substitute the loop variable in the body expression
+            if isinstance(body, dict):
+                # For simple body, get expression and replace var
+                expr = self._expr_str(body)
+                # Simple token replacement of var name
+                import re
+                expr = re.sub(r'\b' + re.escape(var) + r'\b', str(idx), expr)
+                results.append(expr)
+            elif isinstance(body, list):
+                for b in body:
+                    expr = self._expr_str(b)
+                    import re
+                    expr = re.sub(r'\b' + re.escape(var) + r'\b', str(idx), expr)
+                    results.append(expr)
+        return results
         err_label = stmt.get("err_label", 0)
         end_label = stmt.get("end_label", 0)
         if err_label and stmt.get("unit") and not stmt.get("internal_file"):

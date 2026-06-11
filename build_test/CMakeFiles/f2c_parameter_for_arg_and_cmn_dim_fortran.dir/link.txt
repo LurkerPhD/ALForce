@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_parameter_for_arg_and_cmn_dim_fortran.dir/parameter_for_arg_and_cmn_dim.f.o -o fort_exe/f2c_parameter_for_arg_and_cmn_dim_fortran 

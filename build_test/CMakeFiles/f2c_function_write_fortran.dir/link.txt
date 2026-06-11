@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_function_write_fortran.dir/function_write.f.o -o fort_exe/f2c_function_write_fortran 

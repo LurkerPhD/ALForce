@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_blockdata_unnamed_fortran.dir/blockdata_unnamed.f.o -o fort_exe/f2c_blockdata_unnamed_fortran 

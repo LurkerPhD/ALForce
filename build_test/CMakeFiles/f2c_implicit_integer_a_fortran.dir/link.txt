@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_implicit_integer_a_fortran.dir/implicit_integer_a.f.o -o fort_exe/f2c_implicit_integer_a_fortran 

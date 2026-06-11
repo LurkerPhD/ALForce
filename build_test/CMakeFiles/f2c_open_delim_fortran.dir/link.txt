@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_open_delim_fortran.dir/open_delim.f.o -o fort_exe/f2c_open_delim_fortran 

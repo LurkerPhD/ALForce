@@ -1,0 +1,14 @@
+{
+  "step": "generate",
+  "outputs": [
+    {
+      "file": "/home/lurker/playground/deepf2cpp/build_test/gen/write_cref/write_cref.cpp",
+      "size": 704
+    },
+    {
+      "file": "/home/lurker/playground/deepf2cpp/build_test/gen/write_cref/write_cref.h",
+      "size": 311
+    }
+  ],
+  "total_output_size": 1015
+}

@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/check_fortran.dir/main.f.o CMakeFiles/check_fortran.dir/func.f.o -o check_fortran 

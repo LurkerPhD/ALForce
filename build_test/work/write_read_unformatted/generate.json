@@ -1,0 +1,14 @@
+{
+  "step": "generate",
+  "outputs": [
+    {
+      "file": "/home/lurker/playground/deepf2cpp/build_test/gen/write_read_unformatted/write_read_unformatted.cpp",
+      "size": 2176
+    },
+    {
+      "file": "/home/lurker/playground/deepf2cpp/build_test/gen/write_read_unformatted/write_read_unformatted.h",
+      "size": 473
+    }
+  ],
+  "total_output_size": 2649
+}

@@ -1,0 +1,125 @@
+{
+  "step": "preproc",
+  "files": [
+    {
+      "preprocessed_text": "      PROGRAM EXAMPLE\n         INTEGER*4 CFVAREA(20)    ! 定义一个长度为20的整型数组\n         INTEGER I1              ! 定义整型变量I1\n         CHARACTER*9 CHRINTS(1)  ! 定义一个长度为1的字符数组，每个元素长度为9\n         \n         ! 初始化数组元素\n         DO I1 = 1, 20\n            CFVAREA(I1) = I1 * 10  ! 简单赋值，实际应用中可能来自其他计算或输入\n         END DO\n         \n         ! 设置I1的值，确保I1+15不超过数组边界\n         I1 = 5\n         \n         PRINT *, 'CHRINTS = \"', CHRINTS, '\"'\n         \n         ! 将CFVAREA(I1+15)的值格式化为带1个空格前缀和8位整数的字符串\n         WRITE(CHRINTS,'(1x,i8)') CFVAREA(I1+15)\n         \n         ! 输出结果\n         PRINT *, 'CFVAREA(I1+15) =', CFVAREA(I1+15)\n         PRINT *, 'CHRINTS = \"', CHRINTS, '\"'\n      END PROGRAM EXAMPLE",
+      "includes": [],
+      "line_map": [
+        {
+          "output_line": 1,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_cref.f",
+          "source_line": 1
+        },
+        {
+          "output_line": 2,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_cref.f",
+          "source_line": 2
+        },
+        {
+          "output_line": 3,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_cref.f",
+          "source_line": 3
+        },
+        {
+          "output_line": 4,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_cref.f",
+          "source_line": 4
+        },
+        {
+          "output_line": 5,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_cref.f",
+          "source_line": 5
+        },
+        {
+          "output_line": 6,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_cref.f",
+          "source_line": 6
+        },
+        {
+          "output_line": 7,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_cref.f",
+          "source_line": 7
+        },
+        {
+          "output_line": 8,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_cref.f",
+          "source_line": 8
+        },
+        {
+          "output_line": 9,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_cref.f",
+          "source_line": 9
+        },
+        {
+          "output_line": 10,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_cref.f",
+          "source_line": 10
+        },
+        {
+          "output_line": 11,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_cref.f",
+          "source_line": 11
+        },
+        {
+          "output_line": 12,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_cref.f",
+          "source_line": 12
+        },
+        {
+          "output_line": 13,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_cref.f",
+          "source_line": 13
+        },
+        {
+          "output_line": 14,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_cref.f",
+          "source_line": 14
+        },
+        {
+          "output_line": 15,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_cref.f",
+          "source_line": 15
+        },
+        {
+          "output_line": 16,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_cref.f",
+          "source_line": 16
+        },
+        {
+          "output_line": 17,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_cref.f",
+          "source_line": 17
+        },
+        {
+          "output_line": 18,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_cref.f",
+          "source_line": 18
+        },
+        {
+          "output_line": 19,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_cref.f",
+          "source_line": 19
+        },
+        {
+          "output_line": 20,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_cref.f",
+          "source_line": 20
+        },
+        {
+          "output_line": 21,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_cref.f",
+          "source_line": 21
+        },
+        {
+          "output_line": 22,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/write_cref.f",
+          "source_line": 22
+        }
+      ],
+      "encoding": "utf-8",
+      "warnings": [],
+      "id": "f001",
+      "source_path": "/home/lurker/playground/deepf2cpp/test/write_cref.f"
+    }
+  ]
+}

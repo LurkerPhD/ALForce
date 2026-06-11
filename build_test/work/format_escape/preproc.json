@@ -1,0 +1,40 @@
+{
+  "step": "preproc",
+  "files": [
+    {
+      "preprocessed_text": "      program prog\n      write(6, 10)\n   10 format('Text with \"quote\" \\ and \\ backslashes.')\n      end\n",
+      "includes": [],
+      "line_map": [
+        {
+          "output_line": 1,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/format_escape.f",
+          "source_line": 1
+        },
+        {
+          "output_line": 2,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/format_escape.f",
+          "source_line": 2
+        },
+        {
+          "output_line": 3,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/format_escape.f",
+          "source_line": 3
+        },
+        {
+          "output_line": 4,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/format_escape.f",
+          "source_line": 4
+        },
+        {
+          "output_line": 5,
+          "source_file": "/home/lurker/playground/deepf2cpp/test/format_escape.f",
+          "source_line": 5
+        }
+      ],
+      "encoding": "ascii",
+      "warnings": [],
+      "id": "f001",
+      "source_path": "/home/lurker/playground/deepf2cpp/test/format_escape.f"
+    }
+  ]
+}

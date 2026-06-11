@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_str_addends_begin_fortran.dir/str_addends_begin.f.o -o fort_exe/f2c_str_addends_begin_fortran 

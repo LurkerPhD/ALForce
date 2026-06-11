@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_if_arithmetic_fortran.dir/if_arithmetic.f.o -o fort_exe/f2c_if_arithmetic_fortran 

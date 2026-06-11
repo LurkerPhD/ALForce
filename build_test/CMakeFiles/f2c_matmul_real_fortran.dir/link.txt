@@ -1,0 +1,1 @@
+/usr/bin/gfortran  -std=legacy -fcray-pointer -g CMakeFiles/f2c_matmul_real_fortran.dir/matmul_real.f.o -o fort_exe/f2c_matmul_real_fortran 

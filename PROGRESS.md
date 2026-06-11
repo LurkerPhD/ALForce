@@ -98,7 +98,7 @@
 #### FORMAT 基本
 
 - [ ] `test/format.f`
-- [ ] `test/formats.f`
+- [x] `test/formats.f`
 
 #### FORMAT 复用
 
@@ -136,15 +136,15 @@
 - [ ] `test/read_end.f`
 - [ ] `test/read_end_empty.f`
 - [ ] `test/read_end_err.f`
-- [ ] `test/read_end_err_star_double.f`
-- [ ] `test/read_err.f`
-- [ ] `test/read_fmt_past_end_of_line.f`
-- [ ] `test/read_iostat_end_err_1.f`
-- [ ] `test/read_iostat_end_err_2.f`
-- [ ] `test/read_iostat_from_file.f`
-- [ ] `test/read_iostat_from_string.f`
-- [ ] `test/read_rec_iostat.f`
-- [ ] `test/read_test_1_iostat.f`
+- [x] `test/read_end_err_star_double.f`
+- [x] `test/read_err.f`
+- [x] `test/read_fmt_past_end_of_line.f`
+- [x] `test/read_iostat_end_err_1.f`
+- [x] `test/read_iostat_end_err_2.f`
+- [x] `test/read_iostat_from_file.f`
+- [x] `test/read_iostat_from_string.f`
+- [x] `test/read_rec_iostat.f`
+- [x] `test/read_test_1_iostat.f`
 
 #### READ 列表定向
 
@@ -157,9 +157,9 @@
 
 - [ ] `test/read_format.f` (⊘ DIFF)
 - [ ] `test/read_i.f` (⏳ GFORTRAN)
-- [ ] `test/read_test_1.f`
-- [ ] `test/read_test_2.f`
-- [ ] `test/read_test_3.f`
+- [x] `test/read_test_1.f`
+- [x] `test/read_test_2.f`
+- [x] `test/read_test_3.f`
 
 #### READ 多行
 
@@ -167,7 +167,7 @@
 
 #### READ 字符转换
 
-- [ ] `test/read_char_to_integer.f`
+- [x] `test/read_char_to_integer.f`
 
 #### READ 格式化
 
@@ -199,14 +199,14 @@
 #### FLUSH
 
 - [ ] `test/flush.f`
-- [ ] `test/flush_external.f`
+- [x] `test/flush_external.f`
 - [ ] `test/flush_intrinsic.f`
 
 #### INQUIRE
 
-- [ ] `test/inquire.f`
-- [ ] `test/inquire_extended.f`
-- [ ] `test/inquire_opened.f`
+- [x] `test/inquire.f`
+- [x] `test/inquire_extended.f`
+- [x] `test/inquire_opened.f`
 
 #### NAMELIST
 
@@ -220,7 +220,7 @@
 #### OPEN ACTION
 
 - [ ] `test/open_action.f`
-- [ ] `test/open_position_action.f`
+- [x] `test/open_position_action.f`
 
 #### OPEN BLANK
 
@@ -228,7 +228,7 @@
 
 #### OPEN DELIM
 
-- [ ] `test/open_delim.f`
+- [x] `test/open_delim.f`
 
 #### OPEN PAD
 
@@ -236,28 +236,28 @@
 
 #### OPEN POSITION
 
-- [ ] `test/open_position.f`
+- [x] `test/open_position.f`
 
 #### OPEN REPLACE
 
-- [ ] `test/open_replace.f`
+- [x] `test/open_replace.f`
 
 #### OPEN STATUS
 
-- [ ] `test/open_status.f` (⊘ DIFF)
+- [x] `test/open_status.f` (⊘ DIFF)
 
 #### OPEN 基本
 
-- [ ] `test/openFile.f` (⊘ DIFF)
+- [x] `test/openFile.f` (⊘ DIFF)
 
 #### OPEN 读写
 
-- [ ] `test/open_write_read.f`
-- [ ] `test/open_write_read_2.f`
+- [x] `test/open_write_read.f`
+- [x] `test/open_write_read_2.f`
 
 #### OPEN 链式
 
-- [ ] `test/open_chain.f`
+- [x] `test/open_chain.f`
 
 #### REWIND
 
@@ -1195,7 +1195,7 @@
 
 #### 加法 实型
 
-- [ ] `test/add_reals.f`
+- [x] `test/add_reals.f`
 
 #### 双精度+整型
 

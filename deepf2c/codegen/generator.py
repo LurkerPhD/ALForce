@@ -2167,6 +2167,12 @@ class CppGenerator:
                     if arg_idx < len(arg_strs):
                         all_arg_strs.append(arg_strs[arg_idx])
                         arg_idx += 1
+                    else:
+                        # Pad missing args with pointer to zero-initialized dummy
+                        self._tmp_counter += 1
+                        tmp_name = f"_f2c_missing_{self._tmp_counter}"
+                        pre_lines.append(f"f2c_real {tmp_name} = {{0}};")
+                        all_arg_strs.append(f"&{tmp_name}")
             # Append any remaining args (shouldn't happen, but safety)
             all_arg_strs.extend(arg_strs[arg_idx:])
             while alt_idx < len(alt_returns):

@@ -20,7 +20,7 @@
 [x] and
 [ ] arg_mismatch_external (convert黑名单)
 [x] arg_mismatch_extra
-[ ] arg_mismatch_fewer (C++编译失败)
+[ ] arg_mismatch_fewer (diff黑名单)
 [ ] arg_mismatch_kind (输出不一致)
 [ ] arg_mismatch_scalar_array (C++编译失败)
 [ ] arg_mismatch_string (C++编译失败)
@@ -652,11 +652,11 @@
 |------|------|
 | ✅ PASS | 210 |
 | ⚠ 输出不一致 (DIFF) | 151 |
-| ❌ C++编译失败 (build) | 143 |
+| ❌ C++编译失败 (build) | 142 |
 | ❌ convert失败 | 45 |
 | ⊘ gfortran黑名单 | 1 |
 | ⊘ convert黑名单 | 81 |
-| ⊘ diff黑名单 | 15 |
+| ⊘ diff黑名单 | 16 |
 | **总计** | **646** |
 
 

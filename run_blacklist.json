@@ -86,6 +86,7 @@
     "convert": [],
     "build": [],
     "diff": [
+        "arg_mismatch_fewer",
         "namelist",
         "namelist_f90",
         "openFile",

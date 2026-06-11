@@ -4,7 +4,7 @@ import json, os, re
 from pathlib import Path
 from collections import defaultdict
 
-ROOT = Path("/home/lurker/playground/deepf2cpp")
+ROOT = Path("/home/lurker/playground/deepf2c")
 TEST = ROOT / "test"
 BLACKLIST_PATH = ROOT / "run_blacklist.json"
 

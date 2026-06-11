@@ -1292,6 +1292,38 @@ class FortranParser:
                 self.advance()
                 io.io_list = self._parse_io_list()
 
+        elif kw == "INQUIRE":
+            if self.match(TokenKind.DELIMITER, "("):
+                self.advance()
+                # First argument: unit number (bare integer, no unit=)
+                if self.peek().kind == TokenKind.INTEGER_LIT:
+                    io.unit = int(self.advance().value)
+                elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                    saved = self.pos
+                    ident = self.advance().value
+                    if self.match(TokenKind.OPERATOR, "="):
+                        self.advance()
+                        self._parse_inquire_specifier_value(io, ident.upper())
+                    else:
+                        io.unit = int(ident) if ident.isdigit() else ident
+                while not self.match(TokenKind.DELIMITER, ")"):
+                    if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                        spec = self.advance().value.upper()
+                        if self.match(TokenKind.OPERATOR, "="):
+                            self.advance()
+                            self._parse_inquire_specifier_value(io, spec)
+                    elif self.peek().kind == TokenKind.INTEGER_LIT:
+                        if io.unit is None:
+                            io.unit = int(self.advance().value)
+                        else:
+                            self.advance()
+                    elif self.match(TokenKind.DELIMITER, ","):
+                        self.advance()
+                    else:
+                        self.advance()
+                self.expect(TokenKind.DELIMITER, ")")
+            return io
+
         elif kw in ("READ", "WRITE"):
             if self.match(TokenKind.DELIMITER, "("):
                 self.advance()
@@ -1410,7 +1442,7 @@ class FortranParser:
         return io
 
     def _parse_io_specifier_value(self, io: IoStatement, spec: str):
-        """Parse the value of an I/O specifier."""
+        """Parse the value of an I/O specifier (OPEN, CLOSE, REWIND, etc.)."""
         if self.peek().kind == TokenKind.STRING_LIT:
             val = self.advance().value.strip("'\"")
         elif self.peek().kind == TokenKind.INTEGER_LIT:
@@ -1433,6 +1465,42 @@ class FortranParser:
         }
         attr = spec_map.get(spec, spec.lower())
         setattr(io, attr, val)
+
+    def _parse_inquire_specifier_value(self, io: IoStatement, spec: str):
+        """Parse the value of an INQUIRE specifier (may be variable references)."""
+        if self.peek().kind == TokenKind.STRING_LIT:
+            val = self.advance().value.strip("'\"")
+        elif self.peek().kind == TokenKind.INTEGER_LIT:
+            val = int(self.advance().value)
+        elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+            val = self.advance().value.lower()
+        elif self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
+            val = "*"
+            self.advance()
+        else:
+            val = self.advance().value
+
+        spec_map = {
+            "UNIT": "unit", "FMT": "fmt", "END": "end_label",
+            "ERR": "err_label", "IOSTAT": "iostat_var", "FILE": "file",
+            "REC": "rec",
+            # INQUIRE variable-returning specifiers
+            "NAME": "name_var", "EXIST": "exist_var", "OPENED": "opened_var",
+            "NAMED": "named_var", "SEQUENTIAL": "sequential_var",
+            "DIRECT": "direct_var", "NUMBER": "number_var",
+            "ACCESS": "access_var", "BLANK": "blank_var",
+        }
+        attr = spec_map.get(spec, spec.lower())
+        # INQUIRE variable specifiers: store as Identifier dict
+        if attr in ("name_var", "exist_var", "opened_var", "named_var",
+                     "sequential_var", "direct_var", "number_var",
+                     "access_var", "blank_var"):
+            if isinstance(val, str) and not val.startswith("'"):
+                setattr(io, attr, {"__type__": "Identifier", "name": val})
+            else:
+                setattr(io, attr, val)
+        else:
+            setattr(io, attr, val)
 
     def _parse_io_list(self) -> list:
         """Parse I/O list items, including function calls and implied-DO."""

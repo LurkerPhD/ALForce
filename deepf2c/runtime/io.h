@@ -685,33 +685,67 @@ inline read_builder read(int unit, const char* fmt) {
 // ═══════════════════════════════════════════════════════════════
 struct inquire_unit_builder {
     int unit;
-    bool* exist_   = nullptr;
-    bool* opened_  = nullptr;
+    f2c_logical* exist_   = nullptr;
+    f2c_logical* opened_  = nullptr;
     int*  number_  = nullptr;
-    bool* named_   = nullptr;
+    f2c_logical* named_   = nullptr;
     char* name_    = nullptr;
     int   name_len = 0;
+    char* access_      = nullptr;
+    int   access_len   = 0;
+    char* sequential_  = nullptr;
+    int   sequential_len = 0;
+    char* direct_      = nullptr;
+    int   direct_len   = 0;
+    char* blank_       = nullptr;
+    int   blank_len    = 0;
 
     explicit inquire_unit_builder(int u) : unit(u) {}
     inquire_unit_builder(const inquire_unit_builder&) = delete;
     inquire_unit_builder& operator=(const inquire_unit_builder&) = delete;
 
-    inquire_unit_builder& exist(bool& v)   { exist_  = &v; return *this; }
-    inquire_unit_builder& opened(bool& v)  { opened_ = &v; return *this; }
-    inquire_unit_builder& number(int& v)   { number_ = &v; return *this; }
-    inquire_unit_builder& named(bool& v)   { named_  = &v; return *this; }
-    inquire_unit_builder& name(char* buf, int len) { name_ = buf; name_len = len; return *this; }
+    inquire_unit_builder& exist(bool& v)     { exist_  = reinterpret_cast<f2c_logical*>(&v); return *this; }
+    inquire_unit_builder& exist(f2c_logical& v) { exist_ = &v; return *this; }
+    inquire_unit_builder& opened(bool& v)    { opened_ = reinterpret_cast<f2c_logical*>(&v); return *this; }
+    inquire_unit_builder& opened(f2c_logical& v) { opened_ = &v; return *this; }
+    inquire_unit_builder& number(int& v)     { number_ = &v; return *this; }
+    inquire_unit_builder& named(bool& v)     { named_ = reinterpret_cast<f2c_logical*>(&v); return *this; }
+    inquire_unit_builder& named(f2c_logical& v) { named_ = &v; return *this; }
+    inquire_unit_builder& name(char* buf, int len)   { name_ = buf; name_len = len; return *this; }
+    inquire_unit_builder& access(char* buf, int len) { access_ = buf; access_len = len; return *this; }
+    inquire_unit_builder& sequential(char* buf, int len) { sequential_ = buf; sequential_len = len; return *this; }
+    inquire_unit_builder& direct(char* buf, int len) { direct_ = buf; direct_len = len; return *this; }
+    inquire_unit_builder& blank(char* buf, int len)  { blank_ = buf; blank_len = len; return *this; }
+
+    static void _inq_copy(char* buf, int buflen, const std::string& val) {
+        if (!buf || buflen <= 0) return;
+        size_t copy = std::min((size_t)buflen, val.size());
+        std::memcpy(buf, val.c_str(), copy);
+        std::memset(buf + copy, ' ', buflen - copy);  // ensure null termination for safety
+    }
 
     ~inquire_unit_builder() {
         auto& info = units().get_info(unit);
-        if (exist_)  *exist_  = (info.fp != nullptr);
-        if (opened_) *opened_ = info.is_open;
+        if (exist_)  *exist_  = f2c_logical(info.fp != nullptr ? -1 : 0);
+        if (opened_) *opened_ = f2c_logical(info.is_open ? -1 : 0);
         if (number_) *number_ = unit;
-        if (named_)  *named_  = !info.filename.empty();
-        if (name_ && name_len > 0) {
-            strncpy(name_, info.filename.c_str(), name_len);
-            name_[name_len - 1] = '\0';
+        if (named_)  *named_  = f2c_logical(!info.filename.empty() ? -1 : 0);
+        if (name_ && name_len > 0)
+            _inq_copy(name_, name_len, info.filename);
+        if (access_ && access_len > 0) {
+            std::string val = info.form == "UNFORMATTED" ? "DIRECT" : "SEQUENTIAL";
+            _inq_copy(access_, access_len, val);
         }
+        if (sequential_ && sequential_len > 0) {
+            std::string val = "YES";  // default for sequential files
+            _inq_copy(sequential_, sequential_len, val);
+        }
+        if (direct_ && direct_len > 0) {
+            std::string val = "NO";  // default — not formatted for direct
+            _inq_copy(direct_, direct_len, val);
+        }
+        if (blank_ && blank_len > 0)
+            _inq_copy(blank_, blank_len, "NULL");
     }
 };
 
@@ -721,19 +755,34 @@ inline inquire_unit_builder inquire(int unit) {
 
 struct inquire_file_builder {
     const char* filename;
-    bool* exist_ = nullptr;
+    f2c_logical* exist_   = nullptr;
+    f2c_logical* opened_  = nullptr;
+    char* name_buf = nullptr;
+    int name_len = 0;
 
     inquire_file_builder(const char* f) : filename(f) {}
     inquire_file_builder(const inquire_file_builder&) = delete;
     inquire_file_builder& operator=(const inquire_file_builder&) = delete;
 
-    inquire_file_builder& exist(bool& v) { exist_ = &v; return *this; }
+    inquire_file_builder& exist(bool& v) { exist_ = reinterpret_cast<f2c_logical*>(&v); return *this; }
+    inquire_file_builder& exist(f2c_logical& v) { exist_ = &v; return *this; }
+    inquire_file_builder& opened(bool& v) { opened_ = reinterpret_cast<f2c_logical*>(&v); return *this; }
+    inquire_file_builder& opened(f2c_logical& v) { opened_ = &v; return *this; }
+    inquire_file_builder& name(char* buf, int len) { name_buf = buf; name_len = len; return *this; }
 
     ~inquire_file_builder() {
-        if (exist_) {
+        if (exist_ || opened_) {
             FILE* f = fopen(filename, "r");
-            *exist_ = (f != nullptr);
+            if (exist_) *exist_ = f2c_logical(f != nullptr ? -1 : 0);
+            if (opened_) *opened_ = f2c_logical(f != nullptr ? -1 : 0);
             if (f) fclose(f);
+        }
+        if (name_buf && name_len > 0) {
+            std::string nm = filename ? filename : "";
+            size_t copy = std::min((size_t)name_len, nm.size());
+            std::memcpy(name_buf, nm.c_str(), copy);
+            if ((int)copy < name_len)
+                std::memset(name_buf + copy, ' ', name_len - copy);
         }
     }
 };

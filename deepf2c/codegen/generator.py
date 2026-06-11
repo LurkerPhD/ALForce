@@ -866,6 +866,7 @@ class CppGenerator:
         name = sub.get("name", "unknown")
         sym_name = self._mangle_name(name)
         self._char_vars = set()  # Track character variables for IO spacing
+        self._current_char_params = set()
         self._tmp_counter = 0
         self._emitted_vars = set()
         params = sub.get("params", [])
@@ -1109,6 +1110,7 @@ class CppGenerator:
         abi_name = sym_name.lower() + "_"         # e.g., dynfmt_
         self._char_vars = set()
         self._tmp_counter = 0
+        self._emitted_vars = set()
         ret_type = func.get("return_type", "REAL")
         c_ret = self._c_type(ret_type)
 
@@ -1130,6 +1132,19 @@ class CppGenerator:
         for p in params:
             pname = p.get("name", "x")
             param_names.add(pname.lower())
+
+        # Collect CHARACTER parameters for len() → capacity() mapping
+        _func_char_params: set = set()
+        for _s in func.get("body", []):
+            if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                _vt = _s.get("var_type", "")
+                if _vt == "CHARACTER":
+                    for _vi in _s.get("variables", []):
+                        if isinstance(_vi, dict):
+                            _vn = _vi.get("name", "").lower()
+                            if _vn in param_names:
+                                _func_char_params.add(_vn)
+        self._current_char_params = _func_char_params
 
         # ═══ ABI-compatible entry point ═══
         if is_char_return:
@@ -1231,10 +1246,7 @@ class CppGenerator:
                             del first_use_locs[vname]
                             continue
                         ctype = self._get_implicit_type(func, vname)
-                        if not needs_init:
-                            # Handled by _pending_merge_decls
-                            pass
-                        else:
+                        if needs_init:
                             self._emit(f"{ctype} {vlow} = {{0}};")
                         del first_use_locs[vname]
             self._emit_statement(stmt)
@@ -1970,6 +1982,36 @@ class CppGenerator:
             unit = io_value(stmt.get("unit", 1))
             self._emit(f'f2c::endfile({unit});')
 
+        elif io_type == "INQUIRE":
+            unit_raw = stmt.get("unit")
+            file_val = stmt.get("file", "")
+            err_label_v = stmt.get("err_label", 0)
+            if file_val:
+                chain = f'f2c::inquire_file("{file_val}")'
+            elif unit_raw is not None:
+                chain = f'f2c::inquire({io_value(unit_raw)})'
+            else:
+                self._emit("// INQUIRE: no unit or file")
+                return
+            # Boolean/INTEGER specifiers
+            for spec_attr, spec_key in [
+                ("exist_var", "exist"), ("opened_var", "opened"),
+                ("named_var", "named"), ("number_var", "number"),
+            ]:
+                vn = stmt.get(spec_attr)
+                if vn and isinstance(vn, dict):
+                    chain += f'.{spec_key}({vn.get("name","?").lower()})'
+            # String/CHARACTER specifiers
+            for spec_attr, spec_key in [
+                ("name_var", "name"), ("sequential_var", "sequential"),
+                ("direct_var", "direct"), ("access_var", "access"),
+                ("blank_var", "blank"),
+            ]:
+                vn = stmt.get(spec_attr)
+                if vn and isinstance(vn, dict):
+                    chain += f'.{spec_key}({vn.get("name","?").lower()}.data(), {vn.get("name","?").lower()}.capacity())'
+            self._emit(f"{chain};")
+
         elif io_type == "READ":
             unit = io_value(stmt.get("unit") or 5)
             internal_file = stmt.get("internal_file")
@@ -2559,6 +2601,12 @@ class CppGenerator:
             name = node.get("name", "").lower()
             if name.upper() == "TRIM" and node.get("args"):
                 return f"{self._expr_str(node.get('args', [])[0])}.trim()"
+            if name.upper() == "LEN" and node.get("args"):
+                arg0 = node.get("args")[0]
+                if isinstance(arg0, dict) and arg0.get("__type__") == "Identifier":
+                    aname = arg0.get("name", "").lower()
+                    if aname in getattr(self, '_char_vars', set()) or aname in self._current_char_params:
+                        return f"{aname}.capacity()"
             c_func = FORTRAN_INTRINSIC_TO_C.get(name.upper(), name)
             args = node.get("args", [])
             arg_strs = [self._expr_str(a) for a in args]
@@ -2868,32 +2916,40 @@ class CppGenerator:
                                     if vt and vt not in ("", "IMPLICIT"):
                                         hdr_param_types[vn] = vt
                     typed = []
+                    tmpl_params = []
+                    char_template_idx = 0
                     for p in params:
                         pname = p.get("name", "x")
                         pname_low = pname.lower()
                         vt = hdr_param_types.get(pname_low, "")
                         if vt == "CHARACTER":
-                            cl = 1
+                            cl = 0
                             for stmt in unit.get("body", []):
                                 if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                                     for vi2 in stmt.get("variables", []):
                                         if isinstance(vi2, dict) and vi2.get("name", "").lower() == pname_low:
-                                            cl = vi2.get("char_len", 0) or 1
+                                            cl = vi2.get("char_len", 0)
                                             break
-                            if cl <= 0: cl = 1
-                            ptype = f"f2c::fstring<{cl}>"
+                            if cl > 0:
+                                ptype = f"f2c::fstring<{cl}>"
+                            else:
+                                # Assumed-length CHARACTER*(*): template
+                                char_template_idx += 1
+                                tmpl_params.append(f"size_t _C{char_template_idx}")
+                                ptype = f"f2c::fstring<_C{char_template_idx}>"
                         elif vt:
                             ptype = self._c_type(vt)
                         else:
                             ptype = self._get_implicit_type(unit, pname)
                         if pname_low in hdr_param_dims:
-                            # Array parameter: use void* to accept any array type
                             typed.append(f"void* {pname}")
                         else:
                             typed.append(f"{ptype} {pname}")
                     wrapper_params = ", ".join(typed) if typed else ""
                     upper = name.upper()
                     abi_name = name.lower() + "_"
+                    if tmpl_params:
+                        lines.append(f"template<{', '.join(tmpl_params)}>")
                     lines.append(f"inline {c_ret} {upper}({wrapper_params}) {{")
                     if ret_type.upper().startswith("CHARACTER"):
                         lines.append(f"    {c_ret} _result;")

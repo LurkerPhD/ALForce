@@ -280,6 +280,16 @@ class IoStatement(ASTNode):
     pad: str = ""
     advance: str = ""
     nml_group: str = ""
+    # INQUIRE-specific specifiers
+    exist_var: Any = None  # variable for INQUIRE(..., EXIST=var)
+    opened_var: Any = None  # variable for INQUIRE(..., OPENED=var)
+    name_var: Any = None  # variable/string for INQUIRE(..., NAME=var)
+    named_var: Any = None  # variable for INQUIRE(..., NAMED=var)
+    sequential_var: Any = None  # variable for INQUIRE(..., SEQUENTIAL=var)
+    direct_var: Any = None  # variable for INQUIRE(..., DIRECT=var)
+    number_var: Any = None  # variable for INQUIRE(..., NUMBER=var)
+    access_var: Any = None  # variable for INQUIRE(..., ACCESS=var)
+    blank_var: Any = None  # variable for INQUIRE(..., BLANK=var)
 
     def __post_init__(self):
         self.node_type = NodeType.WRITE  # default, overridden by io_type

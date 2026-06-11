@@ -768,6 +768,12 @@ struct write_builder {
             else if constexpr (is_fstring<std::decay_t<T>>::value) {
                 fwrite(val.data(), 1, val.capacity(), fp);
             }
+            else if constexpr (std::is_same_v<std::decay_t<T>, char>) {
+                if (specs[0].size() >= 2 && specs[0].front() == '%' && specs[0].back() == 's')
+                    fprintf(fp, "%c", val);
+                else
+                    fprintf(fp, specs[0].c_str(), val);
+            }
             else
                 fprintf(fp, specs[0].c_str(), val);
         } else {

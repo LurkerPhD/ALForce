@@ -383,6 +383,73 @@ class CppGenerator:
                 elif isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
                     data_stmts.append(stmt)
             if common_names_bd and data_stmts:
+                # Compute offsets for COMMON variables from BlockData's declarations
+                bd_type_map = {}
+                bd_dim_map = {}
+                bd_param_map = {}
+                for stmt in body:
+                    if not isinstance(stmt, dict): continue
+                    vt = stmt.get("var_type", "")
+                    has_dim = any(isinstance(vi, dict) and vi.get("dimension", [])
+                                 for vi in stmt.get("variables", []))
+                    if vt == "PARAMETER":
+                        for vi in stmt.get("variables", []):
+                            if isinstance(vi, dict):
+                                pn = vi.get("name", "").lower()
+                                pv = vi.get("initial_value")
+                                if isinstance(pv, dict) and pv.get("__type__") == "Literal":
+                                    bd_param_map[pn] = str(pv.get("value", 0))
+                    if vt not in ("", "COMMON", "PARAMETER", "SAVE"):
+                        for vi in stmt.get("variables", []):
+                            if isinstance(vi, dict):
+                                vn = vi.get("name", "").lower()
+                                if not vn: continue
+                                dd = vi.get("dimension", [])
+                                if dd: bd_dim_map[vn] = dd
+                                vi_ch = vi.get("char_len", 0) or stmt.get("length", 0)
+                                vi_vt = vi.get("var_type", "") or vt
+                                bd_type_map[vn] = (vi_vt, vi_ch, stmt.get("kind", 0) or vi.get("kind", 0))
+                # Compute per-variable offset from COMMON declarations
+                bd_offsets = {}
+                for stmt in body:
+                    if not isinstance(stmt, dict) or stmt.get("var_type") != "COMMON": continue
+                    offset = 0
+                    for vi in stmt.get("variables", []):
+                        if not isinstance(vi, dict): continue
+                        vn = vi.get("name", "").lower()
+                        if not vn: continue
+                        ti = bd_type_map.get(vn)
+                        if ti:
+                            vt_name, char_len, kind = ti
+                        else:
+                            first = vn[0] if vn else 'x'
+                            vt_name = "INTEGER" if first in 'ijklmn' else "REAL"
+                            char_len = 0; kind = 0
+                        if char_len <= 0: char_len = vi.get("char_len", 0)
+                        dd = bd_dim_map.get(vn, vi.get("dimension", []))
+                        elem_cnt = 1
+                        for d in dd:
+                            if isinstance(d, list) and len(d) >= 2:
+                                lo, hi = d[0], d[1]
+                                if isinstance(lo, str) and lo.lower() in bd_param_map:
+                                    lo = int(bd_param_map[lo.lower()])
+                                if isinstance(hi, str) and hi.lower() in bd_param_map:
+                                    hi = int(bd_param_map[hi.lower()])
+                                elem_cnt *= (int(hi) - int(lo) + 1)
+                            else:
+                                try: elem_cnt *= int(d)
+                                except (ValueError, TypeError): pass
+                        elem_sz = self._fortran_type_size(vt_name, kind, char_len)
+                        bd_offsets[vn] = {'offset': offset, 'type': vt_name, 'elem_size': elem_sz}
+                        offset += elem_sz * elem_cnt
+                # Get the block name and symbol
+                bd_sym = ""
+                for stmt in body:
+                    if isinstance(stmt, dict) and stmt.get("var_type") == "COMMON":
+                        bname = stmt.get("common_name", "")
+                        binfo = self._common_block_info.get(bname, {})
+                        bd_sym = binfo.get('sym', f'{bname}_')
+                        break
                 self._emit("// BLOCK DATA initialization for COMMON blocks")
                 self._emit("__attribute__((constructor)) static void _f2c_blockdata_init() {")
                 self.indent_level += 1
@@ -393,19 +460,19 @@ class CppGenerator:
                         if not isinstance(tgt, dict): continue
                         tgt_name = tgt.get("name", "").lower()
                         if tgt_name not in common_names_bd: continue
-                        info = self._common_var_lookup.get(tgt_name, {})
-                        sym = info.get('sym', '')
+                        info = bd_offsets.get(tgt_name, {})
                         offset = info.get('offset', 0)
                         vt = info.get('type', 'INTEGER')
+                        elem_size = info.get('elem_size', 8)
                         c_type = self._c_type(vt)
                         tgt_str = self._expr_str(tgt)
                         if len(targets) == 1 and len(values) > 1:
                             for j, val in enumerate(values):
                                 if tgt_str:
-                                    self._emit(f"*reinterpret_cast<{c_type}*>({sym} + {offset + j * info.get('elem_size', 8)}) = {self._expr_str(val)};")
+                                    self._emit(f"*reinterpret_cast<{c_type}*>({bd_sym} + {offset + j * elem_size}) = {self._expr_str(val)};")
                         elif i < len(values):
                             val_str = self._expr_str(values[i])
-                            self._emit(f"*reinterpret_cast<{c_type}*>({sym} + {offset}) = {val_str};")
+                            self._emit(f"*reinterpret_cast<{c_type}*>({bd_sym} + {offset}) = {val_str};")
                 self.indent_level -= 1
                 self._emit("}")
                 self._emit()
@@ -544,40 +611,20 @@ class CppGenerator:
         return "__BLNK__"
 
     def _build_common_block_info(self, units: list) -> dict:
-        """Build {block_name: {members: [...], total_size: int}} from unit bodies.
-        Also builds {varname_lower: (block_name, offset, type, dims)} for lookups."""
+        """Build {block_name: {sym: symbol, total_size: int}} for each COMMON block.
+        
+        total_size is the MAXIMUM across all layouts (different functions may
+        declare the same COMMON block with different variables of different sizes).
+        
+        Per-variable offset/layout is computed per-function in _emit_common_refs.
+        """
         # Collect COMMON declarations across all units
-        block_members: dict[str, list] = {}
-        seen_vars: dict[str, set] = {}  # block_name -> set of variable names seen
-        for unit in units:
-            for stmt in unit.get("body", []):
-                if not isinstance(stmt, dict): continue
-                if stmt.get("var_type") != "COMMON": continue
-                cname = stmt.get("common_name", "")
-                if cname not in block_members:
-                    block_members[cname] = []
-                    seen_vars[cname] = set()
-                for vi in stmt.get("variables", []):
-                    if isinstance(vi, dict):
-                        vn = vi.get("name", "").lower()
-                        if vn and vn not in seen_vars[cname]:
-                            seen_vars[cname].add(vn)
-                            block_members[cname].append(vi)
-
-        # Compute per-variable type info by merging with actual declarations
-        type_map = {}   # varname -> (var_type, char_len, kind, dims)
-        dim_map = {}
-        param_map = {}  # varname -> parameter value (for dimension resolution)
+        block_sizes: dict[str, int] = {}   # bname -> max size seen
+        param_map: dict[str, str] = {}
         for unit in units:
             for stmt in unit.get("body", []):
                 if not isinstance(stmt, dict): continue
                 vt = stmt.get("var_type", "")
-                # DIMENSION statement produces var_type="" with dimension in variables
-                has_dim = False
-                for vi in stmt.get("variables", []):
-                    if isinstance(vi, dict) and vi.get("dimension", []):
-                        has_dim = True
-                        break
                 if vt == "PARAMETER":
                     for vi in stmt.get("variables", []):
                         if isinstance(vi, dict):
@@ -585,93 +632,58 @@ class CppGenerator:
                             pv = vi.get("initial_value")
                             if isinstance(pv, dict) and pv.get("__type__") == "Literal":
                                 param_map[pn] = str(pv.get("value", 0))
-                if has_dim or vt not in ("COMMON", "PARAMETER", "SAVE", ""):
-                    char_len = stmt.get("length", 0)
-                    kind = stmt.get("kind", 0)
-                    for vi in stmt.get("variables", []):
-                        if isinstance(vi, dict):
-                            vn = vi.get("name", "").lower()
-                            if not vn: continue
-                            dd = vi.get("dimension", [])
-                            if dd:
-                                dim_map[vn] = dd
-                            if vt not in ("", "COMMON", "PARAMETER", "SAVE"):
-                                vi_ch = vi.get("char_len", 0) or char_len
-                                vi_vt = vi.get("var_type", "") or vt
-                                type_map[vn] = (vi_vt, vi_ch, kind or vi.get("kind", 0))
-
-        def _resolve_dim(d) -> int:
-            """Resolve a dimension entry to an integer value."""
-            if isinstance(d, list) and len(d) > 0:
-                if len(d) == 2 and d[1] != ":":
-                    lo = d[0]; hi = d[1]
-                    if isinstance(lo, str) and lo.lower() in param_map:
-                        lo = int(param_map[lo.lower()])
-                    if isinstance(hi, str) and hi.lower() in param_map:
-                        hi = int(param_map[hi.lower()])
-                    return int(hi) - int(lo) + 1
-                val = d[0]
-                if isinstance(val, str) and val.lower() in param_map:
-                    return int(param_map[val.lower()])
-                if isinstance(val, dict) and val.get("__type__") == "Identifier":
-                    nm = val.get("name", "").lower()
-                    if nm in param_map:
-                        return int(param_map[nm])
-                try: return int(val)
-                except (ValueError, TypeError): return 1
-            return 1
-
-        # Compute offsets
-        result = {}
-        var_lookup = {}  # varname_lower -> {block_name, offset, type, dims}
-        for bname, members in block_members.items():
-            sym_name = self._common_block_name(bname)
-            offset = 0
-            for vi in members:
-                vn = vi.get("name", "").lower()
-                if not vn: continue
-                ti = type_map.get(vn, None)
-                if ti:
-                    vt_name, char_len, kind = ti
-                else:
-                    # Implicit rules
-                    first = vn[0] if vn else 'x'
-                    vt_name = "INTEGER" if first in 'ijklmn' else "REAL"
-                    char_len = 0
-                    kind = 0
-                # Check char_len from COMMON decl
-                if char_len <= 0:
-                    char_len = vi.get("char_len", 0)
-                if char_len <= 0:
-                    char_len = 0  # will use _fortran_type_size defaults
-                dd = dim_map.get(vn, vi.get("dimension", []))
-                # Compute element count
-                elem_count = 1
-                for d in dd:
-                    elem_count *= _resolve_dim(d)
-                elem_size = self._fortran_type_size(vt_name, kind, char_len)
-                total_size = elem_size * elem_count
-                var_lookup[vn] = {
-                    'block': bname,
-                    'sym': sym_name,
-                    'offset': offset,
-                    'type': vt_name,
-                    'kind': kind,
-                    'char_len': char_len,
-                    'dims': dd,
-                    'elem_size': elem_size,
-                    'elem_count': elem_count,
-                    'total_size': total_size,
-                }
-                offset += total_size
-            result[bname] = {
-                'sym': sym_name,
-                'total_size': offset,
-                'members': members,
+                if vt != "COMMON": continue
+                cname = stmt.get("common_name", "")
+                # Compute this layout's size with block_offset accumulation
+                block_offset = block_sizes.get(cname, 0)
+                offset = 0
+                for vi in stmt.get("variables", []):
+                    if not isinstance(vi, dict): continue
+                    vn = vi.get("name", "").lower()
+                    if not vn: continue
+                    # Try to find type info
+                    ti = None
+                    for u in units:
+                        for s in u.get("body", []):
+                            if isinstance(s, dict):
+                                svt = s.get("var_type", "")
+                                if svt in ("COMMON", "PARAMETER", "SAVE", ""): continue
+                                for v in s.get("variables", []):
+                                    if isinstance(v, dict) and v.get("name", "").lower() == vn:
+                                        ch = v.get("char_len", 0) or s.get("length", 0)
+                                        kd = s.get("kind", 0) or v.get("kind", 0)
+                                        ti = (s.get("var_type", "") or v.get("var_type", ""), ch, kd)
+                                        break
+                    if ti:
+                        vt_name, char_len, kind = ti
+                    else:
+                        first = vn[0] if vn else 'x'
+                        vt_name = "INTEGER" if first in 'ijklmn' else "REAL"
+                        char_len = 0; kind = 0
+                    if char_len <= 0: char_len = vi.get("char_len", 0)
+                    dd = vi.get("dimension", [])
+                    elem_cnt = 1
+                    for d in dd:
+                        if isinstance(d, list) and len(d) >= 2:
+                            lo = int(d[0]) if str(d[0]).isdigit() else 1
+                            hi = int(d[1]) if str(d[1]).isdigit() else 1
+                            elem_cnt *= (hi - lo + 1)
+                        else:
+                            try: elem_cnt *= int(d)
+                            except (ValueError, TypeError): pass
+                    elem_sz = self._fortran_type_size(vt_name, kind, char_len)
+                    offset += elem_sz * elem_cnt
+                # Keep max size
+                if cname not in block_sizes or offset > block_sizes[cname]:
+                    block_sizes[cname] = offset
+        
+        self._common_block_info = {}
+        for bname, size in block_sizes.items():
+            self._common_block_info[bname] = {
+                'sym': self._common_block_name(bname),
+                'total_size': size,
             }
-        self._common_var_lookup = var_lookup
-        self._common_block_info = result
-        return result
+        return self._common_block_info
 
     def _emit_common_scope_vars(self, units: list, data_map: dict = None):
         """Legacy: no longer emits file-scope statics.
@@ -684,53 +696,138 @@ class CppGenerator:
     def _emit_common_refs(self, common_names: set, body: list):
         """Emit local references for COMMON variables used in this function.
         
-        Called at the start of each function body to create typed references
-        into the extern "C" char[] buffer (the Fortran ABI symbol).
+        Computes offsets PER FUNCTION from the function's own body declarations,
+        because different functions may have DIFFERENT layouts for the same
+        COMMON block (Fortran allows this).
         
-        Example:
-            // COMMON /com/ (8 bytes)
-            f2c_integer& num = *reinterpret_cast<f2c_integer*>(com_ + 0);
+        Uses _common_block_info (global) only for symbol name and total size.
         """
-        if not common_names or not hasattr(self, '_common_var_lookup'):
+        if not common_names or not hasattr(self, '_common_block_info'):
             return
-        # Group by COMMON block
+        
+        # Build type_map, dim_map, param_map from the function's own declarations
+        type_map: dict[str, tuple] = {}
+        dim_map: dict[str, list] = {}
+        param_map: dict[str, str] = {}
+        for stmt in body:
+            if not isinstance(stmt, dict): continue
+            vt = stmt.get("var_type", "")
+            has_dim = any(isinstance(vi, dict) and vi.get("dimension", [])
+                         for vi in stmt.get("variables", []))
+            if vt == "PARAMETER":
+                for vi in stmt.get("variables", []):
+                    if isinstance(vi, dict):
+                        pn = vi.get("name", "").lower()
+                        pv = vi.get("initial_value")
+                        if isinstance(pv, dict) and pv.get("__type__") == "Literal":
+                            param_map[pn] = str(pv.get("value", 0))
+            if has_dim or vt not in ("COMMON", "PARAMETER", "SAVE", ""):
+                char_len = stmt.get("length", 0)
+                kind = stmt.get("kind", 0)
+                for vi in stmt.get("variables", []):
+                    if isinstance(vi, dict):
+                        vn = vi.get("name", "").lower()
+                        if not vn: continue
+                        dd = vi.get("dimension", [])
+                        if dd: dim_map[vn] = dd
+                        if vt not in ("", "COMMON", "PARAMETER", "SAVE"):
+                            vi_ch = vi.get("char_len", 0) or char_len
+                            vi_vt = vi.get("var_type", "") or vt
+                            type_map[vn] = (vi_vt, vi_ch, kind or vi.get("kind", 0))
+        
+        def _resolve_dim(d) -> int:
+            if isinstance(d, list) and len(d) > 0:
+                if len(d) == 2 and d[1] != ":":
+                    lo, hi = d[0], d[1]
+                    if isinstance(lo, str) and lo.lower() in param_map:
+                        lo = int(param_map[lo.lower()])
+                    if isinstance(hi, str) and hi.lower() in param_map:
+                        hi = int(param_map[hi.lower()])
+                    return int(hi) - int(lo) + 1
+                val = d[0]
+                if isinstance(val, str) and val.lower() in param_map:
+                    return int(param_map[val.lower()])
+                if isinstance(val, dict) and val.get("__type__") == "Identifier":
+                    nm = val.get("name", "").lower()
+                    if nm in param_map: return int(param_map[nm])
+                try: return int(val)
+                except (ValueError, TypeError): return 1
+            return 1
+        
+        # Compute per-function offset for each COMMON variable
+        var_to_block: dict[str, str] = {}
+        var_offsets: dict[str, int] = {}
+        var_types: dict[str, tuple] = {}
+        var_dims_resolved: dict[str, list] = {}
+        # Clear _declared_dims for COMMON variables that lose their dims in this function
+        for vn in common_names:
+            if vn in self._declared_dims:
+                del self._declared_dims[vn]
+        # Track offsets per block (accumulates across multiple COMMON declarations)
+        block_offsets: dict[str, int] = {}
+        for stmt in body:
+            if not isinstance(stmt, dict): continue
+            if stmt.get("var_type") != "COMMON": continue
+            bname = stmt.get("common_name", "")
+            offset = block_offsets.get(bname, 0)
+            for vi in stmt.get("variables", []):
+                if not isinstance(vi, dict): continue
+                vn = vi.get("name", "").lower()
+                if not vn: continue
+                ti = type_map.get(vn)
+                if ti:
+                    vt_name, char_len, kind = ti
+                else:
+                    first = vn[0] if vn else 'x'
+                    vt_name = "INTEGER" if first in 'ijklmn' else "REAL"
+                    char_len = 0; kind = 0
+                if char_len <= 0: char_len = vi.get("char_len", 0)
+                dd = dim_map.get(vn, vi.get("dimension", []))
+                resolved = []
+                elem_cnt = 1
+                for d in dd:
+                    rd = _resolve_dim(d)
+                    resolved.append(rd)
+                    elem_cnt *= rd
+                elem_sz = self._fortran_type_size(vt_name, kind, char_len)
+                if vn in common_names:
+                    var_to_block[vn] = bname
+                    var_offsets[vn] = offset
+                    var_types[vn] = (vt_name, char_len, kind)
+                    var_dims_resolved[vn] = resolved
+                    if vn not in self._declared_dims and resolved:
+                        self._declared_dims[vn] = resolved
+                offset += elem_sz * elem_cnt
+            block_offsets[bname] = offset
+        
+        # Group by block and emit references
         blocks_used: dict[str, list] = {}
         for vn in sorted(common_names):
-            info = self._common_var_lookup.get(vn)
-            if info:
-                bname = info['block']
-                if bname not in blocks_used:
-                    blocks_used[bname] = []
-                blocks_used[bname].append(vn)
+            if vn in var_to_block:
+                bname = var_to_block[vn]
+                blocks_used.setdefault(bname, []).append(vn)
         for bname, vnames in blocks_used.items():
             binfo = self._common_block_info.get(bname, {})
             sym = binfo.get('sym', f'{bname}_')
             total = binfo.get('total_size', 0)
             self._emit(f"// COMMON /{bname}/ ({total} bytes)")
             for vn in vnames:
-                info = self._common_var_lookup.get(vn, {})
-                offset = info.get('offset', 0)
-                vt = info.get('type', 'INTEGER')
-                kind = info.get('kind', 0)
-                char_len = info.get('char_len', 0)
-                dims = info.get('dims', [])
-                elem_count = info.get('elem_count', 1)
-                elem_size = info.get('elem_size', 8)
-                total_size = info.get('total_size', elem_size)
-                # Determine C++ type for the reference
+                offset = var_offsets.get(vn, 0)
+                vt_name, char_len, kind = var_types.get(vn, ('INTEGER', 0, 0))
+                resolved = var_dims_resolved.get(vn, [])
+                elem_count = 1
+                for r in resolved: elem_count *= r
+                brackets = ''.join(f'[{d}]' for d in resolved) if resolved else ''
                 if char_len > 0:
-                    # CHARACTER variable
-                    if dims:
-                        dim_str = ''.join(f'[{d}]' for d in dims)
-                        self._emit(f"f2c::fstring<{char_len}>& {vn} = *reinterpret_cast<f2c::fstring<{char_len}>({dim_str})*>({sym} + {offset});")
+                    if brackets:
+                        self._emit(f"f2c::fstring<{char_len}>(&{vn}){brackets} = *reinterpret_cast<f2c::fstring<{char_len}>(*){brackets}>({sym} + {offset});")
                     else:
                         self._emit(f"f2c::fstring<{char_len}>& {vn} = *reinterpret_cast<f2c::fstring<{char_len}>*>({sym} + {offset});")
-                elif elem_count > 1 or dims:
-                    # Array variable — use common_arr wrapper
-                    c_type = self._c_type(vt)
+                elif elem_count > 1 or resolved:
+                    c_type = self._c_type(vt_name)
                     self._emit(f"f2c::common_arr<{c_type}, {elem_count}>& {vn} = *reinterpret_cast<f2c::common_arr<{c_type}, {elem_count}>*>({sym} + {offset});")
                 else:
-                    c_type = self._c_type(vt)
+                    c_type = self._c_type(vt_name)
                     self._emit(f"{c_type}& {vn} = *reinterpret_cast<{c_type}*>({sym} + {offset});")
             self._emit()
 

@@ -9,9 +9,9 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 118 |
+| ❌ C++编译失败 (build) | 117 |
 | ❌ convert失败 | 45 |
-| ⚠ 输出不一致 (DIFF) | 159 |
+| ⚠ 输出不一致 (DIFF) | 160 |
 | ⊘ 黑名单 (blacklist) | 98 |
 | ✅ 已完成 (PASS) | 225 |
 | **总计** | **645** |
@@ -20,7 +20,6 @@
 
 > C++编译失败或build问题
 
-[ ] contains_conflict_name (C++编译失败)
 [ ] contains_func_in_if (C++编译失败)
 [ ] contains_func_in_sub (C++编译失败)
 [ ] contains_func_in_sub2 (C++编译失败)
@@ -229,6 +228,7 @@
 [ ] common_name_clash (输出不一致)
 [ ] common_name_clash_2 (输出不一致)
 [ ] common_symbol_names (输出不一致)
+[ ] contains_conflict_name (输出不一致)
 [ ] common_variants (输出不一致)
 [ ] compexOP (输出不一致)
 [ ] complex (输出不一致)

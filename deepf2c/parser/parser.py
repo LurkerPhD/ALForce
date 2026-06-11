@@ -203,6 +203,10 @@ class FortranParser:
                     self.advance()
                 break
 
+            # Check for CONTAINS — stop body parsing; subroutine/function parser handles it
+            if self.match(TokenKind.KEYWORD, "CONTAINS"):
+                break
+
             # Check for LABEL
             label = 0
             if self.peek().kind == TokenKind.LABEL:
@@ -299,6 +303,40 @@ class FortranParser:
         sub = Subroutine(name=name, params=params, alternate_returns=alt_returns,
                         source_file=self.source_file)
         self._parse_remaining_into_body(sub.body)
+        # Handle CONTAINS section (F90 nested subprograms)
+        if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "CONTAINS":
+            self.advance()
+            self.skip_to_eol()
+            self.skip_eol()
+            while self.peek().kind not in (TokenKind.EOF,):
+                if self.match(TokenKind.KEYWORD, "END"):
+                    # CONTAINS section ends here — parent END is consumed below
+                    break
+                if self.peek().kind != TokenKind.KEYWORD:
+                    self.skip_to_eol()
+                    self.skip_eol()
+                    continue
+                kw = self.peek().value.upper()
+                if kw == "SUBROUTINE":
+                    sub.contains.append(self.parse_subroutine())
+                    self.skip_eol()
+                elif kw == "FUNCTION":
+                    sub.contains.append(self.parse_function())
+                    self.skip_eol()
+                else:
+                    self.advance()
+                    self.skip_to_eol()
+                    self.skip_eol()
+            # Consume the END [SUBROUTINE/FUNCTION] [name]
+            if self.match(TokenKind.KEYWORD, "END"):
+                self.advance()
+                if self.peek().kind == TokenKind.KEYWORD:
+                    self.advance()
+                if self.peek().kind == TokenKind.IDENTIFIER:
+                    self.advance()
+                self.skip_to_eol()
+                while self.peek().kind == TokenKind.IDENTIFIER:
+                    self.advance()
         self._extract_entries(sub)
         return sub
 

@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 88 |
+| ❌ C++编译失败 (build) | 87 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 163 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 251 |
+| ✅ 已完成 (PASS) | 252 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -39,7 +39,7 @@
 [x] entry_fun_2 (C++编译失败)
 [x] entry_sub_3 (C++编译失败)
 [x] equivalence (已完成)
-[ ] errno (C++编译失败)
+[x] errno (C++编译失败)
 [ ] exp (C++编译失败)
 [ ] external_arg_function (C++编译失败)
 [ ] external_arg_non_const (C++编译失败)

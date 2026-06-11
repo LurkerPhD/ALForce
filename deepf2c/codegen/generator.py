@@ -31,6 +31,8 @@ CXX_KEYWORDS: Set[str] = {
     "struct", "switch", "template", "this", "throw", "true", "try",
     "typedef", "typeid", "typename", "union", "unsigned", "using",
     "virtual", "void", "volatile", "while", "xor", "xor_eq",
+    # System macro names that conflict with Fortran variables (e.g. errno in <errno.h>)
+    "errno",
 }
 
 

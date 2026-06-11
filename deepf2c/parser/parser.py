@@ -472,6 +472,15 @@ class FortranParser:
         elif value == "INTRINSIC":
             return self.parse_intrinsic()
         elif value == "DATA":
+            # Peek past the keyword: if followed by '(', it's an array reference
+            # data(i,j) = ..., not a DATA statement
+            # Save position, advance, check, restore if not DATA statement
+            saved = self.pos
+            self.advance()  # consume DATA
+            is_array_ref = (self.peek().kind == TokenKind.DELIMITER and self.peek().value == "(")
+            self.pos = saved  # restore position
+            if is_array_ref:
+                return self.parse_assignment_or_call()
             return self.parse_data()
         elif value == "EQUIVALENCE":
             return self.parse_equivalence()

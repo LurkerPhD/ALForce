@@ -152,8 +152,9 @@ def run_copilot(task_prompt, task_index, total_tasks, task_text):
     print(f"{'='*60}")
 
     result = subprocess.run(
-        ["copilot", "-p", task_prompt],
+        ["copilot", "-p", task_prompt, "--allow-all-tools", "--continue"],
     )
+
     return result.returncode == 0
 
 

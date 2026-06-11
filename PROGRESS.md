@@ -9,6 +9,7 @@
 [x] adjustl
 [x] adjustr
 [x] allocatable
+[x] arr_float_2
 [ ] allocatable_f90 (C++编译失败)
 [ ] alter_return_in_entry (输出不一致)
 [ ] alternate_return_3labels (C++编译失败)
@@ -22,7 +23,6 @@
 [ ] arg_mismatch_scalar_array (C++编译失败)
 [ ] arg_mismatch_string (C++编译失败)
 [ ] arg_mismatch_type (输出不一致)
-[ ] arr_float_2 (输出不一致)
 [ ] array_assign (输出不一致)
 [ ] array_constructor (convert黑名单)
 [x] array_declaration_1
@@ -658,4 +658,5 @@
 | ⊘ convert黑名单 | 81 |
 | ⊘ diff黑名单 | 15 |
 | **总计** | **645** |
+
 

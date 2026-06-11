@@ -183,7 +183,7 @@ def run_copilot(task_prompt, task_index, total_tasks, task_text, dry_run=False):
         "copilot",
         "-p", task_prompt,
         "--allow-all-tools",
-        '--resume="主战场"'
+        '--resume=battle'
     ]
     
     try:

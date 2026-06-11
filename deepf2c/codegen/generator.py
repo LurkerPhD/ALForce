@@ -1715,7 +1715,30 @@ class CppGenerator:
         if isinstance(value, dict) and value.get("__type__") == "ArrayConstructor":
             vals = value.get("values", [])
             items = ", ".join(self._expr_str(v) for v in vals)
-            self._emit(f"{tgt_str} = {{{items}}};")
+            # If target is still pending merge-decl (not yet emitted), merge with declaration
+            if tgt_key in self._pending_merge_decls:
+                ctype = self._pending_merge_decls.pop(tgt_key)
+                self._emit(f"{ctype} {tgt_str} = {{{items}}};")
+                self._emitted_vars.add(tgt_key)
+            else:
+                # Already declared C array — use temp array + copy
+                dims = self._get_var_dim(tgt_key)
+                total = 1
+                for d in dims:
+                    if isinstance(d, list) and len(d) > 0:
+                        if len(d) >= 2 and d[1] != ":" and d[1] is not None:
+                            sz = int(d[1]) - int(d[0]) + 1
+                        elif d[0] == ":":
+                            sz = 1
+                        else:
+                            sz = int(d[0]) if isinstance(d[0], (int, str)) and str(d[0]).lstrip('-').isdigit() else 1
+                        total *= sz
+                if total > 0:
+                    flats = "".join("[0]" for _ in dims)
+                    elem_type = self._get_implicit_type({"body": []}, tgt_key)
+                    self._emit(f"{{ {elem_type} const _f2c_tmp[] = {{{items}}}; std::copy(&_f2c_tmp[0], &_f2c_tmp[0] + {total}, &{tgt_str}{flats}); }}")
+                else:
+                    self._emit(f"{tgt_str} = {{{items}}};")
             return
 
         # Merge first-use implicit declaration with assignment value

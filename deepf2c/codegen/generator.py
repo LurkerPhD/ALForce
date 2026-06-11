@@ -3738,9 +3738,9 @@ class CppGenerator:
                                     if isinstance(d, list) and len(d) > 0:
                                         if len(d) >= 2 and d[1] != ":" and d[1] is not None:
                                             sz *= int(d[1]) - int(d[0]) + 1
-                                        elif isinstance(d[0], str) and d[0] != "*":
+                                        elif isinstance(d[0], (str, int)) and str(d[0]) != "*":
                                             try:
-                                                sz *= int(d[0])
+                                                sz *= int(str(d[0]))
                                             except ValueError:
                                                 pass
                                 self._emit(f"f2c::arr1d<{vtype}> _aw_{vn}({fnm}, {sz});")
@@ -3752,8 +3752,9 @@ class CppGenerator:
                                 import re as _re2
                                 wrap_val_str = _re2.sub(r'\b' + _re2.escape(safe) + r'\b', f"_aw_{vn}", wrap_val_str)
                             # Generate the wrapper result and copy back
-                            self._emit(f"auto _f2c_arr_res = ({wrap_val_str});")
-                            self._emit(f"std::copy(_f2c_arr_res.data, _f2c_arr_res.data + {total}, &{tgt_str}{flats});")
+                            self._tmp_counter += 1
+                            self._emit(f"auto _f2c_arr_res_{self._tmp_counter} = ({wrap_val_str});")
+                            self._emit(f"std::copy(_f2c_arr_res_{self._tmp_counter}.data, _f2c_arr_res_{self._tmp_counter}.data + {total}, &{tgt_str}{flats});")
                         else:
                             self._emit(f"std::fill(&{tgt_str}{flats}, &{tgt_str}{flats} + {total}, {val_str});")
                     elif isinstance(value, dict) and value.get("__type__") == "FunctionCall":
@@ -3798,8 +3799,9 @@ class CppGenerator:
                                 safe = _safe_ident(vn)
                                 import re as _re3
                                 wrap_val_str = _re3.sub(r'\b' + _re3.escape(safe) + r'\b', f"_aw_{vn}", wrap_val_str)
-                            self._emit(f"auto _f2c_arr_res = ({wrap_val_str});")
-                            self._emit(f"std::copy(_f2c_arr_res.data, _f2c_arr_res.data + {total}, &{tgt_str}{flats});")
+                            self._tmp_counter += 1
+                            self._emit(f"auto _f2c_arr_res_{self._tmp_counter} = ({wrap_val_str});")
+                            self._emit(f"std::copy(_f2c_arr_res_{self._tmp_counter}.data, _f2c_arr_res_{self._tmp_counter}.data + {total}, &{tgt_str}{flats});")
                         else:
                             self._emit(f"std::fill(&{tgt_str}{flats}, &{tgt_str}{flats} + {total}, {val_str});")
                 else:
@@ -5306,7 +5308,22 @@ class CppGenerator:
                             brackets = "".join(f"[{s}]" for s in dim_strs)
                         # Array init needs braces: arr[2] = {1, 2};
                         if init_str.startswith(" = ") and not init_str.startswith(" = {"):
-                            init_str = " = {" + init_str[3:] + "}"
+                            # Broadcast scalar initializer to all array elements
+                            # (e.g. integer :: a(3) = 1  →  all elements get 1)
+                            if dim_strs:
+                                try:
+                                    total_elems = 1
+                                    for s in dim_strs:
+                                        total_elems *= int(s)
+                                except (ValueError, TypeError):
+                                    total_elems = 1
+                            else:
+                                total_elems = 1
+                            if total_elems > 1:
+                                val = init_str[3:]  # " = 1" → "1"
+                                init_str = " = {" + ", ".join([val] * total_elems) + "}"
+                            else:
+                                init_str = " = {" + init_str[3:] + "}"
                         self._emit(f"{type_str} {_safe_ident(vname)}{brackets}{init_str};")
                     else:
                         self._emit(f"{type_str} {_safe_ident(vname)}[1]{init_str};")

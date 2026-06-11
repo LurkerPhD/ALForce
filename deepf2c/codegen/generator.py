@@ -99,6 +99,18 @@ class CppGenerator:
                 total *= sz
         return total
 
+    def _fort_string_to_cpp(self, fort_str: str) -> str:
+        """Convert a Fortran string literal (with single quotes) to a C++ string literal."""
+        import re as _re
+        inner = fort_str[1:-1]  # strip outer quotes
+        # Handle doubled single quotes: '' → '
+        inner = inner.replace("''", "'")
+        # Escape backslashes
+        inner = inner.replace("\\", "\\\\")
+        # Escape double quotes
+        inner = inner.replace('"', '\\"')
+        return f'"{inner}"'
+
     def _c_type(self, fort_type: str) -> str:
         """Map Fortran type to C++ type, respecting int_width/real_width flags."""
         return FORTRAN_TO_C_TYPE.get(fort_type, "f2c_real")
@@ -208,6 +220,132 @@ class CppGenerator:
                 if isinstance(val, dict) and "body" in val:
                     self._count_call_args(val["body"] if isinstance(val["body"], list) else [], result)
 
+    def _get_parent_declared_vars(self, parent: dict) -> dict:
+        """Collect variable declarations from a parent UNIT (name -> (c_type, is_array, char_len))."""
+        parent_vars = {}
+        for stmt in parent.get("body", []):
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                vt = stmt.get("var_type", "")
+                if vt in ("COMMON", "PARAMETER", ""):
+                    continue
+                kind = stmt.get("kind", 0)
+                if kind:
+                    _kind_map = {"INTEGER": {2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
+                                 "REAL": {4: "REAL*4", 8: "REAL*8"},
+                                 "LOGICAL": {2: "LOGICAL*2", 4: "LOGICAL*4"},
+                                 "COMPLEX": {8: "COMPLEX*8", 16: "COMPLEX*16"}}
+                    mapped = _kind_map.get(vt, {}).get(kind)
+                    if mapped:
+                        vt = mapped
+                for vi in stmt.get("variables", []):
+                    if isinstance(vi, dict):
+                        vn = vi.get("name", "").lower()
+                        if vn:
+                            dim = vi.get("dimension", [])
+                            char_len = vi.get("char_len", 0) or stmt.get("length", 0)
+                            is_array = bool(dim)
+                            ctype = self._c_type(vt) if vt else ""
+                            if vt == "CHARACTER":
+                                if char_len:
+                                    ctype = f"f2c::fstring<{char_len}>"
+                                else:
+                                    ctype = "f2c::fstring<1>"
+                            parent_vars[vn] = (ctype, is_array, char_len)
+        return parent_vars
+
+    def _get_parent_host_vars_for_contained(self, contained: dict, parent: dict) -> list:
+        """Find which parent host variables are referenced in a contained subprogram.
+
+        Returns list of (varname, ctype, is_array) tuples for parent variables
+        that are used by the contained subprogram but not declared locally.
+        """
+        # Collect parent's local variable declarations
+        parent_vars = self._get_parent_declared_vars(parent)
+
+        # Collect parameter names and local declaration names of contained sub
+        contained_param_names = set()
+        for p in contained.get("params", []):
+            pname = p.get("name", "").lower()
+            if pname:
+                contained_param_names.add(pname)
+        contained_declared = set(contained_param_names)
+        for stmt in contained.get("body", []):
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                for vi in stmt.get("variables", []):
+                    if isinstance(vi, dict):
+                        vn = vi.get("name", "").lower()
+                        if vn:
+                            contained_declared.add(vn)
+
+        # Scan body for references to parent vars
+        referenced = set()
+        self._collect_contained_refs(contained.get("body", []), referenced, contained_declared)
+
+        # Intersect with parent vars
+        result = []
+        for vn in referenced:
+            if vn in parent_vars:
+                ctype, is_array, char_len = parent_vars[vn]
+                result.append((vn, ctype, is_array))
+        return result
+
+    def _collect_contained_refs(self, body: list, refs: set, declared: set):
+        """Collect all variable names referenced in a body (recursive)."""
+        for stmt in body:
+            if not isinstance(stmt, dict):
+                continue
+            self._collect_expr_refs(stmt, refs, declared)
+
+    def _collect_expr_refs(self, node, refs: set, declared: set):
+        """Recursively collect variable names from an expression tree."""
+        if not isinstance(node, dict):
+            return
+        t = node.get("__type__", "")
+        if t == "Identifier":
+            n = node.get("name", "").lower()
+            if n and n not in declared:
+                refs.add(n)
+        elif t == "ArrayRef":
+            n = node.get("name", "").lower()
+            if n and n not in declared:
+                refs.add(n)
+            for idx in node.get("indices", []):
+                self._collect_expr_refs(idx, refs, declared)
+        elif t == "BinaryOp":
+            self._collect_expr_refs(node.get("left"), refs, declared)
+            self._collect_expr_refs(node.get("right"), refs, declared)
+        elif t == "UnaryOp":
+            self._collect_expr_refs(node.get("operand"), refs, declared)
+        elif t == "FunctionCall":
+            n = node.get("name", "").lower()
+            if n and n not in declared:
+                refs.add(n)
+            for a in node.get("args", []):
+                self._collect_expr_refs(a, refs, declared)
+        elif t == "SubstringRef":
+            self._collect_expr_refs(node.get("target"), refs, declared)
+        elif t == "Assignment":
+            self._collect_expr_refs(node.get("target"), refs, declared)
+            self._collect_expr_refs(node.get("value"), refs, declared)
+        elif t == "Call":
+            for a in node.get("args", []):
+                self._collect_expr_refs(a, refs, declared)
+        elif t == "DoLoop":
+            for s in node.get("body", []):
+                self._collect_expr_refs(s, refs, declared)
+        elif t == "IfBlock":
+            self._collect_expr_refs(node.get("condition"), refs, declared)
+            for s in node.get("then_body", []):
+                self._collect_expr_refs(s, refs, declared)
+            for eb in node.get("else_if_blocks", []):
+                for s in eb.get("body", []):
+                    self._collect_expr_refs(s, refs, declared)
+            for s in node.get("else_body", []):
+                self._collect_expr_refs(s, refs, declared)
+        elif "io_list" in t or t == "IoStatement" or "io_type" in node:
+            for item in node.get("io_list", []):
+                self._collect_expr_refs(item, refs, declared)
+
     def generate(self, parse_result: dict, analyze_result: dict) -> dict:
         """Generate C++ source files from parsed and analyzed AST."""
         files_output = []
@@ -241,6 +379,18 @@ class CppGenerator:
 
             # Build COMMON block info early (needed for includes)
             self._build_common_block_info(units)
+
+            # Pre-compute parent host variables for all contained subprograms
+            # Maps contained sub name -> list of (varname, ctype, is_array)
+            self._contained_parent_vars: dict[str, list] = {}
+            for unit in units:
+                if unit.get("__type__") in ("Subroutine", "Function"):
+                    for sub in unit.get("contains", []):
+                        sname = sub.get("name", "").lower()
+                        if sname:
+                            host_vars = self._get_parent_host_vars_for_contained(sub, unit)
+                            if host_vars:
+                                self._contained_parent_vars[sname] = host_vars
 
             hdr_name = self._output_filename(source_path, ".h")
             self._emit_includes(hdr_name)
@@ -406,6 +556,12 @@ class CppGenerator:
                                 p_idx += 1
                                 param_strs.append(f"void* _p_extra_{p_idx}")
                             fwd_params = ", ".join(param_strs)
+                            # Add parent host variable parameters for contained subprograms
+                            host_vars = getattr(self, '_contained_parent_vars', {}).get(sname.lower(), [])
+                            for hv_name, hv_ctype, hv_is_array in host_vars:
+                                param_strs.append(f"void* _p_host_{hv_name}")
+                            if host_vars:
+                                fwd_params = ", ".join(param_strs)
                             self._emit(f"void {self._mangle_name(sname)}({fwd_params});")
                         elif stype == "Function":
                             if not hasattr(self, '_func_fwd_decls'):
@@ -649,12 +805,13 @@ class CppGenerator:
                     self._emit_subroutine_entry(entry, unit)
             # Emit contained subprograms
             for sub in unit.get("contains", []):
+                sub_host_vars = getattr(self, '_contained_parent_vars', {}).get(sub.get("name", "").lower(), [])
                 if sub.get("__type__") == "Subroutine":
                     self._emit()
-                    self._emit_subroutine(sub)
+                    self._emit_subroutine(sub, parent_host_vars=sub_host_vars)
                 elif sub.get("__type__") == "Function":
                     self._emit()
-                    self._emit_function(sub)
+                    self._emit_function(sub, parent_host_vars=sub_host_vars)
         elif unit_type == "Function":
             self._emit_function(unit)
             # Emit entry ABI wrappers after function body
@@ -664,12 +821,13 @@ class CppGenerator:
                     self._emit_subroutine_entry(entry, unit)
             # Emit contained subprograms
             for sub in unit.get("contains", []):
+                sub_host_vars = getattr(self, '_contained_parent_vars', {}).get(sub.get("name", "").lower(), [])
                 if sub.get("__type__") == "Subroutine":
                     self._emit()
-                    self._emit_subroutine(sub)
+                    self._emit_subroutine(sub, parent_host_vars=sub_host_vars)
                 elif sub.get("__type__") == "Function":
                     self._emit()
-                    self._emit_function(sub)
+                    self._emit_function(sub, parent_host_vars=sub_host_vars)
         elif unit_type == "Module":
             # Module: emit body declarations and any contained subprograms
             self._char_vars = set()
@@ -846,7 +1004,7 @@ class CppGenerator:
                                     if lit_type == "HOLLERITH":
                                         vals.append(("HOLLERITH", raw))
                                     elif isinstance(raw, str) and raw.startswith("'"):
-                                        vals.append('"' + raw[1:-1] + '"')
+                                        vals.append(self._fort_string_to_cpp(raw))
                                     else:
                                         vals.append(raw)
                                 else:
@@ -869,7 +1027,7 @@ class CppGenerator:
                                 if lit_type == "HOLLERITH":
                                     vals.append(("HOLLERITH", raw))
                                 elif isinstance(raw, str) and raw.startswith("'"):
-                                    vals.append('"' + raw[1:-1] + '"')
+                                    vals.append(self._fort_string_to_cpp(raw))
                                 else:
                                     vals.append(raw)
                             else:
@@ -1359,7 +1517,7 @@ class CppGenerator:
                             if lit_type == "HOLLERITH":
                                 vals.append(("HOLLERITH", raw))
                             elif isinstance(raw, str) and raw.startswith("'"):
-                                vals.append('"' + raw[1:-1] + '"')
+                                vals.append(self._fort_string_to_cpp(raw))
                             else:
                                 vals.append(raw)
                         else:
@@ -1477,8 +1635,10 @@ class CppGenerator:
         self._emit()
         self.current_function = ""
 
-    def _emit_subroutine(self, sub: dict):
+    def _emit_subroutine(self, sub: dict, parent_host_vars: list = None):
         """Emit a C++ void function for a SUBROUTINE — void* interface."""
+        if parent_host_vars is None:
+            parent_host_vars = []
         name = sub.get("name", "unknown")
         sym_name = self._mangle_name(name)
         self._char_vars = set()  # Track character variables for IO spacing
@@ -1492,6 +1652,10 @@ class CppGenerator:
 
         # ── Track parameter names to avoid re-declaration ──
         param_names = set()
+
+        # Add parent host variable names to param set to prevent re-declaration
+        for hv_name, hv_ctype, hv_is_array in parent_host_vars:
+            param_names.add(hv_name)
 
         # ── Build void* parameter list ──
         param_strs = []
@@ -1597,6 +1761,16 @@ class CppGenerator:
             extra_idx += 1
             param_strs.append(f"void* _p_extra_{extra_idx}")
 
+        # Add parent host variable parameters for contained subprograms
+        host_cast_lines = []
+        for hv_name, hv_ctype, hv_is_array in parent_host_vars:
+            param_strs.append(f"void* _p_host_{hv_name}")
+            if hv_is_array:
+                host_cast_lines.append(f"{hv_ctype}* {hv_name} = static_cast<{hv_ctype}*>(_p_host_{hv_name});")
+            else:
+                host_cast_lines.append(f"{hv_ctype}& {hv_name} = *static_cast<{hv_ctype}*>(_p_host_{hv_name});")
+        cast_lines.extend(host_cast_lines)
+
         param_str = ", ".join(param_strs) if param_strs else ""
 
         self._emit(f"void {sym_name}({param_str}) {{")
@@ -1651,7 +1825,7 @@ class CppGenerator:
                                 vals.append(("HOLLERITH", raw))
                             # Preserve string literals with quotes, strip Fortran '' → C++ ""
                             elif isinstance(raw, str) and raw.startswith("'"):
-                                vals.append('"' + raw[1:-1] + '"')
+                                vals.append(self._fort_string_to_cpp(raw))
                             else:
                                 vals.append(raw)
                         else:
@@ -1890,7 +2064,7 @@ class CppGenerator:
         self._emit()
         self.current_function = ""
 
-    def _emit_function(self, func: dict):
+    def _emit_function(self, func: dict, parent_host_vars: list = None):
         """Emit ABI-compatible C++ for a Fortran FUNCTION.
         
         Two conventions:
@@ -1898,6 +2072,8 @@ class CppGenerator:
         2. Scalar return (INTEGER, REAL, etc.) → return by value: c_ret abi_(void*...)
         Plus a C++ inline wrapper with proper return type for convenience.
         """
+        if parent_host_vars is None:
+            parent_host_vars = []
         name = func.get("name", "unknown")
         sym_name = self._mangle_name(name)       # e.g., DYNFMT
         abi_name = sym_name.lower() + "_"         # e.g., dynfmt_
@@ -1926,6 +2102,10 @@ class CppGenerator:
             pname = p.get("name", "x")
             param_names.add(pname.lower())
 
+        # Add parent host variable names to param set to prevent re-declaration
+        for hv_name, hv_ctype, hv_is_array in parent_host_vars:
+            param_names.add(hv_name)
+
         # Collect CHARACTER parameters for len() → capacity() mapping
         _func_char_params: set = set()
         for _s in func.get("body", []):
@@ -1945,12 +2125,21 @@ class CppGenerator:
             abi_param_strs = ["void* _result", f"size_t _result_len"]
             abi_param_strs.extend(f"void* _p_{p.get('name', 'x')}" for p in params)
             abi_return = "void"
-            abi_param_str = ", ".join(abi_param_strs)
         else:
             # Direct return by value
             abi_param_strs = [f"void* _p_{p.get('name', 'x')}" for p in params]
             abi_return = c_ret
-            abi_param_str = ", ".join(abi_param_strs)
+
+        # Add parent host variable parameters for contained subprograms
+        host_cast_lines = []
+        for hv_name, hv_ctype, hv_is_array in parent_host_vars:
+            abi_param_strs.append(f"void* _p_host_{hv_name}")
+            if hv_is_array:
+                host_cast_lines.append(f"    {hv_ctype}* {hv_name} = static_cast<{hv_ctype}*>(_p_host_{hv_name});")
+            else:
+                host_cast_lines.append(f"    {hv_ctype}& {hv_name} = *static_cast<{hv_ctype}*>(_p_host_{hv_name});")
+
+        abi_param_str = ", ".join(abi_param_strs)
 
         # First pass: collect dimension/type info for parameters from body declarations
         param_dims: dict[str, list] = {}
@@ -2005,6 +2194,9 @@ class CppGenerator:
                 cast_lines.append(f"    {ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
             else:
                 cast_lines.append(f"    {ptype}& {pname_low} = *static_cast<{ptype}*>(_p_{pname});")
+
+        # Add parent host variable cast lines
+        cast_lines.extend(host_cast_lines)
 
         self._emit(f"// ABI-compatible entry: {abi_name}")
         self._emit(f"extern \"C\" {abi_return} {abi_name}({abi_param_str}) {{")
@@ -2591,6 +2783,10 @@ class CppGenerator:
                 expected_args = len(callee_params) + (max_call_args - declared_non_alt)
                 if len(all_arg_strs) < expected_args:
                     all_arg_strs.extend(["nullptr"] * (expected_args - len(all_arg_strs)))
+
+        # Add parent host variable addresses for contained subprogram calls
+        host_args = self._get_call_host_args(name)
+        all_arg_strs.extend(host_args)
 
         # Wrap in block scope to avoid goto-jumps-over-init errors
         if pre_lines or alt_labels:
@@ -3444,7 +3640,7 @@ class CppGenerator:
                 if isinstance(inline_init, dict) and inline_init.get("__type__") == "Literal":
                     raw = inline_init.get("value", 0)
                     if isinstance(raw, str) and raw.startswith("'"):
-                        init_str = " = " + '"' + raw[1:-1] + '"'
+                        init_str = " = " + self._fort_string_to_cpp(raw)
                     elif isinstance(raw, str) and raw[0].isdigit() and 'H' in raw.upper():
                         # Hollerith constant: 4HPOOL → extract text after H
                         h_text = raw[raw.upper().index('H') + 1:]
@@ -3653,6 +3849,45 @@ class CppGenerator:
         s = s.replace("\\", "\\\\").replace('"', '\\"')
         return s
 
+    def _get_arg_temp_decl(self, arg_node) -> tuple:
+        """Generate temp variable declaration for a function call argument.
+
+        Returns (declaration_line, address_expression).
+        Uses the correct C++ type based on the AST node's literal type.
+        """
+        tmp_name = f"_f2c_tmp_{self._tmp_counter}"
+        self._tmp_counter += 1
+        if isinstance(arg_node, dict) and arg_node.get("__type__") == "Literal":
+            lit_type = arg_node.get("lit_type", "INTEGER")
+            lit_val = self._expr_str(arg_node)
+            if lit_type == "INTEGER":
+                return f"f2c_integer {tmp_name} = {lit_val};", f"&{tmp_name}"
+            elif lit_type in ("REAL", "DOUBLE"):
+                return f"f2c_real {tmp_name} = {lit_val};", f"&{tmp_name}"
+            elif lit_type == "CHARACTER":
+                raw = str(arg_node.get("value", ""))
+                str_len = len(raw) - 2 if raw.startswith("'") else len(raw)
+                if str_len < 1:
+                    str_len = 1
+                return f"f2c::fstring<{str_len}> {tmp_name} = {lit_val};", f"&{tmp_name}"
+        # Default: use f2c_integer for non-literal expressions
+        expr_str = self._expr_str(arg_node)
+        return f"f2c_integer {tmp_name} = {expr_str};", f"&{tmp_name}"
+
+    def _get_call_host_args(self, callee_name: str) -> list:
+        """Get parent host variable address expressions for a contained subprogram call.
+
+        For arrays, passes the name (pointer decay). For scalars, passes &name.
+        """
+        host_vars = getattr(self, '_contained_parent_vars', {}).get(callee_name.lower(), [])
+        host_args = []
+        for hv_name, hv_ctype, hv_is_array in host_vars:
+            if hv_is_array:
+                host_args.append(_safe_ident(hv_name))
+            else:
+                host_args.append(f"&{_safe_ident(hv_name)}")
+        return host_args
+
     def _expr_str(self, node) -> str:
         """Convert an AST expression node to C++ string."""
         if node is None:
@@ -3686,6 +3921,10 @@ class CppGenerator:
                             return r"'\''"
                         return f"'{c}'"
                     # Multi-character: use string literal
+                    inner = inner.replace("''", "'")
+                    inner = inner.replace("\\", "\\\\")
+                    inner = inner.replace('"', '\\"')
+                    inner = inner.replace("'", "\\'")
                     inner = inner.replace("\\", "\\\\")
                     inner = inner.replace("''", "'")
                     inner = inner.replace('"', '\\"')
@@ -3864,11 +4103,14 @@ class CppGenerator:
                 if not arr_dims:
                     # For ABI-compatible calls, pass args via void* (need temp vars)
                     call_args = []
-                    for a in arg_strs:
-                        tmp_name = f"_f2c_tmp_{self._tmp_counter}"
-                        self._tmp_counter += 1
-                        self._emit(f"f2c_integer {tmp_name} = {a};")
-                        call_args.append(f"&{tmp_name}")
+                    for i, a in enumerate(arg_strs):
+                        orig_arg = args[i] if i < len(args) else {}
+                        decl, addr = self._get_arg_temp_decl(orig_arg)
+                        self._emit(decl)
+                        call_args.append(addr)
+                    # Add parent host variable addresses for contained subprogram calls
+                    host_args = self._get_call_host_args(name)
+                    call_args.extend(host_args)
                     return f"{self._mangle_name(name)}({', '.join(call_args)})"
                 # 1-D array or scalar or stack array
                 idx_strs = [f"({a} - {self._dim_lower_bound(i, name)})" for i, a in enumerate(arg_strs)]
@@ -3880,11 +4122,14 @@ class CppGenerator:
             if name.upper() in getattr(self, '_known_subroutines', set()):
                 c_func = name.lower() + "_"
                 call_args = []
-                for a in arg_strs:
-                    tmp_name = f"_f2c_tmp_{self._tmp_counter}"
-                    self._tmp_counter += 1
-                    self._emit(f"f2c_integer {tmp_name} = {a};")
-                    call_args.append(f"&{tmp_name}")
+                for i, a in enumerate(arg_strs):
+                    orig_arg = args[i] if i < len(args) else {}
+                    decl, addr = self._get_arg_temp_decl(orig_arg)
+                    self._emit(decl)
+                    call_args.append(addr)
+                # Add parent host variable addresses for contained subprogram calls
+                host_args = self._get_call_host_args(name)
+                call_args.extend(host_args)
                 return f"{c_func}({', '.join(call_args)})"
             return f"{c_func}({', '.join(arg_strs)})"
         elif ntype == "SubstringRef":
@@ -4114,6 +4359,10 @@ class CppGenerator:
                         param_strs.append(f"int* _ret_label_{alt_count_hdr}")
                     else:
                         param_strs.append("void* _p_" + p.get("name", "x"))
+                # Add parent host variable parameters for contained subprograms
+                host_vars = getattr(self, '_contained_parent_vars', {}).get(name.lower(), [])
+                for hv_name, hv_ctype, hv_is_array in host_vars:
+                    param_strs.append(f"void* _p_host_{hv_name}")
                 pstr = ", ".join(param_strs) if param_strs else ""
                 abi_name = name.lower() + "_"
                 if utype == "Subroutine":

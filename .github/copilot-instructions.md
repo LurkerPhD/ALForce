@@ -101,6 +101,8 @@ Detailed design docs live in `docs/spec/`. Recommended reading order: `01-overvi
 
 Only non-blacklisted tests are in scope for development. Tests should be moved out of `gfortran` into one of the other categories when they become parseable/targetable.
 
+**Do not modify `run_blacklist.json`** — it is managed manually by the project owner. Only update `PROGRESS.md` checkboxes (toggle `[ ]` → `[x]`) and update its stats table at end of file. Never change PROGRESS.md structure.
+
 ## Key Conventions
 
 ### TDD Workflow
@@ -110,9 +112,9 @@ The project is test-driven. The standard iteration cycle:
 2. Pick one failing (non-blacklisted) test case to fix
 3. Modify pipeline/parser/codegen/runtime code to make it PASS
 4. **Never run full `run.py` for testing a fix** — always test with a single case or small subset. Always use `--clean`
-5. After each PASS, update `PROGRESS.md` checkbox manually and add a note to `docs/spec/` as a numbered spec file (e.g., `42-my-fix.md`)
+5. After each PASS, add a numbered spec file to `docs/spec/` (e.g., `42-my-fix.md`) documenting the fix. Then update `PROGRESS.md`: mark the checkbox `[x]`, **do not change the file structure** — only toggle the checkbox and update the stats table at the end of the file.
 6. After 10 newly-PASSed tests, run a full regression with `python3 run.py`
-7. After each meaningful fix, make a git commit with a descriptive message
+7. After each meaningful fix, run `git add -A && git commit -m "..."` with a descriptive message. Include the `Co-authored-by` trailer.
 
 ### Priority Rules
 

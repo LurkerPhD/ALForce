@@ -754,13 +754,19 @@ struct inquire_unit_builder {
     inquire_unit_builder& opened(bool& v)    { opened_ = reinterpret_cast<f2c_logical*>(&v); return *this; }
     inquire_unit_builder& opened(f2c_logical& v) { opened_ = &v; return *this; }
     inquire_unit_builder& number(int& v)     { number_ = &v; return *this; }
+#ifdef F2C_INTEGER_IS_I8
     inquire_unit_builder& number(f2c_integer& v) { number_ = reinterpret_cast<int*>(&v); return *this; }
+#endif
     inquire_unit_builder& named(bool& v)     { named_ = reinterpret_cast<f2c_logical*>(&v); return *this; }
     inquire_unit_builder& named(f2c_logical& v) { named_ = &v; return *this; }
     inquire_unit_builder& recl(int& v)       { recl_ = &v; return *this; }
+#ifdef F2C_INTEGER_IS_I8
     inquire_unit_builder& recl(f2c_integer& v) { recl_ = reinterpret_cast<int*>(&v); return *this; }
+#endif
     inquire_unit_builder& nextrec(int& v)    { nextrec_ = &v; return *this; }
+#ifdef F2C_INTEGER_IS_I8
     inquire_unit_builder& nextrec(f2c_integer& v) { nextrec_ = reinterpret_cast<int*>(&v); return *this; }
+#endif
     inquire_unit_builder& name(char* buf, int len)   { name_ = buf; name_len = len; return *this; }
     inquire_unit_builder& access(char* buf, int len) { access_ = buf; access_len = len; return *this; }
     inquire_unit_builder& sequential(char* buf, int len) { sequential_ = buf; sequential_len = len; return *this; }
@@ -850,7 +856,9 @@ struct inquire_file_builder {
     inquire_file_builder& named(bool& v)   { named_ = reinterpret_cast<f2c_logical*>(&v); return *this; }
     inquire_file_builder& named(f2c_logical& v) { named_ = &v; return *this; }
     inquire_file_builder& number(int& v)   { number_ = &v; return *this; }
+#ifdef F2C_INTEGER_IS_I8
     inquire_file_builder& number(f2c_integer& v) { number_ = reinterpret_cast<int*>(&v); return *this; }
+#endif
     inquire_file_builder& name(char* buf, int len) { name_buf = buf; name_len = len; return *this; }
 
     // Normalize a file path by resolving ".." and "." segments

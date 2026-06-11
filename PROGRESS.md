@@ -9,19 +9,17 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 141 |
+| ❌ C++编译失败 (build) | 139 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 149 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 212 |
+| ✅ 已完成 (PASS) | 214 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
 
 > C++编译失败或build问题
 
-[ ] arg_mismatch_scalar_array (C++编译失败)
-[ ] arg_mismatch_string (C++编译失败)
 [ ] array_operations (C++编译失败)
 [ ] blockdata_named (C++编译失败)
 [ ] blockdata_unnamed (C++编译失败)
@@ -488,6 +486,8 @@
 [x] alternate_return_save (类型声明修复: 增加 integer call_count)
 [x] and
 [x] arg_mismatch_extra
+[x] arg_mismatch_scalar_array (C++编译失败)
+[x] arg_mismatch_string (C++编译失败)
 [x] arr_float_2
 [x] array_assign
 [x] array_declaration_1

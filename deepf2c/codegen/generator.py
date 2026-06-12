@@ -5253,19 +5253,30 @@ class CppGenerator:
             end = self._expr_str(ido.get("end"))
             step = ido.get("step")
             step_str = ", " + self._expr_str(step) if step is not None else ""
+            # Normalize body to a list (single expression → one-element list)
+            body_items = body if isinstance(body, list) else [body]
+            num_body = len(body_items)
             self._emit(f"// DATA implied-DO ({var}={start},{end})")
             if len(values) == 1:
-                # Single value repeats for all iterations
+                # Single value repeats for all iterations and all body items
+                val_str = self._expr_str(values[0])
                 self._emit(f"for (f2c_integer {var} = {start}; {var} <= {end}; {var} += 1{step_str}) {{")
-                self._emit(f"    {self._expr_str(body)} = {self._expr_str(values[0])};")
+                for item in body_items:
+                    self._emit(f"    {self._expr_str(item)} = {val_str};")
                 self._emit(f"}}")
             else:
-                # Map each value to a specific iteration
+                # Map each value to a specific (iteration, body_item) pair
+                vals_per_iter = num_body
                 self._emit(f"{{")
                 self._emit(f"    f2c_integer _di_{var} = {start};")
-                for i, val in enumerate(values):
-                    self._emit(f"    {{ f2c_integer {var} = _di_{var}; {self._expr_str(body)} = {self._expr_str(val)}; }}")
-                    if i < len(values) - 1:
+                for iter_idx in range(0, len(values), vals_per_iter):
+                    chunk = values[iter_idx:iter_idx + vals_per_iter]
+                    assignments = "; ".join(
+                        f"{self._expr_str(body_items[j])} = {self._expr_str(chunk[j])}"
+                        for j in range(min(len(chunk), num_body))
+                    )
+                    self._emit(f"    {{ f2c_integer {var} = _di_{var}; {assignments}; }}")
+                    if iter_idx + vals_per_iter < len(values):
                         self._emit(f"    _di_{var} += 1;")
                 self._emit(f"}}")
             return

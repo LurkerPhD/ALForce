@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 28 |
+| ❌ convert失败 | 27 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 362 |
+| ✅ 已完成 (PASS) | 363 |
 | **总计** | **652** |
 
 ### ❌ 编译失败
@@ -127,7 +127,7 @@
 [x] complex_example (已完成)
 [x] complex_to_scalar
 [x] conjg (convert失败)
-[ ] cosh (convert失败)
+[x] cosh (convert失败)
 [ ] cray_f90_pointer_mix (convert失败)
 [ ] cray_pointer_equivalence (convert失败)
 [x] csqrt (convert失败)

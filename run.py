@@ -203,6 +203,17 @@ def _normalize_line(line: str) -> str:
     tokens = line.split()
     normalized = []
     for tok in tokens:
+        # Complex number token:  (real,imag)   e.g., (0.83373,0.988898)
+        cm = re.match(r'^\(([^,]+),([^)]+)\)$', tok)
+        if cm:
+            r_str, i_str = cm.group(1), cm.group(2)
+            try:
+                r_val = float(r_str.replace('D', 'E').replace('d', 'e'))
+                i_val = float(i_str.replace('D', 'E').replace('d', 'e'))
+                normalized.append(f"({r_val:.15g},{i_val:.15g})")
+                continue
+            except ValueError:
+                pass
         if re.match(r'^[+\-]?(\d+\.?\d*|\d*\.?\d+)([EDed][+\-]?\d+)?\.*$', tok):
             try:
                 val = float(tok.replace('D', 'E').replace('d', 'e'))

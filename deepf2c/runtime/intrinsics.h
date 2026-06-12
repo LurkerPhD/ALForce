@@ -240,6 +240,55 @@ inline f2c_double cosh_double(f2c_double a) { return std::cosh(a); }
 inline f2c_real   tanh_real  (f2c_real a)   { return std::tanh(a); }
 inline f2c_double tanh_double(f2c_double a) { return std::tanh(a); }
 
+// ── Complex hyperbolic (COSH, SINH, TANH) ───────────────────────
+// Generic f2c::cosh, f2c::sinh, f2c::tanh dispatch for real/double/complex.
+
+inline f2c_complex f2c_ccosh(f2c_complex z) {
+    std::complex<f2c_real> cz(z.r, z.i);
+    auto r = std::cosh(cz);
+    return {r.real(), r.imag()};
+}
+inline f2c_dcomplex f2c_ccosh(f2c_dcomplex z) {
+    std::complex<f2c_double> cz(z.r, z.i);
+    auto r = std::cosh(cz);
+    return {r.real(), r.imag()};
+}
+inline f2c_complex f2c_csinh(f2c_complex z) {
+    std::complex<f2c_real> cz(z.r, z.i);
+    auto r = std::sinh(cz);
+    return {r.real(), r.imag()};
+}
+inline f2c_dcomplex f2c_csinh(f2c_dcomplex z) {
+    std::complex<f2c_double> cz(z.r, z.i);
+    auto r = std::sinh(cz);
+    return {r.real(), r.imag()};
+}
+inline f2c_complex f2c_ctanh(f2c_complex z) {
+    std::complex<f2c_real> cz(z.r, z.i);
+    auto r = std::tanh(cz);
+    return {r.real(), r.imag()};
+}
+inline f2c_dcomplex f2c_ctanh(f2c_dcomplex z) {
+    std::complex<f2c_double> cz(z.r, z.i);
+    auto r = std::tanh(cz);
+    return {r.real(), r.imag()};
+}
+
+inline f2c_real    cosh(f2c_real a)             { return std::cosh(a); }
+inline f2c_double  cosh(f2c_double a)           { return std::cosh(a); }
+inline f2c_complex cosh(const f2c_complex& z)   { return f2c_ccosh(z); }
+inline f2c_dcomplex cosh(const f2c_dcomplex& z) { return f2c_ccosh(z); }
+
+inline f2c_real    sinh(f2c_real a)             { return std::sinh(a); }
+inline f2c_double  sinh(f2c_double a)           { return std::sinh(a); }
+inline f2c_complex sinh(const f2c_complex& z)   { return f2c_csinh(z); }
+inline f2c_dcomplex sinh(const f2c_dcomplex& z) { return f2c_csinh(z); }
+
+inline f2c_real    tanh(f2c_real a)             { return std::tanh(a); }
+inline f2c_double  tanh(f2c_double a)           { return std::tanh(a); }
+inline f2c_complex tanh(const f2c_complex& z)   { return f2c_ctanh(z); }
+inline f2c_dcomplex tanh(const f2c_dcomplex& z) { return f2c_ctanh(z); }
+
 // ── FLOAT / IFIX / IDINT / SNGL / REAL / INT etc. (F77) ───────
 // These are type conversion intrinsics with specific names.
 

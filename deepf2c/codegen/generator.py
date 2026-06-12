@@ -1995,6 +1995,7 @@ class CppGenerator:
     def _get_implicit_type(self, unit: dict, vname: str) -> str:
         """Resolve the C++ type for a variable using IMPLICIT rules from the source.
         Falls back to the Fortran default: I-N → f2c_integer, others → f2c_real.
+        Returns 'f2c_real' for empty names (safe default).
         """
         body = unit.get("body", [])
         for stmt in body:
@@ -2009,8 +2010,8 @@ class CppGenerator:
                 fort_type = rules.get(first, "")
                 return self._c_type(fort_type) if fort_type else self._c_type("REAL")
         # Fortran default
-        first = vname[0].lower() if vname else ''
-        if first in 'ijklmn':
+        first = vname[0].lower() if vname and vname[0] else ''
+        if first and first in 'ijklmn':
             return self._c_type("INTEGER")
         return self._c_type("REAL")
 
@@ -5804,7 +5805,7 @@ class CppGenerator:
     def _emit_allocate(self, stmt: dict):
         """Emit ALLOCATE statement."""
         for alloc in stmt.get("allocations", []):
-            var_name = alloc.get("name", "").lower()
+            var_name = alloc.get("name", "").lower().replace("%", ".")
             shape = alloc.get("shape", [])
             if shape:
                 # Multiply all shape dimensions: allocate(mat(2,3)) → resize(6)
@@ -5817,11 +5818,16 @@ class CppGenerator:
 
     def _emit_deallocate(self, stmt: dict):
         """Emit DEALLOCATE statement."""
-        for alloc_name in stmt.get("allocations", []):
-            aname = alloc_name.lower() if isinstance(alloc_name, str) else ""
+        for alloc_name_raw in stmt.get("allocations", []):
+            aname = alloc_name_raw.lower() if isinstance(alloc_name_raw, str) else ""
             if aname:
-                self._emit(f"{aname}.clear();")
-                self._emit(f"{aname}.shrink_to_fit();")
+                cpp_name = aname.replace("%", ".")
+                # Use deallocate() for struct member accesses (ptr_array), clear() for others
+                if "%" in alloc_name_raw:
+                    self._emit(f"{cpp_name}.deallocate();")
+                else:
+                    self._emit(f"{cpp_name}.clear();")
+                    self._emit(f"{cpp_name}.shrink_to_fit();")
 
     def _emit_assignment(self, stmt: dict):
         target = stmt.get("target", {})
@@ -6138,7 +6144,22 @@ class CppGenerator:
                     total = len(vals)
                 if total > 0:
                     flats = "[0]"
-                    elem_type = self._get_implicit_type({"body": []}, tgt_key)
+                    # Determine element type from target or value literals
+                    if tgt_key:
+                        elem_type = self._get_implicit_type({"body": []}, tgt_key)
+                    else:
+                        # For MemberAccess or other complex targets, infer from value lit_type
+                        val_lit_type = None
+                        for v in vals:
+                            if isinstance(v, dict):
+                                vt = v.get("lit_type", "")
+                                if vt:
+                                    val_lit_type = vt
+                                    break
+                        if val_lit_type and val_lit_type in ("INTEGER", "REAL", "LOGICAL", "COMPLEX"):
+                            elem_type = self._c_type(val_lit_type)
+                        else:
+                            elem_type = self._c_type("REAL")  # safe default
                     self._emit(f"{{ {elem_type} const _f2c_tmp[] = {{{items}}}; std::copy(&_f2c_tmp[0], &_f2c_tmp[0] + {total}, &{tgt_str}{flats}); }}")
                 else:
                     self._emit(f"{tgt_str} = {{{items}}};")
@@ -7969,6 +7990,7 @@ class CppGenerator:
             mdims = m.get("dimension", [])
             minit = m.get("initial_value", None)
             mchar_len = m.get("char_len", 0)
+            is_pointer = m.get("is_pointer", False)
 
             # Determine the C++ field type
             if mkind:
@@ -7985,6 +8007,15 @@ class CppGenerator:
                 ctype = "char"
             else:
                 ctype = self._c_type(mtype)
+
+            # Handle POINTER array members: real, pointer :: data(:) → f2c::ptr_array<f2c_real>
+            if is_pointer and mdims:
+                ctype = f"f2c::ptr_array<{ctype}>"
+                dim_str = ""
+                init_str = ""
+                field_str = f"{ctype} {mname}"
+                self._emit(f"{field_str};")
+                continue
 
             # Handle array members: flags(3) → f2c_integer flags[3]
             dim_str = ""
@@ -9682,6 +9713,7 @@ class CppGenerator:
                     mdims = m.get("dimension", [])
                     minit = m.get("initial_value", None)
                     mchar_len = m.get("char_len", 0)
+                    is_pointer = m.get("is_pointer", False)
 
                     # Determine the C++ field type
                     if mkind:
@@ -9698,6 +9730,12 @@ class CppGenerator:
                         ctype = "char"
                     else:
                         ctype = self._c_type(mtype)
+
+                    # Handle POINTER array members: real, pointer :: data(:) → f2c::ptr_array<f2c_real>
+                    if is_pointer and mdims:
+                        ctype = f"f2c::ptr_array<{ctype}>"
+                        lines.append(f"    {ctype} {mname};")
+                        continue
 
                     # Handle array members: flags(3) → f2c_integer flags[3]
                     dim_str = ""

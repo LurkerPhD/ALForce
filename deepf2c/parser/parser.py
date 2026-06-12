@@ -993,6 +993,7 @@ class FortranParser:
             ):
                 mem_decl = self.parse_declaration()
                 if mem_decl is not None:
+                    is_pointer = "POINTER" in getattr(mem_decl, "attributes", [])
                     for vi in getattr(mem_decl, "variables", []):
                         member = TypeMember(
                             name=vi.name,
@@ -1001,6 +1002,7 @@ class FortranParser:
                             char_len=vi.char_len or mem_decl.length,
                             dimension=list(vi.dimension) if vi.dimension else [],
                             initial_value=vi.initial_value,
+                            is_pointer=is_pointer,
                         )
                         tdecl.members.append(member)
             else:

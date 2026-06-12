@@ -25,7 +25,8 @@ namespace f2c {
 // E exponent digits: 2 for real(4), 3 for double
 template<int SigDigits = 9>
 inline std::string fortran_list_real(double val) {
-    constexpr int FieldWidth = (SigDigits == 9) ? 17 : 26;
+    // ifort -r8: doubles get 22-char fields; -r4: singles get 17-char fields
+    constexpr int FieldWidth = (SigDigits == 9) ? 17 : 22;
     constexpr int ExpDigits = (SigDigits == 9) ? 2 : 3;
     char buf[64];
     double absv = std::fabs(val);
@@ -1010,7 +1011,7 @@ struct write_builder {
         // Line wrapping for Fortran-compatible list-directed output.
         // Estimate field width and wrap at line_width to match Fortran behavior.
         if (!first) {
-            int est = 22;  // default: f2c_double / f2c_integer with -i8
+            int est = 22;  // default: f2c_integer with -i8
             if constexpr (std::is_same<std::decay_t<T>, f2c_logical>::value) {
                 est = 2;
             } else if constexpr (std::is_same<std::decay_t<T>, f2c_i2>::value) {
@@ -1025,9 +1026,13 @@ struct write_builder {
             else if constexpr (is_fstring<std::decay_t<T>>::value)
                 est = 2;  // leading space; full width varies
             else if constexpr (std::is_same<std::decay_t<T>, f2c_real>::value)
-                est = 26;  // right-justified in 26-char field
+#ifdef F2C_REAL_IS_DOUBLE
+                est = 25;  // match ifort -r8 field width
+#else
+                est = 17;  // right-justified in 17-char field
+#endif
             else if constexpr (std::is_same<std::decay_t<T>, f2c_double>::value)
-                est = 26;
+                est = 25;
             else if constexpr (std::is_same<std::decay_t<T>, f2c_complex>::value)
                 est = 54;  // " (re,im)" approx 2*26
             else if constexpr (std::is_same<std::decay_t<T>, f2c_dcomplex>::value)
@@ -1096,18 +1101,43 @@ struct write_builder {
         else if constexpr (std::is_same<std::decay_t<T>, f2c_i2>::value)
             col_pos += 7;
         else if constexpr (std::is_same<std::decay_t<T>, f2c_real>::value)
-            col_pos += 26;
+#ifdef F2C_REAL_IS_DOUBLE
+            col_pos += 25;  // match ifort -r8 field width
+#else
+            col_pos += 17;
+#endif
         else if constexpr (std::is_same<std::decay_t<T>, f2c_double>::value)
-            col_pos += 26;
+            col_pos += 25;
         else if constexpr (std::is_same<std::decay_t<T>, f2c_complex>::value)
             col_pos += 54;
         else if constexpr (std::is_same<std::decay_t<T>, f2c_dcomplex>::value)
             col_pos += 54;
         else {
-            // For variable-width types (char, string, fstring), capture the
-            // actual file position to track col_pos.
-            long cur = ftell(fp);
-            if (cur >= 0) col_pos = static_cast<int>(cur);
+            // For variable-width types (char, string, fstring), compute
+            // column position from content rather than absolute ftell.
+            // The ftell approach is wrong because it gives the absolute
+            // file position, not the column on the current line.
+            col_pos = 0;  // start of line; will be updated by string length
+            if constexpr (std::is_same<std::decay_t<T>, const char*>::value ||
+                          std::is_same<std::decay_t<T>, char*>::value) {
+                if (val) {
+                    const char* s = val;
+                    const char* last_nl = nullptr;
+                    for (const char* p = s; *p; ++p) {
+                        if (*p == '\n') last_nl = p;
+                    }
+                    if (last_nl) {
+                        col_pos = strlen(last_nl + 1);
+                    } else {
+                        col_pos += strlen(s);
+                    }
+                }
+            } else if constexpr (is_fstring<std::decay_t<T>>::value) {
+                col_pos += val.len();
+            } else {
+                long cur = ftell(fp);
+                if (cur >= 0) col_pos = static_cast<int>(cur);
+            }
         }
     }
 

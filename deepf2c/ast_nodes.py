@@ -739,6 +739,7 @@ class TypeMember:
     char_len: int = 0
     dimension: list = field(default_factory=list)
     initial_value: Any = None
+    is_pointer: bool = False
 
 
 @dataclass

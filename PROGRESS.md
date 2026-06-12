@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 38 |
+| ❌ C++编译失败 (build) | 37 |
 | ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 378 |
+| ✅ 已完成 (PASS) | 379 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -22,7 +22,6 @@
 [x] array_intrinsics
 [x] array_slice
 [x] equivalence_07
-[ ] f90_struct
 [ ] forall_construct
 [ ] generic_interface
 [ ] hexadecimal
@@ -510,6 +509,7 @@
 [x] f90_pointer_nullify
 [x] f90_semicolon
 [x] f90_seperate_line
+[x] f90_struct
 [x] fem_ieor
 [x] fem_str_operator
 [x] floor

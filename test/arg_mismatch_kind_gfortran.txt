@@ -5,6 +5,6 @@ R4:    -0.0000
 I8 passed where I4 expected:
 I4:   1215752191
 I4 passed where I8 expected:
-I8:  4513000176910073898
+I8:  6374542082211577898
 Mixed wrong types:
 MIX:    -0.0000***************

@@ -1,7 +1,2 @@
- LOC of integer variable:       140725267083192
- LOC of real variable:       140725267083096
- LOC of double precision variable:       140725267083248
- LOC of character variable:       140725267083278
- LOC of logical variable:       140725267083184
- LOC of integer array (first element):       140725267083200
- LOC of real array (first element):       140725267083104
+ LOC of integer array (first element):                    32
+ LOC of real array (first element):                    64

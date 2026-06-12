@@ -814,15 +814,23 @@ class FortranParser:
             self.skip_eol()
             if self.peek().kind == TokenKind.EOF:
                 break
-            # Check for END INTERFACE
+            # Check for END [INTERFACE]
             if self.match(TokenKind.KEYWORD, "END"):
                 self.advance()
                 if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "INTERFACE":
                     self.advance()
+                    if self.peek().kind == TokenKind.IDENTIFIER:
+                        self.advance()
+                    self.skip_to_eol()
+                    break
+                # Otherwise this is END of a contained subroutine/function —
+                # skip END [SUBROUTINE/FUNCTION] [name] and continue
+                if self.peek().kind == TokenKind.KEYWORD:
+                    self.advance()
                 if self.peek().kind == TokenKind.IDENTIFIER:
                     self.advance()
                 self.skip_to_eol()
-                break
+                continue
             # MODULE PROCEDURE name
             if (self.match(TokenKind.KEYWORD, "MODULE") and
                 self.pos + 1 < len(self.tokens) and

@@ -208,31 +208,32 @@ struct common_arr {
 };
 
 // Fortran bitwise intrinsics: AND, OR, XOR, NOT, IAND, IOR, IEOR
-inline f2c_integer bit_and(f2c_integer a, f2c_integer b) { return a & b; }
-inline f2c_integer bit_or(f2c_integer a, f2c_integer b) { return a | b; }
-inline f2c_integer bit_xor(f2c_integer a, f2c_integer b) { return a ^ b; }
-inline f2c_integer bit_not(f2c_integer a) { return ~a; }
-inline f2c_integer bit_iand(f2c_integer a, f2c_integer b) { return a & b; }
-inline f2c_integer bit_ior(f2c_integer a, f2c_integer b) { return a | b; }
-inline f2c_integer bit_ieor(f2c_integer a, f2c_integer b) { return a ^ b; }
+// constexpr for use in PARAMETER initializers (Fortran named constants)
+constexpr f2c_integer bit_and(f2c_integer a, f2c_integer b) { return a & b; }
+constexpr f2c_integer bit_or(f2c_integer a, f2c_integer b) { return a | b; }
+constexpr f2c_integer bit_xor(f2c_integer a, f2c_integer b) { return a ^ b; }
+constexpr f2c_integer bit_not(f2c_integer a) { return ~a; }
+constexpr f2c_integer bit_iand(f2c_integer a, f2c_integer b) { return a & b; }
+constexpr f2c_integer bit_ior(f2c_integer a, f2c_integer b) { return a | b; }
+constexpr f2c_integer bit_ieor(f2c_integer a, f2c_integer b) { return a ^ b; }
 
 // Fortran BTEST(i, pos): test bit at position pos
-inline f2c_logical btest(f2c_integer i, f2c_integer pos) {
+constexpr f2c_logical btest(f2c_integer i, f2c_integer pos) {
     return f2c_logical((i >> pos) & 1);
 }
 
 // Fortran IBCLR(i, pos): clear (set to 0) bit at position pos
-inline f2c_integer ibclr(f2c_integer i, f2c_integer pos) {
+constexpr f2c_integer ibclr(f2c_integer i, f2c_integer pos) {
     return i & ~(static_cast<f2c_integer>(1) << pos);
 }
 
 // Fortran IBSET(i, pos): set (to 1) bit at position pos
-inline f2c_integer ibset(f2c_integer i, f2c_integer pos) {
+constexpr f2c_integer ibset(f2c_integer i, f2c_integer pos) {
     return i | (static_cast<f2c_integer>(1) << pos);
 }
 
 // Fortran ISHFT(i, shift): logical shift. shift>0 → left, shift<0 → right
-inline f2c_integer ishft(f2c_integer i, f2c_integer shift) {
+constexpr f2c_integer ishft(f2c_integer i, f2c_integer shift) {
     using UT = std::make_unsigned<f2c_integer>::type;
     if (shift > 0) {
         return static_cast<f2c_integer>(static_cast<UT>(i) << shift);

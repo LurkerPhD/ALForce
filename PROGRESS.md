@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 19 |
+| ❌ C++编译失败 (build) | 18 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 320 |
+| ✅ 已完成 (PASS) | 321 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -91,7 +91,7 @@
 [x] pure_function (已完成)
 [x] recursive_subroutine (C++编译失败)
 [x] return_char (已完成)
-[ ] sequence_type (C++编译失败)
+[x] sequence_type (C++编译失败)
 [ ] sf (C++编译失败)
 [ ] sizeof (C++编译失败)
 [ ] slice2 (C++编译失败)

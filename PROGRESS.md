@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 43 |
+| ❌ convert失败 | 42 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 347 |
+| ✅ 已完成 (PASS) | 348 |
 | **总计** | **652** |
 
 ### ❌ 编译失败
@@ -119,7 +119,6 @@
 
 > Fortran→C++转换失败
 
-[ ] call_fortran_or_para (convert失败)
 [ ] ccos (convert失败)
 [ ] clog (convert失败)
 [ ] compexREAL (convert失败)
@@ -448,6 +447,7 @@
 [x] add_real_integer
 [x] add_reals
 [x] add_strings
+[x] call_fortran_or_para
 [x] adjustl
 [x] adjustr
 [x] allocatable

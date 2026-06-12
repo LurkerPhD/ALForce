@@ -9,17 +9,17 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 94 |
+| ❌ C++编译失败 (build) | 93 |
 | ❌ convert失败 | 41 |
 | ⚠ 输出不一致 (DIFF) | 142 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 319 |
+| ✅ 已完成 (PASS) | 320 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
 
 > C++ 编译失败或有链接错误
-[ ] array_intrinsics
+[x] array_intrinsics
 [ ] array_ops
 [ ] array_slice
 [ ] automatic_array

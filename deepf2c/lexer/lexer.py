@@ -496,6 +496,11 @@ class FortranLexer:
 
         Returns the split position (length of keyword), or 0 if no split found.
         """
+        # Skip words containing underscores — they are deliberate compound
+        # identifiers like dot_product, max_value, etc., not keyword+identifier
+        # run-together artifacts from fixed-format line joining.
+        if '_' in upper:
+            return 0
         # Try longest keywords first to avoid false splits
         for kw_len in range(min(len(upper), 12), 1, -1):
             prefix = upper[:kw_len]

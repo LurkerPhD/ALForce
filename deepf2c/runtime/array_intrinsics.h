@@ -88,6 +88,16 @@ T product(const arr1d<T>& arr) {
     return p;
 }
 
+// Raw C array overload for product
+template<typename T, std::size_t N>
+inline T product(const T (&arr)[N]) {
+    T p = T(1);
+    for (std::size_t i = 0; i < N; i++) {
+        p *= arr[i];
+    }
+    return p;
+}
+
 // ── MAXVAL / MINVAL ─────────────────────────────────────────────
 
 template<typename T>
@@ -112,6 +122,17 @@ T minval(const arr1d<T>& arr) {
     return m;
 }
 
+// Raw C array overload for minval
+template<typename T, std::size_t N>
+inline T minval(const T (&arr)[N]) {
+    if (N == 0) return std::numeric_limits<T>::max();
+    T m = arr[0];
+    for (std::size_t i = 1; i < N; i++) {
+        if (arr[i] < m) m = arr[i];
+    }
+    return m;
+}
+
 // ── MAXLOC / MINLOC ─────────────────────────────────────────────
 // Returns 1-based index.
 
@@ -127,6 +148,18 @@ f2c_integer maxloc(const arr1d<T>& arr) {
     return pos;
 }
 
+// Raw C array overload for maxloc (returns 1-based index)
+template<typename T, std::size_t N>
+inline f2c_integer maxloc(const T (&arr)[N]) {
+    if (N == 0) return 1;
+    T m = arr[0];
+    f2c_integer pos = 1;
+    for (std::size_t i = 1; i < N; i++) {
+        if (arr[i] > m) { m = arr[i]; pos = static_cast<f2c_integer>(i) + 1; }
+    }
+    return pos;
+}
+
 template<typename T>
 f2c_integer minloc(const arr1d<T>& arr) {
     if (arr.extent == 0) return 1;
@@ -135,6 +168,18 @@ f2c_integer minloc(const arr1d<T>& arr) {
     for (f2c_integer i = 1; i < arr.extent; i++) {
         T v = arr.data[static_cast<size_t>(i) * arr.stride];
         if (v < m) { m = v; pos = i + 1; }
+    }
+    return pos;
+}
+
+// Raw C array overload for minloc (returns 1-based index)
+template<typename T, std::size_t N>
+inline f2c_integer minloc(const T (&arr)[N]) {
+    if (N == 0) return 1;
+    T m = arr[0];
+    f2c_integer pos = 1;
+    for (std::size_t i = 1; i < N; i++) {
+        if (arr[i] < m) { m = arr[i]; pos = static_cast<f2c_integer>(i) + 1; }
     }
     return pos;
 }
@@ -369,6 +414,150 @@ arr2d<T> reshape(const arr1d<T>& src,
             } else {
                 result.data[i * result.s1 + j * result.s2] = T(0);
             }
+        }
+    }
+    return result;
+}
+
+// ── SIZE (raw C array) ──────────────────────────────────────────
+
+template<typename T, std::size_t N>
+inline f2c_integer size(const T (&)[N]) {
+    return static_cast<f2c_integer>(N);
+}
+
+// ── ANY / ALL / COUNT — f2c_logical raw C array overloads ───────
+
+template<std::size_t N>
+inline bool any(const f2c_logical (&mask)[N]) {
+    for (std::size_t i = 0; i < N; i++) {
+        if (mask[i]) return true;
+    }
+    return false;
+}
+
+template<std::size_t N>
+inline bool all(const f2c_logical (&mask)[N]) {
+    for (std::size_t i = 0; i < N; i++) {
+        if (!mask[i]) return false;
+    }
+    return true;
+}
+
+template<std::size_t N>
+inline f2c_integer count(const f2c_logical (&mask)[N]) {
+    f2c_integer c = 0;
+    for (std::size_t i = 0; i < N; i++) {
+        if (mask[i]) c++;
+    }
+    return c;
+}
+
+// ── CSHIFT / EOSHIFT — raw C array overloads ────────────────────
+
+template<typename T, std::size_t N>
+inline arr1d<T> cshift(const T (&arr)[N], f2c_integer shift) {
+    arr1d<T> result;
+    result.allocate(static_cast<f2c_integer>(N));
+    if (N == 0) return result;
+    // Normalize shift to [0, N)
+    shift = shift % static_cast<f2c_integer>(N);
+    if (shift < 0) shift += static_cast<f2c_integer>(N);
+    for (f2c_integer i = 0; i < static_cast<f2c_integer>(N); i++) {
+        f2c_integer src = (i + shift) % static_cast<f2c_integer>(N);
+        result.data[i] = arr[static_cast<std::size_t>(src)];
+    }
+    return result;
+}
+
+template<typename T, std::size_t N>
+inline arr1d<T> eoshift(const T (&arr)[N], f2c_integer shift,
+                        T boundary = T(0)) {
+    arr1d<T> result;
+    result.allocate(static_cast<f2c_integer>(N));
+    for (f2c_integer i = 0; i < static_cast<f2c_integer>(N); i++) {
+        f2c_integer src = i + shift;
+        if (src >= 0 && src < static_cast<f2c_integer>(N)) {
+            result.data[i] = arr[static_cast<std::size_t>(src)];
+        } else {
+            result.data[i] = boundary;
+        }
+    }
+    return result;
+}
+
+// ── PACK ────────────────────────────────────────────────────────
+
+// Mixed: raw C array + arr1d<f2c_logical> mask (BinaryOp result)
+template<typename T, std::size_t N>
+inline arr1d<T> pack(const T (&arr)[N], const arr1d<f2c_logical>& mask) {
+    f2c_integer n = static_cast<f2c_integer>(N) < mask.extent ? static_cast<f2c_integer>(N) : mask.extent;
+    f2c_integer cnt = 0;
+    for (f2c_integer i = 0; i < n; i++) {
+        if (mask[i]) cnt++;
+    }
+    arr1d<T> result;
+    result.allocate(cnt);
+    f2c_integer j = 0;
+    for (f2c_integer i = 0; i < n; i++) {
+        if (mask[i]) {
+            result.data[j++] = arr[static_cast<std::size_t>(i)];
+        }
+    }
+    return result;
+}
+
+// arr1d mask overload (used when BinaryOp wraps mask in arr1d)
+template<typename T>
+inline arr1d<T> pack(const arr1d<T>& arr, const arr1d<f2c_logical>& mask) {
+    f2c_integer n = arr.extent < mask.extent ? arr.extent : mask.extent;
+    f2c_integer cnt = 0;
+    for (f2c_integer i = 0; i < n; i++) {
+        if (mask[i]) cnt++;
+    }
+    arr1d<T> result;
+    result.allocate(cnt);
+    f2c_integer j = 0;
+    for (f2c_integer i = 0; i < n; i++) {
+        if (mask[i]) {
+            result.data[j++] = arr[i];
+        }
+    }
+    return result;
+}
+
+// Raw C array overloads
+template<typename T, std::size_t N>
+inline arr1d<T> pack(const T (&arr)[N], const f2c_logical (&mask)[N]) {
+    // First pass: count
+    f2c_integer cnt = 0;
+    for (std::size_t i = 0; i < N; i++) {
+        if (mask[i]) cnt++;
+    }
+    arr1d<T> result;
+    result.allocate(cnt);
+    // Second pass: fill
+    f2c_integer j = 0;
+    for (std::size_t i = 0; i < N; i++) {
+        if (mask[i]) {
+            result.data[j++] = arr[i];
+        }
+    }
+    return result;
+}
+
+// ── UNPACK — arr1d overloads (used when BinaryOp wraps mask etc.) ─
+// 1-D UNPACK: vector → result shaped like mask, field as scalar/array.
+template<typename T, typename S>
+inline arr1d<T> unpack(const arr1d<T>& vector, const arr1d<f2c_logical>& mask, S field) {
+    arr1d<T> result;
+    result.allocate(mask.extent);
+    f2c_integer vi = 0;
+    for (f2c_integer i = 0; i < mask.extent; i++) {
+        if (mask[i].val && vi < vector.extent) {
+            result[i] = vector[vi++];
+        } else {
+            result[i] = static_cast<T>(field);
         }
     }
     return result;

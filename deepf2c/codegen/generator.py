@@ -501,8 +501,17 @@ class CppGenerator:
                         # Single range: use lo..hi (not total count)
                         dim_idx = range_dims[0]
                         idx_range = indices[dim_idx]
-                        lo_str = self._expr_str(idx_range[0])
-                        hi_str = self._expr_str(idx_range[1])
+                        # For bare ':' ([null, null]), use the dimension's bounds
+                        if idx_range[0] is None:
+                            lo_str = str(self._dim_lower_bound(dim_idx, name))
+                        else:
+                            lo_str = self._expr_str(idx_range[0])
+                        if idx_range[1] is None:
+                            dim_sz = self._array_dim_size(dims[dim_idx], safe_name) if (dims and dim_idx < len(dims)) else "1"
+                            lb = self._dim_lower_bound(dim_idx, name)
+                            hi_str = f"({lb} + {dim_sz} - 1)"
+                        else:
+                            hi_str = self._expr_str(idx_range[1])
                         result = f"f2c::ido({lo_str}, {hi_str}, [&](f2c_integer {flat_param}) {{ return {inner_expr}; }})"
                     else:
                         # Multi-range: use flat index 1..total
@@ -5115,9 +5124,19 @@ class CppGenerator:
         if (isinstance(target, dict) and target.get("__type__") == "ArrayRef"
                 and not target.get("name", "").lower() in getattr(self, "_char_vars", set())):
             tgt_indices = target.get("indices", [])
+            # A range entry is a list [lo, hi] where hi != null (explicit range like 1:3)
+            # OR both lo==null and hi==null (bare colon ':' meaning all elements).
             tgt_ranges = [(i, idx) for i, idx in enumerate(tgt_indices)
-                          if isinstance(idx, list) and len(idx) == 2]
-            if tgt_ranges:
+                          if isinstance(idx, list) and len(idx) == 2 and (idx[1] is not None or idx[0] is None)]
+            # Also handle implicit trailing dimensions:
+            # For m1(1,:) the AST has indices=[[Literal(1), null]] (1 entry for 2D array).
+            # The [1, null] means "dim 0 = 1 (scalar)" with dim 1 implied as all.
+            # Compute how many trailing dims are implied.
+            tgt_name = target.get("name", "").lower()
+            dims = self._get_var_dim(tgt_name)
+            implied_dims = len(dims) - len(tgt_indices) if dims else 0
+            has_implied_all = implied_dims > 0
+            if tgt_ranges or has_implied_all:
                 tgt_name = target.get("name", "").lower()
                 # ArrayConstructor value with range target: emit bulk copy directly
                 if isinstance(value, dict) and value.get("__type__") == "ArrayConstructor":
@@ -5125,12 +5144,61 @@ class CppGenerator:
                     items = ", ".join(self._expr_str(v) for v in vals)
                     total = len(vals)
                     safe_name = _safe_ident(tgt_name)
-                    # Compute starting offset from first range's lower bound
-                    lo = self._expr_str(tgt_indices[tgt_ranges[0][0]][0])
-                    lb = self._dim_lower_bound(tgt_ranges[0][0], tgt_name)
-                    start_idx = f"({lo} - {lb})"
+                    dims = self._get_var_dim(tgt_name)
+                    # Compute starting offset and stride for column-major array slice.
+                    # For a target like m1(1,:) with 2x3 array:
+                    #   dim 0 fixed at 1 → offset contribution: (1-1) = 0
+                    #   dim 1 is range   → offset: (1-1)*num_rows = 0, stride = num_rows = 2
+                    #   Result: write 3 elements at offsets 0, 2, 4 = m1(1,1), m1(1,2), m1(1,3)
+                    offset_parts = []
+                    dim_stride = 1
+                    range_stride = 1
+                    num_explicit = len(tgt_indices)
+                    for dim_idx, idx in enumerate(tgt_indices):
+                        lb = self._dim_lower_bound(dim_idx, tgt_name)
+                        is_range = isinstance(idx, list) and len(idx) == 2 and (idx[1] is not None or idx[0] is None)
+                        if is_range:
+                            lo_val = idx[0]
+                            lo = self._expr_str(lo_val) if lo_val is not None else str(lb)
+                            if dim_stride != 1:
+                                offset_parts.append(f"({lo} - {lb}) * {dim_stride}")
+                            else:
+                                offset_parts.append(f"({lo} - {lb})")
+                            if range_stride == 1:
+                                range_stride = dim_stride
+                        else:
+                            idx_str = self._expr_str(idx[0]) if (isinstance(idx, list) and len(idx) == 2) else self._expr_str(idx)
+                            if dim_stride != 1:
+                                offset_parts.append(f"({idx_str} - {lb}) * {dim_stride}")
+                            else:
+                                offset_parts.append(f"({idx_str} - {lb})")
+                        # Advance dim_stride for the next dimension
+                        if dims and dim_idx < len(dims):
+                            dim_sz_str = self._array_dim_size(dims[dim_idx], safe_name)
+                            try:
+                                dim_stride *= int(dim_sz_str)
+                            except (ValueError, TypeError):
+                                dim_stride *= total
+                    # Handle implied trailing dimensions (all ':')
+                    if has_implied_all:
+                        for ei in range(num_explicit, len(dims)):
+                            lb = self._dim_lower_bound(ei, tgt_name)
+                            offset_parts.append(f"({lb} - {lb}) * {dim_stride}" if dim_stride != 1 else f"({lb} - {lb})")
+                            if range_stride == 1:
+                                range_stride = dim_stride
+                            if dims and ei < len(dims):
+                                dim_sz_str = self._array_dim_size(dims[ei], safe_name)
+                                try:
+                                    dim_stride *= int(dim_sz_str)
+                                except (ValueError, TypeError):
+                                    dim_stride *= total
+                    start_idx = " + ".join(offset_parts) if offset_parts else "0"
                     elem_type = self._local_var_types.get(tgt_name, self._get_implicit_type({"body": []}, tgt_name))
-                    self._emit(f"{{ {elem_type} const _f2c_tmp[] = {{{items}}}; std::copy(&_f2c_tmp[0], &_f2c_tmp[0] + {total}, &{safe_name}[{start_idx}]); }}")
+                    if total > 1 and range_stride > 1:
+                        # Strided write (column-major row slice): loop with stride
+                        self._emit(f"{{ {elem_type} const _f2c_tmp[] = {{{items}}}; for (int _si = 0; _si < {total}; ++_si) {{ {safe_name}[{start_idx} + _si * {range_stride}] = _f2c_tmp[_si]; }} }}")
+                    else:
+                        self._emit(f"{{ {elem_type} const _f2c_tmp[] = {{{items}}}; std::copy(&_f2c_tmp[0], &_f2c_tmp[0] + {total}, &{safe_name}[{start_idx}]); }}")
                     return
 
                 # Build loop variables: one per range dimension
@@ -5397,6 +5465,9 @@ class CppGenerator:
                                     _collect_arr_ids(v)
                         _collect_arr_ids(value)
                         if arr_vars:
+                            # Pre-assign a unique batch ID so all wrappers in this block are unique
+                            self._tmp_counter += 1
+                            _aw_batch = self._tmp_counter
                             # Generate arr1d wrapper variables - compute total size from ALL dimensions
                             for vn in sorted(arr_vars):
                                 fnm = _safe_ident(vn)
@@ -5412,14 +5483,14 @@ class CppGenerator:
                                                 sz *= int(str(d[0]))
                                             except ValueError:
                                                 pass
-                                self._emit(f"f2c::arr1d<{vtype}> _aw_{vn}({fnm}, {sz});")
+                                self._emit(f"f2c::arr1d<{vtype}> _aw_{vn}_{_aw_batch}({fnm}, {sz});")
                             # Replace array identifiers in the expression with arr1d wrappers
                             wrap_val_str = val_str
                             for vn in sorted(arr_vars, key=len, reverse=True):
                                 safe = _safe_ident(vn)
                                 # Use word-boundary replacement to avoid partial matches
                                 import re as _re2
-                                wrap_val_str = _re2.sub(r'\b' + _re2.escape(safe) + r'\b', f"_aw_{vn}", wrap_val_str)
+                                wrap_val_str = _re2.sub(r'\b' + _re2.escape(safe) + r'\b', f"_aw_{vn}_{_aw_batch}", wrap_val_str)
                             # Generate the wrapper result and copy back
                             self._tmp_counter += 1
                             self._emit(f"auto _f2c_arr_res_{self._tmp_counter} = ({wrap_val_str});")
@@ -5468,6 +5539,16 @@ class CppGenerator:
                             self._emit(f"std::copy(&{val_str}[0], &{val_str}[0] + {total}, &{tgt_str}{flats});")
                             return
                         # Function call RHS involving arrays — wrap arrays in arr1d/arr2d views
+                        # Check if this is a scalar-returning Fortran intrinsic (no arr wrapping needed)
+                        is_array_intrinsic = fn_name.upper() in (
+                            "MATMUL", "TRANSPOSE", "CSHIFT", "EOSHIFT",
+                            "PACK", "UNPACK", "RESHAPE",
+                        )
+                        is_scalar_intrinsic = fn_name.upper() in FORTRAN_INTRINSIC_TO_C and not is_array_intrinsic
+                        if is_scalar_intrinsic:
+                            # Scalar-returning intrinsic: emit direct assignment
+                            self._emit(f"{tgt_str}{flats} = {val_str};")
+                            return
                         arr_vars = set()
                         def _collect_arr_ids2(n):
                             if isinstance(n, dict):
@@ -5483,6 +5564,8 @@ class CppGenerator:
                                     _collect_arr_ids2(v)
                         _collect_arr_ids2(value)
                         if arr_vars:
+                            self._tmp_counter += 1
+                            _aw_batch = self._tmp_counter
                             for vn in sorted(arr_vars):
                                 fnm = _safe_ident(vn)
                                 vtype = self._local_var_types.get(vn, "f2c_real")
@@ -5490,18 +5573,18 @@ class CppGenerator:
                                 if len(dims) == 2:
                                     d1 = self._array_dim_size(dims[0], fnm)
                                     d2 = self._array_dim_size(dims[1], fnm)
-                                    self._emit(f"f2c::arr2d<{vtype}> _aw_{vn}({fnm}, {d1}, {d2});")
+                                    self._emit(f"f2c::arr2d<{vtype}> _aw_{vn}_{_aw_batch}({fnm}, {d1}, {d2});")
                                 elif len(dims) == 1:
                                     d1 = self._array_dim_size(dims[0], fnm)
-                                    self._emit(f"f2c::arr1d<{vtype}> _aw_{vn}({fnm}, {d1});")
+                                    self._emit(f"f2c::arr1d<{vtype}> _aw_{vn}_{_aw_batch}({fnm}, {d1});")
                                 else:
                                     sz = self._compute_total_size(dims)
-                                    self._emit(f"f2c::arr1d<{vtype}> _aw_{vn}({fnm}, {sz});")
+                                    self._emit(f"f2c::arr1d<{vtype}> _aw_{vn}_{_aw_batch}({fnm}, {sz});")
                             wrap_val_str = val_str
                             for vn in sorted(arr_vars, key=len, reverse=True):
                                 safe = _safe_ident(vn)
                                 import re as _re3
-                                wrap_val_str = _re3.sub(r'\b' + _re3.escape(safe) + r'\b', f"_aw_{vn}", wrap_val_str)
+                                wrap_val_str = _re3.sub(r'\b' + _re3.escape(safe) + r'\b', f"_aw_{vn}_{_aw_batch}", wrap_val_str)
                             self._tmp_counter += 1
                             self._emit(f"auto _f2c_arr_res_{self._tmp_counter} = ({wrap_val_str});")
                             self._emit(f"std::copy(_f2c_arr_res_{self._tmp_counter}.data, _f2c_arr_res_{self._tmp_counter}.data + {total}, &{tgt_str}{flats});")
@@ -8189,7 +8272,7 @@ class CppGenerator:
                     return f"present_(_p_{aname})"
                 # Fallback for non-identifier args (unusual but handled)
                 return f"present_(&({self._expr_str(arg0)}))"
-            c_func = FORTRAN_INTRINSIC_TO_C.get(name.upper(), name)
+            c_func = FORTRAN_INTRINSIC_TO_C.get(name.upper(), "")
             args = node.get("args", [])
             # Special case: CONJG with dcomplex argument → use dconjg
             if name.upper() == "CONJG" and args:
@@ -8212,8 +8295,11 @@ class CppGenerator:
                         arg_strs.append(self._expr_str(a))
             else:
                 arg_strs = [self._expr_str(a) for a in args]
+            # Known intrinsic: generate inline call (e.g. f2c::sum(a), f2c::maxloc(a))
+            if c_func:
+                return f"{c_func}({', '.join(arg_strs)})"
             # If not a known intrinsic or user function, treat as array reference
-            known_func = FORTRAN_INTRINSIC_TO_C.get(name.upper()) or name.upper() in getattr(self, '_known_subroutines', set())
+            known_func = name.upper() in getattr(self, '_known_subroutines', set())
             if not known_func:
                 # Check if this is a pointer-based array (has * dims) → flatten
                 arr_dims = self._get_var_dim(name)
@@ -8477,6 +8563,38 @@ class CppGenerator:
                 r_wrapped = f"std::string({right})" if right.startswith('"') else right
                 return f"({l_wrapped} + {r_wrapped})"
             # Relational/logical operators produce LOGICAL in Fortran.
+            # Check if either operand is a Fortran array — if so, wrap in arr1d view
+            # so the operator works element-wise (e.g. arr1d<T> > scalar).
+            def _is_array_node(n):
+                if isinstance(n, dict) and n.get("__type__") == "Identifier":
+                    nm = n.get("name", "").lower()
+                    return bool(self._get_var_dim(nm))
+                return False
+            has_arr = _is_array_node(left_node) or _is_array_node(right_node)
+            if has_arr:
+                wrap_map = {}
+                for side, orig, expr in [("left", left_node, left), ("right", right_node, right)]:
+                    if _is_array_node(orig):
+                        nm = orig.get("name", "").lower()
+                        fnm = _safe_ident(nm)
+                        vtype = self._local_var_types.get(nm, "f2c_real")
+                        dims = self._get_var_dim(nm)
+                        self._tmp_counter += 1
+                        ci = self._tmp_counter
+                        if len(dims) >= 2:
+                            d1 = self._array_dim_size(dims[0], fnm)
+                            d2 = self._array_dim_size(dims[1], fnm)
+                            self._emit(f"f2c::arr2d<{vtype}> _aw_{nm}_{ci}({fnm}, {d1}, {d2});")
+                            wrap_map[side] = f"_aw_{nm}_{ci}"
+                        else:
+                            d1 = self._array_dim_size(dims[0], fnm)
+                            self._emit(f"f2c::arr1d<{vtype}> _aw_{nm}_{ci}({fnm}, {d1});")
+                            wrap_map[side] = f"_aw_{nm}_{ci}"
+                    else:
+                        wrap_map[side] = expr
+                left = wrap_map["left"]
+                right = wrap_map["right"]
+                return f"({left} {c_op} {right})"
             # Wrap in f2c_logical so WRITE prints T/F instead of 0/1.
             _log_ops = {".EQ.", ".NE.", ".LT.", ".LE.", ".GT.", ".GE.",
                          ".EQV.", ".NEQV.", "/="}

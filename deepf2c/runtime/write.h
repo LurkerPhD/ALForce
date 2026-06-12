@@ -972,6 +972,26 @@ struct write_builder {
         return *this;
     }
 
+    // ── operator, for f2c::arr1d (returned by array intrinsics like cshift) ──
+    template<typename T>
+    write_builder& operator,(const f2c::arr1d<T>& arr) {
+        if (!fp) return *this;
+        if (is_unformatted) {
+            _seek_to_record();
+            fwrite(arr.data, sizeof(T), static_cast<size_t>(arr.extent), fp);
+        } else if (fmt) {
+            for (f2c_integer _i = 0; _i < arr.extent; ++_i) {
+                write_one_fmt(arr[_i]);
+            }
+        } else {
+            for (f2c_integer _i = 0; _i < arr.extent; ++_i) {
+                write_one_default(arr[_i]);
+            }
+            prev_char = false;
+        }
+        return *this;
+    }
+
     // ── operator, for f2c::ptr_array (F90 POINTER arrays) ──
     template<typename T>
     write_builder& operator,(const f2c::ptr_array<T>& parr) {

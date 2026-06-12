@@ -43,6 +43,7 @@
 - `_expr_str()`: 添加 `MemberAccess` (`target.member`)、`MemberArrayRef` (`target.member[idx]`) 处理
 - `_emit_declaration()`: 处理结构体构造函数初始化（`config(mode=2, ...)` → `{2, ...}`）
 - `_emit_declaration()`: 派生类型变量使用 `= {}` 而非 `= {0}`，保留 struct 默认值
+- `_generate_header()`: 修复 header 中 struct 成员生成，增加数组维度 (`dimension`)、kind 后缀类型、字符长度 (`f2c::fstring<N>`)、默认初始值的支持
 
 ## 涉及文件
 
@@ -51,7 +52,20 @@
 | `deepf2c/ast_nodes.py` | 新增 `TypeMember`、`TypeDeclaration`、`MemberAccess` 数据类；新增 `TYPE_DECLARATION` 枚举 |
 | `deepf2c/parser/parser.py` | 新增 `parse_type_block()`；修改 `parse_program_units()`、`parse_statement()`、`parse_declaration()`、`parse_expression()`、`_parse_variable_list()`、`parse_assignment_or_call()`、`_parse_remaining_into_body()`、`parse_module()` |
 | `deepf2c/steps/step3_parse.py` | 修改 `ast_to_dict()` 递归处理字典值 |
-| `deepf2c/codegen/generator.py` | 新增 `_emit_type_declaration()`；修改 `_c_type()`、`_emit_statement()`、`_expr_str()`、`_emit_declaration()` |
+| `deepf2c/codegen/generator.py` | 新增 `_emit_type_declaration()`；修改 `_c_type()`、`_emit_statement()`、`_expr_str()`、`_emit_declaration()`、`_generate_header()` |
+
+### 5. Header 生成修复 (`2026-06-13`)
+
+`_generate_header()` 中 struct 成员生成逻辑过于简化，仅处理了基础类型和名称，忽略了数组维度、kind 后缀、字符长度和默认初始值。
+
+**问题表现**:
+- `settings` 结构体中 `flags(3)` 被生成为 `f2c_integer flags;`（标量而非数组），导致 `s.flags[(1-1)] = 0` 编译错误:
+  ```
+  error: invalid types 'f2c_integer {aka long int}[int]' for array subscript
+  ```
+- struct 定义中缺少默认初始值，变量 `cfg1` 和 `s` 零初始化而非使用类型定义默认值
+
+**修复方法**: 将 `_generate_header()` 中的 struct 成员生成逻辑替换为与 `_emit_type_declaration()` 相同的完整处理：kind 映射、数组维度展开 (`flags[3]`)、`f2c::fstring<N>` 字符类型、默认初始值表达式。
 
 ## 影响
 

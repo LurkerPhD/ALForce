@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 60 |
+| ❌ C++编译失败 (build) | 59 |
 | ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 356 |
+| ✅ 已完成 (PASS) | 357 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -21,7 +21,6 @@
 > C++ 编译失败或有链接错误
 [x] array_intrinsics
 [x] array_slice
-[ ] derived_type_default_init
 [ ] do_empty
 [ ] entry_sub_3
 [ ] equivalence_01
@@ -471,6 +470,7 @@
 [x] decl_and_data
 [x] decl_before_if
 [x] dependency_cycle
+[x] derived_type_default_init
 [x] dfloat
 [x] dim
 [x] dim_with_parameter

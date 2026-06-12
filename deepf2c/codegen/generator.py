@@ -9316,10 +9316,74 @@ class CppGenerator:
                 members = stmt.get("members", [])
                 lines.append(f"struct {tname} {{")
                 for m in members:
-                    mtype = m.get("var_type", "REAL")
-                    c_mtype = self._c_type(mtype)
+                    mtype = m.get("var_type", "INTEGER")
+                    mkind = m.get("kind", 0)
                     mname = m.get("name", "")
-                    lines.append(f"    {c_mtype} {mname};")
+                    mname = _safe_ident(mname)
+                    mdims = m.get("dimension", [])
+                    minit = m.get("initial_value", None)
+                    mchar_len = m.get("char_len", 0)
+
+                    # Determine the C++ field type
+                    if mkind:
+                        kind_map = {"INTEGER": {1: "INTEGER*1", 2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
+                                    "REAL": {4: "REAL*4", 8: "REAL*8", 16: "REAL*16"},
+                                    "LOGICAL": {2: "LOGICAL*2", 4: "LOGICAL*4"},
+                                    "COMPLEX": {4: "COMPLEX*8", 8: "COMPLEX*16", 32: "COMPLEX*32"}}
+                        mapped = kind_map.get(mtype, {}).get(mkind)
+                        if mapped:
+                            mtype = mapped
+                    if mtype == "CHARACTER" and mchar_len > 0:
+                        ctype = f"f2c::fstring<{mchar_len}>"
+                    elif mtype == "CHARACTER":
+                        ctype = "char"
+                    else:
+                        ctype = self._c_type(mtype)
+
+                    # Handle array members: flags(3) → f2c_integer flags[3]
+                    dim_str = ""
+                    if mdims:
+                        dim_strs = []
+                        for d in mdims:
+                            if isinstance(d, list) and len(d) == 1:
+                                dim_strs.append(str(d[0]))
+                            elif isinstance(d, list) and len(d) == 2:
+                                if isinstance(d[0], int) and isinstance(d[1], int):
+                                    dim_strs.append(str(d[1] - d[0] + 1))
+                                elif isinstance(d[1], int):
+                                    dim_strs.append(str(d[1]))
+                                else:
+                                    dim_strs.append(str(d[1]))
+                            else:
+                                dim_strs.append(str(d))
+                        dim_str = "[" + "][".join(dim_strs) + "]"
+
+                    # Handle initial value
+                    init_str = ""
+                    if minit is not None:
+                        if isinstance(minit, dict):
+                            if minit.get("__type__") == "FunctionCall":
+                                args = minit.get("args", [])
+                                val_strs = []
+                                for arg in args:
+                                    if isinstance(arg, dict) and arg.get("__type__") == "BinaryOp" and arg.get("op") == "=":
+                                        val_strs.append(self._expr_str(arg.get("right")))
+                                    else:
+                                        val_strs.append(self._expr_str(arg))
+                                init_str = "{" + ", ".join(val_strs) + "}"
+                            elif minit.get("__type__") == "Literal":
+                                init_str = "{" + self._expr_str(minit) + "}"
+                            elif minit.get("__type__") == "ArrayConstructor":
+                                vals = minit.get("values", [])
+                                val_strs = [self._expr_str(v) for v in vals]
+                                init_str = "{" + ", ".join(val_strs) + "}"
+                        else:
+                            init_str = "{" + str(minit) + "}"
+
+                    field_str = f"{ctype} {mname}{dim_str}"
+                    if init_str:
+                        field_str += f" = {init_str}"
+                    lines.append(f"    {field_str};")
                 lines.append("};")
                 lines.append("")
 

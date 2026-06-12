@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 94 |
 | ❌ convert失败 | 34 |
-| ⚠ 输出不一致 (DIFF) | 167 |
+| ⚠ 输出不一致 (DIFF) | 166 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 263 |
+| ✅ 已完成 (PASS) | 264 |
 | **总计** | **656** |
 
 ### ❌ 编译失败
@@ -178,7 +178,7 @@
 [x] character_function
 [x] character_function_2 (已完成)
 [x] comments (已完成)
-[ ] combine_decl_1 (输出不一致)
+[x] combine_decl_1 (输出不一致)
 [ ] common_equivalence_1 (输出不一致)
 [ ] common_equivalence_2 (输出不一致)
 [ ] common_equivalence_3 (输出不一致)

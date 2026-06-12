@@ -5432,6 +5432,22 @@ class CppGenerator:
                 h_str = str(value.get("value", "0"))
                 val_str = CppGenerator._hollerith_to_int_str(h_str)
 
+        # CHARACTER literal to integer target: pack chars into little-endian integer
+        if (isinstance(value, dict) and value.get("lit_type") == "CHARACTER"
+                and tgt_key):
+            tgt_ctype = self._local_var_types.get(tgt_key, "")
+            if tgt_ctype and "integer" in tgt_ctype.lower():
+                raw = str(value.get("value", ""))
+                if raw.startswith("'") and raw.endswith("'"):
+                    inner = raw[1:-1]
+                    inner = inner.replace("''", "'")
+                    int_size = self.int_width
+                    chars = inner[:int_size].ljust(int_size, ' ')
+                    val = 0
+                    for i in range(int_size):
+                        val |= ord(chars[i]) << (i * 8)
+                    val_str = str(val)
+
         # Handle ArrayConstructor: name = {val1, val2, ...}
         if isinstance(value, dict) and value.get("__type__") == "ArrayConstructor":
             vals = value.get("values", [])

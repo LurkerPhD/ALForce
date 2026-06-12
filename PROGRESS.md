@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 51 |
+| ❌ C++编译失败 (build) | 50 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 162 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 289 |
+| ✅ 已完成 (PASS) | 290 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -71,7 +71,6 @@
 [x] intrinsic_func_ishft_2 (已完成)
 [x] intrinsics_anint (C++编译失败)
 [x] intrinsics_as_actual_arg (C++编译失败)
-[ ] lack_para (C++编译失败)
 [ ] len_trim (C++编译失败)
 [ ] long_lines (C++编译失败)
 [ ] matmul (C++编译失败)
@@ -600,6 +599,7 @@
 [x] intrinsics_dlog10
 [x] invalidOctalDigit
 [x] ior
+[x] lack_para
 [x] label_format
 [x] logical_a_or_b
 [x] logical_eqv_neqv

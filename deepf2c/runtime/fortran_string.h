@@ -46,6 +46,13 @@ public:
         std::memcpy(data_, s.data(), copy);
     }
 
+    // Single-char constructor: fstring<1> x = 'a';
+    // (Fortran CHARACTER literal 'a' is a length-1 string, not a char)
+    fstring(char c) {
+        std::memset(data_, ' ', N);
+        data_[0] = c;
+    }
+
     // ── Capacity ──
 
     static constexpr size_t capacity() { return N; }

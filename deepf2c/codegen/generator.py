@@ -2225,7 +2225,8 @@ class CppGenerator:
                         if cl:
                             param_char_lens[vn] = cl
                         elif vt == "CHARACTER":
-                            param_char_lens[vn] = 0
+                            # Bare CHARACTER => CHARACTER*1 (not CHARACTER*(*))
+                            param_char_lens[vn] = 1
             self._scan_array_refs(stmt, param_array_usage, param_char_usage)
 
         for cn in param_char_usage:
@@ -2610,9 +2611,9 @@ class CppGenerator:
                         if cl:
                             param_char_lens[vn] = cl
                         elif vt == "CHARACTER":
-                            # Keep cl = 0 for assumed-length (*) — second pass
-                            # will handle it (std::string instead of fstring<1>)
-                            param_char_lens[vn] = 0
+                            # Bare CHARACTER => CHARACTER*1 (Fortran default)
+                            # (CHARACTER*(*) assumed-length is a different syntax)
+                            param_char_lens[vn] = 1
             # Scan for ArrayRef usage to detect array parameters and CHARACTER substrings
             self._scan_array_refs(stmt, param_array_usage, param_char_usage)
 

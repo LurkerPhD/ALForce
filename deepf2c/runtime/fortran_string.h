@@ -495,4 +495,18 @@ inline f2c_integer index_raw(const char* s, f2c_integer slen,
     return 0;
 }
 
+// ── LEN_TRIM for std::string (Fortran substring results) ───────
+
+inline size_t len_trim(const std::string& s) {
+    size_t i = s.size();
+    while (i > 0 && s[i-1] == ' ') i--;
+    return i;
+}
+
+// ── LEN_TRIM for fstring<N> (free function, matches member) ───
+template<size_t N>
+inline size_t len_trim(const fstring<N>& s) {
+    return s.len_trim();
+}
+
 } // namespace f2c

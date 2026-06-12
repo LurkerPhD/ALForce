@@ -4211,7 +4211,7 @@ class CppGenerator:
                         # to std::string for ABI compatibility.
                         str_tmp = f"_f2c_str_{self._tmp_counter}"
                         pre_lines.append(f"auto {str_tmp} = {expr_str};")
-                        pre_lines.append(f"std::string {tmp_name}({str_tmp}.data(), {str_tmp}.len_trim());")
+                        pre_lines.append(f"std::string {tmp_name}({str_tmp}.data(), f2c::len_trim({str_tmp}));")
                         arg_strs.append(f"&{tmp_name}")
                     else:
                         pre_lines.append(f"f2c_integer {tmp_name} = {expr_str};")
@@ -6055,8 +6055,8 @@ class CppGenerator:
                 arg0 = node.get("args")[0]
                 if isinstance(arg0, dict) and arg0.get("__type__") == "Identifier":
                     aname = arg0.get("name", "").lower()
-                    return f"{aname}.len_trim()"
-                return f"{self._expr_str(arg0)}.len_trim()"
+                    return f"f2c::len_trim({aname})"
+                return f"f2c::len_trim({self._expr_str(arg0)})"
             c_func = FORTRAN_INTRINSIC_TO_C.get(name.upper(), name)
             args = node.get("args", [])
             # Special case: CONJG with dcomplex argument → use dconjg

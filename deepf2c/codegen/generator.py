@@ -3974,6 +3974,14 @@ class CppGenerator:
         # it's an external function (callback) parameter.
         func_call_names_in_body = self._collect_func_call_names(sub.get("body", []))
         external_param_names: set = set()
+        # Also scan body for EXTERNAL declarations — a parameter may be declared
+        # EXTERNAL even if not directly called (e.g., forwarded to another call).
+        for stmt in (sub.get("body", []) if isinstance(sub.get("body", []), list) else []):
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration" and stmt.get("var_type") == "EXTERNAL":
+                for v in (stmt.get("variables", []) if isinstance(stmt.get("variables", []), list) else []):
+                    vname = v.get("name", "").lower() if isinstance(v, dict) else ""
+                    if vname:
+                        external_param_names.add(vname)
         for p in params:
             pname_low = p.get("name", "").lower()
             if pname_low in func_call_names_in_body and pname_low not in param_dims:
@@ -4035,12 +4043,15 @@ class CppGenerator:
                     # External function parameter: store info for callee-side call generation.
                     # Don't emit typed reference cast — _p_<name> is a function pointer, not data.
                     n_args = 0
+                    is_subroutine_only = True  # all call sites use 'Call' (subroutine) type
                     def _scan_func_args(stmts):
-                        nonlocal n_args
+                        nonlocal n_args, is_subroutine_only
                         for s in stmts if isinstance(stmts, list) else []:
                             if isinstance(s, dict):
                                 if s.get("__type__") in ("FunctionCall", "Call") and s.get("name", "").lower() == pname_low:
                                     n_args = max(n_args, len(s.get("args", [])))
+                                    if s.get("__type__") == "FunctionCall":
+                                        is_subroutine_only = False
                                 for _k in ("value", "body", "args", "io_list"):
                                     _v = s.get(_k)
                                     if isinstance(_v, list):
@@ -4049,8 +4060,11 @@ class CppGenerator:
                                         _scan_func_args([_v])
                     _scan_func_args(sub.get("body", []))
                     scope_key = name.lower()
-                    # Determine return type from the parameter's type declaration
-                    if pname_low in param_types:
+                    # Determine return type from the parameter's type declaration.
+                    # If all call sites use 'Call' (subroutine call), return type is void.
+                    if is_subroutine_only:
+                        ef_ret_type = "void"
+                    elif pname_low in param_types:
                         ef_ret_type = self._c_type(param_types[pname_low])
                     elif pname_low in self._local_var_types:
                         ef_ret_type = self._local_var_types[pname_low]
@@ -6588,7 +6602,9 @@ class CppGenerator:
             args = stmt.get("args", [])
             call_args = []
             for a in args:
-                _, addr = self._get_arg_temp_decl(a)
+                decl, addr = self._get_arg_temp_decl(a)
+                if decl:
+                    self._emit(decl)
                 call_args.append(addr)
             self._emit(f"reinterpret_cast<{func_ty}>({void_ptr})({', '.join(call_args)});")
             return
@@ -8481,7 +8497,9 @@ class CppGenerator:
             args = stmt.get("args", [])
             call_args = []
             for a in args:
-                _, addr = self._get_arg_temp_decl(a)
+                decl, addr = self._get_arg_temp_decl(a)
+                if decl:
+                    self._emit(decl)
                 call_args.append(addr)
             self._emit(f"reinterpret_cast<{func_ty}>({void_ptr})({', '.join(call_args)});")
             return

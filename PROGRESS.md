@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 49 |
+| ❌ C++编译失败 (build) | 48 |
 | ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 367 |
+| ✅ 已完成 (PASS) | 368 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -22,7 +22,6 @@
 [x] array_intrinsics
 [x] array_slice
 [x] equivalence_07
-[ ] external_arg_layers
 [ ] external_arg_non_const
 [ ] external_arg_pass_call
 [ ] external_arg_simple
@@ -496,6 +495,7 @@
 [x] erf
 [x] errno
 [x] external_arg_function
+[x] external_arg_layers
 [x] exit_cycle_named
 [x] f90_assign_at_declare
 [x] f90_assign_char_at_decl

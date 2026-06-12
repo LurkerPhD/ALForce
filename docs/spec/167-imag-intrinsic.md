@@ -1,4 +1,4 @@
-# imag: Add missing IMAG intrinsic mapping
+# imag: Fix codegen `.r` extraction on scalar intrinsic result
 
 ## Problem Description
 
@@ -14,41 +14,46 @@ print*,im
 end
 ```
 
-The pipeline correctly parsed `imag(z)` as a function call, but since `IMAG` was
-missing from the `FORTRAN_INTRINSIC_TO_C` mapping table, it generated an
-external call via `F2C_ABI_PROC(imag)` → `imag_`, which doesn't exist:
+Although `IMAG` was already mapped to `f2c::aimag` in the intrinsic table, the
+codegen incorrectly appended `.r` to the result because `_has_complex_ref()`
+traversed the AST and found complex variable `z` as an argument:
 
 ```cpp
-// Before: unknown intrinsic → external call (build error)
-im = F2C_ABI_PROC(imag)(&z);
+// Before: .r wrongly applied to scalar result
+im = (f2c::aimag(z)).r;
 ```
+
+Since `f2c::aimag()` returns `f2c_real` (a scalar, not complex), accessing `.r`
+is invalid and causes a C++ build error.
 
 ## Fix Approach
 
-Added `"IMAG": "f2c::aimag"` to the `FORTRAN_INTRINSIC_TO_C` dictionary in
-`ast_nodes.py`, right after the existing `AIMAG` entry. In Fortran, both `IMAG`
-and `AIMAG` are standard intrinsic functions that return the imaginary part of a
-complex number, and the runtime already provides `f2c::aimag()` for both single
-and double precision complex types.
+Extended the exclusion list in `generator.py`'s assignment `.r` extraction
+logic. The existing check already excluded `f2c::real(` from `.r` suffixing;
+added `f2c::aimag` and `f2c::dimag` to the same exclusion list, since these
+intrinsics also take complex input but return a scalar real.
 
 ## File Changes
 
-### `deepf2c/ast_nodes.py`
+### `deepf2c/codegen/generator.py`
 
-**Edit 1** — Add `IMAG` to intrinsic mapping table:
+**Edit 1** — Exclude scalar-returning complex intrinsics from `.r` suffix:
 ```python
 # Before:
-"AIMAG":  "f2c::aimag",
+if (_has_complex_ref(value) or 'f2c::cmplx_' ... ) and 'f2c::real(' not in val_str:
+    val_str = f"({val_str}).r"
+
 # After:
-"AIMAG":  "f2c::aimag",
-"IMAG":   "f2c::aimag",
+if (_has_complex_ref(value) or 'f2c::cmplx_' ... ) and 'f2c::real(' not in val_str and 'f2c::aimag' not in val_str and 'f2c::dimag' not in val_str:
+    val_str = f"({val_str}).r"
 ```
 
 ## Impact
 
-- `test/imag.f` now PASSES (was convert → C++ build failure)
+- `test/imag.f` now PASSES (was C++ build failure)
 - Generated C++ is clean:
   ```cpp
   im = f2c::aimag(z);
   ```
+- `f2c::aimag` and `f2c::dimag` no longer trigger spurious `.r` extraction
 - No existing tests regressed

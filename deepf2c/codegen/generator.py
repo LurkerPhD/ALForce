@@ -6603,7 +6603,7 @@ class CppGenerator:
                             if _has_complex_ref(v):
                                 return True
                     return False
-                if (_has_complex_ref(value) or 'f2c::cmplx_' in val_str or 'f2c::dconjg' in val_str or 'f2c::conjg' in val_str) and 'f2c::real(' not in val_str:
+                if (_has_complex_ref(value) or 'f2c::cmplx_' in val_str or 'f2c::dconjg' in val_str or 'f2c::conjg' in val_str) and 'f2c::real(' not in val_str and 'f2c::aimag' not in val_str and 'f2c::dimag' not in val_str:
                     val_str = f"({val_str}).r"
         # Handle assignment from a CHARACTER*(*) function call:
         # caller must pass hidden result buffer + length

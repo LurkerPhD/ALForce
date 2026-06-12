@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 32 |
+| ❌ C++编译失败 (build) | 31 |
 | ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 384 |
+| ✅ 已完成 (PASS) | 385 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -22,7 +22,6 @@
 [x] array_intrinsics
 [x] array_slice
 [x] equivalence_07
-[ ] imag
 [ ] implied_external_arg_sub
 [ ] implied_external_arg_sub_2
 [ ] inquire
@@ -542,6 +541,7 @@
 [x] identifier_prefix
 [x] idim
 [x] ieor
+[x] imag
 [x] if_else_endif
 [x] if_elseif_else_endif
 [x] if_endif

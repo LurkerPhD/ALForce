@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 43 |
+| ❌ C++编译失败 (build) | 42 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 295 |
+| ✅ 已完成 (PASS) | 296 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -75,7 +75,7 @@
 [x] matmul (C++编译失败)
 [x] matmul_real (C++编译失败)
 [x] mismatch_args (C++编译失败)
-[ ] module_access (C++编译失败)
+[x] module_access (C++编译失败)
 [ ] module_contains (C++编译失败)
 [ ] module_simple (C++编译失败)
 [ ] module_use_only (C++编译失败)

@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 68 |
+| ❌ C++编译失败 (build) | 67 |
 | ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 348 |
+| ✅ 已完成 (PASS) | 349 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -21,7 +21,6 @@
 > C++ 编译失败或有链接错误
 [x] array_intrinsics
 [x] array_slice
-[ ] contains_sub_in_sub
 [ ] contains_sub_in_sub2
 [ ] data_20
 [ ] data_22
@@ -441,6 +440,7 @@
 [x] contains_func_in_sub
 [x] contains_func_in_sub2
 [x] contains_sub_in_if
+[x] contains_sub_in_sub
 [x] cosd
 [x] cray_f90_pointer_mix
 [x] cray_pointer1

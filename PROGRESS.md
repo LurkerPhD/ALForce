@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 21 |
+| ❌ C++编译失败 (build) | 19 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 318 |
+| ✅ 已完成 (PASS) | 320 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -91,8 +91,6 @@
 [x] pure_function (已完成)
 [x] recursive_subroutine (C++编译失败)
 [x] return_char (已完成)
-[x] select_case (C++编译失败)
-[x] select_case_example (C++编译失败)
 [ ] sequence_type (C++编译失败)
 [ ] sf (C++编译失败)
 [ ] sizeof (C++编译失败)
@@ -646,8 +644,10 @@
 [x] scopes_2
 [x] scopes_3
 [x] scopes_4
+[x] select_case
 [x] select_case1
 [x] select_case2
+[x] select_case_example
 [x] semicolon
 [x] semicolon_example
 [x] sign

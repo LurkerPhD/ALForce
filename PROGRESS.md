@@ -9,7 +9,7 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 13 |
+| ❌ C++编译失败 (build) | 12 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
@@ -97,7 +97,7 @@
 [x] slice2 (C++编译失败)
 [x] slice_open_range (C++编译失败)
 [x] stmt_with_goto
-[ ] str_addends_begin (C++编译失败)
+[x] str_addends_begin (C++编译失败)  — 构建已修复，但存在语言层面差异（未初始化的numout输出值不同）
 [x] string_assign_to_slice (C++编译失败)
 [ ] string_spanning_continuation_lines (C++编译失败)
 [ ] sub_star (C++编译失败)

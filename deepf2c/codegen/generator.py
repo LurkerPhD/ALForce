@@ -2328,6 +2328,7 @@ class CppGenerator:
             actual_param_count = max(actual_param_count, self._call_arg_counts[sub_name_lower])
 
         extra_idx = 0
+        hidden_len_params = []
         for p in params:
             if p.get("type") == "alt_return":
                 alt_count += 1
@@ -2362,7 +2363,7 @@ class CppGenerator:
                     # CHARACTER*(*) assumed-length: wrap char* + hidden length
                     _len_param = f"_f2c_len_{pname}"
                     cast_lines.append(f"f2c::fstring_view {pname_low}(static_cast<const char*>(_p_{pname}), {_len_param});")
-                    param_strs.append(f"f2c_integer {_len_param}")
+                    hidden_len_params.append(f"f2c_integer {_len_param}")
                 elif is_optional:
                     cast_lines.append(f"{ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
                     self._optional_params.add(pname_low)
@@ -2376,7 +2377,7 @@ class CppGenerator:
             extra_idx += 1
             param_strs.append(f"void* _p_extra_{extra_idx}")
 
-        param_str = ", ".join(param_strs) if param_strs else ""
+        param_str = ", ".join(param_strs + hidden_len_params) if (param_strs or hidden_len_params) else ""
 
         # Determine return type and emit lambda signature
         # Use sym_name (mangled name) as lambda name so call sites match
@@ -2675,6 +2676,7 @@ class CppGenerator:
 
         # ── Build void* parameter list ──
         param_strs = []
+        hidden_len_params = []
         cast_lines = []
 
         # First pass: collect dimension/type info for parameters from body declarations
@@ -2843,7 +2845,7 @@ class CppGenerator:
                         # CHARACTER*(*) assumed-length: wrap char* + hidden length
                         _len_param = f"_f2c_len_{pname}"
                         cast_lines.append(f"f2c::fstring_view {pname_low}(static_cast<const char*>(_p_{pname}), {_len_param});")
-                        param_strs.append(f"f2c_integer {_len_param}")
+                        hidden_len_params.append(f"f2c_integer {_len_param}")
                     elif pname_low in param_pointer_vars:
                         # POINTER parameter: void* points to the pointer variable itself,
                         # so cast as pointer-to-pointer to allow reassignment
@@ -2876,7 +2878,7 @@ class CppGenerator:
                 host_cast_lines.append(f"{hv_ctype}& {hv_name} = *static_cast<{hv_ctype}*>(_p_host_{hv_name});")
         cast_lines.extend(host_cast_lines)
 
-        param_str = ", ".join(param_strs) if param_strs else ""
+        param_str = ", ".join(param_strs + hidden_len_params) if (param_strs or hidden_len_params) else ""
 
         self._emit(f"void {sym_name}({param_str}) {{")
         self.indent_level += 1
@@ -4745,8 +4747,8 @@ class CppGenerator:
                     concat_tmp = f"_f2c_cat_{self._tmp_counter}"
                     pre_lines.append(f"auto {concat_tmp} = {expr_str};")
                     if a_idx in char_star_param_indices:
-                        hidden_len_args.append(f"{concat_tmp}.capacity()")
-                        arg_strs.append(f"&{concat_tmp}")
+                        hidden_len_args.append(f"{concat_tmp}.size()")
+                        arg_strs.append(f"{concat_tmp}.data()")
                     else:
                         pre_lines.append(f"std::string {tmp_name}({concat_tmp}.data(), {concat_tmp}.capacity());")
                         arg_strs.append(f"&{tmp_name}")

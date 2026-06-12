@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 39 |
+| ❌ convert失败 | 38 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 351 |
+| ✅ 已完成 (PASS) | 352 |
 | **总计** | **652** |
 
 ### ❌ 编译失败
@@ -120,7 +120,6 @@
 > Fortran→C++转换失败
 
 [x] ccos (convert失败)
-[x] clog (convert失败)
 [ ] compexREAL (convert失败)
 [ ] complex_arg_demo (convert失败)
 [ ] complex_basic (convert失败)
@@ -483,6 +482,7 @@
 [x] ceiling
 [x] character_assign
 [x] character_assign_star2
+[x] clog (convert失败)
 [x] comment_out_of_function
 [x] common_0
 [x] common_1

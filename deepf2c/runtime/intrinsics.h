@@ -252,8 +252,18 @@ inline f2c_complex f2c_cexp(f2c_complex z) {
     auto r = std::exp(cz);
     return {r.real(), r.imag()};
 }
+inline f2c_dcomplex f2c_cexp(f2c_dcomplex z) {
+    std::complex<f2c_double> cz(z.r, z.i);
+    auto r = std::exp(cz);
+    return {r.real(), r.imag()};
+}
 inline f2c_complex f2c_ccos(f2c_complex z) {
     std::complex<f2c_real> cz(z.r, z.i);
+    auto r = std::cos(cz);
+    return {r.real(), r.imag()};
+}
+inline f2c_dcomplex f2c_ccos(f2c_dcomplex z) {
+    std::complex<f2c_double> cz(z.r, z.i);
     auto r = std::cos(cz);
     return {r.real(), r.imag()};
 }
@@ -262,13 +272,28 @@ inline f2c_complex f2c_csin(f2c_complex z) {
     auto r = std::sin(cz);
     return {r.real(), r.imag()};
 }
+inline f2c_dcomplex f2c_csin(f2c_dcomplex z) {
+    std::complex<f2c_double> cz(z.r, z.i);
+    auto r = std::sin(cz);
+    return {r.real(), r.imag()};
+}
 inline f2c_complex f2c_clog(f2c_complex z) {
     std::complex<f2c_real> cz(z.r, z.i);
     auto r = std::log(cz);
     return {r.real(), r.imag()};
 }
+inline f2c_dcomplex f2c_clog(f2c_dcomplex z) {
+    std::complex<f2c_double> cz(z.r, z.i);
+    auto r = std::log(cz);
+    return {r.real(), r.imag()};
+}
 inline f2c_complex f2c_csqrt(f2c_complex z) {
     std::complex<f2c_real> cz(z.r, z.i);
+    auto r = std::sqrt(cz);
+    return {r.real(), r.imag()};
+}
+inline f2c_dcomplex f2c_csqrt(f2c_dcomplex z) {
+    std::complex<f2c_double> cz(z.r, z.i);
     auto r = std::sqrt(cz);
     return {r.real(), r.imag()};
 }

@@ -2,9 +2,22 @@
 
 ## Project Overview
 
-DeepF2C is a Fortran-to-C++ transpiler targeting **ABI-level compatibility** — generated C++ can call and be called by untranslated Fortran code. It supports F77 fixed-format and F90 free-format, focusing on incremental migration of legacy scientific code.
+DeepF2C is a Fortran-to-C++ transpiler targeting **ABI-level compatibility**. The usage scenario: in a large codebase with mixed F77/F90/extended-syntax Fortran files, specific files are incrementally converted to C++. This creates three calling patterns:
+- Converted C++ functions calling each other
+- Converted C++ calling unconverted Fortran
+- Unconverted Fortran calling converted C++
+
+All three must work without recompiling the other side. Key requirements:
+1. **增量替换** — Support single-file partial migration, not all-or-nothing
+2. **批量转换** — Batch-convert entire directories
+3. **ABI 级兼容** — Generated C++ and original Fortran are binary-compatible (can call each other at the assembly level)
+4. **编译器无关** — Switching between gfortran/ifort should require minimal code changes; the generated C++ must work with either
+
+Supports F77 fixed-format and F90 free-format. Focus: incremental migration of legacy scientific code.
 
 **Requirements**: Python 3.8+, g++ 8+, gfortran or ifort, CMake 3.14+.
+
+Design docs live in `docs/spec/`. The overview doc (`docs/spec/01-overview.md`) has the full project goal and scenario description.
 
 ## Build, Test, and Lint Commands
 
@@ -102,7 +115,7 @@ Compiler selection: `--fc gfortran` (default), `--cc g++` (default). Passed as `
 
 ### Key Documentation
 
-Design docs live in `docs/spec/`. Recommended reading: `01-overview.md` → `04-architecture.md` → `05-abi-spec.md` → `08-syntax-matrix.md` → `09-cli-api.md`. Numbered spec files (e.g., `52-parse-contains-in-subroutine.md`) document individual test-case fixes following a consistent template: problem description → fix approach → file changes → impact status.
+Design docs live in `docs/spec/`. Recommended reading: `docs/spec/01-overview.md` (project goals, scenario) → `docs/spec/04-architecture.md` → `docs/spec/05-abi-spec.md` → `docs/spec/08-syntax-matrix.md` → `docs/spec/09-cli-api.md`. Numbered spec files (e.g., `52-parse-contains-in-subroutine.md`) document individual test-case fixes following a consistent template: problem description → fix approach → file changes → impact status.
 
 ## Key Conventions
 

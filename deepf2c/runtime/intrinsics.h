@@ -454,6 +454,18 @@ inline f2c_dcomplex pow_int(f2c_dcomplex x, f2c_integer m) {
     return neg ? f2c_dcomplex{1.0, 0.0} / y : y;
 }
 
+// ── Fortran-style exponentiation: integer x**integer y ──
+// Integer power: delegates to pow_int for binary-exponentiation semantics.
+// These overloads handle cases where both operands are integer (literal or variable),
+// e.g. 2**IPROC where IPROC is f2c_integer. Without these, f2c::pow() would only
+// match complex-type overloads and fail to compile.
+inline f2c_integer pow(f2c_integer x, f2c_integer m) {
+    return pow_int(x, m);
+}
+inline f2c_integer pow(int x, f2c_integer m) {
+    return pow_int(static_cast<f2c_integer>(x), m);
+}
+
 // ── Fortran-style exponentiation: x**y with real/complex exponent ──
 // For non-integer exponents, use std::pow or polar-form computation.
 

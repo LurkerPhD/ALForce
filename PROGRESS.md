@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 16 |
+| ❌ convert失败 | 15 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 376 |
+| ✅ 已完成 (PASS) | 377 |
 | **总计** | **654** |
 
 ### ❌ 编译失败
@@ -140,7 +140,7 @@
 [x] equal_operands (已完成)
 
 [x] function_no_arg_with_common_in_expression (convert失败)
-[ ] iand (convert失败)
+[x] iand (已完成)
 [ ] identifier_prefix (convert失败)
 [ ] imag (convert失败)
 [ ] kind_parameter (convert失败)

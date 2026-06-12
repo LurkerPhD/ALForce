@@ -7487,10 +7487,18 @@ class CppGenerator:
             if op == "**":
                 # Match Fortran integer-power semantics (binary exponentiation)
                 # Use pow_int for integer exponents, std::pow for real/complex exponents
+                # Check both integer literals AND integer-typed variable/identifier exponents
                 right_node = node.get("right")
-                is_int_exp = (isinstance(right_node, dict)
-                              and right_node.get("__type__") == "Literal"
-                              and right_node.get("lit_type") == "INTEGER")
+                is_int_exp = False
+                if isinstance(right_node, dict):
+                    if right_node.get("__type__") == "Literal" and right_node.get("lit_type") == "INTEGER":
+                        is_int_exp = True
+                    elif right_node.get("__type__") == "Identifier":
+                        rname = right_node.get("name", "").lower()
+                        rtype = self._local_var_types.get(rname, "")
+                        # Types like "f2c_integer" or "int" indicate integer exponents
+                        if "f2c_integer" in rtype or rtype == "int":
+                            is_int_exp = True
                 if is_int_exp:
                     return f"f2c::pow_int({left}, {right})"
                 else:

@@ -8,6 +8,8 @@
 
 2. `read(c, '(2a4,a2)') a(1), a(2), a(3)` — **A format into integer variables** (Hollerith byte-copy)
 
+3. `read(c(1:8), '(2a4)') a(1), a(2)` — substring internal file with A format
+
 ### A format into integers
 
 Fortran allows `A` format to read into any variable type. When the target is numeric, the raw character bytes are copied directly into the variable's storage (Hollerith semantics):
@@ -15,7 +17,16 @@ Fortran allows `A` format to read into any variable type. When the target is num
 - `a(1) = "hell"` → low 4 bytes: h(0x68) e(0x65) l(0x6c) l(0x6c), remaining 4 bytes: space(0x20)
 - As little-endian int64: `0x202020206c6c6568` = 2314885532098520424
 
-### Implementation
+### C++ build fix
+
+The test was failing C++ compilation because the code generator emitted **duplicate** read statements for internal-file READ — one `read_str()` call plus one `read()` call that fell through from the internal-file handling block. The root cause was missing `return` after the `if internal_file:` block in `_emit_io()`.
+
+**Fix**: Added `return` at the end of the `if internal_file:` block in `deepf2c/codegen/generator.py` (inside `_emit_io`, READ handling), so that internal file reads do not fall through to the regular file-read code path.
+
+**Files changed**:
+- `deepf2c/codegen/generator.py` — Added `return` after internal-file READ emission
+
+### Implementation (runtime)
 
 In the record-based formatted read path of `read_builder::operator,()`, the code now checks the r_specs formatting specifier:
 

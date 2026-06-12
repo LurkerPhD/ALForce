@@ -8096,6 +8096,7 @@ class CppGenerator:
                     else:
                         fmt_cpp = self._fmt_str(fmt)
                         self._emit(f'f2c::read_str({tgt_str}, "{fmt_cpp}"){iostat_suffix}{items_part};')
+                return
             # NAMELIST read: read(unit, nml=group, iostat=ios)
             nml_group = stmt.get("nml_group", "")
             if nml_group:

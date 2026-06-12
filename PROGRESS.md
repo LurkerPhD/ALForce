@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 11 |
+| ❌ C++编译失败 (build) | 10 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 327 |
+| ✅ 已完成 (PASS) | 328 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -100,7 +100,6 @@
 [x] str_addends_begin (C++编译失败)  — 构建已修复，但存在语言层面差异（未初始化的numout输出值不同）
 [x] string_assign_to_slice (C++编译失败)
 [x] string_spanning_continuation_lines (C++编译失败)
-[ ] sub_star (C++编译失败)
 [ ] subroutine_4 (C++编译失败)
 [ ] subroutine_7 (C++编译失败)
 [ ] subroutine_9 (C++编译失败)
@@ -662,6 +661,7 @@
 [x] sub_fun_1
 [x] sub_fun_3
 [x] sub_nums_size_capacity
+[x] sub_star
 [x] subroutine_1
 [x] subroutine_2
 [x] subroutine_5

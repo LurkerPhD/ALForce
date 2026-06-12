@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 70 |
+| ❌ C++编译失败 (build) | 69 |
 | ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 346 |
+| ✅ 已完成 (PASS) | 347 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -21,7 +21,6 @@
 > C++ 编译失败或有链接错误
 [x] array_intrinsics
 [x] array_slice
-[ ] contains_func_in_if
 [ ] contains_func_in_sub
 [ ] contains_sub_in_sub
 [ ] contains_sub_in_sub2
@@ -439,6 +438,7 @@
 [x] const_analysis_1
 [x] const_analysis_2
 [x] contains_conflict_name
+[x] contains_func_in_if
 [x] contains_func_in_sub2
 [x] contains_sub_in_if
 [x] cosd

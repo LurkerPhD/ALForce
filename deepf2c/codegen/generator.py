@@ -3233,6 +3233,8 @@ class CppGenerator:
         saved_optional_params = self._optional_params.copy()
         saved_optional_param_ptrs = self._optional_param_ptrs.copy()
         saved_format_labels = getattr(self, '_format_labels', {})
+        saved_is_function = getattr(self, '_is_function', False)
+        saved_current_function = getattr(self, 'current_function', '')
 
         name = sub.get("name", "unknown")
         sym_name = self._mangle_name(name)
@@ -3640,6 +3642,8 @@ class CppGenerator:
         self._optional_params = saved_optional_params
         self._optional_param_ptrs = saved_optional_param_ptrs
         self._format_labels = saved_format_labels
+        self._is_function = saved_is_function
+        self.current_function = saved_current_function
 
     def _emit_subroutine(self, sub: dict, parent_host_vars: list = None, contained_subs: list = None):
         """Emit a C++ void function for a SUBROUTINE — void* interface."""

@@ -5244,6 +5244,10 @@ class CppGenerator:
             # Single ImpliedDo: (expr, var=start, end) /vals/ → for loop
             ido = targets[0]
             body = ido.get("body")
+            # Check for nested ImpliedDo: e.g. ((nums(i,j),j=1,3),i=1,2)
+            if isinstance(body, dict) and body.get("__type__") == "ImpliedDo":
+                self._emit_data_nested_implied_do(ido, values)
+                return
             var = ido.get("var", "i")
             start = self._expr_str(ido.get("start"))
             end = self._expr_str(ido.get("end"))
@@ -5287,6 +5291,69 @@ class CppGenerator:
             for i, tgt in enumerate(targets):
                 if i < len(values):
                     self._emit(f"{self._expr_str(tgt)} = {self._expr_str(values[i])};")
+
+    def _data_value_c_type(self, values: list) -> str:
+        """Determine C++ array element type for a list of DATA values."""
+        for val in values:
+            if isinstance(val, dict):
+                lt = val.get("lit_type", "")
+                if lt == "INTEGER":
+                    return "f2c_integer"
+                elif lt in ("REAL", "DOUBLE"):
+                    return self._c_type("REAL")
+                elif lt == "COMPLEX":
+                    return "f2c_dcomplex"
+                elif lt == "CHARACTER":
+                    return "char"
+                elif lt == "LOGICAL":
+                    return "f2c_logical"
+        return "f2c_integer"
+
+    def _emit_data_nested_implied_do(self, ido: dict, values: list):
+        """Emit nested for loops for a nested ImpliedDo DATA target.
+
+        Handles cases like:  data ((nums(i,j),j=1,3),i=1,2) /1,2,3,4,5,6/
+        Generates nested for-loops with a counter indexing into the values array.
+        """
+        # Build values array with appropriate C++ type
+        c_type = self._data_value_c_type(values)
+        val_strs = [self._expr_str(v) for v in values]
+        val_list = ", ".join(val_strs)
+        n = len(values)
+
+        self._emit("// DATA nested implied-DO")
+        self._emit("{")
+        self.indent_level += 1
+        self._emit(f"static const {c_type} _di_vals[{n}] = {{{val_list}}};")
+        self._emit(f"f2c_integer _di_idx = 0;")
+        self._emit_data_nested_implied_do_loop(ido, "_di_vals", "_di_idx")
+        self.indent_level -= 1
+        self._emit("}")
+
+    def _emit_data_nested_implied_do_loop(self, ido: dict, val_arr: str,
+                                           counter: str):
+        """Recursively emit for loops for a (possibly nested) ImpliedDo.
+
+        When the body is itself an ImpliedDo, recurses to emit an inner loop.
+        Otherwise emits the leaf assignment, reading from val_arr[counter].
+        """
+        body = ido.get("body")
+        var = ido.get("var", "i")
+        start = self._expr_str(ido.get("start"))
+        end = self._expr_str(ido.get("end"))
+
+        self._emit(f"for (f2c_integer {var} = {start}; {var} <= {end}; {var} += 1) {{")
+        self.indent_level += 1
+
+        if isinstance(body, dict) and body.get("__type__") == "ImpliedDo":
+            self._emit_data_nested_implied_do_loop(body, val_arr, counter)
+        else:
+            body_str = self._expr_str(body)
+            self._emit(f"{body_str} = {val_arr}[{counter}];")
+            self._emit(f"{counter}++;")
+
+        self.indent_level -= 1
+        self._emit("}")
 
     def _emit_allocate(self, stmt: dict):
         """Emit ALLOCATE statement."""

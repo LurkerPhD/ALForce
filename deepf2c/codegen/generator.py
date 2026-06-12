@@ -3959,6 +3959,14 @@ class CppGenerator:
         equiv_map = self._collect_equivalence_info(body, common_names)
         equiv_names = set(equiv_map.keys())
 
+        # Collect all explicitly declared variable names
+        declared_func = set()
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                for vi in stmt.get("variables", []):
+                    if isinstance(vi, dict):
+                        declared_func.add(vi.get("name", "").lower())
+
         # Explicit declarations
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
@@ -4030,11 +4038,13 @@ class CppGenerator:
         # Collect implicit (undeclared) variable names from main body
         _sf_names, _sf_params = self._collect_stmt_func_info(main_body)
         _func_module_vars = getattr(self, '_module_var_names', set())
-        _func_skip_set = param_names | set(v.lower() for v in _func_module_vars) | _sf_names | _sf_params
+        # Skip: already declared, COMMON block references, function name → maps to _result_val
+        _func_skip_set = (declared_func | common_names | param_names
+                          | set(v.lower() for v in _func_module_vars) | _sf_names | _sf_params)
         if self.current_result_name:
             _func_skip_set = _func_skip_set | {self.current_result_name}
-        if is_char_star_return:
-            _func_skip_set = _func_skip_set | {name.lower()}
+        # Always skip the function name itself (it maps to _result_val)
+        _func_skip_set = _func_skip_set | {name.lower()}
         implicit = set()
         for stmt in main_body:
             if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
@@ -4056,7 +4066,7 @@ class CppGenerator:
         self._emit("// Local variables")
         for vname in sorted(implicit):
             vlow = vname.lower()
-            if vlow in param_names or vlow in self._do_vars or vlow in equiv_names or vlow in _func_module_vars:
+            if vlow in param_names or vlow in self._do_vars or vlow in equiv_names or vlow in _func_module_vars or vlow in common_names:
                 continue
             if vlow in self._emitted_vars:
                 continue

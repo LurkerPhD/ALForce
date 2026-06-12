@@ -3098,6 +3098,7 @@ class CppGenerator:
         name = prog.get("name", "main")
         self.current_function = "main"
         self._char_vars = set()  # Track character variables for IO spacing
+        self._ptr_vars = set()   # Track void* pointer variables (array params, optional params, etc.)
         self._tmp_counter = 0
         self._emitted_vars = set()
         self._local_var_types = {}
@@ -3562,6 +3563,7 @@ class CppGenerator:
         saved_pointee_dims = self._pointee_dims.copy()
         saved_optional_params = self._optional_params.copy()
         saved_optional_param_ptrs = self._optional_param_ptrs.copy()
+        saved_ptr_vars = self._ptr_vars.copy()
         saved_format_labels = getattr(self, '_format_labels', {})
         saved_is_function = getattr(self, '_is_function', False)
         saved_current_function = getattr(self, 'current_function', '')
@@ -3572,6 +3574,7 @@ class CppGenerator:
 
         # Reset state for lambda body (like _emit_subroutine/_emit_function)
         self._char_vars = set()
+        self._ptr_vars = set()   # Track void* pointer variables
         self._current_char_params = set()
         self._tmp_counter = 0
         self._emitted_vars = set()
@@ -3693,10 +3696,12 @@ class CppGenerator:
                         cast_lines.append(f"f2c::fstring_view {pname_low}(static_cast<const char*>(_p_{pname}), {_len_param});")
                 elif is_optional:
                     cast_lines.append(f"{ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
+                    self._ptr_vars.add(pname_low)
                     self._optional_params.add(pname_low)
                     self._optional_param_ptrs[pname_low] = pname_low
                 elif is_array_param:
                     cast_lines.append(f"{ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
+                    self._ptr_vars.add(pname_low)
                 else:
                     cast_lines.append(f"{ptype}& {pname_low} = *static_cast<{ptype}*>(_p_{pname});")
 
@@ -4013,6 +4018,7 @@ class CppGenerator:
         self._pointee_dims = saved_pointee_dims
         self._optional_params = saved_optional_params
         self._optional_param_ptrs = saved_optional_param_ptrs
+        self._ptr_vars = saved_ptr_vars
         self._format_labels = saved_format_labels
         self._is_function = saved_is_function
         self.current_function = saved_current_function
@@ -4027,6 +4033,7 @@ class CppGenerator:
         sym_name = self._abi_name(name)  # gfortran-compatible ABI name
         self._contained_lambda_names = set()  # Reset for each scope
         self._char_vars = set()  # Track character variables for IO spacing
+        self._ptr_vars = set()   # Track void* pointer variables
         self._current_char_params = set()
         self._tmp_counter = 0
         self._emitted_vars = set()
@@ -4242,17 +4249,20 @@ class CppGenerator:
                         # POINTER parameter: void* points to the pointer variable itself,
                         # so cast as pointer-to-pointer to allow reassignment
                         cast_lines.append(f"{ptype}*& {pname_low} = *static_cast<{ptype}**>(_p_{pname});")
+                        self._ptr_vars.add(pname_low)
                         if pname_low not in self._pointer_vars:
                             self._pointer_vars.add(pname_low)
                     elif is_optional:
                         # Optional parameter: cast to pointer, not reference.
                         # Dereference via *name only after present() is confirmed.
                         cast_lines.append(f"{ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
+                        self._ptr_vars.add(pname_low)
                         self._optional_params.add(pname_low)
                         self._optional_param_ptrs[pname_low] = pname_low
                     elif is_array_param:
                         # Array parameter: cast to pointer, not reference
                         cast_lines.append(f"{ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
+                        self._ptr_vars.add(pname_low)
                     else:
                         cast_lines.append(f"{ptype}& {pname_low} = *static_cast<{ptype}*>(_p_{pname});")
         # Add extra params if calls pass more args than declared
@@ -4266,6 +4276,7 @@ class CppGenerator:
             param_strs.append(f"void* _p_host_{hv_name}")
             if hv_is_array:
                 host_cast_lines.append(f"{hv_ctype}* {hv_name} = static_cast<{hv_ctype}*>(_p_host_{hv_name});")
+                self._ptr_vars.add(hv_name)
             else:
                 host_cast_lines.append(f"{hv_ctype}& {hv_name} = *static_cast<{hv_ctype}*>(_p_host_{hv_name});")
         cast_lines.extend(host_cast_lines)
@@ -4822,6 +4833,7 @@ class CppGenerator:
             abi_name = sym_name.lower() + "_"     # e.g., dynfmt_ (non-module ABI)
         self._contained_lambda_names = set()  # Reset for each scope
         self._char_vars = set()
+        self._ptr_vars = set()   # Track void* pointer variables
         self._tmp_counter = 0
         self._emitted_vars = set()
         self._local_var_types = {}
@@ -4940,6 +4952,7 @@ class CppGenerator:
             abi_param_strs.append(f"void* _p_host_{hv_name}")
             if hv_is_array:
                 host_cast_lines.append(f"    {hv_ctype}* {hv_name} = static_cast<{hv_ctype}*>(_p_host_{hv_name});")
+                self._ptr_vars.add(hv_name)
             else:
                 host_cast_lines.append(f"    {hv_ctype}& {hv_name} = *static_cast<{hv_ctype}*>(_p_host_{hv_name});")
 
@@ -5002,6 +5015,7 @@ class CppGenerator:
             if pname_low in param_dims:
                 # Array parameter: cast to pointer, not reference
                 cast_lines.append(f"    {ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
+                self._ptr_vars.add(pname_low)
             else:
                 cast_lines.append(f"    {ptype}& {pname_low} = *static_cast<{ptype}*>(_p_{pname});")
 
@@ -6049,6 +6063,8 @@ class CppGenerator:
             indices = target.get("indices", [])
             if indices and isinstance(indices[0], list) and len(indices[0]) >= 2:
                 name = _safe_ident(target.get("name", "").lower())
+                # Pointer vars (void* array params) need -> instead of .
+                accessor = "->" if name in getattr(self, "_ptr_vars", set()) else "."
                 lo = self._expr_str(indices[0][0])
                 hi = self._expr_str(indices[0][1])
                 if isinstance(value, dict) and value.get("lit_type") == "CHARACTER":
@@ -6058,11 +6074,11 @@ class CppGenerator:
                         inner = inner.replace("''", "'")
                         inner = inner.replace("\\", "\\\\")
                         inner = inner.replace('"', '\\"')
-                        self._emit(f'{name}.write_substr({lo}, {hi}, "{inner}", {len(inner)});')
+                        self._emit(f'{name}{accessor}write_substr({lo}, {hi}, "{inner}", {len(inner)});')
                         return
                 # RHS is an expression (variable, function call, etc.)
                 val_str = self._expr_str(value)
-                self._emit(f'{name}.write_substr({lo}, {hi}, {val_str});')
+                self._emit(f'{name}{accessor}write_substr({lo}, {hi}, {val_str});')
                 return
 
         # Array slice assignment: target has range indices like a(1:3) = expr

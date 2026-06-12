@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 22 |
+| ❌ C++编译失败 (build) | 21 |
 | ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 394 |
+| ✅ 已完成 (PASS) | 395 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -24,7 +24,6 @@
 [x] equivalence_07
 [x] long_lines
 [x] module_access
-[ ] overload
 [ ] pointee_character
 [ ] pointee_undeclared
 [ ] power_2
@@ -596,6 +595,7 @@
 [x] open_write_read_2
 [x] operator_overload
 [x] optional_arg
+[x] overload
 [x] or
 [x] param_with_bracket
 [x] parameter

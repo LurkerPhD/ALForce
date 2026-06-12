@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 78 |
 | ❌ convert失败 | 40 |
-| ⚠ 输出不一致 (DIFF) | 143 |
+| ⚠ 输出不一致 (DIFF) | 142 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 335 |
+| ✅ 已完成 (PASS) | 336 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -171,7 +171,6 @@
 [ ] common_equivalence_4
 [ ] common_equivalence_5
 [ ] common_equivalence_simple_3
-[ ] common_equivalence_simple_5
 [ ] common_name_clash_2
 [ ] common_name_clash_3
 [ ] compexOP
@@ -419,6 +418,7 @@
 [x] common_equivalence_simple_1
 [x] common_equivalence_simple_2
 [x] common_equivalence_simple_4
+[x] common_equivalence_simple_5
 [x] common_multifile_a
 [x] common_multifile_b
 [x] common_multifile_layouts

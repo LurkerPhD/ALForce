@@ -99,7 +99,7 @@ EQUIVALENCE 别名之间可能存在依赖关系（如 `e1 → equiv → a`）�
 | 状态 | 说明 |
 |------|------|
 | `comm_EQ_name` | FAIL (build) → **PASS** |
-| `common_equivalence_simple_5` | FAIL (build) → DIFF (构建成功，输出待修正) |
+| `common_equivalence_simple_5` | FAIL (build) → DIFF → **PASS** |
 | 其他 COMMON/EQUIVALENCE 测试 | 无回归 |
 
 - 词法分析器修改对 `EQ`、`NE`、`AND`、`OR` 等运算符关键字开始的标识符均有效

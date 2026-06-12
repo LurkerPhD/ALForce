@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 17 |
+| ❌ C++编译失败 (build) | 16 |
 | ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 399 |
+| ✅ 已完成 (PASS) | 400 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -24,7 +24,7 @@
 [x] equivalence_07
 [x] long_lines
 [x] module_access
-[ ] pure_function
+[x] pure_function
 [ ] read_char_to_integer
 [ ] read_end_err_star_double
 [ ] read_iostat_end_err_1

@@ -6520,7 +6520,7 @@ class CppGenerator:
                                 pass
                             self._emit(f"{elem_type} {tmp_res}[{total}] = {{0}};")
                             # Build call with hidden result param + ABI args
-                            abi = fn_name.lower() + "_"
+                            abi = self._abi_name(fn_name)
                             pre_lines = []
                             call_addr_strs = [f"&{tmp_res}[0]"]
                             for a in func_args:

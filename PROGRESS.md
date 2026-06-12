@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 24 |
+| ❌ C++编译失败 (build) | 23 |
 | ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 392 |
+| ✅ 已完成 (PASS) | 393 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -23,7 +23,7 @@
 [x] array_slice
 [x] equivalence_07
 [x] long_lines
-[ ] module_access
+[x] module_access
 [ ] namelist_f90
 [ ] overload
 [ ] pointee_character
@@ -578,6 +578,7 @@
 [x] maxval
 [x] min0
 [x] mod_integers
+[x] module_access
 [x] module_contains
 [x] module_simple
 [x] module_use_only

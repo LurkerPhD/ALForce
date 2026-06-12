@@ -572,7 +572,16 @@ class CppGenerator:
             self._module_var_names = set()
             self._module_var_types = {}  # name.lower() -> (c_type, is_parameter)
             self._interface_map = {}  # generic_name.upper() -> [specific_procedure_names]
+            self._derived_type_names = set()  # lowercase derived type names
+            self._derived_type_defs = {}  # name.lower() -> TypeDeclaration dict
             for unit in units:
+                # Collect derived type definitions
+                for stmt in unit.get("body", []):
+                    if isinstance(stmt, dict) and stmt.get("__type__") == "TypeDeclaration":
+                        tn = stmt.get("name", "").lower()
+                        if tn:
+                            self._derived_type_names.add(tn)
+                            self._derived_type_defs[tn] = stmt
                 if unit.get("__type__") == "Module":
                     # Extract interface blocks
                     for stmt in unit.get("body", []):
@@ -765,7 +774,19 @@ class CppGenerator:
                         ptype = self._get_implicit_type(unit, pname)
                         fwd_ps.append(f"{ptype} {pname}")
                     fwd_pstr = ", ".join(fwd_ps)
-                    ret_type = unit.get("return_type", "REAL")
+                    ret_type = unit.get("return_type", "")
+                    if not ret_type:
+                        # Try to infer from result variable declaration
+                        result_name = (unit.get("result_name", "") if unit else "").lower()
+                        if result_name and unit:
+                            for _s in unit.get("body", []):
+                                if isinstance(_s, dict) and _s.get("__type__") == "Declaration" and _s.get("var_type") not in ("", "IMPLICIT", "SAVE"):
+                                    for _vi in _s.get("variables", []):
+                                        if isinstance(_vi, dict) and _vi.get("name", "").lower() == result_name:
+                                            ret_type = _s.get("var_type", "REAL")
+                                            break
+                                    if ret_type:
+                                        break
                     if not ret_type:
                         first = uname[0].lower() if uname else ''
                         if first in 'ijklmn':
@@ -864,7 +885,21 @@ class CppGenerator:
                                 ptype = self._get_implicit_type(sub, pname)
                                 fwd_ps.append(f"{ptype} {pname}")
                             fwd_pstr = ", ".join(fwd_ps)
-                            ret_type = sub.get("return_type", "REAL")
+                            ret_type = sub.get("return_type", "")
+                            # If return_type is empty, try to infer from result variable declaration
+                            if not ret_type:
+                                result_name = (sub.get("result_name", "") if sub else "").lower()
+                                if result_name and sub:
+                                    for _s in sub.get("body", []):
+                                        if isinstance(_s, dict) and _s.get("__type__") == "Declaration" and _s.get("var_type") not in ("", "IMPLICIT", "SAVE"):
+                                            for _vi in _s.get("variables", []):
+                                                if isinstance(_vi, dict) and _vi.get("name", "").lower() == result_name:
+                                                    ret_type = _s.get("var_type", "REAL")
+                                                    break
+                                            if ret_type:
+                                                break
+                            if not ret_type:
+                                ret_type = "REAL"
                             c_ret = self._c_type(ret_type)
                             if ret_type.upper().startswith("CHARACTER"):
                                 import re as _re
@@ -4655,6 +4690,45 @@ class CppGenerator:
                 self._emit("};")
                 return  # Skip code generation, statement function emitted as lambda
 
+        # Check for assignment overloading: ASSIGNMENT(=) in interface_map
+        # Apply when the target is a derived-type variable and the RHS is a
+        # scalar (Literal or Identifier of a non-struct type).  Struct
+        # constructors (v1 = vec2d(...)) and struct-typed RHS handle via
+        # default C++ copy assignment.
+        interface_map = getattr(self, '_interface_map', {})
+        iface_assign_key = "ASSIGNMENT(=)"
+        if iface_assign_key in interface_map:
+            tgt_ntype = target.get("__type__") if isinstance(target, dict) else ""
+            if tgt_ntype == "Identifier":
+                tgt_name = target.get("name", "").lower()
+                tgt_type = getattr(self, '_local_var_types', {}).get(tgt_name, "")
+                derived_names = getattr(self, '_derived_type_names', set())
+                if tgt_type in derived_names:
+                    # Only apply when RHS is a Literal or scalar Identifier
+                    val_ntype = value.get("__type__") if isinstance(value, dict) else ""
+                    _should_overload = False
+                    if val_ntype == "Literal":
+                        _should_overload = True
+                    elif val_ntype == "Identifier":
+                        val_name = value.get("name", "").lower()
+                        val_type = getattr(self, '_local_var_types', {}).get(val_name, "")
+                        if val_type not in derived_names:
+                            _should_overload = True
+                    if _should_overload:
+                        procs = interface_map[iface_assign_key]
+                        if procs:
+                            proc = procs[0].lower()
+                            abi_name = self._abi_name(proc)
+                            # LHS: pass address of original variable directly (no temp copy)
+                            tgt_name_lower = target.get("name", "").lower()
+                            tgt_safe = _safe_ident(tgt_name_lower) if tgt_name_lower else ""
+                            # RHS: use temp for ABI-compatible void* argument
+                            val_decl, val_addr = self._get_arg_temp_decl(value)
+                            if val_decl:
+                                self._emit(val_decl)
+                            self._emit(f"{abi_name}(&{tgt_safe}, {val_addr});")
+                            return
+
         # If assigning to the current function name or result variable, use _result_val
         # (unless the result is an array — then use the pointer variable directly)
         _func_lower = self.current_function.lower() if self.current_function else ""
@@ -6424,6 +6498,12 @@ class CppGenerator:
         if not name:
             return
 
+        # Skip emission if this type was already emitted in the header
+        # (the header carries all derived type definitions for ABI visibility)
+        derived_defs = getattr(self, '_derived_type_defs', {})
+        if name.lower() in derived_defs:
+            return
+
         self._emit(f"struct {name} {{")
         self.indent_level += 1
         for m in members:
@@ -7538,6 +7618,11 @@ class CppGenerator:
                             if sz_str != "1":
                                 stride_parts.append(sz_str)
                     return f"{name}[{' + '.join(flat_parts)}]"
+                # Check for struct constructor: TypeName(args) → TypeName{args}
+                derived_names = getattr(self, '_derived_type_names', set())
+                if name in derived_names:
+                    arg_strs = [self._expr_str(a) for a in args]
+                    return f"{name}{{{', '.join(arg_strs)}}}"
                 # If no declared dimensions, it's a function call not an array ref
                 if not arr_dims:
                     current_scope = self.current_function
@@ -7637,14 +7722,60 @@ class CppGenerator:
             # Use fstring::substr() for read access
             return f"({target}.substr({start}, {end}))"
         elif ntype == "BinaryOp":
-            left = self._expr_str(node.get("left"))
-            right = self._expr_str(node.get("right"))
+            left_node = node.get("left")
+            right_node = node.get("right")
+            left = self._expr_str(left_node)
+            right = self._expr_str(right_node)
             op = node.get("op", "+")
             # Map Fortran operators to C++
             op_map = {".EQ.": "==", ".NE.": "!=", ".LT.": "<", ".LE.": "<=",
                       ".GT.": ">", ".GE.": ">=", ".AND.": "&&", ".OR.": "||",
                       ".EQV.": "==", ".NEQV.": "!=", ".NOT.": "!", "/=": "!="}
             c_op = op_map.get(op.upper(), op)
+            # Check for operator overloading: operator(+), operator(*), etc.
+            # Only apply when at least one operand is a variable of derived (struct)
+            # type — identified by looking up _local_var_types.
+            if op in "+-*/":
+                interface_map = getattr(self, '_interface_map', {})
+                iface_key = f"operator({op})"
+                iface_key_up = iface_key.upper()
+                if iface_key_up in interface_map:
+                    derived_names = getattr(self, '_derived_type_names', set())
+                    # Check if either operand is a variable whose type is a derived type
+                    def _is_derived_operand(n):
+                        if not isinstance(n, dict):
+                            return False
+                        nt = n.get("__type__", "")
+                        # Plain identifier: look up its type
+                        if nt == "Identifier":
+                            aname = n.get("name", "").lower()
+                            return (aname in derived_names or
+                                    getattr(self, '_local_var_types', {}).get(aname, "") in derived_names or
+                                    aname in getattr(self, '_derived_type_names', set()))
+                        # Also check if the variable's type name is derived
+                        if nt == "MemberAccess":
+                            # Member access targets a scalar member — NOT a struct op
+                            # UNLESS the member itself is a struct (rare, skip for now)
+                            return False
+                        return False
+                    left_is_derived = _is_derived_operand(left_node)
+                    right_is_derived = _is_derived_operand(right_node)
+                    if left_is_derived or right_is_derived:
+                        procs = interface_map[iface_key_up]
+                        if procs:
+                            proc = procs[0].lower()
+                            abi_name = self._abi_name(proc)
+                            # Generate temp variables for ABI-compatible void* call
+                            call_args = []
+                            for orig_arg in [left_node, right_node]:
+                                if isinstance(orig_arg, dict):
+                                    decl, addr = self._get_arg_temp_decl(orig_arg)
+                                    if decl:
+                                        self._emit(decl)
+                                    call_args.append(addr)
+                                else:
+                                    call_args.append(f"&{left if orig_arg is left_node else right}")
+                            return f"{abi_name}({', '.join(call_args)})"
             if op == "**":
                 # Match Fortran integer-power semantics (binary exponentiation)
                 # Use pow_int for integer exponents, std::pow for real/complex exponents
@@ -7864,6 +7995,24 @@ class CppGenerator:
             "",
         ]
         units = file_info.get("units", [])
+
+        # Emit derived type (struct) definitions before the extern "C" block
+        derived_defs = getattr(self, '_derived_type_defs', {})
+        if derived_defs:
+            lines.append("// Derived type definitions")
+            for tn in sorted(derived_defs.keys()):
+                stmt = derived_defs[tn]
+                tname = stmt.get("name", tn)
+                members = stmt.get("members", [])
+                lines.append(f"struct {tname} {{")
+                for m in members:
+                    mtype = m.get("var_type", "REAL")
+                    c_mtype = self._c_type(mtype)
+                    mname = m.get("name", "")
+                    lines.append(f"    {c_mtype} {mname};")
+                lines.append("};")
+                lines.append("")
+
         funcs = [(u.get("name",""), u.get("__type__","")) for u in units
                  if u.get("__type__") in ("Subroutine", "Function") and u.get("name")]
         # Also add module-contained subprograms (subroutine/function contained

@@ -1012,6 +1012,18 @@ class FortranParser:
         # Check for named interface (INTERFACE name)
         if self.peek().kind == TokenKind.IDENTIFIER:
             name = self.advance().value
+        elif (self.peek().kind == TokenKind.KEYWORD and
+              self.peek().value.upper() in ("OPERATOR", "ASSIGNMENT")):
+            # interface operator(+) or interface assignment(=)
+            kind = self.advance().value.upper()  # OPERATOR or ASSIGNMENT
+            name = kind.lower()
+            if self.match(TokenKind.DELIMITER, "("):
+                self.advance()  # consume (
+                op_tok = self.peek()
+                if op_tok.kind == TokenKind.OPERATOR:
+                    self.advance()
+                    name = f"{kind.lower()}({op_tok.value})"
+                self.expect(TokenKind.DELIMITER, ")")
         self.skip_to_eol()
 
         from deepf2c.ast_nodes import InterfaceBlock
@@ -3424,40 +3436,45 @@ class FortranParser:
         if left is None:
             return None
 
-        # ── Precedence climbing for binary operators ──
-        while self.peek().kind == TokenKind.OPERATOR:
-            op_tok = self.peek()
-            op_val = op_tok.value.upper()
-            prec = self._get_prec(op_val)
+        # ── Loop: interleave binary operators and % member access ──
+        while True:
+            # ── Precedence climbing for binary operators ──
+            while self.peek().kind == TokenKind.OPERATOR:
+                op_tok = self.peek()
+                op_val = op_tok.value.upper()
+                prec = self._get_prec(op_val)
 
-            # Stop if precedence too low for this context
-            if prec < min_prec:
-                break
+                # Stop if precedence too low for this context
+                if prec < min_prec:
+                    break
 
-            # In comparator context, stop at logical operators
-            if stop_at_logical and op_val in self._LOGICAL_OPS:
-                break
+                # In comparator context, stop at logical operators
+                if stop_at_logical and op_val in self._LOGICAL_OPS:
+                    break
 
-            # Only consume if it's a known binary operator
-            if prec == 0:
-                break
+                # Only consume if it's a known binary operator
+                if prec == 0:
+                    break
 
-            self.advance()
+                self.advance()
 
-            # Right-associative for **, left for everything else
-            next_min_prec = prec if op_val == "**" else prec + 1
+                # Right-associative for **, left for everything else
+                next_min_prec = prec if op_val == "**" else prec + 1
 
-            # Comparisons: right operand stops at .AND./.OR.
-            right_stop = op_val in self._CMP_OPS
-            right = self.parse_expression(stop_at_logical=right_stop,
-                                          min_prec=next_min_prec)
-            if right:
-                left = BinaryOp(op=op_val, left=left, right=right)
-            else:
-                break
+                # Comparisons: right operand stops at .AND./.OR.
+                right_stop = op_val in self._CMP_OPS
+                right = self.parse_expression(stop_at_logical=right_stop,
+                                              min_prec=next_min_prec)
+                if right:
+                    left = BinaryOp(op=op_val, left=left, right=right)
+                else:
+                    break
+                continue  # stay in binary-operator loop for chaining
 
-        # Handle Fortran % member access: expr%member (repeated for chaining)
-        while self.match(TokenKind.DELIMITER, "%"):
+            # Handle Fortran % member access: expr%member (repeated for chaining)
+            if not self.match(TokenKind.DELIMITER, "%"):
+                break  # no % → done
+
             self.advance()  # consume %
             member_name = ""
             if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):

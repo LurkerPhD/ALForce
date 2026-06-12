@@ -1,0 +1,102 @@
+{
+  "global_symbols": {
+    "subroutines": [
+      {
+        "name": "vec_assign_real",
+        "type": "",
+        "file_id": "f001",
+        "common_name": "",
+        "is_array": false,
+        "is_elemental": false
+      }
+    ],
+    "functions": [
+      {
+        "name": "vec_add",
+        "type": "",
+        "file_id": "f001",
+        "common_name": "",
+        "is_array": false,
+        "is_elemental": false
+      },
+      {
+        "name": "vec_dot",
+        "type": "REAL",
+        "file_id": "f001",
+        "common_name": "",
+        "is_array": false,
+        "is_elemental": false
+      }
+    ],
+    "variables": [
+      {
+        "name": "a",
+        "type": "TYPE(vec2d)",
+        "file_id": "f001",
+        "common_name": "",
+        "is_array": false,
+        "is_elemental": false
+      },
+      {
+        "name": "b",
+        "type": "TYPE(vec2d)",
+        "file_id": "f001",
+        "common_name": "",
+        "is_array": false,
+        "is_elemental": false
+      },
+      {
+        "name": "c",
+        "type": "TYPE(vec2d)",
+        "file_id": "f001",
+        "common_name": "",
+        "is_array": false,
+        "is_elemental": false
+      },
+      {
+        "name": "v",
+        "type": "TYPE(vec2d)",
+        "file_id": "f001",
+        "common_name": "",
+        "is_array": false,
+        "is_elemental": false
+      },
+      {
+        "name": "r",
+        "type": "REAL",
+        "file_id": "f001",
+        "common_name": "",
+        "is_array": false,
+        "is_elemental": false
+      },
+      {
+        "name": "v1",
+        "type": "TYPE(vec2d)",
+        "file_id": "f001",
+        "common_name": "",
+        "is_array": false,
+        "is_elemental": false
+      },
+      {
+        "name": "v2",
+        "type": "TYPE(vec2d)",
+        "file_id": "f001",
+        "common_name": "",
+        "is_array": false,
+        "is_elemental": false
+      },
+      {
+        "name": "v3",
+        "type": "TYPE(vec2d)",
+        "file_id": "f001",
+        "common_name": "",
+        "is_array": false,
+        "is_elemental": false
+      }
+    ]
+  },
+  "common_blocks": [],
+  "call_graph": [],
+  "warnings": [],
+  "step": "analyze"
+}

@@ -23,27 +23,48 @@ def _join_fixed_format(lines: list[str]) -> list[str]:
 
     Returns logical lines with 6-column padding preserved so the
     fixed-format lexer can still apply column rules.
+
+    Rules applied:
+    - Columns 73+ are truncated (fixed-format ignores them)
+    - Lines with non-blank, non-zero, non-tab in column 6 are continuations
+    - Blank lines (cols 1-72 all spaces) are skipped — they don't break
+      the continuation chain
+    - Short lines (len < 7) are padded to at least 7 chars so column
+      analysis works uniformly
     """
     PAD = ' ' * 6
+    # Step 1: truncate to 72 columns and normalize
+    processed = []
+    for line in lines:
+        stripped = line.rstrip('\n\r')
+        # fixed-format: cols 73+ are ignored
+        if len(stripped) > 72:
+            stripped = stripped[:72]
+        processed.append(stripped)
+
+    # Step 2: remove trailing empty line
+    while processed and processed[-1] == '':
+        processed.pop()
+
+    # Step 3: join continuations
     result = []
-    i = 0
-    while i < len(lines):
-        line = lines[i]
+    for line in processed:
         if len(line) < 7:
-            result.append(PAD + line.rstrip('\n\r'))
-            i += 1
+            line = PAD + line
+
+        # Check if line is blank (cols 1-72 all spaces) — skip it
+        if line.rstrip(' ') == '':
             continue
 
-        cont_char = line[5] if len(line) > 5 else ' '
+        cont_char = line[5]
         if cont_char not in (' ', '0', '\t') and result:
             # Continuation: append statement area to previous logical line
-            stmt = line[6:].rstrip('\n\r') if len(line) > 6 else ''
-            result[-1] = result[-1].rstrip('\n\r') + stmt
+            stmt = line[6:] if len(line) > 6 else ''
+            result[-1] = result[-1] + stmt
         else:
-            # New logical line: keep original line (with cols 1-6 preserved)
-            result.append(line.rstrip('\n\r'))
+            # New logical line
+            result.append(line)
 
-        i += 1
     return [l + '\n' for l in result]
 
 

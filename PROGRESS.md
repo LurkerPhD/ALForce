@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 59 |
+| ❌ C++编译失败 (build) | 58 |
 | ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 357 |
+| ✅ 已完成 (PASS) | 358 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -21,7 +21,6 @@
 > C++ 编译失败或有链接错误
 [x] array_intrinsics
 [x] array_slice
-[ ] do_empty
 [ ] entry_sub_3
 [ ] equivalence_01
 [ ] equivalence_04
@@ -477,6 +476,7 @@
 [x] dimensions
 [x] dmax1
 [x] do_enddo
+[x] do_empty
 [x] do_infinite
 [x] do_ix_num
 [x] do_label

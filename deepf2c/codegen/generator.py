@@ -3108,6 +3108,11 @@ class CppGenerator:
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
                 self._collect_stmt_names(stmt, implicit, declared | _sf_all_names)
+        # Explicitly-declared variables used as DO loop indices must retain their
+        # value after the loop ends (Fortran semantics). Remove from _do_vars so
+        # the variable declaration is emitted outside the for-loop, making it
+        # accessible after the loop body.
+        self._do_vars -= declared
         # First-use locations: {name: (needs_init, stmt_index)}
         first_use_locs = self._collect_first_uses(body, declared | _sf_all_names)
         # Vars whose first use is an assignment → merge declaration with value
@@ -3519,6 +3524,9 @@ class CppGenerator:
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
                 self._collect_stmt_names(stmt, implicit, implicit_skip)
+        # Explicitly-declared DO loop variables need declarations outside the
+        # for-loop (Fortran semantics: loop variable accessible after loop ends).
+        self._do_vars -= declared | param_names | parent_vars
         common_names = set()
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("var_type") == "COMMON":
@@ -4019,6 +4027,9 @@ class CppGenerator:
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
                 self._collect_stmt_names(stmt, implicit, declared | param_names | _sf_all_names)
+        # Explicitly-declared DO loop variables need declarations outside the
+        # for-loop (Fortran semantics: loop variable accessible after loop ends).
+        self._do_vars -= declared | param_names
         # First-use locations
         first_use_locs = self._collect_first_uses(body, declared | param_names | _sf_all_names)
         # Vars whose first use is an assignment → merge declaration with value
@@ -4710,6 +4721,9 @@ class CppGenerator:
         for stmt in main_body:
             if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
                 self._collect_stmt_names(stmt, implicit, _func_skip_set)
+        # Explicitly-declared DO loop variables need declarations outside the
+        # for-loop (Fortran semantics: loop variable accessible after loop ends).
+        self._do_vars -= _func_skip_set
         first_use_locs = self._collect_first_uses(main_body, _func_skip_set)
 
         # Collect ASSIGN statement variables

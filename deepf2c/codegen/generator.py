@@ -2041,7 +2041,7 @@ class CppGenerator:
                         vname = var.get("name", "").lower()
                         indices = var.get("indices", [])
                         if vname != array_var and vname not in common_names:
-                            equiv_map[vname] = (array_var, array_indices)
+                            equiv_map[vname] = (array_var, array_indices, indices)
                 else:
                     # Local-to-local EQUIVALENCE: pick first variable with indices as base
                     base_var = None
@@ -2062,7 +2062,7 @@ class CppGenerator:
                         vname = var.get("name", "").lower()
                         indices = var.get("indices", [])
                         if vname != base_var and vname not in common_names:
-                            equiv_map[vname] = (base_var, indices if indices else [1])
+                            equiv_map[vname] = (base_var, indices if indices else [1], [1])
         return equiv_map
 
     def _emit_equivalence_refs(self, equiv_map: dict, scope_unit: dict, common_names: set):
@@ -2100,7 +2100,7 @@ class CppGenerator:
                                 var_dims[vn] = dims
         self._emit("// EQUIVALENCE aliases")
         for vname in sorted(equiv_map):
-            base_name, indices = equiv_map[vname]
+            base_name, indices, alias_indices = equiv_map[vname]
             safe_name = _safe_ident(vname)
             safe_base = _safe_ident(base_name)
             c_type = explicit_types.get(vname, self._get_implicit_type(scope_unit, vname))
@@ -2116,10 +2116,12 @@ class CppGenerator:
                         self._declared_dims[vname] = alias_dims
                 elif alias_dims:
                     # Array alias into COMMON at an offset: use pointer into the COMMON array
+                    # The alias variable's own index shifts the pointer start position
                     sub_strs = []
                     for i, idx in enumerate(indices):
                         lb = self._dim_lower_bound(i, base_name) if i < len(base_dims) else 1
-                        sub_strs.append(f"({idx} - {lb})")
+                        alias_ofs = f"({alias_indices[i]} - 1)" if i < len(alias_indices) else "0"
+                        sub_strs.append(f"({idx} - {lb}) - {alias_ofs}")
                     subscript = "][".join(sub_strs)
                     self._local_var_types[vname] = f"{c_type}*"
                     self._emit(f"{c_type}* {safe_name} = &{safe_base}[{subscript}];")
@@ -2130,7 +2132,8 @@ class CppGenerator:
                     sub_strs = []
                     for i, idx in enumerate(indices):
                         lb = self._dim_lower_bound(i, base_name) if i < len(base_dims) else 1
-                        sub_strs.append(f"({idx} - {lb})")
+                        alias_ofs = f"({alias_indices[i]} - 1)" if i < len(alias_indices) else "0"
+                        sub_strs.append(f"({idx} - {lb}) - {alias_ofs}")
                     subscript = "][".join(sub_strs)
                     self._emit(f"{c_type}& {safe_name} = {safe_base}[{subscript}];")
             elif alias_dims and base_dims:
@@ -2795,7 +2798,7 @@ class CppGenerator:
                         dd = vi.get("dimension", [])
                         if vn and dd:
                             body_dims[vn] = dd
-        for aname, (bname, bindices) in list(equiv_map.items()):
+        for aname, (bname, bindices, _) in list(equiv_map.items()):
             if bname in common_names:
                 # COMMON-based: extend the COMMON block if alias extends storage
                 alias_dims = body_dims.get(aname)

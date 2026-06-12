@@ -66,6 +66,8 @@ using f2c_double  = long double; // REAL*8, DOUBLE PRECISION → 16 bytes (match
 using f2c_double  = double;      // REAL*8, DOUBLE PRECISION (8 bytes)
 #endif
 
+using f2c_ptr_int = intptr_t;     // Pointer-sized integer (for Cray pointers, LOC())
+
 // LOGICAL: distinct type for template dispatch (Fortran .TRUE. = -1, .FALSE. = 0)
 // When -DF2C_INTEGER_IS_I8, matches gfortran -fdefault-integer-8 (8-byte logical).
 #ifdef F2C_INTEGER_IS_I8

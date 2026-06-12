@@ -1623,10 +1623,11 @@ class CppGenerator:
         return "__BLNK__"
 
     def _collect_equivalence_info(self, body: list, common_names: set) -> dict:
-        """Scan body for Equivalence nodes and map alias variables to COMMON array elements.
+        """Scan body for Equivalence nodes and map alias variables to base variables.
 
-        Returns {alias_var_name: (array_name, [indices], type_name)}
-        where type_name is the Fortran type of the alias variable.
+        Returns {alias_var_name: (base_name, [indices])}
+        where base_name is the variable providing storage and indices are the
+        Fortran 1-based indices into the base.
         """
         equiv_map = {}
         for stmt in body:
@@ -1647,23 +1648,44 @@ class CppGenerator:
                         array_var = vname
                         array_indices = indices
                         break
-                if array_var is None:
-                    continue  # No COMMON array element found in this group
-                # All other non-indexed variables in this group alias the array element
-                for var in group:
-                    vname = var.get("name", "").lower()
-                    indices = var.get("indices", [])
-                    if not indices and vname != array_var and vname not in common_names:
-                        equiv_map[vname] = (array_var, array_indices)
+                if array_var is not None:
+                    # COMMON-based EQUIVALENCE: non-indexed vars alias the common element
+                    for var in group:
+                        vname = var.get("name", "").lower()
+                        indices = var.get("indices", [])
+                        if not indices and vname != array_var and vname not in common_names:
+                            equiv_map[vname] = (array_var, array_indices)
+                else:
+                    # Local-to-local EQUIVALENCE: pick first variable with indices as base
+                    base_var = None
+                    base_indices = None
+                    for var in group:
+                        vname = var.get("name", "").lower()
+                        indices = var.get("indices", [])
+                        if indices:
+                            base_var = vname
+                            base_indices = indices
+                            break
+                    if base_var is None:
+                        # Scalar-to-scalar: no indices, just use the first variable
+                        base_var = group[0].get("name", "").lower()
+                        base_indices = [1]
+                    # Map all other variables as aliases of the base
+                    for var in group:
+                        vname = var.get("name", "").lower()
+                        indices = var.get("indices", [])
+                        if vname != base_var and vname not in common_names:
+                            equiv_map[vname] = (base_var, indices if indices else [1])
         return equiv_map
 
-    def _emit_equivalence_refs(self, equiv_map: dict, scope_unit: dict):
+    def _emit_equivalence_refs(self, equiv_map: dict, scope_unit: dict, common_names: set):
         """Emit C++ reference declarations for EQUIVALENCE aliases."""
         if not equiv_map:
             return
         # Pre-scan scope body for explicit variable types
         body = scope_unit.get("body", [])
         explicit_types = {}  # varname -> C++ type
+        var_dims = {}  # varname -> dimension list
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                 vt = stmt.get("var_type", "")
@@ -1685,20 +1707,45 @@ class CppGenerator:
                             ctype = self._c_type(vt) if vt else ""
                             if ctype:
                                 explicit_types[vn] = ctype
+                            dims = vi.get("dimension", [])
+                            if dims:
+                                var_dims[vn] = dims
         self._emit("// EQUIVALENCE aliases")
         for vname in sorted(equiv_map):
-            arr_name, indices = equiv_map[vname]
+            base_name, indices = equiv_map[vname]
             safe_name = _safe_ident(vname)
-            safe_arr = _safe_ident(arr_name)
-            # Use explicit type if available, otherwise implicit rules
+            safe_base = _safe_ident(base_name)
             c_type = explicit_types.get(vname, self._get_implicit_type(scope_unit, vname))
-            # Build subscript: Fortran 1-based → C 0-based
-            sub_strs = []
-            for i, idx in enumerate(indices):
-                lb = self._dim_lower_bound(i, arr_name) if i < len(self._get_var_dim(arr_name)) else 1
-                sub_strs.append(f"({idx} - {lb})")
-            subscript = "][".join(sub_strs)
-            self._emit(f"{c_type}& {safe_name} = {safe_arr}[{subscript}];")
+            base_dims = self._get_var_dim(base_name) or var_dims.get(base_name, [])
+            alias_dims = self._get_var_dim(vname) or var_dims.get(vname, [])
+
+            if base_name in common_names:
+                # COMMON-based: scalar reference to a COMMON array element
+                sub_strs = []
+                for i, idx in enumerate(indices):
+                    lb = self._dim_lower_bound(i, base_name) if i < len(base_dims) else 1
+                    sub_strs.append(f"({idx} - {lb})")
+                subscript = "][".join(sub_strs)
+                self._emit(f"{c_type}& {safe_name} = {safe_base}[{subscript}];")
+            elif alias_dims and base_dims:
+                # Local-to-local array alias: emit as pointer to base array
+                # Both have same element type; the alias name becomes a pointer
+                self._local_var_types[vname] = f"{c_type}*"
+                self._emit(f"{c_type}* {safe_name} = {safe_base};")
+                # Register alias dimensions so write/array handling still works
+                if vname not in self._declared_dims:
+                    self._declared_dims[vname] = alias_dims
+            else:
+                # Local scalar alias: scalar reference
+                sub_strs = []
+                for i, idx in enumerate(indices):
+                    lb = self._dim_lower_bound(i, base_name) if i < len(base_dims) else 1
+                    sub_strs.append(f"({idx} - {lb})")
+                subscript = "][".join(sub_strs) if sub_strs else ""
+                if subscript:
+                    self._emit(f"{c_type}& {safe_name} = {safe_base}[{subscript}];")
+                else:
+                    self._emit(f"{c_type}& {safe_name} = {safe_base};")
         self._emit()
 
     def _build_common_block_info(self, units: list) -> dict:
@@ -2316,7 +2363,7 @@ class CppGenerator:
         # Emit COMMON variable local references into the extern C buffer
         self._emit_common_refs(common_names, body)
         # Emit EQUIVALENCE alias references
-        self._emit_equivalence_refs(equiv_map, prog)
+        self._emit_equivalence_refs(equiv_map, prog, common_names)
         # Emit DATA assignments for COMMON variables
         if common_names and data_map:
             common_data_emitted = False
@@ -2726,7 +2773,7 @@ class CppGenerator:
             self._emit_declaration(stmt, skip_names=sub_skip, data_map=data_map,
                                    save_names=save_names)
         self._emit_common_refs(common_names, body)
-        self._emit_equivalence_refs(equiv_map, sub)
+        self._emit_equivalence_refs(equiv_map, sub, common_names)
         if common_names and data_map:
             common_data_emitted = False
             for stmt in body:
@@ -2978,10 +3025,10 @@ class CppGenerator:
                         ptype = self._c_type(vt) if vt else self._get_implicit_type(sub, pname)
                 else:
                     ptype = self._get_implicit_type(sub, pname)
-                # Cray pointer variable parameters are always integer (address-holding)
+                # Cray pointer variable parameters are always pointer-sized integer
                 ptr_vals = set(self._pointee_map.values())
                 if pname_low in ptr_vals:
-                    ptype = "f2c_integer"
+                    ptype = "f2c_ptr_int"
                 self._local_var_types[pname_low] = ptype
                 param_strs.append(f"void* _p_{pname}")
                 # Check if this parameter is an external function (callback)
@@ -3215,7 +3262,7 @@ class CppGenerator:
         # Emit COMMON variable local references into the extern C buffer
         self._emit_common_refs(common_names, body)
         # Emit EQUIVALENCE alias references
-        self._emit_equivalence_refs(equiv_map, sub)
+        self._emit_equivalence_refs(equiv_map, sub, common_names)
         # Emit DATA assignments for COMMON variables (initial values)
         if common_names and data_map:
             common_data_emitted = False
@@ -3715,7 +3762,7 @@ class CppGenerator:
         # Emit COMMON variable local references into the extern C buffer
         self._emit_common_refs(common_names, body)
         # Emit EQUIVALENCE alias references
-        self._emit_equivalence_refs(equiv_map, func)  # func is available in this scope
+        self._emit_equivalence_refs(equiv_map, func, common_names)  # func is available in this scope
         # Emit DATA for COMMON variables in function body
         if common_names:
             common_data_emitted = False
@@ -6495,15 +6542,15 @@ class CppGenerator:
             pointee_name = pair.get("pointee", "").lower()
             dims = pair.get("dims", [])
 
-            # Emit the pointer variable (always f2c_integer - holds address)
+            # Emit the pointer variable (always f2c_ptr_int - pointer-sized, holds addresses)
             # Skip if it's a COMMON variable (already declared as reference)
             # Skip if it's a subroutine parameter (already declared via cast)
             if ptr_name not in self._emitted_vars and ptr_name not in self._common_var_names:
                 # Also skip if already declared (e.g. as subroutine parameter)
                 if ptr_name not in self._local_var_types:
-                    self._emit(f"f2c_integer {_safe_ident(ptr_name)};")
+                    self._emit(f"f2c_ptr_int {_safe_ident(ptr_name)};")
                     self._emitted_vars.add(ptr_name)
-                    self._local_var_types[ptr_name] = "f2c_integer"
+                    self._local_var_types[ptr_name] = "f2c_ptr_int"
 
             # Determine the pointee's C type from previously registered info
             pointee_type = self._local_var_types.get(pointee_name, "f2c_integer")
@@ -6517,7 +6564,7 @@ class CppGenerator:
             # (COMMON vars are references, not regular variables, so no assignment
             #  statement exists to trigger the pointee auto-update in _emit_assignment)
             if ptr_name in self._common_var_names:
-                self._emit(f"{_safe_ident(pointee_name)} = reinterpret_cast<{pointee_type}*>(*reinterpret_cast<f2c_integer*>(&{_safe_ident(ptr_name)}));")
+                self._emit(f"{_safe_ident(pointee_name)} = reinterpret_cast<{pointee_type}*>(*reinterpret_cast<f2c_ptr_int*>(&{_safe_ident(ptr_name)}));")
 
             # Record pointee dimensions for expression flattening
             if dims:

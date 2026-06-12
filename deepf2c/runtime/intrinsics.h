@@ -475,11 +475,10 @@ inline f2c_dcomplex pow(f2c_dcomplex x, f2c_double y) {
 }
 
 // ── LOC(x) — address of variable (Cray pointer / LOC() intrinsic) ──
-// Returns int64_t (not f2c_integer) because addresses are always 64-bit
-// on x86_64 platforms regardless of -fdefault-integer-8 flags.
+// Returns f2c_ptr_int (intptr_t) — guaranteed pointer-sized on all platforms.
 template<typename T>
-inline int64_t loc(T& x) {
-    return static_cast<int64_t>(reinterpret_cast<uintptr_t>(&x));
+inline f2c_ptr_int loc(T& x) {
+    return reinterpret_cast<f2c_ptr_int>(&x);
 }
 
 // Pointer overload: return the pointer value itself (the address it holds),
@@ -487,15 +486,15 @@ inline int64_t loc(T& x) {
 // where array parameters (decayed to pointers in C++) should return the data
 // address rather than the pointer variable's address.
 template<typename T>
-inline int64_t loc(T* x) {
-    return static_cast<int64_t>(reinterpret_cast<uintptr_t>(x));
+inline f2c_ptr_int loc(T* x) {
+    return reinterpret_cast<f2c_ptr_int>(x);
 }
 
 // ── MALLOC / FREE — Cray pointer allocation ────────────────────
-// Size and pointer arguments are int64_t for 64-bit address compatibility.
-inline int64_t fortran_malloc(int64_t size) {
-    return static_cast<int64_t>(reinterpret_cast<uintptr_t>(
-        std::malloc(static_cast<size_t>(size))));
+// Size and pointer arguments are f2c_ptr_int for address compatibility.
+inline f2c_ptr_int fortran_malloc(f2c_ptr_int size) {
+    return reinterpret_cast<f2c_ptr_int>(
+        std::malloc(static_cast<size_t>(size)));
 }
 
 inline void fortran_free(int64_t ptr) {

@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 1 |
-| ⚠ 输出不一致 (DIFF) | 159 |
+| ⚠ 输出不一致 (DIFF) | 158 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 395 |
+| ✅ 已完成 (PASS) | 396 |
 | **总计** | **653** |
 
 ### ❌ 编译失败
@@ -164,7 +164,7 @@
 [x] array_example (输出不一致)
 [x] array_in_common_startwith_0 (已完成)
 [x] array_operations (已完成)
-[ ] array_origin (输出不一致)
+[x] array_origin (输出不一致)
 [x] assign_goto
 [ ] assign_stmt_1 (输出不一致)
 [ ] assign_stmt_2 (输出不一致)

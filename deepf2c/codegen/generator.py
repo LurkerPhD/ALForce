@@ -8588,6 +8588,46 @@ class CppGenerator:
                       ".GT.": ">", ".GE.": ">=", ".AND.": "&&", ".OR.": "||",
                       ".EQV.": "==", ".NEQV.": "!=", ".NOT.": "!", "/=": "!="}
             c_op = op_map.get(op.upper(), op)
+            # When comparing, convert HOLLERITH literals to the appropriate
+            # representation based on the other operand's type:
+            #   - Other side is string/CHARACTER → emit HOLLERITH as C string
+            #   - Other side is integer → emit HOLLERITH as integer literal
+            #   - Other side is real or unknown → keep hollerith_to_real
+            _cmp_ops = {".EQ.", ".NE.", ".LT.", ".LE.", ".GT.", ".GE.",
+                        ".EQV.", ".NEQV.", "/=", "==", "<", "<=", ">", ">=", "!="}
+            if op.upper() in _cmp_ops or op in ("==", "<", "<=", ">", ">=", "!="):
+                # Helper: resolve variable name from an AST node
+                def _get_node_name(n):
+                    nt = n.get("__type__", "") if isinstance(n, dict) else ""
+                    if nt == "Identifier":
+                        return n.get("name", "").lower()
+                    if nt == "ArrayRef":
+                        return n.get("name", "").lower()
+                    if nt == "FunctionCall":
+                        return n.get("name", "").lower()
+                    if nt == "MemberAccess":
+                        return n.get("member", "").lower()
+                    return ""
+                # Check left side: if right is HOLLERITH, determine type from left
+                if isinstance(right_node, dict) and right_node.get("__type__") == "Literal" and right_node.get("lit_type") == "HOLLERITH":
+                    other_name = _get_node_name(left_node)
+                    other_type = self._local_var_types.get(other_name, "") if other_name else ""
+                    if other_type and ("string" in other_type.lower() or "fstring" in other_type.lower() or other_type == "char"):
+                        chars = CppGenerator._hollerith_to_chars(str(right_node.get("value", "0")))
+                        right = '"' + chars + '"'
+                    elif other_type and "integer" in other_type.lower():
+                        right = CppGenerator._hollerith_to_int_str(str(right_node.get("value", "0")))
+                    # else: keep hollerith_to_real (default from _expr_str)
+                # Check right side: if left is HOLLERITH, determine type from right
+                if isinstance(left_node, dict) and left_node.get("__type__") == "Literal" and left_node.get("lit_type") == "HOLLERITH":
+                    other_name = _get_node_name(right_node)
+                    other_type = self._local_var_types.get(other_name, "") if other_name else ""
+                    if other_type and ("string" in other_type.lower() or "fstring" in other_type.lower() or other_type == "char"):
+                        chars = CppGenerator._hollerith_to_chars(str(left_node.get("value", "0")))
+                        left = '"' + chars + '"'
+                    elif other_type and "integer" in other_type.lower():
+                        left = CppGenerator._hollerith_to_int_str(str(left_node.get("value", "0")))
+                    # else: keep hollerith_to_real (default from _expr_str)
             # Check for operator overloading: operator(+), operator(*), etc.
             # Only apply when at least one operand is a variable of derived (struct)
             # type — identified by looking up _local_var_types.
@@ -8692,7 +8732,7 @@ class CppGenerator:
                 return f"({left} {c_op} {right})"
             # Wrap in f2c_logical so WRITE prints T/F instead of 0/1.
             _log_ops = {".EQ.", ".NE.", ".LT.", ".LE.", ".GT.", ".GE.",
-                         ".EQV.", ".NEQV.", "/="}
+                         ".EQV.", ".NEQV.", "/=", "==", "<", "<=", ">", ">="}
             if op.upper() in _log_ops:
                 return f"f2c_logical({left} {c_op} {right})"
             return f"({left} {c_op} {right})"

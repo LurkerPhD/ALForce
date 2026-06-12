@@ -87,6 +87,10 @@ struct f2c_logical {
     f2c_logical operator!() const { return f2c_logical(val ? 0 : -1); }
     friend f2c_logical operator&&(f2c_logical a, f2c_logical b) { return f2c_logical(a.val && b.val ? -1 : 0); }
     friend f2c_logical operator||(f2c_logical a, f2c_logical b) { return f2c_logical(a.val || b.val ? -1 : 0); }
+    friend f2c_logical operator&&(bool a, f2c_logical b) { return f2c_logical(a && b.val ? -1 : 0); }
+    friend f2c_logical operator||(bool a, f2c_logical b) { return f2c_logical(a || b.val ? -1 : 0); }
+    friend f2c_logical operator&&(f2c_logical a, bool b) { return f2c_logical(a.val && b ? -1 : 0); }
+    friend f2c_logical operator||(f2c_logical a, bool b) { return f2c_logical(a.val || b ? -1 : 0); }
     friend f2c_logical operator==(f2c_logical a, f2c_logical b) { return f2c_logical(a.val == b.val ? -1 : 0); }
     friend f2c_logical operator!=(f2c_logical a, f2c_logical b) { return f2c_logical(a.val != b.val ? -1 : 0); }
 };

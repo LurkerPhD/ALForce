@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 83 |
+| ❌ C++编译失败 (build) | 82 |
 | ❌ convert失败 | 40 |
 | ⚠ 输出不一致 (DIFF) | 142 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 331 |
+| ✅ 已完成 (PASS) | 332 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -21,7 +21,6 @@
 > C++ 编译失败或有链接错误
 [x] array_intrinsics
 [x] array_slice
-[ ] char_EQ_long
 [ ] character_integer
 [ ] comm_EQ_name
 [ ] common_5
@@ -398,6 +397,7 @@
 [x] ccos
 [x] ceiling
 [x] cexp
+[x] char_EQ_long
 [x] cycle_exit
 [x] data_16
 [x] character_1_array_passing

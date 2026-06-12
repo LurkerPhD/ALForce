@@ -476,6 +476,22 @@ inline f2c_integer pow(int x, f2c_integer m) {
 }
 #endif
 
+// ── Fortran-style exponentiation: x**y with real base ──
+// For real (non-complex) operands, use std::pow for real exponents
+// and pow_int for integer exponents.
+
+inline f2c_real pow(f2c_real x, f2c_real y) {
+    return static_cast<f2c_real>(std::pow(x, y));
+}
+
+inline f2c_real pow(f2c_real x, f2c_integer m) {
+    return pow_int(x, m);
+}
+
+inline f2c_real pow(int x, f2c_real y) {
+    return static_cast<f2c_real>(std::pow(static_cast<f2c_real>(x), y));
+}
+
 // ── Fortran-style exponentiation: x**y with real/complex exponent ──
 // For non-integer exponents, use std::pow or polar-form computation.
 

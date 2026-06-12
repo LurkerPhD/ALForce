@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 19 |
+| ❌ C++编译失败 (build) | 18 |
 | ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 397 |
+| ✅ 已完成 (PASS) | 398 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -24,7 +24,6 @@
 [x] equivalence_07
 [x] long_lines
 [x] module_access
-[ ] power_2
 [ ] print
 [ ] pure_function
 [ ] read_char_to_integer
@@ -614,6 +613,7 @@
 [x] passing_strings
 [x] pointee_character
 [x] pointee_undeclared
+[x] power_2
 [x] read_err
 [x] read_fmt_past_end_of_line
 [x] read_i

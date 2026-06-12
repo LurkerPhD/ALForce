@@ -1359,6 +1359,14 @@ class FortranParser:
                 # Capture ALLOCATABLE attribute
                 if attr_upper == "ALLOCATABLE":
                     captured_attrs.append(attr_upper)
+                elif attr_upper == "OPTIONAL":
+                    captured_attrs.append(attr_upper)
+                elif attr_upper == "POINTER":
+                    captured_attrs.append(attr_upper)
+                elif attr_upper == "TARGET":
+                    captured_attrs.append(attr_upper)
+                elif attr_upper in ("INTENT",):
+                    captured_attrs.append(attr_upper)
                 # Capture DIMENSION attribute: dimension(d1, d2, ...)
                 if self.match(TokenKind.DELIMITER, "("):
                     self.advance()

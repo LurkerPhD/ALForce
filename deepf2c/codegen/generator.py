@@ -63,6 +63,8 @@ class CppGenerator:
         self._pending_merge_decls: dict = {}  # name→ctype for merged decl+assignment
         self._known_subroutines: set = set()  # track defined subroutine/function names
         self._elemental_funcs: set = set()  # track ELEMENTAL function names
+        self._optional_params: Set[str] = set()  # param names OPTIONAL in current scope
+        self._optional_param_ptrs: dict = {}  # param_name -> pointer_name for optional params
         self._func_ret_types: dict = {}  # function name -> C++ return type
         self._declared_dims: dict[str, list] = {}  # name -> dimensions for declared variables
         self._format_labels: dict[int, str] = {}
@@ -602,6 +604,8 @@ class CppGenerator:
                             mapped = _kind_map.get(vt, {}).get(kind)
                             if mapped:
                                 vt = mapped
+                            # Check for OPTIONAL attribute
+                            is_optional_decl = "OPTIONAL" in stmt.get("attributes", [])
                             if vt and vt not in ("", "IMPLICIT"):
                                 for vi in stmt.get("variables", []):
                                     if isinstance(vi, dict):
@@ -611,6 +615,8 @@ class CppGenerator:
                                             if p.get("name", "").lower() == vn and p.get("type") != "alt_return":
                                                 cpp_type = self._c_type(vt)
                                                 self._subroutine_decl_types.setdefault(uname.lower(), {})[pi] = cpp_type
+                                                if is_optional_decl:
+                                                    p["is_optional"] = True
                                                 break
                     # Register entry points
                     for entry in unit.get("entries", []):
@@ -708,6 +714,7 @@ class CppGenerator:
                                     mapped = _kind_map.get(vt, {}).get(kind)
                                     if mapped:
                                         vt = mapped
+                                    is_optional_decl = "OPTIONAL" in stmt.get("attributes", [])
                                     if vt and vt not in ("", "IMPLICIT"):
                                         for vi in stmt.get("variables", []):
                                             if isinstance(vi, dict):
@@ -716,6 +723,8 @@ class CppGenerator:
                                                     if p.get("name", "").lower() == vn and p.get("type") != "alt_return":
                                                         cpp_type = self._c_type(vt)
                                                         self._subroutine_decl_types.setdefault(sname.lower(), {})[pi] = cpp_type
+                                                        if is_optional_decl:
+                                                            p["is_optional"] = True
                                                         break
                             alt_returns = sub.get("alternate_returns", 0)
                             actual_param_count = len(params)
@@ -2196,6 +2205,8 @@ class CppGenerator:
         saved_do_vars = self._do_vars.copy()
         saved_pointee_map = self._pointee_map.copy()
         saved_pointee_dims = self._pointee_dims.copy()
+        saved_optional_params = self._optional_params.copy()
+        saved_optional_param_ptrs = self._optional_param_ptrs.copy()
         saved_format_labels = getattr(self, '_format_labels', {})
 
         name = sub.get("name", "unknown")
@@ -2212,6 +2223,8 @@ class CppGenerator:
         self._pointee_map = {}
         self._pointee_dims = {}
         self._format_labels = {}
+        self._optional_params = set()
+        self._optional_param_ptrs = {}
         self._scan_pointer_decls(sub.get("body", []))
 
         params = sub.get("params", [])
@@ -2297,9 +2310,14 @@ class CppGenerator:
                     ptype = self._get_implicit_type(sub, pname)
                 self._local_var_types[pname_low] = ptype
                 param_strs.append(f"void* _p_{pname}")
+                is_optional = p.get("is_optional", False)
                 is_array_param = (pname_low in param_dims or
                     (pname_low in param_array_usage and not is_char)) and not is_char
-                if is_array_param:
+                if is_optional:
+                    cast_lines.append(f"{ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
+                    self._optional_params.add(pname_low)
+                    self._optional_param_ptrs[pname_low] = pname_low
+                elif is_array_param:
                     cast_lines.append(f"{ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
                 else:
                     cast_lines.append(f"{ptype}& {pname_low} = *static_cast<{ptype}*>(_p_{pname});")
@@ -2567,6 +2585,8 @@ class CppGenerator:
         self._do_vars = saved_do_vars
         self._pointee_map = saved_pointee_map
         self._pointee_dims = saved_pointee_dims
+        self._optional_params = saved_optional_params
+        self._optional_param_ptrs = saved_optional_param_ptrs
         self._format_labels = saved_format_labels
 
     def _emit_subroutine(self, sub: dict, parent_host_vars: list = None, contained_subs: list = None):
@@ -2587,6 +2607,8 @@ class CppGenerator:
         self._pointee_map = {}
         self._pointee_dims = {}
         self._used_labels = set()
+        self._optional_params = set()
+        self._optional_param_ptrs = {}
         self._scan_pointer_decls(sub.get("body", []))
         self._all_func_labels = self._collect_assign_target_labels(sub.get("body", []))
         params = sub.get("params", [])
@@ -2748,10 +2770,18 @@ class CppGenerator:
                         "n_args": n_args,
                     }
                 else:
+                    # Check if this parameter is optional
+                    is_optional = p.get("is_optional", False)
                     # Check if this parameter is a non-CHARACTER array
                     is_array_param = (pname_low in param_dims or 
                         (pname_low in param_array_usage and not is_char)) and not is_char
-                    if is_array_param:
+                    if is_optional:
+                        # Optional parameter: cast to pointer, not reference.
+                        # Dereference via *name only after present() is confirmed.
+                        cast_lines.append(f"{ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
+                        self._optional_params.add(pname_low)
+                        self._optional_param_ptrs[pname_low] = pname_low
+                    elif is_array_param:
                         # Array parameter: cast to pointer, not reference
                         cast_lines.append(f"{ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
                     else:
@@ -4429,11 +4459,16 @@ class CppGenerator:
                         all_arg_strs.append(arg_strs[arg_idx])
                         arg_idx += 1
                     else:
-                        # Pad missing args with pointer to zero-initialized dummy
-                        self._tmp_counter += 1
-                        tmp_name = f"_f2c_missing_{self._tmp_counter}"
-                        pre_lines.append(f"f2c_real {tmp_name} = {{0}};")
-                        all_arg_strs.append(f"&{tmp_name}")
+                        # Check if this missing arg corresponds to an optional parameter
+                        if p.get("is_optional", False):
+                            # Optional param not passed: use nullptr for ABI compat
+                            all_arg_strs.append("nullptr")
+                        else:
+                            # Pad missing args with pointer to zero-initialized dummy
+                            self._tmp_counter += 1
+                            tmp_name = f"_f2c_missing_{self._tmp_counter}"
+                            pre_lines.append(f"f2c_real {tmp_name} = {{0}};")
+                            all_arg_strs.append(f"&{tmp_name}")
             # Append any remaining args (shouldn't happen, but safety)
             all_arg_strs.extend(arg_strs[arg_idx:])
             while alt_idx < len(alt_returns):
@@ -6041,6 +6076,9 @@ class CppGenerator:
             # Scalar pointees: dereference the pointer when used in expressions
             if name in self._pointee_map and name not in self._pointee_dims:
                 return f"*{_safe_ident(name)}"
+            # Optional parameters: dereference the pointer (checked via present_() before use)
+            if name in self._optional_param_ptrs:
+                return f"*{_safe_ident(name)}"
             return _safe_ident(name)
         elif ntype == "Literal":
             val = node.get("value", 0)
@@ -6202,6 +6240,14 @@ class CppGenerator:
                     aname = arg0.get("name", "").lower()
                     return f"f2c::len_trim({aname})"
                 return f"f2c::len_trim({self._expr_str(arg0)})"
+            if name.upper() == "PRESENT" and node.get("args"):
+                arg0 = node["args"][0]
+                if isinstance(arg0, dict) and arg0.get("__type__") == "Identifier":
+                    aname = arg0.get("name", "").lower()
+                    # Check the void* pointer (_p_<param>) directly, not the typed pointer
+                    return f"present_(_p_{aname})"
+                # Fallback for non-identifier args (unusual but handled)
+                return f"present_(&({self._expr_str(arg0)}))"
             c_func = FORTRAN_INTRINSIC_TO_C.get(name.upper(), name)
             args = node.get("args", [])
             # Special case: CONJG with dcomplex argument → use dconjg

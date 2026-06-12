@@ -6,6 +6,7 @@
 
 // ── Standard headers ──
 #include <cstdint>
+#include <cstddef>   // for nullptr_t
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
@@ -151,6 +152,10 @@ inline f2c_dcomplex operator*(f2c_dcomplex a, int s) { return {a.r * static_cast
 inline f2c_dcomplex operator/(f2c_dcomplex a, int s) { return {a.r / static_cast<f2c_double>(s), a.i / static_cast<f2c_double>(s)}; }
 
 // ── Intrinsic function wrappers ──
+
+// ── PRESENT intrinsic (optional argument check) ──
+// In gfortran ABI, absent optional args are passed as null pointers.
+inline bool present_(const void* p) { return p != nullptr; }
 
 // ── Implied-DO construct ──
 #include "f2c_implied_do.h"

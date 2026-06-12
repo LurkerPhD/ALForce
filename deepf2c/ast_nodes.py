@@ -667,6 +667,7 @@ FORTRAN_INTRINSIC_TO_C = {
     "LLT":    "f2c::llt",
     "SIZEOF": "sizeof",
     "HUGE":   "f2c::huge",
+    "PRESENT": "present_",
 }
 
 # ── Symbol Table ───────────────────────────────────────────────────

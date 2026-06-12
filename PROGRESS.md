@@ -9,18 +9,17 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 99 |
+| ❌ C++编译失败 (build) | 98 |
 | ❌ convert失败 | 41 |
 | ⚠ 输出不一致 (DIFF) | 142 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 314 |
+| ✅ 已完成 (PASS) | 315 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
 
 > C++ 编译失败或有链接错误
 
-[ ] 2int
 [ ] RealFem
 [ ] add_strings
 [ ] adjustr
@@ -373,6 +372,7 @@
 
 > 编译 + 运行 + 输出对比全部通过
 
+[x] 2int
 [x] add_dp_integer
 [x] add_real_integer
 [x] add_reals

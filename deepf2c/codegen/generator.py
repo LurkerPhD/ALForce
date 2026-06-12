@@ -5119,6 +5119,20 @@ class CppGenerator:
                           if isinstance(idx, list) and len(idx) == 2]
             if tgt_ranges:
                 tgt_name = target.get("name", "").lower()
+                # ArrayConstructor value with range target: emit bulk copy directly
+                if isinstance(value, dict) and value.get("__type__") == "ArrayConstructor":
+                    vals = value.get("values", [])
+                    items = ", ".join(self._expr_str(v) for v in vals)
+                    total = len(vals)
+                    safe_name = _safe_ident(tgt_name)
+                    # Compute starting offset from first range's lower bound
+                    lo = self._expr_str(tgt_indices[tgt_ranges[0][0]][0])
+                    lb = self._dim_lower_bound(tgt_ranges[0][0], tgt_name)
+                    start_idx = f"({lo} - {lb})"
+                    elem_type = self._local_var_types.get(tgt_name, self._get_implicit_type({"body": []}, tgt_name))
+                    self._emit(f"{{ {elem_type} const _f2c_tmp[] = {{{items}}}; std::copy(&_f2c_tmp[0], &_f2c_tmp[0] + {total}, &{safe_name}[{start_idx}]); }}")
+                    return
+
                 # Build loop variables: one per range dimension
                 loop_vars = []  # list of (var_name, lo_str, hi_str)
                 for dim_idx, (lo, hi) in tgt_ranges:

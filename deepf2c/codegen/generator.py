@@ -2036,11 +2036,11 @@ class CppGenerator:
                         array_indices = indices
                         break
                 if array_var is not None:
-                    # COMMON-based EQUIVALENCE: non-indexed vars alias the common element
+                    # COMMON-based EQUIVALENCE: all non-common vars alias the common element
                     for var in group:
                         vname = var.get("name", "").lower()
                         indices = var.get("indices", [])
-                        if not indices and vname != array_var and vname not in common_names:
+                        if vname != array_var and vname not in common_names:
                             equiv_map[vname] = (array_var, array_indices)
                 else:
                     # Local-to-local EQUIVALENCE: pick first variable with indices as base
@@ -2112,6 +2112,17 @@ class CppGenerator:
                     # Full-array alias of a COMMON array: reference the same common_arr type
                     elem_count = self._compute_total_size(alias_dims)
                     self._emit(f"f2c::common_arr<{c_type}, {elem_count}>& {safe_name} = {safe_base};")
+                    if vname not in self._declared_dims:
+                        self._declared_dims[vname] = alias_dims
+                elif alias_dims:
+                    # Array alias into COMMON at an offset: use pointer into the COMMON array
+                    sub_strs = []
+                    for i, idx in enumerate(indices):
+                        lb = self._dim_lower_bound(i, base_name) if i < len(base_dims) else 1
+                        sub_strs.append(f"({idx} - {lb})")
+                    subscript = "][".join(sub_strs)
+                    self._local_var_types[vname] = f"{c_type}*"
+                    self._emit(f"{c_type}* {safe_name} = &{safe_base}[{subscript}];")
                     if vname not in self._declared_dims:
                         self._declared_dims[vname] = alias_dims
                 else:
@@ -2784,8 +2795,37 @@ class CppGenerator:
                         dd = vi.get("dimension", [])
                         if vn and dd:
                             body_dims[vn] = dd
-        for aname, (bname, _) in list(equiv_map.items()):
+        for aname, (bname, bindices) in list(equiv_map.items()):
             if bname in common_names:
+                # COMMON-based: extend the COMMON block if alias extends storage
+                alias_dims = body_dims.get(aname)
+                if not alias_dims:
+                    continue
+                alias_size = self._compute_total_size(alias_dims)
+                if alias_size <= 1:
+                    continue
+                # Find which COMMON block bname belongs to
+                cname = None
+                for stmt in body:
+                    if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration" and stmt.get("var_type") == "COMMON":
+                        for vi in stmt.get("variables", []):
+                            if isinstance(vi, dict) and vi.get("name", "").lower() == bname:
+                                cname = stmt.get("common_name", "")
+                                break
+                        if cname:
+                            break
+                if cname and cname in self._common_block_info:
+                    # Compute footprint: alias starts at bindices[0] (1-based Fortran index)
+                    first_idx = int(bindices[0]) if bindices else 1
+                    elem_end = (first_idx - 1) + alias_size  # 0-based end in elements
+                    ctype = self._get_implicit_type({"body": []}, bname)
+                    elem_sz = self._fortran_type_size(
+                        "INTEGER" if ctype in ("f2c_integer", "int") or (bname and bname[0] in "ijklmn") else "REAL",
+                        0, 0)
+                    needed_bytes = elem_end * elem_sz
+                    curr_size = self._common_block_info[cname]['total_size']
+                    if needed_bytes > curr_size:
+                        self._common_block_info[cname]['total_size'] = needed_bytes
                 continue
             alias_dims = body_dims.get(aname)
             if not alias_dims:

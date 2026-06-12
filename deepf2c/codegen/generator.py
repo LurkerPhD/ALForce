@@ -4900,7 +4900,13 @@ class CppGenerator:
             file_val = stmt.get("file", "")
             err_label_v = stmt.get("err_label", 0)
             if file_val:
-                chain = f'f2c::inquire_file("{file_val}")'
+                if isinstance(file_val, dict):
+                    # Variable reference — no quotes
+                    fname = _safe_ident(file_val.get("name", "?").lower())
+                    chain = f'f2c::inquire_file({fname})'
+                else:
+                    # String literal — wrap in quotes
+                    chain = f'f2c::inquire_file("{file_val}")'
             elif unit_raw is not None:
                 chain = f'f2c::inquire({io_value(unit_raw)})'
             else:
@@ -4920,6 +4926,7 @@ class CppGenerator:
                 ("name_var", "name"), ("sequential_var", "sequential"),
                 ("direct_var", "direct"), ("access_var", "access"),
                 ("blank_var", "blank"), ("formatted_var", "formatted"),
+                ("form_var", "form"),
             ]:
                 vn = stmt.get(spec_attr)
                 if vn and isinstance(vn, dict):

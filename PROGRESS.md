@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 70 |
+| ❌ C++编译失败 (build) | 69 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 268 |
+| ✅ 已完成 (PASS) | 269 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -54,7 +54,7 @@
 [x] f90_pointer_nullify (C++编译失败)
 [x] func_in_if_cond (已完成)
 [x] function_calls_with_its_name_as_arg (C++编译失败)
-[ ] getfilein (C++编译失败)
+[x] getfilein (已完成)
 [ ] goto_assigned_2 (C++编译失败)
 [ ] goto_forms (C++编译失败)
 [ ] goto_spaghetti (C++编译失败)

@@ -310,6 +310,7 @@ class IoStatement(ASTNode):
     recl_var: Any = None  # variable for INQUIRE(..., RECL=var)
     nextrec_var: Any = None  # variable for INQUIRE(..., NEXTREC=var)
     formatted_var: Any = None  # variable for INQUIRE(..., FORMATTED=var)
+    form_var: Any = None  # variable for INQUIRE(..., FORM=var)
 
     def __post_init__(self):
         self.node_type = NodeType.WRITE  # default, overridden by io_type

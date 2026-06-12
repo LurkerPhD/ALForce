@@ -840,12 +840,26 @@ inline inquire_unit_builder inquire(int unit) {
 
 struct inquire_file_builder {
     const char* filename;
-    f2c_logical* exist_   = nullptr;
-    f2c_logical* opened_  = nullptr;
-    f2c_logical* named_   = nullptr;
-    int*  number_  = nullptr;
-    char* name_buf = nullptr;
-    int name_len = 0;
+    f2c_logical* exist_     = nullptr;
+    f2c_logical* opened_    = nullptr;
+    f2c_logical* named_     = nullptr;
+    int*  number_    = nullptr;
+    int*  recl_      = nullptr;
+    int*  nextrec_   = nullptr;
+    char* name_buf   = nullptr;
+    int   name_len   = 0;
+    char* form_buf   = nullptr;
+    int   form_len   = 0;
+    char* access_buf = nullptr;
+    int   access_len = 0;
+    char* direct_buf = nullptr;
+    int   direct_len = 0;
+    char* sequential_buf = nullptr;
+    int   sequential_len = 0;
+    char* blank_buf  = nullptr;
+    int   blank_len  = 0;
+    char* formatted_buf = nullptr;
+    int   formatted_len = 0;
 
     inquire_file_builder(const char* f) : filename(f) {}
     inquire_file_builder(const inquire_file_builder&) = delete;
@@ -861,7 +875,31 @@ struct inquire_file_builder {
 #ifdef F2C_INTEGER_IS_I8
     inquire_file_builder& number(f2c_integer& v) { number_ = reinterpret_cast<int*>(&v); return *this; }
 #endif
-    inquire_file_builder& name(char* buf, int len) { name_buf = buf; name_len = len; return *this; }
+    inquire_file_builder& recl(int& v)     { recl_ = &v; return *this; }
+#ifdef F2C_INTEGER_IS_I8
+    inquire_file_builder& recl(f2c_integer& v) { recl_ = reinterpret_cast<int*>(&v); return *this; }
+#endif
+    inquire_file_builder& nextrec(int& v)  { nextrec_ = &v; return *this; }
+#ifdef F2C_INTEGER_IS_I8
+    inquire_file_builder& nextrec(f2c_integer& v) { nextrec_ = reinterpret_cast<int*>(&v); return *this; }
+#endif
+    inquire_file_builder& name(char* buf, int len)   { name_buf = buf; name_len = len; return *this; }
+    inquire_file_builder& form(char* buf, int len)   { form_buf = buf; form_len = len; return *this; }
+    inquire_file_builder& access(char* buf, int len) { access_buf = buf; access_len = len; return *this; }
+    inquire_file_builder& direct(char* buf, int len) { direct_buf = buf; direct_len = len; return *this; }
+    inquire_file_builder& sequential(char* buf, int len) { sequential_buf = buf; sequential_len = len; return *this; }
+    inquire_file_builder& blank(char* buf, int len)  { blank_buf = buf; blank_len = len; return *this; }
+    inquire_file_builder& formatted(char* buf, int len) { formatted_buf = buf; formatted_len = len; return *this; }
+
+    // Copy a string value into a fixed-length buffer (space-padded)
+    static void _inq_copy(char* buf, int buflen, const std::string& val) {
+        if (buf && buflen > 0) {
+            size_t copy = std::min((size_t)buflen, val.size());
+            std::memcpy(buf, val.c_str(), copy);
+            if ((int)copy < buflen)
+                std::memset(buf + copy, ' ', buflen - copy);
+        }
+    }
 
     // Normalize a file path by resolving ".." and "." segments
     static std::string _norm_path(const std::string& p) {
@@ -902,6 +940,33 @@ struct inquire_file_builder {
             std::memcpy(name_buf, nm.c_str(), copy);
             if ((int)copy < name_len)
                 std::memset(name_buf + copy, ' ', name_len - copy);
+        }
+        if (unit_num > 0) {
+            auto& info = units().get_info(unit_num);
+            if (recl_)   *recl_   = info.recl;
+            if (nextrec_)*nextrec_ = 0;
+            // Derive access/sequential/direct from info.access
+            std::string acc = info.access;
+            for (auto& c : acc) c = toupper((unsigned char)c);
+            _inq_copy(access_buf, access_len, (acc == "DIRECT") ? "DIRECT" : "SEQUENTIAL");
+            _inq_copy(sequential_buf, sequential_len, (acc == "DIRECT") ? "NO" : "YES");
+            _inq_copy(direct_buf, direct_len, (acc == "DIRECT") ? "YES" : "NO");
+            // Derive form/formatted from info.form
+            std::string f = info.form;
+            for (auto& c : f) c = toupper((unsigned char)c);
+            bool is_unformatted = (f == "UNFORMATTED");
+            _inq_copy(form_buf, form_len, is_unformatted ? "UNFORMATTED" : "FORMATTED");
+            _inq_copy(formatted_buf, formatted_len, is_unformatted ? "NO" : "YES");
+            _inq_copy(blank_buf, blank_len, info.blank.empty() ? "NULL" : info.blank);
+        } else {
+            if (recl_)   *recl_   = 0;
+            if (nextrec_)*nextrec_ = 0;
+            _inq_copy(form_buf, form_len, "UNDEFINED");
+            _inq_copy(access_buf, access_len, "UNDEFINED");
+            _inq_copy(direct_buf, direct_len, "NO");
+            _inq_copy(sequential_buf, sequential_len, "NO");
+            _inq_copy(blank_buf, blank_len, "UNDEFINED");
+            _inq_copy(formatted_buf, formatted_len, "UNDEFINED");
         }
     }
 };

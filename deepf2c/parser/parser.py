@@ -2439,13 +2439,16 @@ class FortranParser:
 
     def _parse_inquire_specifier_value(self, io: IoStatement, spec: str):
         """Parse the value of an INQUIRE specifier (may be variable references)."""
-        if self.peek().kind == TokenKind.STRING_LIT:
+        # Remember the token kind before consuming it
+        token_kind = self.peek().kind
+
+        if token_kind == TokenKind.STRING_LIT:
             val = self.advance().value.strip("'\"")
-        elif self.peek().kind == TokenKind.INTEGER_LIT:
+        elif token_kind == TokenKind.INTEGER_LIT:
             val = int(self.advance().value)
-        elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+        elif token_kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
             val = self.advance().value.lower()
-        elif self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
+        elif token_kind == TokenKind.OPERATOR and self.peek().value == "*":
             val = "*"
             self.advance()
         else:
@@ -2454,7 +2457,7 @@ class FortranParser:
         spec_map = {
             "UNIT": "unit", "FMT": "fmt", "END": "end_label",
             "ERR": "err_label", "IOSTAT": "iostat_var", "FILE": "file",
-            "REC": "rec",
+            "REC": "rec", "FORM": "form_var",
             # INQUIRE variable-returning specifiers
             "NAME": "name_var", "EXIST": "exist_var", "OPENED": "opened_var",
             "NAMED": "named_var", "SEQUENTIAL": "sequential_var",
@@ -2464,11 +2467,19 @@ class FortranParser:
             "FORMATTED": "formatted_var",
         }
         attr = spec_map.get(spec, spec.lower())
+        # FILE can be a literal string or a variable — distinguish by token kind
+        if attr == "file":
+            if token_kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                # Variable reference: store as Identifier dict (no quotes in codegen)
+                setattr(io, attr, {"__type__": "Identifier", "name": val})
+            else:
+                # String literal or other: keep as plain string (quoted in codegen)
+                setattr(io, attr, val)
         # INQUIRE variable specifiers: store as Identifier dict
-        if attr in ("name_var", "exist_var", "opened_var", "named_var",
+        elif attr in ("name_var", "exist_var", "opened_var", "named_var",
                      "sequential_var", "direct_var", "number_var",
                      "access_var", "blank_var", "recl_var", "nextrec_var",
-                     "formatted_var"):
+                     "formatted_var", "form_var"):
             if isinstance(val, str) and not val.startswith("'"):
                 setattr(io, attr, {"__type__": "Identifier", "name": val})
             else:

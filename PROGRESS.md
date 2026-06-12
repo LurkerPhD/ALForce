@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 2 |
+| ❌ convert失败 | 1 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 390 |
+| ✅ 已完成 (PASS) | 391 |
 | **总计** | **654** |
 
 ### ❌ 编译失败
@@ -153,7 +153,7 @@
 [x] string_array (convert失败)
 [x] vector_difference (convert失败)
 [x] volatile (convert失败)
-[ ] where_construct (convert失败)
+[x] where_construct (convert失败)
 
 ### ⚠ 输出不一致 (DIFF)
 
@@ -675,6 +675,7 @@
 [x] type
 [x] unused_arg_implicit_none
 [x] unused_args
+[x] where_construct
 [x] write_advance
 [x] write_err
 [x] write_format_with_colon

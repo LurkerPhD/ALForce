@@ -78,6 +78,8 @@ class CppGenerator:
         self._subroutine_decl_types: dict[str, dict[int, str]] = {}  # sub_name → {param_idx: cpp_type_str}
         self._local_var_types: dict[str, str] = {}  # var_name → cpp_type_str for the current scope
         self._stmt_funcs: dict[str, tuple] = {}  # name → (param_names_list, expr_node)
+        self._where_depth = 0  # nesting depth of WHERE constructs (for nested WHERE handling)
+        self._where_idx_var = "_f2c_wi"  # current WHERE loop index variable name
         self._do_vars: set = set()  # do-loop variables (declared inline in for-init)
         self._do_loop_labels: set = set()  # labels of enclosing DO loops (for goto→continue conversion)
         self._used_labels: set = set()  # labels already emitted in current function scope
@@ -4725,6 +4727,151 @@ class CppGenerator:
             self._emit_nullify(stmt)
         elif stmt_type == "SelectCase":
             self._emit_select_case(stmt)
+        elif stmt_type == "WhereConstruct":
+            self._emit_where(stmt)
+
+    def _emit_where(self, stmt: dict):
+        """Emit WHERE statement/construct as a for loop with element-wise operations.
+        Handles nesting: nested WHERE constructs reuse the outer loop's index."""
+        mask_expr = stmt.get("mask_expr", {})
+        body = stmt.get("body", [])
+        elsewhere_body = stmt.get("elsewhere_body", [])  # list of [cond_or_None, [stmts]]
+
+        is_nested = self._where_depth > 0
+
+        if not is_nested:
+            # Top-level WHERE: emit a for loop
+            size_str = self._where_find_size(mask_expr)
+            if not size_str:
+                self._emit(f"// WHERE construct skipped — unable to determine array size")
+                return
+            self._emit(f"{{")
+            self._emit(f"f2c_integer const _f2c_where_n = {size_str};")
+            self._emit(f"for (f2c_integer {self._where_idx_var} = 1; {self._where_idx_var} <= _f2c_where_n; {self._where_idx_var}++) {{")
+
+        self._where_depth += 1
+
+        # Emit mask condition (element-wise)
+        mask_ew = self._where_make_elementwise(mask_expr, self._where_idx_var)
+        mask_str = self._expr_str(mask_ew)
+        self._emit(f"if ({mask_str}) {{")
+
+        for s in body:
+            s_ew = self._where_make_elementwise(s, self._where_idx_var)
+            self._emit_statement(s_ew)
+
+        # Emit ELSEWHERE branches as else-if / else chains
+        for i, (cond, eb) in enumerate(elsewhere_body):
+            if cond is not None:
+                cond_ew = self._where_make_elementwise(cond, self._where_idx_var)
+                cond_str = self._expr_str(cond_ew)
+                self._emit(f"}} else if ({cond_str}) {{")
+            else:
+                self._emit(f"}} else {{")
+            for s in eb:
+                s_ew = self._where_make_elementwise(s, self._where_idx_var)
+                self._emit_statement(s_ew)
+
+        self._emit(f"}}")  # close if-else chain
+
+        self._where_depth -= 1
+
+        if not is_nested:
+            self._emit(f"}}")  # close for loop
+            self._emit(f"}}")  # close block
+
+    def _where_find_size(self, expr) -> str:
+        """Extract the array size from an expression by finding the first array reference.
+        Returns a string representing the size (e.g., "6") or empty string if unknown."""
+        if not isinstance(expr, dict):
+            return ""
+        ntype = expr.get("__type__", "")
+        if ntype == "Identifier":
+            name = expr.get("name", "").lower()
+            dims = self._get_var_dim(name)
+            if dims and len(dims) >= 1:
+                d = dims[0]
+                if isinstance(d, list):
+                    if len(d) >= 2:
+                        # Range [lo, hi]
+                        lo = d[0]
+                        hi = d[1]
+                        if isinstance(lo, (int, str)) and lo != ":" and lo != "*":
+                            lo_val = int(lo) if isinstance(lo, str) and lo.lstrip('-').isdigit() else (lo if isinstance(lo, int) else 1)
+                        else:
+                            lo_val = 1
+                        if isinstance(hi, (int, str)):
+                            if isinstance(hi, int) or (isinstance(hi, str) and hi.lstrip('-').isdigit()):
+                                return str(int(hi) - lo_val + 1)
+                    elif len(d) >= 1:
+                        val = d[0]
+                        if isinstance(val, (int, str)):
+                            if isinstance(val, int) or (isinstance(val, str) and val.lstrip('-').isdigit()):
+                                return str(val)
+        if ntype == "ArrayRef":
+            name = expr.get("name", "").lower()
+            dims = self._get_var_dim(name)
+            if dims and len(dims) >= 1:
+                d = dims[0]
+                if isinstance(d, list):
+                    if len(d) >= 2:
+                        lo = d[0]
+                        hi_val = d[1]
+                        if isinstance(lo, (int, str)) and (isinstance(lo, int) or (isinstance(lo, str) and lo.lstrip('-').isdigit())):
+                            lo_val = int(lo)
+                        else:
+                            lo_val = 1
+                        if isinstance(hi_val, int) or (isinstance(hi_val, str) and hi_val.lstrip('-').isdigit()):
+                            return str(int(hi_val) - lo_val + 1)
+                    elif len(d) >= 1:
+                        val = d[0]
+                        if isinstance(val, int) or (isinstance(val, str) and val.lstrip('-').isdigit()):
+                            return str(val)
+                elif isinstance(d, int):
+                    return str(d)
+        # Recursively search operands
+        for key in ("operand", "lhs", "rhs", "left", "right", "target"):
+            val = expr.get(key, None)
+            if isinstance(val, dict):
+                result = self._where_find_size(val)
+                if result:
+                    return result
+        for key in ("args", "values"):
+            lst = expr.get(key, [])
+            if isinstance(lst, list):
+                for item in lst:
+                    if isinstance(item, dict):
+                        result = self._where_find_size(item)
+                        if result:
+                            return result
+        return ""
+
+    def _where_make_elementwise(self, node, idx_var: str):
+        """Recursively replace array identifiers with subscripted references
+        for element-wise operations inside a WHERE loop."""
+        if isinstance(node, dict):
+            node = dict(node)  # shallow copy
+            ntype = node.get("__type__", "")
+            if ntype == "Identifier":
+                name = node.get("name", "").lower()
+                dim = self._get_var_dim(name)
+                if dim:
+                    return {
+                        "__type__": "ArrayRef",
+                        "name": name,
+                        "indices": [{"__type__": "Identifier", "name": idx_var}]
+                    }
+            for key, val in list(node.items()):
+                if isinstance(val, dict):
+                    node[key] = self._where_make_elementwise(val, idx_var)
+                elif isinstance(val, list):
+                    node[key] = [self._where_make_elementwise(v, idx_var)
+                                 if isinstance(v, (dict, list)) else v for v in val]
+            return node
+        elif isinstance(node, list):
+            return [self._where_make_elementwise(v, idx_var)
+                    if isinstance(v, (dict, list)) else v for v in node]
+        return node
 
     def _emit_select_case(self, stmt: dict):
         """Emit SELECT CASE as if-else chain."""

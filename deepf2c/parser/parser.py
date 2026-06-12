@@ -1305,6 +1305,8 @@ class FortranParser:
             return self.parse_assign()
         elif value == "USE":
             return self.parse_use()
+        elif value == "WHERE":
+            return self.parse_where()
         elif value == "SELECT":
             return self._parse_select()
         elif value == "WRITE":
@@ -2811,6 +2813,71 @@ class FortranParser:
                     current_body.append(stmt)
 
         return select_node
+
+    def parse_where(self) -> ASTNode:
+        """Parse WHERE statement or WHERE construct.
+
+        WHERE statement:  WHERE (mask) assignment
+        WHERE construct:  WHERE (mask) ... END WHERE  [with ELSEWHERE branches]
+        """
+        self.advance()  # consume WHERE
+
+        self.expect(TokenKind.DELIMITER, "(")
+        mask_expr = self.parse_expression()
+        self.expect(TokenKind.DELIMITER, ")")
+
+        # Distinguish WHERE statement from WHERE construct:
+        # Statement: assignment follows on same line (next token is not EOL)
+        # Construct: body follows on subsequent lines (next token is EOL)
+        if self.peek().kind != TokenKind.EOL:
+            # WHERE statement: parse the single assignment on the same line
+            stmt = self.parse_statement()
+            return WhereConstruct(mask_expr=mask_expr, body=[stmt] if stmt else [])
+
+        # WHERE construct
+        self.advance()  # consume EOL
+        node = WhereConstruct(mask_expr=mask_expr)
+        in_elsewhere = False  # True when parsing an ELSEWHERE branch
+
+        while self.peek().kind != TokenKind.EOF:
+            self.skip_eol()
+            if self.peek().kind == TokenKind.EOF:
+                break
+
+            tok = self.peek()
+            if tok.kind == TokenKind.KEYWORD:
+                kw = tok.value.upper()
+                if kw == "ELSEWHERE":
+                    self.advance()  # consume ELSEWHERE
+                    # Check for optional mask: ELSEWHERE (mask)
+                    cond = None
+                    if self.peek().kind == TokenKind.DELIMITER and self.peek().value == "(":
+                        self.advance()
+                        cond = self.parse_expression()
+                        self.expect(TokenKind.DELIMITER, ")")
+                    self.skip_to_eol()
+                    node.elsewhere_body.append((cond, []))
+                    in_elsewhere = True
+                    continue
+                elif kw == "END":
+                    saved = self.pos
+                    self.advance()
+                    if (self.peek().kind == TokenKind.KEYWORD
+                            and self.peek().value.upper() == "WHERE"):
+                        self.advance()  # consume WHERE
+                        break
+                    else:
+                        self.pos = saved  # not END WHERE, restore
+
+            # Parse a regular statement
+            stmt = self.parse_statement()
+            if stmt:
+                if in_elsewhere and node.elsewhere_body:
+                    node.elsewhere_body[-1][1].append(stmt)
+                else:
+                    node.body.append(stmt)
+
+        return node
 
     def parse_do(self) -> ASTNode:
         """Parse DO loop."""

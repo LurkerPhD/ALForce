@@ -2152,12 +2152,14 @@ class CppGenerator:
         body = scope_unit.get("body", [])
         explicit_types = {}  # varname -> C++ type
         var_dims = {}  # varname -> dimension list
+        var_char_len = {}  # varname -> character length (for CHARACTER vars)
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                 vt = stmt.get("var_type", "")
                 if vt in ("COMMON", "PARAMETER", "IMPLICIT", "SAVE", "DATA"):
                     continue
                 kind = stmt.get("kind", 0)
+                decl_char_len = stmt.get("length", 0)
                 if kind:
                     _kind_map = {"INTEGER": {1: "INTEGER*1", 2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
                                  "REAL": {4: "REAL*4", 16: "REAL*16", 8: "REAL*8"},
@@ -2170,6 +2172,10 @@ class CppGenerator:
                     if isinstance(vi, dict):
                         vn = vi.get("name", "").lower()
                         if vn:
+                            # Collect character length info
+                            char_len = vi.get("char_len", 0) or decl_char_len
+                            if vt == "CHARACTER" and char_len > 0:
+                                var_char_len[vn] = char_len
                             if vt:  # Only set type when explicitly declared
                                 ctype = self._c_type(vt) if vt else ""
                                 if ctype:
@@ -2193,6 +2199,62 @@ class CppGenerator:
             c_type = explicit_types.get(vname, self._get_implicit_type(scope_unit, vname))
             base_dims = self._get_var_dim(base_name) or var_dims.get(base_name, [])
             alias_dims = self._get_var_dim(vname) or var_dims.get(vname, [])
+
+            # Special handling for character-type EQUIVALENCE with COMMON base.
+            # Character types use f2c::fstring<N> which cannot be directly aliased
+            # via C++ references when character lengths differ (e.g. fstring<3> vs
+            # fstring<6>).  Instead, emit a reinterpret_cast from the COMMON buffer.
+            if (c_type == "char" and base_name in common_names
+                    and hasattr(self, '_common_var_offsets')):
+                char_len = var_char_len.get(vname, 0)
+                if char_len > 0 and hasattr(self, '_common_var_to_block'):
+                    buf_name = self._common_var_to_block.get(base_name, "")
+                    binfo = self._common_block_info.get(buf_name, {})
+                    buf_sym = binfo.get('sym', '')
+                    if buf_sym:
+                        base_offset = self._common_var_offsets.get(base_name, 0)
+                        # Get base element size for index-based byte offset
+                        base_types = self._common_var_types_info.get(base_name, ('', 1, 0))
+                        base_char_len = base_types[1] if len(base_types) > 1 else 1
+                        base_elem_size = max(1, base_char_len)
+                        idx = int(indices[0]) if indices else 1
+                        index_offset = (idx - 1) * base_elem_size
+                        total_offset = base_offset + max(0, index_offset)
+
+                        if alias_dims:
+                            # Array alias: emit as f2c::fstring<N>(&name)[count]
+                            resolved = []
+                            for d in alias_dims:
+                                if isinstance(d, list) and len(d) >= 2:
+                                    try:
+                                        rd = int(d[1]) - int(d[0]) + 1
+                                    except (ValueError, TypeError):
+                                        rd = 1
+                                elif isinstance(d, list) and len(d) >= 1:
+                                    try:
+                                        rd = int(d[0])
+                                    except (ValueError, TypeError):
+                                        rd = 1
+                                else:
+                                    try:
+                                        rd = int(d)
+                                    except (ValueError, TypeError):
+                                        rd = 1
+                                resolved.append(rd)
+                            brackets = ''.join(f'[{d}]' for d in resolved) if resolved else ''
+                            self._emit(f"f2c::fstring<{char_len}>(&{safe_name}){brackets}"
+                                       f" = *reinterpret_cast<f2c::fstring<{char_len}>(*){brackets}>"
+                                       f"({buf_sym} + {total_offset});")
+                        else:
+                            # Scalar alias
+                            self._emit(f"f2c::fstring<{char_len}>& {safe_name}"
+                                       f" = *reinterpret_cast<f2c::fstring<{char_len}>*>("
+                                       f"{buf_sym} + {total_offset});")
+
+                        if vname not in self._declared_dims:
+                            self._declared_dims[vname] = alias_dims
+                        self._local_var_types[vname] = f"f2c::fstring<{char_len}>"
+                        continue  # Skip the rest of the EQUIVALENCE emit logic
 
             if base_name in common_names:
                 if alias_dims and len(indices) == 1 and str(indices[0]) == "1":

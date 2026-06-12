@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 14 |
+| ❌ convert失败 | 13 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 378 |
+| ✅ 已完成 (PASS) | 379 |
 | **总计** | **654** |
 
 ### ❌ 编译失败
@@ -141,7 +141,7 @@
 
 [x] function_no_arg_with_common_in_expression (convert失败)
 [x] iand (已完成)
-[ ] imag (convert失败)
+[x] imag (convert失败)
 [ ] kind_parameter (convert失败)
 [ ] loop_do1 (convert失败)
 [ ] loop_do2 (convert失败)

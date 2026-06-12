@@ -18,6 +18,9 @@
 
 namespace f2c {
 
+// ── Forward declaration of fstring_view (defined after fstring<N>) ──
+class fstring_view;
+
 // ── Fixed-length Fortran string ────────────────────────────────
 
 template<size_t N>
@@ -170,6 +173,9 @@ public:
         return *this;
     }
 
+    // Assign from fstring_view (CHARACTER*(*) parameter) — defined out-of-line below
+    fstring& operator=(const fstring_view& other);
+
     fstring& operator=(const char* s) {
         std::memset(data_, ' ', N);
         if (s) {
@@ -272,6 +278,54 @@ public:
 private:
     char data_[N];
 };
+
+// ── fstring_view: non-owning view for CHARACTER*(*) (assumed-length) ──
+//
+// Used by generated code to wrap CHARACTER*(*) parameters where the
+// length is not known at compile time.  Provides data() and capacity()
+// so it is compatible with fstring<N> I/O traits.
+
+class fstring_view {
+public:
+    fstring_view() : data_(nullptr), len_(0) {}
+    fstring_view(const char* data, size_t len) : data_(data), len_(len) {}
+
+    const char* data() const { return data_; }
+    size_t capacity() const { return len_; }
+    size_t len() const { return len_; }
+
+    // LEN_TRIM() — length without trailing spaces
+    size_t len_trim() const {
+        size_t i = len_;
+        while (i > 0 && data_[i-1] == ' ') i--;
+        return i;
+    }
+
+    // Trim: returns a trimmed copy as fstring_view to the same buffer
+    // (the trimmed length, not a new buffer)
+    fstring_view trim() const {
+        size_t end = len_trim();
+        return fstring_view(data_, end);
+    }
+
+    // ── Raw access ──
+    std::string to_string() const {
+        return std::string(data_, len_trim());
+    }
+
+private:
+    const char* data_;
+    size_t len_;
+};
+
+// ── Assignment from fstring_view to fstring<N> (Fortran: str = char_star_param) ──
+template<size_t N>
+inline fstring<N>& assign(fstring<N>& dst, const fstring_view& src) {
+    std::memset(dst.data(), ' ', N);
+    size_t copy = src.len() < N ? src.len() : N;
+    if (copy > 0) std::memcpy(dst.data(), src.data(), copy);
+    return dst;
+}
 
 // ── Convenience typedefs ──
 
@@ -507,6 +561,17 @@ inline size_t len_trim(const std::string& s) {
 template<size_t N>
 inline size_t len_trim(const fstring<N>& s) {
     return s.len_trim();
+}
+
+// ── Out-of-line fstring<N>::operator=(const fstring_view&) ─────
+// (must be defined after fstring_view is fully declared)
+
+template<size_t N>
+inline fstring<N>& fstring<N>::operator=(const fstring_view& other) {
+    std::memset(data_, ' ', N);
+    size_t copy = other.len() < N ? other.len() : N;
+    if (copy > 0) std::memcpy(data_, other.data(), copy);
+    return *this;
 }
 
 } // namespace f2c

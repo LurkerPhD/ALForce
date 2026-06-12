@@ -1492,6 +1492,17 @@ class FortranParser:
                     self.advance()
                     if self.peek().kind == TokenKind.INTEGER_LIT:
                         var_len = int(self.advance().value)
+                    elif (self.peek().kind == TokenKind.DELIMITER and
+                          self.peek().value == "("):
+                        # CHARACTER*(*) assumed-length or CHARACTER*(var) variable-length
+                        self.advance()  # consume (
+                        if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
+                            self.advance()  # consume *
+                        if self.peek().kind == TokenKind.IDENTIFIER:
+                            self.advance()  # consume the variable name or star-name
+                        if self.match(TokenKind.DELIMITER, ")"):
+                            self.advance()  # consume )
+                        var_len = -1  # sentinel for assumed-length
 
                 vi = VariableInfo(name=name, dimension=dims, char_len=var_len)
                 # Check for inline DATA initializer: name / value /

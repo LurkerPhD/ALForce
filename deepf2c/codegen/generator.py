@@ -646,18 +646,28 @@ class CppGenerator:
                     param_strs = []
                     alt_count = 0
                     p_idx = 0
+                    hidden_fwd_params = []
                     for p in params:
                         if p.get("type") == "alt_return":
                             alt_count += 1
                             param_strs.append(f"int* _ret_label_{alt_count}")
                         else:
                             p_idx += 1
-                            param_strs.append(f"void* _p_{p.get('name', 'x')}")
+                            pname = p.get("name", "x")
+                            param_strs.append(f"void* _p_{pname}")
+                            # Check for CHARACTER*(*) param
+                            for _s in unit.get("body", []):
+                                if isinstance(_s, dict) and _s.get("__type__") == "Declaration" and _s.get("var_type") == "CHARACTER":
+                                    for _vi in _s.get("variables", []):
+                                        if isinstance(_vi, dict) and _vi.get("name", "").lower() == pname.lower():
+                                            _cl = _vi.get("char_len", 0) or _s.get("length", 0)
+                                            if _cl <= 0:
+                                                hidden_fwd_params.append(f"f2c_integer _f2c_len_{pname}")
                     # Add extra params if calls pass more args than declared
                     while p_idx + alt_count < actual_param_count:
                         p_idx += 1
                         param_strs.append(f"void* _p_extra_{p_idx}")
-                    fwd_params = ", ".join(param_strs)
+                    fwd_params = ", ".join(param_strs + hidden_fwd_params)
                     self._emit(f"void {self._mangle_name(uname)}({fwd_params});")
                 elif utype == "Function":
                     # Collect for emission after extern "C" block
@@ -2267,6 +2277,10 @@ class CppGenerator:
 
         for cn in param_char_usage:
             self._char_vars.add(cn)
+        # Also mark CHARACTER*(*) params as character vars for len() → capacity()
+        for vn, cl in param_char_lens.items():
+            if cl <= 0:
+                self._char_vars.add(vn)
 
         # Build void* param list (OWN params only — no host vars)
         param_strs = []
@@ -2298,7 +2312,7 @@ class CppGenerator:
                     if is_char:
                         cl = param_char_lens.get(pname_low, 1)
                         if cl <= 0:
-                            ptype = "std::string"
+                            ptype = "f2c::fstring_view"
                             star_set = self._char_star_params.setdefault(name.lower(), set())
                             star_set.add(p_idx - 1)
                         else:
@@ -2313,7 +2327,12 @@ class CppGenerator:
                 is_optional = p.get("is_optional", False)
                 is_array_param = (pname_low in param_dims or
                     (pname_low in param_array_usage and not is_char)) and not is_char
-                if is_optional:
+                if is_char and cl <= 0:
+                    # CHARACTER*(*) assumed-length: wrap char* + hidden length
+                    _len_param = f"_f2c_len_{pname}"
+                    cast_lines.append(f"f2c::fstring_view {pname_low}(static_cast<const char*>(_p_{pname}), {_len_param});")
+                    param_strs.append(f"f2c_integer {_len_param}")
+                elif is_optional:
                     cast_lines.append(f"{ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
                     self._optional_params.add(pname_low)
                     self._optional_param_ptrs[pname_low] = pname_low
@@ -2668,6 +2687,10 @@ class CppGenerator:
         # Add CHARACTER-detected names to _char_vars for ArrayRef codegen
         for cn in param_char_usage:
             self._char_vars.add(cn)
+        # Also mark CHARACTER*(*) params as character vars for len() → capacity()
+        for vn, cl in param_char_lens.items():
+            if cl <= 0:
+                self._char_vars.add(vn)
 
         # ── Detect external function parameters ──
         # Scan body for FunctionCall/Call nodes whose name matches a parameter.
@@ -2727,9 +2750,9 @@ class CppGenerator:
                     if is_char:
                         cl = param_char_lens.get(pname_low, 1)
                         if cl <= 0:
-                            # CHARACTER*(*) assumed-length → use std::string
-                            ptype = "std::string"
-                            # Record parameter index for caller-side std::string wrapping
+                            # CHARACTER*(*) assumed-length
+                            ptype = "f2c::fstring_view"
+                            # Record parameter index for caller-side handling
                             star_set = self._char_star_params.setdefault(name.lower(), set())
                             star_set.add(p_idx - 1)  # 0-based index
                         else:
@@ -2778,7 +2801,12 @@ class CppGenerator:
                     # Check if this parameter is a non-CHARACTER array
                     is_array_param = (pname_low in param_dims or 
                         (pname_low in param_array_usage and not is_char)) and not is_char
-                    if is_optional:
+                    if is_char and cl <= 0:
+                        # CHARACTER*(*) assumed-length: wrap char* + hidden length
+                        _len_param = f"_f2c_len_{pname}"
+                        cast_lines.append(f"f2c::fstring_view {pname_low}(static_cast<const char*>(_p_{pname}), {_len_param});")
+                        param_strs.append(f"f2c_integer {_len_param}")
+                    elif is_optional:
                         # Optional parameter: cast to pointer, not reference.
                         # Dereference via *name only after present() is confirmed.
                         cast_lines.append(f"{ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
@@ -4279,7 +4307,8 @@ class CppGenerator:
         args = stmt.get("args", [])
         arg_strs = []
         pre_lines = []  # temp var declarations needed before the call
-        # Check which callee params are CHARACTER*(*) to apply std::string wrapping
+        hidden_len_args = []  # hidden CHARACTER*(*) length args
+        # Check which callee params are CHARACTER*(*) to apply ABI handling
         char_star_param_indices = self._char_star_params.get(name.lower(), set())
         for a_idx, a in enumerate(args):
             if isinstance(a, dict) and a.get("__type__") == "Identifier":
@@ -4311,12 +4340,12 @@ class CppGenerator:
                     arg_strs.append(ef_info["void_ptr"])  # forward void* directly
                     continue
                 # If callee expects CHARACTER*(*) at this position (by index),
-                # wrap the fstring<N> in a std::string temporary for ABI compat
+                # pass the raw data pointer + hidden length for ABI compat
                 if a_idx in char_star_param_indices:
-                    self._tmp_counter += 1
-                    tmp_name = f"_f2c_cs_{self._tmp_counter}"
-                    pre_lines.append(f"std::string {tmp_name}({_safe_ident(arg_name)}.data(), {_safe_ident(arg_name)}.capacity());")
-                    arg_strs.append(f"&{tmp_name}")
+                    safe_name = _safe_ident(arg_name)
+                    len_expr = f"{safe_name}.capacity()"
+                    hidden_len_args.append(len_expr)
+                    arg_strs.append(f"&{safe_name}")
                 else:
                     # Handle type mismatch between argument and callee param
                     callee_param_types = self._subroutine_decl_types.get(name.lower(), {})
@@ -4381,12 +4410,12 @@ class CppGenerator:
                     tmp_name = f"_f2c_arg_{self._tmp_counter}"
                     if a_idx in char_star_param_indices:
                         # Callee expects CHARACTER*(*) at this position.
-                        # Convert function call result (e.g. fstring<N> from TRIM)
-                        # to std::string for ABI compatibility.
+                        # Keep the auto temp and pass its data + capacity as hidden length.
                         str_tmp = f"_f2c_str_{self._tmp_counter}"
                         pre_lines.append(f"auto {str_tmp} = {expr_str};")
-                        pre_lines.append(f"std::string {tmp_name}({str_tmp}.data(), f2c::len_trim({str_tmp}));")
-                        arg_strs.append(f"&{tmp_name}")
+                        len_expr = f"{str_tmp}.capacity()"
+                        hidden_len_args.append(len_expr)
+                        arg_strs.append(f"&{str_tmp}")
                     else:
                         pre_lines.append(f"f2c_integer {tmp_name} = {expr_str};")
                         arg_strs.append(f"&{tmp_name}")
@@ -4404,6 +4433,8 @@ class CppGenerator:
                     str_len = len(raw) - 2 if raw.startswith("'") else len(raw)
                     if str_len < 1: str_len = 1
                     pre_lines.append(f"f2c::fstring<{str_len}> {tmp_name} = {lit_val};")
+                    if a_idx in char_star_param_indices:
+                        hidden_len_args.append(str(str_len))
                 else:
                     pre_lines.append(f"f2c_integer {tmp_name} = {lit_val};")
                 arg_strs.append(f"&{tmp_name}")
@@ -4426,13 +4457,14 @@ class CppGenerator:
                             arg_strs.append(f"&{tmp_name}")
                             continue
                 if is_string_concat:
-                    # String concatenation: store in std::string; callee
-                    # CHARACTER*(*) parameter casts to std::string&
-                    # Use two-step: auto temp for fstring result, then std::string copy
                     concat_tmp = f"_f2c_cat_{self._tmp_counter}"
                     pre_lines.append(f"auto {concat_tmp} = {expr_str};")
-                    pre_lines.append(f"std::string {tmp_name}({concat_tmp}.data(), {concat_tmp}.capacity());")
-                    arg_strs.append(f"&{tmp_name}")
+                    if a_idx in char_star_param_indices:
+                        hidden_len_args.append(f"{concat_tmp}.capacity()")
+                        arg_strs.append(f"&{concat_tmp}")
+                    else:
+                        pre_lines.append(f"std::string {tmp_name}({concat_tmp}.data(), {concat_tmp}.capacity());")
+                        arg_strs.append(f"&{tmp_name}")
                 else:
                     pre_lines.append(f"f2c_integer {tmp_name} = {expr_str};")
                     arg_strs.append(f"&{tmp_name}")
@@ -4492,6 +4524,9 @@ class CppGenerator:
                 expected_args = len(callee_params) + (max_call_args - declared_non_alt)
                 if len(all_arg_strs) < expected_args:
                     all_arg_strs.extend(["nullptr"] * (expected_args - len(all_arg_strs)))
+
+        # Add hidden CHARACTER*(*) length arguments after regular args
+        all_arg_strs.extend(hidden_len_args)
 
         # Add parent host variable addresses for contained subprogram calls
         host_args = self._get_call_host_args(name)
@@ -6626,13 +6661,24 @@ class CppGenerator:
                             ret_type = "REAL"
                 param_strs = []
                 alt_count_hdr = 0
+                hidden_len_params = []
                 for p in params:
                     if p.get("type") == "alt_return":
                         alt_count_hdr += 1
                         param_strs.append(f"int* _ret_label_{alt_count_hdr}")
                     else:
-                        param_strs.append("void* _p_" + p.get("name", "x"))
-                pstr = ", ".join(param_strs) if param_strs else ""
+                        pname = p.get("name", "x")
+                        param_strs.append("void* _p_" + pname)
+                        # Check if this param is CHARACTER*(*) — scan unit body
+                        if unit:
+                            for _s in unit.get("body", []):
+                                if isinstance(_s, dict) and _s.get("__type__") == "Declaration" and _s.get("var_type") == "CHARACTER":
+                                    for _vi in _s.get("variables", []):
+                                        if isinstance(_vi, dict) and _vi.get("name", "").lower() == pname.lower():
+                                            _cl = _vi.get("char_len", 0) or _s.get("length", 0)
+                                            if _cl <= 0:
+                                                hidden_len_params.append(f"f2c_integer _f2c_len_{pname}")
+                pstr = ", ".join(param_strs + hidden_len_params) if (param_strs or hidden_len_params) else ""
                 abi_name = name.lower() + "_"
                 if utype == "Subroutine":
                     lines.append(f"void {abi_name}({pstr});")

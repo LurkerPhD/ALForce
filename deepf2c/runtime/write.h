@@ -433,6 +433,7 @@ template<typename U, int N> struct is_common_arr<f2c::common_arr<U, N>> : std::t
 // ── Trait: detect fstring<N> types ──────────────────────────
 template<typename T> struct is_fstring : std::false_type {};
 template<size_t N> struct is_fstring<fstring<N>> : std::true_type {};
+template<> struct is_fstring<fstring_view> : std::true_type {};
 
 template<typename T>
 inline void write_default_fp(FILE* fp, T val) {

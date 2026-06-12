@@ -448,8 +448,26 @@ inline void write_default_fp(FILE* fp, T val) {
 #endif
     }
     else if constexpr (std::is_same_v<T, f2c_double>) {
-        std::string s = fortran_list_real<17>((double)val);
-        fprintf(fp, "%s", s.c_str());
+        double dval = (double)val;
+        if (std::isinf(dval) && dval > 0) {
+            // long double value exceeds double range (e.g. HUGE(long double)).
+            // Format directly with long double to avoid overflow to inf/nan.
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "%.21Le", static_cast<long double>(val));
+            // Convert lowercase 'e' to uppercase 'E' for Fortran compat
+            for (char* p = buf; *p; p++) if (*p == 'e') *p = 'E';
+            // Gfortran: no leading '+' in exponent sign
+            // snprintf with %Le gives "1.2e+4932" — remove the '+' after 'E'
+            std::string s(buf);
+            auto epos = s.find('E');
+            if (epos != std::string::npos && epos + 2 < s.size() && s[epos+1] == '+') {
+                s.erase(epos+1, 1);  // "E+4932" -> "E4932"
+            }
+            fprintf(fp, " %s", s.c_str());
+        } else {
+            std::string s = fortran_list_real<17>(dval);
+            fprintf(fp, "%s", s.c_str());
+        }
     }
     else if constexpr (std::is_same_v<T, f2c_logical>) {
         fprintf(fp, " %c", val.val ? 'T' : 'F');    // Fortran: T/F

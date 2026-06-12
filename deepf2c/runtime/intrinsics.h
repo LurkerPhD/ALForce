@@ -340,4 +340,12 @@ inline void fortran_free(f2c_integer ptr) {
     std::free(reinterpret_cast<void*>(static_cast<uintptr_t>(ptr)));
 }
 
+// ── HUGE(x) — largest representable number for the type of x ────
+// Fortran inquiry function: returns the maximum value of the argument's type.
+// The argument value itself is NOT used — only its type matters for dispatch.
+template<typename T>
+inline T huge(T) {
+    return std::numeric_limits<T>::max();
+}
+
 } // namespace f2c

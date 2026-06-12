@@ -490,6 +490,12 @@ class FortranLexer:
     _OPERATOR_KEYWORDS = {"EQ", "NE", "LT", "LE", "GT", "GE",
                           "NOT", "AND", "OR", "EQV", "NEQV"}
 
+    # Fortran keywords that should never participate in continuation-artifact
+    # keyword/identifier splitting, because they commonly appear as the prefix
+    # of valid Fortran identifiers (e.g. ENTRYS for "entries", or FORMATTER).
+    # Splitting them causes false entries in the AST (ENTRYS → ENTRY + S).
+    _NON_SPLIT_KEYWORDS = {"ENTRY", "FORMAT"}
+
     @staticmethod
     def _find_keyword_split(upper: str) -> int:
         """Find a split point where a keyword prefix meets an identifier suffix.
@@ -521,7 +527,8 @@ class FortranLexer:
         for kw_len in range(min(len(upper), 12), 4, -1):
             prefix = upper[:kw_len]
             if (prefix in FORTRAN_KEYWORDS and prefix not in SOFT_KEYWORDS
-                    and prefix not in FortranLexer._OPERATOR_KEYWORDS):
+                    and prefix not in FortranLexer._OPERATOR_KEYWORDS
+                    and prefix not in FortranLexer._NON_SPLIT_KEYWORDS):
                 suffix = upper[kw_len:]
                 if suffix and (suffix[0].isalpha() or suffix[0] == '_'):
                     return kw_len

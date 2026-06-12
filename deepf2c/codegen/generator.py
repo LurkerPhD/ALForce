@@ -4204,8 +4204,17 @@ class CppGenerator:
                     expr_str = self._expr_str(a)
                     self._tmp_counter += 1
                     tmp_name = f"_f2c_arg_{self._tmp_counter}"
-                    pre_lines.append(f"f2c_integer {tmp_name} = {expr_str};")
-                    arg_strs.append(f"&{tmp_name}")
+                    if a_idx in char_star_param_indices:
+                        # Callee expects CHARACTER*(*) at this position.
+                        # Convert function call result (e.g. fstring<N> from TRIM)
+                        # to std::string for ABI compatibility.
+                        str_tmp = f"_f2c_str_{self._tmp_counter}"
+                        pre_lines.append(f"auto {str_tmp} = {expr_str};")
+                        pre_lines.append(f"std::string {tmp_name}({str_tmp}.data(), {str_tmp}.len_trim());")
+                        arg_strs.append(f"&{tmp_name}")
+                    else:
+                        pre_lines.append(f"f2c_integer {tmp_name} = {expr_str};")
+                        arg_strs.append(f"&{tmp_name}")
             elif isinstance(a, dict) and a.get("__type__") == "Literal":
                 lit_type = a.get("lit_type", "INTEGER")
                 lit_val = self._expr_str(a)

@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 52 |
+| ❌ C++编译失败 (build) | 51 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 162 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 288 |
+| ✅ 已完成 (PASS) | 289 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -70,7 +70,7 @@
 [x] intrinsic_func_ishft (已完成)
 [x] intrinsic_func_ishft_2 (已完成)
 [x] intrinsics_anint (C++编译失败)
-[ ] intrinsics_as_actual_arg (C++编译失败)
+[x] intrinsics_as_actual_arg (C++编译失败)
 [ ] lack_para (C++编译失败)
 [ ] len_trim (C++编译失败)
 [ ] long_lines (C++编译失败)

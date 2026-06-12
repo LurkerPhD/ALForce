@@ -2076,7 +2076,7 @@ class CppGenerator:
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                 vt = stmt.get("var_type", "")
-                if vt in ("COMMON", "PARAMETER", "IMPLICIT", "SAVE", "DATA", ""):
+                if vt in ("COMMON", "PARAMETER", "IMPLICIT", "SAVE", "DATA"):
                     continue
                 kind = stmt.get("kind", 0)
                 if kind:
@@ -2091,9 +2091,10 @@ class CppGenerator:
                     if isinstance(vi, dict):
                         vn = vi.get("name", "").lower()
                         if vn:
-                            ctype = self._c_type(vt) if vt else ""
-                            if ctype:
-                                explicit_types[vn] = ctype
+                            if vt:  # Only set type when explicitly declared
+                                ctype = self._c_type(vt) if vt else ""
+                                if ctype:
+                                    explicit_types[vn] = ctype
                             dims = vi.get("dimension", [])
                             if dims:
                                 var_dims[vn] = dims
@@ -2107,13 +2108,20 @@ class CppGenerator:
             alias_dims = self._get_var_dim(vname) or var_dims.get(vname, [])
 
             if base_name in common_names:
-                # COMMON-based: scalar reference to a COMMON array element
-                sub_strs = []
-                for i, idx in enumerate(indices):
-                    lb = self._dim_lower_bound(i, base_name) if i < len(base_dims) else 1
-                    sub_strs.append(f"({idx} - {lb})")
-                subscript = "][".join(sub_strs)
-                self._emit(f"{c_type}& {safe_name} = {safe_base}[{subscript}];")
+                if alias_dims and len(indices) == 1 and str(indices[0]) == "1":
+                    # Full-array alias of a COMMON array: reference the same common_arr type
+                    elem_count = self._compute_total_size(alias_dims)
+                    self._emit(f"f2c::common_arr<{c_type}, {elem_count}>& {safe_name} = {safe_base};")
+                    if vname not in self._declared_dims:
+                        self._declared_dims[vname] = alias_dims
+                else:
+                    # COMMON-based: scalar reference to a COMMON array element
+                    sub_strs = []
+                    for i, idx in enumerate(indices):
+                        lb = self._dim_lower_bound(i, base_name) if i < len(base_dims) else 1
+                        sub_strs.append(f"({idx} - {lb})")
+                    subscript = "][".join(sub_strs)
+                    self._emit(f"{c_type}& {safe_name} = {safe_base}[{subscript}];")
             elif alias_dims and base_dims:
                 # Local-to-local array alias: emit as pointer to base array
                 # Both have same element type; the alias name becomes a pointer
@@ -2769,7 +2777,7 @@ class CppGenerator:
         # for their aliases by directly modifying the body declaration AST.
         body_dims: dict[str, list] = {}
         for stmt in body:
-            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration" and stmt.get("var_type") not in ("COMMON", "PARAMETER", ""):
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration" and stmt.get("var_type") not in ("COMMON", "PARAMETER"):
                 for vi in stmt.get("variables", []):
                     if isinstance(vi, dict):
                         vn = vi.get("name", "").lower()

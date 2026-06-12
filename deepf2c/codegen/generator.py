@@ -3989,6 +3989,28 @@ class CppGenerator:
         value = stmt.get("value", {})
         tgt_str = self._expr_str(target)
 
+        # Character substring assignment: str(lo:hi) = expr
+        if (isinstance(target, dict) and target.get("__type__") == "ArrayRef"
+                and target.get("name", "").lower() in getattr(self, "_char_vars", set())):
+            indices = target.get("indices", [])
+            if indices and isinstance(indices[0], list) and len(indices[0]) >= 2:
+                name = _safe_ident(target.get("name", "").lower())
+                lo = self._expr_str(indices[0][0])
+                hi = self._expr_str(indices[0][1])
+                if isinstance(value, dict) and value.get("lit_type") == "CHARACTER":
+                    raw = str(value.get("value", ""))
+                    if raw.startswith("'") and raw.endswith("'"):
+                        inner = raw[1:-1]
+                        inner = inner.replace("''", "'")
+                        inner = inner.replace("\\", "\\\\")
+                        inner = inner.replace('"', '\\"')
+                        self._emit(f'{name}.write_substr({lo}, {hi}, "{inner}", {len(inner)});')
+                        return
+                # RHS is an expression (variable, function call, etc.)
+                val_str = self._expr_str(value)
+                self._emit(f'{name}.write_substr({lo}, {hi}, {val_str});')
+                return
+
         # Fortran ASSIGN statement: generate runtime label assignment
         # (not integer assignment — ASSIGN sets a separate "label value")
         if stmt.get("is_assign_stmt"):

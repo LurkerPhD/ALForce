@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 16 |
+| ❌ C++编译失败 (build) | 14 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 323 |
+| ✅ 已完成 (PASS) | 325 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -94,11 +94,11 @@
 [x] sequence_type (C++编译失败)
 [x] sf (已完成)
 [x] sizeof (C++编译失败)
-[ ] slice2 (C++编译失败)
+[x] slice2 (C++编译失败)
 [ ] slice_open_range (C++编译失败)
 [x] stmt_with_goto
 [ ] str_addends_begin (C++编译失败)
-[ ] string_assign_to_slice (C++编译失败)
+[x] string_assign_to_slice (C++编译失败)
 [ ] string_spanning_continuation_lines (C++编译失败)
 [ ] sub_star (C++编译失败)
 [ ] subroutine_4 (C++编译失败)

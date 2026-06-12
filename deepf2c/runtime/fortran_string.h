@@ -209,6 +209,47 @@ public:
         return *this;
     }
 
+    // ── Substring assignment: s(lo:hi) = src ──
+    // Write at most (hi-lo+1) chars from src into positions lo..hi (1-based).
+    // If src is shorter than the range, the remaining positions are space-padded.
+
+    void write_substr(size_t lo, size_t hi, const char* src) {
+        if (!src) return;
+        write_substr(lo, hi, src, std::strlen(src));
+    }
+
+    void write_substr(size_t lo, size_t hi, const char* src, size_t src_len) {
+        if (lo < 1) lo = 1;
+        if (hi > N) hi = N;
+        if (lo > hi || !src) return;
+        size_t range = hi - lo + 1;
+        size_t copy = src_len < range ? src_len : range;
+        std::memcpy(data_ + (lo - 1), src, copy);
+        if (copy < range) {
+            std::memset(data_ + (lo - 1) + copy, ' ', range - copy);
+        }
+    }
+
+    // Assign from another fstring (overwrites substring range)
+    template<size_t M>
+    void write_substr(size_t lo, size_t hi, const fstring<M>& other) {
+        write_substr(lo, hi, other.data(), other.capacity());
+    }
+
+    // Assign a single character into a substring range
+    void write_substr(size_t lo, size_t hi, char c) {
+        if (lo < 1) lo = 1;
+        if (hi > N) hi = N;
+        if (lo > hi) return;
+        std::memset(data_ + (lo - 1), ' ', hi - lo + 1);
+        data_[lo - 1] = c;
+    }
+
+    // Assign a std::string into a substring range
+    void write_substr(size_t lo, size_t hi, const std::string& s) {
+        write_substr(lo, hi, s.data(), s.size());
+    }
+
     // ── Comparison (Fortran lexical: LLT, LLE, LGT, LGE based on ASCII) ──
 
     bool operator<(const fstring& other) const {

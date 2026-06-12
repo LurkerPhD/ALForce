@@ -477,6 +477,12 @@ class FortranLexer:
             if text[i] == ".":
                 if has_dot:
                     break
+                # If dot is followed by an alpha that isn't E/D, don't consume it;
+                # let the dotted operator logic (e.g. .NEQV., .EQ.) handle it.
+                if i + 1 < len(text):
+                    next_c = text[i + 1]
+                    if next_c.isalpha() and next_c.upper() not in "ED":
+                        break
                 has_dot = True
             i += 1
 

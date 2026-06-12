@@ -144,9 +144,9 @@ def resolve_tests(args: list[str]) -> list[TestCase]:
             sys.exit(1)
     return result
 
-def _cmake(cmd: list[str]) -> tuple[bool, list[str]]:
+def _cmake(cmd: list[str], env: dict | None = None) -> tuple[bool, list[str]]:
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                         text=True, bufsize=1)
+                         text=True, bufsize=1, env=env)
     lines = []
     for line in p.stdout:
         line = line.rstrip()
@@ -157,7 +157,8 @@ def _cmake(cmd: list[str]) -> tuple[bool, list[str]]:
 
 def _build_targets(targets: list[str], jobs: int,
                    fort_exe_dir: Path, cpp_exe_dir: Path,
-                   log, *, start: int = 1) -> dict[str, bool]:
+                   log, *, start: int = 1,
+                   cmake_env: dict | None = None) -> dict[str, bool]:
     n = len(targets)
     w = len(str(n))
     result: dict[str, bool] = {}
@@ -167,7 +168,7 @@ def _build_targets(targets: list[str], jobs: int,
         if jobs > 1:
             cmd.extend(["-j", str(jobs)])
         cmd.extend(["--target", t])
-        ok, lines = _cmake(cmd)
+        ok, lines = _cmake(cmd, cmake_env)
         exe_ok = (fort_exe_dir / t).is_file() or (cpp_exe_dir / t).is_file()
         result[t] = ok and exe_ok
         print(f"{green('✓') if result[t] else red('FAIL')}")
@@ -230,7 +231,7 @@ def compare(fort: str, cpp: str) -> bool:
     return fl == cl
 
 def fort_output_path(fc_short: str, test_name: str) -> Path:
-    return FORT_OUTPUT_DIR / f"{fc_short}_{test_name}.txt"
+    return FORT_OUTPUT_DIR / f"{test_name}_{fc_short}.txt"
 
 def read_fort_output(fc_short: str, test_name: str) -> str | None:
     p = fort_output_path(fc_short, test_name)
@@ -246,8 +247,8 @@ def run_tests(tests: list[TestCase],
               fc_path: str = "gfortran", cc_path: str = "g++",
               parallel: int = 1, filter_pat: str = "",
               int8: bool = False, real8: bool = False,
-              gfortran: bool = False,
-              run_mode: str = "diff") -> tuple[list[TestResult], dict]:
+              run_mode: str = "diff",
+              compare_mode: str = "txt") -> tuple[list[TestResult], dict]:
     if filter_pat:
         tests = [t for t in tests if filter_pat.lower() in t.name.lower()]
 
@@ -293,14 +294,15 @@ def run_tests(tests: list[TestCase],
         print(f"\n{bold(ph)} CMake configure ...")
         log_write(f"{ph} CMake configure")
         log_write("=" * 60)
+
         cfg_cmd = ["cmake", "-S", str(TEST_DIR), "-B", str(BUILD_DIR),
                     "-DCMAKE_BUILD_TYPE=Debug"]
         cfg_cmd.extend(_cmake_compiler_args())
+        cfg_cmd.append(f"-DFC_COMPILER={fc_short}")
         if int8:     cfg_cmd.append("-DINT8=ON")
         if real8:    cfg_cmd.append("-DREAL8=ON")
-        if gfortran: cfg_cmd.append("-DGFORTRAN=ON")
         t_phase = time.time()
-        cfg_ok, cfg_lines = _cmake(cfg_cmd)
+        cfg_ok, cfg_lines = _cmake(cfg_cmd, _build_env)
         if not cfg_ok:
             print(f"  {red('CONFIGURE FAILED')} — see {log_path}")
             log_write("  CONFIGURE FAILED")
@@ -314,6 +316,23 @@ def run_tests(tests: list[TestCase],
         print(f"  {green('✓')} Configure done")
         return True
 
+    def _intel_env() -> dict:
+        """Return environment with Intel oneAPI vars if using ifort."""
+        env = {**os.environ}
+        if fc_short == "ifort" or "intel" in fc_path.lower():
+            _vars = "/opt/intel/oneapi/setvars.sh"
+            if os.path.isfile(_vars):
+                import subprocess as _sp
+                _out = _sp.run(f"bash -c 'source {_vars} 2>/dev/null && env'",
+                               shell=True, capture_output=True, text=True)
+                for _line in _out.stdout.splitlines():
+                    if "=" in _line:
+                        _k, _v = _line.split("=", 1)
+                        env[_k] = _v
+        return env
+
+    _build_env = _intel_env()
+
     def _build_fortran(build_tests: list[TestCase]) -> set[str]:
         nonlocal phase_stats
         n_build = len(build_tests)
@@ -325,7 +344,7 @@ def run_tests(tests: list[TestCase],
         log_write("=" * 60)
         t_phase = time.time()
         ft = [f"f2c_{t.name}_fortran" for t in build_tests]
-        ft_ok = _build_targets(ft, parallel, fort_exe_dir, cpp_exe_dir, log_write)
+        ft_ok = _build_targets(ft, parallel, fort_exe_dir, cpp_exe_dir, log_write, cmake_env=_build_env)
         fortran_ok = {t.removeprefix("f2c_").removesuffix("_fortran") for t, ok in ft_ok.items() if ok}
         n_fok = len(fortran_ok)
         n_ffail = n_build - n_fok
@@ -358,9 +377,9 @@ def run_tests(tests: list[TestCase],
             cmd.extend(["--work-dir",   str(BUILD_DIR / "work" / tc.name)])
             cmd.extend(["--output-dir", str(BUILD_DIR / "gen" / tc.name)])
             cmd.append("--force")
+            cmd.extend(["--fc", fc_short])
             if int8:     cmd.append("--int8")
             if real8:    cmd.append("--real8")
-            if gfortran: cmd.append("--gfortran")
             return cmd
 
         def _convert_one(tc: TestCase) -> tuple[str, bool, list[str]]:
@@ -441,7 +460,7 @@ def run_tests(tests: list[TestCase],
         log_write(f"\n{ph} C++ build ({len(cpt_names)} tests)")
         log_write("=" * 60)
         t_phase = time.time()
-        cpp_ok = _build_targets(cpt_names, parallel, fort_exe_dir, cpp_exe_dir, log_write)
+        cpp_ok = _build_targets(cpt_names, parallel, fort_exe_dir, cpp_exe_dir, log_write, cmake_env=_build_env)
         cpp_ok_names = {t.removeprefix("f2c_").removesuffix("_cpp")
                         for t, ok in cpp_ok.items() if ok}
         n_cok = len(cpp_ok_names)
@@ -564,8 +583,13 @@ def run_tests(tests: list[TestCase],
         active   = [t for t in tests if t.name not in bl_gfortran]
         for t in bl_skip:
             results.append(TestResult(name=t.name, skip_reason="gfortran blacklist"))
-        need_fort = [t for t in active if not read_fort_output(fc_short, t.name)]
-        have_fort = [t for t in active if read_fort_output(fc_short, t.name)]
+        if compare_mode == "live":
+            # Live mode: always rebuild & run Fortran, then compare C++ against live output
+            need_fort = list(active)
+            have_fort = []
+        else:
+            need_fort = [t for t in active if not read_fort_output(fc_short, t.name)]
+            have_fort = [t for t in active if read_fort_output(fc_short, t.name)]
         if need_fort:
             if not _do_configure():
                 log_fh.close()
@@ -764,14 +788,11 @@ def main():
     p.add_argument("-j", "--jobs", type=int, default=1, help="Parallel build jobs")
     p.add_argument("--filter", default="", help="Filter tests by name substring")
     p.add_argument("--clean", action="store_true", help="Delete build dir before running")
-    p.add_argument("--keep", action="store_true", default=True,
-                   help="Keep build dir after running (default)")
     p.add_argument("--int8", action="store_true",
                    help="INTEGER is 8 bytes (-fdefault-integer-8)")
     p.add_argument("--real8", action="store_true",
                    help="REAL is 8 bytes (-fdefault-real-8)")
-    p.add_argument("--gfortran", action="store_true",
-                   help="Use _ suffix convention (gfortran compat)")
+
     p.add_argument("--fc", "--fortran-compiler", dest="fc", default="gfortran",
                    help="Fortran compiler path/name (default: gfortran)")
     p.add_argument("--cc", "--cpp-compiler", dest="cc", default="g++",
@@ -781,6 +802,9 @@ def main():
                         "f2c=convert only; "
                         "cpp=convert+build+run C++; "
                         "diff=compare C++ vs saved Fortran output (default)")
+    p.add_argument("--compare-mode", choices=["txt", "live"], default="txt",
+                   help="txt=compare C++ against cached .txt (default); "
+                        "live=build & run Fortran fresh, compare live, update .txt")
     args = p.parse_args()
 
     if args.clean and BUILD_DIR.exists():
@@ -799,13 +823,10 @@ def main():
                                      fc_path=args.fc, cc_path=args.cc,
                                      parallel=args.jobs,
                                      int8=args.int8, real8=args.real8,
-                                     gfortran=args.gfortran,
-                                     run_mode=args.run)
+                                     run_mode=args.run,
+                                     compare_mode=args.compare_mode)
     elapsed = time.time() - t0
     print_summary(results, elapsed, phase_stats, args.run)
-
-    if not args.keep and BUILD_DIR.exists():
-        shutil.rmtree(BUILD_DIR)
 
     if any(not r.passed for r in results):
         sys.exit(1)

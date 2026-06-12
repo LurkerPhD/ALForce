@@ -5,4 +5,5 @@
 
       program prog
       call sub(1)
+      print*, "hello world"
       end

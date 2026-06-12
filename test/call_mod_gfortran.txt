@@ -1,0 +1,4 @@
+ COLSN=                12345 ROWSN=                    2
+ 10**|1+ROWSN|=                 1000
+ COLSN/DENOM=                   12
+ CSN=   2.0000000000000000     

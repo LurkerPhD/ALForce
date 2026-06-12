@@ -278,6 +278,7 @@ struct read_builder {
     bool read_error = false;             // set when fscanf fails (triggers err=)
     bool end_of_file = false;            // set when fp is null (triggers end=)
     int rec_num = 0;                     // direct access record number (0 = sequential)
+    int unit_num = 0;                    // Fortran unit number
 
     // ── Parsed formatted read state ──
     int item_index = 0;
@@ -293,10 +294,10 @@ struct read_builder {
     int _x_skip = 0;                 // cumulative X-skip (pre-computed from format)
 
     // ── Formatted constructor ──
-    read_builder(FILE* f, const char* fm) : fp(f), fmt(fm) { _record_buf[0] = '\0'; }
+    read_builder(FILE* f, const char* fm, int u = 0) : fp(f), fmt(fm), unit_num(u) { _record_buf[0] = '\0'; }
 
     // ── List-directed constructor ──
-    explicit read_builder(FILE* f) : fp(f) { _record_buf[0] = '\0'; }
+    explicit read_builder(FILE* f, int u = 0) : fp(f), unit_num(u) { _record_buf[0] = '\0'; }
 
     read_builder(const read_builder&) = delete;
     read_builder& operator=(const read_builder&) = delete;
@@ -304,7 +305,7 @@ struct read_builder {
         : fp(other.fp), owns_fp(other.owns_fp), fmt(other.fmt),
           is_unformatted(other.is_unformatted), end_label(other.end_label),
           err_label(other.err_label), iostat_ptr(other.iostat_ptr), read_error(other.read_error),
-          end_of_file(other.end_of_file), rec_num(other.rec_num),
+          end_of_file(other.end_of_file), rec_num(other.rec_num), unit_num(other.unit_num),
           item_index(other.item_index), n_specs(other.n_specs), specs_parsed(other.specs_parsed),
           _record_offset(other._record_offset), _x_skip(other._x_skip) {
         std::memcpy(_record_buf, other._record_buf, sizeof(_record_buf));
@@ -322,6 +323,7 @@ struct read_builder {
             read_error = other.read_error;
             end_of_file = other.end_of_file;
             rec_num = other.rec_num;
+            unit_num = other.unit_num;
             item_index = other.item_index; n_specs = other.n_specs;
             specs_parsed = other.specs_parsed;
             _record_offset = other._record_offset;
@@ -384,6 +386,16 @@ struct read_builder {
     read_builder& err(int lbl) { err_label = lbl; return *this; }
     read_builder& iostat(f2c_integer& v) { iostat_ptr = &v; return *this; }
 
+    // ── Direct-access seek ──
+    void _seek_to_record() {
+        if (rec_num != 0 && fp) {
+            auto& info = units().get_info(unit_num);
+            if (info.recl > 0) {
+                fseeko(fp, (off_t)(rec_num - 1) * info.recl, SEEK_SET);
+            }
+        }
+    }
+
     // ── Comma operator: read each item ──
     // ── Array read (Fortran DIMENSION) ──
     template<typename T, size_t N>
@@ -394,6 +406,7 @@ struct read_builder {
             return *this;
         }
         if (is_unformatted) {
+            _seek_to_record();
             fread(arr, sizeof(T), N, fp);
         } else {
             for (size_t _i = 0; _i < N; ++_i) {
@@ -413,6 +426,7 @@ struct read_builder {
             return *this;
         }
         if (is_unformatted) {
+            _seek_to_record();
             fread(&val, sizeof(T), 1, fp);
         } else if (fmt) {
             // Formatted read: parse format once, then use record-based approach
@@ -684,7 +698,7 @@ struct read_builder {
 
 // ── Factory functions ──
 inline read_builder read(int unit) {
-    return read_builder(units().get_fp(unit));
+    return read_builder(units().get_fp(unit), unit);
 }
 
 // Read from internal file (CHARACTER variable)

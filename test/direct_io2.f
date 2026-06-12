@@ -7,11 +7,12 @@
       ! 存放write变量
       integer write_int_value(3), read_int_value(3)
       real write_real_value(3), read_real_value(3)
+      integer recl_bytes
 
       file_name = 'direct_io2.dat'
 
       unit=10
-      recl_int=3 ! recl使用不寻常的3长度（12字节），方便暴露问题
+      recl_int=12 ! 每个记录12字节
 
       write_int_value(1)=101
       write_int_value(2)=102

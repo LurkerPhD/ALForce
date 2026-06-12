@@ -8,5 +8,6 @@
       end
 
       program prog
-      write(6, *) ifun(34)
+      y = ifun(34)            ! 先计算
+      write(6, *) y           ! 再打印
       end

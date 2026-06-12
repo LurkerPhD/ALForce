@@ -1,12 +1,15 @@
       subroutine sub(f)
+      print*, f(-333)
       end
 
-      function fun(x)
-      fun = -x
+      function fun(ix)
+      fun = -ix
       end
 
       program prog
       external fun
+      iix = -123
       call sub(fun)
-      y = fun(x)
+      y = fun(iix)
+      print*, iix, y 
       end

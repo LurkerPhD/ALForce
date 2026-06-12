@@ -6471,6 +6471,9 @@ class CppGenerator:
             # IOSTAT variable
             iostat_var = stmt.get("iostat_var", "")
             iostat_suffix = f'.iostat({iostat_var})' if iostat_var else ''
+            # REC for direct access
+            rec_val = stmt.get("rec", 0)
+            rec_suffix = f'.rec({rec_val})' if rec_val else ''
             # If fmt is a bare identifier (not *, not string, not paren format),
             # look up its DATA-initialized Hollerith value for the format.
             if fmt and fmt != "*" and not fmt.startswith("(") and not fmt.startswith("'"):
@@ -6580,10 +6583,10 @@ class CppGenerator:
                         else:
                             item_parts.append(self._write_item_expr(item))
                     items_str = ", ".join(item_parts)
-                    self._emit(f'f2c::write({unit}).unformatted(){iostat_suffix}, {items_str};')
+                    self._emit(f'f2c::write({unit}).unformatted(){rec_suffix}{iostat_suffix}, {items_str};')
                 elif items:
                     items_str = ", ".join(self._write_item_expr(i) for i in items)
-                    self._emit(f'f2c::write({unit}).unformatted(){iostat_suffix}, {items_str};')
+                    self._emit(f'f2c::write({unit}).unformatted(){rec_suffix}{iostat_suffix}, {items_str};')
                 return
 
             if fmt == "*":
@@ -6780,7 +6783,12 @@ class CppGenerator:
             if blank: parts.append(f'.blank("{blank}")')
             if stmt.get("pad", ""): parts.append(f'.pad("{stmt["pad"]}")')
             if position: parts.append(f'.position("{position}")')
-            if recl: parts.append(f'.recl({recl})')
+            if recl:
+                # gfortran: RECL in bytes; ifort etc: RECL in 4-byte words → multiply by 4
+                if "gfortran" not in self.fortran_compiler:
+                    parts.append(f'.recl(({recl}) * 4)')
+                else:
+                    parts.append(f'.recl({recl})')
             if open_iostat: parts.append(f'.iostat({open_iostat})')
             self._emit(''.join(parts) + ';')
 

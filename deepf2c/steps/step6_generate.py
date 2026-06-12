@@ -18,7 +18,7 @@ def main():
     parser.add_argument("--force", action="store_true", help="Force re-run")
     parser.add_argument("--int8", action="store_true", help="INTEGER is 8 bytes (Fortran -i8)")
     parser.add_argument("--real8", action="store_true", help="REAL is 8 bytes (Fortran -r8)")
-    parser.add_argument("--gfortran", action="store_true", help="Use _ suffix (gfortran compatibility)")
+    parser.add_argument("--fc", default="gfortran", help="Fortran compiler name (gfortran, ifort, etc.)")
     args = parser.parse_args()
 
     setup_logging(args.work_dir, "step6_generate")
@@ -33,7 +33,8 @@ def main():
     gen = CppGenerator(config={
         "int_width": 8 if args.int8 else 4,
         "real_width": 8 if args.real8 else 4,
-        "name_suffix": "_" if args.gfortran else "",
+        "name_suffix": "_" if "gfortran" in args.fc else "",
+        "fortran_compiler": args.fc,
     })
     result = gen.generate(parse_result, analyze_result)
 

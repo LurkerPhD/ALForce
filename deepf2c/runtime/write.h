@@ -662,6 +662,9 @@ struct write_builder {
     // ── IOSTAT ──
     f2c_integer* iostat_ptr = nullptr;
 
+    // ── Direct access ──
+    int rec_num = 0;
+
     // ── Formatted constructor ──
     write_builder(FILE* f, const char* fm, int u = 0) : fp(f), fmt(fm), unit_num(u) {
         // Check if format contains $ (suppress trailing newline)
@@ -682,6 +685,7 @@ struct write_builder {
     write_builder& advance(const char* v) { advance_val = v; return *this; }
     write_builder& unformatted()          { is_unformatted = true; return *this; }
     write_builder& iostat(f2c_integer& v) { iostat_ptr = &v; return *this; }
+    write_builder& rec(int r)             { rec_num = r; return *this; }
 
     // ── Write a single formatted value by index ──
     template<typename T>
@@ -935,6 +939,7 @@ struct write_builder {
     write_builder& operator,(const T (&arr)[N]) {
         if (!fp) return *this;
         if (is_unformatted) {
+            _seek_to_record();
             fwrite(arr, sizeof(T), N, fp);
         } else if (fmt) {
             for (size_t _i = 0; _i < N; ++_i) {
@@ -953,6 +958,7 @@ struct write_builder {
     write_builder& operator,(const std::vector<T>& vec) {
         if (!fp) return *this;
         if (is_unformatted) {
+            _seek_to_record();
             fwrite(vec.data(), sizeof(T), vec.size(), fp);
         } else if (fmt) {
             for (size_t _i = 0; _i < vec.size(); ++_i) {
@@ -971,6 +977,7 @@ struct write_builder {
     write_builder& operator,(const f2c::ptr_array<T>& parr) {
         if (!fp) return *this;
         if (is_unformatted) {
+            _seek_to_record();
             fwrite(parr.data(), sizeof(T), parr.size(), fp);
         } else if (fmt) {
             for (size_t _i = 0; _i < parr.size(); ++_i) {
@@ -1023,11 +1030,22 @@ struct write_builder {
         return *this;
     }
 
+    // ── Direct-access seek ──
+    void _seek_to_record() {
+        if (rec_num != 0) {
+            auto& info = units().get_info(unit_num);
+            if (info.recl > 0 && fp) {
+                fseeko(fp, (off_t)(rec_num - 1) * info.recl, SEEK_SET);
+            }
+        }
+    }
+
     // ── operator, for regular values ──
     template<typename T>
     write_builder& operator,(const T& val) {
         if (!fp) return *this;
         if (is_unformatted) {
+            _seek_to_record();
             fwrite(&val, sizeof(T), 1, fp);
         } else if (fmt) {
             write_one_fmt(val);
@@ -1041,6 +1059,7 @@ struct write_builder {
     write_builder& operator,(const char (&val)[N]) {
         if (!fp) return *this;
         if (is_unformatted) {
+            _seek_to_record();
             fwrite(val, 1, N - 1, fp);
         } else if (fmt) {
             write_one_fmt(val);

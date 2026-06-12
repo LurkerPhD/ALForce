@@ -3423,8 +3423,8 @@ class FortranParser:
                 # Check if this is a range (substring/slice) or function call
                 if self.match(TokenKind.DELIMITER, ":"):
                     # Substring or array slice: name(lo:hi) or name(lo:hi:step)
+                    # or name(lo:hi, j) — multi-dimensional array slice
                     self.advance()  # consume ':'
-                    # Check for name(:hi) — lower bound omitted
                     indices = []
                     if first is not None:
                         indices.append(first)
@@ -3441,14 +3441,35 @@ class FortranParser:
                         third = self.parse_expression()
                         if third is not None:
                             indices.append(third)
+                    # Handle multi-dimensional slices: name(lo:hi, j) or name(lo:hi, j:k)
+                    while self.match(TokenKind.DELIMITER, ","):
+                        self.advance()  # consume ','
+                        dim_lo = self.parse_expression()
+                        if self.match(TokenKind.DELIMITER, ":"):
+                            self.advance()
+                            dim_hi = self.parse_expression()
+                            dim_range = [dim_lo if dim_lo is not None else Literal(value=1, lit_type="INTEGER")]
+                            dim_range.append(dim_hi if dim_hi is not None else None)
+                            if self.match(TokenKind.DELIMITER, ":"):
+                                self.advance()
+                                step = self.parse_expression()
+                                if step is not None:
+                                    dim_range.append(step)
+                            indices.append(dim_range)
+                        else:
+                            indices.append(dim_lo if dim_lo is not None else Literal(value=1, lit_type="INTEGER"))
                     self.expect(TokenKind.DELIMITER, ")")
                     return ArrayRef(name=name, indices=indices)
                 elif self.match(TokenKind.DELIMITER, ","):
-                    # Function call with first arg already parsed
+                    # Multi-arg: could be function call or array ref with slices
                     self.advance()  # consume ','
                     rest = self._parse_expression_list()
                     args = [first] + rest
                     self.expect(TokenKind.DELIMITER, ")")
+                    # Check if any arg is a range (list) → ArrayRef
+                    has_range = any(isinstance(a, list) for a in args)
+                    if has_range:
+                        return ArrayRef(name=name, indices=args)
                     result = FunctionCall(name=name, args=args)
                     # Check for substring: name(args)(start:end)
                     if self.match(TokenKind.DELIMITER, "("):

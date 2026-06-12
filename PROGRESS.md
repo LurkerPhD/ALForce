@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 38 |
+| ❌ convert失败 | 37 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 352 |
+| ✅ 已完成 (PASS) | 353 |
 | **总计** | **652** |
 
 ### ❌ 编译失败
@@ -120,7 +120,6 @@
 > Fortran→C++转换失败
 
 [x] ccos (convert失败)
-[ ] compexREAL (convert失败)
 [ ] complex_arg_demo (convert失败)
 [ ] complex_basic (convert失败)
 [ ] complex_bug (convert失败)
@@ -492,6 +491,7 @@
 [x] common_save_members
 [x] commonymous
 [x] comp_to_real
+[x] compexREAL (convert失败)
 [x] common_4
 [x] common_5
 [x] common_multifile_a

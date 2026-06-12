@@ -30,9 +30,19 @@ inline std::string fortran_list_real(double val) {
     char buf[64];
     double absv = std::fabs(val);
 
+    // Handle NaN: match gfortran list-directed output (right-justified "NaN" in field)
+    if (std::isnan(val)) {
+        int leading = FieldWidth - 3;
+        if (leading < 0) leading = 0;
+        return std::string(leading, ' ') + "NaN";
+    }
+
     if (absv == 0.0) {
-        std::string s = "  " + std::string(1, '0') + "." + std::string(SigDigits - 1, '0') + "    ";
-        return s;
+        std::string s = "0." + std::string(SigDigits - 1, '0');
+        int leading = 3;
+        int trailing = FieldWidth - leading - static_cast<int>(s.size());
+        if (trailing < 0) trailing = 0;
+        return std::string(leading, ' ') + s + std::string(trailing, ' ');
     }
 
     // gfortran thresholds: E for |val|<0.1 or |val|>=10^SigDigits

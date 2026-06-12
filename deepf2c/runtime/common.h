@@ -130,6 +130,12 @@ inline f2c_complex operator+(int s, f2c_complex a) { return {static_cast<f2c_rea
 inline f2c_complex operator-(int s, f2c_complex a) { return {static_cast<f2c_real>(s) - a.r, -a.i}; }
 inline f2c_complex operator*(int s, f2c_complex a) { return {static_cast<f2c_real>(s) * a.r, static_cast<f2c_real>(s) * a.i}; }
 
+// f2c_complex comparison operators
+inline f2c_logical operator==(f2c_complex a, f2c_complex b) { return f2c_logical(a.r == b.r && a.i == b.i ? -1 : 0); }
+inline f2c_logical operator!=(f2c_complex a, f2c_complex b) { return f2c_logical(a.r != b.r || a.i != b.i ? -1 : 0); }
+inline f2c_logical operator==(f2c_dcomplex a, f2c_dcomplex b) { return f2c_logical(a.r == b.r && a.i == b.i ? -1 : 0); }
+inline f2c_logical operator!=(f2c_dcomplex a, f2c_dcomplex b) { return f2c_logical(a.r != b.r || a.i != b.i ? -1 : 0); }
+
 #ifdef F2C_REAL_IS_DOUBLE
 // f2c_complex with f2c_double (long double when -r8) — avoids ambiguity with f2c_real (double)
 inline f2c_complex operator+(f2c_complex a, f2c_double s) { return {static_cast<f2c_real>(a.r + s), static_cast<f2c_real>(a.i)}; }

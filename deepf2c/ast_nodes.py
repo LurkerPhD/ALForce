@@ -603,7 +603,7 @@ FORTRAN_INTRINSIC_TO_C = {
     "INT":    "static_cast<f2c_integer>",
     "IFIX":   "static_cast<f2c_integer>",
     "IDINT":  "static_cast<f2c_integer>",
-    "REAL":   "static_cast<f2c_real>",
+    "REAL":   "f2c::real",
     "FLOAT":  "static_cast<f2c_real>",
     "DBLE":   "static_cast<double>",
     "DFLOAT": "static_cast<double>",

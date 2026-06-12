@@ -4360,7 +4360,7 @@ class CppGenerator:
                             if _has_complex_ref(v):
                                 return True
                     return False
-                if _has_complex_ref(value) or 'f2c::cmplx_' in val_str or 'f2c::dconjg' in val_str or 'f2c::conjg' in val_str:
+                if (_has_complex_ref(value) or 'f2c::cmplx_' in val_str or 'f2c::dconjg' in val_str or 'f2c::conjg' in val_str) and 'f2c::real(' not in val_str:
                     val_str = f"({val_str}).r"
         # Handle assignment from a CHARACTER*(*) function call:
         # caller must pass hidden result buffer + length
@@ -6860,7 +6860,15 @@ class CppGenerator:
             c_op = op_map.get(op.upper(), op)
             if op == "**":
                 # Match Fortran integer-power semantics (binary exponentiation)
-                return f"f2c::pow_int({left}, {right})"
+                # Use pow_int for integer exponents, std::pow for real/complex exponents
+                right_node = node.get("right")
+                is_int_exp = (isinstance(right_node, dict)
+                              and right_node.get("__type__") == "Literal"
+                              and right_node.get("lit_type") == "INTEGER")
+                if is_int_exp:
+                    return f"f2c::pow_int({left}, {right})"
+                else:
+                    return f"f2c::pow({left}, {right})"
             if op == "//":
                 # Fortran string concatenation: wrap string literals in std::string
                 # to enable "abc" + "def" which is invalid in plain C++

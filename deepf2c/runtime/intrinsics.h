@@ -178,7 +178,13 @@ inline f2c_real   aimag(const f2c_complex& z)  { return z.i; }
 inline f2c_double dimag(const f2c_dcomplex& z) { return z.i; }
 
 // ── REAL — extract real part (generic, for complex→real) ──────
+// Covers all Fortran REAL() use cases: scalar conversion and complex real-part extraction.
 
+inline f2c_real   real(f2c_real a)              { return a; }
+inline f2c_double real(f2c_double a)            { return a; }
+inline f2c_integer real(f2c_integer a)          { return static_cast<f2c_real>(a); }
+inline f2c_real   real(const f2c_complex& z)    { return z.r; }
+inline f2c_double real(const f2c_dcomplex& z)   { return z.r; }
 inline f2c_real   real_complex(const f2c_complex& z)  { return z.r; }
 inline f2c_double dreal(const f2c_dcomplex& z)        { return z.r; }
 
@@ -353,6 +359,63 @@ inline T pow_int(T x, f2c_integer m) {
         n >>= 1;
     }
     return neg ? static_cast<T>(1.0) / y : y;
+}
+
+// pow_int specializations for f2c_complex (avoids T{1}, T{0} construction issues)
+template<>
+inline f2c_complex pow_int(f2c_complex x, f2c_integer m) {
+    if (m == 0) return f2c_complex{1.0f, 0.0f};
+    bool neg = m < 0;
+    f2c_integer n = (neg ? -m : m);
+    f2c_complex y = (n & 1) ? x : f2c_complex{0.0f, 0.0f};
+    n >>= 1;
+    while (n) {
+        x = x * x;
+        if (n & 1) {
+            f2c_complex zero{0.0f, 0.0f};
+            y = (y.r != 0.0f || y.i != 0.0f) ? y * x : x;
+        }
+        n >>= 1;
+    }
+    return neg ? f2c_complex{1.0f, 0.0f} / y : y;
+}
+
+template<>
+inline f2c_dcomplex pow_int(f2c_dcomplex x, f2c_integer m) {
+    if (m == 0) return f2c_dcomplex{1.0, 0.0};
+    bool neg = m < 0;
+    f2c_integer n = (neg ? -m : m);
+    f2c_dcomplex y = (n & 1) ? x : f2c_dcomplex{0.0, 0.0};
+    n >>= 1;
+    while (n) {
+        x = x * x;
+        if (n & 1) {
+            f2c_dcomplex zero{0.0, 0.0};
+            y = (y.r != 0.0 || y.i != 0.0) ? y * x : x;
+        }
+        n >>= 1;
+    }
+    return neg ? f2c_dcomplex{1.0, 0.0} / y : y;
+}
+
+// ── Fortran-style exponentiation: x**y with real/complex exponent ──
+// For non-integer exponents, use std::pow or polar-form computation.
+
+inline f2c_complex pow(f2c_complex x, f2c_real y) {
+    // x^y = exp(y * log(x)) using polar form
+    f2c_real r = std::sqrt(x.r * x.r + x.i * x.i);
+    f2c_real theta = std::atan2(x.i, x.r);
+    f2c_real r_y = std::pow(r, y);
+    f2c_real theta_y = theta * y;
+    return {r_y * std::cos(theta_y), r_y * std::sin(theta_y)};
+}
+
+inline f2c_dcomplex pow(f2c_dcomplex x, f2c_double y) {
+    f2c_double r = std::sqrt(x.r * x.r + x.i * x.i);
+    f2c_double theta = std::atan2(x.i, x.r);
+    f2c_double r_y = std::pow(r, y);
+    f2c_double theta_y = theta * y;
+    return {r_y * std::cos(theta_y), r_y * std::sin(theta_y)};
 }
 
 // ── LOC(x) — address of variable (Cray pointer / LOC() intrinsic) ──

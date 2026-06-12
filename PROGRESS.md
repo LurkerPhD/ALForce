@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 1 |
-| ⚠ 输出不一致 (DIFF) | 153 |
+| ⚠ 输出不一致 (DIFF) | 152 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 401 |
+| ✅ 已完成 (PASS) | 402 |
 | **总计** | **653** |
 
 ### ❌ 编译失败
@@ -171,7 +171,7 @@
 [x] call_matmul_para (已完成)
 [x] case_as_var (输出不一致)
 [x] cexp (输出不一致)
-[ ] data_32 (DIFF)
+[x] data_32 (已完成)
 [ ] character_1_array_passing (输出不一致)
 [ ] character_1_f90 (输出不一致)
 [ ] character_array_in_common (输出不一致)

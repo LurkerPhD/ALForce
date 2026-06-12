@@ -316,6 +316,7 @@ class CppGenerator:
         expr = self._expr_str(node)
         if isinstance(node, dict) and node.get("__type__") == "Identifier":
             iname = node.get("name", "").lower()
+            safe_iname = _safe_ident(iname)
             dims = self._get_var_dim(iname)
             if dims:
                 # Check for deferred-shape dims ([:]) — use .size() for std::vector
@@ -324,10 +325,10 @@ class CppGenerator:
                     for d in dims
                 )
                 if is_deferred:
-                    size_expr = f"{iname}.size()"
+                    size_expr = f"{safe_iname}.size()"
                 else:
                     size_expr = self._array_size_expr(dims)
-                return f"f2c::ido(1, {size_expr}, [&](f2c_integer _f2c_fi) {{ return {iname}[(_f2c_fi - 1)]; }})"
+                return f"f2c::ido(1, {size_expr}, [&](f2c_integer _f2c_fi) {{ return {safe_iname}[(_f2c_fi - 1)]; }})"
         # Handle array slice on member access: o%items(1:3)%value → f2c::ido loop
         if isinstance(node, dict) and node.get("__type__") == "MemberAccess":
             target = node.get("target", {})
@@ -5417,6 +5418,9 @@ class CppGenerator:
                             self._emit(f"std::copy(_f2c_arr_res_{self._tmp_counter}.data, _f2c_arr_res_{self._tmp_counter}.data + {total}, &{tgt_str}{flats});")
                         else:
                             self._emit(f"std::fill(&{tgt_str}{flats}, &{tgt_str}{flats} + {total}, {val_str});")
+                    else:
+                        # Scalar value (literal/identifier) assigned to array: fill all elements
+                        self._emit(f"std::fill(&{tgt_str}{flats}, &{tgt_str}{flats} + {total}, {val_str});")
                 else:
                     self._emit(f"std::fill(&{tgt_str}{flats}, &{tgt_str}{flats} + {total}, 0);")
                 return
@@ -6266,7 +6270,13 @@ class CppGenerator:
                 self._collect_assign_stmt_vars(stmt.get("body", []), assign_vars)
             elif t == "SelectCase":
                 for case in stmt.get("cases", []):
-                    self._collect_assign_stmt_vars(case.get("body", []), assign_vars)
+                    if isinstance(case, (list, tuple)) and len(case) >= 2:
+                        self._collect_assign_stmt_vars(case[1], assign_vars)
+                    elif isinstance(case, dict):
+                        self._collect_assign_stmt_vars(case.get("body", []), assign_vars)
+                default_body = stmt.get("default_body", [])
+                if default_body:
+                    self._collect_assign_stmt_vars(default_body, assign_vars)
 
     def _collect_assign_target_labels(self, body: list) -> set:
         """Collect labels that are targets of ASSIGN statements (labels on Continue/statement nodes,
@@ -7928,10 +7938,10 @@ class CppGenerator:
                     return f"{name}({self._expr_str(flat_indices[0])})"
             # Convert Fortran-based to 0-based using per-dimension lower bound
             idx_strs = []
-            dims = self._get_var_dim(name)
+            dims = self._get_var_dim(name_raw)
             for i, idx in enumerate(indices):
                 if idx is not None:
-                    lb = self._dim_lower_bound(i, name)
+                    lb = self._dim_lower_bound(i, name_raw)
                     # Handle range [lo, hi] - use lower bound
                     if isinstance(idx, list) and len(idx) == 2:
                         idx_strs.append(f"({self._expr_str(idx[0])} - {lb})")
@@ -7950,7 +7960,7 @@ class CppGenerator:
                         stride_expr = " * ".join(stride_parts)
                         flat_parts.append(f"({idx}) * ({stride_expr})")
                     if i < len(dims):
-                        sz_str = self._dim_stride_str(dims[i], name)
+                        sz_str = self._dim_stride_str(dims[i], name_raw)
                         if sz_str != "1":
                             stride_parts.append(sz_str)
                     else:

@@ -64,7 +64,7 @@ FORTRAN_KEYWORDS = {
     "IF", "THEN", "ELSE", "ELSEIF", "ELSE", "ENDIF",
     "DO", "WHILE", "ENDDO", "CONTINUE", "CYCLE", "EXIT",
     "GOTO", "GO", "TO", "ASSIGN", "PAUSE",
-    "SELECT", "CASE", "DEFAULT", "ENDSELECT",
+    "SELECT", "DEFAULT", "ENDSELECT",
     "WHERE", "ELSEWHERE", "ENDWHERE",
     "FORALL", "ENDFORALL",
     "RETURN", "STOP", "CALL",
@@ -94,6 +94,7 @@ SOFT_KEYWORDS = {
     "IN", "OUT", "INOUT", "STAT", "END", "ERR", "UNIT", "FMT",
     "REC", "FILE", "STATUS", "ACCESS", "FORM", "RECL", "BLANK",
     "POSITION", "ACTION", "DELIM", "PAD", "ADVANCE", "NML",
+    "CASE",
 }
 
 

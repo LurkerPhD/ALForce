@@ -2663,7 +2663,11 @@ class FortranParser:
     def _parse_select(self) -> SelectCase:
         """Parse SELECT CASE construct."""
         self.advance()  # consume SELECT
-        self.expect(TokenKind.KEYWORD, "CASE")
+        # CASE can be KEYWORD or IDENTIFIER (soft keyword)
+        tok = self.peek()
+        if not tok or tok.value.upper() != "CASE":
+            self.error(f"Expected 'CASE' after SELECT, got '{tok.value if tok else 'EOF'}'")
+        self.advance()
         self.expect(TokenKind.DELIMITER, "(")
         expr = self.parse_expression()
         self.expect(TokenKind.DELIMITER, ")")
@@ -2683,7 +2687,7 @@ class FortranParser:
                 self.pos += 1
                 nt = self.peek() if self.pos < len(self.tokens) else None
                 self.pos = saved
-                if nt and nt.kind == TokenKind.KEYWORD:
+                if nt and (nt.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)):
                     nkw = nt.value.upper()
                     if nkw == "CASE":
                         return 'CASE', lbl
@@ -2695,10 +2699,10 @@ class FortranParser:
                         saved2 = self.pos + 1
                         nt2 = self.tokens[saved2] if saved2 < len(self.tokens) else None
                         self.pos = saved
-                        if nt2 and nt2.kind == TokenKind.KEYWORD and nt2.value.upper() == "SELECT":
+                        if nt2 and nt2.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER) and nt2.value.upper() == "SELECT":
                             return 'ENDSELECT', lbl
                 return None, 0
-            if tok.kind == TokenKind.KEYWORD:
+            if tok.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER):
                 kw = tok.value.upper()
                 if kw == "CASE":
                     return 'CASE', 0
@@ -2711,7 +2715,7 @@ class FortranParser:
                     self.pos += 1
                     nt = self.peek() if self.pos < len(self.tokens) else None
                     self.pos = saved
-                    if nt and nt.kind == TokenKind.KEYWORD and nt.value.upper() == "SELECT":
+                    if nt and nt.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER) and nt.value.upper() == "SELECT":
                         return 'ENDSELECT', 0
             return None, 0
 

@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 62 |
+| ❌ C++编译失败 (build) | 60 |
 | ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 354 |
+| ✅ 已完成 (PASS) | 356 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -21,8 +21,6 @@
 > C++ 编译失败或有链接错误
 [x] array_intrinsics
 [x] array_slice
-[ ] data_byte
-[ ] data_byte
 [ ] derived_type_default_init
 [ ] do_empty
 [ ] entry_sub_3
@@ -378,6 +376,7 @@
 [x] cexp
 [x] char_EQ_long
 [x] cycle_exit
+[x] data_byte
 [x] data_16
 [x] character_1_array_passing
 [x] character_1_f90

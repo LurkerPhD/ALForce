@@ -2377,15 +2377,21 @@ class CppGenerator:
                     self._declared_dims[vname] = alias_dims
             else:
                 # Local scalar alias: scalar reference
-                sub_strs = []
-                for i, idx in enumerate(indices):
-                    lb = self._dim_lower_bound(i, base_name) if i < len(base_dims) else 1
-                    sub_strs.append(f"({idx} - {lb})")
-                subscript = "][".join(sub_strs) if sub_strs else ""
-                if subscript:
-                    self._emit(f"{c_type}& {safe_name} = {safe_base}[{subscript}];")
+                if not base_dims and base_name not in common_names:
+                    # Base is a non-COMMON scalar — use reinterpret_cast for type aliasing.
+                    # This handles EQUIVALENCE between different types (e.g. BYTE and CHARACTER*1),
+                    # where the base variable might be a data_var<T> which has no operator[].
+                    self._emit(f"{c_type}& {safe_name} = *reinterpret_cast<{c_type}*>(&{safe_base});")
                 else:
-                    self._emit(f"{c_type}& {safe_name} = {safe_base};")
+                    sub_strs = []
+                    for i, idx in enumerate(indices):
+                        lb = self._dim_lower_bound(i, base_name) if i < len(base_dims) else 1
+                        sub_strs.append(f"({idx} - {lb})")
+                    subscript = "][".join(sub_strs) if sub_strs else ""
+                    if subscript:
+                        self._emit(f"{c_type}& {safe_name} = {safe_base}[{subscript}];")
+                    else:
+                        self._emit(f"{c_type}& {safe_name} = {safe_base};")
         self._emit()
 
     @staticmethod

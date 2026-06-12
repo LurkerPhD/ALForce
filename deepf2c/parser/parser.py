@@ -2742,11 +2742,21 @@ class FortranParser:
             self._parse_do_body(loop.body)
             return loop
 
-        # DO label var = start, end [, step]
-        label = 0
+        # DO label WHILE (condition)
         if self.peek().kind == TokenKind.INTEGER_LIT:
             label = int(self.advance().value)
+            if self.match(TokenKind.KEYWORD, "WHILE"):
+                self.advance()
+                self.expect(TokenKind.DELIMITER, "(")
+                condition = self.parse_expression()
+                self.expect(TokenKind.DELIMITER, ")")
+                loop = DoLoop(is_do_while=True, while_condition=condition, label=label)
+                self._parse_do_body(loop.body, label)
+                return loop
+        else:
+            label = 0
 
+        # DO label var = start, end [, step]
         if self.peek().kind == TokenKind.IDENTIFIER:
             var_name = self.advance().value
             self.expect(TokenKind.OPERATOR, "=")

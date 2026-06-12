@@ -2685,7 +2685,10 @@ class CppGenerator:
         external_param_names: set = set()
         for p in params:
             pname_low = p.get("name", "").lower()
-            if pname_low in func_call_names_in_body:
+            if pname_low in func_call_names_in_body and pname_low not in param_dims:
+                # Only treat as external function if it has no dimension declaration
+                # (Fortran array access has same syntax as function call, so we must
+                # exclude parameters that are declared as arrays)
                 external_param_names.add(pname_low)
             elif (pname_low in call_arg_names and 
                   pname_low not in param_dims and

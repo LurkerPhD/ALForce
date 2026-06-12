@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 57 |
+| ❌ C++编译失败 (build) | 56 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 162 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 283 |
+| ✅ 已完成 (PASS) | 284 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -65,7 +65,7 @@
 [x] ibset (C++编译失败)
 [x] integer_character (已完成)
 [x] interface (C++编译失败)
-[ ] interface_block (C++编译失败)
+[x] interface_block (C++编译失败)
 [ ] internal_procedure (C++编译失败)
 [ ] intrinsic_func_ishft (C++编译失败)
 [ ] intrinsic_func_ishft_2 (C++编译失败)

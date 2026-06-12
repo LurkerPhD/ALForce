@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 7 |
+| ❌ C++编译失败 (build) | 6 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 331 |
+| ✅ 已完成 (PASS) | 332 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -103,7 +103,7 @@
 [x] subroutine_4 (C++编译失败)
 [x] subroutine_7 (C++编译失败)
 [x] subroutine_9 (C++编译失败)
-[ ] sum (C++编译失败)
+[x] sum (C++编译失败)
 [ ] toreal (C++编译失败)
 [ ] transfer1 (C++编译失败)
 [ ] transfer2 (C++编译失败)

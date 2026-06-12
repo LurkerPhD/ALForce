@@ -29,6 +29,16 @@ inline arr1d<T> abs(const T (&arr)[N]) {
 
 // ── SUM ─────────────────────────────────────────────────────────
 
+// Raw C array overload (e.g. local fixed-size arrays, data_var<T> arrays)
+template<typename T, std::size_t N>
+inline T sum(const T (&arr)[N]) {
+    T s = T(0);
+    for (std::size_t i = 0; i < N; i++) {
+        s += arr[i];
+    }
+    return s;
+}
+
 template<typename T>
 T sum(const arr1d<T>& arr) {
     T s = T(0);

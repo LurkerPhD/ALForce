@@ -5240,45 +5240,25 @@ class CppGenerator:
             if tt == "ImpliedDo":
                 has_implied = True
                 break
-        if has_implied and len(targets) == 1:
-            # Single ImpliedDo: (expr, var=start, end) /vals/ → for loop
-            ido = targets[0]
-            body = ido.get("body")
-            # Check for nested ImpliedDo: e.g. ((nums(i,j),j=1,3),i=1,2)
-            if isinstance(body, dict) and body.get("__type__") == "ImpliedDo":
-                self._emit_data_nested_implied_do(ido, values)
-                return
-            var = ido.get("var", "i")
-            start = self._expr_str(ido.get("start"))
-            end = self._expr_str(ido.get("end"))
-            step = ido.get("step")
-            step_str = ", " + self._expr_str(step) if step is not None else ""
-            # Normalize body to a list (single expression → one-element list)
-            body_items = body if isinstance(body, list) else [body]
-            num_body = len(body_items)
-            self._emit(f"// DATA implied-DO ({var}={start},{end})")
-            if len(values) == 1:
-                # Single value repeats for all iterations and all body items
-                val_str = self._expr_str(values[0])
-                self._emit(f"for (f2c_integer {var} = {start}; {var} <= {end}; {var} += 1{step_str}) {{")
-                for item in body_items:
-                    self._emit(f"    {self._expr_str(item)} = {val_str};")
-                self._emit(f"}}")
+        if has_implied:
+            if len(targets) == 1:
+                # Single ImpliedDo target
+                self._emit_data_single_implied_do(targets[0], values)
             else:
-                # Map each value to a specific (iteration, body_item) pair
-                vals_per_iter = num_body
-                self._emit(f"{{")
-                self._emit(f"    f2c_integer _di_{var} = {start};")
-                for iter_idx in range(0, len(values), vals_per_iter):
-                    chunk = values[iter_idx:iter_idx + vals_per_iter]
-                    assignments = "; ".join(
-                        f"{self._expr_str(body_items[j])} = {self._expr_str(chunk[j])}"
-                        for j in range(min(len(chunk), num_body))
-                    )
-                    self._emit(f"    {{ f2c_integer {var} = _di_{var}; {assignments}; }}")
-                    if iter_idx + vals_per_iter < len(values):
-                        self._emit(f"    _di_{var} += 1;")
-                self._emit(f"}}")
+                # Multiple ImpliedDo targets — partition values and emit each separately
+                self._emit("// DATA multiple implied-DO groups")
+                self._emit("{")
+                self.indent_level += 1
+                val_offset = 0
+                for tgt in targets:
+                    if tgt.get("__type__", "") != "ImpliedDo":
+                        continue
+                    n_vals = self._implied_do_value_count(tgt)
+                    chunk = values[val_offset:val_offset + n_vals]
+                    self._emit_data_single_implied_do(tgt, chunk)
+                    val_offset += n_vals
+                self.indent_level -= 1
+                self._emit("}")
             return
         # Check for ArrayRef targets: individual element assignments
         has_arrayref = False
@@ -5302,6 +5282,74 @@ class CppGenerator:
             for i, tgt in enumerate(targets):
                 if i < len(values):
                     self._emit(f"{self._expr_str(tgt)} = {self._expr_str(values[i])};")
+
+    def _emit_data_single_implied_do(self, ido: dict, values: list):
+        """Emit a single ImpliedDo DATA target with its values."""
+        body = ido.get("body")
+        # Check for nested ImpliedDo: e.g. ((nums(i,j),j=1,3),i=1,2)
+        if isinstance(body, dict) and body.get("__type__") == "ImpliedDo":
+            self._emit_data_nested_implied_do(ido, values)
+            return
+        var = ido.get("var", "i")
+        start = self._expr_str(ido.get("start"))
+        end = self._expr_str(ido.get("end"))
+        step = ido.get("step")
+        step_str = ", " + self._expr_str(step) if step is not None else ""
+        # Normalize body to a list (single expression → one-element list)
+        body_items = body if isinstance(body, list) else [body]
+        num_body = len(body_items)
+        self._emit(f"// DATA implied-DO ({var}={start},{end})")
+        if len(values) == 1:
+            # Single value repeats for all iterations and all body items
+            val_str = self._expr_str(values[0])
+            self._emit(f"for (f2c_integer {var} = {start}; {var} <= {end}; {var} += 1{step_str}) {{")
+            for item in body_items:
+                self._emit(f"    {self._expr_str(item)} = {val_str};")
+            self._emit(f"}}")
+        else:
+            # Map each value to a specific (iteration, body_item) pair
+            vals_per_iter = num_body
+            self._emit(f"{{")
+            self._emit(f"    f2c_integer _di_{var} = {start};")
+            for iter_idx in range(0, len(values), vals_per_iter):
+                chunk = values[iter_idx:iter_idx + vals_per_iter]
+                assignments = "; ".join(
+                    f"{self._expr_str(body_items[j])} = {self._expr_str(chunk[j])}"
+                    for j in range(min(len(chunk), num_body))
+                )
+                self._emit(f"    {{ f2c_integer {var} = _di_{var}; {assignments}; }}")
+                if iter_idx + vals_per_iter < len(values):
+                    self._emit(f"    _di_{var} += 1;")
+            self._emit(f"}}")
+
+    def _implied_do_value_count(self, ido: dict) -> int:
+        """Compute total number of values consumed by an (optionally nested) ImpliedDo."""
+        start_val = ido.get("start", {})
+        end_val = ido.get("end", {})
+
+        def _int_val(v):
+            if isinstance(v, dict):
+                vv = v.get("value", 1)
+                return int(vv) if not isinstance(vv, str) else int(vv)
+            return int(v)
+
+        start = _int_val(start_val)
+        end = _int_val(end_val)
+        step_v = ido.get("step", None)
+        if step_v is not None:
+            step = _int_val(step_v)
+        else:
+            step = 1
+        iters = max(0, (end - start) // step + 1)
+
+        body = ido.get("body")
+        if isinstance(body, dict) and body.get("__type__") == "ImpliedDo":
+            inner_total = self._implied_do_value_count(body)
+            return iters * inner_total
+        elif isinstance(body, list):
+            return iters * len(body)
+        else:
+            return iters
 
     def _data_value_c_type(self, values: list) -> str:
         """Determine C++ array element type for a list of DATA values."""
@@ -5405,8 +5453,10 @@ class CppGenerator:
         var = ido.get("var", "i")
         start = self._expr_str(ido.get("start"))
         end = self._expr_str(ido.get("end"))
+        step = ido.get("step")
+        step_str = self._expr_str(step) if step is not None else "1"
 
-        self._emit(f"for (f2c_integer {var} = {start}; {var} <= {end}; {var} += 1) {{")
+        self._emit(f"for (f2c_integer {var} = {start}; {var} <= {end}; {var} += {step_str}) {{")
         self.indent_level += 1
 
         if isinstance(body, dict) and body.get("__type__") == "ImpliedDo":
@@ -5430,8 +5480,10 @@ class CppGenerator:
         var = ido.get("var", "i")
         start = self._expr_str(ido.get("start"))
         end = self._expr_str(ido.get("end"))
+        step = ido.get("step")
+        step_str = self._expr_str(step) if step is not None else "1"
 
-        self._emit(f"for (f2c_integer {var} = {start}; {var} <= {end}; {var} += 1) {{")
+        self._emit(f"for (f2c_integer {var} = {start}; {var} <= {end}; {var} += {step_str}) {{")
         self.indent_level += 1
 
         if isinstance(body, dict) and body.get("__type__") == "ImpliedDo":

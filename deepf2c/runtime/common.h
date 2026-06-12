@@ -70,6 +70,36 @@ using f2c_double  = double;      // REAL*8, DOUBLE PRECISION (8 bytes)
 
 using f2c_ptr_int = intptr_t;     // Pointer-sized integer (for Cray pointers, LOC())
 
+// ── Type-erased IOSTAT variable ──
+// Accepts both f2c_integer (default kind) and explicitly-kinded integers
+// (e.g., f2c_i4) via template bind(). The IOSTAT value is always small
+// enough to truncate safely.
+struct iostat_var {
+    void* ptr = nullptr;
+    size_t elem_size = 0;
+
+    bool is_bound() const { return ptr != nullptr; }
+
+    template<typename T>
+    void bind(T& v) {
+        ptr = &v;
+        elem_size = sizeof(T);
+    }
+
+    void assign(f2c_integer val) {
+        if (!ptr) return;
+        if (elem_size == sizeof(f2c_integer)) {
+            *static_cast<f2c_integer*>(ptr) = val;
+        } else if (elem_size == sizeof(int32_t)) {
+            *static_cast<int32_t*>(ptr) = static_cast<int32_t>(val);
+        } else if (elem_size == sizeof(int16_t)) {
+            *static_cast<int16_t*>(ptr) = static_cast<int16_t>(val);
+        } else if (elem_size == sizeof(int8_t)) {
+            *static_cast<int8_t*>(ptr) = static_cast<int8_t>(val);
+        }
+    }
+};
+
 // LOGICAL: distinct type for template dispatch (Fortran .TRUE. = -1, .FALSE. = 0)
 // When -DF2C_INTEGER_IS_I8, matches gfortran -fdefault-integer-8 (8-byte logical).
 #ifdef F2C_INTEGER_IS_I8

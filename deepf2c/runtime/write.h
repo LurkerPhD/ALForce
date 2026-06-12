@@ -769,7 +769,7 @@ struct write_builder {
     bool skip_prefix = false;            // suppress prefix output during wrap
 
     // ── IOSTAT ──
-    f2c_integer* iostat_ptr = nullptr;
+    iostat_var iostat_ptr;
 
     // ── Direct access ──
     int rec_num = 0;
@@ -793,7 +793,8 @@ struct write_builder {
     // ── Chainable options ──
     write_builder& advance(const char* v) { advance_val = v; return *this; }
     write_builder& unformatted()          { is_unformatted = true; return *this; }
-    write_builder& iostat(f2c_integer& v) { iostat_ptr = &v; return *this; }
+    template<typename T>
+    write_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
     write_builder& rec(int r)             { rec_num = r; return *this; }
 
     // ── Write a single formatted value by index ──
@@ -1308,13 +1309,13 @@ struct write_builder {
 
     // ── Destructor: finalize output ──
     ~write_builder() {
-        if (!fp) { if (iostat_ptr) *iostat_ptr = 5007; return; }
+        if (!fp) { iostat_ptr.assign(5007); return; }
         // Check write access
         if (!units().can_write(unit_num)) {
-            if (iostat_ptr) *iostat_ptr = 5007;
+            iostat_ptr.assign(5007);
             return;  // silently skip writes to read-only units
         }
-        if (is_unformatted) { if (iostat_ptr) *iostat_ptr = 0; return; }
+        if (is_unformatted) { iostat_ptr.assign(0); return; }
         if (!fmt) {
             // List-directed: emit newline
             write_end_record_fp(fp);
@@ -1337,12 +1338,12 @@ struct write_builder {
             }
         }
         if (fflush(fp) != 0) {
-            if (iostat_ptr) *iostat_ptr = 5007;
+            iostat_ptr.assign(5007);
         } else {
-            if (iostat_ptr) *iostat_ptr = 0;
+            iostat_ptr.assign(0);
         }
         // Check if write errors occurred
-        if (ferror(fp) && iostat_ptr) *iostat_ptr = 5007;
+        if (ferror(fp)) iostat_ptr.assign(5007);
         // Truncate file to current position after write (Fortran semantics:
         // sequential write to existing file truncates remaining old content)
         if (fp != stdout && fp != stderr && unit_num > 0) {

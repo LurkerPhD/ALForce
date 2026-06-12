@@ -114,13 +114,14 @@ struct open_builder {
     const char* delim_    = nullptr;
     const char* pad_      = nullptr;
     int recl_ = 0;
-    f2c_integer* iostat_ptr_ = nullptr;
+    iostat_var iostat_ptr_;
 
     explicit open_builder(int u) : unit(u) {}
     open_builder(const open_builder&) = delete;
     open_builder& operator=(const open_builder&) = delete;
 
-    open_builder& iostat(f2c_integer& v) { iostat_ptr_ = &v; return *this; }
+    template<typename T>
+    open_builder& iostat(T& v) { iostat_ptr_.bind(v); return *this; }
 
     // newunit: auto-assign a free unit number (Fortran NEWUNIT= specifier)
     open_builder& newunit(f2c_integer& v) {
@@ -177,16 +178,16 @@ public:
         bool _ok = units().open_unit(unit, filename_.empty() ? "" : filename_.c_str(),
                                      access_, form_, status_, action_,
                                      blank_, position_, recl_, delim_, pad_);
-        if (iostat_ptr_) {
+        if (iostat_ptr_.is_bound()) {
             if (!_ok) {
                 // OPEN failed: set iostat based on status
                 std::string _s = status_ ? status_ : "";
                 for (auto& _c : _s) _c = toupper((unsigned char)_c);
-                if (_s == "NEW") *iostat_ptr_ = 17;        // file exists
-                else if (_s == "OLD") *iostat_ptr_ = 2;    // file not found
-                else *iostat_ptr_ = 5001;                   // general error
+                if (_s == "NEW") iostat_ptr_.assign(17);        // file exists
+                else if (_s == "OLD") iostat_ptr_.assign(2);    // file not found
+                else iostat_ptr_.assign(5001);                   // general error
             } else {
-                *iostat_ptr_ = 0;
+                iostat_ptr_.assign(0);
             }
         }
     }
@@ -295,7 +296,7 @@ struct read_builder {
     bool is_unformatted = false;
     int end_label = 0;
     int err_label = 0;
-    f2c_integer* iostat_ptr = nullptr;
+    iostat_var iostat_ptr;
     bool read_error = false;             // set when fscanf fails (triggers err=)
     bool end_of_file = false;            // set when fp is null (triggers end=)
     int rec_num = 0;                     // direct access record number (0 = sequential)
@@ -333,6 +334,7 @@ struct read_builder {
         for (int i = 0; i < other.n_specs; i++) r_specs[i] = std::move(other.r_specs[i]);
         other.fp = nullptr;
         other.owns_fp = false;
+        other.iostat_ptr = {};  // move semantics: source no longer owns it
     }
     read_builder& operator=(read_builder&& other) noexcept {
         if (this != &other) {
@@ -341,6 +343,7 @@ struct read_builder {
             is_unformatted = other.is_unformatted;
             end_label = other.end_label; err_label = other.err_label;
             iostat_ptr = other.iostat_ptr;
+            other.iostat_ptr = {};  // move semantics: source no longer owns it
             read_error = other.read_error;
             end_of_file = other.end_of_file;
             rec_num = other.rec_num;
@@ -405,7 +408,8 @@ struct read_builder {
     read_builder& unformatted() { is_unformatted = true; return *this; }
     read_builder& end(int lbl) { end_label = lbl; return *this; }
     read_builder& err(int lbl) { err_label = lbl; return *this; }
-    read_builder& iostat(f2c_integer& v) { iostat_ptr = &v; return *this; }
+    template<typename T>
+    read_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
 
     // ── Direct-access seek ──
     void _seek_to_record() {
@@ -501,7 +505,7 @@ struct read_builder {
                 if (!fgets(_record_buf, sizeof(_record_buf), fp)) {
                     // EOF or error: set end_of_file for was_eof() check
                     end_of_file = feof(fp) != 0;
-                    if (end_of_file && iostat_ptr) *iostat_ptr = -1;
+                    if (end_of_file) iostat_ptr.assign(-1);
                     return *this;
                 }
                 // Clear EOF: a successful record read should not falsely
@@ -697,22 +701,20 @@ struct read_builder {
                     }
                 }
             }
-            if (iostat_ptr) {
-                if (read_error) {
-                    // Format mismatch or field parse failure: iostat > 0
-                    *iostat_ptr = (rec_num != 0) ? 5001 : 5005;
-                } else if (end_of_file || was_eof) {
-                    // End-of-file: iostat < 0
-                    *iostat_ptr = -1;
-                } else if (ferror(fp)) {
-                    *iostat_ptr = 5007;
-                } else {
-                    *iostat_ptr = 0;
-                }
+            if (read_error) {
+                // Format mismatch or field parse failure: iostat > 0
+                iostat_ptr.assign((rec_num != 0) ? 5001 : 5005);
+            } else if (end_of_file || was_eof) {
+                // End-of-file: iostat < 0
+                iostat_ptr.assign(-1);
+            } else if (ferror(fp)) {
+                iostat_ptr.assign(5007);
+            } else {
+                iostat_ptr.assign(0);
             }
             if (owns_fp) fclose(fp);
         } else {
-            if (iostat_ptr) *iostat_ptr = (rec_num != 0) ? 5001 : -1;
+            iostat_ptr.assign((rec_num != 0) ? 5001 : -1);
         }
     }
 };

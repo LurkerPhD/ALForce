@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 14 |
+| ❌ C++编译失败 (build) | 13 |
 | ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 402 |
+| ✅ 已完成 (PASS) | 403 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -25,7 +25,6 @@
 [x] long_lines
 [x] module_access
 [x] pure_function
-[ ] read_iostat_end_err_1
 [ ] read_test_1_iostat
 [ ] semicolon
 [ ] slice_open_range
@@ -617,6 +616,7 @@
 [x] read_fmt_past_end_of_line
 [x] read_char_to_integer
 [x] read_i
+[x] read_iostat_end_err_1
 [x] read_lines
 [x] read_test_2
 [x] real_array_example

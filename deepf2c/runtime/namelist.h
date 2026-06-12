@@ -99,7 +99,7 @@ struct namelist_write_builder {
 struct namelist_read_builder {
     FILE* fp;
     f2c_integer error_code = 0;
-    f2c_integer* iostat_ptr = nullptr;
+    iostat_var iostat_ptr;
 
     namelist_read_builder(FILE* f, const char* gname)
         : fp(f) {
@@ -113,14 +113,15 @@ struct namelist_read_builder {
     }
 
     ~namelist_read_builder() {
-        if (iostat_ptr) *iostat_ptr = error_code;
+        iostat_ptr.assign(error_code);
     }
 
     namelist_read_builder(const namelist_read_builder&) = delete;
     namelist_read_builder& operator=(const namelist_read_builder&) = delete;
 
-    namelist_read_builder& iostat(f2c_integer& v) {
-        iostat_ptr = &v;
+    template<typename T>
+    namelist_read_builder& iostat(T& v) {
+        iostat_ptr.bind(v);
         return *this;
     }
 

@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 34 |
+| ❌ C++编译失败 (build) | 33 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 304 |
+| ✅ 已完成 (PASS) | 305 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -84,7 +84,7 @@
 [x] optional_arg (C++编译失败)
 [x] parameter_for_arg_and_cmn_dim (C++编译失败)
 [x] parameter_has_function (C++编译失败)
-[ ] parameter_save (C++编译失败)
+[x] parameter_save (C++编译失败)
 [ ] passing_arrays (C++编译失败)
 [ ] passing_arrays_2 (C++编译失败)
 [ ] passing_strings (C++编译失败)

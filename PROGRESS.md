@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 31 |
+| ❌ convert失败 | 30 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 359 |
+| ✅ 已完成 (PASS) | 360 |
 | **总计** | **652** |
 
 ### ❌ 编译失败
@@ -125,7 +125,7 @@
 [x] complex_called (convert失败)
 [x] complex_compare_integer (convert失败)
 [x] complex_example (已完成)
-[ ] complex_to_scalar (convert失败)
+[x] complex_to_scalar
 [ ] conjg (convert失败)
 [ ] const_expressions (convert失败)
 [ ] cosh (convert失败)

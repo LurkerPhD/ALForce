@@ -26,4 +26,4 @@ std::copy(_f2c_arr_res_1.data, _f2c_arr_res_1.data + 4, &c[0]);
 ## 影响
 
 - **新增 PASS**: matmul
-- 相关案例 `matmul_real` 和 `matmul_complex` 仍需后续处理
+- 相关案例 `matmul_real` 和 `matmul_complex` 仍需后续处理（已由 #111 和 #112 分别处理完成）

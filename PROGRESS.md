@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 10 |
+| ❌ convert失败 | 9 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 382 |
+| ✅ 已完成 (PASS) | 383 |
 | **总计** | **654** |
 
 ### ❌ 编译失败
@@ -145,7 +145,7 @@
 [x] kind_parameter
 [x] loop_do1 (convert失败)
 [x] loop_do2 (convert失败)
-[ ] matmul_complex (convert失败)
+[x] matmul_complex (convert失败)
 [ ] neqv_priority (convert失败)
 [ ] operator_overload (convert失败)
 [ ] parameters_2 (convert失败)

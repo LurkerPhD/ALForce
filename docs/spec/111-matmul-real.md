@@ -19,4 +19,4 @@
 ## 影响
 
 - **新增 PASS**: matmul_real
-- 相关案例 `matmul_complex` 仍需后续处理
+- 相关案例 `matmul_complex` 仍需后续处理（已由 #112 处理完成）

@@ -178,11 +178,11 @@ arr2d<T> matmul(const arr2d<T>& a, const arr2d<T>& b) {
 
     for (f2c_integer j = 0; j < n; j++) {        // columns of C
         for (f2c_integer i = 0; i < m; i++) {     // rows of C
-            T s = T(0);
+            T s{};
             for (f2c_integer p = 0; p < k; p++) {
                 // A(i,p) = data[i*s1 + p*s2], B(p,j) = data[p*b.s1 + j*b.s2]
-                s += a.data[i * a.s1 + p * a.s2]
-                   * b.data[p * b.s1 + j * b.s2];
+                s = s + a.data[i * a.s1 + p * a.s2]
+                       * b.data[p * b.s1 + j * b.s2];
             }
             // C(i,j) in column-major: c.data[i*c.s1 + j*c.s2]
             c.data[i * c.s1 + j * c.s2] = s;

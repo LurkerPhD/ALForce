@@ -4765,6 +4765,7 @@ class CppGenerator:
                             else:
                                 total_parts.append(str(val).lower())
                 total_expr = " * ".join(total_parts) if total_parts else "1"
+                total = total_expr
                 # Check if value is also an array variable → array copy
                 val_name = value.get("name", "") if isinstance(value, dict) else ""
                 val_dims = self._get_var_dim(val_name.lower()) if val_name else []
@@ -6804,7 +6805,8 @@ class CppGenerator:
                 else:
                     self._emit(f"f2c::fstring<{effective_char_len}> {_safe_ident(vname)}{init_str};")
             # Update local_var_types with the correct fstring<N> type
-            self._local_var_types[vname] = f"f2c::fstring<{effective_char_len}>"
+            if var_type == "CHARACTER":
+                self._local_var_types[vname] = f"f2c::fstring<{effective_char_len}>"
             # CHARACTER handling done; skip generic array/fallback paths below
             if var_type == "CHARACTER":
                 continue

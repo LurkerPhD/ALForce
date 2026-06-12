@@ -202,8 +202,20 @@ class FortranParser:
             elif keyword == "MODULE":
                 units.append(self.parse_module())
             elif keyword == "TYPE":
-                # TYPE :: name ... END TYPE
-                units.append(self.parse_type_block())
+                # TYPE :: name ... END TYPE  vs  TYPE(name) :: v (type declaration)
+                save = self.pos
+                self.advance()  # skip TYPE
+                has_dcolon = (self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":")
+                self.pos = save
+                if has_dcolon:
+                    units.append(self.parse_type_block())
+                else:
+                    # TYPE(name) :: var — fall through to parse_statement
+                    stmt = self.parse_statement()
+                    prog = Program(name="implied_program", source_file=self.source_file)
+                    prog.body.append(stmt)
+                    self._parse_remaining_into_body(prog.body)
+                    units.append(prog)
             elif keyword == "END":
                 self.advance()  # skip END at top level (implied program end)
                 break
@@ -1184,6 +1196,15 @@ class FortranParser:
                 continue
 
             tok = self.peek()
+            # Stop at initialization operators (=, =>)
+            if tok.kind == TokenKind.OPERATOR and tok.value in ("=", ">"):
+                break
+            # Skip :: (F90 double-colon separator)
+            if tok.kind == TokenKind.DELIMITER and tok.value == ":":
+                self.advance()
+                if self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":":
+                    self.advance()
+                continue
             if tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                 name_tok = self.advance()
                 name = name_tok.value.lower() if name_tok.kind == TokenKind.KEYWORD else name_tok.value
@@ -1925,11 +1946,16 @@ class FortranParser:
                 stat_tok = self.advance()
                 stat_var = str(stat_tok.value)
                 break
-            # Parse allocation: varname or varname(size_expr)
+            # Parse allocation expression: varname or varname(size_expr) or v%name(size_expr)
             alloc_name = ""
             alloc_shape = []
             if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                 alloc_name = self.advance().value
+                # Handle member access: v%data
+                while self.match(TokenKind.DELIMITER, "%"):
+                    self.advance()
+                    if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                        alloc_name += "%" + self.advance().value
                 if self.match(TokenKind.DELIMITER, "("):
                     self.advance()
                     while not self.match(TokenKind.DELIMITER, ")"):
@@ -1941,7 +1967,21 @@ class FortranParser:
                             alloc_shape.append(expr)
                         else:
                             break
-                    self.expect(TokenKind.DELIMITER, ")")
+                    if self.match(TokenKind.DELIMITER, ")"):
+                        self.advance()
+            else:
+                # Unknown token in allocate list — skip to next comma or )
+                while self.peek().kind not in (TokenKind.EOF, TokenKind.EOL):
+                    if self.match(TokenKind.DELIMITER, ")") or self.match(TokenKind.DELIMITER, ","):
+                        break
+                    self.advance()
+                # Re-check what we stopped at
+                if self.match(TokenKind.DELIMITER, ")"):
+                    self.advance()
+                    break
+                if self.match(TokenKind.DELIMITER, ","):
+                    self.advance()
+                continue
             allocations.append({"name": alloc_name, "shape": alloc_shape})
             if self.match(TokenKind.DELIMITER, ","):
                 self.advance()
@@ -1963,7 +2003,16 @@ class FortranParser:
                 stat_var = self.parse_expression()
                 break
             if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                allocations.append(self.advance().value)
+                name = self.advance().value
+                # Handle member access: v%data
+                while self.match(TokenKind.DELIMITER, "%"):
+                    self.advance()
+                    if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                        name += "%" + self.advance().value
+                allocations.append(name)
+            else:
+                # Unknown token — skip it to avoid infinite loop
+                self.advance()
             if self.match(TokenKind.DELIMITER, ","):
                 self.advance()
         if self.match(TokenKind.DELIMITER, ")"):
@@ -2906,13 +2955,21 @@ class FortranParser:
         if tok.kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
                         TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT):
             return self.parse_literal()
+        elif tok.kind == TokenKind.DELIMITER and tok.value == "[":
+            # F90 array constructor: [val, val, ...]
+            self.advance()
+            values = self._parse_expression_list()
+            if self.match(TokenKind.DELIMITER, "]"):
+                self.advance()
+            from deepf2c.ast_nodes import ArrayConstructor
+            return ArrayConstructor(values=values)
         elif tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
             name_tok = self.advance()
             name = name_tok.value.lower() if name_tok.kind == TokenKind.KEYWORD else name_tok.value
             if self.match(TokenKind.DELIMITER, "("):
-                self.advance()
+                self.advance()  # consume (
                 if self.match(TokenKind.DELIMITER, ":"):
-                    self.advance()
+                    # name(:hi) — lower bound omitted, treat as whole range
                     indices = [Literal(value=1, lit_type="INTEGER")]
                     second = self.parse_expression()
                     if second is not None:
@@ -3028,7 +3085,7 @@ class FortranParser:
         depth = 0
         while self.peek().kind not in (TokenKind.EOF, TokenKind.EOL):
             tok = self.peek()
-            if tok.kind == TokenKind.DELIMITER and tok.value == ")" and depth == 0:
+            if tok.kind == TokenKind.DELIMITER and tok.value in (")", "]") and depth == 0:
                 break
             if tok.kind == TokenKind.DELIMITER and tok.value == "(":
                 depth += 1

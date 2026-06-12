@@ -152,7 +152,6 @@
 [ ] entry_fun_3 (convert失败)
 [ ] equal_operands (convert失败)
 [ ] exit_cycle_named (convert失败)
-[ ] f90_struct (convert失败)
 [ ] fem_ieor (convert失败)
 [ ] function_no_arg_with_common_in_expression (convert失败)
 [ ] iand (convert失败)

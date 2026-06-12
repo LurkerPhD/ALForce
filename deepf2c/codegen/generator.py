@@ -71,6 +71,7 @@ class CppGenerator:
         self._local_var_types: dict[str, str] = {}  # var_name → cpp_type_str for the current scope
         self._stmt_funcs: dict[str, tuple] = {}  # name → (param_names_list, expr_node)
         self._do_vars: set = set()  # do-loop variables (declared inline in for-init)
+        self._do_loop_labels: set = set()  # labels of enclosing DO loops (for goto→continue conversion)
         self._used_labels: set = set()  # labels already emitted in current function scope
         self._pointee_map: dict[str, str] = {}  # pointee_name → pointer_name (cray pointer)
         self._pointee_dims: dict[str, list] = {}  # pointee_name → dimension list
@@ -4438,6 +4439,10 @@ class CppGenerator:
         step = self._expr_str(step_val) if step_val is not None else "1"
         label = stmt.get("label", 0)  # Track label to avoid duplicates in body
 
+        # Track label so gotos targeting the loop terminal emit 'continue' not 'goto label_X'
+        if label:
+            self._do_loop_labels.add(label)
+
         if stmt.get("is_do_while"):
             cond = self._expr_str(stmt.get("while_condition", {}))
             self._emit(f"while ({cond}) {{")
@@ -4459,6 +4464,9 @@ class CppGenerator:
             self._emit_statement(s)
         self.indent_level -= 1
         self._emit("}")
+
+        if label:
+            self._do_loop_labels.discard(label)
 
     def _emit_computed_goto(self, stmt: dict):
         """Emit computed GOTO as a switch statement."""
@@ -4517,7 +4525,12 @@ class CppGenerator:
             else:
                 self._emit(f"// assigned GOTO (target: {var})")
         else:
-            self._emit(f"goto label_{label};")
+            # If goto targets an enclosing DO loop's terminal label, use 'continue'
+            # (jumping to the loop terminal in Fortran = cycle/continue in C++)
+            if label and label in self._do_loop_labels:
+                self._emit("continue;")
+            else:
+                self._emit(f"goto label_{label};")
 
     def _emit_return(self, stmt: dict):
         alt = stmt.get("alternate_index", 0)

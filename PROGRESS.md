@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 65 |
+| ❌ C++编译失败 (build) | 64 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 162 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 275 |
+| ✅ 已完成 (PASS) | 276 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -57,7 +57,7 @@
 [x] getfilein (已完成)
 [x] goto_assigned_2
 [x] goto_forms
-[ ] goto_spaghetti (C++编译失败)
+[x] goto_spaghetti (已完成)
 [ ] goto_target_before_else (C++编译失败)
 [ ] hollerith_repeat (C++编译失败)
 [ ] huge (C++编译失败)

@@ -1978,6 +1978,80 @@ class FortranParser:
 
     # ── Control flow ───────────────────────────────────────────
 
+    def _match_if_block_kw(self, keyword):
+        """Match block IF keyword (ENDIF/ELSE/ELSEIF/END) possibly preceded by a label.
+        Also matches 'END IF' (two tokens).
+        Returns (True, label_value) and consumes tokens on match, or (False, 0) without consuming."""
+        tok = self.peek()
+        if not tok:
+            return False, 0
+
+        label_val = 0
+        # If current token is a label, peek ahead
+        if tok.kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
+            label_val = int(tok.value)
+            saved = self.pos
+            self.pos += 1
+            next_tok = self.peek() if self.pos < len(self.tokens) else None
+            self.pos = saved
+            if next_tok and next_tok.kind == TokenKind.KEYWORD:
+                nkw = next_tok.value.upper()
+                if nkw == keyword:
+                    self.advance()  # consume label
+                    self.advance()  # consume keyword
+                    return True, label_val
+                # Handle "label END IF"
+                if keyword == "ENDIF" and nkw == "END":
+                    saved2 = self.pos + 1  # skip label, at END
+                    self.pos = saved2 + 1
+                    after_end = self.peek() if self.pos < len(self.tokens) else None
+                    self.pos = saved
+                    if after_end and after_end.kind == TokenKind.KEYWORD and after_end.value.upper() == "IF":
+                        self.advance()  # consume label
+                        self.advance()  # consume END
+                        self.advance()  # consume IF
+                        return True, label_val
+                # Handle "label ELSE IF"
+                if keyword == "ELSEIF" and nkw == "ELSE":
+                    saved2 = self.pos + 1
+                    self.pos = saved2 + 1
+                    after_else = self.peek() if self.pos < len(self.tokens) else None
+                    self.pos = saved
+                    if after_else and after_else.kind == TokenKind.KEYWORD and after_else.value.upper() == "IF":
+                        self.advance()  # consume label
+                        self.advance()  # consume ELSE
+                        self.advance()  # consume IF
+                        return True, label_val
+            return False, 0
+
+        # Direct keyword match (no label prefix)
+        if tok.kind == TokenKind.KEYWORD:
+            kw = tok.value.upper()
+            if kw == keyword:
+                self.advance()
+                return True, 0
+            # Handle END IF
+            if keyword == "ENDIF" and kw == "END":
+                saved = self.pos
+                self.pos += 1
+                next_tok = self.peek() if self.pos < len(self.tokens) else None
+                self.pos = saved
+                if next_tok and next_tok.kind == TokenKind.KEYWORD and next_tok.value.upper() == "IF":
+                    self.advance()  # consume END
+                    self.advance()  # consume IF
+                    return True, 0
+            # Handle ELSE IF
+            if keyword == "ELSEIF" and kw == "ELSE":
+                saved = self.pos
+                self.pos += 1
+                next_tok = self.peek() if self.pos < len(self.tokens) else None
+                self.pos = saved
+                if next_tok and next_tok.kind == TokenKind.KEYWORD and next_tok.value.upper() == "IF":
+                    self.advance()  # consume ELSE
+                    self.advance()  # consume IF
+                    return True, 0
+        return False, 0
+
     def parse_if(self) -> ASTNode:
         """Parse IF statement (arithmetic, logical, or block)."""
         self.advance()  # IF
@@ -1993,42 +2067,111 @@ class FortranParser:
                 # Block IF: IF (cond) THEN ... [ELSEIF ...] [ELSE ...] ENDIF
                 if_block = IfBlock(condition=condition)
 
+                def _peek_if_end():
+                    """Peek (don't consume) for ENDIF/ELSE/ELSEIF possibly with label.
+                    Returns (keyword, label_value) or (None, 0). Keyword is 'ENDIF', 'ELSE', 'ELSEIF', or None."""
+                    tok = self.peek()
+                    if not tok:
+                        return None, 0
+                    if tok.kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
+                        lbl = int(tok.value)
+                        saved = self.pos
+                        self.pos += 1
+                        nt = self.peek() if self.pos < len(self.tokens) else None
+                        self.pos = saved
+                        if nt and nt.kind == TokenKind.KEYWORD:
+                            nkw = nt.value.upper()
+                            if nkw == "ENDIF":
+                                return 'ENDIF', lbl
+                            if nkw == "ELSEIF":
+                                return 'ELSEIF', lbl
+                            if nkw == "ELSE":
+                                # Check if followed by IF (ELSE IF = ELSEIF)
+                                saved2 = self.pos + 1
+                                self.pos = saved2 + 1
+                                nt2 = self.peek() if self.pos < len(self.tokens) else None
+                                self.pos = saved
+                                if nt2 and nt2.kind == TokenKind.KEYWORD and nt2.value.upper() == "IF":
+                                    return 'ELSEIF', lbl
+                                return 'ELSE', lbl
+                            if nkw == "END":
+                                saved2 = self.pos + 1
+                                self.pos = saved2 + 1
+                                nt2 = self.peek() if self.pos < len(self.tokens) else None
+                                self.pos = saved
+                                if nt2 and nt2.kind == TokenKind.KEYWORD and nt2.value.upper() == "IF":
+                                    return 'ENDIF', lbl
+                        return None, 0
+                    if tok.kind == TokenKind.KEYWORD:
+                        kw = tok.value.upper()
+                        if kw == "ENDIF":
+                            return 'ENDIF', 0
+                        if kw == "ELSEIF":
+                            return 'ELSEIF', 0
+                        if kw == "ELSE":
+                            # Check if followed by IF (ELSE IF = ELSEIF)
+                            saved = self.pos
+                            self.pos += 1
+                            nt = self.peek() if self.pos < len(self.tokens) else None
+                            self.pos = saved
+                            if nt and nt.kind == TokenKind.KEYWORD and nt.value.upper() == "IF":
+                                return 'ELSEIF', 0
+                            return 'ELSE', 0
+                        if kw == "END":
+                            saved = self.pos
+                            self.pos += 1
+                            nt = self.peek() if self.pos < len(self.tokens) else None
+                            self.pos = saved
+                            if nt and nt.kind == TokenKind.KEYWORD and nt.value.upper() == "IF":
+                                return 'ENDIF', 0
+                    return None, 0
+
+                def _consume_end_if(label_val, tgt_block):
+                    """Consume ENDIF (possibly with label prefix) and set label on IfBlock."""
+                    tok = self.peek()
+                    if tok.kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
+                        self.advance()  # consume label
+                    self.advance()  # consume ENDIF or END
+                    if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "IF":
+                        self.advance()  # consume IF after END
+                    if label_val:
+                        tgt_block.endif_label = label_val
+
                 # Parse THEN body (until ELSEIF, ELSE, or ENDIF)
                 while self.peek().kind != TokenKind.EOF:
                     self.skip_eol()
                     if self.peek().kind == TokenKind.EOF:
                         break
-                    v = self.peek().value.upper() if hasattr(self.peek(), 'value') else ""
-                    if self.match(TokenKind.KEYWORD, "ELSE"):
-                        self.advance()
+                    kw, lbl = _peek_if_end()
+                    if kw == "ELSE":
+                        # Consume ELSE (possibly with label prefix)
+                        if self.peek().kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
+                            self.advance()  # consume label
+                        self.advance()  # consume ELSE
                         # Parse ELSE body
                         while self.peek().kind != TokenKind.EOF:
                             self.skip_eol()
                             if self.peek().kind == TokenKind.EOF:
                                 break
-                            if self.match(TokenKind.KEYWORD, "ENDIF") or self.match(TokenKind.KEYWORD, "END"):
-                                break
-                            # Check for ELSEIF inside ELSE? Unusual but possible
-                            if self.match(TokenKind.KEYWORD, "ELSE"):
+                            ekw, elbl = _peek_if_end()
+                            if ekw in ("ENDIF", "ELSE"):
+                                if ekw == "ELSE":
+                                    break  # Allow ELSE (nested ELSE) - unusual but valid
+                                _consume_end_if(elbl, if_block)
                                 break
                             stmt = self.parse_statement()
                             if stmt: if_block.else_body.append(stmt)
-                        if self.match(TokenKind.KEYWORD, "ENDIF"):
-                            self.advance()
-                            self.skip_to_eol()
-                        elif self.match(TokenKind.KEYWORD, "END") and (self._peek_next_value() or "").upper() == "IF":
-                            self.advance()
-                            self.advance()
-                            self.skip_to_eol()
                         break
-                    elif self.match(TokenKind.KEYWORD, "ELSEIF") or \
-                         (self.match(TokenKind.KEYWORD, "ELSE") and
-                          (self._peek_next_value() or "").upper() == "IF"):
-                        if self.match(TokenKind.KEYWORD, "ELSE"):
-                            self.advance()  # ELSE
-                            self.advance()  # IF
-                        else:
-                            self.advance()  # ELSEIF
+                    if kw == "ELSEIF":
+                        # Consume ELSEIF keyword (possibly with label prefix, possibly "ELSE IF")
+                        if self.peek().kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
+                            self.advance()  # consume label
+                        kw_tok = self.peek().value.upper()
+                        if kw_tok == "ELSEIF":
+                            self.advance()  # consume ELSEIF
+                        elif kw_tok == "ELSE":
+                            self.advance()  # consume ELSE
+                            self.advance()  # consume IF
                         # Parse ELSEIF condition
                         self.expect(TokenKind.DELIMITER, "(")
                         econd = self.parse_expression()
@@ -2041,22 +2184,14 @@ class FortranParser:
                             self.skip_eol()
                             if self.peek().kind == TokenKind.EOF:
                                 break
-                            if self.match(TokenKind.KEYWORD, "ELSE"):
-                                break
-                            if self.match(TokenKind.KEYWORD, "ELSEIF"):
-                                break
-                            if self.match(TokenKind.KEYWORD, "ENDIF") or self.match(TokenKind.KEYWORD, "END"):
+                            ekw2, _ = _peek_if_end()
+                            if ekw2 in ("ELSE", "ELSEIF", "ENDIF"):
                                 break
                             stmt = self.parse_statement()
                             if stmt: eblock.then_body.append(stmt)
                         # Don't break here — continue to ELSE/ELSEIF/ENDIF
-                    elif self.match(TokenKind.KEYWORD, "ENDIF") or self.match(TokenKind.KEYWORD, "END"):
-                        if self.match(TokenKind.KEYWORD, "ENDIF"):
-                            self.advance()
-                        else:
-                            self.advance()  # END
-                            if self.peek().value.upper() == "IF":
-                                self.advance()
+                    elif kw == "ENDIF":
+                        _consume_end_if(lbl, if_block)
                         self.skip_to_eol()
                         break
                     else:
@@ -2208,10 +2343,20 @@ class FortranParser:
         return node
 
     def parse_assign(self) -> ASTNode:
-        """Parse ASSIGN statement."""
+        """Parse ASSIGN statement: ASSIGN label TO var"""
         self.advance()  # ASSIGN
+        label_num = 0
+        if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.LABEL):
+            label_num = int(self.advance().value)
+        if self.peek().value.upper() == "TO":
+            self.advance()
+        var_name = ""
+        if self.peek().kind == TokenKind.IDENTIFIER:
+            var_name = self.advance().value
         self.skip_to_eol()
-        return ASTNode(NodeType.ASSIGNED_GOTO)
+        target = Identifier(name=var_name)
+        value = Literal(value=label_num, lit_type="INTEGER")
+        return Assignment(target=target, value=value)
 
     # ── I/O ────────────────────────────────────────────────────
 

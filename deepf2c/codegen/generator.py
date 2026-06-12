@@ -1941,6 +1941,9 @@ class CppGenerator:
         self._format_labels = {s.get("label", 0): s.get("format_string", "") for s in body
                        if isinstance(s, dict) and s.get("__type__") == "Format" and s.get("label", 0)}
 
+        # Collect all labels for assigned GOTO handling (exclude endif_labels)
+        self._all_func_labels = self._collect_assign_target_labels(body)
+
         # Emit main() function with PROGRAM body
         self._emit(f"// PROGRAM {name}")
         self._emit("int main(int argc, char** argv) {")
@@ -2585,6 +2588,7 @@ class CppGenerator:
         self._pointee_dims = {}
         self._used_labels = set()
         self._scan_pointer_decls(sub.get("body", []))
+        self._all_func_labels = self._collect_assign_target_labels(sub.get("body", []))
         params = sub.get("params", [])
         alt_returns = sub.get("alternate_returns", 0)
 
@@ -3178,6 +3182,7 @@ class CppGenerator:
         self._used_labels = set()
         self._current_func_call_names = self._collect_func_call_names(func.get("body", []))
         self._scan_pointer_decls(func.get("body", []))
+        self._all_func_labels = self._collect_assign_target_labels(func.get("body", []))
         ret_type = func.get("return_type", "REAL")
         if not ret_type:
             # Apply Fortran implicit typing to function result variable
@@ -4419,6 +4424,12 @@ class CppGenerator:
             self.indent_level -= 1
 
         self._emit("}")
+        # Emit endif_label if present (target for GOTO jumping past the if-block)
+        endif_label = stmt.get("endif_label", 0)
+        if endif_label:
+            if endif_label not in self._used_labels:
+                self._used_labels.add(endif_label)
+                self._emit(f"label_{endif_label}:")
 
     def _emit_do(self, stmt: dict):
         var = stmt.get("var_name", "i").lower()
@@ -4463,10 +4474,45 @@ class CppGenerator:
             self.indent_level -= 1
             self._emit("}")
 
+    def _collect_all_labels(self, body: list, include_endif_labels: bool = True) -> set:
+        """Collect all label values from a statement body (recursive)."""
+        labels = set()
+        for s in body:
+            if not isinstance(s, dict):
+                continue
+            lbl = s.get("label", 0)
+            if lbl:
+                labels.add(lbl)
+            t = s.get("__type__", "")
+            if t == "IfBlock":
+                labels.update(self._collect_all_labels(s.get("then_body", []), include_endif_labels))
+                labels.update(self._collect_all_labels(s.get("else_body", []), include_endif_labels))
+                for eif in s.get("else_if_blocks", []):
+                    labels.update(self._collect_all_labels(eif.get("then_body", []), include_endif_labels))
+                if include_endif_labels:
+                    endif_lbl = s.get("endif_label", 0)
+                    if endif_lbl:
+                        labels.add(endif_lbl)
+            elif t == "DoLoop":
+                labels.update(self._collect_all_labels(s.get("body", []), include_endif_labels))
+        return labels
+
+    def _collect_assign_target_labels(self, body: list) -> set:
+        """Collect labels that are targets of ASSIGN statements (labels on Continue/statement nodes,
+        excluding endif_labels from IfBlock which are never assign targets)."""
+        return self._collect_all_labels(body, include_endif_labels=False)
+
     def _emit_goto(self, stmt: dict):
         label = stmt.get("target_label", 0)
         if stmt.get("is_assigned"):
-            self._emit(f"// assigned GOTO (target: {stmt.get('label_variable', '')})")
+            var = stmt.get("label_variable", "")
+            all_lbls = sorted(self._all_func_labels) if hasattr(self, '_all_func_labels') else []
+            if var and all_lbls:
+                for idx, lbl in enumerate(all_lbls):
+                    prefix = "if" if idx == 0 else "else if"
+                    self._emit(f"{prefix} ({var} == {lbl}) goto label_{lbl};")
+            else:
+                self._emit(f"// assigned GOTO (target: {var})")
         else:
             self._emit(f"goto label_{label};")
 

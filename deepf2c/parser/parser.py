@@ -3302,6 +3302,13 @@ class FortranParser:
             left = self.parse_expression(stop_at_logical=stop_at_logical)
             if left is None:
                 return None
+            # Check for complex literal: (real, imag) in assignment/expression context
+            if self.match(TokenKind.DELIMITER, ","):
+                self.advance()  # consume ,
+                right = self.parse_expression(stop_at_logical=stop_at_logical)
+                self.expect(TokenKind.DELIMITER, ")")
+                # Both parts may be literals or expressions, store as tuple for codegen
+                return Literal(value=(left, right), lit_type="COMPLEX")
             self.expect(TokenKind.DELIMITER, ")")
         # Handle unary operators
         elif tok.kind == TokenKind.OPERATOR and tok.value in ("-", "+"):
@@ -3547,8 +3554,10 @@ class FortranParser:
                     exprs.append(expr)
                 else:
                     break  # avoid infinite loop on unparseable operators
-            elif tok.kind in (TokenKind.IDENTIFIER, TokenKind.INTEGER_LIT,
-                            TokenKind.REAL_LIT, TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT):
+            elif tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD,
+                            TokenKind.INTEGER_LIT,
+                            TokenKind.REAL_LIT, TokenKind.DOUBLE_LIT,
+                            TokenKind.STRING_LIT):
                 expr = self.parse_expression()
                 if expr is not None:
                     exprs.append(expr)

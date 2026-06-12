@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 42 |
+| ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 348 |
+| ✅ 已完成 (PASS) | 351 |
 | **总计** | **652** |
 
 ### ❌ 编译失败
@@ -119,8 +119,8 @@
 
 > Fortran→C++转换失败
 
-[ ] ccos (convert失败)
-[ ] clog (convert失败)
+[x] ccos (convert失败)
+[x] clog (convert失败)
 [ ] compexREAL (convert失败)
 [ ] complex_arg_demo (convert失败)
 [ ] complex_basic (convert失败)
@@ -134,7 +134,7 @@
 [ ] cosh (convert失败)
 [ ] cray_f90_pointer_mix (convert失败)
 [ ] cray_pointer_equivalence (convert失败)
-[ ] csqrt (convert失败)
+[x] csqrt (convert失败)
 [ ] derived_type_nested (convert失败)
 [ ] do_while (convert失败)
 [ ] doc_data_type_star (convert失败)

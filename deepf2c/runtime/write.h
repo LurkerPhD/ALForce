@@ -70,8 +70,11 @@ inline std::string fortran_list_real(double val) {
         if (absv < 1.0) {
             std::snprintf(buf, sizeof(buf), "%.*f", SigDigits, val);
             std::string s(buf);
-            s = s.substr(0, std::min<size_t>(SigDigits + 2, s.size()));
-            while (static_cast<int>(s.size()) < SigDigits + 2) s += '0';
+            // For negative numbers, "0." becomes "-0." so we need one extra char
+            size_t sig_len = SigDigits + 2;
+            if (val < 0) sig_len += 1;  // account for leading '-'
+            s = s.substr(0, std::min<size_t>(sig_len, s.size()));
+            while (static_cast<int>(s.size()) < static_cast<int>(sig_len)) s += '0';
             int leading = 2;
             int trailing = FieldWidth - leading - static_cast<int>(s.size());
             if (trailing < 0) trailing = 0;

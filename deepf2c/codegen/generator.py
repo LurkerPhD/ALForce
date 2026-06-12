@@ -6566,7 +6566,9 @@ class CppGenerator:
             elif lit_type == "COMPLEX":
                 # Complex literal: value is (re, im) tuple/list (may be list after JSON round-trip)
                 if isinstance(val, (tuple, list)) and len(val) == 2:
-                    return "f2c_complex{" + str(val[0]) + ", " + str(val[1]) + "}"
+                    re_str = self._expr_str(val[0]) if isinstance(val[0], (dict, str)) else str(val[0])
+                    im_str = self._expr_str(val[1]) if isinstance(val[1], (dict, str)) else str(val[1])
+                    return "f2c_complex{" + re_str + ", " + im_str + "}"
                 return str(val)
             elif lit_type == "HOLLERITH":
                 # Hollerith constant: interpret bytes as bit pattern in f2c_real

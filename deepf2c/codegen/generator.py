@@ -8451,7 +8451,14 @@ class CppGenerator:
                 if not vi_type:
                     first = vname[0].lower() if vname else ''
                     vi_type = "INTEGER" if first in 'ijklmn' else "REAL"
-                c_type = self._c_type(vi_type)
+                if vi_type == "CHARACTER":
+                    # Compute character length for pointee string type
+                    vi_char_len = vi.get("char_len", 0) or char_len
+                    if vi_char_len <= 0:
+                        vi_char_len = 1
+                    c_type = f"f2c::fstring<{vi_char_len}>"
+                else:
+                    c_type = self._c_type(vi_type)
                 self._local_var_types[vname] = c_type
                 # Don't add to _emitted_vars — PointerStmt handler emits the pointee pointer
                 continue

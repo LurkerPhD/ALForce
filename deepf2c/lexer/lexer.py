@@ -481,6 +481,15 @@ class FortranLexer:
             self.tokens.append(Token(TokenKind.DELIMITER, c, line, col, self.source_file))
             i += 1
 
+    # Short operator keywords that commonly appear as identifier prefixes.
+    # These should never trigger a keyword/identifier split because they
+    # are Fortran logical/relational operators (EQ, NE, LT, LE, GT, GE,
+    # NOT, AND, OR, EQV, NEQV) that cannot start a Fortran statement and
+    # frequently appear at the start of longer identifiers (e.g. 'equal',
+    # 'anderson', 'origin', 'equiv', 'notify').
+    _OPERATOR_KEYWORDS = {"EQ", "NE", "LT", "LE", "GT", "GE",
+                          "NOT", "AND", "OR", "EQV", "NEQV"}
+
     @staticmethod
     def _find_keyword_split(upper: str) -> int:
         """Find a split point where a keyword prefix meets an identifier suffix.
@@ -504,7 +513,8 @@ class FortranLexer:
         # Try longest keywords first to avoid false splits
         for kw_len in range(min(len(upper), 12), 1, -1):
             prefix = upper[:kw_len]
-            if prefix in FORTRAN_KEYWORDS and prefix not in SOFT_KEYWORDS:
+            if (prefix in FORTRAN_KEYWORDS and prefix not in SOFT_KEYWORDS
+                    and prefix not in FortranLexer._OPERATOR_KEYWORDS):
                 suffix = upper[kw_len:]
                 if suffix and (suffix[0].isalpha() or suffix[0] == '_'):
                     return kw_len

@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 81 |
+| ❌ C++编译失败 (build) | 79 |
 | ❌ convert失败 | 40 |
-| ⚠ 输出不一致 (DIFF) | 142 |
+| ⚠ 输出不一致 (DIFF) | 143 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 333 |
+| ✅ 已完成 (PASS) | 334 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -21,9 +21,7 @@
 > C++ 编译失败或有链接错误
 [x] array_intrinsics
 [x] array_slice
-[ ] comm_EQ_name
 [ ] common_5
-[ ] common_equivalence_simple_5
 [ ] common_equivalence_simple_6
 [ ] common_pointer
 [ ] complex
@@ -174,6 +172,7 @@
 [ ] common_equivalence_4
 [ ] common_equivalence_5
 [ ] common_equivalence_simple_3
+[ ] common_equivalence_simple_5
 [ ] common_name_clash_2
 [ ] common_name_clash_3
 [ ] compexOP
@@ -415,6 +414,7 @@
 [x] common_2
 [x] common_3
 [x] common_4
+[x] comm_EQ_name
 [x] common_equivalence_2
 [x] common_equivalence_simple_1
 [x] common_equivalence_simple_2

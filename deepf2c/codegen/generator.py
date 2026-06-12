@@ -3317,7 +3317,7 @@ class CppGenerator:
         # First, merge dimension info across declarations (e.g. REAL a,b + DIMENSION b(3))
         merged_decls = self._merge_declarations(body)
         for stmt in merged_decls:
-            self._emit_declaration(stmt, skip_names=common_names | equiv_names | equiv_skip_base | self._do_vars, data_map=data_map)
+            self._emit_declaration(stmt, skip_names=common_names | equiv_names | equiv_skip_base | self._do_vars | _sf_names, data_map=data_map)
 
         # Emit COMMON variable local references into the extern C buffer
         self._emit_common_refs(common_names, body)
@@ -3739,7 +3739,7 @@ class CppGenerator:
                 self._pending_merge_decls[vname.lower()] = self._get_implicit_type(sub, vname)
 
         merged_decls = self._merge_declarations(body)
-        sub_skip = param_names | common_names | equiv_names | self._do_vars | parent_vars
+        sub_skip = param_names | common_names | equiv_names | self._do_vars | parent_vars | _sf_names
         for stmt in merged_decls:
             self._emit_declaration(stmt, skip_names=sub_skip, data_map=data_map,
                                    save_names=save_names)
@@ -4260,7 +4260,7 @@ class CppGenerator:
                     save_names.add(vn)
 
         merged_decls = self._merge_declarations(body)
-        sub_skip = param_names | common_names | equiv_names | self._do_vars
+        sub_skip = param_names | common_names | equiv_names | self._do_vars | _sf_names
         for stmt in merged_decls:
             self._emit_declaration(stmt, skip_names=sub_skip, data_map=data_map,
                                    save_names=save_names)
@@ -4858,10 +4858,13 @@ class CppGenerator:
                     if isinstance(vi, dict):
                         declared_func.add(vi.get("name", "").lower())
 
+        # Collect statement function names to skip their variable declarations
+        _sf_names, _sf_params = self._collect_stmt_func_info(body)
+
         # Explicit declarations
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
-                skip_decl = param_names | common_names | equiv_names
+                skip_decl = param_names | common_names | equiv_names | _sf_names
                 if self.current_result_name:
                     skip_decl = skip_decl | {self.current_result_name}
                 if is_char_star_return:

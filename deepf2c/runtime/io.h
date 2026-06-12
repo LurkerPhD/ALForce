@@ -736,6 +736,18 @@ inline read_builder read_str(const fstring<N>& buf, const char* fmt = nullptr) {
     }
 }
 
+// Read from internal file - fstring_view overload (for CHARACTER*(*) parameters)
+inline read_builder read_str(const fstring_view& buf, const char* fmt = nullptr) {
+    FILE* fp = fmemopen(const_cast<char*>(buf.data()), buf.len(), "r");
+    if (fmt) {
+        read_builder r(fp, fmt); r.owns_fp = true;
+        return r;
+    } else {
+        read_builder r(fp); r.owns_fp = true;
+        return r;
+    }
+}
+
 // Read from internal file - std::string overload (for substrings)
 inline read_builder read_str(const std::string& buf, const char* fmt = nullptr) {
     FILE* fp = fmemopen((void*)buf.data(), buf.size(), "r");

@@ -8086,7 +8086,7 @@ class CppGenerator:
                     if err_label:
                         self._emit(f'if (!_f2c_rd.ok()) goto label_{err_label};')
                     if end_label:
-                        self._emit(f'if (feof(_f2c_rd.fp)) goto label_{end_label};')
+                        self._emit(f'if (_f2c_rd.was_eof() || (_f2c_rd.fp && feof(_f2c_rd.fp))) goto label_{end_label};')
                     self._emit("}")
                 else:
                     if fmt == "*":

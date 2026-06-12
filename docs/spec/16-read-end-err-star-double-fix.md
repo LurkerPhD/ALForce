@@ -27,3 +27,11 @@
 ### 5. Runtime: l/L length modifier in r_specs extraction (io.h)
 - scanf formats like `%6lf` have `l` as a length modifier, not a format letter
 - The r_specs parser now skips `l`/`L` + the actual format letter (e.g., `f`, `g`, `X`)
+
+### 6. Runtime: missing read_str fstring_view overload (io.h)
+- Internal READ `read(txt, *, err=..., end=...)` where `txt` is a `CHARACTER*(*)` parameter passes `f2c::fstring_view` to `f2c::read_str()`, but no overload accepted `fstring_view`
+- Added `read_str(const fstring_view& buf, const char* fmt)` overload using `fmemopen`
+
+### 7. Codegen: feof() null-guard for internal READ with end= (generator.py)
+- Internal file READ with `end=` emitted `if (feof(_f2c_rd.fp)) goto label_200;` — unsafe if `fmemopen` returns null
+- Changed to `if (_f2c_rd.was_eof() || (_f2c_rd.fp && feof(_f2c_rd.fp))) goto label_200;` matching the file-read pattern

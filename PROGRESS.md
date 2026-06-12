@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 15 |
+| ❌ C++编译失败 (build) | 14 |
 | ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 401 |
+| ✅ 已完成 (PASS) | 402 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -25,7 +25,6 @@
 [x] long_lines
 [x] module_access
 [x] pure_function
-[ ] read_end_err_star_double
 [ ] read_iostat_end_err_1
 [ ] read_test_1_iostat
 [ ] semicolon
@@ -613,6 +612,7 @@
 [x] pointee_undeclared
 [x] power_2
 [x] print
+[x] read_end_err_star_double
 [x] read_err
 [x] read_fmt_past_end_of_line
 [x] read_char_to_integer

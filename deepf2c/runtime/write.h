@@ -982,6 +982,24 @@ struct write_builder {
         return *this;
     }
 
+    // ── operator, for f2c::ptr_array (F90 POINTER arrays) ──
+    template<typename T>
+    write_builder& operator,(const f2c::ptr_array<T>& parr) {
+        if (!fp) return *this;
+        if (is_unformatted) {
+            fwrite(parr.data(), sizeof(T), parr.size(), fp);
+        } else if (fmt) {
+            for (size_t _i = 0; _i < parr.size(); ++_i) {
+                write_one_fmt(parr[_i]);
+            }
+        } else {
+            for (size_t _i = 0; _i < parr.size(); ++_i) {
+                write_one_default(parr[_i]);
+            }
+        }
+        return *this;
+    }
+
     // ── operator, for implied-DO with external var ref ──
     template<typename T>
     write_builder& operator,(const implied_do_ref<T>& ido) {

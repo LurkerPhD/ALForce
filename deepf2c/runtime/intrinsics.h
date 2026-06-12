@@ -361,6 +361,12 @@ inline f2c_logical associated(const std::vector<T>& v) {
     return f2c_logical(!v.empty() ? -1 : 0);
 }
 
+// Associated for ptr_array (F90 POINTER array)
+template<typename T>
+inline f2c_logical associated(const f2c::ptr_array<T>& p) {
+    return f2c_logical(p.data() != nullptr ? -1 : 0);
+}
+
 // Associated for scalar pointers (f2c_real*, f2c_integer*, etc.)
 template<typename T>
 inline f2c_logical associated(T* ptr) {
@@ -469,9 +475,11 @@ inline f2c_dcomplex pow(f2c_dcomplex x, f2c_double y) {
 }
 
 // ── LOC(x) — address of variable (Cray pointer / LOC() intrinsic) ──
+// Returns int64_t (not f2c_integer) because addresses are always 64-bit
+// on x86_64 platforms regardless of -fdefault-integer-8 flags.
 template<typename T>
-inline f2c_integer loc(T& x) {
-    return static_cast<f2c_integer>(reinterpret_cast<uintptr_t>(&x));
+inline int64_t loc(T& x) {
+    return static_cast<int64_t>(reinterpret_cast<uintptr_t>(&x));
 }
 
 // Pointer overload: return the pointer value itself (the address it holds),
@@ -479,17 +487,18 @@ inline f2c_integer loc(T& x) {
 // where array parameters (decayed to pointers in C++) should return the data
 // address rather than the pointer variable's address.
 template<typename T>
-inline f2c_integer loc(T* x) {
-    return static_cast<f2c_integer>(reinterpret_cast<uintptr_t>(x));
+inline int64_t loc(T* x) {
+    return static_cast<int64_t>(reinterpret_cast<uintptr_t>(x));
 }
 
 // ── MALLOC / FREE — Cray pointer allocation ────────────────────
-inline f2c_integer fortran_malloc(f2c_integer size) {
-    return static_cast<f2c_integer>(reinterpret_cast<uintptr_t>(
+// Size and pointer arguments are int64_t for 64-bit address compatibility.
+inline int64_t fortran_malloc(int64_t size) {
+    return static_cast<int64_t>(reinterpret_cast<uintptr_t>(
         std::malloc(static_cast<size_t>(size))));
 }
 
-inline void fortran_free(f2c_integer ptr) {
+inline void fortran_free(int64_t ptr) {
     std::free(reinterpret_cast<void*>(static_cast<uintptr_t>(ptr)));
 }
 

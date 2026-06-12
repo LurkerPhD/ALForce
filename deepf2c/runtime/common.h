@@ -204,6 +204,7 @@ inline bool present_(const void* p) { return p != nullptr; }
 #include "f2c_data.h"
 
 // ── Intrinsic function wrappers ──
+#include "f2c_ptr_array.h"
 #include "intrinsics.h"
 
 // ── Column-major array access ──

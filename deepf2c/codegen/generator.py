@@ -4674,6 +4674,9 @@ class CppGenerator:
             if name in self._pointer_vars and not self._get_var_dim(name):
                 # Scalar pointer: nullify(p) → p = nullptr;
                 self._emit(f"{name} = nullptr;")
+            elif name in self._pointer_vars and self._get_var_dim(name):
+                # F90 POINTER array: reset to empty
+                self._emit(f"{name} = {{}};")
             else:
                 self._emit(f"{name}.clear();")
                 self._emit(f"{name}.shrink_to_fit();")
@@ -6374,8 +6377,18 @@ class CppGenerator:
                     elif isinstance(d, list) and len(d) >= 2 and d[1] == ":":
                         is_deferred = True
                 
-                if is_allocatable or is_deferred:
-                    # Use std::vector for allocatable/pointer arrays
+                if is_allocatable:
+                    # ALLOCATABLE: owns its data
+                    self._emit(f"std::vector<{type_str}> {_safe_ident(vname)};")
+                    self._declared_dims[vname.lower()] = dims
+                elif is_deferred and is_pointer:
+                    # F90 POINTER array: non-owning view into target data
+                    self._emit(f"f2c::ptr_array<{type_str}> {_safe_ident(vname)};")
+                    self._declared_dims[vname.lower()] = dims
+                    self._vector_vars.add(vname)
+                    self._pointer_vars.add(vname)
+                elif is_deferred:
+                    # Deferred-shape (not allocatable, not pointer)
                     self._emit(f"std::vector<{type_str}> {_safe_ident(vname)};")
                     self._declared_dims[vname.lower()] = dims
                 else:

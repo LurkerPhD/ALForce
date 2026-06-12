@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 7 |
+| ❌ convert失败 | 6 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 385 |
+| ✅ 已完成 (PASS) | 386 |
 | **总计** | **654** |
 
 ### ❌ 编译失败
@@ -148,7 +148,7 @@
 [x] matmul_complex (convert失败)
 [x] neqv_priority (convert失败)
 [x] operator_overload
-[ ] parameters_2 (convert失败)
+[x] parameters_2 (已完成)
 [ ] real_array_example (convert失败)
 [ ] string_array (convert失败)
 [ ] vector_difference (convert失败)

@@ -1926,6 +1926,9 @@ class CppGenerator:
             try: return int(expr)
             except (ValueError, TypeError): return 0
         if expr.get("__type__") == "Literal":
+            lit_type = expr.get("lit_type", "")
+            if lit_type == "COMPLEX":
+                return 0  # Complex values not used for dimension calculations
             return int(expr.get("value", 0))
         if expr.get("__type__") == "Identifier":
             nm = expr.get("name", "").lower()
@@ -2317,8 +2320,9 @@ class CppGenerator:
         types = {}   # varname.lower() -> var_type (INTEGER, REAL, etc.)
         kinds = {}   # varname.lower() -> kind (2 for INTEGER*2, etc.)
         attrs_map = {}  # varname.lower() -> list of attribute strings
+        stmt_order = {}  # varname.lower() -> last statement index in body
 
-        for stmt in body:
+        for si, stmt in enumerate(body):
             if not isinstance(stmt, dict):
                 continue
             stmt_type = stmt.get("__type__", "")
@@ -2342,6 +2346,7 @@ class CppGenerator:
                         types[vname] = var_type
                         kinds[vname] = stmt.get("kind", 0) or vi.get("kind", 0)
                         attrs_map[vname] = list(stmt_attrs)
+                        stmt_order[vname] = si
                     else:
                         # Merge dimensions: if new decl has dims but old didn't, add them
                         if dims and not merged[vname]["dimension"]:
@@ -2359,6 +2364,8 @@ class CppGenerator:
                         # PARAMETER takes priority over other declaration types
                         if var_type == "PARAMETER":
                             types[vname] = "PARAMETER"
+                            # PARAMETER entries should maintain their position
+                            stmt_order[vname] = si
                         # Merge attributes: POINTER/TARGET from new decls
                         if stmt_attrs:
                             existing = set(attrs_map.get(vname, []))
@@ -2386,12 +2393,15 @@ class CppGenerator:
                                                 "var_type": ""}
                         types[pointee_name] = ""
                         kinds[pointee_name] = 0
+                        stmt_order[pointee_name] = si
 
         # Return as declaration statements
-        # Group by type to emit compact declarations
+        # Group by type to emit compact declarations, sorted by last statement order
         result = []
         seen_types = {}
-        for vname, info in merged.items():
+        sorted_names = sorted(merged.keys(), key=lambda n: stmt_order.get(n, 0))
+        for vname in sorted_names:
+            info = merged[vname]
             vtype = types.get(vname, "")
             vkind = kinds.get(vname, 0)
             vattrs = frozenset(a.upper() for a in attrs_map.get(vname, []) if isinstance(a, str))

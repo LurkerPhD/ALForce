@@ -2089,6 +2089,7 @@ class FortranParser:
             member = ""
             if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                 member = self.advance().value
+            member = member.lower()  # Fortran is case-insensitive
             cur = MemberAccess(target=Identifier(name=name), member=member)
             # Handle chained member access: a%b%c
             while self.match(TokenKind.DELIMITER, "%"):
@@ -2096,6 +2097,7 @@ class FortranParser:
                 m = ""
                 if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                     m = self.advance().value
+                m = m.lower()
                 cur = MemberAccess(target=cur, member=m)
             target = cur
         else:
@@ -2119,6 +2121,15 @@ class FortranParser:
                     "indices": indices,
                     "target_name": name,
                 }
+
+            # Handle %member after array subscript: o%items(1)%value
+            while self.match(TokenKind.DELIMITER, "%"):
+                self.advance()
+                m = ""
+                if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                    m = self.advance().value
+                m = m.lower()
+                target = MemberAccess(target=target, member=m)
 
             # Check for substring reference: name(indices)(start:end)
             if self.match(TokenKind.DELIMITER, "("):
@@ -3369,7 +3380,35 @@ class FortranParser:
             member_name = ""
             if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                 member_name = self.advance().value
+            # Lowercase member names (Fortran is case-insensitive, but C++ struct members
+            # use lowercase from the declaration). Keywords like IN are tokenized uppercase.
+            member_name = member_name.lower()
             left = MemberAccess(target=left, member=member_name)
+
+            # Check for array subscript after %member: o%member(1) or o%member(1:3)
+            # This handles both single indices and array slices with ':'
+            if self.match(TokenKind.DELIMITER, "("):
+                self.advance()  # consume (
+                indices = self._parse_expression_list()
+                self.expect(TokenKind.DELIMITER, ")")
+
+                # Extract the original base variable name from the MemberAccess chain
+                base_name = member_name
+                if isinstance(left, MemberAccess):
+                    t = left.target
+                    while isinstance(t, MemberAccess):
+                        t = t.target
+                    if hasattr(t, 'name'):
+                        base_name = t.name
+                # Convert to MemberArrayRef dict (same pattern as parse_assignment_or_call)
+                left = {
+                    "__type__": "MemberArrayRef",
+                    "member": member_name,
+                    "indices": indices,
+                    "target_name": base_name,
+                }
+                # After MemberArrayRef, further %member chaining possible:
+                # o%items(1:3)%value — loop will handle the trailing %value
 
         return left
 

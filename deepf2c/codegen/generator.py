@@ -325,6 +325,22 @@ class CppGenerator:
                 else:
                     size_expr = self._array_size_expr(dims)
                 return f"f2c::ido(1, {size_expr}, [&](f2c_integer _f2c_fi) {{ return {iname}[(_f2c_fi - 1)]; }})"
+        # Handle array slice on member access: o%items(1:3)%value → f2c::ido loop
+        if isinstance(node, dict) and node.get("__type__") == "MemberAccess":
+            target = node.get("target", {})
+            member = node.get("member", "")
+            if isinstance(target, dict) and target.get("__type__") == "MemberArrayRef":
+                indices = target.get("indices", [])
+                if indices and isinstance(indices[0], list) and len(indices[0]) == 2:
+                    lo = indices[0][0]
+                    hi = indices[0][1]
+                    if lo is not None and hi is not None:
+                        lo_str = self._expr_str(lo)
+                        hi_str = self._expr_str(hi)
+                        target_name = target.get("target_name", "")
+                        arr_member = target.get("member", "")
+                        return (f"f2c::ido({lo_str}, {hi_str}, [&](f2c_integer _f2c_fi) {{ "
+                                f"return {target_name}.{arr_member}[(_f2c_fi - 1)].{member}; }})")
         return expr
 
     def _scan_array_refs(self, stmt: dict, result_set: set, char_set: set = None):
@@ -6034,8 +6050,10 @@ class CppGenerator:
             mtype = m.get("var_type", "INTEGER")
             mkind = m.get("kind", 0)
             mname = m.get("name", "")
+            mname = _safe_ident(mname)
             mdims = m.get("dimension", [])
             minit = m.get("initial_value", None)
+            mchar_len = m.get("char_len", 0)
 
             # Determine the C++ field type
             if mkind:
@@ -6046,7 +6064,12 @@ class CppGenerator:
                 mapped = kind_map.get(mtype, {}).get(mkind)
                 if mapped:
                     mtype = mapped
-            ctype = self._c_type(mtype)
+            if mtype == "CHARACTER" and mchar_len > 0:
+                ctype = f"f2c::fstring<{mchar_len}>"
+            elif mtype == "CHARACTER":
+                ctype = "char"
+            else:
+                ctype = self._c_type(mtype)
 
             # Handle array members: flags(3) → f2c_integer flags[3]
             dim_str = ""

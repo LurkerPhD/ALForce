@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 25 |
+| ❌ convert失败 | 24 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 365 |
+| ✅ 已完成 (PASS) | 366 |
 | **总计** | **652** |
 
 ### ❌ 编译失败
@@ -131,7 +131,7 @@
 [x] cray_f90_pointer_mix (convert失败)
 [x] cray_pointer_equivalence
 [x] csqrt (convert失败)
-[ ] derived_type_nested (convert失败)
+[x] derived_type_nested (convert失败)
 [ ] do_while (convert失败)
 [ ] doc_data_type_star (convert失败)
 [ ] double2compexdouble (convert失败)

@@ -226,6 +226,17 @@ inline f2c_integer ibset(f2c_integer i, f2c_integer pos) {
     return i | (static_cast<f2c_integer>(1) << pos);
 }
 
+// Fortran ISHFT(i, shift): logical shift. shift>0 → left, shift<0 → right
+inline f2c_integer ishft(f2c_integer i, f2c_integer shift) {
+    using UT = std::make_unsigned<f2c_integer>::type;
+    if (shift > 0) {
+        return static_cast<f2c_integer>(static_cast<UT>(i) << shift);
+    } else if (shift < 0) {
+        return static_cast<f2c_integer>(static_cast<UT>(i) >> -shift);
+    }
+    return i;
+}
+
 // Fortran MAXVAL(arr): maximum value in an array
 template<typename T, std::size_t N>
 inline T maxval(const T (&arr)[N]) {

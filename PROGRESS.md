@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 55 |
+| ❌ C++编译失败 (build) | 53 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 162 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 285 |
+| ✅ 已完成 (PASS) | 287 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -67,8 +67,8 @@
 [x] interface (C++编译失败)
 [x] interface_block (C++编译失败)
 [x] internal_procedure (C++编译失败)
-[ ] intrinsic_func_ishft (C++编译失败)
-[ ] intrinsic_func_ishft_2 (C++编译失败)
+[x] intrinsic_func_ishft (已完成)
+[x] intrinsic_func_ishft_2 (已完成)
 [ ] intrinsics_anint (C++编译失败)
 [ ] intrinsics_as_actual_arg (C++编译失败)
 [ ] lack_para (C++编译失败)
@@ -594,6 +594,8 @@
 [x] integer
 [x] integer_star_2_array
 [x] intrinsic_func_iand
+[x] intrinsic_func_ishft
+[x] intrinsic_func_ishft_2
 [x] intrinsic_with_data_type
 [x] intrinsics_dlog10
 [x] invalidOctalDigit

@@ -650,7 +650,7 @@ struct write_builder {
     bool prev_char = false;
     int item_index = 0;                 // for consuming format specifiers in order
     int col_pos = 0;                    // current column position (list-directed wrapping)
-    static constexpr int line_width = 80;  // default Fortran output line width
+    static constexpr int line_width = 4096;  // effectively no wrapping for stdout (gfortran behavior)
 
     // ── Parsed format state ──
     std::string pf_full;                 // full printf format string

@@ -341,6 +341,144 @@ class CppGenerator:
                         arr_member = target.get("member", "")
                         return (f"f2c::ido({lo_str}, {hi_str}, [&](f2c_integer _f2c_fi) {{ "
                                 f"return {target_name}.{arr_member}[(_f2c_fi - 1)].{member}; }})")
+        # Handle ArrayRef with range indices (array section I/O)
+        if isinstance(node, dict) and node.get("__type__") == "ArrayRef":
+            name = node.get("name", "").lower()
+            safe_name = _safe_ident(name)
+            indices = node.get("indices", [])
+            dims = self._get_var_dim(name)
+            if dims and any(isinstance(idx, list) and len(idx) == 2 for idx in indices):
+                # Determine which dimensions have ranges
+                range_dims = [i for i, idx in enumerate(indices)
+                              if isinstance(idx, list) and len(idx) == 2]
+                if range_dims:
+                    # Assign lambda parameter names: 'i', 'j', 'k', ... for each range dim
+                    # in dimension order (0, 1, 2, ...)
+                    range_params = {}
+                    param_letter = ord('i')
+                    for dim_idx in range_dims:
+                        range_params[dim_idx] = f"_f2c_f{chr(param_letter)}"
+                        param_letter += 1
+                    # Build column-major offset expression using dim strides
+                    idx_strs = []
+                    for i, idx in enumerate(indices):
+                        if idx is not None:
+                            lb = self._dim_lower_bound(i, name)
+                            if i in range_params:
+                                idx_strs.append(f"({range_params[i]} - {lb})")
+                            else:
+                                idx_strs.append(f"({self._expr_str(idx)} - {lb})")
+                    # Flatten to column-major (same logic as _expr_str)
+                    if len(idx_strs) > 1:
+                        flat_parts = []
+                        stride_parts = []
+                        for i, idx in enumerate(idx_strs):
+                            if not stride_parts:
+                                flat_parts.append(f"({idx})")
+                            else:
+                                stride_expr = " * ".join(stride_parts)
+                                flat_parts.append(f"({idx}) * ({stride_expr})")
+                            if i < len(dims):
+                                sz_str = self._dim_stride_str(dims[i], name)
+                                if sz_str != "1":
+                                    stride_parts.append(sz_str)
+                        inner_expr = f"{safe_name}[{' + '.join(flat_parts)}]"
+                    else:
+                        inner_expr = f"{safe_name}[{idx_strs[0]}]"
+                    # Build flattened f2c::ido for array sections.
+                    # For multi-range (e.g. smat(1:2, 1:36)), compute total
+                    # element count and use a single flat ido that indexes
+                    # in column-major order (first dim varies fastest).
+                    # This avoids nested f2c::ido which has runtime issues.
+                    flat_param = "_f2c_fi"
+                    total_elements = 1
+                    range_sizes = []
+                    range_strides = []  # stride per ido iteration for column-major
+                    for dim_idx in range_dims:
+                        idx_range = indices[dim_idx]
+                        lo = idx_range[0]
+                        hi = idx_range[1]
+                        lo_val = self._expr_str(lo)
+                        hi_val = self._expr_str(hi)
+                        # Compute range size: hi - lo + 1
+                        # Try numeric, fall back to expression
+                        try:
+                            sz = int(hi_val) - int(lo_val) + 1
+                        except (ValueError, TypeError):
+                            sz = f"({hi_val}) - ({lo_val}) + 1"
+                        range_sizes.append(sz)
+                    # Compute total elements (product of all range sizes)
+                    total_elements = 1
+                    for sz in range_sizes:
+                        if isinstance(sz, int):
+                            total_elements *= sz
+                        else:
+                            total_elements = None  # symbolic size
+                    if total_elements is None:
+                        total_str = " * ".join(str(s) if isinstance(s, int) else s for s in range_sizes)
+                    else:
+                        total_str = str(total_elements)
+                    # Compute strides: stride[i] = product of sizes of dimensions 0..i-1
+                    range_strides = []
+                    accum = 1
+                    for sz in range_sizes:
+                        range_strides.append(accum)
+                        if isinstance(sz, int):
+                            accum *= sz
+                        else:
+                            accum = f"({accum}) * ({sz})" if isinstance(accum, int) else f"({accum}) * ({sz})"
+                    # Build the column-major index expressions (0-based).
+                    # For the first range dim (fastest varying): (param - 1) % size
+                    # For subsequent: ((param - 1) / stride) % size
+                    # Non-range dims: index - lb (standard _expr_str result).
+                    range_idx_offset = 0
+                    idx_exprs = []
+                    for i, idx in enumerate(indices):
+                        lb = self._dim_lower_bound(i, name)
+                        if i in range_dims:
+                            size_val = range_sizes[range_idx_offset]
+                            if len(range_dims) == 1:
+                                # Single range: param is the Fortran index, subtract lb
+                                idx_exprs.append(f"({flat_param} - {lb})")
+                            elif range_idx_offset == 0:
+                                idx_exprs.append(f"(({flat_param} - 1) % {size_val})")
+                            else:
+                                stride_val = range_strides[range_idx_offset]
+                                idx_exprs.append(f"((({flat_param} - 1) / {stride_val}) % {size_val})")
+                            range_idx_offset += 1
+                        elif idx is not None:
+                            idx_exprs.append(f"({self._expr_str(idx)} - {lb})")
+                    # Flatten to column-major
+                    if len(idx_exprs) > 1:
+                        flat_parts = []
+                        stride_parts = []
+                        for i, idx in enumerate(idx_exprs):
+                            if not stride_parts:
+                                flat_parts.append(f"({idx})")
+                            else:
+                                stride_expr = " * ".join(stride_parts)
+                                flat_parts.append(f"({idx}) * ({stride_expr})")
+                            if i < len(dims):
+                                sz_str = self._dim_stride_str(dims[i], name)
+                                if sz_str != "1":
+                                    stride_parts.append(sz_str)
+                        inner_expr = f"{safe_name}[{' + '.join(flat_parts)}]"
+                    else:
+                        inner_expr = f"{safe_name}[{idx_exprs[0]}]"
+                    # Generate single flat f2c::ido
+                    if len(range_dims) == 1:
+                        # Single range: use lo..hi (not total count)
+                        dim_idx = range_dims[0]
+                        idx_range = indices[dim_idx]
+                        lo_str = self._expr_str(idx_range[0])
+                        hi_str = self._expr_str(idx_range[1])
+                        result = f"f2c::ido({lo_str}, {hi_str}, [&](f2c_integer {flat_param}) {{ return {inner_expr}; }})"
+                    else:
+                        # Multi-range: use flat index 1..total
+                        lo = indices[range_dims[0]][0]
+                        lo_str = self._expr_str(lo)
+                        result = f"f2c::ido({lo_str}, {total_str}, [&](f2c_integer {flat_param}) {{ return {inner_expr}; }})"
+                    return result
         return expr
 
     def _scan_array_refs(self, stmt: dict, result_set: set, char_set: set = None):
@@ -1214,6 +1352,19 @@ class CppGenerator:
             # Try as parameter name resolved to integer
             if s in param_values:
                 return (True, param_values[s])
+            # Try to evaluate expression strings like '6*2*n3dmax'
+            # by substituting known parameter values
+            if param_values:
+                import re as _re
+                expr = s
+                for pname, pval in sorted(param_values.items(), key=lambda x: -len(x[0])):
+                    expr = _re.sub(r'\b' + pname + r'\b', str(pval), expr)
+                try:
+                    # Safe eval: only allow arithmetic operators and numbers
+                    if _re.match(r'^[\d\s\+\-\*\/\(\)]+$', expr):
+                        return (True, int(eval(expr)))
+                except Exception:
+                    pass
             # Return as C++ expression string
             return (False, s)
         return (False, str(bound).lower())
@@ -2547,6 +2698,40 @@ class CppGenerator:
         # Collect EQUIVALENCE info: variables aliased to COMMON array elements
         equiv_map = self._collect_equivalence_info(body, common_names)
         equiv_names = set(equiv_map.keys())
+
+        # Ensure base variables in equivalence groups have enough storage
+        # for their aliases by directly modifying the body declaration AST.
+        body_dims: dict[str, list] = {}
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration" and stmt.get("var_type") not in ("COMMON", "PARAMETER", ""):
+                for vi in stmt.get("variables", []):
+                    if isinstance(vi, dict):
+                        vn = vi.get("name", "").lower()
+                        dd = vi.get("dimension", [])
+                        if vn and dd:
+                            body_dims[vn] = dd
+        for aname, (bname, _) in list(equiv_map.items()):
+            if bname in common_names:
+                continue
+            alias_dims = body_dims.get(aname)
+            if not alias_dims:
+                continue
+            alias_size = self._compute_total_size(alias_dims)
+            if alias_size <= 1:
+                continue
+            base_dims = body_dims.get(bname)
+            if not base_dims:
+                continue
+            base_size = self._compute_total_size(base_dims)
+            if base_size > 0 and alias_size > base_size:
+                # Expand base's first dimension to accommodate alias by
+                # modifying the body declaration AST directly
+                for stmt in body:
+                    if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                        for vi in stmt.get("variables", []):
+                            if isinstance(vi, dict) and vi.get("name", "").lower() == bname:
+                                vi["dimension"] = [[alias_size]]
+                                break
 
         # Pre-scan for statement function definitions to exclude their names
         # from implicit variable declaration

@@ -3566,21 +3566,21 @@ class FortranParser:
                     # or name(lo:hi, j) — multi-dimensional array slice
                     self.advance()  # consume ':'
                     indices = []
-                    if first is not None:
-                        indices.append(first)
-                    else:
-                        indices.append(Literal(value=1, lit_type="INTEGER"))
+                    # Wrap first-dim range in a list [lo, hi] to match convention
+                    # used by subsequent dimensions (line 3591)
+                    first_range = [first if first is not None else Literal(value=1, lit_type="INTEGER")]
                     second = self.parse_expression()
                     if second is not None:
-                        indices.append(second)
+                        first_range.append(second)
                     else:
-                        indices.append(None)
+                        first_range.append(None)
                     # Check for stride: name(lo:hi:step)
                     if self.match(TokenKind.DELIMITER, ":"):
                         self.advance()
                         third = self.parse_expression()
                         if third is not None:
-                            indices.append(third)
+                            first_range.append(third)
+                    indices.append(first_range)
                     # Handle multi-dimensional slices: name(lo:hi, j) or name(lo:hi, j:k)
                     while self.match(TokenKind.DELIMITER, ","):
                         self.advance()  # consume ','

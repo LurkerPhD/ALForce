@@ -656,6 +656,8 @@ struct write_builder {
     std::string spec_prefixes[32];       // literal text before each %
     int nspec = 0;
     std::string trailing;                // literal text after last spec
+    int data_spec_start = 0;             // first non-prefix data spec for wrap-around
+    bool skip_prefix = false;            // suppress prefix output during wrap
 
     // ── IOSTAT ──
     f2c_integer* iostat_ptr = nullptr;
@@ -727,13 +729,32 @@ struct write_builder {
                 }
             }
             trailing = current_prefix;
+            // Determine first data spec for wrap-around.
+            // Skip string-only specs (%s) that come from Fortran A format.
+            data_spec_start = 0;
+            while (data_spec_start < nspec && data_spec_start < 32) {
+                auto& sp = specs[data_spec_start];
+                if (sp.size() >= 2 && sp.front() == '%' && sp.back() == 's') {
+                    data_spec_start++;
+                } else if (sp.size() >= 2 && static_cast<unsigned char>(sp[0]) == 0x01) {
+                    // Custom marker (E/D/G) — this IS data
+                    break;
+                } else {
+                    break;
+                }
+            }
+            if (data_spec_start >= nspec) data_spec_start = 0;
         }
 
         if (item_index < nspec) {
-            if (item_index == 0 && !spec_prefixes[0].empty())
-                fprintf(fp, "%s", spec_prefixes[0].c_str());
-            else if (item_index > 0 && !spec_prefixes[item_index].empty())
-                fprintf(fp, "%s", spec_prefixes[item_index].c_str());
+            if (!skip_prefix) {
+                if (item_index == 0 && !spec_prefixes[0].empty())
+                    fprintf(fp, "%s", spec_prefixes[0].c_str());
+                else if (item_index > 0 && !spec_prefixes[item_index].empty())
+                    fprintf(fp, "%s", spec_prefixes[item_index].c_str());
+            } else {
+                skip_prefix = false;
+            }
             auto fmt_spec = specs[item_index];
             // Custom Fortran G format marker
             if (fmt_spec.size() >= 2 && static_cast<unsigned char>(fmt_spec[0]) == 0x01 && fmt_spec[1] == 'G') {
@@ -847,53 +868,16 @@ struct write_builder {
             else
                 fprintf(fp, fmt_spec.c_str(), val);
         } else if (nspec > 0) {
-            // Wrap around
+            // Wrap around: end current line, start new line with data format
+            item_index = data_spec_start;
             fprintf(fp, "\n");
-            item_index = 0;
-            if (!spec_prefixes[0].empty())
-                fprintf(fp, "%s", spec_prefixes[0].c_str());
-            // Type-aware fprintf for recycled spec
-            if constexpr (is_data_var<std::decay_t<T>>::value) {
-                write_one_fmt(static_cast<const typename std::decay_t<T>::value_type&>(val));
-                return;
-            }
-            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_integer>) {
-                bool _is_char_fmt2 = specs[0].size() >= 2 && 
-                    specs[0].front() == '%' && specs[0].back() == 's';
-                if (_is_char_fmt2) {
-                    char _hbuf[64]; int _hblen2 = (int)sizeof(f2c_integer);
-                    std::memcpy(_hbuf, &val, _hblen2);
-                    while (_hblen2 > 0 && _hbuf[_hblen2-1] == '\0') _hblen2--;
-                    if (_hblen2 > 0) fwrite(_hbuf, 1, _hblen2, fp);
-                } else {
-                    fprintf(fp, specs[0].c_str(), val);
-                }
-            }
-            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_complex>) {
-                write_one_fmt(val.r);
-                write_one_fmt(val.i);
-                return;
-            }
-            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_dcomplex>) {
-                write_one_fmt(val.r);
-                write_one_fmt(val.i);
-                return;
-            }
-            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_real>)
-                fprintf(fp, specs[0].c_str(), (double)val);
-            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_double>)
-                fprintf(fp, specs[0].c_str(), (double)val);
-            else if constexpr (is_fstring<std::decay_t<T>>::value) {
-                fwrite(val.data(), 1, val.capacity(), fp);
-            }
-            else if constexpr (std::is_same_v<std::decay_t<T>, char>) {
-                if (specs[0].size() >= 2 && specs[0].front() == '%' && specs[0].back() == 's')
-                    fprintf(fp, "%c", val);
-                else
-                    fprintf(fp, specs[0].c_str(), val);
-            }
-            else
-                fprintf(fp, specs[0].c_str(), val);
+            // Next call will process through normal flow, but we need to
+            // output the value immediately. Call recursively with a flag
+            // that suppresses prefix output since we already added \n.
+            skip_prefix = true;
+            write_one_fmt(val);
+            skip_prefix = false;
+            return;
         } else {
             // No format specifiers — print literal text + newline
             fprintf(fp, "%s\n", pf_full.c_str());

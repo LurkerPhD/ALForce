@@ -60,6 +60,9 @@ public:
 
     static constexpr size_t capacity() { return N; }
 
+    // size() — declared length (same as capacity, for STL compatibility)
+    size_t size() const { return N; }
+
     // LEN() — declared length (always N)
     size_t len() const { return N; }
 

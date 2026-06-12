@@ -8017,11 +8017,13 @@ class CppGenerator:
                             idx_strs.append(f"({self._expr_str(idx)} - {lb})")
                 return f"{name}[{'][' .join(idx_strs)}]"
             if name.lower() in getattr(self, "_char_vars", set()):
-                # Flatten range indices: if an index is [lo, hi], extract lo
+                # Flatten range indices: if an index is [lo, hi], expand to lo, hi
                 flat_indices = []
                 for idx in indices:
                     if isinstance(idx, list) and len(idx) >= 1:
-                        flat_indices.append(idx[0])  # use lower bound of range
+                        flat_indices.append(idx[0])  # lo
+                        if len(idx) >= 2:
+                            flat_indices.append(idx[1])  # hi
                     else:
                         flat_indices.append(idx)
                 if len(flat_indices) >= 2:

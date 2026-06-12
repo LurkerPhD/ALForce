@@ -9,18 +9,17 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 97 |
+| ❌ C++编译失败 (build) | 96 |
 | ❌ convert失败 | 41 |
 | ⚠ 输出不一致 (DIFF) | 142 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 316 |
+| ✅ 已完成 (PASS) | 317 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
 
 > C++ 编译失败或有链接错误
 
-[ ] add_strings
 [ ] adjustr
 [ ] arg_mismatch_extra
 [ ] array_intrinsics
@@ -375,6 +374,7 @@
 [x] add_dp_integer
 [x] add_real_integer
 [x] add_reals
+[x] add_strings
 [x] adjustl
 [x] allocatable_f90
 [x] alter_return_in_entry

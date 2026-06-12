@@ -4297,8 +4297,10 @@ class CppGenerator:
                     arg_strs.append(f"reinterpret_cast<void*>({mangled})")
                     continue
                 # Check if this identifier is a function being passed as callback
-                # (it was used as a FunctionCall target in the current scope)
-                if arg_name in self._current_func_call_names:
+                # (it was used as a FunctionCall target in the current scope).
+                # Exclude known variables/arrays — an array reference like nums(i)
+                # inside an ImpliedDo may be parsed as FunctionCall but is not a callback.
+                if arg_name in self._current_func_call_names and arg_name not in self._emitted_vars and arg_name not in self._local_var_types:
                     mangled = self._mangle_name(arg_name)
                     arg_strs.append(f"reinterpret_cast<void*>({mangled})")
                     continue

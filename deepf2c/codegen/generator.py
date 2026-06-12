@@ -3148,8 +3148,6 @@ class CppGenerator:
 
         # Emit COMMON variable local references into the extern C buffer
         self._emit_common_refs(common_names, body)
-        # Emit EQUIVALENCE alias references
-        self._emit_equivalence_refs(equiv_map, prog, common_names)
         # Emit DATA assignments for COMMON variables
         if common_names and data_map:
             common_data_emitted = False
@@ -3211,6 +3209,9 @@ class CppGenerator:
                     self._emit(f"f2c_integer _f2c_assign_{av} = {{0}};")
                     self._emitted_vars.add(f"_f2c_assign_{av}")
             self._emit()  # blank line after declarations
+
+        # Emit EQUIVALENCE alias references (after all variables are declared)
+        self._emit_equivalence_refs(equiv_map, prog, common_names)
 
         # Emit complex DATA statements (ImpliedDo, ArrayRef) after all declarations
         for stmt in body:
@@ -3570,6 +3571,24 @@ class CppGenerator:
             self._emit_declaration(stmt, skip_names=sub_skip, data_map=data_map,
                                    save_names=save_names)
         self._emit_common_refs(common_names, body)
+        # Pre-declare equivalence base variables that are implicitly typed
+        # so equivalence alias references can use them
+        if equiv_map and implicit:
+            for aname, (bname, _, _) in list(equiv_map.items()):
+                bl = bname.lower()
+                if bl in implicit and bl not in declared and bl not in param_names and bl not in common_names:
+                    if bl not in self._emitted_vars:
+                        ctype = self._get_implicit_type(sub, bname)
+                        self._emit(f"{ctype} {_safe_ident(bl)} = {{0}};")
+                        self._emitted_vars.add(bl)
+                        # Remove from implicit to prevent inline re-declaration
+                        implicit.discard(bl)
+                        # Remove from first_use_locs to prevent inline processing
+                        for vn in list(first_use_locs):
+                            if vn.lower() == bl:
+                                del first_use_locs[vn]
+                        # Remove from pending_merge_decls so assignment doesn't re-declare
+                        self._pending_merge_decls.pop(bl, None)
         self._emit_equivalence_refs(equiv_map, sub, common_names)
         if common_names and data_map:
             common_data_emitted = False
@@ -4075,8 +4094,6 @@ class CppGenerator:
 
         # Emit COMMON variable local references into the extern C buffer
         self._emit_common_refs(common_names, body)
-        # Emit EQUIVALENCE alias references
-        self._emit_equivalence_refs(equiv_map, sub, common_names)
         # Emit DATA assignments for COMMON variables (initial values)
         if common_names and data_map:
             common_data_emitted = False
@@ -4154,6 +4171,9 @@ class CppGenerator:
                 self._emit(f"f2c_integer _f2c_assign_{av} = {{0}};")
                 self._emitted_vars.add(f"_f2c_assign_{av}")
         self._emit()  # blank line after declarations
+
+        # Emit EQUIVALENCE alias references (after all variables are declared)
+        self._emit_equivalence_refs(equiv_map, sub, common_names)
 
         # Emit body statements (declarations already emitted upfront)
         for stmt in body:
@@ -4684,8 +4704,6 @@ class CppGenerator:
 
         # Emit COMMON variable local references into the extern C buffer
         self._emit_common_refs(common_names, body)
-        # Emit EQUIVALENCE alias references
-        self._emit_equivalence_refs(equiv_map, func, common_names)  # func is available in this scope
         # Emit DATA for COMMON variables in function body
         if common_names:
             common_data_emitted = False
@@ -4775,6 +4793,9 @@ class CppGenerator:
                 self._emit(f"f2c_integer _f2c_assign_{av} = {{0}};")
                 self._emitted_vars.add(f"_f2c_assign_{av}")
         self._emit()  # blank line after declarations
+
+        # Emit EQUIVALENCE alias references (after all variables are declared)
+        self._emit_equivalence_refs(equiv_map, func, common_names)
 
         # Emit body statements (declarations already emitted upfront)
         for stmt in main_body:

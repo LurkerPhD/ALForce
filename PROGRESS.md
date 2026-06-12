@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 23 |
+| ❌ convert失败 | 22 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 367 |
+| ✅ 已完成 (PASS) | 368 |
 | **总计** | **652** |
 
 ### ❌ 编译失败
@@ -133,7 +133,7 @@
 [x] csqrt (convert失败)
 [x] derived_type_nested (convert失败)
 [x] do_while
-[ ] doc_data_type_star (convert失败)
+[x] doc_data_type_star (convert失败)
 [ ] double2compexdouble (convert失败)
 [ ] dynamic_parameters_3 (convert失败)
 [ ] entry_data_hollerith_bug (convert失败)

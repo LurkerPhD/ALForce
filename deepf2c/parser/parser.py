@@ -127,7 +127,7 @@ class FortranParser:
                     continue
                 keyword = self.peek().value.upper()
                 # Handle the function/subroutine after the prefix
-                if keyword in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER"):
+                if keyword in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE"):
                     save_pos = self.pos
                     self.advance()
                     if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
@@ -158,7 +158,7 @@ class FortranParser:
                     continue
 
             # Check for type-prefixed FUNCTION (e.g., CHARACTER*4 FUNCTION, REAL FUNCTION, etc.)
-            if keyword in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER"):
+            if keyword in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE"):
                 # Look ahead: scan forward to find FUNCTION keyword, skipping
                 # type suffix like *N, *(N), *(*), (LEN=N), etc.
                 save_pos = self.pos
@@ -181,7 +181,8 @@ class FortranParser:
             elif keyword == "SUBROUTINE":
                 units.append(self.parse_subroutine())
             elif keyword in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL",
-                           "CHARACTER", "DIMENSION", "COMMON", "PARAMETER",
+                           "CHARACTER", "BYTE",
+                           "DIMENSION", "COMMON", "PARAMETER",
                            "IMPLICIT", "SAVE", "EXTERNAL", "INTRINSIC", "DATA",
                            "EQUIVALENCE", "POINTER"):
                 # Statement in implied program context
@@ -433,7 +434,7 @@ class FortranParser:
                     child.is_recursive = child.is_recursive or is_recursive
                     sub.contains.append(child)
                     self.skip_eol()
-                elif kw in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "DOUBLECOMPLEX"):
+                elif kw in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX"):
                     # Type-prefixed function: INTEGER FUNCTION foo(...)
                     # Peek past the type to check for FUNCTION
                     save = self.pos
@@ -521,7 +522,7 @@ class FortranParser:
         # Handle type prefix: INTEGER FUNCTION, REAL FUNCTION, etc.
         return_type = ""
         if self.peek().value.upper() in ("INTEGER", "REAL", "DOUBLE", "COMPLEX",
-                                          "LOGICAL", "CHARACTER"):
+                                          "LOGICAL", "CHARACTER", "BYTE"):
             return_type = self.advance().value.upper()
             if return_type == "DOUBLE" and self.match(TokenKind.KEYWORD, "PRECISION"):
                 self.advance()
@@ -592,7 +593,7 @@ class FortranParser:
                     child.is_recursive = child.is_recursive or is_recursive
                     func.contains.append(child)
                     self.skip_eol()
-                elif kw in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "DOUBLECOMPLEX"):
+                elif kw in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX"):
                     save = self.pos
                     self.advance()
                     is_func = False
@@ -735,7 +736,7 @@ class FortranParser:
                     child.is_recursive = child.is_recursive or is_recursive
                     func.contains.append(child)
                     self.skip_eol()
-                elif kw in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "DOUBLECOMPLEX"):
+                elif kw in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX"):
                     save = self.pos
                     self.advance()
                     is_func = False
@@ -848,7 +849,7 @@ class FortranParser:
                         func.is_recursive = func.is_recursive or is_recursive
                         contains.append(func)
                         self.skip_eol()
-                    elif kw in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "DOUBLECOMPLEX"):
+                    elif kw in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX"):
                         # Type-prefixed FUNCTION: INTEGER FUNCTION foo(...)
                         save = self.pos
                         self.advance()
@@ -955,7 +956,7 @@ class FortranParser:
             # Parse member declaration (INTEGER, REAL, etc.)
             tok = self.peek()
             if tok.kind == TokenKind.KEYWORD and tok.value.upper() in (
-                "INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER",
+                "INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE",
                 "DOUBLECOMPLEX", "TYPE"
             ):
                 mem_decl = self.parse_declaration()
@@ -1135,7 +1136,7 @@ class FortranParser:
             return self.parse_interface()
 
         if tok.kind == TokenKind.KEYWORD and value not in (
-            "INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER",
+            "INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE",
             "DIMENSION", "COMMON", "PARAMETER", "IMPLICIT", "SAVE",
             "EXTERNAL", "INTRINSIC", "DATA", "EQUIVALENCE", "POINTER",
             "IF", "DO", "GOTO", "GO", "CALL", "RETURN", "STOP", "PAUSE",
@@ -1150,7 +1151,7 @@ class FortranParser:
             return self.parse_assignment_or_call()
 
         # Keyword statements
-        if value in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "TYPE", "DOUBLECOMPLEX"):
+        if value in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "TYPE", "DOUBLECOMPLEX"):
             return self.parse_declaration()
         elif value == "DIMENSION":
             return self.parse_dimension()

@@ -394,10 +394,10 @@ class CppGenerator:
                     continue
                 kind = stmt.get("kind", 0)
                 if kind:
-                    _kind_map = {"INTEGER": {2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
-                                 "REAL": {4: "REAL*4", 8: "REAL*8"},
+                    _kind_map = {"INTEGER": {1: "INTEGER*1", 2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
+                                 "REAL": {4: "REAL*4", 16: "REAL*16", 8: "REAL*8"},
                                  "LOGICAL": {2: "LOGICAL*2", 4: "LOGICAL*4"},
-                                 "COMPLEX": {4: "COMPLEX*8", 8: "COMPLEX*16"}}
+                                 "COMPLEX": {4: "COMPLEX*8", 32: "COMPLEX*32", 8: "COMPLEX*16"}}
                     mapped = _kind_map.get(vt, {}).get(kind)
                     if mapped:
                         vt = mapped
@@ -675,10 +675,10 @@ class CppGenerator:
                     self._subroutine_params[uname.lower()] = params
                     # Extract parameter types from body declarations
                     param_type_map: dict[str, str] = {}
-                    _kind_map = {"INTEGER": {2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
-                                 "REAL": {4: "REAL*4", 8: "REAL*8"},
+                    _kind_map = {"INTEGER": {1: "INTEGER*1", 2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
+                                 "REAL": {4: "REAL*4", 16: "REAL*16", 8: "REAL*8"},
                                  "LOGICAL": {2: "LOGICAL*2", 4: "LOGICAL*4"},
-                                 "COMPLEX": {4: "COMPLEX*8", 8: "COMPLEX*16"}}
+                                 "COMPLEX": {4: "COMPLEX*8", 32: "COMPLEX*32", 8: "COMPLEX*16"}}
                     for stmt in unit.get("body", []):
                         if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                             vt = stmt.get("var_type", "")
@@ -803,10 +803,10 @@ class CppGenerator:
                             params = sub.get("params", [])
                             self._subroutine_params[sname.lower()] = params
                             # Extract parameter types from body declarations
-                            _kind_map = {"INTEGER": {2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
-                                         "REAL": {4: "REAL*4", 8: "REAL*8"},
+                            _kind_map = {"INTEGER": {1: "INTEGER*1", 2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
+                                         "REAL": {4: "REAL*4", 16: "REAL*16", 8: "REAL*8"},
                                          "LOGICAL": {2: "LOGICAL*2", 4: "LOGICAL*4"},
-                                         "COMPLEX": {4: "COMPLEX*8", 8: "COMPLEX*16"}}
+                                         "COMPLEX": {4: "COMPLEX*8", 32: "COMPLEX*32", 8: "COMPLEX*16"}}
                             for stmt in sub.get("body", []):
                                 if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                                     vt = stmt.get("var_type", "")
@@ -1615,19 +1615,25 @@ class CppGenerator:
             kind_map = {1: 1, 2: 2, 4: 4, 8: 8}
             return kind_map.get(kind, 4)
         if t == "INTEGER":
-            kind_map = {2: 2, 4: 4, 8: 8}
+            kind_map = {1: 1, 2: 2, 4: 4, 8: 8}
             return kind_map.get(kind, 8)  # default 8 with -i8
         if t == "REAL":
             kind_map = {4: 4, 8: 8}
             return kind_map.get(kind, 8)  # default 8 with -r8
+        if t == "INTEGER*1":  return 1
         if t == "INTEGER*2":  return 2
         if t == "INTEGER*4":  return 4
         if t == "INTEGER*8":  return 8
+        if t == "BYTE":       return 1
         if t == "REAL*4":     return 4
         if t == "REAL*8":     return 8
+        if t == "REAL*16":    return 16
         if t == "LOGICAL*1":  return 1
         if t == "LOGICAL*2":  return 2
         if t == "LOGICAL*4":  return 4
+        if t == "COMPLEX*8":  return 8
+        if t == "COMPLEX*16": return 16
+        if t == "COMPLEX*32": return 32
         if "COMPLEX" in t:    return 16
         return 8  # default fallback (f2c_real with -r8)
 
@@ -1709,10 +1715,10 @@ class CppGenerator:
                     continue
                 kind = stmt.get("kind", 0)
                 if kind:
-                    _kind_map = {"INTEGER": {2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
-                                 "REAL": {4: "REAL*4", 8: "REAL*8"},
+                    _kind_map = {"INTEGER": {1: "INTEGER*1", 2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
+                                 "REAL": {4: "REAL*4", 16: "REAL*16", 8: "REAL*8"},
                                  "LOGICAL": {2: "LOGICAL*2", 4: "LOGICAL*4"},
-                                 "COMPLEX": {4: "COMPLEX*8", 8: "COMPLEX*16"}}
+                                 "COMPLEX": {4: "COMPLEX*8", 32: "COMPLEX*32", 8: "COMPLEX*16"}}
                     mapped = _kind_map.get(vt, {}).get(kind)
                     if mapped:
                         vt = mapped
@@ -2530,10 +2536,10 @@ class CppGenerator:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                 vt = stmt.get("var_type", "")
                 kind = stmt.get("kind", 0)
-                _kind_map = {"INTEGER": {2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
-                             "REAL": {4: "REAL*4", 8: "REAL*8"},
+                _kind_map = {"INTEGER": {1: "INTEGER*1", 2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
+                             "REAL": {4: "REAL*4", 16: "REAL*16", 8: "REAL*8"},
                              "LOGICAL": {2: "LOGICAL*2", 4: "LOGICAL*4"},
-                             "COMPLEX": {4: "COMPLEX*8", 8: "COMPLEX*16"}}
+                             "COMPLEX": {4: "COMPLEX*8", 32: "COMPLEX*32", 8: "COMPLEX*16"}}
                 if kind:
                     mapped = _kind_map.get(vt, {}).get(kind)
                     if mapped:
@@ -2947,10 +2953,10 @@ class CppGenerator:
                 vt = stmt.get("var_type", "")
                 kind = stmt.get("kind", 0)
                 if kind:
-                    _kind_map = {"INTEGER": {2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
-                                 "REAL": {4: "REAL*4", 8: "REAL*8"},
+                    _kind_map = {"INTEGER": {1: "INTEGER*1", 2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
+                                 "REAL": {4: "REAL*4", 16: "REAL*16", 8: "REAL*8"},
                                  "LOGICAL": {2: "LOGICAL*2", 4: "LOGICAL*4"},
-                                 "COMPLEX": {4: "COMPLEX*8", 8: "COMPLEX*16"}}
+                                 "COMPLEX": {4: "COMPLEX*8", 32: "COMPLEX*32", 8: "COMPLEX*16"}}
                     mapped = _kind_map.get(vt, {}).get(kind)
                     if mapped:
                         vt = mapped
@@ -3431,10 +3437,10 @@ class CppGenerator:
                 vt = stmt.get("var_type", "")
                 kind = stmt.get("kind", 0)
                 if kind:
-                    _kind_map = {"INTEGER": {2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
-                                 "REAL": {4: "REAL*4", 8: "REAL*8"},
+                    _kind_map = {"INTEGER": {1: "INTEGER*1", 2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
+                                 "REAL": {4: "REAL*4", 16: "REAL*16", 8: "REAL*8"},
                                  "LOGICAL": {2: "LOGICAL*2", 4: "LOGICAL*4"},
-                                 "COMPLEX": {4: "COMPLEX*8", 8: "COMPLEX*16"}}
+                                 "COMPLEX": {4: "COMPLEX*8", 32: "COMPLEX*32", 8: "COMPLEX*16"}}
                     mapped = _kind_map.get(vt, {}).get(kind)
                     if mapped:
                         vt = mapped
@@ -3656,10 +3662,10 @@ class CppGenerator:
                 vt = stmt.get("var_type", "")
                 kind = stmt.get("kind", 0)
                 if kind:
-                    _kind_map = {"INTEGER": {2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
-                                 "REAL": {4: "REAL*4", 8: "REAL*8"},
+                    _kind_map = {"INTEGER": {1: "INTEGER*1", 2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
+                                 "REAL": {4: "REAL*4", 16: "REAL*16", 8: "REAL*8"},
                                  "LOGICAL": {2: "LOGICAL*2", 4: "LOGICAL*4"},
-                                 "COMPLEX": {4: "COMPLEX*8", 8: "COMPLEX*16"}}
+                                 "COMPLEX": {4: "COMPLEX*8", 32: "COMPLEX*32", 8: "COMPLEX*16"}}
                     mapped = _kind_map.get(vt, {}).get(kind)
                     if mapped:
                         vt = mapped
@@ -6057,10 +6063,10 @@ class CppGenerator:
 
             # Determine the C++ field type
             if mkind:
-                kind_map = {"INTEGER": {2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
-                            "REAL": {4: "REAL*4", 8: "REAL*8"},
+                kind_map = {"INTEGER": {1: "INTEGER*1", 2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
+                            "REAL": {4: "REAL*4", 8: "REAL*8", 16: "REAL*16"},
                             "LOGICAL": {2: "LOGICAL*2", 4: "LOGICAL*4"},
-                            "COMPLEX": {4: "COMPLEX*8", 8: "COMPLEX*16"}}
+                            "COMPLEX": {4: "COMPLEX*8", 8: "COMPLEX*16", 32: "COMPLEX*32"}}
                 mapped = kind_map.get(mtype, {}).get(mkind)
                 if mapped:
                     mtype = mapped
@@ -6176,10 +6182,10 @@ class CppGenerator:
             # Handle kind-suffixed types: INTEGER*2, REAL*4, etc.
             kind = stmt.get("kind", 0)
             if kind:
-                kind_map = {"INTEGER": {2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
-                            "REAL": {4: "REAL*4", 8: "REAL*8"},
+                kind_map = {"INTEGER": {1: "INTEGER*1", 2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
+                            "REAL": {4: "REAL*4", 8: "REAL*8", 16: "REAL*16"},
                             "LOGICAL": {2: "LOGICAL*2", 4: "LOGICAL*4"},
-                            "COMPLEX": {4: "COMPLEX*8", 8: "COMPLEX*16"}}
+                            "COMPLEX": {4: "COMPLEX*8", 8: "COMPLEX*16", 32: "COMPLEX*32"}}
                 mapped = kind_map.get(var_type, {}).get(kind)
                 if mapped:
                     var_type = mapped
@@ -7549,10 +7555,10 @@ class CppGenerator:
                             vt = stmt.get("var_type", "")
                             kind = stmt.get("kind", 0)
                             if kind:
-                                _kind_map = {"INTEGER": {2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
-                                             "REAL": {4: "REAL*4", 8: "REAL*8"},
+                                _kind_map = {"INTEGER": {1: "INTEGER*1", 2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
+                                             "REAL": {4: "REAL*4", 16: "REAL*16", 8: "REAL*8"},
                                              "LOGICAL": {2: "LOGICAL*2", 4: "LOGICAL*4"},
-                                             "COMPLEX": {4: "COMPLEX*8", 8: "COMPLEX*16"}}
+                                             "COMPLEX": {4: "COMPLEX*8", 32: "COMPLEX*32", 8: "COMPLEX*16"}}
                                 mapped = _kind_map.get(vt, {}).get(kind)
                                 if mapped:
                                     vt = mapped

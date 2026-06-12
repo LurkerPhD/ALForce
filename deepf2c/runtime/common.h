@@ -48,6 +48,7 @@ using f2c_integer = int64_t;     // INTEGER (default kind) → int64_t (-i8)
 using f2c_integer = int32_t;     // INTEGER (default kind)
 #endif
 
+using f2c_i1      = int8_t;      // INTEGER*1 / BYTE (always 1 byte)
 using f2c_i2      = int16_t;     // INTEGER*2
 using f2c_i4      = int32_t;     // INTEGER*4 (always 4 bytes)
 using f2c_i8      = int64_t;     // INTEGER*8
@@ -60,6 +61,7 @@ using f2c_real    = float;       // REAL (default kind)
 
 using f2c_r4      = float;       // REAL*4 (always 4 bytes)
 using f2c_r8      = double;      // REAL*8 (always 8 bytes)
+using f2c_r16     = long double; // REAL*16 (16 bytes)
 #ifdef F2C_REAL_IS_DOUBLE
 using f2c_double  = long double; // REAL*8, DOUBLE PRECISION → 16 bytes (matches gfortran -fdefault-real-8)
 #else
@@ -92,6 +94,8 @@ struct f2c_logical {
 using f2c_l1      = int8_t;      // LOGICAL*1
 using f2c_l2      = int16_t;     // LOGICAL*2
 
+struct f2c_c32;
+
 // ── Complex types (Fortran memory layout) ──
 struct f2c_complex;
 struct f2c_dcomplex {
@@ -106,6 +110,24 @@ struct f2c_complex  {
         i = static_cast<f2c_real>(o.i);
         return *this;
     }
+};
+
+// COMPLEX*32 (32 bytes total) — must be defined after f2c_complex and f2c_dcomplex
+struct f2c_c32 {
+    f2c_r16 r, i;
+    f2c_c32& operator=(const f2c_complex& o) {
+        r = static_cast<f2c_r16>(o.r);
+        i = static_cast<f2c_r16>(o.i);
+        return *this;
+    }
+    f2c_c32& operator=(const f2c_dcomplex& o) {
+        r = static_cast<f2c_r16>(o.r);
+        i = static_cast<f2c_r16>(o.i);
+        return *this;
+    }
+    size_t size() const { return sizeof(*this); }
+    const void* data() const { return this; }
+    void* data() { return this; }
 };
 
 // f2c_complex arithmetic with scalars

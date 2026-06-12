@@ -1574,9 +1574,32 @@ class CppGenerator:
         
         Per-variable offset/layout is computed per-function in _emit_common_refs.
         """
+        def _resolve_dim(d, pmap) -> int:
+            """Resolve a dimension bound to its integer value, looking up PARAMETERs."""
+            if isinstance(d, list) and len(d) > 0:
+                if len(d) == 2 and d[1] != ":":
+                    lo, hi = d[0], d[1]
+                    if isinstance(lo, str) and lo.lower() in pmap:
+                        lo = int(pmap[lo.lower()])
+                    if isinstance(hi, str) and hi.lower() in pmap:
+                        hi = int(pmap[hi.lower()])
+                    return int(hi) - int(lo) + 1
+                val = d[0]
+                if isinstance(val, str) and val.lower() in pmap:
+                    return int(pmap[val.lower()])
+                if isinstance(val, dict) and val.get("__type__") == "Identifier":
+                    nm = val.get("name", "").lower()
+                    if nm in pmap: return int(pmap[nm])
+                try: return int(val)
+                except (ValueError, TypeError): return 1
+            return 1
+
         # Collect COMMON declarations across all units
         block_sizes: dict[str, int] = {}   # bname -> max size seen
         param_map: dict[str, str] = {}
+        # Also build a dim_map from all declarations (including DIMENSION stmts)
+        dim_map: dict[str, list] = {}
+        type_map: dict[str, tuple] = {}
         for unit in units:
             for stmt in unit.get("body", []):
                 if not isinstance(stmt, dict): continue
@@ -1588,48 +1611,63 @@ class CppGenerator:
                             pv = vi.get("initial_value")
                             if isinstance(pv, dict) and pv.get("__type__") == "Literal":
                                 param_map[pn] = str(pv.get("value", 0))
+                if vt == "COMMON": continue
+                # Collect dimension and type info from non-COMMON declarations
+                char_len = stmt.get("length", 0)
+                kind = stmt.get("kind", 0)
+                for v in stmt.get("variables", []):
+                    if isinstance(v, dict):
+                        vn = v.get("name", "").lower()
+                        if not vn: continue
+                        dd = v.get("dimension", [])
+                        if dd: dim_map[vn] = dd
+                        if vt not in ("PARAMETER", "SAVE", ""):
+                            vi_ch = v.get("char_len", 0) or char_len
+                            vi_vt = v.get("var_type", "") or vt
+                            type_map[vn] = (vi_vt, vi_ch, kind or v.get("kind", 0))
+        
+        for unit in units:
+            for stmt in unit.get("body", []):
+                if not isinstance(stmt, dict): continue
+                vt = stmt.get("var_type", "")
                 if vt != "COMMON": continue
                 cname = stmt.get("common_name", "")
-                # Compute this layout's size with block_offset accumulation
-                block_offset = block_sizes.get(cname, 0)
                 offset = 0
                 for vi in stmt.get("variables", []):
                     if not isinstance(vi, dict): continue
                     vn = vi.get("name", "").lower()
                     if not vn: continue
-                    # Try to find type info
-                    ti = None
-                    for u in units:
-                        for s in u.get("body", []):
-                            if isinstance(s, dict):
-                                svt = s.get("var_type", "")
-                                if svt in ("COMMON", "PARAMETER", "SAVE", ""): continue
-                                for v in s.get("variables", []):
-                                    if isinstance(v, dict) and v.get("name", "").lower() == vn:
-                                        ch = v.get("char_len", 0) or s.get("length", 0)
-                                        kd = s.get("kind", 0) or v.get("kind", 0)
-                                        ti = (s.get("var_type", "") or v.get("var_type", ""), ch, kd)
-                                        break
-                    if ti:
-                        vt_name, char_len, kind = ti
+                    # Look up type and dimension from pre-built maps
+                    if vn in type_map:
+                        vt_name, char_len, kind = type_map[vn]
                     else:
                         first = vn[0] if vn else 'x'
                         vt_name = "INTEGER" if first in 'ijklmn' else "REAL"
                         char_len = 0; kind = 0
                     if char_len <= 0: char_len = vi.get("char_len", 0)
-                    dd = vi.get("dimension", [])
+                    # Use dimension from declaration (not from COMMON which has none)
+                    dd = dim_map.get(vn, vi.get("dimension", []))
                     elem_cnt = 1
                     for d in dd:
                         if isinstance(d, list) and len(d) >= 2:
-                            lo = int(d[0]) if str(d[0]).lstrip('-').isdigit() else 1
-                            hi = int(d[1]) if str(d[1]).lstrip('-').isdigit() else 1
-                            elem_cnt *= (hi - lo + 1)
-                        elif isinstance(d, list) and len(d) == 1:
-                            # Single-element list [n] means 1:n → size = n
+                            lo, hi = d[0], d[1]
+                            if isinstance(lo, str) and lo.lower() in param_map:
+                                lo = int(param_map[lo.lower()])
+                            if isinstance(hi, str) and hi.lower() in param_map:
+                                hi = int(param_map[hi.lower()])
                             try:
-                                elem_cnt *= int(d[0])
+                                elem_cnt *= (int(hi) - int(lo) + 1)
                             except (ValueError, TypeError):
                                 pass
+                        elif isinstance(d, list) and len(d) == 1:
+                            val = d[0]
+                            if isinstance(val, str) and val.lower() in param_map:
+                                elem_cnt *= int(param_map[val.lower()])
+                            else:
+                                try:
+                                    elem_cnt *= int(val)
+                                except (ValueError, TypeError):
+                                    pass
                         else:
                             try: elem_cnt *= int(d)
                             except (ValueError, TypeError): pass

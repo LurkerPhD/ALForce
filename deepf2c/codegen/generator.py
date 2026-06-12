@@ -6086,6 +6086,9 @@ class CppGenerator:
                     self._declared_dims[vname.lower()] = dims
                 else:
                     self._emit(f"f2c::fstring<{effective_char_len}> {_safe_ident(vname)}{init_str};")
+            # CHARACTER handling done; skip generic array/fallback paths below
+            if var_type == "CHARACTER":
+                continue
             # Check POINTER/TARGET attributes
             attrs = stmt.get("attributes", [])
             is_pointer = "POINTER" in [a.upper() if isinstance(a, str) else "" for a in attrs]

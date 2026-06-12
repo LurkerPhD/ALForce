@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 2 |
+| ❌ C++编译失败 (build) | 1 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 336 |
+| ✅ 已完成 (PASS) | 337 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -108,7 +108,7 @@
 [x] transfer1 (C++编译失败)  — 构建已修复（子规格数E-格式输出），TRANSFER填充为语言底层差异
 [x] transfer2 (C++编译失败)  — DO循环负步长比较运算符修复
 [x] transfer3 (C++编译失败)
-[ ] transfer_with_literal (C++编译失败)
+[x] transfer_with_literal (C++编译失败)
 [ ] transpose (C++编译失败)
 [ ] triple_3d (C++编译失败)
 [ ] triple_3d_common (C++编译失败)

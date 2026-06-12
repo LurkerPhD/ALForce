@@ -90,6 +90,8 @@ class CppGenerator:
         self._pointer_vars: set = set()  # Fortran 90 POINTER variable names in current scope
         self._target_vars: set = set()  # Fortran 90 TARGET variable names in current scope
         self._parameter_vars: set = set()  # Fortran PARAMETER variable names in current scope
+        self._current_module: str = ""  # module name when emitting module-contained subprograms
+        self._module_proc_map: dict[str, str] = {}  # procname.lower() → module_name.lower()
 
     def _collect_func_call_names(self, body: list) -> set:
         """Collect names used as FunctionCall or Call targets and return them."""
@@ -579,6 +581,16 @@ class CppGenerator:
                                             c_type = self._c_type(vi_type) if vi_type else "f2c_integer"
                                         self._module_var_types[vn] = (c_type, is_param)
 
+            # Build module procedure map: procname.lower() → module_name.lower()
+            self._module_proc_map = {}
+            for unit in units:
+                if unit.get("__type__") == "Module":
+                    mod_name = unit.get("name", "").lower()
+                    for sub in unit.get("contains", []):
+                        sname = sub.get("name", "").lower()
+                        if sname:
+                            self._module_proc_map[sname] = mod_name
+
             # Build USE rename map: local_alias -> original_module_name
             # Scan all non-Module units for UseStmt nodes in their bodies
             self._use_rename_map = {}  # local_alias.lower() -> original_name.lower()
@@ -813,7 +825,7 @@ class CppGenerator:
                                 p_idx += 1
                                 param_strs.append(f"void* _p_extra_{p_idx}")
                             fwd_params = ", ".join(param_strs)
-                            self._emit(f"void {self._mangle_name(sname)}({fwd_params});")
+                            self._emit(f"void {self._abi_name(sname)}({fwd_params});")
                         elif stype == "Function":
                             if not hasattr(self, '_func_fwd_decls'):
                                 self._func_fwd_decls = []
@@ -838,7 +850,7 @@ class CppGenerator:
                                     c_ret = f"f2c::fstring<{m.group(1)}>"
                                 else:
                                     c_ret = "char"
-                            self._func_fwd_decls.append(f"{c_ret} {self._mangle_name(sname)}({fwd_pstr});")
+                            self._func_fwd_decls.append(f"{c_ret} {self._abi_name(sname)}({fwd_pstr});")
             # Forward declarations for entry points
             for unit in units:
                 for entry in unit.get("entries", []):
@@ -1073,6 +1085,7 @@ class CppGenerator:
             self._emit('#define F2C_REAL_IS_DOUBLE')
             self._emit('#define F2C_FMT_REAL    "% 24.15e"  // Fortran -r8: list-directed double')
         self._emit('#include "runtime/common.h"')
+        self._emit('#include "runtime/abi_mangle.h"')
         # Include common_blocks.h if COMMON blocks exist (emitted during generate())
         if getattr(self, '_common_block_info', None):
             self._emit('#include "common_blocks.h"')
@@ -2733,7 +2746,7 @@ class CppGenerator:
         if contained_subs is None:
             contained_subs = []
         name = sub.get("name", "unknown")
-        sym_name = self._mangle_name(name)
+        sym_name = self._abi_name(name) if name.lower() in self._module_proc_map else self._mangle_name(name)
         self._contained_lambda_names = set()  # Reset for each scope
         self._char_vars = set()  # Track character variables for IO spacing
         self._current_char_params = set()
@@ -3355,8 +3368,11 @@ class CppGenerator:
         if contained_subs is None:
             contained_subs = []
         name = func.get("name", "unknown")
-        sym_name = self._mangle_name(name)       # e.g., DYNFMT
-        abi_name = sym_name.lower() + "_"         # e.g., dynfmt_
+        sym_name = self._mangle_name(name)       # e.g., DYNFMT (C++ wrapper)
+        if name.lower() in self._module_proc_map:
+            abi_name = self._abi_name(name)       # e.g., __mymod_MOD_mysub (module ABI)
+        else:
+            abi_name = sym_name.lower() + "_"     # e.g., dynfmt_ (non-module ABI)
         self._contained_lambda_names = set()  # Reset for each scope
         self._char_vars = set()
         self._tmp_counter = 0
@@ -3780,7 +3796,7 @@ class CppGenerator:
             next_pos = body_entries[idx + 1][0] if idx + 1 < len(body_entries) else len(full_body)
             entry_body = full_body[pos + 1:next_pos]
 
-            sym_name = ename.lower() + "_"
+            sym_name = self._abi_name(ename) if ename.lower() in self._module_proc_map else (ename.lower() + "_")
 
             # Build void* param list
             param_strs = [f"void* _p_{p.get('name', 'x')}" for p in eparams]
@@ -4429,7 +4445,7 @@ class CppGenerator:
                 and isinstance(target, dict) and target.get("__type__") == "Identifier"
                 and not target.get("indices")):
             _fn = value.get("name", "").lower()
-            _abi_name = self._mangle_name(_fn).lower() + "_"
+            _abi_name = self._abi_name(_fn) if _fn in self._module_proc_map else (self._mangle_name(_fn).lower() + "_")
             _tgt_name = target.get("name", "").lower()
             # Determine the character length of the target variable
             _tgt_len = 0
@@ -4590,7 +4606,7 @@ class CppGenerator:
                         break
             if match:
                 # Emit call to the resolved specific procedure
-                sym = self._mangle_name(proc_name)
+                sym = self._abi_name(proc_name) if proc_lower in self._module_proc_map else self._mangle_name(proc_name)
                 arg_strs = []
                 for a in args:
                     arg_strs.append(f"&{self._expr_str(a)}")
@@ -4602,7 +4618,7 @@ class CppGenerator:
             proc_lower = proc_name.lower()
             proc_params = self._subroutine_params.get(proc_lower, [])
             if len(proc_params) == len(args):
-                sym = self._mangle_name(proc_name)
+                sym = self._abi_name(proc_name) if proc_lower in self._module_proc_map else self._mangle_name(proc_name)
                 arg_strs = []
                 for a in args:
                     arg_strs.append(f"&{self._expr_str(a)}")
@@ -4663,7 +4679,7 @@ class CppGenerator:
                     return  # _resolve_generic_call already emitted the call
             self._emit(f"// call to undefined subroutine: {name} — skipped")
             return
-        sym_name = self._mangle_name(name)
+        sym_name = self._abi_name(name) if name_lower in self._module_proc_map else self._mangle_name(name)
         args = stmt.get("args", [])
         arg_strs = []
         pre_lines = []  # temp var declarations needed before the call
@@ -6378,8 +6394,8 @@ class CppGenerator:
             return
         c_func = FORTRAN_INTRINSIC_TO_C.get(name.upper(), "")
         if not c_func:
-            # User-defined function: use mangled name (lowercase + _ suffix)
-            c_func = self._mangle_name(name)
+            # User-defined function: use ABI-mangled name
+            c_func = self._abi_name(name) if name_lower in self._module_proc_map else self._mangle_name(name)
         # Special case: CONJG with dcomplex argument → use dconjg
         if name.upper() == "CONJG" and stmt.get("args"):
             arg0 = stmt["args"][0]
@@ -6516,8 +6532,8 @@ class CppGenerator:
         """Emit a loop for an ELEMENTAL function call with array arguments.
         Returns the name of the temp result array.
         """
-        # Use ABI entry point (lowercase + _ suffix) for direct void* calling
-        abi_name = name.lower() + "_"
+        # Use ABI entry point for direct void* calling
+        abi_name = self._abi_name(name) if name.lower() in self._module_proc_map else (name.lower() + "_")
         # Determine return type
         func_type = self._func_ret_types.get(name.lower(), "f2c_real")
         self._tmp_counter += 1
@@ -6842,6 +6858,8 @@ class CppGenerator:
                     # Contained subprograms are lambdas — use mangled (uppercase) name
                     if name.lower() in self._contained_lambda_names:
                         return f"{self._mangle_name(name)}({', '.join(call_args)})"
+                    if name.lower() in self._module_proc_map:
+                        return f"{self._abi_name(name)}({', '.join(call_args)})"
                     return f"{name.lower() + '_'}({', '.join(call_args)})"
                 # 1-D array or multi-D array: flatten to linear index for Fortran ABI compat
                 idx_strs = [f"({a} - {self._dim_lower_bound(i, name)})" for i, a in enumerate(arg_strs)]
@@ -6879,6 +6897,8 @@ class CppGenerator:
                 # Contained subprograms are lambdas — use mangled (uppercase) name
                 if name.lower() in self._contained_lambda_names:
                     c_func = self._mangle_name(name)
+                elif name.lower() in self._module_proc_map:
+                    c_func = self._abi_name(name)
                 else:
                     c_func = name.lower() + "_"
                 call_args = []
@@ -7083,6 +7103,19 @@ class CppGenerator:
         """Return uppercase name — resolved by cross-platform macro in .h."""
         return name.upper()
 
+    def _abi_name(self, name: str) -> str:
+        """Return ABI-compatible mangled name matching the target Fortran compiler.
+
+        For module-contained procedures, includes the module prefix
+        (e.g., '__module_MOD_proc' for gfortran).
+        For non-module procedures, uses 'proc_' (lowercase + underscore).
+        """
+        name_low = name.lower()
+        mod = self._module_proc_map.get(name_low, "")
+        if mod:
+            return f"F2C_ABI_MODULE({mod}, {name_low})"
+        return f"F2C_ABI_PROC({name_low})"
+
     def _output_filename(self, source_path: str, ext: str) -> str:
         """Generate output filename from source path."""
         import os
@@ -7101,6 +7134,7 @@ class CppGenerator:
             f"#define F2C_{base}_H",
             "",
             '#include "runtime/common.h"',
+            '#include "runtime/abi_mangle.h"',
             "",
         ]
         units = file_info.get("units", [])
@@ -7168,7 +7202,10 @@ class CppGenerator:
                                             if _cl < 0:
                                                 hidden_len_params.append(f"f2c_integer _f2c_len_{pname}")
                 pstr = ", ".join(param_strs + hidden_len_params) if (param_strs or hidden_len_params) else ""
-                abi_name = name.lower() + "_"
+                if name.lower() in self._module_proc_map:
+                    abi_name = self._abi_name(name)
+                else:
+                    abi_name = name.lower() + "_"
                 if utype == "Subroutine":
                     lines.append(f"void {abi_name}({pstr});")
                 elif ret_type.upper().startswith("CHARACTER"):

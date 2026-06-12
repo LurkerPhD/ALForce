@@ -393,8 +393,22 @@ class FortranLexer:
 
                 if upper in FORTRAN_KEYWORDS:
                     self.tokens.append(Token(TokenKind.KEYWORD, upper, line, col, self.source_file))
-                else:
-                    self.tokens.append(Token(TokenKind.IDENTIFIER, word, line, col, self.source_file))
+                    i = j
+                    continue
+
+                # If the full word is not a keyword, check if a keyword prefix
+                # followed by an identifier should be split (common when fixed-format
+                # continuation lines join without a space, e.g. 'dimensionnums(2)').
+                split_pos = self._find_keyword_split(upper)
+                if split_pos:
+                    kw_part = upper[:split_pos]
+                    id_part = word[split_pos:]
+                    self.tokens.append(Token(TokenKind.KEYWORD, kw_part, line, col, self.source_file))
+                    self.tokens.append(Token(TokenKind.IDENTIFIER, id_part, line, col + split_pos, self.source_file))
+                    i = j
+                    continue
+
+                self.tokens.append(Token(TokenKind.IDENTIFIER, word, line, col, self.source_file))
                 i = j
                 continue
 
@@ -466,6 +480,26 @@ class FortranLexer:
             # Unknown
             self.tokens.append(Token(TokenKind.DELIMITER, c, line, col, self.source_file))
             i += 1
+
+    @staticmethod
+    def _find_keyword_split(upper: str) -> int:
+        """Find a split point where a keyword prefix meets an identifier suffix.
+
+        When fixed-format continuation lines join without a space, a keyword
+        and identifier can run together (e.g. 'DIMENSIONNUMS(2)').
+        This checks if the first part of the word is a known keyword and the
+        remainder is a valid identifier start.
+
+        Returns the split position (length of keyword), or 0 if no split found.
+        """
+        # Try longest keywords first to avoid false splits
+        for kw_len in range(min(len(upper), 12), 1, -1):
+            prefix = upper[:kw_len]
+            if prefix in FORTRAN_KEYWORDS:
+                suffix = upper[kw_len:]
+                if suffix and (suffix[0].isalpha() or suffix[0] == '_'):
+                    return kw_len
+        return 0
 
     def _lex_number(self, text: str, start: int, line: int, col: int) -> Token:
         """Lex a numeric literal (integer, real, double precision)."""

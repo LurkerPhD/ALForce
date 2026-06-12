@@ -9,12 +9,12 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 1 |
-| ⚠ 输出不一致 (DIFF) | 147 |
+| ❌ C++编译失败 (build) | 94 |
+| ❌ convert失败 | 34 |
+| ⚠ 输出不一致 (DIFF) | 167 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 407 |
-| **总计** | **653** |
+| ✅ 已完成 (PASS) | 263 |
+| **总计** | **656** |
 
 ### ❌ 编译失败
 
@@ -177,7 +177,7 @@
 [x] character_array_in_common (已完成)
 [x] character_function
 [x] character_function_2 (已完成)
-[ ] comments (输出不一致)
+[x] comments (已完成)
 [ ] combine_decl_1 (输出不一致)
 [ ] common_equivalence_1 (输出不一致)
 [ ] common_equivalence_2 (输出不一致)

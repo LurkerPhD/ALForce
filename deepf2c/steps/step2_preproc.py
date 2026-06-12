@@ -18,6 +18,25 @@ def _is_fixed_format(filepath: str) -> bool:
                         '.F90', '.F95', '.F03', '.F08'}
 
 
+def _strip_inline_comment(line: str) -> str:
+    """Remove Fortran inline comment (!) content from a line.
+
+    Only removes comments outside string literals.
+    """
+    in_string = False
+    sq = ''
+    for ci, ch in enumerate(line):
+        if in_string:
+            if ch == sq:
+                in_string = False
+        elif ch in "'\"":
+            in_string = True
+            sq = ch
+        elif ch == '!':
+            return line[:ci]
+    return line
+
+
 def _join_fixed_format(lines: list[str]) -> list[str]:
     """Join fixed-format Fortran continuation lines.
 
@@ -31,6 +50,10 @@ def _join_fixed_format(lines: list[str]) -> list[str]:
       the continuation chain
     - Short lines (len < 7) are padded to at least 7 chars so column
       analysis works uniformly
+    - Comment lines (C/c/* in column 1) are skipped — they don't participate
+    - Inline comments (!) are stripped from each line before joining, so
+      code fragments on continuation lines don't get hidden by intervening
+      inline comments from previous lines.
     """
     PAD = ' ' * 6
     # Step 1: truncate to 72 columns and normalize
@@ -49,6 +72,10 @@ def _join_fixed_format(lines: list[str]) -> list[str]:
     # Step 3: join continuations
     result = []
     for line in processed:
+        # Check for comment line: C/c/* in column 1 — they must be detected
+        # BEFORE padding, since padding pushes the comment char out of col 1
+        is_comment = bool(line) and line[0] in 'Cc*'
+
         if len(line) < 7:
             line = PAD + line
 
@@ -56,13 +83,19 @@ def _join_fixed_format(lines: list[str]) -> list[str]:
         if line.rstrip(' ') == '':
             continue
 
+        # Skip comment lines — they don't participate in the continuation chain
+        if is_comment:
+            continue
+
         cont_char = line[5]
         if cont_char not in (' ', '0', '\t') and result:
-            # Continuation: append statement area to previous logical line
+            # Continuation: strip inline comment, append statement area to previous logical line
             stmt = line[6:] if len(line) > 6 else ''
+            stmt = _strip_inline_comment(stmt)
             result[-1] = result[-1] + stmt
         else:
-            # New logical line
+            # New logical line: strip inline comment to keep code clean
+            line = _strip_inline_comment(line)
             result.append(line)
 
     return [l + '\n' for l in result]

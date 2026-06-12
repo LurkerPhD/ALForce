@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 1 |
-| ⚠ 输出不一致 (DIFF) | 158 |
+| ⚠ 输出不一致 (DIFF) | 157 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 396 |
+| ✅ 已完成 (PASS) | 397 |
 | **总计** | **653** |
 
 ### ❌ 编译失败
@@ -166,7 +166,7 @@
 [x] array_operations (已完成)
 [x] array_origin (输出不一致)
 [x] assign_goto
-[ ] assign_stmt_1 (输出不一致)
+[x] assign_stmt_1 (已完成)
 [ ] assign_stmt_2 (输出不一致)
 [ ] call_matmul_para (输出不一致)
 [ ] case_as_var (输出不一致)

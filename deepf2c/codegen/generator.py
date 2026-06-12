@@ -73,6 +73,7 @@ class CppGenerator:
         self._emitted_vars: set = set()  # track variable names already emitted to avoid duplicates
         self._char_star_params: dict[str, set] = {}  # sub_name → set of param indices that are CHARACTER*(*)
         self._char_star_returns: set = set()  # function names returning CHARACTER*(*)
+        self._vector_vars: Set[str] = set()  # variables using std::vector (heap) instead of stack arrays
         self._subroutine_decl_types: dict[str, dict[int, str]] = {}  # sub_name → {param_idx: cpp_type_str}
         self._local_var_types: dict[str, str] = {}  # var_name → cpp_type_str for the current scope
         self._stmt_funcs: dict[str, tuple] = {}  # name → (param_names_list, expr_node)
@@ -4626,6 +4627,8 @@ class CppGenerator:
                             if arg_name in self._parameter_vars and arg_name in self._local_var_types:
                                 ptype = self._local_var_types[arg_name]
                                 arg_strs.append(f"const_cast<{ptype}*>(&{addr_name})")
+                            elif arg_name in self._vector_vars:
+                                arg_strs.append(f"{addr_name}.data()")
                             else:
                                 arg_strs.append(f"&{addr_name}")
                     else:
@@ -4633,6 +4636,8 @@ class CppGenerator:
                         if arg_name in self._parameter_vars and arg_name in self._local_var_types:
                             ptype = self._local_var_types[arg_name]
                             arg_strs.append(f"const_cast<{ptype}*>(&{addr_name})")
+                        elif arg_name in self._vector_vars:
+                            arg_strs.append(f"{addr_name}.data()")
                         else:
                             arg_strs.append(f"&{addr_name}")
             elif isinstance(a, dict) and a.get("__type__") == "ArrayRef":
@@ -6158,7 +6163,31 @@ class CppGenerator:
                                 init_str = " = {" + ", ".join([val] * total_elems) + "}"
                             else:
                                 init_str = " = {" + init_str[3:] + "}"
-                        self._emit(f"{type_str} {_safe_ident(vname)}{brackets}{init_str};")
+                        # Check if array is too large for the stack (≥ 256K elements)
+                        # Try evaluating the total element count from integer dims
+                        # or use a heuristic for variable-based dims
+                        _use_vector = False
+                        try:
+                            _elem_count = 1
+                            for s in dim_strs:
+                                _elem_count *= int(s)
+                            _use_vector = _elem_count >= 262144  # 256K threshold
+                        except (ValueError, TypeError):
+                            # Variable-based dims — use vector if 3+ dimensions (heuristic for large 3D+ arrays)
+                            if len(dim_strs) >= 3:
+                                _use_vector = True
+                        if _use_vector and not static_kw:
+                            # Use std::vector for heap allocation
+                            if init_str == " = {0}":
+                                self._emit(f"std::vector<{type_str}> {_safe_ident(vname)}({total});")
+                            elif init_str.startswith(" = {"):
+                                # Braced init: emit vector with initializer list
+                                self._emit(f"std::vector<{type_str}> {_safe_ident(vname)} = {{{{init_str[4:]}}}};")
+                            else:
+                                self._emit(f"std::vector<{type_str}> {_safe_ident(vname)} = {{{{init_str[3:]}}}};")
+                            self._vector_vars.add(vname)
+                        else:
+                            self._emit(f"{type_str} {_safe_ident(vname)}{brackets}{init_str};")
                     else:
                         self._emit(f"{type_str} {_safe_ident(vname)}[1]{init_str};")
                     self._declared_dims[vname.lower()] = dims

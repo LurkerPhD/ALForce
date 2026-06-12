@@ -13,7 +13,7 @@
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 338 |
+| ✅ 已完成 (PASS) | 339 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -110,7 +110,7 @@
 [x] transfer3 (C++编译失败)
 [x] transfer_with_literal (C++编译失败)
 [x] transpose (C++编译失败)
-[ ] triple_3d (C++编译失败)
+[x] triple_3d (C++编译失败)
 [ ] triple_3d_common (C++编译失败)
 [ ] use_module (C++编译失败)
 [ ] using_intrinsics (C++编译失败)

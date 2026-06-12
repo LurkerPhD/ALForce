@@ -2095,6 +2095,7 @@ class CppGenerator:
                             if vals:
                                 target_map[tgt_name.lower()] = vals
                 else:
+                    val_idx = 0
                     for i, tgt in enumerate(targets):
                         if not isinstance(tgt, dict):
                             continue
@@ -2102,8 +2103,9 @@ class CppGenerator:
                         if not tgt_name:
                             continue
                         vals = []
-                        if i < len(values):
-                            v = values[i]
+                        if val_idx < len(values):
+                            v = values[val_idx]
+                            val_idx += 1
                             if isinstance(v, dict):
                                 raw = v.get("value", 0)
                                 lit_type = v.get("lit_type", "")
@@ -2117,6 +2119,25 @@ class CppGenerator:
                                 vals.append(v)
                         if vals:
                             target_map[tgt_name.lower()] = vals
+                    # If there are remaining values after one-to-one mapping,
+                    # append them to the last target (array with multiple initializers)
+                    while val_idx < len(values) and targets:
+                        last_tgt_name = targets[-1].get("name", "").lower()
+                        if not last_tgt_name:
+                            break
+                        v = values[val_idx]
+                        if isinstance(v, dict):
+                            raw = v.get("value", 0)
+                            lit_type = v.get("lit_type", "")
+                            if lit_type == "HOLLERITH":
+                                target_map.setdefault(last_tgt_name, []).append(("HOLLERITH", raw))
+                            elif isinstance(raw, str) and raw.startswith("'"):
+                                target_map.setdefault(last_tgt_name, []).append(self._fort_string_to_cpp(raw))
+                            else:
+                                target_map.setdefault(last_tgt_name, []).append(raw)
+                        else:
+                            target_map.setdefault(last_tgt_name, []).append(v)
+                        val_idx += 1
         # Merge: program DATA takes priority over subroutine DATA for COMMON
         data_map = {}
         data_map.update(sub_data)
@@ -3154,6 +3175,7 @@ class CppGenerator:
                             if vals:
                                 data_map[tgt_name.lower()] = vals
                 else:
+                    val_idx = 0
                     for i, tgt in enumerate(targets):
                         if not isinstance(tgt, dict):
                             continue
@@ -3161,8 +3183,9 @@ class CppGenerator:
                         if not tgt_name:
                             continue
                         vals = []
-                        if i < len(values):
-                            v = values[i]
+                        if val_idx < len(values):
+                            v = values[val_idx]
+                            val_idx += 1
                             if isinstance(v, dict):
                                 raw = v.get("value", 0)
                                 lit_type = v.get("lit_type", "")
@@ -3176,6 +3199,25 @@ class CppGenerator:
                                 vals.append(v)
                         if vals:
                             data_map[tgt_name.lower()] = vals
+                    # If there are remaining values after one-to-one mapping,
+                    # append them to the last target (array with multiple initializers)
+                    while val_idx < len(values) and targets:
+                        last_tgt_name = targets[-1].get("name", "").lower()
+                        if not last_tgt_name:
+                            break
+                        v = values[val_idx]
+                        if isinstance(v, dict):
+                            raw = v.get("value", 0)
+                            lit_type = v.get("lit_type", "")
+                            if lit_type == "HOLLERITH":
+                                data_map.setdefault(last_tgt_name, []).append(("HOLLERITH", raw))
+                            elif isinstance(raw, str) and raw.startswith("'"):
+                                data_map.setdefault(last_tgt_name, []).append(self._fort_string_to_cpp(raw))
+                            else:
+                                data_map.setdefault(last_tgt_name, []).append(raw)
+                        else:
+                            data_map.setdefault(last_tgt_name, []).append(v)
+                        val_idx += 1
         # Collect COMMON variable names to skip local declarations
         common_names = set()
         for stmt in body:
@@ -3753,6 +3795,7 @@ class CppGenerator:
                             if vals:
                                 data_map[tgt_name.lower()] = vals
                 else:
+                    val_idx = 0
                     for i, tgt in enumerate(targets):
                         if not isinstance(tgt, dict):
                             continue
@@ -3760,8 +3803,9 @@ class CppGenerator:
                         if not tgt_name:
                             continue
                         vals = []
-                        if i < len(values):
-                            v = values[i]
+                        if val_idx < len(values):
+                            v = values[val_idx]
+                            val_idx += 1
                             if isinstance(v, dict):
                                 raw = v.get("value", 0)
                                 lit_type = v.get("lit_type", "")
@@ -3775,6 +3819,25 @@ class CppGenerator:
                                 vals.append(v)
                         if vals:
                             data_map[tgt_name.lower()] = vals
+                    # If there are remaining values after one-to-one mapping,
+                    # append them to the last target (array with multiple initializers)
+                    while val_idx < len(values) and targets:
+                        last_tgt_name = targets[-1].get("name", "").lower()
+                        if not last_tgt_name:
+                            break
+                        v = values[val_idx]
+                        if isinstance(v, dict):
+                            raw = v.get("value", 0)
+                            lit_type = v.get("lit_type", "")
+                            if lit_type == "HOLLERITH":
+                                data_map.setdefault(last_tgt_name, []).append(("HOLLERITH", raw))
+                            elif isinstance(raw, str) and raw.startswith("'"):
+                                data_map.setdefault(last_tgt_name, []).append(self._fort_string_to_cpp(raw))
+                            else:
+                                data_map.setdefault(last_tgt_name, []).append(raw)
+                        else:
+                            data_map.setdefault(last_tgt_name, []).append(v)
+                        val_idx += 1
 
         # Include parent_vars so host-associated variables are not re-declared
         # Include the function name so it redirects to _result_val, not merged as local
@@ -4291,6 +4354,7 @@ class CppGenerator:
                             if vals:
                                 data_map[tgt_name.lower()] = vals
                 else:
+                    val_idx = 0
                     for i, tgt in enumerate(targets):
                         if not isinstance(tgt, dict):
                             continue
@@ -4298,8 +4362,9 @@ class CppGenerator:
                         if not tgt_name:
                             continue
                         vals = []
-                        if i < len(values):
-                            v = values[i]
+                        if val_idx < len(values):
+                            v = values[val_idx]
+                            val_idx += 1
                             if isinstance(v, dict):
                                 raw = v.get("value", 0)
                                 lit_type = v.get("lit_type", "")
@@ -4313,6 +4378,25 @@ class CppGenerator:
                                 vals.append(v)
                         if vals:
                             data_map[tgt_name.lower()] = vals
+                    # If there are remaining values after one-to-one mapping,
+                    # append them to the last target (array with multiple initializers)
+                    while val_idx < len(values) and targets:
+                        last_tgt_name = targets[-1].get("name", "").lower()
+                        if not last_tgt_name:
+                            break
+                        v = values[val_idx]
+                        if isinstance(v, dict):
+                            raw = v.get("value", 0)
+                            lit_type = v.get("lit_type", "")
+                            if lit_type == "HOLLERITH":
+                                data_map.setdefault(last_tgt_name, []).append(("HOLLERITH", raw))
+                            elif isinstance(raw, str) and raw.startswith("'"):
+                                data_map.setdefault(last_tgt_name, []).append(self._fort_string_to_cpp(raw))
+                            else:
+                                data_map.setdefault(last_tgt_name, []).append(raw)
+                        else:
+                            data_map.setdefault(last_tgt_name, []).append(v)
+                        val_idx += 1
         # Collect COMMON and EQUIVALENCE info (needed before _pending_merge_decls)
         common_names = set()
         for stmt in body:
@@ -5672,6 +5756,11 @@ class CppGenerator:
             for i, tgt in enumerate(targets):
                 if i < len(values):
                     self._emit(f"{self._expr_str(tgt)} = {self._expr_str(values[i])};")
+            # If remaining values, assign to last target as array elements
+            last_tgt = self._expr_str(targets[-1]) if targets else ""
+            for j in range(len(targets), len(values)):
+                if last_tgt:
+                    self._emit(f"{last_tgt}[{j - len(targets) + 1}] = {self._expr_str(values[j])};")
 
     def _emit_data_single_implied_do(self, ido: dict, values: list):
         """Emit a single ImpliedDo DATA target with its values."""

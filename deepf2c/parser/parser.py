@@ -954,13 +954,22 @@ class FortranParser:
             return self.parse_nullify()
         elif value == "CONTINUE":
             self.advance()
-            return ASTNode(NodeType.CONTINUE)
+            stmt = ASTNode(NodeType.CONTINUE)
+            if label:
+                stmt.label = label
+            return stmt
         elif value == "CYCLE":
             self.advance()
-            return ASTNode(NodeType.CYCLE)
+            stmt = ASTNode(NodeType.CYCLE)
+            if label:
+                stmt.label = label
+            return stmt
         elif value == "EXIT":
             self.advance()
-            return ASTNode(NodeType.EXIT)
+            stmt = ASTNode(NodeType.EXIT)
+            if label:
+                stmt.label = label
+            return stmt
         elif value in ("READ", "WRITE", "PRINT", "OPEN", "CLOSE", "REWIND",
                       "BACKSPACE", "ENDFILE", "INQUIRE"):
             return self.parse_io()

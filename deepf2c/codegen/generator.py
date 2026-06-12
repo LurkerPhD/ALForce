@@ -3586,6 +3586,8 @@ class CppGenerator:
             self._emit_return(stmt)
         elif stmt_type == "Stop":
             self._emit_stop(stmt)
+        elif stmt.get("node_type") == 19:  # NodeType.CONTINUE (no-op)
+            self._emit(";")
         elif stmt.get("node_type") == 20:  # NodeType.CYCLE
             self._emit("continue;")
         elif stmt.get("node_type") == 21:  # NodeType.EXIT

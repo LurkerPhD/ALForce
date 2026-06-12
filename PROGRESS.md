@@ -9,12 +9,12 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 45 |
+| ❌ C++编译失败 (build) | 1 |
+| ❌ convert失败 | 44 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 340 |
-| **总计** | **645** |
+| ✅ 已完成 (PASS) | 345 |
+| **总计** | **652** |
 
 ### ❌ 编译失败
 
@@ -112,7 +112,7 @@
 [x] transpose (C++编译失败)
 [x] triple_3d (C++编译失败)
 [x] triple_3d_common (C++编译失败)
-[ ] use_module (C++编译失败)
+[x] use_module (C++编译失败)
 [ ] using_intrinsics (C++编译失败)
 
 ### ❌ convert失败

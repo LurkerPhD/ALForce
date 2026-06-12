@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 1 |
-| ⚠ 输出不一致 (DIFF) | 163 |
+| ⚠ 输出不一致 (DIFF) | 162 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 391 |
+| ✅ 已完成 (PASS) | 392 |
 | **总计** | **653** |
 
 ### ❌ 编译失败
@@ -161,7 +161,6 @@
 
 [x] function_calls_with_its_name_as_arg (SKIP: Fortran运行时死锁-嵌套IO)
 [x] arg_mismatch_kind (SKIP: 编译器内存布局差异)
-[ ] arg_mismatch_type (输出不一致)
 [ ] array_example (输出不一致)
 [ ] array_in_common_startwith_0 (输出不一致)
 [ ] array_operations (Fortran运行时崩溃)
@@ -453,6 +452,7 @@
 [x] arg_mismatch_extra
 [x] arg_mismatch_scalar_array (C++编译失败)
 [x] arg_mismatch_string (C++编译失败)
+[x] arg_mismatch_type (已完成)
 [x] arr_float_2
 [x] array_assign
 [x] array_declaration_1

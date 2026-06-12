@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 58 |
+| ❌ C++编译失败 (build) | 57 |
 | ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 358 |
+| ✅ 已完成 (PASS) | 359 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -21,7 +21,6 @@
 > C++ 编译失败或有链接错误
 [x] array_intrinsics
 [x] array_slice
-[ ] entry_sub_3
 [ ] equivalence_01
 [ ] equivalence_04
 [ ] equivalence_05
@@ -490,6 +489,7 @@
 [x] elemental_function
 [x] entry_and_format_label
 [x] entry_sub_1
+[x] entry_sub_3
 [x] equal_operands
 [x] equivalence
 [x] equivalence_repeated

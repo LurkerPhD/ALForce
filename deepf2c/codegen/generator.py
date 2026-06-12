@@ -1656,10 +1656,20 @@ class CppGenerator:
         elif unit_type == "Subroutine":
             self._emit_subroutine(unit, contained_subs=unit.get("contains", []))
             # Emit entry ABI wrappers after subroutine body
+            _entry_shift = 0
             if unit.get("entries"):
                 self._emit()
                 for entry in unit.get("entries", []):
-                    self._emit_subroutine_entry(entry, unit)
+                    self._emit_subroutine_entry(entry, unit, _entry_shift)
+                    # Each entry (Subroutine node) was removed from the parent body,
+                    # shifting all subsequent entries' body_pos by 1.
+                    if entry.get("body", None) is not None:
+                        _entry_shift += 1
+                    else:
+                        # Body-less entry (alias) also occupies a position in the body
+                        body_pos = entry.get("body_pos", -1)
+                        if body_pos >= 0:
+                            _entry_shift += 1
         elif unit_type == "Function":
             # Check for body entry Subroutine nodes and emit file-scope statics for shared SAVE'd variables
             _func_body = unit.get("body", [])
@@ -1684,10 +1694,19 @@ class CppGenerator:
             self._emit_function(unit, contained_subs=unit.get("contains", []),
                                 _body_entry_save_names=_fse_save_names, _body_entry_save_types=_fse_save_types)
             # Emit entry ABI wrappers after function body
+            _entry_shift = 0
             if unit.get("entries"):
                 self._emit()
                 for entry in unit.get("entries", []):
-                    self._emit_subroutine_entry(entry, unit)
+                    self._emit_subroutine_entry(entry, unit, _entry_shift)
+                    # Each entry (Subroutine node) was removed from the parent body,
+                    # shifting all subsequent entries' body_pos by 1.
+                    if entry.get("body", None) is not None:
+                        _entry_shift += 1
+                    else:
+                        body_pos = entry.get("body_pos", -1)
+                        if body_pos >= 0:
+                            _entry_shift += 1
         elif unit_type == "Module":
             # Module: emit body declarations (with DATA initializers merged in)
             # and any contained subprograms
@@ -4157,7 +4176,7 @@ class CppGenerator:
         self.current_function = ""
         self._current_param_names = set()
 
-    def _emit_subroutine_entry(self, entry: dict, parent: dict):
+    def _emit_subroutine_entry(self, entry: dict, parent: dict, entry_shift: int = 0):
         """Emit an ABI wrapper for an ENTRY point into a subroutine/function.
 
         The entry uses the entry's own params (with alt return support)
@@ -4165,6 +4184,9 @@ class CppGenerator:
         If the entry has no params and no body (body_pos < 0), it is an
         alias that calls the parent. If it has body_pos, extract the
         trailing body from the parent and emit a proper function.
+
+        entry_shift accounts for previous entry Subroutine nodes that were
+        removed from the parent body, affecting the body_pos offset.
         """
         ename = entry.get("name", "unknown")
         sym_name = self._abi_name(ename)
@@ -4189,20 +4211,19 @@ class CppGenerator:
 
             # No-param entry with trailing body: extract from parent and emit proper function
             parent_body = parent.get("body", [])
-            # body_pos was the index in the ORIGINAL body (before Subroutine node removal).
-            # After removal, the body is one shorter, so statements that were at body_pos+1
-            # are now at body_pos in the current body.
+            # body_pos is the index of the entry Subroutine in the ORIGINAL body.
+            # After removing previous entry Subroutine nodes, the entry's body
+            # starts at (body_pos - entry_shift) in the current body.
+            entry_start = body_pos - entry_shift
             entry_body = []
-            for stmt in parent_body[body_pos:]:
+            for stmt in parent_body[entry_start:]:
                 if isinstance(stmt, dict) and stmt.get("__type__") == "Subroutine":
-                    break
-                if isinstance(stmt, dict) and stmt.get("label", 0):
                     break
                 entry_body.append(stmt)
 
-            # If the entry body references labels (via GOTO) that are not defined
-            # in the entry body itself, we cannot split the function — fall back
-            # to the alias approach which at least compiles correctly.
+            # If the entry body references labels (via GOTO or alternate return)
+            # that are not defined in the entry body itself, we cannot split
+            # the function — fall back to the alias approach.
             if entry_body:
                 referenced_labels = set()
                 for stmt in entry_body:
@@ -4210,12 +4231,17 @@ class CppGenerator:
                         tgt = stmt.get("target_label", 0)
                         if tgt:
                             referenced_labels.add(tgt)
+                    # Alternate return labels also generate goto
+                    if isinstance(stmt, dict) and stmt.get("__type__") == "Call":
+                        alt_lbls = stmt.get("alternate_return_labels", [])
+                        for lbl in alt_lbls:
+                            if lbl:
+                                referenced_labels.add(lbl)
                 entry_body_labels = set()
                 for stmt in entry_body:
                     lbl = stmt.get("label", 0) if isinstance(stmt, dict) else 0
                     if lbl:
                         entry_body_labels.add(lbl)
-                # Also check parent body for labels that the entry body references
                 if referenced_labels - entry_body_labels:
                     # Entry body references external labels — cannot split function.
                     # Fall back to alias approach.

@@ -1133,6 +1133,29 @@ class CppGenerator:
                             if sub.get("is_elemental", False) or sname.lower() in self._elemental_funcs:
                                 continue
                             fparams = sub.get("params", [])
+                            # Register function params for generic interface resolution
+                            self._subroutine_params[sname.lower()] = fparams
+                            # Extract parameter types from body declarations
+                            _kind_map = {"INTEGER": {1: "INTEGER*1", 2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
+                                         "REAL": {4: "REAL*4", 16: "REAL*16", 8: "REAL*8"},
+                                         "LOGICAL": {2: "LOGICAL*2", 4: "LOGICAL*4"},
+                                         "COMPLEX": {4: "COMPLEX*8", 32: "COMPLEX*32", 8: "COMPLEX*16"}}
+                            for stmt in sub.get("body", []):
+                                if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                                    vt = stmt.get("var_type", "")
+                                    kind = stmt.get("kind", 0)
+                                    mapped = _kind_map.get(vt, {}).get(kind)
+                                    if mapped:
+                                        vt = mapped
+                                    if vt and vt not in ("", "IMPLICIT"):
+                                        for vi in stmt.get("variables", []):
+                                            if isinstance(vi, dict):
+                                                vn = vi.get("name", "").lower()
+                                                for pi, p in enumerate(fparams):
+                                                    if p.get("name", "").lower() == vn and p.get("type") != "alt_return":
+                                                        cpp_type = self._c_type(vt)
+                                                        self._subroutine_decl_types.setdefault(sname.lower(), {})[pi] = cpp_type
+                                                        break
                             fwd_ps = []
                             for p in fparams:
                                 if p.get("type") == "alt_return":
@@ -6651,25 +6674,59 @@ class CppGenerator:
             return False
 
         # Determine argument types by looking up local variable types
+        arg_types = self._resolve_generic_arg_types(args)
+
+        # Match against each specific procedure's parameter types
+        resolved = self._match_generic_procedure(specific_procs, args, arg_types)
+        if resolved:
+            proc_name = resolved
+            proc_lower = proc_name.lower()
+            sym = self._abi_name(proc_name) if proc_lower in self._module_proc_map else self._mangle_name(proc_name)
+            arg_strs = []
+            for a in args:
+                arg_strs.append(f"&{self._expr_str(a)}")
+            self._emit(f"{sym}({', '.join(arg_strs)});")
+            return True
+
+        return False
+
+    def _resolve_generic_arg_types(self, args: list) -> list:
+        """Determine the C++ type of each argument for generic interface resolution.
+        Handles Identifiers (via _local_var_types) and Literals (via lit_type)."""
         arg_types = []
         for a in args:
             if isinstance(a, dict) and a.get("__type__") == "Identifier":
                 aname = a.get("name", "").lower()
                 atype = self._local_var_types.get(aname, "")
                 arg_types.append(atype)
+            elif isinstance(a, dict) and a.get("__type__") == "Literal":
+                lit_type = a.get("lit_type", "")
+                if lit_type in ("INTEGER",):
+                    arg_types.append("f2c_integer")
+                elif lit_type in ("REAL", "DOUBLE"):
+                    arg_types.append("f2c_real")
+                elif lit_type == "LOGICAL":
+                    arg_types.append("f2c_logical")
+                elif lit_type == "COMPLEX":
+                    arg_types.append("f2c_complex")
+                elif lit_type == "CHARACTER":
+                    arg_types.append("f2c_string")
+                else:
+                    arg_types.append("")
             else:
                 arg_types.append("")
+        return arg_types
 
-        # Match against each specific procedure's parameter types
+    def _match_generic_procedure(self, specific_procs: list, args: list, arg_types: list) -> str | None:
+        """Match argument types against specific procedures and return the resolved
+        procedure name, or None if no match."""
         for proc_name in specific_procs:
             proc_lower = proc_name.lower()
-            # Get the parameter types for this procedure
             proc_params = self._subroutine_params.get(proc_lower, [])
             if len(proc_params) != len(args):
                 continue
             match = True
             for i, p in enumerate(proc_params):
-                pname = p.get("name", "").lower()
                 # Get the declared type of this parameter
                 ptype_map = self._subroutine_decl_types.get(proc_lower, {})
                 ptype = ptype_map.get(i, "")
@@ -6683,27 +6740,16 @@ class CppGenerator:
                         match = False
                         break
             if match:
-                # Emit call to the resolved specific procedure
-                sym = self._abi_name(proc_name) if proc_lower in self._module_proc_map else self._mangle_name(proc_name)
-                arg_strs = []
-                for a in args:
-                    arg_strs.append(f"&{self._expr_str(a)}")
-                self._emit(f"{sym}({', '.join(arg_strs)});")
-                return True
+                return proc_name
 
         # If no match by type, fall back: use the first procedure with matching param count
         for proc_name in specific_procs:
             proc_lower = proc_name.lower()
             proc_params = self._subroutine_params.get(proc_lower, [])
             if len(proc_params) == len(args):
-                sym = self._abi_name(proc_name) if proc_lower in self._module_proc_map else self._mangle_name(proc_name)
-                arg_strs = []
-                for a in args:
-                    arg_strs.append(f"&{self._expr_str(a)}")
-                self._emit(f"{sym}({', '.join(arg_strs)});")
-                return True
+                return proc_name
 
-        return False
+        return None
 
     def _emit_call(self, stmt: dict):
         name = stmt.get("name", "")
@@ -9268,6 +9314,15 @@ class CppGenerator:
                     return f"{name}{{{', '.join(arg_strs)}}}"
                 # If no declared dimensions, it's a function call not an array ref
                 if not arr_dims:
+                    # Generic interface resolution: map generic name → specific procedure
+                    interface_map = getattr(self, '_interface_map', {})
+                    if name.upper() in interface_map:
+                        specific_procs = interface_map[name.upper()]
+                        arg_types = self._resolve_generic_arg_types(args)
+                        resolved = self._match_generic_procedure(specific_procs, args, arg_types)
+                        if resolved:
+                            # Use the resolved specific procedure name for ABI lookup
+                            name = resolved.lower()
                     current_scope = self.current_function
                     # Check if this is a call through an external function parameter (callback)
                     if current_scope and name in self._external_func_params.get(current_scope, {}):

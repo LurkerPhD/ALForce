@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 18 |
+| ❌ convert失败 | 17 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 374 |
+| ✅ 已完成 (PASS) | 375 |
 | **总计** | **654** |
 
 ### ❌ 编译失败
@@ -138,8 +138,7 @@
 [x] entry_data_hollerith_bug
 [x] entry_fun_3 (convert失败)
 [x] equal_operands (已完成)
-[ ] exit_cycle_named (convert失败)
-[ ] fem_ieor (convert失败)
+
 [ ] function_no_arg_with_common_in_expression (convert失败)
 [ ] iand (convert失败)
 [ ] identifier_prefix (convert失败)
@@ -543,6 +542,7 @@
 [x] equivalence_mixed
 [x] equivalence_with_common
 [x] erf
+[x] exit_cycle_named
 [x] exp
 [x] f90_multi_line_string
 [x] f90_module_for_each_entry

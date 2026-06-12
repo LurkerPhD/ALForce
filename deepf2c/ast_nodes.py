@@ -223,6 +223,7 @@ class DoLoop(ASTNode):
     label: int = 0
     is_do_while: bool = False
     while_condition: Any = None
+    construct_name: str = ""  # F90 construct name: "outer" in "outer: do i=1,5"
 
     def __post_init__(self):
         self.node_type = NodeType.DO_LOOP

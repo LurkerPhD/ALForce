@@ -4333,9 +4333,17 @@ class CppGenerator:
         elif stmt.get("node_type") == 19:  # NodeType.CONTINUE (no-op)
             self._emit(";")
         elif stmt.get("node_type") == 20:  # NodeType.CYCLE
-            self._emit("continue;")
+            loop_name = stmt.get("loop_name", "")
+            if loop_name:
+                self._emit(f"goto f2c_continue_{loop_name};")
+            else:
+                self._emit("continue;")
         elif stmt.get("node_type") == 21:  # NodeType.EXIT
-            self._emit("break;")
+            loop_name = stmt.get("loop_name", "")
+            if loop_name:
+                self._emit(f"goto f2c_exit_{loop_name};")
+            else:
+                self._emit("break;")
         elif stmt_type == "PAUSE" or stmt.get("node_type") == 18:  # NodeType.PAUSE
             self._emit(f'f2c::fortran_pause();')
         elif stmt_type == "IoStatement" or "io_type" in stmt:
@@ -5530,6 +5538,7 @@ class CppGenerator:
         step_val = stmt.get("step")
         step = self._expr_str(step_val) if step_val is not None else "1"
         label = stmt.get("label", 0)  # Track label to avoid duplicates in body
+        construct_name = stmt.get("construct_name", "")
 
         # Track label so gotos targeting the loop terminal emit 'continue' not 'goto label_X'
         if label:
@@ -5545,6 +5554,12 @@ class CppGenerator:
         elif isinstance(step_val, (int, float)):
             step_negative = step_val < 0
         comp_op = ">=" if step_negative else "<="
+
+        # Named loops get an extra scope block with exit/continue labels
+        if construct_name:
+            self._emit(f"// construct {construct_name}")
+            self._emit("{")
+            self.indent_level += 1
 
         if stmt.get("is_do_while"):
             cond = self._expr_str(stmt.get("while_condition", {}))
@@ -5566,7 +5581,17 @@ class CppGenerator:
                 s["label"] = 0  # suppress the label
             self._emit_statement(s)
         self.indent_level -= 1
+
+        # For named loops, add continue label before closing brace
+        if construct_name:
+            self._emit(f"f2c_continue_{construct_name}: ;")
         self._emit("}")
+
+        # For named loops, close the outer scope and add exit label
+        if construct_name:
+            self.indent_level -= 1
+            self._emit(f"f2c_exit_{construct_name}: ;")
+            self._emit("}")
 
         if label:
             self._do_loop_labels.discard(label)

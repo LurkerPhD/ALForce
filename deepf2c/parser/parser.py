@@ -86,6 +86,19 @@ class FortranParser:
         while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
             self.advance()
 
+    def _try_parse_construct_name(self) -> str:
+        """Try to parse a F90 construct name (e.g. 'outer:' in 'outer: do ...').
+        Returns the name if found, empty string otherwise. Does not consume
+        tokens if no construct name is detected."""
+        if self.peek().kind == TokenKind.IDENTIFIER:
+            saved = self.pos
+            name = self.advance().value
+            if self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":":
+                self.advance()  # consume ':'
+                return name
+            self.pos = saved  # not a construct name, restore
+        return ""
+
     # ── Top-level parsing ──────────────────────────────────────
 
     def parse(self) -> List[ASTNode]:
@@ -290,10 +303,17 @@ class FortranParser:
             if self.peek().kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
                 label = int(self.advance().value)
 
+            # Check for F90 construct name: "outer: do ..."
+            construct_name = self._try_parse_construct_name()
+
             stmt = self.parse_statement()
             if stmt is not None:
                 if label:
                     stmt.label = label
+                if construct_name:
+                    # Set construct_name on the parsed construct (DoLoop, etc.)
+                    if isinstance(stmt, DoLoop):
+                        stmt.construct_name = construct_name
                 body.append(stmt)
             else:
                 self.skip_to_eol()
@@ -323,10 +343,16 @@ class FortranParser:
             if self.peek().kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
                 label = int(self.advance().value)
 
+            # Check for F90 construct name: "inner: do ..."
+            construct_name = self._try_parse_construct_name()
+
             stmt = self.parse_statement()
             if stmt is not None:
                 if label:
                     stmt.label = label
+                if construct_name:
+                    if isinstance(stmt, DoLoop):
+                        stmt.construct_name = construct_name
                 body.append(stmt)
                 # Terminate when we hit the end label, either as a standalone
                 # LABEL token or as a nested DO loop's label (e.g. shared-label
@@ -1233,12 +1259,19 @@ class FortranParser:
             stmt = ASTNode(NodeType.CYCLE)
             if label:
                 stmt.label = label
+            # Optional construct name: "CYCLE outer"
+            if self.peek().kind == TokenKind.IDENTIFIER:
+                stmt.loop_name = self.advance().value
             return stmt
         elif value == "EXIT":
             self.advance()
             stmt = ASTNode(NodeType.EXIT)
             if label:
                 stmt.label = label
+            # Optional construct name: "EXIT outer"
+            if self.peek().kind == TokenKind.IDENTIFIER:
+                name = self.advance().value
+                stmt.loop_name = name
             return stmt
         elif value in ("READ", "WRITE", "PRINT", "OPEN", "CLOSE", "REWIND",
                       "BACKSPACE", "ENDFILE", "INQUIRE"):

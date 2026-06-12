@@ -50,6 +50,20 @@ def ast_to_dict(node) -> dict:
                 result[field_name] = ast_to_dict(value)
             else:
                 result[field_name] = value
+        # Also serialize any dynamic attributes set at runtime on plain ASTNode
+        # (e.g. loop_name on EXIT/CYCLE nodes), which are in __dict__ but not
+        # declared as dataclass fields.
+        for key, value in node.__dict__.items():
+            if key in node.__dataclass_fields__ or key in result:
+                continue
+            if key == "node_type":
+                continue
+            if isinstance(value, (list, tuple)):
+                result[key] = [ast_to_dict(v) for v in value]
+            elif hasattr(value, "__dataclass_fields__") or hasattr(value, "__dict__"):
+                result[key] = ast_to_dict(value)
+            else:
+                result[key] = value
 
     # Handle plain ASTNode or other objects with __dict__
     elif hasattr(node, "__dict__"):

@@ -1060,7 +1060,13 @@ class CppGenerator:
                             else:
                                 c_ret = "char"
                     if c_ret is not None:
-                        self._func_fwd_decls.append(f"{c_ret} {self._mangle_name(uname)}({fwd_pstr});")
+                        # Skip forward declaration for non-module functions:
+                        # the header already provides an inline C++ wrapper,
+                        # and a duplicate declaration causes return-type conflicts.
+                        if not uname.lower() in self._module_proc_map:
+                            pass
+                        else:
+                            self._func_fwd_decls.append(f"{c_ret} {self._mangle_name(uname)}({fwd_pstr});")
             # Forward declarations for module-contained subprograms only
             # (subroutine/function contained subprograms are now lambdas)
             for unit in units:
@@ -4043,9 +4049,14 @@ class CppGenerator:
                                         _scan_func_args([_v])
                     _scan_func_args(sub.get("body", []))
                     scope_key = name.lower()
-                    # External function parameters passed as subroutine arguments
-                    # have void return type (Fortran subroutine → no return value)
-                    ef_ret_type = "void"
+                    # Determine return type from the parameter's type declaration
+                    if pname_low in param_types:
+                        ef_ret_type = self._c_type(param_types[pname_low])
+                    elif pname_low in self._local_var_types:
+                        ef_ret_type = self._local_var_types[pname_low]
+                    else:
+                        # Default: void (subroutine parameter, no explicit type → treat as subroutine)
+                        ef_ret_type = "void"
                     self._external_func_params.setdefault(scope_key, {})[pname_low] = {
                         "void_ptr": f"_p_{pname}",
                         "ret_type": ef_ret_type,
@@ -6632,7 +6643,7 @@ class CppGenerator:
                 # Check if this identifier is a subroutine/function name declared EXTERNAL
                 # (must not be a parameter of the current function)
                 if arg_name in self._external_names and arg_name not in self._current_param_names:
-                    mangled = self._mangle_name(arg_name)
+                    mangled = self._abi_name(arg_name)
                     arg_strs.append(f"reinterpret_cast<void*>({mangled})")
                     continue
                 # Check if this identifier is a function being passed as callback
@@ -6640,7 +6651,7 @@ class CppGenerator:
                 # Exclude known variables/arrays — an array reference like nums(i)
                 # inside an ImpliedDo may be parsed as FunctionCall but is not a callback.
                 if arg_name in self._current_func_call_names and arg_name not in self._emitted_vars and arg_name not in self._local_var_types:
-                    mangled = self._mangle_name(arg_name)
+                    mangled = self._abi_name(arg_name)
                     arg_strs.append(f"reinterpret_cast<void*>({mangled})")
                     continue
                 # Check if this is an external function parameter being forwarded

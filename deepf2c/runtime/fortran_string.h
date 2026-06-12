@@ -223,6 +223,18 @@ public:
     bool operator!=(const char* s) const {
         return !(*this == s);
     }
+    // Compare with single char (e.g. trim(s) != ' ')
+    // Treats char as a 1-char string padded to N with spaces (Fortran semantics)
+    bool operator==(char c) const {
+        if (data_[0] != c) return false;
+        for (size_t i = 1; i < N; i++) {
+            if (data_[i] != ' ') return false;
+        }
+        return true;
+    }
+    bool operator!=(char c) const {
+        return !(*this == c);
+    }
 
     // ── Conversion ──
 

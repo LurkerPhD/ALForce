@@ -3425,24 +3425,136 @@ class CppGenerator:
 
         The entry uses the entry's own params (with alt return support)
         and its own body. Variables declared in the parent body are shared.
-        If the entry has no params, it is an alias that calls the parent.
+        If the entry has no params and no body (body_pos < 0), it is an
+        alias that calls the parent. If it has body_pos, extract the
+        trailing body from the parent and emit a proper function.
         """
         ename = entry.get("name", "unknown")
         sym_name = self._abi_name(ename)
         eparams = entry.get("params", [])
         has_params = bool(eparams and any(p.get("type") != "alt_return" for p in eparams))
+        body_pos = entry.get("body_pos", -1)
 
         if not has_params:
-            # No-param entry: just an alias that calls the parent function
-            parent_name = parent.get("name", "unknown")
-            parent_sym = self._abi_name(parent_name)
-            self._emit(f"// Entry alias: {ename}")
+            # Check if this entry has body statements in the parent body
+            if body_pos < 0:
+                # Pure alias: no body, no position info
+                parent_name = parent.get("name", "unknown")
+                parent_sym = self._abi_name(parent_name)
+                self._emit(f"// Entry alias: {ename}")
+                self._emit(f"void {sym_name}() {{")
+                self.indent_level += 1
+                self._emit(f"{parent_sym}();")
+                self.indent_level -= 1
+                self._emit("}")
+                self._emit()
+                return
+
+            # No-param entry with trailing body: extract from parent and emit proper function
+            parent_body = parent.get("body", [])
+            # body_pos was the index in the ORIGINAL body (before Subroutine node removal).
+            # After removal, the body is one shorter, so statements that were at body_pos+1
+            # are now at body_pos in the current body.
+            entry_body = []
+            for stmt in parent_body[body_pos:]:
+                if isinstance(stmt, dict) and stmt.get("__type__") == "Subroutine":
+                    break
+                if isinstance(stmt, dict) and stmt.get("label", 0):
+                    break
+                entry_body.append(stmt)
+
+            # If the entry body references labels (via GOTO) that are not defined
+            # in the entry body itself, we cannot split the function — fall back
+            # to the alias approach which at least compiles correctly.
+            if entry_body:
+                referenced_labels = set()
+                for stmt in entry_body:
+                    if isinstance(stmt, dict) and stmt.get("__type__") == "Goto":
+                        tgt = stmt.get("target_label", 0)
+                        if tgt:
+                            referenced_labels.add(tgt)
+                entry_body_labels = set()
+                for stmt in entry_body:
+                    lbl = stmt.get("label", 0) if isinstance(stmt, dict) else 0
+                    if lbl:
+                        entry_body_labels.add(lbl)
+                # Also check parent body for labels that the entry body references
+                if referenced_labels - entry_body_labels:
+                    # Entry body references external labels — cannot split function.
+                    # Fall back to alias approach.
+                    parent_name = parent.get("name", "unknown")
+                    parent_sym = self._abi_name(parent_name)
+                    self._emit(f"// Entry alias: {ename}")
+                    self._emit(f"void {sym_name}() {{")
+                    self.indent_level += 1
+                    self._emit(f"{parent_sym}();")
+                    self.indent_level -= 1
+                    self._emit("}")
+                    self._emit()
+                    return
+
+            self._char_vars = set()
+            self._current_char_params = set()
+            self._tmp_counter = 0
+            self._emitted_vars = set()
+            self._used_labels = set()
+
+            self._emit(f"// Entry: {ename}")
             self._emit(f"void {sym_name}() {{")
             self.indent_level += 1
-            self._emit(f"{parent_sym}();")
+            self.current_function = ename.lower()
+            self._is_function = False
+
+            # Local variable declarations from parent
+            parent_decls = []
+            for stmt in parent_body:
+                if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                    vt = stmt.get("var_type", "")
+                    if vt in ("COMMON", "PARAMETER", ""):
+                        continue
+                    for vi in stmt.get("variables", []):
+                        vn = vi.get("name", "").lower()
+                        if vn:
+                            parent_decls.append(stmt)
+            if parent_decls:
+                self._emit("// Local variables (shared from parent)")
+                for decl in parent_decls:
+                    self._emit_declaration(decl)
+
+            # Implicit variable declarations from entry body
+            if entry_body:
+                entry_implicit = set()
+                for stmt in entry_body:
+                    self._collect_stmt_names(stmt, entry_implicit, set())
+                # Skip variables that are already declared or are module-level
+                _sub_module_vars = getattr(self, '_module_var_names', set())
+                data_map = getattr(self, '_file_data_map', {})
+                for vname in sorted(entry_implicit):
+                    vlow = vname.lower()
+                    if vlow in self._emitted_vars or vlow in _sub_module_vars:
+                        continue
+                    ctype = self._get_implicit_type(parent, vname)
+                    data_vals = data_map.get(vlow, [])
+                    if data_vals:
+                        if isinstance(data_vals[0], int) and ctype == self._c_type("REAL"):
+                            ctype = self._c_type("INTEGER")
+                        self._emit(f"static f2c::data_var<{ctype}> {vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
+                    else:
+                        self._emit(f"{ctype} {vlow} = {{0}};")
+                    self._emitted_vars.add(vlow)
+
+            # Emit entry body
+            for stmt in entry_body:
+                self._emit_statement(stmt)
+
+            # Emit return if last statement is not a Return
+            if entry_body and entry_body[-1].get("__type__") != "Return":
+                self._emit("return;")
+
             self.indent_level -= 1
             self._emit("}")
             self._emit()
+            self.current_function = ""
             return
 
         self._char_vars = set()
@@ -7297,10 +7409,10 @@ class CppGenerator:
         """Convert a DATA raw value to C++ literal, handling HOLLERITH tuples and complex literals."""
         if isinstance(raw, tuple) and len(raw) == 2 and raw[0] == "HOLLERITH":
             h_str = raw[1]
-            chars = Generator._hollerith_to_chars(h_str)
+            chars = CppGenerator._hollerith_to_chars(h_str)
             # If target is integer type, emit integer literal
             if 'char' not in ctype.lower() and 'fstring' not in ctype.lower():
-                return Generator._hollerith_to_int_str(h_str)
+                return CppGenerator._hollerith_to_int_str(h_str)
             else:
                 # String type: emit as C string literal
                 return '"' + chars + '"'

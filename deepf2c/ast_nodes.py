@@ -102,6 +102,7 @@ class Subroutine(ASTNode):
     is_recursive: bool = False
     is_elemental: bool = False
     save_vars: list = field(default_factory=list)
+    body_pos: int = -1  # Index in parent body (for ENTRY points)
 
     def __post_init__(self):
         self.node_type = NodeType.SUBROUTINE

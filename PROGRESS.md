@@ -13,8 +13,8 @@
 | ❌ convert失败 | 20 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 370 |
-| **总计** | **652** |
+| ✅ 已完成 (PASS) | 372 |
+| **总计** | **654** |
 
 ### ❌ 编译失败
 
@@ -135,7 +135,7 @@
 [x] do_while
 [x] doc_data_type_star (convert失败)
 [x] double2compexdouble (gfortran限制)
-[ ] entry_data_hollerith_bug (convert失败)
+[x] entry_data_hollerith_bug
 [ ] entry_fun_3 (convert失败)
 [ ] equal_operands (convert失败)
 [ ] exit_cycle_named (convert失败)

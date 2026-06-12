@@ -507,7 +507,9 @@ class FortranParser:
                         i += 1
                     stmt.body = entry_body
                 else:
-                    # Entry without params: just an alias, body stays in parent
+                    # Store body position (before Subroutine node removal) so codegen
+                    # can determine which parent body statements follow this entry.
+                    stmt.body_pos = i
                     i += 1
                 entries.append(stmt)
             else:

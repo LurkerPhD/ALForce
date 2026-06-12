@@ -728,7 +728,7 @@ class CppGenerator:
                         p_idx += 1
                         param_strs.append(f"void* _p_extra_{p_idx}")
                     fwd_params = ", ".join(param_strs + hidden_fwd_params)
-                    self._emit(f"void {self._mangle_name(uname)}({fwd_params});")
+                    self._emit(f"void {self._abi_name(uname)}({fwd_params});")
                 elif utype == "Function":
                     # Collect for emission after extern "C" block
                     if not hasattr(self, '_func_fwd_decls'):
@@ -860,7 +860,7 @@ class CppGenerator:
                     eparams = entry.get("params", [])
                     has_params = bool(eparams and any(p.get("type") != "alt_return" for p in eparams))
                     if not has_params:
-                        self._emit(f"void {self._mangle_name(ename)}();")
+                        self._emit(f"void {self._abi_name(ename)}();")
                         continue
                     ealt_returns = entry.get("alternate_returns", 0)
                     e_actual_count = len(eparams)
@@ -884,7 +884,7 @@ class CppGenerator:
                         e_p_idx += 1
                         eparam_strs.append(f"void* _p_extra_{e_p_idx}")
                     e_fwd_params = ", ".join(eparam_strs)
-                    self._emit(f"void {self._mangle_name(ename)}({e_fwd_params});")
+                    self._emit(f"void {self._abi_name(ename)}({e_fwd_params});")
             # Forward declarations for entry Subroutine nodes inside Function body
             for unit in units:
                 if unit.get("__type__") == "Function":
@@ -905,13 +905,12 @@ class CppGenerator:
                                 continue
                             eparams = stmt.get("params", [])
                             has_params = bool(eparams and any(p.get("type") != "alt_return" for p in eparams))
-                            eabi_name = ename.lower() + "_"
                             if not has_params:
-                                self._emit(f"{_f_c_ret} {eabi_name}();")
+                                self._emit(f"{_f_c_ret} {self._abi_name(ename)}();")
                                 continue
                             eparam_strs = [f"void* _p_{p.get('name', 'x')}" for p in eparams]
                             e_fwd_params = ", ".join(eparam_strs)
-                            self._emit(f"{_f_c_ret} {eabi_name}({e_fwd_params});")
+                            self._emit(f"{_f_c_ret} {self._abi_name(ename)}({e_fwd_params});")
 
             if any(unit.get("__type__") in ("Subroutine", "Function") for unit in units):
                 self._emit()
@@ -2746,7 +2745,7 @@ class CppGenerator:
         if contained_subs is None:
             contained_subs = []
         name = sub.get("name", "unknown")
-        sym_name = self._abi_name(name) if name.lower() in self._module_proc_map else self._mangle_name(name)
+        sym_name = self._abi_name(name)  # gfortran-compatible ABI name
         self._contained_lambda_names = set()  # Reset for each scope
         self._char_vars = set()  # Track character variables for IO spacing
         self._current_char_params = set()
@@ -3237,14 +3236,14 @@ class CppGenerator:
         If the entry has no params, it is an alias that calls the parent.
         """
         ename = entry.get("name", "unknown")
-        sym_name = self._mangle_name(ename)
+        sym_name = self._abi_name(ename)
         eparams = entry.get("params", [])
         has_params = bool(eparams and any(p.get("type") != "alt_return" for p in eparams))
 
         if not has_params:
             # No-param entry: just an alias that calls the parent function
             parent_name = parent.get("name", "unknown")
-            parent_sym = self._mangle_name(parent_name)
+            parent_sym = self._abi_name(parent_name)
             self._emit(f"// Entry alias: {ename}")
             self._emit(f"void {sym_name}() {{")
             self.indent_level += 1
@@ -4679,7 +4678,7 @@ class CppGenerator:
                     return  # _resolve_generic_call already emitted the call
             self._emit(f"// call to undefined subroutine: {name} — skipped")
             return
-        sym_name = self._abi_name(name) if name_lower in self._module_proc_map else self._mangle_name(name)
+        sym_name = self._abi_name(name)
         args = stmt.get("args", [])
         arg_strs = []
         pre_lines = []  # temp var declarations needed before the call
@@ -6395,7 +6394,7 @@ class CppGenerator:
         c_func = FORTRAN_INTRINSIC_TO_C.get(name.upper(), "")
         if not c_func:
             # User-defined function: use ABI-mangled name
-            c_func = self._abi_name(name) if name_lower in self._module_proc_map else self._mangle_name(name)
+            c_func = self._abi_name(name)
         # Special case: CONJG with dcomplex argument → use dconjg
         if name.upper() == "CONJG" and stmt.get("args"):
             arg0 = stmt["args"][0]
@@ -6858,9 +6857,7 @@ class CppGenerator:
                     # Contained subprograms are lambdas — use mangled (uppercase) name
                     if name.lower() in self._contained_lambda_names:
                         return f"{self._mangle_name(name)}({', '.join(call_args)})"
-                    if name.lower() in self._module_proc_map:
-                        return f"{self._abi_name(name)}({', '.join(call_args)})"
-                    return f"{name.lower() + '_'}({', '.join(call_args)})"
+                    return f"{self._abi_name(name)}({', '.join(call_args)})"
                 # 1-D array or multi-D array: flatten to linear index for Fortran ABI compat
                 idx_strs = [f"({a} - {self._dim_lower_bound(i, name)})" for i, a in enumerate(arg_strs)]
                 if len(idx_strs) > 1:
@@ -6897,10 +6894,8 @@ class CppGenerator:
                 # Contained subprograms are lambdas — use mangled (uppercase) name
                 if name.lower() in self._contained_lambda_names:
                     c_func = self._mangle_name(name)
-                elif name.lower() in self._module_proc_map:
-                    c_func = self._abi_name(name)
                 else:
-                    c_func = name.lower() + "_"
+                    c_func = self._abi_name(name)
                 call_args = []
                 for i, a in enumerate(arg_strs):
                     orig_arg = args[i] if i < len(args) else {}
@@ -7202,10 +7197,7 @@ class CppGenerator:
                                             if _cl < 0:
                                                 hidden_len_params.append(f"f2c_integer _f2c_len_{pname}")
                 pstr = ", ".join(param_strs + hidden_len_params) if (param_strs or hidden_len_params) else ""
-                if name.lower() in self._module_proc_map:
-                    abi_name = self._abi_name(name)
-                else:
-                    abi_name = name.lower() + "_"
+                abi_name = self._abi_name(name)
                 if utype == "Subroutine":
                     lines.append(f"void {abi_name}({pstr});")
                 elif ret_type.upper().startswith("CHARACTER"):
@@ -7246,8 +7238,7 @@ class CppGenerator:
                         else:
                             eparam_strs.append("void* _p_" + p.get("name", "x"))
                     epstr = ", ".join(eparam_strs) if eparam_strs else ""
-                    eabi_name = ename.lower() + "_"
-                    lines.append(f"void {eabi_name}({epstr});")
+                    lines.append(f"void {self._abi_name(ename)}({epstr});")
             # Add entry point declarations for Subroutine nodes inside Function body
             for u in units:
                 if u.get("__type__") == "Function":
@@ -7286,8 +7277,7 @@ class CppGenerator:
                             eparams = stmt.get("params", [])
                             eparam_strs = ["void* _p_" + p.get("name", "x") for p in eparams]
                             epstr = ", ".join(eparam_strs) if eparam_strs else ""
-                            eabi_name = ename.lower() + "_"
-                            lines.append(f"{_f_crt} {eabi_name}({epstr});")
+                            lines.append(f"{_f_crt} {self._abi_name(ename)}({epstr});")
             lines.append("}")
             lines.append("")
 
@@ -7376,7 +7366,7 @@ class CppGenerator:
                             typed.append(f"{ptype} {pname}")
                     wrapper_params = ", ".join(typed) if typed else ""
                     upper = name.upper()
-                    abi_name = name.lower() + "_"
+                    abi_name = self._abi_name(name)
                     if tmpl_params:
                         lines.append(f"template<{', '.join(tmpl_params)}>")
                     lines.append(f"inline {c_ret} {upper}({wrapper_params}) {{")

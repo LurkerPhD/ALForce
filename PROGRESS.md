@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 49 |
+| ❌ C++编译失败 (build) | 46 |
 | ❌ convert失败 | 45 |
-| ⚠ 输出不一致 (DIFF) | 162 |
+| ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 291 |
+| ✅ 已完成 (PASS) | 292 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -72,7 +72,6 @@
 [x] intrinsics_anint (C++编译失败)
 [x] intrinsics_as_actual_arg (C++编译失败)
 [x] len_trim (C++编译失败)
-[ ] long_lines (C++编译失败)
 [ ] matmul (C++编译失败)
 [ ] matmul_real (C++编译失败)
 [ ] mismatch_args (C++编译失败)
@@ -105,7 +104,6 @@
 [x] stmt_with_goto
 [ ] str_addends_begin (C++编译失败)
 [ ] string_assign_to_slice (C++编译失败)
-[ ] string_compare (C++编译失败)
 [ ] string_spanning_continuation_lines (C++编译失败)
 [ ] sub_star (C++编译失败)
 [ ] subroutine_4 (C++编译失败)
@@ -122,7 +120,6 @@
 [ ] triple_3d_common (C++编译失败)
 [ ] use_module (C++编译失败)
 [ ] using_intrinsics (C++编译失败)
-[ ] write_format (C++编译失败)
 
 ### ❌ convert失败
 
@@ -331,6 +328,7 @@
 [ ] seperate_line (输出不一致)
 [ ] sind (输出不一致)
 [ ] slice1 (输出不一致)
+[ ] string_compare (输出不一致)
 [ ] string_concat (输出不一致)
 [ ] subroutine_3 (输出不一致)
 [ ] subroutine_6 (输出不一致)
@@ -341,6 +339,7 @@
 [ ] write (输出不一致)
 [ ] write_1 (输出不一致)
 [ ] write_cref (输出不一致)
+[ ] write_format (输出不一致)
 [ ] write_read_unformatted (输出不一致)
 [ ] write_star (输出不一致)
 [ ] write_star_real_star_4 (输出不一致)
@@ -605,6 +604,7 @@
 [x] logical_eqv_neqv
 [x] logical_ops
 [x] logical_star_4
+[x] long_lines
 [x] main_cmn_indirect
 [x] max0
 [x] max_op

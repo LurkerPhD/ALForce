@@ -89,15 +89,22 @@ def preprocess_file(filepath: str) -> dict:
 
     # 1. Normalize line endings
     text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
 
-    # 2. Detect encoding (simplified: assume utf-8 or ascii)
+    # 2. For fixed-format files, join continuation lines into logical lines
+    #    (so string literals spanning multiple continuation lines are complete)
+    if _is_fixed_format(filepath):
+        joined = _join_fixed_format(lines)
+        text = "".join(joined)
+
+    # 3. Detect encoding (simplified: assume utf-8 or ascii)
     encoding = "ascii"
     try:
         text.encode("ascii")
     except UnicodeEncodeError:
         encoding = "utf-8"
 
-    # 3. Record includes (simplified: just note INCLUDE lines)
+    # 4. Record includes (simplified: just note INCLUDE lines)
     includes = []
     for line in text.split("\n"):
         stripped = line.strip()
@@ -106,7 +113,7 @@ def preprocess_file(filepath: str) -> dict:
             if len(parts) >= 3:
                 includes.append(parts[1])
 
-    # 4. Generate line map (output line → source info)
+    # 5. Generate line map (output line → source info)
     line_map = []
     for i, line in enumerate(text.split("\n"), 1):
         line_map.append({

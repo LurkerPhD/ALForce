@@ -176,10 +176,6 @@ class FortranLexer:
                         expanded += ch
                 line = expanded
 
-            # Trim to cols 1-72
-            if len(line) > 72:
-                line = line[:72]
-
             # Check for continuation: non-blank in column 6
             continuation = False
             if len(line) >= 6 and line[5] not in " 0\t":
@@ -190,7 +186,9 @@ class FortranLexer:
             if label_str.isdigit():
                 self.tokens.append(Token(TokenKind.LABEL, label_str, self.line, 1, self.source_file))
 
-            # Get statement text: cols 7-72
+            # Get statement text: cols 7+
+            # Note: no column-72 trim here — the preprocessor has already joined
+            # continuation lines, so logical lines may exceed 72 characters.
             if len(line) >= 7:
                 stmt_text = line[6:]
             else:

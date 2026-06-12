@@ -216,6 +216,11 @@ inline f2c_logical btest(f2c_integer i, f2c_integer pos) {
     return f2c_logical((i >> pos) & 1);
 }
 
+// Fortran IBCLR(i, pos): clear (set to 0) bit at position pos
+inline f2c_integer ibclr(f2c_integer i, f2c_integer pos) {
+    return i & ~(static_cast<f2c_integer>(1) << pos);
+}
+
 // Fortran MAXVAL(arr): maximum value in an array
 template<typename T, std::size_t N>
 inline T maxval(const T (&arr)[N]) {

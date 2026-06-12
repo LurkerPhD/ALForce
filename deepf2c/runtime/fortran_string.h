@@ -349,9 +349,31 @@ public:
         return fstring_view(data_, end);
     }
 
+    // ── Substring: s(i:j) ──
+    std::string substr(size_t i, size_t j) const {
+        // i, j are 1-based, inclusive
+        if (i < 1) i = 1;
+        if (j > len_) j = len_;
+        if (i > j) return "";
+        size_t start = i - 1;
+        size_t count = j - i + 1;
+        return std::string(data_ + start, count);
+    }
+
+    // s(i:) — from i to end
+    std::string substr_from(size_t i) const {
+        return substr(i, len_);
+    }
+
     // ── Raw access ──
     std::string to_string() const {
         return std::string(data_, len_trim());
+    }
+
+    // ── Indexing ──
+    char operator()(size_t i) const {
+        if (i < 1 || i > len_) return ' ';
+        return data_[i - 1];
     }
 
 private:
@@ -447,6 +469,37 @@ f2c_integer index(const fstring<N>& s, const char* sub, bool back = false) {
     if (pos == std::string::npos) return 0;
     return static_cast<f2c_integer>(pos + 1);
 }
+
+// Overload: std::string (substring result) + const char*
+inline f2c_integer index(const std::string& s, const char* sub, bool back = false) {
+    if (!sub || !*sub) return 1;
+    size_t sublen = std::strlen(sub);
+    std::string needle(sub, sublen);
+
+    size_t pos;
+    if (back) pos = s.rfind(needle);
+    else pos = s.find(needle);
+
+    if (pos == std::string::npos) return 0;
+    return static_cast<f2c_integer>(pos + 1);
+}
+
+// Overload: std::string + single char
+inline f2c_integer index(const std::string& s, char c, bool back = false) {
+    size_t pos;
+    if (back) pos = s.rfind(c);
+    else pos = s.find(c);
+
+    if (pos == std::string::npos) return 0;
+    return static_cast<f2c_integer>(pos + 1);
+}
+
+// Overload: fstring_view + const char*
+inline f2c_integer index(const fstring_view& s, const char* sub, bool back = false) {
+    std::string haystack(s.data(), s.capacity());
+    return index(haystack, sub, back);
+}
+
 // ── SCAN(s, set, back) — find first/last char in set ──
 
 template<size_t N>

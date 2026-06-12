@@ -1299,7 +1299,10 @@ class FortranParser:
                     elif self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
                         self.advance()
                         if self.peek().kind == TokenKind.IDENTIFIER:
-                            self.advance()  # (*) assumed length
+                            self.advance()  # (*) with variable name
+                            length = -1
+                        elif self.peek().kind == TokenKind.DELIMITER and self.peek().value == ")":
+                            # CHARACTER*(*) without variable name — assumed length
                             length = -1
                     elif self.peek().kind == TokenKind.IDENTIFIER:
                         ident = self.advance().value

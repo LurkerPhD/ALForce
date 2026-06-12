@@ -4711,7 +4711,10 @@ class CppGenerator:
                     arg_strs.append(f"&{tmp_name}")
                 elif lit_type == "CHARACTER":
                     raw = str(a.get("value", ""))
-                    str_len = len(raw) - 2 if raw.startswith("'") else len(raw)
+                    if (raw.startswith("'") and raw.endswith("'")) or (raw.startswith('"') and raw.endswith('"')):
+                        str_len = len(raw) - 2
+                    else:
+                        str_len = len(raw)
                     if str_len < 1: str_len = 1
                     pre_lines.append(f"f2c::fstring<{str_len}> {tmp_name} = {lit_val};")
                     if a_idx in char_star_param_indices:

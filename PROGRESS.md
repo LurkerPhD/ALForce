@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 31 |
+| ❌ C++编译失败 (build) | 30 |
 | ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 385 |
+| ✅ 已完成 (PASS) | 386 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -22,7 +22,6 @@
 [x] array_intrinsics
 [x] array_slice
 [x] equivalence_07
-[ ] implied_external_arg_sub
 [ ] implied_external_arg_sub_2
 [ ] inquire
 [ ] int_initialized_of_long
@@ -546,6 +545,7 @@
 [x] if_elseif_else_endif
 [x] if_endif
 [x] if_write
+[x] implied_external_arg_sub
 [x] implied_program
 [x] implied_trailing_program
 [x] implicit_integer_a

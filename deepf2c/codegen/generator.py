@@ -4889,6 +4889,19 @@ class CppGenerator:
         # Store flag for _emit_assignment
         self._is_char_star_return = is_char_star_return
 
+        # First pass: collect dimension/type info for parameters from body declarations
+        # (needed before abi_param_strs to detect CHARACTER*(*) param hidden lengths)
+        _pre_param_f_char_lens: dict[str, int] = {}
+        for _s in func.get("body", []):
+            if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                _vt = _s.get("var_type", "")
+                for _vi in _s.get("variables", []):
+                    if isinstance(_vi, dict) and _vi.get("name", "").lower() in param_names:
+                        _vn = _vi.get("name", "").lower()
+                        _cl = _vi.get("char_len", 0) or _s.get("length", 0)
+                        if _cl:
+                            _pre_param_f_char_lens[_vn] = _cl
+
         # ═══ ABI-compatible entry point ═══
         if _is_array_result:
             # Array-valued function: hidden result pointer (like gfortran ABI)
@@ -4903,6 +4916,12 @@ class CppGenerator:
         else:
             # Direct return by value
             abi_param_strs = [f"void* _p_{p.get('name', 'x')}" for p in params]
+            if _pre_param_f_char_lens:
+                for _p in params:
+                    _pn = _p.get('name', 'x').lower()
+                    _pcl = _pre_param_f_char_lens.get(_pn, 1)
+                    if _pcl <= 0:
+                        abi_param_strs.append(f"f2c_integer _f2c_len_{_pn}")
             abi_return = c_ret
 
         # Add parent host variable parameters for contained subprograms
@@ -4959,7 +4978,11 @@ class CppGenerator:
                 vt = param_f_types[pname_low]
                 if vt == "CHARACTER":
                     cl = param_f_char_lens.get(pname_low, 1)
-                    if cl <= 0: cl = 1
+                    if cl <= 0:
+                        # CHARACTER*(*) assumed-length: use fstring_view with hidden len param
+                        cast_lines.append(f"    f2c::fstring_view {pname_low}(static_cast<const char*>(_p_{pname}), _f2c_len_{pname});")
+                        self._char_vars.add(pname_low)
+                        continue
                     ptype = f"f2c::fstring<{cl}>"
                 else:
                     ptype = self._c_type(vt)
@@ -9529,14 +9552,31 @@ class CppGenerator:
                 else:
                     c_func = self._abi_name(name)
                 call_args = []
+                hidden_len_args = []
+                char_star_indices = self._char_star_params.get(name.lower(), set())
                 for i, a in enumerate(arg_strs):
                     orig_arg = args[i] if i < len(args) else {}
-                    decl, addr = self._get_arg_temp_decl(orig_arg)
-                    self._emit(decl)
-                    call_args.append(addr)
+                    # Handle CHARACTER*(*) params: pass data pointer + hidden length
+                    if i in char_star_indices and isinstance(orig_arg, dict) and orig_arg.get("__type__") == "Identifier":
+                        aname = orig_arg.get("name", "").lower()
+                        safe_name = _safe_ident(aname)
+                        if aname in self._char_star_array_params:
+                            call_args.append(f"_f2c_base_{aname}")
+                            hidden_len_args.append(f"_f2c_len_{aname}")
+                        elif self._get_var_dim(aname):
+                            call_args.append(f"{safe_name}[0].data()")
+                            hidden_len_args.append(f"{safe_name}[0].capacity()")
+                        else:
+                            hidden_len_args.append(f"{safe_name}.capacity()")
+                            call_args.append(f"&{safe_name}")
+                    else:
+                        decl, addr = self._get_arg_temp_decl(orig_arg)
+                        self._emit(decl)
+                        call_args.append(addr)
                 # Add parent host variable addresses for contained subprogram calls
                 host_args = self._get_call_host_args(name)
                 call_args.extend(host_args)
+                all_call_args = call_args + hidden_len_args
                 # For CHARACTER-returning functions, add hidden result buffer
                 _ret_c_type = self._func_ret_types.get(name.lower(), "")
                 _is_char_func = _ret_c_type and (_ret_c_type == "char" or _ret_c_type.startswith("f2c::fstring"))
@@ -9545,10 +9585,10 @@ class CppGenerator:
                     _ti = self._tmp_counter
                     _char_tmp = f"_f2c_ret_{_ti}"
                     self._emit(f"{_ret_c_type} {_char_tmp} = {{0}};")
-                    _full_args = [f"&{_char_tmp}", f"sizeof({_char_tmp})"] + call_args
+                    _full_args = [f"&{_char_tmp}", f"sizeof({_char_tmp})"] + all_call_args
                     self._emit(f"{c_func}({', '.join(_full_args)});")
                     return _char_tmp
-                return f"{c_func}({', '.join(call_args)})"
+                return f"{c_func}({', '.join(all_call_args)})"
             return f"{c_func}({', '.join(arg_strs)})"
         elif ntype == "SubstringRef":
             target = self._expr_str(node.get("target"))

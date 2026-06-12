@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 29 |
+| ❌ C++编译失败 (build) | 28 |
 | ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 387 |
+| ✅ 已完成 (PASS) | 388 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -22,7 +22,6 @@
 [x] array_intrinsics
 [x] array_slice
 [x] equivalence_07
-[ ] inquire
 [ ] int_initialized_of_long
 [ ] kind_parameter
 [ ] long_lines
@@ -544,6 +543,7 @@
 [x] if_elseif_else_endif
 [x] if_endif
 [x] if_write
+[x] inquire
 [x] implied_external_arg_sub
 [x] implied_external_arg_sub_2
 [x] implied_program

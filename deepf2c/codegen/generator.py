@@ -1294,8 +1294,9 @@ class CppGenerator:
                             if isinstance(vi, dict):
                                 pn = vi.get("name", "").lower()
                                 pv = vi.get("initial_value")
-                                if isinstance(pv, dict) and pv.get("__type__") == "Literal":
-                                    bd_param_map[pn] = str(pv.get("value", 0))
+                                result = CppGenerator._eval_param_expr(pv, bd_param_map)
+                                if pn not in bd_param_map:
+                                    bd_param_map[pn] = str(result)
                     if vt not in ("", "COMMON", "PARAMETER", "SAVE"):
                         for vi in stmt.get("variables", []):
                             if isinstance(vi, dict):
@@ -1770,6 +1771,34 @@ class CppGenerator:
                     self._emit(f"{c_type}& {safe_name} = {safe_base};")
         self._emit()
 
+    @staticmethod
+    def _eval_param_expr(expr, pmap) -> int:
+        """Evaluate a PARAMETER initial_value expression, looking up identifiers in pmap."""
+        if not isinstance(expr, dict):
+            try: return int(expr)
+            except (ValueError, TypeError): return 0
+        if expr.get("__type__") == "Literal":
+            return int(expr.get("value", 0))
+        if expr.get("__type__") == "Identifier":
+            nm = expr.get("name", "").lower()
+            if nm in pmap:
+                return int(pmap[nm])
+            return 0
+        if expr.get("__type__") == "BinaryOp":
+            op = expr.get("op", "")
+            left = CppGenerator._eval_param_expr(expr.get("left", 0), pmap)
+            right = CppGenerator._eval_param_expr(expr.get("right", 0), pmap)
+            if op == "+": return left + right
+            if op == "-": return left - right
+            if op == "*": return left * right
+            if op == "/": return left // right
+        if expr.get("__type__") == "UnaryOp":
+            op = expr.get("op", "")
+            operand = CppGenerator._eval_param_expr(expr.get("operand", 0), pmap)
+            if op == "-": return -operand
+            if op == "+": return operand
+        return 0
+
     def _build_common_block_info(self, units: list) -> dict:
         """Build {block_name: {sym: symbol, total_size: int}} for each COMMON block.
         
@@ -1813,8 +1842,9 @@ class CppGenerator:
                         if isinstance(vi, dict):
                             pn = vi.get("name", "").lower()
                             pv = vi.get("initial_value")
-                            if isinstance(pv, dict) and pv.get("__type__") == "Literal":
-                                param_map[pn] = str(pv.get("value", 0))
+                            result = CppGenerator._eval_param_expr(pv, param_map)
+                            if pn not in param_map:
+                                param_map[pn] = str(result)
                 if vt == "COMMON": continue
                 # Collect dimension and type info from non-COMMON declarations
                 char_len = stmt.get("length", 0)
@@ -1923,8 +1953,9 @@ class CppGenerator:
                     if isinstance(vi, dict):
                         pn = vi.get("name", "").lower()
                         pv = vi.get("initial_value")
-                        if isinstance(pv, dict) and pv.get("__type__") == "Literal":
-                            param_map[pn] = str(pv.get("value", 0))
+                        result = CppGenerator._eval_param_expr(pv, param_map)
+                        if pn not in param_map:
+                            param_map[pn] = str(result)
             if has_dim or vt not in ("COMMON", "PARAMETER", "SAVE", ""):
                 char_len = stmt.get("length", 0)
                 kind = stmt.get("kind", 0)

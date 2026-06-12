@@ -337,6 +337,15 @@ class FortranLexer:
                         break
                     j += 1
                 str_val = text[i:j + 1]
+                # Check for '...'x / '...'X suffix hex form
+                j2 = j + 1
+                while j2 < len(text) and text[j2].isspace():
+                    j2 += 1
+                if j2 < len(text) and text[j2].upper() == "X":
+                    hex_val = str_val + text[j2]
+                    self.tokens.append(Token(TokenKind.HEX_LIT, hex_val, line, col, self.source_file))
+                    i = j2 + 1
+                    continue
                 self.tokens.append(Token(TokenKind.STRING_LIT, str_val, line, col, self.source_file))
                 i = j + 1
                 continue
@@ -357,7 +366,7 @@ class FortranLexer:
                         continue
 
             # Hexadecimal: Z'xxx' or X'xxx'
-            if c.upper() == "Z" and i + 1 < len(text) and text[i + 1] in "'\"":
+            if c.upper() in ("Z", "X") and i + 1 < len(text) and text[i + 1] in "'\"":
                 quote = text[i + 1]
                 j = i + 2
                 while j < len(text) and text[j] != quote:

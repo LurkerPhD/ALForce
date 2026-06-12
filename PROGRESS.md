@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 35 |
+| ❌ C++编译失败 (build) | 34 |
 | ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 381 |
+| ✅ 已完成 (PASS) | 382 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -22,7 +22,6 @@
 [x] array_intrinsics
 [x] array_slice
 [x] equivalence_07
-[ ] hexadecimal
 [ ] hollerith_literal
 [ ] identifier_prefix
 [ ] imag
@@ -535,6 +534,7 @@
 [x] goto_last_do
 [x] goto_spaghetti
 [x] goto_target_before_else
+[x] hexadecimal
 [x] hollerith_data2
 [x] iand
 [x] ibclr

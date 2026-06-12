@@ -110,7 +110,19 @@ class SemanticAnalyzer:
 
         if stmt_type == "Declaration":
             var_type = stmt.get("var_type", "")
-            if var_type in ("COMMON", "PARAMETER", ""):
+            if var_type in ("COMMON", "PARAMETER"):
+                return
+            if not var_type:
+                # DIMENSION-only declaration: register if the variable has dimensions
+                for vi in stmt.get("variables", []):
+                    if vi.get("dimension", []):
+                        vname = vi.get("name", "")
+                        if vname:
+                            self.symbols[vname.lower()] = SymbolInfo(
+                                name=vname, sym_type="VARIABLE",
+                                data_type="", file_id=file_id,
+                                is_array=True
+                            )
                 return
             for vi in stmt.get("variables", []):
                 vname = vi.get("name", "")

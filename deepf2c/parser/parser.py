@@ -2101,7 +2101,8 @@ class FortranParser:
                         else:
                             self.pos = saved_pos  # not a repeat count
                     if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
-                                             TokenKind.STRING_LIT, TokenKind.DOUBLE_LIT):
+                                             TokenKind.STRING_LIT, TokenKind.DOUBLE_LIT,
+                                             TokenKind.HEX_LIT):
                         val_node = self.parse_literal()
                         for _ in range(repeat_count):
                             ds.values.append(val_node)
@@ -3844,9 +3845,14 @@ class FortranParser:
         if lit_type == "INTEGER":
             try:
                 if tok.kind == TokenKind.HEX_LIT:
-                    # Hex literal: e.g. Z'1a' or X'1a' → strip prefix and quotes → parse hex
-                    hex_raw = tok.value[1:]  # remove prefix Z/X
-                    hex_raw = hex_raw.strip("'\"")
+                    # Hex literal: e.g. Z'1a', X'1a' or '1a'x → strip prefix/suffix and quotes → parse hex
+                    hex_raw = tok.value
+                    if hex_raw[0] in "'\"":
+                        # Suffix form: 'fe'x
+                        hex_raw = hex_raw.rstrip("xX").strip("'\"")
+                    else:
+                        # Prefix form: Z'fe' or X'fe'
+                        hex_raw = hex_raw[1:].strip("'\"")
                     return Literal(value=int(hex_raw, 16), lit_type=lit_type)
                 return Literal(value=int(tok.value), lit_type=lit_type)
             except ValueError:

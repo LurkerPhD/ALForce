@@ -8263,11 +8263,10 @@ class CppGenerator:
             if vname.upper() in self._known_subroutines:
                 continue
             dims = vi.get("dimension", [])
-            # DIMENSION-only declaration (no explicit type): just record dimensions,
-            # let the actual typed declaration emit the variable with correct type.
+            # DIMENSION-only declaration (no explicit type): record dimensions and
+            # fall through to emit with implicit type (e.g., i-n → INTEGER, rest → REAL).
             if not var_type and dims:
                 self._declared_dims[vname] = dims
-                continue
             # Skip pointee variables (their declaration is handled by PointerStmt)
             if vname in self._pointee_map:
                 pointee_dims = self._pointee_dims.get(vname, dims)

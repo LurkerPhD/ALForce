@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 27 |
+| ❌ C++编译失败 (build) | 26 |
 | ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 389 |
+| ✅ 已完成 (PASS) | 390 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -22,7 +22,6 @@
 [x] array_intrinsics
 [x] array_slice
 [x] equivalence_07
-[ ] kind_parameter
 [ ] long_lines
 [ ] mismatch_args
 [ ] module_access
@@ -561,6 +560,7 @@
 [x] intrinsics_dlog10
 [x] invalidOctalDigit
 [x] ior
+[x] kind_parameter
 [x] label_format
 [x] lack_para
 [x] len_trim

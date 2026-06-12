@@ -2031,9 +2031,9 @@ class CppGenerator:
                 for var in group:
                     vname = var.get("name", "").lower()
                     indices = var.get("indices", [])
-                    if indices and vname in common_names:
+                    if vname in common_names:
                         array_var = vname
-                        array_indices = indices
+                        array_indices = indices if indices else [1]
                         break
                 if array_var is not None:
                     # COMMON-based EQUIVALENCE: all non-common vars alias the common element
@@ -2109,9 +2109,24 @@ class CppGenerator:
 
             if base_name in common_names:
                 if alias_dims and len(indices) == 1 and str(indices[0]) == "1":
-                    # Full-array alias of a COMMON array: reference the same common_arr type
+                    # Full-array alias of a COMMON array
                     elem_count = self._compute_total_size(alias_dims)
-                    self._emit(f"f2c::common_arr<{c_type}, {elem_count}>& {safe_name} = {safe_base};")
+                    base_elem_count = self._compute_total_size(base_dims) if base_dims else 0
+                    if elem_count == base_elem_count:
+                        # Same size: reference the same common_arr type
+                        self._emit(f"f2c::common_arr<{c_type}, {elem_count}>& {safe_name} = {safe_base};")
+                    else:
+                        # Different size: use reinterpret_cast from COMMON buffer
+                        buf_sym = self._common_block_info.get(
+                            self._common_var_to_block.get(base_name, ""), {}
+                        ).get('sym', '')
+                        buf_offset = self._common_var_offsets.get(base_name, 0) if hasattr(self, '_common_var_offsets') else 0
+                        if buf_sym:
+                            self._local_var_types[vname] = f"{c_type}*"
+                            self._emit(f"{c_type}* {safe_name} = reinterpret_cast<{c_type}*>({buf_sym} + {buf_offset});")
+                        else:
+                            # Fallback: reference the same common_arr (may cause compilation issue)
+                            self._emit(f"f2c::common_arr<{c_type}, {elem_count}>& {safe_name} = {safe_base};")
                     if vname not in self._declared_dims:
                         self._declared_dims[vname] = alias_dims
                 elif alias_dims:
@@ -2424,6 +2439,11 @@ class CppGenerator:
                         self._declared_dims[vn] = dd
                 offset += elem_sz * elem_cnt
             block_offsets[bname] = offset
+        
+        # Save for EQUIVALENCE alias reference emission
+        self._common_var_offsets = var_offsets
+        self._common_var_to_block = var_to_block
+        self._common_var_types_info = var_types
         
         # Group by block and emit references
         blocks_used: dict[str, list] = {}

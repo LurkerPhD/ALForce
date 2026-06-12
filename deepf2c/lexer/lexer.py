@@ -490,12 +490,16 @@ class FortranLexer:
         This checks if the first part of the word is a known keyword and the
         remainder is a valid identifier start.
 
+        SOFT_KEYWORDS (like IN, OUT, END, CASE) are excluded from splitting
+        because they commonly appear as identifier prefixes (e.g. 'inside',
+        'output', 'ending', 'casement') rather than separate keywords.
+
         Returns the split position (length of keyword), or 0 if no split found.
         """
         # Try longest keywords first to avoid false splits
         for kw_len in range(min(len(upper), 12), 1, -1):
             prefix = upper[:kw_len]
-            if prefix in FORTRAN_KEYWORDS:
+            if prefix in FORTRAN_KEYWORDS and prefix not in SOFT_KEYWORDS:
                 suffix = upper[kw_len:]
                 if suffix and (suffix[0].isalpha() or suffix[0] == '_'):
                     return kw_len

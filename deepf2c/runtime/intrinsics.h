@@ -280,6 +280,17 @@ inline f2c_logical associated(const std::vector<T>& v) {
     return f2c_logical(!v.empty() ? -1 : 0);
 }
 
+// Associated for scalar pointers (f2c_real*, f2c_integer*, etc.)
+template<typename T>
+inline f2c_logical associated(T* ptr) {
+    return f2c_logical(ptr != nullptr ? -1 : 0);
+}
+// Associated with target comparison for scalar pointers
+template<typename T>
+inline f2c_logical associated(T* ptr, T& target) {
+    return f2c_logical(ptr == &target ? -1 : 0);
+}
+
 // ── Degree-based trig functions ──────────────────────────────
 // Fortran has ATAND (atan in degrees), COSD (cos in degrees), etc.
 

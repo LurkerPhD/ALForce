@@ -83,6 +83,8 @@ class CppGenerator:
         self._current_func_call_names: set = set()  # names used as FunctionCall/Call in current scope
         self._external_names: set = set()  # names declared EXTERNAL in the current scope
         self._contained_lambda_names: set = set()  # names of subprograms emitted as lambdas in the current scope
+        self._pointer_vars: set = set()  # Fortran 90 POINTER variable names in current scope
+        self._target_vars: set = set()  # Fortran 90 TARGET variable names in current scope
 
     def _collect_func_call_names(self, body: list) -> set:
         """Collect names used as FunctionCall or Call targets and return them."""
@@ -1870,6 +1872,7 @@ class CppGenerator:
         merged = {}  # varname.lower() -> dict with type, dims, char_len
         types = {}   # varname.lower() -> var_type (INTEGER, REAL, etc.)
         kinds = {}   # varname.lower() -> kind (2 for INTEGER*2, etc.)
+        attrs_map = {}  # varname.lower() -> list of attribute strings
 
         for stmt in body:
             if not isinstance(stmt, dict):
@@ -1878,6 +1881,7 @@ class CppGenerator:
             if stmt_type == "Declaration":
                 var_type = stmt.get("var_type", "")
                 char_len = stmt.get("length", 0)
+                stmt_attrs = stmt.get("attributes", [])
                 for vi in stmt.get("variables", []):
                     vname = vi.get("name", "").lower()
                     if not vname:
@@ -1893,6 +1897,7 @@ class CppGenerator:
                                          "var_type": vi_type}
                         types[vname] = var_type
                         kinds[vname] = stmt.get("kind", 0) or vi.get("kind", 0)
+                        attrs_map[vname] = list(stmt_attrs)
                     else:
                         # Merge dimensions: if new decl has dims but old didn't, add them
                         if dims and not merged[vname]["dimension"]:
@@ -1910,6 +1915,11 @@ class CppGenerator:
                         # PARAMETER takes priority over other declaration types
                         if var_type == "PARAMETER":
                             types[vname] = "PARAMETER"
+                        # Merge attributes: POINTER/TARGET from new decls
+                        if stmt_attrs:
+                            existing = set(attrs_map.get(vname, []))
+                            existing.update(a.upper() for a in stmt_attrs if isinstance(a, str))
+                            attrs_map[vname] = list(existing)
                     # Track per-variable char_len
                     vi_char_len = vi.get("char_len", 0)
                     if vi_char_len:
@@ -1940,13 +1950,15 @@ class CppGenerator:
         for vname, info in merged.items():
             vtype = types.get(vname, "")
             vkind = kinds.get(vname, 0)
-            key = (vtype, vkind, str(info["dimension"]), info["char_len"])
+            vattrs = frozenset(a.upper() for a in attrs_map.get(vname, []) if isinstance(a, str))
+            key = (vtype, vkind, str(info["dimension"]), info["char_len"], vattrs)
             if key not in seen_types:
                 seen_types[key] = {
                     "__type__": "Declaration",
                     "var_type": vtype,
                     "kind": vkind,
                     "length": info["char_len"],
+                    "attributes": list(vattrs),
                     "variables": []
                 }
                 result.append(seen_types[key])
@@ -1975,6 +1987,8 @@ class CppGenerator:
         self._local_var_types = {}
         self._pointee_map = {}
         self._pointee_dims = {}
+        self._pointer_vars = set()
+        self._target_vars = set()
         self._current_func_call_names = self._collect_func_call_names(prog.get("body", []))
 
         body = prog.get("body", [])
@@ -2628,6 +2642,8 @@ class CppGenerator:
         self._used_labels = set()
         self._optional_params = set()
         self._optional_param_ptrs = {}
+        self._pointer_vars = set()
+        self._target_vars = set()
         self._scan_pointer_decls(sub.get("body", []))
         self._all_func_labels = self._collect_assign_target_labels(sub.get("body", []))
         params = sub.get("params", [])
@@ -2653,6 +2669,7 @@ class CppGenerator:
         param_char_lens: dict[str, int] = {}
         param_array_usage: set = set()
         param_char_usage: set = set()  # substring access → CHARACTER type
+        param_pointer_vars: set = set()  # params with POINTER attribute
         for stmt in sub.get("body", []):
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                 vt = stmt.get("var_type", "")
@@ -2665,6 +2682,8 @@ class CppGenerator:
                     mapped = _kind_map.get(vt, {}).get(kind)
                     if mapped:
                         vt = mapped
+                attrs = stmt.get("attributes", [])
+                is_pointer_stmt = "POINTER" in [a.upper() if isinstance(a, str) else "" for a in attrs]
                 for vi in stmt.get("variables", []):
                     if isinstance(vi, dict):
                         vn = vi.get("name", "").lower()
@@ -2681,6 +2700,8 @@ class CppGenerator:
                             # Bare CHARACTER => CHARACTER*1 (Fortran default)
                             # (CHARACTER*(*) assumed-length is a different syntax)
                             param_char_lens[vn] = 1
+                        if is_pointer_stmt and vn:
+                            param_pointer_vars.add(vn)
             # Scan for ArrayRef usage to detect array parameters and CHARACTER substrings
             self._scan_array_refs(stmt, param_array_usage, param_char_usage)
 
@@ -2806,6 +2827,12 @@ class CppGenerator:
                         _len_param = f"_f2c_len_{pname}"
                         cast_lines.append(f"f2c::fstring_view {pname_low}(static_cast<const char*>(_p_{pname}), {_len_param});")
                         param_strs.append(f"f2c_integer {_len_param}")
+                    elif pname_low in param_pointer_vars:
+                        # POINTER parameter: void* points to the pointer variable itself,
+                        # so cast as pointer-to-pointer to allow reassignment
+                        cast_lines.append(f"{ptype}*& {pname_low} = *static_cast<{ptype}**>(_p_{pname});")
+                        if pname_low not in self._pointer_vars:
+                            self._pointer_vars.add(pname_low)
                     elif is_optional:
                         # Optional parameter: cast to pointer, not reference.
                         # Dereference via *name only after present() is confirmed.
@@ -3733,6 +3760,8 @@ class CppGenerator:
             self._emit_allocate(stmt)
         elif stmt_type == "Deallocate":
             self._emit_deallocate(stmt)
+        elif stmt_type == "NullifyStmt":
+            self._emit_nullify(stmt)
         elif stmt_type == "SelectCase":
             self._emit_select_case(stmt)
 
@@ -4156,38 +4185,99 @@ class CppGenerator:
                     self._emit(f"{_safe_ident(pointee_name)} = ({pointee_type}*){_safe_ident(tgt_key)};")
 
     def _emit_pointer_assignment(self, stmt: dict):
-        """Emit => pointer assignment. Copy target array data into pointer vector."""
+        """Emit => pointer assignment. Handle both scalar and array POINTERs."""
         target = stmt.get("target", {})
         value = stmt.get("value", {})
         tgt_name = target.get("name", "").lower() if isinstance(target, dict) else ""
-        val_name = value.get("name", "").lower() if isinstance(value, dict) else ""
-        if not tgt_name or not val_name:
+        if not tgt_name:
             return
-        # Get dimensions of the target array to compute total size
-        dims = self._get_var_dim(val_name)
-        total = 1
-        for d in dims:
-            if isinstance(d, list) and len(d) > 0:
-                if len(d) >= 2 and d[1] != ":" and d[1] is not None:
-                    sz = int(d[1]) - int(d[0]) + 1
-                elif len(d) == 1:
-                    # Single value = upper bound with implicit lower bound 1
-                    sz = int(d[0]) if d[0] != ":" else 1
+        
+        if tgt_name in self._pointer_vars:
+            # This is a Fortran 90 POINTER variable
+            dims = self._get_var_dim(tgt_name)
+            if not dims:
+                # Scalar pointer: p => target
+                if isinstance(value, dict) and value.get("__type__") == "Identifier":
+                    val_name = value.get("name", "").lower()
+                    if val_name in self._pointer_vars:
+                        # Pointer-to-pointer copy (e.g., tmp => p1 inside subroutine)
+                        self._emit(f"{tgt_name} = {val_name};")
+                    else:
+                        # Pointer to target: p => a → p = &a;
+                        self._emit(f"{tgt_name} = &{val_name};")
                 else:
-                    sz = 1
-                total *= sz
-        if total > 0:
-            self._emit(f"{tgt_name}.assign(&{val_name}[{0}], &{val_name}[{0}] + {total});")
+                    # Complex RHS expression — use _expr_str
+                    self._emit(f"{tgt_name} = &({self._expr_str(value)});")
+            else:
+                # Array pointer: parr => arr(lo:hi) — copy slice
+                if isinstance(value, dict) and value.get("__type__") == "Identifier":
+                    val_name = value.get("name", "").lower()
+                    val_dims = self._get_var_dim(val_name)
+                    total = 1
+                    for d in val_dims:
+                        if isinstance(d, list) and len(d) > 0:
+                            if len(d) >= 2 and d[1] != ":" and d[1] is not None:
+                                sz = int(d[1]) - int(d[0]) + 1
+                            elif len(d) == 1:
+                                sz = int(d[0]) if d[0] != ":" else 1
+                            else:
+                                sz = 1
+                            total *= sz
+                    offset = 0  # Fortran 1-based index → C 0-based: offset = first_index - 1
+                    lo = 1
+                    if total > 0:
+                        self._emit(f"{tgt_name}.assign(&{val_name}[{offset}], &{val_name}[{offset}] + {total});")
+                    else:
+                        self._emit(f"{tgt_name}.assign(1, {self._expr_str(value)});")
+                elif isinstance(value, dict) and value.get("__type__") == "ArrayRef":
+                    # Array section: parr => arr(lo:hi)
+                    val_name = value.get("name", "").lower()
+                    indices = value.get("indices", [])
+                    if indices and len(indices) >= 2:
+                        lo = indices[0].get("value", 1) if isinstance(indices[0], dict) else 1
+                        hi = indices[1].get("value", 1) if isinstance(indices[1], dict) else 1
+                        offset = int(lo) - 1  # 0-based C offset
+                        count = int(hi) - int(lo) + 1
+                        self._emit(f"{tgt_name}.assign(&{val_name}[{offset}], &{val_name}[{offset}] + {count});")
+                    elif indices and len(indices) == 1:
+                        lo = indices[0].get("value", 1) if isinstance(indices[0], dict) else 1
+                        offset = int(lo) - 1
+                        self._emit(f"{tgt_name}.assign(1, {val_name}[{offset}]);")
+                    else:
+                        self._emit(f"{tgt_name}.assign(&{val_name}[0], &{val_name}[0] + 1);")
+                else:
+                    self._emit(f"{tgt_name}.assign(1, {self._expr_str(value)});")
         else:
-            # Unknown size — use default single-element approach
-            self._emit(f"{tgt_name}.assign(1, {self._expr_str(value)});")
+            # Fallback for non-POINTER pointer assignments (Cray pointer style)
+            val_name = value.get("name", "").lower() if isinstance(value, dict) else ""
+            if not val_name:
+                return
+            dims = self._get_var_dim(val_name)
+            total = 1
+            for d in dims:
+                if isinstance(d, list) and len(d) > 0:
+                    if len(d) >= 2 and d[1] != ":" and d[1] is not None:
+                        sz = int(d[1]) - int(d[0]) + 1
+                    elif len(d) == 1:
+                        sz = int(d[0]) if d[0] != ":" else 1
+                    else:
+                        sz = 1
+                    total *= sz
+            if total > 0:
+                self._emit(f"{tgt_name}.assign(&{val_name}[{0}], &{val_name}[{0}] + {total});")
+            else:
+                self._emit(f"{tgt_name}.assign(1, {self._expr_str(value)});")
 
     def _emit_nullify(self, stmt: dict):
-        """Emit NULLIFY statement: clear the pointer vector."""
+        """Emit NULLIFY statement: clear the pointer vector or set pointer to nullptr."""
         name = stmt.get("name", "").lower()
         if name:
-            self._emit(f"{name}.clear();")
-            self._emit(f"{name}.shrink_to_fit();")
+            if name in self._pointer_vars and not self._get_var_dim(name):
+                # Scalar pointer: nullify(p) → p = nullptr;
+                self._emit(f"{name} = nullptr;")
+            else:
+                self._emit(f"{name}.clear();")
+                self._emit(f"{name}.shrink_to_fit();")
 
     def _resolve_generic_call(self, stmt: dict, specific_procs: list) -> bool:
         """Resolve a generic interface call to a specific procedure based on arg types.
@@ -4346,6 +4436,9 @@ class CppGenerator:
                     len_expr = f"{safe_name}.capacity()"
                     hidden_len_args.append(len_expr)
                     arg_strs.append(f"&{safe_name}")
+                elif arg_name in self._pointer_vars and not self._get_var_dim(arg_name):
+                    # Scalar POINTER argument: pass address of pointer variable
+                    arg_strs.append(f"&{_safe_ident(arg_name)}")
                 else:
                     # Handle type mismatch between argument and callee param
                     callee_param_types = self._subroutine_decl_types.get(name.lower(), {})
@@ -5801,9 +5894,17 @@ class CppGenerator:
                     self._declared_dims[vname.lower()] = dims
                 else:
                     self._emit(f"f2c::fstring<{effective_char_len}> {_safe_ident(vname)}{init_str};")
-            elif dims:
+            # Check POINTER/TARGET attributes
+            attrs = stmt.get("attributes", [])
+            is_pointer = "POINTER" in [a.upper() if isinstance(a, str) else "" for a in attrs]
+            is_target = "TARGET" in [a.upper() if isinstance(a, str) else "" for a in attrs]
+            if is_pointer:
+                self._pointer_vars.add(vname)
+            if is_target:
+                self._target_vars.add(vname)
+            
+            if dims:
                 # Check if this is an ALLOCATABLE or deferred-shape array
-                attrs = stmt.get("attributes", [])
                 is_allocatable = "ALLOCATABLE" in [a.upper() if isinstance(a, str) else "" for a in attrs]
                 
                 # Detect deferred-shape / allocatable dims: [":"] or [[":"]]
@@ -5815,7 +5916,7 @@ class CppGenerator:
                         is_deferred = True
                 
                 if is_allocatable or is_deferred:
-                    # Use std::vector for allocatable arrays
+                    # Use std::vector for allocatable/pointer arrays
                     self._emit(f"std::vector<{type_str}> {_safe_ident(vname)};")
                     self._declared_dims[vname.lower()] = dims
                 else:
@@ -5866,6 +5967,12 @@ class CppGenerator:
                     else:
                         self._emit(f"{type_str} {_safe_ident(vname)}[1]{init_str};")
                     self._declared_dims[vname.lower()] = dims
+            elif is_pointer and not dims:
+                # Scalar POINTER: emit as C++ pointer initialized to nullptr
+                self._emit(f"{c_type}* {_safe_ident(vname)} = nullptr;")
+                self._emitted_vars.add(vname)
+                self._local_var_types[vname] = f"{c_type}*"
+                continue
             else:
                 self._emit(f"{type_str} {_safe_ident(vname)}{init_str};")
 
@@ -5943,7 +6050,22 @@ class CppGenerator:
                 aname = arg0.get("name", "").lower()
                 if self._local_var_types.get(aname) in ("f2c_dcomplex", "f2c::f2c_dcomplex"):
                     c_func = "f2c::dconjg"
-        args = ", ".join(self._expr_str(a) for a in stmt.get("args", []))
+        # Handle ASSOCIATED intrinsic specially: POINTER args must not be dereferenced
+        if name.upper() == "ASSOCIATED":
+            arg_strs = []
+            for a in stmt.get("args", []):
+                if isinstance(a, dict) and a.get("__type__") == "Identifier":
+                    aname = a.get("name", "").lower()
+                    if aname in self._pointer_vars and not self._get_var_dim(aname):
+                        # Pass pointer value directly, not dereferenced
+                        arg_strs.append(_safe_ident(aname))
+                    else:
+                        arg_strs.append(self._expr_str(a))
+                else:
+                    arg_strs.append(self._expr_str(a))
+            args = ", ".join(arg_strs)
+        else:
+            args = ", ".join(self._expr_str(a) for a in stmt.get("args", []))
         self._emit(f"{c_func}({args});")
         # After a subroutine call, update pointees for Cray pointer args that were modified
         if not FORTRAN_INTRINSIC_TO_C.get(name.upper()):
@@ -6128,6 +6250,9 @@ class CppGenerator:
             # Optional parameters: dereference the pointer (checked via present_() before use)
             if name in self._optional_param_ptrs:
                 return f"*{_safe_ident(name)}"
+            # Fortran 90 scalar POINTER: dereference to get target value
+            if name in self._pointer_vars and not self._get_var_dim(name):
+                return f"*{_safe_ident(name)}"
             return _safe_ident(name)
         elif ntype == "Literal":
             val = node.get("value", 0)
@@ -6306,7 +6431,20 @@ class CppGenerator:
                     aname = arg0.get("name", "").lower()
                     if self._local_var_types.get(aname) in ("f2c_dcomplex", "f2c::f2c_dcomplex"):
                         c_func = "f2c::dconjg"
-            arg_strs = [self._expr_str(a) for a in args]
+            # ASSOCIATED: POINTER args must not be dereferenced
+            if name.upper() == "ASSOCIATED":
+                arg_strs = []
+                for a in args:
+                    if isinstance(a, dict) and a.get("__type__") == "Identifier":
+                        aname = a.get("name", "").lower()
+                        if aname in self._pointer_vars and not self._get_var_dim(aname):
+                            arg_strs.append(_safe_ident(aname))
+                        else:
+                            arg_strs.append(self._expr_str(a))
+                    else:
+                        arg_strs.append(self._expr_str(a))
+            else:
+                arg_strs = [self._expr_str(a) for a in args]
             # If not a known intrinsic or user function, treat as array reference
             known_func = FORTRAN_INTRINSIC_TO_C.get(name.upper()) or name.upper() in getattr(self, '_known_subroutines', set())
             if not known_func:

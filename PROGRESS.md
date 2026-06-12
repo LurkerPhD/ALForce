@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 30 |
+| ❌ C++编译失败 (build) | 29 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 308 |
+| ✅ 已完成 (PASS) | 309 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -87,7 +87,7 @@
 [x] parameter_save (C++编译失败)
 [x] passing_arrays_2
 [x] passing_strings (C++编译失败)
-[ ] pointer_target (C++编译失败)
+[x] pointer_target (已完成)
 [ ] pure_function (C++编译失败)
 [ ] recursive_subroutine (C++编译失败)
 [ ] return_char (C++编译失败)

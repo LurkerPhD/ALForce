@@ -3361,7 +3361,6 @@ class FortranParser:
             values = self._parse_expression_list()
             if self.match(TokenKind.DELIMITER, "]"):
                 self.advance()
-            from deepf2c.ast_nodes import ArrayConstructor
             return ArrayConstructor(values=values)
         elif tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
             name_tok = self.advance()

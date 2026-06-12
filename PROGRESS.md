@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 45 |
+| ❌ C++编译失败 (build) | 44 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 293 |
+| ✅ 已完成 (PASS) | 294 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -73,7 +73,7 @@
 [x] intrinsics_as_actual_arg (C++编译失败)
 [x] len_trim (C++编译失败)
 [x] matmul (C++编译失败)
-[ ] matmul_real (C++编译失败)
+[x] matmul_real (C++编译失败)
 [ ] mismatch_args (C++编译失败)
 [ ] module_access (C++编译失败)
 [ ] module_contains (C++编译失败)

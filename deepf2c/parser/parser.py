@@ -1313,6 +1313,8 @@ class FortranParser:
             return self.parse_use()
         elif value == "WHERE":
             return self.parse_where()
+        elif value == "FORALL":
+            return self.parse_forall()
         elif value == "SELECT":
             return self._parse_select()
         elif value == "WRITE":
@@ -2888,6 +2890,95 @@ class FortranParser:
                     node.elsewhere_body[-1][1].append(stmt)
                 else:
                     node.body.append(stmt)
+
+        return node
+
+    def parse_forall(self) -> ASTNode:
+        """Parse FORALL statement or FORALL construct.
+
+        FORALL statement:  FORALL (var=start:end[:step] [, var2=...] [, mask]) assignment
+        FORALL construct:  FORALL (var=start:end[:step] [, ...]) ... END FORALL
+        """
+        self.advance()  # consume FORALL
+
+        self.expect(TokenKind.DELIMITER, "(")
+
+        indices = []
+        mask = None
+
+        # Parse index specifications until we hit ')'
+        while not (self.peek().kind == TokenKind.DELIMITER and self.peek().value == ")"):
+            # Try to parse index triplet: var = start : end [: step]
+            if self.peek().kind == TokenKind.IDENTIFIER:
+                saved_pos = self.pos
+                var_name = self.advance().value
+                if self.match(TokenKind.OPERATOR, "="):
+                    self.advance()  # consume =
+                    start = self.parse_expression()
+                    if self.match(TokenKind.DELIMITER, ":"):
+                        self.advance()  # consume :
+                        end = self.parse_expression()
+                        step = None
+                        if self.match(TokenKind.DELIMITER, ":"):
+                            self.advance()
+                            step = self.parse_expression()
+                        indices.append((var_name, start, end, step))
+                        # After triplet, check for comma
+                        if self.match(TokenKind.DELIMITER, ","):
+                            self.advance()
+                            continue
+                        else:
+                            break  # no more indices, expect ')' next
+                    else:
+                        # Not a triplet — restore and treat rest as mask
+                        self.pos = saved_pos
+                        break
+                else:
+                    self.pos = saved_pos
+                    break
+            else:
+                break
+
+        # If we haven't hit ')', the remaining is the mask expression
+        if not (self.peek().kind == TokenKind.DELIMITER and self.peek().value == ")"):
+            mask = self.parse_expression()
+
+        self.expect(TokenKind.DELIMITER, ")")
+
+        # Distinguish FORALL statement from FORALL construct:
+        # Statement: body follows on same line (next token is not EOL)
+        # Construct: body follows on subsequent lines (next token is EOL)
+        if self.peek().kind != TokenKind.EOL:
+            # FORALL statement: parse the single assignment on the same line
+            stmt = self.parse_statement()
+            return ForallConstruct(indices=indices, mask=mask, body=[stmt] if stmt else [])
+
+        # FORALL construct
+        self.advance()  # consume EOL
+        node = ForallConstruct(indices=indices, mask=mask)
+
+        while self.peek().kind != TokenKind.EOF:
+            self.skip_eol()
+            if self.peek().kind == TokenKind.EOF:
+                break
+
+            tok = self.peek()
+            if tok.kind == TokenKind.KEYWORD:
+                kw = tok.value.upper()
+                if kw == "END":
+                    saved = self.pos
+                    self.advance()
+                    if (self.peek().kind == TokenKind.KEYWORD
+                            and self.peek().value.upper() == "FORALL"):
+                        self.advance()  # consume FORALL
+                        break
+                    else:
+                        self.pos = saved  # not END FORALL, restore
+
+            # Parse a regular statement
+            stmt = self.parse_statement()
+            if stmt:
+                node.body.append(stmt)
 
         return node
 

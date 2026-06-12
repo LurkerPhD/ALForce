@@ -1555,6 +1555,16 @@ class CppGenerator:
             self._collect_expr_names(stmt.get("while_condition"), names, declared)
             for s in stmt.get("body", []):
                 self._collect_stmt_names(s, names, declared)
+        elif t == "ForallConstruct":
+            # FORALL loop variables are declared inline in the for-loop init
+            for idx_spec in stmt.get("indices", []):
+                if idx_spec:
+                    var = idx_spec[0].lower()
+                    if var:
+                        self._do_vars.add(var)
+            self._collect_expr_names(stmt.get("mask"), names, declared)
+            for s in stmt.get("body", []):
+                self._collect_stmt_names(s, names, declared)
         elif t == "IfBlock":
             self._collect_expr_names(stmt.get("condition"), names, declared)
             for s in stmt.get("then_body", []):
@@ -5317,6 +5327,60 @@ class CppGenerator:
             self._emit_select_case(stmt)
         elif stmt_type == "WhereConstruct":
             self._emit_where(stmt)
+        elif stmt_type == "ForallConstruct":
+            self._emit_forall(stmt)
+
+    def _emit_forall(self, stmt: dict):
+        """Emit FORALL statement/construct as nested for loops.
+
+        FORALL (i=1:n, j=1:m, mask) assignment
+        → for (i=1; i<=n; i++) for (j=1; j<=m; j++) if (mask) { assignment }
+        """
+        indices = stmt.get("indices", [])
+        mask = stmt.get("mask", None)
+        body = stmt.get("body", [])
+
+        if not indices:
+            self._emit("// FORALL construct skipped — no indices")
+            return
+
+        # Open a new scope block
+        self._emit("{")
+        self.indent_level += 1
+
+        # Emit nested for-loops
+        for idx_spec in indices:
+            var = idx_spec[0].lower()
+            start = self._expr_str(idx_spec[1])
+            end = self._expr_str(idx_spec[2])
+            step = self._expr_str(idx_spec[3]) if len(idx_spec) > 3 and idx_spec[3] is not None else "1"
+
+            self._emit(f"for (f2c_integer {var} = {start}; {var} <= {end}; {var} += {step}) {{")
+            self.indent_level += 1
+
+        # If mask exists, wrap body in if statement
+        if mask is not None:
+            mask_str = self._expr_str(mask)
+            self._emit(f"if ({mask_str}) {{")
+            self.indent_level += 1
+
+        # Emit body statements
+        for s in body:
+            self._emit_statement(s)
+
+        # Close mask if
+        if mask is not None:
+            self.indent_level -= 1
+            self._emit("}")
+
+        # Close nested for-loops (in reverse order)
+        for _ in indices:
+            self.indent_level -= 1
+            self._emit("}")
+
+        # Close outer scope block
+        self.indent_level -= 1
+        self._emit("}")
 
     def _emit_where(self, stmt: dict):
         """Emit WHERE statement/construct as a for loop with element-wise operations.

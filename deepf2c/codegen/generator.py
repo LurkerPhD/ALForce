@@ -4421,7 +4421,7 @@ class CppGenerator:
                 # Check if value involves complex references (variables, cmplx/conjg calls)
                 def _has_complex_ref(n):
                     if isinstance(n, dict):
-                        if n.get("__type__") == "Identifier":
+                        if n.get("__type__") in ("Identifier", "FunctionCall"):
                             nm = n.get("name", "").lower()
                             vt2 = self._local_var_types.get(nm)
                             if vt2 in ("f2c_dcomplex", "f2c::f2c_dcomplex", "f2c_complex", "f2c::f2c_complex"):

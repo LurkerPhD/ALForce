@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 12 |
+| ❌ C++编译失败 (build) | 11 |
 | ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 404 |
+| ✅ 已完成 (PASS) | 405 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -25,7 +25,6 @@
 [x] long_lines
 [x] module_access
 [x] pure_function
-[ ] semicolon
 [ ] slice_open_range
 [ ] stream_io
 [ ] subroutine_6
@@ -637,6 +636,7 @@
 [x] select_case
 [x] select_case1
 [x] select_case2
+[x] semicolon
 [x] semicolon_example
 [x] seperate_line
 [x] sf

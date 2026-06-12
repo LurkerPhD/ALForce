@@ -6445,7 +6445,11 @@ class CppGenerator:
             self.indent_level += 1
         for line in pre_lines:
             self._emit(line)
-        self._emit(f"{sym_name}({', '.join(all_arg_strs)});")
+        # Contained subprograms are lambdas — use mangled (uppercase) name
+        if name.lower() in self._contained_lambda_names:
+            self._emit(f"{self._mangle_name(name)}({', '.join(all_arg_strs)});")
+        else:
+            self._emit(f"{sym_name}({', '.join(all_arg_strs)});")
         # After a subroutine call, update pointees for Cray pointer args
         ptr_vals = set(self._pointee_map.values())
         for a in args:

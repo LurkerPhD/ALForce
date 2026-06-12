@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 41 |
+| ❌ C++编译失败 (build) | 40 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 297 |
+| ✅ 已完成 (PASS) | 298 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -77,7 +77,7 @@
 [x] mismatch_args (C++编译失败)
 [x] module_access (C++编译失败)
 [x] module_contains (已完成)
-[ ] module_simple (C++编译失败)
+[x] module_simple (已完成)
 [ ] module_use_only (C++编译失败)
 [ ] module_use_rename (C++编译失败)
 [ ] nested_select_if_demo (C++编译失败)
@@ -611,6 +611,7 @@
 [x] min0
 [x] mod_integers
 [x] module_contains (已完成)
+[x] module_simple
 [x] msig
 [x] non_advancing_io
 [x] not

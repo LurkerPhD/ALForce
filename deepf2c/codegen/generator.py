@@ -57,6 +57,7 @@ class CppGenerator:
         self.output_lines: List[str] = []
         self.indent_level = 0
         self.current_function: str = ""
+        self.current_result_name: str = ""  # RESULT variable name for the current function
         self._current_param_names: set = set()
         self._tmp_counter: int = 0
         self._pending_merge_decls: dict = {}  # name→ctype for merged decl+assignment
@@ -2413,6 +2414,9 @@ class CppGenerator:
         implicit_skip = declared | param_names | parent_vars
         if stype == "Function":
             implicit_skip.add(name.lower())
+        result_name = sub.get("result_name", "").lower()
+        if result_name:
+            implicit_skip.add(result_name)
         implicit = set()
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
@@ -3163,12 +3167,25 @@ class CppGenerator:
         self._all_func_labels = self._collect_assign_target_labels(func.get("body", []))
         ret_type = func.get("return_type", "REAL")
         if not ret_type:
-            # Apply Fortran implicit typing to function result variable
-            first = name[0].lower() if name else ''
-            if first in 'ijklmn':
-                ret_type = "INTEGER"
-            else:
-                ret_type = "REAL"
+            # Check if result variable has an explicit declaration in the body
+            result_name_rt = func.get("result_name", "").lower()
+            if result_name_rt:
+                for _s in func.get("body", []):
+                    if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                        if _s.get("var_type") not in ("", "IMPLICIT", "SAVE"):
+                            for _vi in _s.get("variables", []):
+                                if isinstance(_vi, dict) and _vi.get("name", "").lower() == result_name_rt:
+                                    ret_type = _s.get("var_type", "REAL")
+                                    break
+                    if ret_type:
+                        break
+            if not ret_type:
+                # Apply Fortran implicit typing to function result variable
+                first = name[0].lower() if name else ''
+                if first in 'ijklmn':
+                    ret_type = "INTEGER"
+                else:
+                    ret_type = "REAL"
         c_ret = self._c_type(ret_type)
 
         # Handle CHARACTER*N return type
@@ -3290,6 +3307,7 @@ class CppGenerator:
         self._emit(f"extern \"C\" {abi_return} {abi_name}({abi_param_str}) {{")
         self.indent_level += 1
         self.current_function = name.lower()
+        self.current_result_name = func.get("result_name", "").lower()
         self._is_function = True
 
         if cast_lines:
@@ -3330,6 +3348,8 @@ class CppGenerator:
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                 skip_decl = param_names | common_names | equiv_names
+                if self.current_result_name:
+                    skip_decl = skip_decl | {self.current_result_name}
                 if body_entries:
                     skip_decl = skip_decl | _entry_save_names
                 self._emit_declaration(stmt, skip_names=skip_decl)
@@ -3394,6 +3414,8 @@ class CppGenerator:
         implicit = set()
         _func_module_vars = getattr(self, '_module_var_names', set())
         _func_skip_set = param_names | set(v.lower() for v in _func_module_vars)
+        if self.current_result_name:
+            _func_skip_set = _func_skip_set | {self.current_result_name}
         for stmt in main_body:
             if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
                 self._collect_stmt_names(stmt, implicit, _func_skip_set)
@@ -3457,6 +3479,7 @@ class CppGenerator:
             self._emit_function_body_entries(func, body_entries, body, _entry_save_names, _entry_save_types)
 
         self.current_function = ""
+        self.current_result_name = ""
 
     def _emit_function_body_entries(self, func, body_entries, full_body, entry_save_names, entry_save_types):
         """Emit wrapper functions for ENTRY Subroutine nodes inside a Function body.
@@ -3466,12 +3489,24 @@ class CppGenerator:
         name = func.get("name", "unknown")
         ret_type = func.get("return_type", "REAL")
         if not ret_type:
-            # Apply Fortran implicit typing to function result variable
-            first = name[0].lower() if name else ''
-            if first in 'ijklmn':
-                ret_type = "INTEGER"
-            else:
-                ret_type = "REAL"
+            result_name_rt = func.get("result_name", "").lower()
+            if result_name_rt:
+                for _s in func.get("body", []):
+                    if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                        if _s.get("var_type") not in ("", "IMPLICIT", "SAVE"):
+                            for _vi in _s.get("variables", []):
+                                if isinstance(_vi, dict) and _vi.get("name", "").lower() == result_name_rt:
+                                    ret_type = _s.get("var_type", "REAL")
+                                    break
+                    if ret_type:
+                        break
+            if not ret_type:
+                # Apply Fortran implicit typing to function result variable
+                first = name[0].lower() if name else ''
+                if first in 'ijklmn':
+                    ret_type = "INTEGER"
+                else:
+                    ret_type = "REAL"
         c_ret = self._c_type(ret_type)
         is_char_return = ret_type.upper().startswith("CHARACTER")
         if is_char_return:
@@ -3728,9 +3763,11 @@ class CppGenerator:
                 self._stmt_funcs[sf_name] = (sf_params, value)
                 return  # Skip code generation, statement function will be inlined at call sites
 
-        # If assigning to the current function name, use _result_val
+        # If assigning to the current function name or result variable, use _result_val
         if (isinstance(target, dict) and target.get("__type__") == "Identifier"
-                and target.get("name", "").lower() == self.current_function):
+                and (target.get("name", "").lower() == self.current_function
+                     or (self.current_result_name
+                         and target.get("name", "").lower() == self.current_result_name))):
             tgt_str = "_result_val"
         val_str = self._expr_str(value)
         tgt_name = target.get("name", "") if isinstance(target, dict) else ""
@@ -5894,8 +5931,10 @@ class CppGenerator:
         ntype = node.get("__type__", "")
         if ntype == "Identifier":
             name = node.get("name", "?").lower()
-            # Inside a function, the function name refers to the result variable
+            # Inside a function, the function name (or result variable) refers to the result variable
             if self.current_function and name == self.current_function:
+                return "_result_val"
+            if self.current_result_name and name == self.current_result_name:
                 return "_result_val"
             # Scalar pointees: dereference the pointer when used in expressions
             if name in self._pointee_map and name not in self._pointee_dims:
@@ -6415,11 +6454,23 @@ class CppGenerator:
                 params = unit.get("params", []) if unit else []
                 ret_type = unit.get("return_type", "") if unit else ""
                 if not ret_type:
-                    first = name[0].lower() if name else ''
-                    if first in 'ijklmn':
-                        ret_type = "INTEGER"
-                    else:
-                        ret_type = "REAL"
+                    # Check declaration of result variable first
+                    result_name_rt = (unit.get("result_name", "") if unit else "").lower()
+                    if result_name_rt and unit:
+                        for _s in unit.get("body", []):
+                            if isinstance(_s, dict) and _s.get("__type__") == "Declaration" and _s.get("var_type") not in ("", "IMPLICIT", "SAVE"):
+                                for _vi in _s.get("variables", []):
+                                    if isinstance(_vi, dict) and _vi.get("name", "").lower() == result_name_rt:
+                                        ret_type = _s.get("var_type", "REAL")
+                                        break
+                                if ret_type:
+                                    break
+                    if not ret_type:
+                        first = name[0].lower() if name else ''
+                        if first in 'ijklmn':
+                            ret_type = "INTEGER"
+                        else:
+                            ret_type = "REAL"
                 param_strs = []
                 alt_count_hdr = 0
                 for p in params:
@@ -6461,6 +6512,17 @@ class CppGenerator:
             for u in units:
                 if u.get("__type__") == "Function":
                     _f_rt = u.get("return_type", "REAL")
+                    if not _f_rt:
+                        _f_result_name = u.get("result_name", "").lower()
+                        if _f_result_name:
+                            for _fs in u.get("body", []):
+                                if isinstance(_fs, dict) and _fs.get("__type__") == "Declaration" and _fs.get("var_type") not in ("", "IMPLICIT", "SAVE"):
+                                    for _fvi in _fs.get("variables", []):
+                                        if isinstance(_fvi, dict) and _fvi.get("name", "").lower() == _f_result_name:
+                                            _f_rt = _fs.get("var_type", "REAL")
+                                            break
+                                    if _f_rt:
+                                        break
                     if not _f_rt:
                         _f_name = u.get("name", "")
                         _f_first = _f_name[0].lower() if _f_name else ''

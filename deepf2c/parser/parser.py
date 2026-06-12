@@ -539,10 +539,21 @@ class FortranParser:
             if self.match(TokenKind.DELIMITER, ")"):
                 self.advance()
 
+        # Parse RESULT(name) clause
+        result_name = ""
+        if self.match(TokenKind.KEYWORD, "RESULT"):
+            self.advance()
+            if self.match(TokenKind.DELIMITER, "("):
+                self.advance()
+                if self.peek().kind == TokenKind.IDENTIFIER:
+                    result_name = self.advance().value
+                if self.match(TokenKind.DELIMITER, ")"):
+                    self.advance()
+
         self.skip_eol()
 
         func = Function(name=name, params=params, return_type=return_type,
-                       source_file=self.source_file)
+                       source_file=self.source_file, result_name=result_name)
         self._parse_remaining_into_body(func.body)
         self._extract_entries(func)
         # Handle CONTAINS section (F90 nested subprograms)
@@ -652,10 +663,22 @@ class FortranParser:
             if self.match(TokenKind.DELIMITER, ")"):
                 self.advance()
 
+        # Parse RESULT(name) clause
+        result_name = ""
+        if self.match(TokenKind.KEYWORD, "RESULT"):
+            self.advance()
+            if self.match(TokenKind.DELIMITER, "("):
+                self.advance()
+                if self.peek().kind == TokenKind.IDENTIFIER:
+                    result_name = self.advance().value
+                if self.match(TokenKind.DELIMITER, ")"):
+                    self.advance()
+
         self.skip_eol()
 
         func = Function(name=name, params=params, return_type=return_type,
-                       return_kind=return_kind, source_file=self.source_file)
+                       return_kind=return_kind, source_file=self.source_file,
+                       result_name=result_name)
         # Store character length if applicable
         if return_length > 0:
             func.return_type = f"CHARACTER*{return_length}"

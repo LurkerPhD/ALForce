@@ -117,6 +117,7 @@ class Function(ASTNode):
     return_kind: int = 0
     is_recursive: bool = False
     is_elemental: bool = False
+    result_name: str = ""  # Name from RESULT(result_name) clause
 
     def __post_init__(self):
         self.node_type = NodeType.FUNCTION

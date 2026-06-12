@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 1 |
-| ⚠ 输出不一致 (DIFF) | 149 |
+| ⚠ 输出不一致 (DIFF) | 148 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 405 |
+| ✅ 已完成 (PASS) | 406 |
 | **总计** | **653** |
 
 ### ❌ 编译失败
@@ -175,7 +175,7 @@
 [x] character_1_array_passing
 [x] character_1_f90 (已完成)
 [x] character_array_in_common (已完成)
-[ ] character_function (输出不一致)
+[x] character_function
 [ ] character_function_2 (输出不一致)
 [ ] comments (输出不一致)
 [ ] combine_decl_1 (输出不一致)

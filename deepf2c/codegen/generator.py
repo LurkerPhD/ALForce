@@ -42,6 +42,33 @@ def _safe_ident(name: str) -> str:
     return name + "_" if name in CXX_KEYWORDS else name
 
 
+def _scan_function_body_return_type(func: dict, name: str) -> str:
+    """Scan function body for an explicit return type declaration.
+
+    In Fortran, a function's return type can be declared via:
+    1. A RESULT() clause with a declaration for the result variable
+    2. A declaration using the function name itself (e.g., ``character fun*1``)
+
+    Returns the return type string if found, or an empty string otherwise.
+    """
+    ret_type = ""
+    result_name = (func.get("result_name", "") or "").lower()
+    name_lower = name.lower()
+
+    for _s in func.get("body", []):
+        if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+            if _s.get("var_type") not in ("", "IMPLICIT", "SAVE"):
+                for _vi in _s.get("variables", []):
+                    if isinstance(_vi, dict):
+                        vn = _vi.get("name", "").lower()
+                        if vn == result_name or vn == name_lower:
+                            ret_type = _s.get("var_type", "REAL")
+                            break
+                if ret_type:
+                    break
+    return ret_type
+
+
 class CppGenerator:
     """Generate C++ code from Fortran AST."""
 
@@ -683,7 +710,12 @@ class CppGenerator:
                 if utype in ("Subroutine", "Function") and uname:
                     self._known_subroutines.add(uname.upper())
                     if utype == "Function":
-                        rt = unit.get("return_type", "REAL")
+                        rt = unit.get("return_type", "")
+                        if not rt:
+                            rt = _scan_function_body_return_type(unit, uname)
+                        if not rt:
+                            first = uname[0].lower() if uname else ''
+                            rt = "INTEGER" if first in 'ijklmn' else "REAL"
                         self._func_ret_types[uname.lower()] = self._c_type(rt)
                         if rt.upper().startswith("CHARACTER") and "*" in rt:
                             self._char_star_returns.add(uname.lower())
@@ -695,7 +727,12 @@ class CppGenerator:
                         if sname:
                             self._known_subroutines.add(sname.upper())
                             if sub.get("__type__") == "Function":
-                                rt = sub.get("return_type", "REAL")
+                                rt = sub.get("return_type", "")
+                                if not rt:
+                                    rt = _scan_function_body_return_type(sub, sname)
+                                if not rt:
+                                    first = sname[0].lower() if sname else ''
+                                    rt = "INTEGER" if first in 'ijklmn' else "REAL"
                                 self._func_ret_types[sname.lower()] = self._c_type(rt)
                                 if rt.upper().startswith("CHARACTER") and "*" in rt:
                                     self._char_star_returns.add(sname.lower())
@@ -707,7 +744,12 @@ class CppGenerator:
                         if sname:
                             self._known_subroutines.add(sname.upper())
                             if sub.get("__type__") == "Function":
-                                rt = sub.get("return_type", "REAL")
+                                rt = sub.get("return_type", "")
+                                if not rt:
+                                    rt = _scan_function_body_return_type(sub, sname)
+                                if not rt:
+                                    first = sname[0].lower() if sname else ''
+                                    rt = "INTEGER" if first in 'ijklmn' else "REAL"
                                 self._func_ret_types[sname.lower()] = self._c_type(rt)
                                 if rt.upper().startswith("CHARACTER") and "*" in rt:
                                     self._char_star_returns.add(sname.lower())
@@ -922,23 +964,10 @@ class CppGenerator:
                     fwd_pstr = ", ".join(fwd_ps)
                     ret_type = unit.get("return_type", "")
                     if not ret_type:
-                        # Try to infer from result variable declaration
-                        result_name = (unit.get("result_name", "") if unit else "").lower()
-                        if result_name and unit:
-                            for _s in unit.get("body", []):
-                                if isinstance(_s, dict) and _s.get("__type__") == "Declaration" and _s.get("var_type") not in ("", "IMPLICIT", "SAVE"):
-                                    for _vi in _s.get("variables", []):
-                                        if isinstance(_vi, dict) and _vi.get("name", "").lower() == result_name:
-                                            ret_type = _s.get("var_type", "REAL")
-                                            break
-                                    if ret_type:
-                                        break
+                        ret_type = _scan_function_body_return_type(unit, uname)
                     if not ret_type:
                         first = uname[0].lower() if uname else ''
-                        if first in 'ijklmn':
-                            ret_type = "INTEGER"
-                        else:
-                            ret_type = "REAL"
+                        ret_type = "INTEGER" if first in 'ijklmn' else "REAL"
                     c_ret = self._c_type(ret_type)
                     # Handle CHARACTER*N return for forward decls
                     char_ret_len = 0
@@ -1034,16 +1063,7 @@ class CppGenerator:
                             ret_type = sub.get("return_type", "")
                             # If return_type is empty, try to infer from result variable declaration
                             if not ret_type:
-                                result_name = (sub.get("result_name", "") if sub else "").lower()
-                                if result_name and sub:
-                                    for _s in sub.get("body", []):
-                                        if isinstance(_s, dict) and _s.get("__type__") == "Declaration" and _s.get("var_type") not in ("", "IMPLICIT", "SAVE"):
-                                            for _vi in _s.get("variables", []):
-                                                if isinstance(_vi, dict) and _vi.get("name", "").lower() == result_name:
-                                                    ret_type = _s.get("var_type", "REAL")
-                                                    break
-                                            if ret_type:
-                                                break
+                                ret_type = _scan_function_body_return_type(sub, sname)
                             if not ret_type:
                                 ret_type = "REAL"
                             c_ret = self._c_type(ret_type)
@@ -1107,8 +1127,13 @@ class CppGenerator:
             # Forward declarations for entry Subroutine nodes inside Function body
             for unit in units:
                 if unit.get("__type__") == "Function":
+                    _f_uname = unit.get("name", "unknown")
                     # Determine return type for function entries
-                    _f_ret_type = unit.get("return_type", "REAL")
+                    _f_ret_type = unit.get("return_type", "")
+                    if not _f_ret_type:
+                        _f_ret_type = _scan_function_body_return_type(unit, _f_uname)
+                    if not _f_ret_type:
+                        _f_ret_type = "REAL"
                     _f_c_ret = self._c_type(_f_ret_type)
                     if _f_ret_type.upper().startswith("CHARACTER"):
                         import re as _re
@@ -4085,27 +4110,13 @@ class CppGenerator:
         self._current_func_call_names = self._collect_func_call_names(func.get("body", []))
         self._scan_pointer_decls(func.get("body", []))
         self._all_func_labels = self._collect_assign_target_labels(func.get("body", []))
-        ret_type = func.get("return_type", "REAL")
+        ret_type = func.get("return_type", "")
         if not ret_type:
-            # Check if result variable has an explicit declaration in the body
-            result_name_rt = func.get("result_name", "").lower()
-            if result_name_rt:
-                for _s in func.get("body", []):
-                    if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
-                        if _s.get("var_type") not in ("", "IMPLICIT", "SAVE"):
-                            for _vi in _s.get("variables", []):
-                                if isinstance(_vi, dict) and _vi.get("name", "").lower() == result_name_rt:
-                                    ret_type = _s.get("var_type", "REAL")
-                                    break
-                    if ret_type:
-                        break
-            if not ret_type:
-                # Apply Fortran implicit typing to function result variable
-                first = name[0].lower() if name else ''
-                if first in 'ijklmn':
-                    ret_type = "INTEGER"
-                else:
-                    ret_type = "REAL"
+            ret_type = _scan_function_body_return_type(func, name)
+        if not ret_type:
+            # Apply Fortran implicit typing to function result variable
+            first = name[0].lower() if name else ''
+            ret_type = "INTEGER" if first in 'ijklmn' else "REAL"
         c_ret = self._c_type(ret_type)
 
         # Handle CHARACTER*N return type
@@ -4463,26 +4474,13 @@ class CppGenerator:
         Each entry shares SAVE'd variables with the parent function via file-scope statics.
         """
         name = func.get("name", "unknown")
-        ret_type = func.get("return_type", "REAL")
+        ret_type = func.get("return_type", "")
         if not ret_type:
-            result_name_rt = func.get("result_name", "").lower()
-            if result_name_rt:
-                for _s in func.get("body", []):
-                    if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
-                        if _s.get("var_type") not in ("", "IMPLICIT", "SAVE"):
-                            for _vi in _s.get("variables", []):
-                                if isinstance(_vi, dict) and _vi.get("name", "").lower() == result_name_rt:
-                                    ret_type = _s.get("var_type", "REAL")
-                                    break
-                    if ret_type:
-                        break
-            if not ret_type:
-                # Apply Fortran implicit typing to function result variable
-                first = name[0].lower() if name else ''
-                if first in 'ijklmn':
-                    ret_type = "INTEGER"
-                else:
-                    ret_type = "REAL"
+            ret_type = _scan_function_body_return_type(func, name)
+        if not ret_type:
+            # Apply Fortran implicit typing to function result variable
+            first = name[0].lower() if name else ''
+            ret_type = "INTEGER" if first in 'ijklmn' else "REAL"
         c_ret = self._c_type(ret_type)
         is_char_return = ret_type.upper().startswith("CHARACTER")
         if is_char_return:
@@ -8202,6 +8200,18 @@ class CppGenerator:
                     host_args = self._get_call_host_args(name)
                     call_args.extend(host_args)
                     all_call_args = call_args + hidden_len_args
+                    # For CHARACTER-returning functions, add hidden result buffer
+                    func_ret_c_type = self._func_ret_types.get(name.lower(), "")
+                    is_char_func = func_ret_c_type and (func_ret_c_type == "char" or func_ret_c_type.startswith("f2c::fstring"))
+                    if is_char_func:
+                        self._tmp_counter += 1
+                        ti = self._tmp_counter
+                        char_tmp = f"_f2c_ret_{ti}"
+                        self._emit(f"{func_ret_c_type} {char_tmp} = {{0}};")
+                        full_call_args = [f"&{char_tmp}", f"sizeof({char_tmp})"] + all_call_args
+                        abi = self._abi_name(name) if name.lower() not in self._contained_lambda_names else self._mangle_name(name)
+                        self._emit(f"{abi}({', '.join(full_call_args)});")
+                        return char_tmp
                     # Contained subprograms are lambdas — use mangled (uppercase) name
                     if name.lower() in self._contained_lambda_names:
                         return f"{self._mangle_name(name)}({', '.join(all_call_args)})"
@@ -8272,6 +8282,17 @@ class CppGenerator:
                 # Add parent host variable addresses for contained subprogram calls
                 host_args = self._get_call_host_args(name)
                 call_args.extend(host_args)
+                # For CHARACTER-returning functions, add hidden result buffer
+                _ret_c_type = self._func_ret_types.get(name.lower(), "")
+                _is_char_func = _ret_c_type and (_ret_c_type == "char" or _ret_c_type.startswith("f2c::fstring"))
+                if _is_char_func:
+                    self._tmp_counter += 1
+                    _ti = self._tmp_counter
+                    _char_tmp = f"_f2c_ret_{_ti}"
+                    self._emit(f"{_ret_c_type} {_char_tmp} = {{0}};")
+                    _full_args = [f"&{_char_tmp}", f"sizeof({_char_tmp})"] + call_args
+                    self._emit(f"{c_func}({', '.join(_full_args)});")
+                    return _char_tmp
                 return f"{c_func}({', '.join(call_args)})"
             return f"{c_func}({', '.join(arg_strs)})"
         elif ntype == "SubstringRef":
@@ -8597,24 +8618,11 @@ class CppGenerator:
                                 break
                 params = unit.get("params", []) if unit else []
                 ret_type = unit.get("return_type", "") if unit else ""
+                if not ret_type and unit:
+                    ret_type = _scan_function_body_return_type(unit, name)
                 if not ret_type:
-                    # Check declaration of result variable first
-                    result_name_rt = (unit.get("result_name", "") if unit else "").lower()
-                    if result_name_rt and unit:
-                        for _s in unit.get("body", []):
-                            if isinstance(_s, dict) and _s.get("__type__") == "Declaration" and _s.get("var_type") not in ("", "IMPLICIT", "SAVE"):
-                                for _vi in _s.get("variables", []):
-                                    if isinstance(_vi, dict) and _vi.get("name", "").lower() == result_name_rt:
-                                        ret_type = _s.get("var_type", "REAL")
-                                        break
-                                if ret_type:
-                                    break
-                    if not ret_type:
-                        first = name[0].lower() if name else ''
-                        if first in 'ijklmn':
-                            ret_type = "INTEGER"
-                        else:
-                            ret_type = "REAL"
+                    first = name[0].lower() if name else ''
+                    ret_type = "INTEGER" if first in 'ijklmn' else "REAL"
                 param_strs = []
                 alt_count_hdr = 0
                 hidden_len_params = []
@@ -8798,26 +8806,32 @@ class CppGenerator:
                 funit = next((u for u in units if u.get("name") == fname), None)
                 if not funit:
                     continue
-                fret = funit.get("return_type", "REAL")
-                if fret and fret.upper().startswith("CHARACTER") and "*" in fret:
+                fret = unit.get("return_type", "")
+                if not fret:
+                    fret = _scan_function_body_return_type(unit, fname)
+                if not fret:
+                    first = fname[0].lower() if fname else ''
+                    fret = "INTEGER" if first in 'ijklmn' else "REAL"
+                if fret.upper().startswith("CHARACTER") and "*" in fret:
                     continue  # Skip CHARACTER*(*): can't wrap as scalar return
-                func_units.append((fname, funit))
+                func_units.append((fname, unit))
             if func_units:
                 lines.append("// C++ convenience wrappers (with return values)")
                 for name, unit in func_units:
-                    ret_type = unit.get("return_type", "REAL")
+                    ret_type = unit.get("return_type", "")
+                    if not ret_type:
+                        ret_type = _scan_function_body_return_type(unit, name)
                     if not ret_type:
                         first = name[0].lower() if name else ''
-                        if first in 'ijklmn':
-                            ret_type = "INTEGER"
-                        else:
-                            ret_type = "REAL"
+                        ret_type = "INTEGER" if first in 'ijklmn' else "REAL"
                     c_ret = self._c_type(ret_type)
                     if ret_type.upper().startswith("CHARACTER"):
                         import re as _re
                         m = _re.match(r'CHARACTER\*(\d+)', ret_type.upper())
                         if m:
                             c_ret = f"f2c::fstring<{int(m.group(1))}>"
+                        else:
+                            c_ret = "char"
                     params = unit.get("params", [])
                     # Collect dimension info from body declarations
                     hdr_param_dims: dict[str, list] = {}
@@ -8886,6 +8900,8 @@ class CppGenerator:
                         m2 = _re2.match(r'CHARACTER\*(\d+)', ret_type.upper())
                         if m2:
                             call_args.append(str(int(m2.group(1))))
+                        else:
+                            call_args.append("1")  # bare CHARACTER = *1
                         for p in params:
                             call_args.append(f"&{p.get('name', 'x')}")
                         lines.append(f"    {abi_name}({', '.join(call_args)});")

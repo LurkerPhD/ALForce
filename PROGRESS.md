@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 9 |
+| ❌ C++编译失败 (build) | 8 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 329 |
+| ✅ 已完成 (PASS) | 330 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -101,7 +101,7 @@
 [x] string_assign_to_slice (C++编译失败)
 [x] string_spanning_continuation_lines (C++编译失败)
 [x] subroutine_4 (C++编译失败)
-[ ] subroutine_7 (C++编译失败)
+[x] subroutine_7 (C++编译失败)
 [ ] subroutine_9 (C++编译失败)
 [ ] sum (C++编译失败)
 [ ] toreal (C++编译失败)
@@ -666,6 +666,7 @@
 [x] subroutine_1
 [x] subroutine_2
 [x] subroutine_5
+[x] subroutine_7
 [x] subroutine_write_iunit
 [x] subroutine_zero
 [x] time

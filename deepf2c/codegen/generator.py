@@ -88,6 +88,7 @@ class CppGenerator:
         self._contained_lambda_names: set = set()  # names of subprograms emitted as lambdas in the current scope
         self._pointer_vars: set = set()  # Fortran 90 POINTER variable names in current scope
         self._target_vars: set = set()  # Fortran 90 TARGET variable names in current scope
+        self._parameter_vars: set = set()  # Fortran PARAMETER variable names in current scope
 
     def _collect_func_call_names(self, body: list) -> set:
         """Collect names used as FunctionCall or Call targets and return them."""
@@ -4607,10 +4608,18 @@ class CppGenerator:
                             arg_strs.append(f"&{tmp_name}")
                         else:
                             addr_name = "_result_val" if arg_name == self.current_function else _safe_ident(arg_name)
-                            arg_strs.append(f"&{addr_name}")
+                            if arg_name in self._parameter_vars and arg_name in self._local_var_types:
+                                ptype = self._local_var_types[arg_name]
+                                arg_strs.append(f"const_cast<{ptype}*>(&{addr_name})")
+                            else:
+                                arg_strs.append(f"&{addr_name}")
                     else:
                         addr_name = "_result_val" if arg_name == self.current_function else _safe_ident(arg_name)
-                        arg_strs.append(f"&{addr_name}")
+                        if arg_name in self._parameter_vars and arg_name in self._local_var_types:
+                            ptype = self._local_var_types[arg_name]
+                            arg_strs.append(f"const_cast<{ptype}*>(&{addr_name})")
+                        else:
+                            arg_strs.append(f"&{addr_name}")
             elif isinstance(a, dict) and a.get("__type__") == "ArrayRef":
                 # Array reference argument: pass address of element directly
                 # instead of extracting value into a temp scalar
@@ -5800,15 +5809,20 @@ class CppGenerator:
                     char_len = vi.get("char_len", 0) or len(val_str) - 2  # strip quotes
                     if char_len < 1:
                         char_len = 1
-                    self._emit(f"f2c::fstring<{char_len}> {vlow} = {val_str};")
+                    char_type = f"f2c::fstring<{char_len}>"
+                    self._emit(f"{char_type} {vlow} = {val_str};")
+                    self._local_var_types[vlow] = char_type
                 # Handle HOLLERITH PARAMETER for INTEGER type: 4hSTAT → int bit pattern
                 elif isinstance(value, dict) and value.get("lit_type") == "HOLLERITH":
                     h_str = str(value.get("value", "0"))
                     int_str = CppGenerator._hollerith_to_int_str(h_str)
                     self._emit(f"constexpr {c_type} {vlow} = {int_str};")
+                    self._local_var_types[vlow] = c_type
                 else:
                     self._emit(f"constexpr {c_type} {vlow} = {self._expr_str(value)};")
+                    self._local_var_types[vlow] = c_type
                 self._emitted_vars.add(vlow)
+                self._parameter_vars.add(vlow)
             return
         elif not var_type:
             c_type = self._c_type("REAL")

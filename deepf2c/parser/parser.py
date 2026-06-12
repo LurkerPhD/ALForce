@@ -1576,7 +1576,7 @@ class FortranParser:
         common_name = ""
         if self.match(TokenKind.OPERATOR, "/"):
             self.advance()
-            if self.peek().kind == TokenKind.IDENTIFIER:
+            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                 common_name = self.advance().value
             self.expect(TokenKind.OPERATOR, "/")
         elif self.match(TokenKind.OPERATOR, "//"):

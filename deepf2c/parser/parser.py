@@ -14,7 +14,7 @@ from deepf2c.ast_nodes import (
     Stop, IoStatement, Format, DataStmt, SelectCase,
     WhereConstruct, ForallConstruct,
     BinaryOp, UnaryOp, Literal, Identifier, ArrayRef, FunctionCall,
-    SubstringRef, ImpliedDo, Allocate, Deallocate, NullifyStmt, ArrayConstructor,
+    SubstringRef, ImpliedDo, Allocate, Deallocate, NullifyStmt, ArrayConstructor, UseStmt,
     MemberAccess, TypeDeclaration, TypeMember,
     ASTNode, NodeType
 )
@@ -1001,6 +1001,86 @@ class FortranParser:
                 self.skip_to_eol()
         return iface
 
+    # ── USE statement ─────────────────────────────────────────
+
+    def parse_use(self) -> UseStmt:
+        """Parse USE statement.
+        
+        Syntax:
+            USE module_name
+            USE module_name, rename_list
+            USE module_name, ONLY: only_list
+        
+        where rename_list/only_list items:
+            name
+            local_name => original_name
+        """
+        self.advance()  # consume USE
+        self.skip_eol()
+        
+        module_name = ""
+        if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+            module_name = self.advance().value.upper()
+        
+        only_flag = False
+        rename_pairs = []
+        
+        # Check for comma-separated clauses
+        if self.match(TokenKind.DELIMITER, ","):
+            self.advance()  # consume ','
+            self.skip_eol()
+            
+            # Check for ONLY:
+            if self.match(TokenKind.KEYWORD, "ONLY"):
+                self.advance()  # consume ONLY
+                if self.match(TokenKind.DELIMITER, ":"):
+                    self.advance()  # consume ':'
+                only_flag = True
+            
+            self.skip_eol()
+            
+            # Parse rename/only list
+            while True:
+                if self.peek().kind in (TokenKind.EOL, TokenKind.EOF):
+                    break
+                # Check for end of statement
+                if self.match(TokenKind.KEYWORD, "END"):
+                    break
+                    
+                # Parse next item: name or local_name => original_name
+                if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                    name1 = self.advance().value
+                    
+                    # Check for => (rename)
+                    if (self.match(TokenKind.OPERATOR, "=") and 
+                        self._peek_next_kind() == TokenKind.OPERATOR and 
+                        self._peek_next_value() == ">"):
+                        self.advance()  # consume '='
+                        self.advance()  # consume '>'
+                        original_name = ""
+                        if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                            original_name = self.advance().value
+                        rename_pairs.append((name1, original_name))
+                    else:
+                        # Simple name, no rename
+                        rename_pairs.append((name1, name1))
+                
+                # Check for comma separator (consume and continue)
+                if self.match(TokenKind.DELIMITER, ","):
+                    self.advance()  # consume ','
+                    continue
+                else:
+                    break
+        
+        self.skip_to_eol()
+        
+        node = UseStmt(
+            module_name=module_name,
+            only_flag=only_flag,
+            rename_pairs=rename_pairs
+        )
+        return node
+
     # ── Statements ─────────────────────────────────────────────
 
     def parse_statement(self) -> Optional[ASTNode]:
@@ -1142,6 +1222,8 @@ class FortranParser:
             return self.parse_entry()
         elif value == "ASSIGN":
             return self.parse_assign()
+        elif value == "USE":
+            return self.parse_use()
         elif value == "WRITE":
             return self.parse_io()
         elif value == "READ":

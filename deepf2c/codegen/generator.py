@@ -530,6 +530,28 @@ class CppGenerator:
                                             c_type = self._c_type(vi_type) if vi_type else "f2c_integer"
                                         self._module_var_types[vn] = (c_type, is_param)
 
+            # Build USE rename map: local_alias -> original_module_name
+            # Scan all non-Module units for UseStmt nodes in their bodies
+            self._use_rename_map = {}  # local_alias.lower() -> original_name.lower()
+            self._use_call_rename_map = {}  # local_alias.upper() -> original_name.upper()
+            for unit in units:
+                if unit.get("__type__") in ("Program", "Subroutine", "Function"):
+                    body = unit.get("body", [])
+                    for stmt in body:
+                        if isinstance(stmt, dict) and stmt.get("__type__") == "UseStmt":
+                            for pair in stmt.get("rename_pairs", []):
+                                if len(pair) >= 2 and pair[0] != pair[1]:
+                                    local_name = pair[0].lower()
+                                    orig_name = pair[1].lower()
+                                    self._use_rename_map[local_name] = orig_name
+                                    self._use_call_rename_map[local_name.upper()] = orig_name.upper()
+                                    # Also add the local alias to module_var_names so it's recognized
+                                    # as a module-level symbol (not a local implicit)
+                                    if orig_name in self._module_var_names:
+                                        self._module_var_names.add(local_name)
+                                        if orig_name in self._module_var_types:
+                                            self._module_var_types[local_name] = self._module_var_types[orig_name]
+
             # Build COMMON block info early (needed for includes)
             self._build_common_block_info(units)
 
@@ -4132,6 +4154,15 @@ class CppGenerator:
             if args:
                 self._emit(f"f2c::fortran_free({self._expr_str(args[0])});")
             return
+        # Check USE rename map for aliased subroutine calls
+        use_call_map = getattr(self, '_use_call_rename_map', {})
+        if (name_upper not in self._known_subroutines and name_lower not in self._known_subroutines
+            and name_upper in use_call_map):
+            orig_upper = use_call_map[name_upper]
+            if orig_upper in self._known_subroutines:
+                name = orig_upper.lower()  # use original name
+                name_upper = orig_upper
+                name_lower = orig_upper.lower()
         # Skip calls to undefined subroutines (but not external function params)
         if name_upper not in self._known_subroutines and name_lower not in self._known_subroutines:
             # Check if this is a generic interface name — resolve to specific procedure
@@ -5936,6 +5967,10 @@ class CppGenerator:
                 return "_result_val"
             if self.current_result_name and name == self.current_result_name:
                 return "_result_val"
+            # Resolve USE-renamed identifiers to original module names
+            use_map = getattr(self, '_use_rename_map', {})
+            if name in use_map:
+                name = use_map[name]
             # Scalar pointees: dereference the pointer when used in expressions
             if name in self._pointee_map and name not in self._pointee_dims:
                 return f"*{_safe_ident(name)}"

@@ -64,6 +64,7 @@ class NodeType(Enum):
     MEMBER_ACCESS = auto()
     TYPE_DECLARATION = auto()
     INTERFACE = auto()
+    USE = auto()
 
 
 # ── AST Node base ──────────────────────────────────────────────────
@@ -420,6 +421,17 @@ class ImpliedDo(ASTNode):
 
     def __post_init__(self):
         self.node_type = NodeType.ARRAY_REF  # reuse existing type
+
+
+@dataclass
+class UseStmt(ASTNode):
+    """USE statement for module import, with optional ONLY: clause and rename pairs."""
+    module_name: str = ""
+    only_flag: bool = False      # True if ONLY: clause present
+    rename_pairs: list = field(default_factory=list)  # [(local_name, original_name), ...]
+
+    def __post_init__(self):
+        self.node_type = NodeType.USE
 
 
 # ── Expressions ────────────────────────────────────────────────────

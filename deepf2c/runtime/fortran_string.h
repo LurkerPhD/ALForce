@@ -328,13 +328,20 @@ private:
 // Used by generated code to wrap CHARACTER*(*) parameters where the
 // length is not known at compile time.  Provides data() and capacity()
 // so it is compatible with fstring<N> I/O traits.
+//
+// Unlike fstring<N>, fstring_view is mutable — it provides write operations
+// that copy data back to the underlying buffer (Fortran passes all
+// CHARACTER*(*) arguments by reference and they can be modified).
 
 class fstring_view {
 public:
     fstring_view() : data_(nullptr), len_(0) {}
-    fstring_view(const char* data, size_t len) : data_(data), len_(len) {}
+    fstring_view(char* data, size_t len) : data_(data), len_(len) {}
+    fstring_view(const char* data, size_t len) : data_(const_cast<char*>(data)), len_(len) {}
 
+    // ── Data access ──
     const char* data() const { return data_; }
+    char* data() { return data_; }
     size_t capacity() const { return len_; }
     size_t len() const { return len_; }
 
@@ -349,7 +356,7 @@ public:
     // (the trimmed length, not a new buffer)
     fstring_view trim() const {
         size_t end = len_trim();
-        return fstring_view(data_, end);
+        return fstring_view(const_cast<char*>(data_), end);
     }
 
     // ── Substring: s(i:j) ──
@@ -373,14 +380,94 @@ public:
         return std::string(data_, len_trim());
     }
 
-    // ── Indexing ──
+    // ── Indexing (read) ──
     char operator()(size_t i) const {
         if (i < 1 || i > len_) return ' ';
         return data_[i - 1];
     }
 
+    // ── Indexing (write) ──
+    char& operator()(size_t i) {
+        // i is 1-based; out-of-range writes are silently ignored
+        static char dummy = ' ';
+        if (i < 1 || i > len_) return dummy;
+        return data_[i - 1];
+    }
+
+    // ── Fortran assignment: copy src into this buffer, space-padded ──
+
+    // Core assign: copy n chars from s, pad rest with spaces
+    void assign(const char* s, size_t n) {
+        size_t copy = n < len_ ? n : len_;
+        std::memcpy(data_, s, copy);
+        if (copy < len_) {
+            std::memset(data_ + copy, ' ', len_ - copy);
+        }
+    }
+
+    // Assign from fstring_view
+    fstring_view& operator=(const fstring_view& rhs) {
+        assign(rhs.data_, rhs.len_);
+        return *this;
+    }
+
+    // Assign from char literal / single char: str = 'x'
+    fstring_view& operator=(char c) {
+        std::memset(data_, ' ', len_);
+        if (len_ > 0) data_[0] = c;
+        return *this;
+    }
+
+    // Assign from const char* (string literal): str = "xy"
+    fstring_view& operator=(const char* s) {
+        assign(s, std::strlen(s));
+        return *this;
+    }
+
+    // Assign from std::string (substring result): str = cstr.substr(2,3)
+    fstring_view& operator=(const std::string& s) {
+        assign(s.data(), s.size());
+        return *this;
+    }
+
+    // ── Substring write: str(lo:hi) = value ──
+
+    // write_substr(lo, hi, "literal", len) — char literal
+    void write_substr(size_t lo, size_t hi, const char* s, size_t n) {
+        if (lo < 1) lo = 1;
+        if (hi > len_) hi = len_;
+        if (lo > hi) return;
+        size_t start = lo - 1;
+        size_t count = hi - lo + 1;
+        size_t copy = n < count ? n : count;
+        std::memcpy(data_ + start, s, copy);
+        // If source is shorter than range, remaining positions are space-padded
+        if (copy < count) {
+            std::memset(data_ + start + copy, ' ', count - copy);
+        }
+    }
+
+    // write_substr(lo, hi, char) — single char
+    void write_substr(size_t lo, size_t hi, char c) {
+        if (lo < 1) lo = 1;
+        if (hi > len_) hi = len_;
+        if (lo > hi) return;
+        size_t start = lo - 1;
+        size_t count = hi - lo + 1;
+        data_[start] = c;
+        // Remaining positions beyond first char are space-padded
+        if (count > 1) {
+            std::memset(data_ + start + 1, ' ', count - 1);
+        }
+    }
+
+    // write_substr(lo, hi, std::string) — from substring expression
+    void write_substr(size_t lo, size_t hi, const std::string& s) {
+        write_substr(lo, hi, s.data(), s.size());
+    }
+
 private:
-    const char* data_;
+    char* data_;
     size_t len_;
 };
 

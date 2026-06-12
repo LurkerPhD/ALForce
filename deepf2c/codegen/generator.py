@@ -3701,7 +3701,7 @@ class CppGenerator:
                         self._char_star_array_params.add(pname_low)
                     else:
                         # CHARACTER*(*) scalar: wrap char* + hidden length as fstring_view
-                        cast_lines.append(f"f2c::fstring_view {pname_low}(static_cast<const char*>(_p_{pname}), {_len_param});")
+                        cast_lines.append(f"f2c::fstring_view {pname_low}(static_cast<char*>(_p_{pname}), {_len_param});")
                 elif is_optional:
                     cast_lines.append(f"{ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
                     self._ptr_vars.add(pname_low)
@@ -4252,7 +4252,7 @@ class CppGenerator:
                             self._char_star_array_params.add(pname_low)
                         else:
                             # CHARACTER*(*) scalar: wrap char* + hidden length as fstring_view
-                            cast_lines.append(f"f2c::fstring_view {pname_low}(static_cast<const char*>(_p_{pname}), {_len_param});")
+                            cast_lines.append(f"f2c::fstring_view {pname_low}(static_cast<char*>(_p_{pname}), {_len_param});")
                     elif pname_low in param_pointer_vars:
                         # POINTER parameter: void* points to the pointer variable itself,
                         # so cast as pointer-to-pointer to allow reassignment
@@ -5011,7 +5011,7 @@ class CppGenerator:
                     cl = param_f_char_lens.get(pname_low, 1)
                     if cl <= 0:
                         # CHARACTER*(*) assumed-length: use fstring_view with hidden len param
-                        cast_lines.append(f"    f2c::fstring_view {pname_low}(static_cast<const char*>(_p_{pname}), _f2c_len_{pname});")
+                        cast_lines.append(f"    f2c::fstring_view {pname_low}(static_cast<char*>(_p_{pname}), _f2c_len_{pname});")
                         self._char_vars.add(pname_low)
                         continue
                     ptype = f"f2c::fstring<{cl}>"
@@ -5353,7 +5353,7 @@ class CppGenerator:
                         else:
                             # CHARACTER*(*) — use fstring_view + hidden length
                             _len_param = f"_f2c_len_{pname}"
-                            self._emit(f"f2c::fstring_view {pname}(static_cast<const char*>(_p_{pname}), {_len_param});")
+                            self._emit(f"f2c::fstring_view {pname}(static_cast<char*>(_p_{pname}), {_len_param});")
                             self._local_var_types[pname] = "f2c::fstring_view"
                             continue  # skip generic reference cast
                     else:
@@ -7002,7 +7002,11 @@ class CppGenerator:
                     else:
                         len_expr = f"{safe_name}.capacity()"
                         hidden_len_args.append(len_expr)
-                        arg_strs.append(f"&{safe_name}")
+                        # fstring_view needs .data() (not &var) to pass underlying buffer
+                        if arg_name in self._local_var_types and self._local_var_types[arg_name] == "f2c::fstring_view":
+                            arg_strs.append(f"{safe_name}.data()")
+                        else:
+                            arg_strs.append(f"&{safe_name}")
                 elif arg_name in self._pointer_vars and not self._get_var_dim(arg_name):
                     # Scalar POINTER argument: pass address of pointer variable
                     arg_strs.append(f"&{_safe_ident(arg_name)}")

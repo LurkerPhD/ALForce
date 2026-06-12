@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 9 |
+| ❌ C++编译失败 (build) | 8 |
 | ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 407 |
+| ✅ 已完成 (PASS) | 408 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -26,7 +26,7 @@
 [x] module_access
 [x] pure_function
 [x] slice_open_range
-[ ] subroutine_6
+[x] subroutine_6
 [ ] transfer1
 [ ] transfer2
 [ ] using_intrinsics
@@ -658,6 +658,7 @@
 [x] subroutine_2
 [x] subroutine_3
 [x] subroutine_5
+[x] subroutine_6
 [x] subroutine_7
 [x] subroutine_8
 [x] subroutine_write_iunit

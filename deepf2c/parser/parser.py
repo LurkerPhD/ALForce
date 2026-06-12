@@ -3627,7 +3627,18 @@ class FortranParser:
                     self.expect(TokenKind.DELIMITER, ")")
                     # Single expression could be function call or array element
                     # The semantic analyzer will disambiguate
-                    return FunctionCall(name=name, args=[first])
+                    result = FunctionCall(name=name, args=[first])
+                    # Check for substring: name(arg)(start:end)
+                    if self.match(TokenKind.DELIMITER, "("):
+                        self.advance()
+                        start = self.parse_expression()
+                        end = start
+                        if self.match(TokenKind.DELIMITER, ":"):
+                            self.advance()
+                            end = self.parse_expression()
+                        self.expect(TokenKind.DELIMITER, ")")
+                        result = SubstringRef(target=result, start=start, end=end)
+                    return result
             return Identifier(name=name)
         # Array constructor: (/1, 2, 3, 4, 5/)
         if tok.kind == TokenKind.DELIMITER and tok.value == "(/":

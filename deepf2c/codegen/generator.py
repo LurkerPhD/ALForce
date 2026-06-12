@@ -72,6 +72,7 @@ class CppGenerator:
         self._format_labels: dict[int, str] = {}
         self._emitted_vars: set = set()  # track variable names already emitted to avoid duplicates
         self._char_star_params: dict[str, set] = {}  # sub_name → set of param indices that are CHARACTER*(*)
+        self._char_star_array_params: set = set()  # param names that are CHARACTER*(*) arrays
         self._char_star_returns: set = set()  # function names returning CHARACTER*(*)
         self._vector_vars: Set[str] = set()  # variables using std::vector (heap) instead of stack arrays
         self._subroutine_decl_types: dict[str, dict[int, str]] = {}  # sub_name → {param_idx: cpp_type_str}
@@ -683,6 +684,8 @@ class CppGenerator:
                         self._func_ret_types[uname.lower()] = self._c_type(rt)
                         if rt.upper().startswith("CHARACTER") and "*" in rt:
                             self._char_star_returns.add(uname.lower())
+                    # Pre-scan params for CHARACTER*(*) declarations
+                    self._prescan_char_star_params(unit)
                     # Also register contained subprograms
                     for sub in unit.get("contains", []):
                         sname = sub.get("name", "")
@@ -693,6 +696,7 @@ class CppGenerator:
                                 self._func_ret_types[sname.lower()] = self._c_type(rt)
                                 if rt.upper().startswith("CHARACTER") and "*" in rt:
                                     self._char_star_returns.add(sname.lower())
+                            self._prescan_char_star_params(sub)
                 # Also scan module-contained subprograms
                 if utype == "Module":
                     for sub in unit.get("contains", []):
@@ -704,6 +708,7 @@ class CppGenerator:
                                 self._func_ret_types[sname.lower()] = self._c_type(rt)
                                 if rt.upper().startswith("CHARACTER") and "*" in rt:
                                     self._char_star_returns.add(sname.lower())
+                            self._prescan_char_star_params(sub)
 
             # Build file-level module variable names so program units know
             # which names refer to module-level variables (not local implicits).
@@ -1469,6 +1474,38 @@ class CppGenerator:
     def _emit(self, line: str = ""):
         indent = "    " * self.indent_level
         self.output_lines.append(indent + line if line else "")
+
+    def _prescan_char_star_params(self, unit: dict):
+        """Pre-scan a unit's params to populate _char_star_params before emission."""
+        uname = unit.get("name", "").lower()
+        if not uname:
+            return
+        params = unit.get("params", [])
+        param_names = set()
+        for p in params:
+            pname = p.get("name", "").lower()
+            if pname:
+                param_names.add(pname)
+        # Scan body declarations for param info
+        body = unit.get("body", [])
+        p_idx = 0
+        for p in params:
+            if p.get("type") == "alt_return":
+                continue
+            pname = p.get("name", "").lower()
+            # Look up this param's declaration in body
+            for stmt in body:
+                if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                    vt = stmt.get("var_type", "")
+                    if vt == "CHARACTER":
+                        length = stmt.get("length", 0)
+                        for vi in stmt.get("variables", []):
+                            if isinstance(vi, dict) and vi.get("name", "").lower() == pname:
+                                cl = vi.get("char_len", 0) or length
+                                if cl <= 0:
+                                    star_set = self._char_star_params.setdefault(uname, set())
+                                    star_set.add(p_idx)
+            p_idx += 1
 
     def _emit_header_comment(self, source_path: str):
         src = source_path or "unknown.f"
@@ -2594,6 +2631,7 @@ class CppGenerator:
         self._pointee_dims = {}
         self._pointer_vars = set()
         self._target_vars = set()
+        self._char_star_array_params = set()
         self._current_func_call_names = self._collect_func_call_names(prog.get("body", []))
 
         body = prog.get("body", [])
@@ -2893,6 +2931,7 @@ class CppGenerator:
         self._do_vars = set()
         self._pointee_map = {}
         self._pointee_dims = {}
+        self._char_star_array_params = set()
         self._format_labels = {}
         self._optional_params = set()
         self._optional_param_ptrs = {}
@@ -2990,10 +3029,17 @@ class CppGenerator:
                 is_array_param = (pname_low in param_dims or
                     (pname_low in param_array_usage and not is_char)) and not is_char
                 if is_char and cl <= 0:
-                    # CHARACTER*(*) assumed-length: wrap char* + hidden length
                     _len_param = f"_f2c_len_{pname}"
-                    cast_lines.append(f"f2c::fstring_view {pname_low}(static_cast<const char*>(_p_{pname}), {_len_param});")
                     hidden_len_params.append(f"f2c_integer {_len_param}")
+                    # Check if this is a character*(*) array (has dimensions)
+                    is_char_star_array = pname_low in param_dims
+                    if is_char_star_array:
+                        # CHARACTER*(*) array: store base pointer, element length separately
+                        cast_lines.append(f"const char* _f2c_base_{pname_low} = static_cast<const char*>(_p_{pname});")
+                        self._char_star_array_params.add(pname_low)
+                    else:
+                        # CHARACTER*(*) scalar: wrap char* + hidden length as fstring_view
+                        cast_lines.append(f"f2c::fstring_view {pname_low}(static_cast<const char*>(_p_{pname}), {_len_param});")
                 elif is_optional:
                     cast_lines.append(f"{ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
                     self._optional_params.add(pname_low)
@@ -3464,10 +3510,17 @@ class CppGenerator:
                     is_array_param = (pname_low in param_dims or 
                         (pname_low in param_array_usage and not is_char)) and not is_char
                     if is_char and cl <= 0:
-                        # CHARACTER*(*) assumed-length: wrap char* + hidden length
                         _len_param = f"_f2c_len_{pname}"
-                        cast_lines.append(f"f2c::fstring_view {pname_low}(static_cast<const char*>(_p_{pname}), {_len_param});")
                         hidden_len_params.append(f"f2c_integer {_len_param}")
+                        # Check if this is a character*(*) array (has dimensions)
+                        is_char_star_array = pname_low in param_dims
+                        if is_char_star_array:
+                            # CHARACTER*(*) array: store base pointer, element length separately
+                            cast_lines.append(f"const char* _f2c_base_{pname_low} = static_cast<const char*>(_p_{pname});")
+                            self._char_star_array_params.add(pname_low)
+                        else:
+                            # CHARACTER*(*) scalar: wrap char* + hidden length as fstring_view
+                            cast_lines.append(f"f2c::fstring_view {pname_low}(static_cast<const char*>(_p_{pname}), {_len_param});")
                     elif pname_low in param_pointer_vars:
                         # POINTER parameter: void* points to the pointer variable itself,
                         # so cast as pointer-to-pointer to allow reassignment
@@ -5530,9 +5583,18 @@ class CppGenerator:
                 # pass the raw data pointer + hidden length for ABI compat
                 if a_idx in char_star_param_indices:
                     safe_name = _safe_ident(arg_name)
-                    len_expr = f"{safe_name}.capacity()"
-                    hidden_len_args.append(len_expr)
-                    arg_strs.append(f"&{safe_name}")
+                    # Check if this argument is itself a char-star-array param being forwarded
+                    if arg_name in self._char_star_array_params:
+                        arg_strs.append(f"_f2c_base_{arg_name}")
+                        hidden_len_args.append(f"_f2c_len_{arg_name}")
+                    # Check if this is a local C array of f2c::fstring<N>
+                    elif self._get_var_dim(arg_name):
+                        arg_strs.append(f"{safe_name}[0].data()")
+                        hidden_len_args.append(f"{safe_name}[0].capacity()")
+                    else:
+                        len_expr = f"{safe_name}.capacity()"
+                        hidden_len_args.append(len_expr)
+                        arg_strs.append(f"&{safe_name}")
                 elif arg_name in self._pointer_vars and not self._get_var_dim(arg_name):
                     # Scalar POINTER argument: pass address of pointer variable
                     arg_strs.append(f"&{_safe_ident(arg_name)}")
@@ -5665,6 +5727,8 @@ class CppGenerator:
                 tmp_name = f"_f2c_arg_{self._tmp_counter}"
                 # Detect string concatenation (BinaryOp with //)
                 is_string_concat = (isinstance(a, dict) and a.get("__type__") == "BinaryOp" and a.get("op", "").upper() == "//")
+                # Detect SubstringRef (returns std::string)
+                is_substring_ref = isinstance(a, dict) and a.get("__type__") == "SubstringRef"
                 # Try to determine the type
                 if isinstance(a, dict):
                     atype = a.get("__type__", "")
@@ -5684,6 +5748,14 @@ class CppGenerator:
                         arg_strs.append(f"{concat_tmp}.data()")
                     else:
                         pre_lines.append(f"std::string {tmp_name}({concat_tmp}.data(), {concat_tmp}.capacity());")
+                        arg_strs.append(f"&{tmp_name}")
+                elif is_substring_ref:
+                    # SubstringRef returns std::string; store as auto temp and pass data+size
+                    pre_lines.append(f"auto {tmp_name} = {expr_str};")
+                    if a_idx in char_star_param_indices:
+                        hidden_len_args.append(f"{tmp_name}.size()")
+                        arg_strs.append(f"{tmp_name}.data()")
+                    else:
                         arg_strs.append(f"&{tmp_name}")
                 else:
                     pre_lines.append(f"f2c_integer {tmp_name} = {expr_str};")
@@ -7464,6 +7536,10 @@ class CppGenerator:
         self._emit(f"}}")
         return tmp_result
 
+    def _is_char_star_array_param(self, name: str) -> bool:
+        """Check if name is a CHARACTER*(*) array parameter (like character*(*) name(*))."""
+        return name.lower() in getattr(self, '_char_star_array_params', set())
+
     def _expr_str(self, node) -> str:
         """Convert an AST expression node to C++ string."""
         if node is None:
@@ -7573,10 +7649,38 @@ class CppGenerator:
                 return str(val)
         elif ntype == "ArrayRef":
             name = node.get("name", "").lower()
+            name_raw = name
             name = _safe_ident(name)
             indices = node.get("indices", [])
-            rank = len(self._get_var_dim(name))
-            if name.lower() in getattr(self, "_char_vars", set()) and rank and len(indices) <= rank:
+            rank = len(self._get_var_dim(name_raw))
+            # CHARACTER*(*) array param: generate element-level fstring_view
+            if self._is_char_star_array_param(name_raw) and rank and len(indices) <= rank:
+                idx_strs = []
+                for i, idx in enumerate(indices):
+                    if idx is not None:
+                        lb = self._dim_lower_bound(i, name_raw)
+                        if isinstance(idx, list) and len(idx) == 2:
+                            idx_strs.append(f"({self._expr_str(idx[0])} - {lb})")
+                        else:
+                            idx_strs.append(f"({self._expr_str(idx)} - {lb})")
+                if len(idx_strs) == 1:
+                    return f"f2c::fstring_view(_f2c_base_{name} + {idx_strs[0]}*_f2c_len_{name}, _f2c_len_{name})"
+                # Multi-D char-star array: flatten to linear offset
+                dims = self._get_var_dim(name_raw)
+                flat_parts = []
+                stride_parts = []
+                for i, idx_s in enumerate(idx_strs):
+                    if not stride_parts:
+                        flat_parts.append(idx_s)
+                    else:
+                        stride_expr = " * ".join(stride_parts)
+                        flat_parts.append(f"{idx_s} * ({stride_expr})")
+                    if i < len(dims):
+                        sz_str = self._dim_stride_str(dims[i], name_raw)
+                        if sz_str != "1":
+                            stride_parts.append(sz_str)
+                return f"f2c::fstring_view(_f2c_base_{name} + ({' + '.join(flat_parts)})*_f2c_len_{name}, _f2c_len_{name})"
+            if name_raw in getattr(self, "_char_vars", set()) and rank and len(indices) <= rank:
                 idx_strs = []
                 for i, idx in enumerate(indices):
                     if idx is not None:
@@ -7847,8 +7951,15 @@ class CppGenerator:
                         if i in char_star_indices and isinstance(orig_arg, dict) and orig_arg.get("__type__") == "Identifier":
                             aname = orig_arg.get("name", "").lower()
                             safe_name = _safe_ident(aname)
-                            hidden_len_args.append(f"{safe_name}.capacity()")
-                            call_args.append(f"&{safe_name}")
+                            if aname in self._char_star_array_params:
+                                call_args.append(f"_f2c_base_{aname}")
+                                hidden_len_args.append(f"_f2c_len_{aname}")
+                            elif self._get_var_dim(aname):
+                                call_args.append(f"{safe_name}[0].data()")
+                                hidden_len_args.append(f"{safe_name}[0].capacity()")
+                            else:
+                                hidden_len_args.append(f"{safe_name}.capacity()")
+                                call_args.append(f"&{safe_name}")
                         else:
                             decl, addr = self._get_arg_temp_decl(orig_arg)
                             self._emit(decl)
@@ -7861,6 +7972,25 @@ class CppGenerator:
                     if name.lower() in self._contained_lambda_names:
                         return f"{self._mangle_name(name)}({', '.join(all_call_args)})"
                     return f"{self._abi_name(name)}({', '.join(all_call_args)})"
+                # Check if this is a character*(*) array param (e.g., character*(*) strings(*))
+                if self._is_char_star_array_param(name):
+                    idx_strs = [f"({a} - {self._dim_lower_bound(i, name)})" for i, a in enumerate(arg_strs)]
+                    if len(idx_strs) > 1:
+                        dims = self._get_var_dim(name)
+                        flat_parts = []
+                        stride_parts = []
+                        for i, idx in enumerate(idx_strs):
+                            if not stride_parts:
+                                flat_parts.append(idx)
+                            else:
+                                stride_expr = " * ".join(stride_parts)
+                                flat_parts.append(f"{idx} * ({stride_expr})")
+                            if i < len(dims):
+                                sz_str = self._dim_stride_str(dims[i], name)
+                                if sz_str != "1":
+                                    stride_parts.append(sz_str)
+                        return f"f2c::fstring_view(_f2c_base_{name} + ({' + '.join(flat_parts)})*_f2c_len_{name}, _f2c_len_{name})"
+                    return f"f2c::fstring_view(_f2c_base_{name} + {idx_strs[0]}*_f2c_len_{name}, _f2c_len_{name})"
                 # 1-D array or multi-D array: flatten to linear index for Fortran ABI compat
                 idx_strs = [f"({a} - {self._dim_lower_bound(i, name)})" for i, a in enumerate(arg_strs)]
                 if len(idx_strs) > 1:

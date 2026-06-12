@@ -492,9 +492,11 @@ inline void write_default_fp(FILE* fp, T val) {
     } else if constexpr (std::is_same_v<T, f2c_complex>) {
         // Fortran format: leading space, then (re,im) with no inner spaces
         // Format each component using fortran_list_real and strip field padding
+        // Use 17-digit precision when f2c_real is double (--real8 mode)
+        constexpr int cp = (sizeof(f2c_real) == sizeof(double)) ? 17 : 9;
         {
-            std::string rs = fortran_list_real<9>((double)val.r);
-            std::string is = fortran_list_real<9>((double)val.i);
+            std::string rs = fortran_list_real<cp>((double)val.r);
+            std::string is = fortran_list_real<cp>((double)val.i);
             // Strip leading spaces
             size_t rs_start = rs.find_first_not_of(' ');
             size_t is_start = is.find_first_not_of(' ');
@@ -569,8 +571,10 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
         fprintf(fp, "%c", val);
     } else if constexpr (std::is_same_v<T, f2c_complex>) {
         {
-            std::string rs = fortran_list_real<9>((double)val.r);
-            std::string is = fortran_list_real<9>((double)val.i);
+            // Use 17-digit precision when f2c_real is double (--real8 mode)
+            constexpr int cp = (sizeof(f2c_real) == sizeof(double)) ? 17 : 9;
+            std::string rs = fortran_list_real<cp>((double)val.r);
+            std::string is = fortran_list_real<cp>((double)val.i);
             size_t rs_start = rs.find_first_not_of(' ');
             size_t is_start = is.find_first_not_of(' ');
             if (rs_start != std::string::npos) rs = rs.substr(rs_start);

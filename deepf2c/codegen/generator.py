@@ -4905,6 +4905,68 @@ class CppGenerator:
                 self._emit(f'{name}.write_substr({lo}, {hi}, {val_str});')
                 return
 
+        # Array slice assignment: target has range indices like a(1:3) = expr
+        # Generate a loop nest to expand the slice
+        if (isinstance(target, dict) and target.get("__type__") == "ArrayRef"
+                and not target.get("name", "").lower() in getattr(self, "_char_vars", set())):
+            tgt_indices = target.get("indices", [])
+            tgt_ranges = [(i, idx) for i, idx in enumerate(tgt_indices)
+                          if isinstance(idx, list) and len(idx) == 2]
+            if tgt_ranges:
+                tgt_name = target.get("name", "").lower()
+                # Build loop variables: one per range dimension
+                loop_vars = []  # list of (var_name, lo_str, hi_str)
+                for dim_idx, (lo, hi) in tgt_ranges:
+                    var = f"_s{len(loop_vars)}"
+                    lo_str = self._expr_str(lo)
+                    hi_str = self._expr_str(hi)
+                    loop_vars.append((var, lo_str, hi_str))
+
+                # Recursively replace range indices with loop variable identifiers
+                def _replace_ranges(node, lvars):
+                    if not isinstance(node, dict):
+                        return node
+                    node = dict(node)
+                    ntype = node.get("__type__", "")
+                    if ntype == "ArrayRef":
+                        indices = list(node.get("indices", []))
+                        vi = 0
+                        new_indices = []
+                        for idx in indices:
+                            if isinstance(idx, list) and len(idx) >= 2:
+                                if vi < len(lvars):
+                                    new_indices.append({"__type__": "Identifier", "name": lvars[vi][0]})
+                                else:
+                                    new_indices.append(idx[0])  # fallback to lower bound
+                                vi += 1
+                            else:
+                                new_indices.append(idx)
+                        node["indices"] = new_indices
+                    for key, val in list(node.items()):
+                        if isinstance(val, dict):
+                            node[key] = _replace_ranges(val, lvars)
+                        elif isinstance(val, list):
+                            node[key] = [_replace_ranges(v, lvars) if isinstance(v, (dict, list)) else v for v in val]
+                    return node
+
+                # Emit loop nest
+                for var, lo, hi in loop_vars:
+                    self._emit(f"for (f2c_integer {var} = {lo}; {var} <= {hi}; ++{var}) {{")
+                    self.indent_level += 1
+
+                # Emit assignment body with ranges replaced by loop variables
+                new_target = _replace_ranges(target, loop_vars)
+                new_value = _replace_ranges(value, loop_vars)
+                tgt_str = self._expr_str(new_target)
+                val_str = self._expr_str(new_value)
+                self._emit(f"{tgt_str} = {val_str};")
+
+                # Close loops
+                for _ in loop_vars:
+                    self.indent_level -= 1
+                    self._emit("}")
+                return
+
         # Fortran ASSIGN statement: generate runtime label assignment
         # (not integer assignment — ASSIGN sets a separate "label value")
         if stmt.get("is_assign_stmt"):

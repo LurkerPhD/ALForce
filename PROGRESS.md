@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 4 |
+| ❌ convert失败 | 3 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 388 |
+| ✅ 已完成 (PASS) | 389 |
 | **总计** | **654** |
 
 ### ❌ 编译失败
@@ -151,7 +151,7 @@
 [x] parameters_2 (已完成)
 [x] real_array_example (convert失败)
 [x] string_array (convert失败)
-[ ] vector_difference (convert失败)
+[x] vector_difference (convert失败)
 [ ] volatile (convert失败)
 [ ] where_construct (convert失败)
 

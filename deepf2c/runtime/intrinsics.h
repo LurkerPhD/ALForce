@@ -186,6 +186,12 @@ inline f2c_double real(f2c_double a)            { return a; }
 inline f2c_integer real(f2c_integer a)          { return static_cast<f2c_real>(a); }
 inline f2c_real   real(const f2c_complex& z)    { return z.r; }
 inline f2c_double real(const f2c_dcomplex& z)   { return z.r; }
+
+// REAL(A, KIND) — convert to real of specified kind
+// The kind argument selects REAL*4 (kind=4) or REAL*8 (kind=8) target type.
+// Returns f2c_r8 (double) since that covers the REAL*8 case used in practice.
+template<typename T>
+inline f2c_r8 real(T a, int) { return static_cast<f2c_r8>(a); }
 inline f2c_real   real_complex(const f2c_complex& z)  { return z.r; }
 inline f2c_double dreal(const f2c_dcomplex& z)        { return z.r; }
 

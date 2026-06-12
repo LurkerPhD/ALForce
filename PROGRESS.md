@@ -9,18 +9,17 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 98 |
+| ❌ C++编译失败 (build) | 97 |
 | ❌ convert失败 | 41 |
 | ⚠ 输出不一致 (DIFF) | 142 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 315 |
+| ✅ 已完成 (PASS) | 316 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
 
 > C++ 编译失败或有链接错误
 
-[ ] RealFem
 [ ] add_strings
 [ ] adjustr
 [ ] arg_mismatch_extra
@@ -619,6 +618,7 @@
 [x] read_lines
 [x] read_test_2
 [x] real_array_example
+[x] RealFem
 [x] real_array_sum
 [x] recursive_subroutine
 [x] recursive_subroutine_f90

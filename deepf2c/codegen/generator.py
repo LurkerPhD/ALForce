@@ -2827,13 +2827,7 @@ class CppGenerator:
 
         # Collect ASSIGN statement variables (for ASSIGN label tracking)
         assign_vars: set[str] = set()
-        for stmt in body:
-            if isinstance(stmt, dict) and stmt.get("is_assign_stmt"):
-                tgt = stmt.get("target", {})
-                if isinstance(tgt, dict):
-                    tgt_name = tgt.get("name", "").lower()
-                    if tgt_name:
-                        assign_vars.add(tgt_name)
+        self._collect_assign_stmt_vars(body, assign_vars)
 
         if implicit or assign_vars:
             self._emit("// Local variables")
@@ -3762,13 +3756,7 @@ class CppGenerator:
 
         # Collect ASSIGN statement variables
         assign_vars: set[str] = set()
-        for stmt in body:
-            if isinstance(stmt, dict) and stmt.get("is_assign_stmt"):
-                tgt = stmt.get("target", {})
-                if isinstance(tgt, dict):
-                    tgt_name = tgt.get("name", "").lower()
-                    if tgt_name:
-                        assign_vars.add(tgt_name)
+        self._collect_assign_stmt_vars(body, assign_vars)
 
         # Emit implicit variable declarations upfront to avoid C++ "crosses initialization"
         # errors when gotos jump past inline declarations
@@ -4404,13 +4392,7 @@ class CppGenerator:
 
         # Collect ASSIGN statement variables
         assign_vars: set[str] = set()
-        for stmt in main_body:
-            if isinstance(stmt, dict) and stmt.get("is_assign_stmt"):
-                tgt = stmt.get("target", {})
-                if isinstance(tgt, dict):
-                    tgt_name = tgt.get("name", "").lower()
-                    if tgt_name:
-                        assign_vars.add(tgt_name)
+        self._collect_assign_stmt_vars(main_body, assign_vars)
 
         # Emit implicit variable declarations upfront to avoid C++ "crosses initialization"
         # errors when gotos jump past inline declarations
@@ -6261,6 +6243,30 @@ class CppGenerator:
             elif t == "DoLoop":
                 labels.update(self._collect_all_labels(s.get("body", []), include_endif_labels))
         return labels
+
+    def _collect_assign_stmt_vars(self, body: list, assign_vars: set):
+        """Recursively collect ASSIGN statement target variable names from body,
+        scanning into compound statements (IfBlock, DoLoop, SelectCase)."""
+        for stmt in body:
+            if not isinstance(stmt, dict):
+                continue
+            if stmt.get("is_assign_stmt"):
+                tgt = stmt.get("target", {})
+                if isinstance(tgt, dict):
+                    tgt_name = tgt.get("name", "").lower()
+                    if tgt_name:
+                        assign_vars.add(tgt_name)
+            t = stmt.get("__type__", "")
+            if t == "IfBlock":
+                self._collect_assign_stmt_vars(stmt.get("then_body", []), assign_vars)
+                self._collect_assign_stmt_vars(stmt.get("else_body", []), assign_vars)
+                for eif in stmt.get("else_if_blocks", []):
+                    self._collect_assign_stmt_vars(eif.get("then_body", []), assign_vars)
+            elif t == "DoLoop":
+                self._collect_assign_stmt_vars(stmt.get("body", []), assign_vars)
+            elif t == "SelectCase":
+                for case in stmt.get("cases", []):
+                    self._collect_assign_stmt_vars(case.get("body", []), assign_vars)
 
     def _collect_assign_target_labels(self, body: list) -> set:
         """Collect labels that are targets of ASSIGN statements (labels on Continue/statement nodes,

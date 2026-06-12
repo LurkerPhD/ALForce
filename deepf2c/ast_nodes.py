@@ -620,6 +620,7 @@ FORTRAN_INTRINSIC_TO_C = {
     "IEOR":        "f2c::bit_ieor",
     "BTEST":       "f2c::btest",
     "IBCLR":       "f2c::ibclr",
+    "IBSET":       "f2c::ibset",
     "MAXVAL":      "f2c::maxval",
     "DOT_PRODUCT": "f2c::dot_product",
     "MATMUL":      "f2c::matmul",

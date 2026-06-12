@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 60 |
+| ❌ C++编译失败 (build) | 59 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 162 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 280 |
+| ✅ 已完成 (PASS) | 281 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -62,7 +62,7 @@
 [x] hollerith_repeat (C++编译失败)
 [x] huge (C++编译失败)
 [x] ibclr (C++编译失败)
-[ ] ibset (C++编译失败)
+[x] ibset (C++编译失败)
 [ ] integer_character (C++编译失败)
 [ ] interface (C++编译失败)
 [ ] interface_block (C++编译失败)

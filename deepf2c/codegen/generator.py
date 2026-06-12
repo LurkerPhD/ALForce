@@ -1468,6 +1468,17 @@ class CppGenerator:
           - (False, str_expr) if not resolvable (pass through as C++ expression)"""
         if isinstance(bound, int):
             return (True, bound)
+        # Handle Literal dict nodes from parser: {"__type__": "Literal", "value": 3}
+        if isinstance(bound, dict) and bound.get("__type__") == "Literal":
+            val = bound.get("value", 0)
+            if isinstance(val, int):
+                return (True, val)
+            if isinstance(val, str):
+                try:
+                    return (True, int(val))
+                except ValueError:
+                    pass
+            return (False, str(val).lower())
         if isinstance(bound, str):
             s = bound.strip().lower()
             # Try as literal integer string
@@ -2919,6 +2930,11 @@ class CppGenerator:
                     if not vname:
                         continue
                     dims = vi.get("dimension", [])
+                    if not dims:
+                        # Propagate declaration-level dimension to variable
+                        stmt_dims = stmt.get("dimension", [])
+                        if stmt_dims:
+                            dims = stmt_dims
                     if vname not in merged:
                         # For PARAMETER, don't propagate statement-level var_type to variable
                         vi_type = vi.get("var_type") or ""
@@ -4196,8 +4212,8 @@ class CppGenerator:
                 for vi in stmt.get("variables", []):
                     if isinstance(vi, dict):
                         declared.add(vi.get("name", "").lower())
-                # Collect SAVE variable names
-                if stmt.get("var_type") == "SAVE":
+                # Collect SAVE variable names (from standalone SAVE stmt or SAVE attribute)
+                if stmt.get("var_type") == "SAVE" or "SAVE" in [a.upper() for a in stmt.get("attributes", [])]:
                     for vi in stmt.get("variables", []):
                         if isinstance(vi, dict):
                             vn = vi.get("name", "").lower()
@@ -8432,11 +8448,14 @@ class CppGenerator:
                                     dim_strs.append(f"({hi[1]}) - ({lo[1]}) + 1")
                             else:
                                 val = d[0]
+                                # Extract value from Literal dict if needed
+                                if isinstance(val, dict) and val.get("__type__") == "Literal":
+                                    val = val.get("value", 0)
                                 if isinstance(val, int):
                                     dim_strs.append(str(val))
-                                elif val == "*":
+                                elif isinstance(val, str) and val == "*":
                                     dim_strs.append("1")
-                                elif val == ":":
+                                elif isinstance(val, str) and val == ":":
                                     dim_strs.append("1")
                                 else:
                                     # Try to resolve as PARAMETER constant first

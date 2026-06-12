@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 40 |
+| ❌ C++编译失败 (build) | 39 |
 | ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 376 |
+| ✅ 已完成 (PASS) | 377 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -22,7 +22,6 @@
 [x] array_intrinsics
 [x] array_slice
 [x] equivalence_07
-[ ] f90_multi_attribute
 [ ] f90_multi_lines_sub_name
 [ ] f90_struct
 [ ] forall_construct
@@ -502,6 +501,7 @@
 [x] f90_module2
 [x] f90_module3
 [x] f90_module_for_each_entry
+[x] f90_multi_attribute
 [x] f90_multi_attribute2
 [x] f90_multi_line_string
 [x] f90_ne_token

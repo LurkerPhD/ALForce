@@ -1478,6 +1478,8 @@ class FortranParser:
                     captured_attrs.append(attr_upper)
                 elif attr_upper == "TARGET":
                     captured_attrs.append(attr_upper)
+                elif attr_upper == "SAVE":
+                    captured_attrs.append(attr_upper)
                 elif attr_upper in ("INTENT",):
                     captured_attrs.append(attr_upper)
                 # Capture DIMENSION attribute: dimension(d1, d2, ...)

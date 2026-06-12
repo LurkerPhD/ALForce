@@ -37,6 +37,32 @@ def _strip_inline_comment(line: str) -> str:
     return line
 
 
+def _is_inside_string(text: str) -> bool:
+    """Check if text ends inside an open string literal.
+
+    Tracks single-quote and double-quote state. Returns True if the
+    last quote in ``text`` is an opening quote (i.e., the string is
+    still open at the end of the text).
+    """
+    in_string = False
+    sq = ''
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if in_string:
+            if ch == sq:
+                # Check for escaped quote ('')
+                if i + 1 < len(text) and text[i + 1] == sq:
+                    i += 2
+                    continue
+                in_string = False
+        elif ch in "'\"":
+            in_string = True
+            sq = ch
+        i += 1
+    return in_string
+
+
 def _join_fixed_format(lines: list[str]) -> list[str]:
     """Join fixed-format Fortran continuation lines.
 
@@ -51,9 +77,9 @@ def _join_fixed_format(lines: list[str]) -> list[str]:
     - Short lines (len < 7) are padded to at least 7 chars so column
       analysis works uniformly
     - Comment lines (C/c/* in column 1) are skipped — they don't participate
-    - Inline comments (!) are stripped from each line before joining, so
-      code fragments on continuation lines don't get hidden by intervening
-      inline comments from previous lines.
+    - Inline comments (!) are stripped from each logical line after joining,
+      but continuation fragments that join within a string literal are not
+      stripped (to avoid treating ! inside a string as an inline comment).
     """
     PAD = ' ' * 6
     # Step 1: truncate to 72 columns and normalize
@@ -89,9 +115,13 @@ def _join_fixed_format(lines: list[str]) -> list[str]:
 
         cont_char = line[5]
         if cont_char not in (' ', '0', '\t') and result:
-            # Continuation: strip inline comment, append statement area to previous logical line
+            # Continuation: check if previous logical line is inside a string
+            # literal. If so, do NOT strip inline comments from the
+            # continuation fragment — ! is part of the string, not a comment.
+            inside_string = _is_inside_string(result[-1])
             stmt = line[6:] if len(line) > 6 else ''
-            stmt = _strip_inline_comment(stmt)
+            if not inside_string:
+                stmt = _strip_inline_comment(stmt)
             result[-1] = result[-1] + stmt
         else:
             # New logical line: strip inline comment to keep code clean

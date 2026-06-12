@@ -15,7 +15,9 @@ All three must work without recompiling the other side. Key requirements:
 
 Supports F77 fixed-format and F90 free-format. Focus: incremental migration of legacy scientific code.
 
-**Requirements**: Python 3.8+, g++ 8+, gfortran or ifort (2021.4.0), CMake 3.14+. ifort requires Intel oneAPI environment (`/opt/intel/oneapi/setvars.sh`) — the test runner sources it automatically.
+**Reference compiler**: ifort (2021.4.0). Generated C++ output must match ifort Fortran output. gfortran is used as a secondary fallback when ifort cannot compile a test.
+
+**Requirements**: Python 3.8+, g++ 8+, ifort (2021.4.0), CMake 3.14+. ifort requires Intel oneAPI environment (`/opt/intel/oneapi/setvars.sh`) — the test runner sources it automatically.
 
 Design docs live in `docs/spec/`. The overview doc (`docs/spec/01-overview.md`) has the full project goal and scenario description.
 
@@ -110,14 +112,26 @@ Phase numbers are dynamically assigned at runtime based on which phases actually
 645 test `.f`/`.f90` files in `test/`. Build artifacts go to `build_test/`:
 ```
 build_test/
-├── fort_exe/<name>       # Fortran executables
-├── cpp_exe/<name>        # C++ executables
+├── fort_exe/<name>       # Fortran executables (e.g., f2c_add_reals_gfortran)
+├── cpp_exe/<name>        # C++ executables (e.g., f2c_add_reals_cpp)
 ├── gen/<name>/           # Generated .cpp/.h files
 ├── work/<name>/          # Pipeline intermediates (.f2c_work/)
 └── test_run.log          # Full log with [HH:MM:SS] timestamps
 ```
 
 Compiler selection: `--fc gfortran` (default), `--cc g++` (default). Passed as `-DCMAKE_Fortran_COMPILER` / `-DCMAKE_CXX_COMPILER` to CMake.
+
+**Compiler switch auto-clean**: `_do_configure()` detects when `FC_COMPILER` changes in the CMake cache and automatically wipes `build_test/` to avoid stale target-naming conflicts. No manual `--clean` needed when switching between gfortran and ifort.
+
+**CMake compiler flags** (`test/CMakeLists.txt`):
+| Compiler | Flags |
+|----------|-------|
+| gfortran | `-std=legacy -fcray-pointer -fallow-invalid-boz -fdec -finit-character=32 -finit-local-zero` |
+| ifort | `-zero -fpscomp:general -assume:byterecl -w` |
+
+Fortran include paths: both `test/` and `test/include/` are added via `-I` to support `INCLUDE` statements.
+
+**Per-file compiler flags**: Some `.f90` files use fixed-format syntax (e.g., `structure_record.f90` with DEC STRUCTURE). The CMakeLists.txt applies `-ffixed-form` (gfortran) or `-fixed` (ifort) to those files individually via `set_source_files_properties()`.
 
 ### Key Documentation
 
@@ -136,18 +150,27 @@ Design docs live in `docs/spec/`. Recommended reading: `docs/spec/01-overview.md
 ### TDD Workflow
 
 The project is test-driven. The standard iteration cycle:
-1. Run `python3 run.py -j8 --real8 --int8 --clean` to get baseline failures
-2. Pick one failing (non-blacklisted) test case to fix
-3. Modify pipeline/parser/codegen/runtime code to make it PASS
-4. Test with a single case: `python3 run.py <name> --clean` — never run the full suite during development
+1. Pick one non-blacklisted test case to fix
+2. Try ifort first: if `.f`/`.f90` source fails to compile with ifort, try gfortran with `--fc gfortran`. If both fail → mark as SKIP
+3. Modify `deepf2c/runtime` headers or pipeline `.py` scripts to fix the conversion
+4. Test with single case: `python3 run.py <name> --int8 --real8 --clean` — **never run the full suite** during development
 5. After each PASS, add a numbered spec file to `docs/spec/` (e.g., `53-my-fix.md`) documenting the fix
-6. Update `PROGRESS.md`: toggle `[ ]` → `[x]` for the test case, then update the stats table at end of file. **Do not change PROGRESS.md structure.**
-7. After each meaningful fix, commit: `git add -A && git commit -m "..."` with `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>`
+6. Manually update `PROGRESS.md`: toggle `[ ]` → `[x]`, update the stat table at top. **Do not change PROGRESS.md structure.** Do not use `gen_progress.py` for routine updates.
+7. After each meaningful fix, auto commit: `git add -A && git commit -m "..."` with `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com`
+
+### SKIP Criteria
+
+Skip (do not fix) a test when:
+- **Interactive I/O** — The Fortran source reads from stdin (`READ *,`, `READ(5,*)` etc.)
+- **Non-deterministic output** — Time-dependent values (`wall_time`, `date`, `time`), random numbers
+- **Fundamental ABI differences** — e.g., C++ integer max ≠ Fortran integer max
+- **Compiler limitation** — Neither gfortran nor ifort can compile the source
 
 ### Priority Rules
 
 - **I/O test cases come first** — testing relies on stdout comparison, so WRITE/READ/PRINT/FORMAT must be correct before anything else
 - **F77 before F90** — Fix fixed-format syntax issues before free-format/modern features
+- **Focus on `deepf2c/runtime/` and `deepf2c/steps/`** — keep generated C++ lean; complex logic goes into runtime helper classes
 
 ### Blacklist System
 
@@ -158,18 +181,18 @@ The project is test-driven. The standard iteration cycle:
 - **`build`** — C++ compilation failure (compiler-independent)
 - **`diff`** — Output mismatch (compiler-independent, e.g., read-from-stdin tests)
 
-The test runner selects the compiler-specific blacklist automatically based on `--fc` (e.g., `--fc ifort` uses the `ifort` key). Only non-blacklisted tests are in scope for development. **Do not modify `run_blacklist.json`** — it is managed manually by the project owner.
+The test runner selects the compiler-specific blacklist automatically based on `--fc` (e.g., `--fc ifort` uses the `ifort` key). Only non-blacklisted tests are in scope for development. **Never modify `run_blacklist.json`** — this file is exclusively managed by the project owner. Do not add, remove, or reorder entries.
 
 ### Status Tracking
 
-`PROGRESS.md` is a flat checklist with 645 test items grouped by status:
-- `❌ C++编译失败 (build)` — C++ compilation failures (111 items)
-- `❌ convert失败` — Pipeline conversion failures (45 items)
-- `⚠ 输出不一致 (DIFF)` — Output mismatches (164 items)
-- `⊘ 黑名单 (blacklist)` — gfortran/convert/diff blacklisted (98 items)
-- `✅ 已完成 (PASS)` — Passing tests (227 items)
+`PROGRESS.md` is a flat checklist grouped by status:
+- `❌ C++编译失败 (build)` — C++ compilation failures
+- `❌ convert失败` — Pipeline conversion failures
+- `⚠ 输出不一致 (DIFF)` — Output mismatches
+- `⊘ 黑名单 (blacklist)` — compiler/convert/diff blacklisted
+- `✅ 已完成 (PASS)` — Passing tests
 
-Only update PROGRESS.md checkboxes and the stats table at end of file. Never change the file structure.
+Manually update PROGRESS.md checkboxes and the stats table after each PASS. Never change the file structure. Do not use `gen_progress.py` for routine updates — only for bulk regeneration after major batch runs.
 
 ### Generated C++ Style
 
@@ -205,14 +228,14 @@ All Fortran types map to `f2c_*` typedefs in `runtime/common.h` (e.g., `f2c_inte
 - **Pipeline steps**: `step<N>_<name>.py` following the 7-step order
 - **AST nodes**: `CamelCase` class names, `NodeType` enum values in `UPPER_SNAKE_CASE`
 - **Runtime headers**: `lowercase_with_underscores.h` in `deepf2c/runtime/`
-- **CMake targets**: `f2c_<test_name>_{fortran,cpp}`
+- **CMake targets**: `f2c_<test_name>_${FC_COMPILER}` for Fortran (e.g., `f2c_add_reals_gfortran`), `f2c_<test_name>_cpp` for C++
 - **Generated C++ functions**: match Fortran names (lowercase with `_` suffix for gfortran)
 
 ### Output Comparison
 
 Phase 5 does character-by-character comparison of stdout (`rstrip()` on each line). In `diff` mode, C++ stdout is compared against the saved Fortran `.txt` file. Differences reported as **DIFF** (not FAIL). Fortran `D` exponent notation is normalized to `E` for numerical equality.
 
-Fortran output is cached in `test/{FC}_{name}.txt` by `--run fort`. The `diff` mode reads this cached file and only rebuilds Fortran if the `.txt` is missing. This allows sharing output baselines across environments via git.
+Fortran output is cached in `test/{name}_{FC}.txt` by `--run fort` (e.g., `test/add_reals_gfortran.txt`, `test/add_reals_ifort.txt`). The `diff` mode reads this cached file and only rebuilds Fortran if the `.txt` is missing. `--compare-mode live` forces Fortran rebuild. This allows sharing output baselines across environments via git.
 
 ### Copilot Task Runner (Meta-Tooling)
 
@@ -224,3 +247,22 @@ Fortran output is cached in `test/{FC}_{name}.txt` by `--run fort`. The `diff` m
 - **Column-major indexing**: `F2C_IDX2(i, j, d1) = ((j)-1)*(d1) + ((i)-1)` for Fortran memory layout
 - **Format detection**: `pipeline_utils.py` defines `FREE_FORMAT_EXTENSIONS` — files with `.f90`/`.f95`/`.f03`/`.f08` (or uppercase) use free-format rules; all others use fixed-format
 - **Fortran extensions**: `pipeline_utils.py` defines `FORTRAN_EXTENSIONS` covering `.f`, `.for`, `.f77`, `.f90`, `.f95`, `.f03`, `.f08`, `.ftn` plus uppercase variants
+
+## Compiler-Specific Notes
+
+### ifort (Intel Fortran 2021.4.0)
+
+ifort is installed via `intel-oneapi-compiler-fortran-2021.4.0` at `/opt/intel/oneapi/compiler/2021.4.0/linux/bin/intel64/ifort`. The test runner automatically sources `/opt/intel/oneapi/setvars.sh` when `--fc ifort` is used, setting up `LD_LIBRARY_PATH` and other required environment variables for both configure and build steps.
+
+**Key ifort differences**:
+- **RECL units**: ifort uses 4-byte words for unformatted RECL; gfortran uses bytes. The `--fc` flag is passed through the pipeline to the code generator (`CppGenerator.fortran_compiler`). When `fortran_compiler != "gfortran"`, the code generator emits `.recl((recl_int) * 4)` instead of `.recl(recl_int)`.
+- **Function name suffix**: gfortran appends `_` to external function names; ifort does not. The `--fc` flag determines `name_suffix` in codegen: `"_"` for gfortran, `""` for ifort.
+- **Intrinsics**: Some gfortran extensions (`wall_time`, `date`, `time`) are not available in ifort. Tests using these are blacklisted for ifort.
+- **PAUSE statement**: ifort's `PAUSE` blocks waiting for stdin input even when stdin is `/dev/null`; gfortran's `PAUSE` continues on EOF.
+
+**ifort-specific blacklist**: `run_blacklist.json` has separate `"ifort"` and `"gfortran"` keys. The test runner selects the correct list based on `fc_short`. Tests that fail on both compilers are listed under both keys.
+
+**Source test files**:
+- Keep output strings ASCII-only (Chinese characters cause ifort compilation errors)
+- F90 module generic interfaces: use distinguishable types (e.g., `complex(kind=8)` instead of `double precision` when `-r8` makes them identical)
+- DEC STRUCTURE/RECORD: need `-fixed` for `.f90` files using fixed-format syntax

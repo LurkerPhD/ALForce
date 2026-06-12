@@ -1,4 +1,3 @@
                     0
  T
- stderr  
                     0

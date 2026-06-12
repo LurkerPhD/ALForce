@@ -1,11 +1,10 @@
 该项目是一个未完工的Fortran转cpp代码的py脚本，开发主体为deepf2c下的runtime和py脚本。
-1. 目标：通过修改deepf2c的runtime和py脚本，将指定的.f案例转为cpp，并且编译出的fortran版本和cpp版本的输出一致。
-2. 先尝试gfortran是否能成功编译，如果不能，尝试修改编译参数，因为有些案例是只能在ifort下编译成功的。如果不能解决fortran版本不能编译的问题，则跳过，并标记为SKIP
-3. 如果fortran代码有需要交互的，比如从屏幕read，则跳过这个案例，标记为SKIP
-4. 如果有语言最底层差异的，比如cpp的整型最大值和gfortran的整形最大值是否一致，无法在runtime层面和py脚本层面解决，标记为SKIP，跳过
-4. 不允许在cpp版本中生成过多辅助代码，如果需要辅助代码，将其封装成辅助类放入runtime，使得cpp代码和原fortran代码尽量保持一致
+1. 目标：通过修改deepf2c的runtime和py脚本，将指定的.f案例转为cpp，并且编译出的ifort版本和cpp版本的输出一致。
+2. 如果ifort代码有需要交互的，比如从屏幕read，则跳过这个案例，标记为SKIP
+3. 如果有语言最底层差异的，比如cpp的整型最大值和ifort的整形最大值是否一致，无法在runtime层面和py脚本层面解决，标记为SKIP，跳过
+4. 不允许在cpp版本中生成过多辅助代码，如果需要辅助代码，将其封装成辅助类放入runtime，使得cpp代码和原ifort代码尽量保持一致
 5. python3 run.py --int8 --real8 --clean $TARGET 是测试脚本，但不允许直接使用它来做全量测试，只允许指定单个或若干个算例进行子集测试，每次都要使用--clean来删除上次的运行结果
 6. 每个算例PASS之后才处理下一个，修改涉及多深都没关系
-7. 每新增一个PASS，将功能更新到 docs/spec；将进度更新到 PROGRESS.md 对应案例的checkbox中，更新案例后的说明，重新放置在合适的位置，并在整个文档的开头更新统计表格，统计当前PASS和各类失败的数量。不允许改变 PROGRESS.md 的结构
+7. 每新增一个PASS，将功能更新到 docs/spec；将进度更新到 PROGRESS.md 对应案例的checkbox中，更新案例后的说明，重新放置在合适的位置，并在整个文档的开头更新统计表格，统计当前PASS和各类失败的数量。不允许使用gen_progress.py，也不允许改变 PROGRESS.md 的结构
 8. 每次完整的功能更新后，自动做一次git提交，自动写合适的 commit message
 9. 不允许改 run_blacklist.json 这个由我手动控制

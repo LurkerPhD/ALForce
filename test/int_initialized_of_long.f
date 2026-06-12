@@ -6,7 +6,7 @@
         inquire(unit=ifunit,opened=oplog,name=thename,number=num_used)
         print *, ifunit
         print *, oplog
-        print *, thename
+        ! print *, thename
         print *, num_used
 
       end program tmp

@@ -801,8 +801,8 @@ def main():
     p.add_argument("--real8", action="store_true",
                    help="REAL is 8 bytes (-fdefault-real-8)")
 
-    p.add_argument("--fc", "--fortran-compiler", dest="fc", default="gfortran",
-                   help="Fortran compiler path/name (default: gfortran)")
+    p.add_argument("--fc", "--fortran-compiler", dest="fc", default="ifort",
+                   help="Fortran compiler path/name (default: ifort)")
     p.add_argument("--cc", "--cpp-compiler", dest="cc", default="g++",
                    help="C++ compiler path/name (default: g++)")
     p.add_argument("--run", choices=["fort", "f2c", "cpp", "diff"], default="diff",

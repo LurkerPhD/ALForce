@@ -171,6 +171,17 @@ inline f2c_dcomplex operator-(f2c_dcomplex a, int s) { return {a.r - static_cast
 inline f2c_dcomplex operator*(f2c_dcomplex a, int s) { return {a.r * static_cast<f2c_double>(s), a.i * static_cast<f2c_double>(s)}; }
 inline f2c_dcomplex operator/(f2c_dcomplex a, int s) { return {a.r / static_cast<f2c_double>(s), a.i / static_cast<f2c_double>(s)}; }
 
+#ifdef F2C_REAL_IS_DOUBLE
+// f2c_dcomplex with C++ double — resolves ambiguity when f2c_double is long double
+inline f2c_dcomplex operator+(f2c_dcomplex a, double s) { return {a.r + s, a.i}; }
+inline f2c_dcomplex operator-(f2c_dcomplex a, double s) { return {a.r - s, a.i}; }
+inline f2c_dcomplex operator*(f2c_dcomplex a, double s) { return {a.r * s, a.i * s}; }
+inline f2c_dcomplex operator/(f2c_dcomplex a, double s) { return {a.r / s, a.i / s}; }
+inline f2c_dcomplex operator+(double s, f2c_dcomplex a) { return {s + a.r, a.i}; }
+inline f2c_dcomplex operator-(double s, f2c_dcomplex a) { return {s - a.r, -a.i}; }
+inline f2c_dcomplex operator*(double s, f2c_dcomplex a) { return {s * a.r, s * a.i}; }
+#endif
+
 // ── Intrinsic function wrappers ──
 
 // ── PRESENT intrinsic (optional argument check) ──

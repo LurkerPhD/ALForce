@@ -175,6 +175,7 @@ inline f2c_dcomplex dconjg(const f2c_dcomplex& z) { return {z.r, -z.i}; }
 // ── AIMAG — imaginary part ─────────────────────────────────────
 
 inline f2c_real   aimag(const f2c_complex& z)  { return z.i; }
+inline f2c_double aimag(const f2c_dcomplex& z) { return z.i; }
 inline f2c_double dimag(const f2c_dcomplex& z) { return z.i; }
 
 // ── REAL — extract real part (generic, for complex→real) ──────

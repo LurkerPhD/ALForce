@@ -806,6 +806,16 @@ struct write_builder {
                     }
                 }
             }
+            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_complex>) {
+                write_one_fmt(val.r);
+                write_one_fmt(val.i);
+                return;
+            }
+            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_dcomplex>) {
+                write_one_fmt(val.r);
+                write_one_fmt(val.i);
+                return;
+            }
             else if constexpr (std::is_same_v<std::decay_t<T>, f2c_real>)
                 fprintf(fp, fmt_spec.c_str(), (double)val);
             else if constexpr (std::is_same_v<std::decay_t<T>, f2c_double>)
@@ -854,6 +864,16 @@ struct write_builder {
                 } else {
                     fprintf(fp, specs[0].c_str(), val);
                 }
+            }
+            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_complex>) {
+                write_one_fmt(val.r);
+                write_one_fmt(val.i);
+                return;
+            }
+            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_dcomplex>) {
+                write_one_fmt(val.r);
+                write_one_fmt(val.i);
+                return;
             }
             else if constexpr (std::is_same_v<std::decay_t<T>, f2c_real>)
                 fprintf(fp, specs[0].c_str(), (double)val);

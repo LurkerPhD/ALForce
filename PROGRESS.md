@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 25 |
+| ❌ C++编译失败 (build) | 24 |
 | ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 391 |
+| ✅ 已完成 (PASS) | 392 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -23,7 +23,6 @@
 [x] array_slice
 [x] equivalence_07
 [x] long_lines
-[ ] mismatch_args
 [ ] module_access
 [ ] namelist_f90
 [ ] overload
@@ -573,6 +572,7 @@
 [x] matmul
 [x] matmul_complex
 [x] matmul_real
+[x] mismatch_args
 [x] max0
 [x] max_op
 [x] maxval

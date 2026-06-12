@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 10 |
+| ❌ C++编译失败 (build) | 9 |
 | ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 406 |
+| ✅ 已完成 (PASS) | 407 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -26,7 +26,6 @@
 [x] module_access
 [x] pure_function
 [x] slice_open_range
-[ ] stream_io
 [ ] subroutine_6
 [ ] transfer1
 [ ] transfer2
@@ -649,6 +648,7 @@
 [x] stop_integer
 [x] stop_string
 [x] str_addends_begin
+[x] stream_io
 [x] string_array
 [x] string_common_dims
 [x] string_spanning_continuation_lines

@@ -4424,10 +4424,18 @@ class CppGenerator:
                 lit_val = self._expr_str(a)
                 self._tmp_counter += 1
                 tmp_name = f"_f2c_arg_{self._tmp_counter}"
-                if lit_type == "INTEGER":
+                if a_idx in char_star_param_indices and lit_type != "CHARACTER":
+                    # Non-character literal passed to CHARACTER*(*) param
+                    # Create a null-like empty string view: nullptr + 0 length
+                    pre_lines.append(f"void* {tmp_name} = nullptr;")
+                    hidden_len_args.append("0")
+                    arg_strs.append(f"{tmp_name}")
+                elif lit_type == "INTEGER":
                     pre_lines.append(f"f2c_integer {tmp_name} = {lit_val};")
+                    arg_strs.append(f"&{tmp_name}")
                 elif lit_type in ("REAL", "DOUBLE"):
                     pre_lines.append(f"f2c_real {tmp_name} = {lit_val};")
+                    arg_strs.append(f"&{tmp_name}")
                 elif lit_type == "CHARACTER":
                     raw = str(a.get("value", ""))
                     str_len = len(raw) - 2 if raw.startswith("'") else len(raw)
@@ -4435,9 +4443,10 @@ class CppGenerator:
                     pre_lines.append(f"f2c::fstring<{str_len}> {tmp_name} = {lit_val};")
                     if a_idx in char_star_param_indices:
                         hidden_len_args.append(str(str_len))
+                    arg_strs.append(f"&{tmp_name}")
                 else:
                     pre_lines.append(f"f2c_integer {tmp_name} = {lit_val};")
-                arg_strs.append(f"&{tmp_name}")
+                    arg_strs.append(f"&{tmp_name}")
             else:
                 # Complex expression or literal: create temp var and pass address
                 expr_str = self._expr_str(a)

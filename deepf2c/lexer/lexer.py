@@ -447,6 +447,10 @@ class FortranLexer:
                     self.tokens.append(Token(TokenKind.OPERATOR, ">=", line, col, self.source_file))
                     i += 2
                     continue
+                if c == "=" and i + 1 < len(text) and text[i + 1] == "=":  # ==
+                    self.tokens.append(Token(TokenKind.OPERATOR, "==", line, col, self.source_file))
+                    i += 2
+                    continue
                 self.tokens.append(Token(TokenKind.OPERATOR, c, line, col, self.source_file))
                 i += 1
                 continue

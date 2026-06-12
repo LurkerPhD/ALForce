@@ -4147,25 +4147,32 @@ class CppGenerator:
                         is_allocatable_var = True
                         break
             if dims and not is_allocatable_var:
-                # Compute total element count
-                total = 1
+                # Compute total element count as string expression (handles symbolic dims)
                 flats = "[0]"
+                total_parts = []
                 for d in dims:
                     if isinstance(d, list) and len(d) > 0:
                         if len(d) >= 2 and d[1] != ":" and d[1] is not None:
                             sz = int(d[1]) - int(d[0]) + 1
+                            total_parts.append(str(sz))
                         elif d[0] == ":":
-                            sz = 1  # placeholder for deferred-shape
+                            total_parts.append("1")  # placeholder for deferred-shape
                         else:
-                            sz = int(d[0]) if isinstance(d[0], (int, str)) and str(d[0]).lstrip('-').isdigit() else 1
-                        total *= sz
+                            val = d[0]
+                            if isinstance(val, int):
+                                total_parts.append(str(val))
+                            elif isinstance(val, str) and str(val).lstrip('-').isdigit():
+                                total_parts.append(str(int(val)))
+                            else:
+                                total_parts.append(str(val).lower())
+                total_expr = " * ".join(total_parts) if total_parts else "1"
                 # Check if value is also an array variable → array copy
                 val_name = value.get("name", "") if isinstance(value, dict) else ""
                 val_dims = self._get_var_dim(val_name.lower()) if val_name else []
                 if val_dims:
                     # Array-to-array copy: target = source
                     val_flats = "[0]"
-                    self._emit(f"std::copy(&{val_str}{val_flats}, &{val_str}{val_flats} + {total}, &{tgt_str}{flats});")
+                    self._emit(f"std::copy(&{val_str}{val_flats}, &{val_str}{val_flats} + {total_expr}, &{tgt_str}{flats});")
                 elif val_str:
                     # Check if the value expression involves array identifiers
                     # Only trigger arr1d wrapper for BinaryOp (array arithmetic),

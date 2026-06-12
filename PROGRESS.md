@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 44 |
+| ❌ convert失败 | 43 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 346 |
+| ✅ 已完成 (PASS) | 347 |
 | **总计** | **652** |
 
 ### ❌ 编译失败
@@ -119,7 +119,6 @@
 
 > Fortran→C++转换失败
 
-[ ] automatic_array (convert失败)
 [ ] call_fortran_or_para (convert失败)
 [ ] ccos (convert失败)
 [ ] clog (convert失败)
@@ -468,6 +467,7 @@
 [x] array_declaration_3
 [x] array_in_abs
 [x] assign_to_array_elements
+[x] automatic_array (已完成)
 [x] atand
 [x] backspace
 [x] btest

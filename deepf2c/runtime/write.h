@@ -993,7 +993,7 @@ struct write_builder {
         } else if (fmt) {
             ido.for_each([this](const T& val) { write_one_fmt(val); });
         } else {
-            ido.for_each([this](const T& val) { write_default_fp(fp, val); });
+            ido.for_each([this](const T& val) { this->write_one_default(val); });
             prev_char = false;
             first = false;
         }
@@ -1015,7 +1015,7 @@ struct write_builder {
         } else {
             // List-directed
             ido.for_each([this](const auto& val) {
-                write_default_fp(fp, val);
+                this->write_one_default(val);
             });
             prev_char = false;
             first = false;

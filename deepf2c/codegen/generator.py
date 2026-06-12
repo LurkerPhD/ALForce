@@ -1505,7 +1505,7 @@ class CppGenerator:
                         for vi in stmt.get("variables", []):
                             if isinstance(vi, dict) and vi.get("name", "").lower() == pname:
                                 cl = vi.get("char_len", 0) or length
-                                if cl <= 0:
+                                if cl < 0:
                                     star_set = self._char_star_params.setdefault(uname, set())
                                     star_set.add(p_idx)
             p_idx += 1
@@ -3025,6 +3025,9 @@ class CppGenerator:
                 is_optional = p.get("is_optional", False)
                 is_array_param = (pname_low in param_dims or
                     (pname_low in param_array_usage and not is_char)) and not is_char
+                # Character arrays with explicit dimensions are still arrays
+                if not is_array_param and is_char and pname_low in param_dims:
+                    is_array_param = True
                 if is_char and cl <= 0:
                     _len_param = f"_f2c_len_{pname}"
                     hidden_len_params.append(f"f2c_integer {_len_param}")
@@ -3506,6 +3509,9 @@ class CppGenerator:
                     # Check if this parameter is a non-CHARACTER array
                     is_array_param = (pname_low in param_dims or 
                         (pname_low in param_array_usage and not is_char)) and not is_char
+                    # Character arrays with explicit dimensions are still arrays
+                    if not is_array_param and is_char and pname_low in param_dims:
+                        is_array_param = True
                     if is_char and cl <= 0:
                         _len_param = f"_f2c_len_{pname}"
                         hidden_len_params.append(f"f2c_integer {_len_param}")

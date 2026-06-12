@@ -247,6 +247,14 @@ class CppGenerator:
             if m:
                 return m.group(1)
             return "f2c_integer"  # fallback
+        # Handle CHARACTER*N (e.g., CHARACTER*4 → f2c::fstring<4>)
+        if fort_type.upper().startswith("CHARACTER"):
+            import re
+            m = re.match(r'CHARACTER\*(\d+)', fort_type.upper())
+            if m:
+                return f"f2c::fstring<{m.group(1)}>"
+            # CHARACTER*(*) or bare CHARACTER (no length spec)
+            return FORTRAN_TO_C_TYPE.get("CHARACTER", "char")
         # With --real8, bare COMPLEX (no kind) is promoted to COMPLEX*16 by gfortran
         if self.real_width == 8 and fort_type == "COMPLEX":
             return FORTRAN_TO_C_TYPE.get("COMPLEX*16", "f2c_dcomplex")
@@ -3750,7 +3758,7 @@ class CppGenerator:
                     c_ret = f"f2c::fstring<{m.group(1)}>"
                 else:
                     c_ret = "char"
-            self._emit(f"{c_ret} _result_val = {{0}};")
+            self._emit(f"{c_ret} _result_val = {{}};")
 
         # Local variable declarations
         self._emit("// Local variables")
@@ -5045,7 +5053,7 @@ class CppGenerator:
             # CHARACTER*(*) result: use _ret (char* buffer) directly, no _result_val
             pass
         else:
-            result_decl = f"    {c_ret} _result_val = {{0}};"
+            result_decl = f"    {c_ret} _result_val = {{}};"
             self._emit(result_decl)
 
         body = func.get("body", [])
@@ -5354,7 +5362,7 @@ class CppGenerator:
                 self._local_var_types[pname] = ptype
 
             # Declare _result_val
-            self._emit(f"{_entry_c_ret} _result_val = {{0}};")
+            self._emit(f"{_entry_c_ret} _result_val = {{}};")
 
             # Add reference aliases for shared SAVE'd variables
             for vn in sorted(entry_save_names):
@@ -7884,18 +7892,14 @@ class CppGenerator:
                 fmt_expr = stmt.get("fmt_expr")
                 # Check if fmt is a function call expression (from fmt_expr)
                 if fmt_expr and isinstance(fmt_expr, dict) and fmt_expr.get("__type__") == "FunctionCall":
-                    # Call C++ wrapper directly (returns value)
-                    fn = fmt_expr.get("name", fmt_var)
-                    fn_args = fmt_expr.get("args", [])
-                    arg_strs = [self._expr_str(a) for a in fn_args]
-                    self._tmp_counter += 1
-                    tmp = f"_f2c_fmt_{self._tmp_counter}"
-                    self._emit(f"auto {tmp} = {fn.upper()}({', '.join(arg_strs)});")
+                    # Use _expr_str which properly handles ABI calling conventions,
+                    # especially for CHARACTER-returning functions (hidden result buffer).
+                    fn_result = self._expr_str(fmt_expr)
                     items_str = _print_items_str(items)
                     if items_str:
-                        self._emit(f'f2c::write(6, {tmp}.data()), {items_str};')
+                        self._emit(f'f2c::write(6, {fn_result}.data()), {items_str};')
                     else:
-                        self._emit(f'f2c::write(6, {tmp}.data());')
+                        self._emit(f'f2c::write(6, {fn_result}.data());')
                 elif fmt.upper() in self._known_subroutines:
                     # Known function name but no expression — emit as comment
                     self._emit(f"// PRINT format is function {fmt_var}, args not available")
@@ -9649,7 +9653,7 @@ class CppGenerator:
                     self._tmp_counter += 1
                     _ti = self._tmp_counter
                     _char_tmp = f"_f2c_ret_{_ti}"
-                    self._emit(f"{_ret_c_type} {_char_tmp} = {{0}};")
+                    self._emit(f"{_ret_c_type} {_char_tmp} = {{}};")
                     _full_args = [f"&{_char_tmp}", f"sizeof({_char_tmp})"] + all_call_args
                     self._emit(f"{c_func}({', '.join(_full_args)});")
                     return _char_tmp

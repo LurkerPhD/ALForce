@@ -2209,15 +2209,45 @@ class CppGenerator:
         buf_group_vars = set()
         if buf_info:
             for buf_id, group_vars in buf_info.items():
-                # group_vars entries are (name, char_len, offset)
-                buf_size = max(offset + cl for _, cl, offset in group_vars)
+                # group_vars entries are (name, char_len, offset, array_dims_or_None)
+                buf_size = max(offset + cl for _, cl, offset, _ in group_vars)
                 self._emit(f"char {buf_id}[{buf_size}] = {{}};")
-                for vn, cl, offset in group_vars:
+                for vn, cl, offset, arr_dims in group_vars:
                     safe_vn = _safe_ident(vn)
-                    if offset > 0:
-                        self._emit(f"f2c::fstring<{cl}>& {safe_vn} = *reinterpret_cast<f2c::fstring<{cl}>*>({buf_id} + {offset});")
+                    if arr_dims:
+                        # Array base: emit as reference to array so that array
+                        # element access (e.g., c(1) -> c[0]) works correctly.
+                        total_elems = 1
+                        for d in arr_dims:
+                            if isinstance(d, list) and len(d) >= 2:
+                                try:
+                                    total_elems *= (int(d[1]) - int(d[0]) + 1)
+                                except (ValueError, TypeError):
+                                    pass
+                            elif isinstance(d, list) and len(d) >= 1:
+                                try:
+                                    total_elems *= int(d[0])
+                                except (ValueError, TypeError):
+                                    pass
+                            else:
+                                try:
+                                    total_elems *= int(d)
+                                except (ValueError, TypeError):
+                                    pass
+                        if total_elems < 1:
+                            total_elems = 1
+                        if offset > 0:
+                            self._emit(f"f2c::fstring<{cl}> (&{safe_vn})[{total_elems}] = *reinterpret_cast<f2c::fstring<{cl}>(*)[{total_elems}]>({buf_id} + {offset});")
+                        else:
+                            self._emit(f"f2c::fstring<{cl}> (&{safe_vn})[{total_elems}] = *reinterpret_cast<f2c::fstring<{cl}>(*)[{total_elems}]>({buf_id});")
+                        # Save dimensions so _expr_str treats c(1) as array access, not function call
+                        if vn not in self._declared_dims:
+                            self._declared_dims[vn] = arr_dims
                     else:
-                        self._emit(f"f2c::fstring<{cl}>& {safe_vn} = *reinterpret_cast<f2c::fstring<{cl}>*>({buf_id});")
+                        if offset > 0:
+                            self._emit(f"f2c::fstring<{cl}>& {safe_vn} = *reinterpret_cast<f2c::fstring<{cl}>*>({buf_id} + {offset});")
+                        else:
+                            self._emit(f"f2c::fstring<{cl}>& {safe_vn} = *reinterpret_cast<f2c::fstring<{cl}>*>({buf_id});")
                     self._local_var_types[vn] = f"f2c::fstring<{cl}>"
                     buf_group_vars.add(vn)
         self._emit("// EQUIVALENCE aliases")
@@ -3100,47 +3130,7 @@ class CppGenerator:
                         v_char_len = vi.get("char_len", 0) or decl_char_len
                         if vt == "CHARACTER" and v_char_len > 0:
                             char_lens[vn] = v_char_len
-        handled_grps = set()
-        buf_counter = 0
-        for aname, (bname, alias_indices, base_indices) in list(equiv_map.items()):
-            if bname in common_names:
-                continue
-            a_cl = char_lens.get(aname, 0)
-            b_cl = char_lens.get(bname, 0)
-            if a_cl > 0 and b_cl > 0 and a_cl != b_cl:
-                grp_key = tuple(sorted([aname, bname]))
-                if grp_key not in handled_grps:
-                    handled_grps.add(grp_key)
-                    buf_id = f"f2c_equiv_buf_{buf_counter}"
-                    buf_counter += 1
-                    # Compute offset from substring bounds for CHARACTER EQUIVALENCE
-                    # Parse substring start positions (e.g. "2:2" -> start=2)
-                    def _substr_start(idx, default=1):
-                        s = str(idx) if not isinstance(idx, int) else str(idx)
-                        if ':' in s:
-                            try:
-                                return int(s.split(':')[0])
-                            except ValueError:
-                                return default
-                        return default
-                    base_start = _substr_start(base_indices[0]) if base_indices else 1
-                    alias_start = _substr_start(alias_indices[0]) if alias_indices else 1
-                    # Constraint: base_offset + (base_start - 1) = alias_offset + (alias_start - 1)
-                    # Minimise buffer size by anchoring the variable with the larger substr_start at 0.
-                    if alias_start >= base_start:
-                        alias_offset = 0
-                        base_offset = alias_start - base_start
-                    else:
-                        base_offset = 0
-                        alias_offset = base_start - alias_start
-                    self._equiv_char_buffers[buf_id] = [
-                        (aname, a_cl, alias_offset),
-                        (bname, b_cl, base_offset)
-                    ]
-                    equiv_skip_base.add(bname)
-
-        # Ensure base variables in equivalence groups have enough storage
-        # for their aliases by directly modifying the body declaration AST.
+        # Build dimension info for EQUIVALENCE base variables
         body_dims: dict[str, list] = {}
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration" and stmt.get("var_type") not in ("COMMON", "PARAMETER"):
@@ -3150,6 +3140,101 @@ class CppGenerator:
                         dd = vi.get("dimension", [])
                         if vn and dd:
                             body_dims[vn] = dd
+
+        # Group character EQUIVALENCE pairs by base variable name.
+        # When multiple aliases share the same base array (e.g., C(1) and C(2)),
+        # they must share a single merged buffer to correctly model memory overlap.
+        char_equiv_groups = {}
+        for aname, (bname, alias_indices, base_indices) in list(equiv_map.items()):
+            if bname in common_names:
+                continue
+            a_cl = char_lens.get(aname, 0)
+            b_cl = char_lens.get(bname, 0)
+            if a_cl > 0 and b_cl > 0 and a_cl != b_cl:
+                if bname not in char_equiv_groups:
+                    char_equiv_groups[bname] = []
+                char_equiv_groups[bname].append({
+                    'aname': aname, 'a_cl': a_cl,
+                    'alias_indices': alias_indices,
+                    'base_indices': base_indices
+                })
+
+        buf_counter = 0
+        for bname, members in char_equiv_groups.items():
+            b_cl = char_lens.get(bname, 0)
+            base_dims = body_dims.get(bname, [])
+            buf_entries = []
+            max_end = 0
+            seen_aliases = set()
+
+            for m in members:
+                aname = m['aname']
+                a_cl = m['a_cl']
+                if aname in seen_aliases:
+                    continue
+                seen_aliases.add(aname)
+                base_indices = m['base_indices']
+
+                if base_dims:
+                    # Array base: compute offset from array index.
+                    # e.g., C(2)*3 with C(1) -> offset = (1-1)*3 = 0
+                    #               with C(2) -> offset = (2-1)*3 = 3
+                    try:
+                        arr_idx = int(base_indices[0]) if base_indices else 1
+                    except (ValueError, TypeError):
+                        arr_idx = 1
+                    base_offset = (arr_idx - 1) * b_cl
+                else:
+                    # Non-array base: use substring-based offset
+                    def _substr_start(idx, default=1):
+                        s = str(idx) if not isinstance(idx, int) else str(idx)
+                        if ':' in s:
+                            try:
+                                return int(s.split(':')[0])
+                            except ValueError:
+                                return default
+                        return default
+                    base_start = _substr_start(base_indices[0]) if base_indices else 1
+                    alias_start = _substr_start(m['alias_indices'][0]) if m['alias_indices'] else 1
+                    if alias_start >= base_start:
+                        base_offset = alias_start - base_start
+                    else:
+                        base_offset = 0
+
+                alias_offset = base_offset
+                buf_entries.append((aname, a_cl, alias_offset, None))
+                max_end = max(max_end, alias_offset + a_cl)
+
+            # Include the base array itself if it has dimensions
+            if base_dims:
+                total_elems = 1
+                for d in base_dims:
+                    if isinstance(d, list) and len(d) >= 2:
+                        try:
+                            total_elems *= (int(d[1]) - int(d[0]) + 1)
+                        except (ValueError, TypeError):
+                            pass
+                    elif isinstance(d, list) and len(d) >= 1:
+                        try:
+                            total_elems *= int(d[0])
+                        except (ValueError, TypeError):
+                            pass
+                    else:
+                        try:
+                            total_elems *= int(d)
+                        except (ValueError, TypeError):
+                            pass
+                total_base_size = total_elems * b_cl
+                max_end = max(max_end, total_base_size)
+                buf_entries.append((bname, b_cl, 0, base_dims))
+
+            if not buf_entries:
+                continue
+
+            buf_id = f"f2c_equiv_buf_{buf_counter}"
+            buf_counter += 1
+            self._equiv_char_buffers[buf_id] = buf_entries
+            equiv_skip_base.add(bname)
         for aname, (bname, bindices, _) in list(equiv_map.items()):
             if bname in common_names:
                 # COMMON-based: extend the COMMON block if alias extends storage

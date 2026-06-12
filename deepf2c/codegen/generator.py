@@ -2261,11 +2261,19 @@ class CppGenerator:
                     # Full-array alias of a COMMON array
                     elem_count = self._compute_total_size(alias_dims)
                     base_elem_count = self._compute_total_size(base_dims) if base_dims else 0
-                    if elem_count == base_elem_count:
-                        # Same size: reference the same common_arr type
+                    # Check type compatibility: if alias type differs from COMMON
+                    # base type, use reinterpret_cast even when element counts match.
+                    base_fort_type = (self._common_var_types_info.get(base_name, (None, 0, 0))[0]
+                                      if hasattr(self, '_common_var_types_info') else None)
+                    types_match = True
+                    if base_fort_type is not None:
+                        base_c_type = self._c_type(base_fort_type)
+                        types_match = (base_c_type == c_type)
+                    if elem_count == base_elem_count and types_match:
+                        # Same size and same type: reference the same common_arr
                         self._emit(f"f2c::common_arr<{c_type}, {elem_count}>& {safe_name} = {safe_base};")
                     else:
-                        # Different size: use reinterpret_cast from COMMON buffer
+                        # Different size or different type: use reinterpret_cast from COMMON buffer
                         buf_sym = self._common_block_info.get(
                             self._common_var_to_block.get(base_name, ""), {}
                         ).get('sym', '')

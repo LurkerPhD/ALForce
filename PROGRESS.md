@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 28 |
+| ❌ C++编译失败 (build) | 27 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 310 |
+| ✅ 已完成 (PASS) | 311 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -89,7 +89,7 @@
 [x] passing_strings (C++编译失败)
 [x] pointer_target (已完成)
 [x] pure_function (已完成)
-[ ] recursive_subroutine (C++编译失败)
+[x] recursive_subroutine (C++编译失败)
 [ ] return_char (C++编译失败)
 [ ] select_case (C++编译失败)
 [ ] select_case1 (C++编译失败)

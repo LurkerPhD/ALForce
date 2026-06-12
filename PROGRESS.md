@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 53 |
+| ❌ C++编译失败 (build) | 52 |
 | ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 363 |
+| ✅ 已完成 (PASS) | 364 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -22,7 +22,6 @@
 [x] array_intrinsics
 [x] array_slice
 [x] equivalence_07
-[ ] equivalence_09
 [ ] equivalence_mixed
 [ ] exp
 [ ] external_arg_function
@@ -493,6 +492,7 @@
 [x] equivalence_04
 [x] equivalence_05
 [x] equivalence_07
+[x] equivalence_09
 [x] equivalence_repeated
 [x] erf
 [x] errno

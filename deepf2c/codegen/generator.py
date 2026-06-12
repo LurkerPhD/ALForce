@@ -2399,43 +2399,47 @@ class CppGenerator:
                     if vname not in self._declared_dims:
                         self._declared_dims[vname] = alias_dims
                 else:
-                    # COMMON-based: scalar reference to a COMMON array element
-                    # Use flat column-major offset computation
-                    base_resolved = (getattr(self, '_common_var_dims_resolved', {})
-                                     .get(base_name, []))
-                    if len(indices) <= 1 or not base_resolved:
-                        sub_strs = []
-                        for i, idx in enumerate(indices):
-                            lb = self._dim_lower_bound(i, base_name) if i < len(base_dims) else 1
-                            alias_ofs = f"({alias_indices[i]} - 1)" if i < len(alias_indices) else "0"
-                            sub_strs.append(f"({idx} - {lb}) - {alias_ofs}")
-                        subscript = "][".join(sub_strs)
-                        self._emit(f"{c_type}& {safe_name} = {safe_base}[{subscript}];")
+                    if not base_dims:
+                        # COMMON base is a scalar — simple reference
+                        self._emit(f"{c_type}& {safe_name} = {safe_base};")
                     else:
-                        # Multi-dimensional → flat offset for scalar alias
-                        offset_parts = []
-                        for k, idx in enumerate(indices):
-                            lb = self._dim_lower_bound(k, base_name) if k < len(base_dims) else 1
-                            term = f"(({idx}) - {lb})"
-                            stride = 1
-                            for j in range(k):
-                                stride *= base_resolved[j]
-                            if stride > 1:
-                                term = f"{term} * {stride}"
-                            offset_parts.append(term)
-                        flat_idx = " + ".join(offset_parts)
-                        alias_offset_parts = []
-                        for k, aidx in enumerate(alias_indices):
-                            term = f"(({aidx}) - 1)"
-                            stride = 1
-                            for j in range(k):
-                                stride *= (self._compute_total_size(alias_dims[:j+1]) if j+1 <= len(alias_dims) else 1)
-                            if stride > 1:
-                                term = f"{term} * {stride}"
-                            alias_offset_parts.append(term)
-                        if alias_offset_parts:
-                            flat_idx = f"({flat_idx}) - ({' + '.join(alias_offset_parts)})"
-                        self._emit(f"{c_type}& {safe_name} = {safe_base}[{flat_idx}];")
+                        # COMMON-based: scalar reference to a COMMON array element
+                        # Use flat column-major offset computation
+                        base_resolved = (getattr(self, '_common_var_dims_resolved', {})
+                                         .get(base_name, []))
+                        if len(indices) <= 1 or not base_resolved:
+                            sub_strs = []
+                            for i, idx in enumerate(indices):
+                                lb = self._dim_lower_bound(i, base_name) if i < len(base_dims) else 1
+                                alias_ofs = f"({alias_indices[i]} - 1)" if i < len(alias_indices) else "0"
+                                sub_strs.append(f"({idx} - {lb}) - {alias_ofs}")
+                            subscript = "][".join(sub_strs)
+                            self._emit(f"{c_type}& {safe_name} = {safe_base}[{subscript}];")
+                        else:
+                            # Multi-dimensional → flat offset for scalar alias
+                            offset_parts = []
+                            for k, idx in enumerate(indices):
+                                lb = self._dim_lower_bound(k, base_name) if k < len(base_dims) else 1
+                                term = f"(({idx}) - {lb})"
+                                stride = 1
+                                for j in range(k):
+                                    stride *= base_resolved[j]
+                                if stride > 1:
+                                    term = f"{term} * {stride}"
+                                offset_parts.append(term)
+                            flat_idx = " + ".join(offset_parts)
+                            alias_offset_parts = []
+                            for k, aidx in enumerate(alias_indices):
+                                term = f"(({aidx}) - 1)"
+                                stride = 1
+                                for j in range(k):
+                                    stride *= (self._compute_total_size(alias_dims[:j+1]) if j+1 <= len(alias_dims) else 1)
+                                if stride > 1:
+                                    term = f"{term} * {stride}"
+                                alias_offset_parts.append(term)
+                            if alias_offset_parts:
+                                flat_idx = f"({flat_idx}) - ({' + '.join(alias_offset_parts)})"
+                            self._emit(f"{c_type}& {safe_name} = {safe_base}[{flat_idx}];")
             elif alias_dims and base_dims:
                 # Local-to-local array alias: emit as pointer to base array
                 # Both have same element type; the alias name becomes a pointer

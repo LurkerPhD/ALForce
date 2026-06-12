@@ -1333,13 +1333,25 @@ class CppGenerator:
         whose values can be determined at transpile time."""
         raw = {}  # name -> initial_value AST node
         for stmt in body:
-            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration" and stmt.get("var_type") == "PARAMETER":
-                for vi in stmt.get("variables", []):
-                    if isinstance(vi, dict):
-                        name = vi.get("name", "").lower()
-                        init = vi.get("initial_value")
-                        if name and init is not None:
-                            raw[name] = init
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                var_type = stmt.get("var_type", "")
+                # PARAMETER keyword explicitly, or typed declarations with initial_value
+                # (e.g. "Integer, Parameter:: X=10" may be parsed as var_type='INTEGER')
+                if var_type == "PARAMETER":
+                    for vi in stmt.get("variables", []):
+                        if isinstance(vi, dict):
+                            name = vi.get("name", "").lower()
+                            init = vi.get("initial_value")
+                            if name and init is not None:
+                                raw[name] = init
+                elif var_type and var_type not in ("", "COMMON", "SAVE", "IMPLICIT", "EXTERNAL"):
+                    # Also collect from typed declarations with initial values
+                    for vi in stmt.get("variables", []):
+                        if isinstance(vi, dict):
+                            name = vi.get("name", "").lower()
+                            init = vi.get("initial_value")
+                            if name and init is not None:
+                                raw[name] = init
 
         def _resolve(node, resolved):
             """Recursively resolve a PARAMETER constant expression to an integer."""
@@ -2938,6 +2950,12 @@ class CppGenerator:
                             types[vname] = "PARAMETER"
                             # PARAMETER entries should maintain their position
                             stmt_order[vname] = si
+                        # Propagate statement-level type if more specific than existing
+                        # (e.g. DIMENSION-only '' → 'CHARACTER' from CHARACTER decl)
+                        if var_type and var_type not in ("", "PARAMETER", "COMMON", "SAVE", "IMPLICIT", "EXTERNAL"):
+                            if not types[vname]:
+                                types[vname] = var_type
+                                merged[vname]["var_type"] = var_type
                         # Merge attributes: POINTER/TARGET from new decls
                         if stmt_attrs:
                             existing = set(attrs_map.get(vname, []))
@@ -8083,6 +8101,11 @@ class CppGenerator:
             if vname.upper() in self._known_subroutines:
                 continue
             dims = vi.get("dimension", [])
+            # DIMENSION-only declaration (no explicit type): just record dimensions,
+            # let the actual typed declaration emit the variable with correct type.
+            if not var_type and dims:
+                self._declared_dims[vname] = dims
+                continue
             # Skip pointee variables (their declaration is handled by PointerStmt)
             if vname in self._pointee_map:
                 pointee_dims = self._pointee_dims.get(vname, dims)
@@ -8230,16 +8253,62 @@ class CppGenerator:
                 effective_char_len = vi_char_len
 
             if var_type == "CHARACTER":
+                # Use pre-recorded dimensions (from an earlier DIMENSION-only decl)
+                char_dims = dims if dims else self._declared_dims.get(vname, [])
                 # Always use fstring<N> for CHARACTER variables with string init
-                if init_str and init_str.startswith(" = \""):
+                if init_str and init_str.startswith(" = \"") and not char_dims:
                     # Use declared character length, not DATA value length
                     # (Fortran truncates/pads to declared length)
                     self._emit(f"static f2c::fstring<{effective_char_len}> {_safe_ident(vname)}{init_str};")
-                elif init_str and init_str.startswith(" = {") and init_str != " = {}" and dims:
+                elif init_str and init_str.startswith(" = \"") and char_dims:
+                    # CHARACTER array with string init value
+                    dim_strs = []
+                    param_vals = getattr(self, '_param_values', {})
+                    for d in char_dims:
+                        if isinstance(d, list) and len(d) > 0:
+                            if len(d) >= 2 and d[1] != ":":
+                                lo = self._resolve_dim_bound(d[0], param_vals)
+                                hi = self._resolve_dim_bound(d[1], param_vals)
+                                if lo[0] and hi[0]:
+                                    sz = hi[1] - lo[1] + 1
+                                    dim_strs.append(str(sz))
+                                else:
+                                    dim_strs.append(f"({hi[1]}) - ({lo[1]}) + 1")
+                            else:
+                                val = d[0]
+                                if isinstance(val, int):
+                                    dim_strs.append(str(val))
+                                else:
+                                    resolved = self._resolve_dim_bound(val, param_vals)
+                                    if resolved[0]:
+                                        dim_strs.append(str(resolved[1]))
+                                    else:
+                                        dim_strs.append("1")
+                    if dim_strs:
+                        brackets = "".join(f"[{s}]" for s in dim_strs)
+                        # Array needs brace-enclosed initializer for all elements
+                        # (Fortran initializes ALL elements, C++ only initializes the first)
+                        val = init_str[4:-1] if init_str.startswith(' = "') else init_str
+                        # Try to determine the total array size to replicate the init value
+                        total_size = 1
+                        try:
+                            for s in dim_strs:
+                                total_size *= int(s)
+                        except (ValueError, TypeError):
+                            total_size = 0
+                        if total_size > 1:
+                            vals = ", ".join([f'"{val}"'] * total_size)
+                            self._emit(f"static f2c::fstring<{effective_char_len}> {_safe_ident(vname)}{brackets} = {{{vals}}};")
+                        else:
+                            self._emit(f"static f2c::fstring<{effective_char_len}> {_safe_ident(vname)}{brackets} = {{\"{val}\"}};")
+                    else:
+                        self._emit(f"static f2c::fstring<{effective_char_len}> {_safe_ident(vname)}[1]{init_str};")
+                    self._declared_dims[vname.lower()] = char_dims
+                elif init_str and init_str.startswith(" = {") and init_str != " = {}" and char_dims:
                     # Array with braced init list (multiple DATA values)
                     dim_strs = []
                     param_vals = getattr(self, '_param_values', {})
-                    for d in dims:
+                    for d in char_dims:
                         if isinstance(d, list) and len(d) > 0:
                             if len(d) >= 2 and d[1] != ":":
                                 lo = self._resolve_dim_bound(d[0], param_vals)
@@ -8264,11 +8333,11 @@ class CppGenerator:
                         self._emit(f"f2c::fstring<{effective_char_len}> {_safe_ident(vname)}{brackets}{init_str};")
                     else:
                         self._emit(f"f2c::fstring<{effective_char_len}> {_safe_ident(vname)}[1]{init_str};")
-                    self._declared_dims[vname.lower()] = dims
-                elif dims:
+                    self._declared_dims[vname.lower()] = char_dims
+                elif char_dims:
                     dim_strs = []
                     param_vals = getattr(self, '_param_values', {})
-                    for d in dims:
+                    for d in char_dims:
                         if isinstance(d, list) and len(d) > 0:
                             if len(d) >= 2 and d[1] != ":":
                                 lo = self._resolve_dim_bound(d[0], param_vals)
@@ -8297,7 +8366,7 @@ class CppGenerator:
                         self._emit(f"f2c::fstring<{effective_char_len}> {_safe_ident(vname)}{brackets} = {{}};")
                     else:
                         self._emit(f"f2c::fstring<{effective_char_len}> {_safe_ident(vname)}[1] = {{}};")
-                    self._declared_dims[vname.lower()] = dims
+                    self._declared_dims[vname.lower()] = char_dims
                 else:
                     self._emit(f"f2c::fstring<{effective_char_len}> {_safe_ident(vname)} = {{}};")
             # Update local_var_types with the correct fstring<N> type

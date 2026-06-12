@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 91 |
+| ❌ C++编译失败 (build) | 90 |
 | ❌ convert失败 | 41 |
 | ⚠ 输出不一致 (DIFF) | 142 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 322 |
+| ✅ 已完成 (PASS) | 323 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -21,7 +21,6 @@
 > C++ 编译失败或有链接错误
 [x] array_intrinsics
 [x] array_slice
-[ ] automatic_array
 [ ] blockdata_named
 [ ] blockdata_unnamed
 [ ] call_no_var_func
@@ -385,6 +384,7 @@
 [x] array_operations
 [x] array_ops
 [x] array_origin
+[x] automatic_array
 [x] array_slice
 [x] assign_goto
 [x] assign_stmt_1

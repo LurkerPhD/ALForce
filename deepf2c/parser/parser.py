@@ -3469,10 +3469,12 @@ class FortranParser:
             self.advance()
             return Literal(value=tok.value, lit_type="HOLLERITH")
         if tok.kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
-                        TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT):
+                        TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT,
+                        TokenKind.HEX_LIT):
             return self.parse_literal()
         if tok.kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
-                        TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT):
+                        TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT,
+                        TokenKind.HEX_LIT):
             return self.parse_literal()
         elif tok.kind == TokenKind.DELIMITER and tok.value == "[":
             # F90 array constructor: [val, val, ...]
@@ -3602,10 +3604,16 @@ class FortranParser:
             TokenKind.REAL_LIT: "REAL",
             TokenKind.DOUBLE_LIT: "DOUBLE",
             TokenKind.STRING_LIT: "CHARACTER",
+            TokenKind.HEX_LIT: "INTEGER",
         }.get(tok.kind, "UNKNOWN")
 
         if lit_type == "INTEGER":
             try:
+                if tok.kind == TokenKind.HEX_LIT:
+                    # Hex literal: e.g. Z'1a' or X'1a' → strip prefix and quotes → parse hex
+                    hex_raw = tok.value[1:]  # remove prefix Z/X
+                    hex_raw = hex_raw.strip("'\"")
+                    return Literal(value=int(hex_raw, 16), lit_type=lit_type)
                 return Literal(value=int(tok.value), lit_type=lit_type)
             except ValueError:
                 return Literal(value=tok.value, lit_type=lit_type)
@@ -3663,7 +3671,7 @@ class FortranParser:
             elif tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD,
                             TokenKind.INTEGER_LIT,
                             TokenKind.REAL_LIT, TokenKind.DOUBLE_LIT,
-                            TokenKind.STRING_LIT):
+                            TokenKind.STRING_LIT, TokenKind.HEX_LIT):
                 expr = self.parse_expression()
                 if expr is not None:
                     exprs.append(expr)

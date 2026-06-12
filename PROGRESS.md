@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 1 |
-| ⚠ 输出不一致 (DIFF) | 160 |
+| ⚠ 输出不一致 (DIFF) | 159 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 394 |
+| ✅ 已完成 (PASS) | 395 |
 | **总计** | **653** |
 
 ### ❌ 编译失败
@@ -163,7 +163,7 @@
 [x] arg_mismatch_kind (SKIP: 编译器内存布局差异)
 [x] array_example (输出不一致)
 [x] array_in_common_startwith_0 (已完成)
-[ ] array_operations (Fortran运行时崩溃)
+[x] array_operations (已完成)
 [ ] array_origin (输出不一致)
 [x] assign_goto
 [ ] assign_stmt_1 (输出不一致)
@@ -459,6 +459,7 @@
 [x] array_declaration_2
 [x] array_declaration_3
 [x] array_in_abs
+[x] array_operations (已完成)
 [x] assign_to_array_elements
 [x] automatic_array (已完成)
 [x] atand

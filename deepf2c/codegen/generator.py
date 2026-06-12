@@ -2495,8 +2495,14 @@ class CppGenerator:
                 if ti:
                     vt_name, char_len, kind = ti
                 else:
-                    first = vn[0] if vn else 'x'
-                    vt_name = "INTEGER" if first in 'ijklmn' else "REAL"
+                    # Cray pointer COMMON variables store addresses — always integer
+                    ptr_vals = getattr(self, '_pointee_map', {})
+                    is_cray_ptr = vn in ptr_vals.values()
+                    if is_cray_ptr:
+                        vt_name = "INTEGER"
+                    else:
+                        first = vn[0] if vn else 'x'
+                        vt_name = "INTEGER" if first in 'ijklmn' else "REAL"
                     char_len = 0; kind = 0
                 if char_len <= 0: char_len = vi.get("char_len", 0)
                 dd = dim_map.get(vn, vi.get("dimension", []))
@@ -5418,6 +5424,14 @@ class CppGenerator:
         tgt_name = target.get("name", "") if isinstance(target, dict) else ""
         tgt_key = tgt_name.lower()
 
+        # HOLLERITH to integer target: emit integer literal directly (bit-preserving)
+        if (isinstance(value, dict) and value.get("lit_type") == "HOLLERITH"
+                and tgt_key):
+            tgt_ctype = self._local_var_types.get(tgt_key, "")
+            if tgt_ctype and "integer" in tgt_ctype.lower():
+                h_str = str(value.get("value", "0"))
+                val_str = CppGenerator._hollerith_to_int_str(h_str)
+
         # Handle ArrayConstructor: name = {val1, val2, ...}
         if isinstance(value, dict) and value.get("__type__") == "ArrayConstructor":
             vals = value.get("values", [])
@@ -5751,7 +5765,12 @@ class CppGenerator:
             for pointee_name, ptr_name in self._pointee_map.items():
                 if ptr_name == tgt_key:
                     pointee_type = self._local_var_types.get(pointee_name, "f2c_integer")
-                    self._emit(f"{_safe_ident(pointee_name)} = ({pointee_type}*){_safe_ident(tgt_key)};")
+                    if tgt_key in self._common_var_names:
+                        # COMMON variables are references (e.g., f2c_real&),
+                        # extract pointer bits via reinterpret_cast
+                        self._emit(f"{_safe_ident(pointee_name)} = reinterpret_cast<{pointee_type}*>(*reinterpret_cast<f2c_ptr_int*>(&{_safe_ident(tgt_key)}));")
+                    else:
+                        self._emit(f"{_safe_ident(pointee_name)} = ({pointee_type}*){_safe_ident(tgt_key)};")
 
     def _emit_pointer_assignment(self, stmt: dict):
         """Emit => pointer assignment. Handle both scalar and array POINTERs."""
@@ -6280,6 +6299,13 @@ class CppGenerator:
                         if pv == aname:
                             pt = self._local_var_types.get(pn, "f2c_integer")
                             self._emit(f"{_safe_ident(pn)} = reinterpret_cast<{pt}*>({_safe_ident(aname)});")
+        # After a subroutine call, also update pointees for Cray pointer vars in COMMON
+        # (COMMON variables are shared across call boundaries and may be modified by
+        #  the called subroutine even when not passed as arguments)
+        for pn, pv in list(self._pointee_map.items()):
+            if pv in self._common_var_names:
+                pt = self._local_var_types.get(pn, "f2c_integer")
+                self._emit(f"{_safe_ident(pn)} = reinterpret_cast<{pt}*>(*reinterpret_cast<f2c_ptr_int*>(&{_safe_ident(pv)}));")
         for alt_var, lbl in alt_labels:
             self._emit(f"if ({alt_var}) goto label_{lbl};")
         if pre_lines or alt_labels:
@@ -8734,7 +8760,7 @@ class CppGenerator:
         chars = chars[:int_size].ljust(int_size, ' ')
         # Pack little-endian: first char = LSB
         val = 0
-        for i in range(min(count, int_size)):
+        for i in range(int_size):
             val |= ord(chars[i]) << (i * 8)
         return str(val)
 

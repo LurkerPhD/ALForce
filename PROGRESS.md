@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 63 |
+| ❌ C++编译失败 (build) | 62 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 162 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 277 |
+| ✅ 已完成 (PASS) | 278 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -59,7 +59,7 @@
 [x] goto_forms
 [x] goto_spaghetti (已完成)
 [x] goto_target_before_else (C++编译失败)
-[ ] hollerith_repeat (C++编译失败)
+[x] hollerith_repeat (C++编译失败)
 [ ] huge (C++编译失败)
 [ ] ibclr (C++编译失败)
 [ ] ibset (C++编译失败)

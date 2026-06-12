@@ -5910,6 +5910,9 @@ class CppGenerator:
                 if isinstance(val, (tuple, list)) and len(val) == 2:
                     return "f2c_complex{" + str(val[0]) + ", " + str(val[1]) + "}"
                 return str(val)
+            elif lit_type == "HOLLERITH":
+                # Hollerith constant: extract characters and wrap as C++ string literal
+                return '"' + self._hollerith_to_chars(str(val)) + '"'
             else:
                 return str(val)
         elif ntype == "ArrayRef":

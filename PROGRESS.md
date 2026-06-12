@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 22 |
+| ❌ convert失败 | 21 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 368 |
+| ✅ 已完成 (PASS) | 369 |
 | **总计** | **652** |
 
 ### ❌ 编译失败
@@ -134,7 +134,7 @@
 [x] derived_type_nested (convert失败)
 [x] do_while
 [x] doc_data_type_star (convert失败)
-[ ] double2compexdouble (convert失败)
+[x] double2compexdouble (gfortran限制)
 [ ] dynamic_parameters_3 (convert失败)
 [ ] entry_data_hollerith_bug (convert失败)
 [ ] entry_fun_3 (convert失败)

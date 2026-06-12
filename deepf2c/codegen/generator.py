@@ -673,7 +673,8 @@ class CppGenerator:
                                     for _vi in _s.get("variables", []):
                                         if isinstance(_vi, dict) and _vi.get("name", "").lower() == pname.lower():
                                             _cl = _vi.get("char_len", 0) or _s.get("length", 0)
-                                            if _cl <= 0:
+                                            # Only add hidden len for assumed-length (*), not bare CHARACTER (CHARACTER*1 implied)
+                                            if _cl < 0:
                                                 hidden_fwd_params.append(f"f2c_integer _f2c_len_{pname}")
                     # Add extra params if calls pass more args than declared
                     while p_idx + alt_count < actual_param_count:
@@ -1050,6 +1051,10 @@ class CppGenerator:
         """Emit a program unit (PROGRAM, SUBROUTINE, FUNCTION)."""
         unit_type = unit.get("__type__", "")
         name = unit.get("name", "")
+
+        # Skip implied_program units (empty placeholders from dangling comments)
+        if unit_type == "Program" and name == "implied_program":
+            return
 
         if unit_type == "Program":
             self._emit_program(unit)
@@ -2737,14 +2742,6 @@ class CppGenerator:
         # In Fortran, if a parameter is called as `func(args)` in the body,
         # it's an external function (callback) parameter.
         func_call_names_in_body = self._collect_func_call_names(sub.get("body", []))
-        # Also collect parameter names that appear as arguments to other calls
-        # (forwarded external function parameters).
-        call_arg_names: set = set()
-        for stmt in sub.get("body", []):
-            if isinstance(stmt, dict) and stmt.get("__type__") == "Call":
-                for a in stmt.get("args", []):
-                    if isinstance(a, dict) and a.get("__type__") == "Identifier":
-                        call_arg_names.add(a["name"].lower())
         external_param_names: set = set()
         for p in params:
             pname_low = p.get("name", "").lower()
@@ -2752,12 +2749,6 @@ class CppGenerator:
                 # Only treat as external function if it has no dimension declaration
                 # (Fortran array access has same syntax as function call, so we must
                 # exclude parameters that are declared as arrays)
-                external_param_names.add(pname_low)
-            elif (pname_low in call_arg_names and 
-                  pname_low not in param_dims and
-                  param_types.get(pname_low) != "CHARACTER"):
-                # Parameter is passed as an argument to another call and is not
-                # a declared array or character — likely an external function ref
                 external_param_names.add(pname_low)
         self._current_func_call_names = func_call_names_in_body
 
@@ -4619,7 +4610,7 @@ class CppGenerator:
                     expected_ctype = callee_param_types.get(a_idx, "")
                     if expected_ctype and arg_name in self._local_var_types:
                         arg_ctype = self._local_var_types[arg_name]
-                        if arg_ctype != expected_ctype and expected_ctype not in ("void*", ""):
+                        if arg_ctype != expected_ctype and expected_ctype not in ("void*", "", "char"):
                             self._tmp_counter += 1
                             tmp_name = f"_f2c_conv_{self._tmp_counter}"
                             # For larger→smaller: memcpy (byte-level, matches Fortran ABI)
@@ -7023,7 +7014,8 @@ class CppGenerator:
                                     for _vi in _s.get("variables", []):
                                         if isinstance(_vi, dict) and _vi.get("name", "").lower() == pname.lower():
                                             _cl = _vi.get("char_len", 0) or _s.get("length", 0)
-                                            if _cl <= 0:
+                                            # Only add hidden len for assumed-length (*), not bare CHARACTER (CHARACTER*1 implied)
+                                            if _cl < 0:
                                                 hidden_len_params.append(f"f2c_integer _f2c_len_{pname}")
                 pstr = ", ".join(param_strs + hidden_len_params) if (param_strs or hidden_len_params) else ""
                 abi_name = name.lower() + "_"

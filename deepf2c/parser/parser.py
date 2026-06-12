@@ -263,6 +263,13 @@ class FortranParser:
             if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "CONTAINS":
                 break
 
+            # New program unit keywords terminate the current implied program body
+            # so they can be properly handled by the main parse() loop.
+            if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() in (
+                "SUBROUTINE", "FUNCTION", "PROGRAM", "MODULE", "BLOCK",
+            ):
+                break
+
             # Check for TYPE :: name ... END TYPE block inside body
             if (self.peek().kind == TokenKind.KEYWORD and
                 self.peek().value.upper() == "TYPE"):

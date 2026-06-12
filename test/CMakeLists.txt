@@ -30,7 +30,7 @@ option(REAL8    "REAL is 8 bytes (Fortran -fdefault-real-8)"        OFF)
 option(GFORTRAN "Use gfortran _ suffix convention"                  OFF)
 
 # ── Fortran compilation flags ─────────────────────────────────
-set(FORT_FLAGS "-std=legacy -fcray-pointer -fallow-invalid-boz -fdec -finit-character=32")
+set(FORT_FLAGS "-std=legacy -fcray-pointer -fallow-invalid-boz -fdec -finit-character=32 -finit-local-zero")
 if(INT8)
     string(APPEND FORT_FLAGS " -fdefault-integer-8")
 endif()

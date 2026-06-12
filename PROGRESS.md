@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 10 |
+| ❌ C++编译失败 (build) | 9 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 328 |
+| ✅ 已完成 (PASS) | 329 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -100,7 +100,7 @@
 [x] str_addends_begin (C++编译失败)  — 构建已修复，但存在语言层面差异（未初始化的numout输出值不同）
 [x] string_assign_to_slice (C++编译失败)
 [x] string_spanning_continuation_lines (C++编译失败)
-[ ] subroutine_4 (C++编译失败)
+[x] subroutine_4 (C++编译失败)
 [ ] subroutine_7 (C++编译失败)
 [ ] subroutine_9 (C++编译失败)
 [ ] sum (C++编译失败)
@@ -606,6 +606,7 @@
 [x] mod_integers
 [x] module_contains (已完成)
 [x] module_simple
+[x] subroutine_4
 [x] msig
 [x] non_advancing_io
 [x] not

@@ -437,6 +437,19 @@ fstring<N> adjstr(const fstring<N>& s) {
     return result;
 }
 
+// Overload: std::string (substring result)
+inline std::string adjstr(const std::string& s) {
+    size_t lt = s.find_last_not_of(' ');
+    if (lt == std::string::npos) {
+        return std::string(s.size(), ' ');
+    }
+    ++lt;  // convert to length
+    size_t offset = s.size() - lt;
+    std::string result(s.size(), ' ');
+    result.replace(offset, lt, s, 0, lt);
+    return result;
+}
+
 // ── INDEX(s, substring, back) — find substring position ──
 // Returns 0 if not found (Fortran convention)
 

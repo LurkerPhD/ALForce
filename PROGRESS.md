@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 19 |
+| ❌ convert失败 | 18 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 373 |
+| ✅ 已完成 (PASS) | 374 |
 | **总计** | **654** |
 
 ### ❌ 编译失败
@@ -137,7 +137,7 @@
 [x] double2compexdouble (gfortran限制)
 [x] entry_data_hollerith_bug
 [x] entry_fun_3 (convert失败)
-[ ] equal_operands (convert失败)
+[x] equal_operands (已完成)
 [ ] exit_cycle_named (convert失败)
 [ ] fem_ieor (convert失败)
 [ ] function_no_arg_with_common_in_expression (convert失败)

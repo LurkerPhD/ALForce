@@ -984,9 +984,15 @@ class CppGenerator:
             if any(unit.get("__type__") in ("Subroutine", "Function") for unit in units):
                 self._emit()
 
-            # Process units to emit declarations + body
+            # Process units to emit declarations + body.
+            # Save/restore _declared_dims per-unit to prevent dimension leakage
+            # across program units (e.g. DIMENSION in a subroutine affecting
+            # identically-named variables in the main program).
+            saved_dims = dict(self._declared_dims)
             for unit in units:
                 self._emit_unit(unit)
+                self._declared_dims.clear()
+                self._declared_dims.update(saved_dims)
 
             # Close extern "C" block
             self._emit("} // extern \"C\"")
@@ -7157,7 +7163,9 @@ class CppGenerator:
                 if isinstance(val, (tuple, list)) and len(val) == 2:
                     re_str = self._expr_str(val[0]) if isinstance(val[0], (dict, str)) else str(val[0])
                     im_str = self._expr_str(val[1]) if isinstance(val[1], (dict, str)) else str(val[1])
-                    return "f2c_complex{" + re_str + ", " + im_str + "}"
+                    # With --real8, f2c_real is double → COMPLEX promotes to COMPLEX*16
+                    ctype = "f2c_dcomplex" if self.real_width == 8 else "f2c_complex"
+                    return ctype + "{" + re_str + ", " + im_str + "}"
                 return str(val)
             elif lit_type == "HOLLERITH":
                 # Hollerith constant: interpret bytes as bit pattern in f2c_real

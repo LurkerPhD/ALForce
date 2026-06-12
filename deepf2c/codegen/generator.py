@@ -6481,8 +6481,11 @@ class CppGenerator:
                     return "f2c_complex{" + str(val[0]) + ", " + str(val[1]) + "}"
                 return str(val)
             elif lit_type == "HOLLERITH":
-                # Hollerith constant: extract characters and wrap as C++ string literal
-                return '"' + self._hollerith_to_chars(str(val)) + '"'
+                # Hollerith constant: interpret bytes as bit pattern in f2c_real
+                h_str = str(val)
+                chars = self._hollerith_to_chars(h_str)
+                count = len(chars)
+                return f'f2c::hollerith_to_real("{chars}", {count})'
             else:
                 return str(val)
         elif ntype == "ArrayRef":

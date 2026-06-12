@@ -292,6 +292,14 @@ inline T maxval(const T (&arr)[N]) {
 
 namespace f2c {
 
+// ── Hollerith constant: interpret N bytes as a bit pattern stored in f2c_real ──
+inline f2c_real hollerith_to_real(const char* bytes, size_t count) {
+    f2c_real result = f2c_real{0};
+    size_t n = (count > sizeof(f2c_real)) ? sizeof(f2c_real) : count;
+    std::memcpy(&result, bytes, n);
+    return result;
+}
+
 // ── TRANSFER intrinsic (bit-level copy) ───────────────────────
 
 // Specialization: copy bits into fstring (CHARACTER result)

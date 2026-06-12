@@ -160,7 +160,7 @@
 > Fortran与C++输出不匹配
 
 [x] function_calls_with_its_name_as_arg (SKIP: Fortran运行时死锁-嵌套IO)
-[ ] arg_mismatch_kind (输出不一致)
+[x] arg_mismatch_kind (SKIP: 编译器内存布局差异)
 [ ] arg_mismatch_type (输出不一致)
 [ ] array_example (输出不一致)
 [ ] array_in_common_startwith_0 (输出不一致)

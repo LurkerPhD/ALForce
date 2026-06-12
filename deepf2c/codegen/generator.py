@@ -5820,16 +5820,19 @@ class CppGenerator:
                             if arg_name in self._current_param_names:
                                 arg_strs.append(f"_p_{arg_name}")
                                 continue
-                            self._tmp_counter += 1
-                            tmp_name = f"_f2c_conv_{self._tmp_counter}"
-                            # For larger→smaller: memcpy (byte-level, matches Fortran ABI)
-                            # For smaller→larger: value promotion (avoids reading adjacent memory)
+                            # For larger→smaller: memcpy first N bytes (matches Fortran byte-level read)
                             if arg_ctype in ("f2c_i8", "f2c_double", "f2c_r8") and \
                                expected_ctype in ("f2c_i4", "f2c_r4"):
+                                self._tmp_counter += 1
+                                tmp_name = f"_f2c_conv_{self._tmp_counter}"
                                 pre_lines.append(f"{expected_ctype} {tmp_name}; std::memcpy(&{tmp_name}, &{_safe_ident(arg_name)}, sizeof({expected_ctype}));")
+                                arg_strs.append(f"&{tmp_name}")
                             else:
-                                pre_lines.append(f"{expected_ctype} {tmp_name} = static_cast<{expected_ctype}>({_safe_ident(arg_name)});")
-                            arg_strs.append(f"&{tmp_name}")
+                                # For smaller→larger: pass raw pointer for ABI compatibility.
+                                # Fortran passes addresses as-is with no type checking;
+                                # callee reads however many bytes expected, even if it
+                                # extends beyond the variable in memory.
+                                arg_strs.append(f"&{_safe_ident(arg_name)}")
                         else:
                             addr_name = "_result_val" if arg_name == self.current_function else _safe_ident(arg_name)
                             if arg_name in self._parameter_vars and arg_name in self._local_var_types:

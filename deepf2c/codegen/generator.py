@@ -5770,6 +5770,13 @@ class CppGenerator:
             dims = self._get_var_dim(aname)
             if dims and len(dims) > 0:
                 return ("", f"&{_safe_ident(aname)}[0]")
+            # Scalar identifier: use declared type from current scope
+            vtype = self._local_var_types.get(aname, "")
+            if not vtype:
+                first = aname[0].lower() if aname else ''
+                vtype = "f2c_integer" if first in 'ijklmn' else "f2c_real"
+            expr_str = self._expr_str(arg_node)
+            return f"{vtype} {tmp_name} = {expr_str};", f"&{tmp_name}"
         if isinstance(arg_node, dict) and arg_node.get("__type__") == "Literal":
             lit_type = arg_node.get("lit_type", "INTEGER")
             lit_val = self._expr_str(arg_node)

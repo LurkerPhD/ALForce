@@ -1620,10 +1620,11 @@ class CppGenerator:
         if self.int_width == 8:
             self._emit('#define F2C_INTEGER_IS_I8')
             # Use %ld on LP64 (Linux/macOS), %lld on LLP64 (Windows)
+            # Leading space matches Fortran list-directed spacing conventions.
             if self.platform == 'windows':
-                self._emit('#define F2C_FMT_INTEGER "%21lld"  // Fortran -i8: 64-bit integer')
+                self._emit('#define F2C_FMT_INTEGER " %21lld"  // Fortran -i8: 64-bit integer')
             else:
-                self._emit('#define F2C_FMT_INTEGER "%21ld"   // Fortran -i8: 64-bit integer')
+                self._emit('#define F2C_FMT_INTEGER " %21ld"   // Fortran -i8: 64-bit integer')
         if self.real_width == 8:
             self._emit('#define F2C_REAL_IS_DOUBLE')
             self._emit('#define F2C_FMT_REAL    "% 24.15e"  // Fortran -r8: list-directed double')

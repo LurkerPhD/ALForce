@@ -649,6 +649,8 @@ struct write_builder {
     bool first = true;
     bool prev_char = false;
     int item_index = 0;                 // for consuming format specifiers in order
+    int col_pos = 0;                    // current column position (list-directed wrapping)
+    static constexpr int line_width = 80;  // default Fortran output line width
 
     // ── Parsed format state ──
     std::string pf_full;                 // full printf format string
@@ -893,6 +895,42 @@ struct write_builder {
     template<typename T>
     void write_one_default(const T& val) {
         if (!fp) return;
+
+        // Line wrapping for Fortran-compatible list-directed output.
+        // Estimate field width and wrap at line_width to match Fortran behavior.
+        if (!first) {
+            int est = 22;  // default: f2c_double / f2c_integer with -i8
+            if constexpr (std::is_same<std::decay_t<T>, f2c_logical>::value) {
+                est = 2;
+            } else if constexpr (std::is_same<std::decay_t<T>, f2c_i2>::value) {
+                est = 7;
+            } else if constexpr (std::is_same<std::decay_t<T>, char>::value)
+                est = 2;
+            else if constexpr (std::is_same<std::decay_t<T>, const char*>::value ||
+                               std::is_same<std::decay_t<T>, char*>::value)
+                est = 2;  // leading space only; string varies
+            else if constexpr (std::is_same<std::decay_t<T>, std::string>::value)
+                est = 2;
+            else if constexpr (is_fstring<std::decay_t<T>>::value)
+                est = 2;  // leading space; full width varies
+            else if constexpr (std::is_same<std::decay_t<T>, f2c_real>::value)
+                est = 26;  // right-justified in 26-char field
+            else if constexpr (std::is_same<std::decay_t<T>, f2c_double>::value)
+                est = 26;
+            else if constexpr (std::is_same<std::decay_t<T>, f2c_complex>::value)
+                est = 54;  // " (re,im)" approx 2*26
+            else if constexpr (std::is_same<std::decay_t<T>, f2c_dcomplex>::value)
+                est = 54;
+#ifndef F2C_INTEGER_IS_I8
+            else if constexpr (std::is_same<std::decay_t<T>, f2c_integer>::value)
+                est = 13;  // " %12d"
+#endif
+            if (col_pos + est > line_width) {
+                fputc('\n', fp);
+                col_pos = 0;
+            }
+        }
+
         constexpr bool is_char = std::is_same_v<std::decay_t<decltype(val)>, char> ||
                                  std::is_same_v<std::decay_t<decltype(val)>, const char*> ||
                                  std::is_same_v<std::decay_t<decltype(val)>, char*> ||
@@ -932,6 +970,32 @@ struct write_builder {
             prev_char = false;
         }
         first = false;
+
+        // Update column position after writing
+        if constexpr (std::is_same<std::decay_t<T>, f2c_integer>::value) {
+#ifdef F2C_INTEGER_IS_I8
+            col_pos += 22;  // " %21ld"
+#else
+            col_pos += 13;  // " %12d"
+#endif
+        } else if constexpr (std::is_same<std::decay_t<T>, f2c_logical>::value)
+            col_pos += 2;
+        else if constexpr (std::is_same<std::decay_t<T>, f2c_i2>::value)
+            col_pos += 7;
+        else if constexpr (std::is_same<std::decay_t<T>, f2c_real>::value)
+            col_pos += 26;
+        else if constexpr (std::is_same<std::decay_t<T>, f2c_double>::value)
+            col_pos += 26;
+        else if constexpr (std::is_same<std::decay_t<T>, f2c_complex>::value)
+            col_pos += 54;
+        else if constexpr (std::is_same<std::decay_t<T>, f2c_dcomplex>::value)
+            col_pos += 54;
+        else {
+            // For variable-width types (char, string, fstring), capture the
+            // actual file position to track col_pos.
+            long cur = ftell(fp);
+            if (cur >= 0) col_pos = static_cast<int>(cur);
+        }
     }
 
     // ── Array write (Fortran DIMENSION) ──

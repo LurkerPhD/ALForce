@@ -503,6 +503,11 @@ class FortranLexer:
         because they commonly appear as identifier prefixes (e.g. 'inside',
         'output', 'ending', 'casement') rather than separate keywords.
 
+        Only keywords with length >= 4 are considered for splitting.
+        Short keywords (IF, DO, TO, GO, OR, IN, etc.) are excluded because
+        they commonly appear as the prefix of valid Fortran identifiers
+        (e.g. ifeat, iflag, double, token, order, input).
+
         Returns the split position (length of keyword), or 0 if no split found.
         """
         # Skip words containing underscores — they are deliberate compound
@@ -511,7 +516,9 @@ class FortranLexer:
         if '_' in upper:
             return 0
         # Try longest keywords first to avoid false splits
-        for kw_len in range(min(len(upper), 12), 1, -1):
+        # Minimum keyword length is 4 to avoid splitting short keywords like
+        # IF, DO, TO, GO, OR, IN that commonly prefix valid identifiers.
+        for kw_len in range(min(len(upper), 12), 4, -1):
             prefix = upper[:kw_len]
             if (prefix in FORTRAN_KEYWORDS and prefix not in SOFT_KEYWORDS
                     and prefix not in FortranLexer._OPERATOR_KEYWORDS):

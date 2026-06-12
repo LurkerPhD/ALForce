@@ -93,7 +93,7 @@ using f2c_l2      = int16_t;     // LOGICAL*2
 // ── Complex types (Fortran memory layout) ──
 struct f2c_complex;
 struct f2c_dcomplex {
-    f2c_double r, i;
+    f2c_r8 r, i;   // Always 8 bytes per component (COMPLEX*16 = 16 bytes total)
     f2c_dcomplex& operator=(const f2c_complex& o);
 };
 struct f2c_complex  {
@@ -148,8 +148,8 @@ inline f2c_complex operator*(f2c_double s, f2c_complex a) { return {static_cast<
 #endif
 
 // f2c_dcomplex conversion from f2c_complex (defined after f2c_complex is complete)
-inline f2c_dcomplex& f2c_dcomplex::operator=(const f2c_complex& o) { r = static_cast<f2c_double>(o.r); i = static_cast<f2c_double>(o.i); return *this; }
-inline f2c_dcomplex to_dcomplex(const f2c_complex& o) { return {static_cast<f2c_double>(o.r), static_cast<f2c_double>(o.i)}; }
+inline f2c_dcomplex& f2c_dcomplex::operator=(const f2c_complex& o) { r = static_cast<f2c_r8>(o.r); i = static_cast<f2c_r8>(o.i); return *this; }
+inline f2c_dcomplex to_dcomplex(const f2c_complex& o) { return {static_cast<f2c_r8>(o.r), static_cast<f2c_r8>(o.i)}; }
 
 // f2c_dcomplex arithmetic with scalars
 inline f2c_dcomplex operator+(f2c_dcomplex a, f2c_dcomplex b) { return {a.r + b.r, a.i + b.i}; }

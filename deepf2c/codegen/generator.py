@@ -4657,6 +4657,12 @@ class CppGenerator:
                     if expected_ctype and arg_name in self._local_var_types:
                         arg_ctype = self._local_var_types[arg_name]
                         if arg_ctype != expected_ctype and expected_ctype not in ("void*", "", "char"):
+                            # If argument is a parameter of current function (already a void*),
+                            # forward the raw void* pointer directly for ABI compatibility.
+                            # Fortran passes addresses as-is with no type checking.
+                            if arg_name in self._current_param_names:
+                                arg_strs.append(f"_p_{arg_name}")
+                                continue
                             self._tmp_counter += 1
                             tmp_name = f"_f2c_conv_{self._tmp_counter}"
                             # For larger→smaller: memcpy (byte-level, matches Fortran ABI)

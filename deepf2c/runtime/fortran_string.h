@@ -494,6 +494,17 @@ inline f2c_integer index(const std::string& s, char c, bool back = false) {
     return static_cast<f2c_integer>(pos + 1);
 }
 
+// Overload: fstring<N> + single char
+template<size_t N>
+inline f2c_integer index(const fstring<N>& s, char c, bool back = false) {
+    std::string haystack(s.data(), N);
+    size_t pos;
+    if (back) pos = haystack.rfind(c);
+    else pos = haystack.find(c);
+    if (pos == std::string::npos) return 0;
+    return static_cast<f2c_integer>(pos + 1);
+}
+
 // Overload: fstring_view + const char*
 inline f2c_integer index(const fstring_view& s, const char* sub, bool back = false) {
     std::string haystack(s.data(), s.capacity());

@@ -362,7 +362,7 @@ class CppGenerator:
             member = node.get("member", "")
             if isinstance(target, dict) and target.get("__type__") == "MemberArrayRef":
                 indices = target.get("indices", [])
-                if indices and isinstance(indices[0], list) and len(indices[0]) == 2:
+                if indices and isinstance(indices[0], list) and len(indices[0]) >= 2:
                     lo = indices[0][0]
                     hi = indices[0][1]
                     if lo is not None and hi is not None:
@@ -378,10 +378,10 @@ class CppGenerator:
             safe_name = _safe_ident(name)
             indices = node.get("indices", [])
             dims = self._get_var_dim(name)
-            if dims and any(isinstance(idx, list) and len(idx) == 2 for idx in indices):
+            if dims and any(isinstance(idx, list) and len(idx) >= 2 for idx in indices):
                 # Determine which dimensions have ranges
                 range_dims = [i for i, idx in enumerate(indices)
-                              if isinstance(idx, list) and len(idx) == 2]
+                              if isinstance(idx, list) and len(idx) >= 2]
                 if range_dims:
                     # Assign lambda parameter names: 'i', 'j', 'k', ... for each range dim
                     # in dimension order (0, 1, 2, ...)
@@ -468,14 +468,23 @@ class CppGenerator:
                         lb = self._dim_lower_bound(i, name)
                         if i in range_dims:
                             size_val = range_sizes[range_idx_offset]
+                            # Compute the range-lower-bound offset: (range_lb - lb)
+                            # so that flat index maps into the correct Fortran range,
+                            # not starting from 1.
+                            range_lb = indices[i][0]
+                            range_lb_off = ""
+                            if range_lb is not None:
+                                range_lb_str = self._expr_str(range_lb)
+                                if range_lb_str != str(lb):
+                                    range_lb_off = f" + ({range_lb_str} - {lb})"
                             if len(range_dims) == 1:
                                 # Single range: param is the Fortran index, subtract lb
                                 idx_exprs.append(f"({flat_param} - {lb})")
                             elif range_idx_offset == 0:
-                                idx_exprs.append(f"(({flat_param} - 1) % {size_val})")
+                                idx_exprs.append(f"(({flat_param} - 1) % {size_val}){range_lb_off}")
                             else:
                                 stride_val = range_strides[range_idx_offset]
-                                idx_exprs.append(f"((({flat_param} - 1) / {stride_val}) % {size_val})")
+                                idx_exprs.append(f"((({flat_param} - 1) / {stride_val}) % {size_val}){range_lb_off}")
                             range_idx_offset += 1
                         elif idx is not None:
                             idx_exprs.append(f"({self._expr_str(idx)} - {lb})")
@@ -512,13 +521,70 @@ class CppGenerator:
                             hi_str = f"({lb} + {dim_sz} - 1)"
                         else:
                             hi_str = self._expr_str(idx_range[1])
-                        result = f"f2c::ido({lo_str}, {hi_str}, [&](f2c_integer {flat_param}) {{ return {inner_expr}; }})"
+                        # Handle stride (triplet notation: lo:hi:stride)
+                        if len(idx_range) >= 3:
+                            stride_str = self._expr_str(idx_range[2])
+                            result = f"f2c::ido({lo_str}, {hi_str}, {stride_str}, [&](f2c_integer {flat_param}) {{ return {inner_expr}; }})"
+                        else:
+                            result = f"f2c::ido({lo_str}, {hi_str}, [&](f2c_integer {flat_param}) {{ return {inner_expr}; }})"
                     else:
                         # Multi-range: use flat index 1..total
                         lo = indices[range_dims[0]][0]
                         lo_str = self._expr_str(lo)
                         result = f"f2c::ido({lo_str}, {total_str}, [&](f2c_integer {flat_param}) {{ return {inner_expr}; }})"
                     return result
+        # Handle vector subscript: FunctionCall representing arr(vec_idx) where vec_idx is
+        # an array variable (e.g., integer :: idx(3); a(idx) in a WRITE statement).
+        if isinstance(node, dict) and node.get("__type__") == "FunctionCall":
+            name = node.get("name", "").lower()
+            safe_name = _safe_ident(name)
+            args = node.get("args", [])
+            arr_dims = self._get_var_dim(name)
+            if arr_dims:
+                # Check if any argument is an array variable (vector subscript)
+                has_vector = False
+                for arg in args:
+                    if isinstance(arg, dict) and arg.get("__type__") == "Identifier":
+                        if self._get_var_dim(arg.get("name", "").lower()):
+                            has_vector = True
+                            break
+                if has_vector:
+                    # Build inner index expression with indirection
+                    idx_strs = []
+                    vector_size = None
+                    for i, arg in enumerate(args):
+                        lb = self._dim_lower_bound(i, name)
+                        if isinstance(arg, dict) and arg.get("__type__") == "Identifier":
+                            aname = arg.get("name", "").lower()
+                            adims = self._get_var_dim(aname)
+                            if adims:
+                                safe_aname = _safe_ident(aname)
+                                idx_strs.append(f"({safe_aname}[_f2c_fi - 1] - {lb})")
+                                if vector_size is None:
+                                    vector_size = self._array_size_expr(adims)
+                            else:
+                                idx_strs.append(f"({self._expr_str(arg)} - {lb})")
+                        else:
+                            idx_strs.append(f"({self._expr_str(arg)} - {lb})")
+                    # Flatten for column-major (multi-D support)
+                    if len(idx_strs) > 1:
+                        flat_parts = []
+                        stride_parts = []
+                        for i, idx in enumerate(idx_strs):
+                            if not stride_parts:
+                                flat_parts.append(f"({idx})")
+                            else:
+                                stride_expr = " * ".join(stride_parts)
+                                flat_parts.append(f"({idx}) * ({stride_expr})")
+                            if i < len(arr_dims):
+                                sz_str = self._dim_stride_str(arr_dims[i], name)
+                                if sz_str != "1":
+                                    stride_parts.append(sz_str)
+                        inner_expr = f"{safe_name}[{' + '.join(flat_parts)}]"
+                    else:
+                        inner_expr = f"{safe_name}[{idx_strs[0]}]"
+                    return (f"f2c::ido(1, {vector_size}, "
+                            f"[&](f2c_integer _f2c_fi) {{ return {inner_expr}; }})")
         return expr
 
     def _scan_array_refs(self, stmt: dict, result_set: set, char_set: set = None):
@@ -8093,8 +8159,8 @@ class CppGenerator:
                 for i, idx in enumerate(indices):
                     if idx is not None:
                         lb = self._dim_lower_bound(i, name)
-                        # Handle range [lo, hi] - use lower bound
-                        if isinstance(idx, list) and len(idx) == 2:
+                        # Handle range [lo, hi] or [lo, hi, stride] - use lower bound
+                        if isinstance(idx, list) and len(idx) >= 2:
                             idx_strs.append(f"({self._expr_str(idx[0])} - {lb})")
                         else:
                             idx_strs.append(f"({self._expr_str(idx)} - {lb})")
@@ -8124,8 +8190,8 @@ class CppGenerator:
             for i, idx in enumerate(indices):
                 if idx is not None:
                     lb = self._dim_lower_bound(i, name_raw)
-                    # Handle range [lo, hi] - use lower bound
-                    if isinstance(idx, list) and len(idx) == 2:
+                    # Handle range [lo, hi] or [lo, hi, stride] - use lower bound
+                    if isinstance(idx, list) and len(idx) >= 2:
                         idx_strs.append(f"({self._expr_str(idx[0])} - {lb})")
                     else:
                         idx_strs.append(f"({self._expr_str(idx)} - {lb})")
@@ -8163,7 +8229,7 @@ class CppGenerator:
             for i, idx in enumerate(indices):
                 if idx is not None:
                     lb = 1  # Fortran default lower bound
-                    if isinstance(idx, list) and len(idx) == 2:
+                    if isinstance(idx, list) and len(idx) >= 2:
                         idx_strs.append(f"({self._expr_str(idx[0])} - {lb})")
                     else:
                         idx_strs.append(f"({self._expr_str(idx)} - {lb})")

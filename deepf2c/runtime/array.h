@@ -11,6 +11,12 @@
 #include <new>
 #include <type_traits>
 
+// Forward declaration: data_var<T> defined in f2c_data.h (included before this via common.h)
+// Constructor overloads below accept data_var<T>* for DATA-initialized arrays.
+namespace f2c {
+template<typename T> struct data_var;
+}
+
 namespace f2c {
 
 // ═══════════════════════════════════════════════════════════
@@ -22,6 +28,8 @@ struct arr1d {
     T* data=nullptr; f2c_integer extent=0, lbound=1, stride=1; bool owns=false;
     arr1d()=default;
     arr1d(T* p,f2c_integer n,f2c_integer lb=1):data(p),extent(n),lbound(lb),stride(1),owns(false){}
+    // Accept DATA-initialized arrays (data_var<T>[] -> T* via operator&)
+    arr1d(data_var<T>* p,f2c_integer n,f2c_integer lb=1):data(&(*p)),extent(n),lbound(lb),stride(1),owns(false){}
     static arr1d view(T* p,f2c_integer n,f2c_integer lb,f2c_integer st){arr1d r;r.data=p;r.extent=n;r.lbound=lb;r.stride=st;return r;}
     ~arr1d(){if(owns&&data){delete[] data;}}
     arr1d(const arr1d&)=delete; arr1d& operator=(const arr1d&)=delete;
@@ -79,6 +87,8 @@ struct arr2d {
     T* data=nullptr; f2c_integer ext1=0,ext2=0,lb1=1,lb2=1,s1=1,s2=0; bool owns=false;
     arr2d()=default;
     arr2d(T* p,f2c_integer d1,f2c_integer d2,f2c_integer l1=1,f2c_integer l2=1):data(p),ext1(d1),ext2(d2),lb1(l1),lb2(l2),s1(1),s2(d1),owns(false){}
+    // Accept DATA-initialized arrays (data_var<T>[] -> T* via operator&)
+    arr2d(data_var<T>* p,f2c_integer d1,f2c_integer d2,f2c_integer l1=1,f2c_integer l2=1):data(&(*p)),ext1(d1),ext2(d2),lb1(l1),lb2(l2),s1(1),s2(d1),owns(false){}
     static arr2d view(T* p,f2c_integer d1,f2c_integer d2,f2c_integer l1,f2c_integer l2,f2c_integer st1,f2c_integer st2){arr2d r;r.data=p;r.ext1=d1;r.ext2=d2;r.lb1=l1;r.lb2=l2;r.s1=st1;r.s2=st2;return r;}
     ~arr2d(){if(owns&&data)delete[] data;}
     arr2d(const arr2d&)=delete; arr2d& operator=(const arr2d&)=delete;

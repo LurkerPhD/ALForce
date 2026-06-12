@@ -5654,7 +5654,7 @@ class CppGenerator:
 
     def _emit_implied_do(self, item: dict, unit: int, fmt: str = None):
         """Emit f2c::ido() for implied-DO instead of expanding into for loops."""
-        do_var = item.get("var", "i")
+        do_var = item.get("var", "i").lower()
         start = self._expr_str(item.get("start", 1))
         end = self._expr_str(item.get("end", 1))
         step = item.get("step")
@@ -5691,7 +5691,7 @@ class CppGenerator:
         """
         if outer_vars is None:
             outer_vars = []
-        do_var = item.get("var", "i")
+        do_var = item.get("var", "i").lower()
         start = self._expr_str(item.get("start", 1))
         end = self._expr_str(item.get("end", 1))
         step = item.get("step")

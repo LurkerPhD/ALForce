@@ -41,7 +41,7 @@ return
 end
 
 subroutine adddouble(a, b)
-double precision, intent(inout) :: a, b
+complex(kind=8), intent(inout) :: a, b
 a = a + b
 call count1
 print*, get_cnt()
@@ -57,7 +57,7 @@ program main
 
     integer ia, ib
     real ra, rb
-    double precision da, db
+    complex(kind=8) da, db
 
     ia = 1
     ib = 3
@@ -67,8 +67,8 @@ program main
     rb = 3.4
     call adder(ra,rb)
     print*, ra, rb
-    da = 973.322
-    db = 213.496
+    da = (973.322, 0.0)
+    db = (213.496, 0.0)
     call adder(da,db)
     print*, da, db
 

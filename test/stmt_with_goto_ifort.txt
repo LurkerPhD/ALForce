@@ -1,0 +1,2 @@
+ foo begin
+ label 1

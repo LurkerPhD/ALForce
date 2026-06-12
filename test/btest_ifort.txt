@@ -1,0 +1,5 @@
+ 13 = 0b1101
+ Bit position                     0 is T
+ Bit position                     1 is F
+ Bit position                     2 is T
+ Bit position                     3 is T

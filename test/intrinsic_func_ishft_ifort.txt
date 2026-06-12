@@ -1,0 +1,2 @@
+ the value of ishft                    100  and                     25  is 
+                   400

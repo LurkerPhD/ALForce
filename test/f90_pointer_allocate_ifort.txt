@@ -1,0 +1,7 @@
+ Before deallocate:
+  associated(p) = T
+  p =   1.00000000000000        2.00000000000000        3.00000000000000     
+   4.00000000000000        5.00000000000000     
+ After deallocate:
+  associated(p) = F
+ p is now disassociated (invalid)

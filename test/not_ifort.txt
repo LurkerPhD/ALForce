@@ -1,0 +1,2 @@
+ Original number:           10
+ Result of NOT (bitwise NOT):          -11

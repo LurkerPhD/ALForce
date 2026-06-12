@@ -1,0 +1,4 @@
+ file 12 err at 15, ios=                    37
+ file 12 err at 25, ios=                    29
+ file 13 err at 35, ios=                    37
+ file 14 err at 45, ios=                    29

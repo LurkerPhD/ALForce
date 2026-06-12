@@ -15,6 +15,13 @@ c     DEC RECORD declaration
       record /point_st/ pt, pts(3)
       integer i
 
+c     Nested STRUCTURE
+      structure /rect_st/
+        record /point_st/ top_left
+        record /point_st/ bot_right
+      end structure
+      record /rect_st/ r
+
       pt.x = 1.0
       pt.y = 2.0
       pt.id = 42
@@ -32,13 +39,6 @@ c     Array of records
         write(6, '(2f5.1, i4)') pts(i).x, pts(i).y, pts(i).id
       enddo
 
-c     Nested STRUCTURE
-      structure /rect_st/
-        record /point_st/ top_left
-        record /point_st/ bot_right
-      end structure
-
-      record /rect_st/ r
       r.top_left.x = 0.0
       r.top_left.y = 10.0
       r.bot_right.x = 10.0

@@ -1,0 +1,4 @@
+SCRATCH: scratch 
+Open deleted file iostat:    29
+STATUS=NEW iostat (first):     0
+STATUS=NEW iostat (second):    10

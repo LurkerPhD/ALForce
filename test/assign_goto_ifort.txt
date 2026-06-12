@@ -1,0 +1,5 @@
+reached label 10
+reached label 20
+reached label 30
+lbl1 -> 50
+lbl2 -> 60

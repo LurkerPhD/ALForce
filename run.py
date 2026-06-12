@@ -76,12 +76,7 @@ class TestCase:
     name: str
     fort_sources: list[Path]
     is_multi_file: bool = False
-    @property
-    def fort_target(self) -> str:
-        return f"f2c_{self.name}_fortran"
-    @property
-    def cpp_target(self) -> str:
-        return f"f2c_{self.name}_cpp"
+
 
 @dataclass
 class TestResult:
@@ -255,10 +250,9 @@ def run_tests(tests: list[TestCase],
     fc_short = _compiler_short_name(fc_path)
     phase_stats: dict[str, dict] = {}
     blacklist = load_blacklist()
-    bl_gfortran = blacklist.get("gfortran", set())
-    bl_convert  = set(blacklist.get("convert", set())) | bl_gfortran
+    bl_compiler = blacklist.get(fc_short, set())
+    bl_convert  = set(blacklist.get("convert", set())) | bl_compiler
     bl_build    = blacklist.get("build", set())
-    bl_diff     = blacklist.get("diff", set())
 
     fort_exe_dir = BUILD_DIR / "fort_exe"
     cpp_exe_dir  = BUILD_DIR / "cpp_exe"
@@ -294,6 +288,20 @@ def run_tests(tests: list[TestCase],
         print(f"\n{bold(ph)} CMake configure ...")
         log_write(f"{ph} CMake configure")
         log_write("=" * 60)
+
+        # Auto-clean CMake cache if compiler changed
+        _cache_path = Path(BUILD_DIR) / "CMakeCache.txt"
+        if _cache_path.is_file():
+            _cached_fc = "gfortran"
+            for _line in _cache_path.read_text().splitlines():
+                if _line.startswith("FC_COMPILER:"):
+                    _cached_fc = _line.split("=", 1)[-1].strip()
+                    break
+            if _cached_fc != fc_short:
+                print(f"  {yellow('FC_COMPILER changed:')} {_cached_fc} → {fc_short}, wiping cache")
+                import shutil
+                shutil.rmtree(BUILD_DIR)
+                BUILD_DIR.mkdir(parents=True, exist_ok=True)
 
         cfg_cmd = ["cmake", "-S", str(TEST_DIR), "-B", str(BUILD_DIR),
                     "-DCMAKE_BUILD_TYPE=Debug"]
@@ -343,9 +351,9 @@ def run_tests(tests: list[TestCase],
         log_write(f"\n{ph} Fortran build ({n_build} tests)")
         log_write("=" * 60)
         t_phase = time.time()
-        ft = [f"f2c_{t.name}_fortran" for t in build_tests]
+        ft = [f"f2c_{t.name}_{fc_short}" for t in build_tests]
         ft_ok = _build_targets(ft, parallel, fort_exe_dir, cpp_exe_dir, log_write, cmake_env=_build_env)
-        fortran_ok = {t.removeprefix("f2c_").removesuffix("_fortran") for t, ok in ft_ok.items() if ok}
+        fortran_ok = {t.removeprefix("f2c_").removesuffix(f"_{fc_short}") for t, ok in ft_ok.items() if ok}
         n_fok = len(fortran_ok)
         n_ffail = n_build - n_fok
         phase_stats["2_fortran"] = {
@@ -481,7 +489,7 @@ def run_tests(tests: list[TestCase],
         if not _do_configure():
             log_fh.close()
             return results, phase_stats
-        active = [t for t in tests if t.name not in bl_gfortran]
+        active = [t for t in tests if t.name not in bl_compiler]
         fortran_ok = _build_fortran(active)
         ph = _next_phase()
         print(f"\n{bold(ph)} Run Fortran & save output ({len(active)} tests)")
@@ -491,7 +499,7 @@ def run_tests(tests: list[TestCase],
         n_run_ok = 0
         n_run_fail = 0
         for t in active:
-            exe = fort_exe_dir / t.fort_target
+            exe = fort_exe_dir / f"f2c_{t.name}_{fc_short}"
             if not exe.is_file():
                 r = TestResult(name=t.name, skip_reason="fort exe missing")
                 results.append(r)
@@ -517,7 +525,7 @@ def run_tests(tests: list[TestCase],
         print(f"  {green(str(n_run_ok))} ok, {red(str(n_run_fail))} failed  (total: {len(active)})")
 
     elif run_mode == "f2c":
-        active = [t for t in tests if t.name not in bl_gfortran]
+        active = [t for t in tests if t.name not in bl_compiler]
         converted_ok = _do_convert(active)
         for t in active:
             if t.name in converted_ok:
@@ -526,7 +534,7 @@ def run_tests(tests: list[TestCase],
                 results.append(TestResult(name=t.name, skip_reason="convert failed"))
 
     elif run_mode == "cpp":
-        active = [t for t in tests if t.name not in bl_gfortran]
+        active = [t for t in tests if t.name not in bl_compiler]
         f2c_active = [t for t in active if t.name not in bl_convert]
         for t in active:
             if t.name in bl_convert:
@@ -548,7 +556,7 @@ def run_tests(tests: list[TestCase],
         n_run_ok = 0
         n_run_fail = 0
         for t in cpp_active:
-            exe = cpp_exe_dir / t.cpp_target
+            exe = cpp_exe_dir / f"f2c_{t.name}_cpp"
             if not exe.is_file():
                 r = TestResult(name=t.name, skip_reason="cpp exe missing")
                 results.append(r)
@@ -579,10 +587,10 @@ def run_tests(tests: list[TestCase],
                 print(f"  {yellow('SKIP')} {cyan(t.name)} ({reason})")
 
     elif run_mode == "diff":
-        bl_skip = [t for t in tests if t.name in bl_gfortran]
-        active   = [t for t in tests if t.name not in bl_gfortran]
+        bl_skip = [t for t in tests if t.name in bl_compiler]
+        active   = [t for t in tests if t.name not in bl_compiler]
         for t in bl_skip:
-            results.append(TestResult(name=t.name, skip_reason="gfortran blacklist"))
+            results.append(TestResult(name=t.name, skip_reason=f"{fc_short} blacklist"))
         if compare_mode == "live":
             # Live mode: always rebuild & run Fortran, then compare C++ against live output
             need_fort = list(active)
@@ -596,7 +604,7 @@ def run_tests(tests: list[TestCase],
                 return results, phase_stats
             fort_ok_set = _build_fortran(need_fort)
             for t in need_fort:
-                exe = fort_exe_dir / t.fort_target
+                exe = fort_exe_dir / f"f2c_{t.name}_{fc_short}"
                 if exe.is_file() and t.name in fort_ok_set:
                     ok, out = run_exe(exe)
                     if ok:
@@ -653,7 +661,7 @@ def run_tests(tests: list[TestCase],
                 results.append(r)
                 print(f"    [{i:>{w5}}/{len(tests)}] {yellow('SKIP')} {t.name} (fort output missing)")
                 continue
-            ce = cpp_exe_dir / t.cpp_target
+            ce = cpp_exe_dir / f"f2c_{t.name}_cpp"
             r.fort_ok = True
             r.cpp_ok, co = run_exe(ce)
             r.match = compare(fo, co) if r.cpp_ok else False

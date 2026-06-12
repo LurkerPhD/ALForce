@@ -1,0 +1,4 @@
+ Original string:  Hello, World      end
+ Trimmed  string:  Hello, World      end
+ Trimmed  string:  Hello, Worldend
+ Original string:  Hello, World      end

@@ -1,0 +1,5 @@
+PAD=YES: [hello     ]
+PAD=NO: read failed (expected)
+OPEN iostat for missing file:    29
+OPEN iostat:     0
+CLOSE iostat:     0

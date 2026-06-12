@@ -39,7 +39,7 @@ if(FC_COMPILER MATCHES "gfortran")
         string(APPEND FORT_FLAGS " -fdefault-real-8")
     endif()
 elseif(FC_COMPILER MATCHES "ifort")
-    set(FORT_FLAGS "-zero")
+    set(FORT_FLAGS "-zero -fpscomp:general -assume:byterecl -w")
     if(INT8)
         string(APPEND FORT_FLAGS " -i8")
     endif()
@@ -51,6 +51,13 @@ else()
 endif()
 # Append to existing flags so CMAKE_BUILD_TYPE flags (e.g. -g for Debug) are preserved
 set(CMAKE_Fortran_FLAGS "${CMAKE_Fortran_FLAGS} ${FORT_FLAGS}")
+
+# Add test/ directory to Fortran include path (for INCLUDE statements)
+set(CMAKE_Fortran_FLAGS "${CMAKE_Fortran_FLAGS} -I${CMAKE_CURRENT_SOURCE_DIR}")
+# Also add test/include/ for include_test.prm etc.
+if(IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    set(CMAKE_Fortran_FLAGS "${CMAKE_Fortran_FLAGS} -I${CMAKE_CURRENT_SOURCE_DIR}/include")
+endif()
 
 # ── Output directories ────────────────────────────────────────
 set(FORT_EXE_DIR "${CMAKE_BINARY_DIR}/fort_exe")
@@ -85,13 +92,17 @@ foreach(F ${FORT_SRCS})
     set(GEN_DIR "${CMAKE_BINARY_DIR}/gen/${NAME}")
 
     # ── 1) Fortran executable ─────────────────────────────────
-    add_executable(f2c_${NAME}_fortran "${F}")
-    set_target_properties(f2c_${NAME}_fortran PROPERTIES
+    add_executable(f2c_${NAME}_${FC_COMPILER} "${F}")
+    set_target_properties(f2c_${NAME}_${FC_COMPILER} PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${FORT_EXE_DIR}"
     )
     # Per-file flags: some .f90 files use fixed-form constructs (DEC extensions)
     if("${NAME}" STREQUAL "structure_record")
-        set_source_files_properties("${F}" PROPERTIES COMPILE_FLAGS "-ffixed-form")
+        if(FC_COMPILER MATCHES "gfortran")
+            set_source_files_properties("${F}" PROPERTIES COMPILE_FLAGS "-ffixed-form")
+        elseif(FC_COMPILER MATCHES "ifort")
+            set_source_files_properties("${F}" PROPERTIES COMPILE_FLAGS "-fixed")
+        endif()
     endif()
 
     # ── 2) C++ executable ─────────────────────────────────────
@@ -118,7 +129,7 @@ foreach(F ${FORT_SRCS})
     add_custom_target(f2c_${NAME}_cpp DEPENDS "${CPP_TARGET}")
 
     # Wire into aggregate targets
-    add_dependencies(all_fortran  f2c_${NAME}_fortran)
+    add_dependencies(all_fortran  f2c_${NAME}_${FC_COMPILER})
     add_dependencies(all_cpp      f2c_${NAME}_cpp)
 endforeach()
 

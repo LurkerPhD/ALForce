@@ -1,0 +1,1 @@
+ The result of IOR(A, B) is:                    13

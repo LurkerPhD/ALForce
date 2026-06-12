@@ -1,5 +1,17 @@
 {
     "gfortran": [
+        "calling_conversion_check",
+        "pause",
+        "pause_demo"
+    ],
+    "ifort": [
+        "addIntSize",
+        "char2function",
+        "calling_conversion_check",
+        "sbut11",
+        "pause",
+        "pause_demo",
+        "wall_time"
     ],
     "convert": [],
     "build": [],

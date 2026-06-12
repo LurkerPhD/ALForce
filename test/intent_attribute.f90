@@ -15,6 +15,7 @@ contains
   subroutine sub_out(y, n)
     integer, intent(in) :: n
     real, intent(out) :: y(n)
+    integer i
     do i=1,n
       y(i) = real(i * 10)
     enddo
@@ -24,6 +25,7 @@ contains
   subroutine sub_inout(z, n)
     integer, intent(in) :: n
     real, intent(inout) :: z(n)
+    integer i
     do i=1,n
       z(i) = z(i) * 2.0
     enddo

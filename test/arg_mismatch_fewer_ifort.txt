@@ -1,0 +1,3 @@
+--- Call with 2 args (expects 3) ---
+sub_expects_3 got:    1.0   2.0   2.0
+--- Call with 1 arg (expects 4) ---

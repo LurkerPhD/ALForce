@@ -17,8 +17,8 @@ set(GEN_DIR "${CMAKE_BINARY_DIR}/gen/multi_common")
 get_filename_component(PROJ_ROOT "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY DIRECTORY)
 
 # ── 1) Fortran executable ────────────────────────────────────
-add_executable(f2c_multi_common_fortran ${FORT_SRCS})
-set_target_properties(f2c_multi_common_fortran PROPERTIES
+add_executable(f2c_multi_common_${FC_COMPILER} ${FORT_SRCS})
+set_target_properties(f2c_multi_common_${FC_COMPILER} PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${FORT_EXE_DIR}"
 )
 
@@ -32,5 +32,5 @@ add_custom_target(f2c_multi_common_cpp
 )
 
 # Wire into parent aggregate targets
-add_dependencies(all_fortran  f2c_multi_common_fortran)
+add_dependencies(all_fortran  f2c_multi_common_${FC_COMPILER})
 add_dependencies(all_cpp      f2c_multi_common_cpp)

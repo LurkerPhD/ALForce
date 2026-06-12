@@ -1,0 +1,16 @@
+ --- Start of loop1 iteration i =                     1
+ loop j =                     1
+ cycle loop1 触发
+ --- Start of loop1 iteration i =                     2
+ loop j =                     1
+ cycle loop1 触发
+ --- Start of loop1 iteration i =                     3
+ loop j =                     1
+ cycle loop1 触发
+ --- Start of loop1 iteration i =                     4
+ loop j =                     1
+ cycle loop1 触发
+ --- Start of loop1 iteration i =                     5
+ loop j =                     1
+ cycle loop1 触发
+ Program finished.

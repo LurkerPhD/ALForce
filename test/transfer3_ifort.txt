@@ -1,0 +1,2 @@
+ Value of b: 42                                                                 
+                      

@@ -41,6 +41,7 @@ program test_assumed_shape
   real :: a(5) = (/1.0, 2.0, 3.0, 4.0, 5.0/)
   real :: mat(2, 3)
   real :: arr2(0:3) = (/10.0, 20.0, 30.0, 40.0/)
+  integer :: i, j
 
   write(6, '(f6.1)') sum_arr(a)
 

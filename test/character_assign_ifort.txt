@@ -1,0 +1,22 @@
+      
+ HELLO
+ world
+ word 
+      
+ HELLO
+ world
+ Word 
+ the len of STR2 is                     5
+      
+ HELLO
+ world
+ wOrd 
+ the len of STR22 is                     5
+      
+ HELLO
+ world
+ worD 
+      
+ HELLO
+ world
+ woRd 

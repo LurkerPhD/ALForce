@@ -15,7 +15,7 @@ All three must work without recompiling the other side. Key requirements:
 
 Supports F77 fixed-format and F90 free-format. Focus: incremental migration of legacy scientific code.
 
-**Requirements**: Python 3.8+, g++ 8+, gfortran or ifort, CMake 3.14+.
+**Requirements**: Python 3.8+, g++ 8+, gfortran or ifort (2021.4.0), CMake 3.14+. ifort requires Intel oneAPI environment (`/opt/intel/oneapi/setvars.sh`) — the test runner sources it automatically.
 
 Design docs live in `docs/spec/`. The overview doc (`docs/spec/01-overview.md`) has the full project goal and scenario description.
 
@@ -32,13 +32,16 @@ python3 run.py add_reals array_ops
 python3 run.py --filter common
 
 # Run modes:
-python3 run.py --run fort add_reals   # Build & run Fortran, save output to test/{FC}_{name}.txt
+python3 run.py --run fort add_reals   # Build & run Fortran, save output to test/{name}_{FC}.txt
 python3 run.py --run f2c  add_reals   # Convert Fortran → C++ only
 python3 run.py --run cpp  add_reals   # Convert → build → run C++
 python3 run.py --run diff add_reals   # Compare C++ vs saved Fortran .txt (default)
+python3 run.py --compare-mode live    # Always rebuild & run Fortran, compare live, update .txt
+python3 run.py --compare-mode txt     # Don't rebuild & run Fortran, use cache .txt to diff
 
 # Compiler selection:
 python3 run.py --fc ifort --cc g++            # Use ifort + g++
+python3 run.py --fc gfortran --cc g++            # Use gfortran + g++
 python3 run.py --fc /opt/intel/.../ifort       # Full path to compiler
 
 # Parallel build with compiler flag emulation
@@ -57,7 +60,7 @@ python3 run_pipeline.py --clean                # Wipe intermediates
 
 There are no lint commands configured for this project. Always pass `--clean` to `run.py` between development iterations to avoid stale artifacts.
 
-**Fortran output caching**: `--run fort` saves stdout to `test/{FC}_{name}.txt` (e.g., `test/gfortran_add_reals.txt`). Subsequent `--run diff` reads this file instead of re-building Fortran. These `.txt` files are git-managed so they can be shared across environments or compiler versions.
+**Fortran output caching**: `--run fort` saves stdout to `test/{name}_{FC}.txt` (e.g., `test/add_reals_gfortran.txt`). Subsequent `--run diff` reads this file instead of re-building Fortran. Use `--compare-mode live` to always rebuild Fortran and update the .txt. These `.txt` files are git-managed so they can be shared across environments or compiler versions.
 
 ## High-Level Architecture
 
@@ -94,12 +97,15 @@ Steps are incremental — `check_step_done()` in `pipeline_utils.py` skips compl
 
 | Mode | Phases | Description |
 |------|--------|-------------|
-| `--run fort` | Configure → Fortran build → Run | Build & run Fortran, save stdout to `test/{FC}_{name}.txt` |
+| `--run fort` | Configure → Fortran build → Run | Build & run Fortran, save stdout to `test/{name}_{FC}.txt` |
 | `--run f2c`  | Convert | Convert Fortran → C++ only (no compilation) |
 | `--run cpp`  | Convert → C++ build → Run | Full C++ pipeline |
 | `--run diff` | (Fortran if txt missing) → Convert → C++ build → Compare | **Default**. Compare C++ output against saved Fortran `.txt` |
+| `--run diff --compare-mode live` | Configure → Fortran build → Run → Convert → C++ build → Compare | Always rebuild Fortran live, compare, update .txt |
 
 Phase numbers are dynamically assigned at runtime based on which phases actually execute.
+
+**Compiler-aware Fortran targets**: Fortran executables are named `f2c_{name}_{FC}` (e.g., `f2c_add_reals_gfortran`, `f2c_add_reals_ifort`), preventing output conflicts when switching compilers. CMake receives `-DFC_COMPILER={fc_short}` to conditionally apply compiler-specific flags (gfortran: `-std=legacy -fdec`; ifort: `-zero`). Intel oneAPI environment is sourced automatically via `setvars.sh` when `--fc ifort` is used.
 
 645 test `.f`/`.f90` files in `test/`. Build artifacts go to `build_test/`:
 ```
@@ -145,13 +151,14 @@ The project is test-driven. The standard iteration cycle:
 
 ### Blacklist System
 
-`run_blacklist.json` categorizes failing tests with four keys:
+`run_blacklist.json` categorizes failing tests with compiler-specific keys:
 - **`gfortran`** — Cannot compile with gfortran; blocked, skip
-- **`convert`** — Pipeline conversion failure
-- **`build`** — C++ compilation failure
-- **`diff`** — Output mismatch
+- **`ifort`** — Cannot compile with ifort; blocked, skip
+- **`convert`** — Pipeline conversion failure (compiler-independent)
+- **`build`** — C++ compilation failure (compiler-independent)
+- **`diff`** — Output mismatch (compiler-independent, e.g., read-from-stdin tests)
 
-Only non-blacklisted tests are in scope for development. **Do not modify `run_blacklist.json`** — it is managed manually by the project owner.
+The test runner selects the compiler-specific blacklist automatically based on `--fc` (e.g., `--fc ifort` uses the `ifort` key). Only non-blacklisted tests are in scope for development. **Do not modify `run_blacklist.json`** — it is managed manually by the project owner.
 
 ### Status Tracking
 
@@ -167,6 +174,7 @@ Only update PROGRESS.md checkboxes and the stats table at end of file. Never cha
 ### Generated C++ Style
 
 Generated C++ must closely mirror the original Fortran structure — no large boilerplate blocks. Complex semantics are encapsulated in `runtime/` headers:
+- `--fc` flag controls RECL handling: gfortran passes RECL in bytes as-is; ifort multiplies by 4 (ifort RECL is in 4-byte words)
 - Functions in `extern "C" { ... }` for ABI compatibility
 - All parameters as `void*`, cast internally via `static_cast`
 - Variables use `f2c_*` typedefs (`f2c_real`, `f2c_integer`, `f2c_logical`)

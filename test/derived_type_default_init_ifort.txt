@@ -1,0 +1,8 @@
+Default config:
+  1 0.100E-05 F
+Custom config:
+  2 0.100E-02 T
+Default settings:
+ 1 1 0 0.50
+Modified settings:
+ 0 1 0 0.10

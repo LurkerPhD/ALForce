@@ -1,0 +1,7 @@
+ start
+ stmt 20
+ stmt 30                     2
+ stmt 10
+ stmt 30                     3
+ loop j is                     1
+ end

@@ -348,7 +348,7 @@ inline f2c_real tand(f2c_real x) {
 // Fortran starts with y = x if n odd, else y = 0 (not 1),
 // which affects rounding at intermediate steps.
 template<typename T>
-inline T pow_int(T x, f2c_integer m) {
+inline constexpr T pow_int(T x, f2c_integer m) {
     if (m == 0) return static_cast<T>(1.0);
     bool neg = m < 0;
     f2c_integer n = (neg ? -m : m);

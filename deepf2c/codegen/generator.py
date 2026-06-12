@@ -176,14 +176,21 @@ class CppGenerator:
     def _compute_total_size(self, dims: list) -> int:
         """Compute the total number of elements from dimension info."""
         total = 1
+        param_vals = getattr(self, '_param_values', {})
         for d in dims:
             if isinstance(d, list) and len(d) > 0:
                 if len(d) >= 2 and d[1] not in (":", "*", None):
-                    sz = int(d[1]) - int(d[0]) + 1
+                    lo = self._resolve_dim_bound(d[0], param_vals)
+                    hi = self._resolve_dim_bound(d[1], param_vals)
+                    if lo[0] and hi[0]:
+                        sz = hi[1] - lo[1] + 1
+                    else:
+                        sz = 1
                 elif d[0] in (":", "*"):
                     sz = 1
                 else:
-                    sz = int(d[0]) if isinstance(d[0], (int, str)) and str(d[0]).lstrip('-').isdigit() else 1
+                    resolved = self._resolve_dim_bound(d[0], param_vals)
+                    sz = resolved[1] if resolved[0] else 1
                 total *= sz
         return total
 
@@ -964,6 +971,88 @@ class CppGenerator:
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") != "Declaration":
                 self._collect_stmt_names(stmt, names, declared)
+
+    def _collect_param_values(self, body: list) -> dict:
+        """Collect PARAMETER constant values from the AST body and resolve them.
+        Returns {name_lower: resolved_int_value} for integer parameters
+        whose values can be determined at transpile time."""
+        raw = {}  # name -> initial_value AST node
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration" and stmt.get("var_type") == "PARAMETER":
+                for vi in stmt.get("variables", []):
+                    if isinstance(vi, dict):
+                        name = vi.get("name", "").lower()
+                        init = vi.get("initial_value")
+                        if name and init is not None:
+                            raw[name] = init
+
+        def _resolve(node, resolved):
+            """Recursively resolve a PARAMETER constant expression to an integer."""
+            if not isinstance(node, dict):
+                return None
+            t = node.get("__type__")
+            if t == "Literal":
+                val = node.get("value")
+                lit_type = node.get("lit_type", "")
+                if isinstance(val, int) and lit_type == "INTEGER":
+                    return val
+                if isinstance(val, (int, float)):
+                    return int(val)
+                return None
+            elif t == "Identifier":
+                n = node.get("name", "").lower()
+                if n in resolved:
+                    return resolved[n]
+                if n in raw:
+                    return _resolve(raw[n], resolved)
+                return None
+            elif t == "BinaryOp":
+                op = node.get("op", "")
+                left = _resolve(node.get("left"), resolved)
+                right = _resolve(node.get("right"), resolved)
+                if left is None or right is None:
+                    return None
+                if op == "+": return left + right
+                if op == "-": return left - right
+                if op == "*": return left * right
+                if op == "/": return left // right
+                if op == "**": return left ** right
+                return None
+            return None
+
+        # Iterate until no new resolutions (handles dependency chains like n2→n1)
+        resolved = {}
+        changed = True
+        while changed:
+            changed = False
+            for name, node in raw.items():
+                if name not in resolved:
+                    val = _resolve(node, resolved)
+                    if val is not None:
+                        resolved[name] = val
+                        changed = True
+        return resolved
+
+    def _resolve_dim_bound(self, bound, param_values: dict):
+        """Try to resolve a dimension bound to an integer value.
+        Returns (is_int, value) where:
+          - (True, int) if resolved to a concrete integer
+          - (False, str_expr) if not resolvable (pass through as C++ expression)"""
+        if isinstance(bound, int):
+            return (True, bound)
+        if isinstance(bound, str):
+            s = bound.strip().lower()
+            # Try as literal integer string
+            try:
+                return (True, int(s))
+            except ValueError:
+                pass
+            # Try as parameter name resolved to integer
+            if s in param_values:
+                return (True, param_values[s])
+            # Return as C++ expression string
+            return (False, s)
+        return (False, str(bound).lower())
 
     def _collect_stmt_names(self, stmt: dict, names: set, declared: set):
         """Collect undeclared identifier names from a statement."""
@@ -2104,6 +2193,8 @@ class CppGenerator:
         body = prog.get("body", [])
         self._format_labels = {s.get("label", 0): s.get("format_string", "") for s in body
                        if isinstance(s, dict) and s.get("__type__") == "Format" and s.get("label", 0)}
+        # Collect PARAMETER constant values for dimension bound resolution
+        self._param_values = self._collect_param_values(body)
 
         # Collect all labels for assigned GOTO handling (exclude endif_labels)
         self._all_func_labels = self._collect_assign_target_labels(body)
@@ -2520,6 +2611,7 @@ class CppGenerator:
         body = sub.get("body", [])
         self._format_labels = {s.get("label", 0): s.get("format_string", "") for s in body
                        if isinstance(s, dict) and s.get("__type__") == "Format" and s.get("label", 0)}
+        self._param_values = self._collect_param_values(body)
         save_names = set()
         declared = set()
         data_map = {}
@@ -3578,6 +3670,7 @@ class CppGenerator:
             self._emit(result_decl)
 
         body = func.get("body", [])
+        self._param_values = self._collect_param_values(body)
 
         # Detect entry Subroutine nodes in body (Fortran ENTRY)
         body_entries = []
@@ -4173,14 +4266,21 @@ class CppGenerator:
                 # Already declared C array / vector — use temp array + copy
                 dims = self._get_var_dim(tgt_key)
                 total = 1
+                param_vals = getattr(self, '_param_values', {})
                 for d in dims:
                     if isinstance(d, list) and len(d) > 0:
                         if len(d) >= 2 and d[1] != ":" and d[1] is not None:
-                            sz = int(d[1]) - int(d[0]) + 1
+                            lo = self._resolve_dim_bound(d[0], param_vals)
+                            hi = self._resolve_dim_bound(d[1], param_vals)
+                            if lo[0] and hi[0]:
+                                sz = hi[1] - lo[1] + 1
+                            else:
+                                sz = 1
                         elif d[0] == ":":
                             sz = 1  # deferred shape; will use actual value count
                         else:
-                            sz = int(d[0]) if isinstance(d[0], (int, str)) and str(d[0]).lstrip('-').isdigit() else 1
+                            resolved = self._resolve_dim_bound(d[0], param_vals)
+                            sz = resolved[1] if resolved[0] else 1
                         total *= sz
                 # For deferred-shape (vector) targets, use the actual value count
                 if total <= 1 and len(vals) > 1:
@@ -4499,12 +4599,19 @@ class CppGenerator:
                     val_name = value.get("name", "").lower()
                     val_dims = self._get_var_dim(val_name)
                     total = 1
+                    param_vals = getattr(self, '_param_values', {})
                     for d in val_dims:
                         if isinstance(d, list) and len(d) > 0:
                             if len(d) >= 2 and d[1] != ":" and d[1] is not None:
-                                sz = int(d[1]) - int(d[0]) + 1
+                                lo = self._resolve_dim_bound(d[0], param_vals)
+                                hi = self._resolve_dim_bound(d[1], param_vals)
+                                if lo[0] and hi[0]:
+                                    sz = hi[1] - lo[1] + 1
+                                else:
+                                    sz = 1
                             elif len(d) == 1:
-                                sz = int(d[0]) if d[0] != ":" else 1
+                                resolved = self._resolve_dim_bound(d[0], param_vals)
+                                sz = resolved[1] if resolved[0] and d[0] != ":" else 1
                             else:
                                 sz = 1
                             total *= sz
@@ -4539,12 +4646,19 @@ class CppGenerator:
                 return
             dims = self._get_var_dim(val_name)
             total = 1
+            param_vals = getattr(self, '_param_values', {})
             for d in dims:
                 if isinstance(d, list) and len(d) > 0:
                     if len(d) >= 2 and d[1] != ":" and d[1] is not None:
-                        sz = int(d[1]) - int(d[0]) + 1
+                        lo = self._resolve_dim_bound(d[0], param_vals)
+                        hi = self._resolve_dim_bound(d[1], param_vals)
+                        if lo[0] and hi[0]:
+                            sz = hi[1] - lo[1] + 1
+                        else:
+                            sz = 1
                     elif len(d) == 1:
-                        sz = int(d[0]) if d[0] != ":" else 1
+                        resolved = self._resolve_dim_bound(d[0], param_vals)
+                        sz = resolved[1] if resolved[0] and d[0] != ":" else 1
                     else:
                         sz = 1
                     total *= sz
@@ -6174,17 +6288,27 @@ class CppGenerator:
                 elif init_str and init_str.startswith(" = {") and dims:
                     # Array with braced init list (multiple DATA values)
                     dim_strs = []
+                    param_vals = getattr(self, '_param_values', {})
                     for d in dims:
                         if isinstance(d, list) and len(d) > 0:
                             if len(d) >= 2 and d[1] != ":":
-                                sz = int(d[1]) - int(d[0]) + 1
-                                dim_strs.append(str(sz))
+                                lo = self._resolve_dim_bound(d[0], param_vals)
+                                hi = self._resolve_dim_bound(d[1], param_vals)
+                                if lo[0] and hi[0]:
+                                    sz = hi[1] - lo[1] + 1
+                                    dim_strs.append(str(sz))
+                                else:
+                                    dim_strs.append(f"({hi[1]}) - ({lo[1]}) + 1")
                             else:
                                 val = d[0]
                                 if isinstance(val, int):
                                     dim_strs.append(str(val))
                                 else:
-                                    dim_strs.append("1")
+                                    resolved = self._resolve_dim_bound(val, param_vals)
+                                    if resolved[0]:
+                                        dim_strs.append(str(resolved[1]))
+                                    else:
+                                        dim_strs.append("1")
                     if dim_strs:
                         brackets = "".join(f"[{s}]" for s in dim_strs)
                         self._emit(f"f2c::fstring<{effective_char_len}> {_safe_ident(vname)}{brackets}{init_str};")
@@ -6193,17 +6317,27 @@ class CppGenerator:
                     self._declared_dims[vname.lower()] = dims
                 elif dims:
                     dim_strs = []
+                    param_vals = getattr(self, '_param_values', {})
                     for d in dims:
                         if isinstance(d, list) and len(d) > 0:
                             if len(d) >= 2 and d[1] != ":":
-                                sz = int(d[1]) - int(d[0]) + 1
-                                dim_strs.append(str(sz))
+                                lo = self._resolve_dim_bound(d[0], param_vals)
+                                hi = self._resolve_dim_bound(d[1], param_vals)
+                                if lo[0] and hi[0]:
+                                    sz = hi[1] - lo[1] + 1
+                                    dim_strs.append(str(sz))
+                                else:
+                                    dim_strs.append(f"({hi[1]}) - ({lo[1]}) + 1")
                             else:
                                 val = d[0]
                                 if isinstance(val, int):
                                     dim_strs.append(str(val))
                                 else:
-                                    dim_strs.append("1")
+                                    resolved = self._resolve_dim_bound(val, param_vals)
+                                    if resolved[0]:
+                                        dim_strs.append(str(resolved[1]))
+                                    else:
+                                        dim_strs.append("1")
                     if dim_strs:
                         if len(dim_strs) > 1:
                             total = " * ".join(dim_strs)
@@ -6246,11 +6380,19 @@ class CppGenerator:
                     self._declared_dims[vname.lower()] = dims
                 else:
                     dim_strs = []
+                    param_vals = getattr(self, '_param_values', {})
                     for d in dims:
                         if isinstance(d, list) and len(d) > 0:
                             if len(d) >= 2 and d[1] != ":":
-                                sz = int(d[1]) - int(d[0]) + 1
-                                dim_strs.append(str(sz))
+                                lo = self._resolve_dim_bound(d[0], param_vals)
+                                hi = self._resolve_dim_bound(d[1], param_vals)
+                                if lo[0] and hi[0]:
+                                    # Both resolved to integers: compute at generation time
+                                    sz = hi[1] - lo[1] + 1
+                                    dim_strs.append(str(sz))
+                                else:
+                                    # Emit C++ expression for compile-time evaluation
+                                    dim_strs.append(f"({hi[1]}) - ({lo[1]}) + 1")
                             else:
                                 val = d[0]
                                 if isinstance(val, int):
@@ -6260,13 +6402,18 @@ class CppGenerator:
                                 elif val == ":":
                                     dim_strs.append("1")
                                 else:
-                                    # Try to lower-case identifier names (PARAMETER values)
-                                    # to match C++ variable naming (e.g. 'N' → 'n')
-                                    dim_strs.append(str(val).lower())
+                                    # Try to resolve as PARAMETER constant first
+                                    resolved = self._resolve_dim_bound(val, param_vals)
+                                    if resolved[0]:
+                                        dim_strs.append(str(resolved[1]))
+                                    else:
+                                        # Use lower-cased expression string for C++
+                                        dim_strs.append(str(val).lower())
                     if dim_strs:
                         if len(dim_strs) > 1:
                             # Multi-D array: flatten to 1D (column-major for ABI compat)
-                            total = " * ".join(dim_strs)
+                            # Wrap each expression in parentheses for correct precedence
+                            total = " * ".join(f"({s})" for s in dim_strs)
                             brackets = f"[{total}]"
                         else:
                             brackets = "".join(f"[{s}]" for s in dim_strs)

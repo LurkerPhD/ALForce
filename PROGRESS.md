@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 29 |
+| ❌ convert失败 | 28 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 361 |
+| ✅ 已完成 (PASS) | 362 |
 | **总计** | **652** |
 
 ### ❌ 编译失败
@@ -127,7 +127,6 @@
 [x] complex_example (已完成)
 [x] complex_to_scalar
 [x] conjg (convert失败)
-[ ] const_expressions (convert失败)
 [ ] cosh (convert失败)
 [ ] cray_f90_pointer_mix (convert失败)
 [ ] cray_pointer_equivalence (convert失败)
@@ -501,6 +500,7 @@
 [x] confusing_var_names
 [x] const_analysis_1
 [x] const_analysis_2
+[x] const_expressions (convert失败)
 [x] const_expressions_2
 [x] contains_func_in_sub
 [x] contains_func_in_sub2

@@ -135,6 +135,15 @@ inline f2c_logical operator==(f2c_complex a, f2c_complex b) { return f2c_logical
 inline f2c_logical operator!=(f2c_complex a, f2c_complex b) { return f2c_logical(a.r != b.r || a.i != b.i ? -1 : 0); }
 inline f2c_logical operator==(f2c_dcomplex a, f2c_dcomplex b) { return f2c_logical(a.r == b.r && a.i == b.i ? -1 : 0); }
 inline f2c_logical operator!=(f2c_dcomplex a, f2c_dcomplex b) { return f2c_logical(a.r != b.r || a.i != b.i ? -1 : 0); }
+// f2c_complex comparison with scalar (Fortran: imaginary part treated as zero)
+inline f2c_logical operator==(f2c_complex a, f2c_real s) { return f2c_logical(a.r == s && a.i == f2c_real{0} ? -1 : 0); }
+inline f2c_logical operator!=(f2c_complex a, f2c_real s) { return f2c_logical(a.r != s || a.i != f2c_real{0} ? -1 : 0); }
+inline f2c_logical operator==(f2c_dcomplex a, f2c_double s) { return f2c_logical(a.r == s && a.i == f2c_r8{0} ? -1 : 0); }
+inline f2c_logical operator!=(f2c_dcomplex a, f2c_double s) { return f2c_logical(a.r != s || a.i != f2c_r8{0} ? -1 : 0); }
+inline f2c_logical operator==(f2c_complex a, int s) { return f2c_logical(a.r == static_cast<f2c_real>(s) && a.i == f2c_real{0} ? -1 : 0); }
+inline f2c_logical operator!=(f2c_complex a, int s) { return f2c_logical(a.r != static_cast<f2c_real>(s) || a.i != f2c_real{0} ? -1 : 0); }
+inline f2c_logical operator==(f2c_dcomplex a, int s) { return f2c_logical(a.r == static_cast<f2c_r8>(s) && a.i == f2c_r8{0} ? -1 : 0); }
+inline f2c_logical operator!=(f2c_dcomplex a, int s) { return f2c_logical(a.r != static_cast<f2c_r8>(s) || a.i != f2c_r8{0} ? -1 : 0); }
 
 #ifdef F2C_REAL_IS_DOUBLE
 // f2c_complex with f2c_double (long double when -r8) — avoids ambiguity with f2c_real (double)

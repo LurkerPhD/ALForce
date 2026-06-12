@@ -9,9 +9,9 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 71 |
+| ❌ C++编译失败 (build) | 70 |
 | ❌ convert失败 | 45 |
-| ⚠ 输出不一致 (DIFF) | 163 |
+| ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
 | ✅ 已完成 (PASS) | 268 |
 | **总计** | **645** |
@@ -53,7 +53,7 @@
 [x] f90_pointer_deallocate (已完成)
 [x] f90_pointer_nullify (C++编译失败)
 [x] func_in_if_cond (已完成)
-[ ] function_calls_with_its_name_as_arg (C++编译失败)
+[x] function_calls_with_its_name_as_arg (C++编译失败)
 [ ] getfilein (C++编译失败)
 [ ] goto_assigned_2 (C++编译失败)
 [ ] goto_forms (C++编译失败)
@@ -179,6 +179,7 @@
 
 > Fortran与C++输出不匹配
 
+[ ] function_calls_with_its_name_as_arg (Fortran运行时死锁-嵌套IO)
 [ ] arg_mismatch_kind (输出不一致)
 [ ] arg_mismatch_type (输出不一致)
 [ ] array_example (输出不一致)

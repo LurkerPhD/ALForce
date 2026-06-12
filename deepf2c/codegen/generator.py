@@ -643,6 +643,12 @@ class CppGenerator:
                         fwd_ps.append(f"{ptype} {pname}")
                     fwd_pstr = ", ".join(fwd_ps)
                     ret_type = unit.get("return_type", "REAL")
+                    if not ret_type:
+                        first = uname[0].lower() if uname else ''
+                        if first in 'ijklmn':
+                            ret_type = "INTEGER"
+                        else:
+                            ret_type = "REAL"
                     c_ret = self._c_type(ret_type)
                     # Handle CHARACTER*N return for forward decls
                     char_ret_len = 0
@@ -3173,6 +3179,13 @@ class CppGenerator:
         self._current_func_call_names = self._collect_func_call_names(func.get("body", []))
         self._scan_pointer_decls(func.get("body", []))
         ret_type = func.get("return_type", "REAL")
+        if not ret_type:
+            # Apply Fortran implicit typing to function result variable
+            first = name[0].lower() if name else ''
+            if first in 'ijklmn':
+                ret_type = "INTEGER"
+            else:
+                ret_type = "REAL"
         c_ret = self._c_type(ret_type)
 
         # Handle CHARACTER*N return type
@@ -3451,6 +3464,13 @@ class CppGenerator:
         """
         name = func.get("name", "unknown")
         ret_type = func.get("return_type", "REAL")
+        if not ret_type:
+            # Apply Fortran implicit typing to function result variable
+            first = name[0].lower() if name else ''
+            if first in 'ijklmn':
+                ret_type = "INTEGER"
+            else:
+                ret_type = "REAL"
         c_ret = self._c_type(ret_type)
         is_char_return = ret_type.upper().startswith("CHARACTER")
         if is_char_return:
@@ -4133,9 +4153,11 @@ class CppGenerator:
                                 pre_lines.append(f"{expected_ctype} {tmp_name} = static_cast<{expected_ctype}>({_safe_ident(arg_name)});")
                             arg_strs.append(f"&{tmp_name}")
                         else:
-                            arg_strs.append(f"&{_safe_ident(arg_name)}")
+                            addr_name = "_result_val" if arg_name == self.current_function else _safe_ident(arg_name)
+                            arg_strs.append(f"&{addr_name}")
                     else:
-                        arg_strs.append(f"&{_safe_ident(arg_name)}")
+                        addr_name = "_result_val" if arg_name == self.current_function else _safe_ident(arg_name)
+                        arg_strs.append(f"&{addr_name}")
             elif isinstance(a, dict) and a.get("__type__") == "ArrayRef":
                 # Array reference argument: pass address of element directly
                 # instead of extracting value into a temp scalar
@@ -5775,6 +5797,9 @@ class CppGenerator:
         ntype = node.get("__type__", "")
         if ntype == "Identifier":
             name = node.get("name", "?").lower()
+            # Inside a function, the function name refers to the result variable
+            if self.current_function and name == self.current_function:
+                return "_result_val"
             # Scalar pointees: dereference the pointer when used in expressions
             if name in self._pointee_map and name not in self._pointee_dims:
                 return f"*{_safe_ident(name)}"
@@ -6286,6 +6311,12 @@ class CppGenerator:
                                 break
                 params = unit.get("params", []) if unit else []
                 ret_type = unit.get("return_type", "") if unit else ""
+                if not ret_type:
+                    first = name[0].lower() if name else ''
+                    if first in 'ijklmn':
+                        ret_type = "INTEGER"
+                    else:
+                        ret_type = "REAL"
                 param_strs = []
                 alt_count_hdr = 0
                 for p in params:
@@ -6327,6 +6358,13 @@ class CppGenerator:
             for u in units:
                 if u.get("__type__") == "Function":
                     _f_rt = u.get("return_type", "REAL")
+                    if not _f_rt:
+                        _f_name = u.get("name", "")
+                        _f_first = _f_name[0].lower() if _f_name else ''
+                        if _f_first in 'ijklmn':
+                            _f_rt = "INTEGER"
+                        else:
+                            _f_rt = "REAL"
                     _f_crt = self._c_type(_f_rt)
                     if _f_rt.upper().startswith("CHARACTER"):
                         import re as _re
@@ -6355,6 +6393,12 @@ class CppGenerator:
                 lines.append("// C++ convenience wrappers (with return values)")
                 for name, unit in func_units:
                     ret_type = unit.get("return_type", "REAL")
+                    if not ret_type:
+                        first = name[0].lower() if name else ''
+                        if first in 'ijklmn':
+                            ret_type = "INTEGER"
+                        else:
+                            ret_type = "REAL"
                     c_ret = self._c_type(ret_type)
                     if ret_type.upper().startswith("CHARACTER"):
                         import re as _re

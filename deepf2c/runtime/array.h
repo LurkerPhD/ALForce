@@ -31,6 +31,8 @@ struct arr1d {
     const T& at(f2c_integer i)const{return data[(i-lbound)*stride];}
     T& operator()(f2c_integer i){return at(i);}
     const T& operator()(f2c_integer i)const{return at(i);}
+    T& operator[](f2c_integer i){return data[i*stride];}
+    const T& operator[](f2c_integer i)const{return data[i*stride];}
     bool allocate(f2c_integer n){if(owns&&data)delete[] data;data=new(std::nothrow)T[n];if(!data){extent=0;owns=false;return false;}extent=n;lbound=1;stride=1;owns=true;if constexpr(std::is_scalar_v<T>)std::memset(data,0,n*sizeof(T));return true;}
     void deallocate(){if(owns&&data){delete[] data;data=nullptr;extent=0;owns=false;}}
     f2c_integer size()const{return extent;}

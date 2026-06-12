@@ -66,6 +66,7 @@ class CppGenerator:
         self._optional_params: Set[str] = set()  # param names OPTIONAL in current scope
         self._optional_param_ptrs: dict = {}  # param_name -> pointer_name for optional params
         self._func_ret_types: dict = {}  # function name -> C++ return type
+        self._array_return_funcs: set = set()  # function names whose result is an array
         self._declared_dims: dict[str, list] = {}  # name -> dimensions for declared variables
         self._format_labels: dict[int, str] = {}
         self._emitted_vars: set = set()  # track variable names already emitted to avoid duplicates
@@ -3334,8 +3335,26 @@ class CppGenerator:
                                 _func_char_params.add(_vn)
         self._current_char_params = _func_char_params
 
+        # Check if result variable is an array (needs hidden result param)
+        _result_name = func.get("result_name", "").lower()
+        _is_array_result = False
+        if _result_name:
+            for _s in func.get("body", []):
+                if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                    for _vi in _s.get("variables", []):
+                        if isinstance(_vi, dict) and _vi.get("name", "").lower() == _result_name:
+                            _dim = _vi.get("dimension", [])
+                            if _dim:
+                                _is_array_result = True
+                            break
+
         # ═══ ABI-compatible entry point ═══
-        if is_char_return:
+        if _is_array_result:
+            # Array-valued function: hidden result pointer (like gfortran ABI)
+            abi_param_strs = ["void* _result"]
+            abi_param_strs.extend(f"void* _p_{p.get('name', 'x')}" for p in params)
+            abi_return = "void"
+        elif is_char_return:
             # Hidden result buffer convention (gfortran: result, len, params...)
             abi_param_strs = ["void* _result", f"size_t _result_len"]
             abi_param_strs.extend(f"void* _p_{p.get('name', 'x')}" for p in params)
@@ -3420,14 +3439,21 @@ class CppGenerator:
         self.current_result_name = func.get("result_name", "").lower()
         self._is_function = True
 
+        if _is_array_result:
+            self._array_return_funcs.add(name.lower())
+
         if cast_lines:
             self._emit("// Restore typed references from void*")
             for line in cast_lines:
                 self._emit(line)
             self._emit("")
 
-        result_decl = f"    {c_ret} _result_val = {{0}};"
-        self._emit(result_decl)
+        if _is_array_result:
+            # For array result, add a hidden result pointer and cast it
+            self._emit(f"{c_ret}* {self.current_result_name} = static_cast<{c_ret}*>(_result);")
+        else:
+            result_decl = f"    {c_ret} _result_val = {{0}};"
+            self._emit(result_decl)
 
         body = func.get("body", [])
 
@@ -3576,7 +3602,10 @@ class CppGenerator:
                     continue
             self._emit_statement(stmt)
 
-        if is_char_return:
+        if _is_array_result:
+            # Array-valued function: result written through hidden pointer, no return needed
+            pass
+        elif is_char_return:
             self._emit(f"    _ret = _result_val;  // copy result back through void*")
         else:
             self._emit(f"    return _result_val;")
@@ -3943,11 +3972,19 @@ class CppGenerator:
                 return  # Skip code generation, statement function will be inlined at call sites
 
         # If assigning to the current function name or result variable, use _result_val
+        # (unless the result is an array — then use the pointer variable directly)
+        _func_lower = self.current_function.lower() if self.current_function else ""
+        _skip_result = not (self._func_ret_types.get(_func_lower, "") and
+                           _func_lower in self._array_return_funcs)
         if (isinstance(target, dict) and target.get("__type__") == "Identifier"
                 and (target.get("name", "").lower() == self.current_function
                      or (self.current_result_name
                          and target.get("name", "").lower() == self.current_result_name))):
-            tgt_str = "_result_val"
+            if _func_lower in self._array_return_funcs:
+                # Array result: use the result pointer variable directly
+                pass  # tgt_str remains as the result variable name (the pointer)
+            else:
+                tgt_str = "_result_val"
         val_str = self._expr_str(value)
         tgt_name = target.get("name", "") if isinstance(target, dict) else ""
         tgt_key = tgt_name.lower()
@@ -4084,6 +4121,40 @@ class CppGenerator:
                             self._emit(f"std::fill(&{tgt_str}{flats}, &{tgt_str}{flats} + {total}, {val_str});")
                     elif isinstance(value, dict) and value.get("__type__") == "FunctionCall":
                         fn_name = value.get("name", "").lower()
+                        # If this is an array-returning function, handle with hidden result param
+                        if fn_name in self._array_return_funcs:
+                            func_args = value.get("args", [])
+                            # Create temp array for the function result
+                            self._tmp_counter += 1
+                            tmp_res = f"_f2c_arr_res_{self._tmp_counter}"
+                            elem_type = self._local_var_types.get(tgt_key, "f2c_real")
+                            if not elem_type or elem_type == "f2c_real" and tgt_key:
+                                # Get element type from assignment target
+                                pass
+                            self._emit(f"{elem_type} {tmp_res}[{total}] = {{0}};")
+                            # Build call with hidden result param + ABI args
+                            abi = fn_name.lower() + "_"
+                            pre_lines = []
+                            call_addr_strs = [f"&{tmp_res}[0]"]
+                            for a in func_args:
+                                if isinstance(a, dict) and a.get("__type__") == "Identifier":
+                                    aname = a.get("name", "").lower()
+                                    dims = self._get_var_dim(aname)
+                                    if dims:
+                                        call_addr_strs.append(f"&{_safe_ident(aname)}[0]")
+                                    else:
+                                        decl, addr = self._get_arg_temp_decl(a)
+                                        if decl:
+                                            self._emit(decl)
+                                        call_addr_strs.append(addr)
+                                else:
+                                    decl, addr = self._get_arg_temp_decl(a)
+                                    if decl:
+                                        self._emit(decl)
+                                    call_addr_strs.append(addr)
+                            self._emit(f"{abi}({', '.join(call_addr_strs)});")
+                            self._emit(f"std::copy(&{tmp_res}[0], &{tmp_res}[0] + {total}, &{tgt_str}{flats});")
+                            return
                         # If this is an ELEMENTAL function call already handled via loop,
                         # the result is a temp array — direct std::copy without arr1d wrappers
                         if fn_name in self._elemental_funcs and val_str.startswith("_f2c_el_"):
@@ -6237,8 +6308,15 @@ class CppGenerator:
             name = node.get("name", "?").lower()
             # Inside a function, the function name (or result variable) refers to the result variable
             if self.current_function and name == self.current_function:
+                if self.current_function in self._array_return_funcs:
+                    # Array result: use the pointer variable name directly
+                    return _safe_ident(name)
                 return "_result_val"
             if self.current_result_name and name == self.current_result_name:
+                _fname = self.current_function.lower() if self.current_function else ""
+                if _fname and _fname in self._array_return_funcs:
+                    # Array result: use the pointer variable name directly
+                    return _safe_ident(name)
                 return "_result_val"
             # Resolve USE-renamed identifiers to original module names
             use_map = getattr(self, '_use_rename_map', {})
@@ -6833,9 +6911,24 @@ class CppGenerator:
                     # Hidden result buffer for CHARACTER
                     lines.append(f"void {abi_name}(void* _result, size_t _result_len" + (f", {pstr}" if pstr else "") + ");")
                 else:
-                    # Direct return for scalars
-                    c_ret = self._c_type(ret_type)
-                    lines.append(f"{c_ret} {abi_name}({pstr});")
+                    # Check if function result is an array (needs hidden result param)
+                    _is_arr_ret = False
+                    _res_name = (unit.get("result_name", "") if unit else "").lower()
+                    if _res_name and unit:
+                        for _s in unit.get("body", []):
+                            if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                                for _vi in _s.get("variables", []):
+                                    if isinstance(_vi, dict) and _vi.get("name", "").lower() == _res_name:
+                                        if _vi.get("dimension", []):
+                                            _is_arr_ret = True
+                                        break
+                    if _is_arr_ret:
+                        # Array-valued function: hidden result pointer
+                        lines.append(f"void {abi_name}(void* _result" + (f", {pstr}" if pstr else "") + ");")
+                    else:
+                        # Direct return for scalars
+                        c_ret = self._c_type(ret_type)
+                        lines.append(f"{c_ret} {abi_name}({pstr});")
             # Add entry point declarations
             for u in units:
                 for entry in u.get("entries", []):

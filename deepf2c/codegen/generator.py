@@ -876,14 +876,29 @@ class CppGenerator:
                             self._func_fwd_decls.append(f"{c_ret} {self._abi_name(sname)}({fwd_pstr});")
             # Forward declarations for entry points
             for unit in units:
+                utype = unit.get("__type__", "")
                 for entry in unit.get("entries", []):
                     ename = entry.get("name", "")
                     if not ename:
                         continue
                     eparams = entry.get("params", [])
+                    # Determine return type: Function entries use the function return type,
+                    # Subroutine entries use void
+                    if utype == "Function":
+                        _e_ret_type = unit.get("return_type", "REAL")
+                        _e_c_ret = self._c_type(_e_ret_type)
+                        if _e_ret_type.upper().startswith("CHARACTER"):
+                            import re as _re
+                            _m = _re.match(r'CHARACTER\*(\d+)', _e_ret_type.upper())
+                            if _m:
+                                _e_c_ret = f"f2c::fstring<{_m.group(1)}>"
+                            else:
+                                _e_c_ret = "char"
+                    else:
+                        _e_c_ret = "void"
                     has_params = bool(eparams and any(p.get("type") != "alt_return" for p in eparams))
                     if not has_params:
-                        self._emit(f"void {self._abi_name(ename)}();")
+                        self._emit(f"{_e_c_ret} {self._abi_name(ename)}();")
                         continue
                     ealt_returns = entry.get("alternate_returns", 0)
                     e_actual_count = len(eparams)
@@ -907,7 +922,7 @@ class CppGenerator:
                         e_p_idx += 1
                         eparam_strs.append(f"void* _p_extra_{e_p_idx}")
                     e_fwd_params = ", ".join(eparam_strs)
-                    self._emit(f"void {self._abi_name(ename)}({e_fwd_params});")
+                    self._emit(f"{_e_c_ret} {self._abi_name(ename)}({e_fwd_params});")
             # Forward declarations for entry Subroutine nodes inside Function body
             for unit in units:
                 if unit.get("__type__") == "Function":
@@ -921,19 +936,50 @@ class CppGenerator:
                             _f_c_ret = f"f2c::fstring<{_m.group(1)}>"
                         else:
                             _f_c_ret = "char"
+                    # Build parent explicit type maps
+                    _f_parent_types = {}  # varname → char_len for CHARACTER detection
+                    _f_parent_ret_types = {}  # varname → fort_type for per-entry return types
+                    for _s in unit.get("body", []):
+                        if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                            vt = _s.get("var_type", "")
+                            if vt in ("COMMON", "PARAMETER", "IMPLICIT", "SAVE", "DATA", ""):
+                                continue
+                            _decl_cl = _s.get("length", 0)
+                            for _vi in _s.get("variables", []):
+                                if isinstance(_vi, dict):
+                                    _vn = _vi.get("name", "").lower()
+                                    if _vn:
+                                        _cl = _vi.get("char_len", _decl_cl)
+                                        if vt == "CHARACTER":
+                                            _f_parent_types[_vn] = _cl
+                                        _f_parent_ret_types[_vn] = vt
                     for stmt in unit.get("body", []):
                         if isinstance(stmt, dict) and stmt.get("__type__") == "Subroutine":
                             ename = stmt.get("name", "")
                             if not ename:
                                 continue
+                            _e_ret = _f_c_ret
+                            if ename.lower() in _f_parent_ret_types:
+                                _ft = _f_parent_ret_types[ename.lower()]
+                                if _ft not in ("", "IMPLICIT", "SAVE"):
+                                    if _ft == "CHARACTER":
+                                        _cl = _f_parent_types.get(ename.lower(), 0)
+                                        _e_ret = f"f2c::fstring<{max(_cl, 1)}>" if _cl > 0 else "char"
+                                    else:
+                                        _e_ret = self._c_type(_ft)
                             eparams = stmt.get("params", [])
                             has_params = bool(eparams and any(p.get("type") != "alt_return" for p in eparams))
                             if not has_params:
-                                self._emit(f"{_f_c_ret} {self._abi_name(ename)}();")
+                                self._emit(f"{_e_ret} {self._abi_name(ename)}();")
                                 continue
                             eparam_strs = [f"void* _p_{p.get('name', 'x')}" for p in eparams]
-                            e_fwd_params = ", ".join(eparam_strs)
-                            self._emit(f"{_f_c_ret} {self._abi_name(ename)}({e_fwd_params});")
+                            e_hidden = []
+                            for _pe in eparams:
+                                _pn = _pe.get("name", "").lower()
+                                if _pn in _f_parent_types and _f_parent_types[_pn] <= 0:
+                                    e_hidden.append(f"f2c_integer _f2c_len_{_pn}")
+                            e_fwd_params = ", ".join(eparam_strs + e_hidden) if (eparam_strs or e_hidden) else ""
+                            self._emit(f"{_e_ret} {self._abi_name(ename)}({e_fwd_params});")
 
             if any(unit.get("__type__") in ("Subroutine", "Function") for unit in units):
                 self._emit()
@@ -4102,9 +4148,58 @@ class CppGenerator:
 
             sym_name = self._abi_name(ename) if ename.lower() in self._module_proc_map else (ename.lower() + "_")
 
-            # Build void* param list
-            param_strs = [f"void* _p_{p.get('name', 'x')}" for p in eparams]
-            param_str = ", ".join(param_strs) if param_strs else ""
+            # Pre-scan parent declarations for explicit entry param types
+            # Build {pname_lower → (fort_type, char_len)} map
+            _parent_explicit_types = {}
+            for _s in func.get("body", []):
+                if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                    vt = _s.get("var_type", "")
+                    if vt in ("COMMON", "PARAMETER", "IMPLICIT", "SAVE", "DATA", ""):
+                        continue
+                    decl_char_len = _s.get("length", 0)
+                    for _vi in _s.get("variables", []):
+                        if isinstance(_vi, dict):
+                            _vn = _vi.get("name", "").lower()
+                            if _vn:
+                                _cl = _vi.get("char_len", decl_char_len)
+                                _parent_explicit_types[_vn] = (vt, _cl)
+
+            # Detect CHARACTER*(*) entry params and build signature
+            _entry_char_star = set()  # indices of CHAR*(*) params
+            hidden_len_params = []  # hidden length parameter names
+            param_strs = []
+            for p_idx, p in enumerate(eparams):
+                pname = p.get("name", "x").lower()
+                param_strs.append(f"void* _p_{pname}")
+                # Check if parent declares this param as CHARACTER*(*)
+                if pname in _parent_explicit_types:
+                    _ft, _cl = _parent_explicit_types[pname]
+                    if _ft == "CHARACTER" and _cl <= 0:
+                        _entry_char_star.add(p_idx)
+                        _len_name = f"_f2c_len_{pname}"
+                        hidden_len_params.append(f"f2c_integer {_len_name}")
+            # Register in _char_star_params so call sites pass hidden length
+            if _entry_char_star:
+                _star_set = self._char_star_params.setdefault(ename.lower(), set())
+                _star_set.update(_entry_char_star)
+            # Add hidden length params to function signature
+            all_params = param_strs + hidden_len_params
+            param_str = ", ".join(all_params) if all_params else ""
+
+            # Resolve entry-specific return type from parent declarations
+            _entry_ret_type = ret_type  # default: parent function's return type
+            if ename.lower() in _parent_explicit_types:
+                _ft, _cl = _parent_explicit_types[ename.lower()]
+                if _ft not in ("", "IMPLICIT", "SAVE"):
+                    _entry_ret_type = _ft
+            _entry_c_ret = self._c_type(_entry_ret_type)
+            if _entry_ret_type.upper().startswith("CHARACTER"):
+                import re as _re
+                _m = _re.match(r'CHARACTER\*(\d+)', _entry_ret_type.upper())
+                if _m:
+                    _entry_c_ret = f"f2c::fstring<{_m.group(1)}>"
+                else:
+                    _entry_c_ret = "char"
 
             # Emit entry function
             self._char_vars = set()
@@ -4113,19 +4208,34 @@ class CppGenerator:
             self._emitted_vars = set()
             self._used_labels = set()
             self._emit(f"// ENTRY: {ename}")
-            self._emit(f"extern \"C\" {c_ret} {sym_name}({param_str}) {{")
+            self._emit(f"extern \"C\" {_entry_c_ret} {sym_name}({param_str}) {{")
             self.indent_level += 1
             self.current_function = ename.lower()
             self._is_function = True
 
-            # Cast entry params from void*
-            for p in eparams:
-                pname = p.get("name", "x")
+            # Cast entry params from void* (with parent declaration type lookup)
+            for p_idx, p in enumerate(eparams):
+                pname = p.get("name", "x").lower()
                 ptype = self._get_implicit_type(func, pname)
-                self._emit(f"{ptype}& {pname.lower()} = *static_cast<{ptype}*>(_p_{pname});")
+                # Check parent declarations for explicit type
+                if pname in _parent_explicit_types:
+                    _ft, _cl = _parent_explicit_types[pname]
+                    if _ft == "CHARACTER":
+                        if _cl > 0:
+                            ptype = f"f2c::fstring<{_cl}>"
+                        else:
+                            # CHARACTER*(*) — use fstring_view + hidden length
+                            _len_param = f"_f2c_len_{pname}"
+                            self._emit(f"f2c::fstring_view {pname}(static_cast<const char*>(_p_{pname}), {_len_param});")
+                            self._local_var_types[pname] = "f2c::fstring_view"
+                            continue  # skip generic reference cast
+                    else:
+                        ptype = self._c_type(_ft)
+                self._emit(f"{ptype}& {pname} = *static_cast<{ptype}*>(_p_{pname});")
+                self._local_var_types[pname] = ptype
 
             # Declare _result_val
-            self._emit(f"{c_ret} _result_val = {{0}};")
+            self._emit(f"{_entry_c_ret} _result_val = {{0}};")
 
             # Add reference aliases for shared SAVE'd variables
             for vn in sorted(entry_save_names):
@@ -4135,7 +4245,9 @@ class CppGenerator:
             _implicit = set()
             _param_names_entry = {p.get("name", "").lower() for p in eparams}
             _sf_entry_names, _sf_entry_params = self._collect_stmt_func_info(entry_body)
-            _skip = _param_names_entry | entry_save_names | _sf_entry_names | _sf_entry_params
+            # Skip the entry name itself (it maps to _result_val, not a local variable)
+            # as well as save names, params, and statement function names
+            _skip = _param_names_entry | entry_save_names | _sf_entry_names | _sf_entry_params | {ename.lower()}
             for _s in entry_body:
                 if isinstance(_s, dict) and _s.get("__type__") not in ("Declaration", "DataStmt", "Subroutine"):
                     self._collect_stmt_names(_s, _implicit, _skip)
@@ -4150,14 +4262,25 @@ class CppGenerator:
                         _ni, _fidx = _first_use[_vn]
                         if _fidx == _idx:
                             if _vn.lower() not in self._emitted_vars:
-                                _ct = self._get_implicit_type(func, _vn)
-                                if _ni:
-                                    self._emit(f"{_ct} {_vn.lower()} = {{0}};")
+                                # Check parent explicit type first, then fall back to implicit
+                                if _vn in _parent_explicit_types:
+                                    _ft, _cl = _parent_explicit_types[_vn]
+                                    if _ft == "CHARACTER":
+                                        _ct = f"f2c::fstring<{max(_cl, 1)}>" if _cl > 0 else "f2c::fstring<1>"
+                                    else:
+                                        _ct = self._c_type(_ft)
+                                else:
+                                    _ct = self._get_implicit_type(func, _vn)
+                                # Always declare the variable; initialize to zero
+                                # even if first use is a write (Fortran expects variables
+                                # to have a defined value before use)
+                                self._emit(f"{_ct} {_vn.lower()} = {{0}};")
+                                self._emitted_vars.add(_vn.lower())
                             del _first_use[_vn]
                 self._emit_statement(_s)
                 _idx += 1
 
-            if is_char_return:
+            if _entry_ret_type.upper().startswith("CHARACTER"):
                 self._emit(f"_ret = _result_val;")
             else:
                 self._emit(f"return _result_val;")
@@ -6572,6 +6695,8 @@ class CppGenerator:
                     self._declared_dims[vname.lower()] = dims
                 else:
                     self._emit(f"f2c::fstring<{effective_char_len}> {_safe_ident(vname)}{init_str};")
+            # Update local_var_types with the correct fstring<N> type
+            self._local_var_types[vname] = f"f2c::fstring<{effective_char_len}>"
             # CHARACTER handling done; skip generic array/fallback paths below
             if var_type == "CHARACTER":
                 continue
@@ -6861,6 +6986,11 @@ class CppGenerator:
             if not vtype:
                 first = aname[0].lower() if aname else ''
                 vtype = "f2c_integer" if first in 'ijklmn' else "f2c_real"
+            # For fstring<N> variables, pass address directly (no temp needed).
+            # A temp copy would slice the fstring type; the entry/callee must
+            # reinterpret the void* back to the same fstring layout.
+            if vtype.startswith("f2c::fstring"):
+                return ("", f"&{_safe_ident(aname)}")
             expr_str = self._expr_str(arg_node)
             return f"{vtype} {tmp_name} = {expr_str};", f"&{tmp_name}"
         if isinstance(arg_node, dict) and arg_node.get("__type__") == "Literal":
@@ -7225,18 +7355,28 @@ class CppGenerator:
                         return f"reinterpret_cast<{func_ty}>({void_ptr})({', '.join(call_args)})"
                     # For ABI-compatible calls, pass args via void* (need temp vars)
                     call_args = []
+                    hidden_len_args = []
+                    char_star_indices = self._char_star_params.get(name.lower(), set())
                     for i, a in enumerate(arg_strs):
                         orig_arg = args[i] if i < len(args) else {}
-                        decl, addr = self._get_arg_temp_decl(orig_arg)
-                        self._emit(decl)
-                        call_args.append(addr)
+                        # Handle CHARACTER*(*) params: pass data pointer + hidden length
+                        if i in char_star_indices and isinstance(orig_arg, dict) and orig_arg.get("__type__") == "Identifier":
+                            aname = orig_arg.get("name", "").lower()
+                            safe_name = _safe_ident(aname)
+                            hidden_len_args.append(f"{safe_name}.capacity()")
+                            call_args.append(f"&{safe_name}")
+                        else:
+                            decl, addr = self._get_arg_temp_decl(orig_arg)
+                            self._emit(decl)
+                            call_args.append(addr)
                     # Add parent host variable addresses for contained subprogram calls
                     host_args = self._get_call_host_args(name)
                     call_args.extend(host_args)
+                    all_call_args = call_args + hidden_len_args
                     # Contained subprograms are lambdas — use mangled (uppercase) name
                     if name.lower() in self._contained_lambda_names:
-                        return f"{self._mangle_name(name)}({', '.join(call_args)})"
-                    return f"{self._abi_name(name)}({', '.join(call_args)})"
+                        return f"{self._mangle_name(name)}({', '.join(all_call_args)})"
+                    return f"{self._abi_name(name)}({', '.join(all_call_args)})"
                 # 1-D array or multi-D array: flatten to linear index for Fortran ABI compat
                 idx_strs = [f"({a} - {self._dim_lower_bound(i, name)})" for i, a in enumerate(arg_strs)]
                 if len(idx_strs) > 1:
@@ -7601,13 +7741,46 @@ class CppGenerator:
                         # Direct return for scalars
                         c_ret = self._c_type(ret_type)
                         lines.append(f"{c_ret} {abi_name}({pstr});")
+            # Build parent declaration type maps for per-entry return types
+            _hdr_parent_ret_types = {}  # varname → fort_type
+            for u in units:
+                for _s in u.get("body", []):
+                    if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                        vt = _s.get("var_type", "")
+                        if vt in ("COMMON", "PARAMETER", "IMPLICIT", "SAVE", "DATA", ""):
+                            continue
+                        for _vi in _s.get("variables", []):
+                            if isinstance(_vi, dict):
+                                _vn = _vi.get("name", "").lower()
+                                if _vn:
+                                    _hdr_parent_ret_types[_vn] = vt
+
             # Add entry point declarations
             for u in units:
+                utype = u.get("__type__", "")
                 for entry in u.get("entries", []):
                     ename = entry.get("name", "")
                     if not ename:
                         continue
                     eparams = entry.get("params", [])
+                    # Determine per-entry return type
+                    _e_ret_type = "void"
+                    if utype == "Function":
+                        _e_ret = u.get("return_type", "REAL")
+                        if ename.lower() in _hdr_parent_ret_types:
+                            _et = _hdr_parent_ret_types[ename.lower()]
+                            if _et not in ("", "IMPLICIT", "SAVE"):
+                                _e_ret = _et
+                        _e_c_ret = self._c_type(_e_ret)
+                        if _e_ret.upper().startswith("CHARACTER"):
+                            import re as _re
+                            _m = _re.match(r'CHARACTER\*(\d+)', _e_ret.upper())
+                            if _m:
+                                _e_c_ret = f"f2c::fstring<{_m.group(1)}>"
+                            else:
+                                _e_c_ret = "char"
+                    else:
+                        _e_c_ret = "void"
                     eparam_strs = []
                     e_alt_count = 0
                     for p in eparams:
@@ -7617,7 +7790,7 @@ class CppGenerator:
                         else:
                             eparam_strs.append("void* _p_" + p.get("name", "x"))
                     epstr = ", ".join(eparam_strs) if eparam_strs else ""
-                    lines.append(f"void {self._abi_name(ename)}({epstr});")
+                    lines.append(f"{_e_c_ret} {self._abi_name(ename)}({epstr});")
             # Add entry point declarations for Subroutine nodes inside Function body
             for u in units:
                 if u.get("__type__") == "Function":
@@ -7648,15 +7821,51 @@ class CppGenerator:
                             _f_crt = f"f2c::fstring<{_m.group(1)}>"
                         else:
                             _f_crt = "char"
+                    # Build per-entry parent declaration type map
+                    _f_entry_ret_types = {}
+                    for _s in u.get("body", []):
+                        if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                            vt = _s.get("var_type", "")
+                            if vt in ("COMMON", "PARAMETER", "IMPLICIT", "SAVE", "DATA", ""):
+                                continue
+                            for _vi in _s.get("variables", []):
+                                if isinstance(_vi, dict):
+                                    _vn = _vi.get("name", "").lower()
+                                    if _vn:
+                                        _f_entry_ret_types[_vn] = vt
                     for stmt in u.get("body", []):
                         if isinstance(stmt, dict) and stmt.get("__type__") == "Subroutine":
                             ename = stmt.get("name", "")
                             if not ename:
                                 continue
+                            # Per-entry return type
+                            _e_crt = _f_crt
+                            if ename.lower() in _f_entry_ret_types:
+                                _et = _f_entry_ret_types[ename.lower()]
+                                if _et not in ("", "IMPLICIT", "SAVE"):
+                                    if _et.upper().startswith("CHARACTER"):
+                                        import re as _re
+                                        _m = _re.match(r'CHARACTER\*(\d+)', _et.upper())
+                                        if _m:
+                                            _e_crt = f"f2c::fstring<{_m.group(1)}>"
+                                        else:
+                                            _e_crt = "char"
+                                    else:
+                                        _e_crt = self._c_type(_et)
                             eparams = stmt.get("params", [])
                             eparam_strs = ["void* _p_" + p.get("name", "x") for p in eparams]
-                            epstr = ", ".join(eparam_strs) if eparam_strs else ""
-                            lines.append(f"{_f_crt} {self._abi_name(ename)}({epstr});")
+                            # Add hidden length params for CHARACTER*(*) entry params
+                            _ehidden_len = []
+                            _pnames = [p.get("name", "").lower() for p in eparams]
+                            for _es in u.get("body", []):
+                                if isinstance(_es, dict) and _es.get("__type__") == "Declaration" and _es.get("var_type") == "CHARACTER":
+                                    for _evi in _es.get("variables", []):
+                                        if isinstance(_evi, dict) and _evi.get("name", "").lower() in _pnames:
+                                            _ecl = _evi.get("char_len", 0) or _es.get("length", 0)
+                                            if _ecl <= 0:
+                                                _ehidden_len.append(f"f2c_integer _f2c_len_{_evi.get('name', '').lower()}")
+                            epstr = ", ".join(eparam_strs + _ehidden_len) if (eparam_strs or _ehidden_len) else ""
+                            lines.append(f"{_e_crt} {self._abi_name(ename)}({epstr});")
             lines.append("}")
             lines.append("")
 

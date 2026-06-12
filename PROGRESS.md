@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 38 |
+| ❌ C++编译失败 (build) | 37 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 300 |
+| ✅ 已完成 (PASS) | 301 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -80,7 +80,7 @@
 [x] module_simple (已完成)
 [x] module_use_only (已完成)
 [x] module_use_rename (已完成)
-[ ] nested_select_if_demo (C++编译失败)
+[x] nested_select_if_demo
 [ ] optional_arg (C++编译失败)
 [ ] parameter_for_arg_and_cmn_dim (C++编译失败)
 [ ] parameter_has_function (C++编译失败)

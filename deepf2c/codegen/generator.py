@@ -3672,8 +3672,75 @@ class CppGenerator:
             self._emit_allocate(stmt)
         elif stmt_type == "Deallocate":
             self._emit_deallocate(stmt)
-        elif stmt_type == "NullifyStmt":
-            self._emit_nullify(stmt)
+        elif stmt_type == "SelectCase":
+            self._emit_select_case(stmt)
+
+    def _emit_select_case(self, stmt: dict):
+        """Emit SELECT CASE as if-else chain."""
+        expr_str = self._expr_str(stmt.get("expression", {}))
+        cases = stmt.get("cases", [])  # list of [selectors_list, body_list]
+        default_body = stmt.get("default_body", [])
+
+        first = True
+        for selectors, body in cases:
+            if not isinstance(selectors, list):
+                selectors = [selectors]
+            or_conditions = []
+            is_default = False
+            for sel in selectors:
+                if not isinstance(sel, dict):
+                    continue
+                if sel.get("is_default", False):
+                    is_default = True
+                    continue
+                lo = sel.get("low")
+                hi = sel.get("high")
+                if lo is not None and hi is not None:
+                    lo_str = self._expr_str(lo)
+                    hi_str = self._expr_str(hi)
+                    if lo_str == hi_str:
+                        or_conditions.append(f"{expr_str} == {lo_str}")
+                    else:
+                        or_conditions.append(f"{expr_str} >= {lo_str} && {expr_str} <= {hi_str}")
+                elif lo is not None:
+                    lo_str = self._expr_str(lo)
+                    or_conditions.append(f"{expr_str} >= {lo_str}")
+                elif hi is not None:
+                    hi_str = self._expr_str(hi)
+                    or_conditions.append(f"{expr_str} <= {hi_str}")
+            if is_default:
+                if first:
+                    self._emit("{")
+                else:
+                    self._emit("} else {")
+            elif or_conditions:
+                cond = " || ".join(or_conditions)
+                if first:
+                    self._emit(f"if ({cond}) {{")
+                else:
+                    self._emit(f"}} else if ({cond}) {{")
+            else:
+                continue
+            first = False
+            self.indent_level += 1
+            for s in body:
+                self._emit_statement(s)
+            self.indent_level -= 1
+
+        # Default case from default_body field
+        if default_body:
+            if first:
+                self._emit("{")
+            else:
+                self._emit("} else {")
+            first = False
+            self.indent_level += 1
+            for s in default_body:
+                self._emit_statement(s)
+            self.indent_level -= 1
+
+        if not first:
+            self._emit("}")
 
     def _emit_data(self, stmt: dict):
         """Emit DATA statement initialization.

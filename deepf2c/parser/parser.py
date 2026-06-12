@@ -1224,6 +1224,8 @@ class FortranParser:
             return self.parse_assign()
         elif value == "USE":
             return self.parse_use()
+        elif value == "SELECT":
+            return self._parse_select()
         elif value == "WRITE":
             return self.parse_io()
         elif value == "READ":
@@ -2514,6 +2516,160 @@ class FortranParser:
                 return if_block
         else:
             raise ParseError("Expected ( after IF", self.peek())
+
+    def _parse_select(self) -> SelectCase:
+        """Parse SELECT CASE construct."""
+        self.advance()  # consume SELECT
+        self.expect(TokenKind.KEYWORD, "CASE")
+        self.expect(TokenKind.DELIMITER, "(")
+        expr = self.parse_expression()
+        self.expect(TokenKind.DELIMITER, ")")
+        self.skip_to_eol()
+
+        select_node = SelectCase(expression=expr)
+
+        def _peek_case_or_end():
+            """Peek for CASE, DEFAULT, ENDSELECT, or END SELECT.
+            Returns ('CASE', None), ('DEFAULT', None), ('ENDSELECT', lbl), or (None, 0)."""
+            tok = self.peek()
+            if not tok or tok.kind == TokenKind.EOF:
+                return None, 0
+            if tok.kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
+                lbl = int(tok.value)
+                saved = self.pos
+                self.pos += 1
+                nt = self.peek() if self.pos < len(self.tokens) else None
+                self.pos = saved
+                if nt and nt.kind == TokenKind.KEYWORD:
+                    nkw = nt.value.upper()
+                    if nkw == "CASE":
+                        return 'CASE', lbl
+                    if nkw == "DEFAULT":
+                        return 'DEFAULT', lbl
+                    if nkw == "ENDSELECT":
+                        return 'ENDSELECT', lbl
+                    if nkw == "END" and self.pos + 2 < len(self.tokens):
+                        saved2 = self.pos + 1
+                        nt2 = self.tokens[saved2] if saved2 < len(self.tokens) else None
+                        self.pos = saved
+                        if nt2 and nt2.kind == TokenKind.KEYWORD and nt2.value.upper() == "SELECT":
+                            return 'ENDSELECT', lbl
+                return None, 0
+            if tok.kind == TokenKind.KEYWORD:
+                kw = tok.value.upper()
+                if kw == "CASE":
+                    return 'CASE', 0
+                if kw == "DEFAULT":
+                    return 'DEFAULT', 0
+                if kw == "ENDSELECT":
+                    return 'ENDSELECT', 0
+                if kw == "END":
+                    saved = self.pos
+                    self.pos += 1
+                    nt = self.peek() if self.pos < len(self.tokens) else None
+                    self.pos = saved
+                    if nt and nt.kind == TokenKind.KEYWORD and nt.value.upper() == "SELECT":
+                        return 'ENDSELECT', 0
+            return None, 0
+
+        def _parse_case_selector():
+            """Parse case selector value(s). Returns a list of selector dicts, each:
+            {'low': expr_or_None, 'high': expr_or_None}
+            or [{'is_default': True}] for CASE DEFAULT."""
+            if self.match(TokenKind.KEYWORD, "DEFAULT"):
+                self.advance()
+                return [{'is_default': True}]
+            self.expect(TokenKind.DELIMITER, "(")
+            selectors = []
+            while True:
+                if self.match(TokenKind.DELIMITER, ":"):
+                    # case(:hi) - upper bound only
+                    self.advance()
+                    hi = self.parse_expression()
+                    selectors.append({'low': None, 'high': hi})
+                elif self.match(TokenKind.DELIMITER, ")"):
+                    self.advance()
+                    break
+                else:
+                    lo = self.parse_expression()
+                    if self.match(TokenKind.DELIMITER, ":"):
+                        self.advance()
+                        if self.match(TokenKind.DELIMITER, ")"):
+                            # case(lo:) - lower bound only
+                            selectors.append({'low': lo, 'high': None})
+                            self.advance()
+                            break
+                        hi = self.parse_expression()
+                        selectors.append({'low': lo, 'high': hi})
+                    else:
+                        # single value (exact match)
+                        selectors.append({'low': lo, 'high': lo})
+                if self.match(TokenKind.DELIMITER, ")"):
+                    self.advance()
+                    break
+                # expect() already calls advance(), no extra advance() needed
+                self.expect(TokenKind.DELIMITER, ",")
+            return selectors
+
+        # Parse case branches
+        current_body = []
+        current_selectors = None
+        is_default = False
+
+        while self.peek().kind != TokenKind.EOF:
+            self.skip_eol()
+            if self.peek().kind == TokenKind.EOF:
+                break
+            kw, lbl = _peek_case_or_end()
+            if kw == "CASE":
+                if current_selectors is not None:
+                    if is_default:
+                        select_node.default_body = current_body
+                    else:
+                        select_node.cases.append((current_selectors, current_body))
+                if lbl:
+                    self.advance()  # consume label
+                self.advance()  # consume CASE
+                current_selectors = _parse_case_selector()
+                current_body = []
+                is_default = len(current_selectors) == 1 and current_selectors[0].get('is_default', False)
+                self.skip_to_eol()
+            elif kw == "DEFAULT":
+                if current_selectors is not None:
+                    if is_default:
+                        select_node.default_body = current_body
+                    else:
+                        select_node.cases.append((current_selectors, current_body))
+                if lbl:
+                    self.advance()
+                self.advance()  # consume DEFAULT
+                current_selectors = [{'is_default': True}]
+                current_body = []
+                is_default = True
+                self.skip_to_eol()
+            elif kw == "ENDSELECT":
+                # Flush last case body
+                if current_selectors is not None:
+                    if is_default:
+                        select_node.default_body = current_body
+                    else:
+                        select_node.cases.append((current_selectors, current_body))
+                if lbl:
+                    self.advance()
+                # Consume ENDSELECT or END SELECT
+                if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "ENDSELECT":
+                    self.advance()
+                else:
+                    self.advance()  # END
+                    self.expect(TokenKind.KEYWORD, "SELECT")
+                self.skip_to_eol()
+                break
+            else:
+                stmt = self.parse_statement()
+                if stmt:
+                    current_body.append(stmt)
+
+        return select_node
 
     def parse_do(self) -> ASTNode:
         """Parse DO loop."""

@@ -5315,18 +5315,71 @@ class CppGenerator:
                 elif lt == "COMPLEX":
                     return "f2c_dcomplex"
                 elif lt == "CHARACTER":
-                    return "char"
+                    # For multi-character strings, use const char* (array elements
+                    # become const char* via static const). Single char → char.
+                    raw_val = str(val.get("value", ""))
+                    if raw_val.startswith("'") and raw_val.endswith("'"):
+                        inner = raw_val[1:-1]
+                        inner_len = len(inner)
+                    else:
+                        inner_len = len(raw_val)
+                    if inner_len == 1:
+                        return "char"
+                    return "char*"
                 elif lt == "LOGICAL":
                     return "f2c_logical"
         return "f2c_integer"
+
+    def _get_data_implied_do_leaf_items(self, ido: dict) -> list:
+        """Extract the leaf body items from a (possibly nested) ImpliedDo.
+
+        Walks down nested ImpliedDo nodes until finding the innermost body,
+        which may be a single node or a list of nodes.
+        Returns a list of leaf items (single items wrapped in a list).
+        """
+        body = ido.get("body")
+        if isinstance(body, list):
+            return body
+        if isinstance(body, dict) and body.get("__type__") == "ImpliedDo":
+            return self._get_data_implied_do_leaf_items(body)
+        return [body]
 
     def _emit_data_nested_implied_do(self, ido: dict, values: list):
         """Emit nested for loops for a nested ImpliedDo DATA target.
 
         Handles cases like:  data ((nums(i,j),j=1,3),i=1,2) /1,2,3,4,5,6/
+        Also handles multi-item leaf body: ((nums(i,j), s2s(i,j), i=1,2), j=1,2)
         Generates nested for-loops with a counter indexing into the values array.
         """
-        # Build values array with appropriate C++ type
+        # Check if leaf body has multiple items (mixed types possible)
+        leaf_items = self._get_data_implied_do_leaf_items(ido)
+        is_multi = len(leaf_items) > 1
+
+        if is_multi:
+            # Multiple leaf items per iteration — values may be mixed types,
+            # so build separate typed arrays per body-item position.
+            num_items = len(leaf_items)
+            item_values = [[] for _ in range(num_items)]
+            for i, val in enumerate(values):
+                item_values[i % num_items].append(val)
+
+            self._emit("// DATA nested implied-DO")
+            self._emit("{")
+            self.indent_level += 1
+            for idx, iv in enumerate(item_values):
+                if not iv:
+                    continue
+                c_type = self._data_value_c_type(iv)
+                val_strs = [self._expr_str(v) for v in iv]
+                n = len(iv)
+                self._emit(f"static const {c_type} _di_vals_{idx}[{n}] = {{{', '.join(val_strs)}}};")
+            self._emit(f"f2c_integer _di_idx = 0;")
+            self._emit_data_nested_implied_do_loop_multi(ido, "_di_idx")
+            self.indent_level -= 1
+            self._emit("}")
+            return
+
+        # Single body item — all values share one type
         c_type = self._data_value_c_type(values)
         val_strs = [self._expr_str(v) for v in values]
         val_list = ", ".join(val_strs)
@@ -5361,6 +5414,34 @@ class CppGenerator:
         else:
             body_str = self._expr_str(body)
             self._emit(f"{body_str} = {val_arr}[{counter}];")
+            self._emit(f"{counter}++;")
+
+        self.indent_level -= 1
+        self._emit("}")
+
+    def _emit_data_nested_implied_do_loop_multi(self, ido: dict, counter: str):
+        """Recursively emit for loops for nested ImpliedDo with multi-item leaf.
+
+        At the leaf level, the body is a list of items; each item gets a
+        value from its corresponding typed array (_di_vals_0, _di_vals_1, ...),
+        all sharing the same counter. The counter is advanced once per iteration.
+        """
+        body = ido.get("body")
+        var = ido.get("var", "i")
+        start = self._expr_str(ido.get("start"))
+        end = self._expr_str(ido.get("end"))
+
+        self._emit(f"for (f2c_integer {var} = {start}; {var} <= {end}; {var} += 1) {{")
+        self.indent_level += 1
+
+        if isinstance(body, dict) and body.get("__type__") == "ImpliedDo":
+            self._emit_data_nested_implied_do_loop_multi(body, counter)
+        else:
+            # Leaf: body may be a list of items, or a single item
+            leaf_items = body if isinstance(body, list) else [body]
+            for idx, item in enumerate(leaf_items):
+                item_str = self._expr_str(item)
+                self._emit(f"{item_str} = _di_vals_{idx}[{counter}];")
             self._emit(f"{counter}++;")
 
         self.indent_level -= 1
@@ -7832,7 +7913,7 @@ class CppGenerator:
                     # Use declared character length, not DATA value length
                     # (Fortran truncates/pads to declared length)
                     self._emit(f"static f2c::fstring<{effective_char_len}> {_safe_ident(vname)}{init_str};")
-                elif init_str and init_str.startswith(" = {") and dims:
+                elif init_str and init_str.startswith(" = {") and init_str != " = {}" and dims:
                     # Array with braced init list (multiple DATA values)
                     dim_strs = []
                     param_vals = getattr(self, '_param_values', {})
@@ -7896,7 +7977,7 @@ class CppGenerator:
                         self._emit(f"f2c::fstring<{effective_char_len}> {_safe_ident(vname)}[1] = {{}};")
                     self._declared_dims[vname.lower()] = dims
                 else:
-                    self._emit(f"f2c::fstring<{effective_char_len}> {_safe_ident(vname)}{init_str};")
+                    self._emit(f"f2c::fstring<{effective_char_len}> {_safe_ident(vname)} = {{}};")
             # Update local_var_types with the correct fstring<N> type
             if var_type == "CHARACTER":
                 self._local_var_types[vname] = f"f2c::fstring<{effective_char_len}>"

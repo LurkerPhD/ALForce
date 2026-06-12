@@ -545,6 +545,66 @@ class FortranParser:
                        source_file=self.source_file)
         self._parse_remaining_into_body(func.body)
         self._extract_entries(func)
+        # Handle CONTAINS section (F90 nested subprograms)
+        if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "CONTAINS":
+            self.advance()
+            self.skip_to_eol()
+            self.skip_eol()
+            while self.peek().kind not in (TokenKind.EOF,):
+                if self.match(TokenKind.KEYWORD, "END"):
+                    break
+                if self.peek().kind != TokenKind.KEYWORD:
+                    self.skip_to_eol()
+                    self.skip_eol()
+                    continue
+                is_elemental, is_recursive = self._skip_func_prefixes()
+                if self.peek().kind != TokenKind.KEYWORD:
+                    continue
+                kw = self.peek().value.upper()
+                if kw == "SUBROUTINE":
+                    child = self.parse_subroutine()
+                    child.is_elemental = is_elemental
+                    child.is_recursive = child.is_recursive or is_recursive
+                    func.contains.append(child)
+                    self.skip_eol()
+                elif kw == "FUNCTION":
+                    child = self.parse_function()
+                    child.is_elemental = is_elemental
+                    child.is_recursive = child.is_recursive or is_recursive
+                    func.contains.append(child)
+                    self.skip_eol()
+                elif kw in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "DOUBLECOMPLEX"):
+                    save = self.pos
+                    self.advance()
+                    is_func = False
+                    if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "FUNCTION":
+                        is_func = True
+                    self.pos = save
+                    if is_func:
+                        child = self._parse_typed_function()
+                        child.is_elemental = is_elemental
+                        child.is_recursive = child.is_recursive or is_recursive
+                        func.contains.append(child)
+                        self.skip_eol()
+                    else:
+                        self.advance()
+                        self.skip_to_eol()
+                        self.skip_eol()
+                else:
+                    self.advance()
+                    self.skip_to_eol()
+                    self.skip_eol()
+            # Consume the END [FUNCTION] [name]
+            if self.match(TokenKind.KEYWORD, "END"):
+                self.advance()
+                if self.peek().kind == TokenKind.KEYWORD:
+                    self.advance()
+                if self.peek().kind == TokenKind.IDENTIFIER:
+                    self.advance()
+                self.skip_to_eol()
+                while self.peek().kind == TokenKind.IDENTIFIER:
+                    self.advance()
+        self._extract_entries(func)
         return func
 
     def _parse_typed_function(self) -> Function:
@@ -600,6 +660,65 @@ class FortranParser:
         if return_length > 0:
             func.return_type = f"CHARACTER*{return_length}"
         self._parse_remaining_into_body(func.body)
+        # Handle CONTAINS section (F90 nested subprograms)
+        if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "CONTAINS":
+            self.advance()
+            self.skip_to_eol()
+            self.skip_eol()
+            while self.peek().kind not in (TokenKind.EOF,):
+                if self.match(TokenKind.KEYWORD, "END"):
+                    break
+                if self.peek().kind != TokenKind.KEYWORD:
+                    self.skip_to_eol()
+                    self.skip_eol()
+                    continue
+                is_elemental, is_recursive = self._skip_func_prefixes()
+                if self.peek().kind != TokenKind.KEYWORD:
+                    continue
+                kw = self.peek().value.upper()
+                if kw == "SUBROUTINE":
+                    child = self.parse_subroutine()
+                    child.is_elemental = is_elemental
+                    child.is_recursive = child.is_recursive or is_recursive
+                    func.contains.append(child)
+                    self.skip_eol()
+                elif kw == "FUNCTION":
+                    child = self.parse_function()
+                    child.is_elemental = is_elemental
+                    child.is_recursive = child.is_recursive or is_recursive
+                    func.contains.append(child)
+                    self.skip_eol()
+                elif kw in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "DOUBLECOMPLEX"):
+                    save = self.pos
+                    self.advance()
+                    is_func = False
+                    if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "FUNCTION":
+                        is_func = True
+                    self.pos = save
+                    if is_func:
+                        child = self._parse_typed_function()
+                        child.is_elemental = is_elemental
+                        child.is_recursive = child.is_recursive or is_recursive
+                        func.contains.append(child)
+                        self.skip_eol()
+                    else:
+                        self.advance()
+                        self.skip_to_eol()
+                        self.skip_eol()
+                else:
+                    self.advance()
+                    self.skip_to_eol()
+                    self.skip_eol()
+            # Consume the END [FUNCTION] [name]
+            if self.match(TokenKind.KEYWORD, "END"):
+                self.advance()
+                if self.peek().kind == TokenKind.KEYWORD:
+                    self.advance()
+                if self.peek().kind == TokenKind.IDENTIFIER:
+                    self.advance()
+                self.skip_to_eol()
+                while self.peek().kind == TokenKind.IDENTIFIER:
+                    self.advance()
         return func
 
     def parse_block_data(self) -> BlockData:
@@ -637,7 +756,8 @@ class FortranParser:
                 # If followed by INTERFACE, TYPE, IF, SELECT, DO, WHERE, FORALL, BLOCK,
                 # or other block-end keywords, this is NOT the module's END
                 if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() in \
-                   ("INTERFACE", "TYPE", "IF", "SELECT", "DO", "WHERE", "FORALL", "BLOCK"):
+                   ("INTERFACE", "TYPE", "IF", "SELECT", "DO", "WHERE", "FORALL", "BLOCK",
+                    "FUNCTION", "SUBROUTINE"):
                     # This is END INTERFACE, END TYPE, etc. — not the module end.
                     # Skip the keyword and continue module body parsing.
                     self.advance()

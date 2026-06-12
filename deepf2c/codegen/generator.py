@@ -1044,9 +1044,9 @@ class CppGenerator:
                     self._emit_statement(stmt)
             for sub in unit.get("contains", []):
                 if sub.get("__type__") == "Subroutine":
-                    self._emit_subroutine(sub)
+                    self._emit_subroutine(sub, contained_subs=sub.get("contains", []))
                 elif sub.get("__type__") == "Function":
-                    self._emit_function(sub)
+                    self._emit_function(sub, contained_subs=sub.get("contains", []))
         elif unit_type == "BlockData":
             # BLOCK DATA: emit initialization code that runs at startup
             # to initialize the extern C COMMON buffers.
@@ -2942,8 +2942,10 @@ class CppGenerator:
                 cs_name = cs.get("name", "").lower()
                 if cs_name:
                     self._contained_lambda_names.add(cs_name)
+            _saved_cur_func = self.current_function
             for cs in contained_subs:
                 self._emit_contained_subprogram_as_lambda(cs, parent_vars=parent_local_vars)
+            self.current_function = _saved_cur_func
             self._emit("")
 
         # Collect ASSIGN statement variables
@@ -3376,8 +3378,10 @@ class CppGenerator:
                 cs_name = cs.get("name", "").lower()
                 if cs_name:
                     self._contained_lambda_names.add(cs_name)
+            _saved_cur_func = self.current_function
             for cs in contained_subs:
                 self._emit_contained_subprogram_as_lambda(cs, parent_vars=parent_local_vars)
+            self.current_function = _saved_cur_func
             self._emit("")
 
         # Determine the body segment for the main function (before first entry, if any)

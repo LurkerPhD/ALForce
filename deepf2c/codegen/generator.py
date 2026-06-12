@@ -117,6 +117,40 @@ class CppGenerator:
                         names.update(self._collect_func_call_names([val]))
         return names
 
+    def _is_stmt_func_def(self, stmt: dict) -> bool:
+        """Check if an assignment statement is a Fortran statement function definition."""
+        if not isinstance(stmt, dict) or stmt.get("__type__") != "Assignment":
+            return False
+        if stmt.get("is_assign_stmt"):
+            return False
+        target = stmt.get("target", {})
+        if not isinstance(target, dict) or target.get("__type__") != "ArrayRef":
+            return False
+        tgt_name = target.get("name", "").lower()
+        if not tgt_name or self._get_var_dim(tgt_name):
+            return False
+        indices = target.get("indices", [])
+        if not indices:
+            return False
+        return all(isinstance(i, dict) and i.get("__type__") == "Identifier" for i in indices)
+
+    def _collect_stmt_func_info(self, body: list) -> tuple[set, set]:
+        """Scan body for statement function definitions.
+        Returns: (func_names, param_names) as sets of lowercased names.
+        """
+        func_names = set()
+        param_names = set()
+        for stmt in body:
+            if self._is_stmt_func_def(stmt):
+                target = stmt.get("target", {})
+                tgt_name = target.get("name", "").lower()
+                func_names.add(tgt_name)
+                for idx in target.get("indices", []):
+                    pname = idx.get("name", "").lower()
+                    if pname:
+                        param_names.add(pname)
+        return func_names, param_names
+
     def _array_dim_size(self, dim_info, name: str) -> str:
         """Compute the size of a single dimension as a string expression."""
         if isinstance(dim_info, list) and len(dim_info) >= 2:
@@ -2153,12 +2187,17 @@ class CppGenerator:
         equiv_map = self._collect_equivalence_info(body, common_names)
         equiv_names = set(equiv_map.keys())
 
+        # Pre-scan for statement function definitions to exclude their names
+        # from implicit variable declaration
+        _sf_names, _sf_params = self._collect_stmt_func_info(body)
+        _sf_all_names = _sf_names | _sf_params
+
         implicit = set()
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
-                self._collect_stmt_names(stmt, implicit, declared)
+                self._collect_stmt_names(stmt, implicit, declared | _sf_all_names)
         # First-use locations: {name: (needs_init, stmt_index)}
-        first_use_locs = self._collect_first_uses(body, declared)
+        first_use_locs = self._collect_first_uses(body, declared | _sf_all_names)
         # Vars whose first use is an assignment → merge declaration with value
         self._pending_merge_decls: dict[str, str] = {}
         for vname, (needs_init, _idx) in first_use_locs.items():
@@ -2552,6 +2591,9 @@ class CppGenerator:
         result_name = sub.get("result_name", "").lower()
         if result_name:
             implicit_skip.add(result_name)
+        # Pre-scan for statement function definitions to exclude their names
+        _sf_names, _sf_params = self._collect_stmt_func_info(body)
+        implicit_skip |= _sf_names | _sf_params
         implicit = set()
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
@@ -3036,12 +3078,14 @@ class CppGenerator:
         equiv_names = set(equiv_map.keys())
 
         # Collect implicit (undeclared) names
+        _sf_names, _sf_params = self._collect_stmt_func_info(body)
+        _sf_all_names = _sf_names | _sf_params
         implicit = set()
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
-                self._collect_stmt_names(stmt, implicit, declared | param_names)
+                self._collect_stmt_names(stmt, implicit, declared | param_names | _sf_all_names)
         # First-use locations
-        first_use_locs = self._collect_first_uses(body, declared | param_names)
+        first_use_locs = self._collect_first_uses(body, declared | param_names | _sf_all_names)
         # Vars whose first use is an assignment → merge declaration with value
         self._pending_merge_decls: dict[str, str] = {}
         for vname, (needs_init, _idx) in first_use_locs.items():
@@ -3612,13 +3656,14 @@ class CppGenerator:
             main_body = body
 
         # Collect implicit (undeclared) variable names from main body
-        implicit = set()
+        _sf_names, _sf_params = self._collect_stmt_func_info(main_body)
         _func_module_vars = getattr(self, '_module_var_names', set())
-        _func_skip_set = param_names | set(v.lower() for v in _func_module_vars)
+        _func_skip_set = param_names | set(v.lower() for v in _func_module_vars) | _sf_names | _sf_params
         if self.current_result_name:
             _func_skip_set = _func_skip_set | {self.current_result_name}
         if is_char_star_return:
             _func_skip_set = _func_skip_set | {name.lower()}
+        implicit = set()
         for stmt in main_body:
             if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
                 self._collect_stmt_names(stmt, implicit, _func_skip_set)
@@ -3769,7 +3814,8 @@ class CppGenerator:
             # Collect implicit variables from entry body
             _implicit = set()
             _param_names_entry = {p.get("name", "").lower() for p in eparams}
-            _skip = _param_names_entry | entry_save_names
+            _sf_entry_names, _sf_entry_params = self._collect_stmt_func_info(entry_body)
+            _skip = _param_names_entry | entry_save_names | _sf_entry_names | _sf_entry_params
             for _s in entry_body:
                 if isinstance(_s, dict) and _s.get("__type__") not in ("Declaration", "DataStmt", "Subroutine"):
                     self._collect_stmt_names(_s, _implicit, _skip)
@@ -4061,7 +4107,20 @@ class CppGenerator:
                 sf_name = target.get("name", "").lower()
                 sf_params = [i.get("name", "").lower() for i in indices]
                 self._stmt_funcs[sf_name] = (sf_params, value)
-                return  # Skip code generation, statement function will be inlined at call sites
+                # Emit a C++ lambda for the statement function
+                val_str = self._expr_str(value)
+                # Determine types via standard Fortran implicit typing (first letter)
+                def _sf_type(n: str) -> str:
+                    first = n[0].lower() if n else ''
+                    return self._c_type("INTEGER") if first in 'ijklmn' else self._c_type("REAL")
+                ret_type = _sf_type(sf_name)
+                param_list = ", ".join(f"{_sf_type(p)} {p}" for p in sf_params)
+                self._emit(f"auto {sf_name} = []({param_list}) -> {ret_type} {{")
+                self.indent_level += 1
+                self._emit(f"return {val_str};")
+                self.indent_level -= 1
+                self._emit("};")
+                return  # Skip code generation, statement function emitted as lambda
 
         # If assigning to the current function name or result variable, use _result_val
         # (unless the result is an array — then use the pointer variable directly)
@@ -6669,27 +6728,11 @@ class CppGenerator:
             return f"{target_name}.{member}[{'][' .join(idx_strs)}]"
         elif ntype == "FunctionCall":
             name = node.get("name", "").lower()
-            # Statement function inlining
+            # Statement function → lambda call
             if name in self._stmt_funcs:
-                sf_params, sf_expr = self._stmt_funcs[name]
                 args = node.get("args", [])
-                param_map = {}
-                for i, p in enumerate(sf_params):
-                    if i < len(args):
-                        param_map[p] = args[i]
-                result = self._expr_str(sf_expr)
-                for p in sf_params:
-                    if p in param_map:
-                        arg_str = self._expr_str(param_map[p])
-                        # Use word-boundary replacement to avoid corrupting identifiers
-                        # that contain the parameter name as a substring (e.g. param 'x'
-                        # inside "exp" should not become "e(x)p")
-                        result = re.sub(
-                            r'(?<!\w)' + re.escape(p) + r'(?!\w)',
-                            f"({arg_str})",
-                            result
-                        )
-                return result
+                arg_strs = [self._expr_str(a) for a in args]
+                return f"{name}({', '.join(arg_strs)})"
             if name.upper() == "TRIM" and node.get("args"):
                 return f"{self._expr_str(node.get('args', [])[0])}.trim()"
             if name.upper() == "LEN" and node.get("args"):

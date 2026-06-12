@@ -67,13 +67,19 @@ using f2c_double  = double;      // REAL*8, DOUBLE PRECISION (8 bytes)
 #endif
 
 // LOGICAL: distinct type for template dispatch (Fortran .TRUE. = -1, .FALSE. = 0)
+// When -DF2C_INTEGER_IS_I8, matches gfortran -fdefault-integer-8 (8-byte logical).
+#ifdef F2C_INTEGER_IS_I8
+using f2c_logical_t = int64_t;
+#else
+using f2c_logical_t = int32_t;
+#endif
 struct f2c_logical {
-    int32_t val;
+    f2c_logical_t val;
     constexpr f2c_logical() : val(0) {}
-    constexpr f2c_logical(int32_t v) : val(v) {}
-    constexpr operator int32_t() const { return val; }
+    constexpr f2c_logical(f2c_logical_t v) : val(v) {}
+    constexpr operator f2c_logical_t() const { return val; }
     explicit constexpr operator bool() const { return val != 0; }
-    f2c_logical& operator=(int32_t v) { val = v; return *this; }
+    f2c_logical& operator=(f2c_logical_t v) { val = v; return *this; }
     f2c_logical operator!() const { return f2c_logical(val ? 0 : -1); }
     friend f2c_logical operator&&(f2c_logical a, f2c_logical b) { return f2c_logical(a.val && b.val ? -1 : 0); }
     friend f2c_logical operator||(f2c_logical a, f2c_logical b) { return f2c_logical(a.val || b.val ? -1 : 0); }

@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 17 |
+| ❌ C++编译失败 (build) | 16 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 322 |
+| ✅ 已完成 (PASS) | 323 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -93,7 +93,7 @@
 [x] return_char (已完成)
 [x] sequence_type (C++编译失败)
 [x] sf (已完成)
-[ ] sizeof (C++编译失败)
+[x] sizeof (C++编译失败)
 [ ] slice2 (C++编译失败)
 [ ] slice_open_range (C++编译失败)
 [x] stmt_with_goto
@@ -652,6 +652,7 @@
 [x] semicolon_example
 [x] sign
 [x] SizeAndSize
+[x] sizeof (C++编译失败)
 [x] std_max
 [x] stop_bare
 [x] stop_integer

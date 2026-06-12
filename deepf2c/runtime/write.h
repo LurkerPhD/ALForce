@@ -40,18 +40,18 @@ inline std::string fortran_list_real(double val) {
     bool use_e = (absv < 0.1) || (absv >= hi_thresh);
 
     if (use_e) {
-        // E format: compute normalized mantissa and decimal exponent
-        double dec_exp = std::floor(std::log10(absv));
-        double mant = val / std::pow(10.0, dec_exp);
-        while (std::fabs(mant) < 1.0) { dec_exp -= 1.0; mant = val / std::pow(10.0, dec_exp); }
-        while (std::fabs(mant) >= 10.0) { dec_exp += 1.0; mant = val / std::pow(10.0, dec_exp); }
+        // E format: use snprintf %e (handles subnormal values correctly)
+        // where pow(10.0, large_negative) loses precision).
+        char fmt_buf[80];
+        std::snprintf(fmt_buf, sizeof(fmt_buf), "%.*e", SigDigits - 1, val);
+        std::string e_str(fmt_buf);  // e.g. "6.0770074438473325e-322"
 
-        // Format mantissa with (SigDigits-1) decimal places
-        std::snprintf(buf, sizeof(buf), "%.*f", SigDigits - 1, mant);
-        std::string mant_str(buf);
+        // Split mantissa and exponent at 'e'
+        auto epos = e_str.find('e');
+        std::string mant_str = e_str.substr(0, epos);
+        int e_val = std::stoi(e_str.substr(epos + 1));
 
-        // Format exponent: always show sign, at least ExpDigits digits
-        int e_val = static_cast<int>(dec_exp);
+        // Re-format exponent: always show sign, at least ExpDigits digits
         char exp_buf[16];
         if (e_val < 0) {
             std::snprintf(exp_buf, sizeof(exp_buf), "-%0*d", ExpDigits, -e_val);

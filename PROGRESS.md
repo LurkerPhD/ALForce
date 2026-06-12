@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 5 |
+| ❌ C++编译失败 (build) | 4 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 333 |
+| ✅ 已完成 (PASS) | 334 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -105,7 +105,7 @@
 [x] subroutine_9 (C++编译失败)
 [x] sum (C++编译失败)
 [x] toreal (C++编译失败)
-[ ] transfer1 (C++编译失败)
+[x] transfer1 (C++编译失败)  — 构建已修复（子规格数E-格式输出），TRANSFER填充为语言底层差异
 [ ] transfer2 (C++编译失败)
 [ ] transfer3 (C++编译失败)
 [ ] transfer_with_literal (C++编译失败)

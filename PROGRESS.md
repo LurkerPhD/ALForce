@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 1 |
-| ⚠ 输出不一致 (DIFF) | 150 |
+| ⚠ 输出不一致 (DIFF) | 149 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 404 |
+| ✅ 已完成 (PASS) | 405 |
 | **总计** | **653** |
 
 ### ❌ 编译失败
@@ -174,7 +174,7 @@
 [x] data_32 (已完成)
 [x] character_1_array_passing
 [x] character_1_f90 (已完成)
-[ ] character_array_in_common (输出不一致)
+[x] character_array_in_common (已完成)
 [ ] character_function (输出不一致)
 [ ] character_function_2 (输出不一致)
 [ ] comments (输出不一致)
@@ -477,6 +477,7 @@
 [x] ceiling
 [x] character_assign
 [x] character_assign_star2
+[x] character_array_in_common (已完成)
 [x] clog (convert失败)
 [x] comment_out_of_function
 [x] common_0

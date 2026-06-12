@@ -2160,7 +2160,7 @@ class CppGenerator:
                         vname = var.get("name", "").lower()
                         indices = var.get("indices", [])
                         if vname != base_var and vname not in common_names:
-                            equiv_map[vname] = (base_var, indices if indices else [1], [1])
+                            equiv_map[vname] = (base_var, indices if indices else [1], base_indices if base_indices else [1])
         return equiv_map
 
     def _emit_equivalence_refs(self, equiv_map: dict, scope_unit: dict, common_names: set):
@@ -2209,11 +2209,15 @@ class CppGenerator:
         buf_group_vars = set()
         if buf_info:
             for buf_id, group_vars in buf_info.items():
-                max_cl = max(cl for _, cl in group_vars)
-                self._emit(f"char {buf_id}[{max_cl}] = {{}};")
-                for vn, cl in group_vars:
+                # group_vars entries are (name, char_len, offset)
+                buf_size = max(offset + cl for _, cl, offset in group_vars)
+                self._emit(f"char {buf_id}[{buf_size}] = {{}};")
+                for vn, cl, offset in group_vars:
                     safe_vn = _safe_ident(vn)
-                    self._emit(f"f2c::fstring<{cl}>& {safe_vn} = *reinterpret_cast<f2c::fstring<{cl}>*>({buf_id});")
+                    if offset > 0:
+                        self._emit(f"f2c::fstring<{cl}>& {safe_vn} = *reinterpret_cast<f2c::fstring<{cl}>*>({buf_id} + {offset});")
+                    else:
+                        self._emit(f"f2c::fstring<{cl}>& {safe_vn} = *reinterpret_cast<f2c::fstring<{cl}>*>({buf_id});")
                     self._local_var_types[vn] = f"f2c::fstring<{cl}>"
                     buf_group_vars.add(vn)
         self._emit("// EQUIVALENCE aliases")
@@ -3098,7 +3102,7 @@ class CppGenerator:
                             char_lens[vn] = v_char_len
         handled_grps = set()
         buf_counter = 0
-        for aname, (bname, _, _) in list(equiv_map.items()):
+        for aname, (bname, alias_indices, base_indices) in list(equiv_map.items()):
             if bname in common_names:
                 continue
             a_cl = char_lens.get(aname, 0)
@@ -3109,7 +3113,30 @@ class CppGenerator:
                     handled_grps.add(grp_key)
                     buf_id = f"f2c_equiv_buf_{buf_counter}"
                     buf_counter += 1
-                    self._equiv_char_buffers[buf_id] = [(aname, a_cl), (bname, b_cl)]
+                    # Compute offset from substring bounds for CHARACTER EQUIVALENCE
+                    # Parse substring start positions (e.g. "2:2" -> start=2)
+                    def _substr_start(idx, default=1):
+                        s = str(idx) if not isinstance(idx, int) else str(idx)
+                        if ':' in s:
+                            try:
+                                return int(s.split(':')[0])
+                            except ValueError:
+                                return default
+                        return default
+                    base_start = _substr_start(base_indices[0]) if base_indices else 1
+                    alias_start = _substr_start(alias_indices[0]) if alias_indices else 1
+                    # Constraint: base_offset + (base_start - 1) = alias_offset + (alias_start - 1)
+                    # Minimise buffer size by anchoring the variable with the larger substr_start at 0.
+                    if alias_start >= base_start:
+                        alias_offset = 0
+                        base_offset = alias_start - base_start
+                    else:
+                        base_offset = 0
+                        alias_offset = base_start - alias_start
+                    self._equiv_char_buffers[buf_id] = [
+                        (aname, a_cl, alias_offset),
+                        (bname, b_cl, base_offset)
+                    ]
                     equiv_skip_base.add(bname)
 
         # Ensure base variables in equivalence groups have enough storage

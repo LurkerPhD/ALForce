@@ -51,6 +51,7 @@ class NodeType(Enum):
     SELECT_CASE = auto()
     ALLOCATE = auto()
     DEALLOCATE = auto()
+    NULLIFY = auto()
     # Expressions
     BINARY_OP = auto()
     UNARY_OP = auto()
@@ -174,6 +175,16 @@ class Assignment(ASTNode):
 
     def __post_init__(self):
         self.node_type = NodeType.ASSIGNMENT
+
+
+@dataclass
+class PointerAssignment(ASTNode):
+    """Fortran => pointer assignment."""
+    target: Any = None       # pointer variable (Identifier)
+    value: Any = None        # target variable (Identifier)
+
+    def __post_init__(self):
+        self.node_type = NodeType.ASSIGNMENT  # reuse ASSIGNMENT type for codegen dispatch
 
 
 @dataclass
@@ -373,6 +384,15 @@ class Deallocate(ASTNode):
 
     def __post_init__(self):
         self.node_type = NodeType.DEALLOCATE
+
+
+@dataclass
+class NullifyStmt(ASTNode):
+    """NULLIFY statement (disassociate pointer)."""
+    name: str = ""
+
+    def __post_init__(self):
+        self.node_type = NodeType.NULLIFY
 
 
 @dataclass

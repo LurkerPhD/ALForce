@@ -9,12 +9,12 @@ from typing import List, Optional
 from deepf2c.lexer.lexer import Token, TokenKind
 from deepf2c.ast_nodes import (
     Program, Subroutine, Function, BlockData, Module,
-    Declaration, VariableInfo, Assignment, Call, IfBlock,
+    Declaration, VariableInfo, Assignment, PointerAssignment, Call, IfBlock,
     DoLoop, Goto, ComputedGoto, ArithmeticIf, Return,
     Stop, IoStatement, Format, DataStmt, SelectCase,
     WhereConstruct, ForallConstruct,
     BinaryOp, UnaryOp, Literal, Identifier, ArrayRef, FunctionCall,
-    SubstringRef, ImpliedDo, Allocate, Deallocate, ArrayConstructor,
+    SubstringRef, ImpliedDo, Allocate, Deallocate, NullifyStmt, ArrayConstructor,
     MemberAccess, TypeDeclaration, TypeMember,
     ASTNode, NodeType
 )
@@ -874,7 +874,7 @@ class FortranParser:
             "FUNCTION", "BLOCK", "MODULE", "READ", "WRITE", "PRINT",
             "OPEN", "CLOSE", "REWIND", "BACKSPACE", "ENDFILE", "INQUIRE",
             "FORMAT", "WHERE", "FORALL", "SELECT", "ALLOCATE", "DEALLOCATE",
-            "ASSIGN", "ENTRY", "NAMELIST", "ELSE", "ELSEIF", "ENDIF",
+            "NULLIFY", "ASSIGN", "ENTRY", "NAMELIST", "ELSE", "ELSEIF", "ENDIF",
             "ENDDO", "CASE", "CONTAINS", "USE", "INCLUDE", "TYPE",
             "DOUBLECOMPLEX",
         ):
@@ -948,6 +948,8 @@ class FortranParser:
             return self.parse_allocate()
         elif value == "DEALLOCATE":
             return self.parse_deallocate()
+        elif value == "NULLIFY":
+            return self.parse_nullify()
         elif value == "CONTINUE":
             self.advance()
             return ASTNode(NodeType.CONTINUE)
@@ -1816,6 +1818,11 @@ class FortranParser:
         # Check for assignment: target = expr
         if self.match(TokenKind.OPERATOR, "="):
             self.advance()
+            # Check for => (Fortran pointer assignment)
+            if self.match(TokenKind.OPERATOR, ">"):
+                self.advance()
+                value = self.parse_expression()
+                return PointerAssignment(target=target, value=value)
             value = self.parse_expression()
             return Assignment(target=target, value=value)
 
@@ -1925,6 +1932,29 @@ class FortranParser:
         if self.match(TokenKind.DELIMITER, ")"):
             self.advance()
         return Deallocate(allocations=allocations, stat_var=stat_var)
+
+    def parse_nullify(self) -> ASTNode:
+        """Parse NULLIFY statement: NULLIFY(pointer [, pointer ...])"""
+        self.advance()  # consume NULLIFY
+        # NULLIFY always has a parenthesized list. But handle the case
+        # where it might be parsed without parens (just skip to end of statement).
+        if self.match(TokenKind.DELIMITER, "("):
+            self.advance()
+            # Read the first pointer name
+            name = ""
+            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                name = self.advance().value
+            # Skip any remaining arguments (comma-separated)
+            while self.match(TokenKind.DELIMITER, ","):
+                self.advance()
+                if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                    self.advance()
+            self.expect(TokenKind.DELIMITER, ")")
+            return NullifyStmt(name=name)
+        else:
+            # No parens — just consume remaining tokens until EOL
+            self.skip_to_eol()
+            return NullifyStmt(name="")
 
     # ── Control flow ───────────────────────────────────────────
 

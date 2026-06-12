@@ -10,10 +10,10 @@ import re
 from typing import List, Set
 from deepf2c.ast_nodes import (
     ASTNode, NodeType, Program, Subroutine, Function,
-    Declaration, Assignment, Call, IfBlock, DoLoop,
+    Declaration, Assignment, PointerAssignment, Call, IfBlock, DoLoop,
     Goto, ComputedGoto, Return, Stop,
     IoStatement, Literal, Identifier, ArrayRef, SubstringRef,
-    FunctionCall, VariableInfo, Allocate, Deallocate, ArrayConstructor,
+    FunctionCall, VariableInfo, Allocate, Deallocate, NullifyStmt, ArrayConstructor,
     FORTRAN_TO_C_TYPE, FORTRAN_INTRINSIC_TO_C
 )
 
@@ -863,6 +863,18 @@ class CppGenerator:
                     names.add(n)
             val = stmt.get("value", {})
             self._collect_expr_names(val, names, declared)
+        elif t == "PointerAssignment":
+            tgt = stmt.get("target", {})
+            if isinstance(tgt, dict):
+                n = tgt.get("name", "")
+                if n and n.lower() not in declared:
+                    names.add(n)
+            val = stmt.get("value", {})
+            self._collect_expr_names(val, names, declared)
+        elif t == "NullifyStmt":
+            n = stmt.get("name", "")
+            if n and n.lower() not in declared:
+                names.add(n.lower())
         elif t == "FunctionCall":
             for a in stmt.get("args", []):
                 self._collect_expr_names(a, names, declared)
@@ -3542,6 +3554,8 @@ class CppGenerator:
 
         if stmt_type == "Assignment":
             self._emit_assignment(stmt)
+        elif stmt_type == "PointerAssignment":
+            self._emit_pointer_assignment(stmt)
         elif stmt_type == "Call":
             self._emit_call(stmt)
         elif stmt_type == "IfBlock":
@@ -3578,6 +3592,8 @@ class CppGenerator:
             self._emit_allocate(stmt)
         elif stmt_type == "Deallocate":
             self._emit_deallocate(stmt)
+        elif stmt_type == "NullifyStmt":
+            self._emit_nullify(stmt)
 
     def _emit_data(self, stmt: dict):
         """Emit DATA statement initialization.
@@ -3919,6 +3935,40 @@ class CppGenerator:
                 if ptr_name == tgt_key:
                     pointee_type = self._local_var_types.get(pointee_name, "f2c_integer")
                     self._emit(f"{_safe_ident(pointee_name)} = ({pointee_type}*){_safe_ident(tgt_key)};")
+
+    def _emit_pointer_assignment(self, stmt: dict):
+        """Emit => pointer assignment. Copy target array data into pointer vector."""
+        target = stmt.get("target", {})
+        value = stmt.get("value", {})
+        tgt_name = target.get("name", "").lower() if isinstance(target, dict) else ""
+        val_name = value.get("name", "").lower() if isinstance(value, dict) else ""
+        if not tgt_name or not val_name:
+            return
+        # Get dimensions of the target array to compute total size
+        dims = self._get_var_dim(val_name)
+        total = 1
+        for d in dims:
+            if isinstance(d, list) and len(d) > 0:
+                if len(d) >= 2 and d[1] != ":" and d[1] is not None:
+                    sz = int(d[1]) - int(d[0]) + 1
+                elif len(d) == 1:
+                    # Single value = upper bound with implicit lower bound 1
+                    sz = int(d[0]) if d[0] != ":" else 1
+                else:
+                    sz = 1
+                total *= sz
+        if total > 0:
+            self._emit(f"{tgt_name}.assign(&{val_name}[{0}], &{val_name}[{0}] + {total});")
+        else:
+            # Unknown size — use default single-element approach
+            self._emit(f"{tgt_name}.assign(1, {self._expr_str(value)});")
+
+    def _emit_nullify(self, stmt: dict):
+        """Emit NULLIFY statement: clear the pointer vector."""
+        name = stmt.get("name", "").lower()
+        if name:
+            self._emit(f"{name}.clear();")
+            self._emit(f"{name}.shrink_to_fit();")
 
     def _resolve_generic_call(self, stmt: dict, specific_procs: list) -> bool:
         """Resolve a generic interface call to a specific procedure based on arg types.

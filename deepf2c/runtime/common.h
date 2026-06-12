@@ -343,6 +343,7 @@ inline T maxval(const T (&arr)[N]) {
 #include "write.h"
 #include "io.h"
 #include "common_manager.h"
+#include "namelist.h"
 #include "stop.h"
 
 namespace f2c {

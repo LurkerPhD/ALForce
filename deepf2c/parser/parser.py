@@ -1212,6 +1212,8 @@ class FortranParser:
             return self.parse_dimension()
         elif value == "COMMON":
             return self.parse_common()
+        elif value == "NAMELIST":
+            return self.parse_namelist()
         elif value == "PARAMETER":
             return self.parse_parameter()
         elif value == "IMPLICIT":
@@ -1682,6 +1684,21 @@ class FortranParser:
 
         decl = Declaration(var_type="COMMON")
         decl.common_name = common_name
+        self._parse_variable_list(decl)
+        return decl
+
+    def parse_namelist(self) -> Declaration:
+        """Parse NAMELIST statement: namelist /group_name/ var1, var2, ..."""
+        self.advance()  # NAMELIST
+        # Expect /group_name/
+        nml_name = ""
+        if self.match(TokenKind.OPERATOR, "/"):
+            self.advance()
+            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                nml_name = self.advance().value
+            self.expect(TokenKind.OPERATOR, "/")
+        decl = Declaration(var_type="NAMELIST")
+        decl.common_name = nml_name
         self._parse_variable_list(decl)
         return decl
 

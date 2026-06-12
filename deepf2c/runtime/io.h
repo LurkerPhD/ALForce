@@ -122,6 +122,22 @@ struct open_builder {
 
     open_builder& iostat(f2c_integer& v) { iostat_ptr_ = &v; return *this; }
 
+    // newunit: auto-assign a free unit number (Fortran NEWUNIT= specifier)
+    open_builder& newunit(f2c_integer& v) {
+        // Start from unit 10; skip reserved units 0, 5, 6
+        for (int u = 10; u < 1000; u++) {
+            if (!f2c::units().is_connected(u)) {
+                unit = u;
+                v = u;
+                return *this;
+            }
+        }
+        // Fallback — should not normally reach here
+        unit = 0;
+        v = 0;
+        return *this;
+    }
+
     // Store filename with automatic trim (Fortran space-padded strings)
     open_builder& file(const char* f) {
         if (f) {
@@ -178,6 +194,11 @@ public:
 
 inline open_builder open(int unit) {
     return open_builder(unit);
+}
+
+// Overload without unit — for use with newunit() which assigns unit dynamically
+inline open_builder open() {
+    return open_builder(0);
 }
 
 // ═══════════════════════════════════════════════════════════════

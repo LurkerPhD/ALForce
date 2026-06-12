@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 23 |
+| ❌ C++编译失败 (build) | 22 |
 | ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 393 |
+| ✅ 已完成 (PASS) | 394 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -24,7 +24,6 @@
 [x] equivalence_07
 [x] long_lines
 [x] module_access
-[ ] namelist_f90
 [ ] overload
 [ ] pointee_character
 [ ] pointee_undeclared
@@ -585,6 +584,7 @@
 [x] module_use_rename
 [x] msig
 [x] neqv_priority
+[x] namelist_f90
 [x] nested_select_if_demo
 [x] non_advancing_io
 [x] not

@@ -122,6 +122,7 @@ class CppGenerator:
         self._parameter_vars: set = set()  # Fortran PARAMETER variable names in current scope
         self._current_module: str = ""  # module name when emitting module-contained subprograms
         self._module_proc_map: dict[str, str] = {}  # procname.lower() → module_name.lower()
+        self._namelist_groups: dict[str, list] = {}  # nml_group.lower() → [var_names]
 
     def _collect_func_call_names(self, body: list) -> set:
         """Collect names used as FunctionCall or Call targets and return them."""
@@ -3115,6 +3116,15 @@ class CppGenerator:
                        if isinstance(s, dict) and s.get("__type__") == "Format" and s.get("label", 0)}
         # Collect PARAMETER constant values for dimension bound resolution
         self._param_values = self._collect_param_values(body)
+
+        # Collect NAMELIST group definitions
+        self._namelist_groups = {}
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration" and stmt.get("var_type") == "NAMELIST":
+                gn = stmt.get("common_name", "").lower()
+                vars_list = [v.get("name", "").lower() for v in stmt.get("variables", []) if isinstance(v, dict)]
+                if gn:
+                    self._namelist_groups[gn] = vars_list
 
         # Collect all labels for assigned GOTO handling (exclude endif_labels)
         self._all_func_labels = self._collect_assign_target_labels(body)
@@ -7692,6 +7702,17 @@ class CppGenerator:
                         self._emit(f'f2c::sprintf({tgt_str}, "{fmt_cpp}"), {items_str};')
                 return
 
+            # NAMELIST write: write(unit, nml=group)
+            nml_group = stmt.get("nml_group", "")
+            if nml_group:
+                nml_vars = self._namelist_groups.get(nml_group.lower(), [])
+                parts = [f'f2c::write_namelist({unit}, "{nml_group}")']
+                for vn in nml_vars:
+                    safe_vn = _safe_ident(vn.lower())
+                    parts.append(f'.add("{vn}", {safe_vn})')
+                self._emit(''.join(parts) + ';')
+                return
+
             if not fmt:
                 # Unformatted: write(unit).unformatted(), val1, val2, ...
                 has_implied = any(isinstance(i, dict) and i.get("__type__") == "ImpliedDo" for i in items)
@@ -7876,7 +7897,16 @@ class CppGenerator:
 
         elif io_type == "OPEN":
             fname = stmt.get("file", "")
-            unit = io_value(stmt.get("unit", 1))
+            newunit_var = stmt.get("newunit", "")
+            unit_raw = stmt.get("unit")
+            if newunit_var:
+                # NEWUNIT= specifier: auto-assign a unit number
+                parts = [f'f2c::open().newunit({newunit_var})']
+            elif unit_raw is None or unit_raw == "*":
+                parts = [f'f2c::open(6)']
+            else:
+                unit = io_value(unit_raw)
+                parts = [f'f2c::open({unit})']
             status = stmt.get("status", "")
             access = stmt.get("access", "")
             form = stmt.get("form", "")
@@ -7886,7 +7916,6 @@ class CppGenerator:
             position = stmt.get("position", "")
             delim = stmt.get("delim", "")
             open_iostat = stmt.get("iostat_var", "")
-            parts = [f'f2c::open({unit})']
             if fname:
                 if isinstance(fname, dict):
                     fexpr = self._expr_str(fname)
@@ -8047,6 +8076,19 @@ class CppGenerator:
                     else:
                         fmt_cpp = self._fmt_str(fmt)
                         self._emit(f'f2c::read_str({tgt_str}, "{fmt_cpp}"){iostat_suffix}{items_part};')
+            # NAMELIST read: read(unit, nml=group, iostat=ios)
+            nml_group = stmt.get("nml_group", "")
+            if nml_group:
+                nml_vars = self._namelist_groups.get(nml_group.lower(), [])
+                parts = [f'f2c::read_namelist({unit}, "{nml_group}")']
+                for vn in nml_vars:
+                    safe_vn = _safe_ident(vn.lower())
+                    parts.append(f'.add("{vn}", {safe_vn})')
+                if iostat_var:
+                    parts.append(f'.iostat({iostat_var})')
+                self._emit(''.join(parts) + ';')
+                return
+
             elif _has_err:
                 # File read with err=/end=: capture read_builder to check ok()
                 self._emit("{")

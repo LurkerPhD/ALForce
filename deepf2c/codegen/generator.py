@@ -2202,6 +2202,20 @@ class CppGenerator:
                             dims = vi.get("dimension", [])
                             if dims:
                                 var_dims[vn] = dims
+        # Emit shared buffers for CHARACTER EQUIVALENCE groups with different lengths.
+        # These groups use a raw char buffer instead of referencing the base variable,
+        # to avoid buffer overflow when alias char_len differs from base char_len.
+        buf_info = getattr(self, '_equiv_char_buffers', None)
+        buf_group_vars = set()
+        if buf_info:
+            for buf_id, group_vars in buf_info.items():
+                max_cl = max(cl for _, cl in group_vars)
+                self._emit(f"char {buf_id}[{max_cl}] = {{}};")
+                for vn, cl in group_vars:
+                    safe_vn = _safe_ident(vn)
+                    self._emit(f"f2c::fstring<{cl}>& {safe_vn} = *reinterpret_cast<f2c::fstring<{cl}>*>({buf_id});")
+                    self._local_var_types[vn] = f"f2c::fstring<{cl}>"
+                    buf_group_vars.add(vn)
         self._emit("// EQUIVALENCE aliases")
         # Topological sort: if alias A depends on alias B as its base (A.base_name
         # is also an equivalence alias), B must be emitted before A.
@@ -2212,6 +2226,8 @@ class CppGenerator:
                 return (1, base)  # depends on another equiv alias → emit later
             return (0, vn)       # no dependency → emit first
         for vname in sorted(equiv_map, key=_equiv_sort_key):
+            if vname in buf_group_vars:
+                continue
             base_name, indices, alias_indices = equiv_map[vname]
             safe_name = _safe_ident(vname)
             safe_base = _safe_ident(base_name)
@@ -2400,7 +2416,13 @@ class CppGenerator:
                     # Base is a non-COMMON scalar — use reinterpret_cast for type aliasing.
                     # This handles EQUIVALENCE between different types (e.g. BYTE and CHARACTER*1),
                     # where the base variable might be a data_var<T> which has no operator[].
-                    self._emit(f"{c_type}& {safe_name} = *reinterpret_cast<{c_type}*>(&{safe_base});")
+                    char_len = var_char_len.get(vname, 0)
+                    if c_type == "char" and char_len > 0:
+                        alias_type = f"f2c::fstring<{char_len}>"
+                        self._local_var_types[vname] = alias_type
+                        self._emit(f"{alias_type}& {safe_name} = *reinterpret_cast<{alias_type}*>(&{safe_base});")
+                    else:
+                        self._emit(f"{c_type}& {safe_name} = *reinterpret_cast<{c_type}*>(&{safe_base});")
                 else:
                     sub_strs = []
                     for i, idx in enumerate(indices):
@@ -3055,6 +3077,41 @@ class CppGenerator:
         equiv_map = self._collect_equivalence_info(body, common_names)
         equiv_names = set(equiv_map.keys())
 
+        # Detect CHARACTER EQUIVALENCE groups with different character lengths.
+        # These need a shared raw buffer (not a reference to the base variable)
+        # to avoid buffer overflow when the alias is larger than the base.
+        self._equiv_char_buffers = {}
+        equiv_skip_base = set()
+        # Build char_len map from declarations
+        char_lens = {}
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                vt = stmt.get("var_type", "")
+                if vt in ("COMMON", "PARAMETER", "IMPLICIT", "SAVE", "DATA"):
+                    continue
+                decl_char_len = stmt.get("length", 0)
+                for vi in stmt.get("variables", []):
+                    if isinstance(vi, dict):
+                        vn = vi.get("name", "").lower()
+                        v_char_len = vi.get("char_len", 0) or decl_char_len
+                        if vt == "CHARACTER" and v_char_len > 0:
+                            char_lens[vn] = v_char_len
+        handled_grps = set()
+        buf_counter = 0
+        for aname, (bname, _, _) in list(equiv_map.items()):
+            if bname in common_names:
+                continue
+            a_cl = char_lens.get(aname, 0)
+            b_cl = char_lens.get(bname, 0)
+            if a_cl > 0 and b_cl > 0 and a_cl != b_cl:
+                grp_key = tuple(sorted([aname, bname]))
+                if grp_key not in handled_grps:
+                    handled_grps.add(grp_key)
+                    buf_id = f"f2c_equiv_buf_{buf_counter}"
+                    buf_counter += 1
+                    self._equiv_char_buffers[buf_id] = [(aname, a_cl), (bname, b_cl)]
+                    equiv_skip_base.add(bname)
+
         # Ensure base variables in equivalence groups have enough storage
         # for their aliases by directly modifying the body declaration AST.
         body_dims: dict[str, list] = {}
@@ -3144,7 +3201,7 @@ class CppGenerator:
         # First, merge dimension info across declarations (e.g. REAL a,b + DIMENSION b(3))
         merged_decls = self._merge_declarations(body)
         for stmt in merged_decls:
-            self._emit_declaration(stmt, skip_names=common_names | equiv_names | self._do_vars, data_map=data_map)
+            self._emit_declaration(stmt, skip_names=common_names | equiv_names | equiv_skip_base | self._do_vars, data_map=data_map)
 
         # Emit COMMON variable local references into the extern C buffer
         self._emit_common_refs(common_names, body)

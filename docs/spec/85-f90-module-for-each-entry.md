@@ -26,9 +26,11 @@ elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
     params.append({"type": "variable", "name": self.advance().value})
 ```
 
-### 修改 2：`deepf2c/codegen/generator.py` — 处理 CHARACTER 子串作为 CALL 实参
+### 修改 2：`deepf2c/codegen/generator.py` — 处理 CHARACTER 子串作为 CALL 实参（含 range 下标）
 
 在 `_emit_call()` 方法的 `ArrayRef` 分支中，检测该引用是否指向一个 CHARACTER 变量（通过检查 `_module_var_types` 或 `_char_vars`）。如果是 CHARACTER 变量且有下标，则生成 `&name.data()[(idx - 1)]`（指向子串起始字符的指针，Fortran ABI 约定），而不是 `&name[idx][idx]`。
+
+特别地，Fortran 子串 `BULKNB_cards(3:10)` 被解析为 `indices = [[Lit(3), Lit(10)]]` — 内层列表表示 range。当 `indices[0]` 是 list 时，需要取 `indices[0][0]`（range 的起始值）作为字符位置。
 
 ```python
 # 修改前（lines 4081-4085）
@@ -46,6 +48,9 @@ elif isinstance(a, dict) and a.get("__type__") == "ArrayRef":
     ) or arr_name in getattr(self, "_char_vars", set())
     if is_char_substr and indices:
         first_idx = indices[0]
+        # Handle range [lo, hi] — use the start of range as the position
+        if isinstance(first_idx, list):
+            first_idx = first_idx[0]
         if isinstance(first_idx, dict):
             idx_expr = self._expr_str(first_idx)
         else:

@@ -6770,7 +6770,12 @@ class CppGenerator:
                 if is_char_substr and indices:
                     # Character substring: pass address of the first character
                     # Fortran ABI: BULKNB_cards(3:10) passes pointer to char at position 3
+                    # indices are nested: [[Lit(3), Lit(10)]] for a range (substring)
+                    # or [Lit(3)] for a single element
                     first_idx = indices[0]
+                    # Handle range [lo, hi] — use the start of range as the position
+                    if isinstance(first_idx, list):
+                        first_idx = first_idx[0]
                     if isinstance(first_idx, dict):
                         idx_expr = self._expr_str(first_idx)
                     else:

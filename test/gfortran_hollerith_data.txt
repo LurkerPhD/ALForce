@@ -1,0 +1,3 @@
+ Hollerith to Integer:    540094515
+ Hollerith to Integer Array:    875770417   926299444
+ Hollerith to Character: HELLOWORLD

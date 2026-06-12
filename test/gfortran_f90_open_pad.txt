@@ -1,0 +1,4 @@
+ Reading with PAD=YES:
+ ab   |
+ cde  |
+ fghij|

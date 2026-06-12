@@ -37,11 +37,12 @@ program test_derived_type
   use types_mod
   implicit none
 
-  ! Declare and assign
-  type(point) :: p1, p2
+  type(point) :: p1, p2, pts(3)
   type(point3d) :: p3d
   type(named_point) :: np
+  integer :: i
 
+  ! Declare and assign
   p1%x = 0.0
   p1%y = 0.0
   p2 = point(3.0, 4.0)
@@ -59,7 +60,6 @@ program test_derived_type
   write(6, '(2f5.1, i3)') np%x, np%y, np%id
 
   ! Array of derived type
-  type(point) :: pts(3)
   do i=1,3
     pts(i) = point(real(i), real(i*2))
   enddo

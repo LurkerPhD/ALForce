@@ -1,16 +1,18 @@
 c     Cray Pointer with EQUIVALENCE
-c     The Cray pointer variable can overlap with other variables via EQUIVALENCE
+c     Test EQUIVALENCE of pointee targets with Cray pointers
       program prog
       real arr(6)
       integer raw_ptr
-      real overlay(3)
+      real a1(4), a2(4)
+      dimension pointee(6)
+      dimension ptee(4)
 
-c     EQUIVALENCE the Cray pointer variable with something else
-      equivalence (raw_ptr, overlay)
+c     EQUIVALENCE involving the pointee target
+      equivalence (a1(1), a2(1))
 
 c     Cray pointer declaration
       pointer (raw_ptr, pointee)
-      dimension pointee(6)
+      pointer (p, ptee)
 
 c     Initialize array
       do i=1,6
@@ -23,18 +25,7 @@ c     Set pointer
 c     Access through Cray pointer
       write(6, '(6f6.1)') (pointee(i), i=1,6)
 
-c     Now overlay(1:3) shares memory with raw_ptr!
-c     This means overlay contains the address bits
-c     Not typical to use, but happens in legacy code
-      write(6, '(a)') 'EQUIVALENCE with Cray pointer variable tested'
-
-c     More practical: EQUIVALENCE involving the pointee target
-      real a1(4), a2(4)
-      equivalence (a1(1), a2(1))
-
-      pointer (p, ptee)
-      dimension ptee(4)
-
+c     Test EQUIVALENCE with Cray pointer pointee targets
       a1(1) = 1.0
       a1(2) = 2.0
       a2(3) = 3.0

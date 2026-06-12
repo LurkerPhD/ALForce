@@ -1,0 +1,4 @@
+ statement 10                    1
+ statement 20                    1
+ statement 10                    2
+ statement 20                    2

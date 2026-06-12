@@ -25,3 +25,8 @@ c     Another COMMON block shared across files
 
       write(6, '(a,10f5.1,i5)') 'Workspace: ', buffer, size
       end
+
+      program main
+      call b_init_more()
+      call b_use_workspace()
+      end

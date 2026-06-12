@@ -1,0 +1,3 @@
+ CHRINTS = "         "
+ CFVAREA(I1+15) =         200
+ CHRINTS = "      200"

@@ -1,0 +1,9 @@
+Cray ptr -> F90 TARGET:
+  10.0  20.0  30.0  40.0  50.0
+After Cray modification, via F90 ptr:
+  10.0  99.0  30.0  40.0  50.0
+F90 ptr -> Cray pointee target:
+   1.0   2.0   3.0   4.0   5.0
+After F90 ptr modification:
+   1.0   2.0  77.0   4.0   5.0
+   1.0   2.0  77.0   4.0   5.0

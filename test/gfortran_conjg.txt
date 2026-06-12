@@ -1,0 +1,4 @@
+ For COMPLEX: z = 3 + 4i
+   CONJG(z) =               (3.0000000000000000,-4.0000000000000000)
+For DOUBLE COMPLEX: z_double = 5 + 6i
+  CONJG(z_double) =    5.00000  -6.00000

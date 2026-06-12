@@ -1,0 +1,8 @@
+ y
+ rs
+ ry
+ yy
+ yz
+ nopqrstuvwxyz             
+ abcdabcdefglmnopqrtsuvwxyz
+[aB ]

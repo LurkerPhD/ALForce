@@ -1,0 +1,2 @@
+ bar in foo
+ bar in baz

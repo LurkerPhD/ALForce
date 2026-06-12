@@ -9,7 +9,7 @@ DeepF2C is a Fortran-to-C++ transpiler targeting **ABI-level compatibility** —
 ## Build, Test, and Lint Commands
 
 ```bash
-# Run all tests (dual-compile Fortran + generated C++, compare stdout)
+# Diff mode (default): compare C++ output with saved Fortran .txt
 python3 run.py
 
 # Run selected tests by name
@@ -18,13 +18,15 @@ python3 run.py add_reals array_ops
 # Filter tests by name pattern
 python3 run.py --filter common
 
-# Debug: run just the Fortran or C++ version and print stdout
-python3 run.py --run fort add_reals
-python3 run.py --run cpp add_reals
+# Run modes:
+python3 run.py --run fort add_reals   # Build & run Fortran, save output to test/{FC}_{name}.txt
+python3 run.py --run f2c  add_reals   # Convert Fortran → C++ only
+python3 run.py --run cpp  add_reals   # Convert → build → run C++
+python3 run.py --run diff add_reals   # Compare C++ vs saved Fortran .txt (default)
 
-# Control which phases run (1=configure, 2=fort_build, 3=convert, 4=cpp_build, 5=compare)
-python3 run.py --phases 1,2,3    # Convert only, skip build & compare
-python3 run.py --phases 5        # Run & compare only
+# Compiler selection:
+python3 run.py --fc ifort --cc g++            # Use ifort + g++
+python3 run.py --fc /opt/intel/.../ifort       # Full path to compiler
 
 # Parallel build with compiler flag emulation
 python3 run.py -j8 --int8 --real8 --clean
@@ -35,12 +37,14 @@ python3 test_parse.py
 # Convert Fortran source via pipeline
 python3 run_pipeline.py path/to/source.f
 python3 run_pipeline.py src/ --to-step parse   # Parse only, stop there
-python3 run_pipeline.py --from-step generate    # Resume from step 6
-python3 run_pipeline.py --status                # Show pipeline progress
-python3 run_pipeline.py --clean                 # Wipe intermediates
+python3 run_pipeline.py --from-step generate   # Resume from step 6
+python3 run_pipeline.py --status               # Show pipeline progress
+python3 run_pipeline.py --clean                # Wipe intermediates
 ```
 
 There are no lint commands configured for this project. Always pass `--clean` to `run.py` between development iterations to avoid stale artifacts.
+
+**Fortran output caching**: `--run fort` saves stdout to `test/{FC}_{name}.txt` (e.g., `test/gfortran_add_reals.txt`). Subsequent `--run diff` reads this file instead of re-building Fortran. These `.txt` files are git-managed so they can be shared across environments or compiler versions.
 
 ## High-Level Architecture
 
@@ -71,14 +75,18 @@ Steps are incremental — `check_step_done()` in `pipeline_utils.py` skips compl
 - **`abi/`** — ABI adaptation layer (reserved for future platform-specific logic; only `__init__.py`).
 - **`runtime/`** — Header-only C++ library (12 headers). All generated `.cpp` files `#include "runtime/common.h"`. Provides `F2C_IDX2(i,j,d1)` column-major macro, `f2c_string<N>` for fixed-length strings, I/O chaining (`f2c::write(6), a, b, c;`), and 60+ intrinsic wrappers.
 
-### Test Framework
+### Test Framework (`run.py`)
 
-`run.py` runs a 5-phase test:
-1. CMake configure (`test/CMakeLists.txt`)
-2. Build Fortran executables (gfortran, via cmake --build)
-3. Convert Fortran → C++ (via pipeline)
-4. Build C++ executables (g++)
-5. Run both and compare stdout (char-by-char identical after `rstrip()`)
+`run.py` has four modes, each running the minimal set of phases needed:
+
+| Mode | Phases | Description |
+|------|--------|-------------|
+| `--run fort` | Configure → Fortran build → Run | Build & run Fortran, save stdout to `test/{FC}_{name}.txt` |
+| `--run f2c`  | Convert | Convert Fortran → C++ only (no compilation) |
+| `--run cpp`  | Convert → C++ build → Run | Full C++ pipeline |
+| `--run diff` | (Fortran if txt missing) → Convert → C++ build → Compare | **Default**. Compare C++ output against saved Fortran `.txt` |
+
+Phase numbers are dynamically assigned at runtime based on which phases actually execute.
 
 645 test `.f`/`.f90` files in `test/`. Build artifacts go to `build_test/`:
 ```
@@ -89,6 +97,8 @@ build_test/
 ├── work/<name>/          # Pipeline intermediates (.f2c_work/)
 └── test_run.log          # Full log with [HH:MM:SS] timestamps
 ```
+
+Compiler selection: `--fc gfortran` (default), `--cc g++` (default). Passed as `-DCMAKE_Fortran_COMPILER` / `-DCMAKE_CXX_COMPILER` to CMake.
 
 ### Key Documentation
 
@@ -179,7 +189,9 @@ All Fortran types map to `f2c_*` typedefs in `runtime/common.h` (e.g., `f2c_inte
 
 ### Output Comparison
 
-Phase 5 does character-by-character comparison of stdout (`rstrip()` on each line). Differences reported as **DIFF** (not FAIL). `-v` flag shows side-by-side diff. Fortran `D` exponent notation is normalized to `E` for numerical equality.
+Phase 5 does character-by-character comparison of stdout (`rstrip()` on each line). In `diff` mode, C++ stdout is compared against the saved Fortran `.txt` file. Differences reported as **DIFF** (not FAIL). Fortran `D` exponent notation is normalized to `E` for numerical equality.
+
+Fortran output is cached in `test/{FC}_{name}.txt` by `--run fort`. The `diff` mode reads this cached file and only rebuilds Fortran if the `.txt` is missing. This allows sharing output baselines across environments via git.
 
 ### Copilot Task Runner (Meta-Tooling)
 

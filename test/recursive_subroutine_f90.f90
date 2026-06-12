@@ -6,10 +6,10 @@ contains
   recursive subroutine factorial_sub(n, result)
     integer, intent(in) :: n
     integer, intent(out) :: result
+    integer :: tmp
     if (n <= 1) then
       result = 1
     else
-      integer :: tmp
       call factorial_sub(n-1, tmp)
       result = n * tmp
     endif

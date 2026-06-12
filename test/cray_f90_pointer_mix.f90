@@ -12,9 +12,11 @@ contains
 
   subroutine mix_cray_and_f90()
     ! Cray pointer declarations (DEC extension in F90 code)
-    real arr(5)
+    real, target :: arr(5)
+    real cpointee(5)
+    integer*8 cptr
+    integer i
     pointer (cptr, cpointee)
-    dimension cpointee(5)
 
     ! Initialize local array
     arr = (/1.0, 2.0, 3.0, 4.0, 5.0/)
@@ -30,9 +32,9 @@ contains
     write(6, '(a)') 'After Cray modification, via F90 ptr:'
     write(6, '(5f6.1)') f90_ptr_arr
 
-    ! F90 pointer points to array accessed by Cray pointer
+    ! F90 pointer points to same array accessed by Cray pointer
     cptr = loc(arr)
-    f90_ptr_arr => cpointee  ! F90 ptr aliases Cray pointee
+    f90_ptr_arr => arr  ! F90 ptr aliases Cray pointee target
     write(6, '(a)') 'F90 ptr -> Cray pointee target:'
     write(6, '(5f6.1)') f90_ptr_arr
 

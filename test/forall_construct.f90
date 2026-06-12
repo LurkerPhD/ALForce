@@ -2,6 +2,7 @@
 program test_forall
   implicit none
   integer :: i, j
+  integer :: idx(4)
   real :: a(5), b(5)
   real :: mat(3, 3)
 
@@ -34,7 +35,6 @@ program test_forall
   write(6, '(5f6.1)') b
 
   ! FORALL with computed index
-  integer :: idx(4)
   idx = (/4, 3, 2, 1/)
   forall(i=1:4) a(idx(i)) = real(i * 100)
   write(6, '(5f6.1)') a

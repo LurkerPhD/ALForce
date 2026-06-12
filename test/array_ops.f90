@@ -3,6 +3,7 @@ program test_array_ops
   implicit none
   integer :: i
   real :: a(5), b(5), c(5)
+  logical :: mask(5)
 
   a = (/1.0, 2.0, 3.0, 4.0, 5.0/)
   b = (/10.0, 20.0, 30.0, 40.0, 50.0/)
@@ -36,7 +37,6 @@ program test_array_ops
   write(6, '(5f6.1)') c
 
   ! Comparison produces LOGICAL array
-  logical :: mask(5)
   mask = a > 2.5
   write(6, '(5l2)') mask
 

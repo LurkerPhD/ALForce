@@ -1,0 +1,7 @@
+ File opened for writing: write_iostat.txt    
+ write iostat:                     0
+ File opened for reading: write_iostat.txt    
+ write2 iostat:                  5007
+ cannot write content of readonly file!
+
+  This is a test write.

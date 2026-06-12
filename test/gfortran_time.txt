@@ -1,0 +1,11 @@
+ 数组内容为：
+ TIME(                    1 ) =                    10
+ TEST(                    1 ) =                     1
+ TIME(                    2 ) =                    20
+ TEST(                    2 ) =                     2
+ TIME(                    3 ) =                    30
+ TEST(                    3 ) =                     3
+ TIME(                    4 ) =                    40
+ TEST(                    4 ) =                     4
+ TIME(                    5 ) =                    50
+ TEST(                    5 ) =                     5

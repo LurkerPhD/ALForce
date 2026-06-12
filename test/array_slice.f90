@@ -1,7 +1,8 @@
 ! Array sections (slices) with triplet notation
 program test_array_slice
   implicit none
-  integer :: i
+  integer :: i, j
+  integer :: idx(3)
   real :: a(10)
   real :: b(3, 4)
 
@@ -27,7 +28,6 @@ program test_array_slice
   write(6, '(5f4.1)') a(1:5)
 
   ! Vector subscript
-  integer :: idx(3)
   idx = (/2, 5, 8/)
   write(6, '(3f4.1)') a(idx)
 

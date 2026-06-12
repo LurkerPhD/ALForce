@@ -5,6 +5,7 @@ c     PAD='NO'  - do not pad; short read may fail
 
       character*10 str
       integer a
+      integer ios
 
 c     Write a short record (5 chars) to a file
       open(1, file='fable_tmp_pad_test',
@@ -37,7 +38,6 @@ c     Try to read 10 chars from a 5-char record - may fail or return 5 chars
       close(1)
 
 c     Test IOSTAT= on OPEN
-      integer ios
 c     Open a non-existent file for reading (should set IOSTAT)
       open(2, file='fable_tmp_nonexist_xyz',
      &  form='formatted',

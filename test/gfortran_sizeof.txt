@@ -1,0 +1,8 @@
+ Size of integer:                     8  bytes
+ Size of real:                     8  bytes
+ Size of double precision:                    16  bytes
+ Size of character(10):                    10  bytes
+ Size of logical:                     8  bytes
+ Size of integer array (10 elements):                    80  bytes
+ Size of real array (5x3 elements):                   120  bytes
+ Size of double precision array (2x2x2 elements):                   128  bytes

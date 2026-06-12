@@ -1,0 +1,9 @@
+Call sub_few with 3 args (expects 2):
+   1.0   2.0
+   2.0   2.0   3.0
+Call sub_few with 4 args (expects 2):
+   2.0   2.0
+   3.0   2.0   3.0   4.0
+Call sub_few_int with extra arg:
+ 10   3.0
+ 10   3.0   2.0

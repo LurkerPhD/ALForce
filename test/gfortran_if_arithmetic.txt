@@ -1,0 +1,3 @@
+ smaller than two
+ equal to two
+ larger than two

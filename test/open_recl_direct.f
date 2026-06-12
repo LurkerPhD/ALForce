@@ -3,6 +3,8 @@ c     Direct access I/O with RECL= (record length)
 c     RECL specifies the record length for direct-access files
       integer values(4), read_vals(4)
       integer ios
+      integer n
+      real r
 
       values(1) = 111
       values(2) = 222
@@ -49,8 +51,6 @@ c     Direct access with formatted records
       write(1, '(i10, f10.2)', rec=2) 200, 2.71
       close(1)
 
-      integer n
-      real r
       open(1, file='fable_tmp_direct_fmt',
      &  access='direct',
      &  form='formatted',

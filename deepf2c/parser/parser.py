@@ -2356,7 +2356,7 @@ class FortranParser:
         self.skip_to_eol()
         target = Identifier(name=var_name)
         value = Literal(value=label_num, lit_type="INTEGER")
-        return Assignment(target=target, value=value)
+        return Assignment(target=target, value=value, is_assign_stmt=True)
 
     # ── I/O ────────────────────────────────────────────────────
 

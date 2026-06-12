@@ -1943,6 +1943,8 @@ class CppGenerator:
 
         # Collect all labels for assigned GOTO handling (exclude endif_labels)
         self._all_func_labels = self._collect_assign_target_labels(body)
+        # Track ASSIGN-set label values for assigned GOTO
+        self._assign_labels: dict[str, int] = {}
 
         # Emit main() function with PROGRAM body
         self._emit(f"// PROGRAM {name}")
@@ -2080,29 +2082,47 @@ class CppGenerator:
             if common_data_emitted:
                 self._emit()
 
-        if implicit:
-            self._emit("// Local variables")
-            self._emit()  # blank line — inline declarations follow
-
-        # Pre-declare implicit variables referenced in complex DATA statements
+        # Collect ASSIGN statement variables (for ASSIGN label tracking)
+        assign_vars: set[str] = set()
         for stmt in body:
-            if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
-                targets = stmt.get("targets", [])
-                has_complex = any(
-                    t.get("__type__", "") in ("ImpliedDo", "ArrayRef") if isinstance(t, dict) else False
-                    for t in targets
-                )
-                if not has_complex:
+            if isinstance(stmt, dict) and stmt.get("is_assign_stmt"):
+                tgt = stmt.get("target", {})
+                if isinstance(tgt, dict):
+                    tgt_name = tgt.get("name", "").lower()
+                    if tgt_name:
+                        assign_vars.add(tgt_name)
+
+        if implicit or assign_vars:
+            self._emit("// Local variables")
+            # Emit all implicit declarations upfront to avoid C++ "crosses initialization"
+            # errors when gotos jump past inline declarations
+            for vname in sorted(implicit):
+                vlow = vname.lower()
+                if vlow in self._do_vars or vlow in equiv_names or vlow in common_names:
                     continue
-                for tgt in targets:
-                    tgt_name = tgt.get("name", "") if isinstance(tgt, dict) else ""
-                    if tgt_name and tgt_name.lower() not in declared and tgt_name.lower() not in common_names and tgt_name.lower() not in equiv_names:
-                        vlow = tgt_name.lower()
-                        if vlow not in self._emitted_vars:
-                            ctype = self._get_implicit_type(prog, tgt_name)
-                            self._emit(f"{ctype} {vlow} = {{0}};")
-                            self._emitted_vars.add(vlow)
-                            declared.add(vlow)
+                if vlow in self._emitted_vars or vlow in declared:
+                    continue
+                ctype = self._get_implicit_type(prog, vname)
+                # Check for DATA initializer
+                data_vals = data_map.get(vlow, [])
+                if data_vals:
+                    if isinstance(data_vals[0], int) and ctype == self._c_type("REAL"):
+                        ctype = self._c_type("INTEGER")
+                    self._emit(f"static f2c::data_var<{ctype}> {vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
+                else:
+                    self._emit(f"{ctype} {vlow} = {{0}};")
+                self._emitted_vars.add(vlow)
+                declared.add(vlow)
+                # Clear from pending_merge_decls so first assignment doesn't re-declare
+                self._pending_merge_decls.pop(vlow, None)
+                # Clear from first_use_locs so inline emission is skipped
+                first_use_locs.pop(vname, None)
+            # Declare ASSIGN label tracking variables
+            for av in sorted(assign_vars):
+                if f"_f2c_assign_{av}" not in self._emitted_vars:
+                    self._emit(f"f2c_integer _f2c_assign_{av} = {{0}};")
+                    self._emitted_vars.add(f"_f2c_assign_{av}")
+            self._emit()  # blank line after declarations
 
         # Emit complex DATA statements (ImpliedDo, ArrayRef) after all declarations
         for stmt in body:
@@ -2115,9 +2135,8 @@ class CppGenerator:
                 if has_complex:
                     self._emit_data(stmt)
 
-        # Emit body statements, injecting implicit declarations at first-use points
+        # Emit body statements (declarations already emitted upfront)
         stmt_index = 0
-        emitted_implicit: set[str] = set()
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") in ("Declaration", "Format"):
                 continue
@@ -2125,55 +2144,8 @@ class CppGenerator:
             if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
                 if stmt.get("values"):
                     continue
-            for vname in sorted(implicit):
-                if vname in first_use_locs:
-                    needs_init, idx = first_use_locs[vname]
-                    if idx == stmt_index:
-                        vlow = vname.lower()
-                        # Skip do-loop variables — declared inline in for-init
-                        if vlow in self._do_vars:
-                            del first_use_locs[vname]
-                            emitted_implicit.add(vname)
-                            continue
-                        # Skip EQUIVALENCE aliases — declared as references
-                        if vlow in equiv_names:
-                            del first_use_locs[vname]
-                            emitted_implicit.add(vname)
-                            continue
-                        # Skip if already emitted (e.g. via _pending_merge_decls)
-                        if vlow in self._emitted_vars:
-                            del first_use_locs[vname]
-                            emitted_implicit.add(vname)
-                            continue
-                        ctype = self._get_implicit_type(prog, vname)
-                        if not needs_init:
-                            # Assignment context — merge with value
-                            pass
-                        else:
-                            # Check if this variable has a DATA initializer
-                            data_vals = data_map.get(vlow, [])
-                            if data_vals:
-                                # If implicit type is REAL but DATA value is integer, prefer INTEGER
-                                if isinstance(data_vals[0], int) and ctype == self._c_type("REAL"):
-                                    ctype = self._c_type("INTEGER")
-                                self._emit(f"static f2c::data_var<{ctype}> {vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
-                            else:
-                                self._emit(f"{ctype} {vlow} = {{0}};")
-                        del first_use_locs[vname]
-                        emitted_implicit.add(vname)
             self._emit_statement(stmt)
             stmt_index += 1
-
-        # Any remaining implicit vars not emitted — declare now
-        for vname in sorted(implicit):
-            vlow = vname.lower()
-            if vlow in self._emitted_vars:
-                continue
-            if vlow in equiv_names:
-                continue
-            if vname not in emitted_implicit and vlow not in declared and vlow not in self._do_vars:
-                ctype = self._get_implicit_type(prog, vname)
-                self._emit(f"{ctype} {vlow} = {{0}};")
         self._emit("return 0;")
         self.indent_level -= 1
         self._emit("}")
@@ -2972,8 +2944,47 @@ class CppGenerator:
                 self._emit_contained_subprogram_as_lambda(cs, parent_vars=parent_local_vars)
             self._emit("")
 
-        # Body with inline implicit declarations
-        stmt_index = 0
+        # Collect ASSIGN statement variables
+        assign_vars: set[str] = set()
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("is_assign_stmt"):
+                tgt = stmt.get("target", {})
+                if isinstance(tgt, dict):
+                    tgt_name = tgt.get("name", "").lower()
+                    if tgt_name:
+                        assign_vars.add(tgt_name)
+
+        # Emit implicit variable declarations upfront to avoid C++ "crosses initialization"
+        # errors when gotos jump past inline declarations
+        self._emit("// Local variables")
+        for vname in sorted(implicit):
+            vlow = vname.lower()
+            if vlow in param_names or vlow in self._do_vars or vlow in equiv_names or vlow in _sub_module_vars:
+                continue
+            if vlow in self._emitted_vars:
+                continue
+            ctype = self._get_implicit_type(sub, vname)
+            data_vals = data_map.get(vlow, [])
+            if data_vals:
+                if isinstance(data_vals[0], int) and ctype == self._c_type("REAL"):
+                    ctype = self._c_type("INTEGER")
+                self._emit(f"static f2c::data_var<{ctype}> {vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
+            else:
+                self._emit(f"{ctype} {vlow} = {{0}};")
+            self._emitted_vars.add(vlow)
+            declared.add(vlow)
+            # Clear from pending_merge_decls so first assignment doesn't re-declare
+            self._pending_merge_decls.pop(vlow, None)
+            # Clear from first_use_locs so inline emission is skipped
+            first_use_locs.pop(vname, None)
+        # Declare ASSIGN label tracking variables
+        for av in sorted(assign_vars):
+            if f"_f2c_assign_{av}" not in self._emitted_vars:
+                self._emit(f"f2c_integer _f2c_assign_{av} = {{0}};")
+                self._emitted_vars.add(f"_f2c_assign_{av}")
+        self._emit()  # blank line after declarations
+
+        # Emit body statements (declarations already emitted upfront)
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") in ("Declaration", "Format"):
                 continue
@@ -2986,44 +2997,7 @@ class CppGenerator:
                 )
                 if not has_complex and stmt.get("values"):
                     continue
-            for vname in sorted(implicit):
-                if vname.lower() in param_names or vname.lower() in self._do_vars or vname.lower() in equiv_names or vname.lower() in _sub_module_vars:
-                    continue
-                if vname in first_use_locs:
-                    needs_init, idx = first_use_locs[vname]
-                    if idx == stmt_index and not needs_init:
-                        del first_use_locs[vname]
-                    elif idx == stmt_index:
-                        ctype = self._get_implicit_type(sub, vname)
-                        vlow = vname.lower()
-                        data_vals = data_map.get(vlow, [])
-                        if data_vals:
-                            # If implicit type is REAL but DATA value is integer, prefer INTEGER
-                            if isinstance(data_vals[0], int) and ctype == self._c_type("REAL"):
-                                ctype = self._c_type("INTEGER")
-                            self._emit(f"static f2c::data_var<{ctype}> {vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
-                        else:
-                            self._emit(f"{ctype} {vlow} = {{0}};")
-                        del first_use_locs[vname]
             self._emit_statement(stmt)
-            stmt_index += 1
-
-        for vname in sorted(implicit):
-            if vname.lower() in param_names or vname.lower() in self._do_vars or vname.lower() in equiv_names or vname.lower() in _sub_module_vars:
-                continue
-            vlow = vname.lower()
-            if vlow in self._emitted_vars:
-                continue
-            if vname in first_use_locs:
-                ctype = self._get_implicit_type(sub, vname)
-                data_vals = data_map.get(vlow, [])
-                if data_vals:
-                    # If implicit type is REAL but DATA value is integer, prefer INTEGER
-                    if isinstance(data_vals[0], int) and ctype == self._c_type("REAL"):
-                        ctype = self._c_type("INTEGER")
-                    self._emit(f"static f2c::data_var<{ctype}> {vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
-                else:
-                    self._emit(f"{ctype} {vlow} = {{0}};")
 
         self.indent_level -= 1
         self._emit("}")
@@ -3419,8 +3393,37 @@ class CppGenerator:
                 self._collect_stmt_names(stmt, implicit, _func_skip_set)
         first_use_locs = self._collect_first_uses(main_body, _func_skip_set)
 
-        # Emit body with inline implicit declarations
-        stmt_index = 0
+        # Collect ASSIGN statement variables
+        assign_vars: set[str] = set()
+        for stmt in main_body:
+            if isinstance(stmt, dict) and stmt.get("is_assign_stmt"):
+                tgt = stmt.get("target", {})
+                if isinstance(tgt, dict):
+                    tgt_name = tgt.get("name", "").lower()
+                    if tgt_name:
+                        assign_vars.add(tgt_name)
+
+        # Emit implicit variable declarations upfront to avoid C++ "crosses initialization"
+        # errors when gotos jump past inline declarations
+        self._emit("// Local variables")
+        for vname in sorted(implicit):
+            vlow = vname.lower()
+            if vlow in param_names or vlow in self._do_vars or vlow in equiv_names or vlow in _func_module_vars:
+                continue
+            if vlow in self._emitted_vars:
+                continue
+            ctype = self._get_implicit_type(func, vname)
+            self._emit(f"{ctype} {vlow} = {{0}};")
+            self._emitted_vars.add(vlow)
+            first_use_locs.pop(vname, None)
+        # Declare ASSIGN label tracking variables
+        for av in sorted(assign_vars):
+            if f"_f2c_assign_{av}" not in self._emitted_vars:
+                self._emit(f"f2c_integer _f2c_assign_{av} = {{0}};")
+                self._emitted_vars.add(f"_f2c_assign_{av}")
+        self._emit()  # blank line after declarations
+
+        # Emit body statements (declarations already emitted upfront)
         for stmt in main_body:
             if isinstance(stmt, dict) and stmt.get("__type__") in ("Declaration", "Format", "Subroutine"):
                 continue
@@ -3433,20 +3436,7 @@ class CppGenerator:
                 )
                 if not has_complex and stmt.get("values"):
                     continue
-            for vname in sorted(implicit):
-                if vname in first_use_locs:
-                    needs_init, idx = first_use_locs[vname]
-                    if idx == stmt_index:
-                        vlow = vname.lower()
-                        if vlow in self._emitted_vars or vlow in equiv_names:
-                            del first_use_locs[vname]
-                            continue
-                        ctype = self._get_implicit_type(func, vname)
-                        if needs_init:
-                            self._emit(f"{ctype} {vlow} = {{0}};")
-                        del first_use_locs[vname]
             self._emit_statement(stmt)
-            stmt_index += 1
 
         if is_char_return:
             self._emit(f"    _ret = _result_val;  // copy result back through void*")
@@ -3709,6 +3699,15 @@ class CppGenerator:
         target = stmt.get("target", {})
         value = stmt.get("value", {})
         tgt_str = self._expr_str(target)
+
+        # Fortran ASSIGN statement: generate runtime label assignment
+        # (not integer assignment — ASSIGN sets a separate "label value")
+        if stmt.get("is_assign_stmt"):
+            tgt_name = target.get("name", "") if isinstance(target, dict) else ""
+            lbl_val = value.get("value", 0) if isinstance(value, dict) else 0
+            if tgt_name:
+                self._emit(f"_f2c_assign_{tgt_name.lower()} = {lbl_val};")
+            return
 
         # Detect statement function definition: target is ArrayRef with all-Identifier indices
         # and no declared dimension for the name
@@ -4505,12 +4504,16 @@ class CppGenerator:
     def _emit_goto(self, stmt: dict):
         label = stmt.get("target_label", 0)
         if stmt.get("is_assigned"):
-            var = stmt.get("label_variable", "")
+            var = stmt.get("label_variable", "").lower()
             all_lbls = sorted(self._all_func_labels) if hasattr(self, '_all_func_labels') else []
             if var and all_lbls:
-                for idx, lbl in enumerate(all_lbls):
-                    prefix = "if" if idx == 0 else "else if"
-                    self._emit(f"{prefix} ({var} == {lbl}) goto label_{lbl};")
+                self._emit(f"switch (_f2c_assign_{var}) {{")
+                self.indent_level += 1
+                for lbl in all_lbls:
+                    self._emit(f"case {lbl}: goto label_{lbl};")
+                self._emit("default: break;")
+                self.indent_level -= 1
+                self._emit("}")
             else:
                 self._emit(f"// assigned GOTO (target: {var})")
         else:

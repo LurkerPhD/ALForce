@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 68 |
+| ❌ C++编译失败 (build) | 65 |
 | ❌ convert失败 | 45 |
-| ⚠ 输出不一致 (DIFF) | 164 |
+| ⚠ 输出不一致 (DIFF) | 162 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 270 |
+| ✅ 已完成 (PASS) | 275 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -55,8 +55,8 @@
 [x] func_in_if_cond (已完成)
 [x] function_calls_with_its_name_as_arg (C++编译失败)
 [x] getfilein (已完成)
-[x] goto_assigned_2 (C++编译失败)
-[ ] goto_forms (C++编译失败)
+[x] goto_assigned_2
+[x] goto_forms
 [ ] goto_spaghetti (C++编译失败)
 [ ] goto_target_before_else (C++编译失败)
 [ ] hollerith_repeat (C++编译失败)
@@ -103,7 +103,7 @@
 [ ] sizeof (C++编译失败)
 [ ] slice2 (C++编译失败)
 [ ] slice_open_range (C++编译失败)
-[ ] stmt_with_goto (C++编译失败)
+[x] stmt_with_goto
 [ ] str_addends_begin (C++编译失败)
 [ ] string_assign_to_slice (C++编译失败)
 [ ] string_compare (C++编译失败)
@@ -186,7 +186,7 @@
 [ ] array_in_common_startwith_0 (输出不一致)
 [ ] array_operations (Fortran运行时崩溃)
 [ ] array_origin (输出不一致)
-[ ] assign_goto (输出不一致)
+[x] assign_goto
 [ ] assign_stmt_1 (输出不一致)
 [ ] assign_stmt_2 (输出不一致)
 [ ] call_matmul_para (输出不一致)
@@ -288,7 +288,7 @@
 [ ] f90_pointer_slice (输出不一致)
 [ ] format (输出不一致)
 [ ] generic_interface (输出不一致)
-[ ] goto_assigned_1 (输出不一致)
+[x] goto_assigned_1
 [ ] hollerith_data (输出不一致)
 [ ] hollerith_data2 (输出不一致)
 [ ] hollerith_disruptor (输出不一致)

@@ -172,6 +172,7 @@ class VariableInfo:
 class Assignment(ASTNode):
     target: Any = None       # ASTNode for the target (Identifier, ArrayRef)
     value: Any = None        # ASTNode for the value expression
+    is_assign_stmt: bool = False  # True if from Fortran ASSIGN (assigned GOTO label)
 
     def __post_init__(self):
         self.node_type = NodeType.ASSIGNMENT

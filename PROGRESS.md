@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 90 |
-| ❌ convert失败 | 41 |
+| ❌ C++编译失败 (build) | 84 |
+| ❌ convert失败 | 40 |
 | ⚠ 输出不一致 (DIFF) | 142 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 323 |
+| ✅ 已完成 (PASS) | 330 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -21,8 +21,6 @@
 > C++ 编译失败或有链接错误
 [x] array_intrinsics
 [x] array_slice
-[ ] blockdata_named
-[ ] blockdata_unnamed
 [ ] call_no_var_func
 [ ] char_EQ_long
 [ ] character_integer
@@ -41,8 +39,6 @@
 [ ] contains_func_in_sub
 [ ] contains_sub_in_sub
 [ ] contains_sub_in_sub2
-[ ] cycle_exit
-[ ] data_16
 [ ] data_20
 [ ] data_22
 [ ] data_23
@@ -79,8 +75,6 @@
 [ ] imag
 [ ] implied_external_arg_sub
 [ ] implied_external_arg_sub_2
-[ ] implied_program
-[ ] implied_trailing_program
 [ ] inquire
 [ ] int_initialized_of_long
 [ ] kind_parameter
@@ -139,7 +133,6 @@
 [ ] if_name_test
 [ ] integer_character
 [ ] interface_block
-[ ] len_trim
 [ ] loc
 [ ] logical_star_4
 [ ] openFile
@@ -393,6 +386,8 @@
 [x] backspace
 [x] boz
 [x] btest
+[x] blockdata_named
+[x] blockdata_unnamed
 [x] call_amin1_para
 [x] call_fortran_or_para
 [x] call_grids3_para
@@ -403,6 +398,8 @@
 [x] ccos
 [x] ceiling
 [x] cexp
+[x] cycle_exit
+[x] data_16
 [x] character_1_array_passing
 [x] character_1_f90
 [x] character_array_in_common
@@ -548,6 +545,8 @@
 [x] if_elseif_else_endif
 [x] if_endif
 [x] if_write
+[x] implied_program
+[x] implied_trailing_program
 [x] implicit_integer_a
 [x] implicit_ranges
 [x] int_literal_eq_int_literal
@@ -563,6 +562,7 @@
 [x] ior
 [x] label_format
 [x] lack_para
+[x] len_trim
 [x] logical_a_or_b
 [x] logical_eqv_neqv
 [x] logical_ops

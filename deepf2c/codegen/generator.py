@@ -1643,9 +1643,12 @@ class CppGenerator:
         unit_type = unit.get("__type__", "")
         name = unit.get("name", "")
 
-        # Skip implied_program units (empty placeholders from dangling comments)
+        # Skip implied_program units that are empty placeholders from dangling comments
         if unit_type == "Program" and name == "implied_program":
-            return
+            body = unit.get("body", [])
+            # Only skip if body has no meaningful statements
+            if not body:
+                return
 
         if unit_type == "Program":
             self._emit_program(unit)

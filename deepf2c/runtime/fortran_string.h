@@ -112,17 +112,45 @@ public:
         return result;
     }
 
-    // fstring + const char*
+    // fstring + const char* (Fortran: preserves all N bytes including padding)
     friend std::string operator+(const fstring& a, const char* b) {
-        std::string result(a.data(), a.len_trim());
+        std::string result(a.data(), N);
         result += b;
         return result;
     }
 
-    // const char* + fstring
+    // const char* + fstring (Fortran: preserves all N bytes including padding)
     friend std::string operator+(const char* a, const fstring& b) {
         std::string result(a);
-        result.append(b.data(), b.len_trim());
+        result.append(b.data(), N);
+        return result;
+    }
+
+    // char + fstring (not pointer arithmetic!)
+    friend std::string operator+(char a, const fstring& b) {
+        std::string result(1, a);
+        result.append(b.data(), N);
+        return result;
+    }
+
+    // fstring + char
+    std::string operator+(char b) const {
+        std::string result(data_, N);
+        result += b;
+        return result;
+    }
+
+    // std::string + fstring (avoid implicit const char* conversion + strlen UB)
+    friend std::string operator+(const std::string& a, const fstring& b) {
+        std::string result(a);
+        result.append(b.data(), N);
+        return result;
+    }
+
+    // fstring + std::string
+    friend std::string operator+(const fstring& a, const std::string& b) {
+        std::string result(a.data(), N);
+        result += b;
         return result;
     }
 

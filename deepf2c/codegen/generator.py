@@ -5787,19 +5787,16 @@ class CppGenerator:
                 raw = str(val)
                 if raw.startswith("'") and raw.endswith("'"):
                     inner = raw[1:-1]
-                    # Single character: use char literal
+                    # Single character: use char literal (avoids pointer-arithmetic
+                    # pitfalls with str + fstring)
                     if len(inner) == 1:
                         c = inner[0]
                         if c == "'":
                             return r"'\''"
                         return f"'{c}'"
-                    # Multi-character: use string literal
+                    # Multi-character: produce C++ string literal
                     inner = inner.replace("''", "'")
                     inner = inner.replace("\\", "\\\\")
-                    inner = inner.replace('"', '\\"')
-                    inner = inner.replace("'", "\\'")
-                    inner = inner.replace("\\", "\\\\")
-                    inner = inner.replace("''", "'")
                     inner = inner.replace('"', '\\"')
                     return f'"{inner}"'
                 return raw

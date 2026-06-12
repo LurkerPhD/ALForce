@@ -5,7 +5,7 @@ Takes a token stream from the lexer and produces an AST
 using the node types defined in ast_nodes.py.
 """
 
-from typing import List, Optional
+from typing import Dict, List, Optional
 from deepf2c.lexer.lexer import Token, TokenKind
 from deepf2c.ast_nodes import (
     Program, Subroutine, Function, BlockData, Module,
@@ -34,6 +34,8 @@ class FortranParser:
         self.tokens = tokens
         self.source_file = source_file
         self.pos = 0
+        # Accumulated PARAMETER values: name.lower() -> int
+        self._param_values: Dict[str, int] = {}
 
     def peek(self) -> Token:
         if self.pos < len(self.tokens):
@@ -1027,8 +1029,12 @@ class FortranParser:
                             self.advance()  # (*) assumed length
                             length = -1
                     elif self.peek().kind == TokenKind.IDENTIFIER:
-                        length = -1  # variable length
-                        self.advance()
+                        ident = self.advance().value
+                        # Try to resolve from PARAMETER values
+                        if ident.lower() in self._param_values:
+                            length = self._param_values[ident.lower()]
+                        else:
+                            length = -1  # variable length
                     if self.match(TokenKind.DELIMITER, ")"):
                         self.advance()
             elif self.match(TokenKind.DELIMITER, "("):
@@ -1041,14 +1047,22 @@ class FortranParser:
                     if self.peek().kind == TokenKind.INTEGER_LIT:
                         length = int(self.advance().value)
                     elif self.peek().kind == TokenKind.IDENTIFIER:
-                        length = -1  # variable length
-                        self.advance()
+                        ident = self.advance().value
+                        # Try to resolve from PARAMETER values
+                        if ident.lower() in self._param_values:
+                            length = self._param_values[ident.lower()]
+                        else:
+                            length = -1  # variable length
                 elif self.peek().kind == TokenKind.INTEGER_LIT:
                     # CHARACTER(N) shorthand without LEN=
                     length = int(self.advance().value)
                 elif self.peek().kind == TokenKind.IDENTIFIER:
-                    length = -1  # variable length
-                    self.advance()
+                    ident = self.advance().value
+                    # Try to resolve from PARAMETER values
+                    if ident.lower() in self._param_values:
+                        length = self._param_values[ident.lower()]
+                    else:
+                        length = -1  # variable length
                 if self.match(TokenKind.DELIMITER, ")"):
                     self.advance()
 
@@ -1286,6 +1300,12 @@ class FortranParser:
                 value = self.parse_expression()
             else:
                 value = None
+            # Store numeric PARAMETER values for CHARACTER length resolution
+            if isinstance(value, Literal) and value.lit_type == "INTEGER":
+                try:
+                    self._param_values[name.lower()] = int(value.value)
+                except (ValueError, TypeError):
+                    pass
             decl.variables.append(VariableInfo(name=name, initial_value=value))
         return decl
 

@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 73 |
+| ❌ C++编译失败 (build) | 72 |
 | ❌ convert失败 | 45 |
 | ⚠ 输出不一致 (DIFF) | 163 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 266 |
+| ✅ 已完成 (PASS) | 267 |
 | **总计** | **645** |
 
 ### ❌ 编译失败
@@ -52,7 +52,6 @@
 [x] f90_pointer_allocate (已完成)
 [x] f90_pointer_deallocate (已完成)
 [x] f90_pointer_nullify (C++编译失败)
-[ ] fem_str_operator1 (C++编译失败)
 [ ] func_in_if_cond (C++编译失败)
 [ ] function_calls_with_its_name_as_arg (C++编译失败)
 [ ] getfilein (C++编译失败)
@@ -557,6 +556,7 @@
 [x] f90_semicolon
 [x] f90_seperate_line
 [x] fem_str_operator
+[x] fem_str_operator1
 [x] floor
 [x] flush
 [x] flush_external

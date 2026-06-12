@@ -579,6 +579,8 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
         size_t _len = val.capacity();
         while (_len > 0 && (val.data()[_len-1] == ' ' || val.data()[_len-1] == '\0')) _len--;
         if (_len > 0) fwrite(val.data(), 1, _len, fp);
+    } else if constexpr (std::is_same_v<T, std::string> || std::is_same_v<T, const std::string>) {
+        fprintf(fp, "%s", val.c_str());
     } else {
         // fallback
         fwrite(val.data(), 1, val.capacity(), fp);
@@ -849,7 +851,8 @@ struct write_builder {
         if (!fp) return;
         constexpr bool is_char = std::is_same_v<std::decay_t<decltype(val)>, char> ||
                                  std::is_same_v<std::decay_t<decltype(val)>, const char*> ||
-                                 std::is_same_v<std::decay_t<decltype(val)>, char*>;
+                                 std::is_same_v<std::decay_t<decltype(val)>, char*> ||
+                                 std::is_same_v<std::decay_t<T>, std::string>;
         if constexpr (is_char) {
             if (!first && prev_char)
                 write_default_nospace_fp(fp, val);

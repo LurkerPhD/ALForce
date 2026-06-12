@@ -5326,6 +5326,11 @@ class CppGenerator:
                     if char_len < 1:
                         char_len = 1
                     self._emit(f"f2c::fstring<{char_len}> {vlow} = {val_str};")
+                # Handle HOLLERITH PARAMETER for INTEGER type: 4hSTAT → int bit pattern
+                elif isinstance(value, dict) and value.get("lit_type") == "HOLLERITH":
+                    h_str = str(value.get("value", "0"))
+                    int_str = CppGenerator._hollerith_to_int_str(h_str)
+                    self._emit(f"constexpr {c_type} {vlow} = {int_str};")
                 else:
                     self._emit(f"constexpr {c_type} {vlow} = {self._expr_str(value)};")
                 self._emitted_vars.add(vlow)
@@ -6238,9 +6243,10 @@ class CppGenerator:
         return result
 
     @staticmethod
-    def _hollerith_to_int_str(h_str: str) -> str:
+    def _hollerith_to_int_str(h_str: str, int_size: int = 8) -> str:
         """Convert Hollerith string like '4H(a) ' to a C++ integer literal.
-        Packs the H characters into a little-endian 32-bit integer."""
+        Packs the H characters into a little-endian integer.
+        int_size controls max bytes (4 for 32-bit, 8 for 64-bit)."""
         import re
         m = re.match(r'(\d+)H(.*)', h_str, re.IGNORECASE)
         if not m:
@@ -6249,10 +6255,12 @@ class CppGenerator:
         chars = m.group(2)[:count]
         # Pad with spaces on the right
         chars = chars.ljust(count, ' ')
-        # Use only first 4 bytes for 32-bit integer
-        chars = chars[:4].ljust(4, ' ')
+        # Truncate or pad to int_size bytes
+        chars = chars[:int_size].ljust(int_size, ' ')
         # Pack little-endian: first char = LSB
-        val = ord(chars[0]) | (ord(chars[1]) << 8) | (ord(chars[2]) << 16) | (ord(chars[3]) << 24)
+        val = 0
+        for i in range(min(count, int_size)):
+            val |= ord(chars[i]) << (i * 8)
         return str(val)
 
     @staticmethod

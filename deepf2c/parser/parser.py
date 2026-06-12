@@ -2889,6 +2889,9 @@ class FortranParser:
         if tok.kind == TokenKind.OPERATOR and tok.value.upper() in (".TRUE.", ".FALSE."):
             self.advance()
             return Literal(value=tok.value.upper() == ".TRUE.", lit_type="LOGICAL")
+        if tok.kind == TokenKind.HOLLERITH:
+            self.advance()
+            return Literal(value=tok.value, lit_type="HOLLERITH")
         if tok.kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
                         TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT):
             return self.parse_literal()

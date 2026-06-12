@@ -258,3 +258,27 @@ inline T maxval(const T (&arr)[N]) {
 #include "io.h"
 #include "common_manager.h"
 #include "stop.h"
+
+namespace f2c {
+
+// ── TRANSFER intrinsic (bit-level copy) ───────────────────────
+
+// Specialization: copy bits into fstring (CHARACTER result)
+template<typename T, size_t N>
+inline fstring<N> transfer(const T& src, const fstring<N>& /*mold*/) {
+    fstring<N> result;
+    size_t copy_n = sizeof(T) < N ? sizeof(T) : N;
+    std::memcpy(&result[0], &src, copy_n);
+    return result;
+}
+
+// General: bit-level copy between POD types
+template<typename T, typename U>
+inline U transfer(const T& src, const U& /*mold*/) {
+    U result = U{0};
+    size_t copy_n = sizeof(T) < sizeof(U) ? sizeof(T) : sizeof(U);
+    std::memcpy(&result, &src, copy_n);
+    return result;
+}
+
+} // namespace f2c

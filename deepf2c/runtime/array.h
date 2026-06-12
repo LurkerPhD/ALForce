@@ -90,6 +90,13 @@ template<typename T> arr1d<f2c_logical> operator!=(const arr1d<T>&a,const arr1d<
 template<typename T, typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0> arr1d<f2c_logical> operator!=(const arr1d<T>&a,S s){arr1d<f2c_logical>r;r.allocate(a.extent);for(f2c_integer i=0;i<a.extent;i++)r(i+1)=a(i+1)!=static_cast<T>(s)?-1:0;return r;}
 template<typename T, typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0> arr1d<f2c_logical> operator!=(S s,const arr1d<T>&a){arr1d<f2c_logical>r;r.allocate(a.extent);for(f2c_integer i=0;i<a.extent;i++)r(i+1)=static_cast<T>(s)!=a(i+1)?-1:0;return r;}
 
+// Element-wise power for arr1d (a ** integer)
+template<typename T> arr1d<T> pow_int(const arr1d<T>& a, f2c_integer m){
+    arr1d<T> r; r.allocate(a.extent);
+    for(f2c_integer i=0;i<a.extent;i++) r(i+1)=f2c::pow_int(a(i+1),m);
+    return r;
+}
+
 // ═══════════════════════════════════════════════════════════
 //  arr2d<T>
 // ═══════════════════════════════════════════════════════════

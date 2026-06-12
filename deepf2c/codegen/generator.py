@@ -5861,7 +5861,9 @@ class CppGenerator:
         # Fix: complex-valued expression assigned to a real variable → extract real part
         if isinstance(value, dict):
             vt = self._local_var_types.get(tgt_key, "")
-            is_real_target = vt and vt not in ("f2c_complex", "f2c_dcomplex", "f2c::f2c_complex", "f2c::f2c_dcomplex")
+            _complex_types = ("f2c_complex", "f2c_dcomplex", "f2c_c32",
+                              "f2c::f2c_complex", "f2c::f2c_dcomplex", "f2c::f2c_c32")
+            is_real_target = vt and vt not in _complex_types
             if is_real_target:
                 # Check if value involves complex references (variables, cmplx/conjg calls)
                 def _has_complex_ref(n):
@@ -5869,7 +5871,7 @@ class CppGenerator:
                         if n.get("__type__") in ("Identifier", "FunctionCall"):
                             nm = n.get("name", "").lower()
                             vt2 = self._local_var_types.get(nm)
-                            if vt2 in ("f2c_dcomplex", "f2c::f2c_dcomplex", "f2c_complex", "f2c::f2c_complex"):
+                            if vt2 in _complex_types:
                                 return True
                         for v in n.values():
                             if isinstance(v, (dict, list)) and _has_complex_ref(v):

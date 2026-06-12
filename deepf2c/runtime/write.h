@@ -111,6 +111,83 @@ inline std::string fortran_list_real(double val) {
     }
 }
 
+// ── Long-double list-directed format (for COMPLEX*32) ──────────
+// Matches ifort's complex*32 list-directed output format (~33 significant digits)
+inline std::string fortran_list_real_ld(long double val) {
+    constexpr int SigDigits = 33;
+    constexpr int FieldWidth = 44;
+    constexpr int ExpDigits = 4;
+    char buf[128];
+    long double absv = fabsl(val);
+
+    if (std::isnan(val)) {
+        int leading = FieldWidth - 3;
+        if (leading < 0) leading = 0;
+        return std::string(leading, ' ') + "NaN";
+    }
+
+    if (absv == 0.0L) {
+        std::string s = "0." + std::string(SigDigits - 1, '0');
+        int leading = 3;
+        int trailing = FieldWidth - leading - static_cast<int>(s.size());
+        if (trailing < 0) trailing = 0;
+        return std::string(leading, ' ') + s + std::string(trailing, ' ');
+    }
+
+    long double hi_thresh = powl(10.0L, SigDigits);
+    bool use_e = (absv < 0.1L) || (absv >= hi_thresh);
+
+    if (use_e) {
+        char fmt_buf[80];
+        std::snprintf(fmt_buf, sizeof(fmt_buf), "%.*Le", SigDigits - 1, val);
+        std::string e_str(fmt_buf);
+        auto epos = e_str.find('e');
+        std::string mant_str = e_str.substr(0, epos);
+        int e_val = std::stoi(e_str.substr(epos + 1));
+        char exp_buf[16];
+        if (e_val < 0) {
+            std::snprintf(exp_buf, sizeof(exp_buf), "-%0*d", ExpDigits, -e_val);
+        } else {
+            std::snprintf(exp_buf, sizeof(exp_buf), "+%0*d", ExpDigits, e_val);
+        }
+        std::string result = mant_str + "E" + exp_buf;
+        if (static_cast<int>(result.size()) < FieldWidth) {
+            result = std::string(FieldWidth - result.size(), ' ') + result;
+        }
+        return result;
+    } else {
+        if (absv < 1.0L) {
+            std::snprintf(buf, sizeof(buf), "%.*Lf", SigDigits, val);
+            std::string s(buf);
+            size_t sig_len = SigDigits + 2;
+            if (val < 0) sig_len += 1;
+            s = s.substr(0, std::min<size_t>(sig_len, s.size()));
+            while (static_cast<int>(s.size()) < static_cast<int>(sig_len)) s += '0';
+            int leading = 2;
+            int trailing = FieldWidth - leading - static_cast<int>(s.size());
+            if (trailing < 0) trailing = 0;
+            return std::string(leading, ' ') + s + std::string(trailing, ' ');
+        } else {
+            int num_int_digits = static_cast<int>(std::floor(std::log10(absv))) + 1;
+            int dec_places = std::max(0, SigDigits - num_int_digits);
+            std::snprintf(buf, sizeof(buf), "%.*Lf", dec_places, val);
+            std::string s(buf);
+            if (dec_places == 0 && s.find('.') == std::string::npos) s += '.';
+            int num_part_len = SigDigits + 1;
+            if (val < 0) num_part_len += 1;
+            if (static_cast<int>(s.size()) > num_part_len) {
+                s = s.substr(0, num_part_len);
+            } else {
+                while (static_cast<int>(s.size()) < num_part_len) s += '0';
+            }
+            int leading = 3;
+            int trailing = FieldWidth - leading - num_part_len;
+            if (trailing < 0) trailing = 0;
+            return std::string(leading, ' ') + s + std::string(trailing, ' ');
+        }
+    }
+}
+
 // ── Fortran E/D format ──────────────────────────────────────────
 // Formats a value using Fortran E-format convention:
 // mantissa has 0 before decimal: 0.ddd×10^exp
@@ -519,6 +596,18 @@ inline void write_default_fp(FILE* fp, T val) {
             while (!is.empty() && is.back() == ' ') is.pop_back();
             fprintf(fp, " (%s,%s)", rs.c_str(), is.c_str());
         }
+    } else if constexpr (std::is_same_v<T, f2c_c32>) {
+        {
+            std::string rs = fortran_list_real_ld(val.r);
+            std::string is = fortran_list_real_ld(val.i);
+            size_t rs_start = rs.find_first_not_of(' ');
+            size_t is_start = is.find_first_not_of(' ');
+            if (rs_start != std::string::npos) rs = rs.substr(rs_start);
+            if (is_start != std::string::npos) is = is.substr(is_start);
+            while (!rs.empty() && rs.back() == ' ') rs.pop_back();
+            while (!is.empty() && is.back() == ' ') is.pop_back();
+            fprintf(fp, " (%s,%s)", rs.c_str(), is.c_str());
+        }
     } else if constexpr (std::is_same_v<T, f2c_i2>) {
         // INTEGER*2: 6-char field (gfortran I6)
         fprintf(fp, " %6d", (int)val);
@@ -587,6 +676,18 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
         {
             std::string rs = fortran_list_real<17>((double)val.r);
             std::string is = fortran_list_real<17>((double)val.i);
+            size_t rs_start = rs.find_first_not_of(' ');
+            size_t is_start = is.find_first_not_of(' ');
+            if (rs_start != std::string::npos) rs = rs.substr(rs_start);
+            if (is_start != std::string::npos) is = is.substr(is_start);
+            while (!rs.empty() && rs.back() == ' ') rs.pop_back();
+            while (!is.empty() && is.back() == ' ') is.pop_back();
+            fprintf(fp, "(%s,%s)", rs.c_str(), is.c_str());
+        }
+    } else if constexpr (std::is_same_v<T, f2c_c32>) {
+        {
+            std::string rs = fortran_list_real_ld(val.r);
+            std::string is = fortran_list_real_ld(val.i);
             size_t rs_start = rs.find_first_not_of(' ');
             size_t is_start = is.find_first_not_of(' ');
             if (rs_start != std::string::npos) rs = rs.substr(rs_start);
@@ -847,6 +948,11 @@ struct write_builder {
                 write_one_fmt(val.i);
                 return;
             }
+            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_c32>) {
+                write_one_fmt(val.r);
+                write_one_fmt(val.i);
+                return;
+            }
             else if constexpr (std::is_same_v<std::decay_t<T>, f2c_real>)
                 fprintf(fp, fmt_spec.c_str(), (double)val);
             else if constexpr (std::is_same_v<std::decay_t<T>, f2c_double>)
@@ -921,6 +1027,8 @@ struct write_builder {
                 est = 54;  // " (re,im)" approx 2*26
             else if constexpr (std::is_same<std::decay_t<T>, f2c_dcomplex>::value)
                 est = 54;
+            else if constexpr (std::is_same<std::decay_t<T>, f2c_c32>::value)
+                est = 90;  // " (re,im)" approx 2*44
 #ifndef F2C_INTEGER_IS_I8
             else if constexpr (std::is_same<std::decay_t<T>, f2c_integer>::value)
                 est = 13;  // " %12d"

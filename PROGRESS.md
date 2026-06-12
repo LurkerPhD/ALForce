@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 76 |
-| ❌ convert失败 | 40 |
-| ⚠ 输出不一致 (DIFF) | 142 |
+| ❌ C++编译失败 (build) | 73 |
+| ❌ convert失败 | 39 |
+| ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 338 |
+| ✅ 已完成 (PASS) | 343 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -21,9 +21,6 @@
 > C++ 编译失败或有链接错误
 [x] array_intrinsics
 [x] array_slice
-[ ] complex
-[ ] complex1
-[ ] complex3
 [ ] complex_bug
 [ ] confusing_var_names
 [ ] contains_conflict_name
@@ -107,7 +104,6 @@
 [ ] array_constructor
 [ ] assumed_shape_array
 [ ] character_assign_star2
-[ ] complex_func
 [ ] conjg
 [ ] const_expressions_2
 [ ] cray_pointer_basic
@@ -172,7 +168,6 @@
 [ ] common_name_clash_2
 [ ] common_name_clash_3
 [ ] compexOP
-[ ] complex_arg_demo
 [ ] const_char2char
 [ ] const_expressions
 [ ] contains_sub_in_if2
@@ -431,11 +426,16 @@
 [x] comp_to_real
 [x] compex2realdouble
 [x] compexREAL
+[x] complex
+[x] complex1
 [x] complex2
+[x] complex3
+[x] complex_arg_demo
 [x] complex_basic
 [x] complex_called
 [x] complex_compare_integer
 [x] complex_example
+[x] complex_func
 [x] complex_to_scalar
 [x] const_analysis_1
 [x] const_analysis_2

@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 94 |
 | ❌ convert失败 | 34 |
-| ⚠ 输出不一致 (DIFF) | 161 |
+| ⚠ 输出不一致 (DIFF) | 160 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 269 |
+| ✅ 已完成 (PASS) | 270 |
 | **总计** | **656** |
 
 ### ❌ 编译失败
@@ -184,7 +184,7 @@
 [x] common_equivalence_3 (已完成)
 [x] common_equivalence_4 (已完成)
 [x] common_equivalence_5 (已完成)
-[ ] compex2realdouble (输出不一致)
+[x] compex2realdouble (已完成)
 [ ] common_blockdata_multifile (输出不一致)
 [x] common_equivalence_simple_1 (已完成)
 [x] common_equivalence_simple_2 (已完成)

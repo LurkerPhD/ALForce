@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 39 |
+| ❌ C++编译失败 (build) | 38 |
 | ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 377 |
+| ✅ 已完成 (PASS) | 378 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -22,7 +22,6 @@
 [x] array_intrinsics
 [x] array_slice
 [x] equivalence_07
-[ ] f90_multi_lines_sub_name
 [ ] f90_struct
 [ ] forall_construct
 [ ] generic_interface
@@ -504,6 +503,7 @@
 [x] f90_multi_attribute
 [x] f90_multi_attribute2
 [x] f90_multi_line_string
+[x] f90_multi_lines_sub_name
 [x] f90_ne_token
 [x] f90_no_head_space
 [x] f90_open_pad

@@ -520,7 +520,9 @@ class FortranParser:
                 has_params = bool(stmt.params and 
                     any(p.get("type") != "alt_return" for p in stmt.params))
                 if has_params:
-                    # Entry WITH params: extract body statements
+                    # Entry WITH params: extract body statements.
+                    # The extracted statements remain in the parent body so
+                    # fall-through from the main entry point works correctly.
                     entry_body = []
                     i += 1
                     while i < len(body):
@@ -532,6 +534,8 @@ class FortranParser:
                         entry_body.append(next_stmt)
                         i += 1
                     stmt.body = entry_body
+                    # Add extracted statements back to parent body for fall-through
+                    new_body.extend(entry_body)
                 else:
                     # Store body position (before Subroutine node removal) so codegen
                     # can determine which parent body statements follow this entry.
@@ -2003,7 +2007,7 @@ class FortranParser:
                 alt_returns += 1
                 params.append({"type": "alt_return", "name": ""})
                 self.advance()
-            elif self.peek().kind == TokenKind.IDENTIFIER:
+            elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                 params.append({"type": "param", "name": self.advance().value})
             elif self.peek().value == ",":
                 self.advance()

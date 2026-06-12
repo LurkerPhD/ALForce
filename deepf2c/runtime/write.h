@@ -25,8 +25,8 @@ namespace f2c {
 // E exponent digits: 2 for real(4), 3 for double
 template<int SigDigits = 9>
 inline std::string fortran_list_real(double val) {
-    constexpr int FieldWidth = (SigDigits == 17) ? 26 : 17;
-    constexpr int ExpDigits = (SigDigits == 17) ? 3 : 2;
+    constexpr int FieldWidth = (SigDigits == 9) ? 17 : 26;
+    constexpr int ExpDigits = (SigDigits == 9) ? 2 : 3;
     char buf[64];
     double absv = std::fabs(val);
 
@@ -38,11 +38,16 @@ inline std::string fortran_list_real(double val) {
     }
 
     if (absv == 0.0) {
-        std::string s = "0." + std::string(SigDigits - 1, '0');
-        int leading = 3;
-        int trailing = FieldWidth - leading - static_cast<int>(s.size());
-        if (trailing < 0) trailing = 0;
-        return std::string(leading, ' ') + s + std::string(trailing, ' ');
+        // Use E format for zero: "0.000...E+000" to match ifort
+        // ifort uses SigDigits digits after decimal for zero in E format
+        std::string mantissa = "0." + std::string(SigDigits, '0');
+        char exp_buf[16];
+        std::snprintf(exp_buf, sizeof(exp_buf), "E+%0*d", ExpDigits, 0);
+        std::string result = mantissa + exp_buf;
+        if (static_cast<int>(result.size()) < FieldWidth) {
+            result = std::string(FieldWidth - result.size(), ' ') + result;
+        }
+        return result;
     }
 
     // gfortran thresholds: E for |val|<0.1 or |val|>=10^SigDigits
@@ -531,7 +536,7 @@ inline void write_default_fp(FILE* fp, T val) {
         fprintf(fp, F2C_FMT_INTEGER, val);
     } else if constexpr (std::is_same_v<T, f2c_real>) {
 #ifdef F2C_REAL_IS_DOUBLE
-        std::string s = fortran_list_real<17>((double)val);
+        std::string s = fortran_list_real<15>((double)val);
         fprintf(fp, "%s", s.c_str());
 #else
         std::string s = fortran_list_real<9>((double)val);
@@ -556,7 +561,7 @@ inline void write_default_fp(FILE* fp, T val) {
             }
             fprintf(fp, " %s", s.c_str());
         } else {
-            std::string s = fortran_list_real<17>(dval);
+            std::string s = fortran_list_real<15>(dval);
             fprintf(fp, "%s", s.c_str());
         }
     }
@@ -569,8 +574,8 @@ inline void write_default_fp(FILE* fp, T val) {
     } else if constexpr (std::is_same_v<T, f2c_complex>) {
         // Fortran format: leading space, then (re,im) with no inner spaces
         // Format each component using fortran_list_real and strip field padding
-        // Use 17-digit precision when f2c_real is double (--real8 mode)
-        constexpr int cp = (sizeof(f2c_real) == sizeof(double)) ? 17 : 9;
+        // Use 15-digit precision when f2c_real is double (--real8 mode) to match ifort
+        constexpr int cp = (sizeof(f2c_real) == sizeof(double)) ? 15 : 9;
         {
             std::string rs = fortran_list_real<cp>((double)val.r);
             std::string is = fortran_list_real<cp>((double)val.i);
@@ -586,8 +591,8 @@ inline void write_default_fp(FILE* fp, T val) {
         }
     } else if constexpr (std::is_same_v<T, f2c_dcomplex>) {
         {
-            std::string rs = fortran_list_real<17>((double)val.r);
-            std::string is = fortran_list_real<17>((double)val.i);
+            std::string rs = fortran_list_real<15>((double)val.r);
+            std::string is = fortran_list_real<15>((double)val.i);
             size_t rs_start = rs.find_first_not_of(' ');
             size_t is_start = is.find_first_not_of(' ');
             if (rs_start != std::string::npos) rs = rs.substr(rs_start);
@@ -660,8 +665,8 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
         fprintf(fp, "%c", val);
     } else if constexpr (std::is_same_v<T, f2c_complex>) {
         {
-            // Use 17-digit precision when f2c_real is double (--real8 mode)
-            constexpr int cp = (sizeof(f2c_real) == sizeof(double)) ? 17 : 9;
+            // Use 15-digit precision when f2c_real is double (--real8 mode) to match ifort
+            constexpr int cp = (sizeof(f2c_real) == sizeof(double)) ? 15 : 9;
             std::string rs = fortran_list_real<cp>((double)val.r);
             std::string is = fortran_list_real<cp>((double)val.i);
             size_t rs_start = rs.find_first_not_of(' ');
@@ -674,8 +679,8 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
         }
     } else if constexpr (std::is_same_v<T, f2c_dcomplex>) {
         {
-            std::string rs = fortran_list_real<17>((double)val.r);
-            std::string is = fortran_list_real<17>((double)val.i);
+            std::string rs = fortran_list_real<15>((double)val.r);
+            std::string is = fortran_list_real<15>((double)val.i);
             size_t rs_start = rs.find_first_not_of(' ');
             size_t is_start = is.find_first_not_of(' ');
             if (rs_start != std::string::npos) rs = rs.substr(rs_start);
@@ -751,7 +756,7 @@ struct write_builder {
     bool prev_char = false;
     int item_index = 0;                 // for consuming format specifiers in order
     int col_pos = 0;                    // current column position (list-directed wrapping)
-    static constexpr int line_width = 4096;  // effectively no wrapping for stdout (gfortran behavior)
+    static constexpr int line_width = 80;  // match ifort default list-directed line width
 
     // ── Parsed format state ──
     std::string pf_full;                 // full printf format string

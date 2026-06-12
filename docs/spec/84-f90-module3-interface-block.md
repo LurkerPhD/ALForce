@@ -50,5 +50,6 @@
 
 ## 影响状态
 
-- **PASS**: `test/f90_module3.f90`
+- **PASS (c)**: `test/f90_module3.f90`（解析/转换/编译通过，但 DIFF 阶段失败，见 85 号文档）
 - **回归**: 无。模块解析改动增加了 `end interface` 检查，对其他测试没有影响。
+- **注**: 完整的 PASS（包含输出比对）在 85 号文档 `fortran_list_real` 精度修复后才实现。

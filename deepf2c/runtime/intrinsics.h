@@ -67,6 +67,10 @@ inline f2c_double aint_double(f2c_double a) { return std::trunc(a); }
 inline f2c_real   anint_real  (f2c_real a)   { return std::round(a); }
 inline f2c_double anint_double(f2c_double a) { return std::round(a); }
 
+// Generic anint overloads (called by generated code via "f2c::anint")
+inline f2c_real   anint(f2c_real a)         { return anint_real(a); }
+inline f2c_double anint(f2c_double a)       { return anint_double(a); }
+
 // ── ABS(x) — absolute value ────────────────────────────────────
 
 inline f2c_real    abs_real   (f2c_real a)    { return std::fabs(a); }

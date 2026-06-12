@@ -599,6 +599,8 @@ FORTRAN_INTRINSIC_TO_C = {
     "CONJG":  "f2c::conjg",
     "DCONJG": "f2c::dconjg",
     "AIMAG":  "f2c::aimag",
+    "ANINT":  "f2c::anint",
+    "DNINT":  "f2c::anint",
     "NINT":   "f2c::nint",
     "IDNINT": "f2c::nint",
     "LEN":    "strlen",

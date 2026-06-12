@@ -9,18 +9,16 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 95 |
+| ❌ C++编译失败 (build) | 94 |
 | ❌ convert失败 | 41 |
 | ⚠ 输出不一致 (DIFF) | 142 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 318 |
+| ✅ 已完成 (PASS) | 319 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
 
 > C++ 编译失败或有链接错误
-
-[ ] arg_mismatch_extra
 [ ] array_intrinsics
 [ ] array_ops
 [ ] array_slice
@@ -381,6 +379,7 @@
 [x] alternate_return_3labels
 [x] alternate_return_mixed
 [x] and
+[x] arg_mismatch_extra
 [x] arg_mismatch_scalar_array
 [x] arr_float_2
 [x] array_in_abs

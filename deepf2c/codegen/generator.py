@@ -8738,6 +8738,15 @@ class CppGenerator:
                                             # Only add hidden len for assumed-length (*), not bare CHARACTER (CHARACTER*1 implied)
                                             if _cl < 0:
                                                 hidden_len_params.append(f"f2c_integer _f2c_len_{pname}")
+                # Add extra params if calls pass more args than declared (for ABI compatibility)
+                call_arg_counts_hdr = getattr(self, '_call_arg_counts', {})
+                if name.lower() in call_arg_counts_hdr:
+                    actual_max_hdr = call_arg_counts_hdr[name.lower()]
+                    # Count how many real (non-alt_return) params we already have
+                    p_idx_hdr = sum(1 for p in params if p.get("type") != "alt_return")
+                    while p_idx_hdr + alt_count_hdr < actual_max_hdr:
+                        p_idx_hdr += 1
+                        param_strs.append(f"void* _p_extra_{p_idx_hdr}")
                 pstr = ", ".join(param_strs + hidden_len_params) if (param_strs or hidden_len_params) else ""
                 abi_name = self._abi_name(name)
                 if utype == "Subroutine":
@@ -8812,6 +8821,14 @@ class CppGenerator:
                             eparam_strs.append(f"int* _ret_label_{e_alt_count}")
                         else:
                             eparam_strs.append("void* _p_" + p.get("name", "x"))
+                    # Add extra params if calls pass more args than declared (for ABI compatibility)
+                    e_call_arg_counts = getattr(self, '_call_arg_counts', {})
+                    if ename.lower() in e_call_arg_counts:
+                        e_actual_max = e_call_arg_counts[ename.lower()]
+                        e_p_idx = sum(1 for p in eparams if p.get("type") != "alt_return")
+                        while e_p_idx + e_alt_count < e_actual_max:
+                            e_p_idx += 1
+                            eparam_strs.append(f"void* _p_extra_{e_p_idx}")
                     epstr = ", ".join(eparam_strs) if eparam_strs else ""
                     lines.append(f"{_e_c_ret} {self._abi_name(ename)}({epstr});")
             # Add entry point declarations for Subroutine nodes inside Function body

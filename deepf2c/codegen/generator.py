@@ -4947,14 +4947,25 @@ class CppGenerator:
         if label:
             self._do_loop_labels.add(label)
 
+        # Determine comparison operator: for negative steps, use >= (Fortran semantics)
+        step_negative = False
+        if isinstance(step_val, dict):
+            if step_val.get("__type__") == "UnaryOp" and step_val.get("op") == "-":
+                step_negative = True
+            elif step_val.get("__type__") == "Literal" and isinstance(step_val.get("value"), (int, float)):
+                step_negative = step_val["value"] < 0
+        elif isinstance(step_val, (int, float)):
+            step_negative = step_val < 0
+        comp_op = ">=" if step_negative else "<="
+
         if stmt.get("is_do_while"):
             cond = self._expr_str(stmt.get("while_condition", {}))
             self._emit(f"while ({cond}) {{")
         elif var:
             if var in self._do_vars:
-                self._emit(f"for (f2c_integer {var} = {start}; {var} <= {end}; {var} += {step}) {{")
+                self._emit(f"for (f2c_integer {var} = {start}; {var} {comp_op} {end}; {var} += {step}) {{")
             else:
-                self._emit(f"for ({var} = {start}; {var} <= {end}; {var} += {step}) {{")
+                self._emit(f"for ({var} = {start}; {var} {comp_op} {end}; {var} += {step}) {{")
         else:
             self._emit("for (;;) {")
 

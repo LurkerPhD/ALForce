@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 12 |
+| ❌ convert失败 | 11 |
 | ⚠ 输出不一致 (DIFF) | 164 |
 | ⊘ 黑名单 (blacklist) | 98 |
-| ✅ 已完成 (PASS) | 380 |
+| ✅ 已完成 (PASS) | 381 |
 | **总计** | **654** |
 
 ### ❌ 编译失败
@@ -143,7 +143,7 @@
 [x] iand (已完成)
 [x] imag (convert失败)
 [x] kind_parameter
-[ ] loop_do1 (convert失败)
+[x] loop_do1 (convert失败)
 [ ] loop_do2 (convert失败)
 [ ] matmul_complex (convert失败)
 [ ] neqv_priority (convert失败)

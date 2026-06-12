@@ -113,4 +113,4 @@ else:
 
 ## 影响
 
-- PASS: `exit_cycle_named`
+- PASS: `exit_cycle_named`, `loop_do1`

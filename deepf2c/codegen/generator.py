@@ -1086,6 +1086,67 @@ class CppGenerator:
                 if op == "/": return left // right
                 if op == "**": return left ** right
                 return None
+            elif t == "FunctionCall":
+                fname = node.get("name", "").upper()
+                args = node.get("args", [])
+                if fname == "KIND" and args:
+                    arg0 = args[0]
+                    if isinstance(arg0, dict) and arg0.get("__type__") == "Literal":
+                        lt = arg0.get("lit_type", "")
+                        if lt == "REAL":
+                            return self.real_width
+                        elif lt == "DOUBLE":
+                            return 8
+                        elif lt == "INTEGER":
+                            return self.int_width
+                        elif lt == "CHARACTER":
+                            return 1
+                        return self.int_width
+                    elif isinstance(arg0, dict) and arg0.get("__type__") == "Identifier":
+                        # Look up the type from Fortran type info
+                        aname = arg0.get("name", "").lower()
+                        sym_type = self._fortran_types.get(aname, "").upper()
+                        if "REAL" in sym_type:
+                            return self.real_width
+                        elif "DOUBLE" in sym_type:
+                            return 8
+                        elif "INTEGER" in sym_type:
+                            return self.int_width
+                        elif "CHARACTER" in sym_type or "CHAR" in sym_type:
+                            return 1
+                        return self.int_width
+                elif fname == "SELECTED_INT_KIND" and args:
+                    arg0 = args[0]
+                    if isinstance(arg0, dict) and arg0.get("__type__") == "Literal":
+                        lit_type = arg0.get("lit_type", "")
+                        try:
+                            n = int(arg0.get("value", 0))
+                        except (ValueError, TypeError):
+                            return None
+                        if n <= 2:
+                            return 1
+                        elif n <= 4:
+                            return 2
+                        elif n <= 9:
+                            return 4
+                        else:
+                            return 8
+                    return self.int_width
+                elif fname == "SELECTED_REAL_KIND" and args:
+                    arg0 = args[0]
+                    if isinstance(arg0, dict) and arg0.get("__type__") == "Literal":
+                        try:
+                            n = int(arg0.get("value", 0))
+                        except (ValueError, TypeError):
+                            return None
+                        if n <= 6:
+                            return 4
+                        elif n <= 15:
+                            return 8
+                        else:
+                            return 16
+                    return self.real_width
+                return None
             return None
 
         # Iterate until no new resolutions (handles dependency chains like n2→n1)
@@ -6578,22 +6639,22 @@ class CppGenerator:
                     else:
                         init_str = " = " + self._expr_str(inline_init)
                 else:
-                    # Handle dict-like inline_init (e.g. FunctionCall for struct constructor)
+                    # Handle dict-like inline_init (e.g. FunctionCall for struct constructor or intrinsic)
                     if isinstance(inline_init, dict) and inline_init.get("__type__") == "FunctionCall":
                         args = inline_init.get("args", [])
-                        val_strs = []
-                        for arg in args:
-                            if isinstance(arg, dict) and arg.get("__type__") == "BinaryOp" and arg.get("op") == "=":
-                                val_strs.append(self._expr_str(arg.get("right")))
-                            else:
-                                val_strs.append(self._expr_str(arg))
-                        init_str = " = {" + ", ".join(val_strs) + "}"
+                        # Check if this is a struct constructor (args with = operator) or intrinsic function
+                        is_constructor = args and all(isinstance(a, dict) and a.get("__type__") == "BinaryOp" and a.get("op") == "=" for a in args)
+                        if is_constructor:
+                            val_strs = [self._expr_str(a.get("right")) for a in args]
+                            init_str = " = {" + ", ".join(val_strs) + "}"
+                        else:
+                            init_str = " = " + self._expr_str(inline_init)
                     elif isinstance(inline_init, dict) and inline_init.get("__type__") == "ArrayConstructor":
                         vals = inline_init.get("values", [])
                         val_strs = [self._expr_str(v) for v in vals]
                         init_str = " = {" + ", ".join(val_strs) + "}"
                     else:
-                        init_str = " = " + str(inline_init)
+                        init_str = " = " + self._expr_str(inline_init)
             elif init_vals:
                 # Fortran DATA: one-time initialization
                 # For CHARACTER types, pass DATA value directly to fstring<N>
@@ -7193,12 +7254,22 @@ class CppGenerator:
             elif lit_type == "LOGICAL":
                 return "f2c_logical(-1)" if val else "f2c_logical(0)"
             elif lit_type == "REAL":
+                sval = str(val)
+                # Strip Fortran kind suffix (_sp, _dp, etc.)
+                uscore = sval.find("_")
+                if uscore > 0:
+                    sval = sval[:uscore]
                 # With --real8, f2c_real is double, so use bare literal (no f suffix)
                 if self.real_width == 8:
-                    return str(val)
-                return str(val) + "f"
+                    return sval
+                return sval + "f"
             elif lit_type == "DOUBLE":
-                return str(val)
+                sval = str(val)
+                # Strip Fortran kind suffix (_sp, _dp, etc.)
+                uscore = sval.find("_")
+                if uscore > 0:
+                    sval = sval[:uscore]
+                return sval
             elif lit_type == "COMPLEX":
                 # Complex literal: value is (re, im) tuple/list (may be list after JSON round-trip)
                 if isinstance(val, (tuple, list)) and len(val) == 2:
@@ -7214,6 +7285,13 @@ class CppGenerator:
                 chars = self._hollerith_to_chars(h_str)
                 count = len(chars)
                 return f'f2c::hollerith_to_real("{chars}", {count})'
+            elif lit_type == "INTEGER":
+                sval = str(val)
+                # Strip Fortran kind suffix (_i4, _i8, etc.)
+                uscore = sval.find("_")
+                if uscore > 0:
+                    sval = sval[:uscore]
+                return sval
             else:
                 return str(val)
         elif ntype == "ArrayRef":
@@ -7306,6 +7384,81 @@ class CppGenerator:
                 args = node.get("args", [])
                 arg_strs = [self._expr_str(a) for a in args]
                 return f"{name}({', '.join(arg_strs)})"
+            # KIND intrinsic: evaluate at transpile time
+            if name.upper() == "KIND" and node.get("args"):
+                arg0 = node["args"][0]
+                if isinstance(arg0, dict) and arg0.get("__type__") == "Literal":
+                    lit_type = arg0.get("lit_type", "")
+                    if lit_type == "REAL":
+                        return str(self.real_width)
+                    elif lit_type == "DOUBLE":
+                        return "8"
+                    elif lit_type == "INTEGER":
+                        return str(self.int_width)
+                    elif lit_type == "CHARACTER":
+                        return "1"
+                    else:
+                        return str(self.int_width)  # default
+                elif isinstance(arg0, dict) and arg0.get("__type__") == "Identifier":
+                    # Look up the type of the identifier to determine kind
+                    aname = arg0.get("name", "").lower()
+                    ftype = self._local_var_types.get(aname, "")
+                    if ftype in ("f2c_real", "float"):
+                        return str(self.real_width)
+                    elif ftype in ("f2c_dcomplex", "double", "f2c_dcomplex"):
+                        return "8"
+                    elif ftype in ("f2c_integer", "int32_t", "int64_t"):
+                        return str(self.int_width)
+                    elif "string" in ftype or "char" in ftype:
+                        return "1"
+                    # Try the analyze symbol table
+                    if aname in self._fortran_types:
+                        ftype2 = self._fortran_types[aname].upper()
+                        if "REAL" in ftype2:
+                            return str(self.real_width)
+                        elif "DOUBLE" in ftype2:
+                            return "8"
+                        elif "INTEGER" in ftype2:
+                            return str(self.int_width)
+                        elif "CHARACTER" in ftype2 or "CHAR" in ftype2:
+                            return "1"
+                    # Fallback: look up in global symbol table
+                    for sym in self._global_symbols:
+                        if sym.get("name", "").lower() == aname:
+                            stype = sym.get("type", "").upper()
+                            if "REAL" in stype:
+                                return str(self.real_width)
+                            elif "DOUBLE" in stype:
+                                return "8"
+                            elif "INTEGER" in stype:
+                                return str(self.int_width)
+                            elif "CHARACTER" in stype or "CHAR" in stype:
+                                return "1"
+                            break
+                    return str(self.int_width)  # fallback
+                return str(self.int_width)  # fallback
+            # SELECTED_INT_KIND: evaluate at transpile time
+            if name.upper() == "SELECTED_INT_KIND" and node.get("args"):
+                arg0 = node["args"][0]
+                if isinstance(arg0, dict) and arg0.get("__type__") == "Literal":
+                    try:
+                        n = int(arg0.get("value", 0))
+                        # selected_int_kind returns:
+                        # 1 for |digits| ≤ 2 → kind 1
+                        # 2 for |digits| ≤ 4 → kind 2
+                        # 3 for |digits| ≤ 9 → kind 4
+                        # 4 for |digits| ≤ 18 → kind 8
+                        if n <= 2:
+                            return "1"
+                        elif n <= 4:
+                            return "2"
+                        elif n <= 9:
+                            return "4"
+                        else:
+                            return "8"
+                    except (ValueError, TypeError):
+                        pass
+                return str(self.int_width)  # fallback
             if name.upper() == "TRIM" and node.get("args"):
                 return f"{self._expr_str(node.get('args', [])[0])}.trim()"
             if name.upper() == "LEN" and node.get("args"):

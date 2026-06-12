@@ -1333,7 +1333,7 @@ class FortranParser:
                 self.advance()
             var_type = f"TYPE({type_name})"
 
-        # Handle CHARACTER*n or CHARACTER(LEN=N)
+        # Handle CHARACTER*n or CHARACTER(LEN=N, KIND=N, ...)
         length = 0
         if var_type == "CHARACTER":
             if self.match(TokenKind.OPERATOR, "*"):
@@ -1366,33 +1366,60 @@ class FortranParser:
                     if self.match(TokenKind.DELIMITER, ")"):
                         self.advance()
             elif self.match(TokenKind.DELIMITER, "("):
-                # Handle character(len=N) without *
+                # Handle character(len=N, kind=M) or character(kind=M, len=N) without *
                 self.advance()  # consume (
-                if self.peek().value.upper() == "LEN":
-                    self.advance()  # LEN
-                    if self.match(TokenKind.OPERATOR, "="):
-                        self.advance()
-                    if self.peek().kind == TokenKind.INTEGER_LIT:
-                        length = int(self.advance().value)
+                char_kind = None
+                char_len = None
+                # Parse kind/len specifiers in any order, separated by commas
+                while not self.match(TokenKind.DELIMITER, ")"):
+                    if self.peek().kind in (TokenKind.EOF, TokenKind.EOL):
+                        break
+                    if self.peek().value.upper() in ("KIND", "LEN"):
+                        spec_name = self.advance().value.upper()
+                        if self.match(TokenKind.OPERATOR, "="):
+                            self.advance()  # consume =
+                        if self.peek().kind == TokenKind.INTEGER_LIT:
+                            val = int(self.advance().value)
+                        elif self.peek().kind == TokenKind.IDENTIFIER:
+                            ident = self.advance().value
+                            if ident.lower() in self._param_values:
+                                val = self._param_values[ident.lower()]
+                            else:
+                                val = ident  # Keep as string for later resolution
+                        else:
+                            val = 0
+                        if spec_name == "KIND":
+                            char_kind = val
+                        else:
+                            char_len = val
+                    elif self.peek().kind == TokenKind.INTEGER_LIT:
+                        # CHARACTER(N) shorthand without LEN= or KIND=
+                        char_len = int(self.advance().value)
                     elif self.peek().kind == TokenKind.IDENTIFIER:
                         ident = self.advance().value
-                        # Try to resolve from PARAMETER values
                         if ident.lower() in self._param_values:
-                            length = self._param_values[ident.lower()]
+                            char_len = self._param_values[ident.lower()]
                         else:
-                            length = -1  # variable length
-                elif self.peek().kind == TokenKind.INTEGER_LIT:
-                    # CHARACTER(N) shorthand without LEN=
-                    length = int(self.advance().value)
-                elif self.peek().kind == TokenKind.IDENTIFIER:
-                    ident = self.advance().value
-                    # Try to resolve from PARAMETER values
-                    if ident.lower() in self._param_values:
-                        length = self._param_values[ident.lower()]
+                            char_len = -1  # variable length
                     else:
-                        length = -1  # variable length
+                        self.advance()  # skip unexpected token
+                    # Consume comma separator (but not closing paren)
+                    if self.match(TokenKind.DELIMITER, ","):
+                        self.advance()
+                    # Check for closing paren after comma
+                    if self.match(TokenKind.DELIMITER, ")"):
+                        break
+                # Consume the ')'
                 if self.match(TokenKind.DELIMITER, ")"):
                     self.advance()
+                if char_kind is not None:
+                    if isinstance(char_kind, int):
+                        kind = char_kind
+                if char_len is not None:
+                    if isinstance(char_len, int):
+                        length = char_len
+                    else:
+                        length = -1  # variable/unresolved length
 
         # Handle *kind: INTEGER*4, REAL*8, etc.
         kind = 0
@@ -3629,7 +3656,11 @@ class FortranParser:
         elif lit_type in ("REAL", "DOUBLE"):
             # Keep original string — converting to Python float would truncate.
             # Fortran D/d exponents → C++ E/e for compatibility.
-            clean = tok.value.replace("D", "E").replace("d", "e")
+            # Only replace d/D in the portion before any '_' (kind suffix).
+            parts = tok.value.split("_", 1)
+            clean = parts[0].replace("D", "E").replace("d", "e")
+            if len(parts) > 1:
+                clean = clean + "_" + parts[1]
             return Literal(value=clean, lit_type=lit_type)
         else:
             return Literal(value=tok.value, lit_type=lit_type)

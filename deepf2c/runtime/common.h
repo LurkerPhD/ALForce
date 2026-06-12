@@ -27,6 +27,14 @@
   #define F2C_API __attribute__((visibility("default")))
 #endif
 
+// ── Character buffer helper (for CHARACTER*(*) function result) ──
+// Copies a string to a char buffer with Fortran space-padding semantics
+inline void f2c_strcpy(char* dst, size_t dst_len, const char* src, size_t src_len) {
+    size_t copy = src_len < dst_len ? src_len : dst_len;
+    if (copy) std::memcpy(dst, src, copy);
+    for (size_t i = copy; i < dst_len; i++) dst[i] = ' ';
+}
+
 // ── Fortran type aliases (adjust to match compiler flags) ──
 // Default: matches gfortran/ifort defaults on x86_64 Linux
 // When -DF2C_REAL_IS_DOUBLE is defined (to match -fdefault-real-8),

@@ -58,6 +58,7 @@ class CppGenerator:
         self.indent_level = 0
         self.current_function: str = ""
         self.current_result_name: str = ""  # RESULT variable name for the current function
+        self._is_char_star_return: bool = False  # Current function returns CHARACTER*(*)
         self._current_param_names: set = set()
         self._tmp_counter: int = 0
         self._pending_merge_decls: dict = {}  # name→ctype for merged decl+assignment
@@ -71,6 +72,7 @@ class CppGenerator:
         self._format_labels: dict[int, str] = {}
         self._emitted_vars: set = set()  # track variable names already emitted to avoid duplicates
         self._char_star_params: dict[str, set] = {}  # sub_name → set of param indices that are CHARACTER*(*)
+        self._char_star_returns: set = set()  # function names returning CHARACTER*(*)
         self._subroutine_decl_types: dict[str, dict[int, str]] = {}  # sub_name → {param_idx: cpp_type_str}
         self._local_var_types: dict[str, str] = {}  # var_name → cpp_type_str for the current scope
         self._stmt_funcs: dict[str, tuple] = {}  # name → (param_names_list, expr_node)
@@ -480,6 +482,8 @@ class CppGenerator:
                     if utype == "Function":
                         rt = unit.get("return_type", "REAL")
                         self._func_ret_types[uname.lower()] = self._c_type(rt)
+                        if rt.upper().startswith("CHARACTER") and "*" in rt:
+                            self._char_star_returns.add(uname.lower())
                     # Also register contained subprograms
                     for sub in unit.get("contains", []):
                         sname = sub.get("name", "")
@@ -488,6 +492,8 @@ class CppGenerator:
                             if sub.get("__type__") == "Function":
                                 rt = sub.get("return_type", "REAL")
                                 self._func_ret_types[sname.lower()] = self._c_type(rt)
+                                if rt.upper().startswith("CHARACTER") and "*" in rt:
+                                    self._char_star_returns.add(sname.lower())
                 # Also scan module-contained subprograms
                 if utype == "Module":
                     for sub in unit.get("contains", []):
@@ -497,6 +503,8 @@ class CppGenerator:
                             if sub.get("__type__") == "Function":
                                 rt = sub.get("return_type", "REAL")
                                 self._func_ret_types[sname.lower()] = self._c_type(rt)
+                                if rt.upper().startswith("CHARACTER") and "*" in rt:
+                                    self._char_star_returns.add(sname.lower())
 
             # Build file-level module variable names so program units know
             # which names refer to module-level variables (not local implicits).
@@ -697,12 +705,19 @@ class CppGenerator:
                     char_ret_len = 0
                     if ret_type.upper().startswith("CHARACTER"):
                         import re as _re
-                        m = _re.match(r'CHARACTER\*(\d+)', ret_type.upper())
+                        m = _re.match(r'CHARACTER\*\(?\*\)?', ret_type.upper())
                         if m:
-                            c_ret = f"f2c::fstring<{m.group(1)}>"
+                            # CHARACTER*(*) assumed-length: ABI entry returns void
+                            # Skip forward decl — handled externally
+                            c_ret = None
                         else:
-                            c_ret = "char"
-                    self._func_fwd_decls.append(f"{c_ret} {self._mangle_name(uname)}({fwd_pstr});")
+                            m2 = _re.match(r'CHARACTER\*(\d+)', ret_type.upper())
+                            if m2:
+                                c_ret = f"f2c::fstring<{m2.group(1)}>"
+                            else:
+                                c_ret = "char"
+                    if c_ret is not None:
+                        self._func_fwd_decls.append(f"{c_ret} {self._mangle_name(uname)}({fwd_pstr});")
             # Forward declarations for module-contained subprograms only
             # (subroutine/function contained subprograms are now lambdas)
             for unit in units:
@@ -3302,14 +3317,21 @@ class CppGenerator:
         # Handle CHARACTER*N return type
         char_ret_len = 0
         is_char_return = ret_type.upper().startswith("CHARACTER")
+        is_char_star_return = False  # CHARACTER*(*) assumed-length
         if is_char_return:
             import re as _re
-            m = _re.match(r'CHARACTER\*(\d+)', ret_type.upper())
+            m = _re.match(r'CHARACTER\*\(?\*\)?', ret_type.upper())
             if m:
-                char_ret_len = int(m.group(1))
-                c_ret = f"f2c::fstring<{char_ret_len}>"
+                # CHARACTER*(*) assumed-length → hidden result buffer
+                is_char_star_return = True
+                c_ret = "void"
             else:
-                c_ret = "char"
+                m2 = _re.match(r'CHARACTER\*(\d+)', ret_type.upper())
+                if m2:
+                    char_ret_len = int(m2.group(1))
+                    c_ret = f"f2c::fstring<{char_ret_len}>"
+                else:
+                    c_ret = "char"
 
         params = func.get("params", [])
         param_names = set()
@@ -3347,6 +3369,9 @@ class CppGenerator:
                             if _dim:
                                 _is_array_result = True
                             break
+
+        # Store flag for _emit_assignment
+        self._is_char_star_return = is_char_star_return
 
         # ═══ ABI-compatible entry point ═══
         if _is_array_result:
@@ -3406,7 +3431,9 @@ class CppGenerator:
 
         # Cast lines for ABI entry
         cast_lines = []
-        if is_char_return:
+        if is_char_star_return:
+            cast_lines.append(f"    char* _ret = static_cast<char*>(_result);")
+        elif is_char_return:
             cast_lines.append(f"    {c_ret}& _ret = *static_cast<{c_ret}*>(_result);")
         for p in params:
             pname = p.get("name", "x")
@@ -3451,6 +3478,9 @@ class CppGenerator:
         if _is_array_result:
             # For array result, add a hidden result pointer and cast it
             self._emit(f"{c_ret}* {self.current_result_name} = static_cast<{c_ret}*>(_result);")
+        elif is_char_star_return:
+            # CHARACTER*(*) result: use _ret (char* buffer) directly, no _result_val
+            pass
         else:
             result_decl = f"    {c_ret} _result_val = {{0}};"
             self._emit(result_decl)
@@ -3486,6 +3516,8 @@ class CppGenerator:
                 skip_decl = param_names | common_names | equiv_names
                 if self.current_result_name:
                     skip_decl = skip_decl | {self.current_result_name}
+                if is_char_star_return:
+                    skip_decl = skip_decl | {name.lower()}
                 if body_entries:
                     skip_decl = skip_decl | _entry_save_names
                 self._emit_declaration(stmt, skip_names=skip_decl)
@@ -3552,6 +3584,8 @@ class CppGenerator:
         _func_skip_set = param_names | set(v.lower() for v in _func_module_vars)
         if self.current_result_name:
             _func_skip_set = _func_skip_set | {self.current_result_name}
+        if is_char_star_return:
+            _func_skip_set = _func_skip_set | {name.lower()}
         for stmt in main_body:
             if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
                 self._collect_stmt_names(stmt, implicit, _func_skip_set)
@@ -3604,6 +3638,9 @@ class CppGenerator:
 
         if _is_array_result:
             # Array-valued function: result written through hidden pointer, no return needed
+            pass
+        elif is_char_star_return:
+            # CHARACTER*(*) result written through _ret buffer, no copy-back needed
             pass
         elif is_char_return:
             self._emit(f"    _ret = _result_val;  // copy result back through void*")
@@ -3976,13 +4013,18 @@ class CppGenerator:
         _func_lower = self.current_function.lower() if self.current_function else ""
         _skip_result = not (self._func_ret_types.get(_func_lower, "") and
                            _func_lower in self._array_return_funcs)
+        _is_func_result: bool = False
         if (isinstance(target, dict) and target.get("__type__") == "Identifier"
                 and (target.get("name", "").lower() == self.current_function
                      or (self.current_result_name
                          and target.get("name", "").lower() == self.current_result_name))):
+            _is_func_result = True
             if _func_lower in self._array_return_funcs:
                 # Array result: use the result pointer variable directly
                 pass  # tgt_str remains as the result variable name (the pointer)
+            elif self._is_char_star_return:
+                # CHARACTER*(*) result: write directly to _ret buffer
+                tgt_str = "_ret"
             else:
                 tgt_str = "_result_val"
         val_str = self._expr_str(value)
@@ -4204,6 +4246,18 @@ class CppGenerator:
                     self._emit(f"std::fill(&{tgt_str}{flats}, &{tgt_str}{flats} + {total}, 0);")
                 return
 
+        # Handle CHARACTER*(*) function result assignment: write to _ret buffer
+        # using f2c::strcpy helper (Fortran space-padding semantics)
+        if self._is_char_star_return and _is_func_result:
+            if isinstance(value, dict) and value.get("lit_type") == "CHARACTER":
+                raw = str(value.get("value", ""))
+                if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ('"', "'"):
+                    s = raw[1:-1]
+                    self._emit(f"f2c_strcpy(_ret, _result_len, \"{s}\", {len(s)});")
+                    return
+            self._emit(f"f2c_strcpy(_ret, _result_len, reinterpret_cast<const char*>(&{val_str}), sizeof({val_str}));")
+            return
+
         # Fix: if assigning a single-char string literal to a scalar, use 'X'
         if (isinstance(value, dict) and value.get("lit_type") == "CHARACTER"
             and isinstance(target, dict) and target.get("__type__") == "Identifier"
@@ -4246,6 +4300,30 @@ class CppGenerator:
                     return False
                 if _has_complex_ref(value) or 'f2c::cmplx_' in val_str or 'f2c::dconjg' in val_str or 'f2c::conjg' in val_str:
                     val_str = f"({val_str}).r"
+        # Handle assignment from a CHARACTER*(*) function call:
+        # caller must pass hidden result buffer + length
+        if (isinstance(value, dict) and value.get("__type__") == "FunctionCall"
+                and not value.get("is_intrinsic", False)
+                and value.get("name", "").lower() in self._char_star_returns
+                and isinstance(target, dict) and target.get("__type__") == "Identifier"
+                and not target.get("indices")):
+            _fn = value.get("name", "").lower()
+            _abi_name = self._mangle_name(_fn).lower() + "_"
+            _tgt_name = target.get("name", "").lower()
+            # Determine the character length of the target variable
+            _tgt_len = 0
+            for _s in self._current_func_body if hasattr(self, '_current_func_body') else []:
+                if isinstance(_s, dict) and _s.get("__type__") == "Declaration" and _s.get("var_type") == "CHARACTER":
+                    for _vi in _s.get("variables", []):
+                        if isinstance(_vi, dict) and _vi.get("name", "").lower() == _tgt_name:
+                            _tgt_len = _vi.get("char_len", 0) or _s.get("length", 0)
+                            break
+            if _tgt_len > 0:
+                self._emit(f"{_abi_name}({_safe_ident(_tgt_name)}.data(), {_tgt_len});")
+            else:
+                # Fallback: pass pointer and a reasonable default
+                self._emit(f"{_abi_name}({_safe_ident(_tgt_name)}.data(), {_safe_ident(_tgt_name)}.capacity());")
+            return
         self._emit(f"{tgt_str} = {val_str};")
 
         # If the target is a Cray pointer variable, update associated pointees
@@ -4955,7 +5033,7 @@ class CppGenerator:
                         self._emit(f"default: *_ret_label_{i} = 1; break;")
                 self.indent_level -= 1
                 self._emit("}")
-        if getattr(self, '_is_function', False):
+        if getattr(self, '_is_function', False) and not self._is_char_star_return:
             self._emit("return _result_val;")
         else:
             self._emit("return;")
@@ -6038,6 +6116,9 @@ class CppGenerator:
                     else:
                         self._emit(f"{type_str} {_safe_ident(vname)}[1]{init_str};")
                     self._declared_dims[vname.lower()] = dims
+            elif var_type == "CHARACTER":
+                # Already emitted via f2c::fstring<N> above — skip generic fallback
+                pass
             elif is_pointer and not dims:
                 # Scalar POINTER: emit as C++ pointer initialized to nullptr
                 self._emit(f"{c_type}* {_safe_ident(vname)} = nullptr;")
@@ -6991,8 +7072,18 @@ class CppGenerator:
             lines.append("")
 
             # C++ convenience wrappers for FUNCTIONs (with proper return types)
-            func_units = [(name, unit) for name, utype in funcs 
-                         if utype == "Function" and (unit := next((u for u in units if u.get("name") == name), None))]
+            # Skip CHARACTER*(*) functions: ABI entry returns void via hidden buffer
+            func_units = []
+            for fname, futype in funcs:
+                if futype != "Function":
+                    continue
+                funit = next((u for u in units if u.get("name") == fname), None)
+                if not funit:
+                    continue
+                fret = funit.get("return_type", "REAL")
+                if fret and fret.upper().startswith("CHARACTER") and "*" in fret:
+                    continue  # Skip CHARACTER*(*): can't wrap as scalar return
+                func_units.append((fname, funit))
             if func_units:
                 lines.append("// C++ convenience wrappers (with return values)")
                 for name, unit in func_units:

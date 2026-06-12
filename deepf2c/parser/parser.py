@@ -159,16 +159,17 @@ class FortranParser:
 
             # Check for type-prefixed FUNCTION (e.g., CHARACTER*4 FUNCTION, REAL FUNCTION, etc.)
             if keyword in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER"):
-                # Look ahead: check if followed by FUNCTION (possibly with *n)
+                # Look ahead: scan forward to find FUNCTION keyword, skipping
+                # type suffix like *N, *(N), *(*), (LEN=N), etc.
                 save_pos = self.pos
                 self.advance()  # skip type keyword
-                # Skip optional *n
-                if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
+                found_function = False
+                while self.peek().kind not in (TokenKind.EOF, TokenKind.EOL):
+                    if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "FUNCTION":
+                        found_function = True
+                        break
                     self.advance()
-                    if self.peek().kind == TokenKind.INTEGER_LIT:
-                        self.advance()
-                # Check for FUNCTION keyword
-                if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "FUNCTION":
+                if found_function:
                     # It's a type-prefixed FUNCTION — restore and parse type info
                     self.pos = save_pos
                     units.append(self._parse_typed_function())
@@ -625,7 +626,7 @@ class FortranParser:
         return_kind = 0
         return_length = 0
 
-        # Handle *n suffix (e.g., CHARACTER*4)
+        # Handle *n suffix (e.g., CHARACTER*4, CHARACTER*(*), CHARACTER*(N))
         if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
             self.advance()  # skip *
             if self.peek().kind == TokenKind.INTEGER_LIT:
@@ -634,6 +635,20 @@ class FortranParser:
                     return_length = val
                 else:
                     return_kind = val
+            elif self.match(TokenKind.DELIMITER, "("):
+                self.advance()  # skip (
+                if self.match(TokenKind.OPERATOR, "*"):
+                    self.advance()  # skip * → assumed length
+                    if return_type == "CHARACTER":
+                        return_length = -1  # -1 means assumed length
+                elif self.peek().kind == TokenKind.INTEGER_LIT:
+                    val = int(self.advance().value)
+                    if return_type == "CHARACTER":
+                        return_length = val
+                    else:
+                        return_kind = val
+                if self.match(TokenKind.DELIMITER, ")"):
+                    self.advance()  # skip )
         elif self.match(TokenKind.KEYWORD, "PRECISION") and return_type == "DOUBLE":
             self.advance()
             return_type = "DOUBLE PRECISION"
@@ -682,6 +697,8 @@ class FortranParser:
         # Store character length if applicable
         if return_length > 0:
             func.return_type = f"CHARACTER*{return_length}"
+        elif return_length == -1:
+            func.return_type = "CHARACTER*(*)"
         self._parse_remaining_into_body(func.body)
         # Handle CONTAINS section (F90 nested subprograms)
         if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "CONTAINS":

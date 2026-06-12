@@ -462,9 +462,13 @@ inline f2c_dcomplex pow_int(f2c_dcomplex x, f2c_integer m) {
 inline f2c_integer pow(f2c_integer x, f2c_integer m) {
     return pow_int(x, m);
 }
+// The int overload is a duplicate when f2c_integer == int (default 32-bit).
+// Only define it when f2c_integer is wider than int (F2C_INTEGER_IS_I8).
+#ifdef F2C_INTEGER_IS_I8
 inline f2c_integer pow(int x, f2c_integer m) {
     return pow_int(static_cast<f2c_integer>(x), m);
 }
+#endif
 
 // ── Fortran-style exponentiation: x**y with real/complex exponent ──
 // For non-integer exponents, use std::pow or polar-form computation.

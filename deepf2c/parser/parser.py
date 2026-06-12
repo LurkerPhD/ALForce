@@ -1178,6 +1178,15 @@ class FortranParser:
         ):
             return self.parse_assignment_or_call()
 
+        # Fortran allows keywords as variable names (e.g., `if = expr` with implicit typing).
+        # If a keyword is immediately followed by `=`, treat it as an assignment.
+        saved = self.pos
+        self.advance()  # peek past the keyword to check what follows
+        after_keyword = self.peek() if self.pos < len(self.tokens) else None
+        self.pos = saved
+        if after_keyword and after_keyword.kind == TokenKind.OPERATOR and after_keyword.value == "=":
+            return self.parse_assignment_or_call()
+
         # Keyword statements
         if value in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "TYPE", "DOUBLECOMPLEX"):
             return self.parse_declaration()

@@ -31,7 +31,7 @@ CXX_KEYWORDS: Set[str] = {
     "short", "signed", "sizeof", "static", "static_assert", "static_cast",
     "struct", "switch", "template", "this", "throw", "true", "try",
     "typedef", "typeid", "typename", "union", "unsigned", "using",
-    "virtual", "void", "volatile", "while", "xor", "xor_eq",
+    "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq",
     # System macro names that conflict with Fortran variables (e.g. errno in <errno.h>)
     "errno",
 }
@@ -2116,7 +2116,7 @@ class CppGenerator:
                     self._emit(f"f2c::common_arr<{c_type}, {elem_count}>& {vn} = *reinterpret_cast<f2c::common_arr<{c_type}, {elem_count}>*>({sym} + {offset});")
                 else:
                     c_type = self._c_type(vt_name)
-                    self._emit(f"{c_type}& {vn} = *reinterpret_cast<{c_type}*>({sym} + {offset});")
+                    self._emit(f"{c_type}& {_safe_ident(vn)} = *reinterpret_cast<{c_type}*>({sym} + {offset});")
             self._emit()
 
     def _collect_first_uses(self, body: list, declared: set) -> dict[str, tuple[bool, int]]:
@@ -2517,12 +2517,13 @@ class CppGenerator:
                 ctype = self._get_implicit_type(prog, vname)
                 # Check for DATA initializer
                 data_vals = data_map.get(vlow, [])
+                safe_vlow = _safe_ident(vlow)
                 if data_vals:
                     if isinstance(data_vals[0], int) and ctype == self._c_type("REAL"):
                         ctype = self._c_type("INTEGER")
-                    self._emit(f"static f2c::data_var<{ctype}> {vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
+                    self._emit(f"static f2c::data_var<{ctype}> {safe_vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
                 else:
-                    self._emit(f"{ctype} {vlow} = {{0}};")
+                    self._emit(f"{ctype} {safe_vlow} = {{0}};")
                 self._emitted_vars.add(vlow)
                 declared.add(vlow)
                 # Clear from pending_merge_decls so first assignment doesn't re-declare
@@ -2931,12 +2932,13 @@ class CppGenerator:
                         ctype = self._get_implicit_type(sub, vname)
                         vlow = vname.lower()
                         data_vals = data_map.get(vlow, [])
+                        safe_vlow = _safe_ident(vlow)
                         if data_vals:
                             if isinstance(data_vals[0], int) and ctype == self._c_type("REAL"):
                                 ctype = self._c_type("INTEGER")
-                            self._emit(f"static f2c::data_var<{ctype}> {vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
+                            self._emit(f"static f2c::data_var<{ctype}> {safe_vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
                         else:
-                            self._emit(f"{ctype} {vlow} = {{0}};")
+                            self._emit(f"{ctype} {safe_vlow} = {{0}};")
                         del first_use_locs[vname]
             self._emit_statement(stmt)
             stmt_index += 1
@@ -2950,12 +2952,13 @@ class CppGenerator:
             if vname in first_use_locs:
                 ctype = self._get_implicit_type(sub, vname)
                 data_vals = data_map.get(vlow, [])
+                safe_vlow = _safe_ident(vlow)
                 if data_vals:
                     if isinstance(data_vals[0], int) and ctype == self._c_type("REAL"):
                         ctype = self._c_type("INTEGER")
-                    self._emit(f"static f2c::data_var<{ctype}> {vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
+                    self._emit(f"static f2c::data_var<{ctype}> {safe_vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
                 else:
-                    self._emit(f"{ctype} {vlow} = {{0}};")
+                    self._emit(f"{ctype} {safe_vlow} = {{0}};")
 
         # For functions, emit return statement
         if stype == "Function":
@@ -3431,13 +3434,14 @@ class CppGenerator:
             if vlow in self._emitted_vars:
                 continue
             ctype = self._get_implicit_type(sub, vname)
+            safe_vlow = _safe_ident(vlow)
             data_vals = data_map.get(vlow, [])
             if data_vals:
                 if isinstance(data_vals[0], int) and ctype == self._c_type("REAL"):
                     ctype = self._c_type("INTEGER")
-                self._emit(f"static f2c::data_var<{ctype}> {vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
+                self._emit(f"static f2c::data_var<{ctype}> {safe_vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
             else:
-                self._emit(f"{ctype} {vlow} = {{0}};")
+                self._emit(f"{ctype} {safe_vlow} = {{0}};")
             self._emitted_vars.add(vlow)
             declared.add(vlow)
             # Clear from pending_merge_decls so first assignment doesn't re-declare
@@ -3587,12 +3591,13 @@ class CppGenerator:
                         continue
                     ctype = self._get_implicit_type(parent, vname)
                     data_vals = data_map.get(vlow, [])
+                    safe_vlow = _safe_ident(vlow)
                     if data_vals:
                         if isinstance(data_vals[0], int) and ctype == self._c_type("REAL"):
                             ctype = self._c_type("INTEGER")
-                        self._emit(f"static f2c::data_var<{ctype}> {vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
+                        self._emit(f"static f2c::data_var<{ctype}> {safe_vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
                     else:
-                        self._emit(f"{ctype} {vlow} = {{0}};")
+                        self._emit(f"{ctype} {safe_vlow} = {{0}};")
                     self._emitted_vars.add(vlow)
 
             # Emit entry body
@@ -4071,7 +4076,7 @@ class CppGenerator:
             if vlow in self._emitted_vars:
                 continue
             ctype = self._get_implicit_type(func, vname)
-            self._emit(f"{ctype} {vlow} = {{0}};")
+            self._emit(f"{ctype} {_safe_ident(vlow)} = {{0}};")
             self._emitted_vars.add(vlow)
             first_use_locs.pop(vname, None)
         # Declare ASSIGN label tracking variables
@@ -6468,17 +6473,18 @@ class CppGenerator:
                     char_len = vi.get("char_len", 0) or len(val_str) - 2  # strip quotes
                     if char_len < 1:
                         char_len = 1
+                    safe_vlow = _safe_ident(vlow)
                     char_type = f"f2c::fstring<{char_len}>"
-                    self._emit(f"{char_type} {vlow} = {val_str};")
+                    self._emit(f"{char_type} {safe_vlow} = {val_str};")
                     self._local_var_types[vlow] = char_type
                 # Handle HOLLERITH PARAMETER for INTEGER type: 4hSTAT → int bit pattern
                 elif isinstance(value, dict) and value.get("lit_type") == "HOLLERITH":
                     h_str = str(value.get("value", "0"))
                     int_str = CppGenerator._hollerith_to_int_str(h_str)
-                    self._emit(f"constexpr {c_type} {vlow} = {int_str};")
+                    self._emit(f"constexpr {c_type} {_safe_ident(vlow)} = {int_str};")
                     self._local_var_types[vlow] = c_type
                 else:
-                    self._emit(f"constexpr {c_type} {vlow} = {self._expr_str(value)};")
+                    self._emit(f"constexpr {c_type} {_safe_ident(vlow)} = {self._expr_str(value)};")
                     self._local_var_types[vlow] = c_type
                 self._emitted_vars.add(vlow)
                 self._parameter_vars.add(vlow)

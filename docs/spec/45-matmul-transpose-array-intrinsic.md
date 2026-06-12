@@ -25,3 +25,4 @@ calls. Additionally, array assignment codegen had multiple issues:
 ## 影响
 
 - C++ build fix: `call_matmul_para` (now DIFF due to uninitialized memory)
+- Zero-initialization (`= {0}`) for all local and COMMON arrays was later added in commit 6eb0208 (Fix stack overflow for large local arrays), which resolved the uninitialized memory DIFF — now PASS.

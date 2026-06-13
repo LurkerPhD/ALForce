@@ -6897,11 +6897,47 @@ class CppGenerator:
                 and target.get("name", "").lower() in getattr(self, "_char_vars", set())):
             indices = target.get("indices", [])
             if indices and isinstance(indices[0], list) and len(indices[0]) >= 2:
-                name = _safe_ident(target.get("name", "").lower())
-                # Pointer vars (void* array params) need -> instead of .
-                accessor = "->" if name in getattr(self, "_ptr_vars", set()) else "."
+                raw_name = target.get("name", "").lower()
+                name = _safe_ident(raw_name)
                 lo = self._expr_str(indices[0][0])
                 hi = self._expr_str(indices[0][1])
+                # Check if the target is the current function's result variable
+                _cur_func = self.current_function.lower() if self.current_function else ""
+                _is_func_result = (raw_name == _cur_func
+                                   or (getattr(self, 'current_result_name', '')
+                                       and raw_name == self.current_result_name.lower()))
+                if _is_func_result:
+                    _ret_c_type = self._func_ret_types.get(raw_name, "")
+                    if _ret_c_type == "char":
+                        # CHARACTER*1: result is char, substring(1:1) = whole result
+                        if isinstance(value, dict) and value.get("lit_type") == "CHARACTER":
+                            raw = str(value.get("value", ""))
+                            if raw.startswith("'") and raw.endswith("'"):
+                                inner = raw[1:-1]
+                                inner = inner.replace("''", "'")
+                                inner = inner.replace("\\", "\\\\")
+                                inner = inner.replace('"', '\\"')
+                                self._emit(f'_result_val = \'{inner}\';')
+                                return
+                        val_str = self._expr_str(value)
+                        self._emit(f'_result_val = {val_str};')
+                        return
+                    else:
+                        # f2c_string<N>: use write_substr on _result_val
+                        if isinstance(value, dict) and value.get("lit_type") == "CHARACTER":
+                            raw = str(value.get("value", ""))
+                            if raw.startswith("'") and raw.endswith("'"):
+                                inner = raw[1:-1]
+                                inner = inner.replace("''", "'")
+                                inner = inner.replace("\\", "\\\\")
+                                inner = inner.replace('"', '\\"')
+                                self._emit(f'_result_val.write_substr({lo}, {hi}, "{inner}", {len(inner)});')
+                                return
+                        val_str = self._expr_str(value)
+                        self._emit(f'_result_val.write_substr({lo}, {hi}, {val_str});')
+                        return
+                # Pointer vars (void* array params) need -> instead of .
+                accessor = "->" if name in getattr(self, "_ptr_vars", set()) else "."
                 if isinstance(value, dict) and value.get("lit_type") == "CHARACTER":
                     raw = str(value.get("value", ""))
                     if raw.startswith("'") and raw.endswith("'"):

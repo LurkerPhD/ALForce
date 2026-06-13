@@ -108,7 +108,7 @@
 [x] char2function  — 使用非标准 DEC 逗号子串语法 chrx(2,4)，gfortran/ifort 均无法编译；代码生成器已支持将 CHARACTER 标量变量的 FunctionCall 转译为子串访问
 [x] character_assign_star1  — CHARACTER*(*) 假设长度形参 + CHARACTER*N 赋值，ifort PASS，gfortran 编译器限制留黑名单
 [x] character_assign_star1_f90  — CHARACTER(LEN=*) 自由格式 LEN=* 解析修复，ifort PASS，gfortran 编译器限制留黑名单
-[ ] character_function_3
+[x] character_function_3  — CHARACTER*1 函数内部子串赋值 fun(1:1) = 'y' codegen 修复：函数返回值变量重定向到 _result_val；ifort 参考二进制 SIGSEGV 崩溃（主程序未声明 character fun*1 导致接口不匹配）
 [ ] contains_func_in_func
 [ ] contains_sub_in_func
 [ ] data_08

@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 2 |
+| ⚠ 输出不一致 (DIFF) | 1 |
 | ⊘ 黑名单 (blacklist) | 13 |
-| ✅ 已完成 (PASS) | 581 |
+| ✅ 已完成 (PASS) | 582 |
 | **总计** | **596** |
 
 ### ❌ C++编译失败
@@ -29,7 +29,6 @@
 
 > C++ 输出与 Fortran 基准对比不一致
 
-[ ] write_format
 [ ] write_read_unformatted
 
 ### ⊘ 黑名单
@@ -616,6 +615,7 @@
 [x] write_double
 [x] write_err
 [x] write_fmt_double
+[x] write_format
 [x] write_format_with_colon
 [x] write_implied_do_1
 [x] write_implied_do_2

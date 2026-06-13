@@ -515,6 +515,7 @@ inline std::string fortran_format_to_printf(const char* fmt) {
     std::string result;
     const char* p = fmt;
     int current_scale = 0; // P scale factor for E/D format
+    int current_depth = 0; // group nesting depth
 
     // Skip leading '(' and trailing ')'
     if (*p == '(') p++;
@@ -735,18 +736,37 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                     case '(': {
                         p++; // skip '('
                         const char* group_start = p; // save position for repeats
-                        // Emit start marker BEFORE first iteration (always, even for
-                        // repeat=1, so the runtime parser can identify the data group
-                        // and set data_spec_start correctly for wrap-around)
-                        result += '\x02';
+                        // Determine group depth: depth 1 = top-level (direct child
+                        // of format spec), depth >= 2 = nested inside another group.
+                        int group_depth = ++current_depth;
+                        if (repeat > 1 && group_depth == 1) {
+                            // \x02: top-level group with repeat > 1.
+                            // Always the reversion point.
+                            result += '\x02';
+                        } else if (repeat > 1) {
+                            // Nested group with repeat > 1: no marker needed since
+                            // it's not a reversion point. Its content is processed
+                            // inline within the outer group.
+                        } else if (group_depth == 1) {
+                            // \x03: top-level group with repeat == 1.
+                            // Reversion point only if no top-level repeat>1 group.
+                            result += '\x03';
+                        } else {
+                            // \x06: nested group with repeat == 1.
+                            result += '\x06';
+                        }
                         for (int r = 0; r < repeat; r++) {
                             p = group_start; // reset to group start for each repeat
                             parse_group(1);  // process one iteration
-                            // Emit group boundary marker between iterations
                             if (r < repeat - 1) {
-                                result += '\x02';
+                                // \x04 marks iteration boundaries within a group.
+                                // The literal text between iterations (e.g., format
+                                // constants like '_' between i2,i3 iterations) must be
+                                // re-emitted when the group restarts on a wrapped record.
+                                result += '\x04';
                             }
                         }
+                        current_depth--;
                         break;
                     }
                     default: {
@@ -1060,9 +1080,13 @@ struct write_builder {
     int data_spec_start = 0;             // first non-prefix data spec for wrap-around
     bool skip_prefix = false;            // suppress prefix output during wrap
     // Group tracking for format reversion with repeat counts
-    int group_break_spec = -1;           // spec index of first group iteration boundary
-    int group_break2_spec = -1;          // spec index of second group iteration boundary
-    std::string group_trailing[16];      // trailing text for each group boundary
+    int group_break_spec = -1;           // spec index of the LAST reversion group
+    int group_break2_spec = -1;          // (unused, reserved)
+    bool has_repeat_group = false;       // true if any \x02 (repeat>1 group) was seen
+    int group_start_spec = -1;           // spec index of the LAST group start (for wrap)
+    int group_size = 0;                  // specs per group iteration
+    std::string iter_trailing;           // trailing text emitted after each complete iteration
+    std::string group_trailing[16];      // (unused, reserved)
     int ngroups = 0;                     // number of tracked groups
     int cur_group = 0;                   // current group index being processed
     int group_item_count = 0;            // items consumed in current group
@@ -1146,10 +1170,11 @@ struct write_builder {
             while (!pf_full.empty() && (pf_full.back() == '\n' || pf_full.back() == '\r'))
                 pf_full.pop_back();
             // Extract format specifiers (both printf %-specs and custom markers)
+            has_repeat_group = false;
             std::string current_prefix;
             const char* s = pf_full.c_str();
-            // First collect any prefix before first % or \x01 or \x02
-            while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02') current_prefix += *s++;
+            // First collect any prefix before first % or special markers
+            while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
             while (*s && nspec < 32) {
                 if (*s == '%') {
                     const char* start = s++;
@@ -1176,13 +1201,51 @@ struct write_builder {
                     current_prefix.clear();
                     nspec++;
                 } else if (*s == '\x02') {
-                    // Group boundary marker: record boundary position at current nspec
+                    // Group start marker: top-level group with repeat>1.
+                    // This always becomes the reversion point.
                     s++;
-                    if (group_break_spec < 0) group_break_spec = nspec;
-                    else if (group_break2_spec < 0) group_break2_spec = nspec;
-                    // Re-enter prefix-gathering mode for the next group
-                    // text after \x02 becomes prefix for the next spec
-                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02') current_prefix += *s++;
+                    has_repeat_group = true;
+                    group_break_spec = nspec;
+                    // Reset iteration state
+                    iter_trailing.clear();
+                    group_size = 0;
+                    group_start_spec = nspec;
+                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
+                } else if (*s == '\x03') {
+                    // Group start marker: top-level group with repeat=1.
+                    // The LAST top-level group is always the reversion point,
+                    // regardless of repeat count.
+                    s++;
+                    group_break_spec = nspec;
+                    group_start_spec = nspec;
+                    iter_trailing.clear();
+                    group_size = 0;
+                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x06') current_prefix += *s++;
+                } else if (*s == '\x06') {
+                    // Group start marker: nested group with repeat=1.
+                    // Never serves as a reversion point.
+                    s++;
+                    group_start_spec = nspec;
+                    iter_trailing.clear();
+                    group_size = 0;
+                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
+                } else if (*s == '\x07') {
+                    // Group start marker: nested group with repeat>1.
+                    // Not used as format reversion point (would skip outer items).
+                    s++;
+                    group_start_spec = nspec;
+                    iter_trailing.clear();
+                    group_size = 0;
+                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
+                } else if (*s == '\x04') {
+                    // Between-iteration boundary marker: save iteration trailing
+                    // for group completion output on wrapped records.
+                    s++;
+                    if (group_start_spec >= 0 && iter_trailing.empty()) {
+                        iter_trailing = current_prefix;
+                        group_size = nspec - group_start_spec;
+                    }
+                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
                 } else {
                     current_prefix += *s;
                     s++;
@@ -1190,14 +1253,9 @@ struct write_builder {
             }
             trailing = current_prefix;
             // Determine first data spec for wrap-around using group boundaries.
-            // With leading \x02 markers, group_break_spec is the first iteration start.
+            // group_break_spec tracks the LAST group with repeat>1.
             // data_spec_start = group start spec index for reversion.
-            if (group_break2_spec >= 0) {
-                data_spec_start = group_break_spec;
-            } else if (group_break_spec >= 0) {
-                // Single group: data starts at the group marker position.
-                // For formats like (a/,(6e20.12)), the %s header precedes the
-                // data group; data_spec_start must skip past the header.
+            if (group_break_spec >= 0) {
                 data_spec_start = group_break_spec;
             } else {
                 data_spec_start = 0;
@@ -1794,31 +1852,27 @@ struct write_builder {
                 while (!pf_full.empty() && (pf_full.back() == '\n' || pf_full.back() == '\r'))
                     pf_full.pop_back();
                 fmt_parsed = true;
-                // Strip group boundary markers (\x02) since no data-driven specs
-                // will consume them and they'd leak into output as literal chars.
+                // Strip group boundary markers since no data-driven specs will
+                // consume them and they'd leak into output.
                 {
                     std::string clean;
                     for (char c : pf_full) {
-                        if (c != '\x02') clean += c;
+                        if (c != '\x02' && c != '\x03' && c != '\x04' && c != '\x06' && c != '\x07') clean += c;
                     }
                     trailing = clean;
                 }
             }
-            // Output trailing literal text (e.g. ')' after last %s)
-            if (fmt_parsed && !trailing.empty()) {
-                bool output_trailing = false;
-                if (group_break2_spec >= 0) {
-                    // Group-aware format: output trailing if last group iteration is complete
-                    int group_width = group_break2_spec - group_break_spec;
-                    if (group_width > 0 && item_index >= data_spec_start + group_width)
-                        output_trailing = true;
-                } else {
-                    // No group markers: output trailing if last pass was complete (all specs consumed)
-                    if (item_index >= nspec)
-                        output_trailing = true;
+            // Output trailing literal text (e.g. ')' after last %s).
+            // On the original record, trailing is output when all specs consumed.
+            // On wrapped records, iter_trailing is output for each completed
+            // group iteration when the full trailing is not yet reachable.
+            if (fmt_parsed && !trailing.empty() && item_index >= nspec) {
+                fprintf(fp, "%s", trailing.c_str());
+            } else if (ever_wrapped && group_size > 0 && !iter_trailing.empty()) {
+                int consumed = item_index - data_spec_start;
+                if (consumed > 0 && consumed % group_size == 0) {
+                    fprintf(fp, "%s", iter_trailing.c_str());
                 }
-                if (output_trailing)
-                    fprintf(fp, "%s", trailing.c_str());
             }
             if (!advance_val || strcasecmp(advance_val, "NO") != 0) {
                 // Formatted with ADVANCE='YES': emit newline

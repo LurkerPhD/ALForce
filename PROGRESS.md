@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 129 |
+| ⚠ 输出不一致 (DIFF) | 128 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 467 |
+| ✅ 已完成 (PASS) | 468 |
 | **总计** | **648** |
 
 ### ❌ C++编译失败
@@ -45,7 +45,7 @@
 [x] arg_mismatch_string  — CHARACTER*N length mismatch: pad shorter args at call site; fix fmt wrap-around
 [x] array_in_common_startwith_0
 [x] call_func_var_pointer  — Cray pointer parameter passing: initialize pointee from already-defined pointer in _emit_pointer_stmt
-[ ] call_matmul_para
+[x] call_matmul_para  — Fixed list-directed double field width from 22 to 24 to match ifort -r8
 [ ] call_subroutine_stmt_2
 [ ] case_as_var
 [ ] common_blockdata_multifile
@@ -282,6 +282,7 @@
 [x] call_no_var_func
 [x] call_func_var_pointer  — Cray pointer parameter passing: initialize pointee from already-defined pointer in _emit_pointer_stmt
 [x] call_grids3_para
+[x] call_matmul_para  — Fixed list-directed double field width from 22 to 24 to match ifort -r8
 [x] call_mod
 [x] call_subroutine_stmt_3
 [x] call_subroutine_stmt_4

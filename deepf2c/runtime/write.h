@@ -135,8 +135,9 @@ inline std::string fortran_list_real_r4(double val) {
 
 template<int SigDigits = 9>
 inline std::string fortran_list_real(double val) {
-    // ifort -r8: doubles get 22-char fields; -r4: singles get 17-char fields
-    constexpr int FieldWidth = (SigDigits == 9) ? 17 : 22;
+    // ifort -r8: doubles get 24-char fields (2 leading spaces + 22-char value);
+    //            -r4: singles get 17-char fields
+    constexpr int FieldWidth = (SigDigits == 9) ? 17 : 24;
     constexpr int ExpDigits = (SigDigits == 9) ? 2 : 3;
     char buf[64];
     double absv = std::fabs(val);
@@ -1301,14 +1302,14 @@ struct write_builder {
                 est = val.len();  // full width including trailing spaces
             else if constexpr (std::is_same<std::decay_t<T>, f2c_real>::value)
 #ifdef F2C_REAL_IS_DOUBLE
-                est = 25;  // match ifort -r8 field width
+                est = 24;  // match ifort -r8 field width
 #else
                 est = 17;  // right-justified in 17-char field
 #endif
             else if constexpr (std::is_same<std::decay_t<T>, f2c_r4>::value)
                 est = 17;  // REAL*4: 17-char field
             else if constexpr (std::is_same<std::decay_t<T>, f2c_double>::value)
-                est = 25;
+                est = 24;
             else if constexpr (std::is_same<std::decay_t<T>, f2c_complex>::value)
                 est = 54;  // " (re,im)" approx 2*26
             else if constexpr (std::is_same<std::decay_t<T>, f2c_dcomplex>::value)
@@ -1393,14 +1394,14 @@ struct write_builder {
             col_pos += 7;
         else if constexpr (std::is_same<std::decay_t<T>, f2c_real>::value)
 #ifdef F2C_REAL_IS_DOUBLE
-            col_pos += 25;  // match ifort -r8 field width
+            col_pos += 24;  // match ifort -r8 field width
 #else
             col_pos += 17;
 #endif
         else if constexpr (std::is_same<std::decay_t<T>, f2c_r4>::value)
             col_pos += 17;  // REAL*4: 17-char field
         else if constexpr (std::is_same<std::decay_t<T>, f2c_double>::value)
-            col_pos += 25;
+            col_pos += 24;
         else if constexpr (std::is_same<std::decay_t<T>, f2c_complex>::value)
             col_pos += 54;
         else if constexpr (std::is_same<std::decay_t<T>, f2c_dcomplex>::value)

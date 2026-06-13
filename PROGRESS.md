@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 9 |
+| ⚠ 输出不一致 (DIFF) | 8 |
 | ⊘ 黑名单 (blacklist) | 15 |
-| ✅ 已完成 (PASS) | 615 |
+| ✅ 已完成 (PASS) | 616 |
 | **总计** | **640** |
 
 ### ❌ C++编译失败
@@ -30,7 +30,6 @@
 
 > C++ 输出与 Fortran 基准对比不一致
 
-[ ] dot_product
 [ ] equivalence_with_common
 [ ] open_position_action
 [ ] point_chage
@@ -279,6 +278,7 @@
 [x] dimensions
 [x] dint
 [x] direct_io1
+[x] dot_product
 [x] direct_io2
 [x] dmax1
 [x] dmaxANDdmint

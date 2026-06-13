@@ -12,8 +12,8 @@
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
 | ⚠ 输出不一致 (DIFF) | 3 |
-| ⊘ 黑名单 (blacklist) | 31 |
-| ✅ 已完成 (PASS) | 642 |
+| ⊘ 黑名单 (blacklist) | 30 |
+| ✅ 已完成 (PASS) | 643 |
 | **总计** | **676** |
 
 ### ❌ C++编译失败
@@ -113,7 +113,7 @@
 [x] data_str_arr  — CHARACTER EQUIVALENCE with DATA initialization: fix equiv buffer size for array vars, preserve alias array dims in buf_entries, emit simple DATA for buffer-backed equiv vars; ifort PASS, gfortran compiler limitation留黑名单
 [x] dimag  — DIMAG intrinsic: add DIMAG to FORTRAN_INTRINSIC_TO_C mapping; ifort PASS, gfortran compiler limitation留黑名单
 [x] dint  — DINT intrinsic: add DINT to FORTRAN_INTRINSIC_TO_C mapping; ifort PASS, gfortran compiler limitation留黑名单
-[ ] dreal
+[x] dreal  — DREAL/DBLE complex-to-real intrinsic: add DREAL to intrinsic table, add overloaded f2c::dble() dispatcher, fix .r extraction guard in codegen; ifort PASS, gfortran compiler limitation留黑名单
 [ ] entry_fun_1
 [ ] equivalence_06
 [ ] equivalence_13

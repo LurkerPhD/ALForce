@@ -160,6 +160,13 @@ template<typename... Args> inline f2c_double  dmin1(f2c_double a, f2c_double b, 
 
 // ── DBLE(x) — convert to double precision ──────────────────────
 
+// Overloaded dispatcher covering all Fortran argument types
+inline f2c_double dble(f2c_real a)                { return static_cast<f2c_double>(a); }
+inline f2c_double dble(f2c_integer a)             { return static_cast<f2c_double>(a); }
+inline f2c_double dble(const f2c_complex& z)      { return z.r; }
+inline f2c_double dble(const f2c_dcomplex& z)     { return z.r; }
+
+// Separate non-overloaded variants (used by generated code when function name is known)
 inline f2c_double dble_real(f2c_real a)       { return static_cast<f2c_double>(a); }
 inline f2c_double dble_int(f2c_integer a)      { return static_cast<f2c_double>(a); }
 inline f2c_double dble_complex(const f2c_complex& z) { return static_cast<f2c_double>(z.r); }
@@ -199,6 +206,7 @@ inline f2c_double real(const f2c_dcomplex& z)   { return z.r; }
 template<typename T>
 inline f2c_r8 real(T a, int) { return static_cast<f2c_r8>(a); }
 inline f2c_real   real_complex(const f2c_complex& z)  { return z.r; }
+inline f2c_double dreal(const f2c_complex& z)         { return z.r; }
 inline f2c_double dreal(const f2c_dcomplex& z)        { return z.r; }
 
 // ── CEILING / FLOOR — integer-returning ───────────────────────

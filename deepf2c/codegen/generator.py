@@ -4117,6 +4117,7 @@ class CppGenerator:
                     if isinstance(_vi, dict):
                         _common_char_vars.add(_vi.get("name", "").lower())
         if common_names and data_map:
+            _guard_name = f"_f2c_comdata_init_{self.current_function}"
             common_data_emitted = False
             for stmt in body:
                 if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
@@ -4127,6 +4128,9 @@ class CppGenerator:
                         tgt_name = tgt.get("name", "").lower()
                         if tgt_name not in common_names: continue
                         if not common_data_emitted:
+                            self._emit(f"static bool {_guard_name} = false;")
+                            self._emit(f"if (!{_guard_name}) {{")
+                            self.indent_level += 1
                             self._emit("// DATA initialization for COMMON variables")
                             common_data_emitted = True
                         tgt_str = self._expr_str(tgt)
@@ -4139,6 +4143,9 @@ class CppGenerator:
                             val_str = self._hollerith_or_char_str(values[i], _is_char)
                             self._emit(f"{tgt_str} = {val_str};")
             if common_data_emitted:
+                self._emit(f"{_guard_name} = true;")
+                self.indent_level -= 1
+                self._emit("}")
                 self._emit()
 
         self._emit("")
@@ -4689,6 +4696,7 @@ class CppGenerator:
                     if isinstance(_vi, dict):
                         _common_char_vars.add(_vi.get("name", "").lower())
         if common_names and data_map:
+            _guard_name = f"_f2c_comdata_init_{self.current_function}"
             common_data_emitted = False
             for stmt in body:
                 if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
@@ -4699,6 +4707,9 @@ class CppGenerator:
                         tgt_name = tgt.get("name", "").lower()
                         if tgt_name not in common_names: continue
                         if not common_data_emitted:
+                            self._emit(f"static bool {_guard_name} = false;")
+                            self._emit(f"if (!{_guard_name}) {{")
+                            self.indent_level += 1
                             self._emit("// DATA initialization for COMMON variables")
                             common_data_emitted = True
                         tgt_str = self._expr_str(tgt)
@@ -4711,6 +4722,9 @@ class CppGenerator:
                             val_str = self._hollerith_or_char_str(values[i], _is_char)
                             self._emit(f"{tgt_str} = {val_str};")
             if common_data_emitted:
+                self._emit(f"{_guard_name} = true;")
+                self.indent_level -= 1
+                self._emit("}")
                 self._emit()
 
         self._emit("")

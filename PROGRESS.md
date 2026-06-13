@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 108 |
+| ⚠ 输出不一致 (DIFF) | 107 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 488 |
+| ✅ 已完成 (PASS) | 489 |
 | **总计** | **648** |
 
 ### ❌ C++编译失败
@@ -51,7 +51,7 @@
 [x] const_expressions  — PARAMETER constexpr dependency tracking: check for transitive non-constexpr deps via _has_non_constexpr_dep
 [x] contains_sub_in_if_loc  — contains function call in IF condition with .not. operator and CYCLE already handled
 [x] cray_pointer6  — Cray pointer pointee initialization from COMMON reference: read raw COMMON bits as integer address
-[ ] data_03
+[x] data_03  — COMMON DATA one-time init guard in subprograms: wrap subroutine/function COMMON DATA in static bool guard
 [ ] data_06
 [ ] data_07
 [ ] data_26
@@ -371,6 +371,7 @@
 [x] csqrt
 [x] data_01
 [x] data_02
+[x] data_03  — COMMON DATA one-time init guard in subprograms: wrap subroutine/function COMMON DATA in static bool guard
 [x] data_04
 [x] data_05
 [x] data_11

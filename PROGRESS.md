@@ -13,7 +13,7 @@
 | ❌ convert失败 | 0 |
 | ⚠ 输出不一致 (DIFF) | 3 |
 | ⊘ 黑名单 (blacklist) | 29 |
-| ✅ 已完成 (PASS) | 646 |
+| ✅ 已完成 (PASS) | 647 |
 | **总计** | **677** |
 
 ### ❌ C++编译失败
@@ -114,7 +114,6 @@
 [x] dimag  — DIMAG intrinsic: add DIMAG to FORTRAN_INTRINSIC_TO_C mapping; ifort PASS, gfortran compiler limitation留黑名单
 [x] dint  — DINT intrinsic: add DINT to FORTRAN_INTRINSIC_TO_C mapping; ifort PASS, gfortran compiler limitation留黑名单
 [x] dreal  — DREAL/DBLE complex-to-real intrinsic: add DREAL to intrinsic table, add overloaded f2c::dble() dispatcher, fix .r extraction guard in codegen; ifort PASS, gfortran compiler limitation留黑名单
-[ ] equivalence_14
 [ ] format_pe
 [ ] function_no_arg
 [ ] hollerith
@@ -395,6 +394,7 @@
 [x] equivalence_11  — Local-to-local array EQUIVALENCE with offset: fix pointer offset and group span for offset-based equivalence groups
 [x] equivalence_12  — Scalar-array EQUIVALENCE starting at index 1: existing C++ reference alias logic handles 1-based array-scalar equivalence correctly
 [x] equivalence_13  — Cray POINTER with EQUIVALENCE: use base var type for EQUIVALENCE alias refs, add alias to _emitted_vars to prevent conflicting declarations, init pointees via _equiv_cray_ptr_reverse after base var assignment; ifort PASS
+[x] equivalence_14  — Cray POINTER with EQUIVALENCE: POINTER variables aliased via EQUIVALENCE with 2-element INTEGER*8 array, existing C++ reference alias handles EQUIVALENCE+POINTER correctly via loc/f2c::loc intrinsics; ifort PASS
 [x] equivalence_data  — DATA init for EQUIVALENCE aliases of COMMON variables: emit DATA through alias pointer after EQUIVALENCE refs, with file-scope one-time guard
 [x] equivalence_with_common  — EQUIVALENCE with COMMON block: merge multi-mapping alias to minimum COMMON offset; fix f2c_logical size for ifort -i8
 [x] exp

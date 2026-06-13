@@ -10942,6 +10942,12 @@ class CppGenerator:
                 # to enable "abc" + "def" which is invalid in plain C++
                 l_wrapped = f"std::string({left})" if left.startswith('"') else left
                 r_wrapped = f"std::string({right})" if right.startswith('"') else right
+                # Single-char Fortran literals ('x') become C++ char via _expr_str.
+                # Wrapping them avoids char+char → int for "//" concatenation.
+                if left.startswith("'") and left.endswith("'"):
+                    l_wrapped = f"std::string(1, {left})"
+                if right.startswith("'") and right.endswith("'"):
+                    r_wrapped = f"std::string(1, {right})"
                 return f"({l_wrapped} + {r_wrapped})"
             # Relational/logical operators produce LOGICAL in Fortran.
             # Check if either operand is a Fortran array — if so, wrap in arr1d view

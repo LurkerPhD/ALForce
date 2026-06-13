@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 16 |
+| ⚠ 输出不一致 (DIFF) | 15 |
 | ⊘ 黑名单 (blacklist) | 61 |
-| ✅ 已完成 (PASS) | 599 |
+| ✅ 已完成 (PASS) | 600 |
 | **总计** | **676** |
 
 ### ❌ C++编译失败
@@ -92,7 +92,6 @@
 [x] read_rec_iostat  — READ IOSTAT/ERR/END on unopened units: fixed read_builder to treat unopened units as error conditions (ERR) not EOF (END), with ifort-compatible iostat values (29/37)
 [x] read_test_3  — Internal-file CHARACTER READ with A-format and END= specifier combined: already supported by existing pipeline (read_iostat_from_string + read_end fixes)
 [x] slice1
-[ ] string_concat
 [ ] structure_record
 [ ] sub_fun_1
 [ ] sub_fun_3
@@ -658,6 +657,7 @@
 [x] string_assign_to_slice
 [x] string_common_dims
 [x] string_compare
+[x] string_concat  — Fixed CHARACTER literal concatenation: single-char Fortran literals ('x') were converted to C++ char, causing char+char→int; now wrapped via std::string(1, ...) in the // operator handler
 [x] string_spanning_continuation_lines
 [x] sub_nums_size_capacity
 [x] sub_star

@@ -2691,7 +2691,14 @@ class CppGenerator:
             lit_type = expr.get("lit_type", "")
             if lit_type in ("COMPLEX", "CHARACTER", "STRING"):
                 return 0  # Non-integer values not used for dimension calculations
-            return int(expr.get("value", 0))
+            val = expr.get("value", 0)
+            try:
+                return int(val)
+            except (ValueError, TypeError):
+                try:
+                    return int(float(val))
+                except (ValueError, TypeError):
+                    return 0
         if expr.get("__type__") == "Identifier":
             nm = expr.get("name", "").lower()
             if nm in pmap:

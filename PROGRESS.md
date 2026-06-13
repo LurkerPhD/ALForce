@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 33 |
+| ❌ convert失败 | 32 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 421 |
+| ✅ 已完成 (PASS) | 422 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -34,7 +34,6 @@
 
 > Pipeline 转换（Fortran → C++）失败
 
-[ ] const_expressions_2
 [ ] cray_pointer_basic
 [ ] cray_pointer_common
 [ ] data_25
@@ -376,6 +375,7 @@
 [x] confusing_var_names
 [x] const_analysis_1
 [x] const_analysis_2
+[x] const_expressions_2
 [x] contains_conflict_name
 [x] contains_func_in_if
 [x] contains_func_in_sub

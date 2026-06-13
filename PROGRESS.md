@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 79 |
+| ⚠ 输出不一致 (DIFF) | 78 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 519 |
+| ✅ 已完成 (PASS) | 520 |
 | **总计** | **650** |
 
 ### ❌ C++编译失败
@@ -65,7 +65,7 @@
 [x] equivalence_11  — Local-to-local array EQUIVALENCE with offset: fix pointer offset and group span for offset-based equivalence groups
 [x] equivalence_with_common  — EQUIVALENCE with COMMON block: merge multi-mapping alias to minimum COMMON offset; fix f2c_logical size for ifort -i8
 [x] f90_array
-[ ] f90_assign_array_at_decl
+[x] f90_assign_array_at_decl  — F90 variable declaration with array and scalar initialization at declaration: no code changes needed
 [ ] f90_character_dim_and_size
 [ ] f90_line_breaker_and_comment
 [ ] f90_pointer_allocate
@@ -450,6 +450,7 @@
 [x] f90_array
 [x] f90_assign_at_declare
 [x] f90_assign_char_at_decl
+[x] f90_assign_array_at_decl  — F90 variable declaration with array and scalar initialization at declaration: no code changes needed
 [x] f90_assign_character_array_at_decl
 [x] f90_initialized_data_objects
 [x] f90_func_contains_func

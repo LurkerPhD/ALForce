@@ -1012,6 +1012,7 @@ class CppGenerator:
                         sname = sub.get("name", "")
                         if sname:
                             self._known_subroutines.add(sname.upper())
+                            file_local_subs.add(sname.upper())
                             if sub.get("__type__") == "Function":
                                 rt = sub.get("return_type", "")
                                 if not rt:

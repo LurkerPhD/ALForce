@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 17 |
+| ❌ convert失败 | 16 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 439 |
+| ✅ 已完成 (PASS) | 440 |
 | **总计** | **648** |
 
 ### ❌ C++编译失败
@@ -32,7 +32,6 @@
 
 > Pipeline 转换（Fortran → C++）失败
 
-[ ] interface_block
 [ ] loc
 [ ] logical_star_4
 [ ] openFile
@@ -528,6 +527,7 @@
 [x] integer_star_2_array
 [x] intent_attribute
 [x] interface
+[x] interface_block
 [x] internal_procedure
 [x] intrinsic_with_data_type
 [x] intrinsics_anint

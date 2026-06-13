@@ -11,8 +11,8 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 41 |
-| ⊘ 黑名单 (blacklist) | 52 |
+| ⚠ 输出不一致 (DIFF) | 40 |
+| ⊘ 黑名单 (blacklist) | 53 |
 | ✅ 已完成 (PASS) | 557 |
 | **总计** | **650** |
 
@@ -83,7 +83,6 @@
 [x] open_recl_direct  — Direct access RECL: fix formatted direct access seek once per WRITE/READ in write_builder
 [x] open_status  — OPEN STATUS specifiers: fix close(unit, status='delete') case-sensitive comparison; fix IOSTAT for STATUS='NEW' to match ifort (10)
 [x] ops  — already supported by existing pipeline (logical ops, string concat, arithmetic, relational ops)
-[ ] random_number
 [ ] read_end
 [ ] read_end_empty
 [ ] read_end_err
@@ -165,6 +164,7 @@
 [ ] pause_demo
 [ ] point_chage
 [ ] pointer_with_double_precision
+[x] random_number  — Non-deterministic output: random_number intrinsic produces unpredictable values
 [ ] read_fmt_double
 [ ] read_unformatted_str_arr
 [ ] real_hollerith

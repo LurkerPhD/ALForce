@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 119 |
+| ⚠ 输出不一致 (DIFF) | 118 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 477 |
+| ✅ 已完成 (PASS) | 478 |
 | **总计** | **648** |
 
 ### ❌ C++编译失败
@@ -48,7 +48,6 @@
 [x] call_matmul_para  — Fixed list-directed double field width from 22 to 24 to match ifort -r8
 [x] common_equivalence_5
 [x] common_equivalence_simple_3  — COMMON block EQUIVALENCE with non-1 lower bounds (0:1, -1:2) already handled
-[ ] common_name_clash_3
 [ ] compexOP
 [ ] const_char2char
 [ ] const_expressions
@@ -327,6 +326,7 @@
 [x] common_multifile_layouts
 [x] common_name_clash
 [x] common_name_clash_2
+[x] common_name_clash_3  — Same variable name in different COMMON blocks; already handled by existing code
 [x] common_save_members
 [x] common_symbol_names
 [x] common_variants

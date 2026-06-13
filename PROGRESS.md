@@ -13,8 +13,8 @@
 | ❌ convert失败 | 0 |
 | ⚠ 输出不一致 (DIFF) | 10 |
 | ⊘ 黑名单 (blacklist) | 61 |
-| ✅ 已完成 (PASS) | 605 |
-| **总计** | **676** |
+| ✅ 已完成 (PASS) | 606 |
+| **总计** | **677** |
 
 ### ❌ C++编译失败
 
@@ -93,7 +93,7 @@
 [x] read_test_3  — Internal-file CHARACTER READ with A-format and END= specifier combined: already supported by existing pipeline (read_iostat_from_string + read_end fixes)
 [x] slice1
 [x] sub_fun_3  — External function passed as argument: already supported by existing pipeline via reinterpret_cast<void*> at call site and cast back to function pointer in subroutine
-[ ] transfer_with_literal
+[x] transfer_with_literal — already supported by existing pipeline: f2c::transfer template in common.h handles array-to-character transfer with literal mold
 [ ] unformatted_experiments
 [ ] vector_difference
 [ ] write

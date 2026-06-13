@@ -10697,6 +10697,12 @@ class CppGenerator:
                             if dim_idx < len(shape_params):
                                 return shape_params[dim_idx]
                 return f"{c_func}({', '.join(arg_strs)})"
+            # DEC-style comma substring: CHARACTER_VAR(start, end) → CHARACTER_VAR.substr(start, end)
+            # Fortran extension: chrx(2,4) is equivalent to chrx(2:4) for CHARACTER variables
+            if (name in getattr(self, "_char_vars", set())
+                    and not self._get_var_dim(name)
+                    and len(args) == 2):
+                return f"{name}.substr({arg_strs[0]}, {arg_strs[1]})"
             # If not a known intrinsic or user function, treat as array reference
             known_func = name.upper() in getattr(self, '_known_subroutines', set())
             if not known_func:

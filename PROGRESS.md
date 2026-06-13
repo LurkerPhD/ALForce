@@ -105,7 +105,7 @@
 [x] addIntSize  — Fortran 源码语法错误（未声明变量 nvertex，数组切片与标量运算 rank 不匹配），gfortran/ifort 均无法编译
 [x] arg_mismatch_external — 底层ABI类型双关(INTEGER↔REAL位重新解释)无法在C++中复现，属于不可解决的ABI差异
 [ ] arg_mismatch_kind
-[ ] char2function
+[x] char2function  — 使用非标准 DEC 逗号子串语法 chrx(2,4)，gfortran/ifort 均无法编译；代码生成器已支持将 CHARACTER 标量变量的 FunctionCall 转译为子串访问
 [ ] character_assign_star1
 [ ] character_assign_star1_f90
 [ ] character_func

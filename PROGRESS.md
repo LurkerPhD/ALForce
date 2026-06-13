@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 8 |
+| ⚠ 输出不一致 (DIFF) | 7 |
 | ⊘ 黑名单 (blacklist) | 61 |
-| ✅ 已完成 (PASS) | 608 |
+| ✅ 已完成 (PASS) | 609 |
 | **总计** | **677** |
 
 ### ❌ C++编译失败
@@ -94,7 +94,7 @@
 [x] slice1
 [x] sub_fun_3  — External function passed as argument: already supported by existing pipeline via reinterpret_cast<void*> at call site and cast back to function pointer in subroutine
 [x] transfer_with_literal — already supported by existing pipeline: f2c::transfer template in common.h handles array-to-character transfer with literal mold
-[ ] write
+[x] write  — Hollerith constant 4H(a ) in WRITE(NOUT, OPT) assigned-format: already supported by existing pipeline (Hollerith stored in integer array, printed as integer via list-directed format)
 [ ] write_double
 [ ] write_format
 [ ] write_name

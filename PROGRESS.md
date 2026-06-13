@@ -11,8 +11,8 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 13 |
-| ⊘ 黑名单 (blacklist) | 4 |
+| ⚠ 输出不一致 (DIFF) | 12 |
+| ⊘ 黑名单 (blacklist) | 5 |
 | ✅ 已完成 (PASS) | 579 |
 | **总计** | **596** |
 
@@ -29,7 +29,6 @@
 
 > C++ 输出与 Fortran 基准对比不一致
 
-[ ] read_fmt_slash
 [ ] read_fmt_string
 [ ] read_fmt_x
 [ ] read_format
@@ -51,6 +50,7 @@
 [ ] ⊘ arg_mismatch_fewer — ifort程序在sub_expects_4中SIGSEGV崩溃；缺少参数的行为是UB，无法在C++侧复现
 [ ] ⊘ read_fmt_real — `read(5, '(f5.0,f3.2)')` 从 stdin 读取；属于交互式 I/O，根据 SKIP 标准跳过
 [ ] ⊘ arg_mismatch_kind — 传递不同类型参数时，被调函数读取相邻内存的垃圾值，取决于编译器栈布局；ifort与g++值不一致，属于底层ABI差异，无法解决
+[ ] ⊘ read_fmt_slash — `read(5, '(i2,i3/i4,i5)')` 从 stdin 读取；属于交互式 I/O，根据 SKIP 标准跳过
 
 ### ✅ 已完成
 

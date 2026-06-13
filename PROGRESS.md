@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 4 |
+| ⚠ 输出不一致 (DIFF) | 3 |
 | ⊘ 黑名单 (blacklist) | 15 |
-| ✅ 已完成 (PASS) | 620 |
+| ✅ 已完成 (PASS) | 621 |
 | **总计** | **640** |
 
 ### ❌ C++编译失败
@@ -31,7 +31,6 @@
 > C++ 输出与 Fortran 基准对比不一致
 
 [ ] equivalence_with_common
-[ ] strings_size_dim_data
 [ ] vector_difference
 [ ] write_stmt_1
 
@@ -613,6 +612,7 @@
 [x] string_concat
 [x] string_spanning_continuation_lines
 [x] strings_size_dim
+[x] strings_size_dim_data
 [x] string_sub_array_passing
 [x] structure_record
 [x] sub_fun_1

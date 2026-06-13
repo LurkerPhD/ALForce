@@ -40,6 +40,38 @@ class FortranParser:
         # Accumulated NAMELIST group names: group_name.lower() -> bool
         self._namelist_groups: set = set()
 
+    def _eval_param_expr(self, expr) -> Optional[int]:
+        """Recursively evaluate a PARAMETER value expression to an integer.
+
+        Handles Literal, Identifier (looked up in _param_values), BinaryOp (+, -, *, /),
+        and UnaryOp (-). Returns None if the expression cannot be resolved.
+        """
+        if isinstance(expr, Literal) and expr.lit_type == "INTEGER":
+            try:
+                return int(expr.value)
+            except (ValueError, TypeError):
+                return None
+        if isinstance(expr, Identifier):
+            return self._param_values.get(expr.name.lower())
+        if isinstance(expr, UnaryOp):
+            operand = self._eval_param_expr(expr.operand)
+            if operand is not None and expr.op == "-":
+                return -operand
+            return None
+        if isinstance(expr, BinaryOp):
+            left = self._eval_param_expr(expr.left)
+            right = self._eval_param_expr(expr.right)
+            if left is not None and right is not None:
+                if expr.op == "+": return left + right
+                if expr.op == "-": return left - right
+                if expr.op == "*": return left * right
+                if expr.op == "/":
+                    # Fortran integer division truncates toward zero, same as Python //
+                    if right != 0:
+                        return left // right
+            return None
+        return None
+
     def peek(self) -> Token:
         if self.pos < len(self.tokens):
             return self.tokens[self.pos]
@@ -1905,6 +1937,11 @@ class FortranParser:
                     self._param_values[name.lower()] = int(value.value)
                 except (ValueError, TypeError):
                     pass
+            else:
+                # Try to recursively resolve compound expressions (e.g., size=base-1)
+                resolved = self._eval_param_expr(value)
+                if resolved is not None:
+                    self._param_values[name.lower()] = resolved
             decl.variables.append(VariableInfo(name=name, initial_value=value))
         return decl
 

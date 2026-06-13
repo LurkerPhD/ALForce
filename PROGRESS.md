@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 107 |
+| ⚠ 输出不一致 (DIFF) | 106 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 490 |
+| ✅ 已完成 (PASS) | 491 |
 | **总计** | **649** |
 
 ### ❌ C++编译失败
@@ -53,7 +53,7 @@
 [x] cray_pointer6  — Cray pointer pointee initialization from COMMON reference: read raw COMMON bits as integer address
 [x] data_03  — COMMON DATA one-time init guard in subprograms: wrap subroutine/function COMMON DATA in static bool guard
 [x] data_06  — COMMON DATA init uses file_data_map for correct program-over-subroutine priority
-[ ] data_07
+[x] data_07  — COMMON DATA one-time init: use file-scope static flag instead of per-function static flag to prevent re-initialization when multiple subroutines DATA-initialize the same COMMON variable
 [ ] data_26
 [ ] data_28
 [ ] data_29

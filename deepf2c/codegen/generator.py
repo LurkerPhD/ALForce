@@ -1040,6 +1040,31 @@ class CppGenerator:
             # in this translation unit share the same instance.
             self._emit_common_scope_vars(units, data_map=file_data_map)
 
+            # Emit file-scope static flag for COMMON block DATA initialization.
+            # Use a single shared flag instead of per-function flags so that
+            # COMMON block data is initialized exactly once, matching Fortran's
+            # program-wide DATA initialization semantics.
+            _has_common_data = False
+            if getattr(self, '_common_block_info', None) and file_data_map:
+                # Collect all COMMON variable names from all units
+                _common_vars = set()
+                for _unit in units:
+                    for _stmt in _unit.get("body", []):
+                        if isinstance(_stmt, dict) and _stmt.get("var_type") == "COMMON":
+                            for _vi in _stmt.get("variables", []):
+                                if isinstance(_vi, dict):
+                                    _vn = _vi.get("name", "").lower()
+                                    if _vn:
+                                        _common_vars.add(_vn)
+                # Check if any COMMON variable has DATA
+                for _vn in _common_vars:
+                    if _vn in file_data_map:
+                        _has_common_data = True
+                        break
+            if _has_common_data:
+                self._emit("static bool _f2c_comdata_init = false;")
+                self._emit()
+
             # Emit forward declarations for all subroutines/functions
             # so they can be called before their definitions.
             # First, collect all call sites to determine actual param counts
@@ -4100,8 +4125,7 @@ class CppGenerator:
             for _varname, _vals in _file_data_map.items():
                 if _varname in common_names and _vals:
                     if not _common_data_emitted:
-                        self._emit(f"static bool _f2c_comdata_init_{self.current_function} = false;")
-                        self._emit(f"if (!_f2c_comdata_init_{self.current_function}) {{")
+                        self._emit(f"if (!_f2c_comdata_init) {{")
                         self.indent_level += 1
                         self._emit("// DATA initialization for COMMON variables")
                         _common_data_emitted = True
@@ -4113,7 +4137,7 @@ class CppGenerator:
                         for _j, _val in enumerate(_vals):
                             self._emit(f"{_safe_name}[{_j}] = {self._hollerith_or_char_str(_val, _is_char)};")
             if _common_data_emitted:
-                self._emit(f"_f2c_comdata_init_{self.current_function} = true;")
+                self._emit(f"_f2c_comdata_init = true;")
                 self.indent_level -= 1
                 self._emit("}")
                 self._emit()
@@ -4687,8 +4711,7 @@ class CppGenerator:
             for _varname, _vals in _file_data_map.items():
                 if _varname in common_names and _vals:
                     if not _common_data_emitted:
-                        self._emit(f"static bool _f2c_comdata_init_{self.current_function} = false;")
-                        self._emit(f"if (!_f2c_comdata_init_{self.current_function}) {{")
+                        self._emit(f"if (!_f2c_comdata_init) {{")
                         self.indent_level += 1
                         self._emit("// DATA initialization for COMMON variables")
                         _common_data_emitted = True
@@ -4700,7 +4723,7 @@ class CppGenerator:
                         for _j, _val in enumerate(_vals):
                             self._emit(f"{_safe_name}[{_j}] = {self._hollerith_or_char_str(_val, _is_char)};")
             if _common_data_emitted:
-                self._emit(f"_f2c_comdata_init_{self.current_function} = true;")
+                self._emit(f"_f2c_comdata_init = true;")
                 self.indent_level -= 1
                 self._emit("}")
                 self._emit()
@@ -5355,8 +5378,7 @@ class CppGenerator:
             for _varname, _vals in _file_data_map.items():
                 if _varname in common_names and _vals:
                     if not _common_data_emitted:
-                        self._emit(f"static bool _f2c_comdata_init_{self.current_function} = false;")
-                        self._emit(f"if (!_f2c_comdata_init_{self.current_function}) {{")
+                        self._emit(f"if (!_f2c_comdata_init) {{")
                         self.indent_level += 1
                         self._emit("// DATA initialization for COMMON variables")
                         _common_data_emitted = True
@@ -5368,7 +5390,7 @@ class CppGenerator:
                         for _j, _val in enumerate(_vals):
                             self._emit(f"{_safe_name}[{_j}] = {self._hollerith_or_char_str(_val, _is_char)};")
             if _common_data_emitted:
-                self._emit(f"_f2c_comdata_init_{self.current_function} = true;")
+                self._emit(f"_f2c_comdata_init = true;")
                 self.indent_level -= 1
                 self._emit("}")
                 self._emit()

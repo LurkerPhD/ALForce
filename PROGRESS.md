@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 130 |
+| ⚠ 输出不一致 (DIFF) | 129 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 466 |
+| ✅ 已完成 (PASS) | 467 |
 | **总计** | **648** |
 
 ### ❌ C++编译失败
@@ -44,7 +44,7 @@
 [ ] arg_mismatch_fewer
 [x] arg_mismatch_string  — CHARACTER*N length mismatch: pad shorter args at call site; fix fmt wrap-around
 [x] array_in_common_startwith_0
-[ ] call_func_var_pointer
+[x] call_func_var_pointer  — Cray pointer parameter passing: initialize pointee from already-defined pointer in _emit_pointer_stmt
 [ ] call_matmul_para
 [ ] call_subroutine_stmt_2
 [ ] case_as_var
@@ -280,6 +280,7 @@
 [x] call_amin1_para
 [x] call_fortran_or_para
 [x] call_no_var_func
+[x] call_func_var_pointer  — Cray pointer parameter passing: initialize pointee from already-defined pointer in _emit_pointer_stmt
 [x] call_grids3_para
 [x] call_mod
 [x] call_subroutine_stmt_3

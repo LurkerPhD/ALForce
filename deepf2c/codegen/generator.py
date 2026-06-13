@@ -9255,6 +9255,10 @@ class CppGenerator:
             #  statement exists to trigger the pointee auto-update in _emit_assignment)
             if ptr_name in self._common_var_names:
                 self._emit(f"{_safe_ident(pointee_name)} = reinterpret_cast<{pointee_type}*>(*reinterpret_cast<f2c_ptr_int*>(&{_safe_ident(ptr_name)}));")
+            # If the pointer is already defined (e.g. subroutine parameter), initialize
+            # pointee from the pointer's current value immediately.
+            elif ptr_name in self._local_var_types and ptr_name not in self._emitted_vars:
+                self._emit(f"{_safe_ident(pointee_name)} = reinterpret_cast<{pointee_type}*>({_safe_ident(ptr_name)});")
 
             # Record pointee dimensions for expression flattening
             if dims:

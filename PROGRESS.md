@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 83 |
+| ⚠ 输出不一致 (DIFF) | 82 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 515 |
+| ✅ 已完成 (PASS) | 516 |
 | **总计** | **650** |
 
 ### ❌ C++编译失败
@@ -63,7 +63,6 @@
 [x] equivalence_08  — Scalar-array EQUIVALENCE alias index: fix local-to-local alias mapping to use base variable's Fortran indices
 [x] equivalence_10  — Simple EQUIVALENCE (X, Y) without offsets already handled by previous equivalence fixes
 [x] equivalence_11  — Local-to-local array EQUIVALENCE with offset: fix pointer offset and group span for offset-based equivalence groups
-[ ] equivalence_12
 [ ] equivalence_data
 [ ] equivalence_with_common
 [ ] f90_array
@@ -433,6 +432,7 @@
 [x] equivalence_05
 [x] equivalence_07
 [x] equivalence_11  — Local-to-local array EQUIVALENCE with offset: fix pointer offset and group span for offset-based equivalence groups
+[x] equivalence_12  — Scalar-array EQUIVALENCE starting at index 1: existing C++ reference alias logic handles 1-based array-scalar equivalence correctly
 [x] exp
 [x] equivalence_mixed
 [x] equivalence_09

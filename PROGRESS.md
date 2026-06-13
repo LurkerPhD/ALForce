@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 56 |
+| ⚠ 输出不一致 (DIFF) | 55 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 542 |
+| ✅ 已完成 (PASS) | 543 |
 | **总计** | **650** |
 
 ### ❌ C++编译失败
@@ -74,7 +74,7 @@
 [x] if_spaghetti  — Arithmetic IF with label spaghetti (goto chains, forward references) already handled by existing arithmetic-if codegen (spec 322)
 [x] include  — INCLUDE directive resolution in preprocessor step
 [x] include_test  — INCLUDE directive resolution in preprocessor step (same fix)
-[ ] inquire_opened
+[x] inquire_opened  — INQUIRE(FILE=..., OPENED=) with path variants: already supported by existing runtime inquire_file_builder path normalization (realpath)
 [ ] integer_eq_character
 [ ] integer_str
 [ ] intrinsic_func_iand

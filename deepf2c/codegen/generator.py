@@ -2357,8 +2357,7 @@ class CppGenerator:
                             vals = []
                             for v in values:
                                 if isinstance(v, dict):
-                                    raw = v.get("value", 0)
-                                    lit_type = v.get("lit_type", "")
+                                    raw, lit_type = self._resolve_data_node(v)
                                     if lit_type == "HOLLERITH":
                                         vals.append(("HOLLERITH", raw))
                                     elif isinstance(raw, str) and raw.startswith("'"):
@@ -2391,8 +2390,7 @@ class CppGenerator:
                                 v = values[val_idx]
                                 val_idx += 1
                                 if isinstance(v, dict):
-                                    raw = v.get("value", 0)
-                                    lit_type = v.get("lit_type", "")
+                                    raw, lit_type = self._resolve_data_node(v)
                                     if lit_type == "HOLLERITH":
                                         vals.append(("HOLLERITH", raw))
                                     elif isinstance(raw, str) and raw.startswith("'"):
@@ -3558,8 +3556,7 @@ class CppGenerator:
                             vals = []
                             for v in values:
                                 if isinstance(v, dict):
-                                    raw = v.get("value", 0)
-                                    lit_type = v.get("lit_type", "")
+                                    raw, lit_type = self._resolve_data_node(v)
                                     if lit_type == "HOLLERITH":
                                         vals.append(("HOLLERITH", raw))
                                     elif isinstance(raw, str) and raw.startswith("'"):
@@ -3589,8 +3586,7 @@ class CppGenerator:
                                 v = values[val_idx]
                                 val_idx += 1
                                 if isinstance(v, dict):
-                                    raw = v.get("value", 0)
-                                    lit_type = v.get("lit_type", "")
+                                    raw, lit_type = self._resolve_data_node(v)
                                     if lit_type == "HOLLERITH":
                                         vals.append(("HOLLERITH", raw))
                                     elif isinstance(raw, str) and raw.startswith("'"):
@@ -4238,8 +4234,7 @@ class CppGenerator:
                             vals = []
                             for v in values:
                                 if isinstance(v, dict):
-                                    raw = v.get("value", 0)
-                                    lit_type = v.get("lit_type", "")
+                                    raw, lit_type = self._resolve_data_node(v)
                                     if lit_type == "HOLLERITH":
                                         vals.append(("HOLLERITH", raw))
                                     elif isinstance(raw, str) and raw.startswith("'"):
@@ -4269,8 +4264,7 @@ class CppGenerator:
                                 v = values[val_idx]
                                 val_idx += 1
                                 if isinstance(v, dict):
-                                    raw = v.get("value", 0)
-                                    lit_type = v.get("lit_type", "")
+                                    raw, lit_type = self._resolve_data_node(v)
                                     if lit_type == "HOLLERITH":
                                         vals.append(("HOLLERITH", raw))
                                     elif isinstance(raw, str) and raw.startswith("'"):
@@ -4831,8 +4825,7 @@ class CppGenerator:
                             vals = []
                             for v in values:
                                 if isinstance(v, dict):
-                                    raw = v.get("value", 0)
-                                    lit_type = v.get("lit_type", "")
+                                    raw, lit_type = self._resolve_data_node(v)
                                     if lit_type == "HOLLERITH":
                                         vals.append(("HOLLERITH", raw))
                                     elif isinstance(raw, str) and raw.startswith("'"):
@@ -4862,8 +4855,7 @@ class CppGenerator:
                                 v = values[val_idx]
                                 val_idx += 1
                                 if isinstance(v, dict):
-                                    raw = v.get("value", 0)
-                                    lit_type = v.get("lit_type", "")
+                                    raw, lit_type = self._resolve_data_node(v)
                                     if lit_type == "HOLLERITH":
                                         vals.append(("HOLLERITH", raw))
                                     elif isinstance(raw, str) and raw.startswith("'"):
@@ -10950,6 +10942,19 @@ class CppGenerator:
             chars = CppGenerator._hollerith_to_chars(h_str)
             return '"' + chars + '"'
         return self._expr_str(val_node)
+
+    def _resolve_data_node(self, node: dict):
+        """Extract (raw, lit_type) from a DATA value dict node.
+        If node is an Identifier referring to a PARAMETER, resolves to its integer value."""
+        if node.get("__type__") == "Identifier":
+            name_low = node.get("name", "").lower()
+            pv = getattr(self, '_param_values', {})
+            if name_low in pv:
+                return (pv[name_low], "INTEGER")
+            return (0, "")
+        raw = node.get("value", 0)
+        lit_type = node.get("lit_type", "")
+        return (raw, lit_type)
 
     @staticmethod
     def _data_value_to_cpp(raw, ctype: str) -> str:

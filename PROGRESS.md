@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 77 |
+| ⚠ 输出不一致 (DIFF) | 76 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 521 |
+| ✅ 已完成 (PASS) | 522 |
 | **总计** | **650** |
 
 ### ❌ C++编译失败
@@ -66,7 +66,7 @@
 [x] equivalence_with_common  — EQUIVALENCE with COMMON block: merge multi-mapping alias to minimum COMMON offset; fix f2c_logical size for ifort -i8
 [x] f90_array
 [x] f90_assign_array_at_decl  — F90 variable declaration with array and scalar initialization at declaration: no code changes needed
-[ ] f90_line_breaker_and_comment
+[x] f90_line_breaker_and_comment  — DATA statement with PARAMETER references: resolve Identifier nodes via _param_values
 [ ] f90_pointer_allocate
 [ ] f90_pointer_associate
 [ ] f90_pointer_deallocate
@@ -453,6 +453,7 @@
 [x] f90_assign_array_at_decl  — F90 variable declaration with array and scalar initialization at declaration: no code changes needed
 [x] f90_assign_character_array_at_decl
 [x] f90_initialized_data_objects
+[x] f90_line_breaker_and_comment  — DATA statement with PARAMETER references: resolve Identifier nodes via _param_values
 [x] f90_func_contains_func
 [x] f90_module1
 [x] f90_module2

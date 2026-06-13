@@ -2067,9 +2067,37 @@ class FortranParser:
                             if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
                                                      TokenKind.DOUBLE_LIT):
                                 val = self.parse_literal()
-                                indices.append(val)
+                                # Check for colon range: lo:hi
+                                if self.match(TokenKind.DELIMITER, ":"):
+                                    self.advance()  # consume :
+                                    if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
+                                                             TokenKind.DOUBLE_LIT):
+                                        end_val = self.parse_literal()
+                                        indices.append([val, end_val])
+                                    elif self.peek().kind == TokenKind.IDENTIFIER:
+                                        end_val = {"__type__": "Identifier", "name": self.advance().value}
+                                        indices.append([val, end_val])
+                                    else:
+                                        indices.append([val, None])
+                                else:
+                                    indices.append(val)
                             elif self.peek().kind == TokenKind.IDENTIFIER:
-                                indices.append({"__type__": "Identifier", "name": self.advance().value})
+                                id_name = self.advance().value
+                                # Check for colon range: id_lo:id_hi
+                                if self.match(TokenKind.DELIMITER, ":"):
+                                    self.advance()  # consume :
+                                    id_node = {"__type__": "Identifier", "name": id_name}
+                                    if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
+                                                             TokenKind.DOUBLE_LIT):
+                                        end_val = self.parse_literal()
+                                        indices.append([id_node, end_val])
+                                    elif self.peek().kind == TokenKind.IDENTIFIER:
+                                        id_end = self.advance().value
+                                        indices.append([id_node, {"__type__": "Identifier", "name": id_end}])
+                                    else:
+                                        indices.append([id_node, None])
+                                else:
+                                    indices.append({"__type__": "Identifier", "name": id_name})
                             elif self.match(TokenKind.DELIMITER, ","):
                                 self.advance()
                                 continue
@@ -2177,6 +2205,11 @@ class FortranParser:
                                 continue
                         # If we get here it wasn't a complex literal — skip rest of (..)
                         self._skip_paren_block()
+                    elif self.peek().kind == TokenKind.IDENTIFIER:
+                        # PARAMETER name as value: data x /param_name/
+                        id_val = self.advance().value
+                        for _ in range(repeat_count):
+                            ds.values.append({"__type__": "Identifier", "name": id_val})
                     else:
                         self.advance()  # skip unrecognized
                 continue

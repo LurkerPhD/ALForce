@@ -5961,7 +5961,19 @@ class CppGenerator:
         if has_arrayref:
             for i, tgt in enumerate(targets):
                 if i < len(values):
-                    self._emit(f"{self._expr_str(tgt)} = {self._expr_str(values[i])};")
+                    # Check for character substring range: use write_substr instead of =
+                    tgt_name = tgt.get("name", "").lower() if isinstance(tgt, dict) else ""
+                    tgt_indices = tgt.get("indices", []) if isinstance(tgt, dict) else []
+                    if (tgt_name
+                            and tgt_indices
+                            and isinstance(tgt_indices[0], list)
+                            and len(tgt_indices[0]) >= 2
+                            and tgt_name in getattr(self, "_char_vars", set())):
+                        lo = self._expr_str(tgt_indices[0][0])
+                        hi = self._expr_str(tgt_indices[0][1])
+                        self._emit(f"{_safe_ident(tgt_name)}.write_substr({lo}, {hi}, {self._expr_str(values[i])});")
+                    else:
+                        self._emit(f"{self._expr_str(tgt)} = {self._expr_str(values[i])};")
             return
         # Simple Identifier targets
         if len(targets) == 1 and len(values) > 1:

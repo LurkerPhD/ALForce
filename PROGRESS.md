@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 30 |
+| ❌ convert失败 | 29 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 424 |
+| ✅ 已完成 (PASS) | 425 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -34,7 +34,6 @@
 
 > Pipeline 转换（Fortran → C++）失败
 
-[ ] data_25
 [ ] derived_type
 [ ] derived_type_nested
 [ ] dmaxANDdmint
@@ -406,6 +405,7 @@
 [x] data_22
 [x] data_23
 [x] data_24
+[x] data_25
 [x] data_30
 [x] data_31
 [x] data_32

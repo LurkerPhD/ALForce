@@ -150,8 +150,10 @@ class CppGenerator:
                         names.update(self._collect_func_call_names([val]))
         return names
 
-    def _is_stmt_func_def(self, stmt: dict) -> bool:
-        """Check if an assignment statement is a Fortran statement function definition."""
+    def _is_stmt_func_def(self, stmt: dict, declared_vars: set = None) -> bool:
+        """Check if an assignment statement is a Fortran statement function definition.
+        declared_vars: set of explicitly declared variable names (lowered).
+        """
         if not isinstance(stmt, dict) or stmt.get("__type__") != "Assignment":
             return False
         if stmt.get("is_assign_stmt"):
@@ -162,19 +164,25 @@ class CppGenerator:
         tgt_name = target.get("name", "").lower()
         if not tgt_name or self._get_var_dim(tgt_name):
             return False
+        # Reject if the name is explicitly declared in the body.
+        # _get_var_dim checks _declared_dims which may not be populated yet
+        # when this method is called early in _emit_program.
+        if declared_vars and tgt_name in declared_vars:
+            return False
         indices = target.get("indices", [])
         if not indices:
             return False
         return all(isinstance(i, dict) and i.get("__type__") == "Identifier" for i in indices)
 
-    def _collect_stmt_func_info(self, body: list) -> tuple[set, set]:
+    def _collect_stmt_func_info(self, body: list, declared: set = None) -> tuple[set, set]:
         """Scan body for statement function definitions.
+        declared: set of explicitly declared variable names (lowered) to exclude.
         Returns: (func_names, param_names) as sets of lowercased names.
         """
         func_names = set()
         param_names = set()
         for stmt in body:
-            if self._is_stmt_func_def(stmt):
+            if self._is_stmt_func_def(stmt, declared):
                 target = stmt.get("target", {})
                 tgt_name = target.get("name", "").lower()
                 func_names.add(tgt_name)
@@ -3427,8 +3435,10 @@ class CppGenerator:
                                 break
 
         # Pre-scan for statement function definitions to exclude their names
-        # from implicit variable declaration
-        _sf_names, _sf_params = self._collect_stmt_func_info(body)
+        # from implicit variable declaration.
+        # Pass declared set to avoid misidentifying explicit ArrayRef (e.g. buf(i,j))
+        # as a statement function when _declared_dims is not yet populated.
+        _sf_names, _sf_params = self._collect_stmt_func_info(body, declared)
         _sf_all_names = _sf_names | _sf_params
 
         implicit = set()
@@ -7675,8 +7685,10 @@ class CppGenerator:
                     elif is_arrayslice:
                         name = internal.get("name", "").lower()
                         indices = internal.get("indices", [])
-                        start = self._expr_str(indices[0])
-                        end = self._expr_str(indices[-1])
+                        # indices[0] is [start, end] for a range like buf(2:4)
+                        sub = indices[0] if indices else [1, 1]
+                        start = self._expr_str(sub[0] if isinstance(sub, list) else sub)
+                        end = self._expr_str(sub[1] if isinstance(sub, list) else sub)
                         self._emit(f'f2c::sprintf_sub({name}, {start}, {end}, "{fmt_cpp}", {all_args});')
                     return
 

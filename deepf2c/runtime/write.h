@@ -203,39 +203,96 @@ inline std::string fortran_list_real_ld(long double val) {
 inline std::string fortran_e_format(double val, int width, int decimals, char exp_char, int scale_factor = 0) {
     char buf[64];
     double absv = std::fabs(val);
+
+    // Handle zero
     if (absv == 0.0) {
+        // Build "0.D+00" style with proper decimal count
         std::snprintf(buf, sizeof(buf), "0.%0*d%c+00", decimals, 0, exp_char);
         std::string s(buf);
+        if (static_cast<int>(s.size()) > width) {
+            return std::string(width, '*');
+        }
         int pad = width - static_cast<int>(s.size());
         if (pad > 0) s = std::string(pad, ' ') + s;
         return s;
     }
+
+    // Check for scale factor overflow: positive P >= d+2, negative |P| >= d+1
+    if (scale_factor >= decimals + 2) return std::string(width, '*');
+    if (scale_factor < 0 && (-scale_factor) >= decimals + 1) return std::string(width, '*');
+
     // Compute exponent for Fortran E format (mantissa in [0.1, 1.0))
     double dec_exp = std::floor(std::log10(absv));
     double mant = val / std::pow(10.0, dec_exp + 1.0);
     int e_val = static_cast<int>(dec_exp) + 1;
+
     // Apply P scale factor
     if (scale_factor != 0) {
         mant *= std::pow(10.0, scale_factor);
         e_val -= scale_factor;
-        // Do NOT re-normalize after P scaling
     } else {
         // No scale: ensure mantissa in [0.1, 1.0)
         if (std::fabs(mant) >= 1.0) { mant /= 10.0; e_val += 1; }
         if (std::fabs(mant) < 0.1 && std::fabs(mant) > 0) { mant *= 10.0; e_val -= 1; }
     }
+
     // Adjust decimals for positive scale (mantissa has more digits before decimal)
     int effective_decimals = decimals;
     if (scale_factor > 0) {
         effective_decimals = decimals - scale_factor + 1;
         if (effective_decimals < 0) effective_decimals = 0;
     }
+
     std::snprintf(buf, sizeof(buf), "%.*f", effective_decimals, mant);
     std::string mant_str(buf);
+
+    // Handle rounding overflow: if mantissa rounds up to a value that changes
+    // the displayed form, re-normalize.
+    // For scale_factor == 0, check if rounded mantissa >= 1.0 or < 0.1
+    if (scale_factor == 0) {
+        double rounded = std::fabs(std::round(mant * std::pow(10.0, effective_decimals)) / std::pow(10.0, effective_decimals));
+        if (rounded >= 1.0 && std::fabs(mant) < 1.0) {
+            // Rounded up to 1.0, need to re-normalize
+            mant /= 10.0;
+            e_val += 1;
+            std::snprintf(buf, sizeof(buf), "%.*f", effective_decimals, mant);
+            mant_str = buf;
+        } else if (rounded < 0.1 && rounded > 0) {
+            // Rounded down, unlikely but handle
+            mant *= 10.0;
+            e_val -= 1;
+            std::snprintf(buf, sizeof(buf), "%.*f", effective_decimals, mant);
+            mant_str = buf;
+        }
+    } else if (scale_factor > 0) {
+        // For positive scale, check if rounding changed the integer part length
+        double int_part;
+        std::modf(mant, &int_part);
+        int int_digits = (int_part == 0.0 && mant < 0) ? 1 : // sign only
+                         (static_cast<int>(std::fabs(int_part)) == 0) ? 0 :
+                         static_cast<int>(std::log10(std::fabs(int_part))) + 1;
+        if (int_digits > scale_factor) {
+            // mantissa gained extra integer digit from rounding, re-normalize
+            mant /= 10.0;
+            e_val += 1;
+            std::snprintf(buf, sizeof(buf), "%.*f", effective_decimals, mant);
+            mant_str = buf;
+        }
+    }
+
+    // If decimals == 0 and mantissa string has no decimal point, append one
+    if (effective_decimals == 0 && mant_str.find('.') == std::string::npos) {
+        mant_str += '.';
+    }
+
     char exp_buf[16];
     if (e_val < 0) std::snprintf(exp_buf, sizeof(exp_buf), "-%02d", -e_val);
     else std::snprintf(exp_buf, sizeof(exp_buf), "+%02d", e_val);
+
     std::string result = mant_str + exp_char + exp_buf;
+    if (static_cast<int>(result.size()) > width) {
+        return std::string(width, '*');
+    }
     if (static_cast<int>(result.size()) < width)
         result = std::string(width - result.size(), ' ') + result;
     return result;
@@ -333,10 +390,11 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                     repeat = repeat * 10 + (*p - '0');
                     p++;
                 }
-                if (repeat == 0) repeat = 1;
                 // Handle scale factor: nP, +nP, -nP (e.g. 1pe21.13, +2pe9.2)
+                // IMPORTANT: Check for P BEFORE defaulting repeat to 1,
+                // otherwise 0p would store scale=1 instead of scale=0.
                 if (*p && toupper((unsigned char)*p) == 'P') {
-                    current_scale = repeat; // store the scale factor
+                    current_scale = repeat; // store the scale factor (may be 0: 0p)
                     p++; // skip P
                     // Now re-parse the next specifier
                     num_start = p;
@@ -347,7 +405,9 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                     }
                     if (repeat == 0) repeat = 1;
                     continue; // re-start the while loop with the new position
-                } else if (*p == '+' || *p == '-') {
+                }
+                if (repeat == 0) repeat = 1;
+                if (*p == '+' || *p == '-') {
                     // Try to parse as signed P scale factor: +kP or -kP
                     const char* after = p + 1;
                     int sv = 0, sign = (*p == '-') ? -1 : 1;

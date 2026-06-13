@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 4 |
+| ❌ C++编译失败 (build) | 3 |
 | ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 412 |
+| ✅ 已完成 (PASS) | 413 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -29,7 +29,6 @@
 [x] subroutine_6
 [ ] write_1
 [ ] write_fmt_double
-[ ] write_internal_file_3
 [ ] write_star_real_star_4
 [ ] write_star_real_star_8
 
@@ -686,6 +685,7 @@
 [x] write_implied_do_5
 [x] write_internal_file
 [x] write_internal_file_2
+[x] write_internal_file_3
 [x] write_internal_file_4
 [x] write_pow
 [x] write_read_end_err_implied_do

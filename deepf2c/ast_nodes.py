@@ -700,6 +700,7 @@ FORTRAN_INTRINSIC_TO_C = {
     "SIZEOF": "sizeof",
     "HUGE":   "f2c::huge",
     "PRESENT": "present_",
+    "SYSTEM":  "f2c::fortran_system",
 }
 
 # ── Symbol Table ───────────────────────────────────────────────────

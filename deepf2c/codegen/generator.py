@@ -8142,6 +8142,11 @@ class CppGenerator:
             if args:
                 self._emit(f"f2c::fortran_free({self._expr_str(args[0])});")
             return
+        if name_upper == "GETENV" and name_upper not in self._known_subroutines:
+            args = stmt.get("args", [])
+            if len(args) >= 2:
+                self._emit(f"f2c::getenv({self._expr_str(args[0])}, {self._expr_str(args[1])});")
+            return
         # Check USE rename map for aliased subroutine calls
         use_call_map = getattr(self, '_use_call_rename_map', {})
         if (name_upper not in self._known_subroutines and name_lower not in self._known_subroutines

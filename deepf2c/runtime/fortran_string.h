@@ -855,6 +855,30 @@ inline fstring<N>& fstring<N>::operator=(const fstring_view& other) {
     return *this;
 }
 
+// ── GETENV — Fortran getenv intrinsic ────────────────────────────
+// Gets an environment variable value into a Fortran fstring.
+template<size_t N>
+inline void getenv(const char* name, f2c::fstring<N>& value) {
+    const char* env_val = std::getenv(name);
+    if (env_val) {
+        size_t len = std::strlen(env_val);
+        size_t copy = len < N ? len : N;
+        std::memset(value.data(), ' ', N);
+        std::memcpy(value.data(), env_val, copy);
+    } else {
+        std::memset(value.data(), ' ', N);
+    }
+}
+
+// ── SYSTEM — Fortran SYSTEM intrinsic ────────────────────────────
+// Executes a shell command and returns the exit status.
+// Converts the fstring command to a null-terminated C string for std::system().
+template<size_t N>
+inline f2c_integer fortran_system(f2c::fstring<N>& cmd) {
+    std::string cmd_str = cmd.to_string();
+    return static_cast<f2c_integer>(std::system(cmd_str.c_str()));
+}
+
 // ── Free comparison operators: const char* <cmp> fstring<N> ─────
 template<size_t N>
 inline bool operator==(const char* s, const fstring<N>& fs) { return fs == s; }

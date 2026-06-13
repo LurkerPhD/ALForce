@@ -1070,10 +1070,29 @@ struct write_builder {
 
     // ── Formatted constructor ──
     write_builder(FILE* f, const char* fm, int u = 0) : fp(f), fmt(fm), unit_num(u) {
-        // Check if format contains $ (suppress trailing newline)
+        // Check if format contains $ (suppress trailing newline).
+        // The $ must NOT be inside a Hollerith constant nH<chars>, otherwise
+        // literal $ characters in Hollerith content (e.g. 1h$) would
+        // incorrectly suppress the newline.
         if (fm) {
             for (const char* p = fm; *p; p++) {
-                if (*p == '$') { advance_val = "NO"; break; }
+                if (*p == '$') {
+                    // Check $ is NOT inside a Hollerith constant by scanning
+                    // backward: if preceded by digits+H/h, it's part of nH content.
+                    bool inside_hollerith = false;
+                    if (p > fm) {
+                        const char* q = p - 1;
+                        // Skip digits backward
+                        while (q >= fm && *q >= '0' && *q <= '9') q--;
+                        if (q >= fm && (*q == 'H' || *q == 'h')) {
+                            inside_hollerith = true;
+                        }
+                    }
+                    if (!inside_hollerith) {
+                        advance_val = "NO";
+                        break;
+                    }
+                }
             }
         }
     }

@@ -8347,7 +8347,17 @@ class CppGenerator:
                 lit_val = self._expr_str(a)
                 self._tmp_counter += 1
                 tmp_name = f"_f2c_arg_{self._tmp_counter}"
-                if a_idx in char_star_param_indices and lit_type != "CHARACTER":
+                if a_idx in char_star_param_indices and lit_type == "HOLLERITH":
+                    # HOLLERITH literal passed to CHARACTER*(*) param:
+                    # create a proper character temporary with the correct content and length
+                    h_str = str(a.get("value", "0"))
+                    chars = CppGenerator._hollerith_to_chars(h_str)
+                    str_len = len(chars)
+                    if str_len < 1: str_len = 1
+                    pre_lines.append(f"f2c::fstring<{str_len}> {tmp_name} = \"{chars}\";")
+                    hidden_len_args.append(str(str_len))
+                    arg_strs.append(f"&{tmp_name}")
+                elif a_idx in char_star_param_indices and lit_type != "CHARACTER":
                     # Non-character literal passed to CHARACTER*(*) param
                     # Create a null-like empty string view: nullptr + 0 length
                     pre_lines.append(f"void* {tmp_name} = nullptr;")
@@ -11443,10 +11453,27 @@ class CppGenerator:
     def _convert_hollerith(fmt: str) -> str:
         """Convert Hollerith format specifiers like (3hXuW) to 'XuW'.
         Only converts simple (non-nested) formats — nested groups like 2(3hdef)
-        are left for the runtime Hollerith handler to process."""
+        are left for the runtime Hollerith handler to process.
+
+        Formats with commas (mixed edit descriptors + Hollerith) are also
+        left for the runtime handler since Hollerith content characters may
+        collide with format edit descriptor letters (e.g. 1Ha -> 'a' which
+        looks like the 'A' format descriptor). The runtime write.h already
+        handles nH correctly via its H-format parser.
+
+        Uses iterative replacement to handle multiple Hollerith constants
+        in a single format string (the old greedy regex only matched the
+        first one, leaving subsequent nH tokens intact and breaking the
+        format)."""
         import re
-        if not re.search(r'\d+h', fmt, re.IGNORECASE):
+        if not re.search(r'\d+[hH]', fmt):
             return fmt  # No Hollerith pattern, return unchanged
+        # If format has commas, it has multiple edit descriptors — skip
+        # conversion to avoid Hollerith content being misinterpreted as
+        # format edit descriptors (e.g. 1Ha -> 'a' is parsed as 'A').
+        # The runtime write.h handles nH format specifiers correctly.
+        if ',' in fmt:
+            return fmt
         # Count parentheses: if nested, skip conversion (let runtime handle it)
         depth = 0
         for ch in fmt:
@@ -11454,11 +11481,22 @@ class CppGenerator:
             elif ch == ')': depth -= 1
             if depth > 1:
                 return fmt  # Nested parentheses — don't convert
-        def _hollerith_repl(m):
+        # Iteratively replace each Hollerith constant one at a time.
+        # This handles multiple nH tokens correctly, unlike a single
+        # greedy regex which would consume everything after the first match.
+        result = fmt
+        while True:
+            m = re.search(r'(\d+)[hH]', result)
+            if not m:
+                break
             count = int(m.group(1))
-            rest = m.group(2)
-            return rest[:count] + rest[count:]
-        result = re.sub(r'(\d+)h(.*)', _hollerith_repl, fmt, flags=re.IGNORECASE)
+            start = m.start()
+            after_h = m.end()
+            if after_h + count > len(result):
+                break  # malformed, bail
+            chars = result[after_h:after_h + count]
+            # Replace the entire "nH<characters>" with just the characters
+            result = result[:start] + chars + result[after_h + count:]
         # Only strip ONE outer pair of parentheses
         if result.startswith('(') and result.endswith(')'):
             inner = result[1:-1]

@@ -11,8 +11,8 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 10 |
-| ⊘ 黑名单 (blacklist) | 7 |
+| ⚠ 输出不一致 (DIFF) | 9 |
+| ⊘ 黑名单 (blacklist) | 8 |
 | ✅ 已完成 (PASS) | 579 |
 | **总计** | **596** |
 
@@ -29,7 +29,6 @@
 
 > C++ 输出与 Fortran 基准对比不一致
 
-[ ] read_format
 [ ] read_implied_do_1
 [ ] read_star
 [ ] read_star_empty
@@ -51,6 +50,7 @@
 [ ] ⊘ read_fmt_slash — `read(5, '(i2,i3/i4,i5)')` 从 stdin 读取；属于交互式 I/O，根据 SKIP 标准跳过
 [ ] ⊘ read_fmt_string — `read(5, '(a)')` 从 stdin 读取；属于交互式 I/O，根据 SKIP 标准跳过
 [ ] ⊘ read_fmt_x — `read(5, '(a2,3x,a3)')` 从 stdin 读取；属于交互式 I/O，根据 SKIP 标准跳过
+[ ] ⊘ read_format — `read(5, '(i3)')` 从 stdin 读取；属于交互式 I/O，根据 SKIP 标准跳过
 
 ### ✅ 已完成
 

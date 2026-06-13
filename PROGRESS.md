@@ -44,7 +44,7 @@
 [x] read_format  — 从标准输入 READ(5, ...)，交互式 I/O 跳过
 [x] read_implied_do_1  — 从标准输入 READ(5, ...)，交互式 I/O 跳过
 [ ] read_lines
-[ ] read_star
+[x] read_star  — 从标准输入 READ(5, *)，交互式 I/O 跳过
 [ ] read_star_empty
 [ ] read_star_integer
 [ ] read_star_print_star

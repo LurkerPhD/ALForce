@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 109 |
+| ⚠ 输出不一致 (DIFF) | 108 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 487 |
+| ✅ 已完成 (PASS) | 488 |
 | **总计** | **648** |
 
 ### ❌ C++编译失败
@@ -50,7 +50,7 @@
 [x] common_equivalence_simple_3  — COMMON block EQUIVALENCE with non-1 lower bounds (0:1, -1:2) already handled
 [x] const_expressions  — PARAMETER constexpr dependency tracking: check for transitive non-constexpr deps via _has_non_constexpr_dep
 [x] contains_sub_in_if_loc  — contains function call in IF condition with .not. operator and CYCLE already handled
-[ ] cray_pointer6
+[x] cray_pointer6  — Cray pointer pointee initialization from COMMON reference: read raw COMMON bits as integer address
 [ ] data_03
 [ ] data_06
 [ ] data_07

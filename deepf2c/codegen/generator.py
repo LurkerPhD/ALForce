@@ -2776,7 +2776,29 @@ class CppGenerator:
         if buf_info:
             for buf_id, group_vars in buf_info.items():
                 # group_vars entries are (name, char_len, offset, array_dims_or_None)
-                buf_size = max(offset + cl for _, cl, offset, _ in group_vars)
+                def _entry_total_size(vn, cl, offset, arr_dims):
+                    sz = cl
+                    if arr_dims:
+                        total_elems = 1
+                        for d in arr_dims:
+                            if isinstance(d, list) and len(d) >= 2:
+                                try:
+                                    total_elems *= (int(d[1]) - int(d[0]) + 1)
+                                except (ValueError, TypeError):
+                                    pass
+                            elif isinstance(d, list) and len(d) >= 1:
+                                try:
+                                    total_elems *= int(d[0])
+                                except (ValueError, TypeError):
+                                    pass
+                            else:
+                                try:
+                                    total_elems *= int(d)
+                                except (ValueError, TypeError):
+                                    pass
+                        sz *= max(1, total_elems)
+                    return offset + sz
+                buf_size = max(_entry_total_size(vn, cl, offset, arr_dims) for vn, cl, offset, arr_dims in group_vars)
                 self._emit(f"char {buf_id}[{buf_size}] = {{}};")
                 for vn, cl, offset, arr_dims in group_vars:
                     safe_vn = _safe_ident(vn)
@@ -3824,7 +3846,10 @@ class CppGenerator:
                         base_offset = 0
 
                 alias_offset = base_offset
-                buf_entries.append((aname, a_cl, alias_offset, None))
+                # Also capture the alias's own dimensions so the buffer
+                # reference preserves its array structure (not just scalar).
+                alias_dims = body_dims.get(aname)
+                buf_entries.append((aname, a_cl, alias_offset, alias_dims))
                 max_end = max(max_end, alias_offset + a_cl)
 
             # Include the base array itself if it has dimensions
@@ -4077,7 +4102,9 @@ class CppGenerator:
             if _equiv_comdata_emitted:
                 self._emit()
 
-        # Emit complex DATA statements (ImpliedDo, ArrayRef) after all declarations
+        # Emit complex DATA statements (ImpliedDo, ArrayRef) after all declarations.
+        # Also emit simple (Identifier) DATA for equivalence-group variables whose
+        # declarations were skipped (their DATA was not merged via data_map).
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
                 targets = stmt.get("targets", [])
@@ -4087,6 +4114,12 @@ class CppGenerator:
                 )
                 if has_complex:
                     self._emit_data(stmt)
+                elif equiv_map and targets:
+                    t0 = targets[0]
+                    if isinstance(t0, dict) and t0.get("__type__") == "Identifier":
+                        tname = t0.get("name", "").lower()
+                        if tname in equiv_names or tname in equiv_skip_base:
+                            self._emit_data(stmt)
 
         # Emit body statements (declarations already emitted upfront)
         stmt_index = 0

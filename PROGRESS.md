@@ -110,7 +110,7 @@
 [x] character_assign_star1_f90  — CHARACTER(LEN=*) 自由格式 LEN=* 解析修复，ifort PASS，gfortran 编译器限制留黑名单
 [x] character_function_3  — CHARACTER*1 函数内部子串赋值 fun(1:1) = 'y' codegen 修复：函数返回值变量重定向到 _result_val；ifort 参考二进制 SIGSEGV 崩溃（主程序未声明 character fun*1 导致接口不匹配）
 [x] data_implied_do  — DATA语句混合显式元素与隐含DO（如 data a(1), (a(i),i=2,3), a(4) /1,2,3,4/），在_emit_data的混排分支中补发非ImpliedDo目标的显式赋值；ifort PASS，gfortran编译器限制留黑名单
-[ ] data_str_arr
+[x] data_str_arr  — CHARACTER EQUIVALENCE with DATA initialization: fix equiv buffer size for array vars, preserve alias array dims in buf_entries, emit simple DATA for buffer-backed equiv vars; ifort PASS, gfortran compiler limitation留黑名单
 [ ] ddim
 [ ] dimag
 [ ] dint

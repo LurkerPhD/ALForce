@@ -1,112 +1,91 @@
-# cray_pointer_equivalence: Cray pointer EQUIVALENCE of local arrays
+# fix: Cray pointer EQUIVALENCE — 支持 Cray POINTER 变量出现在 EQUIVALENCE 语句中
 
 ## 问题描述
 
-测试用例 `test/cray_pointer_equivalence.f` 在 DIFF 模式下输出不一致（原为 convert 失败）。Fortran 代码同时使用了 Cray POINTER 语句和 EQUIVALENCE 语句对两个本地数组 `a1` 和 `a2` 共享内存：
+Fortran 测试文件 `equivalence_13.f` 使用了 Cray POINTER 与 EQUIVALENCE 的组合：
 
 ```fortran
-real a1(4), a2(4)
-equivalence (a1(1), a2(1))
-pointer (raw_ptr, pointee)
-pointer (p, ptee)
+INTEGER*8 XNSTRNPTRS(2)
+POINTER ( DYNWORKOFF0PTR, A(*) )
+POINTER ( DYNWORKOFF4PTR, B(*) )
+POINTER ( DYNWORKOFF4PTR, C(*) )
+EQUIVALENCE ( XNSTRNPTRS(  1), DYNWORKOFF0PTR )
+EQUIVALENCE ( XNSTRNPTRS(  2), DYNWORKOFF4PTR )
 ```
 
-C++ 版本运行时出现段错误（SIGSEGV），输出完全不一致。
+生成的 C++ 代码存在三个问题：
 
-## 原因分析
+1. **类型不匹配**：EQUIVALENCE 别名引用使用隐式类型规则（`DYNWORKOFF0PTR` 以 D 开头 → `f2c_real`），实际应与被共享的基变量 `XNSTRNPTRS` 的类型一致（`INTEGER*8` → `f2c_i8`）
 
-### 问题一：Cray 指针变量地址截断
+2. **重复声明冲突**：EQUIVALENCE 已发出 `f2c_real& dynworkoff0ptr = xnstrnptrs[...]`，后续 `_emit_pointer_stmt()` 又发出 `f2c_ptr_int dynworkoff0ptr;`，导致冲突
 
-`f2c::loc(arr)` 返回 `int64_t`（64 位地址），但 Cray 指针变量（如 `raw_ptr`）被声明为 `f2c_integer`。在默认情况下 `f2c_integer` 是 `int32_t`，导致 64 位地址被截断为 32 位，再转回指针时得到无效地址，触发段错误。
+3. **指针目标未更新**：赋值 `xnstrnptrs[0] = malloc(40)` 后，Cray 指针目标 `A`（pointee）未更新为新地址，因为自动更新逻辑仅检查目标是否在 `_pointee_map.values()` 中，而 `xnstrnptrs` 不在其中
 
-**Fortran 侧**也需要 `-fdefault-integer-8`（即 `--int8` 标志）才能正常工作，因为 gfortran 的 Cray 指针实现需要 8 字节整数来保存 64 位地址。
+## 修改方案
 
-### 问题二：本地数组间的 EQUIVALENCE 未实现
+### 1. EQUIVALENCE 别名类型修正
 
-`_collect_equivalence_info()` 方法仅处理 COMMON 变量参与的 EQUIVALENCE，当两个本地数组（如 `a1` 和 `a2`）之间 EQUIVALENCE 时，该信息被忽略。生成的 C++ 代码中两者作为独立数组声明，不共享内存，导致赋值到 `a2` 的元素不被 `a1` 反映，输出不同。
-
-## 修改内容
-
-### `deepf2c/runtime/common.h`
-
-在类型别名定义中添加指针大小的整数类型：
-
-```cpp
-using f2c_ptr_int = intptr_t;     // Pointer-sized integer (for Cray pointers, LOC())
-```
-
-### `deepf2c/runtime/intrinsics.h`
-
-将 `loc()` 和 `fortran_malloc()` 的返回值类型从 `int64_t` 改为 `f2c_ptr_int`，移除不必要的 `static_cast` 中介：
-
-```cpp
-// 修改前
-inline int64_t loc(T& x) {
-    return static_cast<int64_t>(reinterpret_cast<uintptr_t>(&x));
-}
-
-// 修改后
-template<typename T>
-inline f2c_ptr_int loc(T& x) {
-    return reinterpret_cast<f2c_ptr_int>(&x);
-}
-```
-
-同时修改 `fortran_malloc()` 的签名和实现。
-
-### `deepf2c/codegen/generator.py`
-
-#### 1. Cray 指针变量声明类型
-
-`_emit_pointer_stmt()` 中将 Cray 指针变量的声明类型从 `f2c_integer` 改为 `f2c_ptr_int`：
+在 `_emit_equivalence_refs()` 中，当别名变量没有显式类型声明时，优先使用基变量的显式类型，而不是隐式类型规则：
 
 ```python
-# 修改前
-self._emit(f"f2c_integer {_safe_ident(ptr_name)};")
-self._local_var_types[ptr_name] = "f2c_integer"
-
-# 修改后
-self._emit(f"f2c_ptr_int {_safe_ident(ptr_name)};")
-self._local_var_types[ptr_name] = "f2c_ptr_int"
+# Before:
+c_type = explicit_types.get(vname, self._get_implicit_type(scope_unit, vname))
+# After:
+c_type = explicit_types.get(vname, explicit_types.get(base_name, self._get_implicit_type(scope_unit, vname)))
 ```
 
-同时更新子过程参数的 Cray 指针变量类型（第 2984 行附近）和 COMMON 变量相关的 reinterpret_cast（第 6520 行）：
+### 2. 防止 EQUIVALENCE 别名重复声明
+
+在发出 EQUIVALENCE 引用后，将别名名添加至 `_emitted_vars` 和 `_local_var_types`，使后续的 `_emit_pointer_stmt()` 跳过声明：
 
 ```python
-# Cray pointer parameters
-ptype = "f2c_ptr_int"  # 原为 "f2c_integer"
-
-# COMMON pointer init
-reinterpret_cast<f2c_ptr_int*>(...)  # 原为 reinterpret_cast<f2c_integer*>(...)
+if vname not in self._emitted_vars:
+    self._emitted_vars.add(vname)
+if vname not in self._local_var_types:
+    self._local_var_types[vname] = c_type
 ```
 
-#### 2. 本地数组 EQUIVALENCE 支持
+### 3. 通过 EQUIVALENCE 基变量赋值后更新指针目标
 
-`_collect_equivalence_info()`：当 EQUIVALENCE 组中没有 COMMON 变量时，选取组内第一个有下标的变量作为基准（base），其他变量作为别名映射到基准变量。
+构建反向映射 `_equiv_cray_ptr_reverse: dict[str, list]`，记录 EQUIVALENCE 基变量名 → Cray POINTER 变量名列表。在 `_emit_assignment()` 中，若目标变量是某个 Cray POINTER 的 EQUIVALENCE 基，则发出 pointee 更新：
 
-`_emit_equivalence_refs()`：新增第三个参数 `common_names`。根据别名和基准变量的维度信息判断：
-- **COMMON 变量**：保持原逻辑，生成标量引用（`f2c_real& alias = common_arr[0];`）
-- **本地数组间**：生成指针别名（`f2c_real* a2 = a1;`），并将别名变量的维度注册到 `_declared_dims`，保证 `_write_item_expr` 能将其扩展为 `f2c::ido` 循环
-- **本地标量间**：生成标量引用（`f2c_real& alias = base;`）
+```python
+# Build reverse mapping during _emit_equivalence_refs
+if vname in self._pointee_map.values():
+    self._equiv_cray_ptr_reverse.setdefault(base_name, []).append(vname)
 
-## 测试验证
-
-此测试需要 `--int8 --real8` 标志（因为 gfortran 的 Cray 指针需要 8 字节整数保存 64 位地址）：
-
-```bash
-python3 run.py cray_pointer_equivalence --int8 --real8 --clean
+# In _emit_assignment, after regular pointee auto-update:
+if (tgt_key and hasattr(self, '_equiv_cray_ptr_reverse')
+        and tgt_key in self._equiv_cray_ptr_reverse):
+    for alias_name in self._equiv_cray_ptr_reverse[tgt_key]:
+        for pointee_name, ptr_name in self._pointee_map.items():
+            if ptr_name == alias_name:
+                pointee_type = self._local_var_types.get(pointee_name, "f2c_integer")
+                self._emit(f"{pointee_name} = reinterpret_cast<{pointee_type}*>({alias_name});")
 ```
 
-- 无 `--int8` 时：Fortran 自身段错误，输出为空文件，C++ 侧 DIFF（预期行为）
-- 有 `--int8 --real8` 时：PASS，输出一致
+### 4. `_emit_pointer_stmt` 中已预定义的指针变量初始化
 
-## 影响范围
+添加 `ptr_previously_emitted` 标记，用于判断指针变量是否在当前 `_emit_pointer_stmt` 调用之前已被发出。仅在变量已预声明时初始化 pointee，避免为当前调用刚声明的普通 Cray 指针重复初始化：
 
-- `f2c_ptr_int` 类型对所有使用 Cray 指针或 LOC() 的测试有影响（均需要 `--int8` 标志）
-- EQUIVALENCE 扩展只影响本地数组间 EQUIVALENCE 的测试
-- COMMON 变量相关的 EQUIVALENCE 行为完全不变
-- 所有其他已有 PASS 测试不受影响
+```python
+ptr_previously_emitted = ptr_name in self._emitted_vars
+# ... emit declaration (skipped if already emitted) ...
+elif ptr_name in self._local_var_types and (ptr_previously_emitted or ptr_name not in self._emitted_vars):
+    self._emit(f"{pointee_name} = reinterpret_cast<{pointee_type}*>({ptr_name});")
+```
 
-## 状态
+## 变更文件
 
-- ✅ `cray_pointer_equivalence` — PASS（Fortran 编译 ✓ → 转换 ✓ → C++ 编译 ✓ → 输出对比 ✓）
+| 文件 | 变更描述 |
+|------|----------|
+| `deepf2c/codegen/generator.py` | 4 处修改：EQUIVALENCE 类型解析（使用基变量类型）、EQUIVALENCE 别名添加到 `_emitted_vars` 和 `_local_var_types`、构建反向 EQUIVALENCE-Cray 指针映射、`_emit_assignment` 中 pointee 更新、`_emit_pointer_stmt` 中 `ptr_previously_emitted` 标记 |
+
+## 测试结果
+
+```
+python3 run.py --run diff equivalence_13 --fc ifort --cc g++ --int8 --real8 --clean
+
+Phase 4: Run & compare (1 tests)
+    [1/1] PASS equivalence_13
+```

@@ -2873,7 +2873,7 @@ class CppGenerator:
             base_name, indices, alias_indices = equiv_map[vname]
             safe_name = _safe_ident(vname)
             safe_base = _safe_ident(base_name)
-            c_type = explicit_types.get(vname, self._get_implicit_type(scope_unit, vname))
+            c_type = explicit_types.get(vname, explicit_types.get(base_name, self._get_implicit_type(scope_unit, vname)))
             base_dims = self._get_var_dim(base_name) or var_dims.get(base_name, [])
             alias_dims = self._get_var_dim(vname) or var_dims.get(vname, [])
 
@@ -3093,6 +3093,19 @@ class CppGenerator:
                         self._emit(f"{c_type}& {safe_name} = {safe_base}[{subscript}];")
                     else:
                         self._emit(f"{c_type}& {safe_name} = {safe_base};")
+            # Track in _emitted_vars to prevent duplicate declarations
+            # (e.g., Cray pointer vars that appear in EQUIVALENCE)
+            if vname not in self._emitted_vars:
+                self._emitted_vars.add(vname)
+            # Set local_var_types for aliases that don't already have it
+            if vname not in self._local_var_types:
+                self._local_var_types[vname] = c_type
+            # Build reverse mapping: EQUIVALENCE base → Cray pointer aliases
+            # Used by _emit_assignment to update pointees when base is assigned
+            if vname in self._pointee_map.values():
+                if not hasattr(self, '_equiv_cray_ptr_reverse'):
+                    self._equiv_cray_ptr_reverse = {}
+                self._equiv_cray_ptr_reverse.setdefault(base_name, []).append(vname)
         self._emit()
 
     @staticmethod
@@ -7865,6 +7878,14 @@ class CppGenerator:
                         self._emit(f"{_safe_ident(pointee_name)} = reinterpret_cast<{pointee_type}*>(*reinterpret_cast<f2c_ptr_int*>(&{_safe_ident(tgt_key)}));")
                     else:
                         self._emit(f"{_safe_ident(pointee_name)} = ({pointee_type}*){_safe_ident(tgt_key)};")
+        # Also check: if target is an EQUIVALENCE base whose alias is a Cray ptr
+        if (tgt_key and hasattr(self, '_equiv_cray_ptr_reverse')
+                and tgt_key in self._equiv_cray_ptr_reverse):
+            for alias_name in self._equiv_cray_ptr_reverse[tgt_key]:
+                for pointee_name, ptr_name in self._pointee_map.items():
+                    if ptr_name == alias_name:
+                        pointee_type = self._local_var_types.get(pointee_name, "f2c_integer")
+                        self._emit(f"{_safe_ident(pointee_name)} = reinterpret_cast<{pointee_type}*>({_safe_ident(alias_name)});")
 
     def _emit_pointer_assignment(self, stmt: dict):
         """Emit => pointer assignment. Handle both scalar and array POINTERs."""
@@ -10121,6 +10142,11 @@ class CppGenerator:
             pointee_name = pair.get("pointee", "").lower()
             dims = pair.get("dims", [])
 
+            # Check if the pointer variable was already emitted before this call
+            # (e.g., as an EQUIVALENCE alias reference that shares memory with
+            #  an array element holding the pointer address)
+            ptr_previously_emitted = ptr_name in self._emitted_vars
+
             # Emit the pointer variable (always f2c_ptr_int - pointer-sized, holds addresses)
             # Skip if it's a COMMON variable (already declared as reference)
             # Skip if it's a subroutine parameter (already declared via cast)
@@ -10144,9 +10170,9 @@ class CppGenerator:
             #  statement exists to trigger the pointee auto-update in _emit_assignment)
             if ptr_name in self._common_var_names:
                 self._emit(f"{_safe_ident(pointee_name)} = reinterpret_cast<{pointee_type}*>(*reinterpret_cast<f2c_ptr_int*>(&{_safe_ident(ptr_name)}));")
-            # If the pointer is already defined (e.g. subroutine parameter), initialize
-            # pointee from the pointer's current value immediately.
-            elif ptr_name in self._local_var_types and ptr_name not in self._emitted_vars:
+            # If the pointer is already declared (e.g. subroutine parameter or
+            # EQUIVALENCE alias), initialize pointee from the pointer's value.
+            elif ptr_name in self._local_var_types and (ptr_previously_emitted or ptr_name not in self._emitted_vars):
                 self._emit(f"{_safe_ident(pointee_name)} = reinterpret_cast<{pointee_type}*>({_safe_ident(ptr_name)});")
 
             # Record pointee dimensions for expression flattening

@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 18 |
+| ❌ convert失败 | 17 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 438 |
+| ✅ 已完成 (PASS) | 439 |
 | **总计** | **648** |
 
 ### ❌ C++编译失败
@@ -32,7 +32,6 @@
 
 > Pipeline 转换（Fortran → C++）失败
 
-[ ] integer_character
 [ ] interface_block
 [ ] loc
 [ ] logical_star_4
@@ -525,6 +524,7 @@
 [x] implicit_ranges
 [x] int_literal_eq_int_literal
 [x] integer
+[x] integer_character
 [x] integer_star_2_array
 [x] intent_attribute
 [x] interface

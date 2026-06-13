@@ -9,18 +9,17 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 8 |
+| ❌ C++编译失败 (build) | 7 |
 | ❌ convert失败 | 19 |
 | ⚠ 输出不一致 (DIFF) | 14 |
 | ⊘ 黑名单 (blacklist) | 11 |
-| ✅ 已完成 (PASS) | 588 |
+| ✅ 已完成 (PASS) | 589 |
 | **总计** | **640** |
 
 ### ❌ C++编译失败
 
 > C++ 编译失败或有链接错误
 
-[ ] double2compexdouble
 [ ] equal_operands
 [ ] imag
 [ ] parameters_2
@@ -310,6 +309,7 @@
 [x] do_while
 [x] doc_data_type_star
 [x] dostep
+[x] double2compexdouble
 [x] double_literal
 [x] dp_example
 [x] dreal

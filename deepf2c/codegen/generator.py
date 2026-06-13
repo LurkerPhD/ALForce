@@ -7838,27 +7838,26 @@ class CppGenerator:
                               "f2c::f2c_complex", "f2c::f2c_dcomplex", "f2c::f2c_c32")
             is_real_target = vt and vt not in _complex_types
             if is_real_target:
-                # Check if value involves complex references (variables, cmplx/conjg calls)
-                def _has_complex_ref(n):
+                # Check if value involves complex references NOT wrapped in scalar-returning intrinsics
+                _safe_intrinsics = ('real', 'dble', 'dreal', 'aimag', 'dimag', 'abs', 'cabs', 'cdabs')
+                def _has_exposed_complex_ref(n):
                     if isinstance(n, dict):
+                        if n.get("__type__") == "FunctionCall" and n.get("name", "").lower() in _safe_intrinsics:
+                            return False  # This intrinsic returns scalar; nested complex refs are safe
                         if n.get("__type__") in ("Identifier", "FunctionCall"):
                             nm = n.get("name", "").lower()
                             vt2 = self._local_var_types.get(nm)
                             if vt2 in _complex_types:
                                 return True
                         for v in n.values():
-                            if isinstance(v, (dict, list)) and _has_complex_ref(v):
+                            if isinstance(v, (dict, list)) and _has_exposed_complex_ref(v):
                                 return True
                     elif isinstance(n, list):
                         for v in n:
-                            if _has_complex_ref(v):
+                            if _has_exposed_complex_ref(v):
                                 return True
                     return False
-                # Check if the top-level expression is a real-returning intrinsic (real, dble, abs, etc.)
-                _top_is_safe_call = (isinstance(value, dict)
-                    and value.get("__type__") == "FunctionCall"
-                    and value.get("name", "").lower() in ('real', 'dble', 'dreal', 'aimag', 'dimag', 'abs', 'cabs', 'cdabs'))
-                if (_has_complex_ref(value) or 'f2c::cmplx_' in val_str or 'f2c::dconjg' in val_str or 'f2c::conjg' in val_str) and not _top_is_safe_call:
+                if (_has_exposed_complex_ref(value) or 'f2c::cmplx_' in val_str or 'f2c::dconjg' in val_str or 'f2c::conjg' in val_str):
                     val_str = f"({val_str}).r"
         # Handle assignment from a CHARACTER*(*) function call:
         # caller must pass hidden result buffer + length

@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 98 |
+| ⚠ 输出不一致 (DIFF) | 97 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 499 |
+| ✅ 已完成 (PASS) | 500 |
 | **总计** | **649** |
 
 ### ❌ C++编译失败
@@ -56,7 +56,6 @@
 [x] data_07  — COMMON DATA one-time init: use file-scope static flag instead of per-function static flag to prevent re-initialization when multiple subroutines DATA-initialize the same COMMON variable
 [x] data_double_from_double_and_float  — DATA DOUBLE PRECISION implied-do in BLOCK DATA with mixed float literals and exponent-notation values
 [x] data_trans  — Hollerith DATA with multi-target initialization: fix value distribution for array+scalar combined targets; fix HOLLERITH array initializer priority over single-value check in _emit_declaration
-[ ] do_variable_passed
 [ ] dostep
 [ ] dynamic_parameters_1
 [ ] dynamic_parameters_3
@@ -411,6 +410,7 @@
 [x] do_infinite
 [x] do_ix_num
 [x] do_label
+[x] do_variable_passed  — DO loop modifies passed argument: C++ for-loop correctly leaves DO variable at exit-test-failing value (3) after completion, matching Fortran DO-loop post-completion semantics
 [x] do_while
 [x] dot_product
 [x] doc_data_type_star

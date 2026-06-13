@@ -1410,7 +1410,6 @@ struct write_builder {
             // column position from content rather than absolute ftell.
             // The ftell approach is wrong because it gives the absolute
             // file position, not the column on the current line.
-            col_pos = 0;  // start of line; will be updated by string length
             if constexpr (std::is_same<std::decay_t<T>, const char*>::value ||
                           std::is_same<std::decay_t<T>, char*>::value) {
                 if (val) {

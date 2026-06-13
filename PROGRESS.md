@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 28 |
+| ⚠ 输出不一致 (DIFF) | 27 |
 | ⊘ 黑名单 (blacklist) | 57 |
-| ✅ 已完成 (PASS) | 591 |
+| ✅ 已完成 (PASS) | 592 |
 | **总计** | **676** |
 
 ### ❌ C++编译失败
@@ -88,7 +88,7 @@
 [x] read_end_err  — READ with END= and ERR= specifier: handle read-time format/end-of-record errors via err label
 [ ] read_fmt_string
 [x] read_iostat_from_file  — A-format read field padding: when field width > record length, pad with spaces before applying right-justify rules
-[ ] read_iostat_from_string
+[x] read_iostat_from_string  — Internal-file (CHARACTER) READ with IOSTAT= specifier: iostat reports negative on record exhaustion, positive on format mismatch, zero on success; already supported by existing runtime read_builder iostat_ptr in destructor
 [ ] read_rec_iostat
 [ ] read_star
 [ ] read_star_empty

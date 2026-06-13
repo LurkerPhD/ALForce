@@ -315,6 +315,11 @@ struct read_builder {
     int _record_offset = 0;
     int _x_skip = 0;                 // cumulative X-skip (pre-computed from format)
 
+    // ── Unformatted record tracking ──
+    int32_t _unformatted_rec_data_size = -1;  // data size from header marker
+    long _unformatted_rec_start_pos = -1;     // ftell at start of record (for header marker)
+    bool _unformatted_rec_marker_read = false; // have we read the header marker?
+
     // ── Formatted constructor ──
     read_builder(FILE* f, const char* fm, int u = 0) : fp(f), fmt(fm), unit_num(u) { _record_buf[0] = '\0'; }
 
@@ -329,7 +334,10 @@ struct read_builder {
           err_label(other.err_label), iostat_ptr(other.iostat_ptr), read_error(other.read_error),
           end_of_file(other.end_of_file), rec_num(other.rec_num), unit_num(other.unit_num),
           item_index(other.item_index), n_specs(other.n_specs), specs_parsed(other.specs_parsed),
-          _record_offset(other._record_offset), _x_skip(other._x_skip) {
+          _record_offset(other._record_offset), _x_skip(other._x_skip),
+          _unformatted_rec_data_size(other._unformatted_rec_data_size),
+          _unformatted_rec_start_pos(other._unformatted_rec_start_pos),
+          _unformatted_rec_marker_read(other._unformatted_rec_marker_read) {
         std::memcpy(_record_buf, other._record_buf, sizeof(_record_buf));
         for (int i = 0; i < other.n_specs; i++) r_specs[i] = std::move(other.r_specs[i]);
         other.fp = nullptr;
@@ -352,6 +360,9 @@ struct read_builder {
             specs_parsed = other.specs_parsed;
             _record_offset = other._record_offset;
             _x_skip = other._x_skip;
+            _unformatted_rec_data_size = other._unformatted_rec_data_size;
+            _unformatted_rec_start_pos = other._unformatted_rec_start_pos;
+            _unformatted_rec_marker_read = other._unformatted_rec_marker_read;
             std::memcpy(_record_buf, other._record_buf, sizeof(_record_buf));
             for (int i = 0; i < other.n_specs; i++) r_specs[i] = std::move(other.r_specs[i]);
             other.fp = nullptr; other.owns_fp = false;
@@ -439,6 +450,21 @@ struct read_builder {
         return *this; 
     }
     read_builder& unformatted() { is_unformatted = true; return *this; }
+
+    // ── Before reading unformatted data: read the header marker (4-byte data size) ──
+    void _unformatted_read_marker() {
+        if (_unformatted_rec_marker_read) return;
+        if (!fp || rec_num != 0) return;  // direct access doesn't use markers
+        _unformatted_rec_marker_read = true;
+        size_t _got = fread(&_unformatted_rec_data_size, sizeof(int32_t), 1, fp);
+        if (_got != 1) {
+            _unformatted_rec_data_size = 0;
+            if (feof(fp)) end_of_file = true;
+            return;
+        }
+        _unformatted_rec_start_pos = ftell(fp);  // position right after header marker
+        if (_unformatted_rec_start_pos < 0) _unformatted_rec_start_pos = 0;
+    }
     read_builder& end(int lbl) { end_label = lbl; return *this; }
     read_builder& err(int lbl) { err_label = lbl; return *this; }
     template<typename T>
@@ -465,6 +491,7 @@ struct read_builder {
             return *this;
         }
         if (is_unformatted) {
+            _unformatted_read_marker();
             _seek_to_record();
             fread(arr, sizeof(T), N, fp);
         } else {
@@ -485,6 +512,7 @@ struct read_builder {
             return *this;
         }
         if (is_unformatted) {
+            _unformatted_read_marker();
             _seek_to_record();
             fread(&val, sizeof(T), 1, fp);
         } else if (fmt) {
@@ -835,6 +863,27 @@ struct read_builder {
                     }
                 }
             }
+            // Unformatted sequential: handle record boundary (skip remaining bytes + end marker)
+            if (is_unformatted && rec_num == 0 && _unformatted_rec_marker_read) {
+                long _cur = ftell(fp);
+                if (_cur >= 0 && _unformatted_rec_data_size > 0) {
+                    long _consumed = _cur - _unformatted_rec_start_pos;
+                    if (_consumed < _unformatted_rec_data_size) {
+                        // Under-consumed: skip remaining bytes of the record
+                        fseeko(fp, _unformatted_rec_start_pos + _unformatted_rec_data_size, SEEK_SET);
+                    }
+                    // Read and verify end marker
+                    int32_t _end_marker = 0;
+                    fread(&_end_marker, sizeof(int32_t), 1, fp);
+                    // _end_marker should equal _unformatted_rec_data_size; ignore mismatch silently
+                }
+                // Record position for boundary tracking
+                long _pos = ftell(fp);
+                if (_pos >= 0) {
+                    try { units().get_info(unit_num).unformatted_rec_end = _pos; } catch (...) {}
+                }
+            }
+
             if (read_error) {
                 // Format mismatch or field parse failure: iostat > 0
                 iostat_ptr.assign((rec_num != 0) ? 5001 : 5005);

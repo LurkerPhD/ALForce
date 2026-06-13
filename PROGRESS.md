@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 10 |
+| ⚠ 输出不一致 (DIFF) | 9 |
 | ⊘ 黑名单 (blacklist) | 61 |
-| ✅ 已完成 (PASS) | 606 |
+| ✅ 已完成 (PASS) | 607 |
 | **总计** | **677** |
 
 ### ❌ C++编译失败
@@ -94,7 +94,6 @@
 [x] slice1
 [x] sub_fun_3  — External function passed as argument: already supported by existing pipeline via reinterpret_cast<void*> at call site and cast back to function pointer in subroutine
 [x] transfer_with_literal — already supported by existing pipeline: f2c::transfer template in common.h handles array-to-character transfer with literal mold
-[ ] unformatted_experiments
 [ ] vector_difference
 [ ] write
 [ ] write_double
@@ -681,6 +680,7 @@
 [x] triple_3d
 [x] triple_3d_common
 [x] type
+[x] unformatted_experiments  — Unformatted sequential I/O record markers: write/read 4-byte length markers around each record for proper boundary tracking; default filename `fort.<N>` when FILE= is omitted
 [x] unused_arg_implicit_none
 [x] unused_args
 [x] use_module

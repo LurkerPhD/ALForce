@@ -36,6 +36,7 @@ struct UnitInfo {
     std::string action;  // READ / WRITE / READWRITE
     std::string delim;   // NONE / APOSTROPHE / QUOTE
     std::string pad;     // YES / NO
+    long unformatted_rec_end = -1;  // ftell() after last unformatted write/read; -1 = unknown
 };
 
 class UnitManager {
@@ -74,7 +75,13 @@ public:
         }
 
         UnitInfo info;
-        info.filename = filename;
+        // Fortran default filename when none specified: fort.<unit>
+        if (!filename || !*filename) {
+            info.filename = std::string("fort.") + std::to_string(unit);
+            filename = info.filename.c_str();
+        } else {
+            info.filename = filename;
+        }
         info.access = access;
         info.form = form;
         info.status = status;

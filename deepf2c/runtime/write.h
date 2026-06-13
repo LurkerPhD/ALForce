@@ -1041,6 +1041,9 @@ struct write_builder {
     int rec_num = 0;
     bool direct_seek_done = false;   // track whether we've already seeked to record
 
+    // ── Unformatted record markers ──
+    long _unformatted_data_start = -1;  // ftell at start of unformatted record data (after header marker)
+
     // ── Formatted constructor ──
     write_builder(FILE* f, const char* fm, int u = 0) : fp(f), fmt(fm), unit_num(u) {
         // Check if format contains $ (suppress trailing newline)
@@ -1063,6 +1066,18 @@ struct write_builder {
     template<typename T>
     write_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
     write_builder& rec(int r)             { rec_num = r; return *this; }
+
+    // ── Begin an unformatted record: write header marker (4-byte length placeholder) ──
+    void _unformatted_begin_record() {
+        if (_unformatted_data_start >= 0) return;  // already started
+        if (!fp) return;
+        _seek_to_record();  // handle direct access positioning (no-op for sequential)
+        if (rec_num != 0) return;  // direct access doesn't use markers
+        int32_t _zero = 0;
+        fwrite(&_zero, sizeof(int32_t), 1, fp);     // placeholder header marker
+        _unformatted_data_start = ftell(fp);
+        if (_unformatted_data_start < 0) _unformatted_data_start = 0;
+    }
 
     // ── Write a single formatted value by index ──
     template<typename T>
@@ -1456,7 +1471,7 @@ struct write_builder {
     write_builder& operator,(const T (&arr)[N]) {
         if (!fp) return *this;
         if (is_unformatted) {
-            _seek_to_record();
+            _unformatted_begin_record();
             fwrite(arr, sizeof(T), N, fp);
         } else if (fmt) {
             for (size_t _i = 0; _i < N; ++_i) {
@@ -1475,7 +1490,7 @@ struct write_builder {
     write_builder& operator,(const std::vector<T>& vec) {
         if (!fp) return *this;
         if (is_unformatted) {
-            _seek_to_record();
+            _unformatted_begin_record();
             fwrite(vec.data(), sizeof(T), vec.size(), fp);
         } else if (fmt) {
             for (size_t _i = 0; _i < vec.size(); ++_i) {
@@ -1494,7 +1509,7 @@ struct write_builder {
     write_builder& operator,(const f2c::arr1d<T>& arr) {
         if (!fp) return *this;
         if (is_unformatted) {
-            _seek_to_record();
+            _unformatted_begin_record();
             fwrite(arr.data, sizeof(T), static_cast<size_t>(arr.extent), fp);
         } else if (fmt) {
             for (f2c_integer _i = 0; _i < arr.extent; ++_i) {
@@ -1514,7 +1529,7 @@ struct write_builder {
     write_builder& operator,(const f2c::ptr_array<T>& parr) {
         if (!fp) return *this;
         if (is_unformatted) {
-            _seek_to_record();
+            _unformatted_begin_record();
             fwrite(parr.data(), sizeof(T), parr.size(), fp);
         } else if (fmt) {
             for (size_t _i = 0; _i < parr.size(); ++_i) {
@@ -1533,6 +1548,7 @@ struct write_builder {
     write_builder& operator,(const implied_do_ref<T>& ido) {
         if (!fp) return *this;
         if (is_unformatted) {
+            _unformatted_begin_record();
             ido.for_each([this](const T& val) { fwrite(&val, sizeof(T), 1, fp); });
         } else if (fmt) {
             ido.for_each([this](const T& val) { write_one_fmt(val); });
@@ -1549,6 +1565,7 @@ struct write_builder {
     write_builder& operator,(const implied_do<F>& ido) {
         if (!fp) return *this;
         if (is_unformatted) {
+            _unformatted_begin_record();
             ido.for_each([this](const auto& val) {
                 fwrite(&val, sizeof(std::decay_t<decltype(val)>), 1, fp);
             });
@@ -1582,7 +1599,7 @@ struct write_builder {
     write_builder& operator,(const T& val) {
         if (!fp) return *this;
         if (is_unformatted) {
-            _seek_to_record();
+            _unformatted_begin_record();
             fwrite(&val, sizeof(T), 1, fp);
         } else if (fmt) {
             if (rec_num != 0 && !direct_seek_done) { _seek_to_record(); direct_seek_done = true; }
@@ -1597,7 +1614,7 @@ struct write_builder {
     write_builder& operator,(const char (&val)[N]) {
         if (!fp) return *this;
         if (is_unformatted) {
-            _seek_to_record();
+            _unformatted_begin_record();
             fwrite(val, 1, N - 1, fp);
         } else if (fmt) {
             if (rec_num != 0 && !direct_seek_done) { _seek_to_record(); direct_seek_done = true; }
@@ -1632,7 +1649,32 @@ struct write_builder {
 #endif
             return;  // silently skip writes to read-only units
         }
-        if (is_unformatted) { iostat_ptr.assign(0); return; }
+        if (is_unformatted) {
+            if (_unformatted_data_start >= 0 && rec_num == 0) {
+                // Finalize record markers: write end marker, then fix up header marker
+                long _data_end = ftell(fp);
+                int32_t _data_size = (int32_t)(_data_end - _unformatted_data_start);
+                // Write end marker (same as header)
+                fwrite(&_data_size, sizeof(int32_t), 1, fp);
+                // Seek back to header marker and write actual data size
+                long _file_end = ftell(fp);
+                fseeko(fp, _unformatted_data_start - sizeof(int32_t), SEEK_SET);
+                fwrite(&_data_size, sizeof(int32_t), 1, fp);
+                // Seek back to end for subsequent appending
+                fseeko(fp, _file_end, SEEK_SET);
+                // Record file position for boundary tracking
+                try { units().get_info(unit_num).unformatted_rec_end = _file_end; } catch (...) {}
+            } else {
+                // No data written or direct access: just record position
+                long _pos = ftell(fp);
+                if (_pos >= 0) {
+                    try { units().get_info(unit_num).unformatted_rec_end = _pos; } catch (...) {}
+                }
+            }
+            iostat_ptr.assign(0);
+            fflush(fp);
+            return;
+        }
         if (rec_num != 0) {
             // Direct access: position past the record, no newline
             auto& info = units().get_info(unit_num);

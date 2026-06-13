@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 47 |
+| ⚠ 输出不一致 (DIFF) | 46 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 551 |
+| ✅ 已完成 (PASS) | 552 |
 | **总计** | **650** |
 
 ### ❌ C++编译失败
@@ -80,7 +80,6 @@
 [x] intrinsic_func_ishft  — ISHFT intrinsic: logical shift via f2c::ishft(i, shift)
 [x] intrinsic_func_ishft_2  — ISHFT intrinsic: ishft(-1,-1) and ishft(-1,1) for i8
 [x] intrinsics_as_actual_arg  — Intrinsic return (trim/to_string) as actual arg to CHARACTER*(*) param: use .data()/.size() instead of &.data()/.capacity() for the auto temp var
-[ ] open_pad_iostat
 [ ] open_recl_direct
 [ ] open_replace
 [ ] open_status
@@ -577,6 +576,7 @@
 [x] open_blank
 [x] open_chain
 [x] open_delim
+[x] open_pad_iostat  — PAD='NO' short record read error; fix OPEN IOSTAT for missing file to match ifort (29)
 [x] open_position
 [x] open_position_action
 [x] open_write_read

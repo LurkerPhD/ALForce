@@ -184,7 +184,7 @@ public:
                 std::string _s = status_ ? status_ : "";
                 for (auto& _c : _s) _c = toupper((unsigned char)_c);
                 if (_s == "NEW") iostat_ptr_.assign(17);        // file exists
-                else if (_s == "OLD") iostat_ptr_.assign(2);    // file not found
+                else if (_s == "OLD") iostat_ptr_.assign(29);   // file not found (ifort: 29)
                 else iostat_ptr_.assign(5001);                   // general error
             } else {
                 iostat_ptr_.assign(0);
@@ -556,6 +556,17 @@ struct read_builder {
                     int cap = (int)val.capacity();
                     if (w <= 0) w = cap;
                     int avail = std::max(0, (int)strlen(_record_buf) - _record_offset);
+                    // PAD='NO': fail if field width exceeds available data
+                    if (unit_num > 0 && avail < w) {
+                        auto& _info = units().get_info(unit_num);
+                        std::string _pad = _info.pad;
+                        for (auto& _c : _pad) _c = (char)toupper((unsigned char)_c);
+                        if (_pad == "NO") {
+                            _record_offset += w;
+                            read_error = true;
+                            return *this;
+                        }
+                    }
                     int field_len = std::min(w, avail);
                     std::memset(val.data(), ' ', cap);
                     if (field_len <= cap) {
@@ -583,6 +594,17 @@ struct read_builder {
                     int w = _spec_widths[item_index];
                     if (w <= 0) w = is_a_format ? 32 : 12;  // A format default width (no width = read up to variable size)
                     int avail = std::max(0, (int)strlen(_record_buf) - _record_offset);
+                    // PAD='NO': fail if field width exceeds available data
+                    if (unit_num > 0 && avail < w) {
+                        auto& _info = units().get_info(unit_num);
+                        std::string _pad = _info.pad;
+                        for (auto& _c : _pad) _c = (char)toupper((unsigned char)_c);
+                        if (_pad == "NO") {
+                            _record_offset += w;
+                            read_error = true;
+                            return *this;
+                        }
+                    }
                     int copy = std::min(w, avail);
                     char field[128];
                     if (w > 0 && w < (int)sizeof(field)) {

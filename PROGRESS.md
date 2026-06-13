@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 71 |
+| ⚠ 输出不一致 (DIFF) | 70 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 527 |
+| ✅ 已完成 (PASS) | 528 |
 | **总计** | **650** |
 
 ### ❌ C++编译失败
@@ -67,7 +67,6 @@
 [x] f90_array
 [x] f90_assign_array_at_decl  — F90 variable declaration with array and scalar initialization at declaration: no code changes needed
 [x] f90_line_breaker_and_comment  — DATA statement with PARAMETER references: resolve Identifier nodes via _param_values
-[ ] format
 [ ] formats
 [ ] goto_forms
 [ ] hollerith_data
@@ -441,6 +440,7 @@
 [x] external_arg_simple
 [x] external_arg_subroutine
 [x] exit_cycle_named
+[x] format  — ES format (scientific notation) now supported using \x01S marker with scale=1
 [x] f90_array
 [x] f90_character_dim_and_size  — CHARACTER*N declaration with mixed array and scalar: no code changes needed
 [x] f90_assign_at_declare

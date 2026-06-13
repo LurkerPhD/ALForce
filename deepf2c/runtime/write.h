@@ -636,13 +636,16 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                         int w = 0, d = 0;
                         p++; 
                         // Handle two-letter codes: ES, EN, es, en
-                        if (*p && toupper((unsigned char)*p) == 'S') p++;
-                        else if (*p && toupper((unsigned char)*p) == 'N') p++;
+                        char spec_type = 'E';
+                        if (*p && toupper((unsigned char)*p) == 'S') { spec_type = 'S'; p++; }
+                        else if (*p && toupper((unsigned char)*p) == 'N') { spec_type = 'N'; p++; }
                         while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                         if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
                         if (w == 0) w = 12; if (d == 0) d = 6;
                         for (int r = 0; r < repeat; r++) {
-                            result += "\x01" "E" + std::to_string(w) + "." + std::to_string(d) + "," + std::to_string(current_scale);
+                            // ES/EN format is not affected by P scale factor: always use scale=0
+                            int eff_scale = (spec_type == 'S' || spec_type == 'N') ? 0 : current_scale;
+                            result += "\x01" + std::string(1, spec_type) + std::to_string(w) + "." + std::to_string(d) + "," + std::to_string(eff_scale);
                         }
                         break;
                     }
@@ -1129,14 +1132,18 @@ struct write_builder {
                 item_index++;
                 return;
             }
-            // Custom Fortran E/D format marker
+            // Custom Fortran E/D/ES/EN format marker
             // Format: \x01E<w>.<d>,<scale>  or  \x01D<w>.<d>,<scale>
-            if (fmt_spec.size() >= 2 && static_cast<unsigned char>(fmt_spec[0]) == 0x01 && (fmt_spec[1] == 'E' || fmt_spec[1] == 'D')) {
+            //         \x01S<w>.<d>,0        (ES format — scientific notation, mantissa in [1,10))
+            //         \x01N<w>.<d>,0        (EN format — engineering notation)
+            if (fmt_spec.size() >= 2 && static_cast<unsigned char>(fmt_spec[0]) == 0x01 && (fmt_spec[1] == 'E' || fmt_spec[1] == 'D' || fmt_spec[1] == 'S' || fmt_spec[1] == 'N')) {
                 int w = 0, d = 0, scale = 0;
                 sscanf(fmt_spec.c_str() + 2, "%d.%d,%d", &w, &d, &scale);
                 if (w == 0) w = 12; if (d == 0) d = 6;
                 if constexpr (std::is_floating_point_v<std::decay_t<T>> || std::is_same_v<std::decay_t<T>, f2c_real> || std::is_same_v<std::decay_t<T>, f2c_double>) {
-                    std::string s = fortran_e_format((double)val, w, d, fmt_spec[1], scale);
+                    // ES/EN format ignores P scale factor: use scale=1 for scientific notation (mantissa in [1,10))
+                    int eff_scale = (fmt_spec[1] == 'S' || fmt_spec[1] == 'N') ? 1 : scale;
+                    std::string s = fortran_e_format((double)val, w, d, 'E', eff_scale);
                     fprintf(fp, "%s", s.c_str());
                 } else {
                     fprintf(fp, "%*s", w, "");

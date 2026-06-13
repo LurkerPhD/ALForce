@@ -11,10 +11,10 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 0 |
-| ⊘ 黑名单 (blacklist) | 54 |
-| ✅ 已完成 (PASS) | 634 |
-| **总计** | **687** |
+| ⚠ 输出不一致 (DIFF) | 3 |
+| ⊘ 黑名单 (blacklist) | 32 |
+| ✅ 已完成 (PASS) | 641 |
+| **总计** | **676** |
 
 ### ❌ C++编译失败
 
@@ -111,7 +111,7 @@
 [x] character_function_3  — CHARACTER*1 函数内部子串赋值 fun(1:1) = 'y' codegen 修复：函数返回值变量重定向到 _result_val；ifort 参考二进制 SIGSEGV 崩溃（主程序未声明 character fun*1 导致接口不匹配）
 [x] data_implied_do  — DATA语句混合显式元素与隐含DO（如 data a(1), (a(i),i=2,3), a(4) /1,2,3,4/），在_emit_data的混排分支中补发非ImpliedDo目标的显式赋值；ifort PASS，gfortran编译器限制留黑名单
 [x] data_str_arr  — CHARACTER EQUIVALENCE with DATA initialization: fix equiv buffer size for array vars, preserve alias array dims in buf_entries, emit simple DATA for buffer-backed equiv vars; ifort PASS, gfortran compiler limitation留黑名单
-[ ] dimag
+[x] dimag  — DIMAG intrinsic: add DIMAG to FORTRAN_INTRINSIC_TO_C mapping; ifort PASS, gfortran compiler limitation留黑名单
 [ ] dint
 [ ] dreal
 [ ] entry_fun_1

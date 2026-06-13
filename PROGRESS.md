@@ -11,10 +11,10 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 0 |
-| ⊘ 黑名单 (blacklist) | 26 |
-| ✅ 已完成 (PASS) | 653 |
-| **总计** | **679** |
+| ⚠ 输出不一致 (DIFF) | 3 |
+| ⊘ 黑名单 (blacklist) | 19 |
+| ✅ 已完成 (PASS) | 654 |
+| **总计** | **676** |
 
 ### ❌ C++编译失败
 
@@ -115,7 +115,7 @@
 [x] dint  — DINT intrinsic: add DINT to FORTRAN_INTRINSIC_TO_C mapping; ifort PASS, gfortran compiler limitation留黑名单
 [x] dreal  — DREAL/DBLE complex-to-real intrinsic: add DREAL to intrinsic table, add overloaded f2c::dble() dispatcher, fix .r extraction guard in codegen; ifort PASS, gfortran compiler limitation留黑名单
 [x] intrinsics_legacy  — Added SNGL to FORTRAN_INTRINSIC_TO_C mapping; fixed bool→T/F formatting in write_default_fp write_one_default; ifort PASS
-[ ] param_mismatch
+[x] param_mismatch  — 函数mchar()被CALL调用（返回值被忽略），ifort允许函数→子例程调用，gfortran报错Interface mismatch；Hollerith常数4h****作为实参正确处理；ifort PASS，gfortran编译器限制留黑名单
 [ ] pause
 [ ] pause_demo
 [ ] point_chage

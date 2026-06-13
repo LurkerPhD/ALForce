@@ -11,8 +11,8 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 24 |
-| ✅ 已完成 (PASS) | 572 |
+| ⚠ 输出不一致 (DIFF) | 23 |
+| ✅ 已完成 (PASS) | 573 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -28,7 +28,6 @@
 
 > C++ 输出与 Fortran 基准对比不一致
 
-[ ] adjustl
 [ ] arg_mismatch_fewer
 [ ] arg_mismatch_kind
 [ ] complex_called
@@ -64,6 +63,7 @@
 [x] add_real_integer
 [x] add_reals
 [x] add_strings
+[x] adjustl
 [x] adjustr
 [x] allocatable
 [x] allocatable_f90

@@ -581,7 +581,11 @@ fstring<N> adjustl(const fstring<N>& s) {
         result(j + 1) = src[i];  // 1-based write
         i++; j++;
     }
-    // Rest is already spaces from constructor
+    // Pad trailing positions with spaces
+    while (j < N) {
+        result(j + 1) = ' ';
+        j++;
+    }
     return result;
 }
 

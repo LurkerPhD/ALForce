@@ -35,5 +35,12 @@ Two bugs combined:
 - `write_default_fp` fstring branch: Strip trailing nulls only (not
   spaces), preserving full width for Fortran-compatible output.
 
+### Runtime (`fortran_string.h`) — adjustl fix (v2)
+- `fstring<N>::adjustl()`: The constructor zero-fills (Fortran semantics),
+  so after copying non-space characters to the result, explicitly pad the
+  remaining positions with spaces via a `while (j < N)` loop. Previously
+  the trailing bytes remained as `\0`, producing trailing nulls in the
+  output (`"Fortran          \0\0\0"` instead of `"Fortran             "`).
+
 ## Status
 - `test/adjustl.f` — **PASS** (was DIFF)

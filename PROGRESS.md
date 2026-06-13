@@ -11,10 +11,10 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 86 |
+| ⚠ 输出不一致 (DIFF) | 85 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 512 |
-| **总计** | **649** |
+| ✅ 已完成 (PASS) | 513 |
+| **总计** | **650** |
 
 ### ❌ C++编译失败
 
@@ -60,7 +60,7 @@
 [x] entry_have_goto  — ENTRY with GOTO to parent label: use static flag + dispatch approach for entries whose body references labels before the entry point
 [x] equivalence_02  — 1D/2D array EQUIVALENCE linear access already handled by previous fixes
 [x] equivalence_03  — EQUIVALENCE with subscripted array references starting at element 1, already handled by equivalence_02 fix
-[ ] equivalence_08
+[x] equivalence_08  — Scalar-array EQUIVALENCE alias index: fix local-to-local alias mapping to use base variable's Fortran indices
 [ ] equivalence_10
 [ ] equivalence_11
 [ ] equivalence_12

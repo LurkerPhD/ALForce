@@ -2545,7 +2545,7 @@ class CppGenerator:
                         vname = var.get("name", "").lower()
                         indices = var.get("indices", [])
                         if vname != base_var and vname not in common_names:
-                            equiv_map[vname] = (base_var, indices if indices else [1], base_indices if base_indices else [1])
+                            equiv_map[vname] = (base_var, base_indices if base_indices else [1], indices if indices else [1])
         return equiv_map
 
     def _emit_equivalence_refs(self, equiv_map: dict, scope_unit: dict, common_names: set):

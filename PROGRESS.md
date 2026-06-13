@@ -12,8 +12,8 @@
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
 | ⚠ 输出不一致 (DIFF) | 3 |
-| ⊘ 黑名单 (blacklist) | 30 |
-| ✅ 已完成 (PASS) | 643 |
+| ⊘ 黑名单 (blacklist) | 29 |
+| ✅ 已完成 (PASS) | 644 |
 | **总计** | **676** |
 
 ### ❌ C++编译失败
@@ -114,7 +114,6 @@
 [x] dimag  — DIMAG intrinsic: add DIMAG to FORTRAN_INTRINSIC_TO_C mapping; ifort PASS, gfortran compiler limitation留黑名单
 [x] dint  — DINT intrinsic: add DINT to FORTRAN_INTRINSIC_TO_C mapping; ifort PASS, gfortran compiler limitation留黑名单
 [x] dreal  — DREAL/DBLE complex-to-real intrinsic: add DREAL to intrinsic table, add overloaded f2c::dble() dispatcher, fix .r extraction guard in codegen; ifort PASS, gfortran compiler limitation留黑名单
-[ ] entry_fun_1
 [ ] equivalence_06
 [ ] equivalence_13
 [ ] equivalence_14
@@ -383,6 +382,7 @@
 [x] entry_and_format_label
 [x] entry_and_stmt  — ENTRY + 交替返回综合测试已支持
 [x] entry_data_hollerith_bug  — ENTRY with HOLLERITH DATA: handle no-param ENTRY body code extraction and Hollerith DATA in alternate entry
+[x] entry_fun_1  — ENTRY function with SAVE: existing pipeline handles ENTRY correctly via separate function generation; gfortran compiler limitation
 [x] entry_fun_2
 [x] entry_fun_3  — ENTRY with BinaryOp arg in write: add BinaryOp support in _get_arg_temp_decl
 [x] entry_sub_1

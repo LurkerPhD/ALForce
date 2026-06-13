@@ -46,7 +46,7 @@
 [ ] read_lines
 [x] read_star  — 从标准输入 READ(5, *)，交互式 I/O 跳过
 [x] read_star_empty  — 从标准输入 READ(5, *)，交互式 I/O 跳过
-[ ] read_star_integer
+[x] read_star_integer  — 从标准输入 READ(5, *)，交互式 I/O 跳过
 [ ] read_star_print_star
 [x] arg_mismatch_external
 [x] arg_mismatch_fewer

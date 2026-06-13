@@ -735,10 +735,10 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                     case '(': {
                         p++; // skip '('
                         const char* group_start = p; // save position for repeats
-                        if (repeat > 1) {
-                            // Emit start marker BEFORE first iteration
-                            result += '\x02';
-                        }
+                        // Emit start marker BEFORE first iteration (always, even for
+                        // repeat=1, so the runtime parser can identify the data group
+                        // and set data_spec_start correctly for wrap-around)
+                        result += '\x02';
                         for (int r = 0; r < repeat; r++) {
                             p = group_start; // reset to group start for each repeat
                             parse_group(1);  // process one iteration
@@ -1195,9 +1195,10 @@ struct write_builder {
             if (group_break2_spec >= 0) {
                 data_spec_start = group_break_spec;
             } else if (group_break_spec >= 0) {
-                int group_width = nspec - group_break_spec;
-                data_spec_start = group_break_spec - group_width;
-                if (data_spec_start < 0) data_spec_start = 0;
+                // Single group: data starts at the group marker position.
+                // For formats like (a/,(6e20.12)), the %s header precedes the
+                // data group; data_spec_start must skip past the header.
+                data_spec_start = group_break_spec;
             } else {
                 data_spec_start = 0;
             }

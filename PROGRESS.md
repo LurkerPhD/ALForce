@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 4 |
+| ⚠ 输出不一致 (DIFF) | 3 |
 | ⊘ 黑名单 (blacklist) | 13 |
-| ✅ 已完成 (PASS) | 579 |
+| ✅ 已完成 (PASS) | 580 |
 | **总计** | **596** |
 
 ### ❌ C++编译失败
@@ -29,7 +29,6 @@
 
 > C++ 输出与 Fortran 基准对比不一致
 
-[ ] real_array_example
 [ ] sizeof
 [ ] write_format
 [ ] write_read_unformatted
@@ -530,6 +529,7 @@
 [x] read_test_1_iostat
 [x] read_test_2
 [x] read_test_3
+[x] real_array_example
 [x] real_array_sum
 [x] recursive_subroutine
 [x] recursive_subroutine_f90

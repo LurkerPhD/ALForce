@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 5 |
+| ⚠ 输出不一致 (DIFF) | 4 |
 | ⊘ 黑名单 (blacklist) | 61 |
-| ✅ 已完成 (PASS) | 611 |
+| ✅ 已完成 (PASS) | 612 |
 | **总计** | **677** |
 
 ### ❌ C++编译失败
@@ -97,7 +97,6 @@
 [x] write  — Hollerith constant 4H(a ) in WRITE(NOUT, OPT) assigned-format: already supported by existing pipeline (Hollerith stored in integer array, printed as integer via list-directed format)
 [x] write_double  — list-directed double precision output: already supported by existing pipeline (24.15e format for -r8 double values)
 [ ] write_format  — Fix format reversion trailing text and repeat-group boundary tracking; remaining nested-group reversion and exercise_complex still DIFF
-[ ] write_real
 [ ] write_star
 
 ### ⊘ 黑名单
@@ -715,4 +714,4 @@
 [x] open_replace  — OPEN/CLOSE/WRITE/READ with file status='replace' and 'old': already supported by existing runtime file I/O
 [x] open_status  — OPEN STATUS specifiers: fix close(unit, status='delete') case-sensitive comparison; fix IOSTAT for STATUS='NEW' to match ifort (10)
 [x] ops  — already supported by existing pipeline (logical ops, string concat, arithmetic, relational ops)
-
+[x] write_real  — List-directed real output: already supported by existing pipeline (handles various magnitudes from 1E-3 to 1E17)

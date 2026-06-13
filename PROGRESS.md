@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 2 |
+| ⚠ 输出不一致 (DIFF) | 1 |
 | ⊘ 黑名单 (blacklist) | 56 |
-| ✅ 已完成 (PASS) | 629 |
+| ✅ 已完成 (PASS) | 630 |
 | **总计** | **687** |
 
 ### ❌ C++编译失败
@@ -109,7 +109,6 @@
 [x] character_assign_star1  — CHARACTER*(*) 假设长度形参 + CHARACTER*N 赋值，ifort PASS，gfortran 编译器限制留黑名单
 [x] character_assign_star1_f90  — CHARACTER(LEN=*) 自由格式 LEN=* 解析修复，ifort PASS，gfortran 编译器限制留黑名单
 [x] character_function_3  — CHARACTER*1 函数内部子串赋值 fun(1:1) = 'y' codegen 修复：函数返回值变量重定向到 _result_val；ifort 参考二进制 SIGSEGV 崩溃（主程序未声明 character fun*1 导致接口不匹配）
-[ ] data_09
 [ ] data_10
 [ ] data_18
 [ ] data_27
@@ -322,6 +321,7 @@
 [x] data_04
 [x] data_05
 [x] data_08  — DATA before DIMENSION statement: already supported by existing parser and codegen
+[x] data_09  — DATA before DIMENSION with multiple variables: already supported by existing parser and codegen
 [x] data_11
 [x] data_12
 [x] data_13

@@ -1,2 +1,2 @@
- OPT =    2314885530819060008
+ OPT =    539582760
 Hello from Fortran 77!

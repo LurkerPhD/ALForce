@@ -9,18 +9,17 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 7 |
+| ❌ C++编译失败 (build) | 6 |
 | ❌ convert失败 | 19 |
 | ⚠ 输出不一致 (DIFF) | 14 |
 | ⊘ 黑名单 (blacklist) | 11 |
-| ✅ 已完成 (PASS) | 589 |
+| ✅ 已完成 (PASS) | 590 |
 | **总计** | **640** |
 
 ### ❌ C++编译失败
 
 > C++ 编译失败或有链接错误
 
-[ ] equal_operands
 [ ] imag
 [ ] parameters_2
 [ ] real_hollerith
@@ -320,6 +319,7 @@
 [x] dynamic_parameters_3
 [x] dynamic_parameters_4
 [x] dynamic_parameters_5
+[x] equal_operands
 [x] elemental_function
 [x] entry_and_format_label
 [x] entry_and_stmt

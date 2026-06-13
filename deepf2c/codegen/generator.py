@@ -11369,6 +11369,19 @@ class CppGenerator:
                 if _is_single_char_lit(left) and ".to_string()" in right:
                     inner = left[1:-1] if len(left) == 3 else "'"
                     left = f'"{inner}"'
+                # When comparing complex values, ensure the literal type matches the
+                # variable type. f2c_complex (float-based) vs f2c_dcomplex (double-based)
+                # can't be compared directly in C++.
+                if isinstance(right_node, dict) and right_node.get("__type__") == "Literal" and right_node.get("lit_type") == "COMPLEX":
+                    other_name = _get_node_name(left_node)
+                    other_type = self._local_var_types.get(other_name, "") if other_name else ""
+                    if other_type and "f2c_dcomplex" in other_type:
+                        right = right.replace("f2c_complex{", "f2c_dcomplex{", 1)
+                if isinstance(left_node, dict) and left_node.get("__type__") == "Literal" and left_node.get("lit_type") == "COMPLEX":
+                    other_name = _get_node_name(right_node)
+                    other_type = self._local_var_types.get(other_name, "") if other_name else ""
+                    if other_type and "f2c_dcomplex" in other_type:
+                        left = left.replace("f2c_complex{", "f2c_dcomplex{", 1)
             # Check for operator overloading: operator(+), operator(*), etc.
             # Only apply when at least one operand is a variable of derived (struct)
             # type — identified by looking up _local_var_types.

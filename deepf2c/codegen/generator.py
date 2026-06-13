@@ -2451,6 +2451,7 @@ class CppGenerator:
         """Scan all units' body for DataStmt and build {varname: [values]} map.
         Only handles simple Identifier targets (no ArrayRef, no ImpliedDo)."""
         data_map = {}
+        param_vals = getattr(self, '_param_values', {})
         # Collect DATA from all units, preferring PROGRAM over SUBROUTINE for COMMON vars
         program_data = {}
         sub_data = {}
@@ -2464,6 +2465,7 @@ class CppGenerator:
                     continue
                 targets = stmt.get("targets", [])
                 values = stmt.get("values", [])
+                values = self._expand_data_repeat_counts(values, param_vals)
                 # Skip if any target is ImpliedDo or ArrayRef (handled by _emit_data)
                 has_complex = False
                 for t in targets:
@@ -3706,6 +3708,7 @@ class CppGenerator:
         module_vars = getattr(self, '_module_var_names', set())
         declared.update(v.lower() for v in module_vars)
         data_map = {}  # varname -> [values from DATA statements]
+        param_vals = getattr(self, '_param_values', {})
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                 for vi in stmt.get("variables", []):
@@ -3718,6 +3721,7 @@ class CppGenerator:
             elif isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
                 targets = stmt.get("targets", [])
                 values = stmt.get("values", [])
+                values = self._expand_data_repeat_counts(values, param_vals)
                 # Skip complex targets (ImpliedDo, ArrayRef) — handled by _emit_data
                 has_complex = False
                 for t in targets:
@@ -4576,6 +4580,7 @@ class CppGenerator:
             elif isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
                 targets = stmt.get("targets", [])
                 values = stmt.get("values", [])
+                values = self._expand_data_repeat_counts(values, self._param_values)
                 # Skip complex targets (ImpliedDo, ArrayRef) — handled by _emit_data
                 has_complex = False
                 for t in targets:
@@ -5167,6 +5172,7 @@ class CppGenerator:
             elif isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
                 targets = stmt.get("targets", [])
                 values = stmt.get("values", [])
+                values = self._expand_data_repeat_counts(values, getattr(self, '_param_values', {}))
                 # Skip complex targets (ImpliedDo, ArrayRef) — handled by _emit_data
                 has_complex = False
                 for t in targets:
@@ -11596,16 +11602,36 @@ class CppGenerator:
 
     def _resolve_data_node(self, node: dict):
         """Extract (raw, lit_type) from a DATA value dict node.
-        If node is an Identifier referring to a PARAMETER, resolves to its integer value."""
+        If node is an Identifier referring to a PARAMETER, resolves to its integer value.
+        If node is DataRepeatCount, resolves the inner value."""
         if node.get("__type__") == "Identifier":
             name_low = node.get("name", "").lower()
             pv = getattr(self, '_param_values', {})
             if name_low in pv:
                 return (pv[name_low], "INTEGER")
             return (0, "")
+        if node.get("__type__") == "DataRepeatCount":
+            # Expand the inner value (expansion to multiple values handled elsewhere)
+            inner = node.get("value", {})
+            return self._resolve_data_node(inner)
         raw = node.get("value", 0)
         lit_type = node.get("lit_type", "")
         return (raw, lit_type)
+
+    @staticmethod
+    def _expand_data_repeat_counts(values: list, param_values: dict) -> list:
+        """Expand DataRepeatCount nodes in a DATA value list using param_values."""
+        expanded = []
+        for v in values:
+            if isinstance(v, dict) and v.get("__type__") == "DataRepeatCount":
+                count_name = v.get("count_name", "").lower()
+                count = int(param_values.get(count_name, 1))
+                val_node = v.get("value", v)
+                for _ in range(count):
+                    expanded.append(val_node)
+            else:
+                expanded.append(v)
+        return expanded
 
     @staticmethod
     def _data_value_to_cpp(raw, ctype: str) -> str:

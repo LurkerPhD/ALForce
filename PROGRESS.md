@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 19 |
+| ⚠ 输出不一致 (DIFF) | 18 |
 | ⊘ 黑名单 (blacklist) | 2 |
-| ✅ 已完成 (PASS) | 575 |
+| ✅ 已完成 (PASS) | 576 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -29,7 +29,6 @@
 
 > C++ 输出与 Fortran 基准对比不一致
 
-[ ] data_16
 [ ] f90_assign_char_at_decl
 [ ] formats
 [ ] hollerith_repeat
@@ -225,6 +224,7 @@
 [x] data_13
 [x] data_14
 [x] data_15
+[x] data_16
 [x] data_17
 [x] data_19
 [x] data_20

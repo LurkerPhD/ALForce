@@ -2363,6 +2363,7 @@ class FortranParser:
                         continue
                     # Handle repeat count: n*val
                     repeat_count = 1
+                    repeat_count_param = None  # PARAMETER name for repeat count
                     if self.peek().kind == TokenKind.INTEGER_LIT:
                         saved_pos = self.pos
                         lit = self.advance()
@@ -2371,16 +2372,31 @@ class FortranParser:
                             repeat_count = int(lit.value)
                         else:
                             self.pos = saved_pos  # not a repeat count
+                    elif self.peek().kind == TokenKind.IDENTIFIER:
+                        saved_pos = self.pos
+                        id_tok = self.advance()
+                        if self.match(TokenKind.OPERATOR, "*"):
+                            self.advance()
+                            # PARAMETER-based repeat count: param*value
+                            repeat_count_param = id_tok.value
+                        else:
+                            self.pos = saved_pos  # not a repeat count
                     if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
                                              TokenKind.STRING_LIT, TokenKind.DOUBLE_LIT,
                                              TokenKind.HEX_LIT):
                         val_node = self.parse_literal()
-                        for _ in range(repeat_count):
-                            ds.values.append(val_node)
+                        if repeat_count_param:
+                            ds.values.append({"__type__": "DataRepeatCount", "count_name": repeat_count_param, "value": val_node})
+                        else:
+                            for _ in range(repeat_count):
+                                ds.values.append(val_node)
                     elif self.peek().kind == TokenKind.HOLLERITH:
                         h_val = self.advance().value
-                        for _ in range(repeat_count):
-                            ds.values.append(Literal(value=h_val, lit_type="HOLLERITH"))
+                        if repeat_count_param:
+                            ds.values.append({"__type__": "DataRepeatCount", "count_name": repeat_count_param, "value": Literal(value=h_val, lit_type="HOLLERITH")})
+                        else:
+                            for _ in range(repeat_count):
+                                ds.values.append(Literal(value=h_val, lit_type="HOLLERITH"))
                     elif self.match(TokenKind.OPERATOR, "-"):
                         # Negative number: -0.49 or -(1, -2) → negate literal/complex value
                         self.advance()
@@ -2391,8 +2407,11 @@ class FortranParser:
                                 lit.value = "-" + lit.value
                             else:
                                 lit.value = -lit.value
-                            for _ in range(repeat_count):
-                                ds.values.append(lit)
+                            if repeat_count_param:
+                                ds.values.append({"__type__": "DataRepeatCount", "count_name": repeat_count_param, "value": lit})
+                            else:
+                                for _ in range(repeat_count):
+                                    ds.values.append(lit)
                         elif self.match(TokenKind.DELIMITER, "("):
                             # -(real, imag): negated complex literal in DATA
                             self.advance()  # consume (
@@ -2451,8 +2470,12 @@ class FortranParser:
                         # Logical constant in DATA statement: .true. / .false.
                         tok = self.advance()
                         val = 1 if tok.value.upper() in (".TRUE.", ".T.") else 0
-                        for _ in range(repeat_count):
-                            ds.values.append(Literal(value=val, lit_type="LOGICAL"))
+                        lit = Literal(value=val, lit_type="LOGICAL")
+                        if repeat_count_param:
+                            ds.values.append({"__type__": "DataRepeatCount", "count_name": repeat_count_param, "value": lit})
+                        else:
+                            for _ in range(repeat_count):
+                                ds.values.append(lit)
                     elif self.match(TokenKind.DELIMITER, "("):
                         # Complex literal: (real, imag) in DATA statement
                         # real/imag may be numeric literals or identifiers (PARAMETER refs)
@@ -2494,8 +2517,12 @@ class FortranParser:
                     elif self.peek().kind == TokenKind.IDENTIFIER:
                         # PARAMETER name as value: data x /param_name/
                         id_val = self.advance().value
-                        for _ in range(repeat_count):
-                            ds.values.append({"__type__": "Identifier", "name": id_val})
+                        if repeat_count_param:
+                            # Repeat count (PARAMETER) * another PARAMETER value
+                            ds.values.append({"__type__": "DataRepeatCount", "count_name": repeat_count_param, "value": {"__type__": "Identifier", "name": id_val}})
+                        else:
+                            for _ in range(repeat_count):
+                                ds.values.append({"__type__": "Identifier", "name": id_val})
                     else:
                         self.advance()  # skip unrecognized
                 continue

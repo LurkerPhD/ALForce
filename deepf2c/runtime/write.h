@@ -672,7 +672,13 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                     case 'L': case 'l': {
                         int w = 0;
                         p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
-                        if (w == 0) w = 1;
+                        if (w == 0) {
+#ifdef F2C_COMPILER_IFORT
+                            w = 2;
+#else
+                            w = 1;
+#endif
+                        }
                         for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "c";
                         break;
                     }

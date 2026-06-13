@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 3 |
+| ❌ C++编译失败 (build) | 2 |
 | ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 413 |
+| ✅ 已完成 (PASS) | 414 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -29,7 +29,6 @@
 [x] subroutine_6
 [ ] write_1
 [ ] write_fmt_double
-[ ] write_star_real_star_4
 [ ] write_star_real_star_8
 
 ### ❌ convert失败
@@ -690,5 +689,6 @@
 [x] write_pow
 [x] write_read_end_err_implied_do
 [x] write_read_unformatted
+[x] write_star_real_star_4
 [x] xor
 

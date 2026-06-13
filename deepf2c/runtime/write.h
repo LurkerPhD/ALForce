@@ -23,6 +23,116 @@ namespace f2c {
 // sig_digits: 9 for real(4), 17 for double
 // Field width: 17 for real(4), 26 for double
 // E exponent digits: 2 for real(4), 3 for double
+
+// ── ifort REAL*4 list-directed formatting ─────────────────────
+// Matches ifort's REAL*4 list-directed output exactly.
+// Uses 7 significant digits, 1P scale for E format, 15-char field.
+inline std::string fortran_list_real_r4(double val) {
+    constexpr int FieldWidth = 15;
+    constexpr int SigDigits = 7;
+    double absv = std::fabs(val);
+
+    // Handle NaN
+    if (std::isnan(val)) {
+        int leading = FieldWidth - 3;
+        if (leading < 0) leading = 0;
+        return std::string(leading, ' ') + "NaN";
+    }
+
+    if (absv == 0.0) {
+        // Zero: E format "0.0000000E+00" (15 chars incl 2 leading spaces)
+        std::string mantissa = "0." + std::string(SigDigits, '0');
+        // Determine exponent part: "E+00" or "E-00"
+        std::string result = mantissa + "E+00";
+        if (static_cast<int>(result.size()) + 2 < FieldWidth) {
+            result = std::string(FieldWidth - 2 - result.size(), ' ') + result;
+        }
+        return std::string(2, ' ') + result;
+    }
+
+    // ifort REAL*4 threshold: E for |val|<0.1 or |val|>=10^7
+    constexpr double hi_thresh = 1.0e7;
+    bool use_e = (absv < 0.1) || (absv >= hi_thresh);
+
+    if (use_e) {
+        // E format with 1P scale: SigDigits digits after decimal.
+        // snprintf %e already gives 1P format (1.ddddddde±ee).
+        char fmt_buf[80];
+        std::snprintf(fmt_buf, sizeof(fmt_buf), "%.*e", SigDigits, val);
+        std::string e_str(fmt_buf);  // e.g. "1.2345678e-30"
+
+        // Split mantissa and exponent at 'e'
+        auto epos = e_str.find('e');
+        std::string mant_str = e_str.substr(0, epos);
+        int e_val = std::stoi(e_str.substr(epos + 1));
+
+        // Ensure exactly SigDigits digits after decimal point
+        auto dotpos = mant_str.find('.');
+        if (dotpos != std::string::npos) {
+            std::string before_dot = mant_str.substr(0, dotpos);
+            std::string after_dot = mant_str.substr(dotpos + 1);
+            if (after_dot.size() > static_cast<size_t>(SigDigits)) {
+                after_dot = after_dot.substr(0, SigDigits);
+            } else {
+                while (after_dot.size() < static_cast<size_t>(SigDigits))
+                    after_dot += '0';
+            }
+            mant_str = before_dot + "." + after_dot;
+        }
+
+        // Build exponent string: sign + at least 2 digits
+        char exp_buf[16];
+        if (e_val < 0) {
+            std::snprintf(exp_buf, sizeof(exp_buf), "-%02d", -e_val);
+        } else {
+            std::snprintf(exp_buf, sizeof(exp_buf), "+%02d", e_val);
+        }
+
+        std::string result = mant_str + "E" + exp_buf;
+        // Pad content to FieldWidth - 2 (reserve 2 leading separator spaces)
+        if (static_cast<int>(result.size()) + 2 < FieldWidth) {
+            result = std::string(FieldWidth - 2 - result.size(), ' ') + result;
+        }
+        return std::string(2, ' ') + result;
+    }
+
+    // F format: exactly SigDigits significant digits
+    if (absv < 1.0) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%.*f", SigDigits, val);
+        std::string s(buf);
+        // "0." + SigDigits digits = 2 + SigDigits chars
+        size_t sig_len = SigDigits + 2;
+        if (val < 0) sig_len += 1;
+        s = s.substr(0, std::min<size_t>(sig_len, s.size()));
+        while (static_cast<int>(s.size()) < static_cast<int>(sig_len)) s += '0';
+        // Format: 2 leading spaces + s + trailing spaces = FieldWidth
+        int trailing = FieldWidth - 2 - static_cast<int>(s.size());
+        if (trailing < 0) trailing = 0;
+        return std::string(2, ' ') + s + std::string(trailing, ' ');
+    } else {
+        int num_int_digits = static_cast<int>(std::floor(std::log10(absv))) + 1;
+        int dec_places = std::max(0, SigDigits - num_int_digits);
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%.*f", dec_places, val);
+        std::string s(buf);
+        if (dec_places == 0 && s.find('.') == std::string::npos) s += '.';
+        // Content: exactly SigDigits significant digits
+        int num_part_len = SigDigits + 1;
+        if (val < 0) num_part_len += 1;
+        if (static_cast<int>(s.size()) > num_part_len) {
+            s = s.substr(0, num_part_len);
+        } else {
+            while (static_cast<int>(s.size()) < num_part_len) s += '0';
+        }
+        // Format: 3 leading spaces + s + 4 trailing spaces = FieldWidth
+        int content_plus_trailing = FieldWidth - 3;
+        int trailing = content_plus_trailing - static_cast<int>(s.size());
+        if (trailing < 0) trailing = 0;
+        return std::string(3, ' ') + s + std::string(trailing, ' ');
+    }
+}
+
 template<int SigDigits = 9>
 inline std::string fortran_list_real(double val) {
     // ifort -r8: doubles get 22-char fields; -r4: singles get 17-char fields
@@ -626,6 +736,11 @@ inline void write_default_fp(FILE* fp, T val) {
             fprintf(fp, "%s", s.c_str());
         }
     }
+    else if constexpr (std::is_same_v<T, f2c_r4>) {
+        // REAL*4 (float): match ifort REAL*4 list-directed format
+        std::string s = fortran_list_real_r4((double)val);
+        fprintf(fp, "%s", s.c_str());
+    }
     else if constexpr (std::is_same_v<T, f2c_logical>) {
         fprintf(fp, " %c", val.val ? 'T' : 'F');    // Fortran: T/F
     } else if constexpr (std::is_same_v<T, const char*> || std::is_same_v<T, char*>) {
@@ -765,6 +880,10 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
             while (!is.empty() && is.back() == ' ') is.pop_back();
             fprintf(fp, "(%s,%s)", rs.c_str(), is.c_str());
         }
+    } else if constexpr (std::is_same_v<T, f2c_r4>) {
+        // REAL*4 (float): match ifort REAL*4 list-directed format
+        std::string s = fortran_list_real_r4((double)val);
+        fprintf(fp, "%s", s.c_str());
     } else if constexpr (std::is_same_v<T, bool>) {
         fprintf(fp, "%c", val ? 'T' : 'F');
     } else if constexpr (std::is_integral_v<T>) {
@@ -1095,6 +1214,8 @@ struct write_builder {
 #else
                 est = 17;  // right-justified in 17-char field
 #endif
+            else if constexpr (std::is_same<std::decay_t<T>, f2c_r4>::value)
+                est = 17;  // REAL*4: 17-char field
             else if constexpr (std::is_same<std::decay_t<T>, f2c_double>::value)
                 est = 25;
             else if constexpr (std::is_same<std::decay_t<T>, f2c_complex>::value)
@@ -1171,6 +1292,8 @@ struct write_builder {
 #else
             col_pos += 17;
 #endif
+        else if constexpr (std::is_same<std::decay_t<T>, f2c_r4>::value)
+            col_pos += 17;  // REAL*4: 17-char field
         else if constexpr (std::is_same<std::decay_t<T>, f2c_double>::value)
             col_pos += 25;
         else if constexpr (std::is_same<std::decay_t<T>, f2c_complex>::value)

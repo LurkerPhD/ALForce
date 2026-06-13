@@ -12,6 +12,7 @@ from deepf2c.pipeline_utils import read_json, write_json, setup_logging, text_sh
 def _is_fixed_format(filepath: str) -> bool:
     """Determine if a Fortran file uses fixed format based on extension and content."""
     import os
+    import re
     ext = os.path.splitext(filepath)[1].lower()
     # .f90, .f95, .f03, .f08, .F90 etc are free format by default
     if ext in {'.f90', '.f95', '.f03', '.f08',
@@ -20,7 +21,9 @@ def _is_fixed_format(filepath: str) -> bool:
         # (c or C in column 1). Some .f90 files (e.g., DEC STRUCTURE
         # examples) use fixed-format layout despite the .f90 extension.
         # Exclude Fortran keywords that start with c/C to avoid false
-        # positives (e.g., 'contains', 'call', 'common', etc.).
+        # positives.  Extract the leading alphabetic stem from the
+        # first token so that e.g. ``complex(kind=8),`` is recognised
+        # as the keyword COMPLEX rather than as a comment marker.
         _C_KEYWORDS = {'CONTAINS', 'CALL', 'COMMON', 'COMPLEX', 'CHARACTER',
                        'CYCLE', 'CLOSE', 'CONTINUE', 'CASE'}
         try:
@@ -29,7 +32,11 @@ def _is_fixed_format(filepath: str) -> bool:
                     stripped = line.rstrip('\n\r')
                     if stripped and stripped[0] in 'Cc*':
                         word = stripped.split()[0].upper() if stripped.split() else ''
-                        if word not in _C_KEYWORDS:
+                        # Extract only the leading alphabetic stem so that
+                        # ``COMPLEX(KIND=8),`` is reduced to ``COMPLEX``.
+                        stem = re.match(r'[A-Z_]+', word)
+                        keyword = stem.group(0) if stem else word
+                        if keyword not in _C_KEYWORDS:
                             return True
         except OSError:
             pass

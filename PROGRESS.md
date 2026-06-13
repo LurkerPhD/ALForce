@@ -9,17 +9,16 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 2 |
+| ❌ C++编译失败 (build) | 1 |
 | ❌ convert失败 | 1 |
 | ⚠ 输出不一致 (DIFF) | 24 |
-| ✅ 已完成 (PASS) | 569 |
+| ✅ 已完成 (PASS) | 570 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
 
 > C++ 编译失败或有链接错误
 
-[ ] f90_module3
 [ ] func_in_if_cond
 
 ### ❌ convert失败
@@ -326,6 +325,7 @@
 [x] f90_module1
 [x] f90_module2
 [x] f90_module_for_each_entry
+[x] f90_module3
 [x] f90_multi_attribute
 [x] f90_multi_attribute2
 [x] f90_multi_line_string

@@ -1463,12 +1463,12 @@ struct write_builder {
             }
             prev_char = true;
         } else if constexpr (std::is_same_v<std::decay_t<T>, f2c_integer>) {
-            // List-directed integer: no leading space before first item on record
-            // (unlike write_default_fp which uses F2C_FMT_INTEGER with a leading space)
+            // List-directed integer: match ifort output width
+            // (22 chars for 8-byte, same as formatted via F2C_FMT_INTEGER " %21ld").
 #ifdef F2C_INTEGER_IS_I8
-            fprintf(fp, "%21ld", (int64_t)val);
+            fprintf(fp, " %21ld", (int64_t)val);
 #else
-            fprintf(fp, "%12d", (int)val);
+            fprintf(fp, " %12d", (int)val);
 #endif
             prev_char = false;
         } else {
@@ -1480,9 +1480,9 @@ struct write_builder {
         // Update column position after writing
         if constexpr (std::is_same<std::decay_t<T>, f2c_integer>::value) {
 #ifdef F2C_INTEGER_IS_I8
-            col_pos += 21;  // "%21ld"
+            col_pos += 22;  // " %21ld" = 22 chars
 #else
-            col_pos += 12;  // "%12d"
+            col_pos += 13;  // " %12d" = 13 chars
 #endif
         } else if constexpr (std::is_same<std::decay_t<T>, f2c_logical>::value)
             col_pos += 2;
@@ -1660,6 +1660,14 @@ struct write_builder {
                 fseeko(fp, (off_t)(rec_num - 1) * info.recl, SEEK_SET);
             }
         }
+    }
+
+    // ── operator, for data_var<T> (unwraps to plain T) ──
+    template<typename T>
+    write_builder& operator,(const f2c::data_var<T>& val) {
+        // Unwrap so write_one_default sees the plain type T and applies
+        // correct formatting instead of falling into the generic branch.
+        return (*this), static_cast<const T&>(val.val);
     }
 
     // ── operator, for regular values ──

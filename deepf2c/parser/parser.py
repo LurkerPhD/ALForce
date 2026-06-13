@@ -1542,6 +1542,9 @@ class FortranParser:
                             self.advance()  # consume =
                         if self.peek().kind == TokenKind.INTEGER_LIT:
                             val = int(self.advance().value)
+                        elif self.peek().kind == TokenKind.OPERATOR and self.peek().value == '*':
+                            self.advance()  # consume *
+                            val = -1  # assumed length: LEN=*
                         elif self.peek().kind == TokenKind.IDENTIFIER:
                             ident = self.advance().value
                             if ident.lower() in self._param_values:

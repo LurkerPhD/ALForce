@@ -106,8 +106,8 @@
 [x] arg_mismatch_external — 底层ABI类型双关(INTEGER↔REAL位重新解释)无法在C++中复现，属于不可解决的ABI差异
 [ ] arg_mismatch_kind
 [x] char2function  — 使用非标准 DEC 逗号子串语法 chrx(2,4)，gfortran/ifort 均无法编译；代码生成器已支持将 CHARACTER 标量变量的 FunctionCall 转译为子串访问
-[ ] character_assign_star1
-[ ] character_assign_star1_f90
+[x] character_assign_star1  — CHARACTER*(*) 假设长度形参 + CHARACTER*N 赋值，ifort PASS，gfortran 编译器限制留黑名单
+[x] character_assign_star1_f90  — CHARACTER(LEN=*) 自由格式 LEN=* 解析修复，ifort PASS，gfortran 编译器限制留黑名单
 [ ] character_func
 [ ] character_function_3
 [ ] contains_func_in_func

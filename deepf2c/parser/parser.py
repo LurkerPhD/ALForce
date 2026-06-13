@@ -1765,14 +1765,20 @@ class FortranParser:
                     elif (self.peek().kind == TokenKind.DELIMITER and
                           self.peek().value == "("):
                         # CHARACTER*(*) assumed-length or CHARACTER*(var) variable-length
+                        # e.g., character str2*(*), character strings*(size)(dim)
                         self.advance()  # consume (
                         if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
-                            self.advance()  # consume *
-                        if self.peek().kind == TokenKind.IDENTIFIER:
-                            self.advance()  # consume the variable name or star-name
+                            self.advance()  # consume * — assumed-length
+                            var_len = -1  # sentinel for assumed-length
+                        elif self.peek().kind == TokenKind.IDENTIFIER:
+                            ident = self.advance().value  # consume the variable name
+                            # Try to resolve from PARAMETER values
+                            if ident.lower() in self._param_values:
+                                var_len = self._param_values[ident.lower()]
+                            else:
+                                var_len = -1  # assumed-length
                         if self.match(TokenKind.DELIMITER, ")"):
                             self.advance()  # consume )
-                        var_len = -1  # sentinel for assumed-length
 
                 # Check for array dimensions after *len: name*len(dim1, dim2, ...)
                 if self.match(TokenKind.DELIMITER, "("):

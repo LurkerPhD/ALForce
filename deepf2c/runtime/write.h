@@ -1323,10 +1323,14 @@ struct write_builder {
                                  std::is_same_v<std::decay_t<decltype(val)>, const char*> ||
                                  std::is_same_v<std::decay_t<decltype(val)>, char*> ||
                                  std::is_same_v<std::decay_t<T>, std::string>;
+        // Track whether we used nospace for char (for col_pos calculation below)
+        bool _wrote_char_nospace = false;
         if constexpr (is_char) {
-            if (!first && prev_char)
+            bool _use_nospace = (!first && prev_char);
+            if (_use_nospace) {
                 write_default_nospace_fp(fp, val);
-            else
+                _wrote_char_nospace = true;
+            } else
                 write_default_fp(fp, val);
             prev_char = true;
         } else if constexpr (is_fstring<std::decay_t<T>>::value) {
@@ -1407,6 +1411,10 @@ struct write_builder {
                 }
             } else if constexpr (is_fstring<std::decay_t<T>>::value) {
                 col_pos += val.len();
+            } else if constexpr (std::is_same<std::decay_t<T>, char>::value) {
+                // char: write_default_fp prints " %c" (2 chars: space + char)
+                // or write_default_nospace_fp prints "%c" (1 char, no leading space)
+                col_pos += _wrote_char_nospace ? 1 : 2;
             } else {
                 long cur = ftell(fp);
                 if (cur >= 0) col_pos = static_cast<int>(cur);

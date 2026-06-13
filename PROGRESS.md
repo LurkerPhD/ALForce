@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 20 |
+| ❌ convert失败 | 19 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 436 |
+| ✅ 已完成 (PASS) | 437 |
 | **总计** | **648** |
 
 ### ❌ C++编译失败
@@ -32,7 +32,6 @@
 
 > Pipeline 转换（Fortran → C++）失败
 
-[ ] hollerith_repeat
 [ ] if_name_test
 [ ] integer_character
 [ ] interface_block
@@ -504,6 +503,7 @@
 [x] hexadecimal
 [x] hollerith_data2
 [x] hollerith_literal
+[x] hollerith_repeat
 [x] iand
 [x] ibclr
 [x] ibset

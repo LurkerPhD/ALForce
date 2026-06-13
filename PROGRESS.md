@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 19 |
+| ❌ convert失败 | 18 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 437 |
+| ✅ 已完成 (PASS) | 438 |
 | **总计** | **648** |
 
 ### ❌ C++编译失败
@@ -32,7 +32,6 @@
 
 > Pipeline 转换（Fortran → C++）失败
 
-[ ] if_name_test
 [ ] integer_character
 [ ] interface_block
 [ ] loc
@@ -691,4 +690,5 @@
 [x] write_star_real_star_8
 [x] xor
 [x] cray_pointer_basic
+[x] if_name_test
 

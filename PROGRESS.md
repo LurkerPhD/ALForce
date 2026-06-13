@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 91 |
+| ⚠ 输出不一致 (DIFF) | 90 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 506 |
+| ✅ 已完成 (PASS) | 507 |
 | **总计** | **649** |
 
 ### ❌ C++编译失败
@@ -56,7 +56,6 @@
 [x] data_07  — COMMON DATA one-time init: use file-scope static flag instead of per-function static flag to prevent re-initialization when multiple subroutines DATA-initialize the same COMMON variable
 [x] data_double_from_double_and_float  — DATA DOUBLE PRECISION implied-do in BLOCK DATA with mixed float literals and exponent-notation values
 [x] data_trans  — Hollerith DATA with multi-target initialization: fix value distribution for array+scalar combined targets; fix HOLLERITH array initializer priority over single-value check in _emit_declaration
-[ ] entry_data_hollerith_bug
 [ ] entry_fun_3
 [ ] entry_have_goto
 [ ] entry_sub_2
@@ -422,6 +421,7 @@
 [x] elemental_function
 [x] entry_and_format_label
 [x] entry_and_stmt  — ENTRY + 交替返回综合测试已支持
+[x] entry_data_hollerith_bug  — ENTRY with HOLLERITH DATA: handle no-param ENTRY body code extraction and Hollerith DATA in alternate entry
 [x] entry_fun_2
 [x] entry_sub_1
 [x] entry_sub_3

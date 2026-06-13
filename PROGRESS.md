@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 53 |
+| ⚠ 输出不一致 (DIFF) | 52 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 545 |
+| ✅ 已完成 (PASS) | 546 |
 | **总计** | **650** |
 
 ### ❌ C++编译失败
@@ -76,7 +76,7 @@
 [x] include_test  — INCLUDE directive resolution in preprocessor step (same fix)
 [x] inquire_opened  — INQUIRE(FILE=..., OPENED=) with path variants: already supported by existing runtime inquire_file_builder path normalization (realpath)
 [x] integer_str  — Hollerith DATA INTEGER init: already supported by existing pipeline
-[ ] intrinsic_func_iand
+[x] intrinsic_func_iand  — IAND intrinsic: already supported by existing pipeline (bit_iand in common.h)
 [ ] intrinsic_func_ishft
 [ ] intrinsic_func_ishft_2
 [ ] intrinsics_as_actual_arg

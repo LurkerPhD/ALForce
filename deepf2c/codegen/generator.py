@@ -11349,6 +11349,18 @@ class CppGenerator:
                     elif other_type and "integer" in other_type.lower():
                         left = CppGenerator._hollerith_to_int_str(str(left_node.get("value", "0")))
                     # else: keep hollerith_to_real (default from _expr_str)
+                # When comparing a .to_string() result (from TRIM intrinsic) against
+                # a single CHARACTER literal, promote the char literal to a C++ string
+                # literal.  std::string != char does not compile.
+                def _is_single_char_lit(s: str) -> bool:
+                    return (len(s) == 3 and s.startswith("'") and s.endswith("'")
+                            and s[1] != "'") or s == r"'\''"
+                if _is_single_char_lit(right) and ".to_string()" in left:
+                    inner = right[1:-1] if len(right) == 3 else "'"
+                    right = f'"{inner}"'
+                if _is_single_char_lit(left) and ".to_string()" in right:
+                    inner = left[1:-1] if len(left) == 3 else "'"
+                    left = f'"{inner}"'
             # Check for operator overloading: operator(+), operator(*), etc.
             # Only apply when at least one operand is a variable of derived (struct)
             # type — identified by looking up _local_var_types.

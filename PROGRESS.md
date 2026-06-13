@@ -9,17 +9,15 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 1 |
+| ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 1 |
 | ⚠ 输出不一致 (DIFF) | 24 |
-| ✅ 已完成 (PASS) | 570 |
+| ✅ 已完成 (PASS) | 571 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
 
 > C++ 编译失败或有链接错误
-
-[ ] func_in_if_cond
 
 ### ❌ convert失败
 
@@ -356,6 +354,7 @@
 [x] format_stmt_1
 [x] format_str_blank_str
 [x] format_used_twice
+[x] func_in_if_cond
 [x] function_calls_with_its_name_as_arg
 [x] function_data_type_in_body
 [x] function_no_arg_with_common_in_expression

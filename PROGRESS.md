@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 1 |
+| ❌ convert失败 | 0 |
 | ⚠ 输出不一致 (DIFF) | 14 |
 | ⊘ 黑名单 (blacklist) | 11 |
-| ✅ 已完成 (PASS) | 614 |
+| ✅ 已完成 (PASS) | 615 |
 | **总计** | **640** |
 
 ### ❌ C++编译失败
@@ -25,7 +25,6 @@
 > Pipeline 转换（Fortran → C++）失败
 
 [x] comm_EQ_name
-[ ] read_unformatted_str_arr
 
 ### ⚠ 输出不一致
 
@@ -565,6 +564,7 @@
 [x] read_test_1_iostat
 [x] read_test_2
 [x] read_test_3
+[x] read_unformatted_str_arr
 [x] real_array_example
 [x] real_array_sum
 [x] real_hollerith

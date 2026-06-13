@@ -9702,6 +9702,12 @@ class CppGenerator:
                     self._local_var_types[vlow] = c_type
                 else:
                     expr_str = self._expr_str(value)
+                    # COMPLEX literal type must match the target variable type.
+                    # A plain (re, im) literal defaults to f2c_complex (float components),
+                    # but when assigned to an f2c_dcomplex target it should be f2c_dcomplex.
+                    if (isinstance(value, dict) and value.get("lit_type") == "COMPLEX"
+                            and c_type in ("f2c_dcomplex", "f2c::f2c_dcomplex")):
+                        expr_str = expr_str.replace("f2c_complex{", "f2c_dcomplex{", 1)
                     # Collect variable references from the expression AST to detect
                     # dependencies on non-constexpr PARAMETERs (e.g., n4 used by n5).
                     if self._has_non_constexpr_dep(value):

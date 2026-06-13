@@ -9,18 +9,17 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 5 |
+| ❌ C++编译失败 (build) | 4 |
 | ❌ convert失败 | 19 |
 | ⚠ 输出不一致 (DIFF) | 14 |
 | ⊘ 黑名单 (blacklist) | 11 |
-| ✅ 已完成 (PASS) | 591 |
+| ✅ 已完成 (PASS) | 592 |
 | **总计** | **640** |
 
 ### ❌ C++编译失败
 
 > C++ 编译失败或有链接错误
 
-[ ] parameters_2
 [ ] real_hollerith
 [ ] sizeRev
 [ ] string_sub_array_passing
@@ -315,6 +314,7 @@
 [x] dtanh
 [x] dynamic_parameters_1
 [x] dynamic_parameters_2
+[x] parameters_2
 [x] dynamic_parameters_3
 [x] dynamic_parameters_4
 [x] dynamic_parameters_5

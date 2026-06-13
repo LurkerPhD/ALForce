@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 7 |
+| ⚠ 输出不一致 (DIFF) | 6 |
 | ⊘ 黑名单 (blacklist) | 61 |
-| ✅ 已完成 (PASS) | 609 |
+| ✅ 已完成 (PASS) | 610 |
 | **总计** | **677** |
 
 ### ❌ C++编译失败
@@ -95,7 +95,7 @@
 [x] sub_fun_3  — External function passed as argument: already supported by existing pipeline via reinterpret_cast<void*> at call site and cast back to function pointer in subroutine
 [x] transfer_with_literal — already supported by existing pipeline: f2c::transfer template in common.h handles array-to-character transfer with literal mold
 [x] write  — Hollerith constant 4H(a ) in WRITE(NOUT, OPT) assigned-format: already supported by existing pipeline (Hollerith stored in integer array, printed as integer via list-directed format)
-[ ] write_double
+[x] write_double  — list-directed double precision output: already supported by existing pipeline (24.15e format for -r8 double values)
 [ ] write_format
 [ ] write_name
 [ ] write_real

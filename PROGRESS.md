@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 21 |
+| ⚠ 输出不一致 (DIFF) | 20 |
 | ⊘ 黑名单 (blacklist) | 61 |
-| ✅ 已完成 (PASS) | 594 |
+| ✅ 已完成 (PASS) | 595 |
 | **总计** | **676** |
 
 ### ❌ C++编译失败
@@ -90,7 +90,6 @@
 [x] read_iostat_from_file  — A-format read field padding: when field width > record length, pad with spaces before applying right-justify rules
 [x] read_iostat_from_string  — Internal-file (CHARACTER) READ with IOSTAT= specifier: iostat reports negative on record exhaustion, positive on format mismatch, zero on success; already supported by existing runtime read_builder iostat_ptr in destructor
 [x] read_rec_iostat  — READ IOSTAT/ERR/END on unopened units: fixed read_builder to treat unopened units as error conditions (ERR) not EOF (END), with ifort-compatible iostat values (29/37)
-[ ] read_test_1
 [ ] read_test_3
 [ ] save_equivalence_1
 [ ] slice1
@@ -615,6 +614,7 @@
 [x] read_iostat_end_err_1
 [x] read_iostat_end_err_2  — READ IOSTAT/END/ERR with formatted reads from string buffer
 [x] read_lines
+[x] read_test_1  — Internal-file CHARACTER READ with A-format already supported by existing pipeline
 [x] read_test_1_iostat
 [x] read_test_2
 [x] real_array_example

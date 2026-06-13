@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 138 |
+| ⚠ 输出不一致 (DIFF) | 137 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 458 |
+| ✅ 已完成 (PASS) | 459 |
 | **总计** | **648** |
 
 ### ❌ C++编译失败
@@ -43,7 +43,6 @@
 
 [ ] arg_mismatch_fewer
 [x] arg_mismatch_string  — CHARACTER*N length mismatch: pad shorter args at call site; fix fmt wrap-around
-[ ] arg_mismatch_type
 [ ] array_assign
 [ ] array_declaration_1
 [ ] array_declaration_2
@@ -258,6 +257,7 @@
 [x] and
 [x] arg_mismatch_extra
 [x] arg_mismatch_scalar_array
+[x] arg_mismatch_type  — INTEGER↔REAL type-punning via void* parameter strategy
 [x] arr_float_2
 [x] array_constructor
 [x] array_in_abs

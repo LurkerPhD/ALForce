@@ -617,6 +617,9 @@ inline void write_default_fp(FILE* fp, T val) {
     } else if constexpr (std::is_same_v<T, f2c_i2>) {
         // INTEGER*2: 6-char field (gfortran I6)
         fprintf(fp, " %6d", (int)val);
+    } else if constexpr (std::is_same_v<T, f2c_i4>) {
+        // INTEGER*4: 12-char field (gfortran I12 / standard F2C_FMT_INTEGER)
+        fprintf(fp, " %12d", (int32_t)val);
     } else if constexpr (std::is_integral_v<T>) {
         // Integer literal fallback: cast to match F2C_FMT_INTEGER
 #ifdef F2C_INTEGER_IS_I8
@@ -1230,7 +1233,7 @@ struct write_builder {
             ido.for_each([this](const T& val) { write_one_fmt(val); });
         } else {
             ido.for_each([this](const T& val) { this->write_one_default(val); });
-            prev_char = false;
+            // prev_char is preserved from the last write_one_default call
             first = false;
         }
         return *this;
@@ -1253,7 +1256,7 @@ struct write_builder {
             ido.for_each([this](const auto& val) {
                 this->write_one_default(val);
             });
-            prev_char = false;
+            // prev_char is preserved from the last write_one_default call
             first = false;
         }
         return *this;

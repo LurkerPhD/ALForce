@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 5 |
+| ❌ C++编译失败 (build) | 4 |
 | ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 411 |
+| ✅ 已完成 (PASS) | 412 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -28,7 +28,6 @@
 [x] slice_open_range
 [x] subroutine_6
 [ ] write_1
-[ ] write_cref
 [ ] write_fmt_double
 [ ] write_internal_file_3
 [ ] write_star_real_star_4
@@ -677,6 +676,7 @@
 [x] volatile
 [x] where_construct
 [x] write_advance
+[x] write_cref
 [x] write_err
 [x] write_format_with_colon
 [x] write_implied_do_1

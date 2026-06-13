@@ -728,9 +728,17 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                     case '(': {
                         p++; // skip '('
                         const char* group_start = p; // save position for repeats
+                        if (repeat > 1) {
+                            // Emit start marker BEFORE first iteration
+                            result += '\x02';
+                        }
                         for (int r = 0; r < repeat; r++) {
                             p = group_start; // reset to group start for each repeat
                             parse_group(1);  // process one iteration
+                            // Emit group boundary marker between iterations
+                            if (r < repeat - 1) {
+                                result += '\x02';
+                            }
                         }
                         break;
                     }
@@ -1027,8 +1035,17 @@ struct write_builder {
     std::string spec_prefixes[32];       // literal text before each %
     int nspec = 0;
     std::string trailing;                // literal text after last spec
+    bool trailing_emitted = false;       // trailing has been output during a wrap
+    bool ever_wrapped = false;           // true if any format wrap-around occurred
     int data_spec_start = 0;             // first non-prefix data spec for wrap-around
     bool skip_prefix = false;            // suppress prefix output during wrap
+    // Group tracking for format reversion with repeat counts
+    int group_break_spec = -1;           // spec index of first group iteration boundary
+    int group_break2_spec = -1;          // spec index of second group iteration boundary
+    std::string group_trailing[16];      // trailing text for each group boundary
+    int ngroups = 0;                     // number of tracked groups
+    int cur_group = 0;                   // current group index being processed
+    int group_item_count = 0;            // items consumed in current group
 
     // ── IOSTAT ──
     iostat_var iostat_ptr;
@@ -1092,8 +1109,8 @@ struct write_builder {
             // Extract format specifiers (both printf %-specs and custom markers)
             std::string current_prefix;
             const char* s = pf_full.c_str();
-            // First collect any prefix before first % or \x01
-            while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01) current_prefix += *s++;
+            // First collect any prefix before first % or \x01 or \x02
+            while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02') current_prefix += *s++;
             while (*s && nspec < 32) {
                 if (*s == '%') {
                     const char* start = s++;
@@ -1119,15 +1136,32 @@ struct write_builder {
                     specs[nspec] = std::string("\x01") + spec_type + std::string(start, s - start);
                     current_prefix.clear();
                     nspec++;
+                } else if (*s == '\x02') {
+                    // Group boundary marker: record boundary position at current nspec
+                    s++;
+                    if (group_break_spec < 0) group_break_spec = nspec;
+                    else if (group_break2_spec < 0) group_break2_spec = nspec;
+                    // Re-enter prefix-gathering mode for the next group
+                    // text after \x02 becomes prefix for the next spec
+                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02') current_prefix += *s++;
                 } else {
                     current_prefix += *s;
                     s++;
                 }
             }
             trailing = current_prefix;
-            // Determine first data spec for wrap-around.
-            // Reset to 0 to include all specs (including %s from A format).
-            data_spec_start = 0;
+            // Determine first data spec for wrap-around using group boundaries.
+            // With leading \x02 markers, group_break_spec is the first iteration start.
+            // data_spec_start = group start spec index for reversion.
+            if (group_break2_spec >= 0) {
+                data_spec_start = group_break_spec;
+            } else if (group_break_spec >= 0) {
+                int group_width = nspec - group_break_spec;
+                data_spec_start = group_break_spec - group_width;
+                if (data_spec_start < 0) data_spec_start = 0;
+            } else {
+                data_spec_start = 0;
+            }
         }
 
         if (item_index < nspec) {
@@ -1290,11 +1324,19 @@ struct write_builder {
                 fprintf(fp, fmt_spec.c_str(), val);
         } else if (nspec > 0) {
             // Wrap around: end current line, start new line with data format
+            // Output the trailing literal text before advancing to new record
+            if (!trailing.empty() && !trailing_emitted) {
+                fprintf(fp, "%s", trailing.c_str());
+                trailing_emitted = true;
+            }
+            ever_wrapped = true;
             item_index = data_spec_start;
             fprintf(fp, "\n");
             // Next call will process through normal flow, but we need to
             // output the value immediately. Call recursively with a flag
             // that suppresses prefix output since we already added \n.
+            // Reset trailing_emitted for the new record
+            trailing_emitted = false;
             skip_prefix = true;
             write_one_fmt(val);
             skip_prefix = false;
@@ -1703,8 +1745,21 @@ struct write_builder {
                 trailing = pf_full;  // all text is trailing (no specs)
             }
             // Output trailing literal text (e.g. ')' after last %s)
-            if (fmt_parsed && !trailing.empty())
-                fprintf(fp, "%s", trailing.c_str());
+            if (fmt_parsed && !trailing.empty()) {
+                bool output_trailing = false;
+                if (group_break2_spec >= 0) {
+                    // Group-aware format: output trailing if last group iteration is complete
+                    int group_width = group_break2_spec - group_break_spec;
+                    if (group_width > 0 && item_index >= data_spec_start + group_width)
+                        output_trailing = true;
+                } else {
+                    // No group markers: output trailing if last pass was complete (all specs consumed)
+                    if (item_index >= nspec)
+                        output_trailing = true;
+                }
+                if (output_trailing)
+                    fprintf(fp, "%s", trailing.c_str());
+            }
             if (!advance_val || strcasecmp(advance_val, "NO") != 0) {
                 // Formatted with ADVANCE='YES': emit newline
                 fprintf(fp, "\n");

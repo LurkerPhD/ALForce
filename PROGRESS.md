@@ -96,7 +96,7 @@
 [x] transfer_with_literal — already supported by existing pipeline: f2c::transfer template in common.h handles array-to-character transfer with literal mold
 [x] write  — Hollerith constant 4H(a ) in WRITE(NOUT, OPT) assigned-format: already supported by existing pipeline (Hollerith stored in integer array, printed as integer via list-directed format)
 [x] write_double  — list-directed double precision output: already supported by existing pipeline (24.15e format for -r8 double values)
-[ ] write_format
+[ ] write_format  — Fix format reversion trailing text and repeat-group boundary tracking; remaining nested-group reversion and exercise_complex still DIFF
 [ ] write_name
 [ ] write_real
 [ ] write_star

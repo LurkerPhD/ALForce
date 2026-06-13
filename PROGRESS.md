@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 123 |
+| ⚠ 输出不一致 (DIFF) | 122 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 473 |
+| ✅ 已完成 (PASS) | 474 |
 | **总计** | **648** |
 
 ### ❌ C++编译失败
@@ -46,7 +46,6 @@
 [x] array_in_common_startwith_0
 [x] call_func_var_pointer  — Cray pointer parameter passing: initialize pointee from already-defined pointer in _emit_pointer_stmt
 [x] call_matmul_para  — Fixed list-directed double field width from 22 to 24 to match ifort -r8
-[ ] common_equivalence_4
 [ ] common_equivalence_5
 [ ] common_equivalence_simple_3
 [ ] common_name_clash_2
@@ -316,6 +315,7 @@
 [x] common_equivalence_1
 [x] common_equivalence_2
 [x] common_equivalence_3
+[x] common_equivalence_4
 [x] common_equivalence_simple_1
 [x] common_equivalence_simple_2
 [x] common_equivalence_simple_4

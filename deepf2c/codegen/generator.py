@@ -2467,7 +2467,7 @@ class CppGenerator:
                 has_complex = False
                 for t in targets:
                     tt = t.get("__type__", "") if isinstance(t, dict) else type(t).__name__
-                    if tt in ("ImpliedDo", "ArrayRef"):
+                    if tt in ("ImpliedDo", "ArrayRef", "SubstringRef"):
                         has_complex = True
                         break
                 if has_complex:
@@ -3665,7 +3665,7 @@ class CppGenerator:
                 has_complex = False
                 for t in targets:
                     tt = t.get("__type__", "") if isinstance(t, dict) else type(t).__name__
-                    if tt in ("ImpliedDo", "ArrayRef"):
+                    if tt in ("ImpliedDo", "ArrayRef", "SubstringRef"):
                         has_complex = True
                         break
                 if has_complex:
@@ -4082,7 +4082,7 @@ class CppGenerator:
             if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
                 targets = stmt.get("targets", [])
                 has_complex = any(
-                    t.get("__type__", "") in ("ImpliedDo", "ArrayRef") if isinstance(t, dict) else False
+                    t.get("__type__", "") in ("ImpliedDo", "ArrayRef", "SubstringRef") if isinstance(t, dict) else False
                     for t in targets
                 )
                 if has_complex:
@@ -4347,7 +4347,7 @@ class CppGenerator:
                 has_complex = False
                 for t in targets:
                     tt = t.get("__type__", "") if isinstance(t, dict) else type(t).__name__
-                    if tt in ("ImpliedDo", "ArrayRef"):
+                    if tt in ("ImpliedDo", "ArrayRef", "SubstringRef"):
                         has_complex = True
                         break
                 if has_complex:
@@ -4528,7 +4528,7 @@ class CppGenerator:
             if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
                 targets = stmt.get("targets", [])
                 has_complex = any(
-                    t.get("__type__", "") in ("ImpliedDo", "ArrayRef") if isinstance(t, dict) else False
+                    t.get("__type__", "") in ("ImpliedDo", "ArrayRef", "SubstringRef") if isinstance(t, dict) else False
                     for t in targets
                 )
                 if not has_complex and stmt.get("values"):
@@ -4938,7 +4938,7 @@ class CppGenerator:
                 has_complex = False
                 for t in targets:
                     tt = t.get("__type__", "") if isinstance(t, dict) else type(t).__name__
-                    if tt in ("ImpliedDo", "ArrayRef"):
+                    if tt in ("ImpliedDo", "ArrayRef", "SubstringRef"):
                         has_complex = True
                         break
                 if has_complex:
@@ -5184,7 +5184,7 @@ class CppGenerator:
             if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
                 targets = stmt.get("targets", [])
                 has_complex = any(
-                    t.get("__type__", "") in ("ImpliedDo", "ArrayRef") if isinstance(t, dict) else False
+                    t.get("__type__", "") in ("ImpliedDo", "ArrayRef", "SubstringRef") if isinstance(t, dict) else False
                     for t in targets
                 )
                 if not has_complex and stmt.get("values"):
@@ -5945,7 +5945,7 @@ class CppGenerator:
             if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
                 targets = stmt.get("targets", [])
                 has_complex = any(
-                    t.get("__type__", "") in ("ImpliedDo", "ArrayRef") if isinstance(t, dict) else False
+                    t.get("__type__", "") in ("ImpliedDo", "ArrayRef", "SubstringRef") if isinstance(t, dict) else False
                     for t in targets
                 )
                 if not has_complex and stmt.get("values"):
@@ -6555,6 +6555,38 @@ class CppGenerator:
                     val_offset += n_vals
                 self.indent_level -= 1
                 self._emit("}")
+            return
+        # Check for SubstringRef targets: character substring assignments (e.g., s2s(1)(1:1) = 'A')
+        has_substring = False
+        for t in targets:
+            tt = t.get("__type__", "") if isinstance(t, dict) else ""
+            if tt == "SubstringRef":
+                has_substring = True
+                break
+        if has_substring:
+            for i, tgt in enumerate(targets):
+                if i < len(values):
+                    tt = tgt.get("__type__", "") if isinstance(tgt, dict) else ""
+                    if tt == "SubstringRef":
+                        inner = tgt.get("target", {})
+                        inner_name = inner.get("name", "").lower() if isinstance(inner, dict) else ""
+                        lo = self._expr_str(tgt.get("start"))
+                        hi = self._expr_str(tgt.get("end"))
+                        val = self._expr_str(values[i])
+                        inner_type = inner.get("__type__", "") if isinstance(inner, dict) else ""
+                        if inner_type == "ArrayRef":
+                            # Character array element with substring: s2s(1)(1:1) → s2s[0].write_substr(1,1,val)
+                            inner_indices = inner.get("indices", [])
+                            safe_name = _safe_ident(inner_name)
+                            dims = self._get_var_dim(inner_name)
+                            if dims and len(inner_indices) >= 1:
+                                idx = self._expr_str(inner_indices[0])
+                                lb = self._dim_lower_bound(0, inner_name)
+                                self._emit(f"{safe_name}[({idx} - {lb})].write_substr({lo}, {hi}, {val});")
+                            else:
+                                self._emit(f"{safe_name}.write_substr({lo}, {hi}, {val});")
+                        else:
+                            self._emit(f"{_safe_ident(inner_name)}.write_substr({lo}, {hi}, {val});")
             return
         # Check for ArrayRef targets: individual element assignments
         has_arrayref = False

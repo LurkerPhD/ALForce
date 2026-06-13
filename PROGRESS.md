@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 1 |
+| ⚠ 输出不一致 (DIFF) | 0 |
 | ⊘ 黑名单 (blacklist) | 54 |
-| ✅ 已完成 (PASS) | 632 |
+| ✅ 已完成 (PASS) | 633 |
 | **总计** | **687** |
 
 ### ❌ C++编译失败
@@ -109,8 +109,7 @@
 [x] character_assign_star1  — CHARACTER*(*) 假设长度形参 + CHARACTER*N 赋值，ifort PASS，gfortran 编译器限制留黑名单
 [x] character_assign_star1_f90  — CHARACTER(LEN=*) 自由格式 LEN=* 解析修复，ifort PASS，gfortran 编译器限制留黑名单
 [x] character_function_3  — CHARACTER*1 函数内部子串赋值 fun(1:1) = 'y' codegen 修复：函数返回值变量重定向到 _result_val；ifort 参考二进制 SIGSEGV 崩溃（主程序未声明 character fun*1 导致接口不匹配）
-[ ] data_27
-[ ] data_implied_do
+[x] data_implied_do
 [ ] data_str_arr
 [ ] ddim
 [ ] dimag
@@ -335,6 +334,7 @@
 [x] data_24
 [x] data_25
 [x] data_26  — COMMON DATA ordering: last DATA init for /cmn/ var wins, file-scope guard ensures one-time init
+[x] data_27  — CHARACTER array substring DATA init: fix parser _parse_variable_list for name*len(dim) declaration dims, fix parse_data for arr(idx)(lo:hi) substring ref, fix codegen _emit_data and complex-DATA dispatch for SubstringRef targets
 [x] data_28  — Implied DO in DATA statement with multiple arrays: already handled by existing DATA init code
 [x] data_29  — DATA implied-DO with step>1: use actual step instead of hardcoded +=1 in _emit_data_single_implied_do
 [x] data_30

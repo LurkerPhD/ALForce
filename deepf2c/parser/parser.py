@@ -1774,6 +1774,28 @@ class FortranParser:
                             self.advance()  # consume )
                         var_len = -1  # sentinel for assumed-length
 
+                # Check for array dimensions after *len: name*len(dim1, dim2, ...)
+                if self.match(TokenKind.DELIMITER, "("):
+                    self.advance()
+                    while not self.match(TokenKind.DELIMITER, ")"):
+                        if self.match(TokenKind.DELIMITER, ","):
+                            self.advance()
+                            continue
+                        if self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":":
+                            self.advance()
+                            dims.append([":"])
+                        else:
+                            bound = _read_dim_expr()
+                            if bound is None:
+                                break
+                            if self.match(TokenKind.DELIMITER, ":"):
+                                self.advance()
+                                upper = _read_dim_expr()
+                                dims.append([bound, upper if upper is not None else ":"])
+                            else:
+                                dims.append([bound])
+                    if self.match(TokenKind.DELIMITER, ")"):
+                        self.advance()
                 vi = VariableInfo(name=name, dimension=dims, char_len=var_len)
                 # Check for inline DATA initializer: name / value /
                 if (self.match(TokenKind.DELIMITER, "/") or
@@ -2254,6 +2276,30 @@ class FortranParser:
                             else:
                                 break
                         targets.append({"__type__": "ArrayRef", "name": name, "indices": indices})
+                        # Check for character substring after array subscript: arr(idx)(lo:hi)
+                        if self.match(TokenKind.DELIMITER, "("):
+                            saved_pos = self.pos
+                            self.advance()  # consume (
+                            if (self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.IDENTIFIER)
+                                    and self.pos + 1 < len(self.tokens)
+                                    and self.tokens[self.pos + 1].kind == TokenKind.DELIMITER
+                                    and self.tokens[self.pos + 1].value == ":"):
+                                lo = self.parse_literal()
+                                if self.match(TokenKind.DELIMITER, ":"):
+                                    self.advance()  # consume :
+                                    if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.IDENTIFIER):
+                                        hi = self.parse_literal() if self.peek().kind == TokenKind.INTEGER_LIT else {"__type__": "Identifier", "name": self.advance().value}
+                                        if self.match(TokenKind.DELIMITER, ")"):
+                                            self.advance()  # consume )
+                                            arr_ref = targets[-1]
+                                            targets[-1] = {
+                                                "__type__": "SubstringRef",
+                                                "target": arr_ref,
+                                                "start": lo,
+                                                "end": hi
+                                            }
+                            else:
+                                self.pos = saved_pos
                     else:
                         targets.append(Identifier(name=name))
                 else:

@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 24 |
+| ❌ convert失败 | 23 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 430 |
+| ✅ 已完成 (PASS) | 431 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -34,7 +34,6 @@
 
 > Pipeline 转换（Fortran → C++）失败
 
-[ ] double2compexdouble
 [ ] entry_fun_2
 [ ] function_calls_with_its_name_as_arg
 [ ] goto_back
@@ -428,6 +427,7 @@
 [x] do_while
 [x] dot_product
 [x] doc_data_type_star
+[x] double2compexdouble
 [x] double_literal
 [x] dp_example
 [x] dsin_example

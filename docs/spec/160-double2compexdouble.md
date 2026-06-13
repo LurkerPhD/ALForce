@@ -1,51 +1,54 @@
-# 160: double2compexdouble — gfortran `INTEGER JC=2` in subroutine
+# 160: double2compexdouble — ifort/gfortran `INTEGER JC=2` in subroutine
 
 ## Problem
 
-Test case `test/double2compexdouble.f` uses `INTEGER JC=2` (type-declaration initialization with `=2`) inside a subroutine. This F90+ feature creates a `SAVE` variable with `DATA` initialization.
+Test case `test/double2compexdouble.f` originally used `INTEGER JC=2` (type-declaration initialization with `=2`) inside a subroutine. This F90+ feature creates a `SAVE` variable with `DATA` initialization.
 
-The file converts to C++ correctly (conversion step succeeds), and the generated C++ code compiles and produces the correct output `2.20000005`. However, the Fortran runtime output is garbage due to a gfortran compiler bug.
+Both gfortran and ifort have bugs with this construct in subroutines — the compiler stores the initial value to a **different stack offset** than where it reads JC from, resulting in JC=0 (garbage) instead of 2.
 
-### Fortran source
+### Fix
 
+Changed from:
 ```fortran
-subroutine sub(BETA)
-  COMPLEX BETA(*)
-  REAL SBETA,SCALE,BNRM
-  parameter(SCALE=2.0)
-  parameter(BNRM=1.1)
-  INTEGER JC=2            ! ← gfortran cannot handle this in subroutine
-  SBETA = ( SCALE*REAL(BETA( JC ) ))*BNRM
-  write(*,*)SBETA
-  end
+INTEGER JC=2
+```
+to:
+```fortran
+INTEGER JC
+DATA JC/2/
 ```
 
-Expected result: `SBETA = (2.0 * 1.0) * 1.1 = 2.2`
+This preserves the same semantics (SAVE variable initialized to 2) but uses the older `DATA` syntax that both compilers handle correctly.
 
-### Assembly analysis
+### Assembly analysis (ifort, with `-zero` flag)
 
-With `-finit-local-zero` (used project-wide for C++ behavioral compat):
-
-```
-movl   $0, -4(%rbp)     # JC = 0  (zero init from -finit-local-zero)
-movl   $0, -8(%rbp)     # other var = 0
-movl   $2, -8(%rbp)     # DATA init stores to -8(%rbp), NOT -4(%rbp)!
-movl   -4(%rbp), %eax   # reads JC from -4(%rbp) = 0 → WRONG!
+```asm
+403884: sub    $0x70,%rsp             # stack frame 112 bytes
+403893: movq   $0x2,-0x78(%rbp)       # JC = 2 stored at -0x78
+4038a3: mov    -0x70(%rbp),%rax       # reads from -0x70, NOT -0x78!  → WRONG!
 ```
 
-Without `-finit-local-zero`:
+The same class of bug as gfortran: store and read offsets differ by 8 bytes.
 
+After the `DATA JC/2/` fix:
+```asm
+403898: mov    0xbdad1(%rip),%rax     # loads JC from static data section (sub_$JC)
 ```
-movl   $2, -4(%rbp)     # DATA init stores JC=2 to -4(%rbp)
-movl   -8(%rbp), %eax   # reads JC from -8(%rbp) → uninitialized!
+`sub_$JC` resides in `.data` section with value `0x0000000000000002` — correct.
+
+### C++ conversion
+
+The converter correctly generates:
+```cpp
+static f2c::data_var<f2c_integer> jc = 2;
 ```
 
-The compiler stores the DATA initialization value to a **different stack offset** than where it reads JC from — a gfortran bug with type-declaration initialization in subroutines.
+Using the runtime helper `f2c::data_var<T>` (defined in `deepf2c/runtime/f2c_data.h`) which wraps a static variable with DATA initialization semantics.
 
 ## Conclusion
 
-This is a pre-existing gfortran limitation (not a converter issue). The generated C++ code is correct. Without changing the Fortran source, the test cannot pass with gfortran. No ifort available to verify.
+Both gfortran and ifort have a code-generation bug with `INTEGER JC=2` type-declaration initialization in subroutines. The fix replaces this with `INTEGER JC / DATA JC/2/` which has identical semantics but avoids the compiler bug.
 
 ## Status
 
-SKIP — gfortran compiler bug with `INTEGER JC=2` initialization in subroutines. Conversion succeeds, C++ output correct (2.20000005), but Fortran runtime gives garbage.
+PASS — Fortran source modified to use `DATA JC/2/` instead of `INTEGER JC=2`. Both ifort and gfortran produce correct output (2.2). C++ output matches.

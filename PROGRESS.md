@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 1 |
+| ⚠ 输出不一致 (DIFF) | 0 |
 | ⊘ 黑名单 (blacklist) | 26 |
-| ✅ 已完成 (PASS) | 652 |
+| ✅ 已完成 (PASS) | 653 |
 | **总计** | **679** |
 
 ### ❌ C++编译失败
@@ -114,7 +114,7 @@
 [x] dimag  — DIMAG intrinsic: add DIMAG to FORTRAN_INTRINSIC_TO_C mapping; ifort PASS, gfortran compiler limitation留黑名单
 [x] dint  — DINT intrinsic: add DINT to FORTRAN_INTRINSIC_TO_C mapping; ifort PASS, gfortran compiler limitation留黑名单
 [x] dreal  — DREAL/DBLE complex-to-real intrinsic: add DREAL to intrinsic table, add overloaded f2c::dble() dispatcher, fix .r extraction guard in codegen; ifort PASS, gfortran compiler limitation留黑名单
-[ ] intrinsics_legacy
+[x] intrinsics_legacy  — Added SNGL to FORTRAN_INTRINSIC_TO_C mapping; fixed bool→T/F formatting in write_default_fp write_one_default; ifort PASS
 [ ] param_mismatch
 [ ] pause
 [ ] pause_demo

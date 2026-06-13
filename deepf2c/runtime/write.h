@@ -883,6 +883,8 @@ inline void write_default_fp(FILE* fp, T val) {
     } else if constexpr (std::is_same_v<T, f2c_i2>) {
         // INTEGER*2: 6-char field (gfortran I6)
         fprintf(fp, " %6d", (int)val);
+    } else if constexpr (std::is_same_v<T, bool>) {
+        fprintf(fp, " %c", val ? 'T' : 'F');
     } else if constexpr (std::is_same_v<T, f2c_i4>) {
         // INTEGER*4: 12-char field (gfortran I12 / standard F2C_FMT_INTEGER)
         fprintf(fp, " %12d", (int32_t)val);
@@ -893,8 +895,6 @@ inline void write_default_fp(FILE* fp, T val) {
 #else
         fprintf(fp, F2C_FMT_INTEGER, (int)val);
 #endif
-    } else if constexpr (std::is_same_v<T, bool>) {
-        fprintf(fp, " %c", val ? 'T' : 'F');
     } else if constexpr (std::is_floating_point_v<T>) {
         // Float/double literal fallback
         fprintf(fp, F2C_FMT_DOUBLE, (double)val);

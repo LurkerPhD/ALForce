@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 13 |
+| ❌ convert失败 | 12 |
 | ⚠ 输出不一致 (DIFF) | 14 |
 | ⊘ 黑名单 (blacklist) | 11 |
-| ✅ 已完成 (PASS) | 602 |
+| ✅ 已完成 (PASS) | 603 |
 | **总计** | **640** |
 
 ### ❌ C++编译失败
@@ -25,7 +25,6 @@
 > Pipeline 转换（Fortran → C++）失败
 
 [x] comm_EQ_name
-[ ] common_equivalence_simple_6
 [ ] data_byte
 [ ] data_str_arr
 [ ] equivalence_01
@@ -172,6 +171,7 @@
 [x] common_equivalence_simple_3
 [x] common_equivalence_simple_4
 [x] common_equivalence_simple_5
+[x] common_equivalence_simple_6
 [x] common_equivalence_5
 [x] common_multifile_a
 [x] common_multifile_b

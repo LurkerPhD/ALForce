@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 49 |
+| ⚠ 输出不一致 (DIFF) | 48 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 549 |
+| ✅ 已完成 (PASS) | 550 |
 | **总计** | **650** |
 
 ### ❌ C++编译失败
@@ -80,7 +80,6 @@
 [x] intrinsic_func_ishft  — ISHFT intrinsic: logical shift via f2c::ishft(i, shift)
 [x] intrinsic_func_ishft_2  — ISHFT intrinsic: ishft(-1,-1) and ishft(-1,1) for i8
 [x] intrinsics_as_actual_arg  — Intrinsic return (trim/to_string) as actual arg to CHARACTER*(*) param: use .data()/.size() instead of &.data()/.capacity() for the auto temp var
-[ ] multi_common
 [ ] namelist
 [ ] open_pad_iostat
 [ ] open_recl_direct
@@ -562,6 +561,7 @@
 [x] min0
 [x] mod_integers
 [x] module_access
+[x] multi_common  — Multi-file COMMON block: global pre-scan in codegen resolves cross-file subroutine calls
 [x] module_contains
 [x] module_simple
 [x] module_use_only

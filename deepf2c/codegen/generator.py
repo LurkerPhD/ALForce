@@ -886,6 +886,27 @@ class CppGenerator:
             if s.get("is_elemental"):
                 self._elemental_funcs.add(s["name"].lower())
 
+        # Phase 0: Global pre-scan — collect subroutine/function names across ALL files
+        # so that calls in one file can resolve subroutines defined in other files.
+        self._global_subroutines = set()
+        for _file_info in parse_result.get("files", []):
+            for _unit in _file_info.get("units", []):
+                _utype = _unit.get("__type__", "")
+                _uname = _unit.get("name", "")
+                if _utype in ("Subroutine", "Function") and _uname:
+                    self._global_subroutines.add(_uname.upper())
+                # Contained subprograms
+                for _sub in _unit.get("contains", []):
+                    _sname = _sub.get("name", "")
+                    if _sname:
+                        self._global_subroutines.add(_sname.upper())
+                # Module-contained subprograms
+                if _utype == "Module":
+                    for _sub in _unit.get("contains", []):
+                        _sname = _sub.get("name", "")
+                        if _sname:
+                            self._global_subroutines.add(_sname.upper())
+
         for file_info in parse_result.get("files", []):
             file_id = file_info["id"]
             source_path = file_info.get("source_path", file_info.get("path", ""))
@@ -893,16 +914,19 @@ class CppGenerator:
             self.output_lines = []
             self._emit_header_comment(source_path)
 
-            # Pre-scan: collect all subroutine/function names and return types
-            self._known_subroutines = set()
+            # Pre-scan: collect all subroutine/function names and return types.
+            # Initialize from the global set so cross-file subroutines are known.
+            self._known_subroutines = set(self._global_subroutines)
             self._func_ret_types = {}
             units = file_info.get("units", [])
             self._file_units = units  # Store for _get_shape_args_for_call
+            file_local_subs = set()  # subs defined in THIS file
             for unit in units:
                 utype = unit.get("__type__", "")
                 uname = unit.get("name", "")
                 if utype in ("Subroutine", "Function") and uname:
                     self._known_subroutines.add(uname.upper())
+                    file_local_subs.add(uname.upper())
                     if utype == "Function":
                         rt = unit.get("return_type", "")
                         if not rt:
@@ -1477,6 +1501,40 @@ class CppGenerator:
                                     e_hidden.append(f"f2c_integer _f2c_len_{_pn}")
                             e_fwd_params = ", ".join(eparam_strs + e_hidden) if (eparam_strs or e_hidden) else ""
                             self._emit(f"{_e_ret} {self._abi_name(ename)}({e_fwd_params});")
+
+            # Forward declarations for cross-file subroutines called from this file
+            for _callee_lower in call_arg_counts:
+                _callee_upper = _callee_lower.upper()
+                if _callee_upper in self._global_subroutines and _callee_upper not in file_local_subs:
+                    # Look up the subroutine definition to get its params
+                    _params = []
+                    for _fi in parse_result.get("files", []):
+                        for _u in _fi.get("units", []):
+                            if _u.get("name", "").upper() == _callee_upper and _u.get("__type__") == "Subroutine":
+                                _params = _u.get("params", [])
+                                break
+                        if _params:
+                            break
+                    # Build forward declaration matching the subroutine's signature
+                    _p_strs = []
+                    _alt_cnt = 0
+                    _p_idx = 0
+                    for _p in _params:
+                        if _p.get("type") == "alt_return":
+                            _alt_cnt += 1
+                            _p_strs.append(f"int* _ret_label_{_alt_cnt}")
+                        else:
+                            _p_idx += 1
+                            _pname = _p.get("name", "x")
+                            _p_strs.append(f"void* _p_{_pname}")
+                    _actual = len(_params) - _alt_cnt
+                    if _callee_lower in call_arg_counts:
+                        _actual = max(_actual, call_arg_counts[_callee_lower])
+                    while _p_idx + _alt_cnt < _actual:
+                        _p_idx += 1
+                        _p_strs.append(f"void* _p_extra_{_p_idx}")
+                    _fwd_p = ", ".join(_p_strs)
+                    self._emit(f"void {self._abi_name(_callee_lower)}({_fwd_p});")
 
             if any(unit.get("__type__") in ("Subroutine", "Function") for unit in units):
                 self._emit()

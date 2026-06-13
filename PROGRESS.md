@@ -9,18 +9,17 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 3 |
+| ❌ C++编译失败 (build) | 2 |
 | ❌ convert失败 | 19 |
 | ⚠ 输出不一致 (DIFF) | 14 |
 | ⊘ 黑名单 (blacklist) | 11 |
-| ✅ 已完成 (PASS) | 593 |
+| ✅ 已完成 (PASS) | 594 |
 | **总计** | **640** |
 
 ### ❌ C++编译失败
 
 > C++ 编译失败或有链接错误
 
-[ ] sizeRev
 [ ] string_sub_array_passing
 [ ] write_extra_parentheses
 
@@ -597,6 +596,7 @@
 [x] sf
 [x] sign
 [x] sind
+[x] sizeRev
 [x] sizeof
 [x] slice1
 [x] slice2

@@ -9805,6 +9805,17 @@ class CppGenerator:
                 self._local_var_types[vname] = c_type
                 # Don't add to _emitted_vars — PointerStmt handler emits the pointee pointer
                 continue
+            # Cray pointer variables: always emit as f2c_ptr_int (pointer-sized integer)
+            # regardless of their Fortran type declaration (e.g., "real*8 ptr").
+            ptr_vals = set(self._pointee_map.values())
+            if vname in ptr_vals:
+                c_type = "f2c_ptr_int"
+                self._emitted_vars.add(vname)
+                self._local_var_types[vname] = c_type
+                self._declared_dims.pop(vname, None)
+                init_str = " = {0}"
+                self._emit(f"f2c_ptr_int {_safe_ident(vname)}{init_str};")
+                continue
             # For COMMON, determine per-variable type using Fortran implicit rules
             if var_type == "COMMON":
                 first = vname[0].lower() if vname else ''

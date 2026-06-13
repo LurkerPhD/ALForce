@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 3 |
+| ⚠ 输出不一致 (DIFF) | 2 |
 | ⊘ 黑名单 (blacklist) | 13 |
-| ✅ 已完成 (PASS) | 580 |
+| ✅ 已完成 (PASS) | 581 |
 | **总计** | **596** |
 
 ### ❌ C++编译失败
@@ -29,7 +29,6 @@
 
 > C++ 输出与 Fortran 基准对比不一致
 
-[ ] sizeof
 [ ] write_format
 [ ] write_read_unformatted
 
@@ -556,6 +555,7 @@
 [x] sf
 [x] sign
 [x] sind
+[x] sizeof
 [x] slice1
 [x] slice2
 [x] slice_open_range

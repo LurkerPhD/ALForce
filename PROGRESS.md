@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 5 |
+| ❌ convert失败 | 4 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 451 |
+| ✅ 已完成 (PASS) | 452 |
 | **总计** | **648** |
 
 ### ❌ C++编译失败
@@ -34,7 +34,6 @@
 
 [x] power
 [x] reshape
-[ ] sizeof
 [ ] string_assign_to_slice
 [ ] string_compare
 [ ] subroutine_4
@@ -630,6 +629,7 @@
 [x] sf
 [x] sign
 [x] SizeAndSize
+[x] sizeof
 [x] sind
 [x] slice_open_range
 [x] std_max

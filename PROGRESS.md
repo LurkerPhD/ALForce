@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 99 |
+| ⚠ 输出不一致 (DIFF) | 98 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 498 |
+| ✅ 已完成 (PASS) | 499 |
 | **总计** | **649** |
 
 ### ❌ C++编译失败
@@ -56,7 +56,6 @@
 [x] data_07  — COMMON DATA one-time init: use file-scope static flag instead of per-function static flag to prevent re-initialization when multiple subroutines DATA-initialize the same COMMON variable
 [x] data_double_from_double_and_float  — DATA DOUBLE PRECISION implied-do in BLOCK DATA with mixed float literals and exponent-notation values
 [x] data_trans  — Hollerith DATA with multi-target initialization: fix value distribution for array+scalar combined targets; fix HOLLERITH array initializer priority over single-value check in _emit_declaration
-[ ] direct_io2
 [ ] do_variable_passed
 [ ] dostep
 [ ] dynamic_parameters_1
@@ -399,6 +398,7 @@
 [x] derived_type
 [x] derived_type_default_init
 [x] direct_io1
+[x] direct_io2  — Direct-access unformatted I/O: multiple REC writes/reads across the file with mixed types already supported by existing runtime infrastructure
 [x] derived_type_nested
 [x] dfloat
 [x] dim

@@ -3,7 +3,7 @@
  cannot read content of writeonly file!
  File opened for reading: open_action.txt     
  cannot write content of readonly file!
- write iostat:           47
+ write iostat:                     47
  
   This is a test write.
  File opened for read/write: open_action.txt     

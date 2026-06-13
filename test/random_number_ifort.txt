@@ -1,1 +1,1 @@
- Fortran Random:   3.920868194323862E-007
+ random_number ok

@@ -253,6 +253,7 @@ def run_tests(tests: list[TestCase],
     bl_compiler = blacklist.get(fc_short, set())
     bl_convert  = set(blacklist.get("convert", set())) | bl_compiler
     bl_build    = blacklist.get("build", set())
+    bl_diff     = blacklist.get("diff", set())
 
     fort_exe_dir = BUILD_DIR / "fort_exe"
     cpp_exe_dir  = BUILD_DIR / "cpp_exe"
@@ -319,7 +320,7 @@ def run_tests(tests: list[TestCase],
             log_fh.close()
             return False
         phase_stats["1_configure"] = {
-            "total": 1, "ok": 1, "fail": 0, "skip": 0, "diff": 0,
+            "total": len(tests), "ok": len(tests), "fail": 0, "skip": 0, "diff": 0,
             "time": time.time() - t_phase}
         print(f"  {green('✓')} Configure done")
         return True
@@ -454,7 +455,8 @@ def run_tests(tests: list[TestCase],
         n_cok = len(converted_ok)
         n_cfail = n_conv - n_cok
         phase_stats["3_convert"] = {
-            "total": n_conv, "ok": n_cok, "fail": n_cfail, "skip": 0,
+            "total": phase_stats.get("2_fortran", {}).get("ok", n_conv),
+            "ok": n_cok, "fail": n_cfail, "skip": 0,
             "time": time.time() - t_phase}
         parts = [f"{green(str(n_cok))} converted"]
         if n_cfail: parts.append(f"{red(str(n_cfail))} failed")
@@ -477,7 +479,8 @@ def run_tests(tests: list[TestCase],
         n_cok = len(cpp_ok_names)
         n_cfail = len(cpt_names) - n_cok
         phase_stats["4_cpp"] = {
-            "total": len(cpt_names), "ok": n_cok, "fail": n_cfail, "skip": 0,
+            "total": phase_stats.get("3_convert", {}).get("ok", len(cpt_names)),
+            "ok": n_cok, "fail": n_cfail, "skip": 0,
             "time": time.time() - t_phase}
         parts = [f"{green(str(n_cok))} built"]
         if n_cfail: parts.append(f"{red(str(n_cfail))} failed")
@@ -594,13 +597,14 @@ def run_tests(tests: list[TestCase],
         active   = [t for t in tests if t.name not in bl_compiler]
         for t in bl_skip:
             results.append(TestResult(name=t.name, skip_reason=f"{fc_short} blacklist"))
+            log_write(f"  SKIP {t.name} ({fc_short} blacklist)")
         if compare_mode == "live":
-            # Live mode: always rebuild & run Fortran, then compare C++ against live output
             need_fort = list(active)
             have_fort = []
         else:
             need_fort = [t for t in active if not read_fort_output(fc_short, t.name)]
             have_fort = [t for t in active if read_fort_output(fc_short, t.name)]
+        fort_ok_set: set[str] = set()
         if need_fort:
             if not _do_configure():
                 log_fh.close()
@@ -620,6 +624,26 @@ def run_tests(tests: list[TestCase],
                 else:
                     skip_reasons[t.name] = "fort build failed"
                     print(f"  {red('✗')} {t.name} build failed")
+        # Merge compiler blacklist and cached-txt hits into Fortran build stats
+        _total_tests = len(tests)
+        _bl_count = len(bl_skip)
+        if need_fort and fort_ok_set:
+            # Some were actually built
+            _built = len(fort_ok_set)
+            # In txt mode the rest have cached output
+            _cached = len([t for t in active if t.name not in fort_ok_set and t.name not in skip_reasons and read_fort_output(fc_short, t.name)])
+        else:
+            _built = 0
+            # All active tests have cached output (or errored out)
+            _cached = len([t for t in active if t.name not in skip_reasons and read_fort_output(fc_short, t.name)])
+        _fort_pass = _built + _cached
+        _fort_fail = len(active) - _fort_pass
+        phase_stats["2_fortran"] = {
+            "total": _total_tests,
+            "ok": _fort_pass,
+            "fail": _fort_fail,
+            "skip": _bl_count,
+            "time": phase_stats.get("2_fortran", {}).get("time", 0)}
         f2c_active = [t for t in have_fort if t.name not in bl_convert and t.name not in skip_reasons]
         for t in have_fort:
             if t.name in bl_convert and t.name not in skip_reasons:
@@ -640,6 +664,11 @@ def run_tests(tests: list[TestCase],
                     skip_reasons[t.name] = "build blacklist"
         else:
             cpp_ok_names = set()
+        bl_diff_skip = 0
+        for t in cpp_active:
+            if t.name in bl_diff and t.name not in skip_reasons:
+                skip_reasons[t.name] = "diff blacklist"
+                bl_diff_skip += 1
         compare_active = [t for t in cpp_active if t.name in cpp_ok_names and t.name not in skip_reasons]
         n_cmp = len(compare_active)
         ph = _next_phase()
@@ -699,12 +728,13 @@ def run_tests(tests: list[TestCase],
         n_pass = sum(1 for r in results if r.passed)
         n_diff = sum(1 for r in results if r.match is False)
         n_fail = sum(1 for r in results if r.error and not r.skipped and not r.passed and r.match is not False)
-        n_skip_total = sum(1 for r in results if r.skipped)
+        _cpp_ok = phase_stats.get("4_cpp", {}).get("ok", len(tests))
         phase_stats["5_compare"] = {
-            "total": len(tests), "ok": n_pass, "diff": n_diff,
-            "fail": n_fail, "skip": n_skip_total,
+            "total": _cpp_ok,
+            "ok": n_pass, "diff": n_diff,
+            "fail": n_fail,
+            "skip": _cpp_ok - n_pass - n_diff - n_fail,
             "time": time.time() - t_phase}
-
     log_fh.close()
     return results, phase_stats
 
@@ -714,17 +744,19 @@ def print_summary(results: list[TestResult], elapsed: float,
                   run_mode: str = "diff"):
     log_path = BUILD_DIR / "test_run.log"
     phase_labels = {
-        "1_configure": "1 Configure", "2_fortran": "2 Fortran Build",
-        "3_convert": "3 Convert", "4_cpp": "4 C++ Build",
-        "5_compare": "5 Compare", "5_run": "5 Run",
+        "2_fortran": "1 Fortran构建",
+        "3_convert": "2 转换",
+        "4_cpp": "3 C++构建",
+        "5_compare": "4 运行对比",
+        "5_run": "4 运行对比",
     }
-    phase_order = ["1_configure", "2_fortran", "3_convert", "4_cpp", "5_compare", "5_run"]
-    sep = "─" * 79
-    sep_hr = f"  {'─'*18} {'─'*7} {'─'*7} {'─'*7} {'─'*7} {'─'*7} {'─'*8}"
-    header = f"  {'Phase':<18} {'Total':>7} {'PASS':>7} {'DIFF':>7} {'FAIL':>7} {'SKIP':>7} {'Time':>8}"
+    phase_order = ["2_fortran", "3_convert", "4_cpp", "5_compare", "5_run"]
+    sep = "─" * 69
+    sep_hr = f"  {'─'*16} {'─'*10} {'─'*10} {'─'*10} {'─'*10} {'─'*10}"
+    header = f"  {'Phase':<16} {'TOTAL':>10} {'SKIP':>10} {'FAIL':>10} {'PASS':>10} {'Time':>10}"
 
     print(f"\n  {bold(sep)}")
-    print(f"  {bold('Test Results Summary'.center(77))}")
+    print(f"  {bold('Test Results Summary'.center(67))}")
     print(f"  {bold(sep)}")
     print(header)
     print(sep_hr)
@@ -735,40 +767,48 @@ def print_summary(results: list[TestResult], elapsed: float,
         label = phase_labels.get(key, key)
         total = s["total"]
         ok_col = s.get("ok", 0)
-        diff_col = s.get("diff", 0)
-        fail_col = s.get("fail", 0)
         skip_col = s.get("skip", 0)
+        diff_col = s.get("diff", 0)
+        fail_col = total - ok_col - skip_col
+        # BL row: skip is the only failure
+        if label.startswith("  "):
+            skip_col = total - ok_col
+            fail_col = total - ok_col - skip_col
         t = s.get("time", 0)
-        t_str = f"{t:>6.1f}s" if t else "      "
-        print(f"  {label:<18} {total:>7} "
-              f"{green(f'{ok_col:>7}')} {red(f'{diff_col:>7}')} "
-              f"{yellow(f'{fail_col:>7}')} {yellow(f'{skip_col:>7}')} {t_str:>8}")
+        t_str = f"{t:>6.1f}s" if t else "     -"
+        print(f"  {label:<16} {total:>10} "
+              f"{yellow(f'{skip_col:>10}')} "
+              f"{red(f'{fail_col:>10}')} "
+              f"{green(f'{ok_col:>10}')} {t_str:>10}")
     o_total = len(results)
-    o_skipped = sum(1 for r in results if r.skipped)
     if run_mode == "diff":
         o_ok = sum(1 for r in results if r.passed)
         o_diff = sum(1 for r in results if r.match is False)
-        o_fail = o_total - o_ok - o_diff - o_skipped
+        # SKIP = sum of all phase-level skips (compiler bl + diff bl + etc.)
+        o_skipped = sum(s.get("skip", 0) for s in phase_stats.values()) if phase_stats else 0
+        o_fail = o_total - o_ok - o_skipped
         ok_label = "PASS"
     else:
         # fort / f2c / cpp modes — count 'ok' (no compare done)
         o_ok = sum(1 for r in results if r.fort_ok or r.cpp_ok)
         o_diff = 0
+        o_skipped = sum(s.get("skip", 0) for s in phase_stats.values()) if phase_stats else 0
         o_fail = o_total - o_ok - o_skipped
         ok_label = "OK"
     t_str_total = f"{elapsed:>6.1f}s"
     print(sep_hr)
-    print(f"  {'Overall':<18} {o_total:>7} "
-          f"{green(f'{o_ok:>7}')} {red(f'{o_diff:>7}')} "
-          f"{yellow(f'{o_fail:>7}')} {yellow(f'{o_skipped:>7}')} {t_str_total:>8}")
+    print(f"  {'Overall':<16} {o_total:>10} "
+          f"{yellow(f'{o_skipped:>10}')} "
+          f"{red(f'{o_fail:>10}')} "
+          f"{green(f'{o_ok:>10}')} {t_str_total:>10}")
     print(f"  {bold(sep)}")
     print(f"\n  Detailed log: {log_path}")
     try:
         with open(log_path, "a", encoding="utf-8") as lf:
             lf.write("\n")
-            lf.write("=" * 80 + "\n")
+            lf.write("=" * 70 + "\n")
             lf.write("  Test Results Summary\n")
-            lf.write("=" * 80 + "\n")
+            lf.write("=" * 70 + "\n")
             lf.write(header + "\n")
             lf.write(sep_hr + "\n")
             for key in phase_order:
@@ -778,17 +818,19 @@ def print_summary(results: list[TestResult], elapsed: float,
                 label = phase_labels.get(key, key)
                 total = s["total"]
                 ok_col = s.get("ok", 0)
-                diff_col = s.get("diff", 0)
-                fail_col = s.get("fail", 0)
                 skip_col = s.get("skip", 0)
+                diff_col = s.get("diff", 0)
+                fail_col = total - ok_col - skip_col
+                if label.startswith("  "):
+                    skip_col = total - ok_col
                 t = s.get("time", 0)
-                t_str = f"{t:>6.1f}s" if t else "      "
-                lf.write(f"  {label:<18} {total:>7} {ok_col:>7} {diff_col:>7} "
-                         f"{fail_col:>7} {skip_col:>7} {t_str:>8}\n")
+                t_str = f"{t:>6.1f}s" if t else "     -"
+                lf.write(f"  {label:<16} {total:>10} {skip_col:>10} "
+                         f"{fail_col:>10} {ok_col:>10} {t_str:>10}\n")
             lf.write(sep_hr + "\n")
-            lf.write(f"  {'Overall':<18} {o_total:>7} {o_ok:>7} {o_diff:>7} "
-                     f"{o_fail:>7} {o_skipped:>7} {t_str_total:>8}\n")
-            lf.write("=" * 80 + "\n")
+            lf.write(f"  {'Overall':<16} {o_total:>10} {o_skipped:>10} "
+                     f"{o_fail:>10} {o_ok:>10} {t_str_total:>10}\n")
+            lf.write("=" * 70 + "\n")
     except OSError:
         pass
 

@@ -8,14 +8,17 @@ Usage:
 """
 
 import argparse
-import json
 import re
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 DEFAULT_LOG = PROJECT_ROOT / "build_test" / "test_run.log"
 DEFAULT_OUT = PROJECT_ROOT / "PROGRESS.md"
-BLACKLIST_PATH = PROJECT_ROOT / "run_blacklist.json"
+
+# SKIP reason keywords for categorization
+RE_BLACKLIST = re.compile(r"blacklist")
+RE_CONVERT_FAIL = re.compile(r"convert", re.IGNORECASE)
+RE_BUILD_FAIL = re.compile(r"build", re.IGNORECASE)
 
 
 def strip_ansi(text: str) -> str:
@@ -26,7 +29,10 @@ def strip_ansi(text: str) -> str:
 def extract_tests(log_path: Path) -> dict[str, set[str]]:
     """Extract test results from the build log.
 
-    Returns dict with keys: convert, build, pass, diff, skip
+    Tracks current phase by looking for Phase headers, so PASS/DIFF
+    are only taken from the compare (Run & compare) phase.
+
+    Returns dict with keys: convert, build, pass, diff, blacklist
     """
     with open(log_path, "rb") as f:
         raw = f.read()
@@ -36,54 +42,70 @@ def extract_tests(log_path: Path) -> dict[str, set[str]]:
     build_fail: set[str] = set()
     pass_set: set[str] = set()
     diff_set: set[str] = set()
-    skip_set: set[str] = set()
+    blacklist_set: set[str] = set()
+
+    phase_id = ""  # "convert", "cpp_build", "compare"
 
     for line in text.splitlines():
         line = line.strip()
+        # Track current phase
+        if "Convert" in line and "tests)" in line:
+            phase_id = "convert"
+        elif "Build C++" in line and "tests)" in line:
+            phase_id = "cpp_build"
+        elif "Run & compare" in line and "tests)" in line:
+            phase_id = "compare"
+
+        # CONVERT FAILED: <name>
         if "CONVERT FAILED:" in line:
             name = line.split("CONVERT FAILED:", 1)[1].strip()
             convert_fail.add(name)
+            continue
+        # BUILD FAILED: f2c_<name>_cpp
         m = re.search(r"BUILD FAILED: f2c_(.*)_cpp", line)
         if m:
             build_fail.add(m.group(1))
-        m = re.search(r"\]\s+PASS\s+(\S+)", line)
+            continue
+        # SKIP <name> (<reason>) — process before PASS/DIFF
+        m = re.search(r"SKIP\s+(\S+)\s+\((.+)\)", line)
         if m:
-            pass_set.add(m.group(1))
-        m = re.search(r"\]\s+DIFF\s+(\S+)", line)
-        if m:
-            diff_set.add(m.group(1))
-        if "SKIP" in line and "exe missing" in line:
-            m = re.search(r"SKIP\s+(\S+)\s+\(", line)
+            name, reason = m.group(1), m.group(2)
+            if RE_BLACKLIST.search(reason):
+                blacklist_set.add(name)
+            elif RE_CONVERT_FAIL.search(reason):
+                convert_fail.add(name)
+            elif RE_BUILD_FAIL.search(reason):
+                build_fail.add(name)
+            else:
+                build_fail.add(name)
+            continue
+        # PASS / DIFF — only from compare phase
+        if phase_id == "compare":
+            m = re.search(r"\]\s+PASS\s+(\S+)", line)
             if m:
-                skip_set.add(m.group(1))
+                pass_set.add(m.group(1))
+                continue
+            m = re.search(r"\]\s+DIFF\s+(\S+)", line)
+            if m:
+                diff_set.add(m.group(1))
+                continue
 
     return {
         "convert": convert_fail,
         "build": build_fail,
         "pass": pass_set,
         "diff": diff_set,
-        "skip": skip_set,
+        "blacklist": blacklist_set,
     }
 
 
-def load_blacklist() -> set[str]:
-    """Load all blacklisted test names."""
-    if not BLACKLIST_PATH.exists():
-        return set()
-    with open(BLACKLIST_PATH) as f:
-        raw = json.load(f)
-    return set(raw.get("gfortran", [])) | set(raw.get("ifort", []))
-
-
-def build_progress(tests: dict[str, set[str]], blacklist: set[str]) -> str:
+def build_progress(tests: dict[str, set[str]]) -> str:
     """Build the PROGRESS.md content from categorized test results."""
-    # Deduplicate: remove blacklisted tests from all categories
-    # (they never reach those phases)
-    convert = sorted(tests["convert"] - blacklist)
-    build = sorted(tests["build"] - blacklist - tests["convert"])
-    diff = sorted(tests["diff"] - blacklist - tests["convert"] - tests["build"])
-    passed = sorted(tests["pass"] - blacklist - tests["convert"] - tests["build"] - tests["diff"])
-    bl = sorted(blacklist)
+    convert = sorted(tests["convert"])
+    build = sorted(tests["build"])
+    diff = sorted(tests["diff"])
+    passed = sorted(tests["pass"])
+    bl = sorted(tests["blacklist"])
 
     total = len(bl) + len(convert) + len(build) + len(diff) + len(passed)
 
@@ -177,18 +199,17 @@ def main():
         return 1
 
     tests = extract_tests(args.log)
-    blacklist = load_blacklist()
-    content = build_progress(tests, blacklist)
+    content = build_progress(tests)
 
     with open(args.output, "w", encoding="utf-8") as f:
         f.write(content)
 
     print(f"PROGRESS.md rebuilt from {args.log}")
-    print(f"  Blacklist: {len(blacklist)}")
-    print(f"  Convert fail: {len(tests['convert'] - blacklist)}")
-    print(f"  Build fail: {len(tests['build'] - blacklist - tests['convert'])}")
-    print(f"  DIFF: {len(tests['diff'] - blacklist - tests['convert'] - tests['build'])}")
-    print(f"  PASS: {len(tests['pass'] - blacklist - tests['convert'] - tests['build'] - tests['diff'])}")
+    print(f"  Blacklist: {len(tests['blacklist'])}")
+    print(f"  Convert fail: {len(tests['convert'])}")
+    print(f"  Build fail: {len(tests['build'])}")
+    print(f"  DIFF: {len(tests['diff'])}")
+    print(f"  PASS: {len(tests['pass'])}")
     return 0
 
 

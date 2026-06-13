@@ -66,24 +66,14 @@
     "diff": [
         "read_fmt_real",
         "read_fmt_slash",
-        "read_fmt_slash",
-        "read_fmt_string",
         "read_fmt_string",
         "read_fmt_x",
-        "read_fmt_x",
-        "read_format",
         "read_format",
         "read_implied_do_1",
-        "read_implied_do_1",
-        "read_lines",
-        "read_lines",
         "read_star_empty",
         "read_star_integer",
-        "read_star_integer",
-        "read_star_print_star",
         "read_star_print_star",
         "read_star",
-        "read_star",
-        "real_array_sum"
+        "read_lines"
     ]
 }

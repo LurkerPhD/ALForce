@@ -9,44 +9,85 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 0 |
-| ⊘ 黑名单 (blacklist) | 13 |
-| ✅ 已完成 (PASS) | 583 |
-| **总计** | **596** |
+| ❌ C++编译失败 (build) | 9 |
+| ❌ convert失败 | 19 |
+| ⚠ 输出不一致 (DIFF) | 14 |
+| ⊘ 黑名单 (blacklist) | 11 |
+| ✅ 已完成 (PASS) | 587 |
+| **总计** | **640** |
 
 ### ❌ C++编译失败
 
 > C++ 编译失败或有链接错误
 
+[ ] cabs
+[ ] double2compexdouble
+[ ] equal_operands
+[ ] imag
+[ ] parameters_2
+[ ] real_hollerith
+[ ] sizeRev
+[ ] string_sub_array_passing
+[ ] write_extra_parentheses
+
 ### ❌ convert失败
 
 > Pipeline 转换（Fortran → C++）失败
 
+[ ] comm_EQ_name
+[ ] common_equivalence_1
+[ ] common_equivalence_5
+[ ] common_equivalence_simple_3
+[ ] common_equivalence_simple_4
+[ ] common_equivalence_simple_5
+[ ] common_equivalence_simple_6
+[ ] data_byte
+[ ] data_str_arr
+[ ] equivalence_01
+[ ] equivalence_02
+[ ] equivalence_04
+[ ] equivalence_06
+[ ] equivalence_07
+[ ] equivalence_09
+[ ] equivalence_10
+[ ] equivalence_data
+[ ] equivalence_mixed
+[ ] read_unformatted_str_arr
 
 ### ⚠ 输出不一致
 
 > C++ 输出与 Fortran 基准对比不一致
 
+[ ] arg_mismatch_external
+[ ] arg_mismatch_fewer
+[ ] arg_mismatch_kind
+[ ] array_declaration_3
+[ ] character_function_3
+[ ] dot_product
+[ ] equivalence_with_common
+[ ] open_position_action
+[ ] point_chage
+[ ] read_fmt_double
+[ ] strings_size_dim
+[ ] strings_size_dim_data
+[ ] vector_difference
+[ ] write_stmt_1
 
 ### ⊘ 黑名单
 
-> 因底层ABI/语言差异无法解决的标准输出不一致，且Fortran参考程序本身存在崩溃/UB行为
+> 编译器限制导致无法编译，不纳入开发
 
-[ ] ⊘ random_number — call random_number(r) 生成的随机数每次运行结果不同；即使rt实现C++版PRNG，输出也无法与ifort逐字符匹配，属于非确定性输出
-[ ] ⊘ arg_mismatch_fewer — ifort程序在sub_expects_4中SIGSEGV崩溃；缺少参数的行为是UB，无法在C++侧复现
-[ ] ⊘ read_fmt_real — `read(5, '(f5.0,f3.2)')` 从 stdin 读取；属于交互式 I/O，根据 SKIP 标准跳过
-[ ] ⊘ arg_mismatch_kind — 传递不同类型参数时，被调函数读取相邻内存的垃圾值，取决于编译器栈布局；ifort与g++值不一致，属于底层ABI差异，无法解决
-[ ] ⊘ read_fmt_slash — `read(5, '(i2,i3/i4,i5)')` 从 stdin 读取；属于交互式 I/O，根据 SKIP 标准跳过
-[ ] ⊘ read_fmt_string — `read(5, '(a)')` 从 stdin 读取；属于交互式 I/O，根据 SKIP 标准跳过
-[ ] ⊘ read_fmt_x — `read(5, '(a2,3x,a3)')` 从 stdin 读取；属于交互式 I/O，根据 SKIP 标准跳过
-[ ] ⊘ read_format — `read(5, '(i3)')` 从 stdin 读取；属于交互式 I/O，根据 SKIP 标准跳过
-[ ] ⊘ read_implied_do_1 — `read(5, '(2i3)')` 从 stdin 读取；属于交互式 I/O，根据 SKIP 标准跳过
-[ ] ⊘ read_star — `read(5, *)` 从 stdin 读取；属于交互式 I/O，根据 SKIP 标准跳过
-[ ] ⊘ read_star_empty — `read *` 从 stdin 读取；属于交互式 I/O，根据 SKIP 标准跳过
-[ ] ⊘ read_star_integer — `read(5, *)` 从 stdin 读取；属于交互式 I/O，根据 SKIP 标准跳过
-[ ] ⊘ read_star_print_star — `read *` 从 stdin 读取；属于交互式 I/O，根据 SKIP 标准跳过
+[ ] read_fmt_real
+[ ] read_fmt_slash
+[ ] read_fmt_string
+[ ] read_fmt_x
+[ ] read_format
+[ ] read_implied_do_1
+[ ] read_lines
+[ ] read_star
+[ ] read_star_empty
+[ ] read_star_integer
+[ ] read_star_print_star
 
 ### ✅ 已完成
 
@@ -77,7 +118,6 @@
 [x] array_constructor
 [x] array_declaration_1
 [x] array_declaration_2
-[x] array_declaration_3
 [x] array_example
 [x] array_in_abs
 [x] array_in_common_startwith_0
@@ -86,11 +126,12 @@
 [x] array_ops
 [x] array_origin
 [x] array_slice
-[x] assumed_shape_array
 [x] assign_goto
 [x] assign_stmt_1
 [x] assign_stmt_2
 [x] assign_to_array_elements
+[x] assumed_shape_array
+[x] atan2
 [x] atand
 [x] automatic_array
 [x] backspace
@@ -118,13 +159,15 @@
 [x] character_1_f90
 [x] character_array_in_common
 [x] character_assign
+[x] character_assign_star1
+[x] character_assign_star1_f90
 [x] character_assign_star2
+[x] character_func
 [x] character_function
 [x] character_function_2
 [x] character_integer
 [x] clog
 [x] combine_decl_1
-[x] comm_EQ_name
 [x] comment_out_of_function
 [x] comments
 [x] common_0
@@ -134,17 +177,11 @@
 [x] common_4
 [x] common_5
 [x] common_blockdata_multifile
-[x] common_equivalence_1
 [x] common_equivalence_2
 [x] common_equivalence_3
 [x] common_equivalence_4
-[x] common_equivalence_5
 [x] common_equivalence_simple_1
 [x] common_equivalence_simple_2
-[x] common_equivalence_simple_3
-[x] common_equivalence_simple_4
-[x] common_equivalence_simple_5
-[x] common_equivalence_simple_6
 [x] common_multifile_a
 [x] common_multifile_b
 [x] common_multifile_layouts
@@ -181,9 +218,11 @@
 [x] const_expressions
 [x] const_expressions_2
 [x] contains_conflict_name
+[x] contains_func_in_func
 [x] contains_func_in_if
 [x] contains_func_in_sub
 [x] contains_func_in_sub2
+[x] contains_sub_in_func
 [x] contains_sub_in_if
 [x] contains_sub_in_if2
 [x] contains_sub_in_if_loc
@@ -212,6 +251,9 @@
 [x] data_05
 [x] data_06
 [x] data_07
+[x] data_08
+[x] data_09
+[x] data_10
 [x] data_11
 [x] data_12
 [x] data_13
@@ -219,6 +261,7 @@
 [x] data_15
 [x] data_16
 [x] data_17
+[x] data_18
 [x] data_19
 [x] data_20
 [x] data_21
@@ -227,19 +270,21 @@
 [x] data_24
 [x] data_25
 [x] data_26
+[x] data_27
 [x] data_28
 [x] data_29
 [x] data_30
 [x] data_31
 [x] data_32
-[x] data_byte
 [x] data_double_from_double_and_float
+[x] data_implied_do
 [x] data_string
 [x] data_trans
 [x] data_type_star
 [x] data_types
 [x] dcmplx
 [x] dcos
+[x] ddim
 [x] decl_and_data
 [x] decl_before_if
 [x] dependency_cycle
@@ -249,7 +294,9 @@
 [x] dfloat
 [x] dim
 [x] dim_with_parameter
+[x] dimag
 [x] dimensions
+[x] dint
 [x] direct_io1
 [x] direct_io2
 [x] dmax1
@@ -263,10 +310,9 @@
 [x] do_while
 [x] doc_data_type_star
 [x] dostep
-[x] dot_product
-[x] double2compexdouble
 [x] double_literal
 [x] dp_example
+[x] dreal
 [x] dsin_example
 [x] dtanh
 [x] dynamic_parameters_1
@@ -278,29 +324,22 @@
 [x] entry_and_format_label
 [x] entry_and_stmt
 [x] entry_data_hollerith_bug
+[x] entry_fun_1
 [x] entry_fun_2
 [x] entry_fun_3
 [x] entry_have_goto
 [x] entry_sub_1
 [x] entry_sub_2
 [x] entry_sub_3
-[x] equal_operands
 [x] equivalence
-[x] equivalence_01
-[x] equivalence_02
 [x] equivalence_03
-[x] equivalence_04
 [x] equivalence_05
-[x] equivalence_07
 [x] equivalence_08
-[x] equivalence_09
-[x] equivalence_10
 [x] equivalence_11
 [x] equivalence_12
-[x] equivalence_data
-[x] equivalence_mixed
+[x] equivalence_13
+[x] equivalence_14
 [x] equivalence_repeated
-[x] equivalence_with_common
 [x] erf
 [x] errno
 [x] exit_cycle_named
@@ -322,8 +361,8 @@
 [x] f90_line_breaker_and_comment
 [x] f90_module1
 [x] f90_module2
-[x] f90_module_for_each_entry
 [x] f90_module3
+[x] f90_module_for_each_entry
 [x] f90_multi_attribute
 [x] f90_multi_attribute2
 [x] f90_multi_line_string
@@ -350,6 +389,7 @@
 [x] format
 [x] format_escape
 [x] format_nested
+[x] format_pe
 [x] format_quote_syndrome
 [x] format_stmt_1
 [x] format_str_blank_str
@@ -358,6 +398,7 @@
 [x] func_in_if_cond
 [x] function_calls_with_its_name_as_arg
 [x] function_data_type_in_body
+[x] function_no_arg
 [x] function_no_arg_with_common_in_expression
 [x] function_two_returns_1
 [x] function_two_returns_2
@@ -373,6 +414,7 @@
 [x] goto_spaghetti
 [x] goto_target_before_else
 [x] hexadecimal
+[x] hollerith
 [x] hollerith_data
 [x] hollerith_data2
 [x] hollerith_disruptor
@@ -396,7 +438,6 @@
 [x] if_spaghetti
 [x] if_write
 [x] ifix
-[x] imag
 [x] implicit_integer_a
 [x] implicit_ranges
 [x] implied_external_arg_sub
@@ -427,6 +468,9 @@
 [x] intrinsics_anint
 [x] intrinsics_as_actual_arg
 [x] intrinsics_dlog10
+[x] intrinsics_extra
+[x] intrinsics_iargc_getarg
+[x] intrinsics_legacy
 [x] invalidOctalDigit
 [x] ior
 [x] kind_parameter
@@ -471,7 +515,6 @@
 [x] open_delim
 [x] open_pad_iostat
 [x] open_position
-[x] open_position_action
 [x] open_recl_direct
 [x] open_replace
 [x] open_status
@@ -482,6 +525,7 @@
 [x] optional_arg
 [x] or
 [x] overload
+[x] param_mismatch
 [x] param_with_bracket
 [x] parameter
 [x] parameter_0x
@@ -490,7 +534,6 @@
 [x] parameter_n
 [x] parameter_save
 [x] parameter_save_common
-[x] parameters_2
 [x] parameters_recursive
 [x] parameters_recursive_2
 [x] pass_array_slice
@@ -504,10 +547,12 @@
 [x] pointee_character
 [x] pointee_undeclared
 [x] pointer_target
+[x] pointer_with_double_precision
 [x] power
 [x] power_2
 [x] print
 [x] pure_function
+[x] random_number
 [x] read_char_to_integer
 [x] read_end
 [x] read_end_empty
@@ -520,7 +565,6 @@
 [x] read_iostat_end_err_2
 [x] read_iostat_from_file
 [x] read_iostat_from_string
-[x] read_lines
 [x] read_rec_iostat
 [x] read_test_1
 [x] read_test_1_iostat
@@ -557,6 +601,7 @@
 [x] slice1
 [x] slice2
 [x] slice_open_range
+[x] statement_function
 [x] std_max
 [x] stmt_with_goto
 [x] stop_bare
@@ -565,6 +610,7 @@
 [x] str_addends_begin
 [x] stream_io
 [x] string_array
+[x] string_array_declarations
 [x] string_assign_to_slice
 [x] string_common_dims
 [x] string_compare
@@ -604,7 +650,6 @@
 [x] unused_args
 [x] use_module
 [x] using_intrinsics
-[x] vector_difference
 [x] volatile
 [x] where_construct
 [x] write
@@ -629,12 +674,10 @@
 [x] write_name
 [x] write_pow
 [x] write_read_end_err_implied_do
-[x] write_read_unformatted — 未格式化读写fstring类型时记录首空格缺失的修复，以及--real8下CMPLX精度问题修复
+[x] write_read_unformatted
 [x] write_real
 [x] write_star
 [x] write_star_real_star_4
 [x] write_star_real_star_8
 [x] xor
-
-
 

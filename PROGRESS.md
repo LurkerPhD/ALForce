@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 30 |
+| ⚠ 输出不一致 (DIFF) | 29 |
 | ⊘ 黑名单 (blacklist) | 57 |
-| ✅ 已完成 (PASS) | 589 |
+| ✅ 已完成 (PASS) | 590 |
 | **总计** | **676** |
 
 ### ❌ C++编译失败
@@ -87,7 +87,6 @@
 [x] read_end_empty  — Handle empty-format READ with no data items via read_builder::_consume_record()
 [x] read_end_err  — READ with END= and ERR= specifier: handle read-time format/end-of-record errors via err label
 [ ] read_fmt_string
-[ ] read_iostat_end_err_2
 [ ] read_iostat_from_file
 [ ] read_iostat_from_string
 [ ] read_rec_iostat
@@ -614,6 +613,7 @@
 [x] read_char_to_integer
 [x] read_i
 [x] read_iostat_end_err_1
+[x] read_iostat_end_err_2  — READ IOSTAT/END/ERR with formatted reads from string buffer
 [x] read_lines
 [x] read_test_1_iostat
 [x] read_test_2

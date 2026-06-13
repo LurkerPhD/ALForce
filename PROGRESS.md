@@ -10,9 +10,9 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 1 |
+| ❌ convert失败 | 0 |
 | ⚠ 输出不一致 (DIFF) | 24 |
-| ✅ 已完成 (PASS) | 571 |
+| ✅ 已完成 (PASS) | 572 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -23,7 +23,6 @@
 
 > Pipeline 转换（Fortran → C++）失败
 
-[ ] equivalence_05
 
 ### ⚠ 输出不一致
 
@@ -292,6 +291,7 @@
 [x] equivalence_02
 [x] equivalence_03
 [x] equivalence_04
+[x] equivalence_05
 [x] equivalence_07
 [x] equivalence_08
 [x] equivalence_09

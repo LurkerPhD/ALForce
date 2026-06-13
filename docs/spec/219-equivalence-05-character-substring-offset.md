@@ -27,7 +27,18 @@ pAb
 
 ### 根因
 
-`_emit_equivalence_refs` 中 EQUIVALENCE 共享 buffer 的生成代码将所有变量放在 buffer 偏移 0 处：
+问题有两层：
+
+**1. Parser 层**：`parse_equivalence()` 方法在解析 EQUIVALENCE 变量时，将 `s1(1:1)` 中的 `(1:1)` 当作数组下标处理，产生的 indices 为字符串 `["1:1"]`；没有检测到 `:` 分隔符，因此从未设置 `substr_start` 和 `substr_end` 字段。
+
+```python
+# 原 parse_equivalence 输出（错误）：
+{"name": "s1", "indices": ["1:1"]}
+{"name": "s2", "indices": ["2:2"]}
+# 缺少 substr_start / substr_end
+```
+
+**2. Generator 层**：`_emit_equivalence_refs` 中共享 raw char buffer 的生成代码将所有变量放在 buffer 偏移 0 处。
 
 ```cpp
 char f2c_equiv_buf_0[3] = {};
@@ -35,13 +46,7 @@ f2c::fstring<3>& s2 = *reinterpret_cast<f2c::fstring<3>*>(f2c_equiv_buf_0);
 f2c::fstring<2>& s1 = *reinterpret_cast<f2c::fstring<2>*>(f2c_equiv_buf_0);
 ```
 
-但 Fortran 语义要求 `s1(1:1)` 与 `s2(2:2)` 对齐，即：
-- `s1` 应覆盖 buffer[1..2]（偏移 1，长度 2）
-- `s2` 应覆盖 buffer[0..2]（偏移 0，长度 3）
-
-不加偏移导致：
-- `s2 = 'pQr'` → buffer = ['p','Q','r']，`s1` 读到 `['p','Q']` → 输出 `pQ`（应输出 `Qr`）
-- `s1 = 'Ab'` → buffer[0..1] = ['A','b']，`s2` = `['A','b','r']` → 输出 `Abr`（应输出 `pAb`）
+`_collect_equivalence_info` 中已有解析 `substr_start`/`substr_end` 的逻辑，但因 parser 未设置这些字段，`_equiv_substr_info` 始终为空，偏移量计算退化为默认值 1（无偏移）。
 
 ### 影响范围
 
@@ -49,28 +54,19 @@ f2c::fstring<2>& s1 = *reinterpret_cast<f2c::fstring<2>*>(f2c_equiv_buf_0);
 
 ## 修改策略
 
-在共享 raw char buffer 的构建和发射代码中，解析等价变量在 EQUIVALENCE 组中的子串起始位置，计算各变量在 buffer 内的实际偏移量。
+### Parser 修复
 
-### 修改细节
+修改 `parse_equivalence()` 中解析括号内容的逻辑：检测 `idx_tokens` 中是否包含 `:` 分隔符。若包含，则将其解析为字符子串引用，提取 `substr_start` 和 `substr_end`，并清空 `indices`。
 
-| 位置 | 说明 |
-|------|------|
-| `generator.py` `_collect_equivalence_info` | local-to-local 场景下，将基变量的 indices 存入 equiv_map 的第三个元素（原为固定 `[1]`），供后续偏移量计算使用 |
-| `generator.py` `_emit_program` 中 EQUIVALENCE buffer 构建 | 从 equiv_map 提取别名与基变量的 indices，解析子串起始位置 `start`（如 `"2:2"` → 2）；根据约束 `base_offset + (base_start - 1) = alias_offset + (alias_start - 1)` 计算最小非负偏移；将偏移量存入 `_equiv_char_buffers` |
-| `generator.py` `_emit_equivalence_refs` | buffer 发射时，对偏移 > 0 的变量生成 `buf + offset` 代码；buffer 大小从 `max(cl)` 改为 `max(offset + cl)` |
-
-### 算法
-
-对于等价组中的两个变量 `base`（子串起始 `bs`）、`alias`（子串起始 `as`）：
-
-```
-if as >= bs:
-    alias_offset = 0, base_offset = as - bs
-else:
-    base_offset = 0, alias_offset = bs - as
+修复后 parse 输出：
+```python
+{"name": "s1", "indices": [], "substr_start": {"__type__": "Literal", "value": "1", "lit_type": "INTEGER"}, "substr_end": {"__type__": "Literal", "value": "1", "lit_type": "INTEGER"}}
+{"name": "s2", "indices": [], "substr_start": {"__type__": "Literal", "value": "2", "lit_type": "INTEGER"}, "substr_end": {"__type__": "Literal", "value": "2", "lit_type": "INTEGER"}}
 ```
 
-buffer 大小 = `max(base_offset + base_len, alias_offset + alias_len)`
+### Generator 不变
+
+generator 中已有的 `_collect_equivalence_info` 和 EQUIVALENCE buffer 构建逻辑无需修改——parser 正确设置 `substr_start` 后，`_equiv_substr_info` 被正确填充，偏移量计算自动生效。
 
 ### 生成的 C++ 代码
 
@@ -91,9 +87,9 @@ f2c::write(6, "(a)"), s2;
 
 | 文件 | 变更类型 | 说明 |
 |------|----------|------|
-| `deepf2c/codegen/generator.py` | 修改 | `_collect_equivalence_info` 保存基变量 indices；EQUIVALENCE buffer 构建阶段解析子串起始并计算偏移；buffer 发射阶段使用 `buf + offset` |
-| `docs/spec/219-equivalence-05-character-substring-offset.md` | 新增 | 本文档 |
-| `PROGRESS.md` | 修改 | equivalence_05 从 `❌ C++编译失败` 移至 `✅ 已完成`；统计数据更新 |
+| `deepf2c/parser/parser.py` | 修改 | `parse_equivalence()` 检测 `:` 分隔符，将 `(1:1)` 解析为字符子串引用，设置 `substr_start`/`substr_end`，清空 `indices` |
+| `docs/spec/219-equivalence-05-character-substring-offset.md` | 修改 | 补充 parser 根因分析和修复说明 |
+| `PROGRESS.md` | 修改 | equivalence_05 从 `❌ convert失败` 移至 `✅ 已完成`；统计数据更新 |
 
 ## 影响范围
 

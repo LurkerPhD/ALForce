@@ -2069,54 +2069,55 @@ class FortranParser:
                             else:
                                 idx_tokens.append(t)
                                 self.advance()
-                        # For now, parse simple integer indices from the tokens
-                        # and leave complex expressions as raw values
-                        current = ""
-                        for t in idx_tokens:
-                            if t.kind == TokenKind.DELIMITER and t.value == ",":
+                        # Check if the content inside parentheses is a character
+                        # substring reference (contains ':') rather than array indices.
+                        has_colon = any(t.kind == TokenKind.DELIMITER and t.value == ":" for t in idx_tokens)
+                        substr_start = None
+                        substr_end = None
+                        if has_colon:
+                            # Character substring: name(start:end) or name(start:)
+                            # Extract start and end from idx_tokens
+                            start_val = None
+                            end_val = None
+                            for i, t in enumerate(idx_tokens):
+                                if t.kind == TokenKind.DELIMITER and t.value == ":":
+                                    # Token before ':' is start
+                                    if i > 0:
+                                        st = idx_tokens[i - 1]
+                                        if st.kind == TokenKind.INTEGER_LIT:
+                                            start_val = {"__type__": "Literal", "value": st.value, "lit_type": "INTEGER"}
+                                        else:
+                                            start_val = {"__type__": "Identifier", "name": st.value}
+                                    # Token after ':' is end
+                                    if i + 1 < len(idx_tokens):
+                                        et = idx_tokens[i + 1]
+                                        if et.kind == TokenKind.INTEGER_LIT:
+                                            end_val = {"__type__": "Literal", "value": et.value, "lit_type": "INTEGER"}
+                                        else:
+                                            end_val = {"__type__": "Identifier", "name": et.value}
+                                    break
+                            if start_val is not None:
+                                substr_start = start_val
+                                substr_end = end_val if end_val is not None else start_val
+                            indices = []  # No array indices, it's a substring reference
+                        else:
+                            # For now, parse simple integer indices from the tokens
+                            # and leave complex expressions as raw values
+                            current = ""
+                            for t in idx_tokens:
+                                if t.kind == TokenKind.DELIMITER and t.value == ",":
+                                    try:
+                                        indices.append(int(current.strip()))
+                                    except ValueError:
+                                        indices.append(current.strip())
+                                    current = ""
+                                else:
+                                    current += t.value
+                            if current.strip():
                                 try:
                                     indices.append(int(current.strip()))
                                 except ValueError:
                                     indices.append(current.strip())
-                                current = ""
-                            else:
-                                current += t.value
-                        if current.strip():
-                            try:
-                                indices.append(int(current.strip()))
-                            except ValueError:
-                                indices.append(current.strip())
-                    # Check for character substring after array index: name(idx)(start:end)
-                    substr_start = None
-                    substr_end = None
-                    if self.match(TokenKind.DELIMITER, "("):
-                        saved_pos = self.pos
-                        self.advance()  # consume '('
-                        if (self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.IDENTIFIER)
-                                and self.pos + 1 < len(self.tokens)
-                                and self.tokens[self.pos + 1].kind == TokenKind.DELIMITER
-                                and self.tokens[self.pos + 1].value == ":"):
-                            if self.peek().kind == TokenKind.INTEGER_LIT:
-                                substr_start = self.parse_literal()
-                            else:
-                                substr_start = {"__type__": "Identifier", "name": self.advance().value}
-                            if self.match(TokenKind.DELIMITER, ":"):
-                                self.advance()  # consume ':'
-                                if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.IDENTIFIER):
-                                    if self.peek().kind == TokenKind.INTEGER_LIT:
-                                        substr_end = self.parse_literal()
-                                    else:
-                                        substr_end = {"__type__": "Identifier", "name": self.advance().value}
-                            if self.match(TokenKind.DELIMITER, ")"):
-                                self.advance()  # consume ')'
-                            else:
-                                # Malformed substring, backtrack
-                                self.pos = saved_pos
-                                substr_start = None
-                                substr_end = None
-                        else:
-                            # Not a substring, backtrack
-                            self.pos = saved_pos
                     entry = {"name": vname, "indices": indices}
                     if substr_start is not None:
                         entry["substr_start"] = substr_start

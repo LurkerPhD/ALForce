@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 3 |
+| ⚠ 输出不一致 (DIFF) | 2 |
 | ⊘ 黑名单 (blacklist) | 15 |
-| ✅ 已完成 (PASS) | 621 |
+| ✅ 已完成 (PASS) | 622 |
 | **总计** | **640** |
 
 ### ❌ C++编译失败
@@ -31,7 +31,6 @@
 > C++ 输出与 Fortran 基准对比不一致
 
 [ ] equivalence_with_common
-[ ] vector_difference
 [ ] write_stmt_1
 
 ### ⊘ 黑名单
@@ -648,6 +647,7 @@
 [x] unused_args
 [x] use_module
 [x] using_intrinsics
+[x] vector_difference
 [x] volatile
 [x] where_construct
 [x] write

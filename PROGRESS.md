@@ -11,8 +11,8 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 10 |
-| ⊘ 黑名单 (blacklist) | 14 |
+| ⚠ 输出不一致 (DIFF) | 9 |
+| ⊘ 黑名单 (blacklist) | 15 |
 | ✅ 已完成 (PASS) | 615 |
 | **总计** | **640** |
 
@@ -30,7 +30,6 @@
 
 > C++ 输出与 Fortran 基准对比不一致
 
-[ ] character_function_3
 [ ] dot_product
 [ ] equivalence_with_common
 [ ] open_position_action
@@ -59,6 +58,7 @@
 [x] arg_mismatch_external
 [x] arg_mismatch_fewer
 [x] arg_mismatch_kind
+[x] character_function_3  — ifort 运行时 SIGSEGV 崩溃，gfortran 编译失败，编译器限制
 
 ### ✅ 已完成
 

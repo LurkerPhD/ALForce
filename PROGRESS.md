@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 57 |
+| ⚠ 输出不一致 (DIFF) | 56 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 541 |
+| ✅ 已完成 (PASS) | 542 |
 | **总计** | **650** |
 
 ### ❌ C++编译失败
@@ -74,7 +74,6 @@
 [x] if_spaghetti  — Arithmetic IF with label spaghetti (goto chains, forward references) already handled by existing arithmetic-if codegen (spec 322)
 [x] include  — INCLUDE directive resolution in preprocessor step
 [x] include_test  — INCLUDE directive resolution in preprocessor step (same fix)
-[ ] inquire_extended
 [ ] inquire_opened
 [ ] integer_eq_character
 [ ] integer_str
@@ -517,6 +516,7 @@
 [x] if_write
 [x] ifix
 [x] inquire
+[x] inquire_extended  — INQUIRE with RECL/NEXTREC/direct-access: add .rec(N) to formatted write codegen; fix write builder seek for direct access; fix read builder direct access fread; fix RECL division for ifort; fix read() factory missing unit_num
 [x] int_initialized_of_long
 [x] init_example  — Variable initialization at declaration with mixed types (INTEGER, REAL, DOUBLE PRECISION, LOGICAL, CHARACTER, array, PARAMETER): already supported in the existing codegen
 [x] implied_external_arg_sub

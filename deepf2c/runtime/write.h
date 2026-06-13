@@ -1584,6 +1584,7 @@ struct write_builder {
             _seek_to_record();
             fwrite(&val, sizeof(T), 1, fp);
         } else if (fmt) {
+            if (rec_num != 0) _seek_to_record();
             write_one_fmt(val);
         } else {
             write_one_default(val);
@@ -1598,6 +1599,7 @@ struct write_builder {
             _seek_to_record();
             fwrite(val, 1, N - 1, fp);
         } else if (fmt) {
+            if (rec_num != 0) _seek_to_record();
             write_one_fmt(val);
         } else {
             write_one_default(val);
@@ -1630,6 +1632,20 @@ struct write_builder {
             return;  // silently skip writes to read-only units
         }
         if (is_unformatted) { iostat_ptr.assign(0); return; }
+        if (rec_num != 0) {
+            // Direct access: position past the record, no newline
+            auto& info = units().get_info(unit_num);
+            if (info.recl > 0 && fp) {
+                fseeko(fp, (off_t)rec_num * info.recl, SEEK_SET);
+            }
+            if (fflush(fp) != 0) {
+                write_error = true;
+                iostat_ptr.assign(5007);
+            } else {
+                iostat_ptr.assign(0);
+            }
+            return;
+        }
         if (!fmt) {
             // List-directed: emit newline
             write_end_record_fp(fp);

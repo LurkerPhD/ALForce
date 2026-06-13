@@ -496,13 +496,33 @@ struct read_builder {
                 // Build scanf format specs for data items
                 _parse_format_specs();
             }
-            // Load a record (line) on first call. Fortran reads ONE record
+            // Load a record on first call. Fortran reads ONE record
             // per READ statement; remaining items read from the same record
             // with padding (PAD='YES' default).
             if (item_index == 0) {
                 _record_buf[0] = '\0';
                 _record_offset = 0;
-                if (!fgets(_record_buf, sizeof(_record_buf), fp)) {
+                if (rec_num != 0) {
+                    // Direct access: seek to record and read fixed recl bytes
+                    _seek_to_record();
+                    auto& _rd_info = units().get_info(unit_num);
+                    int _rlen = _rd_info.recl > 0 ? _rd_info.recl : (int)sizeof(_record_buf) - 1;
+                    if (_rlen > (int)sizeof(_record_buf) - 1) _rlen = sizeof(_record_buf) - 1;
+                    size_t _got = fread(_record_buf, 1, _rlen, fp);
+                    _record_buf[_got] = '\0';
+                    // Strip trailing spaces (Fortran pads records with spaces)
+                    while (_got > 0 && _record_buf[_got - 1] == ' ') _record_buf[--_got] = '\0';
+                    if (_got == 0) {
+                        end_of_file = feof(fp) != 0;
+                        if (end_of_file) {
+                            iostat_ptr.assign(-1);
+                        } else {
+                            read_error = true;
+                        }
+                        return *this;
+                    }
+                    clearerr(fp);
+                } else if (!fgets(_record_buf, sizeof(_record_buf), fp)) {
                     // EOF or error: set end_of_file for was_eof() check
                     end_of_file = feof(fp) != 0;
                     if (end_of_file) {
@@ -515,10 +535,12 @@ struct read_builder {
                 }
                 // Clear EOF: a successful record read should not falsely
                 // trigger feof() checks (which indicate PREVIOUS-read EOF)
-                clearerr(fp);
-                size_t len = strlen(_record_buf);
-                if (len > 0 && _record_buf[len-1] == '\n')
-                    _record_buf[len-1] = '\0';
+                if (rec_num == 0) {
+                    clearerr(fp);
+                    size_t len = strlen(_record_buf);
+                    if (len > 0 && _record_buf[len-1] == '\n')
+                        _record_buf[len-1] = '\0';
+                }
                 // Apply pre-computed X-skip offset
                 _record_offset = _x_skip;
             }
@@ -690,7 +712,13 @@ struct read_builder {
             // Capture EOF state BEFORE any fgetc/clearerr calls in the
             // destructor (those destroy the EOF flag).
             bool was_eof = feof(fp) != 0;
-            if (fmt) {
+            if (rec_num != 0) {
+                // Direct access: position past record boundary
+                auto& _rd_info = units().get_info(unit_num);
+                if (_rd_info.recl > 0 && fp)
+                    fseeko(fp, (off_t)rec_num * _rd_info.recl, SEEK_SET);
+                clearerr(fp);
+            } else if (fmt) {
                 // For empty-format READ (just advance record), consume until newline
                 std::string sf = fortran_format_to_scanf(fmt);
                 if (sf.empty()) {
@@ -768,7 +796,7 @@ inline read_builder read_str(const std::string& buf, const char* fmt = nullptr) 
 }
 
 inline read_builder read(int unit, const char* fmt) {
-    return read_builder(units().get_fp(unit), fmt);
+    return read_builder(units().get_fp(unit), fmt, unit);
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -868,6 +896,10 @@ struct inquire_unit_builder {
         if (recl_) {
             auto& info2 = units().get_info(unit);
             *recl_ = info2.recl;
+#ifdef F2C_COMPILER_IFORT
+            // ifort uses 4-byte words for RECL; divide bytes by 4
+            *recl_ /= 4;
+#endif
             if (*recl_ <= 0) *recl_ = 40;  // default from test case
         }
         if (nextrec_) {

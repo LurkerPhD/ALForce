@@ -8590,6 +8590,7 @@ class CppGenerator:
                 advance = (stmt.get("advance") or "").upper()
                 has_implied = any(isinstance(i, dict) and i.get("__type__") == "ImpliedDo" for i in items)
                 w = f'f2c::write({unit}, "{fmt_cpp}")'
+                if rec_suffix: w += rec_suffix
                 if iostat_var: w += f'.iostat({iostat_var})'
                 if advance == "NO": w += '.advance("NO")'
                 if has_implied:

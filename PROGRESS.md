@@ -11,10 +11,10 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 18 |
+| ⚠ 输出不一致 (DIFF) | 17 |
 | ⊘ 黑名单 (blacklist) | 2 |
-| ✅ 已完成 (PASS) | 576 |
-| **总计** | **647** |
+| ✅ 已完成 (PASS) | 577 |
+| **总计** | **596** |
 
 ### ❌ C++编译失败
 
@@ -29,7 +29,6 @@
 
 > C++ 输出与 Fortran 基准对比不一致
 
-[ ] f90_assign_char_at_decl
 [ ] formats
 [ ] hollerith_repeat
 [ ] random_number
@@ -321,6 +320,7 @@
 [x] f90_array
 [x] f90_assign_array_at_decl
 [x] f90_assign_at_declare
+[x] f90_assign_char_at_decl
 [x] f90_assign_character_array_at_decl
 [x] f90_character_dim_and_size
 [x] f90_func_contains_func

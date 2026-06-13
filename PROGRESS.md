@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 1 |
-| ❌ convert失败 | 38 |
+| ❌ convert失败 | 37 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 416 |
+| ✅ 已完成 (PASS) | 417 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -34,7 +34,6 @@
 
 > Pipeline 转换（Fortran → C++）失败
 
-[ ] alternate_return_save
 [ ] array_constructor
 [ ] assumed_shape_array
 [ ] character_assign_star2
@@ -290,6 +289,7 @@
 [x] alter_return_in_entry
 [x] alternate_return_3labels
 [x] alternate_return_mixed
+[x] alternate_return_save
 [x] and
 [x] arg_mismatch_extra
 [x] arg_mismatch_scalar_array

@@ -11,8 +11,8 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 8 |
-| ⊘ 黑名单 (blacklist) | 9 |
+| ⚠ 输出不一致 (DIFF) | 7 |
+| ⊘ 黑名单 (blacklist) | 10 |
 | ✅ 已完成 (PASS) | 579 |
 | **总计** | **596** |
 
@@ -29,7 +29,6 @@
 
 > C++ 输出与 Fortran 基准对比不一致
 
-[ ] read_star
 [ ] read_star_empty
 [ ] read_star_integer
 [ ] read_star_print_star
@@ -51,6 +50,7 @@
 [ ] ⊘ read_fmt_x — `read(5, '(a2,3x,a3)')` 从 stdin 读取；属于交互式 I/O，根据 SKIP 标准跳过
 [ ] ⊘ read_format — `read(5, '(i3)')` 从 stdin 读取；属于交互式 I/O，根据 SKIP 标准跳过
 [ ] ⊘ read_implied_do_1 — `read(5, '(2i3)')` 从 stdin 读取；属于交互式 I/O，根据 SKIP 标准跳过
+[ ] ⊘ read_star — `read(5, *)` 从 stdin 读取；属于交互式 I/O，根据 SKIP 标准跳过
 
 ### ✅ 已完成
 

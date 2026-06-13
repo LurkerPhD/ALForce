@@ -1917,7 +1917,43 @@ class CppGenerator:
         if unit_type == "Program":
             self._emit_program(unit)
         elif unit_type == "Subroutine":
-            self._emit_subroutine(unit, contained_subs=unit.get("contains", []))
+            # Pre-scan entries to detect those whose body references labels
+            # defined before the entry point (external label references).
+            # These entries cannot be split into separate functions and need
+            # a flag-based dispatch approach.
+            _entry_dispatch_info = []
+            for _entry in unit.get("entries", []):
+                _body_pos = _entry.get("body_pos", -1)
+                if _body_pos < 0:
+                    continue
+                _has_params = bool(_entry.get("params", []) and 
+                    any(p.get("type") != "alt_return" for p in _entry.get("params", [])))
+                if _has_params:
+                    continue
+                # Entry body in current parent body starts at body_pos
+                _parent_body = unit.get("body", [])
+                _e_body = _parent_body[_body_pos:]
+                _ref_labels = set()
+                for _s in _e_body:
+                    if isinstance(_s, dict) and _s.get("__type__") == "Goto":
+                        _tgt = _s.get("target_label", 0)
+                        if _tgt:
+                            _ref_labels.add(_tgt)
+                _entry_labels = set()
+                for _s in _e_body:
+                    _lbl = _s.get("label", 0) if isinstance(_s, dict) else 0
+                    if _lbl:
+                        _entry_labels.add(_lbl)
+                _external_refs = _ref_labels - _entry_labels
+                if _external_refs:
+                    _entry_dispatch_info.append((_entry.get("name", "").lower(), _external_refs))
+            # Emit file-scope static flags for entries needing dispatch
+            for _ename, _ in _entry_dispatch_info:
+                self._emit(f"static bool _f2c_entry_flag_{name.lower()}_{_ename} = false;")
+            if _entry_dispatch_info:
+                self._emit()
+            self._emit_subroutine(unit, contained_subs=unit.get("contains", []),
+                                  _entry_dispatch_info=_entry_dispatch_info)
             # Emit entry ABI wrappers after subroutine body
             _entry_shift = 0
             if unit.get("entries"):
@@ -4260,7 +4296,8 @@ class CppGenerator:
         self._is_function = saved_is_function
         self.current_function = saved_current_function
 
-    def _emit_subroutine(self, sub: dict, parent_host_vars: list = None, contained_subs: list = None):
+    def _emit_subroutine(self, sub: dict, parent_host_vars: list = None, contained_subs: list = None,
+                         _entry_dispatch_info: list = None):
         """Emit a C++ void function for a SUBROUTINE — void* interface."""
         if parent_host_vars is None:
             parent_host_vars = []
@@ -4787,6 +4824,18 @@ class CppGenerator:
         self._emit_equivalence_refs(equiv_map, sub, common_names)
 
         # Emit body statements (declarations already emitted upfront)
+        # Entry dispatch: if any entry needs to jump past parent body statements
+        if _entry_dispatch_info:
+            for _ename_e, _ in _entry_dispatch_info:
+                _flag_name = f"_f2c_entry_flag_{name.lower()}_{_ename_e}"
+                _label_name = f"_f2c_entry_{name.lower()}_{_ename_e}"
+                self._emit(f"if ({_flag_name}) {{")
+                self.indent_level += 1
+                self._emit(f"{_flag_name} = false;")
+                self._emit(f"goto {_label_name};")
+                self.indent_level -= 1
+                self._emit("}")
+            self._emit()
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") in ("Declaration", "Format"):
                 continue
@@ -4800,6 +4849,32 @@ class CppGenerator:
                 if not has_complex and stmt.get("values"):
                     continue
             self._emit_statement(stmt)
+
+        # Emit entry labels and their bodies after the main body
+        if _entry_dispatch_info:
+            for _ename_e, _ in _entry_dispatch_info:
+                _label_name = f"_f2c_entry_{name.lower()}_{_ename_e}"
+                self._emit(f"{_label_name}:")
+                # Find the entry body in the parent - it's body starting at body_pos
+                _entry_obj = None
+                for _e in sub.get("entries", []):
+                    if _e.get("name", "").lower() == _ename_e:
+                        _entry_obj = _e
+                        break
+                if _entry_obj:
+                    _body_pos = _entry_obj.get("body_pos", -1)
+                    if _body_pos >= 0:
+                        _e_body = body[_body_pos:]
+                        for _es in _e_body:
+                            self._emit_statement(_es)
+                        # Emit return if last statement is not a Return
+                        if _e_body and _e_body[-1].get("__type__") != "Return":
+                            self._emit("return;")
+                    else:
+                        # Pure alias fallback
+                        _pname = sub.get("name", "unknown")
+                        _psym = self._abi_name(_pname)
+                        self._emit(f"{_psym}();")
 
         self.indent_level -= 1
         self._emit("}")
@@ -4875,12 +4950,16 @@ class CppGenerator:
                         entry_body_labels.add(lbl)
                 if referenced_labels - entry_body_labels:
                     # Entry body references external labels — cannot split function.
-                    # Fall back to alias approach.
+                    # Use flag-based dispatch: entry wrapper sets a static flag,
+                    # then calls the parent. The parent function checks the flag
+                    # at its start and jumps to the entry label.
                     parent_name = parent.get("name", "unknown")
                     parent_sym = self._abi_name(parent_name)
-                    self._emit(f"// Entry alias: {ename}")
+                    flag_name = f"_f2c_entry_flag_{parent_name.lower()}_{ename.lower()}"
+                    self._emit(f"// Entry dispatch: {ename}")
                     self._emit(f"void {sym_name}() {{")
                     self.indent_level += 1
+                    self._emit(f"{flag_name} = true;")
                     self._emit(f"{parent_sym}();")
                     self.indent_level -= 1
                     self._emit("}")

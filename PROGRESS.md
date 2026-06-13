@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 89 |
+| ⚠ 输出不一致 (DIFF) | 88 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 508 |
+| ✅ 已完成 (PASS) | 509 |
 | **总计** | **649** |
 
 ### ❌ C++编译失败
@@ -57,7 +57,7 @@
 [x] data_double_from_double_and_float  — DATA DOUBLE PRECISION implied-do in BLOCK DATA with mixed float literals and exponent-notation values
 [x] data_trans  — Hollerith DATA with multi-target initialization: fix value distribution for array+scalar combined targets; fix HOLLERITH array initializer priority over single-value check in _emit_declaration
 [x] entry_fun_3  — ENTRY function with BinaryOp arg in write: add BinaryOp support in _get_arg_temp_decl
-[ ] entry_have_goto
+[x] entry_have_goto  — ENTRY with GOTO to parent label: use static flag + dispatch approach for entries whose body references labels before the entry point
 [ ] entry_sub_2
 [ ] equivalence_02
 [ ] equivalence_03

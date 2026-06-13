@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 7 |
+| ❌ convert失败 | 6 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 449 |
+| ✅ 已完成 (PASS) | 450 |
 | **总计** | **648** |
 
 ### ❌ C++编译失败
@@ -34,7 +34,6 @@
 
 [x] power
 [x] reshape
-[ ] select_case_example
 [ ] sequence_type
 [ ] sizeof
 [ ] string_assign_to_slice
@@ -624,6 +623,7 @@
 [x] select_case
 [x] select_case1
 [x] select_case2
+[x] select_case_example
 [x] semicolon
 [x] semicolon_example
 [x] seperate_line

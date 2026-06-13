@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 39 |
+| ⚠ 输出不一致 (DIFF) | 38 |
 | ⊘ 黑名单 (blacklist) | 53 |
-| ✅ 已完成 (PASS) | 558 |
+| ✅ 已完成 (PASS) | 559 |
 | **总计** | **650** |
 
 ### ❌ C++编译失败
@@ -84,7 +84,7 @@
 [x] open_status  — OPEN STATUS specifiers: fix close(unit, status='delete') case-sensitive comparison; fix IOSTAT for STATUS='NEW' to match ifort (10)
 [x] ops  — already supported by existing pipeline (logical ops, string concat, arithmetic, relational ops)
 [x] read_end  — READ with END= specifier formatted read EOF: add format reversion support in io.h read_builder
-[ ] read_end_empty
+[x] read_end_empty  — Handle empty-format READ with no data items via read_builder::_consume_record()
 [ ] read_end_err
 [ ] read_fmt_real
 [ ] read_fmt_slash

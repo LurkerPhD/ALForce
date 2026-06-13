@@ -8998,7 +8998,12 @@ class CppGenerator:
                     self._emit(f'_f2c_rd{pos_suffix};')
                 if iostat_var:
                     self._emit(f'_f2c_rd.iostat({iostat_var});')
-                self._emit(f'_f2c_rd{items_part};')
+                if items_part:
+                    self._emit(f'_f2c_rd{items_part};')
+                else:
+                    # No data items: still need to consume a record for
+                    # proper end=/err= detection (e.g. read(5,'()',end=20))
+                    self._emit('_f2c_rd._consume_record();')
                 if err_label:
                     self._emit(f'if (!_f2c_rd.ok()) goto label_{err_label};')
                 if end_label:

@@ -399,6 +399,38 @@ struct read_builder {
 
     bool ok() const { return !read_error; }
     bool was_eof() const { return end_of_file; }
+    // Read and discard one record (for READ with no data items).
+    // After this call, was_eof() reflects EOF status.
+    void _consume_record() {
+        if (!fp) {
+            end_of_file = (rec_num == 0);
+            read_error = (rec_num != 0);
+            return;
+        }
+        if (rec_num != 0) {
+            // Direct access
+            _seek_to_record();
+            auto& _rd_info = units().get_info(unit_num);
+            int _rlen = _rd_info.recl > 0 ? _rd_info.recl : (int)sizeof(_record_buf) - 1;
+            if (_rlen > (int)sizeof(_record_buf) - 1) _rlen = sizeof(_record_buf) - 1;
+            size_t _got = fread(_record_buf, 1, _rlen, fp);
+            if (_got == 0) {
+                end_of_file = feof(fp) != 0;
+                if (!end_of_file) read_error = true;
+            } else {
+                clearerr(fp);
+            }
+        } else if (!fgets(_record_buf, sizeof(_record_buf), fp)) {
+            end_of_file = feof(fp) != 0;
+            if (!end_of_file) read_error = true;
+        } else {
+            // Success: strip newline and clear EOF
+            size_t len = strlen(_record_buf);
+            if (len > 0 && _record_buf[len-1] == '\n')
+                _record_buf[len-1] = '\0';
+            clearerr(fp);
+        }
+    }
     read_builder& rec(int r) { rec_num = r; return *this; }
     read_builder& pos(f2c_integer p) { 
         // Fortran stream POS= is 1-based byte position → C: seek to (p-1)

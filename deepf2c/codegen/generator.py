@@ -10706,8 +10706,16 @@ class CppGenerator:
                 if isinstance(val, (tuple, list)) and len(val) == 2:
                     re_str = self._expr_str(val[0]) if isinstance(val[0], (dict, str)) else str(val[0])
                     im_str = self._expr_str(val[1]) if isinstance(val[1], (dict, str)) else str(val[1])
-                    # With --real8, f2c_real is double → COMPLEX promotes to COMPLEX*16
-                    ctype = "f2c_dcomplex" if self.real_width == 8 else "f2c_complex"
+                    # Determine complex type from component literal types, not real_width.
+                    # With --real8, a default COMPLEX promotes to COMPLEX*16, but an explicit
+                    # COMPLEX*8 stays single-precision.  Check whether any component is a DOUBLE
+                    # (D-notation) literal — if so, emit f2c_dcomplex; otherwise f2c_complex.
+                    is_double = False
+                    for comp in (val[0], val[1]):
+                        if isinstance(comp, dict) and comp.get("lit_type") == "DOUBLE":
+                            is_double = True
+                            break
+                    ctype = "f2c_dcomplex" if is_double else "f2c_complex"
                     return ctype + "{" + re_str + ", " + im_str + "}"
                 return str(val)
             elif lit_type == "HOLLERITH":

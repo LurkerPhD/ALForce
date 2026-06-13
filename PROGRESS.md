@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 12 |
+| ❌ convert失败 | 11 |
 | ⚠ 输出不一致 (DIFF) | 14 |
 | ⊘ 黑名单 (blacklist) | 11 |
-| ✅ 已完成 (PASS) | 603 |
+| ✅ 已完成 (PASS) | 604 |
 | **总计** | **640** |
 
 ### ❌ C++编译失败
@@ -25,7 +25,6 @@
 > Pipeline 转换（Fortran → C++）失败
 
 [x] comm_EQ_name
-[ ] data_byte
 [ ] data_str_arr
 [ ] equivalence_01
 [ ] equivalence_02
@@ -264,6 +263,7 @@
 [x] data_27
 [x] data_28
 [x] data_29
+[x] data_byte
 [x] data_30
 [x] data_31
 [x] data_32

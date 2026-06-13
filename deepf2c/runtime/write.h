@@ -1522,6 +1522,9 @@ struct write_builder {
             // separator space between non-character and character items.
             if (!first && (col_pos == 0 || !prev_char))
                 fprintf(fp, " ");
+            // Record-leading space for the first item (Fortran carriage control)
+            if (first)
+                fprintf(fp, " ");
             if (is_apostrophe || is_quote) {
                 char q = is_apostrophe ? '\'' : '"';
                 fputc(q, fp);

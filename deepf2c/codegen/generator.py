@@ -11025,6 +11025,9 @@ class CppGenerator:
                     aname = arg0.get("name", "").lower()
                     if self._local_var_types.get(aname) in ("f2c_dcomplex", "f2c::f2c_dcomplex"):
                         c_func = "f2c::dconjg"
+            # Special case: CMPLX with --real8 → use cmplx_double
+            if name.upper() == "CMPLX" and self.real_width == 8:
+                c_func = "f2c::cmplx_double"
             # ASSOCIATED: POINTER args must not be dereferenced
             if name.upper() == "ASSOCIATED":
                 arg_strs = []

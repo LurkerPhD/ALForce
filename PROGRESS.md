@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 1 |
+| ⚠ 输出不一致 (DIFF) | 0 |
 | ⊘ 黑名单 (blacklist) | 13 |
-| ✅ 已完成 (PASS) | 582 |
+| ✅ 已完成 (PASS) | 583 |
 | **总计** | **596** |
 
 ### ❌ C++编译失败
@@ -29,7 +29,6 @@
 
 > C++ 输出与 Fortran 基准对比不一致
 
-[ ] write_read_unformatted
 
 ### ⊘ 黑名单
 
@@ -630,6 +629,7 @@
 [x] write_name
 [x] write_pow
 [x] write_read_end_err_implied_do
+[x] write_read_unformatted — 未格式化读写fstring类型时记录首空格缺失的修复，以及--real8下CMPLX精度问题修复
 [x] write_real
 [x] write_star
 [x] write_star_real_star_4

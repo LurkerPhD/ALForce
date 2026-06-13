@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 15 |
+| ❌ convert失败 | 14 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 441 |
+| ✅ 已完成 (PASS) | 442 |
 | **总计** | **648** |
 
 ### ❌ C++编译失败
@@ -32,7 +32,6 @@
 
 > Pipeline 转换（Fortran → C++）失败
 
-[ ] logical_star_4
 [ ] openFile
 [ ] open_action
 [ ] open_position
@@ -541,6 +540,7 @@
 [x] logical_a_or_b
 [x] logical_eqv_neqv
 [x] logical_ops
+[x] logical_star_4
 [x] loop_do1
 [x] loop_do2
 [x] main_cmn_indirect

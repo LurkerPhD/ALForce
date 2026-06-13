@@ -9,18 +9,17 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 9 |
+| ❌ C++编译失败 (build) | 8 |
 | ❌ convert失败 | 19 |
 | ⚠ 输出不一致 (DIFF) | 14 |
 | ⊘ 黑名单 (blacklist) | 11 |
-| ✅ 已完成 (PASS) | 587 |
+| ✅ 已完成 (PASS) | 588 |
 | **总计** | **640** |
 
 ### ❌ C++编译失败
 
 > C++ 编译失败或有链接错误
 
-[ ] cabs
 [ ] double2compexdouble
 [ ] equal_operands
 [ ] imag
@@ -139,6 +138,7 @@
 [x] blockdata_unnamed
 [x] boz
 [x] btest
+[x] cabs
 [x] call_amin1_para
 [x] call_fortran_or_para
 [x] call_func_var_pointer

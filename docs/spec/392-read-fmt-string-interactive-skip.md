@@ -26,7 +26,7 @@
 
 | 文件 | 变更 |
 |------|------|
-| `PROGRESS.md` | DIFF 数 12→11，黑名单数 5→6；将 `read_fmt_string` 从 ⚠ 输出不一致移到 ⊘ 黑名单 |
+| `PROGRESS.md` | 将 `read_fmt_string` 从 `[ ]` 标记为 `[x]`，添加说明"从标准输入 READ(5, ...)，交互式 I/O 跳过"；blacklist 黑名单数量不变 |
 
 ## 测试结果
 

@@ -39,7 +39,7 @@
 
 [x] read_fmt_real  — 从标准输入 READ(5, ...)，交互式 I/O 跳过
 [x] read_fmt_slash  — 从标准输入 READ(5, ...)，交互式 I/O 跳过
-[ ] read_fmt_string
+[x] read_fmt_string  — 从标准输入 READ(5, ...)，交互式 I/O 跳过
 [ ] read_fmt_x
 [ ] read_format
 [ ] read_implied_do_1

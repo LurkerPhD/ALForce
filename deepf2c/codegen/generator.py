@@ -120,6 +120,7 @@ class CppGenerator:
         self._pointer_vars: set = set()  # Fortran 90 POINTER variable names in current scope
         self._target_vars: set = set()  # Fortran 90 TARGET variable names in current scope
         self._parameter_vars: set = set()  # Fortran PARAMETER variable names in current scope
+        self._non_constexpr_params: set = set()  # PARAMETER names emitted without constexpr
         self._current_module: str = ""  # module name when emitting module-contained subprograms
         self._module_proc_map: dict[str, str] = {}  # procname.lower() → module_name.lower()
         self._namelist_groups: dict[str, list] = {}  # nml_group.lower() → [var_names]
@@ -1630,6 +1631,31 @@ class CppGenerator:
                         resolved[name] = val
                         changed = True
         return resolved
+
+    def _has_non_constexpr_dep(self, node) -> bool:
+        """Check if an expression AST node references any non-constexpr PARAMETER."""
+        if not isinstance(node, dict):
+            return False
+        t = node.get("__type__")
+        if t == "Identifier":
+            name = node.get("name", "").lower()
+            return name in self._non_constexpr_params
+        elif t == "BinaryOp":
+            return (self._has_non_constexpr_dep(node.get("left")) or
+                    self._has_non_constexpr_dep(node.get("right")))
+        elif t == "UnaryOp":
+            return self._has_non_constexpr_dep(node.get("operand"))
+        elif t == "FunctionCall":
+            for a in node.get("args", []):
+                if self._has_non_constexpr_dep(a):
+                    return True
+            return False
+        elif t == "ArrayRef":
+            for idx in node.get("indices", []):
+                if self._has_non_constexpr_dep(idx):
+                    return True
+            return False
+        return False
 
     def _resolve_dim_bound(self, bound, param_values: dict):
         """Try to resolve a dimension bound to an integer value.
@@ -8773,12 +8799,18 @@ class CppGenerator:
                     self._local_var_types[vlow] = c_type
                 else:
                     expr_str = self._expr_str(value)
-                    # Drop constexpr when the expression contains non-constexpr function
-                    # calls (e.g. f2c::pow). Simple literals and arithmetic are fine.
-                    if "::" in expr_str:
-                        self._emit(f"{c_type} {_safe_ident(vlow)} = {expr_str};")
+                    # Collect variable references from the expression AST to detect
+                    # dependencies on non-constexpr PARAMETERs (e.g., n4 used by n5).
+                    if self._has_non_constexpr_dep(value):
+                        is_constexpr = False
+                    elif "::" in expr_str:
+                        is_constexpr = False
                     else:
-                        self._emit(f"constexpr {c_type} {_safe_ident(vlow)} = {expr_str};")
+                        is_constexpr = True
+                    kw = "constexpr " if is_constexpr else ""
+                    if not is_constexpr:
+                        self._non_constexpr_params.add(vlow)
+                    self._emit(f"{kw}{c_type} {_safe_ident(vlow)} = {expr_str};")
                     self._local_var_types[vlow] = c_type
                 self._emitted_vars.add(vlow)
                 self._parameter_vars.add(vlow)

@@ -11591,13 +11591,20 @@ class CppGenerator:
     def _hollerith_or_char_str(self, val_node, is_char_context):
         """For HOLLERITH Literal AST nodes in a CHARACTER context, return a C++ string literal.
         Otherwise, delegate to _expr_str."""
-        if (isinstance(val_node, dict)
-            and val_node.get("__type__") == "Literal"
-            and val_node.get("lit_type") == "HOLLERITH"
-            and is_char_context):
-            h_str = str(val_node.get("value", "0"))
-            chars = CppGenerator._hollerith_to_chars(h_str)
-            return '"' + chars + '"'
+        if is_char_context:
+            # Handle tuple format from data_map: ("HOLLERITH", "4H****")
+            if (isinstance(val_node, (tuple, list)) and len(val_node) == 2
+                    and val_node[0] == "HOLLERITH"):
+                h_str = str(val_node[1])
+                chars = CppGenerator._hollerith_to_chars(h_str)
+                return '"' + chars + '"'
+            # Handle dict format from AST Literal nodes
+            if (isinstance(val_node, dict)
+                    and val_node.get("__type__") == "Literal"
+                    and val_node.get("lit_type") == "HOLLERITH"):
+                h_str = str(val_node.get("value", "0"))
+                chars = CppGenerator._hollerith_to_chars(h_str)
+                return '"' + chars + '"'
         return self._expr_str(val_node)
 
     def _resolve_data_node(self, node: dict):

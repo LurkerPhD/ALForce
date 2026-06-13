@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 16 |
+| ⚠ 输出不一致 (DIFF) | 15 |
 | ⊘ 黑名单 (blacklist) | 2 |
-| ✅ 已完成 (PASS) | 578 |
+| ✅ 已完成 (PASS) | 579 |
 | **总计** | **596** |
 
 ### ❌ C++编译失败
@@ -29,7 +29,6 @@
 
 > C++ 输出与 Fortran 基准对比不一致
 
-[ ] hollerith_repeat
 [ ] random_number
 [ ] read_fmt_real
 [ ] read_fmt_slash
@@ -382,6 +381,7 @@
 [x] hollerith_data2
 [x] hollerith_disruptor
 [x] hollerith_literal
+[x] hollerith_repeat
 [x] hollerith_space
 [x] huge
 [x] iand

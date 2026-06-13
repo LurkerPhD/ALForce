@@ -1006,7 +1006,11 @@ struct write_builder {
     bool prev_char = false;
     int item_index = 0;                 // for consuming format specifiers in order
     int col_pos = 0;                    // current column position (list-directed wrapping)
-    static constexpr int line_width = 80;  // match ifort default list-directed line width
+#ifdef F2C_COMPILER_IFORT
+    static constexpr int line_width = 80;  // ifort default: 80 cols
+#else
+    static constexpr int line_width = 132; // gfortran: large default (effectively unlimited)
+#endif
 
     // ── Parsed format state ──
     std::string pf_full;                 // full printf format string
@@ -1281,7 +1285,7 @@ struct write_builder {
         // Line wrapping for Fortran-compatible list-directed output.
         // Estimate field width and wrap at line_width to match Fortran behavior.
         if (!first) {
-            int est = 22;  // default: f2c_integer with -i8
+            int est = 21;  // default: f2c_integer with -i8
             if constexpr (std::is_same<std::decay_t<T>, f2c_logical>::value) {
                 est = 2;
             } else if constexpr (std::is_same<std::decay_t<T>, f2c_i2>::value) {
@@ -1313,7 +1317,7 @@ struct write_builder {
                 est = 90;  // " (re,im)" approx 2*44
 #ifndef F2C_INTEGER_IS_I8
             else if constexpr (std::is_same<std::decay_t<T>, f2c_integer>::value)
-                est = 13;  // " %12d"
+                est = 12;  // "%12d"
 #endif
             if (col_pos + est > line_width) {
                 fputc('\n', fp);
@@ -1361,6 +1365,15 @@ struct write_builder {
                 fwrite(val.data(), 1, val.capacity(), fp);
             }
             prev_char = true;
+        } else if constexpr (std::is_same_v<std::decay_t<T>, f2c_integer>) {
+            // List-directed integer: no leading space before first item on record
+            // (unlike write_default_fp which uses F2C_FMT_INTEGER with a leading space)
+#ifdef F2C_INTEGER_IS_I8
+            fprintf(fp, "%21ld", (int64_t)val);
+#else
+            fprintf(fp, "%12d", (int)val);
+#endif
+            prev_char = false;
         } else {
             write_default_fp(fp, val);
             prev_char = false;
@@ -1370,9 +1383,9 @@ struct write_builder {
         // Update column position after writing
         if constexpr (std::is_same<std::decay_t<T>, f2c_integer>::value) {
 #ifdef F2C_INTEGER_IS_I8
-            col_pos += 22;  // " %21ld"
+            col_pos += 21;  // "%21ld"
 #else
-            col_pos += 13;  // " %12d"
+            col_pos += 12;  // "%12d"
 #endif
         } else if constexpr (std::is_same<std::decay_t<T>, f2c_logical>::value)
             col_pos += 2;

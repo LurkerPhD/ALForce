@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 6 |
+| ❌ C++编译失败 (build) | 5 |
 | ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 410 |
+| ✅ 已完成 (PASS) | 411 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -27,7 +27,6 @@
 [x] pure_function
 [x] slice_open_range
 [x] subroutine_6
-[ ] using_intrinsics
 [ ] write_1
 [ ] write_cref
 [ ] write_fmt_double
@@ -674,6 +673,7 @@
 [x] unused_arg_implicit_none
 [x] unused_args
 [x] use_module
+[x] using_intrinsics
 [x] volatile
 [x] where_construct
 [x] write_advance

@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 21 |
+| ❌ convert失败 | 20 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 435 |
+| ✅ 已完成 (PASS) | 436 |
 | **总计** | **648** |
 
 ### ❌ C++编译失败
@@ -32,7 +32,6 @@
 
 > Pipeline 转换（Fortran → C++）失败
 
-[ ] goto_back
 [ ] hollerith_repeat
 [ ] if_name_test
 [ ] integer_character
@@ -497,6 +496,7 @@
 [x] getfilein
 [x] goto_assigned_1
 [x] goto_assigned_2
+[x] goto_back
 [x] goto_computed
 [x] goto_last_do
 [x] goto_spaghetti

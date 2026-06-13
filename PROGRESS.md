@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 29 |
+| ❌ convert失败 | 28 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 425 |
+| ✅ 已完成 (PASS) | 426 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -34,7 +34,6 @@
 
 > Pipeline 转换（Fortran → C++）失败
 
-[ ] derived_type
 [ ] derived_type_nested
 [ ] dmaxANDdmint
 [ ] dot_product
@@ -416,6 +415,7 @@
 [x] decl_and_data
 [x] decl_before_if
 [x] dependency_cycle
+[x] derived_type
 [x] derived_type_default_init
 [x] dfloat
 [x] dim

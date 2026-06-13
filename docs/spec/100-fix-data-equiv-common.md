@@ -84,10 +84,31 @@ if equiv_map and _file_data_map_equiv and common_names:
 ## 测试结果
 
 ```bash
-$ python3 run.py --real8 --int8 --clean --run diff equivalence_data
-...
+# ifort
+$ python3 run.py --int8 --real8 --clean equivalence_data
+DeepF2C Test Runner
+Tests: 1
+Pipeline: run_pipeline.py  |  FC: ifort  |  CC: g++
+Mode: diff
+
+Phase 1: Convert Fortran → C++ (1 tests)
+    [1/1] equivalence_data ... ✓
+  1 converted  (total: 1)
+
+Phase 2: CMake configure ...
+  ✓ Configure done
+
+Phase 3: Build C++ executables (1 tests)
+    [1/1] f2c_equivalence_data_cpp ... ✓
+  1 built  (total: 1)
+
 Phase 4: Run & compare (1 tests)
+    [1/1] PASS equivalence_data
+
+# gfortran
+$ python3 run.py --fc gfortran --int8 --real8 --clean equivalence_data
+...
     [1/1] PASS equivalence_data
 ```
 
-回归测试：COMMON + EQUIVALENCE 相关的已 PASS 用例（7 个）全部保持 PASS。
+回归测试（ifort）：COMMON + EQUIVALENCE 相关的已 PASS 用例（7 个）全部保持 PASS。

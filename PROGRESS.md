@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 34 |
+| ❌ convert失败 | 33 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 420 |
+| ✅ 已完成 (PASS) | 421 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -34,7 +34,6 @@
 
 > Pipeline 转换（Fortran → C++）失败
 
-[ ] conjg
 [ ] const_expressions_2
 [ ] cray_pointer_basic
 [ ] cray_pointer_common
@@ -332,6 +331,7 @@
 [x] character_function_2
 [x] character_integer
 [x] clog
+[x] conjg
 [x] combine_decl_1
 [x] comment_out_of_function
 [x] comments

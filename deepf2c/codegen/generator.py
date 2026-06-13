@@ -6537,22 +6537,27 @@ class CppGenerator:
                 has_implied = True
                 break
         if has_implied:
-            if len(targets) == 1:
+            if len(targets) == 1 and targets[0].get("__type__", "") == "ImpliedDo":
                 # Single ImpliedDo target
                 self._emit_data_single_implied_do(targets[0], values)
             else:
-                # Multiple ImpliedDo targets — partition values and emit each separately
+                # Mixed targets: ImpliedDo + explicit (ArrayRef, Identifier)
                 self._emit("// DATA multiple implied-DO groups")
                 self._emit("{")
                 self.indent_level += 1
                 val_offset = 0
                 for tgt in targets:
-                    if tgt.get("__type__", "") != "ImpliedDo":
-                        continue
-                    n_vals = self._implied_do_value_count(tgt)
-                    chunk = values[val_offset:val_offset + n_vals]
-                    self._emit_data_single_implied_do(tgt, chunk)
-                    val_offset += n_vals
+                    tt = tgt.get("__type__", "") if isinstance(tgt, dict) else ""
+                    if tt == "ImpliedDo":
+                        n_vals = self._implied_do_value_count(tgt)
+                        chunk = values[val_offset:val_offset + n_vals]
+                        self._emit_data_single_implied_do(tgt, chunk)
+                        val_offset += n_vals
+                    else:
+                        # Explicit target (ArrayRef, Identifier) consumes exactly 1 value
+                        if val_offset < len(values):
+                            self._emit(f"{self._expr_str(tgt)} = {self._expr_str(values[val_offset])};")
+                            val_offset += 1
                 self.indent_level -= 1
                 self._emit("}")
             return

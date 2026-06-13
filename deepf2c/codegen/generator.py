@@ -7495,6 +7495,22 @@ class CppGenerator:
                         val |= ord(chars[i]) << (i * 8)
                     val_str = str(val)
 
+        # CHARACTER literal to real target: use hollerith_to_real
+        if (isinstance(value, dict) and value.get("lit_type") == "CHARACTER"
+                and tgt_key):
+            tgt_ctype = self._local_var_types.get(tgt_key, "")
+            if tgt_ctype and ("real" in tgt_ctype.lower() or "double" in tgt_ctype.lower()):
+                raw = str(value.get("value", ""))
+                inner = ""
+                if raw.startswith("'") and raw.endswith("'"):
+                    inner = raw[1:-1]
+                    inner = inner.replace("''", "'")
+                elif raw.startswith('"') and raw.endswith('"'):
+                    inner = raw[1:-1]
+                    inner = inner.replace('""', '"')
+                if inner:
+                    val_str = f'f2c::hollerith_to_real("{inner}", {len(inner)})'
+
         # Handle ArrayConstructor: name = {val1, val2, ...}
         if isinstance(value, dict) and value.get("__type__") == "ArrayConstructor":
             vals = value.get("values", [])
@@ -11363,6 +11379,35 @@ class CppGenerator:
                     elif other_type and "integer" in other_type.lower():
                         left = CppGenerator._hollerith_to_int_str(str(left_node.get("value", "0")))
                     # else: keep hollerith_to_real (default from _expr_str)
+                # CHARACTER literal compared with real target: wrap with hollerith_to_real
+                if isinstance(right_node, dict) and right_node.get("__type__") == "Literal" and right_node.get("lit_type") == "CHARACTER":
+                    other_name = _get_node_name(left_node)
+                    other_type = self._local_var_types.get(other_name, "") if other_name else ""
+                    if other_type and ("real" in other_type.lower() or "double" in other_type.lower()):
+                        raw = str(right_node.get("value", ""))
+                        inner = ""
+                        if raw.startswith("'") and raw.endswith("'"):
+                            inner = raw[1:-1]
+                            inner = inner.replace("''", "'")
+                        elif raw.startswith('"') and raw.endswith('"'):
+                            inner = raw[1:-1]
+                            inner = inner.replace('""', '"')
+                        if inner:
+                            right = f'f2c::hollerith_to_real("{inner}", {len(inner)})'
+                if isinstance(left_node, dict) and left_node.get("__type__") == "Literal" and left_node.get("lit_type") == "CHARACTER":
+                    other_name = _get_node_name(right_node)
+                    other_type = self._local_var_types.get(other_name, "") if other_name else ""
+                    if other_type and ("real" in other_type.lower() or "double" in other_type.lower()):
+                        raw = str(left_node.get("value", ""))
+                        inner = ""
+                        if raw.startswith("'") and raw.endswith("'"):
+                            inner = raw[1:-1]
+                            inner = inner.replace("''", "'")
+                        elif raw.startswith('"') and raw.endswith('"'):
+                            inner = raw[1:-1]
+                            inner = inner.replace('""', '"')
+                        if inner:
+                            left = f'f2c::hollerith_to_real("{inner}", {len(inner)})'
                 # When comparing a .to_string() result (from TRIM intrinsic) against
                 # a single CHARACTER literal, promote the char literal to a C++ string
                 # literal.  std::string != char does not compile.

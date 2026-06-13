@@ -9,18 +9,17 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 4 |
+| ❌ C++编译失败 (build) | 3 |
 | ❌ convert失败 | 19 |
 | ⚠ 输出不一致 (DIFF) | 14 |
 | ⊘ 黑名单 (blacklist) | 11 |
-| ✅ 已完成 (PASS) | 592 |
+| ✅ 已完成 (PASS) | 593 |
 | **总计** | **640** |
 
 ### ❌ C++编译失败
 
 > C++ 编译失败或有链接错误
 
-[ ] real_hollerith
 [ ] sizeRev
 [ ] string_sub_array_passing
 [ ] write_extra_parentheses
@@ -572,6 +571,7 @@
 [x] read_test_3
 [x] real_array_example
 [x] real_array_sum
+[x] real_hollerith
 [x] recursive_subroutine
 [x] recursive_subroutine_f90
 [x] reshape

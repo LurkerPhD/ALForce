@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 1 |
-| ❌ convert失败 | 39 |
+| ❌ convert失败 | 38 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 415 |
+| ✅ 已完成 (PASS) | 416 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -34,7 +34,6 @@
 
 > Pipeline 转换（Fortran → C++）失败
 
-[ ] SizeAndSize
 [ ] alternate_return_save
 [ ] array_constructor
 [ ] assumed_shape_array
@@ -633,6 +632,7 @@
 [x] seperate_line
 [x] sf
 [x] sign
+[x] SizeAndSize
 [x] sind
 [x] slice_open_range
 [x] std_max

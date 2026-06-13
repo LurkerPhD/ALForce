@@ -2582,8 +2582,8 @@ class CppGenerator:
             except (ValueError, TypeError): return 0
         if expr.get("__type__") == "Literal":
             lit_type = expr.get("lit_type", "")
-            if lit_type == "COMPLEX":
-                return 0  # Complex values not used for dimension calculations
+            if lit_type in ("COMPLEX", "CHARACTER", "STRING"):
+                return 0  # Non-integer values not used for dimension calculations
             return int(expr.get("value", 0))
         if expr.get("__type__") == "Identifier":
             nm = expr.get("name", "").lower()
@@ -2648,6 +2648,10 @@ class CppGenerator:
                         if isinstance(vi, dict):
                             pn = vi.get("name", "").lower()
                             pv = vi.get("initial_value")
+                            # Skip character/string PARAMETERs — they can't be used as
+                            # dimension bounds and can't be evaluated as integers.
+                            if isinstance(pv, dict) and pv.get("lit_type") in ("CHARACTER", "STRING"):
+                                continue
                             result = CppGenerator._eval_param_expr(pv, param_map)
                             if pn not in param_map:
                                 param_map[pn] = str(result)

@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 68 |
+| ⚠ 输出不一致 (DIFF) | 67 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 530 |
+| ✅ 已完成 (PASS) | 531 |
 | **总计** | **650** |
 
 ### ❌ C++编译失败
@@ -68,7 +68,6 @@
 [x] f90_assign_array_at_decl  — F90 variable declaration with array and scalar initialization at declaration: no code changes needed
 [x] f90_line_breaker_and_comment  — DATA statement with PARAMETER references: resolve Identifier nodes via _param_values
 [x] goto_forms  — ifort ASSIGN integer encoding: also set integer variable to label/5 in _emit_assignment
-[ ] hollerith_data
 [ ] hollerith_disruptor
 [ ] hollerith_space
 [ ] huge
@@ -501,6 +500,7 @@
 [x] goto_spaghetti
 [x] goto_target_before_else
 [x] hexadecimal
+[x] hollerith_data
 [x] hollerith_data2
 [x] hollerith_literal
 [x] hollerith_repeat

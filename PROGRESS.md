@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 12 |
+| ⚠ 输出不一致 (DIFF) | 11 |
 | ⊘ 黑名单 (blacklist) | 61 |
-| ✅ 已完成 (PASS) | 603 |
+| ✅ 已完成 (PASS) | 604 |
 | **总计** | **676** |
 
 ### ❌ C++编译失败
@@ -93,7 +93,6 @@
 [x] read_test_3  — Internal-file CHARACTER READ with A-format and END= specifier combined: already supported by existing pipeline (read_iostat_from_string + read_end fixes)
 [x] slice1
 [x] sub_fun_3  — External function passed as argument: already supported by existing pipeline via reinterpret_cast<void*> at call site and cast back to function pointer in subroutine
-[ ] subroutine_9
 [ ] sum
 [ ] transfer_with_literal
 [ ] unformatted_experiments
@@ -668,6 +667,7 @@
 [x] subroutine_6
 [x] subroutine_7
 [x] subroutine_8
+[x] subroutine_9
 [x] subroutine_write_iunit
 [x] subroutine_zero
 [x] tab_syndrome

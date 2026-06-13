@@ -11,8 +11,8 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 26 |
-| ⊘ 黑名单 (blacklist) | 57 |
+| ⚠ 输出不一致 (DIFF) | 22 |
+| ⊘ 黑名单 (blacklist) | 61 |
 | ✅ 已完成 (PASS) | 593 |
 | **总计** | **676** |
 
@@ -90,10 +90,6 @@
 [x] read_iostat_from_file  — A-format read field padding: when field width > record length, pad with spaces before applying right-justify rules
 [x] read_iostat_from_string  — Internal-file (CHARACTER) READ with IOSTAT= specifier: iostat reports negative on record exhaustion, positive on format mismatch, zero on success; already supported by existing runtime read_builder iostat_ptr in destructor
 [x] read_rec_iostat  — READ IOSTAT/ERR/END on unopened units: fixed read_builder to treat unopened units as error conditions (ERR) not EOF (END), with ifort-compatible iostat values (29/37)
-[ ] read_star
-[ ] read_star_empty
-[ ] read_star_integer
-[ ] read_star_print_star
 [ ] read_test_1
 [ ] read_test_3
 [ ] save_equivalence_1
@@ -165,6 +161,10 @@
 [x] read_fmt_x  — Interactive I/O: reads from unit 5 (stdin), test runner cannot provide piped input
 [x] read_format  — Interactive I/O: reads from unit 5 (stdin), test runner cannot provide piped input
 [x] read_implied_do_1  — Interactive I/O: reads from unit 5 (stdin) with implied DO, test runner cannot provide piped input
+[ ] read_star  — Interactive I/O: reads from unit 5 (stdin) via list-directed READ(*), test runner cannot provide piped input
+[ ] read_star_empty  — Interactive I/O: reads from unit 5 (stdin) via list-directed READ with empty input, test runner cannot provide piped input
+[ ] read_star_integer  — Interactive I/O: reads integer from unit 5 (stdin) via list-directed READ, test runner cannot provide piped input
+[ ] read_star_print_star  — Interactive I/O: reads from unit 5 (stdin) via list-directed READ with PRINT, test runner cannot provide piped input
 [ ] read_unformatted_str_arr
 [ ] real_hollerith
 [ ] sbut11

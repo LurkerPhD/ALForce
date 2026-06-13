@@ -1017,6 +1017,19 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
 // All variants support implied-DO via f2c::ido(...).
 // ═══════════════════════════════════════════════════════════════
 
+// ── UTF-8 character count (not byte count) ──
+// Returns the number of Unicode code points (characters) in a null-terminated
+// UTF-8 string. Skips continuation bytes (0x80-0xBF) to count only leading bytes.
+inline int utf8_char_count(const char* s) {
+    int count = 0;
+    for (const char* p = s; *p; ++p) {
+        // Continuation bytes have the form 10xxxxxx (0x80-0xBF); skip them
+        if ((static_cast<unsigned char>(*p) & 0xC0) != 0x80)
+            ++count;
+    }
+    return count;
+}
+
 struct write_builder {
     FILE* fp;
     int unit_num = 0;
@@ -1516,9 +1529,13 @@ struct write_builder {
                         if (*p == '\n') last_nl = p;
                     }
                     if (last_nl) {
-                        col_pos = strlen(last_nl + 1);
+                        col_pos = utf8_char_count(last_nl + 1);
                     } else {
-                        col_pos += strlen(s);
+                        // Count characters (not bytes) for UTF-8 multi-byte strings
+                        // so that Chinese characters count as 1 column (matching Fortran)
+                        col_pos += utf8_char_count(s);
+                        // Also account for the leading space added by write_default_fp
+                        col_pos += 1;
                     }
                 }
             } else if constexpr (is_fstring<std::decay_t<T>>::value) {

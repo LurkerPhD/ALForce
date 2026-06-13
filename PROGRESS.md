@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 28 |
+| ❌ convert失败 | 26 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 426 |
+| ✅ 已完成 (PASS) | 428 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -34,7 +34,6 @@
 
 > Pipeline 转换（Fortran → C++）失败
 
-[ ] derived_type_nested
 [ ] dmaxANDdmint
 [ ] dot_product
 [ ] double2compexdouble
@@ -60,7 +59,6 @@
 [ ] string_assign_to_slice
 [ ] string_compare
 [ ] subroutine_4
-[ ] trim
 [ ] write_iostat
 
 ### ⚠ 输出不一致
@@ -417,6 +415,7 @@
 [x] dependency_cycle
 [x] derived_type
 [x] derived_type_default_init
+[x] derived_type_nested
 [x] dfloat
 [x] dim
 [x] dim_with_parameter
@@ -658,6 +657,7 @@
 [x] tab_syndrome
 [x] time
 [x] toreal
+[x] trim
 [x] transfer1
 [x] transfer2
 [x] transfer3

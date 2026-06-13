@@ -112,7 +112,7 @@ public:
         fstring<N> result;
         size_t lt = len_trim();
         std::memcpy(result.data_, data_, lt);
-        // rest is already spaces from constructor
+        std::memset(result.data_ + lt, ' ', N - lt);
         return result;
     }
 

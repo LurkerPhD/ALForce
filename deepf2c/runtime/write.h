@@ -1161,16 +1161,19 @@ struct write_builder {
                 if (fmt_spec.size() >= 3 && fmt_spec.front() == '%' && fmt_spec.back() == 's') {
                     _spec_w = std::atoi(fmt_spec.c_str() + 1);
                 }
-                if (_spec_w > 0) {
-                    // Fortran Aw: write right-justified in field of width w
+                {
                     size_t _len = val.capacity();
-                    // Strip trailing spaces/zeros for width computation
+                    // Strip trailing spaces/zeros for output
                     while (_len > 0 && (val.data()[_len-1] == ' ' || val.data()[_len-1] == '\0')) _len--;
-                    int _pad = std::max(0, _spec_w - (int)_len);
-                    for (int _i = 0; _i < _pad; _i++) fputc(' ', fp);
-                    if (_len > 0) fwrite(val.data(), 1, std::min(_len, (size_t)_spec_w), fp);
-                } else {
-                    fwrite(val.data(), 1, val.capacity(), fp);
+                    if (_spec_w > 0) {
+                        // Fortran Aw: write right-justified in field of width w
+                        int _pad = std::max(0, _spec_w - (int)_len);
+                        for (int _i = 0; _i < _pad; _i++) fputc(' ', fp);
+                        if (_len > 0) fwrite(val.data(), 1, std::min(_len, (size_t)_spec_w), fp);
+                    } else {
+                        // Fortran A (no width): output trimmed string
+                        if (_len > 0) fwrite(val.data(), 1, _len, fp);
+                    }
                 }
             }
             else if constexpr (std::is_same_v<std::decay_t<T>, std::string>) {

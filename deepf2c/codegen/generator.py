@@ -9789,7 +9789,7 @@ class CppGenerator:
                         pass
                 return str(self.int_width)  # fallback
             if name.upper() == "TRIM" and node.get("args"):
-                return f"{self._expr_str(node.get('args', [])[0])}.trim()"
+                return f"{self._expr_str(node.get('args', [])[0])}.to_string()"
             if name.upper() == "LEN" and node.get("args"):
                 arg0 = node.get("args")[0]
                 if isinstance(arg0, dict) and arg0.get("__type__") == "Identifier":

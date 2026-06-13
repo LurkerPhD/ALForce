@@ -1810,6 +1810,8 @@ class CppGenerator:
                     self._collect_stmt_names(s, names, declared)
             for s in stmt.get("else_body", []):
                 self._collect_stmt_names(s, names, declared)
+        elif t == "ArithmeticIf":
+            self._collect_expr_names(stmt.get("expression"), names, declared)
 
     def _collect_expr_names(self, node, names: set, declared: set):
         """Collect variable names from an expression subtree."""
@@ -5147,6 +5149,12 @@ class CppGenerator:
                         tgt = stmt.get("target_label", 0)
                         if tgt:
                             referenced_labels.add(tgt)
+                    # Arithmetic IF also generates goto
+                    if isinstance(stmt, dict) and stmt.get("__type__") == "ArithmeticIf":
+                        for _lbl_key in ("neg_label", "zero_label", "pos_label"):
+                            _lbl = stmt.get(_lbl_key, 0)
+                            if _lbl:
+                                referenced_labels.add(_lbl)
                     # Alternate return labels also generate goto
                     if isinstance(stmt, dict) and stmt.get("__type__") == "Call":
                         alt_lbls = stmt.get("alternate_return_labels", [])
@@ -6082,6 +6090,39 @@ class CppGenerator:
             self._emit_where(stmt)
         elif stmt_type == "ForallConstruct":
             self._emit_forall(stmt)
+        elif stmt_type == "ArithmeticIf":
+            self._emit_arithmetic_if(stmt)
+
+    def _emit_arithmetic_if(self, stmt: dict):
+        """Emit arithmetic IF: IF (expr) label1, label2, label3
+
+        The expression is evaluated once, then branches:
+          expr < 0  → goto label1
+          expr == 0 → goto label2
+          expr > 0  → goto label3
+        """
+        expr = stmt.get("expression", {})
+        neg_lbl = stmt.get("neg_label", 0)
+        zero_lbl = stmt.get("zero_label", 0)
+        pos_lbl = stmt.get("pos_label", 0)
+
+        if not (neg_lbl or zero_lbl or pos_lbl):
+            return
+
+        expr_str = self._expr_str(expr) if isinstance(expr, dict) else str(expr)
+        tmp_var = "_f2c_artmp"
+
+        self._emit("{")
+        self.indent_level += 1
+        self._emit(f"f2c_integer {tmp_var} = {expr_str};")
+        if neg_lbl:
+            self._emit(f"if ({tmp_var} < 0) goto label_{neg_lbl};")
+        if zero_lbl:
+            self._emit(f"if ({tmp_var} == 0) goto label_{zero_lbl};")
+        if pos_lbl:
+            self._emit(f"goto label_{pos_lbl};")
+        self.indent_level -= 1
+        self._emit("}")
 
     def _emit_forall(self, stmt: dict):
         """Emit FORALL statement/construct as nested for loops.

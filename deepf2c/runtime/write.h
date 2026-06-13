@@ -1039,6 +1039,7 @@ struct write_builder {
 
     // ── Direct access ──
     int rec_num = 0;
+    bool direct_seek_done = false;   // track whether we've already seeked to record
 
     // ── Formatted constructor ──
     write_builder(FILE* f, const char* fm, int u = 0) : fp(f), fmt(fm), unit_num(u) {
@@ -1584,7 +1585,7 @@ struct write_builder {
             _seek_to_record();
             fwrite(&val, sizeof(T), 1, fp);
         } else if (fmt) {
-            if (rec_num != 0) _seek_to_record();
+            if (rec_num != 0 && !direct_seek_done) { _seek_to_record(); direct_seek_done = true; }
             write_one_fmt(val);
         } else {
             write_one_default(val);
@@ -1599,7 +1600,7 @@ struct write_builder {
             _seek_to_record();
             fwrite(val, 1, N - 1, fp);
         } else if (fmt) {
-            if (rec_num != 0) _seek_to_record();
+            if (rec_num != 0 && !direct_seek_done) { _seek_to_record(); direct_seek_done = true; }
             write_one_fmt(val);
         } else {
             write_one_default(val);

@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 46 |
+| ⚠ 输出不一致 (DIFF) | 45 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 552 |
+| ✅ 已完成 (PASS) | 553 |
 | **总计** | **650** |
 
 ### ❌ C++编译失败
@@ -80,7 +80,7 @@
 [x] intrinsic_func_ishft  — ISHFT intrinsic: logical shift via f2c::ishft(i, shift)
 [x] intrinsic_func_ishft_2  — ISHFT intrinsic: ishft(-1,-1) and ishft(-1,1) for i8
 [x] intrinsics_as_actual_arg  — Intrinsic return (trim/to_string) as actual arg to CHARACTER*(*) param: use .data()/.size() instead of &.data()/.capacity() for the auto temp var
-[ ] open_recl_direct
+[x] open_recl_direct  — Direct access RECL: fix formatted direct access seek once per WRITE/READ in write_builder
 [ ] open_replace
 [ ] open_status
 [ ] ops
@@ -712,4 +712,5 @@
 [x] xor
 [x] cray_pointer_basic
 [x] if_name_test
+[x] open_recl_direct  — Direct access RECL: fix formatted direct access seek once per WRITE/READ in write_builder
 

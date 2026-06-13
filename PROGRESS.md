@@ -9,18 +9,17 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 2 |
+| ❌ C++编译失败 (build) | 1 |
 | ❌ convert失败 | 19 |
 | ⚠ 输出不一致 (DIFF) | 14 |
 | ⊘ 黑名单 (blacklist) | 11 |
-| ✅ 已完成 (PASS) | 594 |
+| ✅ 已完成 (PASS) | 595 |
 | **总计** | **640** |
 
 ### ❌ C++编译失败
 
 > C++ 编译失败或有链接错误
 
-[ ] string_sub_array_passing
 [ ] write_extra_parentheses
 
 ### ❌ convert失败
@@ -616,6 +615,7 @@
 [x] string_compare
 [x] string_concat
 [x] string_spanning_continuation_lines
+[x] string_sub_array_passing
 [x] structure_record
 [x] sub_fun_1
 [x] sub_fun_3

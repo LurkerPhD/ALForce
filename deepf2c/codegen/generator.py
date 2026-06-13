@@ -8360,7 +8360,12 @@ class CppGenerator:
                     arg_strs.append(f"&{safe_name}.data()[({idx_expr} - 1)]")
                 else:
                     expr_str = self._expr_str(a)
-                    arg_strs.append(f"&{expr_str}")
+                    if a_idx in char_star_param_indices:
+                        # CHARACTER*(*) expected: pass address + hidden length
+                        arg_strs.append(f"&{expr_str}")
+                        hidden_len_args.append(f"({expr_str}).capacity()")
+                    else:
+                        arg_strs.append(f"&{expr_str}")
             elif isinstance(a, dict) and a.get("__type__") == "FunctionCall":
                 # Fortran parser may emit arr(i) as FunctionCall not ArrayRef
                 fn_name = a.get("name", "").lower()
@@ -8369,7 +8374,12 @@ class CppGenerator:
                     # This is an array reference disguised as FunctionCall
                     # Pass the address of the element directly
                     expr_str = self._expr_str(a)
-                    arg_strs.append(f"&{expr_str}")
+                    if a_idx in char_star_param_indices:
+                        # CHARACTER*(*) expected: pass address + hidden length
+                        arg_strs.append(f"&{expr_str}")
+                        hidden_len_args.append(f"({expr_str}).capacity()")
+                    else:
+                        arg_strs.append(f"&{expr_str}")
                 else:
                     # Real function call: create temp for the result value
                     expr_str = self._expr_str(a)

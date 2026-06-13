@@ -309,6 +309,7 @@ struct read_builder {
     int _spec_widths[32] = {0}; // field width for each spec
     std::string r_specs[32];             // individual scanf specifiers like "%3d"
     bool specs_parsed = false;
+    bool _spec_record_break[32] = {false}; // true = read a new record before this spec
 
     // ── Record-based read state ──
     char _record_buf[1024];
@@ -375,6 +376,66 @@ struct read_builder {
             other.fp = nullptr; other.owns_fp = false;
         }
         return *this;
+    }
+
+    // Parse the original Fortran format string to find '/' record breaks
+    // and map them to spec indices.  This is separate from
+    // _parse_format_specs() because the scanf-format translation loses the
+    // '/' distinction.
+    void _parse_record_breaks() {
+        if (!fmt) return;
+        const char* p = fmt;
+        int spec_count = 0;
+        while (*p && *p != ')') {
+            if (*p == '(' || *p == ',' || *p == ' ') { p++; continue; }
+            if (*p == '/') {
+                // '/' means a record break before the NEXT data item
+                _spec_record_break[spec_count] = true;
+                p++;
+                continue;
+            }
+            // Skip optional sign for P scale factor
+            int sign = 1;
+            if (*p == '+' || *p == '-') {
+                if (*p == '-') sign = -1;
+                p++;
+            }
+            // Read repeat count
+            int repeat = 0;
+            while (*p >= '0' && *p <= '9') { repeat = repeat * 10 + (*p - '0'); p++; }
+            if (repeat == 0) repeat = 1;
+            if (!*p || *p == ')') break;
+            char c = (char)toupper((unsigned char)*p);
+            if (c == 'I' || c == 'F' || c == 'E' || c == 'D' || c == 'A' ||
+                c == 'L' || c == 'G' || c == 'B' || c == 'O' || c == 'Z') {
+                // Data edit descriptor → consumes spec_count items
+                p++;
+                while (*p >= '0' && *p <= '9') p++; // width
+                if (*p == '.') { p++; while (*p >= '0' && *p <= '9') p++; } // decimals
+                spec_count += repeat;
+            } else if (c == 'X') {
+                p++;
+                // X skip: no spec counted
+            } else if (c == 'P') {
+                p++;
+                // scale factor: no spec counted
+            } else if (c == 'H') {
+                p++;
+                // Hollerith: skip repeat chars
+                int hc = repeat;
+                while (*p && hc > 0) { p++; hc--; }
+            } else if (c == '\'' || c == '"') {
+                // String literal
+                char q = c; p++;
+                while (*p && *p != q) p++;
+                if (*p) p++;
+            } else if (c == ':' || c == '$') {
+                p++;
+            } else {
+                // Unknown: skip char
+                p++;
+            }
+        }
     }
 
     void _parse_format_specs() {
@@ -450,6 +511,41 @@ struct read_builder {
             clearerr(fp);
         }
     }
+    // ── Read next sequential record from fp into _record_buf ──
+    // (used for '/' record breaks and format reversion).
+    // Returns true on success, false on EOF/error (sets flags).
+    bool _read_next_record() {
+        _record_buf[0] = '\0';
+        if (rec_num != 0) {
+            rec_num++;
+            _seek_to_record();
+            auto& _ri = units().get_info(unit_num);
+            int _rl = _ri.recl > 0 ? _ri.recl : (int)sizeof(_record_buf) - 1;
+            if (_rl > (int)sizeof(_record_buf) - 1) _rl = sizeof(_record_buf) - 1;
+            size_t _got = fread(_record_buf, 1, _rl, fp);
+            _record_buf[_got] = '\0';
+            while (_got > 0 && _record_buf[_got - 1] == ' ') _record_buf[--_got] = '\0';
+            if (_got == 0) {
+                end_of_file = feof(fp) != 0;
+                if (end_of_file) iostat_ptr.assign(-1);
+                else read_error = true;
+                return false;
+            }
+            clearerr(fp);
+        } else if (!fgets(_record_buf, sizeof(_record_buf), fp)) {
+            end_of_file = feof(fp) != 0;
+            if (end_of_file) iostat_ptr.assign(-1);
+            else read_error = true;
+            return false;
+        } else {
+            clearerr(fp);
+            size_t len = strlen(_record_buf);
+            if (len > 0 && _record_buf[len-1] == '\n')
+                _record_buf[len-1] = '\0';
+        }
+        return true;
+    }
+
     read_builder& rec(int r) { rec_num = r; return *this; }
     read_builder& pos(f2c_integer p) { 
         // Fortran stream POS= is 1-based byte position → C: seek to (p-1)
@@ -577,6 +673,8 @@ struct read_builder {
                 }
                 // Build scanf format specs for data items
                 _parse_format_specs();
+                // Also parse record breaks from '/' in original Fortran format
+                _parse_record_breaks();
             }
             // Load a record on first call. Fortran reads ONE record
             // per READ statement; remaining items read from the same record
@@ -630,45 +728,15 @@ struct read_builder {
             // remain, read next record and reset to start of format
             if (n_specs > 0 && item_index >= n_specs) {
                 item_index = 0;
-                _record_buf[0] = '\0';
                 _record_offset = 0;
-                if (rec_num != 0) {
-                    // Direct access: advance to next record
-                    rec_num++;
-                    _seek_to_record();
-                    auto& _rd_info2 = units().get_info(unit_num);
-                    int _rlen2 = _rd_info2.recl > 0 ? _rd_info2.recl : (int)sizeof(_record_buf) - 1;
-                    if (_rlen2 > (int)sizeof(_record_buf) - 1) _rlen2 = sizeof(_record_buf) - 1;
-                    size_t _got2 = fread(_record_buf, 1, _rlen2, fp);
-                    _record_buf[_got2] = '\0';
-                    while (_got2 > 0 && _record_buf[_got2 - 1] == ' ') _record_buf[--_got2] = '\0';
-                    if (_got2 == 0) {
-                        end_of_file = feof(fp) != 0;
-                        if (end_of_file) {
-                            iostat_ptr.assign(-1);
-                        } else {
-                            read_error = true;
-                        }
-                        return *this;
-                    }
-                    clearerr(fp);
-                } else if (!fgets(_record_buf, sizeof(_record_buf), fp)) {
-                    // EOF or error
-                    end_of_file = feof(fp) != 0;
-                    if (end_of_file) {
-                        iostat_ptr.assign(-1);
-                    } else {
-                        read_error = true;
-                    }
-                    return *this;
-                }
-                if (rec_num == 0) {
-                    clearerr(fp);
-                    size_t len = strlen(_record_buf);
-                    if (len > 0 && _record_buf[len-1] == '\n')
-                        _record_buf[len-1] = '\0';
-                }
+                if (!_read_next_record()) return *this;
                 _record_offset = _x_skip;
+            }
+            // Record break from '/' in Fortran format: read a new record
+            // before processing this spec
+            if (item_index < n_specs && _spec_record_break[item_index]) {
+                _record_offset = 0;
+                if (!_read_next_record()) return *this;
             }
             // Read the next value
             if (item_index < n_specs) {
@@ -758,9 +826,22 @@ struct read_builder {
                             n = 1;
                             _record_offset += (w > 0 ? w : _cpy_sz);
                         } else {
+                            // Apply BN/BZ processing: strip blanks (BN/default)
+                            // or replace blanks with '0' (BZ) before parsing integer
+                            char processed[128];
+                            int pi = 0;
+                            for (int fi = 0; field[fi] && pi < (int)sizeof(processed) - 1; fi++) {
+                                if (field[fi] == ' ') {
+                                    if (_blank_mode == 2) processed[pi++] = '0'; // BZ
+                                    // BN or default: skip blank
+                                } else {
+                                    processed[pi++] = field[fi];
+                                }
+                            }
+                            processed[pi] = '\0';
                             char* end = nullptr;
-                            long v = std::strtol(field, &end, 10);
-                            bool complete = (end != field);
+                            long v = std::strtol(processed, &end, 10);
+                            bool complete = (end != processed);
                             if (complete) {
                                 for (const char* p = end; *p; p++) {
                                     if (*p != ' ') { complete = false; break; }

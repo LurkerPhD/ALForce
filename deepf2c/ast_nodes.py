@@ -626,6 +626,8 @@ FORTRAN_INTRINSIC_TO_C = {
     "AIMAG":  "f2c::aimag",
     "IMAG":   "f2c::aimag",
     "DIMAG":  "f2c::dimag",
+    "AINT":   "std::trunc",
+    "DINT":   "std::trunc",
     "ANINT":  "f2c::anint",
     "DNINT":  "f2c::anint",
     "NINT":   "f2c::nint",

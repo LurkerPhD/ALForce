@@ -12,8 +12,8 @@
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
 | ⚠ 输出不一致 (DIFF) | 3 |
-| ⊘ 黑名单 (blacklist) | 32 |
-| ✅ 已完成 (PASS) | 641 |
+| ⊘ 黑名单 (blacklist) | 31 |
+| ✅ 已完成 (PASS) | 642 |
 | **总计** | **676** |
 
 ### ❌ C++编译失败
@@ -112,7 +112,7 @@
 [x] data_implied_do  — DATA语句混合显式元素与隐含DO（如 data a(1), (a(i),i=2,3), a(4) /1,2,3,4/），在_emit_data的混排分支中补发非ImpliedDo目标的显式赋值；ifort PASS，gfortran编译器限制留黑名单
 [x] data_str_arr  — CHARACTER EQUIVALENCE with DATA initialization: fix equiv buffer size for array vars, preserve alias array dims in buf_entries, emit simple DATA for buffer-backed equiv vars; ifort PASS, gfortran compiler limitation留黑名单
 [x] dimag  — DIMAG intrinsic: add DIMAG to FORTRAN_INTRINSIC_TO_C mapping; ifort PASS, gfortran compiler limitation留黑名单
-[ ] dint
+[x] dint  — DINT intrinsic: add DINT to FORTRAN_INTRINSIC_TO_C mapping; ifort PASS, gfortran compiler limitation留黑名单
 [ ] dreal
 [ ] entry_fun_1
 [ ] equivalence_06

@@ -13,8 +13,8 @@
 | ❌ convert失败 | 0 |
 | ⚠ 输出不一致 (DIFF) | 107 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 489 |
-| **总计** | **648** |
+| ✅ 已完成 (PASS) | 490 |
+| **总计** | **649** |
 
 ### ❌ C++编译失败
 
@@ -52,7 +52,7 @@
 [x] contains_sub_in_if_loc  — contains function call in IF condition with .not. operator and CYCLE already handled
 [x] cray_pointer6  — Cray pointer pointee initialization from COMMON reference: read raw COMMON bits as integer address
 [x] data_03  — COMMON DATA one-time init guard in subprograms: wrap subroutine/function COMMON DATA in static bool guard
-[ ] data_06
+[x] data_06  — COMMON DATA init uses file_data_map for correct program-over-subroutine priority
 [ ] data_07
 [ ] data_26
 [ ] data_28

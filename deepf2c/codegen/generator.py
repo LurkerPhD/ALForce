@@ -3636,36 +3636,32 @@ class CppGenerator:
 
         # Emit COMMON variable local references into the extern C buffer
         self._emit_common_refs(common_names, body)
-        # Emit DATA assignments for COMMON variables
+        # Emit DATA assignments for COMMON variables (from file-level data_map,
+        # which correctly prioritizes PROGRAM DATA over SUBROUTINE DATA).
+        # Per-subroutine/function COMMON DATA initialization is removed because
+        # COMMON block values are initialized once at program startup, not per-call.
         _common_char_vars = set()
         for _s in body:
             if isinstance(_s, dict) and _s.get("__type__") == "Declaration" and _s.get("var_type") == "CHARACTER":
                 for _vi in _s.get("variables", []):
                     if isinstance(_vi, dict):
                         _common_char_vars.add(_vi.get("name", "").lower())
-        if common_names and data_map:
-            common_data_emitted = False
-            for stmt in body:
-                if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
-                    targets = stmt.get("targets", [])
-                    values = stmt.get("values", [])
-                    for i, tgt in enumerate(targets):
-                        if not isinstance(tgt, dict): continue
-                        tgt_name = tgt.get("name", "").lower()
-                        if tgt_name not in common_names: continue
-                        if not common_data_emitted:
-                            self._emit("// DATA initialization for COMMON variables")
-                            common_data_emitted = True
-                        tgt_str = self._expr_str(tgt)
-                        _is_char = tgt_name in _common_char_vars
-                        if len(targets) == 1 and len(values) > 1:
-                            for j, val in enumerate(values):
-                                if tgt_str:
-                                    self._emit(f"{tgt_str}[{j}] = {self._hollerith_or_char_str(val, _is_char)};")
-                        elif i < len(values):
-                            val_str = self._hollerith_or_char_str(values[i], _is_char)
-                            self._emit(f"{tgt_str} = {val_str};")
-            if common_data_emitted:
+        _file_data_map = getattr(self, '_file_data_map', {})
+        if common_names and _file_data_map:
+            _common_data_emitted = False
+            for _varname, _vals in _file_data_map.items():
+                if _varname in common_names and _vals:
+                    if not _common_data_emitted:
+                        self._emit("// DATA initialization for COMMON variables")
+                        _common_data_emitted = True
+                    _is_char = _varname in _common_char_vars
+                    _safe_name = _safe_ident(_varname)
+                    if len(_vals) == 1:
+                        self._emit(f"{_safe_name} = {self._hollerith_or_char_str(_vals[0], _is_char)};")
+                    else:
+                        for _j, _val in enumerate(_vals):
+                            self._emit(f"{_safe_name}[{_j}] = {self._hollerith_or_char_str(_val, _is_char)};")
+            if _common_data_emitted:
                 self._emit()
 
         # Collect ASSIGN statement variables (for ASSIGN label tracking)
@@ -4091,6 +4087,36 @@ class CppGenerator:
             self._emit_declaration(stmt, skip_names=sub_skip, data_map=data_map,
                                    save_names=save_names)
         self._emit_common_refs(common_names, body)
+        # Emit DATA assignments for COMMON variables (from file-level data_map)
+        _common_char_vars = set()
+        for _s in body:
+            if isinstance(_s, dict) and _s.get("__type__") == "Declaration" and _s.get("var_type") == "CHARACTER":
+                for _vi in _s.get("variables", []):
+                    if isinstance(_vi, dict):
+                        _common_char_vars.add(_vi.get("name", "").lower())
+        _file_data_map = getattr(self, '_file_data_map', {})
+        if common_names and _file_data_map:
+            _common_data_emitted = False
+            for _varname, _vals in _file_data_map.items():
+                if _varname in common_names and _vals:
+                    if not _common_data_emitted:
+                        self._emit(f"static bool _f2c_comdata_init_{self.current_function} = false;")
+                        self._emit(f"if (!_f2c_comdata_init_{self.current_function}) {{")
+                        self.indent_level += 1
+                        self._emit("// DATA initialization for COMMON variables")
+                        _common_data_emitted = True
+                    _is_char = _varname in _common_char_vars
+                    _safe_name = _safe_ident(_varname)
+                    if len(_vals) == 1:
+                        self._emit(f"{_safe_name} = {self._hollerith_or_char_str(_vals[0], _is_char)};")
+                    else:
+                        for _j, _val in enumerate(_vals):
+                            self._emit(f"{_safe_name}[{_j}] = {self._hollerith_or_char_str(_val, _is_char)};")
+            if _common_data_emitted:
+                self._emit(f"_f2c_comdata_init_{self.current_function} = true;")
+                self.indent_level -= 1
+                self._emit("}")
+                self._emit()
         # Pre-declare equivalence base variables that are implicitly typed
         # so equivalence alias references can use them
         if equiv_map and implicit:
@@ -4110,43 +4136,6 @@ class CppGenerator:
                         # Remove from pending_merge_decls so assignment doesn't re-declare
                         self._pending_merge_decls.pop(bl, None)
         self._emit_equivalence_refs(equiv_map, sub, common_names)
-        _common_char_vars = set()
-        for _s in body:
-            if isinstance(_s, dict) and _s.get("__type__") == "Declaration" and _s.get("var_type") == "CHARACTER":
-                for _vi in _s.get("variables", []):
-                    if isinstance(_vi, dict):
-                        _common_char_vars.add(_vi.get("name", "").lower())
-        if common_names and data_map:
-            _guard_name = f"_f2c_comdata_init_{self.current_function}"
-            common_data_emitted = False
-            for stmt in body:
-                if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
-                    targets = stmt.get("targets", [])
-                    values = stmt.get("values", [])
-                    for i, tgt in enumerate(targets):
-                        if not isinstance(tgt, dict): continue
-                        tgt_name = tgt.get("name", "").lower()
-                        if tgt_name not in common_names: continue
-                        if not common_data_emitted:
-                            self._emit(f"static bool {_guard_name} = false;")
-                            self._emit(f"if (!{_guard_name}) {{")
-                            self.indent_level += 1
-                            self._emit("// DATA initialization for COMMON variables")
-                            common_data_emitted = True
-                        tgt_str = self._expr_str(tgt)
-                        _is_char = tgt_name in _common_char_vars
-                        if len(targets) == 1 and len(values) > 1:
-                            for j, val in enumerate(values):
-                                if tgt_str:
-                                    self._emit(f"{tgt_str}[{j}] = {self._hollerith_or_char_str(val, _is_char)};")
-                        elif i < len(values):
-                            val_str = self._hollerith_or_char_str(values[i], _is_char)
-                            self._emit(f"{tgt_str} = {val_str};")
-            if common_data_emitted:
-                self._emit(f"{_guard_name} = true;")
-                self.indent_level -= 1
-                self._emit("}")
-                self._emit()
 
         self._emit("")
         self._current_param_names = param_names
@@ -4685,44 +4674,33 @@ class CppGenerator:
  
         # Emit COMMON variable local references into the extern C buffer
         self._emit_common_refs(common_names, body)
-        # Emit DATA assignments for COMMON variables (initial values)
-        # Build a reliable set of character common variable names from body declarations
-        # (needed because CHARACTER decls for COMMON vars get merged into the COMMON
-        #  declaration by _merge_declarations, so _char_vars won't include them)
+        # Emit DATA assignments for COMMON variables (from file-level data_map)
         _common_char_vars = set()
         for _s in body:
             if isinstance(_s, dict) and _s.get("__type__") == "Declaration" and _s.get("var_type") == "CHARACTER":
                 for _vi in _s.get("variables", []):
                     if isinstance(_vi, dict):
                         _common_char_vars.add(_vi.get("name", "").lower())
-        if common_names and data_map:
-            _guard_name = f"_f2c_comdata_init_{self.current_function}"
-            common_data_emitted = False
-            for stmt in body:
-                if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
-                    targets = stmt.get("targets", [])
-                    values = stmt.get("values", [])
-                    for i, tgt in enumerate(targets):
-                        if not isinstance(tgt, dict): continue
-                        tgt_name = tgt.get("name", "").lower()
-                        if tgt_name not in common_names: continue
-                        if not common_data_emitted:
-                            self._emit(f"static bool {_guard_name} = false;")
-                            self._emit(f"if (!{_guard_name}) {{")
-                            self.indent_level += 1
-                            self._emit("// DATA initialization for COMMON variables")
-                            common_data_emitted = True
-                        tgt_str = self._expr_str(tgt)
-                        _is_char = tgt_name in _common_char_vars
-                        if len(targets) == 1 and len(values) > 1:
-                            for j, val in enumerate(values):
-                                if tgt_str:
-                                    self._emit(f"{tgt_str}[{j}] = {self._hollerith_or_char_str(val, _is_char)};")
-                        elif i < len(values):
-                            val_str = self._hollerith_or_char_str(values[i], _is_char)
-                            self._emit(f"{tgt_str} = {val_str};")
-            if common_data_emitted:
-                self._emit(f"{_guard_name} = true;")
+        _file_data_map = getattr(self, '_file_data_map', {})
+        if common_names and _file_data_map:
+            _common_data_emitted = False
+            for _varname, _vals in _file_data_map.items():
+                if _varname in common_names and _vals:
+                    if not _common_data_emitted:
+                        self._emit(f"static bool _f2c_comdata_init_{self.current_function} = false;")
+                        self._emit(f"if (!_f2c_comdata_init_{self.current_function}) {{")
+                        self.indent_level += 1
+                        self._emit("// DATA initialization for COMMON variables")
+                        _common_data_emitted = True
+                    _is_char = _varname in _common_char_vars
+                    _safe_name = _safe_ident(_varname)
+                    if len(_vals) == 1:
+                        self._emit(f"{_safe_name} = {self._hollerith_or_char_str(_vals[0], _is_char)};")
+                    else:
+                        for _j, _val in enumerate(_vals):
+                            self._emit(f"{_safe_name}[{_j}] = {self._hollerith_or_char_str(_val, _is_char)};")
+            if _common_data_emitted:
+                self._emit(f"_f2c_comdata_init_{self.current_function} = true;")
                 self.indent_level -= 1
                 self._emit("}")
                 self._emit()
@@ -5364,31 +5342,35 @@ class CppGenerator:
 
         # Emit COMMON variable local references into the extern C buffer
         self._emit_common_refs(common_names, body)
-        # Emit DATA for COMMON variables in function body
+        # Emit DATA assignments for COMMON variables (from file-level data_map)
         _common_char_vars = set()
         for _s in body:
             if isinstance(_s, dict) and _s.get("__type__") == "Declaration" and _s.get("var_type") == "CHARACTER":
                 for _vi in _s.get("variables", []):
                     if isinstance(_vi, dict):
                         _common_char_vars.add(_vi.get("name", "").lower())
-        if common_names:
-            common_data_emitted = False
-            for stmt in body:
-                if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
-                    targets = stmt.get("targets", [])
-                    values = stmt.get("values", [])
-                    for i, tgt in enumerate(targets):
-                        if not isinstance(tgt, dict): continue
-                        tgt_name = tgt.get("name", "").lower()
-                        if tgt_name not in common_names: continue
-                        if not common_data_emitted:
-                            self._emit("// DATA initialization for COMMON variables")
-                            common_data_emitted = True
-                        if i < len(values):
-                            _is_char = tgt_name in _common_char_vars
-                            val_str = self._hollerith_or_char_str(values[i], _is_char)
-                            self._emit(f"{tgt_name} = {val_str};")
-            if common_data_emitted:
+        _file_data_map = getattr(self, '_file_data_map', {})
+        if common_names and _file_data_map:
+            _common_data_emitted = False
+            for _varname, _vals in _file_data_map.items():
+                if _varname in common_names and _vals:
+                    if not _common_data_emitted:
+                        self._emit(f"static bool _f2c_comdata_init_{self.current_function} = false;")
+                        self._emit(f"if (!_f2c_comdata_init_{self.current_function}) {{")
+                        self.indent_level += 1
+                        self._emit("// DATA initialization for COMMON variables")
+                        _common_data_emitted = True
+                    _is_char = _varname in _common_char_vars
+                    _safe_name = _safe_ident(_varname)
+                    if len(_vals) == 1:
+                        self._emit(f"{_safe_name} = {self._hollerith_or_char_str(_vals[0], _is_char)};")
+                    else:
+                        for _j, _val in enumerate(_vals):
+                            self._emit(f"{_safe_name}[{_j}] = {self._hollerith_or_char_str(_val, _is_char)};")
+            if _common_data_emitted:
+                self._emit(f"_f2c_comdata_init_{self.current_function} = true;")
+                self.indent_level -= 1
+                self._emit("}")
                 self._emit()
 
         # Emit contained subprograms as lambdas with [&] capture

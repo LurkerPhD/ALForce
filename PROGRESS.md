@@ -12,9 +12,9 @@
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
 | ⚠ 输出不一致 (DIFF) | 2 |
-| ⊘ 黑名单 (blacklist) | 29 |
-| ✅ 已完成 (PASS) | 648 |
-| **总计** | **678** |
+| ⊘ 黑名单 (blacklist) | 28 |
+| ✅ 已完成 (PASS) | 649 |
+| **总计** | **679** |
 
 ### ❌ C++编译失败
 
@@ -114,7 +114,6 @@
 [x] dimag  — DIMAG intrinsic: add DIMAG to FORTRAN_INTRINSIC_TO_C mapping; ifort PASS, gfortran compiler limitation留黑名单
 [x] dint  — DINT intrinsic: add DINT to FORTRAN_INTRINSIC_TO_C mapping; ifort PASS, gfortran compiler limitation留黑名单
 [x] dreal  — DREAL/DBLE complex-to-real intrinsic: add DREAL to intrinsic table, add overloaded f2c::dble() dispatcher, fix .r extraction guard in codegen; ifort PASS, gfortran compiler limitation留黑名单
-[ ] function_no_arg
 [ ] hollerith
 [ ] intrinsics_extra
 [ ] intrinsics_iargc_getarg
@@ -457,6 +456,7 @@
 [x] function_calls_with_its_name_as_arg
 [x] func_in_if_cond
 [x] function_data_type_in_body
+[x] function_no_arg
 [x] function_no_arg_with_common_in_expression
 [x] function_two_returns_1
 [x] function_two_returns_2

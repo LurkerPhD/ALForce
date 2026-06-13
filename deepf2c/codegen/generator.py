@@ -7454,7 +7454,26 @@ class CppGenerator:
                         if isinstance(idx0, list) and len(idx0) >= 2:
                             # arr(lo:hi) - array section with range
                             lo = idx0[0].get("value", 1) if isinstance(idx0[0], dict) else 1
-                            hi = idx0[1].get("value", 1) if isinstance(idx0[1], dict) else 1
+                            hi_node = idx0[1]
+                            if isinstance(hi_node, dict):
+                                hi = hi_node.get("value", 1)
+                            else:
+                                # No explicit upper bound (e.g., a(lo:)) — use declared upper bound
+                                val_dims = self._get_var_dim(val_name)
+                                if val_dims and len(val_dims) >= 1:
+                                    d0 = val_dims[0]
+                                    if isinstance(d0, list):
+                                        if len(d0) >= 2:
+                                            hi = int(d0[1])  # [lo, hi] format
+                                        elif len(d0) == 1:
+                                            # [size] format — upper bound = size (lo=1 by default)
+                                            hi = int(d0[0])
+                                        else:
+                                            hi = int(lo)
+                                    else:
+                                        hi = int(lo)
+                                else:
+                                    hi = int(lo)
                             offset = int(lo) - 1  # 0-based C offset
                             count = int(hi) - int(lo) + 1
                             self._emit(f"{tgt_name}.assign(&{val_name}[{offset}], &{val_name}[{offset}] + {count});")

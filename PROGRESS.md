@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 6 |
+| ⚠ 输出不一致 (DIFF) | 5 |
 | ⊘ 黑名单 (blacklist) | 15 |
-| ✅ 已完成 (PASS) | 618 |
+| ✅ 已完成 (PASS) | 619 |
 | **总计** | **640** |
 
 ### ❌ C++编译失败
@@ -31,7 +31,6 @@
 > C++ 输出与 Fortran 基准对比不一致
 
 [ ] equivalence_with_common
-[ ] read_fmt_double
 [ ] strings_size_dim
 [ ] strings_size_dim_data
 [ ] vector_difference
@@ -553,6 +552,7 @@
 [x] read_end_err
 [x] read_end_err_star_double
 [x] read_err
+[x] read_fmt_double
 [x] read_fmt_past_end_of_line
 [x] read_i
 [x] read_iostat_end_err_1

@@ -315,13 +315,17 @@ struct read_builder {
     int _record_offset = 0;
     int _x_skip = 0;                 // cumulative X-skip (pre-computed from format)
 
+    // ── BN/BZ blank mode and P-scale factor ──
+    int _blank_mode = 0;             // 0=default, 1=BN (blanks nullified), 2=BZ (blanks as zeros)
+    int _scale_factor = 0;           // P-scale factor (e.g., 1 for 1P, -1 for -1P)
+
     // ── Unformatted record tracking ──
     int32_t _unformatted_rec_data_size = -1;  // data size from header marker
     long _unformatted_rec_start_pos = -1;     // ftell at start of record (for header marker)
     bool _unformatted_rec_marker_read = false; // have we read the header marker?
 
     // ── Formatted constructor ──
-    read_builder(FILE* f, const char* fm, int u = 0) : fp(f), fmt(fm), unit_num(u) { _record_buf[0] = '\0'; }
+    read_builder(FILE* f, const char* fm, int u = 0) : fp(f), fmt(fm), unit_num(u) { _record_buf[0] = '\0'; _record_offset = 0; _x_skip = 0; _blank_mode = 0; _scale_factor = 0; }
 
     // ── List-directed constructor ──
     explicit read_builder(FILE* f, int u = 0) : fp(f), unit_num(u) { _record_buf[0] = '\0'; }
@@ -335,6 +339,7 @@ struct read_builder {
           end_of_file(other.end_of_file), rec_num(other.rec_num), unit_num(other.unit_num),
           item_index(other.item_index), n_specs(other.n_specs), specs_parsed(other.specs_parsed),
           _record_offset(other._record_offset), _x_skip(other._x_skip),
+          _blank_mode(other._blank_mode), _scale_factor(other._scale_factor),
           _unformatted_rec_data_size(other._unformatted_rec_data_size),
           _unformatted_rec_start_pos(other._unformatted_rec_start_pos),
           _unformatted_rec_marker_read(other._unformatted_rec_marker_read) {
@@ -360,6 +365,8 @@ struct read_builder {
             specs_parsed = other.specs_parsed;
             _record_offset = other._record_offset;
             _x_skip = other._x_skip;
+            _blank_mode = other._blank_mode;
+            _scale_factor = other._scale_factor;
             _unformatted_rec_data_size = other._unformatted_rec_data_size;
             _unformatted_rec_start_pos = other._unformatted_rec_start_pos;
             _unformatted_rec_marker_read = other._unformatted_rec_marker_read;
@@ -522,11 +529,19 @@ struct read_builder {
                 specs_parsed = true;
                 // Pre-compute cumulative X-skip count from format string
                 _x_skip = 0;
+                _blank_mode = 0;
+                _scale_factor = 0;
                 {
                     const char* fp = fmt;
                     while (*fp) {
                         if (*fp == '(' || *fp == ')' || *fp == ',' || *fp == ' ') { fp++; continue; }
                         if (*fp == '/') { fp++; _x_skip = 9999; break; } // would need new record
+                        // Handle signed scale factor: +kP or -kP
+                        int sign = 1;
+                        if (*fp == '+' || *fp == '-') {
+                            if (*fp == '-') sign = -1;
+                            fp++;
+                        }
                         int repeat = 0;
                         while (*fp >= '0' && *fp <= '9') { repeat = repeat * 10 + (*fp - '0'); fp++; }
                         if (repeat == 0) repeat = 1;
@@ -535,8 +550,13 @@ struct read_builder {
                         if (c == 'x' || c == 'X') {
                             _x_skip += repeat;
                             fp++;
+                        } else if (c == 'b' || c == 'B') {
+                            fp++;
+                            if (*fp == 'n' || *fp == 'N') { _blank_mode = 1; fp++; }
+                            else if (*fp == 'z' || *fp == 'Z') { _blank_mode = 2; fp++; }
                         } else if (c == 'p' || c == 'P') {
-                            fp++; // scale factor, ignore for now
+                            _scale_factor = repeat * sign;
+                            fp++;
                         } else if (c == 'h' || c == 'H') {
                             // Skip hollerith text
                             int hc = repeat;
@@ -756,10 +776,30 @@ struct read_builder {
                             }
                         }
                     } else if constexpr (std::is_floating_point_v<T>) {
+                        // Apply BN/BZ processing: BN skips blanks, BZ replaces with '0'
+                        char processed[128];
+                        int pi = 0;
+                        for (int fi = 0; field[fi] && pi < (int)sizeof(processed) - 1; fi++) {
+                            if (field[fi] == ' ') {
+                                if (_blank_mode == 2) processed[pi++] = '0'; // BZ
+                                // BN or default: skip blank
+                            } else {
+                                processed[pi++] = field[fi];
+                            }
+                        }
+                        processed[pi] = '\0';
+                        // Check for explicit decimal point and exponent
+                        bool has_decimal = false, has_exponent = false;
+                        for (int i = 0; processed[i]; i++) {
+                            if (processed[i] == '.') has_decimal = true;
+                            if (processed[i] == 'e' || processed[i] == 'E' ||
+                                processed[i] == 'd' || processed[i] == 'D')
+                                has_exponent = true;
+                        }
                         char* end = nullptr;
-                        double v = std::strtod(field, &end);
+                        double v = std::strtod(processed, &end);
                         bool complete = true;
-                        if (end == field) {
+                        if (end == processed) {
                             complete = false;
                         } else {
                             for (const char* p = end; *p; p++) {
@@ -770,14 +810,25 @@ struct read_builder {
                             val = static_cast<T>(v);
                             n = 1;
                             _record_offset += w;
-                            // D/E/F/G integer input scaling
-                            if (r_decimals[item_index] > 0) {
+                            // Apply d-scaling only if no explicit decimal point
+                            if (!has_decimal && r_decimals[item_index] > 0) {
                                 double dval = static_cast<double>(val);
-                                if (dval == std::trunc(dval) && dval != 0.0) {
-                                    double scale = 1.0;
-                                    for (int _i = 0; _i < r_decimals[item_index]; _i++)
-                                        scale *= 10.0;
-                                    val = static_cast<T>(dval / scale);
+                                double scale = 1.0;
+                                for (int _i = 0; _i < r_decimals[item_index]; _i++)
+                                    scale *= 10.0;
+                                val = static_cast<T>(dval / scale);
+                            }
+                            // Apply P-scale factor only if no explicit exponent in input
+                            if (!has_exponent && _scale_factor != 0) {
+                                double dval = static_cast<double>(val);
+                                double ps = 1.0;
+                                int k = _scale_factor;
+                                if (k > 0) {
+                                    for (int _i = 0; _i < k; _i++) ps *= 10.0;
+                                    val = static_cast<T>(dval / ps);  // kP: value * 10^(-k)
+                                } else {
+                                    for (int _i = 0; _i < -k; _i++) ps *= 10.0;
+                                    val = static_cast<T>(dval * ps);  // negative kP: value * 10^(|k|)
                                 }
                             }
                         } else {

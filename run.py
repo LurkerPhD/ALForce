@@ -388,6 +388,9 @@ def run_tests(tests: list[TestCase],
             cmd.extend(["--fc", fc_short])
             if int8:     cmd.append("--int8")
             if real8:    cmd.append("--real8")
+            # Pass Fortran include paths (same as CMakeLists.txt)
+            cmd.extend(["--include-dir", str(TEST_DIR)])
+            cmd.extend(["--include-dir", str(TEST_DIR / "include")])
             return cmd
 
         def _convert_one(tc: TestCase) -> tuple[str, bool, list[str]]:

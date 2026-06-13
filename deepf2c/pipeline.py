@@ -42,7 +42,7 @@ _STEP_SCRIPTS = {
 def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
              config_path: str = None, output_dir: str = "f2c_output", force: bool = False,
              int8: bool = False, real8: bool = False,
-             fc: str = "gfortran"):
+             fc: str = "gfortran", include_dirs: list = None):
     """Run a single pipeline step."""
     script_path = _STEP_SCRIPTS.get(step_name, script)
     cmd = [sys.executable, script_path, "--work-dir", work_dir]
@@ -51,6 +51,9 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
         cmd.extend(["--paths"] + paths)
     if config_path:
         cmd.extend(["--config", config_path])
+    if step_name == "preproc" and include_dirs:
+        for d in include_dirs:
+            cmd.extend(["--include-dir", d])
     if step_name == "generate":
         cmd.extend(["--output-dir", output_dir])
         cmd.extend(["--fc", fc])
@@ -132,6 +135,8 @@ Examples:
     parser.add_argument("--int8", action="store_true", help="Assume INTEGER is 8 bytes (Fortran -i8)")
     parser.add_argument("--real8", action="store_true", help="Assume REAL is 8 bytes (Fortran -r8)")
     parser.add_argument("--fc", default="gfortran", help="Fortran compiler name (gfortran, ifort, etc.)")
+    parser.add_argument("--include-dir", action="append", default=[],
+                        help="Additional directory to search for INCLUDE files (may be repeated)")
 
     args = parser.parse_args()
 
@@ -207,7 +212,8 @@ Examples:
                 force=args.force,
                 int8=args.int8,
                 real8=args.real8,
-                fc=args.fc)
+                fc=args.fc,
+                include_dirs=args.include_dir)
 
     print()
     print("Pipeline complete.")

@@ -166,8 +166,85 @@ def _join_free_format(lines: list[str]) -> list[str]:
     return result
 
 
-def preprocess_file(filepath: str) -> dict:
+def _resolve_include_line(line: str, source_dir: str, include_dirs: list[str]) -> str | None:
+    """Resolve an INCLUDE line to the full path of the included file.
+
+    Returns the resolved path as a string, or None if not found.
+    """
+    stripped = line.strip()
+    if not stripped.upper().startswith("INCLUDE "):
+        return None
+
+    # Extract quoted filename (handle both single and double quotes)
+    for q in ("'", '"'):
+        if q in stripped:
+            parts = stripped.split(q)
+            if len(parts) >= 3:
+                fname = parts[1]
+                break
+    else:
+        return None
+
+    # Search order: source dir first, then include dirs
+    candidates = [os.path.join(source_dir, fname)]
+    for d in include_dirs:
+        candidates.append(os.path.join(d, fname))
+
+    for cand in candidates:
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def _inline_includes(text: str, filepath: str, include_dirs: list[str]) -> tuple[str, list[dict]]:
+    """Resolve and inline INCLUDE directives in preprocessed text.
+
+    Returns (new_text, included_file_infos) where included_file_infos is a
+    list of dicts with keys: included_path, resolved_path.
+    """
+    source_dir = os.path.dirname(os.path.abspath(filepath))
+    resolved = []
+    lines = text.split("\n")
+    new_lines = []
+
+    for line in lines:
+        inc_path = _resolve_include_line(line, source_dir, include_dirs)
+        if inc_path:
+            try:
+                with open(inc_path, "r", encoding="utf-8", errors="replace") as f:
+                    inc_text = f.read()
+                # Normalize line endings
+                inc_text = inc_text.replace("\r\n", "\n").replace("\r", "\n")
+                resolved.append({
+                    "resolved_path": inc_path,
+                    "content": inc_text,
+                })
+                # Insert included content, preserving empty line count
+                inc_lines = inc_text.split("\n")
+                # Strip trailing empty line from inc_lines (the file may or may not
+                # end with a newline — the split produces a trailing '' for files
+                # that end with '\n')
+                if inc_lines and inc_lines[-1] == '':
+                    inc_lines = inc_lines[:-1]
+                new_lines.extend(inc_lines)
+            except (OSError, IOError) as e:
+                # If include file can't be read, keep the original line
+                resolved.append({
+                    "resolved_path": None,
+                    "error": str(e),
+                })
+                new_lines.append(line)
+        else:
+            new_lines.append(line)
+
+    return "\n".join(new_lines), resolved
+
+
+def preprocess_file(filepath: str, include_dirs: list[str] | None = None) -> dict:
     """Preprocess a single Fortran file."""
+    if include_dirs is None:
+        include_dirs = []
+
     with open(filepath, "r", encoding="utf-8", errors="replace") as f:
         raw_text = f.read()
 
@@ -181,14 +258,17 @@ def preprocess_file(filepath: str) -> dict:
         joined = _join_fixed_format(lines)
         text = "".join(joined)
 
-    # 3. Detect encoding (simplified: assume utf-8 or ascii)
+    # 3. Resolve INCLUDE directives (inline included files)
+    text, included_files = _inline_includes(text, filepath, include_dirs)
+
+    # 4. Detect encoding (simplified: assume utf-8 or ascii)
     encoding = "ascii"
     try:
         text.encode("ascii")
     except UnicodeEncodeError:
         encoding = "utf-8"
 
-    # 4. Record includes (simplified: just note INCLUDE lines)
+    # 5. Record includes (from the final resolved text, after inlining)
     includes = []
     for line in text.split("\n"):
         stripped = line.strip()
@@ -197,7 +277,7 @@ def preprocess_file(filepath: str) -> dict:
             if len(parts) >= 3:
                 includes.append(parts[1])
 
-    # 5. Generate line map (output line → source info)
+    # 6. Generate line map (output line → source info)
     line_map = []
     for i, line in enumerate(text.split("\n"), 1):
         line_map.append({
@@ -211,6 +291,7 @@ def preprocess_file(filepath: str) -> dict:
         "includes": includes,
         "line_map": line_map,
         "encoding": encoding,
+        "included_files": included_files,
         "warnings": [],
     }
 
@@ -218,6 +299,8 @@ def preprocess_file(filepath: str) -> dict:
 def main():
     parser = argparse.ArgumentParser(description="Step 2: Preprocess Fortran files")
     parser.add_argument("--work-dir", default=".f2c_work", help="Working directory")
+    parser.add_argument("--include-dir", action="append", default=[],
+                        help="Additional directory to search for INCLUDE files (may be repeated)")
     parser.add_argument("--force", action="store_true", help="Force re-run")
     args = parser.parse_args()
 
@@ -238,7 +321,7 @@ def main():
             print(f"WARNING: File not found: {filepath}", file=sys.stderr)
             continue
 
-        result = preprocess_file(filepath)
+        result = preprocess_file(filepath, include_dirs=args.include_dir)
         result["id"] = finfo["id"]
         result["source_path"] = filepath
         preproc["files"].append(result)

@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 111 |
+| ⚠ 输出不一致 (DIFF) | 110 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 485 |
+| ✅ 已完成 (PASS) | 486 |
 | **总计** | **648** |
 
 ### ❌ C++编译失败
@@ -50,7 +50,6 @@
 [x] common_equivalence_simple_3  — COMMON block EQUIVALENCE with non-1 lower bounds (0:1, -1:2) already handled
 [x] const_expressions  — PARAMETER constexpr dependency tracking: check for transitive non-constexpr deps via _has_non_constexpr_dep
 [x] contains_sub_in_if_loc  — contains function call in IF condition with .not. operator and CYCLE already handled
-[ ] cray_pointer4
 [ ] cray_pointer5
 [ ] cray_pointer6
 [ ] data_03
@@ -365,6 +364,7 @@
 [x] cray_pointer1
 [x] cray_pointer2
 [x] cray_pointer3
+[x] cray_pointer4  — loc() return type fix (spec 157): f2c::loc() returns int64_t so 64-bit pointer addresses aren't truncated
 [x] cray_pointer_common
 [x] cray_pointer_common_equivalence
 [x] cray_pointer_equivalence

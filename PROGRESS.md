@@ -37,7 +37,7 @@
 
 > 编译器限制导致无法编译，不纳入开发
 
-[ ] read_fmt_real
+[x] read_fmt_real  — 从标准输入 READ(5, ...)，交互式 I/O 跳过
 [ ] read_fmt_slash
 [ ] read_fmt_string
 [ ] read_fmt_x

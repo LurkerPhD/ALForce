@@ -11,10 +11,10 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 3 |
+| ⚠ 输出不一致 (DIFF) | 2 |
 | ⊘ 黑名单 (blacklist) | 29 |
-| ✅ 已完成 (PASS) | 647 |
-| **总计** | **677** |
+| ✅ 已完成 (PASS) | 648 |
+| **总计** | **678** |
 
 ### ❌ C++编译失败
 
@@ -114,7 +114,6 @@
 [x] dimag  — DIMAG intrinsic: add DIMAG to FORTRAN_INTRINSIC_TO_C mapping; ifort PASS, gfortran compiler limitation留黑名单
 [x] dint  — DINT intrinsic: add DINT to FORTRAN_INTRINSIC_TO_C mapping; ifort PASS, gfortran compiler limitation留黑名单
 [x] dreal  — DREAL/DBLE complex-to-real intrinsic: add DREAL to intrinsic table, add overloaded f2c::dble() dispatcher, fix .r extraction guard in codegen; ifort PASS, gfortran compiler limitation留黑名单
-[ ] format_pe
 [ ] function_no_arg
 [ ] hollerith
 [ ] intrinsics_extra
@@ -411,6 +410,7 @@
 [x] external_arg_subroutine
 [x] exit_cycle_named
 [x] format  — ES format (scientific notation) now supported using \x01S marker with scale=1
+[x] format_pe  — Fixed bare P scale factor (default to 1 matching ifort) and I0 format (minimum width, no padding) in fortran_format_to_printf
 [x] formats  — L format default width: ifort=2, gfortran=1 via compiler-conditional
 [x] f90_array
 [x] f90_character_dim_and_size  — CHARACTER*N declaration with mixed array and scalar: no code changes needed

@@ -572,7 +572,9 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                 // IMPORTANT: Check for P BEFORE defaulting repeat to 1,
                 // otherwise 0p would store scale=1 instead of scale=0.
                 if (*p && toupper((unsigned char)*p) == 'P') {
-                    current_scale = repeat; // store the scale factor (may be 0: 0p)
+                    // If no digits before P (bare "P"), default to scale=1 (ifort behavior).
+                    // If digits were present, use the parsed repeat value (0 for "0p", etc.).
+                    current_scale = (p == num_start) ? 1 : repeat;
                     p++; // skip P
                     // Now re-parse the next specifier
                     num_start = p;
@@ -617,10 +619,15 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                         int w = 0, d = -1;
                         p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                         if (*p == '.') { p++; d = 0; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
-                        if (w == 0) w = 12;
                         for (int r = 0; r < repeat; r++) {
-                            if (d >= 0) result += "%" + std::to_string(w) + "." + std::to_string(d) + "d";
-                            else result += "%" + std::to_string(w) + "d";
+                            if (w == 0) {
+                                // I0: minimum width - just enough digits with no padding
+                                if (d >= 0) result += "%." + std::to_string(d) + "d";
+                                else result += "%d";
+                            } else {
+                                if (d >= 0) result += "%" + std::to_string(w) + "." + std::to_string(d) + "d";
+                                else result += "%" + std::to_string(w) + "d";
+                            }
                         }
                         break;
                     }

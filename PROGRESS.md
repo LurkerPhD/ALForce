@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 14 |
+| ⚠ 输出不一致 (DIFF) | 13 |
 | ⊘ 黑名单 (blacklist) | 61 |
-| ✅ 已完成 (PASS) | 601 |
+| ✅ 已完成 (PASS) | 602 |
 | **总计** | **676** |
 
 ### ❌ C++编译失败
@@ -92,7 +92,6 @@
 [x] read_rec_iostat  — READ IOSTAT/ERR/END on unopened units: fixed read_builder to treat unopened units as error conditions (ERR) not EOF (END), with ifort-compatible iostat values (29/37)
 [x] read_test_3  — Internal-file CHARACTER READ with A-format and END= specifier combined: already supported by existing pipeline (read_iostat_from_string + read_end fixes)
 [x] slice1
-[ ] sub_fun_1
 [ ] sub_fun_3
 [ ] subroutine_9
 [ ] sum
@@ -659,6 +658,7 @@
 [x] string_compare
 [x] string_concat  — Fixed CHARACTER literal concatenation: single-char Fortran literals ('x') were converted to C++ char, causing char+char→int; now wrapped via std::string(1, ...) in the // operator handler
 [x] string_spanning_continuation_lines
+[x] sub_fun_1  — Function name passed as callback without EXTERNAL: skip implicit var decl for known subroutines/functions in codegen
 [x] sub_nums_size_capacity
 [x] sub_star
 [x] subroutine_1

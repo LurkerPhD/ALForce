@@ -3966,6 +3966,10 @@ class CppGenerator:
                     continue
                 if vlow in self._emitted_vars or vlow in declared:
                     continue
+                # Skip names that are known subroutines/functions in the file
+                # (they are function references, not local variables)
+                if vlow.upper() in self._known_subroutines:
+                    continue
                 ctype = self._get_implicit_type(prog, vname)
                 # Check for DATA initializer
                 data_vals = data_map.get(vlow, [])
@@ -5046,6 +5050,10 @@ class CppGenerator:
                 continue
             if vlow in self._emitted_vars:
                 continue
+            # Skip names that are known subroutines/functions in the file
+            # (they are function references, not local variables)
+            if vlow.upper() in self._known_subroutines:
+                continue
             ctype = self._get_implicit_type(sub, vname)
             safe_vlow = _safe_ident(vlow)
             data_vals = data_map.get(vlow, [])
@@ -5825,6 +5833,10 @@ class CppGenerator:
             if vlow in param_names or vlow in self._do_vars or vlow in equiv_names or vlow in _func_module_vars or vlow in common_names:
                 continue
             if vlow in self._emitted_vars:
+                continue
+            # Skip names that are known subroutines/functions in the file
+            # (they are function references, not local variables)
+            if vlow.upper() in self._known_subroutines:
                 continue
             ctype = self._get_implicit_type(func, vname)
             self._emit(f"{ctype} {_safe_ident(vlow)} = {{0}};")

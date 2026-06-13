@@ -7044,16 +7044,22 @@ class CppGenerator:
                     # Array section: parr => arr(lo:hi)
                     val_name = value.get("name", "").lower()
                     indices = value.get("indices", [])
-                    if indices and len(indices) >= 2:
-                        lo = indices[0].get("value", 1) if isinstance(indices[0], dict) else 1
-                        hi = indices[1].get("value", 1) if isinstance(indices[1], dict) else 1
-                        offset = int(lo) - 1  # 0-based C offset
-                        count = int(hi) - int(lo) + 1
-                        self._emit(f"{tgt_name}.assign(&{val_name}[{offset}], &{val_name}[{offset}] + {count});")
-                    elif indices and len(indices) == 1:
-                        lo = indices[0].get("value", 1) if isinstance(indices[0], dict) else 1
-                        offset = int(lo) - 1
-                        self._emit(f"{tgt_name}.assign(1, {val_name}[{offset}]);")
+                    if indices and len(indices) >= 1:
+                        idx0 = indices[0]
+                        if isinstance(idx0, list) and len(idx0) >= 2:
+                            # arr(lo:hi) - array section with range
+                            lo = idx0[0].get("value", 1) if isinstance(idx0[0], dict) else 1
+                            hi = idx0[1].get("value", 1) if isinstance(idx0[1], dict) else 1
+                            offset = int(lo) - 1  # 0-based C offset
+                            count = int(hi) - int(lo) + 1
+                            self._emit(f"{tgt_name}.assign(&{val_name}[{offset}], &{val_name}[{offset}] + {count});")
+                        elif isinstance(idx0, dict):
+                            # arr(i) - single element
+                            lo = idx0.get("value", 1)
+                            offset = int(lo) - 1
+                            self._emit(f"{tgt_name}.assign(1, {val_name}[{offset}]);")
+                        else:
+                            self._emit(f"{tgt_name}.assign(&{val_name}[0], &{val_name}[0] + 1);")
                     else:
                         self._emit(f"{tgt_name}.assign(&{val_name}[0], &{val_name}[0] + 1);")
                 else:

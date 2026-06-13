@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 10 |
+| ❌ convert失败 | 9 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 446 |
+| ✅ 已完成 (PASS) | 447 |
 | **总计** | **648** |
 
 ### ❌ C++编译失败
@@ -32,7 +32,6 @@
 
 > Pipeline 转换（Fortran → C++）失败
 
-[ ] pointer_target
 [ ] power
 [ ] reshape
 [ ] select_case_example
@@ -593,6 +592,7 @@
 [x] passing_const_var
 [x] pointee_character
 [x] pointee_undeclared
+[x] pointer_target
 [x] power_2
 [x] print
 [x] read_end_err_star_double

@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 58 |
+| ⚠ 输出不一致 (DIFF) | 57 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 540 |
+| ✅ 已完成 (PASS) | 541 |
 | **总计** | **650** |
 
 ### ❌ C++编译失败
@@ -74,7 +74,6 @@
 [x] if_spaghetti  — Arithmetic IF with label spaghetti (goto chains, forward references) already handled by existing arithmetic-if codegen (spec 322)
 [x] include  — INCLUDE directive resolution in preprocessor step
 [x] include_test  — INCLUDE directive resolution in preprocessor step (same fix)
-[ ] init_example
 [ ] inquire_extended
 [ ] inquire_opened
 [ ] integer_eq_character
@@ -519,6 +518,7 @@
 [x] ifix
 [x] inquire
 [x] int_initialized_of_long
+[x] init_example  — Variable initialization at declaration with mixed types (INTEGER, REAL, DOUBLE PRECISION, LOGICAL, CHARACTER, array, PARAMETER): already supported in the existing codegen
 [x] implied_external_arg_sub
 [x] implied_external_arg_sub_2
 [x] implied_program

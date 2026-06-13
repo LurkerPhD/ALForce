@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 113 |
+| ⚠ 输出不一致 (DIFF) | 112 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 483 |
+| ✅ 已完成 (PASS) | 484 |
 | **总计** | **648** |
 
 ### ❌ C++编译失败
@@ -50,7 +50,6 @@
 [x] common_equivalence_simple_3  — COMMON block EQUIVALENCE with non-1 lower bounds (0:1, -1:2) already handled
 [x] const_expressions  — PARAMETER constexpr dependency tracking: check for transitive non-constexpr deps via _has_non_constexpr_dep
 [x] contains_sub_in_if_loc  — contains function call in IF condition with .not. operator and CYCLE already handled
-[ ] conv_recipe
 [ ] cosh
 [ ] cray_pointer4
 [ ] cray_pointer5
@@ -360,6 +359,7 @@
 [x] contains_sub_in_if_loc  — contains function call in IF condition with .not. operator and CYCLE already handled
 [x] contains_sub_in_sub
 [x] contains_sub_in_sub2
+[x] conv_recipe  — DATA .true./.false. parsing for LOGICAL variables; f2c::data_var template constructor fix for f2c_logical struct type
 [x] cosd
 [x] cray_f90_pointer_mix
 [x] cray_pointer1

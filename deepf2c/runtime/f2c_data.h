@@ -28,11 +28,17 @@ struct data_var {
     // Construction from value
     data_var() : val{} {}
     data_var(T v) : val(v) {}
+    // Template constructor accepts any type convertible to T
+    // (needed when T is f2c_logical (struct) and value is int)
+    template<typename U, typename = std::enable_if_t<!std::is_same_v<std::decay_t<U>, data_var> && std::is_constructible_v<T, U>>>
+    data_var(U&& v) : val(std::forward<U>(v)) {}
     data_var& operator=(T v) { val = v; return *this; }
 
     // Implicit conversion for read access
     operator T&() { return val; }
     operator const T&() const { return val; }
+    // bool conversion for use in if/while conditions (T = f2c_logical)
+    explicit operator bool() const { return static_cast<bool>(val); }
 
     // Assignment through the wrapper
     template<typename U>

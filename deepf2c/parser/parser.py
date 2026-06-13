@@ -2167,6 +2167,12 @@ class FortranParser:
                                 lit.value = -lit.value
                             for _ in range(repeat_count):
                                 ds.values.append(lit)
+                    elif self.peek().kind == TokenKind.OPERATOR and self.peek().value.upper() in (".TRUE.", ".FALSE.", ".T.", ".F."):
+                        # Logical constant in DATA statement: .true. / .false.
+                        tok = self.advance()
+                        val = 1 if tok.value.upper() in (".TRUE.", ".T.") else 0
+                        for _ in range(repeat_count):
+                            ds.values.append(Literal(value=val, lit_type="LOGICAL"))
                     elif self.match(TokenKind.DELIMITER, "("):
                         # Complex literal: (real, imag) in DATA statement
                         # real/imag may be numeric literals or identifiers (PARAMETER refs)

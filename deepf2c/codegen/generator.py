@@ -42,6 +42,32 @@ def _safe_ident(name: str) -> str:
     return name + "_" if name in CXX_KEYWORDS else name
 
 
+def _collect_cross_file_refs(stmt: dict, current_file_id: str,
+                              func_def_file: dict, file_id_to_header: dict,
+                              external_headers: set):
+    """Recursively scan a statement for FunctionCall/Call targets and collect
+    headers from files that define them (for cross-file includes)."""
+    if not isinstance(stmt, dict):
+        return
+    t = stmt.get("__type__", "")
+    if t in ("FunctionCall", "Call"):
+        cname = stmt.get("name", "").lower()
+        if cname in func_def_file and func_def_file[cname] != current_file_id:
+            _other = file_id_to_header.get(func_def_file[cname], "")
+            if _other:
+                external_headers.add(_other)
+    # Recurse into all dict/list values
+    for _key, _val in stmt.items():
+        if _key == "__type__":
+            continue
+        if isinstance(_val, dict):
+            _collect_cross_file_refs(_val, current_file_id, func_def_file, file_id_to_header, external_headers)
+        elif isinstance(_val, list):
+            for _item in _val:
+                if isinstance(_item, dict):
+                    _collect_cross_file_refs(_item, current_file_id, func_def_file, file_id_to_header, external_headers)
+
+
 def _scan_function_body_return_type(func: dict, name: str) -> str:
     """Scan function body for an explicit return type declaration.
 
@@ -907,6 +933,31 @@ class CppGenerator:
                         if _sname:
                             self._global_subroutines.add(_sname.upper())
 
+        # Phase 0.5: Global pre-scan — collect function return types across ALL files
+        # so that calls in one file can resolve function return types defined in other files.
+        self._global_func_ret_types = {}
+        self._func_def_file = {}  # funcname.lower() → file_id
+        self._file_id_to_header = {}  # file_id → header filename
+        for _file_info in parse_result.get("files", []):
+            _fid = _file_info["id"]
+            _src_path = _file_info.get("source_path", _file_info.get("path", ""))
+            self._file_id_to_header[_fid] = self._output_filename(_src_path, ".h")
+            for _unit in _file_info.get("units", []):
+                _utype = _unit.get("__type__", "")
+                _uname = _unit.get("name", "")
+                if _utype in ("Subroutine", "Function") and _uname:
+                    self._func_def_file[_uname.lower()] = _fid
+                if _utype == "Function" and _uname:
+                    _rt = _unit.get("return_type", "")
+                    if not _rt:
+                        _rt = _scan_function_body_return_type(_unit, _uname)
+                    if not _rt:
+                        _first = _uname[0].lower() if _uname else ''
+                        _rt = "INTEGER" if _first in 'ijklmn' else "REAL"
+                    self._global_func_ret_types[_uname.lower()] = self._c_type(_rt)
+                    if _rt.upper().startswith("CHARACTER") and "*" in _rt:
+                        self._char_star_returns.add(_uname.lower())
+
         for file_info in parse_result.get("files", []):
             file_id = file_info["id"]
             source_path = file_info.get("source_path", file_info.get("path", ""))
@@ -915,9 +966,9 @@ class CppGenerator:
             self._emit_header_comment(source_path)
 
             # Pre-scan: collect all subroutine/function names and return types.
-            # Initialize from the global set so cross-file subroutines are known.
+            # Initialize from the global set so cross-file subroutines & return types are known.
             self._known_subroutines = set(self._global_subroutines)
-            self._func_ret_types = {}
+            self._func_ret_types = dict(self._global_func_ret_types)
             units = file_info.get("units", [])
             self._file_units = units  # Store for _get_shape_args_for_call
             file_local_subs = set()  # subs defined in THIS file
@@ -1560,7 +1611,17 @@ class CppGenerator:
             self._emit()
 
             cpp_source = "\n".join(self.output_lines)
-            header_source = self._generate_header(file_info, analyze_result)
+            # Collect cross-file function call targets to determine external includes
+            _current_file_id = file_info.get("id", "")
+            _external_headers = set()
+            for _unit in units:
+                for _stmt in _unit.get("body", []):
+                    if isinstance(_stmt, dict):
+                        _collect_cross_file_refs(_stmt, _current_file_id,
+                                                  self._func_def_file, self._file_id_to_header,
+                                                  _external_headers)
+            header_source = self._generate_header(file_info, analyze_result,
+                                                  external_headers=_external_headers)
 
             cpp_filename = self._output_filename(source_path, ".cpp")
             hdr_filename = self._output_filename(source_path, ".h")
@@ -11236,8 +11297,16 @@ class CppGenerator:
 
     # ── Shared file generators ─────────────────────────────────
 
-    def _generate_header(self, file_info: dict, analyze_result: dict) -> str:
-        """Generate a C++ header with ABI entries and C++ wrapper declarations."""
+    def _generate_header(self, file_info: dict, analyze_result: dict,
+                         external_headers: set = None) -> str:
+        """Generate a C++ header with ABI entries and C++ wrapper declarations.
+        
+        Args:
+            file_info: metadata for the current file being generated
+            analyze_result: cross-file analysis results
+            external_headers: set of header filenames from other files whose
+                functions are called by this file (cross-file includes)
+        """
         source_path = file_info.get("source_path", file_info.get("path", ""))
         base = source_path.replace("/", "_").replace(".", "_").upper()
         lines = [
@@ -11249,6 +11318,11 @@ class CppGenerator:
             '#include "runtime/abi_mangle.h"',
             "",
         ]
+        # Include headers from external files that define functions called by this file
+        if external_headers:
+            for _eh in sorted(external_headers):
+                lines.append(f'#include "{_eh}"')
+            lines.append("")
         units = file_info.get("units", [])
 
         # Emit derived type (struct) definitions before the extern "C" block
@@ -11592,7 +11666,8 @@ class CppGenerator:
                 if not fret:
                     first = fname[0].lower() if fname else ''
                     fret = "INTEGER" if first in 'ijklmn' else "REAL"
-                if fret.upper().startswith("CHARACTER") and "*" in fret:
+                _fret_up = fret.upper().replace(" ", "")
+                if _fret_up.startswith("CHARACTER") and "*" in _fret_up and "*(*)" in _fret_up:
                     continue  # Skip CHARACTER*(*): can't wrap as scalar return
                 func_units.append((fname, funit))
             if func_units:

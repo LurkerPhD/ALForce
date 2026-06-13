@@ -12,8 +12,8 @@
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
 | ⚠ 输出不一致 (DIFF) | 3 |
-| ⊘ 黑名单 (blacklist) | 60 |
-| ✅ 已完成 (PASS) | 624 |
+| ⊘ 黑名单 (blacklist) | 59 |
+| ✅ 已完成 (PASS) | 625 |
 | **总计** | **687** |
 
 ### ❌ C++编译失败
@@ -105,7 +105,6 @@
 [x] addIntSize  — Fortran 源码语法错误（未声明变量 nvertex，数组切片与标量运算 rank 不匹配），gfortran/ifort 均无法编译
 [x] arg_mismatch_external — 底层ABI类型双关(INTEGER↔REAL位重新解释)无法在C++中复现，属于不可解决的ABI差异
 [ ] arg_mismatch_kind
-[ ] calling_conversion_check
 [ ] char2function
 [ ] character_assign_star1
 [ ] character_assign_star1_f90
@@ -715,3 +714,4 @@
 [x] open_status  — OPEN STATUS specifiers: fix close(unit, status='delete') case-sensitive comparison; fix IOSTAT for STATUS='NEW' to match ifort (10)
 [x] ops  — already supported by existing pipeline (logical ops, string concat, arithmetic, relational ops)
 [x] write_real  — List-directed real output: already supported by existing pipeline (handles various magnitudes from 1E-3 to 1E17)
+[x] calling_conversion_check  — Cross-file function call resolution: global pre-scan for _func_ret_types, cross-file header includes, CHARACTER*N wrapper fix

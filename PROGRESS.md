@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 103 |
+| ⚠ 输出不一致 (DIFF) | 102 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 494 |
+| ✅ 已完成 (PASS) | 495 |
 | **总计** | **649** |
 
 ### ❌ C++编译失败
@@ -54,7 +54,7 @@
 [x] data_03  — COMMON DATA one-time init guard in subprograms: wrap subroutine/function COMMON DATA in static bool guard
 [x] data_06  — COMMON DATA init uses file_data_map for correct program-over-subroutine priority
 [x] data_07  — COMMON DATA one-time init: use file-scope static flag instead of per-function static flag to prevent re-initialization when multiple subroutines DATA-initialize the same COMMON variable
-[ ] data_double_from_double_and_float
+[x] data_double_from_double_and_float  — DATA DOUBLE PRECISION implied-do in BLOCK DATA with mixed float literals and exponent-notation values
 [ ] data_trans
 [ ] data_types
 [ ] direct_io1

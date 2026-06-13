@@ -194,7 +194,7 @@ public:
         std::string status_upper = it->second.status;
         for (auto& c : status_upper) c = toupper((unsigned char)c);
         if (status_upper == "SCRATCH" ||
-            (del_status && strcmp(del_status, "DELETE") == 0)) {
+            (del_status && strcasecmp(del_status, "DELETE") == 0)) {
             if (!it->second.filename.empty() && ::access(it->second.filename.c_str(), F_OK) == 0)
                 remove(it->second.filename.c_str());
         }

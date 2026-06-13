@@ -183,7 +183,7 @@ public:
                 // OPEN failed: set iostat based on status
                 std::string _s = status_ ? status_ : "";
                 for (auto& _c : _s) _c = toupper((unsigned char)_c);
-                if (_s == "NEW") iostat_ptr_.assign(17);        // file exists
+                if (_s == "NEW") iostat_ptr_.assign(10);        // file exists (ifort: 10)
                 else if (_s == "OLD") iostat_ptr_.assign(29);   // file not found (ifort: 29)
                 else iostat_ptr_.assign(5001);                   // general error
             } else {

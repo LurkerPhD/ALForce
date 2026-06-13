@@ -11,8 +11,8 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 15 |
-| ⊘ 黑名单 (blacklist) | 2 |
+| ⚠ 输出不一致 (DIFF) | 14 |
+| ⊘ 黑名单 (blacklist) | 3 |
 | ✅ 已完成 (PASS) | 579 |
 | **总计** | **596** |
 
@@ -29,7 +29,6 @@
 
 > C++ 输出与 Fortran 基准对比不一致
 
-[ ] random_number
 [ ] read_fmt_real
 [ ] read_fmt_slash
 [ ] read_fmt_string
@@ -49,6 +48,7 @@
 
 > 因底层ABI/语言差异无法解决的标准输出不一致，且Fortran参考程序本身存在崩溃/UB行为
 
+[ ] ⊘ random_number — call random_number(r) 生成的随机数每次运行结果不同；即使rt实现C++版PRNG，输出也无法与ifort逐字符匹配，属于非确定性输出
 [ ] ⊘ arg_mismatch_fewer — ifort程序在sub_expects_4中SIGSEGV崩溃；缺少参数的行为是UB，无法在C++侧复现
 [ ] ⊘ arg_mismatch_kind — 传递不同类型参数时，被调函数读取相邻内存的垃圾值，取决于编译器栈布局；ifort与g++值不一致，属于底层ABI差异，无法解决
 
@@ -635,4 +635,6 @@
 [x] write_star_real_star_4
 [x] write_star_real_star_8
 [x] xor
+
+
 

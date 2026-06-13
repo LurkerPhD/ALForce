@@ -62,11 +62,9 @@ using f2c_real    = float;       // REAL (default kind)
 using f2c_r4      = float;       // REAL*4 (always 4 bytes)
 using f2c_r8      = double;      // REAL*8 (always 8 bytes)
 using f2c_r16     = long double; // REAL*16 (16 bytes)
-#ifdef F2C_REAL_IS_DOUBLE
-using f2c_double  = long double; // REAL*8, DOUBLE PRECISION → 16 bytes (matches gfortran -fdefault-real-8)
-#else
-using f2c_double  = double;      // REAL*8, DOUBLE PRECISION (8 bytes)
-#endif
+using f2c_double  = double;      // REAL*8, DOUBLE PRECISION (always 8 bytes)
+                                   // With -fdefault-real-8 (-r8), both REAL and DOUBLE PRECISION
+                                   // are 8 bytes (DOUBLE PRECISION is NOT promoted to 16 bytes).
 
 using f2c_ptr_int = intptr_t;     // Pointer-sized integer (for Cray pointers, LOC())
 
@@ -203,12 +201,13 @@ inline f2c_logical operator!=(f2c_complex a, int s) { return f2c_logical(a.r != 
 inline f2c_logical operator==(f2c_dcomplex a, int s) { return f2c_logical(a.r == static_cast<f2c_r8>(s) && a.i == f2c_r8{0} ? -1 : 0); }
 inline f2c_logical operator!=(f2c_dcomplex a, int s) { return f2c_logical(a.r != static_cast<f2c_r8>(s) || a.i != f2c_r8{0} ? -1 : 0); }
 
-#ifdef F2C_REAL_IS_DOUBLE
-// f2c_complex with f2c_double (long double when -r8) — avoids ambiguity with f2c_real (double)
-inline f2c_complex operator+(f2c_complex a, f2c_double s) { return {static_cast<f2c_real>(a.r + s), static_cast<f2c_real>(a.i)}; }
-inline f2c_complex operator-(f2c_complex a, f2c_double s) { return {static_cast<f2c_real>(a.r - s), static_cast<f2c_real>(a.i)}; }
-inline f2c_complex operator*(f2c_complex a, f2c_double s) { return {static_cast<f2c_real>(a.r * s), static_cast<f2c_real>(a.i * s)}; }
-inline f2c_complex operator/(f2c_complex a, f2c_double s) { return {static_cast<f2c_real>(a.r / s), static_cast<f2c_real>(a.i / s)}; }
+#ifndef F2C_REAL_IS_DOUBLE
+// f2c_complex with f2c_double — needed when f2c_real is float (default) and f2c_double is double.
+// When F2C_REAL_IS_DOUBLE, f2c_real == f2c_double == double, so the f2c_real overloads above suffice.
+inline f2c_complex operator+(f2c_complex a, f2c_double s) { return {a.r + static_cast<f2c_real>(s), a.i}; }
+inline f2c_complex operator-(f2c_complex a, f2c_double s) { return {a.r - static_cast<f2c_real>(s), a.i}; }
+inline f2c_complex operator*(f2c_complex a, f2c_double s) { return {a.r * static_cast<f2c_real>(s), a.i * static_cast<f2c_real>(s)}; }
+inline f2c_complex operator/(f2c_complex a, f2c_double s) { return {a.r / static_cast<f2c_real>(s), a.i / static_cast<f2c_real>(s)}; }
 inline f2c_complex operator+(f2c_double s, f2c_complex a) { return {static_cast<f2c_real>(s + a.r), static_cast<f2c_real>(a.i)}; }
 inline f2c_complex operator-(f2c_double s, f2c_complex a) { return {static_cast<f2c_real>(s - a.r), static_cast<f2c_real>(-a.i)}; }
 inline f2c_complex operator*(f2c_double s, f2c_complex a) { return {static_cast<f2c_real>(s * a.r), static_cast<f2c_real>(s * a.i)}; }
@@ -238,8 +237,9 @@ inline f2c_dcomplex operator-(f2c_dcomplex a, int s) { return {a.r - static_cast
 inline f2c_dcomplex operator*(f2c_dcomplex a, int s) { return {a.r * static_cast<f2c_double>(s), a.i * static_cast<f2c_double>(s)}; }
 inline f2c_dcomplex operator/(f2c_dcomplex a, int s) { return {a.r / static_cast<f2c_double>(s), a.i / static_cast<f2c_double>(s)}; }
 
-#ifdef F2C_REAL_IS_DOUBLE
-// f2c_dcomplex with C++ double — resolves ambiguity when f2c_double is long double
+#ifndef F2C_REAL_IS_DOUBLE
+// f2c_dcomplex with C++ double — needed when f2c_double is a different type from double.
+// With F2C_REAL_IS_DOUBLE, f2c_double == double so the f2c_double overloads above suffice.
 inline f2c_dcomplex operator+(f2c_dcomplex a, double s) { return {a.r + s, a.i}; }
 inline f2c_dcomplex operator-(f2c_dcomplex a, double s) { return {a.r - s, a.i}; }
 inline f2c_dcomplex operator*(f2c_dcomplex a, double s) { return {a.r * s, a.i * s}; }

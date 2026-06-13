@@ -503,7 +503,7 @@ class FortranLexer:
     # keyword/identifier splitting, because they commonly appear as the prefix
     # of valid Fortran identifiers (e.g. ENTRYS for "entries", or FORMATTER).
     # Splitting them causes false entries in the AST (ENTRYS → ENTRY + S).
-    _NON_SPLIT_KEYWORDS = {"ENTRY", "FORMAT"}
+    _NON_SPLIT_KEYWORDS = {"ENTRY", "FORMAT", "PRINT", "WRITE", "CLOSE"}
 
     @staticmethod
     def _find_keyword_split(upper: str) -> int:

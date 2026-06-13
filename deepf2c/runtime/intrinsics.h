@@ -69,7 +69,9 @@ inline f2c_double anint_double(f2c_double a) { return std::round(a); }
 
 // Generic anint overloads (called by generated code via "f2c::anint")
 inline f2c_real   anint(f2c_real a)         { return anint_real(a); }
+#ifndef F2C_REAL_IS_DOUBLE
 inline f2c_double anint(f2c_double a)       { return anint_double(a); }
+#endif
 
 // ── ABS(x) — absolute value ────────────────────────────────────
 
@@ -86,7 +88,9 @@ inline f2c_double  abs_dcomplex(const f2c_dcomplex& z) {
 // Generic abs overloads (called by generated code via "f2c::abs")
 inline f2c_integer abs(f2c_integer a)    { return abs_int(a); }
 inline f2c_real    abs(f2c_real a)       { return abs_real(a); }
+#ifndef F2C_REAL_IS_DOUBLE
 inline f2c_double  abs(f2c_double a)     { return abs_double(a); }
+#endif
 inline f2c_real    abs(const f2c_complex& z)  { return abs_complex(z); }
 inline f2c_double  abs(const f2c_dcomplex& z) { return abs_dcomplex(z); }
 
@@ -182,7 +186,9 @@ inline f2c_double dimag(const f2c_dcomplex& z) { return z.i; }
 // Covers all Fortran REAL() use cases: scalar conversion and complex real-part extraction.
 
 inline f2c_real   real(f2c_real a)              { return a; }
+#ifndef F2C_REAL_IS_DOUBLE
 inline f2c_double real(f2c_double a)            { return a; }
+#endif
 inline f2c_integer real(f2c_integer a)          { return static_cast<f2c_real>(a); }
 inline f2c_real   real(const f2c_complex& z)    { return z.r; }
 inline f2c_double real(const f2c_dcomplex& z)   { return z.r; }
@@ -281,17 +287,23 @@ inline f2c_dcomplex f2c_ctanh(f2c_dcomplex z) {
 }
 
 inline f2c_real    cosh(f2c_real a)             { return std::cosh(a); }
+#ifndef F2C_REAL_IS_DOUBLE
 inline f2c_double  cosh(f2c_double a)           { return std::cosh(a); }
+#endif
 inline f2c_complex cosh(const f2c_complex& z)   { return f2c_ccosh(z); }
 inline f2c_dcomplex cosh(const f2c_dcomplex& z) { return f2c_ccosh(z); }
 
 inline f2c_real    sinh(f2c_real a)             { return std::sinh(a); }
+#ifndef F2C_REAL_IS_DOUBLE
 inline f2c_double  sinh(f2c_double a)           { return std::sinh(a); }
+#endif
 inline f2c_complex sinh(const f2c_complex& z)   { return f2c_csinh(z); }
 inline f2c_dcomplex sinh(const f2c_dcomplex& z) { return f2c_csinh(z); }
 
 inline f2c_real    tanh(f2c_real a)             { return std::tanh(a); }
+#ifndef F2C_REAL_IS_DOUBLE
 inline f2c_double  tanh(f2c_double a)           { return std::tanh(a); }
+#endif
 inline f2c_complex tanh(const f2c_complex& z)   { return f2c_ctanh(z); }
 inline f2c_dcomplex tanh(const f2c_dcomplex& z) { return f2c_ctanh(z); }
 

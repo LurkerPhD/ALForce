@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 8 |
+| ❌ C++编译失败 (build) | 7 |
 | ❌ convert失败 | 39 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 408 |
+| ✅ 已完成 (PASS) | 409 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -27,7 +27,6 @@
 [x] pure_function
 [x] slice_open_range
 [x] subroutine_6
-[ ] transfer1
 [ ] transfer2
 [ ] using_intrinsics
 [ ] write_1
@@ -666,6 +665,7 @@
 [x] tab_syndrome
 [x] time
 [x] toreal
+[x] transfer1
 [x] transfer3
 [x] transpose
 [x] triple_3d

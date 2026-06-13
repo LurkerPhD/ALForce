@@ -13,8 +13,8 @@
 | ❌ convert失败 | 0 |
 | ⚠ 输出不一致 (DIFF) | 3 |
 | ⊘ 黑名单 (blacklist) | 29 |
-| ✅ 已完成 (PASS) | 644 |
-| **总计** | **676** |
+| ✅ 已完成 (PASS) | 645 |
+| **总计** | **677** |
 
 ### ❌ C++编译失败
 
@@ -114,7 +114,6 @@
 [x] dimag  — DIMAG intrinsic: add DIMAG to FORTRAN_INTRINSIC_TO_C mapping; ifort PASS, gfortran compiler limitation留黑名单
 [x] dint  — DINT intrinsic: add DINT to FORTRAN_INTRINSIC_TO_C mapping; ifort PASS, gfortran compiler limitation留黑名单
 [x] dreal  — DREAL/DBLE complex-to-real intrinsic: add DREAL to intrinsic table, add overloaded f2c::dble() dispatcher, fix .r extraction guard in codegen; ifort PASS, gfortran compiler limitation留黑名单
-[ ] equivalence_06
 [ ] equivalence_13
 [ ] equivalence_14
 [ ] format_pe
@@ -715,3 +714,4 @@
 [x] write_real  — List-directed real output: already supported by existing pipeline (handles various magnitudes from 1E-3 to 1E17)
 [x] calling_conversion_check  — Cross-file function call resolution: global pre-scan for _func_ret_types, cross-file header includes, CHARACTER*N wrapper fix
 [x] data_10  — DATA implied-DO with PARAMETER expression: already supported by existing pipeline
+[x] equivalence_06  — CHARACTER EQUIVALENCE with substring refs and transitive groups: fix parser for EQUIVALENCE s1(1)(1:1) syntax, merge transitive char buffer groups, compute byte offsets from substring array+substr positions; ifort PASS

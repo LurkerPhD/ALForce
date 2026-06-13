@@ -2644,7 +2644,11 @@ class CppGenerator:
         where each tuple maps one EQUIVALENCE group.  Multiple entries for the same
         alias occur when separate EQUIVALENCE groups partition an array across
         several base variables (e.g., XBEAMS(1..4) → XBEAMC..XBEAMF).
+
+        Also populates self._equiv_substr_info with substring reference info
+        for pairs that have character substring references.
         """
+        self._equiv_substr_info = {}
         equiv_map: dict[str, list] = {}
         for stmt in body:
             if not isinstance(stmt, dict):
@@ -2664,6 +2668,22 @@ class CppGenerator:
                         array_var = vname
                         array_indices = indices if indices else [1]
                         break
+                # Capture character substring info for offset computation
+                for var in group:
+                    ssi = var.get("substr_start")
+                    sei = var.get("substr_end")
+                    if ssi is not None:
+                        _ss = ssi.get("value") if isinstance(ssi, dict) else ssi
+                        _se = sei.get("value") if isinstance(sei, dict) else sei
+                        for other in group:
+                            ov = other.get("name", "").lower()
+                            oi = other.get("indices", [])
+                            if ov != var.get("name", "").lower():
+                                key = (var.get("name", "").lower(), ov)
+                                if key not in self._equiv_substr_info:
+                                    self._equiv_substr_info[key] = {}
+                                self._equiv_substr_info[key][var.get("name", "").lower()] = (_ss, _se)
+
                 if array_var is not None:
                     # COMMON-based EQUIVALENCE: all non-common vars alias the common element
                     for var in group:
@@ -3789,7 +3809,8 @@ class CppGenerator:
         # When multiple aliases share the same base array (e.g., C(1) and C(2)),
         # they must share a single merged buffer to correctly model memory overlap.
         char_equiv_groups = {}
-        for aname, (bname, alias_indices, base_indices) in list(equiv_map.items()):
+        for aname, (bname, _bindices, _aindices) in list(equiv_map.items()):
+            # Note: equiv_map stores (base_var, base_indices, alias_indices)
             if bname in common_names:
                 continue
             a_cl = char_lens.get(aname, 0)
@@ -3799,17 +3820,158 @@ class CppGenerator:
                     char_equiv_groups[bname] = []
                 char_equiv_groups[bname].append({
                     'aname': aname, 'a_cl': a_cl,
-                    'alias_indices': alias_indices,
-                    'base_indices': base_indices
+                    'base_indices': _bindices,  # base's indices
+                    'alias_indices': _aindices,  # alias's indices
+                    'bname': bname
                 })
 
+        # Also scan EQUIVALENCE statements directly to find variables
+        # that were dropped from equiv_map (e.g., when a variable appears
+        # in multiple groups but only one mapping survives merging).
+        raw_equiv_vars: dict[str, set] = {}  # var → set of equivalents
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Equivalence":
+                for group in stmt.get("groups", []):
+                    for var in group:
+                        vn = var.get("name", "").lower()
+                        if vn not in raw_equiv_vars:
+                            raw_equiv_vars[vn] = set()
+                        for other in group:
+                            ov = other.get("name", "").lower()
+                            if ov != vn:
+                                raw_equiv_vars[vn].add(ov)
+
+        if char_equiv_groups:
+            # Merge char_equiv_groups that share variables transitively.
+            # When a variable appears as both an alias in one group and a base
+            # in another (e.g., s1→s3 and s2→s1), all groups merge into one.
+            # Build name→group mapping to detect shared variables
+            name_to_group = {}
+            for bname in list(char_equiv_groups.keys()):
+                for m in char_equiv_groups[bname]:
+                    name_to_group[m['aname']] = bname
+                name_to_group[bname] = bname
+            # Merge groups that share names
+            merged_groups = {}
+            assigned = set()
+            for bname in list(char_equiv_groups.keys()):
+                if bname in assigned:
+                    continue
+                # Find all groups transitively connected to bname
+                connected = set([bname])
+                changed = True
+                while changed:
+                    changed = False
+                    for obname in list(char_equiv_groups.keys()):
+                        if obname in connected:
+                            continue
+                        # Check if any member of obname connects to connected set
+                        ob_members = set([obname])
+                        for m in char_equiv_groups[obname]:
+                            ob_members.add(m['aname'])
+                        if connected & ob_members:
+                            connected.add(obname)
+                            changed = True
+                # Merge all connected groups into one
+                merged_key = tuple(sorted(connected))
+                merged_members = []
+                for cbname in connected:
+                    merged_members.extend(char_equiv_groups[cbname])
+                    assigned.add(cbname)
+                merged_groups[merged_key] = merged_members
+            char_equiv_groups = merged_groups
+
+        # Add any character variables that are equivalent (via EQUIVALENCE statements)
+        # to variables already in buffer groups, but were dropped during equiv_map merging.
+        # This ensures transitive variables like s4(≡s1≡s3) are included.
+        # We add them only as members (aliases into the buffer), NOT as new base keys.
+        added_any = True
+        _safety_limit = 20
+        while added_any and _safety_limit > 0:
+            _safety_limit -= 1
+            added_any = False
+            for group_key, members in list(char_equiv_groups.items()):
+                # Collect all variable names in this group (bases + aliases)
+                group_var_set = set()
+                if isinstance(group_key, tuple):
+                    for bn in group_key:
+                        group_var_set.add(bn)
+                else:
+                    group_var_set.add(group_key)
+                for m in members:
+                    group_var_set.add(m['aname'])
+                # Check if any variable from raw_equiv_vars is missing
+                for gv in list(group_var_set):
+                    for eq_v in raw_equiv_vars.get(gv, set()):
+                        if eq_v not in group_var_set and char_lens.get(eq_v, 0) > 0:
+                            # Add this variable as a member entry (NOT as a base key)
+                            eq_cl = char_lens.get(eq_v, 0)
+                            eq_dims = body_dims.get(eq_v, [])
+                            new_members = list(members)
+                            new_members.append({
+                                'aname': eq_v, 'a_cl': eq_cl,
+                                'base_indices': [1],
+                                'alias_indices': [1],
+                                'bname': eq_v  # treat as its own base for offset calc
+                            })
+                            # Keep the same group_key (don't add eq_v to it)
+                            del char_equiv_groups[group_key]
+                            char_equiv_groups[group_key] = new_members
+                            added_any = True
+                            break
+                    if added_any:
+                        break
+                if added_any:
+                    break
+
         buf_counter = 0
-        for bname, members in char_equiv_groups.items():
-            b_cl = char_lens.get(bname, 0)
-            base_dims = body_dims.get(bname, [])
+        for group_key, members in char_equiv_groups.items():
+            # group_key is a tuple of base variable names (merged groups)
+            base_names = list(group_key) if isinstance(group_key, tuple) else [group_key]
             buf_entries = []
             max_end = 0
             seen_aliases = set()
+
+            # Collect all base names and their info
+            base_info = {}
+            for bn in base_names:
+                b_cl = char_lens.get(bn, 0)
+                b_dims = body_dims.get(bn, [])
+                base_info[bn] = (b_cl, b_dims)
+                # Include each base variable in the buffer at offset 0
+                if b_cl > 0:
+                    buf_entries.append((bn, b_cl, 0, b_dims))
+                    seen_aliases.add(bn)
+                    if b_dims:
+                        total_elems = 1
+                        for d in b_dims:
+                            if isinstance(d, list) and len(d) >= 2:
+                                try:
+                                    total_elems *= (int(d[1]) - int(d[0]) + 1)
+                                except (ValueError, TypeError):
+                                    pass
+                            elif isinstance(d, list) and len(d) >= 1:
+                                try:
+                                    total_elems *= int(d[0])
+                                except (ValueError, TypeError):
+                                    pass
+                            else:
+                                try:
+                                    total_elems *= int(d)
+                                except (ValueError, TypeError):
+                                    pass
+                        total_base_size = total_elems * b_cl
+                        max_end = max(max_end, total_base_size)
+
+            # Helper to look up substring start for a var in equivalence with another
+            def _get_substr_start(var, other, default=1):
+                key1 = (var, other)
+                key2 = (other, var)
+                info = self._equiv_substr_info.get(key1) or self._equiv_substr_info.get(key2, {})
+                ss = info.get(var) or info.get(other)
+                if ss is not None:
+                    return int(ss[0]) if not isinstance(ss[0], dict) else int(ss[0].get("value", 1))
+                return default
 
             for m in members:
                 aname = m['aname']
@@ -3817,71 +3979,94 @@ class CppGenerator:
                 if aname in seen_aliases:
                     continue
                 seen_aliases.add(aname)
-                base_indices = m['base_indices']
-
-                if base_dims:
-                    # Array base: compute offset from array index.
-                    # e.g., C(2)*3 with C(1) -> offset = (1-1)*3 = 0
-                    #               with C(2) -> offset = (2-1)*3 = 3
-                    try:
-                        arr_idx = int(base_indices[0]) if base_indices else 1
-                    except (ValueError, TypeError):
-                        arr_idx = 1
-                    base_offset = (arr_idx - 1) * b_cl
+                base_indices = m.get('base_indices', [1])
+                alias_indices = m.get('alias_indices', [1])
+                bname_for_offset = m.get('bname', base_names[0])
+                # If bname not in base_info (e.g. transitive member added later),
+                # use char_lens directly
+                if bname_for_offset in base_info:
+                    b_cl_for_offset = base_info[bname_for_offset][0]
                 else:
-                    # Non-array base: use substring-based offset
-                    def _substr_start(idx, default=1):
-                        s = str(idx) if not isinstance(idx, int) else str(idx)
-                        if ':' in s:
-                            try:
-                                return int(s.split(':')[0])
-                            except ValueError:
-                                return default
-                        return default
-                    base_start = _substr_start(base_indices[0]) if base_indices else 1
-                    alias_start = _substr_start(m['alias_indices'][0]) if m['alias_indices'] else 1
-                    if alias_start >= base_start:
-                        base_offset = alias_start - base_start
-                    else:
-                        base_offset = 0
+                    b_cl_for_offset = char_lens.get(bname_for_offset, 0)
 
-                alias_offset = base_offset
-                # Also capture the alias's own dimensions so the buffer
-                # reference preserves its array structure (not just scalar).
+                # Compute byte offset considering array index AND substring start
+                b_substr_start = _get_substr_start(bname_for_offset, aname, 1)
+                a_substr_start = _get_substr_start(aname, bname_for_offset, 1)
+                b_idx = int(base_indices[0]) if base_indices else 1
+                a_idx = int(alias_indices[0]) if alias_indices else 1
+                base_byte_pos = (b_idx - 1) * b_cl_for_offset + (b_substr_start - 1)
+                alias_byte_pos = (a_idx - 1) * a_cl + (a_substr_start - 1)
+                # equivalence: base_addr + base_byte_pos = alias_addr + alias_byte_pos
+                alias_offset = base_byte_pos - alias_byte_pos  # alias starts relative to base
+
                 alias_dims = body_dims.get(aname)
                 buf_entries.append((aname, a_cl, alias_offset, alias_dims))
-                max_end = max(max_end, alias_offset + a_cl)
+                # Compute alias total size from dimensions or char_len
+                if alias_dims:
+                    a_total = 1
+                    for d in alias_dims:
+                        if isinstance(d, list) and len(d) >= 2:
+                            try:
+                                a_total *= (int(d[1]) - int(d[0]) + 1)
+                            except (ValueError, TypeError):
+                                pass
+                        else:
+                            try:
+                                a_total *= int(d)
+                            except (ValueError, TypeError):
+                                pass
+                    a_sz = a_total * a_cl
+                else:
+                    a_sz = a_cl
+                max_end = max(max_end, alias_offset + a_sz)
 
-            # Include the base array itself if it has dimensions
-            if base_dims:
-                total_elems = 1
-                for d in base_dims:
-                    if isinstance(d, list) and len(d) >= 2:
-                        try:
-                            total_elems *= (int(d[1]) - int(d[0]) + 1)
-                        except (ValueError, TypeError):
-                            pass
-                    elif isinstance(d, list) and len(d) >= 1:
-                        try:
-                            total_elems *= int(d[0])
-                        except (ValueError, TypeError):
-                            pass
-                    else:
-                        try:
-                            total_elems *= int(d)
-                        except (ValueError, TypeError):
-                            pass
-                total_base_size = total_elems * b_cl
-                max_end = max(max_end, total_base_size)
-                buf_entries.append((bname, b_cl, 0, base_dims))
+            # Also include any base variables not yet added (e.g. s4 in transitive groups)
+            for bn in base_names:
+                if bn not in seen_aliases:
+                    b_cl = char_lens.get(bn, 0)
+                    b_dims = body_dims.get(bn, [])
+                    if b_cl > 0:
+                        buf_entries.append((bn, b_cl, 0, b_dims))
+                        seen_aliases.add(bn)
+                        if b_dims:
+                            total_elems = 1
+                            for d in b_dims:
+                                if isinstance(d, list) and len(d) >= 2:
+                                    try:
+                                        total_elems *= (int(d[1]) - int(d[0]) + 1)
+                                    except (ValueError, TypeError):
+                                        pass
+                                elif isinstance(d, list) and len(d) >= 1:
+                                    try:
+                                        total_elems *= int(d[0])
+                                    except (ValueError, TypeError):
+                                        pass
+                                else:
+                                    try:
+                                        total_elems *= int(d)
+                                    except (ValueError, TypeError):
+                                        pass
+                            total_base_size = total_elems * b_cl
+                            max_end = max(max_end, total_base_size)
+
+            # Normalize offsets: shift so the minimum is 0
+            if buf_entries:
+                min_offset = min(e[2] for e in buf_entries)
+                if min_offset < 0:
+                    buf_entries = [(vn, cl, off - min_offset, dims) for vn, cl, off, dims in buf_entries]
 
             if not buf_entries:
                 continue
 
             buf_id = f"f2c_equiv_buf_{buf_counter}"
             buf_counter += 1
+            buf_entry_names = {e[0] for e in buf_entries}
             self._equiv_char_buffers[buf_id] = buf_entries
-            equiv_skip_base.add(bname)
+            for bn in base_names:
+                equiv_skip_base.add(bn)
+            # Also skip declarations for all variables in this buffer
+            for en in buf_entry_names:
+                equiv_skip_base.add(en)
         for aname, (bname, bindices, aindices) in list(equiv_map.items()):
             if bname in common_names:
                 # COMMON-based: extend the COMMON block if alias extends storage

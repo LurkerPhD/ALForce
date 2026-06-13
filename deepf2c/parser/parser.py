@@ -2086,10 +2086,42 @@ class FortranParser:
                                 indices.append(int(current.strip()))
                             except ValueError:
                                 indices.append(current.strip())
-                    group_vars.append({
-                        "name": vname,
-                        "indices": indices
-                    })
+                    # Check for character substring after array index: name(idx)(start:end)
+                    substr_start = None
+                    substr_end = None
+                    if self.match(TokenKind.DELIMITER, "("):
+                        saved_pos = self.pos
+                        self.advance()  # consume '('
+                        if (self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.IDENTIFIER)
+                                and self.pos + 1 < len(self.tokens)
+                                and self.tokens[self.pos + 1].kind == TokenKind.DELIMITER
+                                and self.tokens[self.pos + 1].value == ":"):
+                            if self.peek().kind == TokenKind.INTEGER_LIT:
+                                substr_start = self.parse_literal()
+                            else:
+                                substr_start = {"__type__": "Identifier", "name": self.advance().value}
+                            if self.match(TokenKind.DELIMITER, ":"):
+                                self.advance()  # consume ':'
+                                if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.IDENTIFIER):
+                                    if self.peek().kind == TokenKind.INTEGER_LIT:
+                                        substr_end = self.parse_literal()
+                                    else:
+                                        substr_end = {"__type__": "Identifier", "name": self.advance().value}
+                            if self.match(TokenKind.DELIMITER, ")"):
+                                self.advance()  # consume ')'
+                            else:
+                                # Malformed substring, backtrack
+                                self.pos = saved_pos
+                                substr_start = None
+                                substr_end = None
+                        else:
+                            # Not a substring, backtrack
+                            self.pos = saved_pos
+                    entry = {"name": vname, "indices": indices}
+                    if substr_start is not None:
+                        entry["substr_start"] = substr_start
+                        entry["substr_end"] = substr_end
+                    group_vars.append(entry)
                 else:
                     break
             self.expect(TokenKind.DELIMITER, ")")

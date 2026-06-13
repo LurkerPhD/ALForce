@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 2 |
+| ❌ convert失败 | 1 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 454 |
+| ✅ 已完成 (PASS) | 455 |
 | **总计** | **648** |
 
 ### ❌ C++编译失败
@@ -34,7 +34,7 @@
 
 [x] power
 [x] reshape
-[ ] subroutine_4
+[x] subroutine_4
 [ ] write_iostat
 
 ### ⚠ 输出不一致

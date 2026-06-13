@@ -1917,6 +1917,27 @@ class CppGenerator:
         if unit_type == "Program":
             self._emit_program(unit)
         elif unit_type == "Subroutine":
+            # Check for body entry Subroutine nodes and emit file-scope statics for shared SAVE'd variables
+            _func_body = unit.get("body", [])
+            _has_body_entries = any(isinstance(s, dict) and s.get("__type__") == "Subroutine" for s in _func_body)
+            _has_entries = _has_body_entries or bool(unit.get("entries", []))
+            _fse_save_names = set()
+            _fse_save_types = {}
+            if _has_entries:
+                for _s in _func_body:
+                    if isinstance(_s, dict) and _s.get("__type__") == "Declaration" and _s.get("var_type") == "SAVE":
+                        for _vi in _s.get("variables", []):
+                            if isinstance(_vi, dict):
+                                _vn = _vi.get("name", "").lower()
+                                if _vn:
+                                    _fse_save_names.add(_vn)
+                                    _first = _vn[0] if _vn else 'x'
+                                    _fse_save_types[_vn] = self._c_type("INTEGER") if _first in 'ijklmn' else self._c_type("REAL")
+                if _fse_save_names:
+                    self._emit(f"// Shared SAVE'd variables for {name} entries")
+                    for _vn in sorted(_fse_save_names):
+                        self._emit(f"static {_fse_save_types[_vn]} _f2c_save_{name.lower()}_{_vn} = {{0}};")
+                    self._emit()
             # Pre-scan entries to detect those whose body references labels
             # defined before the entry point (external label references).
             # These entries cannot be split into separate functions and need
@@ -1953,7 +1974,9 @@ class CppGenerator:
             if _entry_dispatch_info:
                 self._emit()
             self._emit_subroutine(unit, contained_subs=unit.get("contains", []),
-                                  _entry_dispatch_info=_entry_dispatch_info)
+                                  _entry_dispatch_info=_entry_dispatch_info,
+                                  _body_entry_save_names=_fse_save_names,
+                                  _body_entry_save_types=_fse_save_types)
             # Emit entry ABI wrappers after subroutine body
             _entry_shift = 0
             if unit.get("entries"):
@@ -4297,7 +4320,8 @@ class CppGenerator:
         self.current_function = saved_current_function
 
     def _emit_subroutine(self, sub: dict, parent_host_vars: list = None, contained_subs: list = None,
-                         _entry_dispatch_info: list = None):
+                         _entry_dispatch_info: list = None,
+                         _body_entry_save_names: set = None, _body_entry_save_types: dict = None):
         """Emit a C++ void function for a SUBROUTINE — void* interface."""
         if parent_host_vars is None:
             parent_host_vars = []
@@ -4729,12 +4753,24 @@ class CppGenerator:
                 if vn not in param_names and vn not in common_names and vn not in equiv_names:
                     save_names.add(vn)
 
+        # Use passed file-scope save vars (emitted by _emit_program before this function)
+        _entry_save_names = _body_entry_save_names if _body_entry_save_names is not None else set()
+        _entry_save_types = _body_entry_save_types if _body_entry_save_types is not None else {}
+        # Remove hoisted SAVE names from local save_names so they use auto& refs instead of static locals
+        if _entry_save_names:
+            save_names = save_names - _entry_save_names
+
         merged_decls = self._merge_declarations(body)
-        sub_skip = param_names | common_names | equiv_names | self._do_vars | _sf_names
+        sub_skip = param_names | common_names | equiv_names | self._do_vars | _sf_names | _entry_save_names
         for stmt in merged_decls:
             self._emit_declaration(stmt, skip_names=sub_skip, data_map=data_map,
                                    save_names=save_names)
  
+        # Emit reference aliases for file-scope shared SAVE'd variables (used by entries)
+        if _entry_save_names:
+            for vn in sorted(_entry_save_names):
+                self._emit(f"auto& {vn} = _f2c_save_{name.lower()}_{vn};")
+
         # Emit COMMON variable local references into the extern C buffer
         self._emit_common_refs(common_names, body)
         # Emit DATA assignments for COMMON variables (from file-level data_map)
@@ -5103,6 +5139,16 @@ class CppGenerator:
         # ── Local variable declarations from parent ──
         parent_body = parent.get("body", [])
         parent_decls = []
+        parent_save_names = set()  # SAVE'd variable names shared with parent
+        # Detect SAVE variables in parent body (these are hoisted to file-scope statics)
+        for _s in parent_body:
+            if isinstance(_s, dict) and _s.get("__type__") == "Declaration" and \
+               (_s.get("var_type") == "SAVE" or "SAVE" in [a.upper() for a in _s.get("attributes", [])]):
+                for _vi in _s.get("variables", []):
+                    if isinstance(_vi, dict):
+                        _vn = _vi.get("name", "").lower()
+                        if _vn:
+                            parent_save_names.add(_vn)
         for stmt in parent_body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                 vt = stmt.get("var_type", "")
@@ -5110,12 +5156,17 @@ class CppGenerator:
                     continue
                 for vi in stmt.get("variables", []):
                     vn = vi.get("name", "").lower()
-                    if vn and vn not in param_names:
+                    if vn and vn not in param_names and vn not in parent_save_names:
                         parent_decls.append(stmt)
         if parent_decls:
             self._emit("// Local variables (shared from parent)")
             for decl in parent_decls:
                 self._emit_declaration(decl)
+        # Emit reference aliases for shared SAVE'd variables
+        if parent_save_names:
+            parent_name = parent.get("name", "unknown")
+            for vn in sorted(parent_save_names):
+                self._emit(f"auto& {vn} = _f2c_save_{parent_name.lower()}_{vn};")
 
         # ── Emit entry body ──
         entry_body = entry.get("body", [])

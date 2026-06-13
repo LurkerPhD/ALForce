@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 88 |
+| ⚠ 输出不一致 (DIFF) | 87 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 509 |
+| ✅ 已完成 (PASS) | 510 |
 | **总计** | **649** |
 
 ### ❌ C++编译失败
@@ -58,7 +58,6 @@
 [x] data_trans  — Hollerith DATA with multi-target initialization: fix value distribution for array+scalar combined targets; fix HOLLERITH array initializer priority over single-value check in _emit_declaration
 [x] entry_fun_3  — ENTRY function with BinaryOp arg in write: add BinaryOp support in _get_arg_temp_decl
 [x] entry_have_goto  — ENTRY with GOTO to parent label: use static flag + dispatch approach for entries whose body references labels before the entry point
-[ ] entry_sub_2
 [ ] equivalence_02
 [ ] equivalence_03
 [ ] equivalence_08
@@ -425,6 +424,7 @@
 [x] entry_fun_2
 [x] entry_fun_3  — ENTRY with BinaryOp arg in write: add BinaryOp support in _get_arg_temp_decl
 [x] entry_sub_1
+[x] entry_sub_2  — ENTRY with SAVE variables: hoist to file-scope statics so entry and parent share the same storage
 [x] entry_sub_3
 [x] equal_operands
 [x] equivalence

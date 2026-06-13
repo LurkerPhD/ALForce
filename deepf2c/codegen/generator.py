@@ -9514,6 +9514,53 @@ class CppGenerator:
                         vtype = "f2c_integer" if first in 'ijklmn' else "f2c_real"
             expr_str = self._expr_str(arg_node)
             return f"{vtype} {tmp_name} = {expr_str};", f"&{tmp_name}"
+        if isinstance(arg_node, dict) and arg_node.get("__type__") == "BinaryOp":
+            # Binary expression (e.g. pa * pb): determine result type from operands
+            left = arg_node.get("left", {})
+            right = arg_node.get("right", {})
+            vtype = self._resolve_binary_op_type(left, right)
+            expr_str = self._expr_str(arg_node)
+            return f"{vtype} {tmp_name} = {expr_str};", f"&{tmp_name}"
+
+    def _resolve_binary_op_type(self, left: dict, right: dict) -> str:
+        """Determine the C++ type of a BinaryOp expression from its operands."""
+        def _get_node_type(n: dict) -> str:
+            nt = n.get("__type__", "") if isinstance(n, dict) else ""
+            if nt == "Literal":
+                lt = n.get("lit_type", "INTEGER")
+                if lt in ("REAL", "DOUBLE"):
+                    return "f2c_real"
+                return "f2c_integer"
+            if nt == "Identifier":
+                aname = n.get("name", "").lower()
+                vt = self._local_var_types.get(aname, "")
+                if vt:
+                    return vt
+                first = aname[0].lower() if aname else ''
+                return "f2c_integer" if first in 'ijklmn' else "f2c_real"
+            if nt == "UnaryOp":
+                return self._resolve_binary_op_type(n.get("operand", {}), {})
+            if nt == "BinaryOp":
+                return self._resolve_binary_op_type(n.get("left", {}), n.get("right", {}))
+            if nt == "FunctionCall":
+                return self._get_func_call_type(n)
+            return "f2c_integer"
+        lt = _get_node_type(left)
+        rt = _get_node_type(right)
+        if "real" in lt.lower() or "real" in rt.lower() or "double" in lt.lower() or "double" in rt.lower():
+            return "f2c_real"
+        return "f2c_integer"
+
+    def _get_func_call_type(self, node: dict) -> str:
+        """Determine the return type of a function call expression."""
+        name = node.get("name", "").lower()
+        # Check known return types from function definitions
+        known_types = self._func_ret_types
+        if name in known_types:
+            return known_types[name]
+        # Fall back to implicit typing
+        first = name[0] if name else 'i'
+        return "f2c_integer" if first in 'ijklmn' else "f2c_real"
 
     def _get_call_host_args(self, callee_name: str) -> list:
         """Get parent host variable address expressions for a contained subprogram call.

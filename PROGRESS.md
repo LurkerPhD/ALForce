@@ -11,8 +11,8 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 5 |
-| ⊘ 黑名单 (blacklist) | 12 |
+| ⚠ 输出不一致 (DIFF) | 4 |
+| ⊘ 黑名单 (blacklist) | 13 |
 | ✅ 已完成 (PASS) | 579 |
 | **总计** | **596** |
 
@@ -29,7 +29,6 @@
 
 > C++ 输出与 Fortran 基准对比不一致
 
-[ ] read_star_print_star
 [ ] real_array_example
 [ ] sizeof
 [ ] write_format
@@ -51,6 +50,7 @@
 [ ] ⊘ read_star — `read(5, *)` 从 stdin 读取；属于交互式 I/O，根据 SKIP 标准跳过
 [ ] ⊘ read_star_empty — `read *` 从 stdin 读取；属于交互式 I/O，根据 SKIP 标准跳过
 [ ] ⊘ read_star_integer — `read(5, *)` 从 stdin 读取；属于交互式 I/O，根据 SKIP 标准跳过
+[ ] ⊘ read_star_print_star — `read *` 从 stdin 读取；属于交互式 I/O，根据 SKIP 标准跳过
 
 ### ✅ 已完成
 

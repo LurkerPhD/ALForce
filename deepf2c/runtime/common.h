@@ -135,11 +135,11 @@ struct f2c_dcomplex {
     f2c_dcomplex& operator=(const f2c_complex& o);
 };
 struct f2c_complex  {
-    f2c_real r, i;
-    // Allow implicit conversion from f2c_dcomplex (same memory layout with -r8)
+    f2c_r4 r, i;   // Always 4-byte float per component (COMPLEX*8 = 8 bytes total)
+    // Allow implicit conversion from f2c_dcomplex (narrowing double → float for COMPLEX*8)
     f2c_complex& operator=(const f2c_dcomplex& o) {
-        r = static_cast<f2c_real>(o.r);
-        i = static_cast<f2c_real>(o.i);
+        r = static_cast<f2c_r4>(o.r);
+        i = static_cast<f2c_r4>(o.i);
         return *this;
     }
 };
@@ -162,29 +162,31 @@ struct f2c_c32 {
     void* data() { return this; }
 };
 
-// f2c_complex arithmetic with scalars
+// f2c_complex arithmetic with scalars (components are always f2c_r4 = float)
 inline f2c_complex operator+(f2c_complex a, f2c_complex b) { return {a.r + b.r, a.i + b.i}; }
 inline f2c_complex operator-(f2c_complex a, f2c_complex b) { return {a.r - b.r, a.i - b.i}; }
 inline f2c_complex operator*(f2c_complex a, f2c_complex b) { return {a.r*b.r - a.i*b.i, a.r*b.i + a.i*b.r}; }
 inline f2c_complex operator/(f2c_complex a, f2c_complex b) {
-    f2c_real d = b.r*b.r + b.i*b.i;
-    return {(a.r*b.r + a.i*b.i)/d, (a.i*b.r - a.r*b.i)/d};
+    double d = static_cast<double>(b.r)*b.r + static_cast<double>(b.i)*b.i;
+    f2c_r4 rd = static_cast<f2c_r4>(d);
+    return {static_cast<f2c_r4>((static_cast<double>(a.r)*b.r + static_cast<double>(a.i)*b.i) / d),
+            static_cast<f2c_r4>((static_cast<double>(a.i)*b.r - static_cast<double>(a.r)*b.i) / d)};
 }
-inline f2c_complex operator+(f2c_complex a, f2c_real s) { return {a.r + s, a.i}; }
-inline f2c_complex operator-(f2c_complex a, f2c_real s) { return {a.r - s, a.i}; }
-inline f2c_complex operator*(f2c_complex a, f2c_real s) { return {a.r * s, a.i * s}; }
-inline f2c_complex operator/(f2c_complex a, f2c_real s) { return {a.r / s, a.i / s}; }
-inline f2c_complex operator+(f2c_real s, f2c_complex a) { return {s + a.r, a.i}; }
-inline f2c_complex operator-(f2c_real s, f2c_complex a) { return {s - a.r, -a.i}; }
-inline f2c_complex operator*(f2c_real s, f2c_complex a) { return {s * a.r, s * a.i}; }
-// f2c_complex with integer scalars (includes int via promotion)
-inline f2c_complex operator+(f2c_complex a, int s) { return {a.r + static_cast<f2c_real>(s), a.i}; }
-inline f2c_complex operator-(f2c_complex a, int s) { return {a.r - static_cast<f2c_real>(s), a.i}; }
-inline f2c_complex operator*(f2c_complex a, int s) { return {a.r * static_cast<f2c_real>(s), a.i * static_cast<f2c_real>(s)}; }
-inline f2c_complex operator/(f2c_complex a, int s) { return {a.r / static_cast<f2c_real>(s), a.i / static_cast<f2c_real>(s)}; }
-inline f2c_complex operator+(int s, f2c_complex a) { return {static_cast<f2c_real>(s) + a.r, a.i}; }
-inline f2c_complex operator-(int s, f2c_complex a) { return {static_cast<f2c_real>(s) - a.r, -a.i}; }
-inline f2c_complex operator*(int s, f2c_complex a) { return {static_cast<f2c_real>(s) * a.r, static_cast<f2c_real>(s) * a.i}; }
+inline f2c_complex operator+(f2c_complex a, f2c_real s) { return {a.r + static_cast<f2c_r4>(s), a.i}; }
+inline f2c_complex operator-(f2c_complex a, f2c_real s) { return {a.r - static_cast<f2c_r4>(s), a.i}; }
+inline f2c_complex operator*(f2c_complex a, f2c_real s) { return {a.r * static_cast<f2c_r4>(s), a.i * static_cast<f2c_r4>(s)}; }
+inline f2c_complex operator/(f2c_complex a, f2c_real s) { return {a.r / static_cast<f2c_r4>(s), a.i / static_cast<f2c_r4>(s)}; }
+inline f2c_complex operator+(f2c_real s, f2c_complex a) { return {static_cast<f2c_r4>(s) + a.r, a.i}; }
+inline f2c_complex operator-(f2c_real s, f2c_complex a) { return {static_cast<f2c_r4>(s) - a.r, -a.i}; }
+inline f2c_complex operator*(f2c_real s, f2c_complex a) { return {static_cast<f2c_r4>(s) * a.r, static_cast<f2c_r4>(s) * a.i}; }
+// f2c_complex with integer scalars
+inline f2c_complex operator+(f2c_complex a, int s) { return {a.r + static_cast<f2c_r4>(s), a.i}; }
+inline f2c_complex operator-(f2c_complex a, int s) { return {a.r - static_cast<f2c_r4>(s), a.i}; }
+inline f2c_complex operator*(f2c_complex a, int s) { return {a.r * static_cast<f2c_r4>(s), a.i * static_cast<f2c_r4>(s)}; }
+inline f2c_complex operator/(f2c_complex a, int s) { return {a.r / static_cast<f2c_r4>(s), a.i / static_cast<f2c_r4>(s)}; }
+inline f2c_complex operator+(int s, f2c_complex a) { return {static_cast<f2c_r4>(s) + a.r, a.i}; }
+inline f2c_complex operator-(int s, f2c_complex a) { return {static_cast<f2c_r4>(s) - a.r, -a.i}; }
+inline f2c_complex operator*(int s, f2c_complex a) { return {static_cast<f2c_r4>(s) * a.r, static_cast<f2c_r4>(s) * a.i}; }
 
 // f2c_complex comparison operators
 inline f2c_logical operator==(f2c_complex a, f2c_complex b) { return f2c_logical(a.r == b.r && a.i == b.i ? -1 : 0); }
@@ -192,25 +194,25 @@ inline f2c_logical operator!=(f2c_complex a, f2c_complex b) { return f2c_logical
 inline f2c_logical operator==(f2c_dcomplex a, f2c_dcomplex b) { return f2c_logical(a.r == b.r && a.i == b.i ? -1 : 0); }
 inline f2c_logical operator!=(f2c_dcomplex a, f2c_dcomplex b) { return f2c_logical(a.r != b.r || a.i != b.i ? -1 : 0); }
 // f2c_complex comparison with scalar (Fortran: imaginary part treated as zero)
-inline f2c_logical operator==(f2c_complex a, f2c_real s) { return f2c_logical(a.r == s && a.i == f2c_real{0} ? -1 : 0); }
-inline f2c_logical operator!=(f2c_complex a, f2c_real s) { return f2c_logical(a.r != s || a.i != f2c_real{0} ? -1 : 0); }
+inline f2c_logical operator==(f2c_complex a, f2c_real s) { return f2c_logical(a.r == static_cast<f2c_r4>(s) && a.i == f2c_r4{0} ? -1 : 0); }
+inline f2c_logical operator!=(f2c_complex a, f2c_real s) { return f2c_logical(a.r != static_cast<f2c_r4>(s) || a.i != f2c_r4{0} ? -1 : 0); }
 inline f2c_logical operator==(f2c_dcomplex a, f2c_double s) { return f2c_logical(a.r == s && a.i == f2c_r8{0} ? -1 : 0); }
 inline f2c_logical operator!=(f2c_dcomplex a, f2c_double s) { return f2c_logical(a.r != s || a.i != f2c_r8{0} ? -1 : 0); }
-inline f2c_logical operator==(f2c_complex a, int s) { return f2c_logical(a.r == static_cast<f2c_real>(s) && a.i == f2c_real{0} ? -1 : 0); }
-inline f2c_logical operator!=(f2c_complex a, int s) { return f2c_logical(a.r != static_cast<f2c_real>(s) || a.i != f2c_real{0} ? -1 : 0); }
+inline f2c_logical operator==(f2c_complex a, int s) { return f2c_logical(a.r == static_cast<f2c_r4>(s) && a.i == f2c_r4{0} ? -1 : 0); }
+inline f2c_logical operator!=(f2c_complex a, int s) { return f2c_logical(a.r != static_cast<f2c_r4>(s) || a.i != f2c_r4{0} ? -1 : 0); }
 inline f2c_logical operator==(f2c_dcomplex a, int s) { return f2c_logical(a.r == static_cast<f2c_r8>(s) && a.i == f2c_r8{0} ? -1 : 0); }
 inline f2c_logical operator!=(f2c_dcomplex a, int s) { return f2c_logical(a.r != static_cast<f2c_r8>(s) || a.i != f2c_r8{0} ? -1 : 0); }
 
 #ifndef F2C_REAL_IS_DOUBLE
 // f2c_complex with f2c_double — needed when f2c_real is float (default) and f2c_double is double.
 // When F2C_REAL_IS_DOUBLE, f2c_real == f2c_double == double, so the f2c_real overloads above suffice.
-inline f2c_complex operator+(f2c_complex a, f2c_double s) { return {a.r + static_cast<f2c_real>(s), a.i}; }
-inline f2c_complex operator-(f2c_complex a, f2c_double s) { return {a.r - static_cast<f2c_real>(s), a.i}; }
-inline f2c_complex operator*(f2c_complex a, f2c_double s) { return {a.r * static_cast<f2c_real>(s), a.i * static_cast<f2c_real>(s)}; }
-inline f2c_complex operator/(f2c_complex a, f2c_double s) { return {a.r / static_cast<f2c_real>(s), a.i / static_cast<f2c_real>(s)}; }
-inline f2c_complex operator+(f2c_double s, f2c_complex a) { return {static_cast<f2c_real>(s + a.r), static_cast<f2c_real>(a.i)}; }
-inline f2c_complex operator-(f2c_double s, f2c_complex a) { return {static_cast<f2c_real>(s - a.r), static_cast<f2c_real>(-a.i)}; }
-inline f2c_complex operator*(f2c_double s, f2c_complex a) { return {static_cast<f2c_real>(s * a.r), static_cast<f2c_real>(s * a.i)}; }
+inline f2c_complex operator+(f2c_complex a, f2c_double s) { return {a.r + static_cast<f2c_r4>(s), a.i}; }
+inline f2c_complex operator-(f2c_complex a, f2c_double s) { return {a.r - static_cast<f2c_r4>(s), a.i}; }
+inline f2c_complex operator*(f2c_complex a, f2c_double s) { return {a.r * static_cast<f2c_r4>(s), a.i * static_cast<f2c_r4>(s)}; }
+inline f2c_complex operator/(f2c_complex a, f2c_double s) { return {a.r / static_cast<f2c_r4>(s), a.i / static_cast<f2c_r4>(s)}; }
+inline f2c_complex operator+(f2c_double s, f2c_complex a) { return {static_cast<f2c_r4>(s + a.r), static_cast<f2c_r4>(a.i)}; }
+inline f2c_complex operator-(f2c_double s, f2c_complex a) { return {static_cast<f2c_r4>(s - a.r), static_cast<f2c_r4>(-a.i)}; }
+inline f2c_complex operator*(f2c_double s, f2c_complex a) { return {static_cast<f2c_r4>(s * a.r), static_cast<f2c_r4>(s * a.i)}; }
 #endif
 
 // f2c_dcomplex conversion from f2c_complex (defined after f2c_complex is complete)

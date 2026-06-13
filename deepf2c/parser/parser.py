@@ -1468,6 +1468,10 @@ class FortranParser:
             self.advance()
             if self.peek().kind == TokenKind.INTEGER_LIT:
                 kind = int(self.advance().value)
+                # COMPLEX*N: N is total storage bytes, component kind = N/2
+                # (e.g., COMPLEX*8 = 8 total bytes = 2 × 4-byte components → kind=4)
+                if var_type == "COMPLEX":
+                    kind = kind // 2
 
         decl = Declaration(var_type=var_type, kind=kind, length=length)
 

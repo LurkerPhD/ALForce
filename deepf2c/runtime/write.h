@@ -817,9 +817,8 @@ inline void write_default_fp(FILE* fp, T val) {
         fprintf(fp, " %c", val);
     } else if constexpr (std::is_same_v<T, f2c_complex>) {
         // Fortran format: leading space, then (re,im) with no inner spaces
-        // Format each component using fortran_list_real and strip field padding
-        // Use 15-digit precision when f2c_real is double (--real8 mode) to match ifort
-        constexpr int cp = (sizeof(f2c_real) == sizeof(double)) ? 15 : 9;
+        // Format each component using fortran_list_real (f2c_complex always has float components)
+        constexpr int cp = 9;  // always single-precision (9 significant digits)
         {
             std::string rs = fortran_list_real<cp>((double)val.r);
             std::string is = fortran_list_real<cp>((double)val.i);
@@ -912,8 +911,8 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
         fprintf(fp, "%c", val);
     } else if constexpr (std::is_same_v<T, f2c_complex>) {
         {
-            // Use 15-digit precision when f2c_real is double (--real8 mode) to match ifort
-            constexpr int cp = (sizeof(f2c_real) == sizeof(double)) ? 15 : 9;
+            // f2c_complex always has float components (single precision)
+            constexpr int cp = 9;  // always single-precision (9 significant digits)
             std::string rs = fortran_list_real<cp>((double)val.r);
             std::string is = fortran_list_real<cp>((double)val.i);
             size_t rs_start = rs.find_first_not_of(' ');

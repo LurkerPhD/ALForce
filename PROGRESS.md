@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 101 |
+| ⚠ 输出不一致 (DIFF) | 100 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 496 |
+| ✅ 已完成 (PASS) | 497 |
 | **总计** | **649** |
 
 ### ❌ C++编译失败
@@ -56,7 +56,6 @@
 [x] data_07  — COMMON DATA one-time init: use file-scope static flag instead of per-function static flag to prevent re-initialization when multiple subroutines DATA-initialize the same COMMON variable
 [x] data_double_from_double_and_float  — DATA DOUBLE PRECISION implied-do in BLOCK DATA with mixed float literals and exponent-notation values
 [x] data_trans  — Hollerith DATA with multi-target initialization: fix value distribution for array+scalar combined targets; fix HOLLERITH array initializer priority over single-value check in _emit_declaration
-[ ] data_types
 [ ] direct_io1
 [ ] direct_io2
 [ ] do_variable_passed
@@ -392,6 +391,7 @@
 [x] data_32
 [x] data_string
 [x] data_type_star
+[x] data_types  — Fix COMPLEX*8 kind mapping (parser: divide N/2 for COMPLEX*N storage→component kind); change f2c_complex always use float components (f2c_r4); fix f2c_complex write format (always single-precision 9 sig digits)
 [x] dcmplx
 [x] dcos
 [x] decl_and_data

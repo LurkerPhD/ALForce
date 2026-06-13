@@ -11,8 +11,8 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 13 |
-| ⊘ 黑名单 (blacklist) | 12 |
+| ⚠ 输出不一致 (DIFF) | 12 |
+| ⊘ 黑名单 (blacklist) | 13 |
 | ✅ 已完成 (PASS) | 615 |
 | **总计** | **640** |
 
@@ -30,7 +30,6 @@
 
 > C++ 输出与 Fortran 基准对比不一致
 
-[ ] arg_mismatch_fewer
 [ ] arg_mismatch_kind
 [ ] array_declaration_3
 [ ] character_function_3
@@ -60,6 +59,7 @@
 [ ] read_star_integer
 [ ] read_star_print_star
 [x] arg_mismatch_external
+[x] arg_mismatch_fewer
 
 ### ✅ 已完成
 

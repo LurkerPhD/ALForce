@@ -67,4 +67,17 @@ Since the original Fortran behavior is **undefined** (reading garbage/uninitiali
 
 ## Status
 
-⊘ 黑名单 (blacklisted) — C++ compiles and runs without crashing, producing output for all calls. Fortran (ifort) segfaults in `sub_expects_4`, producing only 3 lines of output. The undefined behavior of calling subroutines with fewer arguments is a fundamental ABI/language difference that cannot be resolved at the transpiler or runtime level.
+⊘ 黑名单 (blacklisted) — C++ compiles and runs without crashing, producing output for all calls. Fortran (ifort/gfortran) exits (possibly with crash) after `sub_expects_4`, producing only 3 lines of partial output (the remaining write statements never execute). The undefined behavior of calling subroutines with fewer arguments is a fundamental ABI/language difference that cannot be resolved at the transpiler or runtime level.
+
+### Verification
+
+```
+$ python3 run.py --fc ifort --int8 --real8 --clean arg_mismatch_fewer
+# Already PASS: convert + C++ build
+# DIFF: Fortran output incomplete (3 lines), C++ output complete (6 lines)
+
+$ python3 run.py --fc gfortran --int8 --real8 --clean arg_mismatch_fewer
+# Same results as ifort
+```
+
+Both compilers produce identical partial Fortran output (3 lines), while C++ runs to completion with zero-initialized dummy variables. The outputs can never match due to the undefined behavior in the original Fortran source.

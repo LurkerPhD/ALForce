@@ -12,8 +12,8 @@
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
 | ⚠ 输出不一致 (DIFF) | 3 |
-| ⊘ 黑名单 (blacklist) | 62 |
-| ✅ 已完成 (PASS) | 622 |
+| ⊘ 黑名单 (blacklist) | 61 |
+| ✅ 已完成 (PASS) | 623 |
 | **总计** | **687** |
 
 ### ❌ C++编译失败
@@ -105,7 +105,6 @@
 [x] addIntSize  — Fortran 源码语法错误（未声明变量 nvertex，数组切片与标量运算 rank 不匹配），gfortran/ifort 均无法编译
 [x] arg_mismatch_external — 底层ABI类型双关(INTEGER↔REAL位重新解释)无法在C++中复现，属于不可解决的ABI差异
 [ ] arg_mismatch_kind
-[ ] atan2
 [ ] cabs
 [ ] calling_conversion_check
 [ ] char2function
@@ -176,6 +175,7 @@
 [x] add_strings
 [x] adjustl
 [x] adjustr
+[x] atan2
 [x] allocatable
 [x] allocatable_f90
 [x] alter_return_in_entry

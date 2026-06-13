@@ -1793,7 +1793,15 @@ struct write_builder {
                 while (!pf_full.empty() && (pf_full.back() == '\n' || pf_full.back() == '\r'))
                     pf_full.pop_back();
                 fmt_parsed = true;
-                trailing = pf_full;  // all text is trailing (no specs)
+                // Strip group boundary markers (\x02) since no data-driven specs
+                // will consume them and they'd leak into output as literal chars.
+                {
+                    std::string clean;
+                    for (char c : pf_full) {
+                        if (c != '\x02') clean += c;
+                    }
+                    trailing = clean;
+                }
             }
             // Output trailing literal text (e.g. ')' after last %s)
             if (fmt_parsed && !trailing.empty()) {

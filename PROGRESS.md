@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 17 |
+| ⚠ 输出不一致 (DIFF) | 16 |
 | ⊘ 黑名单 (blacklist) | 2 |
-| ✅ 已完成 (PASS) | 577 |
+| ✅ 已完成 (PASS) | 578 |
 | **总计** | **596** |
 
 ### ❌ C++编译失败
@@ -29,7 +29,6 @@
 
 > C++ 输出与 Fortran 基准对比不一致
 
-[ ] formats
 [ ] hollerith_repeat
 [ ] random_number
 [ ] read_fmt_real
@@ -360,6 +359,7 @@
 [x] format_stmt_1
 [x] format_str_blank_str
 [x] format_used_twice
+[x] formats
 [x] func_in_if_cond
 [x] function_calls_with_its_name_as_arg
 [x] function_data_type_in_body

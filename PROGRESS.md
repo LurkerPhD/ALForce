@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 26 |
+| ❌ convert失败 | 25 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 428 |
+| ✅ 已完成 (PASS) | 429 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -34,7 +34,6 @@
 
 > Pipeline 转换（Fortran → C++）失败
 
-[ ] dmaxANDdmint
 [ ] dot_product
 [ ] double2compexdouble
 [ ] entry_fun_2
@@ -421,6 +420,7 @@
 [x] dim_with_parameter
 [x] dimensions
 [x] dmax1
+[x] dmaxANDdmint
 [x] do_enddo
 [x] do_empty
 [x] do_infinite

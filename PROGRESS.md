@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 72 |
+| ⚠ 输出不一致 (DIFF) | 71 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 526 |
+| ✅ 已完成 (PASS) | 527 |
 | **总计** | **650** |
 
 ### ❌ C++编译失败
@@ -67,7 +67,6 @@
 [x] f90_array
 [x] f90_assign_array_at_decl  — F90 variable declaration with array and scalar initialization at declaration: no code changes needed
 [x] f90_line_breaker_and_comment  — DATA statement with PARAMETER references: resolve Identifier nodes via _param_values
-[ ] fem_str_operator1
 [ ] format
 [ ] formats
 [ ] goto_forms
@@ -472,6 +471,7 @@
 [x] f90_struct
 [x] fem_ieor
 [x] fem_str_operator
+[x] fem_str_operator1  — CHARACTER*(PARAMETER) length resolution, fstring concatenation operators, I/O separator for std::string, double-escape fix
 [x] forall_construct
 [x] floor
 [x] flush

@@ -9,18 +9,16 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 1 |
+| ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 19 |
 | ⚠ 输出不一致 (DIFF) | 14 |
 | ⊘ 黑名单 (blacklist) | 11 |
-| ✅ 已完成 (PASS) | 595 |
+| ✅ 已完成 (PASS) | 596 |
 | **总计** | **640** |
 
 ### ❌ C++编译失败
 
 > C++ 编译失败或有链接错误
-
-[ ] write_extra_parentheses
 
 ### ❌ convert失败
 
@@ -658,6 +656,7 @@
 [x] write_cref
 [x] write_double
 [x] write_err
+[x] write_extra_parentheses
 [x] write_fmt_double
 [x] write_format
 [x] write_format_with_colon

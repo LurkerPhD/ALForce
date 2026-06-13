@@ -3802,11 +3802,11 @@ class FortranParser:
                 if result is not None:
                     items.append(result)
                     continue
-                # Not implied-DO: parse full expression starting with '('
-                # Use parse_expression directly to handle binary operators after ')'
-                expr = self.parse_expression()
-                if expr is not None:
-                    items.append(expr)
+                # Not implied-DO: treat as I/O grouping, flatten inner items
+                self.advance()  # consume '('
+                inner_items = self._parse_io_list()
+                self.expect(TokenKind.DELIMITER, ")")
+                items.extend(inner_items)
                 continue
             expr = self.parse_expression()
             if expr is not None:

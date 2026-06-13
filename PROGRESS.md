@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 127 |
+| ⚠ 输出不一致 (DIFF) | 126 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 469 |
+| ✅ 已完成 (PASS) | 470 |
 | **总计** | **648** |
 
 ### ❌ C++编译失败
@@ -46,7 +46,6 @@
 [x] array_in_common_startwith_0
 [x] call_func_var_pointer  — Cray pointer parameter passing: initialize pointee from already-defined pointer in _emit_pointer_stmt
 [x] call_matmul_para  — Fixed list-directed double field width from 22 to 24 to match ifort -r8
-[ ] case_as_var
 [ ] common_blockdata_multifile
 [ ] common_equivalence_1
 [ ] common_equivalence_3
@@ -287,6 +286,7 @@
 [x] call_subroutine_stmt_3
 [x] call_subroutine_stmt_4
 [x] call_wloop_para
+[x] case_as_var  — CASE as Fortran variable name; soft keyword handling
 [x] ccos
 [x] ceiling
 [x] cexp

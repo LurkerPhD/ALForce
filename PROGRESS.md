@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 131 |
+| ⚠ 输出不一致 (DIFF) | 130 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 465 |
+| ✅ 已完成 (PASS) | 466 |
 | **总计** | **648** |
 
 ### ❌ C++编译失败
@@ -44,7 +44,6 @@
 [ ] arg_mismatch_fewer
 [x] arg_mismatch_string  — CHARACTER*N length mismatch: pad shorter args at call site; fix fmt wrap-around
 [x] array_in_common_startwith_0
-[ ] atand
 [ ] call_func_var_pointer
 [ ] call_matmul_para
 [ ] call_subroutine_stmt_2
@@ -272,6 +271,7 @@
 [x] assign_stmt_1
 [x] assign_stmt_2
 [x] assign_to_array_elements
+[x] atand
 [x] backspace
 [x] boz
 [x] btest

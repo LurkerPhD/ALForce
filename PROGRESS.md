@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 32 |
+| ❌ convert失败 | 31 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 422 |
+| ✅ 已完成 (PASS) | 423 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -34,7 +34,6 @@
 
 > Pipeline 转换（Fortran → C++）失败
 
-[ ] cray_pointer_basic
 [ ] cray_pointer_common
 [ ] data_25
 [ ] derived_type
@@ -691,4 +690,5 @@
 [x] write_star_real_star_4
 [x] write_star_real_star_8
 [x] xor
+[x] cray_pointer_basic
 

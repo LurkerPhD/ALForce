@@ -623,11 +623,12 @@ struct read_builder {
             // Read the next value
             if (item_index < n_specs) {
                 if constexpr (is_fstring<T>::value) {
-                    // A format: Fortran reads UP TO w chars from the record
-                    // into the field. The field may be shorter than w if the
-                    // record has fewer characters available.
-                    //   field_len > len(variable): take rightmost len chars
-                    //   field_len <= len(variable): left-justify, pad with spaces
+                    // A format: Fortran reads w characters from the record.
+                    // If the record has fewer than w characters (and PAD='YES',
+                    // which is the default), the field is padded with spaces to
+                    // fill w characters. Then:
+                    //   w <= len(variable): left-justify, pad remainder with spaces
+                    //   w >  len(variable): take rightmost len(variable) chars
                     int w = _spec_widths[item_index];
                     int cap = (int)val.capacity();
                     if (w <= 0) w = cap;
@@ -643,17 +644,17 @@ struct read_builder {
                             return *this;
                         }
                     }
-                    int field_len = std::min(w, avail);
+                    // Build the w-char field (pad with spaces if record is short)
+                    int copy_len = std::min(w, avail);
+                    char _field[256];
+                    std::memset(_field, ' ', (size_t)w);
+                    std::memcpy(_field, _record_buf + _record_offset, copy_len);
+                    // Apply A-format rules
                     std::memset(val.data(), ' ', cap);
-                    if (field_len <= cap) {
-                        // Left-justify: copy field to start of variable
-                        if (field_len > 0)
-                            std::memcpy(val.data(), _record_buf + _record_offset, field_len);
+                    if (w <= cap) {
+                        std::memcpy(val.data(), _field, w);
                     } else {
-                        // field_len > cap: take rightmost cap chars
-                        int skip = field_len - cap;
-                        if (cap > 0)
-                            std::memcpy(val.data(), _record_buf + _record_offset + skip, cap);
+                        std::memcpy(val.data(), _field + (w - cap), cap);
                     }
                     _record_offset += w;
                 } else {

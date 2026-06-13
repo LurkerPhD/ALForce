@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 3 |
+| ❌ convert失败 | 2 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 453 |
+| ✅ 已完成 (PASS) | 454 |
 | **总计** | **648** |
 
 ### ❌ C++编译失败
@@ -34,7 +34,6 @@
 
 [x] power
 [x] reshape
-[ ] string_compare
 [ ] subroutine_4
 [ ] write_iostat
 
@@ -641,6 +640,7 @@
 [x] string_array
 [x] string_assign_to_slice
 [x] string_common_dims
+[x] string_compare
 [x] string_spanning_continuation_lines
 [x] sub_nums_size_capacity
 [x] sub_star

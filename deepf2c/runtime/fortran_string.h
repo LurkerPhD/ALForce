@@ -256,6 +256,20 @@ public:
 
     // ── Comparison (Fortran lexical: LLT, LLE, LGT, LGE based on ASCII) ──
 
+    // Static helper: compare two buffers with Fortran space-padding semantics
+    // (shorter string is treated as if padded with spaces to the longer length)
+    static int fortran_compare(const char* a, size_t alen,
+                               const char* b, size_t blen) {
+        size_t maxlen = alen > blen ? alen : blen;
+        for (size_t i = 0; i < maxlen; i++) {
+            unsigned char ca = (i < alen) ? static_cast<unsigned char>(a[i]) : ' ';
+            unsigned char cb = (i < blen) ? static_cast<unsigned char>(b[i]) : ' ';
+            if (ca != cb) return (ca < cb) ? -1 : 1;
+        }
+        return 0;
+    }
+
+    // Same-type comparison (strncmp is correct: same length, already space-padded)
     bool operator<(const fstring& other) const {
         return std::strncmp(data_, other.data_, N) < 0;
     }
@@ -274,13 +288,59 @@ public:
     bool operator!=(const fstring& other) const {
         return !(*this == other);
     }
+
+    // Cross-type comparison: pad shorter string with spaces (Fortran semantics)
+    template<size_t M>
+    bool operator<(const fstring<M>& other) const {
+        return fortran_compare(data_, N, other.data(), M) < 0;
+    }
+    template<size_t M>
+    bool operator<=(const fstring<M>& other) const {
+        return fortran_compare(data_, N, other.data(), M) <= 0;
+    }
+    template<size_t M>
+    bool operator>(const fstring<M>& other) const {
+        return fortran_compare(data_, N, other.data(), M) > 0;
+    }
+    template<size_t M>
+    bool operator>=(const fstring<M>& other) const {
+        return fortran_compare(data_, N, other.data(), M) >= 0;
+    }
+    template<size_t M>
+    bool operator==(const fstring<M>& other) const {
+        return fortran_compare(data_, N, other.data(), M) == 0;
+    }
+    template<size_t M>
+    bool operator!=(const fstring<M>& other) const {
+        return fortran_compare(data_, N, other.data(), M) != 0;
+    }
+
     // Compare with const char* (Fortran: str6 .ne. '  -123')
+    // Uses space-padding semantics: the shorter side is padded with spaces
     bool operator==(const char* s) const {
-        return std::strncmp(data_, s ? s : "", N) == 0;
+        if (!s) s = "";
+        return fortran_compare(data_, N, s, std::strlen(s)) == 0;
     }
     bool operator!=(const char* s) const {
         return !(*this == s);
     }
+    bool operator<(const char* s) const {
+        if (!s) s = "";
+        return fortran_compare(data_, N, s, std::strlen(s)) < 0;
+    }
+    bool operator<=(const char* s) const {
+        if (!s) s = "";
+        return fortran_compare(data_, N, s, std::strlen(s)) <= 0;
+    }
+    bool operator>(const char* s) const {
+        if (!s) s = "";
+        return fortran_compare(data_, N, s, std::strlen(s)) > 0;
+    }
+    bool operator>=(const char* s) const {
+        if (!s) s = "";
+        return fortran_compare(data_, N, s, std::strlen(s)) >= 0;
+    }
+
     // Compare with single char (e.g. trim(s) != ' ')
     // Treats char as a 1-char string padded to N with spaces (Fortran semantics)
     bool operator==(char c) const {
@@ -292,6 +352,18 @@ public:
     }
     bool operator!=(char c) const {
         return !(*this == c);
+    }
+    bool operator<(char c) const {
+        return fortran_compare(data_, N, &c, 1) < 0;
+    }
+    bool operator<=(char c) const {
+        return fortran_compare(data_, N, &c, 1) <= 0;
+    }
+    bool operator>(char c) const {
+        return fortran_compare(data_, N, &c, 1) > 0;
+    }
+    bool operator>=(char c) const {
+        return fortran_compare(data_, N, &c, 1) >= 0;
     }
 
     // ── Conversion ──
@@ -782,5 +854,33 @@ inline fstring<N>& fstring<N>::operator=(const fstring_view& other) {
     if (copy > 0) std::memcpy(data_, other.data(), copy);
     return *this;
 }
+
+// ── Free comparison operators: const char* <cmp> fstring<N> ─────
+template<size_t N>
+inline bool operator==(const char* s, const fstring<N>& fs) { return fs == s; }
+template<size_t N>
+inline bool operator!=(const char* s, const fstring<N>& fs) { return fs != s; }
+template<size_t N>
+inline bool operator< (const char* s, const fstring<N>& fs) { return fs >  s; }
+template<size_t N>
+inline bool operator<=(const char* s, const fstring<N>& fs) { return fs >= s; }
+template<size_t N>
+inline bool operator> (const char* s, const fstring<N>& fs) { return fs <  s; }
+template<size_t N>
+inline bool operator>=(const char* s, const fstring<N>& fs) { return fs <= s; }
+
+// ── Free comparison operators: char <cmp> fstring<N> ────────────
+template<size_t N>
+inline bool operator==(char c, const fstring<N>& fs) { return fs == c; }
+template<size_t N>
+inline bool operator!=(char c, const fstring<N>& fs) { return fs != c; }
+template<size_t N>
+inline bool operator< (char c, const fstring<N>& fs) { return fs >  c; }
+template<size_t N>
+inline bool operator<=(char c, const fstring<N>& fs) { return fs >= c; }
+template<size_t N>
+inline bool operator> (char c, const fstring<N>& fs) { return fs <  c; }
+template<size_t N>
+inline bool operator>=(char c, const fstring<N>& fs) { return fs <= c; }
 
 } // namespace f2c

@@ -308,7 +308,7 @@ class FortranLexer:
 
     def _tokenize_line(self, text: str, start_col: int = 1):
         """Tokenize a single line of Fortran code."""
-        text = text.strip()
+        text = text.lstrip()
         if not text:
             return
 

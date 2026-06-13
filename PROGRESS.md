@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 31 |
+| ❌ convert失败 | 30 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 423 |
+| ✅ 已完成 (PASS) | 424 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -34,7 +34,6 @@
 
 > Pipeline 转换（Fortran → C++）失败
 
-[ ] cray_pointer_common
 [ ] data_25
 [ ] derived_type
 [ ] derived_type_nested
@@ -387,6 +386,7 @@
 [x] cray_pointer1
 [x] cray_pointer2
 [x] cray_pointer3
+[x] cray_pointer_common
 [x] cray_pointer_common_equivalence
 [x] cray_pointer_equivalence
 [x] csqrt

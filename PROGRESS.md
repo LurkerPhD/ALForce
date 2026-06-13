@@ -163,7 +163,7 @@
 [x] read_implied_do_1  — Interactive I/O: reads from unit 5 (stdin) with implied DO, test runner cannot provide piped input
 [ ] read_star  — Interactive I/O: reads from unit 5 (stdin) via list-directed READ(*), test runner cannot provide piped input
 [x] read_star_empty  — Interactive I/O: reads from unit 5 (stdin) via list-directed READ with empty input, test runner cannot provide piped input
-[ ] read_star_integer  — Interactive I/O: reads integer from unit 5 (stdin) via list-directed READ, test runner cannot provide piped input
+[x] read_star_integer  — Interactive I/O: reads integer from unit 5 (stdin) via list-directed READ, test runner cannot provide piped input
 [ ] read_star_print_star  — Interactive I/O: reads from unit 5 (stdin) via list-directed READ with PRINT, test runner cannot provide piped input
 [ ] read_unformatted_str_arr
 [ ] real_hollerith

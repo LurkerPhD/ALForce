@@ -1755,6 +1755,16 @@ inline sprintf_list_builder<N> sprintf(fstring<N>& target) {
     return sprintf_list_builder<N>(target);
 }
 
+// ── Helper: normalise char → const char* for snprintf ──
+// snprintf %s with a char argument is UB; wrap it to a single-char string.
+template<typename T>
+inline T&& _sprintf_arg(T&& arg) { return std::forward<T>(arg); }
+inline const char* _sprintf_arg(char c) {
+    thread_local char _f2c_buf[2] = "";
+    _f2c_buf[0] = c;
+    return _f2c_buf;
+}
+
 // ── Single-format sprintf (variadic) ──
 // Formats values according to Fortran format, strips trailing newline,
 // writes result into an fstring<N> target.
@@ -1765,7 +1775,7 @@ inline void sprintf_to(fstring<N>& target, const char* fmt, Args... args) {
     while (!pf.empty() && (pf.back() == '\n' || pf.back() == '\r'))
         pf.pop_back();
     char buf[256];
-    snprintf(buf, sizeof(buf), pf.c_str(), args...);
+    snprintf(buf, sizeof(buf), pf.c_str(), _sprintf_arg(args)...);
     target = buf;
 }
 
@@ -1779,7 +1789,7 @@ inline void sprintf_sub(fstring<N>& target, int start, int end, const char* fmt,
     while (!pf.empty() && (pf.back() == '\n' || pf.back() == '\r'))
         pf.pop_back();
     char buf[256];
-    snprintf(buf, sizeof(buf), pf.c_str(), args...);
+    snprintf(buf, sizeof(buf), pf.c_str(), _sprintf_arg(args)...);
     for (int k = start, j = 0; k <= end && buf[j]; k++, j++)
         target(k) = buf[j];
 }

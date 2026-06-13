@@ -13,7 +13,7 @@
 | ❌ convert失败 | 23 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 431 |
+| ✅ 已完成 (PASS) | 432 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -27,7 +27,6 @@
 [x] pure_function
 [x] slice_open_range
 [x] subroutine_6
-[ ] write_1
 [ ] write_fmt_double
 
 ### ❌ convert失败
@@ -671,6 +670,7 @@
 [x] using_intrinsics
 [x] volatile
 [x] where_construct
+[x] write_1
 [x] write_advance
 [x] write_cref
 [x] write_err

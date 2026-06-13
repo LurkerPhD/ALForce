@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 87 |
+| ⚠ 输出不一致 (DIFF) | 86 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 510 |
+| ✅ 已完成 (PASS) | 511 |
 | **总计** | **649** |
 
 ### ❌ C++编译失败
@@ -58,7 +58,7 @@
 [x] data_trans  — Hollerith DATA with multi-target initialization: fix value distribution for array+scalar combined targets; fix HOLLERITH array initializer priority over single-value check in _emit_declaration
 [x] entry_fun_3  — ENTRY function with BinaryOp arg in write: add BinaryOp support in _get_arg_temp_decl
 [x] entry_have_goto  — ENTRY with GOTO to parent label: use static flag + dispatch approach for entries whose body references labels before the entry point
-[ ] equivalence_02
+[x] equivalence_02  — 1D/2D array EQUIVALENCE linear access already handled by previous fixes
 [ ] equivalence_03
 [ ] equivalence_08
 [ ] equivalence_10

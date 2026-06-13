@@ -7886,12 +7886,12 @@ class CppGenerator:
                     tmp_name = f"_f2c_arg_{self._tmp_counter}"
                     if a_idx in char_star_param_indices:
                         # Callee expects CHARACTER*(*) at this position.
-                        # Keep the auto temp and pass its data + capacity as hidden length.
+                        # Keep the auto temp and pass its data + size as hidden length.
                         str_tmp = f"_f2c_str_{self._tmp_counter}"
                         pre_lines.append(f"auto {str_tmp} = {expr_str};")
-                        len_expr = f"{str_tmp}.capacity()"
+                        len_expr = f"{str_tmp}.size()"
                         hidden_len_args.append(len_expr)
-                        arg_strs.append(f"&{str_tmp}")
+                        arg_strs.append(f"{str_tmp}.data()")
                     else:
                         pre_lines.append(f"f2c_integer {tmp_name} = {expr_str};")
                         arg_strs.append(f"&{tmp_name}")

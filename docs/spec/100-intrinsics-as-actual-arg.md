@@ -1,48 +1,56 @@
-# `intrinsics_as_actual_arg` — 修复: 将字符串型内嵌函数调用作为实参传入 CHARACTER*(*) 形参时 temp 变量类型错误
+# `intrinsics_as_actual_arg` — 修复: 内嵌函数返回值作为 CHARACTER*(*) 实参时 temp 变量传参方式错误
 
 ## 问题描述
 
-`test/intrinsics_as_actual_arg.f` 中，`call bar(trim(c))` 将 `TRIM` 内嵌函数的返回值作为实参传递给 `bar` 子程序，而 `bar` 的形参为 `CHARACTER*(*)`。原先生成的 C++ 代码为：
+`test/intrinsics_as_actual_arg.f` 中，`call bar(trim(c))` 将 `TRIM` 内嵌函数的返回值（`std::string`）作为实参传递给 `bar` 子程序，而 `bar` 的形参为 `CHARACTER*(*)`。
+
+`TRIM(c)` 已正确生成 `c.to_string()`（内部调用 `len_trim()` 去除尾部空格），但 `_emit_call` 中 FUNCTION_CALL 作为 CHARACTER*(*) 形参实参时，生成的代码为：
 
 ```cpp
-f2c_integer _f2c_arg_2 = c.trim();
-BAR(&_f2c_arg_2);
+auto _f2c_str_2 = c.to_string();
+BAR(&_f2c_str_2, _f2c_str_2.capacity());
 ```
 
-编译时报错：`error: invalid user-defined conversion from 'f2c::fstring<10>' to 'f2c_integer'` — `TRIM` 返回的是 `fstring<N>` 类型，不能直接赋给 `f2c_integer`。
+存在两个问题：
+1. `&_f2c_str_2` 传递的是 `std::string` 对象的地址，而非其字符缓冲区地址
+2. `_f2c_str_2.capacity()` 返回的是 `std::string` 的缓冲区容量（通常为 SSO 缓冲大小如 15），而非实际字符串长度
+
+编译能通过，但输出不正确：`bar` 内部创建 `fstring_view` 时读取了错误的字节范围。
 
 ## 修改内容
 
 ### `deepf2c/codegen/generator.py`
 
-`_emit_call` 方法中处理 `FunctionCall` 作为实参的代码路径（约第 4193–4208 行），原先对所有非数组下标的内嵌函数调用都生成 `f2c_integer` 临时变量：
+`_emit_call` 方法（约第 7890–7894 行），`FunctionCall` 作为实参进入 `char_star_param_indices` 分支时：
 
+**修改前：**
 ```python
-pre_lines.append(f"f2c_integer {tmp_name} = {expr_str};")
+len_expr = f"{str_tmp}.capacity()"
+hidden_len_args.append(len_expr)
+arg_strs.append(f"&{str_tmp}")
 ```
 
-修改为：当被调用子程序在该位置期望 `CHARACTER*(*)` 形参时（通过 `char_star_param_indices` 判定），先生成一个 `auto` 临时变量保存内嵌函数返回值（如 `fstring<N>`），再通过 `.data()` 和 `.len_trim()` 构造 `std::string` 临时变量用于 ABI 传参：
-
+**修改后：**
 ```python
-if a_idx in char_star_param_indices:
-    str_tmp = f"_f2c_str_{self._tmp_counter}"
-    pre_lines.append(f"auto {str_tmp} = {expr_str};")
-    pre_lines.append(f"std::string {tmp_name}({str_tmp}.data(), {str_tmp}.len_trim());")
-else:
-    pre_lines.append(f"f2c_integer {tmp_name} = {expr_str};")
+len_expr = f"{str_tmp}.size()"
+hidden_len_args.append(len_expr)
+arg_strs.append(f"{str_tmp}.data()")
 ```
 
-生成的正确 C++ 代码：
-
+生成正确的 C++ 代码：
 ```cpp
-auto _f2c_str_2 = c.trim();
-std::string _f2c_arg_2(_f2c_str_2.data(), _f2c_str_2.len_trim());
-BAR(&_f2c_arg_2);
+auto _f2c_str_2 = c.to_string();
+BAR(_f2c_str_2.data(), _f2c_str_2.size());
 ```
+
+### 关键点
+
+- `TRIM` 的 codegen（`c.to_string()`）本身正确——`fstring<N>::to_string()` 内部调用 `len_trim()`，`std::string` 已去除尾部空格
+- fix 只是修正了 ABI 传参：用 `.data()` 取字符缓冲区地址，用 `.size()` 取实际长度
 
 ## 影响范围
 
 | 影响 | 说明 |
 |------|------|
 | 新增 PASS | `intrinsics_as_actual_arg` |
-| 回归风险 | 低 — 仅当内嵌函数（如 `TRIM`）的返回值作为实参传入 `CHARACTER*(*)` 形参时触发新路径；其他情况仍走原有 `f2c_integer` 路径 |
+| 回归风险 | 低 — 仅当 `FunctionCall` 作为实参、且被调用子程序在对应位置期望 `CHARACTER*(*)` 时触发；其他情况不受影响 |

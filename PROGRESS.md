@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 50 |
+| ⚠ 输出不一致 (DIFF) | 49 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 548 |
+| ✅ 已完成 (PASS) | 549 |
 | **总计** | **650** |
 
 ### ❌ C++编译失败
@@ -79,7 +79,7 @@
 [x] intrinsic_func_iand  — IAND intrinsic: already supported by existing pipeline (bit_iand in common.h)
 [x] intrinsic_func_ishft  — ISHFT intrinsic: logical shift via f2c::ishft(i, shift)
 [x] intrinsic_func_ishft_2  — ISHFT intrinsic: ishft(-1,-1) and ishft(-1,1) for i8
-[ ] intrinsics_as_actual_arg
+[x] intrinsics_as_actual_arg  — Intrinsic return (trim/to_string) as actual arg to CHARACTER*(*) param: use .data()/.size() instead of &.data()/.capacity() for the auto temp var
 [ ] multi_common
 [ ] namelist
 [ ] open_pad_iostat

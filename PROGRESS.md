@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 76 |
+| ⚠ 输出不一致 (DIFF) | 75 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 522 |
+| ✅ 已完成 (PASS) | 523 |
 | **总计** | **650** |
 
 ### ❌ C++编译失败
@@ -67,7 +67,6 @@
 [x] f90_array
 [x] f90_assign_array_at_decl  — F90 variable declaration with array and scalar initialization at declaration: no code changes needed
 [x] f90_line_breaker_and_comment  — DATA statement with PARAMETER references: resolve Identifier nodes via _param_values
-[ ] f90_pointer_allocate
 [ ] f90_pointer_associate
 [ ] f90_pointer_deallocate
 [ ] f90_pointer_slice
@@ -466,6 +465,7 @@
 [x] f90_ne_token
 [x] f90_no_head_space
 [x] f90_open_pad
+[x] f90_pointer_allocate
 [x] f90_pointer_nullify
 [x] f90_semicolon
 [x] f90_seperate_line

@@ -16,6 +16,7 @@ from deepf2c.ast_nodes import (
     BinaryOp, UnaryOp, Literal, Identifier, ArrayRef, FunctionCall,
     SubstringRef, ImpliedDo, Allocate, Deallocate, NullifyStmt, ArrayConstructor, UseStmt,
     MemberAccess, TypeDeclaration, TypeMember,
+    StructureDeclaration,
     ASTNode, NodeType
 )
 
@@ -1013,6 +1014,137 @@ class FortranParser:
         tdecl.is_sequence = is_sequence
         return tdecl
 
+    def parse_structure_block(self) -> ASTNode:
+        """Parse DEC STRUCTURE /name/ ... END STRUCTURE block."""
+        self.advance()  # consume STRUCTURE
+        # Read /name/ 
+        name = ""
+        if self.match(TokenKind.OPERATOR, "/") or self.match(TokenKind.DELIMITER, "/"):
+            self.advance()  # consume /
+            if self.peek().kind == TokenKind.IDENTIFIER:
+                name = self.advance().value
+            if self.match(TokenKind.OPERATOR, "/") or self.match(TokenKind.DELIMITER, "/"):
+                self.advance()  # consume /
+        self.skip_to_eol()
+
+        sdecl = StructureDeclaration(name=name, source_file=self.source_file)
+
+        # Parse members until END STRUCTURE
+        while self.peek().kind != TokenKind.EOF:
+            self.skip_eol()
+            if self.peek().kind == TokenKind.EOF:
+                break
+            # Check for END STRUCTURE
+            if self.match(TokenKind.KEYWORD, "END"):
+                self.advance()
+                if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "STRUCTURE":
+                    self.advance()
+                self.skip_to_eol()
+                break
+            # Check for nested RECORD (e.g., record /point_st/ top_left)
+            if self.match(TokenKind.KEYWORD, "RECORD"):
+                self.advance()
+                rec_name = ""
+                if self.match(TokenKind.OPERATOR, "/") or self.match(TokenKind.DELIMITER, "/"):
+                    self.advance()  # consume /
+                    if self.peek().kind == TokenKind.IDENTIFIER:
+                        rec_name = self.advance().value
+                    if self.match(TokenKind.OPERATOR, "/") or self.match(TokenKind.DELIMITER, "/"):
+                        self.advance()  # consume /
+                # Read variable names
+                rec_vars = self._parse_identifier_list()
+                for rv in rec_vars:
+                    member = TypeMember(
+                        name=rv,
+                        var_type=f"TYPE({rec_name})",
+                        kind=0,
+                        char_len=0,
+                        dimension=[],
+                        initial_value=None,
+                        is_pointer=False,
+                    )
+                    sdecl.members.append(member)
+                continue
+            # Parse member declaration (INTEGER, REAL, etc.)
+            tok = self.peek()
+            if tok.kind == TokenKind.KEYWORD and tok.value.upper() in (
+                "INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE",
+                "DOUBLECOMPLEX"
+            ):
+                mem_decl = self.parse_declaration()
+                if mem_decl is not None:
+                    for vi in getattr(mem_decl, "variables", []):
+                        member = TypeMember(
+                            name=vi.name,
+                            var_type=mem_decl.var_type,
+                            kind=mem_decl.kind,
+                            char_len=vi.char_len or mem_decl.length,
+                            dimension=list(vi.dimension) if vi.dimension else [],
+                            initial_value=vi.initial_value,
+                            is_pointer=False,
+                        )
+                        sdecl.members.append(member)
+            else:
+                self.skip_to_eol()
+
+        return sdecl
+
+    def parse_record_declaration(self) -> Declaration:
+        """Parse DEC RECORD declaration: RECORD /type_name/ var1, var2, ..."""
+        self.advance()  # consume RECORD
+        # Read /type_name/
+        type_name = ""
+        if self.match(TokenKind.OPERATOR, "/") or self.match(TokenKind.DELIMITER, "/"):
+            self.advance()  # consume /
+            if self.peek().kind == TokenKind.IDENTIFIER:
+                type_name = self.advance().value
+            if self.match(TokenKind.OPERATOR, "/") or self.match(TokenKind.DELIMITER, "/"):
+                self.advance()  # consume /
+
+        decl = Declaration(
+            var_type=f"TYPE({type_name})",
+            source_file=self.source_file,
+        )
+
+        # Parse variable list (e.g., pt, pts(3))
+        while self.peek().kind not in (TokenKind.EOF, TokenKind.EOL):
+            if self.match(TokenKind.DELIMITER, ","):
+                self.advance()
+                continue
+            if self.peek().kind == TokenKind.IDENTIFIER:
+                var_name = self.advance().value
+                dim = []
+                # Check for array dimension: name(dim)
+                if self.match(TokenKind.DELIMITER, "("):
+                    self.advance()
+                    # Read dimension expression (simplified: expect integer literal)
+                    if self.peek().kind == TokenKind.INTEGER_LIT:
+                        dim.append(int(self.advance().value))
+                    elif self.peek().kind == TokenKind.IDENTIFIER:
+                        dim.append(self.advance().value)
+                    if self.match(TokenKind.DELIMITER, ")"):
+                        self.advance()
+                vi = VariableInfo(name=var_name, dimension=dim)
+                decl.variables.append(vi)
+            else:
+                break
+        self.skip_to_eol()
+        return decl
+
+    def _parse_identifier_list(self) -> list:
+        """Parse a comma-separated list of identifiers."""
+        result = []
+        while self.peek().kind not in (TokenKind.EOF, TokenKind.EOL):
+            if self.match(TokenKind.DELIMITER, ","):
+                self.advance()
+                continue
+            if self.peek().kind == TokenKind.IDENTIFIER:
+                result.append(self.advance().value)
+            else:
+                break
+        self.skip_to_eol()
+        return result
+
     def parse_interface(self) -> ASTNode:
         """Parse INTERFACE [name] ... END INTERFACE block."""
         self.advance()  # consume INTERFACE
@@ -1194,7 +1326,7 @@ class FortranParser:
             "FORMAT", "WHERE", "FORALL", "SELECT", "ALLOCATE", "DEALLOCATE",
             "NULLIFY", "ASSIGN", "ENTRY", "NAMELIST", "ELSE", "ELSEIF", "ENDIF",
             "ENDDO", "CASE", "CONTAINS", "USE", "INCLUDE", "TYPE",
-            "DOUBLECOMPLEX",
+            "DOUBLECOMPLEX", "STRUCTURE", "RECORD",
         ):
             return self.parse_assignment_or_call()
 
@@ -1208,7 +1340,11 @@ class FortranParser:
             return self.parse_assignment_or_call()
 
         # Keyword statements
-        if value in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "TYPE", "DOUBLECOMPLEX"):
+        if value == "STRUCTURE":
+            return self.parse_structure_block()
+        elif value == "RECORD":
+            return self.parse_record_declaration()
+        elif value in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "TYPE", "DOUBLECOMPLEX"):
             return self.parse_declaration()
         elif value == "DIMENSION":
             return self.parse_dimension()
@@ -2244,8 +2380,9 @@ class FortranParser:
         target = None
 
         # Build initial target (Identifier or MemberAccess chain)
+        # Fortran TYPE uses %; DEC STRUCTURE uses . for member access
         if self.match(TokenKind.DELIMITER, "%"):
-            # name%member — member access
+            # name%member — F90 member access
             self.advance()  # consume %
             member = ""
             if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
@@ -2254,6 +2391,23 @@ class FortranParser:
             cur = MemberAccess(target=Identifier(name=name), member=member)
             # Handle chained member access: a%b%c
             while self.match(TokenKind.DELIMITER, "%"):
+                self.advance()
+                m = ""
+                if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                    m = self.advance().value
+                m = m.lower()
+                cur = MemberAccess(target=cur, member=m)
+            target = cur
+        elif self.match(TokenKind.DELIMITER, "."):
+            # name.member — DEC STRUCTURE member access
+            self.advance()  # consume .
+            member = ""
+            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                member = self.advance().value
+            member = member.lower()
+            cur = MemberAccess(target=Identifier(name=name), member=member)
+            # Handle chained member access: a.b.c
+            while self.match(TokenKind.DELIMITER, "."):
                 self.advance()
                 m = ""
                 if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
@@ -2283,9 +2437,9 @@ class FortranParser:
                     "target_name": name,
                 }
 
-            # Handle %member after array subscript: o%items(1)%value
-            while self.match(TokenKind.DELIMITER, "%"):
-                self.advance()
+            # Handle %member or .member after array subscript: o%items(1)%value or pts(i).x
+            while self.match(TokenKind.DELIMITER, "%") or self.match(TokenKind.DELIMITER, "."):
+                delim = self.advance().value  # consume % or .
                 m = ""
                 if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                     m = self.advance().value
@@ -3709,11 +3863,11 @@ class FortranParser:
                     break
                 continue  # stay in binary-operator loop for chaining
 
-            # Handle Fortran % member access: expr%member (repeated for chaining)
-            if not self.match(TokenKind.DELIMITER, "%"):
-                break  # no % → done
+            # Handle Fortran % or DEC STRUCTURE . member access (repeated for chaining)
+            if not self.match(TokenKind.DELIMITER, "%") and not self.match(TokenKind.DELIMITER, "."):
+                break  # no % or . → done
 
-            self.advance()  # consume %
+            delim = self.advance().value  # consume % or .
             member_name = ""
             if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                 member_name = self.advance().value

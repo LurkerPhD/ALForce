@@ -63,6 +63,7 @@ class NodeType(Enum):
     STRING_CONCAT = auto()
     MEMBER_ACCESS = auto()
     TYPE_DECLARATION = auto()
+    STRUCTURE_DECLARATION = auto()
     INTERFACE = auto()
     USE = auto()
 
@@ -752,6 +753,16 @@ class TypeDeclaration(ASTNode):
 
     def __post_init__(self):
         self.node_type = NodeType.TYPE_DECLARATION
+
+
+@dataclass
+class StructureDeclaration(ASTNode):
+    """DEC STRUCTURE definition: STRUCTURE /name/ ... END STRUCTURE"""
+    name: str = ""
+    members: list = field(default_factory=list)  # list of TypeMember
+
+    def __post_init__(self):
+        self.node_type = NodeType.STRUCTURE_DECLARATION
 
 
 @dataclass

@@ -10,12 +10,32 @@ from deepf2c.pipeline_utils import read_json, write_json, setup_logging, text_sh
 
 
 def _is_fixed_format(filepath: str) -> bool:
-    """Determine if a Fortran file uses fixed format based on extension."""
+    """Determine if a Fortran file uses fixed format based on extension and content."""
     import os
     ext = os.path.splitext(filepath)[1].lower()
-    # .f90, .f95, .f03, .f08, .F90 etc are free format
-    return ext not in {'.f90', '.f95', '.f03', '.f08',
-                        '.F90', '.F95', '.F03', '.F08'}
+    # .f90, .f95, .f03, .f08, .F90 etc are free format by default
+    if ext in {'.f90', '.f95', '.f03', '.f08',
+               '.F90', '.F95', '.F03', '.F08'}:
+        # Heuristic: check if the file uses fixed-format comment lines
+        # (c or C in column 1). Some .f90 files (e.g., DEC STRUCTURE
+        # examples) use fixed-format layout despite the .f90 extension.
+        # Exclude Fortran keywords that start with c/C to avoid false
+        # positives (e.g., 'contains', 'call', 'common', etc.).
+        _C_KEYWORDS = {'CONTAINS', 'CALL', 'COMMON', 'COMPLEX', 'CHARACTER',
+                       'CYCLE', 'CLOSE', 'CONTINUE', 'CASE'}
+        try:
+            with open(filepath, 'r', encoding='utf-8', errors='replace') as f:
+                for line in f:
+                    stripped = line.rstrip('\n\r')
+                    if stripped and stripped[0] in 'Cc*':
+                        word = stripped.split()[0].upper() if stripped.split() else ''
+                        if word not in _C_KEYWORDS:
+                            return True
+        except OSError:
+            pass
+        # Default: free format for .f90 extension files
+        return False
+    return True
 
 
 def _strip_inline_comment(line: str) -> str:
@@ -99,8 +119,10 @@ def _join_fixed_format(lines: list[str]) -> list[str]:
     result = []
     for line in processed:
         # Check for comment line: C/c/* in column 1 — they must be detected
-        # BEFORE padding, since padding pushes the comment char out of col 1
-        is_comment = bool(line) and line[0] in 'Cc*'
+        # BEFORE padding, since padding pushes the comment char out of col 1.
+        # Also handle ! in column 1 (free-format comment convention commonly
+        # used even in fixed-format files by modern Fortran compilers).
+        is_comment = bool(line) and line[0] in 'Cc*!'
 
         if len(line) < 7:
             line = PAD + line
@@ -293,6 +315,7 @@ def preprocess_file(filepath: str, include_dirs: list[str] | None = None) -> dic
         "encoding": encoding,
         "included_files": included_files,
         "warnings": [],
+        "format": "fixed" if _is_fixed_format(filepath) else "free",
     }
 
 

@@ -979,11 +979,11 @@ class CppGenerator:
             self._module_var_types = {}  # name.lower() -> (c_type, is_parameter)
             self._interface_map = {}  # generic_name.upper() -> [specific_procedure_names]
             self._derived_type_names = set()  # lowercase derived type names
-            self._derived_type_defs = {}  # name.lower() -> TypeDeclaration dict
+            self._derived_type_defs = {}  # name.lower() -> TypeDeclaration/StructureDeclaration dict
             for unit in units:
-                # Collect derived type definitions
+                # Collect derived type definitions (TYPE and DEC STRUCTURE)
                 for stmt in unit.get("body", []):
-                    if isinstance(stmt, dict) and stmt.get("__type__") == "TypeDeclaration":
+                    if isinstance(stmt, dict) and stmt.get("__type__") in ("TypeDeclaration", "StructureDeclaration"):
                         tn = stmt.get("name", "").lower()
                         if tn:
                             self._derived_type_names.add(tn)
@@ -6130,6 +6130,8 @@ class CppGenerator:
             self._emit_declaration(stmt)
         elif stmt_type == "TypeDeclaration":
             self._emit_type_declaration(stmt)
+        elif stmt_type == "StructureDeclaration":
+            pass  # struct definition is emitted in the header
         elif stmt_type == "PointerStmt":
             self._emit_pointer_stmt(stmt)
         elif stmt_type == "FunctionCall":
@@ -9676,6 +9678,10 @@ class CppGenerator:
                                     else:
                                         # Use lower-cased expression string for C++
                                         dim_strs.append(str(val).lower())
+                        elif isinstance(d, int):
+                            dim_strs.append(str(d))
+                        elif isinstance(d, str):
+                            dim_strs.append(d)
                     if dim_strs:
                         if len(dim_strs) > 1:
                             # Multi-D array: flatten to 1D (column-major for ABI compat)

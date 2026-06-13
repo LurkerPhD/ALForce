@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 15 |
+| ⚠ 输出不一致 (DIFF) | 14 |
 | ⊘ 黑名单 (blacklist) | 61 |
-| ✅ 已完成 (PASS) | 600 |
+| ✅ 已完成 (PASS) | 601 |
 | **总计** | **676** |
 
 ### ❌ C++编译失败
@@ -92,7 +92,6 @@
 [x] read_rec_iostat  — READ IOSTAT/ERR/END on unopened units: fixed read_builder to treat unopened units as error conditions (ERR) not EOF (END), with ifort-compatible iostat values (29/37)
 [x] read_test_3  — Internal-file CHARACTER READ with A-format and END= specifier combined: already supported by existing pipeline (read_iostat_from_string + read_end fixes)
 [x] slice1
-[ ] structure_record
 [ ] sub_fun_1
 [ ] sub_fun_3
 [ ] subroutine_9
@@ -649,6 +648,7 @@
 [x] std_max
 [x] stmt_with_goto
 [x] stop_bare
+[x] structure_record  — DEC STRUCTURE/RECORD support (fixed-format detection, struct codegen, . member access)
 [x] stop_integer
 [x] stop_string
 [x] str_addends_begin

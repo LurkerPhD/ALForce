@@ -421,17 +421,25 @@ class FortranLexer:
                 i = j
                 continue
 
-            # Dotted operators: .EQ. .NE. .AND. etc.
+            # Dotted operators: .EQ. .NE. .AND. .TRUE. .FALSE. etc.
+            # Only recognized dotted operator forms are valid Fortran operators.
+            KNOWN_DOTTED_OPS = {
+                ".EQ.", ".NE.", ".LT.", ".LE.", ".GT.", ".GE.",
+                ".NOT.", ".AND.", ".OR.", ".EQV.", ".NEQV.",
+                ".TRUE.", ".FALSE.",
+            }
             if c == "." and i + 1 < len(text) and text[i + 1].isalpha():
                 j = i + 1
                 while j < len(text) and (text[j].isalpha() or text[j] == "_"):
                     j += 1
                 if j < len(text) and text[j] == ".":
-                    op = text[i:j + 1]
-                    self.tokens.append(Token(TokenKind.OPERATOR, op.upper(), line, col, self.source_file))
-                    i = j + 1
-                    continue
-                # Otherwise it might be just a dot (member access)
+                    candidate = text[i:j + 1].upper()
+                    if candidate in KNOWN_DOTTED_OPS:
+                        self.tokens.append(Token(TokenKind.OPERATOR, candidate, line, col, self.source_file))
+                        i = j + 1
+                        continue
+                # Otherwise it might be a dot for DEC STRUCTURE member access (pt.x)
+                # or a range separator. Emit as a standalone delimiter.
                 self.tokens.append(Token(TokenKind.DELIMITER, ".", line, col, self.source_file))
                 i += 1
                 continue

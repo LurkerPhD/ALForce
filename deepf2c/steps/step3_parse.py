@@ -15,6 +15,7 @@ from deepf2c.ast_nodes import (
     Goto, Return, Stop, IoStatement, Format,
     Literal, Identifier, ArrayRef, FunctionCall,
     BinaryOp, UnaryOp, MemberAccess, TypeDeclaration, TypeMember,
+    StructureDeclaration,
 )
 
 
@@ -137,8 +138,14 @@ def main():
         source_path = finfo["source_path"]
         text = finfo["preprocessed_text"]
 
-        # Determine format
-        is_free = source_path.endswith((".f90", ".F90", ".f95", ".F95", ".f03", ".F03", ".f08", ".F08"))
+        # Determine format: prefer format from preproc metadata, fall back to extension
+        fmt = finfo.get("format", "")
+        if fmt == "fixed":
+            is_free = False
+        elif fmt == "free":
+            is_free = True
+        else:
+            is_free = source_path.endswith((".f90", ".F90", ".f95", ".F95", ".f03", ".F03", ".f08", ".F08"))
 
         result = parse_file(text, source_path, is_free)
         result["id"] = file_id

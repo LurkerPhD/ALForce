@@ -7841,7 +7841,11 @@ class CppGenerator:
                             if _has_complex_ref(v):
                                 return True
                     return False
-                if (_has_complex_ref(value) or 'f2c::cmplx_' in val_str or 'f2c::dconjg' in val_str or 'f2c::conjg' in val_str) and 'f2c::real(' not in val_str and 'f2c::dble(' not in val_str and 'f2c::dreal(' not in val_str and 'f2c::aimag' not in val_str and 'f2c::dimag' not in val_str and 'std::abs(' not in val_str and 'f2c::abs(' not in val_str:
+                # Check if the top-level expression is a real-returning intrinsic (real, dble, abs, etc.)
+                _top_is_safe_call = (isinstance(value, dict)
+                    and value.get("__type__") == "FunctionCall"
+                    and value.get("name", "").lower() in ('real', 'dble', 'dreal', 'aimag', 'dimag', 'abs'))
+                if (_has_complex_ref(value) or 'f2c::cmplx_' in val_str or 'f2c::dconjg' in val_str or 'f2c::conjg' in val_str) and not _top_is_safe_call:
                     val_str = f"({val_str}).r"
         # Handle assignment from a CHARACTER*(*) function call:
         # caller must pass hidden result buffer + length

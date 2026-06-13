@@ -9,17 +9,16 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 4 |
+| ❌ C++编译失败 (build) | 3 |
 | ❌ convert失败 | 1 |
 | ⚠ 输出不一致 (DIFF) | 24 |
-| ✅ 已完成 (PASS) | 567 |
+| ✅ 已完成 (PASS) | 568 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
 
 > C++ 编译失败或有链接错误
 
-[ ] compexOP
 [ ] compexREAL
 [ ] f90_module3
 [ ] func_in_if_cond
@@ -169,6 +168,7 @@
 [x] commonymous
 [x] comp_to_real
 [x] compex2realdouble
+[x] compexOP
 [x] complex
 [x] complex1
 [x] complex2

@@ -92,9 +92,14 @@ extern "C" f2c_integer ifunc_(void* _p_incr) {
 
 5. **Header generation**：body ENTRY 在头文件中声明为 `f2c_integer ifunc_(void* _p_incr);` 而非 `void`
 
+6. **`_get_arg_temp_decl` 支持 `UnaryOp` 节点**：当函数调用的实参为负数字面量（如 `ifuni(-8)`）时，该参数被解析为 `UnaryOp`（op: `-`, operand: Literal `8`）。原 `_get_arg_temp_decl` 只处理 `Identifier`、`Literal` 和 `ArrayConstructor` 三种节点类型，遇到 `UnaryOp` 返回 `None` 导致 `TypeError`。新增 `UnaryOp` 分支：
+   - 从 operand 节点推断 C++ 类型（INTEGER → `f2c_integer`, REAL → `f2c_real`, LOGICAL → `f2c_logical`）
+   - 对 operand 为 `Identifier` 时，从 `_local_var_types` 查找类型
+   - 使用 `_expr_str` 生成表达式（如 `(-8)`）并创建临时变量
+
 ## 受影响文件
 
-- `deepf2c/codegen/generator.py` — 主要修改（+208 行）
+- `deepf2c/codegen/generator.py` — `_get_arg_temp_decl` 新增 UnaryOp 分支（+30 行）
 
 ## 测试案例
 
@@ -102,5 +107,5 @@ extern "C" f2c_integer ifunc_(void* _p_incr) {
 
 ## 影响状态
 
-- `entry_fun_2`: ❌ C++编译失败 → ✅ PASS
-- 无回归：`entry_sub_1`/`entry_sub_2`/`entry_fun_3` 等 ENTRY 相关案例保持原有状态
+- `entry_fun_2`: ❌ convert失败 → ✅ PASS
+- 无回归：`entry_sub_1`/`entry_sub_2`/`entry_sub_3`/`entry_and_format_label` 等 ENTRY 相关案例保持原有状态

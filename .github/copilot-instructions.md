@@ -91,7 +91,7 @@ Steps are incremental — `check_step_done()` in `pipeline_utils.py` skips compl
 - **`codegen/generator.py`** — Main workhorse. Uses **`void*` parameter strategy** for ABI compatibility. All Fortran subprogram parameters passed as `void*`, cast internally via `static_cast`. Functions wrapped in `extern "C"` blocks. C++ reserved keywords escaped via `_safe_ident()`.
 - **`transformer/`** — AST transformation layer (Fortran AST → C++ AST — currently a placeholder; only `__init__.py`).
 - **`abi/`** — ABI adaptation layer (reserved for future platform-specific logic; only `__init__.py`).
-- **`runtime/`** — Header-only C++ library (12 headers). All generated `.cpp` files `#include "runtime/common.h"`. Provides `F2C_IDX2(i,j,d1)` column-major macro, `f2c_string<N>` for fixed-length strings, I/O chaining (`f2c::write(6), a, b, c;`), and 60+ intrinsic wrappers.
+- **`runtime/`** — Header-only C++ library (15 headers). All generated `.cpp` files `#include "runtime/common.h"`. Provides `F2C_IDX2(i,j,d1)` column-major macro, `f2c_string<N>` for fixed-length strings, I/O chaining (`f2c::write(6), a, b, c;`), and 60+ intrinsic wrappers. Key headers: `common.h` (types), `fortran_string.h` (fixed-length strings), `array.h` (column-major arrays), `intrinsics.h` (math intrinsics), `write.h` / `io.h` (I/O), `common_manager.h` (COMMON blocks), `unit_manager.h` (I/O unit management), `stop.h`, `namelist.h`, `abi_mangle.h`, `f2c_data.h`, `f2c_implied_do.h`, `f2c_ptr_array.h`, `array_intrinsics.h`.
 
 ### Test Framework (`run.py`)
 
@@ -129,13 +129,24 @@ Compiler selection: `--fc gfortran` (default), `--cc g++` (default). Passed as `
 | gfortran | `-std=legacy -fcray-pointer -fallow-invalid-boz -fdec -finit-character=32 -finit-local-zero` |
 | ifort | `-zero -fpscomp:general -assume:byterecl -w` |
 
+When `--int8` is passed, gfortran adds `-fdefault-integer-8` and ifort adds `-i8`. When `--real8` is passed, gfortran adds `-fdefault-real-8` and ifort adds `-r8`.
+
 Fortran include paths: both `test/` and `test/include/` are added via `-I` to support `INCLUDE` statements.
+
+**C++ standard**: Generated C++ compiles with `-std=c++17` (hardcoded in the CMake custom command). The CMake project-level standard is set to C++20 but does not affect generated code.
 
 **Per-file compiler flags**: Some `.f90` files use fixed-format syntax (e.g., `structure_record.f90` with DEC STRUCTURE). The CMakeLists.txt applies `-ffixed-form` (gfortran) or `-fixed` (ifort) to those files individually via `set_source_files_properties()`.
 
 ### Key Documentation
 
-Design docs live in `docs/spec/`. Recommended reading: `docs/spec/01-overview.md` (project goals, scenario) → `docs/spec/04-architecture.md` → `docs/spec/05-abi-spec.md` → `docs/spec/08-syntax-matrix.md` → `docs/spec/09-cli-api.md`. Numbered spec files (e.g., `52-parse-contains-in-subroutine.md`) document individual test-case fixes following a consistent template: problem description → fix approach → file changes → impact status.
+Design docs live in `docs/spec/`. Recommended reading: `docs/spec/01-overview.md` (project goals, scenario) → `docs/spec/04-architecture.md` → `docs/spec/05-abi-spec.md` → `docs/spec/08-syntax-matrix.md` → `docs/spec/09-cli-api.md`.
+
+**Spec file conventions**: Fix documents are named `NN-<kebab-case-slug>.md` (e.g., `52-parse-contains-in-subroutine.md`). Each follows a consistent template:
+1. `# fix: <name> — <short-description>` heading
+2. `## 问题描述` — Problem description (Chinese) with Fortran source and error output
+3. `## 修改方案` — Fix approach, with code snippets
+4. `## 变更文件` — Change table (file → change description)
+5. `## 测试结果` — Verification with `python3 run.py` output and PASS confirmation
 
 ## Key Conventions
 
@@ -183,6 +194,8 @@ Skip (do not fix) a test when:
 
 The test runner selects the compiler-specific blacklist automatically based on `--fc` (e.g., `--fc ifort` uses the `ifort` key). Only non-blacklisted tests are in scope for development. **Never modify `run_blacklist.json`** — this file is exclusively managed by the project owner. Do not add, remove, or reorder entries.
 
+Structure: each key maps to an array of test name strings (e.g., `"gfortran": ["addIntSize", "arg_mismatch_external", ...]`). A test listed under both `"gfortran"` and `"ifort"` fails on both compilers.
+
 ### Status Tracking
 
 `PROGRESS.md` is a flat checklist grouped by status:
@@ -219,7 +232,7 @@ All Fortran types map to `f2c_*` typedefs in `runtime/common.h` (e.g., `f2c_inte
 ### Test Structure
 
 - **Single-file tests**: Flat `.f`/`.f90` files in `test/`, auto-discovered by `test/CMakeLists.txt` via `file(GLOB ...)`. Each generates two CMake targets: `f2c_<name>_fortran` and `f2c_<name>_cpp`.
-- **Multi-file tests**: Directories under `test/` (e.g., `test/multi_common/`, `test/calling_conversion_check/`) with their own `CMakeLists.txt`, discovered via `add_subdirectory()`.
+- **Multi-file tests**: Directories under `test/` with their own `CMakeLists.txt`, discovered via `add_subdirectory()`. Two exist: `test/multi_common/` and `test/calling_conversion_check/`.
 - Every `.f`/`.f90` file must contain at least one `PRINT` or `WRITE` statement — the comparison pipeline relies on stdout output.
 
 ### Naming Conventions
@@ -236,6 +249,10 @@ All Fortran types map to `f2c_*` typedefs in `runtime/common.h` (e.g., `f2c_inte
 Phase 5 does character-by-character comparison of stdout (`rstrip()` on each line). In `diff` mode, C++ stdout is compared against the saved Fortran `.txt` file. Differences reported as **DIFF** (not FAIL). Fortran `D` exponent notation is normalized to `E` for numerical equality.
 
 Fortran output is cached in `test/{name}_{FC}.txt` by `--run fort` (e.g., `test/add_reals_gfortran.txt`, `test/add_reals_ifort.txt`). The `diff` mode reads this cached file and only rebuilds Fortran if the `.txt` is missing. `--compare-mode live` forces Fortran rebuild. This allows sharing output baselines across environments via git.
+
+### Development Environment
+
+A `.vscode/settings.json` file exists with an auto-approve pattern for `python3 run.py --run fort --real8 --int8` commands. The project's `.gitignore` covers pipeline intermediates (`.f2c_work/`, `.f2c_test_work/`), output directories (`f2c_output/`, `f2c_test_output/`), IDE files, and build artifacts (`build_test/`).
 
 ### Copilot Task Runner (Meta-Tooling)
 

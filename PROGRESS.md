@@ -10,11 +10,11 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 23 |
+| ❌ convert失败 | 22 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 433 |
-| **总计** | **647** |
+| ✅ 已完成 (PASS) | 434 |
+| **总计** | **648** |
 
 ### ❌ C++编译失败
 
@@ -32,7 +32,6 @@
 
 > Pipeline 转换（Fortran → C++）失败
 
-[ ] entry_fun_2
 [ ] function_calls_with_its_name_as_arg
 [ ] goto_back
 [ ] hollerith_repeat
@@ -433,6 +432,7 @@
 [x] dynamic_parameters_2
 [x] elemental_function
 [x] entry_and_format_label
+[x] entry_fun_2
 [x] entry_sub_1
 [x] entry_sub_3
 [x] equal_operands

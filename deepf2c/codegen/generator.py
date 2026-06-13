@@ -9318,6 +9318,29 @@ class CppGenerator:
             self._tmp_counter += 1
             decl = f"{elem_type} {tmp_arr}[] = {{{items}}};"
             return (decl, f"&{tmp_arr}[0]")
+        if isinstance(arg_node, dict) and arg_node.get("__type__") == "UnaryOp":
+            operand = arg_node.get("operand", {})
+            op = arg_node.get("op", "")
+            # Determine type from operand
+            vtype = "f2c_integer"  # default for INTEGER literals
+            if isinstance(operand, dict):
+                otype = operand.get("__type__", "")
+                if otype == "Literal":
+                    lit_type = operand.get("lit_type", "INTEGER")
+                    if lit_type == "INTEGER":
+                        vtype = "f2c_integer"
+                    elif lit_type in ("REAL", "DOUBLE"):
+                        vtype = "f2c_real"
+                    elif lit_type == "LOGICAL":
+                        vtype = "f2c_logical"
+                elif otype == "Identifier":
+                    aname = operand.get("name", "").lower()
+                    vtype = self._local_var_types.get(aname, "")
+                    if not vtype:
+                        first = aname[0].lower() if aname else ''
+                        vtype = "f2c_integer" if first in 'ijklmn' else "f2c_real"
+            expr_str = self._expr_str(arg_node)
+            return f"{vtype} {tmp_name} = {expr_str};", f"&{tmp_name}"
 
     def _get_call_host_args(self, callee_name: str) -> list:
         """Get parent host variable address expressions for a contained subprogram call.
@@ -9636,7 +9659,22 @@ class CppGenerator:
                             idx_strs.append(f"({self._expr_str(idx[0])} - {lb})")
                         else:
                             idx_strs.append(f"({self._expr_str(idx)} - {lb})")
-                return f"{name}[{'][' .join(idx_strs)}]"
+                if len(idx_strs) > 1:
+                    dims = self._get_var_dim(name_raw)
+                    flat_parts = []
+                    stride_parts = []
+                    for i, idx_s in enumerate(idx_strs):
+                        if not stride_parts:
+                            flat_parts.append(idx_s)
+                        else:
+                            stride_expr = " * ".join(stride_parts)
+                            flat_parts.append(f"{idx_s} * ({stride_expr})")
+                        if i < len(dims):
+                            sz_str = self._dim_stride_str(dims[i], name_raw)
+                            if sz_str != "1":
+                                stride_parts.append(sz_str)
+                    return f"{name}[{' + '.join(flat_parts)}]"
+                return f"{name}[{idx_strs[0]}]"
             if name.lower() in getattr(self, "_char_vars", set()):
                 # Flatten range indices: if an index is [lo, hi], expand to lo, hi
                 flat_indices = []

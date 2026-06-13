@@ -1207,10 +1207,12 @@ class CppGenerator:
                     fwd_params = ", ".join(param_strs + hidden_fwd_params)
                     self._emit(f"void {self._abi_name(uname)}({fwd_params});")
                 elif utype == "Function":
+                    # Register params for padding logic (fewer call args than declared)
+                    fparams = unit.get("params", [])
+                    self._subroutine_params[uname.lower()] = fparams
                     # Collect for emission after extern "C" block
                     if not hasattr(self, '_func_fwd_decls'):
                         self._func_fwd_decls = []
-                    fparams = unit.get("params", [])
                     fwd_ps = []
                     for p in fparams:
                         if p.get("type") == "alt_return":
@@ -9855,7 +9857,16 @@ class CppGenerator:
                     arg_strs.append(self._expr_str(a))
             args = ", ".join(arg_strs)
         else:
-            args = ", ".join(self._expr_str(a) for a in stmt.get("args", []))
+            # Build arg list from call site
+            call_args = [self._expr_str(a) for a in stmt.get("args", [])]
+            # Pad missing args if callee expects more than caller provides
+            if not FORTRAN_INTRINSIC_TO_C.get(name.upper()):
+                callee_params = getattr(self, '_subroutine_params', {}).get(name_lower, [])
+                if callee_params:
+                    n_declared = len([p for p in callee_params if p.get("type") != "alt_return"])
+                    while len(call_args) < n_declared:
+                        call_args.append("nullptr")
+            args = ", ".join(call_args)
         # For user-defined functions, add hidden shape parameters for assumed-shape args
         shape_args_extra = []
         if not FORTRAN_INTRINSIC_TO_C.get(name.upper()):
@@ -10713,6 +10724,18 @@ class CppGenerator:
                             decl, addr = self._get_arg_temp_decl(orig_arg)
                             self._emit(decl)
                             call_args.append(addr)
+                    # Pad missing args if callee expects more than caller provides
+                    # (mimics Fortran's lenient implicit-interface behavior; extra args
+                    # get zero-initialized dummies to avoid C++ compile errors)
+                    if not FORTRAN_INTRINSIC_TO_C.get(name.upper()):
+                        callee_params = getattr(self, '_subroutine_params', {}).get(name.lower(), [])
+                        if callee_params:
+                            n_declared = len([p for p in callee_params if p.get("type") != "alt_return"])
+                            while len(call_args) < n_declared:
+                                self._tmp_counter += 1
+                                tmp_name = f"_f2c_missing_{self._tmp_counter}"
+                                self._emit(f"f2c_real {tmp_name} = {{0}};")
+                                call_args.append(f"&{tmp_name}")
                     # Add parent host variable addresses for contained subprogram calls
                     host_args = self._get_call_host_args(name)
                     call_args.extend(host_args)
@@ -10815,6 +10838,15 @@ class CppGenerator:
                         decl, addr = self._get_arg_temp_decl(orig_arg)
                         self._emit(decl)
                         call_args.append(addr)
+                # Pad missing args if callee expects more than caller provides
+                callee_params = getattr(self, '_subroutine_params', {}).get(name.lower(), [])
+                if callee_params:
+                    n_declared = len([p for p in callee_params if p.get("type") != "alt_return"])
+                    while len(call_args) < n_declared:
+                        self._tmp_counter += 1
+                        tmp_name = f"_f2c_missing_{self._tmp_counter}"
+                        self._emit(f"f2c_real {tmp_name} = {{0}};")
+                        call_args.append(f"&{tmp_name}")
                 # Add parent host variable addresses for contained subprogram calls
                 host_args = self._get_call_host_args(name)
                 call_args.extend(host_args)

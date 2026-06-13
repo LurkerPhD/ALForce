@@ -701,6 +701,7 @@ FORTRAN_INTRINSIC_TO_C = {
     "HUGE":   "f2c::huge",
     "PRESENT": "present_",
     "SYSTEM":  "f2c::fortran_system",
+    "IARGC":   "f2c::iargc",
 }
 
 # ── Symbol Table ───────────────────────────────────────────────────

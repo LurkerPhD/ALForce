@@ -870,6 +870,25 @@ inline void getenv(const char* name, f2c::fstring<N>& value) {
     }
 }
 
+// ── GETARG — Fortran getarg intrinsic ──────────────────────────
+// Copies the i-th command-line argument into buf, space-padded.
+// i is 0-based (0 = program name, 1 = first arg, etc.)
+inline void getarg(f2c_integer idx, fstring_view buf) {
+    if (idx >= 0 && idx < _f2c_argc && _f2c_argv != nullptr) {
+        const char* arg = _f2c_argv[idx];
+        size_t len = std::strlen(arg);
+        size_t copy = len < buf.capacity() ? len : buf.capacity();
+        std::memcpy(buf.data(), arg, copy);
+        for (size_t j = copy; j < buf.capacity(); j++) {
+            buf.data()[j] = ' ';
+        }
+    } else {
+        for (size_t j = 0; j < buf.capacity(); j++) {
+            buf.data()[j] = ' ';
+        }
+    }
+}
+
 // ── SYSTEM — Fortran SYSTEM intrinsic ────────────────────────────
 // Executes a shell command and returns the exit status.
 // Converts the fstring command to a null-terminated C string for std::system().

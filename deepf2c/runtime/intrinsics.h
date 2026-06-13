@@ -567,4 +567,19 @@ inline T huge(T) {
     return std::numeric_limits<T>::max();
 }
 
+// ── Command-line argument intrinsic: IARGC ─────────────────────
+// Global storage for command-line arguments (set by init_command_args from main())
+inline int _f2c_argc = 0;
+inline char** _f2c_argv = nullptr;
+
+inline void init_command_args(int argc, char** argv) {
+    _f2c_argc = argc;
+    _f2c_argv = argv;
+}
+
+// IARGC() — returns number of command-line arguments (excluding program name)
+inline f2c_integer iargc() {
+    return static_cast<f2c_integer>(_f2c_argc > 0 ? _f2c_argc - 1 : 0);
+}
+
 } // namespace f2c

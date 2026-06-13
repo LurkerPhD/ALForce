@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 2 |
+| ⚠ 输出不一致 (DIFF) | 1 |
 | ⊘ 黑名单 (blacklist) | 26 |
-| ✅ 已完成 (PASS) | 651 |
+| ✅ 已完成 (PASS) | 652 |
 | **总计** | **679** |
 
 ### ❌ C++编译失败
@@ -114,7 +114,6 @@
 [x] dimag  — DIMAG intrinsic: add DIMAG to FORTRAN_INTRINSIC_TO_C mapping; ifort PASS, gfortran compiler limitation留黑名单
 [x] dint  — DINT intrinsic: add DINT to FORTRAN_INTRINSIC_TO_C mapping; ifort PASS, gfortran compiler limitation留黑名单
 [x] dreal  — DREAL/DBLE complex-to-real intrinsic: add DREAL to intrinsic table, add overloaded f2c::dble() dispatcher, fix .r extraction guard in codegen; ifort PASS, gfortran compiler limitation留黑名单
-[ ] intrinsics_iargc_getarg
 [ ] intrinsics_legacy
 [ ] param_mismatch
 [ ] pause
@@ -516,6 +515,7 @@
 [x] intrinsics_anint
 [x] intrinsics_dlog10
 [x] intrinsics_extra  — GETENV/SYSTEM intrinsic subroutine/function support: add f2c::getenv() and f2c::fortran_system() wrappers in fortran_string.h, add GETENV handler in _emit_call, add SYSTEM to FORTRAN_INTRINSIC_TO_C; ifort PASS
+[x] intrinsics_iargc_getarg  — IARGC/GETARG cmdline arg intrinsics: add f2c::iargc()/f2c::getarg() in runtime, handle GETARG in _emit_call, add init_command_args in _emit_program; ifort PASS
 [x] invalidOctalDigit
 [x] ior
 [x] kind_parameter

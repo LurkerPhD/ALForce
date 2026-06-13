@@ -3697,6 +3697,7 @@ class CppGenerator:
         self._emit(f"// PROGRAM {name}")
         self._emit("int main(int argc, char** argv) {")
         self.indent_level += 1
+        self._emit("f2c::init_command_args(argc, argv);")
 
         # Scan for implicit variables and emit inside main()
         declared = set()
@@ -8146,6 +8147,11 @@ class CppGenerator:
             args = stmt.get("args", [])
             if len(args) >= 2:
                 self._emit(f"f2c::getenv({self._expr_str(args[0])}, {self._expr_str(args[1])});")
+            return
+        if name_upper == "GETARG" and name_upper not in self._known_subroutines:
+            args = stmt.get("args", [])
+            if len(args) >= 2:
+                self._emit(f"f2c::getarg({self._expr_str(args[0])}, {self._expr_str(args[1])});")
             return
         # Check USE rename map for aliased subroutine calls
         use_call_map = getattr(self, '_use_call_rename_map', {})

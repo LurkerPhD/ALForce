@@ -1463,9 +1463,9 @@ struct write_builder {
                 est = 2;
             else if constexpr (std::is_same<std::decay_t<T>, const char*>::value ||
                                std::is_same<std::decay_t<T>, char*>::value)
-                est = 2;  // leading space only; string varies
+                est = strlen(val) + 1;  // string content (bytes) + leading space
             else if constexpr (std::is_same<std::decay_t<T>, std::string>::value)
-                est = 2;
+                est = val.size() + 1;  // string content (bytes) + leading space
             else if constexpr (is_fstring<std::decay_t<T>>::value)
                 est = val.len();  // full width including trailing spaces
             else if constexpr (std::is_same<std::decay_t<T>, f2c_real>::value)
@@ -1484,6 +1484,10 @@ struct write_builder {
                 est = 48;  // " (re,im)" double: max ~22 chars per component + overhead
             else if constexpr (std::is_same<std::decay_t<T>, f2c_c32>::value)
                 est = 90;  // " (re,im)" approx 2*44
+#ifdef F2C_INTEGER_IS_I8
+            else if constexpr (std::is_same<std::decay_t<T>, f2c_integer>::value)
+                est = 22;  // " %21ld" = 22 chars
+#endif
 #ifndef F2C_INTEGER_IS_I8
             else if constexpr (std::is_same<std::decay_t<T>, f2c_integer>::value)
                 est = 12;  // "%12d"
@@ -1591,11 +1595,11 @@ struct write_builder {
                         if (*p == '\n') last_nl = p;
                     }
                     if (last_nl) {
-                        col_pos = utf8_char_count(last_nl + 1);
+                        col_pos = strlen(last_nl + 1);
                     } else {
-                        // Count characters (not bytes) for UTF-8 multi-byte strings
-                        // so that Chinese characters count as 1 column (matching Fortran)
-                        col_pos += utf8_char_count(s);
+                        // Fortran treats each byte as one character (no UTF-8 awareness),
+                        // so use byte count, not Unicode char count.
+                        col_pos += strlen(s);
                         // Also account for the leading space added by write_default_fp
                         col_pos += 1;
                     }

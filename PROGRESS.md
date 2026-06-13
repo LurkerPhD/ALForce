@@ -11,7 +11,7 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 11 |
+| ⚠ 输出不一致 (DIFF) | 10 |
 | ⊘ 黑名单 (blacklist) | 14 |
 | ✅ 已完成 (PASS) | 615 |
 | **总计** | **640** |
@@ -30,7 +30,6 @@
 
 > C++ 输出与 Fortran 基准对比不一致
 
-[ ] array_declaration_3
 [ ] character_function_3
 [ ] dot_product
 [ ] equivalence_with_common
@@ -90,6 +89,7 @@
 [x] array_constructor
 [x] array_declaration_1
 [x] array_declaration_2
+[x] array_declaration_3
 [x] array_example
 [x] array_in_abs
 [x] array_in_common_startwith_0

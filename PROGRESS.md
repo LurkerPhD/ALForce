@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 19 |
+| ⚠ 输出不一致 (DIFF) | 18 |
 | ⊘ 黑名单 (blacklist) | 61 |
-| ✅ 已完成 (PASS) | 596 |
+| ✅ 已完成 (PASS) | 597 |
 | **总计** | **676** |
 
 ### ❌ C++编译失败
@@ -91,7 +91,6 @@
 [x] read_iostat_from_string  — Internal-file (CHARACTER) READ with IOSTAT= specifier: iostat reports negative on record exhaustion, positive on format mismatch, zero on success; already supported by existing runtime read_builder iostat_ptr in destructor
 [x] read_rec_iostat  — READ IOSTAT/ERR/END on unopened units: fixed read_builder to treat unopened units as error conditions (ERR) not EOF (END), with ifort-compatible iostat values (29/37)
 [x] read_test_3  — Internal-file CHARACTER READ with A-format and END= specifier combined: already supported by existing pipeline (read_iostat_from_string + read_end fixes)
-[ ] save_equivalence_1
 [ ] slice1
 [ ] slice2
 [ ] string_concat
@@ -629,6 +628,7 @@
 [x] save_1
 [x] save_2
 [x] save_3
+[x] save_equivalence_1  — EQUIVALENCE with SAVE: outside(1)=inside(2) pointer offset mapping; static storage with SAVE works correctly via current pipeline (outside + -1 aliasing)
 [x] scopes_1
 [x] scopes_2
 [x] scopes_3

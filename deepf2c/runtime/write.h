@@ -1097,20 +1097,8 @@ struct write_builder {
             }
             trailing = current_prefix;
             // Determine first data spec for wrap-around.
-            // Skip string-only specs (%s) that come from Fortran A format.
+            // Reset to 0 to include all specs (including %s from A format).
             data_spec_start = 0;
-            while (data_spec_start < nspec && data_spec_start < 32) {
-                auto& sp = specs[data_spec_start];
-                if (sp.size() >= 2 && sp.front() == '%' && sp.back() == 's') {
-                    data_spec_start++;
-                } else if (sp.size() >= 2 && static_cast<unsigned char>(sp[0]) == 0x01) {
-                    // Custom marker (E/D/G) — this IS data
-                    break;
-                } else {
-                    break;
-                }
-            }
-            if (data_spec_start >= nspec) data_spec_start = 0;
         }
 
         if (item_index < nspec) {

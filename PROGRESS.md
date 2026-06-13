@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 139 |
+| ⚠ 输出不一致 (DIFF) | 138 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 457 |
+| ✅ 已完成 (PASS) | 458 |
 | **总计** | **648** |
 
 ### ❌ C++编译失败
@@ -42,7 +42,7 @@
 > C++ 输出与 Fortran 基准对比不一致
 
 [ ] arg_mismatch_fewer
-[ ] arg_mismatch_string
+[x] arg_mismatch_string  — CHARACTER*N length mismatch: pad shorter args at call site; fix fmt wrap-around
 [ ] arg_mismatch_type
 [ ] array_assign
 [ ] array_declaration_1

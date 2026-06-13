@@ -1074,7 +1074,13 @@ class CppGenerator:
                                         # Check if variable is a subroutine parameter
                                         for pi, p in enumerate(params):
                                             if p.get("name", "").lower() == vn and p.get("type") != "alt_return":
-                                                cpp_type = self._c_type(vt)
+                                                # Include character length in type for proper mismatch detection
+                                                _vt_full = vt
+                                                if vt == "CHARACTER":
+                                                    _cl = stmt.get("length", 0)
+                                                    if _cl > 0:
+                                                        _vt_full = f"CHARACTER*{_cl}"
+                                                cpp_type = self._c_type(_vt_full)
                                                 self._subroutine_decl_types.setdefault(uname.lower(), {})[pi] = cpp_type
                                                 if is_optional_decl:
                                                     p["is_optional"] = True
@@ -1205,7 +1211,13 @@ class CppGenerator:
                                                 vn = vi.get("name", "").lower()
                                                 for pi, p in enumerate(params):
                                                     if p.get("name", "").lower() == vn and p.get("type") != "alt_return":
-                                                        cpp_type = self._c_type(vt)
+                                                        # Include character length in type for proper mismatch detection
+                                                        _vt_full = vt
+                                                        if vt == "CHARACTER":
+                                                            _cl = stmt.get("length", 0)
+                                                            if _cl > 0:
+                                                                _vt_full = f"CHARACTER*{_cl}"
+                                                        cpp_type = self._c_type(_vt_full)
                                                         self._subroutine_decl_types.setdefault(sname.lower(), {})[pi] = cpp_type
                                                         if is_optional_decl:
                                                             p["is_optional"] = True
@@ -1277,7 +1289,13 @@ class CppGenerator:
                                                 vn = vi.get("name", "").lower()
                                                 for pi, p in enumerate(fparams):
                                                     if p.get("name", "").lower() == vn and p.get("type") != "alt_return":
-                                                        cpp_type = self._c_type(vt)
+                                                        # Include character length in type for proper mismatch detection
+                                                        _vt_full = vt
+                                                        if vt == "CHARACTER":
+                                                            _cl = stmt.get("length", 0)
+                                                            if _cl > 0:
+                                                                _vt_full = f"CHARACTER*{_cl}"
+                                                        cpp_type = self._c_type(_vt_full)
                                                         self._subroutine_decl_types.setdefault(sname.lower(), {})[pi] = cpp_type
                                                         break
                             fwd_ps = []
@@ -7334,6 +7352,27 @@ class CppGenerator:
                                 tmp_name = f"_f2c_conv_{self._tmp_counter}"
                                 pre_lines.append(f"{expected_ctype} {tmp_name}; std::memcpy(&{tmp_name}, &{_safe_ident(arg_name)}, sizeof({expected_ctype}));")
                                 arg_strs.append(f"&{tmp_name}")
+                            # Handle fstring<N> → fstring<M> character length mismatch
+                            elif arg_ctype.startswith("f2c::fstring<") and expected_ctype.startswith("f2c::fstring<"):
+                                import re as _re_fs
+                                _m_a = _re_fs.match(r"f2c::fstring<(\d+)>", arg_ctype)
+                                _m_e = _re_fs.match(r"f2c::fstring<(\d+)>", expected_ctype)
+                                if _m_a and _m_e:
+                                    _n_a = int(_m_a.group(1))
+                                    _n_e = int(_m_e.group(1))
+                                    if _n_a < _n_e:
+                                        # Actual shorter than expected: pad with zeros
+                                        self._tmp_counter += 1
+                                        _tp = f"_f2c_char_pad_{self._tmp_counter}"
+                                        _sn = _safe_ident(arg_name)
+                                        pre_lines.append(f"{expected_ctype} {_tp} = {{}};")
+                                        pre_lines.append(f"std::memcpy(&{_tp}, &{_sn}, {_n_a});")
+                                        arg_strs.append(f"&{_tp}")
+                                    else:
+                                        # Actual longer, callee reads fewer chars — safe
+                                        arg_strs.append(f"&{_safe_ident(arg_name)}")
+                                else:
+                                    arg_strs.append(f"&{_safe_ident(arg_name)}")
                             else:
                                 # For smaller→larger: pass raw pointer for ABI compatibility.
                                 # Fortran passes addresses as-is with no type checking;

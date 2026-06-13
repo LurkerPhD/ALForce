@@ -8714,7 +8714,13 @@ class CppGenerator:
                     self._emit(f"constexpr {c_type} {_safe_ident(vlow)} = {int_str};")
                     self._local_var_types[vlow] = c_type
                 else:
-                    self._emit(f"constexpr {c_type} {_safe_ident(vlow)} = {self._expr_str(value)};")
+                    expr_str = self._expr_str(value)
+                    # Drop constexpr when the expression contains non-constexpr function
+                    # calls (e.g. f2c::pow). Simple literals and arithmetic are fine.
+                    if "::" in expr_str:
+                        self._emit(f"{c_type} {_safe_ident(vlow)} = {expr_str};")
+                    else:
+                        self._emit(f"constexpr {c_type} {_safe_ident(vlow)} = {expr_str};")
                     self._local_var_types[vlow] = c_type
                 self._emitted_vars.add(vlow)
                 self._parameter_vars.add(vlow)

@@ -307,13 +307,97 @@ class CppGenerator:
                         return True
         return False
 
+    # ── Assumed-shape dimension helpers ─────────────────────────
+    _assumed_shape_params: dict = {}  # {pname_low: [shape_param_name_1, ...]}
+                                      # Set during function/subroutine emission.
+    _callee_assumed_shape_map: dict = {}  # {callee_name_low: [(param_idx, [shape_names]), ...]}
+                                          # Set during generation prep.
+
+    @staticmethod
+    def _is_assumed_shape_dim(dim) -> bool:
+        """Check if a single dimension represents assumed-shape (:).
+        Examples:
+          [':']       → True (1D assumed-shape)
+          [0, ':']    → True (assumed-shape with lower bound)
+          [5]         → False (explicit size)
+          [0, 3]      → False (explicit range)
+        """
+        if isinstance(dim, list) and len(dim) >= 1:
+            if len(dim) == 1 and dim[0] == ':':
+                return True
+            if len(dim) == 2 and dim[1] == ':':
+                return True
+        return False
+
+    def _get_assumed_shape_param_names(self, pname: str) -> list:
+        """Get shape parameter names for an assumed-shape parameter.
+        Returns list like ['_shape_a_1'] for a(:) or ['_shape_mat_1', '_shape_mat_2'] for mat(:,:)
+        """
+        pname_low = pname.lower()
+        dims = self._get_var_dim(pname_low)
+        if not dims:
+            return []
+        result = []
+        for dim_idx, dim in enumerate(dims):
+            if self._is_assumed_shape_dim(dim):
+                result.append(f"_shape_{pname}_{dim_idx + 1}")
+        return result
+
+    def _compute_array_size_expr(self, var_name: str, dim_idx: int) -> str:
+        """Compute size expression for dimension dim_idx of variable var_name.
+        Returns a string expression for the size.
+        For explicit dims: returns the size expression.
+        For assumed-shape params of current function: returns the shape param name.
+        """
+        var_low = var_name.lower()
+        dims = self._get_var_dim(var_low)
+        if not dims or dim_idx >= len(dims):
+            return "1"
+        dim = dims[dim_idx]
+        if self._is_assumed_shape_dim(dim):
+            # If this variable is an assumed-shape param of the current function,
+            # use its stored shape param name.
+            if var_low in self._assumed_shape_params:
+                sp = self._assumed_shape_params[var_low]
+                if dim_idx < len(sp):
+                    return sp[dim_idx]
+            return "1"
+        # Explicit dimension: compute size expression
+        if isinstance(dim, list) and len(dim) >= 2:
+            lo = dim[0]
+            hi = dim[1]
+            lo_s = str(lo).lower()
+            hi_s = str(hi).lower()
+            try:
+                return str(int(hi) - int(lo) + 1)
+            except (ValueError, TypeError):
+                return f"({hi_s} - {lo_s} + 1)"
+        if isinstance(dim, list) and len(dim) == 1:
+            val = dim[0]
+            try:
+                return str(int(val))
+            except (ValueError, TypeError):
+                return str(val).lower()
+        return "1"
+
     def _dim_stride_str(self, dim_info, name: str = "") -> str:
         """Return a string expression for the size of one Fortran dimension.
-        Handles both numeric dimensions and parameter-based symbolic dimensions."""
+        Handles both numeric dimensions and parameter-based symbolic dimensions.
+        For assumed-shape dims (:), uses the hidden shape parameter if available."""
         if isinstance(dim_info, list) and len(dim_info) >= 2:
             lo = dim_info[0]
             hi = dim_info[1]
             if hi == ":" or hi == "*" or hi is None:
+                # For assumed-shape dims, try to use the shape param
+                if name and hi == ":" and name.lower() in self._assumed_shape_params:
+                    # Determine which dim index this is by scanning dims
+                    all_dims = self._get_var_dim(name)
+                    if all_dims:
+                        dim_idx = all_dims.index(dim_info) if dim_info in all_dims else -1
+                        if dim_idx >= 0:
+                            sp = self._assumed_shape_params.get(name.lower(), [])
+                            if dim_idx < len(sp):
+                                return sp[dim_idx]
                 return "1"
             lo_s = str(lo).lower()
             hi_s = str(hi).lower()
@@ -324,6 +408,10 @@ class CppGenerator:
         if isinstance(dim_info, list) and len(dim_info) == 1:
             val = dim_info[0]
             if val == "*" or val == ":":
+                if name and val == ":" and name.lower() in self._assumed_shape_params:
+                    sp = self._assumed_shape_params.get(name.lower(), [])
+                    if sp:
+                        return sp[0]
                 return "1"
             s = str(val).lower()
             try:
@@ -331,6 +419,7 @@ class CppGenerator:
                 return s
             except ValueError:
                 return s
+            return "1"
         return "1"
 
     def _array_size_expr(self, dims: list) -> str:
@@ -796,6 +885,7 @@ class CppGenerator:
             self._known_subroutines = set()
             self._func_ret_types = {}
             units = file_info.get("units", [])
+            self._file_units = units  # Store for _get_shape_args_for_call
             for unit in units:
                 utype = unit.get("__type__", "")
                 uname = unit.get("name", "")
@@ -1131,13 +1221,30 @@ class CppGenerator:
                             param_strs = []
                             alt_count = 0
                             p_idx = 0
+                            # Collect dimension info from body declarations for assumed-shape detection
+                            _fwd_param_dims: dict[str, list] = {}
+                            for _s in sub.get("body", []):
+                                if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                                    for _vi in _s.get("variables", []):
+                                        if isinstance(_vi, dict):
+                                            _vn = _vi.get("name", "").lower()
+                                            _dd = _vi.get("dimension", [])
+                                            if _vn and _dd:
+                                                _fwd_param_dims[_vn] = _dd
                             for p in params:
                                 if p.get("type") == "alt_return":
                                     alt_count += 1
                                     param_strs.append(f"int* _ret_label_{alt_count}")
                                 else:
                                     p_idx += 1
-                                    param_strs.append(f"void* _p_{p.get('name', 'x')}")
+                                    pname = p.get('name', 'x')
+                                    param_strs.append(f"void* _p_{pname}")
+                                    # Add shape params for assumed-shape dimensions
+                                    pname_low = pname.lower()
+                                    pdims = _fwd_param_dims.get(pname_low, [])
+                                    for di, d in enumerate(pdims):
+                                        if self._is_assumed_shape_dim(d):
+                                            param_strs.append(f"f2c_integer _shape_{pname}_{di + 1}")
                             while p_idx + alt_count < actual_param_count:
                                 p_idx += 1
                                 param_strs.append(f"void* _p_extra_{p_idx}")
@@ -4303,6 +4410,17 @@ class CppGenerator:
                 host_cast_lines.append(f"{hv_ctype}& {hv_name} = *static_cast<{hv_ctype}*>(_p_host_{hv_name});")
         cast_lines.extend(host_cast_lines)
 
+        # Add hidden shape parameters for assumed-shape dummy arguments
+        self._assumed_shape_params = {}
+        for p in params:
+            pname = p.get("name", "x")
+            pname_low = pname.lower()
+            shape_params = self._get_assumed_shape_param_names(pname)
+            if shape_params:
+                self._assumed_shape_params[pname_low] = shape_params
+                for sp in shape_params:
+                    param_strs.append(f"f2c_integer {sp}")
+
         param_str = ", ".join(param_strs + hidden_len_params) if (param_strs or hidden_len_params) else ""
 
         self._emit(f"void {sym_name}({param_str}) {{")
@@ -4946,6 +5064,18 @@ class CppGenerator:
                         if _cl:
                             _pre_param_f_char_lens[_vn] = _cl
 
+        # ═══ Pre-scan param dimensions for assumed-shape detection ═══
+        _prescan_param_dims: dict[str, list] = {}
+        for stmt in func.get("body", []):
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                for vi in stmt.get("variables", []):
+                    if isinstance(vi, dict):
+                        vn = vi.get("name", "").lower()
+                        dd = vi.get("dimension", [])
+                        if vn and dd:
+                            _prescan_param_dims[vn] = dd
+                            self._declared_dims[vn] = dd
+
         # ═══ ABI-compatible entry point ═══
         if _is_array_result:
             # Array-valued function: hidden result pointer (like gfortran ABI)
@@ -4977,6 +5107,17 @@ class CppGenerator:
                 self._ptr_vars.add(hv_name)
             else:
                 host_cast_lines.append(f"    {hv_ctype}& {hv_name} = *static_cast<{hv_ctype}*>(_p_host_{hv_name});")
+
+        # Add hidden shape parameters for assumed-shape dummy arguments
+        self._assumed_shape_params = {}
+        for p in params:
+            pname = p.get("name", "x")
+            pname_low = pname.lower()
+            shape_params = self._get_assumed_shape_param_names(pname)
+            if shape_params:
+                self._assumed_shape_params[pname_low] = shape_params
+                for sp in shape_params:
+                    abi_param_strs.append(f"f2c_integer {sp}")
 
         abi_param_str = ", ".join(abi_param_strs)
 
@@ -7331,6 +7472,10 @@ class CppGenerator:
                 if len(all_arg_strs) < expected_args:
                     all_arg_strs.extend(["nullptr"] * (expected_args - len(all_arg_strs)))
 
+        # Add hidden shape parameters for assumed-shape callee parameters
+        shape_args = self._get_shape_args_for_call(name, args, arg_strs)
+        all_arg_strs.extend(shape_args)
+
         # Add hidden CHARACTER*(*) length arguments after regular args
         all_arg_strs.extend(hidden_len_args)
 
@@ -9045,6 +9190,15 @@ class CppGenerator:
             args = ", ".join(arg_strs)
         else:
             args = ", ".join(self._expr_str(a) for a in stmt.get("args", []))
+        # For user-defined functions, add hidden shape parameters for assumed-shape args
+        shape_args_extra = []
+        if not FORTRAN_INTRINSIC_TO_C.get(name.upper()):
+            shape_args_extra = self._get_shape_args_for_call(name, stmt.get("args", []), [])
+            if shape_args_extra:
+                if args:
+                    args += ", " + ", ".join(shape_args_extra)
+                else:
+                    args = ", ".join(shape_args_extra)
         self._emit(f"{c_func}({args});")
         # After a subroutine call, update pointees for Cray pointer args that were modified
         if not FORTRAN_INTRINSIC_TO_C.get(name.upper()):
@@ -9153,6 +9307,97 @@ class CppGenerator:
         """
         return []
 
+    def _get_shape_args_for_call(self, callee_name: str, call_args: list, arg_strs_orig: list) -> list:
+        """Build shape argument expressions for a call to callee_name.
+
+        Scans callee's parameters for assumed-shape dimensions and computes
+        the corresponding sizes from the call arguments.
+
+        Returns a list of string expressions like ['5', '2', '3'].
+        """
+        callee_lower = callee_name.lower()
+        callee_params = getattr(self, '_subroutine_params', {}).get(callee_lower, [])
+        if not callee_params:
+            return []
+
+        # Need to find the callee unit AST to scan its body for dim info.
+        # The unit might be in the file hierarchy or in a module's contains.
+        callee_unit = None
+        for _src_info in getattr(self, '_file_units', []):
+            if isinstance(_src_info, dict) and _src_info.get("name", "").lower() == callee_lower:
+                callee_unit = _src_info
+                break
+            for _c in _src_info.get("contains", []):
+                if _c.get("name", "").lower() == callee_lower:
+                    callee_unit = _c
+                    break
+            if callee_unit:
+                break
+
+        # Collect dimension info for callee's parameters from its body
+        _callee_param_dims: dict[str, list] = {}
+        if callee_unit:
+            for _s in callee_unit.get("body", []):
+                if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                    for _vi in _s.get("variables", []):
+                        if isinstance(_vi, dict):
+                            _vn = _vi.get("name", "").lower()
+                            _dd = _vi.get("dimension", [])
+                            if _vn and _dd:
+                                _callee_param_dims[_vn] = _dd
+
+        shape_args = []
+        param_idx = 0
+        arg_idx = 0
+        for p in callee_params:
+            if p.get("type") == "alt_return":
+                param_idx += 1
+                continue
+            pname = p.get("name", "").lower()
+            pdims = _callee_param_dims.get(pname, [])
+            # Check if any dimension is assumed-shape
+            has_assumed = any(self._is_assumed_shape_dim(d) for d in pdims)
+            if has_assumed and arg_idx < len(call_args):
+                arg = call_args[arg_idx]
+                # For each assumed-shape dimension of this parameter, compute size
+                for di, d in enumerate(pdims):
+                    if self._is_assumed_shape_dim(d):
+                        sz = self._compute_array_size_expr_at_call(arg, pname, di)
+                        shape_args.append(sz)
+            elif has_assumed:
+                # Argument missing — default to 1
+                for di, d in enumerate(pdims):
+                    if self._is_assumed_shape_dim(d):
+                        shape_args.append("1")
+            param_idx += 1
+            arg_idx += 1
+        return shape_args
+
+    def _compute_array_size_expr_at_call(self, arg_node, param_name: str, dim_idx: int) -> str:
+        """Compute the size expression for argument arg_node at a call site.
+        arg_node is the AST node of the argument.
+        param_name is the callee parameter name (for forwarding shape params).
+        dim_idx is the 0-based dimension index.
+        """
+        if not isinstance(arg_node, dict):
+            return "1"
+        ntype = arg_node.get("__type__", "")
+        if ntype == "Identifier":
+            aname = arg_node.get("name", "").lower()
+            # If this argument is itself an assumed-shape param of the current function,
+            # forward its shape param
+            if aname in self._assumed_shape_params:
+                sp = self._assumed_shape_params[aname]
+                if dim_idx < len(sp):
+                    return sp[dim_idx]
+            # Otherwise, compute from the variable's declared dimensions
+            return self._compute_array_size_expr(aname, dim_idx)
+        if ntype == "MemberAccess":
+            # Access like obj%field — try field name
+            member = arg_node.get("member", "").lower()
+            return self._compute_array_size_expr(member, dim_idx)
+        return "1"
+
     def _find_elemental_array_size(self, args: list) -> int:
         """Check if any argument to an ELEMENTAL function is an array.
         Returns the size of the first array argument found, or 0 if none.
@@ -9211,6 +9456,9 @@ class CppGenerator:
                 if decl:
                     self._emit(f"    {decl}")
                 call_arg_strs.append(addr)
+        # Add hidden shape parameters for assumed-shape callee parameters
+        shape_args = self._get_shape_args_for_call(name, args, [])
+        call_arg_strs.extend(shape_args)
         self._emit(f"    {tmp_result}[_f2c_i{li}] = {abi_name}({', '.join(call_arg_strs)});")
         self._emit(f"}}")
         return tmp_result
@@ -9568,6 +9816,25 @@ class CppGenerator:
                 arg_strs = [self._expr_str(a) for a in args]
             # Known intrinsic: generate inline call (e.g. f2c::sum(a), f2c::maxloc(a))
             if c_func:
+                # SIZE on an assumed-shape parameter → use hidden shape param
+                if name.upper() == "SIZE" and args:
+                    first_arg = args[0]
+                    if isinstance(first_arg, dict) and first_arg.get("__type__") == "Identifier":
+                        aname = first_arg.get("name", "").lower()
+                        shape_params = self._assumed_shape_params.get(aname, [])
+                        if shape_params:
+                            # Determine which dimension
+                            dim = 1
+                            if len(args) >= 2:
+                                dim_arg = args[1]
+                                if isinstance(dim_arg, dict) and dim_arg.get("__type__") == "Literal":
+                                    try:
+                                        dim = int(dim_arg.get("value", 1))
+                                    except (ValueError, TypeError):
+                                        pass
+                            dim_idx = dim - 1
+                            if dim_idx < len(shape_params):
+                                return shape_params[dim_idx]
                 return f"{c_func}({', '.join(arg_strs)})"
             # If not a known intrinsic or user function, treat as array reference
             known_func = name.upper() in getattr(self, '_known_subroutines', set())
@@ -9660,6 +9927,9 @@ class CppGenerator:
                     # Add parent host variable addresses for contained subprogram calls
                     host_args = self._get_call_host_args(name)
                     call_args.extend(host_args)
+                    # Add hidden shape parameters for assumed-shape callee parameters
+                    shape_args = self._get_shape_args_for_call(name, args, call_args)
+                    call_args.extend(shape_args)
                     all_call_args = call_args + hidden_len_args
                     # For CHARACTER-returning functions, add hidden result buffer
                     func_ret_c_type = self._func_ret_types.get(name.lower(), "")
@@ -9759,6 +10029,9 @@ class CppGenerator:
                 # Add parent host variable addresses for contained subprogram calls
                 host_args = self._get_call_host_args(name)
                 call_args.extend(host_args)
+                # Add hidden shape parameters for assumed-shape callee parameters
+                shape_args = self._get_shape_args_for_call(name, args, call_args)
+                call_args.extend(shape_args)
                 all_call_args = call_args + hidden_len_args
                 # For CHARACTER-returning functions, add hidden result buffer
                 _ret_c_type = self._func_ret_types.get(name.lower(), "")
@@ -10247,6 +10520,17 @@ class CppGenerator:
                 param_strs = []
                 alt_count_hdr = 0
                 hidden_len_params = []
+                # Collect dimension info from unit body for assumed-shape detection
+                _hdr_param_dims: dict[str, list] = {}
+                if unit:
+                    for _s in unit.get("body", []):
+                        if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                            for _vi in _s.get("variables", []):
+                                if isinstance(_vi, dict):
+                                    _vn = _vi.get("name", "").lower()
+                                    _dd = _vi.get("dimension", [])
+                                    if _vn and _dd:
+                                        _hdr_param_dims[_vn] = _dd
                 for p in params:
                     if p.get("type") == "alt_return":
                         alt_count_hdr += 1
@@ -10254,6 +10538,12 @@ class CppGenerator:
                     else:
                         pname = p.get("name", "x")
                         param_strs.append("void* _p_" + pname)
+                        # Add shape params for assumed-shape dimensions
+                        pname_low = pname.lower()
+                        pdims = _hdr_param_dims.get(pname_low, [])
+                        for di, d in enumerate(pdims):
+                            if CppGenerator._is_assumed_shape_dim(d):
+                                param_strs.append(f"f2c_integer _shape_{pname}_{di + 1}")
                         # Check if this param is CHARACTER*(*) — scan unit body
                         if unit:
                             for _s in unit.get("body", []):

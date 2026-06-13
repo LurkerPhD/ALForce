@@ -9,11 +9,11 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 1 |
-| ❌ convert失败 | 36 |
+| ❌ C++编译失败 (build) | 0 |
+| ❌ convert失败 | 35 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 418 |
+| ✅ 已完成 (PASS) | 419 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -34,7 +34,6 @@
 
 > Pipeline 转换（Fortran → C++）失败
 
-[ ] assumed_shape_array
 [ ] character_assign_star2
 [ ] conjg
 [ ] const_expressions_2
@@ -297,6 +296,7 @@
 [x] array_in_abs
 [x] array_operations
 [x] array_ops
+[x] assumed_shape_array
 [x] array_origin
 [x] automatic_array
 [x] array_slice

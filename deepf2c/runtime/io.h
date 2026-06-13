@@ -544,6 +544,50 @@ struct read_builder {
                 // Apply pre-computed X-skip offset
                 _record_offset = _x_skip;
             }
+            // Format reversion: if all format specs consumed but more items
+            // remain, read next record and reset to start of format
+            if (n_specs > 0 && item_index >= n_specs) {
+                item_index = 0;
+                _record_buf[0] = '\0';
+                _record_offset = 0;
+                if (rec_num != 0) {
+                    // Direct access: advance to next record
+                    rec_num++;
+                    _seek_to_record();
+                    auto& _rd_info2 = units().get_info(unit_num);
+                    int _rlen2 = _rd_info2.recl > 0 ? _rd_info2.recl : (int)sizeof(_record_buf) - 1;
+                    if (_rlen2 > (int)sizeof(_record_buf) - 1) _rlen2 = sizeof(_record_buf) - 1;
+                    size_t _got2 = fread(_record_buf, 1, _rlen2, fp);
+                    _record_buf[_got2] = '\0';
+                    while (_got2 > 0 && _record_buf[_got2 - 1] == ' ') _record_buf[--_got2] = '\0';
+                    if (_got2 == 0) {
+                        end_of_file = feof(fp) != 0;
+                        if (end_of_file) {
+                            iostat_ptr.assign(-1);
+                        } else {
+                            read_error = true;
+                        }
+                        return *this;
+                    }
+                    clearerr(fp);
+                } else if (!fgets(_record_buf, sizeof(_record_buf), fp)) {
+                    // EOF or error
+                    end_of_file = feof(fp) != 0;
+                    if (end_of_file) {
+                        iostat_ptr.assign(-1);
+                    } else {
+                        read_error = true;
+                    }
+                    return *this;
+                }
+                if (rec_num == 0) {
+                    clearerr(fp);
+                    size_t len = strlen(_record_buf);
+                    if (len > 0 && _record_buf[len-1] == '\n')
+                        _record_buf[len-1] = '\0';
+                }
+                _record_offset = _x_skip;
+            }
             // Read the next value
             if (item_index < n_specs) {
                 if constexpr (is_fstring<T>::value) {

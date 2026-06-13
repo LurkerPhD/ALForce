@@ -1062,8 +1062,16 @@ class CppGenerator:
                                     _vn = _vi.get("name", "").lower()
                                     if _vn:
                                         _common_vars.add(_vn)
-                # Check if any COMMON variable has DATA
-                for _vn in _common_vars:
+                # Also collect all EQUIVALENCE aliases of COMMON variables
+                _common_equiv_aliases = set()
+                for _unit in units:
+                    _body = _unit.get("body", [])
+                    _eq_map = self._collect_equivalence_info(_body, _common_vars)
+                    for _aname, (_bname, _bindices, _aindices) in _eq_map.items():
+                        if _bname in _common_vars:
+                            _common_equiv_aliases.add(_aname)
+                # Check if any COMMON variable or its equiv alias has DATA
+                for _vn in _common_vars | _common_equiv_aliases:
                     if _vn in file_data_map:
                         _has_common_data = True
                         break
@@ -3883,6 +3891,24 @@ class CppGenerator:
         # Emit EQUIVALENCE alias references (after all variables are declared)
         self._emit_equivalence_refs(equiv_map, prog, common_names)
 
+        # Emit DATA initialization for EQUIVALENCE aliases of COMMON variables
+        # (after equiv refs so alias names are declared)
+        _file_data_map_equiv = getattr(self, '_file_data_map', {})
+        if equiv_map and _file_data_map_equiv and common_names:
+            _equiv_comdata_emitted = False
+            for _aname, (_bname, _bindices, _aindices) in equiv_map.items():
+                if _bname in common_names and _aname in _file_data_map_equiv:
+                    _vals = _file_data_map_equiv[_aname]
+                    if _vals:
+                        if not _equiv_comdata_emitted:
+                            self._emit("// DATA initialization for COMMON variables via EQUIVALENCE")
+                            _equiv_comdata_emitted = True
+                        _safe_aname = _safe_ident(_aname)
+                        for _j, _val in enumerate(_vals):
+                            self._emit(f"{_safe_aname}[{_j}] = {self._hollerith_or_char_str(_val, False)};")
+            if _equiv_comdata_emitted:
+                self._emit()
+
         # Emit complex DATA statements (ImpliedDo, ArrayRef) after all declarations
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
@@ -4301,6 +4327,28 @@ class CppGenerator:
                         # Remove from pending_merge_decls so assignment doesn't re-declare
                         self._pending_merge_decls.pop(bl, None)
         self._emit_equivalence_refs(equiv_map, sub, common_names)
+
+        # Emit DATA initialization for EQUIVALENCE aliases of COMMON variables
+        _file_data_map_e1 = getattr(self, '_file_data_map', {})
+        if equiv_map and _file_data_map_e1 and common_names:
+            _equiv_comdata_e1 = False
+            for _aname1, (_bname1, _, _) in equiv_map.items():
+                if _bname1 in common_names and _aname1 in _file_data_map_e1:
+                    _vals1 = _file_data_map_e1[_aname1]
+                    if _vals1:
+                        if not _equiv_comdata_e1:
+                            self._emit(f"if (!_f2c_comdata_init) {{")
+                            self.indent_level += 1
+                            self._emit("// DATA initialization for COMMON variables via EQUIVALENCE")
+                            _equiv_comdata_e1 = True
+                        _safe_aname1 = _safe_ident(_aname1)
+                        for _j1, _val1 in enumerate(_vals1):
+                            self._emit(f"{_safe_aname1}[{_j1}] = {self._hollerith_or_char_str(_val1, False)};")
+            if _equiv_comdata_e1:
+                self._emit(f"_f2c_comdata_init = true;")
+                self.indent_level -= 1
+                self._emit("}")
+                self._emit()
 
         self._emit("")
         self._current_param_names = param_names
@@ -4925,6 +4973,28 @@ class CppGenerator:
 
         # Emit EQUIVALENCE alias references (after all variables are declared)
         self._emit_equivalence_refs(equiv_map, sub, common_names)
+
+        # Emit DATA initialization for EQUIVALENCE aliases of COMMON variables
+        _file_data_map_e2 = getattr(self, '_file_data_map', {})
+        if equiv_map and _file_data_map_e2 and common_names:
+            _equiv_comdata_e2 = False
+            for _aname2, (_bname2, _, _) in equiv_map.items():
+                if _bname2 in common_names and _aname2 in _file_data_map_e2:
+                    _vals2 = _file_data_map_e2[_aname2]
+                    if _vals2:
+                        if not _equiv_comdata_e2:
+                            self._emit(f"if (!_f2c_comdata_init) {{")
+                            self.indent_level += 1
+                            self._emit("// DATA initialization for COMMON variables via EQUIVALENCE")
+                            _equiv_comdata_e2 = True
+                        _safe_aname2 = _safe_ident(_aname2)
+                        for _j2, _val2 in enumerate(_vals2):
+                            self._emit(f"{_safe_aname2}[{_j2}] = {self._hollerith_or_char_str(_val2, False)};")
+            if _equiv_comdata_e2:
+                self._emit(f"_f2c_comdata_init = true;")
+                self.indent_level -= 1
+                self._emit("}")
+                self._emit()
 
         # Emit body statements (declarations already emitted upfront)
         # Entry dispatch: if any entry needs to jump past parent body statements
@@ -5666,6 +5736,28 @@ class CppGenerator:
 
         # Emit EQUIVALENCE alias references (after all variables are declared)
         self._emit_equivalence_refs(equiv_map, func, common_names)
+
+        # Emit DATA initialization for EQUIVALENCE aliases of COMMON variables
+        _file_data_map_f = getattr(self, '_file_data_map', {})
+        if equiv_map and _file_data_map_f and common_names:
+            _equiv_comdata_f = False
+            for _aname_f, (_bname_f, _, _) in equiv_map.items():
+                if _bname_f in common_names and _aname_f in _file_data_map_f:
+                    _vals_f = _file_data_map_f[_aname_f]
+                    if _vals_f:
+                        if not _equiv_comdata_f:
+                            self._emit(f"if (!_f2c_comdata_init) {{")
+                            self.indent_level += 1
+                            self._emit("// DATA initialization for COMMON variables via EQUIVALENCE")
+                            _equiv_comdata_f = True
+                        _safe_aname_f = _safe_ident(_aname_f)
+                        for _j_f, _val_f in enumerate(_vals_f):
+                            self._emit(f"{_safe_aname_f}[{_j_f}] = {self._hollerith_or_char_str(_val_f, False)};")
+            if _equiv_comdata_f:
+                self._emit(f"_f2c_comdata_init = true;")
+                self.indent_level -= 1
+                self._emit("}")
+                self._emit()
 
         # Emit body statements (declarations already emitted upfront)
         for stmt in main_body:

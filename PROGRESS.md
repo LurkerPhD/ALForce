@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 6 |
+| ⚠ 输出不一致 (DIFF) | 5 |
 | ⊘ 黑名单 (blacklist) | 61 |
-| ✅ 已完成 (PASS) | 610 |
+| ✅ 已完成 (PASS) | 611 |
 | **总计** | **677** |
 
 ### ❌ C++编译失败
@@ -97,7 +97,6 @@
 [x] write  — Hollerith constant 4H(a ) in WRITE(NOUT, OPT) assigned-format: already supported by existing pipeline (Hollerith stored in integer array, printed as integer via list-directed format)
 [x] write_double  — list-directed double precision output: already supported by existing pipeline (24.15e format for -r8 double values)
 [ ] write_format  — Fix format reversion trailing text and repeat-group boundary tracking; remaining nested-group reversion and exercise_complex still DIFF
-[ ] write_name
 [ ] write_real
 [ ] write_star
 
@@ -703,6 +702,7 @@
 [x] write_internal_file_3
 [x] write_internal_file_4
 [x] write_iostat
+[x] write_name  — WRITE as variable name (Fortran keyword shadowing): already supported by existing pipeline via _safe_ident() which only escapes C++ reserved words (WRITE is not a C++ keyword)
 [x] write_pow
 [x] write_read_end_err_implied_do
 [x] write_read_unformatted

@@ -7839,7 +7839,7 @@ class CppGenerator:
             is_real_target = vt and vt not in _complex_types
             if is_real_target:
                 # Check if value involves complex references NOT wrapped in scalar-returning intrinsics
-                _safe_intrinsics = ('real', 'dble', 'dreal', 'aimag', 'dimag', 'abs', 'cabs', 'cdabs')
+                _safe_intrinsics = ('real', 'dble', 'dreal', 'aimag', 'imag', 'dimag', 'abs', 'cabs', 'cdabs')
                 def _has_exposed_complex_ref(n):
                     if isinstance(n, dict):
                         if n.get("__type__") == "FunctionCall" and n.get("name", "").lower() in _safe_intrinsics:

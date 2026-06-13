@@ -9,18 +9,17 @@
 
 | 状态 | 数量 |
 |------|------|
-| ❌ C++编译失败 (build) | 6 |
+| ❌ C++编译失败 (build) | 5 |
 | ❌ convert失败 | 19 |
 | ⚠ 输出不一致 (DIFF) | 14 |
 | ⊘ 黑名单 (blacklist) | 11 |
-| ✅ 已完成 (PASS) | 590 |
+| ✅ 已完成 (PASS) | 591 |
 | **总计** | **640** |
 
 ### ❌ C++编译失败
 
 > C++ 编译失败或有链接错误
 
-[ ] imag
 [ ] parameters_2
 [ ] real_hollerith
 [ ] sizeRev
@@ -438,6 +437,7 @@
 [x] if_spaghetti
 [x] if_write
 [x] ifix
+[x] imag
 [x] implicit_integer_a
 [x] implicit_ranges
 [x] implied_external_arg_sub

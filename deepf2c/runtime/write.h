@@ -1234,16 +1234,26 @@ struct write_builder {
                 }
                 {
                     size_t _len = val.capacity();
-                    // Strip trailing spaces/zeros for output
-                    while (_len > 0 && (val.data()[_len-1] == ' ' || val.data()[_len-1] == '\0')) _len--;
                     if (_spec_w > 0) {
-                        // Fortran Aw: write right-justified in field of width w
-                        int _pad = std::max(0, _spec_w - (int)_len);
-                        for (int _i = 0; _i < _pad; _i++) fputc(' ', fp);
-                        if (_len > 0) fwrite(val.data(), 1, std::min(_len, (size_t)_spec_w), fp);
+                        // Fortran Aw: output in field of width w.
+                        // If w < len: rightmost w characters.
+                        // If w > len: right-justified with leading spaces.
+                        size_t _blen = _len;
+                        // Strip trailing spaces for content-length calculation
+                        while (_blen > 0 && (val.data()[_blen-1] == ' ' || val.data()[_blen-1] == '\0')) _blen--;
+                        if (_spec_w <= (int)_blen) {
+                            // Take rightmost _spec_w characters
+                            fwrite(val.data() + _blen - _spec_w, 1, _spec_w, fp);
+                        } else {
+                            // Right-justify with leading spaces
+                            int _pad = _spec_w - (int)_blen;
+                            for (int _i = 0; _i < _pad; _i++) fputc(' ', fp);
+                            fwrite(val.data(), 1, _blen, fp);
+                        }
                     } else {
-                        // Fortran A (no width): output trimmed string
-                        if (_len > 0) fwrite(val.data(), 1, _len, fp);
+                        // Fortran A (no width): output full length including trailing
+                        // spaces (Fortran standard: field width = len of variable)
+                        fwrite(val.data(), 1, _len, fp);
                     }
                 }
             }
@@ -1345,10 +1355,11 @@ struct write_builder {
             }
             bool is_apostrophe = (delim == "APOSTROPHE" || delim == "apostrophe");
             bool is_quote = (delim == "QUOTE" || delim == "quote");
-            // At start of line (col_pos == 0), always add a separator space.
-            // Otherwise skip space when previous item was also character type
-            // (Fortran list-directed doesn't separate consecutive character items).
-            if (col_pos == 0 || !prev_char || first)
+            // Add separator space between items on the same record.
+            // Fortran list-directed output: no separator before the first item
+            // on a record, no separator between consecutive character items,
+            // separator space between non-character and character items.
+            if (!first && (col_pos == 0 || !prev_char))
                 fprintf(fp, " ");
             if (is_apostrophe || is_quote) {
                 char q = is_apostrophe ? '\'' : '"';

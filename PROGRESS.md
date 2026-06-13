@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 27 |
+| ⚠ 输出不一致 (DIFF) | 26 |
 | ⊘ 黑名单 (blacklist) | 57 |
-| ✅ 已完成 (PASS) | 592 |
+| ✅ 已完成 (PASS) | 593 |
 | **总计** | **676** |
 
 ### ❌ C++编译失败
@@ -89,7 +89,7 @@
 [ ] read_fmt_string
 [x] read_iostat_from_file  — A-format read field padding: when field width > record length, pad with spaces before applying right-justify rules
 [x] read_iostat_from_string  — Internal-file (CHARACTER) READ with IOSTAT= specifier: iostat reports negative on record exhaustion, positive on format mismatch, zero on success; already supported by existing runtime read_builder iostat_ptr in destructor
-[ ] read_rec_iostat
+[x] read_rec_iostat  — READ IOSTAT/ERR/END on unopened units: fixed read_builder to treat unopened units as error conditions (ERR) not EOF (END), with ifort-compatible iostat values (29/37)
 [ ] read_star
 [ ] read_star_empty
 [ ] read_star_integer

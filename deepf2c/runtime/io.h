@@ -403,8 +403,9 @@ struct read_builder {
     // After this call, was_eof() reflects EOF status.
     void _consume_record() {
         if (!fp) {
-            end_of_file = (rec_num == 0);
-            read_error = (rec_num != 0);
+            // Unopened unit: always an error condition (not EOF)
+            read_error = true;
+            end_of_file = false;
             return;
         }
         if (rec_num != 0) {
@@ -458,8 +459,9 @@ struct read_builder {
     template<typename T, size_t N>
     read_builder& operator,(T (&arr)[N]) {
         if (!fp) {
-            read_error = (rec_num != 0);
-            end_of_file = (rec_num == 0);
+            // Reading from an unopened unit: always treat as an error (not EOF)
+            read_error = true;
+            end_of_file = false;
             return *this;
         }
         if (is_unformatted) {
@@ -476,10 +478,10 @@ struct read_builder {
     template<typename T>
     read_builder& operator,(T& val) {
         if (!fp) {
-            // No file attached: if rec= was set, it's an error (direct access
-            // on unopened unit). Otherwise it's end-of-file (sequential).
-            read_error = (rec_num != 0);
-            end_of_file = (rec_num == 0);
+            // No file attached: reading from an unopened unit is always
+            // an error condition (ERR handler should fire, not END).
+            read_error = true;
+            end_of_file = false;
             return *this;
         }
         if (is_unformatted) {
@@ -846,7 +848,14 @@ struct read_builder {
             }
             if (owns_fp) fclose(fp);
         } else {
+            // Unopened unit: use compiler-specific iostat codes
+            // ifort: 37 (direct access) / 29 (sequential);
+            // gfortran fallback: 5001 (direct access) / -1 (sequential, EOF-like)
+#ifdef F2C_COMPILER_IFORT
+            iostat_ptr.assign((rec_num != 0) ? 37 : 29);
+#else
             iostat_ptr.assign((rec_num != 0) ? 5001 : -1);
+#endif
         }
     }
 };

@@ -2120,6 +2120,37 @@ class FortranParser:
                                     indices.append(int(current.strip()))
                                 except ValueError:
                                     indices.append(current.strip())
+                            # After parsing array indices like s1(1), check for
+                            # a following substring reference like (1:1) or (start:end)
+                            if self.match(TokenKind.DELIMITER, "("):
+                                self.advance()  # consume '('
+                                sub_tokens = []
+                                while not self.match(TokenKind.DELIMITER, ")") and not self.match(TokenKind.EOF) and not self.match(TokenKind.EOL):
+                                    sub_tokens.append(self.advance())
+                                self.expect(TokenKind.DELIMITER, ")")
+                                # Parse substring start:end from sub_tokens
+                                has_colon2 = any(t.kind == TokenKind.DELIMITER and t.value == ":" for t in sub_tokens)
+                                if has_colon2:
+                                    start_val = None
+                                    end_val = None
+                                    for i, t in enumerate(sub_tokens):
+                                        if t.kind == TokenKind.DELIMITER and t.value == ":":
+                                            if i > 0:
+                                                st = sub_tokens[i - 1]
+                                                if st.kind == TokenKind.INTEGER_LIT:
+                                                    start_val = {"__type__": "Literal", "value": st.value, "lit_type": "INTEGER"}
+                                                else:
+                                                    start_val = {"__type__": "Identifier", "name": st.value}
+                                            if i + 1 < len(sub_tokens):
+                                                et = sub_tokens[i + 1]
+                                                if et.kind == TokenKind.INTEGER_LIT:
+                                                    end_val = {"__type__": "Literal", "value": et.value, "lit_type": "INTEGER"}
+                                                else:
+                                                    end_val = {"__type__": "Identifier", "name": et.value}
+                                            break
+                                    if start_val is not None:
+                                        substr_start = start_val
+                                        substr_end = end_val if end_val is not None else start_val
                     entry = {"name": vname, "indices": indices}
                     if substr_start is not None:
                         entry["substr_start"] = substr_start

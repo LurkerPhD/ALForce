@@ -8562,14 +8562,31 @@ class CppGenerator:
             self._emit(f"{sym_name}({', '.join(all_arg_strs)});")
         # After a subroutine call, update pointees for Cray pointer args
         ptr_vals = set(self._pointee_map.values())
+        updated_ptrs = set()  # Track which Cray pointer vars we've already handled
         for a in args:
             if isinstance(a, dict) and a.get("__type__") == "Identifier":
                 aname = a.get("name", "").lower()
                 if aname in ptr_vals:
+                    updated_ptrs.add(aname)
                     for pn, pv in self._pointee_map.items():
                         if pv == aname:
                             pt = self._local_var_types.get(pn, "f2c_integer")
                             self._emit(f"{_safe_ident(pn)} = reinterpret_cast<{pt}*>({_safe_ident(aname)});")
+        # After a subroutine call, also update pointees when the argument
+        # is an EQUIVALENCE base that aliases Cray pointer variables
+        # (e.g., INTEGER ptrs(2) EQUIVALENCE(ptrs(1), ptr) where ptr is a
+        #  Cray pointer — after call sp(ptrs), ptr may have been modified)
+        if hasattr(self, '_equiv_cray_ptr_reverse'):
+            for a in args:
+                if isinstance(a, dict) and a.get("__type__") == "Identifier":
+                    aname = a.get("name", "").lower()
+                    if aname in self._equiv_cray_ptr_reverse:
+                        for alias_name in self._equiv_cray_ptr_reverse[aname]:
+                            if alias_name not in updated_ptrs:
+                                for pn, pv in self._pointee_map.items():
+                                    if pv == alias_name:
+                                        pt = self._local_var_types.get(pn, "f2c_integer")
+                                        self._emit(f"{_safe_ident(pn)} = reinterpret_cast<{pt}*>({_safe_ident(alias_name)});")
         # After a subroutine call, also update pointees for Cray pointer vars in COMMON
         # (COMMON variables are shared across call boundaries and may be modified by
         #  the called subroutine even when not passed as arguments)

@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 7 |
+| ⚠ 输出不一致 (DIFF) | 6 |
 | ⊘ 黑名单 (blacklist) | 15 |
-| ✅ 已完成 (PASS) | 617 |
+| ✅ 已完成 (PASS) | 618 |
 | **总计** | **640** |
 
 ### ❌ C++编译失败
@@ -31,7 +31,6 @@
 > C++ 输出与 Fortran 基准对比不一致
 
 [ ] equivalence_with_common
-[ ] point_chage
 [ ] read_fmt_double
 [ ] strings_size_dim
 [ ] strings_size_dim_data
@@ -540,6 +539,7 @@
 [x] passing_strings
 [x] pointee_character
 [x] pointee_undeclared
+[x] point_chage
 [x] pointer_target
 [x] pointer_with_double_precision
 [x] power

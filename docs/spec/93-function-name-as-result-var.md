@@ -56,5 +56,5 @@ The inference follows standard Fortran rules: names starting with I-N → INTEGE
 
 ## Test impact
 
-- `function_calls_with_its_name_as_arg`: C++ build fixed (previously C++编译失败). Output comparison blocked by gfortran nested I/O deadlock - moved to DIFF section.
+- `function_calls_with_its_name_as_arg`: C++ build fixed (previously C++编译失败). Later fully PASSed after the convenience wrapper bug fix (see `95-convenience-wrapper-wrong-unit.md`).
 - No regressions in existing passing tests.

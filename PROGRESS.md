@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 22 |
+| ❌ convert失败 | 21 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 434 |
+| ✅ 已完成 (PASS) | 435 |
 | **总计** | **648** |
 
 ### ❌ C++编译失败
@@ -32,7 +32,6 @@
 
 > Pipeline 转换（Fortran → C++）失败
 
-[ ] function_calls_with_its_name_as_arg
 [ ] goto_back
 [ ] hollerith_repeat
 [ ] if_name_test
@@ -487,6 +486,7 @@
 [x] format_stmt_1
 [x] format_str_blank_str
 [x] format_used_twice
+[x] function_calls_with_its_name_as_arg
 [x] func_in_if_cond
 [x] function_data_type_in_body
 [x] function_no_arg_with_common_in_expression

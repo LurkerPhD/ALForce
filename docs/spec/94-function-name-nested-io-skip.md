@@ -45,6 +45,6 @@ The first line is from `sub`'s WRITE (inside `ifun`), the second line is the ret
 
 ## Impact
 
-- `function_calls_with_its_name_as_arg`: SKIP (Fortran nested I/O deadlock — gfortran limitation)
+- ~~`function_calls_with_its_name_as_arg`: SKIP (Fortran nested I/O deadlock — gfortran limitation)~~ → Now PASS (test source `y = ifun(34); write(6,*) y` avoids nested I/O; see `95-convenience-wrapper-wrong-unit.md`)
 - C++ pipeline: Fully functional (verified correct output)
 - No regressions

@@ -10791,15 +10791,15 @@ class CppGenerator:
                 funit = next((u for u in units if u.get("name") == fname), None)
                 if not funit:
                     continue
-                fret = unit.get("return_type", "")
+                fret = funit.get("return_type", "")
                 if not fret:
-                    fret = _scan_function_body_return_type(unit, fname)
+                    fret = _scan_function_body_return_type(funit, fname)
                 if not fret:
                     first = fname[0].lower() if fname else ''
                     fret = "INTEGER" if first in 'ijklmn' else "REAL"
                 if fret.upper().startswith("CHARACTER") and "*" in fret:
                     continue  # Skip CHARACTER*(*): can't wrap as scalar return
-                func_units.append((fname, unit))
+                func_units.append((fname, funit))
             if func_units:
                 lines.append("// C++ convenience wrappers (with return values)")
                 for name, unit in func_units:

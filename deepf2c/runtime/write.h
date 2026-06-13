@@ -1420,9 +1420,9 @@ struct write_builder {
             else if constexpr (std::is_same<std::decay_t<T>, f2c_double>::value)
                 est = 24;
             else if constexpr (std::is_same<std::decay_t<T>, f2c_complex>::value)
-                est = 54;  // " (re,im)" approx 2*26
+                est = 36;  // " (re,im)" float: max ~16 chars per component + overhead
             else if constexpr (std::is_same<std::decay_t<T>, f2c_dcomplex>::value)
-                est = 54;
+                est = 48;  // " (re,im)" double: max ~22 chars per component + overhead
             else if constexpr (std::is_same<std::decay_t<T>, f2c_c32>::value)
                 est = 90;  // " (re,im)" approx 2*44
 #ifndef F2C_INTEGER_IS_I8
@@ -1512,9 +1512,9 @@ struct write_builder {
         else if constexpr (std::is_same<std::decay_t<T>, f2c_double>::value)
             col_pos += 24;
         else if constexpr (std::is_same<std::decay_t<T>, f2c_complex>::value)
-            col_pos += 54;
+            col_pos += 36;
         else if constexpr (std::is_same<std::decay_t<T>, f2c_dcomplex>::value)
-            col_pos += 54;
+            col_pos += 48;
         else {
             // For variable-width types (char, string, fstring), compute
             // column position from content rather than absolute ftell.

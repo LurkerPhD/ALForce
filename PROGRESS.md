@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 20 |
+| ⚠ 输出不一致 (DIFF) | 19 |
 | ⊘ 黑名单 (blacklist) | 2 |
-| ✅ 已完成 (PASS) | 574 |
+| ✅ 已完成 (PASS) | 575 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -29,7 +29,6 @@
 
 > C++ 输出与 Fortran 基准对比不一致
 
-[ ] complex_compare_integer
 [ ] data_16
 [ ] f90_assign_char_at_decl
 [ ] formats
@@ -178,6 +177,7 @@
 [x] complex_basic
 [x] complex_bug
 [x] complex_called
+[x] complex_compare_integer
 [x] complex_example
 [x] complex_func
 [x] complex_to_scalar

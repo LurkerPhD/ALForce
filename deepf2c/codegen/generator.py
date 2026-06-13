@@ -8972,6 +8972,43 @@ class CppGenerator:
                 if internal_name and internal_name.lower() not in self._char_vars:
                     internal = None  # not a character variable, treat as unit number
 
+            # Extract user-defined function calls from IO list: evaluate them
+            # BEFORE the write statement so that any I/O side effects (e.g.
+            # function-internal WRITE) happen before the outer write's output.
+            # This matches Fortran (ifort) semantics where all I/O-list
+            # expressions are evaluated before the write starts.
+            if not internal:
+                _extracted_items = []
+                for _item in items:
+                    _should_extract = False
+                    _n_lower = ""
+                    if isinstance(_item, dict) and _item.get("__type__") == "FunctionCall":
+                        _n_lower = _item.get("name", "").lower()
+                        if (not _item.get("is_intrinsic", False)
+                                and _item.get("name", "").upper() not in FORTRAN_INTRINSIC_TO_C
+                                and not self._get_var_dim(_n_lower)):
+                            # Only extract known user-defined functions
+                            # (in _known_subroutines or _func_ret_types).
+                            # Unknown functions (e.g. trim) are left inline
+                            # to avoid type-mismatch issues.
+                            if _n_lower in getattr(self, '_known_subroutines', set()) or _n_lower in self._func_ret_types:
+                                _should_extract = True
+                    if _should_extract:
+                        _ret_type = self._func_ret_types.get(_n_lower, "f2c_real")
+                        # Call _expr_str FIRST (may increment _tmp_counter for
+                        # arg temps via _get_arg_temp_decl). Use prefix different
+                        # from _f2c_tmp_ to avoid any collision.
+                        _call_expr = self._expr_str(_item)
+                        # Bump counter so next _get_arg_temp_decl's use of the
+                        # current counter creates a _f2c_tmp_N distinct from ours.
+                        self._tmp_counter += 1
+                        _tmp_name = f"_f2c_io_ret_{self._tmp_counter}"
+                        self._emit(f"{_ret_type} {_tmp_name} = {_call_expr};")
+                        _extracted_items.append(_tmp_name)
+                    else:
+                        _extracted_items.append(_item)
+                items = _extracted_items
+
             if internal:
                 # Internal WRITE: write(char_var, fmt) items
                 if fmt == "*":
@@ -9161,8 +9198,17 @@ class CppGenerator:
                         elif fn.upper() in self._known_subroutines:
                             # Check if this is a function (has return value) vs subroutine
                             if fn.lower() in getattr(self, '_func_ret_types', {}):
-                                # Function with return value — use expression call
-                                parts.append(self._expr_str(i))
+                                # Function with return value — extract before write
+                                # to ensure I/O side effects happen before outer write.
+                                _ret_type = self._func_ret_types.get(fn.lower(), "f2c_real")
+                                # Call _expr_str FIRST (may increment _tmp_counter
+                                # for arg temps). Use _f2c_io_ret_ prefix to avoid
+                                # colliding with _get_arg_temp_decl's _f2c_tmp_N.
+                                _call_expr = self._expr_str(i)
+                                self._tmp_counter += 1
+                                _tmp_name = f"_f2c_io_ret_{self._tmp_counter}"
+                                self._emit(f"{_ret_type} {_tmp_name} = {_call_expr};")
+                                parts.append(_tmp_name)
                             else:
                                 # User-defined subroutine ABI call
                                 sym = self._mangle_name(fn)
@@ -9176,7 +9222,23 @@ class CppGenerator:
                                 self._emit(f"{sym}(&{tmp}, {', '.join(arg_strs)});")
                                 parts.append(tmp)
                         else:
-                            parts.append(self._expr_str(i))
+                            # Skip array references disguised as FunctionCall
+                            if self._get_var_dim(i.get("name", "").lower()):
+                                parts.append(self._expr_str(i))
+                            else:
+                                _fn_lower = i.get("name", "").lower()
+                                # Only extract known user-defined functions;
+                                # unknown functions (e.g. trim) stay inline.
+                                if (_fn_lower in getattr(self, '_known_subroutines', set())
+                                        or _fn_lower in self._func_ret_types):
+                                    _ret_type = self._func_ret_types.get(_fn_lower, "f2c_real")
+                                    _call_expr = self._expr_str(i)
+                                    self._tmp_counter += 1
+                                    _tmp_name = f"_f2c_io_ret_{self._tmp_counter}"
+                                    self._emit(f"{_ret_type} {_tmp_name} = {_call_expr};")
+                                    parts.append(_tmp_name)
+                                else:
+                                    parts.append(self._expr_str(i))
                     else:
                         parts.append(self._write_item_expr(i))
                 return ", ".join(parts)

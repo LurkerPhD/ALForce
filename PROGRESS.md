@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 118 |
+| ⚠ 输出不一致 (DIFF) | 117 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 478 |
+| ✅ 已完成 (PASS) | 479 |
 | **总计** | **648** |
 
 ### ❌ C++编译失败
@@ -48,7 +48,6 @@
 [x] call_matmul_para  — Fixed list-directed double field width from 22 to 24 to match ifort -r8
 [x] common_equivalence_5
 [x] common_equivalence_simple_3  — COMMON block EQUIVALENCE with non-1 lower bounds (0:1, -1:2) already handled
-[ ] compexOP
 [ ] const_char2char
 [ ] const_expressions
 [ ] contains_sub_in_if2
@@ -334,6 +333,7 @@
 [x] commonymous
 [x] comp_to_real
 [x] compex2realdouble
+[x] compexOP
 [x] compexREAL
 [x] complex
 [x] complex1

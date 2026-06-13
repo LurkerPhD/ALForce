@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 141 |
+| ⚠ 输出不一致 (DIFF) | 140 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 456 |
+| ✅ 已完成 (PASS) | 457 |
 | **总计** | **648** |
 
 ### ❌ C++编译失败
@@ -41,7 +41,6 @@
 
 > C++ 输出与 Fortran 基准对比不一致
 
-[ ] allocatable
 [ ] arg_mismatch_fewer
 [ ] arg_mismatch_kind
 [ ] arg_mismatch_string
@@ -250,6 +249,7 @@
 [x] add_strings
 [x] adjustl
 [x] adjustr
+[x] allocatable
 [x] allocatable_f90
 [x] alter_return_in_entry
 [x] alternate_return_3labels

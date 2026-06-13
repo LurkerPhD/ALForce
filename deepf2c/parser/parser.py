@@ -2047,6 +2047,8 @@ class FortranParser:
                     self.advance()
                     vname = tok.value
                     indices = []
+                    substr_start = None
+                    substr_end = None
                     # Check for array indices: name(idx1, idx2, ...)
                     if self.match(TokenKind.DELIMITER, "("):
                         self.advance()  # consume '('

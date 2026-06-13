@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 19 |
+| ❌ convert失败 | 18 |
 | ⚠ 输出不一致 (DIFF) | 14 |
 | ⊘ 黑名单 (blacklist) | 11 |
-| ✅ 已完成 (PASS) | 596 |
+| ✅ 已完成 (PASS) | 597 |
 | **总计** | **640** |
 
 ### ❌ C++编译失败
@@ -24,7 +24,7 @@
 
 > Pipeline 转换（Fortran → C++）失败
 
-[ ] comm_EQ_name
+[x] comm_EQ_name
 [ ] common_equivalence_1
 [ ] common_equivalence_5
 [ ] common_equivalence_simple_3

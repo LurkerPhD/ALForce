@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 43 |
+| ⚠ 输出不一致 (DIFF) | 42 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 555 |
+| ✅ 已完成 (PASS) | 556 |
 | **总计** | **650** |
 
 ### ❌ C++编译失败
@@ -82,7 +82,7 @@
 [x] intrinsics_as_actual_arg  — Intrinsic return (trim/to_string) as actual arg to CHARACTER*(*) param: use .data()/.size() instead of &.data()/.capacity() for the auto temp var
 [x] open_recl_direct  — Direct access RECL: fix formatted direct access seek once per WRITE/READ in write_builder
 [x] open_status  — OPEN STATUS specifiers: fix close(unit, status='delete') case-sensitive comparison; fix IOSTAT for STATUS='NEW' to match ifort (10)
-[ ] ops
+[x] ops  — already supported by existing pipeline (logical ops, string concat, arithmetic, relational ops)
 [ ] passing_cray
 [ ] random_number
 [ ] read_end
@@ -714,4 +714,5 @@
 [x] open_recl_direct  — Direct access RECL: fix formatted direct access seek once per WRITE/READ in write_builder
 [x] open_replace  — OPEN/CLOSE/WRITE/READ with file status='replace' and 'old': already supported by existing runtime file I/O
 [x] open_status  — OPEN STATUS specifiers: fix close(unit, status='delete') case-sensitive comparison; fix IOSTAT for STATUS='NEW' to match ifort (10)
+[x] ops  — already supported by existing pipeline (logical ops, string concat, arithmetic, relational ops)
 

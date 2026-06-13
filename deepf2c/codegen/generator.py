@@ -6151,7 +6151,7 @@ class CppGenerator:
         start = self._expr_str(ido.get("start"))
         end = self._expr_str(ido.get("end"))
         step = ido.get("step")
-        step_str = ", " + self._expr_str(step) if step is not None else ""
+        step_inc = self._expr_str(step) if step is not None else "1"
         # Normalize body to a list (single expression → one-element list)
         body_items = body if isinstance(body, list) else [body]
         num_body = len(body_items)
@@ -6159,7 +6159,7 @@ class CppGenerator:
         if len(values) == 1:
             # Single value repeats for all iterations and all body items
             val_str = self._expr_str(values[0])
-            self._emit(f"for (f2c_integer {var} = {start}; {var} <= {end}; {var} += 1{step_str}) {{")
+            self._emit(f"for (f2c_integer {var} = {start}; {var} <= {end}; {var} += {step_inc}) {{")
             for item in body_items:
                 self._emit(f"    {self._expr_str(item)} = {val_str};")
             self._emit(f"}}")
@@ -6176,7 +6176,7 @@ class CppGenerator:
                 )
                 self._emit(f"    {{ f2c_integer {var} = _di_{var}; {assignments}; }}")
                 if iter_idx + vals_per_iter < len(values):
-                    self._emit(f"    _di_{var} += 1;")
+                    self._emit(f"    _di_{var} += {step_inc};")
             self._emit(f"}}")
 
     def _implied_do_value_count(self, ido: dict) -> int:

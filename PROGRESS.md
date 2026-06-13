@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 104 |
+| ⚠ 输出不一致 (DIFF) | 103 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 493 |
+| ✅ 已完成 (PASS) | 494 |
 | **总计** | **649** |
 
 ### ❌ C++编译失败
@@ -54,7 +54,6 @@
 [x] data_03  — COMMON DATA one-time init guard in subprograms: wrap subroutine/function COMMON DATA in static bool guard
 [x] data_06  — COMMON DATA init uses file_data_map for correct program-over-subroutine priority
 [x] data_07  — COMMON DATA one-time init: use file-scope static flag instead of per-function static flag to prevent re-initialization when multiple subroutines DATA-initialize the same COMMON variable
-[ ] data_29
 [ ] data_double_from_double_and_float
 [ ] data_trans
 [ ] data_types
@@ -387,6 +386,7 @@
 [x] data_25
 [x] data_26  — COMMON DATA ordering: last DATA init for /cmn/ var wins, file-scope guard ensures one-time init
 [x] data_28  — Implied DO in DATA statement with multiple arrays: already handled by existing DATA init code
+[x] data_29  — DATA implied-DO with step>1: use actual step instead of hardcoded +=1 in _emit_data_single_implied_do
 [x] data_30
 [x] data_31
 [x] data_32

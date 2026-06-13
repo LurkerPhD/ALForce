@@ -11,8 +11,8 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 22 |
-| ⊘ 黑名单 (blacklist) | 1 |
+| ⚠ 输出不一致 (DIFF) | 21 |
+| ⊘ 黑名单 (blacklist) | 2 |
 | ✅ 已完成 (PASS) | 573 |
 | **总计** | **647** |
 
@@ -29,7 +29,6 @@
 
 > C++ 输出与 Fortran 基准对比不一致
 
-[ ] arg_mismatch_kind
 [ ] complex_called
 [ ] complex_compare_integer
 [ ] data_16
@@ -57,6 +56,7 @@
 > 因底层ABI/语言差异无法解决的标准输出不一致，且Fortran参考程序本身存在崩溃/UB行为
 
 [ ] ⊘ arg_mismatch_fewer — ifort程序在sub_expects_4中SIGSEGV崩溃；缺少参数的行为是UB，无法在C++侧复现
+[ ] ⊘ arg_mismatch_kind — 传递不同类型参数时，被调函数读取相邻内存的垃圾值，取决于编译器栈布局；ifort与g++值不一致，属于底层ABI差异，无法解决
 
 ### ✅ 已完成
 

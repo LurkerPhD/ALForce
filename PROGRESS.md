@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 3 |
+| ⚠ 输出不一致 (DIFF) | 2 |
 | ⊘ 黑名单 (blacklist) | 57 |
-| ✅ 已完成 (PASS) | 627 |
+| ✅ 已完成 (PASS) | 628 |
 | **总计** | **687** |
 
 ### ❌ C++编译失败
@@ -109,7 +109,6 @@
 [x] character_assign_star1  — CHARACTER*(*) 假设长度形参 + CHARACTER*N 赋值，ifort PASS，gfortran 编译器限制留黑名单
 [x] character_assign_star1_f90  — CHARACTER(LEN=*) 自由格式 LEN=* 解析修复，ifort PASS，gfortran 编译器限制留黑名单
 [x] character_function_3  — CHARACTER*1 函数内部子串赋值 fun(1:1) = 'y' codegen 修复：函数返回值变量重定向到 _result_val；ifort 参考二进制 SIGSEGV 崩溃（主程序未声明 character fun*1 导致接口不匹配）
-[ ] contains_sub_in_func
 [ ] data_08
 [ ] data_09
 [ ] data_10
@@ -296,6 +295,7 @@
 [x] const_expressions_2
 [x] contains_func_in_func  — CONTAINS function with host association: inner function accessing parent scope variables via lambda [&] capture
 [x] contains_conflict_name
+[x] contains_sub_in_func  — CONTAINS subroutine with host association in function: inner subroutine bar accesses parent function foo's local variable cc via lambda [&] capture; no code changes needed
 [x] contains_func_in_if
 [x] contains_func_in_sub
 [x] contains_func_in_sub2

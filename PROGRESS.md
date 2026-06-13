@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 1 |
+| ❌ convert失败 | 0 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 455 |
+| ✅ 已完成 (PASS) | 456 |
 | **总计** | **648** |
 
 ### ❌ C++编译失败
@@ -35,7 +35,7 @@
 [x] power
 [x] reshape
 [x] subroutine_4
-[ ] write_iostat
+[x] write_iostat
 
 ### ⚠ 输出不一致
 
@@ -685,6 +685,7 @@
 [x] write_internal_file_2
 [x] write_internal_file_3
 [x] write_internal_file_4
+[x] write_iostat
 [x] write_pow
 [x] write_read_end_err_implied_do
 [x] write_read_unformatted

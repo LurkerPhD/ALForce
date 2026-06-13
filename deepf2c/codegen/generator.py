@@ -6876,12 +6876,18 @@ class CppGenerator:
                 return
 
         # Fortran ASSIGN statement: generate runtime label assignment
-        # (not integer assignment — ASSIGN sets a separate "label value")
+        # ASSIGN sets a separate "label value" for assigned GOTO, but in ifort
+        # it also modifies the integer variable's value.  The ifort encoding
+        # stores label/5 (e.g., assign 10 → integer 2).  gfortran does NOT
+        # touch the integer value, leaving any previous assignment in place.
         if stmt.get("is_assign_stmt"):
             tgt_name = target.get("name", "") if isinstance(target, dict) else ""
             lbl_val = value.get("value", 0) if isinstance(value, dict) else 0
             if tgt_name:
                 self._emit(f"_f2c_assign_{tgt_name.lower()} = {lbl_val};")
+                # ifort: also set the integer variable to match its encoding
+                if "gfortran" not in self.fortran_compiler:
+                    self._emit(f"{tgt_name.lower()} = {lbl_val // 5};")
             return
 
         # Detect statement function definition: target is ArrayRef with all-Identifier indices

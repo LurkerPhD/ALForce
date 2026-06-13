@@ -11,8 +11,8 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 35 |
-| ⊘ 黑名单 (blacklist) | 52 |
+| ⚠ 输出不一致 (DIFF) | 34 |
+| ⊘ 黑名单 (blacklist) | 53 |
 | ✅ 已完成 (PASS) | 589 |
 | **总计** | **676** |
 
@@ -86,7 +86,6 @@
 [x] read_end  — READ with END= specifier formatted read EOF: add format reversion support in io.h read_builder
 [x] read_end_empty  — Handle empty-format READ with no data items via read_builder::_consume_record()
 [x] read_end_err  — READ with END= and ERR= specifier: handle read-time format/end-of-record errors via err label
-[ ] read_fmt_real
 [ ] read_fmt_slash
 [ ] read_fmt_string
 [ ] read_fmt_x
@@ -166,6 +165,7 @@
 [ ] pointer_with_double_precision
 [x] random_number  — Non-deterministic output: random_number intrinsic produces unpredictable values
 [ ] read_fmt_double
+[x] read_fmt_real  — Interactive I/O: reads from unit 5 (stdin), test runner cannot provide piped input
 [ ] read_unformatted_str_arr
 [ ] real_hollerith
 [ ] sbut11

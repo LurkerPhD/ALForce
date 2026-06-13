@@ -12,8 +12,8 @@
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
 | ⚠ 输出不一致 (DIFF) | 3 |
-| ⊘ 黑名单 (blacklist) | 58 |
-| ✅ 已完成 (PASS) | 626 |
+| ⊘ 黑名单 (blacklist) | 57 |
+| ✅ 已完成 (PASS) | 627 |
 | **总计** | **687** |
 
 ### ❌ C++编译失败
@@ -109,7 +109,6 @@
 [x] character_assign_star1  — CHARACTER*(*) 假设长度形参 + CHARACTER*N 赋值，ifort PASS，gfortran 编译器限制留黑名单
 [x] character_assign_star1_f90  — CHARACTER(LEN=*) 自由格式 LEN=* 解析修复，ifort PASS，gfortran 编译器限制留黑名单
 [x] character_function_3  — CHARACTER*1 函数内部子串赋值 fun(1:1) = 'y' codegen 修复：函数返回值变量重定向到 _result_val；ifort 参考二进制 SIGSEGV 崩溃（主程序未声明 character fun*1 导致接口不匹配）
-[ ] contains_func_in_func
 [ ] contains_sub_in_func
 [ ] data_08
 [ ] data_09
@@ -295,6 +294,7 @@
 [x] const_char2char  — Hollerith constant: WRITE outputs characters directly; CALL arg uses correct f2c_real type
 [x] const_expressions  — PARAMETER constexpr dependency tracking: check for transitive non-constexpr deps via _has_non_constexpr_dep
 [x] const_expressions_2
+[x] contains_func_in_func  — CONTAINS function with host association: inner function accessing parent scope variables via lambda [&] capture
 [x] contains_conflict_name
 [x] contains_func_in_if
 [x] contains_func_in_sub

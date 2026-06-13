@@ -12,8 +12,8 @@
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
 | ⚠ 输出不一致 (DIFF) | 1 |
-| ⊘ 黑名单 (blacklist) | 55 |
-| ✅ 已完成 (PASS) | 631 |
+| ⊘ 黑名单 (blacklist) | 54 |
+| ✅ 已完成 (PASS) | 632 |
 | **总计** | **687** |
 
 ### ❌ C++编译失败
@@ -109,7 +109,6 @@
 [x] character_assign_star1  — CHARACTER*(*) 假设长度形参 + CHARACTER*N 赋值，ifort PASS，gfortran 编译器限制留黑名单
 [x] character_assign_star1_f90  — CHARACTER(LEN=*) 自由格式 LEN=* 解析修复，ifort PASS，gfortran 编译器限制留黑名单
 [x] character_function_3  — CHARACTER*1 函数内部子串赋值 fun(1:1) = 'y' codegen 修复：函数返回值变量重定向到 _result_val；ifort 参考二进制 SIGSEGV 崩溃（主程序未声明 character fun*1 导致接口不匹配）
-[ ] data_18
 [ ] data_27
 [ ] data_implied_do
 [ ] data_str_arr
@@ -327,6 +326,7 @@
 [x] data_14
 [x] data_15
 [x] data_17
+[x] data_18  — Negated complex constant `-(1,-2)` in DATA statement: fix parser to apply unary minus to complex literal
 [x] data_19
 [x] data_20
 [x] data_21

@@ -2303,7 +2303,7 @@ class FortranParser:
                         for _ in range(repeat_count):
                             ds.values.append(Literal(value=h_val, lit_type="HOLLERITH"))
                     elif self.match(TokenKind.OPERATOR, "-"):
-                        # Negative number: -0.49 → negate literal value
+                        # Negative number: -0.49 or -(1, -2) → negate literal/complex value
                         self.advance()
                         if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
                                                  TokenKind.DOUBLE_LIT):
@@ -2314,6 +2314,60 @@ class FortranParser:
                                 lit.value = -lit.value
                             for _ in range(repeat_count):
                                 ds.values.append(lit)
+                        elif self.match(TokenKind.DELIMITER, "("):
+                            # -(real, imag): negated complex literal in DATA
+                            self.advance()  # consume (
+                            re_val, im_val = None, None
+                            re_sign = ""
+                            if self.match(TokenKind.OPERATOR, "+") or self.match(TokenKind.OPERATOR, "-"):
+                                re_sign = self.advance().value
+                            if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
+                                                     TokenKind.DOUBLE_LIT):
+                                re_lit = self.parse_literal()
+                                re_val = (re_sign + str(re_lit.value)) if re_sign else re_lit.value
+                            elif self.peek().kind == TokenKind.IDENTIFIER:
+                                re_val = self.advance().value
+                            if re_val is not None and self.match(TokenKind.DELIMITER, ","):
+                                self.advance()  # consume ,
+                                im_sign = ""
+                                if self.match(TokenKind.OPERATOR, "+") or self.match(TokenKind.OPERATOR, "-"):
+                                    im_sign = self.advance().value
+                                if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
+                                                         TokenKind.DOUBLE_LIT):
+                                    im_lit = self.parse_literal()
+                                    im_val = (im_sign + str(im_lit.value)) if im_sign else im_lit.value
+                                elif self.peek().kind == TokenKind.IDENTIFIER:
+                                    im_val = self.advance().value
+                                if im_val is not None and self.match(TokenKind.DELIMITER, ")"):
+                                    self.advance()  # consume )
+                                    # Negate both real and imaginary parts
+                                    if isinstance(re_val, str):
+                                        if re_val.startswith("-"):
+                                            re_val = re_val[1:]
+                                        elif re_val.startswith("+"):
+                                            re_val = "-" + re_val[1:]
+                                        else:
+                                            re_val = "-" + re_val
+                                    else:
+                                        re_val = -re_val
+                                    if isinstance(im_val, str):
+                                        if im_val.startswith("-"):
+                                            im_val = im_val[1:]
+                                        elif im_val.startswith("+"):
+                                            im_val = "-" + im_val[1:]
+                                        else:
+                                            im_val = "-" + im_val
+                                    else:
+                                        im_val = -im_val
+                                    lit_type = "DOUBLE_COMPLEX" if ("d" in str(re_val).lower() or "d" in str(im_val).lower()) else "COMPLEX"
+                                    for _ in range(repeat_count):
+                                        ds.values.append(Literal(
+                                            value=(re_val, im_val),
+                                            lit_type=lit_type
+                                        ))
+                                    continue
+                            # If we get here it wasn't a complex literal — skip rest of (..)
+                            self._skip_paren_block()
                     elif self.peek().kind == TokenKind.OPERATOR and self.peek().value.upper() in (".TRUE.", ".FALSE.", ".T.", ".F."):
                         # Logical constant in DATA statement: .true. / .false.
                         tok = self.advance()

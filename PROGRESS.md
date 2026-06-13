@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 42 |
+| ⚠ 输出不一致 (DIFF) | 41 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 556 |
+| ✅ 已完成 (PASS) | 557 |
 | **总计** | **650** |
 
 ### ❌ C++编译失败
@@ -83,7 +83,6 @@
 [x] open_recl_direct  — Direct access RECL: fix formatted direct access seek once per WRITE/READ in write_builder
 [x] open_status  — OPEN STATUS specifiers: fix close(unit, status='delete') case-sensitive comparison; fix IOSTAT for STATUS='NEW' to match ifort (10)
 [x] ops  — already supported by existing pipeline (logical ops, string concat, arithmetic, relational ops)
-[ ] passing_cray
 [ ] random_number
 [ ] read_end
 [ ] read_end_empty
@@ -602,6 +601,7 @@
 [x] passing_arrays_2
 [x] passing_strings
 [x] passing_const_var
+[x] passing_cray  — Cray pointer parameter passing: pointee array passed via void*, already handled by existing pipeline
 [x] pointee_character
 [x] pointee_undeclared
 [x] pointer_target

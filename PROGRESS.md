@@ -12,8 +12,8 @@
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
 | ⚠ 输出不一致 (DIFF) | 3 |
-| ⊘ 黑名单 (blacklist) | 59 |
-| ✅ 已完成 (PASS) | 625 |
+| ⊘ 黑名单 (blacklist) | 58 |
+| ✅ 已完成 (PASS) | 626 |
 | **总计** | **687** |
 
 ### ❌ C++编译失败
@@ -108,7 +108,6 @@
 [x] char2function  — 使用非标准 DEC 逗号子串语法 chrx(2,4)，gfortran/ifort 均无法编译；代码生成器已支持将 CHARACTER 标量变量的 FunctionCall 转译为子串访问
 [x] character_assign_star1  — CHARACTER*(*) 假设长度形参 + CHARACTER*N 赋值，ifort PASS，gfortran 编译器限制留黑名单
 [x] character_assign_star1_f90  — CHARACTER(LEN=*) 自由格式 LEN=* 解析修复，ifort PASS，gfortran 编译器限制留黑名单
-[ ] character_func
 [ ] character_function_3
 [ ] contains_func_in_func
 [ ] contains_sub_in_func
@@ -236,6 +235,7 @@
 [x] character_assign_star2
 [x] character_function
 [x] character_function_2
+[x] character_func  — CHARACTER*N external function return: hidden result buffer via void* ABI, already supported by existing CHARACTER function return type pipeline
 [x] character_integer
 [x] clog
 [x] conjg

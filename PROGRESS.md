@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 62 |
+| ⚠ 输出不一致 (DIFF) | 61 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 536 |
+| ✅ 已完成 (PASS) | 537 |
 | **总计** | **650** |
 
 ### ❌ C++编译失败
@@ -71,7 +71,7 @@
 [x] hollerith_disruptor  — Hollerith constants in DATA array: 4HEMA and 2H   integer encoding matches ifort -i8, already handled by existing implementation
 [x] hollerith_space  — Hollerith constant with trailing space mis-lexed: fix _tokenize_line to use lstrip() instead of strip() preserving trailing whitespace for Hollerith detection
 [x] huge  — HUGE intrinsic already supported: template f2c::huge(T) via numeric_limits<T>::max()
-[ ] if_spaghetti
+[x] if_spaghetti  — Arithmetic IF with label spaghetti (goto chains, forward references) already handled by existing arithmetic-if codegen (spec 322)
 [ ] ifix
 [ ] include
 [ ] include_test

@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 132 |
+| ⚠ 输出不一致 (DIFF) | 131 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 464 |
+| ✅ 已完成 (PASS) | 465 |
 | **总计** | **648** |
 
 ### ❌ C++编译失败
@@ -43,7 +43,7 @@
 
 [ ] arg_mismatch_fewer
 [x] arg_mismatch_string  — CHARACTER*N length mismatch: pad shorter args at call site; fix fmt wrap-around
-[ ] array_in_common_startwith_0
+[x] array_in_common_startwith_0
 [ ] atand
 [ ] call_func_var_pointer
 [ ] call_matmul_para
@@ -261,6 +261,7 @@
 [x] array_declaration_2  — DIMENSION redeclares scalar as array; integer list-directed field width fix
 [x] array_declaration_3  — Fix list-directed line wrapping: remove spurious col_pos=0 reset for variable-width types
 [x] array_in_abs
+[x] array_in_common_startwith_0  — COMMON block arrays with non-1 lower bounds (0:2)
 [x] array_operations
 [x] array_ops
 [x] assumed_shape_array

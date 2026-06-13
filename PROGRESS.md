@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 81 |
+| ⚠ 输出不一致 (DIFF) | 80 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 517 |
+| ✅ 已完成 (PASS) | 518 |
 | **总计** | **650** |
 
 ### ❌ C++编译失败
@@ -63,7 +63,7 @@
 [x] equivalence_08  — Scalar-array EQUIVALENCE alias index: fix local-to-local alias mapping to use base variable's Fortran indices
 [x] equivalence_10  — Simple EQUIVALENCE (X, Y) without offsets already handled by previous equivalence fixes
 [x] equivalence_11  — Local-to-local array EQUIVALENCE with offset: fix pointer offset and group span for offset-based equivalence groups
-[ ] equivalence_with_common
+[x] equivalence_with_common  — EQUIVALENCE with COMMON block: merge multi-mapping alias to minimum COMMON offset; fix f2c_logical size for ifort -i8
 [ ] f90_array
 [ ] f90_assign_array_at_decl
 [ ] f90_character_dim_and_size
@@ -433,6 +433,7 @@
 [x] equivalence_11  — Local-to-local array EQUIVALENCE with offset: fix pointer offset and group span for offset-based equivalence groups
 [x] equivalence_12  — Scalar-array EQUIVALENCE starting at index 1: existing C++ reference alias logic handles 1-based array-scalar equivalence correctly
 [x] equivalence_data  — DATA init for EQUIVALENCE aliases of COMMON variables: emit DATA through alias pointer after EQUIVALENCE refs, with file-scope one-time guard
+[x] equivalence_with_common  — EQUIVALENCE with COMMON block: merge multi-mapping alias to minimum COMMON offset; fix f2c_logical size for ifort -i8
 [x] exp
 [x] equivalence_mixed
 [x] equivalence_09

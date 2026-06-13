@@ -99,9 +99,14 @@ struct iostat_var {
 };
 
 // LOGICAL: distinct type for template dispatch (Fortran .TRUE. = -1, .FALSE. = 0)
-// When -DF2C_INTEGER_IS_I8, matches gfortran -fdefault-integer-8 (8-byte logical).
+// With gfortran -fdefault-integer-8 (-i8), LOGICAL promotes to 8 bytes.
+// With ifort -i8, LOGICAL stays at 4 bytes (only INTEGER grows).
 #ifdef F2C_INTEGER_IS_I8
-using f2c_logical_t = int64_t;
+#ifndef F2C_COMPILER_IFORT
+using f2c_logical_t = int64_t;   // gfortran -i8: 8-byte logical
+#else
+using f2c_logical_t = int32_t;   // ifort -i8: 4-byte logical
+#endif
 #else
 using f2c_logical_t = int32_t;
 #endif

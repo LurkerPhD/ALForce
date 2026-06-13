@@ -2460,12 +2460,15 @@ class CppGenerator:
                     dim_map[vname] = total
         return dim_map
 
-    @staticmethod
-    def _fortran_type_size(fort_type: str, kind: int = 0, char_len: int = 0) -> int:
+    def _fortran_type_size(self, fort_type: str, kind: int = 0, char_len: int = 0) -> int:
         """Return byte size of a Fortran type, respecting kind and -i8/-r8 defaults.
         
         With -i8: INTEGER → 8 bytes, INTEGER*4 → 4 bytes, etc.
         With -r8: REAL → 8 bytes, REAL*4 → 4 bytes, etc.
+        
+        LOGICAL promotion depends on compiler:
+        - gfortran -i8: LOGICAL → 8 bytes (matches -fdefault-integer-8)
+        - ifort   -i8: LOGICAL stays at 4 bytes
         """
         t = fort_type.upper()
         if t == "CHARACTER":
@@ -2476,7 +2479,13 @@ class CppGenerator:
             return 16  # 2 * f2c_real (-r8: 2*8=16)
         if t == "LOGICAL":
             kind_map = {1: 1, 2: 2, 4: 4, 8: 8}
-            return kind_map.get(kind, 4)
+            default_sz = kind_map.get(kind, 0)
+            if default_sz:
+                return default_sz
+            # Bare LOGICAL (no kind): size depends on compiler -i8 flag
+            if getattr(self, 'int_width', 4) == 8 and "gfortran" in getattr(self, 'fortran_compiler', 'gfortran'):
+                return 8  # gfortran -i8 promotes LOGICAL
+            return 4  # ifort always keeps LOGICAL at 4 bytes
         if t == "INTEGER":
             kind_map = {1: 1, 2: 2, 4: 4, 8: 8}
             return kind_map.get(kind, 8)  # default 8 with -i8
@@ -2510,11 +2519,12 @@ class CppGenerator:
     def _collect_equivalence_info(self, body: list, common_names: set) -> dict:
         """Scan body for Equivalence nodes and map alias variables to base variables.
 
-        Returns {alias_var_name: (base_name, [indices])}
-        where base_name is the variable providing storage and indices are the
-        Fortran 1-based indices into the base.
+        Returns {alias_var_name: [(base_name, base_indices, alias_indices), ...]}
+        where each tuple maps one EQUIVALENCE group.  Multiple entries for the same
+        alias occur when separate EQUIVALENCE groups partition an array across
+        several base variables (e.g., XBEAMS(1..4) → XBEAMC..XBEAMF).
         """
-        equiv_map = {}
+        equiv_map: dict[str, list] = {}
         for stmt in body:
             if not isinstance(stmt, dict):
                 continue
@@ -2539,7 +2549,8 @@ class CppGenerator:
                         vname = var.get("name", "").lower()
                         indices = var.get("indices", [])
                         if vname != array_var and vname not in common_names:
-                            equiv_map[vname] = (array_var, array_indices, indices)
+                            equiv_map.setdefault(vname, []).append(
+                                (array_var, array_indices, indices))
                 else:
                     # Local-to-local EQUIVALENCE: pick first variable with indices as base
                     base_var = None
@@ -2560,8 +2571,42 @@ class CppGenerator:
                         vname = var.get("name", "").lower()
                         indices = var.get("indices", [])
                         if vname != base_var and vname not in common_names:
-                            equiv_map[vname] = (base_var, base_indices if base_indices else [1], indices if indices else [1])
-        return equiv_map
+                            equiv_map.setdefault(vname, []).append(
+                                (base_var, base_indices if base_indices else [1],
+                                 indices if indices else [1]))
+        # Simplify: when an alias maps to multiple COMMON variables, keep only the
+        # mapping to the COMMON variable with the smallest byte offset (the array
+        # base).  Offsets are available from _common_var_offsets when called from
+        # _emit_equivalence_refs (which is the main consumer); fall back to the
+        # smallest alias index when offsets are not yet computed.
+        merged: dict[str, tuple] = {}
+        for aname, eq_list in equiv_map.items():
+            if len(eq_list) == 1:
+                merged[aname] = eq_list[0]
+                continue
+            # Multi-mapping: pick the COMMON base with minimum offset.
+            common_candidates = []
+            non_common = []
+            has_offsets = hasattr(self, '_common_var_offsets')
+            for (bname, bindices, aindices) in eq_list:
+                if bname in common_names and has_offsets:
+                    common_candidates.append(
+                        (self._common_var_offsets.get(bname, 999999), bname, bindices, aindices))
+                elif bname in common_names and not has_offsets:
+                    common_candidates.append(
+                        (0, bname, bindices, aindices))
+                else:
+                    non_common.append((bname, bindices, aindices))
+            if common_candidates:
+                if has_offsets:
+                    common_candidates.sort(key=lambda x: x[0])
+                _, bname, bindices, aindices = common_candidates[0]
+                merged[aname] = (bname, bindices, [aindices[0]])
+            elif non_common:
+                merged[aname] = non_common[0]
+            else:
+                merged[aname] = eq_list[0]
+        return merged
 
     def _emit_equivalence_refs(self, equiv_map: dict, scope_unit: dict, common_names: set):
         """Emit C++ reference declarations for EQUIVALENCE aliases."""

@@ -102,7 +102,7 @@
 
 > 编译器限制或底层ABI差异导致无法编译/输出不可比，不纳入开发
 
-[ ] addIntSize
+[x] addIntSize  — Fortran 源码语法错误（未声明变量 nvertex，数组切片与标量运算 rank 不匹配），gfortran/ifort 均无法编译
 [ ] arg_mismatch_external
 [ ] arg_mismatch_kind
 [ ] atan2

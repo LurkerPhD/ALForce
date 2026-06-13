@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 35 |
+| ❌ convert失败 | 34 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 419 |
+| ✅ 已完成 (PASS) | 420 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -34,7 +34,6 @@
 
 > Pipeline 转换（Fortran → C++）失败
 
-[ ] character_assign_star2
 [ ] conjg
 [ ] const_expressions_2
 [ ] cray_pointer_basic
@@ -328,6 +327,7 @@
 [x] character_1_f90
 [x] character_array_in_common
 [x] character_assign
+[x] character_assign_star2
 [x] character_function
 [x] character_function_2
 [x] character_integer

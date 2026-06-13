@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 117 |
+| ⚠ 输出不一致 (DIFF) | 116 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 479 |
+| ✅ 已完成 (PASS) | 480 |
 | **总计** | **648** |
 
 ### ❌ C++编译失败
@@ -48,7 +48,6 @@
 [x] call_matmul_para  — Fixed list-directed double field width from 22 to 24 to match ifort -r8
 [x] common_equivalence_5
 [x] common_equivalence_simple_3  — COMMON block EQUIVALENCE with non-1 lower bounds (0:1, -1:2) already handled
-[ ] const_char2char
 [ ] const_expressions
 [ ] contains_sub_in_if2
 [ ] contains_sub_in_if_loc
@@ -350,6 +349,7 @@
 [x] confusing_var_names
 [x] const_analysis_1
 [x] const_analysis_2
+[x] const_char2char  — Hollerith constant: WRITE outputs characters directly; CALL arg uses correct f2c_real type
 [x] const_expressions_2
 [x] contains_conflict_name
 [x] contains_func_in_if

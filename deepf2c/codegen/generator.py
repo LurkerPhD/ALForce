@@ -446,6 +446,11 @@ class CppGenerator:
         """Convert a write/print io_list item to C++ expression string.
         Expands bare array identifiers to f2c::ido loops for pointer-based arrays
         or declared-dimension arrays."""
+        # HOLLERITH literal in write context: output characters directly
+        if isinstance(node, dict) and node.get("__type__") == "Literal" and node.get("lit_type") == "HOLLERITH":
+            h_str = str(node.get("value", "0"))
+            chars = CppGenerator._hollerith_to_chars(h_str)
+            return f'"{chars}"'
         expr = self._expr_str(node)
         if isinstance(node, dict) and node.get("__type__") == "Identifier":
             iname = node.get("name", "").lower()
@@ -7479,6 +7484,10 @@ class CppGenerator:
                     pre_lines.append(f"f2c::fstring<{str_len}> {tmp_name} = {lit_val};")
                     if a_idx in char_star_param_indices:
                         hidden_len_args.append(str(str_len))
+                    arg_strs.append(f"&{tmp_name}")
+                elif lit_type == "HOLLERITH":
+                    # Hollerith literal: store bit pattern as f2c_real (matches hollerith_to_real return type)
+                    pre_lines.append(f"f2c_real {tmp_name} = {lit_val};")
                     arg_strs.append(f"&{tmp_name}")
                 else:
                     pre_lines.append(f"f2c_integer {tmp_name} = {lit_val};")

@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 55 |
+| ⚠ 输出不一致 (DIFF) | 54 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 543 |
+| ✅ 已完成 (PASS) | 544 |
 | **总计** | **650** |
 
 ### ❌ C++编译失败
@@ -75,7 +75,6 @@
 [x] include  — INCLUDE directive resolution in preprocessor step
 [x] include_test  — INCLUDE directive resolution in preprocessor step (same fix)
 [x] inquire_opened  — INQUIRE(FILE=..., OPENED=) with path variants: already supported by existing runtime inquire_file_builder path normalization (realpath)
-[ ] integer_eq_character
 [ ] integer_str
 [ ] intrinsic_func_iand
 [ ] intrinsic_func_ishft
@@ -528,6 +527,7 @@
 [x] int_literal_eq_int_literal
 [x] integer
 [x] integer_character
+[x] integer_eq_character  — Hollerith integer-equality comparison: 4HABCD style Hollerith constants assigned to integer array, .eq. comparison against 4HDEQI; uninitialized CHARACTER*8 variable comparison with 'DEQATN'; no codegen changes needed
 [x] integer_star_2_array
 [x] intent_attribute
 [x] interface

@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 52 |
+| ⚠ 输出不一致 (DIFF) | 50 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 546 |
+| ✅ 已完成 (PASS) | 548 |
 | **总计** | **650** |
 
 ### ❌ C++编译失败
@@ -77,8 +77,8 @@
 [x] inquire_opened  — INQUIRE(FILE=..., OPENED=) with path variants: already supported by existing runtime inquire_file_builder path normalization (realpath)
 [x] integer_str  — Hollerith DATA INTEGER init: already supported by existing pipeline
 [x] intrinsic_func_iand  — IAND intrinsic: already supported by existing pipeline (bit_iand in common.h)
-[ ] intrinsic_func_ishft
-[ ] intrinsic_func_ishft_2
+[x] intrinsic_func_ishft  — ISHFT intrinsic: logical shift via f2c::ishft(i, shift)
+[x] intrinsic_func_ishft_2  — ISHFT intrinsic: ishft(-1,-1) and ishft(-1,1) for i8
 [ ] intrinsics_as_actual_arg
 [ ] multi_common
 [ ] namelist
@@ -533,6 +533,8 @@
 [x] interface
 [x] interface_block
 [x] internal_procedure
+[x] intrinsic_func_ishft  — ISHFT intrinsic: logical shift via f2c::ishft(i, shift)
+[x] intrinsic_func_ishft_2  — ISHFT intrinsic: ishft(-1,-1) and ishft(-1,1) for i8
 [x] intrinsic_with_data_type
 [x] intrinsics_anint
 [x] intrinsics_dlog10

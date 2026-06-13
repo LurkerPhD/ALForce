@@ -5831,6 +5831,54 @@ class CppGenerator:
                 if last_tgt:
                     self._emit(f"{last_tgt}[{j - len(targets) + 1}] = {self._expr_str(values[j])};")
 
+    def _emit_array_constructor_implied_do(self, vals: list, tgt_str: str, tgt_key: str):
+        """Emit for-loop expansion for ArrayConstructor with ImpliedDo values."""
+        # Determine element type from target variable
+        pt = self._local_var_types.get(tgt_key, "")
+        elem_type = pt if pt else "f2c_integer"
+        # Strip pointer/array type decorators to get base type
+        base_type = elem_type.replace("*", "").strip()
+        if not base_type or base_type == "f2c::fstring<1>":
+            base_type = "f2c_integer"
+        # Compute total number of values from all ImpliedDos
+        total = 0
+        for v in vals:
+            if isinstance(v, dict) and v.get("__type__") == "ImpliedDo":
+                total += self._implied_do_value_count(v)
+            else:
+                total += 1
+        self._tmp_counter += 1
+        ai = self._tmp_counter
+        self._emit(f"{{")
+        self._emit(f"    f2c_integer _f2c_ai_{ai} = 0;")
+        for v in vals:
+            if isinstance(v, dict) and v.get("__type__") == "ImpliedDo":
+                self._emit_array_constructor_ido_loop(v, tgt_str, f"_f2c_ai_{ai}")
+            else:
+                val_str = self._expr_str(v)
+                self._emit(f"    {tgt_str}[_f2c_ai_{ai}++] = {val_str};")
+        self._emit(f"}}")
+
+    def _emit_array_constructor_ido_loop(self, ido: dict, tgt_str: str, counter: str):
+        """Recursively emit for loops for an ImpliedDo in an array constructor."""
+        body = ido.get("body")
+        var = ido.get("var", "i")
+        start = self._expr_str(ido.get("start"))
+        end = self._expr_str(ido.get("end"))
+        step = ido.get("step")
+        step_str = f" += {self._expr_str(step)}" if step is not None else "++"
+        self._emit(f"    for (f2c_integer {var} = {start}; {var} <= {end}; {var}{step_str}) {{")
+        if isinstance(body, dict) and body.get("__type__") == "ImpliedDo":
+            self._emit_array_constructor_ido_loop(body, tgt_str, counter)
+        elif isinstance(body, list):
+            for item in body:
+                item_str = self._expr_str(item)
+                self._emit(f"        {tgt_str}[{counter}++] = {item_str};")
+        else:
+            body_str = self._expr_str(body)
+            self._emit(f"        {tgt_str}[{counter}++] = {body_str};")
+        self._emit(f"    }}")
+
     def _emit_data_single_implied_do(self, ido: dict, values: list):
         """Emit a single ImpliedDo DATA target with its values."""
         body = ido.get("body")
@@ -6360,6 +6408,13 @@ class CppGenerator:
         # Handle ArrayConstructor: name = {val1, val2, ...}
         if isinstance(value, dict) and value.get("__type__") == "ArrayConstructor":
             vals = value.get("values", [])
+            # Check if any value contains ImpliedDo — need runtime loop expansion
+            has_implied_do = any(
+                isinstance(v, dict) and v.get("__type__") == "ImpliedDo" for v in vals
+            )
+            if has_implied_do:
+                self._emit_array_constructor_implied_do(vals, tgt_str, tgt_key)
+                return
             items = ", ".join(self._expr_str(v) for v in vals)
             # If target is still pending merge-decl (not yet emitted), merge with declaration
             if tgt_key in self._pending_merge_decls:
@@ -6393,7 +6448,7 @@ class CppGenerator:
                     flats = "[0]"
                     # Determine element type from target or value literals
                     if tgt_key:
-                        elem_type = self._get_implicit_type({"body": []}, tgt_key)
+                        elem_type = self._local_var_types.get(tgt_key, self._get_implicit_type({"body": []}, tgt_key))
                     else:
                         # For MemberAccess or other complex targets, infer from value lit_type
                         val_lit_type = None
@@ -6431,6 +6486,31 @@ class CppGenerator:
         # Skip for std::vector variables (allocatable arrays)
         if (isinstance(target, dict) and target.get("__type__") == "Identifier"
                 and not target.get("indices")):
+            # Special case: RESHAPE intrinsic with ArrayConstructor first arg
+            if (isinstance(value, dict) and value.get("__type__") == "FunctionCall"
+                    and value.get("name", "").lower() == "reshape"):
+                args = value.get("args", [])
+                if args and isinstance(args[0], dict) and args[0].get("__type__") == "ArrayConstructor":
+                    vals = args[0].get("values", [])
+                    items = ", ".join(self._expr_str(v) for v in vals)
+                    dims = self._get_var_dim(tgt_key)
+                    total = 0
+                    for d in dims:
+                        if isinstance(d, list) and len(d) > 0:
+                            if len(d) >= 2 and d[1] != ":" and d[1] is not None:
+                                sz = int(d[1]) - int(d[0]) + 1
+                                total = total * sz if total else sz
+                            elif isinstance(d[0], (str, int)) and str(d[0]) != "*":
+                                try:
+                                    sz = int(str(d[0]))
+                                    total = total * sz if total else sz
+                                except ValueError:
+                                    total = 0
+                    if total == 0:
+                        total = len(vals)
+                    elem_type = self._local_var_types.get(tgt_key, "f2c_integer")
+                    self._emit(f"{{ {elem_type} const _f2c_tmp[] = {{{items}}}; std::copy(&_f2c_tmp[0], &_f2c_tmp[0] + {total}, &{tgt_str}[0]); }}")
+                    return
             dims = self._get_var_dim(tgt_key)
             # Check if allocatable (deferred-shape dim with ":")
             is_allocatable_var = False
@@ -9049,9 +9129,22 @@ class CppGenerator:
                 if str_len < 1:
                     str_len = 1
                 return f"f2c::fstring<{str_len}> {tmp_name} = {lit_val};", f"&{tmp_name}"
-        # Default: use f2c_integer for non-literal expressions
-        expr_str = self._expr_str(arg_node)
-        return f"f2c_integer {tmp_name} = {expr_str};", f"&{tmp_name}"
+        if isinstance(arg_node, dict) and arg_node.get("__type__") == "ArrayConstructor":
+            vals = arg_node.get("values", [])
+            items = ", ".join(self._expr_str(v) for v in vals)
+            # Determine element type from values
+            elem_type = "f2c_integer"
+            for v in vals:
+                if isinstance(v, dict):
+                    lt = v.get("lit_type", "")
+                    if lt == "REAL" or lt == "DOUBLE":
+                        elem_type = "f2c_real"
+                    elif lt == "CHARACTER":
+                        elem_type = "f2c::fstring<1>"
+            tmp_arr = f"_f2c_tmp_{self._tmp_counter}"
+            self._tmp_counter += 1
+            decl = f"{elem_type} {tmp_arr}[] = {{{items}}};"
+            return (decl, f"&{tmp_arr}[0]")
 
     def _get_call_host_args(self, callee_name: str) -> list:
         """Get parent host variable address expressions for a contained subprogram call.

@@ -1155,8 +1155,23 @@ struct write_builder {
                     fprintf(fp, fmt_spec.c_str(), val);
             }
             else if constexpr (is_fstring<std::decay_t<T>>::value) {
-                // Fortran CHARACTER: output exactly capacity() chars (fixed-width, space-padded)
-                fwrite(val.data(), 1, val.capacity(), fp);
+                // Fortran CHARACTER: respect format width for A format
+                // Extract width from fmt_spec (e.g., "%2s" → width=2)
+                int _spec_w = 0;
+                if (fmt_spec.size() >= 3 && fmt_spec.front() == '%' && fmt_spec.back() == 's') {
+                    _spec_w = std::atoi(fmt_spec.c_str() + 1);
+                }
+                if (_spec_w > 0) {
+                    // Fortran Aw: write right-justified in field of width w
+                    size_t _len = val.capacity();
+                    // Strip trailing spaces/zeros for width computation
+                    while (_len > 0 && (val.data()[_len-1] == ' ' || val.data()[_len-1] == '\0')) _len--;
+                    int _pad = std::max(0, _spec_w - (int)_len);
+                    for (int _i = 0; _i < _pad; _i++) fputc(' ', fp);
+                    if (_len > 0) fwrite(val.data(), 1, std::min(_len, (size_t)_spec_w), fp);
+                } else {
+                    fwrite(val.data(), 1, val.capacity(), fp);
+                }
             }
             else if constexpr (std::is_same_v<std::decay_t<T>, std::string>) {
                 // std::string from caller-side temp (string concat, etc.)

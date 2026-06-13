@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 1 |
-| ❌ convert失败 | 37 |
+| ❌ convert失败 | 36 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 417 |
+| ✅ 已完成 (PASS) | 418 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -34,7 +34,6 @@
 
 > Pipeline 转换（Fortran → C++）失败
 
-[ ] array_constructor
 [ ] assumed_shape_array
 [ ] character_assign_star2
 [ ] conjg
@@ -294,6 +293,7 @@
 [x] arg_mismatch_extra
 [x] arg_mismatch_scalar_array
 [x] arr_float_2
+[x] array_constructor
 [x] array_in_abs
 [x] array_operations
 [x] array_ops

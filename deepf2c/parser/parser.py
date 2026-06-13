@@ -3836,11 +3836,25 @@ class FortranParser:
                 if self.match(TokenKind.DELIMITER, ","):
                     self.advance()
                     continue
-                expr = self.parse_expression()
-                if expr is not None:
-                    values.append(expr)
+                # Try implied-DO first: (expr-list, var=start, end [, step])
+                if (self.peek().kind == TokenKind.DELIMITER and
+                    self.peek().value == "("):
+                    ido = self._try_parse_implied_do()
+                    if ido is not None:
+                        values.append(ido)
+                    else:
+                        # Not an implied-DO, parse as parenthesized expression
+                        self.advance()  # consume (
+                        expr = self.parse_expression()
+                        self.expect(TokenKind.DELIMITER, ")")
+                        if expr is not None:
+                            values.append(expr)
                 else:
-                    break
+                    expr = self.parse_expression()
+                    if expr is not None:
+                        values.append(expr)
+                    else:
+                        break
                 if self.match(TokenKind.DELIMITER, ","):
                     self.advance()
             if self.match(TokenKind.DELIMITER, "/)"):
@@ -3933,6 +3947,14 @@ class FortranParser:
                             TokenKind.INTEGER_LIT,
                             TokenKind.REAL_LIT, TokenKind.DOUBLE_LIT,
                             TokenKind.STRING_LIT, TokenKind.HEX_LIT):
+                expr = self.parse_expression()
+                if expr is not None:
+                    exprs.append(expr)
+                else:
+                    break
+            # Handle array constructor starters: (/ ... /) and [ ... ]
+            elif (tok.kind == TokenKind.DELIMITER and
+                  tok.value in ("(/", "[")):
                 expr = self.parse_expression()
                 if expr is not None:
                     exprs.append(expr)

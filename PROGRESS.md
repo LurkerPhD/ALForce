@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 18 |
+| ❌ convert失败 | 17 |
 | ⚠ 输出不一致 (DIFF) | 14 |
 | ⊘ 黑名单 (blacklist) | 11 |
-| ✅ 已完成 (PASS) | 597 |
+| ✅ 已完成 (PASS) | 598 |
 | **总计** | **640** |
 
 ### ❌ C++编译失败
@@ -25,7 +25,6 @@
 > Pipeline 转换（Fortran → C++）失败
 
 [x] comm_EQ_name
-[ ] common_equivalence_1
 [ ] common_equivalence_5
 [ ] common_equivalence_simple_3
 [ ] common_equivalence_simple_4
@@ -168,6 +167,7 @@
 [x] common_4
 [x] common_5
 [x] common_blockdata_multifile
+[x] common_equivalence_1
 [x] common_equivalence_2
 [x] common_equivalence_3
 [x] common_equivalence_4

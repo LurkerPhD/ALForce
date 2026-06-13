@@ -108,7 +108,14 @@ public:
         } else if (action_lower == "WRITE") {
             mode = "w";
         } else if (action_lower == "READWRITE") {
-            mode = "r+";
+            // r+ requires file to exist; try w+ if file does not exist
+            if (filename) {
+                FILE* test_fp = fopen(filename, "r");
+                if (test_fp) { fclose(test_fp); mode = "r+"; }
+                else { mode = "w+"; }
+            } else {
+                mode = "w+";
+            }
         } else if (strcasecmp(status, "OLD") == 0) {
             // OLD: file must exist. fopen will fail for non-existent files.
             // For ACCESS='STREAM' with FORM='UNFORMATTED', use "rb"

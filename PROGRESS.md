@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 8 |
+| ⚠ 输出不一致 (DIFF) | 7 |
 | ⊘ 黑名单 (blacklist) | 15 |
-| ✅ 已完成 (PASS) | 616 |
+| ✅ 已完成 (PASS) | 617 |
 | **总计** | **640** |
 
 ### ❌ C++编译失败
@@ -31,7 +31,6 @@
 > C++ 输出与 Fortran 基准对比不一致
 
 [ ] equivalence_with_common
-[ ] open_position_action
 [ ] point_chage
 [ ] read_fmt_double
 [ ] strings_size_dim
@@ -509,6 +508,7 @@
 [x] open_delim
 [x] open_pad_iostat
 [x] open_position
+[x] open_position_action
 [x] open_recl_direct
 [x] open_replace
 [x] open_status

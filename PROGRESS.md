@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 136 |
+| ⚠ 输出不一致 (DIFF) | 135 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 460 |
+| ✅ 已完成 (PASS) | 461 |
 | **总计** | **648** |
 
 ### ❌ C++编译失败
@@ -43,7 +43,6 @@
 
 [ ] arg_mismatch_fewer
 [x] arg_mismatch_string  — CHARACTER*N length mismatch: pad shorter args at call site; fix fmt wrap-around
-[ ] array_declaration_1
 [ ] array_declaration_2
 [ ] array_declaration_3
 [ ] array_example
@@ -260,6 +259,7 @@
 [x] arr_float_2
 [x] array_assign
 [x] array_constructor
+[x] array_declaration_1  — DIMENSION redeclares scalar as array; merged via _merge_declarations
 [x] array_in_abs
 [x] array_operations
 [x] array_ops

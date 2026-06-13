@@ -9907,6 +9907,44 @@ class CppGenerator:
                     return f"present_(_p_{aname})"
                 # Fallback for non-identifier args (unusual but handled)
                 return f"present_(&({self._expr_str(arg0)}))"
+            # Special case: RESHAPE intrinsic — unpack shape array, handle PAD/ORDER
+            if name.upper() == "RESHAPE":
+                args = node.get("args", [])
+                src_str = self._expr_str(args[0])
+                # Extract shape dimensions (Fortran: (/d1, d2/) → d1, d2)
+                shape_args = []
+                pad_value = None
+                order_args = []
+                for a in args[1:]:
+                    if isinstance(a, dict) and a.get("__type__") == "BinaryOp" and a.get("op") == "=":
+                        kw = a.get("left", {}).get("name", "").lower()
+                        val = a.get("right")
+                        if kw == "pad":
+                            if isinstance(val, dict) and val.get("__type__") == "ArrayConstructor":
+                                vals = val.get("values", [])
+                                if vals:
+                                    pad_value = self._expr_str(vals[0])
+                        elif kw == "order":
+                            if isinstance(val, dict) and val.get("__type__") == "ArrayConstructor":
+                                for v in val.get("values", []):
+                                    order_args.append(self._expr_str(v))
+                    else:
+                        shape_args.append(self._expr_str(a))
+                # Build return expression
+                if len(shape_args) == 1 and isinstance(args[1], dict) and args[1].get("__type__") == "ArrayConstructor":
+                    # shape is ArrayConstructor; it was serialized as comma-separated
+                    dim_strs = [self._expr_str(v) for v in args[1].get("values", [])]
+                    result = f"f2c::reshape({src_str}, {', '.join(dim_strs)}"
+                else:
+                    result = f"f2c::reshape({src_str}, {', '.join(shape_args)}"
+                # Handle pad_value
+                if pad_value is not None:
+                    result += f", {pad_value}"
+                # Handle order_args  
+                if order_args:
+                    result += f", {', '.join(order_args)}"
+                result += ")"
+                return result
             c_func = FORTRAN_INTRINSIC_TO_C.get(name.upper(), "")
             args = node.get("args", [])
             # Special case: CONJG with dcomplex argument → use dconjg

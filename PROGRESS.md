@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 8 |
+| ❌ convert失败 | 7 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 448 |
+| ✅ 已完成 (PASS) | 449 |
 | **总计** | **648** |
 
 ### ❌ C++编译失败
@@ -33,7 +33,7 @@
 > Pipeline 转换（Fortran → C++）失败
 
 [x] power
-[ ] reshape
+[x] reshape
 [ ] select_case_example
 [ ] sequence_type
 [ ] sizeof
@@ -610,6 +610,7 @@
 [x] real_array_sum
 [x] recursive_subroutine
 [x] recursive_subroutine_f90
+[x] reshape
 [x] return_char
 [x] rewind
 [x] save_0

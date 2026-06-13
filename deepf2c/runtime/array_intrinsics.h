@@ -419,6 +419,101 @@ arr2d<T> reshape(const arr1d<T>& src,
     return result;
 }
 
+// RESHAPE with PAD value
+template<typename T>
+arr2d<T> reshape(const arr1d<T>& src,
+                     f2c_integer d1, f2c_integer d2,
+                     f2c_integer pad_value) {
+    arr2d<T> result;
+    result.allocate(d1, d2);
+
+    f2c_integer total = d1 * d2;
+    f2c_integer n = src.extent < total ? src.extent : total;
+
+    for (f2c_integer j = 0; j < d2; j++) {
+        for (f2c_integer i = 0; i < d1; i++) {
+            f2c_integer src_idx = i + j * d1;
+            if (src_idx < n) {
+                result.data[i * result.s1 + j * result.s2]
+                    = src.data[src_idx * src.stride];
+            } else {
+                result.data[i * result.s1 + j * result.s2] = static_cast<T>(pad_value);
+            }
+        }
+    }
+    return result;
+}
+
+// RESHAPE with ORDER only (no PAD)
+template<typename T>
+arr2d<T> reshape(const arr1d<T>& src,
+                     f2c_integer d1, f2c_integer d2,
+                     f2c_integer o1, f2c_integer o2) {
+    arr2d<T> result;
+    result.allocate(d1, d2);
+
+    f2c_integer total = d1 * d2;
+    f2c_integer n = src.extent < total ? src.extent : total;
+
+    // Fortran ORDER=(/o1, o2/): o1 is the first subscript to vary (fastest),
+    // o2 is the last subscript to vary (slowest).
+    // So: slowest-varying dimension = o2, fastest-varying = o1.
+    // In C: outer loop = slowest-varying, inner loop = fastest-varying.
+    f2c_integer outer_ext = (o2 == 1) ? d1 : d2;
+    f2c_integer inner_ext = (o1 == 1) ? d1 : d2;
+
+    f2c_integer src_idx = 0;
+    for (f2c_integer outer = 0; outer < outer_ext; outer++) {
+        for (f2c_integer inner = 0; inner < inner_ext; inner++) {
+            // ci (dim1) is inner (fast) if o1(1)==1, else outer (slow)
+            // cj (dim2) is inner (fast) if o1(2)==2, else outer (slow)
+            f2c_integer ci = (o1 == 1) ? inner : outer;
+            f2c_integer cj = (o1 == 2) ? inner : outer;
+            if (src_idx < n) {
+                result.data[ci * result.s1 + cj * result.s2]
+                    = src.data[src_idx * src.stride];
+            } else {
+                result.data[ci * result.s1 + cj * result.s2] = T(0);
+            }
+            src_idx++;
+        }
+    }
+    return result;
+}
+
+// RESHAPE with PAD and ORDER
+template<typename T>
+arr2d<T> reshape(const arr1d<T>& src,
+                     f2c_integer d1, f2c_integer d2,
+                     f2c_integer pad_value,
+                     f2c_integer o1, f2c_integer o2) {
+    arr2d<T> result;
+    result.allocate(d1, d2);
+
+    f2c_integer total = d1 * d2;
+    f2c_integer n = src.extent < total ? src.extent : total;
+
+    // Fortran ORDER=(/o1, o2/): o1 is fastest-varying, o2 is slowest-varying.
+    f2c_integer outer_ext = (o2 == 1) ? d1 : d2;
+    f2c_integer inner_ext = (o1 == 1) ? d1 : d2;
+
+    f2c_integer src_idx = 0;
+    for (f2c_integer outer = 0; outer < outer_ext; outer++) {
+        for (f2c_integer inner = 0; inner < inner_ext; inner++) {
+            f2c_integer ci = (o1 == 1) ? inner : outer;
+            f2c_integer cj = (o1 == 2) ? inner : outer;
+            if (src_idx < n) {
+                result.data[ci * result.s1 + cj * result.s2]
+                    = src.data[src_idx * src.stride];
+            } else {
+                result.data[ci * result.s1 + cj * result.s2] = static_cast<T>(pad_value);
+            }
+            src_idx++;
+        }
+    }
+    return result;
+}
+
 // ── SIZE (raw C array) ──────────────────────────────────────────
 
 template<typename T, std::size_t N>

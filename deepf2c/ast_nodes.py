@@ -666,6 +666,7 @@ FORTRAN_INTRINSIC_TO_C = {
     "EOSHIFT":     "f2c::eoshift",
     "PACK":        "f2c::pack",
     "UNPACK":      "f2c::unpack",
+    "RESHAPE":     "f2c::reshape",
     "ADJUSTL":     "f2c::adjustl",
     "ADJUSTR":     "f2c::adjstr",
     "ATAN":        "std::atan",

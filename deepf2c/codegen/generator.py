@@ -96,6 +96,7 @@ class CppGenerator:
         self._func_ret_types: dict = {}  # function name -> C++ return type
         self._array_return_funcs: set = set()  # function names whose result is an array
         self._declared_dims: dict[str, list] = {}  # name -> dimensions for declared variables
+        self._equiv_write_sizes: dict[str, int] = {}  # equiv base -> original element count (before group expansion)
         self._format_labels: dict[int, str] = {}
         self._emitted_vars: set = set()  # track variable names already emitted to avoid duplicates
         self._char_star_params: dict[str, set] = {}  # sub_name → set of param indices that are CHARACTER*(*)
@@ -466,7 +467,12 @@ class CppGenerator:
                 if is_deferred:
                     size_expr = f"{safe_iname}.size()"
                 else:
-                    size_expr = self._array_size_expr(dims)
+                    # EQUIVALENCE base variable whose storage was expanded:
+                    # use the original declared size for output, not the expanded group span
+                    if iname in self._equiv_write_sizes:
+                        size_expr = str(self._equiv_write_sizes[iname])
+                    else:
+                        size_expr = self._array_size_expr(dims)
                 return f"f2c::ido(1, {size_expr}, [&](f2c_integer _f2c_fi) {{ return {safe_iname}[(_f2c_fi - 1)]; }})"
         # Handle array slice on member access: o%items(1:3)%value → f2c::ido loop
         if isinstance(node, dict) and node.get("__type__") == "MemberAccess":
@@ -1476,6 +1482,7 @@ class CppGenerator:
                 self._emit_unit(unit)
                 self._declared_dims.clear()
                 self._declared_dims.update(saved_dims)
+                self._equiv_write_sizes.clear()
 
             # Close extern "C" block
             self._emit("} // extern \"C\"")
@@ -2829,7 +2836,21 @@ class CppGenerator:
                 # Local-to-local array alias: emit as pointer to base array
                 # Both have same element type; the alias name becomes a pointer
                 self._local_var_types[vname] = f"{c_type}*"
-                self._emit(f"{c_type}* {safe_name} = {safe_base};")
+                # Compute pointer offset: base[bindices[0]-1] = alias[aindices[0]-1]
+                #   -> alias ptr = base ptr + (bindices[0] - aindices[0])
+                # Only apply offset when both indices are simple integers.
+                _bi_str = str(indices[0]) if indices else ""
+                _ai_str = str(alias_indices[0]) if alias_indices else ""
+                _bi_ok = _bi_str.lstrip('-').isdigit()
+                _ai_ok = _ai_str.lstrip('-').isdigit()
+                if _bi_ok and _ai_ok:
+                    _ptr_off = int(_bi_str) - int(_ai_str)
+                else:
+                    _ptr_off = 0  # Symbolic indices (e.g. PARAMETER refs): skip offset
+                if _ptr_off != 0:
+                    self._emit(f"{c_type}* {safe_name} = {safe_base} + {_ptr_off};")
+                else:
+                    self._emit(f"{c_type}* {safe_name} = {safe_base};")
                 # Register alias dimensions so write/array handling still works
                 if vname not in self._declared_dims:
                     self._declared_dims[vname] = alias_dims
@@ -3664,7 +3685,7 @@ class CppGenerator:
             buf_counter += 1
             self._equiv_char_buffers[buf_id] = buf_entries
             equiv_skip_base.add(bname)
-        for aname, (bname, bindices, _) in list(equiv_map.items()):
+        for aname, (bname, bindices, aindices) in list(equiv_map.items()):
             if bname in common_names:
                 # COMMON-based: extend the COMMON block if alias extends storage
                 alias_dims = body_dims.get(aname)
@@ -3706,14 +3727,60 @@ class CppGenerator:
             if not base_dims:
                 continue
             base_size = self._compute_total_size(base_dims)
-            if base_size > 0 and alias_size > base_size:
+            # Compute 0-based pointer offset: alias_ptr = base_ptr + (bindices[0] - aindices[0])
+            # Only apply offset when both indices are simple integers.
+            _bi_str = str(bindices[0]) if bindices else ""
+            _ai_str = str(aindices[0]) if aindices else ""
+            _bi_ok = _bi_str.lstrip('-').isdigit()
+            _ai_ok = _ai_str.lstrip('-').isdigit()
+            if _bi_ok and _ai_ok:
+                _ptr_off = int(_bi_str) - int(_ai_str)
+            else:
+                _ptr_off = 0  # Symbolic indices (e.g. PARAMETER refs): skip swap and offset
+            if _ptr_off < 0:
+                # Alias starts before base: swap base and alias so the pointer
+                # offset becomes positive (avoids negative array indexing).
+                # Update equiv_map: old alias becomes new base, old base becomes new alias.
+                new_base_name = aname
+                new_alias_name = bname
+                new_bindices = aindices
+                new_aindices = bindices
+                # Old alias (now base) is no longer an equiv alias; old base (now alias) is.
+                if new_alias_name.lower() not in equiv_names:
+                    equiv_names.add(new_alias_name.lower())
+                if new_base_name.lower() in equiv_names:
+                    equiv_names.discard(new_base_name.lower())
+                # Remove old entry from equiv_map and add swapped entry
+                if aname.lower() in equiv_map:
+                    del equiv_map[aname.lower()]
+                if new_alias_name.lower() in equiv_map:
+                    del equiv_map[new_alias_name.lower()]
+                equiv_map[new_alias_name.lower()] = (new_base_name, new_bindices, new_aindices)
+                # Compute new offset = new_bindices[0] - new_aindices[0] (positive)
+                _bi2 = int(new_bindices[0])
+                _ai2 = int(new_aindices[0])
+                _ptr_off = _bi2 - _ai2
+                # Swap sizes for span calculation below
+                alias_size, base_size = base_size, alias_size
+                alias_dims, base_dims = base_dims, alias_dims
+                bname = new_base_name
+            else:
+                # No swap needed: compute group span from base[0] to max
+                # of base end or alias end (which starts at _ptr_off)
+                pass
+            # Save original write size before expanding
+            if bname.lower() not in self._equiv_write_sizes:
+                self._equiv_write_sizes[bname.lower()] = base_size if base_size > 0 else 1
+            # Group span = max(base_size, ptr_off + alias_size)
+            group_span = max(base_size, _ptr_off + alias_size)
+            if base_size > 0 and group_span > base_size:
                 # Expand base's first dimension to accommodate alias by
                 # modifying the body declaration AST directly
                 for stmt in body:
                     if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                         for vi in stmt.get("variables", []):
                             if isinstance(vi, dict) and vi.get("name", "").lower() == bname:
-                                vi["dimension"] = [[alias_size]]
+                                vi["dimension"] = [[group_span]]
                                 break
 
         # Pre-scan for statement function definitions to exclude their names

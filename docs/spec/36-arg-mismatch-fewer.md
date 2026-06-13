@@ -63,8 +63,8 @@ The generated dummy variable is always of type `f2c_real`. This works correctly 
 
 CHARACTER-type parameters may not work correctly as the `f2c::fstring<N>` type has a different layout from `f2c_real`.
 
-Since the original Fortran behavior is **undefined** (reading garbage/uninitialized values), exact output matching is fundamentally impossible. This test case is added to the `diff` blacklist.
+Since the original Fortran behavior is **undefined** (reading garbage/uninitialized values), exact output matching is fundamentally impossible. The ifort reference program segfaults in `sub_expects_4` when accessing the second uninitialized parameter (`forrtl: severe (174): SIGSEGV`). This means even the Fortran reference output is incomplete/invalid.
 
 ## Status
 
-⊘ DIFF (blacklisted) — C++ compiles and runs without crashing, but output differs because Fortran accesses garbage values (UB) and may crash partway through, while C++ uses zero-initialized dummies.
+⊘ 黑名单 (blacklisted) — C++ compiles and runs without crashing, producing output for all calls. Fortran (ifort) segfaults in `sub_expects_4`, producing only 3 lines of output. The undefined behavior of calling subroutines with fewer arguments is a fundamental ABI/language difference that cannot be resolved at the transpiler or runtime level.

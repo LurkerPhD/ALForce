@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 48 |
+| ⚠ 输出不一致 (DIFF) | 47 |
 | ⊘ 黑名单 (blacklist) | 52 |
-| ✅ 已完成 (PASS) | 550 |
+| ✅ 已完成 (PASS) | 551 |
 | **总计** | **650** |
 
 ### ❌ C++编译失败
@@ -80,7 +80,6 @@
 [x] intrinsic_func_ishft  — ISHFT intrinsic: logical shift via f2c::ishft(i, shift)
 [x] intrinsic_func_ishft_2  — ISHFT intrinsic: ishft(-1,-1) and ishft(-1,1) for i8
 [x] intrinsics_as_actual_arg  — Intrinsic return (trim/to_string) as actual arg to CHARACTER*(*) param: use .data()/.size() instead of &.data()/.capacity() for the auto temp var
-[ ] namelist
 [ ] open_pad_iostat
 [ ] open_recl_direct
 [ ] open_replace
@@ -568,6 +567,7 @@
 [x] module_use_rename
 [x] msig
 [x] neqv_priority
+[x] namelist  — F77 NAMELIST I/O: detect bare group name in write(unit, groupname) / read(unit, groupname) syntax
 [x] namelist_f90
 [x] nested_select_if_demo
 [x] non_advancing_io

@@ -36,6 +36,8 @@ class FortranParser:
         self.pos = 0
         # Accumulated PARAMETER values: name.lower() -> int
         self._param_values: Dict[str, int] = {}
+        # Accumulated NAMELIST group names: group_name.lower() -> bool
+        self._namelist_groups: set = set()
 
     def peek(self) -> Token:
         if self.pos < len(self.tokens):
@@ -1703,6 +1705,8 @@ class FortranParser:
             self.expect(TokenKind.OPERATOR, "/")
         decl = Declaration(var_type="NAMELIST")
         decl.common_name = nml_name
+        if nml_name:
+            self._namelist_groups.add(nml_name.lower())
         self._parse_variable_list(decl)
         return decl
 
@@ -3308,6 +3312,9 @@ class FortranParser:
                             self._parse_io_specifier_value(io, spec)
                         elif internal_file is not None:
                             io.fmt = ident_value  # second bare identifier = format variable
+                        elif ident_value.lower() in self._namelist_groups:
+                            # F77-style namelist group: write(unit, groupname)
+                            io.nml_group = ident_value
                     elif self.peek().kind == TokenKind.STRING_LIT:
                         io.fmt = self.advance().value
                     elif self.match(TokenKind.DELIMITER, ","):

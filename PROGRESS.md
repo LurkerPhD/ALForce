@@ -11,8 +11,8 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 140 |
-| ⊘ 黑名单 (blacklist) | 51 |
+| ⚠ 输出不一致 (DIFF) | 139 |
+| ⊘ 黑名单 (blacklist) | 52 |
 | ✅ 已完成 (PASS) | 457 |
 | **总计** | **648** |
 
@@ -42,7 +42,6 @@
 > C++ 输出与 Fortran 基准对比不一致
 
 [ ] arg_mismatch_fewer
-[ ] arg_mismatch_kind
 [ ] arg_mismatch_string
 [ ] arg_mismatch_type
 [ ] array_assign
@@ -184,10 +183,11 @@
 
 ### ⊘ 黑名单
 
-> 编译器限制导致无法编译，不纳入开发
+> 编译器限制或底层ABI差异导致无法编译/输出不可比，不纳入开发
 
 [ ] addIntSize
 [ ] arg_mismatch_external
+[ ] arg_mismatch_kind
 [ ] atan2
 [ ] cabs
 [ ] calling_conversion_check

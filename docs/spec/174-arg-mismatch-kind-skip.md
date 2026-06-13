@@ -1,4 +1,4 @@
-# 174: SKIP — arg_mismatch_kind (Type mismatch output difference)
+# 174: SKIP — arg_mismatch_kind (Compiler memory layout difference, ifort re-validation)
 
 ## Problem
 
@@ -44,7 +44,9 @@ Larger→smaller mismatches (e.g., passing `REAL*8` where `REAL*4` expected) wer
 
 ## Why this can't fully PASS
 
-The remaining output differences are due to **compiler-specific variable layout**:
+The remaining output differences are due to **compiler-specific variable layout**. This is observed with both gfortran and ifort as the reference Fortran compiler:
+
+### gfortran (gcc) reference
 
 | Fortran gfortran | C++ g++ | Root cause |
 |---|---|---|
@@ -52,7 +54,17 @@ The remaining output differences are due to **compiler-specific variable layout*
 | `I8:  7235691546274693162` | `I8:  4632222434617983018` | Different adjacent memory at &i4val |
 | `MIX: ...` | `MIX: ...` | Combined effect |
 
-gfortran and g++ lay out local/static variables differently (alignment, padding, order). When a smaller type's pointer is passed to a subroutine expecting a larger type, the values read from beyond the variable boundary are **implementation-defined** and inherently non-deterministic between the two compilers.
+gfortran and g++ lay out local/static variables differently (alignment, padding, order).
+
+### ifort (Intel) reference (with `--int8 --real8`)
+
+| Fortran ifort | C++ g++ | Root cause |
+|---|---|---|
+| `R8:        0.000000` | `R8:       -0.000000` | Same value (±0), signed zero formatting |
+| `I8: -8429452507624767446` | `I8:  4632222434617983018` | Different adjacent memory at &i4val |
+| `MIX:    -0.0000***************` | `MIX:    -0.0000252831.98441000042` | Different adjacent memory + format overflow |
+
+ifort and g++ lay out local variables differently on the stack (alignment, padding, declaration order). When a smaller type's pointer is passed to a subroutine expecting a larger type (e.g., `call sub_i8(i4val)`), the values read from beyond the variable boundary are **implementation-defined** and inherently non-deterministic between the two compilers.
 
 This is analogous to "C++ integer max vs Fortran integer max" — a **fundamental platform/compiler difference** that cannot be resolved at the transpiler or runtime level.
 
@@ -62,6 +74,6 @@ This is analogous to "C++ integer max vs Fortran integer max" — a **fundamenta
 
 ## Impact
 
-- **arg_mismatch_kind**: SKIP (output mismatch — fundamental compiler memory layout difference)
-- Other tests: No regressions (larger→smaller memcpy path unchanged)
-- ABI correctness: Improved — raw pointer pass is now correct for all type mismatches
+- **arg_mismatch_kind**: SKIP (output mismatch — fundamental compiler memory layout difference, validated with both gfortran and ifort)
+- Other tests: No regressions (larger→smaller memcpy path unchanged, smaller→larger raw pointer path unchanged)
+- ABI correctness: Confirmed correct — raw pointer pass matches Fortran by-reference ABI for both gfortran and ifort

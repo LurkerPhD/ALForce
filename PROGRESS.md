@@ -11,8 +11,8 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 32 |
-| ⊘ 黑名单 (blacklist) | 55 |
+| ⚠ 输出不一致 (DIFF) | 31 |
+| ⊘ 黑名单 (blacklist) | 56 |
 | ✅ 已完成 (PASS) | 589 |
 | **总计** | **676** |
 
@@ -87,7 +87,6 @@
 [x] read_end_empty  — Handle empty-format READ with no data items via read_builder::_consume_record()
 [x] read_end_err  — READ with END= and ERR= specifier: handle read-time format/end-of-record errors via err label
 [ ] read_fmt_string
-[ ] read_format
 [ ] read_implied_do_1
 [ ] read_iostat_end_err_2
 [ ] read_iostat_from_file
@@ -166,6 +165,7 @@
 [x] read_fmt_real  — Interactive I/O: reads from unit 5 (stdin), test runner cannot provide piped input
 [x] read_fmt_slash  — Interactive I/O: reads from unit 5 (stdin) with slash format, test runner cannot provide piped input
 [x] read_fmt_x  — Interactive I/O: reads from unit 5 (stdin), test runner cannot provide piped input
+[x] read_format  — Interactive I/O: reads from unit 5 (stdin), test runner cannot provide piped input
 [ ] read_unformatted_str_arr
 [ ] real_hollerith
 [ ] sbut11

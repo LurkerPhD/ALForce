@@ -1025,7 +1025,7 @@ struct write_builder {
             else if constexpr (std::is_same<std::decay_t<T>, std::string>::value)
                 est = 2;
             else if constexpr (is_fstring<std::decay_t<T>>::value)
-                est = 2;  // leading space; full width varies
+                est = val.len();  // full width including trailing spaces
             else if constexpr (std::is_same<std::decay_t<T>, f2c_real>::value)
 #ifdef F2C_REAL_IS_DOUBLE
                 est = 25;  // match ifort -r8 field width
@@ -1068,9 +1068,10 @@ struct write_builder {
             }
             bool is_apostrophe = (delim == "APOSTROPHE" || delim == "apostrophe");
             bool is_quote = (delim == "QUOTE" || delim == "quote");
-            // Don't add separator space when previous item was also character type
-            // (Fortran list-directed doesn't separate consecutive character items)
-            if (!prev_char || first)
+            // At start of line (col_pos == 0), always add a separator space.
+            // Otherwise skip space when previous item was also character type
+            // (Fortran list-directed doesn't separate consecutive character items).
+            if (col_pos == 0 || !prev_char || first)
                 fprintf(fp, " ");
             if (is_apostrophe || is_quote) {
                 char q = is_apostrophe ? '\'' : '"';

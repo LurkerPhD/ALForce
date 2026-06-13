@@ -1020,6 +1020,10 @@ struct write_builder {
     // ── IOSTAT ──
     iostat_var iostat_ptr;
 
+    // ── Error tracking (for err= branches) ──
+    bool write_error = false;
+    bool ok() const { return !write_error; }
+
     // ── Direct access ──
     int rec_num = 0;
 
@@ -1589,10 +1593,16 @@ struct write_builder {
 
     // ── Destructor: finalize output ──
     ~write_builder() {
-        if (!fp) { iostat_ptr.assign(5007); return; }
+        if (!fp) { write_error = true; iostat_ptr.assign(5007); return; }
         // Check write access
         if (!units().can_write(unit_num)) {
+            write_error = true;
+            // Compiler-specific iostat values: gfortran uses 5007, ifort uses 47
+#ifdef F2C_COMPILER_IFORT
+            iostat_ptr.assign(47);
+#else
             iostat_ptr.assign(5007);
+#endif
             return;  // silently skip writes to read-only units
         }
         if (is_unformatted) { iostat_ptr.assign(0); return; }
@@ -1618,12 +1628,13 @@ struct write_builder {
             }
         }
         if (fflush(fp) != 0) {
+            write_error = true;
             iostat_ptr.assign(5007);
         } else {
             iostat_ptr.assign(0);
         }
         // Check if write errors occurred
-        if (ferror(fp)) iostat_ptr.assign(5007);
+        if (ferror(fp)) { write_error = true; iostat_ptr.assign(5007); }
         // Truncate file to current position after write (Fortran semantics:
         // sequential write to existing file truncates remaining old content)
         if (fp != stdout && fp != stderr && unit_num > 0) {

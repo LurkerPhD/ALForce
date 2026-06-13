@@ -10,10 +10,10 @@
 | 状态 | 数量 |
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
-| ❌ convert失败 | 13 |
+| ❌ convert失败 | 12 |
 | ⚠ 输出不一致 (DIFF) | 141 |
 | ⊘ 黑名单 (blacklist) | 51 |
-| ✅ 已完成 (PASS) | 443 |
+| ✅ 已完成 (PASS) | 444 |
 | **总计** | **648** |
 
 ### ❌ C++编译失败
@@ -32,7 +32,6 @@
 
 > Pipeline 转换（Fortran → C++）失败
 
-[ ] open_action
 [ ] open_position
 [ ] passing_const_var
 [ ] pointer_target
@@ -564,6 +563,7 @@
 [x] non_advancing_io
 [x] not
 [x] openFile
+[x] open_action
 [x] open_blank
 [x] open_chain
 [x] open_delim

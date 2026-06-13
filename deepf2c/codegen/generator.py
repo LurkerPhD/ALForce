@@ -1814,6 +1814,9 @@ class CppGenerator:
         if self.real_width == 8:
             self._emit('#define F2C_REAL_IS_DOUBLE')
             self._emit('#define F2C_FMT_REAL    "% 24.15e"  // Fortran -r8: list-directed double')
+        # Compiler-specific defines
+        if self.fortran_compiler == 'ifort':
+            self._emit('#define F2C_COMPILER_IFORT')
         self._emit('#include "runtime/common.h"')
         self._emit('#include "runtime/abi_mangle.h"')
         # Include common_blocks.h if COMMON blocks exist (emitted during generate())
@@ -8032,6 +8035,17 @@ class CppGenerator:
                 self._emit(''.join(parts) + ';')
                 return
 
+            # When err_label is set, check iostat after write (the temporary
+            # write_builder's destructor runs at ';' and sets iostat_var).
+            def _emit_write(prefix, items_str):
+                self._emit(f'{prefix}, {items_str};')
+                if err_label and iostat_var:
+                    self._emit(f'if ({iostat_var} != 0) goto label_{err_label};')
+            def _emit_write_noitems(prefix):
+                self._emit(f'{prefix};')
+                if err_label and iostat_var:
+                    self._emit(f'if ({iostat_var} != 0) goto label_{err_label};')
+
             if not fmt:
                 # Unformatted: write(unit).unformatted(), val1, val2, ...
                 has_implied = any(isinstance(i, dict) and i.get("__type__") == "ImpliedDo" for i in items)
@@ -8043,10 +8057,12 @@ class CppGenerator:
                         else:
                             item_parts.append(self._write_item_expr(item))
                     items_str = ", ".join(item_parts)
-                    self._emit(f'f2c::write({unit}).unformatted(){rec_suffix}{iostat_suffix}, {items_str};')
+                    _emit_write(f'f2c::write({unit}).unformatted(){rec_suffix}{iostat_suffix}', items_str)
                 elif items:
                     items_str = ", ".join(self._write_item_expr(i) for i in items)
-                    self._emit(f'f2c::write({unit}).unformatted(){rec_suffix}{iostat_suffix}, {items_str};')
+                    _emit_write(f'f2c::write({unit}).unformatted(){rec_suffix}{iostat_suffix}', items_str)
+                else:
+                    _emit_write_noitems(f'f2c::write({unit}).unformatted(){rec_suffix}{iostat_suffix}')
                 return
 
             if fmt == "*":
@@ -8060,12 +8076,12 @@ class CppGenerator:
                         else:
                             item_parts.append(self._write_item_expr(item))
                     items_str = ", ".join(item_parts)
-                    self._emit(f'f2c::write({unit}){iostat_suffix}, {items_str};')
+                    _emit_write(f'f2c::write({unit}){iostat_suffix}', items_str)
                 elif items:
                     items_str = ", ".join(self._write_item_expr(i) for i in items)
-                    self._emit(f'f2c::write({unit}){iostat_suffix}, {items_str};')
+                    _emit_write(f'f2c::write({unit}){iostat_suffix}', items_str)
                 else:
-                    self._emit(f'f2c::write({unit}){iostat_suffix};')
+                    _emit_write_noitems(f'f2c::write({unit}){iostat_suffix}')
             else:
                 # Formatted: f2c::write(unit, fmt), ... or f2c::write(unit, fmt).advance("NO"), ...
                 fmt_cpp = self._fmt_str(fmt)
@@ -8082,13 +8098,13 @@ class CppGenerator:
                         else:
                             item_parts.append(self._write_item_expr(item))
                     items_str = ", ".join(item_parts)
-                    self._emit(f"{w}, {items_str};")
+                    _emit_write(w, items_str)
                 else:
                     items_str = ", ".join(self._write_item_expr(i) for i in items)
                     if items_str:
-                        self._emit(f"{w}, {items_str};")
+                        _emit_write(w, items_str)
                     else:
-                        self._emit(f"{w};")
+                        _emit_write_noitems(w)
 
         elif io_type == "PRINT":
             fmt = stmt.get("fmt", "*")

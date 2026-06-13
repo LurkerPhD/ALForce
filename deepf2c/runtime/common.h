@@ -237,17 +237,8 @@ inline f2c_dcomplex operator-(f2c_dcomplex a, int s) { return {a.r - static_cast
 inline f2c_dcomplex operator*(f2c_dcomplex a, int s) { return {a.r * static_cast<f2c_double>(s), a.i * static_cast<f2c_double>(s)}; }
 inline f2c_dcomplex operator/(f2c_dcomplex a, int s) { return {a.r / static_cast<f2c_double>(s), a.i / static_cast<f2c_double>(s)}; }
 
-#ifndef F2C_REAL_IS_DOUBLE
-// f2c_dcomplex with C++ double — needed when f2c_double is a different type from double.
-// With F2C_REAL_IS_DOUBLE, f2c_double == double so the f2c_double overloads above suffice.
-inline f2c_dcomplex operator+(f2c_dcomplex a, double s) { return {a.r + s, a.i}; }
-inline f2c_dcomplex operator-(f2c_dcomplex a, double s) { return {a.r - s, a.i}; }
-inline f2c_dcomplex operator*(f2c_dcomplex a, double s) { return {a.r * s, a.i * s}; }
-inline f2c_dcomplex operator/(f2c_dcomplex a, double s) { return {a.r / s, a.i / s}; }
-inline f2c_dcomplex operator+(double s, f2c_dcomplex a) { return {s + a.r, a.i}; }
-inline f2c_dcomplex operator-(double s, f2c_dcomplex a) { return {s - a.r, -a.i}; }
-inline f2c_dcomplex operator*(double s, f2c_dcomplex a) { return {s * a.r, s * a.i}; }
-#endif
+// f2c_dcomplex with C++ double — f2c_double is always `double`, so these would
+// always duplicate the f2c_double overloads above. Removed to avoid redefinition.
 
 // ── Intrinsic function wrappers ──
 

@@ -730,8 +730,7 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                         if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
                         if (w == 0) w = 1;
                         for (int r = 0; r < repeat; r++) {
-                            if (d > 0) result += "%" + std::to_string(w) + "." + std::to_string(d) + "X";
-                            else result += "%" + std::to_string(w) + "X";
+                            result += "\x01Z" + std::to_string(w) + "." + std::to_string(d);
                         }
                         break;
                     }
@@ -1214,22 +1213,28 @@ struct write_builder {
     // If digit count (including sign) > w, output w asterisks.
     template<typename T>
     static void _write_fortran_int(FILE* fp, const char* fmt_spec, const T& val) {
-        int w = 0;
-        if (fmt_spec && fmt_spec[0] == '%') sscanf(fmt_spec, "%%%d", &w);
+        // Extract width and precision from printf-style format spec (e.g. %9.2d)
+        int w = 0, d = -1;
+        if (fmt_spec && fmt_spec[0] == '%') {
+            const char* p = fmt_spec + 1;
+            while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+            if (*p == '.') { p++; d = 0; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
+        }
         if (w <= 0) {
             fprintf(fp, fmt_spec, val);
             return;
         }
-        // Use std::to_string for overflow check (avoids %d 32-bit truncation)
-        // std::to_string includes '-' for negative values
-        std::string _s = std::to_string(val);
-        int _n = (int)_s.size();
+        // Build type-safe format using %lld to avoid UB from %d with int64_t
+        std::string _fmt_buf = "%" + std::to_string(w);
+        if (d >= 0) _fmt_buf += "." + std::to_string(d);
+        _fmt_buf += "lld";
+        char _buf[128];
+        std::snprintf(_buf, sizeof(_buf), _fmt_buf.c_str(), (long long)val);
+        int _n = (int)std::strlen(_buf);
         if (_n > w) {
             for (int _i = 0; _i < w; _i++) fputc('*', fp);
         } else {
-            // Right-justify with spaces: pad = w - _n
-            for (int _i = _n; _i < w; _i++) fputc(' ', fp);
-            fputs(_s.c_str(), fp);
+            fputs(_buf, fp);
         }
     }
 
@@ -1360,6 +1365,37 @@ struct write_builder {
                 item_index++;
                 return;
             }
+            // Custom Fortran Z format marker (hex output)
+            // Format: \x01Z<w>.<d> where w=width, d=minimum digits (precision)
+            if (fmt_spec.size() >= 2 && static_cast<unsigned char>(fmt_spec[0]) == 0x01 && fmt_spec[1] == 'Z') {
+                int w = 0, d = 0;
+                sscanf(fmt_spec.c_str() + 2, "%d.%d", &w, &d);
+                if (w == 0) w = 1;
+                // Build printf-style hex format string
+                std::string hex_fmt = "%" + std::to_string(w);
+                if (d > 0) hex_fmt += "." + std::to_string(d);
+                hex_fmt += "X";
+                if constexpr (std::is_integral_v<std::decay_t<T>> ||
+                              std::is_same_v<std::decay_t<T>, f2c_integer> ||
+                              std::is_same_v<std::decay_t<T>, f2c_i4> ||
+                              std::is_same_v<std::decay_t<T>, f2c_i8>) {
+                    // Check overflow: hex representation might exceed width
+                    std::string hex_str(64, '\0');
+                    std::snprintf(&hex_str[0], hex_str.size(), "%llX", (unsigned long long)(int64_t)val);
+                    hex_str.resize(strlen(hex_str.c_str()));
+                    int hex_len = (int)hex_str.size();
+                    int min_digits = (d > hex_len) ? d : hex_len;
+                    if (min_digits > w && w > 0) {
+                        for (int _i = 0; _i < w; _i++) fputc('*', fp);
+                    } else {
+                        fprintf(fp, hex_fmt.c_str(), (unsigned long long)(int64_t)val);
+                    }
+                } else {
+                    fprintf(fp, "%*s", w, "");
+                }
+                item_index++;
+                return;
+            }
             // Custom Fortran E/D/ES/EN format marker
             // Format: \x01E<w>.<d>,<scale>  or  \x01D<w>.<d>,<scale>
             //         \x01S<w>.<d>,0        (ES format — scientific notation, mantissa in [1,10))
@@ -1371,7 +1407,8 @@ struct write_builder {
                 if constexpr (std::is_floating_point_v<std::decay_t<T>> || std::is_same_v<std::decay_t<T>, f2c_real> || std::is_same_v<std::decay_t<T>, f2c_double>) {
                     // ES/EN format ignores P scale factor: use scale=1 for scientific notation (mantissa in [1,10))
                     int eff_scale = (fmt_spec[1] == 'S' || fmt_spec[1] == 'N') ? 1 : scale;
-                    std::string s = fortran_e_format((double)val, w, d, 'E', eff_scale);
+                    char exp_char = (fmt_spec[1] == 'D') ? 'D' : 'E';  // D format uses 'D', everything else uses 'E'
+                    std::string s = fortran_e_format((double)val, w, d, exp_char, eff_scale);
                     fprintf(fp, "%s", s.c_str());
                 } else {
                     fprintf(fp, "%*s", w, "");

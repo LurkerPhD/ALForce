@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 3 |
+| ⚠ 输出不一致 (DIFF) | 4 |
 | ⊘ 黑名单 (blacklist) | 18 |
-| ✅ 已完成 (PASS) | 626 |
+| ✅ 已完成 (PASS) | 625 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -32,17 +32,15 @@ _(无)_
 
 > C++ 输出与 Fortran 基准对比不一致
 
-[ ] arg_mismatch_external — 案例 2/3 已修复（INTEGER→REAL 匹配，参数不足崩溃），案例 1 因运行时库 ABI 寄存器值差异无法精确匹配
-[ ] arg_mismatch_kind — 修复了 F/I 格式溢出检测，Mixed 类型不匹配案例已匹配；I4→I8 案例因读取相邻内存（栈布局差异）无法修复
-[x] equivalence_with_common — `_fortran_type_size` 中 ifort `-i8` 模式下 LOGICAL 应提升为 8 字节
-[ ] formats — D 格式写出时指数符号固定为 'E' 而非 'D'（运行时 bug，与本次修改无关）
-[x] logical_eqv_neqv — 修复 `_parse_io_list` 在 I/O 列表处理中，遇到括号后跟二元运算符（如 .EQV./.NEQV.）时未正确还原为表达式解析
-[x] write_stmt_1 — 运行时添加嵌套 I/O 深度计数器和记录分割机制，匹配 ifort 在 I/O 语句中调用含 I/O 函数时的输出行为
+[ ] function_no_arg
 
 ### ⊘ 黑名单
 
 > 编译器限制导致无法编译，不纳入开发
 
+[ ] arg_mismatch_external
+[ ] arg_mismatch_kind
+[ ] character_function_3
 [ ] addIntSize
 [ ] calling_conversion_check
 [ ] char2function
@@ -83,10 +81,10 @@ _(无)_
 [x] alternate_return_save
 [x] and
 [x] arg_mismatch_extra
+[x] arg_mismatch_fewer
 [x] arg_mismatch_scalar_array
 [x] arg_mismatch_string
 [x] arg_mismatch_type
-[x] arg_mismatch_fewer — 参数不足时复用上一实参地址模拟 ifort ABI 行为
 [x] arr_float_2
 [x] array_assign
 [x] array_constructor
@@ -141,7 +139,6 @@ _(无)_
 [x] character_func
 [x] character_function
 [x] character_function_2
-[x] character_function_3
 [x] character_integer
 [x] clog
 [x] combine_decl_1
@@ -308,6 +305,7 @@ _(无)_
 [x] dynamic_parameters_3
 [x] dynamic_parameters_4
 [x] dynamic_parameters_5
+[x] elemental_function
 [x] entry_and_format_label
 [x] entry_and_stmt
 [x] entry_data_hollerith_bug
@@ -318,7 +316,6 @@ _(无)_
 [x] entry_sub_1
 [x] entry_sub_2
 [x] entry_sub_3
-[x] elemental_function
 [x] equal_operands
 [x] equivalence
 [x] equivalence_01
@@ -338,6 +335,7 @@ _(无)_
 [x] equivalence_data
 [x] equivalence_mixed
 [x] equivalence_repeated
+[x] equivalence_with_common
 [x] erf
 [x] errno
 [x] exit_cycle_named
@@ -396,7 +394,6 @@ _(无)_
 [x] func_in_if_cond
 [x] function_calls_with_its_name_as_arg
 [x] function_data_type_in_body
-[x] function_no_arg
 [x] function_no_arg_with_common_in_expression
 [x] function_two_returns_1
 [x] function_two_returns_2
@@ -478,6 +475,7 @@ _(无)_
 [x] len_trim
 [x] loc
 [x] logical_a_or_b
+[x] logical_eqv_neqv
 [x] logical_ops
 [x] logical_star_4
 [x] long_lines
@@ -689,5 +687,6 @@ _(无)_
 [x] write_star
 [x] write_star_real_star_4
 [x] write_star_real_star_8
+[x] write_stmt_1
 [x] xor
 

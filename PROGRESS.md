@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 10 |
+| ⚠ 输出不一致 (DIFF) | 9 |
 | ⊘ 黑名单 (blacklist) | 18 |
-| ✅ 已完成 (PASS) | 619 |
+| ✅ 已完成 (PASS) | 620 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -34,7 +34,6 @@ _(无)_
 
 [ ] arg_mismatch_external — 案例 2/3 已修复（INTEGER→REAL 匹配，参数不足崩溃），案例 1 因运行时库 ABI 寄存器值差异无法精确匹配
 [ ] arg_mismatch_kind — 修复了 F/I 格式溢出检测，Mixed 类型不匹配案例已匹配；I4→I8 案例因读取相邻内存（栈布局差异）无法修复
-[ ] character_function_3
 [ ] complex_called
 [ ] equivalence_with_common
 [ ] formats — D 格式写出时指数符号固定为 'E' 而非 'D'（运行时 bug，与本次修改无关）
@@ -145,6 +144,7 @@ _(无)_
 [x] character_func
 [x] character_function
 [x] character_function_2
+[x] character_function_3
 [x] character_integer
 [x] clog
 [x] combine_decl_1

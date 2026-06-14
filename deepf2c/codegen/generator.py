@@ -143,6 +143,7 @@ class CppGenerator:
         self._external_func_params: dict[str, dict] = {}  # scope_name -> {param_name: {void_ptr, ret_type, n_args}}
         self._current_func_call_names: set = set()  # names used as FunctionCall/Call in current scope
         self._external_names: set = set()  # names declared EXTERNAL in the current scope
+        self._known_func_declared_types: dict = {}  # known func names → declared type before EXTERNAL overwrite
         self._contained_lambda_names: set = set()  # names of subprograms emitted as lambdas in the current scope
         self._pointer_vars: set = set()  # Fortran 90 POINTER variable names in current scope
         self._target_vars: set = set()  # Fortran 90 TARGET variable names in current scope
@@ -4326,6 +4327,30 @@ class CppGenerator:
                             self._emit_data(stmt)
 
         # Emit body statements (declarations already emitted upfront)
+        # Pre-process EXTERNAL declarations to populate _external_names and _local_var_types
+        # (Declaration statements are skipped in the main loop below)
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                var_type = stmt.get("var_type", "")
+                if var_type == "EXTERNAL":
+                    for vi in stmt.get("variables", []):
+                        if isinstance(vi, dict):
+                            vname = vi.get("name", "").lower()
+                            if vname:
+                                self._external_names.add(vname)
+                                if vname in self._known_func_declared_types:
+                                    self._local_var_types[vname] = self._known_func_declared_types[vname]
+                elif var_type and var_type not in ("COMMON", "PARAMETER", "SAVE", "IMPLICIT"):
+                    # Type declaration for a known function name (e.g., "integer real_func")
+                    # Save the declared type for potential EXTERNAL use
+                    c_type = self._c_type(var_type)
+                    for vi in stmt.get("variables", []):
+                        if isinstance(vi, dict):
+                            vname = vi.get("name", "").lower()
+                            if vname and vname.upper() in self._known_subroutines:
+                                self._known_func_declared_types[vname] = c_type
+                                if vname in self._external_names:
+                                    self._local_var_types[vname] = c_type
         stmt_index = 0
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") in ("Declaration", "Format"):
@@ -8517,7 +8542,7 @@ class CppGenerator:
                             # Pad missing args with pointer to zero-initialized dummy
                             self._tmp_counter += 1
                             tmp_name = f"_f2c_missing_{self._tmp_counter}"
-                            pre_lines.append(f"f2c_real {tmp_name} = {{0}};")
+                            pre_lines.append(f"f2c_real {tmp_name};")
                             all_arg_strs.append(f"&{tmp_name}")
             # Append any remaining args (shouldn't happen, but safety)
             all_arg_strs.extend(arg_strs[arg_idx:])
@@ -9821,6 +9846,9 @@ class CppGenerator:
                 vname = vi.get("name", "").lower()
                 if vname:
                     self._external_names.add(vname)
+                    # Restore declared type if it was recorded from a preceding declaration
+                    if vname in self._known_func_declared_types:
+                        self._local_var_types[vname] = self._known_func_declared_types[vname]
             return
         if var_type == "PARAMETER":
             for vi in stmt.get("variables", []):
@@ -9909,7 +9937,13 @@ class CppGenerator:
             if vname in self._emitted_vars:
                 continue
             # Skip: variable name matches a known function/subroutine defined in this file
+            # BUT for EXTERNAL names, record the declared type for ABI type-mismatch handling
             if vname.upper() in self._known_subroutines:
+                if vname in self._external_names:
+                    self._local_var_types[vname] = c_type
+                else:
+                    # Save the declared type in case an EXTERNAL declaration follows later
+                    self._known_func_declared_types[vname] = c_type
                 continue
             dims = vi.get("dimension", [])
             # DIMENSION-only declaration (no explicit type): record dimensions and
@@ -10451,7 +10485,6 @@ class CppGenerator:
                     n_declared = len([p for p in callee_params if p.get("type") != "alt_return"])
                     while len(call_args) < n_declared:
                         call_args.append("nullptr")
-            args = ", ".join(call_args)
         # For user-defined functions, add hidden shape parameters for assumed-shape args
         shape_args_extra = []
         if not FORTRAN_INTRINSIC_TO_C.get(name.upper()):
@@ -11328,16 +11361,14 @@ class CppGenerator:
                             call_args.append(addr)
                     # Pad missing args if callee expects more than caller provides
                     # (mimics Fortran's lenient implicit-interface behavior; extra args
-                    # get zero-initialized dummies to avoid C++ compile errors)
+                    # get uninitialized dummies to match Fortran's ABI behavior of
+                    # passing whatever garbage is on the stack/register)
                     if not FORTRAN_INTRINSIC_TO_C.get(name.upper()):
                         callee_params = getattr(self, '_subroutine_params', {}).get(name.lower(), [])
                         if callee_params:
                             n_declared = len([p for p in callee_params if p.get("type") != "alt_return"])
                             while len(call_args) < n_declared:
-                                self._tmp_counter += 1
-                                tmp_name = f"_f2c_missing_{self._tmp_counter}"
-                                self._emit(f"f2c_real {tmp_name} = {{0}};")
-                                call_args.append(f"&{tmp_name}")
+                                call_args.append("nullptr")
                     # Add parent host variable addresses for contained subprogram calls
                     host_args = self._get_call_host_args(name)
                     call_args.extend(host_args)
@@ -11360,7 +11391,20 @@ class CppGenerator:
                     # Contained subprograms are lambdas — use mangled (uppercase) name
                     if name.lower() in self._contained_lambda_names:
                         return f"{self._mangle_name(name)}({', '.join(all_call_args)})"
-                    return f"{self._abi_name(name)}({', '.join(all_call_args)})"
+                    abi = self._abi_name(name)
+                    # Check for EXTERNAL type mismatch: if this function was declared
+                    # with an explicit type in scope (e.g. integer real_func) that differs
+                    # from the actual return type, cast the function pointer to simulate
+                    # Fortran's ABI register-mismatch behavior (return read from wrong reg).
+                    if name in self._external_names:
+                        declared_type = self._local_var_types.get(name, "")
+                        actual_type = self._func_ret_types.get(name, "")
+                        if declared_type and actual_type and declared_type != actual_type:
+                            n_args = len(all_call_args)
+                            void_args = ", ".join(["void*"] * n_args)
+                            fn_ptr_type = f"{declared_type}(*)({void_args})"
+                            return f"reinterpret_cast<{fn_ptr_type}>({abi})({', '.join(all_call_args)})"
+                    return f"{abi}({', '.join(all_call_args)})"
                 # Check if this is a character*(*) array param (e.g., character*(*) strings(*))
                 if self._is_char_star_array_param(name):
                     idx_strs = [f"({a} - {self._dim_lower_bound(i, name)})" for i, a in enumerate(arg_strs)]
@@ -11445,10 +11489,7 @@ class CppGenerator:
                 if callee_params:
                     n_declared = len([p for p in callee_params if p.get("type") != "alt_return"])
                     while len(call_args) < n_declared:
-                        self._tmp_counter += 1
-                        tmp_name = f"_f2c_missing_{self._tmp_counter}"
-                        self._emit(f"f2c_real {tmp_name} = {{0}};")
-                        call_args.append(f"&{tmp_name}")
+                        call_args.append("nullptr")
                 # Add parent host variable addresses for contained subprogram calls
                 host_args = self._get_call_host_args(name)
                 call_args.extend(host_args)
@@ -11467,6 +11508,15 @@ class CppGenerator:
                     _full_args = [f"&{_char_tmp}", f"sizeof({_char_tmp})"] + all_call_args
                     self._emit(f"{c_func}({', '.join(_full_args)});")
                     return _char_tmp
+                # Check for EXTERNAL type mismatch in the lower path too
+                if name in self._external_names:
+                    declared_type = self._local_var_types.get(name, "")
+                    actual_type = self._func_ret_types.get(name, "")
+                    if declared_type and actual_type and declared_type != actual_type:
+                        n_args = len(all_call_args)
+                        void_args = ", ".join(["void*"] * n_args)
+                        fn_ptr_type = f"{declared_type}(*)({void_args})"
+                        return f"reinterpret_cast<{fn_ptr_type}>({c_func})({', '.join(all_call_args)})"
                 return f"{c_func}({', '.join(all_call_args)})"
             return f"{c_func}({', '.join(arg_strs)})"
         elif ntype == "SubstringRef":

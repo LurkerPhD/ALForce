@@ -124,14 +124,29 @@ class SemanticAnalyzer:
                                 is_array=True
                             )
                 return
-            for vi in stmt.get("variables", []):
-                vname = vi.get("name", "")
-                if vname:
-                    self.symbols[vname.lower()] = SymbolInfo(
-                        name=vname, sym_type="VARIABLE",
-                        data_type=var_type, file_id=file_id,
-                        is_array=len(vi.get("dimension", [])) > 0
-                    )
+            if var_type == "EXTERNAL":
+                # EXTERNAL: preserve existing type, set is_external=True
+                for vi in stmt.get("variables", []):
+                    vname = vi.get("name", "")
+                    if vname:
+                        vlow = vname.lower()
+                        if vlow in self.symbols:
+                            self.symbols[vlow].is_external = True
+                        else:
+                            self.symbols[vlow] = SymbolInfo(
+                                name=vname, sym_type="VARIABLE",
+                                data_type="", file_id=file_id,
+                                is_array=False, is_external=True
+                            )
+            else:
+                for vi in stmt.get("variables", []):
+                    vname = vi.get("name", "")
+                    if vname:
+                        self.symbols[vname.lower()] = SymbolInfo(
+                            name=vname, sym_type="VARIABLE",
+                            data_type=var_type, file_id=file_id,
+                            is_array=len(vi.get("dimension", [])) > 0
+                        )
 
     def _merge_common_blocks(self):
         """Merge COMMON block declarations across files."""

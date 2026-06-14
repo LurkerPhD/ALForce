@@ -32,7 +32,7 @@ _(无)_
 
 > C++ 输出与 Fortran 基准对比不一致
 
-[ ] arg_mismatch_external
+[ ] arg_mismatch_external — 案例 2/3 已修复（INTEGER→REAL 匹配，参数不足崩溃），案例 1 因运行时库 ABI 寄存器值差异无法精确匹配
 [ ] arg_mismatch_fewer
 [ ] arg_mismatch_kind
 [ ] character_function_3

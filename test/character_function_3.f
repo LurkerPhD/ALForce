@@ -5,5 +5,7 @@
       end
 
       program prog
-      write(6, *) fun(1)
+      character*1 cret, fun
+      cret=fun(1)
+      write(6, *) cret
       end

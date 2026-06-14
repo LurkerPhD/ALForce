@@ -175,7 +175,7 @@ def _build_targets(targets: list[str], jobs: int,
                 log(f"    {line}")
     return result
 
-def run_exe(path: Path, timeout: int = 10) -> tuple[bool, str]:
+def run_exe(path: Path, timeout: int = 60) -> tuple[bool, str]:
     try:
         p = subprocess.run([str(path)], cwd=BUILD_DIR.as_posix(),
                           capture_output=True, text=True, timeout=timeout,

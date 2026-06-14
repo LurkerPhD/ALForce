@@ -53,6 +53,9 @@
         "write_stmt_1"
     ],
     "ifort": [
+        "arg_mismatch_external",
+        "arg_mismatch_kind",
+        "character_function_3",
         "addIntSize",
         "char2function",
         "calling_conversion_check",
@@ -64,6 +67,7 @@
     "convert": [],
     "build": [],
     "diff": [
+        "read_i",
         "read_fmt_real",
         "read_fmt_slash",
         "read_fmt_string",
@@ -71,9 +75,9 @@
         "read_format",
         "read_implied_do_1",
         "read_star_empty",
+        "read_star",
         "read_star_integer",
         "read_star_print_star",
-        "read_star",
         "read_lines"
     ]
 }

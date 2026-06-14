@@ -1489,6 +1489,45 @@ struct write_builder {
     void write_one_default(const T& val) {
         if (!fp) return;
 
+        // ── Complex types: compute actual formatted width for accurate wrapping ──
+        if constexpr (std::is_same_v<std::decay_t<T>, f2c_complex> ||
+                      std::is_same_v<std::decay_t<T>, f2c_dcomplex> ||
+                      std::is_same_v<std::decay_t<T>, f2c_c32>) {
+            std::string rs, is;
+            if constexpr (std::is_same_v<std::decay_t<T>, f2c_complex>) {
+                constexpr int cp = 9;
+                rs = fortran_list_real<cp>((double)val.r);
+                is = fortran_list_real<cp>((double)val.i);
+            } else if constexpr (std::is_same_v<std::decay_t<T>, f2c_dcomplex>) {
+                rs = fortran_list_real<15>((double)val.r);
+                is = fortran_list_real<15>((double)val.i);
+            } else {
+                rs = fortran_list_real_ld(val.r);
+                is = fortran_list_real_ld(val.i);
+            }
+            // Strip leading/trailing spaces from components
+            size_t rs_start = rs.find_first_not_of(' ');
+            size_t is_start = is.find_first_not_of(' ');
+            if (rs_start != std::string::npos) rs = rs.substr(rs_start);
+            if (is_start != std::string::npos) is = is.substr(is_start);
+            while (!rs.empty() && rs.back() == ' ') rs.pop_back();
+            while (!is.empty() && is.back() == ' ') is.pop_back();
+            int actual_width = 2 + static_cast<int>(rs.size()) + 1 +
+                               static_cast<int>(is.size()) + 1;  // " (rs,is)"
+            // Wrapping check using actual width
+            if (!first) {
+                if (col_pos + actual_width > line_width) {
+                    fputc('\n', fp);
+                    col_pos = 0;
+                }
+            }
+            fprintf(fp, " (%s,%s)", rs.c_str(), is.c_str());
+            col_pos += actual_width;
+            prev_char = false;
+            first = false;
+            return;
+        }
+
         // Line wrapping for Fortran-compatible list-directed output.
         // Estimate field width and wrap at line_width to match Fortran behavior.
         if (!first) {
@@ -1516,12 +1555,6 @@ struct write_builder {
                 est = 17;  // REAL*4: 17-char field
             else if constexpr (std::is_same<std::decay_t<T>, f2c_double>::value)
                 est = 24;
-            else if constexpr (std::is_same<std::decay_t<T>, f2c_complex>::value)
-                est = 36;  // " (re,im)" float: max ~16 chars per component + overhead
-            else if constexpr (std::is_same<std::decay_t<T>, f2c_dcomplex>::value)
-                est = 48;  // " (re,im)" double: max ~22 chars per component + overhead
-            else if constexpr (std::is_same<std::decay_t<T>, f2c_c32>::value)
-                est = 90;  // " (re,im)" approx 2*44
 #ifdef F2C_INTEGER_IS_I8
             else if constexpr (std::is_same<std::decay_t<T>, f2c_integer>::value)
                 est = 22;  // " %21ld" = 22 chars
@@ -1615,10 +1648,6 @@ struct write_builder {
             col_pos += 17;  // REAL*4: 17-char field
         else if constexpr (std::is_same<std::decay_t<T>, f2c_double>::value)
             col_pos += 24;
-        else if constexpr (std::is_same<std::decay_t<T>, f2c_complex>::value)
-            col_pos += 36;
-        else if constexpr (std::is_same<std::decay_t<T>, f2c_dcomplex>::value)
-            col_pos += 48;
         else {
             // For variable-width types (char, string, fstring), compute
             // column position from content rather than absolute ftell.

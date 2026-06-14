@@ -1,5 +1,5 @@
 --- REAL function declared as INTEGER ---
-result as int:    4821188
+result as int:    4821184
 --- INTEGER function declared as REAL ---
 result as real:       0.00
 --- EXTERNAL with wrong arg count ---

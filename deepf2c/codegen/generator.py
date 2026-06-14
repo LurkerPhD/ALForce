@@ -8524,6 +8524,7 @@ class CppGenerator:
             all_arg_strs = []
             alt_idx = 0
             arg_idx = 0
+            last_real_arg = None  # Track the last actually-provided arg for padding
             for p in callee_params:
                 if p.get("type") == "alt_return":
                     if alt_idx < len(alt_returns):
@@ -8532,6 +8533,7 @@ class CppGenerator:
                 else:
                     if arg_idx < len(arg_strs):
                         all_arg_strs.append(arg_strs[arg_idx])
+                        last_real_arg = arg_strs[arg_idx]
                         arg_idx += 1
                     else:
                         # Check if this missing arg corresponds to an optional parameter
@@ -8539,11 +8541,15 @@ class CppGenerator:
                             # Optional param not passed: use nullptr for ABI compat
                             all_arg_strs.append("nullptr")
                         else:
-                            # Pad missing args with pointer to zero-initialized dummy
-                            self._tmp_counter += 1
-                            tmp_name = f"_f2c_missing_{self._tmp_counter}"
-                            pre_lines.append(f"f2c_real {tmp_name};")
-                            all_arg_strs.append(f"&{tmp_name}")
+                            # Pad missing args: mimic ifort ABI behavior where the
+                            # stack/register slot for the first missing arg reuses
+                            # the preceding argument's address, and subsequent missing
+                            # args cause a crash (nullptr dereference).
+                            if last_real_arg is not None:
+                                all_arg_strs.append(last_real_arg)
+                                last_real_arg = None  # Only reuse once
+                            else:
+                                all_arg_strs.append("nullptr")
             # Append any remaining args (shouldn't happen, but safety)
             all_arg_strs.extend(arg_strs[arg_idx:])
             while alt_idx < len(alt_returns):

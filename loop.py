@@ -23,10 +23,15 @@ TEST_DIR      = "test"
 
 
 def parse_checkboxes(path: str) -> list[dict]:
-    """解析 PROGRESS.md，返回 [{status, text, reason}, ...]。"""
+    """解析 PROGRESS.md，返回 [{status, text, reason, section, is_blacklist}, ...]。"""
     text = Path(path).read_text(encoding="utf-8")
     tasks = []
+    current_section = ""
     for line in text.splitlines():
+        # Track section headings
+        hm = re.match(r'^###\s+(.+)', line)
+        if hm:
+            current_section = hm.group(1).strip()
         m = re.match(r'^\s*\[([ xX])\]\s+(.+)', line)
         if not m:
             continue
@@ -39,7 +44,11 @@ def parse_checkboxes(path: str) -> list[dict]:
             idx = raw.rfind("(")
             reason = raw[idx+1:-1].strip()
             name = raw[:idx].strip()
-        tasks.append({"status": status, "name": name, "reason": reason})
+        is_blacklist = "黑名单" in current_section
+        tasks.append({
+            "status": status, "name": name, "reason": reason,
+            "section": current_section, "is_blacklist": is_blacklist,
+        })
     return tasks
 
 
@@ -77,7 +86,7 @@ def main():
     # 2) 解析 checkbox
     all_tasks = parse_checkboxes(args.progress_file)
     todo = [t for t in all_tasks if t["status"] == "pending"
-            and "黑名单" not in t["reason"]]
+            and not t["is_blacklist"]]
 
     if not todo:
         print("🎉 所有任务已完成！"); return

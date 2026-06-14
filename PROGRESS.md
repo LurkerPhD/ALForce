@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 10 |
+| ⚠ 输出不一致 (DIFF) | 9 |
 | ⊘ 黑名单 (blacklist) | 18 |
-| ✅ 已完成 (PASS) | 619 |
+| ✅ 已完成 (PASS) | 620 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -33,7 +33,6 @@ _(无)_
 > C++ 输出与 Fortran 基准对比不一致
 
 [ ] arg_mismatch_external — 案例 2/3 已修复（INTEGER→REAL 匹配，参数不足崩溃），案例 1 因运行时库 ABI 寄存器值差异无法精确匹配
-[ ] arg_mismatch_fewer
 [ ] arg_mismatch_kind
 [ ] character_function_3
 [ ] complex_called
@@ -90,6 +89,7 @@ _(无)_
 [x] arg_mismatch_scalar_array
 [x] arg_mismatch_string
 [x] arg_mismatch_type
+[x] arg_mismatch_fewer — 参数不足时复用上一实参地址模拟 ifort ABI 行为
 [x] arr_float_2
 [x] array_assign
 [x] array_constructor

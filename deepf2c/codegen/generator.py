@@ -2607,10 +2607,12 @@ class CppGenerator:
             default_sz = kind_map.get(kind, 0)
             if default_sz:
                 return default_sz
-            # Bare LOGICAL (no kind): size depends on compiler -i8 flag
-            if getattr(self, 'int_width', 4) == 8 and "gfortran" in getattr(self, 'fortran_compiler', 'gfortran'):
-                return 8  # gfortran -i8 promotes LOGICAL
-            return 4  # ifort always keeps LOGICAL at 4 bytes
+            # Bare LOGICAL (no kind): size depends on -i8 flag
+            # Verified: both gfortran (-fdefault-integer-8) and ifort (-i8)
+            # promote LOGICAL to 8 bytes.
+            if getattr(self, 'int_width', 4) == 8:
+                return 8
+            return 4  # Default: 4-byte LOGICAL
         if t == "INTEGER":
             kind_map = {1: 1, 2: 2, 4: 4, 8: 8}
             return kind_map.get(kind, 8)  # default 8 with -i8

@@ -1,0 +1,4 @@
+# Files listed here will be converted from Fortran to C++.
+# Files NOT listed remain as Fortran and are linked as native Fortran objects.
+# This enables mixed-compilation testing (C++ ↔ Fortran ABI compatibility).
+set.f

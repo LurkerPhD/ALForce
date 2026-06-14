@@ -2615,10 +2615,14 @@ class CppGenerator:
             return 4  # Default: 4-byte LOGICAL
         if t == "INTEGER":
             kind_map = {1: 1, 2: 2, 4: 4, 8: 8}
-            return kind_map.get(kind, 8)  # default 8 with -i8
+            if kind in kind_map:
+                return kind_map[kind]
+            return getattr(self, 'int_width', 4)  # 4 without -i8, 8 with -i8
         if t == "REAL":
             kind_map = {4: 4, 8: 8}
-            return kind_map.get(kind, 8)  # default 8 with -r8
+            if kind in kind_map:
+                return kind_map[kind]
+            return getattr(self, 'real_width', 4)  # 4 without -r8, 8 with -r8
         if t == "INTEGER*1":  return 1
         if t == "INTEGER*2":  return 2
         if t == "INTEGER*4":  return 4
@@ -2638,9 +2642,13 @@ class CppGenerator:
 
     def _common_block_name(self, raw_name: str) -> str:
         """Return the Fortran ABI symbol name for a COMMON block.
-        Named: 'com' → 'com_'.  Blank: '' → '__BLNK__' (or appropriate)."""
+        
+        Uses the compiler-specific name_suffix (e.g., '_' for gfortran,
+        '' for ifort) to generate ABI-compatible symbols.
+        gfortran: 'scr_'   ifort: 'scr'
+        Blank: '' → '__BLNK__' (or appropriate)."""
         if raw_name:
-            return raw_name.lower() + "_"
+            return raw_name.lower() + self.name_suffix
         return "__BLNK__"
 
     def _collect_equivalence_info(self, body: list, common_names: set) -> dict:

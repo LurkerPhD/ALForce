@@ -382,7 +382,20 @@ def run_tests(tests: list[TestCase],
 
         def _build_cmd(tc: TestCase) -> list[str]:
             cmd = [sys.executable, str(PROJECT_ROOT / "run_pipeline.py")]
-            cmd.extend(str(s) for s in tc.fort_sources)
+            # For multi-file tests, check for f2c_convert.txt to determine
+            # which files to convert (the rest stay as native Fortran).
+            sources = list(tc.fort_sources)
+            if tc.is_multi_file and sources:
+                parent_dir = sources[0].parent
+                convert_list = parent_dir / "f2c_convert.txt"
+                if convert_list.exists():
+                    convert_names = set(
+                        line.strip() for line in convert_list.read_text().splitlines()
+                        if line.strip() and not line.strip().startswith('#'))
+                    sources = [s for s in sources if s.name in convert_names]
+                    if not sources:
+                        print(f"    {yellow('WARN')}: f2c_convert.txt matched no files for {tc.name}")
+            cmd.extend(str(s) for s in sources)
             cmd.extend(["--work-dir",   str(BUILD_DIR / "work" / tc.name)])
             cmd.extend(["--output-dir", str(BUILD_DIR / "gen" / tc.name)])
             cmd.append("--force")

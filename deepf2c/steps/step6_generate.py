@@ -33,7 +33,7 @@ def main():
     gen = CppGenerator(config={
         "int_width": 8 if args.int8 else 4,
         "real_width": 8 if args.real8 else 4,
-        "name_suffix": "_" if "gfortran" in args.fc else "",
+        "name_suffix": "_",  # Both gfortran and ifort use _ suffix for COMMON blocks
         "fortran_compiler": args.fc,
     })
     result = gen.generate(parse_result, analyze_result)

@@ -1159,6 +1159,57 @@ struct write_builder {
         if (_unformatted_data_start < 0) _unformatted_data_start = 0;
     }
 
+    // ── Write a Fortran Fw.d formatted real with overflow detection ──
+    // ifort behavior: Fw.d right-justifies the signed number (including '-'
+    // for negative) in a field of width w, padded with leading spaces.
+    // No leading blank is added for positive values.
+    // If the signed representation exceeds w, output w asterisks.
+    static void _write_fortran_real(FILE* fp, const char* fmt_spec, double val) {
+        int w = 0, d = 6;
+        if (fmt_spec && fmt_spec[0] == '%') {
+            sscanf(fmt_spec, "%%%d.%df", &w, &d);
+            if (w == 0) sscanf(fmt_spec, "%%%df", &w);
+        }
+        if (w <= 0) w = 12;
+        if (d < 0) d = 6;
+        // Format using printf's limited format to get the digits
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "%.*f", d, val);
+        int n = (int)std::strlen(buf);
+        if (n > w) {
+            for (int i = 0; i < w; i++) fputc('*', fp);
+        } else {
+            // Right-justify with leading spaces: pad = w - n
+            for (int i = n; i < w; i++) fputc(' ', fp);
+            fputs(buf, fp);
+        }
+    }
+
+    // ── Write a Fortran Iw integer with overflow detection ──
+    // ifort behavior: Iw formats right-justify digits (with leading '-' if negative)
+    // in a field of width w. No leading blank is added for positive values.
+    // If digit count (including sign) > w, output w asterisks.
+    template<typename T>
+    static void _write_fortran_int(FILE* fp, const char* fmt_spec, const T& val) {
+        int w = 0;
+        if (fmt_spec && fmt_spec[0] == '%') sscanf(fmt_spec, "%%%d", &w);
+        if (w <= 0) {
+            fprintf(fp, fmt_spec, val);
+            return;
+        }
+        // Use std::to_string for overflow check (avoids %d 32-bit truncation)
+        // std::to_string includes '-' for negative values
+        std::string _s = std::to_string(val);
+        int _n = (int)_s.size();
+        if (_n > w) {
+            for (int _i = 0; _i < w; _i++) fputc('*', fp);
+        } else {
+            // Right-justify with spaces: pad = w - _n
+            for (int _i = _n; _i < w; _i++) fputc(' ', fp);
+            fputs(_s.c_str(), fp);
+        }
+    }
+
     // ── Write a single formatted value by index ──
     template<typename T>
     void write_one_fmt(const T& val) {
@@ -1322,33 +1373,20 @@ struct write_builder {
                 return;
             }
             // Type-aware fprintf with Fortran-style overflow check
-            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_integer>) {
+            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_integer> ||
+                               std::is_same_v<std::decay_t<T>, f2c_i4> ||
+                               std::is_same_v<std::decay_t<T>, f2c_i8>) {
                 // Check for %s format (Hollerith byte output with A format)
                 bool _is_char_fmt = fmt_spec.size() >= 2 && 
                     fmt_spec.front() == '%' && fmt_spec.back() == 's';
                 if (_is_char_fmt) {
-                    char _hbuf[64]; int _hblen = (int)sizeof(f2c_integer);
+                    char _hbuf[64]; int _hblen = (int)sizeof(std::decay_t<T>);
                     std::memcpy(_hbuf, &val, _hblen);
                     // Write raw bytes (space-padded from read), strip trailing nulls
                     while (_hblen > 0 && _hbuf[_hblen-1] == '\0') _hblen--;
                     if (_hblen > 0) fwrite(_hbuf, 1, _hblen, fp);
                 } else {
-                    char _buf[64]; int _w = 0;
-                    sscanf(fmt_spec.c_str(), "%%%d", &_w);
-                    if (_w > 0) {
-                        // Use std::to_string for overflow check (avoids %d 32-bit truncation)
-                        std::string _s = std::to_string(val);
-                        int _n = (int)_s.size();
-                        if (_n > _w) {
-                            for (int _i=0;_i<_w;_i++) fputc('*',fp);
-                        } else {
-                            // Right-justify with spaces
-                            for (int _i=_n;_i<_w;_i++) fputc(' ',fp);
-                            fputs(_s.c_str(), fp);
-                        }
-                    } else {
-                        fprintf(fp, fmt_spec.c_str(), val);
-                    }
+                    _write_fortran_int(fp, fmt_spec.c_str(), val);
                 }
             }
             else if constexpr (std::is_same_v<std::decay_t<T>, f2c_complex>) {
@@ -1366,10 +1404,10 @@ struct write_builder {
                 write_one_fmt(val.i);
                 return;
             }
-            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_real>)
-                fprintf(fp, fmt_spec.c_str(), (double)val);
-            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_double>)
-                fprintf(fp, fmt_spec.c_str(), (double)val);
+            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_real> ||
+                               std::is_same_v<std::decay_t<T>, f2c_double> ||
+                               std::is_same_v<std::decay_t<T>, f2c_r4>)
+                _write_fortran_real(fp, fmt_spec.c_str(), (double)val);
             else if constexpr (std::is_same_v<std::decay_t<T>, char>) {
                 // Single char: format with %c, not %s (ptr)
                 // Check for %s, %1s, %8s etc — any %[width]s format

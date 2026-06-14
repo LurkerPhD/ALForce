@@ -8995,16 +8995,33 @@ class CppGenerator:
                                 _should_extract = True
                     if _should_extract:
                         _ret_type = self._func_ret_types.get(_n_lower, "f2c_real")
+                        # Check if this is an ELEMENTAL function with array args
+                        _is_el_arr = False
+                        _el_arr_size = 0
+                        if _n_lower in self._elemental_funcs:
+                            _el_args = _item.get("args", [])
+                            _el_arr_size = self._find_elemental_array_size(_el_args)
+                            if _el_arr_size > 0:
+                                _is_el_arr = True
                         # Call _expr_str FIRST (may increment _tmp_counter for
                         # arg temps via _get_arg_temp_decl). Use prefix different
                         # from _f2c_tmp_ to avoid any collision.
                         _call_expr = self._expr_str(_item)
-                        # Bump counter so next _get_arg_temp_decl's use of the
-                        # current counter creates a _f2c_tmp_N distinct from ours.
-                        self._tmp_counter += 1
-                        _tmp_name = f"_f2c_io_ret_{self._tmp_counter}"
-                        self._emit(f"{_ret_type} {_tmp_name} = {_call_expr};")
-                        _extracted_items.append(_tmp_name)
+                        if _is_el_arr:
+                            # ELEMENTAL function with array args: _expr_str emitted
+                            # the loop and array temp (_f2c_el_N). Pass array via
+                            # f2c::ido in write items instead of scalar temp.
+                            _extracted_items.append(
+                                f"f2c::ido(1, {_el_arr_size}, "
+                                f"[&](f2c_integer _f2c_fi) {{ return {_call_expr}[(_f2c_fi - 1)]; }})"
+                            )
+                        else:
+                            # Bump counter so next _get_arg_temp_decl's use of the
+                            # current counter creates a _f2c_tmp_N distinct from ours.
+                            self._tmp_counter += 1
+                            _tmp_name = f"_f2c_io_ret_{self._tmp_counter}"
+                            self._emit(f"{_ret_type} {_tmp_name} = {_call_expr};")
+                            _extracted_items.append(_tmp_name)
                     else:
                         _extracted_items.append(_item)
                 items = _extracted_items
@@ -9201,14 +9218,29 @@ class CppGenerator:
                                 # Function with return value — extract before write
                                 # to ensure I/O side effects happen before outer write.
                                 _ret_type = self._func_ret_types.get(fn.lower(), "f2c_real")
+                                # Check if ELEMENTAL with array args
+                                _is_el_arr = False
+                                _el_arr_size = 0
+                                if fn.lower() in self._elemental_funcs:
+                                    _el_args = i.get("args", [])
+                                    _el_arr_size = self._find_elemental_array_size(_el_args)
+                                    if _el_arr_size > 0:
+                                        _is_el_arr = True
                                 # Call _expr_str FIRST (may increment _tmp_counter
                                 # for arg temps). Use _f2c_io_ret_ prefix to avoid
                                 # colliding with _get_arg_temp_decl's _f2c_tmp_N.
                                 _call_expr = self._expr_str(i)
-                                self._tmp_counter += 1
-                                _tmp_name = f"_f2c_io_ret_{self._tmp_counter}"
-                                self._emit(f"{_ret_type} {_tmp_name} = {_call_expr};")
-                                parts.append(_tmp_name)
+                                if _is_el_arr:
+                                    # ELEMENTAL with array args: use f2c::ido
+                                    parts.append(
+                                        f"f2c::ido(1, {_el_arr_size}, "
+                                        f"[&](f2c_integer _f2c_fi) {{ return {_call_expr}[(_f2c_fi - 1)]; }})"
+                                    )
+                                else:
+                                    self._tmp_counter += 1
+                                    _tmp_name = f"_f2c_io_ret_{self._tmp_counter}"
+                                    self._emit(f"{_ret_type} {_tmp_name} = {_call_expr};")
+                                    parts.append(_tmp_name)
                             else:
                                 # User-defined subroutine ABI call
                                 sym = self._mangle_name(fn)
@@ -9232,11 +9264,26 @@ class CppGenerator:
                                 if (_fn_lower in getattr(self, '_known_subroutines', set())
                                         or _fn_lower in self._func_ret_types):
                                     _ret_type = self._func_ret_types.get(_fn_lower, "f2c_real")
+                                    # Check if ELEMENTAL with array args
+                                    _is_el_arr = False
+                                    _el_arr_size = 0
+                                    if _fn_lower in self._elemental_funcs:
+                                        _el_args = i.get("args", [])
+                                        _el_arr_size = self._find_elemental_array_size(_el_args)
+                                        if _el_arr_size > 0:
+                                            _is_el_arr = True
                                     _call_expr = self._expr_str(i)
-                                    self._tmp_counter += 1
-                                    _tmp_name = f"_f2c_io_ret_{self._tmp_counter}"
-                                    self._emit(f"{_ret_type} {_tmp_name} = {_call_expr};")
-                                    parts.append(_tmp_name)
+                                    if _is_el_arr:
+                                        # ELEMENTAL with array args: use f2c::ido
+                                        parts.append(
+                                            f"f2c::ido(1, {_el_arr_size}, "
+                                            f"[&](f2c_integer _f2c_fi) {{ return {_call_expr}[(_f2c_fi - 1)]; }})"
+                                        )
+                                    else:
+                                        self._tmp_counter += 1
+                                        _tmp_name = f"_f2c_io_ret_{self._tmp_counter}"
+                                        self._emit(f"{_ret_type} {_tmp_name} = {_call_expr};")
+                                        parts.append(_tmp_name)
                                 else:
                                     parts.append(self._expr_str(i))
                     else:

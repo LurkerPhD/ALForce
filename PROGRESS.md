@@ -11,47 +11,60 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 2 |
-| ⊘ 黑名单 (blacklist) | 15 |
-| ✅ 已完成 (PASS) | 622 |
-| **总计** | **640** |
+| ⚠ 输出不一致 (DIFF) | 10 |
+| ⊘ 黑名单 (blacklist) | 18 |
+| ✅ 已完成 (PASS) | 619 |
+| **总计** | **647** |
 
 ### ❌ C++编译失败
 
 > C++ 编译失败或有链接错误
 
+_(无)_
+
 ### ❌ convert失败
 
 > Pipeline 转换（Fortran → C++）失败
 
-[x] comm_EQ_name
+_(无)_
 
 ### ⚠ 输出不一致
 
 > C++ 输出与 Fortran 基准对比不一致
 
+[ ] arg_mismatch_external
+[ ] arg_mismatch_fewer
+[ ] arg_mismatch_kind
+[ ] character_function_3
+[ ] complex_called
 [ ] equivalence_with_common
+[ ] logical_eqv_neqv
+[ ] logical_ops
+[ ] string_concat
 [ ] write_stmt_1
 
 ### ⊘ 黑名单
 
 > 编译器限制导致无法编译，不纳入开发
 
-[x] read_fmt_real  — 从标准输入 READ(5, ...)，交互式 I/O 跳过
-[x] read_fmt_slash  — 从标准输入 READ(5, ...)，交互式 I/O 跳过
-[x] read_fmt_string  — 从标准输入 READ(5, ...)，交互式 I/O 跳过
-[x] read_fmt_x  — 从标准输入 READ(5, ...)，交互式 I/O 跳过
-[x] read_format  — 从标准输入 READ(5, ...)，交互式 I/O 跳过
-[x] read_implied_do_1  — 从标准输入 READ(5, ...)，交互式 I/O 跳过
+[ ] addIntSize
+[ ] calling_conversion_check
+[ ] char2function
+[ ] pause
+[ ] pause_demo
+[ ] read_fmt_real
+[ ] read_fmt_slash
+[ ] read_fmt_string
+[ ] read_fmt_x
+[ ] read_format
+[ ] read_implied_do_1
 [ ] read_lines
-[x] read_star  — 从标准输入 READ(5, *)，交互式 I/O 跳过
-[x] read_star_empty  — 从标准输入 READ(5, *)，交互式 I/O 跳过
-[x] read_star_integer  — 从标准输入 READ(5, *)，交互式 I/O 跳过
-[x] read_star_print_star  — 从标准输入 READ(*,)，交互式 I/O 跳过
-[x] arg_mismatch_external
-[x] arg_mismatch_fewer
-[x] arg_mismatch_kind
-[x] character_function_3  — ifort 运行时 SIGSEGV 崩溃，gfortran 编译失败，编译器限制
+[ ] read_star
+[ ] read_star_empty
+[ ] read_star_integer
+[ ] read_star_print_star
+[ ] sbut11
+[ ] wall_time
 
 ### ✅ 已完成
 
@@ -134,6 +147,7 @@
 [x] character_integer
 [x] clog
 [x] combine_decl_1
+[x] comm_EQ_name
 [x] comment_out_of_function
 [x] comments
 [x] common_0
@@ -147,13 +161,13 @@
 [x] common_equivalence_2
 [x] common_equivalence_3
 [x] common_equivalence_4
+[x] common_equivalence_5
 [x] common_equivalence_simple_1
 [x] common_equivalence_simple_2
 [x] common_equivalence_simple_3
 [x] common_equivalence_simple_4
 [x] common_equivalence_simple_5
 [x] common_equivalence_simple_6
-[x] common_equivalence_5
 [x] common_multifile_a
 [x] common_multifile_b
 [x] common_multifile_layouts
@@ -177,7 +191,6 @@
 [x] complex_arg_demo
 [x] complex_basic
 [x] complex_bug
-[x] complex_called
 [x] complex_compare_integer
 [x] complex_example
 [x] complex_func
@@ -245,13 +258,13 @@
 [x] data_27
 [x] data_28
 [x] data_29
-[x] data_byte
-[x] data_str_arr
 [x] data_30
 [x] data_31
 [x] data_32
+[x] data_byte
 [x] data_double_from_double_and_float
 [x] data_implied_do
+[x] data_str_arr
 [x] data_string
 [x] data_trans
 [x] data_type_star
@@ -272,7 +285,6 @@
 [x] dimensions
 [x] dint
 [x] direct_io1
-[x] dot_product
 [x] direct_io2
 [x] dmax1
 [x] dmaxANDdmint
@@ -285,6 +297,7 @@
 [x] do_while
 [x] doc_data_type_star
 [x] dostep
+[x] dot_product
 [x] double2compexdouble
 [x] double_literal
 [x] dp_example
@@ -293,12 +306,9 @@
 [x] dtanh
 [x] dynamic_parameters_1
 [x] dynamic_parameters_2
-[x] parameters_2
 [x] dynamic_parameters_3
 [x] dynamic_parameters_4
 [x] dynamic_parameters_5
-[x] equal_operands
-[x] elemental_function
 [x] entry_and_format_label
 [x] entry_and_stmt
 [x] entry_data_hollerith_bug
@@ -309,6 +319,8 @@
 [x] entry_sub_1
 [x] entry_sub_2
 [x] entry_sub_3
+[x] elemental_function
+[x] equal_operands
 [x] equivalence
 [x] equivalence_01
 [x] equivalence_02
@@ -467,8 +479,6 @@
 [x] len_trim
 [x] loc
 [x] logical_a_or_b
-[x] logical_eqv_neqv
-[x] logical_ops
 [x] logical_star_4
 [x] long_lines
 [x] loop_do1
@@ -523,6 +533,7 @@
 [x] parameter_n
 [x] parameter_save
 [x] parameter_save_common
+[x] parameters_2
 [x] parameters_recursive
 [x] parameters_recursive_2
 [x] pass_array_slice
@@ -533,9 +544,9 @@
 [x] passing_const_var
 [x] passing_cray
 [x] passing_strings
+[x] point_chage
 [x] pointee_character
 [x] pointee_undeclared
-[x] point_chage
 [x] pointer_target
 [x] pointer_with_double_precision
 [x] power
@@ -608,11 +619,10 @@
 [x] string_assign_to_slice
 [x] string_common_dims
 [x] string_compare
-[x] string_concat
 [x] string_spanning_continuation_lines
+[x] string_sub_array_passing
 [x] strings_size_dim
 [x] strings_size_dim_data
-[x] string_sub_array_passing
 [x] structure_record
 [x] sub_fun_1
 [x] sub_fun_3

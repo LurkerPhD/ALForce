@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 6 |
+| ⚠ 输出不一致 (DIFF) | 5 |
 | ⊘ 黑名单 (blacklist) | 18 |
-| ✅ 已完成 (PASS) | 623 |
+| ✅ 已完成 (PASS) | 624 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -37,7 +37,6 @@ _(无)_
 [x] equivalence_with_common — `_fortran_type_size` 中 ifort `-i8` 模式下 LOGICAL 应提升为 8 字节
 [ ] formats — D 格式写出时指数符号固定为 'E' 而非 'D'（运行时 bug，与本次修改无关）
 [x] logical_eqv_neqv — 修复 `_parse_io_list` 在 I/O 列表处理中，遇到括号后跟二元运算符（如 .EQV./.NEQV.）时未正确还原为表达式解析
-[ ] logical_ops
 [ ] string_concat
 [ ] write_stmt_1
 
@@ -480,6 +479,7 @@ _(无)_
 [x] len_trim
 [x] loc
 [x] logical_a_or_b
+[x] logical_ops
 [x] logical_star_4
 [x] long_lines
 [x] loop_do1

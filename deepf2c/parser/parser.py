@@ -3878,10 +3878,22 @@ class FortranParser:
                 if result is not None:
                     items.append(result)
                     continue
-                # Not implied-DO: treat as I/O grouping, flatten inner items
+                # Not implied-DO: could be I/O grouping or parenthesized expression
+                saved_pos = self.pos  # position at '('
                 self.advance()  # consume '('
                 inner_items = self._parse_io_list()
                 self.expect(TokenKind.DELIMITER, ")")
+                # Check if next token is a binary operator (expression continues)
+                next_tok = self.peek()
+                next_op = next_tok.value.upper() if next_tok.kind == TokenKind.OPERATOR else ""
+                if next_op in self._PREC and self._PREC[next_op] > 0:
+                    # Parentheses are part of a larger expression, not I/O grouping
+                    self.pos = saved_pos  # rewind to '('
+                    expr = self.parse_expression()
+                    if expr is not None:
+                        items.append(expr)
+                        continue
+                    break
                 items.extend(inner_items)
                 continue
             expr = self.parse_expression()

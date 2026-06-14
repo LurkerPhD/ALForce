@@ -9005,11 +9005,10 @@ class CppGenerator:
                 if internal_name and internal_name.lower() not in self._char_vars:
                     internal = None  # not a character variable, treat as unit number
 
-            # Extract user-defined function calls from IO list: evaluate them
-            # BEFORE the write statement so that any I/O side effects (e.g.
-            # function-internal WRITE) happen before the outer write's output.
-            # This matches Fortran (ifort) semantics where all I/O-list
-            # expressions are evaluated before the write starts.
+            # Don't hoist user-defined function calls from IO lists. Instead,
+            # leave them inline in the write chain — the runtime's nested-I/O
+            # suppression (f2c_write_depth counter) matches ifort behavior where
+            # function-internal WRITE within an I/O statement is suppressed.
             if not internal:
                 _extracted_items = []
                 for _item in items:
@@ -9020,41 +9019,20 @@ class CppGenerator:
                         if (not _item.get("is_intrinsic", False)
                                 and _item.get("name", "").upper() not in FORTRAN_INTRINSIC_TO_C
                                 and not self._get_var_dim(_n_lower)):
-                            # Only extract known user-defined functions
-                            # (in _known_subroutines or _func_ret_types).
-                            # Unknown functions (e.g. trim) are left inline
-                            # to avoid type-mismatch issues.
                             if _n_lower in getattr(self, '_known_subroutines', set()) or _n_lower in self._func_ret_types:
-                                _should_extract = True
+                                # Check if this is an ELEMENTAL function with array args
+                                if _n_lower in self._elemental_funcs:
+                                    _el_args = _item.get("args", [])
+                                    _el_arr_size = self._find_elemental_array_size(_el_args)
+                                    if _el_arr_size > 0:
+                                        _should_extract = True  # still extract elemental array calls
                     if _should_extract:
-                        _ret_type = self._func_ret_types.get(_n_lower, "f2c_real")
-                        # Check if this is an ELEMENTAL function with array args
-                        _is_el_arr = False
-                        _el_arr_size = 0
-                        if _n_lower in self._elemental_funcs:
-                            _el_args = _item.get("args", [])
-                            _el_arr_size = self._find_elemental_array_size(_el_args)
-                            if _el_arr_size > 0:
-                                _is_el_arr = True
-                        # Call _expr_str FIRST (may increment _tmp_counter for
-                        # arg temps via _get_arg_temp_decl). Use prefix different
-                        # from _f2c_tmp_ to avoid any collision.
+                        # ELEMENTAL function with array args: emit ido loop via temp
                         _call_expr = self._expr_str(_item)
-                        if _is_el_arr:
-                            # ELEMENTAL function with array args: _expr_str emitted
-                            # the loop and array temp (_f2c_el_N). Pass array via
-                            # f2c::ido in write items instead of scalar temp.
-                            _extracted_items.append(
-                                f"f2c::ido(1, {_el_arr_size}, "
-                                f"[&](f2c_integer _f2c_fi) {{ return {_call_expr}[(_f2c_fi - 1)]; }})"
-                            )
-                        else:
-                            # Bump counter so next _get_arg_temp_decl's use of the
-                            # current counter creates a _f2c_tmp_N distinct from ours.
-                            self._tmp_counter += 1
-                            _tmp_name = f"_f2c_io_ret_{self._tmp_counter}"
-                            self._emit(f"{_ret_type} {_tmp_name} = {_call_expr};")
-                            _extracted_items.append(_tmp_name)
+                        _extracted_items.append(
+                            f"f2c::ido(1, {_el_arr_size}, "
+                            f"[&](f2c_integer _f2c_fi) {{ return {_call_expr}[(_f2c_fi - 1)]; }})"
+                        )
                     else:
                         _extracted_items.append(_item)
                 items = _extracted_items
@@ -9245,80 +9223,24 @@ class CppGenerator:
                                 parts.append(f"{sym}({{{', '.join(arg_strs)}}})")
                             else:
                                 parts.append(f"{sym}({', '.join(arg_strs)})")
-                        elif fn.upper() in self._known_subroutines:
-                            # Check if this is a function (has return value) vs subroutine
-                            if fn.lower() in getattr(self, '_func_ret_types', {}):
-                                # Function with return value — extract before write
-                                # to ensure I/O side effects happen before outer write.
-                                _ret_type = self._func_ret_types.get(fn.lower(), "f2c_real")
-                                # Check if ELEMENTAL with array args
-                                _is_el_arr = False
-                                _el_arr_size = 0
-                                if fn.lower() in self._elemental_funcs:
-                                    _el_args = i.get("args", [])
-                                    _el_arr_size = self._find_elemental_array_size(_el_args)
-                                    if _el_arr_size > 0:
-                                        _is_el_arr = True
-                                # Call _expr_str FIRST (may increment _tmp_counter
-                                # for arg temps). Use _f2c_io_ret_ prefix to avoid
-                                # colliding with _get_arg_temp_decl's _f2c_tmp_N.
+                        elif (fn.lower() in self._elemental_funcs
+                              and fn.lower() in getattr(self, '_func_ret_types', {})):
+                            # ELEMENTAL function with array args: extract via ido
+                            _el_args = i.get("args", [])
+                            _el_arr_size = self._find_elemental_array_size(_el_args)
+                            if _el_arr_size > 0:
                                 _call_expr = self._expr_str(i)
-                                if _is_el_arr:
-                                    # ELEMENTAL with array args: use f2c::ido
-                                    parts.append(
-                                        f"f2c::ido(1, {_el_arr_size}, "
-                                        f"[&](f2c_integer _f2c_fi) {{ return {_call_expr}[(_f2c_fi - 1)]; }})"
-                                    )
-                                else:
-                                    self._tmp_counter += 1
-                                    _tmp_name = f"_f2c_io_ret_{self._tmp_counter}"
-                                    self._emit(f"{_ret_type} {_tmp_name} = {_call_expr};")
-                                    parts.append(_tmp_name)
+                                parts.append(
+                                    f"f2c::ido(1, {_el_arr_size}, "
+                                    f"[&](f2c_integer _f2c_fi) {{ return {_call_expr}[(_f2c_fi - 1)]; }})"
+                                )
                             else:
-                                # User-defined subroutine ABI call
-                                sym = self._mangle_name(fn)
-                                args = i.get("args", [])
-                                arg_strs = []
-                                for a in args:
-                                    arg_strs.append(f"&{self._expr_str(a)}")
-                                self._tmp_counter += 1
-                                tmp = f"_f2c_ret_{self._tmp_counter}"
-                                self._emit(f"f2c_real {tmp} = {{0}};")
-                                self._emit(f"{sym}(&{tmp}, {', '.join(arg_strs)});")
-                                parts.append(tmp)
-                        else:
-                            # Skip array references disguised as FunctionCall
-                            if self._get_var_dim(i.get("name", "").lower()):
+                                # Not an elemental array call — leave inline
                                 parts.append(self._expr_str(i))
-                            else:
-                                _fn_lower = i.get("name", "").lower()
-                                # Only extract known user-defined functions;
-                                # unknown functions (e.g. trim) stay inline.
-                                if (_fn_lower in getattr(self, '_known_subroutines', set())
-                                        or _fn_lower in self._func_ret_types):
-                                    _ret_type = self._func_ret_types.get(_fn_lower, "f2c_real")
-                                    # Check if ELEMENTAL with array args
-                                    _is_el_arr = False
-                                    _el_arr_size = 0
-                                    if _fn_lower in self._elemental_funcs:
-                                        _el_args = i.get("args", [])
-                                        _el_arr_size = self._find_elemental_array_size(_el_args)
-                                        if _el_arr_size > 0:
-                                            _is_el_arr = True
-                                    _call_expr = self._expr_str(i)
-                                    if _is_el_arr:
-                                        # ELEMENTAL with array args: use f2c::ido
-                                        parts.append(
-                                            f"f2c::ido(1, {_el_arr_size}, "
-                                            f"[&](f2c_integer _f2c_fi) {{ return {_call_expr}[(_f2c_fi - 1)]; }})"
-                                        )
-                                    else:
-                                        self._tmp_counter += 1
-                                        _tmp_name = f"_f2c_io_ret_{self._tmp_counter}"
-                                        self._emit(f"{_ret_type} {_tmp_name} = {_call_expr};")
-                                        parts.append(_tmp_name)
-                                else:
-                                    parts.append(self._expr_str(i))
+                        else:
+                            # Leave non-elemental function calls inline in the write
+                            # chain so the runtime's nested-I/O suppression applies.
+                            parts.append(self._expr_str(i))
                     else:
                         parts.append(self._write_item_expr(i))
                 return ", ".join(parts)

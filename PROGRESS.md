@@ -11,9 +11,9 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 4 |
+| ⚠ 输出不一致 (DIFF) | 3 |
 | ⊘ 黑名单 (blacklist) | 18 |
-| ✅ 已完成 (PASS) | 625 |
+| ✅ 已完成 (PASS) | 626 |
 | **总计** | **647** |
 
 ### ❌ C++编译失败
@@ -32,7 +32,7 @@ _(无)_
 
 > C++ 输出与 Fortran 基准对比不一致
 
-[ ] function_no_arg
+_(无)_
 
 ### ⊘ 黑名单
 
@@ -394,6 +394,7 @@ _(无)_
 [x] func_in_if_cond
 [x] function_calls_with_its_name_as_arg
 [x] function_data_type_in_body
+[x] function_no_arg
 [x] function_no_arg_with_common_in_expression
 [x] function_two_returns_1
 [x] function_two_returns_2

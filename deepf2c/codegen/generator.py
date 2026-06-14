@@ -9037,6 +9037,30 @@ class CppGenerator:
                         _extracted_items.append(_item)
                 items = _extracted_items
 
+            # Hoist single user-defined function call from write I/O list.
+            # When a non-intrinsic function is the sole item in a write statement,
+            # ifort executes its internal WRITE as an independent I/O statement
+            # (not suppressed). Hoisting prevents the runtime's nested-I/O
+            # suppression from silencing the function's internal I/O.
+            # Multi-item lists keep functions inline for write_stmt_1 compatibility
+            # where ifort does suppress inner I/O during a multi-item write.
+            if (not internal
+                    and len(items) == 1
+                    and isinstance(items[0], dict)
+                    and items[0].get("__type__") == "FunctionCall"
+                    and not items[0].get("is_intrinsic", False)):
+                _hoist_item = items[0]
+                _hoist_name = _hoist_item.get("name", "").lower()
+                if (_hoist_name.upper() not in FORTRAN_INTRINSIC_TO_C
+                        and not self._get_var_dim(_hoist_name)
+                        and (_hoist_name in getattr(self, '_known_subroutines', set())
+                             or _hoist_name in self._func_ret_types)):
+                    _tmp_name = f"_f2c_tmp_{self._tmp_counter}"
+                    self._tmp_counter += 1
+                    _call_expr = self._expr_str(_hoist_item)
+                    self._emit(f'auto {_tmp_name} = {_call_expr};')
+                    items = [_tmp_name]
+
             if internal:
                 # Internal WRITE: write(char_var, fmt) items
                 if fmt == "*":

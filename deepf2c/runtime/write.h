@@ -1259,6 +1259,19 @@ struct write_builder {
     template<typename T>
     void write_one_fmt(const T& val) {
         if (!fp || !fmt) return;
+        // Array types: iterate elements, each uses one format spec
+        if constexpr (std::is_array_v<std::decay_t<T>>) {
+            for (auto& _elem : val) {
+                write_one_fmt(_elem);
+            }
+            return;
+        }
+        if constexpr (is_common_arr<std::decay_t<T>>::value) {
+            for (int _i = 0; _i < val.capacity(); _i++) {
+                write_one_fmt(val.data()[_i]);
+            }
+            return;
+        }
         // Parse format once
         if (!fmt_parsed) {
             fmt_parsed = true;
@@ -1698,6 +1711,19 @@ struct write_builder {
                 fwrite(val.data(), 1, val.capacity(), fp);
             }
             prev_char = true;
+        } else if constexpr (is_common_arr<std::decay_t<T>>::value) {
+            // common_arr<T,N>: iterate elements through write_one_default
+            // (which handles wrapping/col_pos tracking per element).
+            for (int _i = 0; _i < val.capacity(); _i++) {
+                write_one_default(val.data()[_i]);
+            }
+            prev_char = false;
+        } else if constexpr (std::is_array_v<std::decay_t<T>>) {
+            // C-style array: iterate each element through write_one_default
+            for (auto& _elem : val) {
+                write_one_default(_elem);
+            }
+            prev_char = false;
         } else if constexpr (std::is_same_v<std::decay_t<T>, f2c_integer>) {
             // List-directed integer: match ifort output width
             // (22 chars for 8-byte, same as formatted via F2C_FMT_INTEGER " %21ld").
@@ -1925,10 +1951,30 @@ struct write_builder {
         }
         if (is_unformatted) {
             _unformatted_begin_record();
-            fwrite(&val, sizeof(T), 1, fp);
+            if constexpr (std::is_array_v<std::decay_t<T>>) {
+                for (auto& _elem : val) {
+                    fwrite(&_elem, sizeof(_elem), 1, fp);
+                }
+            } else if constexpr (is_common_arr<std::decay_t<T>>::value) {
+                for (int _i = 0; _i < val.capacity(); _i++) {
+                    fwrite(val.data() + _i, sizeof(val.data()[0]), 1, fp);
+                }
+            } else {
+                fwrite(&val, sizeof(T), 1, fp);
+            }
         } else if (fmt) {
             if (rec_num != 0 && !direct_seek_done) { _seek_to_record(); direct_seek_done = true; }
-            write_one_fmt(val);
+            if constexpr (std::is_array_v<std::decay_t<T>>) {
+                for (auto& _elem : val) {
+                    write_one_fmt(_elem);
+                }
+            } else if constexpr (is_common_arr<std::decay_t<T>>::value) {
+                for (int _i = 0; _i < val.capacity(); _i++) {
+                    write_one_fmt(val.data()[_i]);
+                }
+            } else {
+                write_one_fmt(val);
+            }
         } else {
             write_one_default(val);
         }

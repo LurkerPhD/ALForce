@@ -314,6 +314,12 @@ struct common_arr {
     // Scalar broadcast: arr = 42 sets all elements (only when bound)
     void operator=(T val) { for (int i = 0; i < N; i++) _data[i] = val; }
 
+    // Initializer list: arr = {1, 2, 3}
+    void operator=(std::initializer_list<T> il) {
+        int n = static_cast<int>(il.size()) < N ? static_cast<int>(il.size()) : N;
+        std::copy(il.begin(), il.begin() + n, _data);
+    }
+
     // 1-based Fortran indexing
     T& operator()(int i) { return _data[(i) - 1]; }
     const T& operator()(int i) const { return _data[(i) - 1]; }

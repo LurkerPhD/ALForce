@@ -493,14 +493,23 @@ class CppGenerator:
                 )
                 if is_deferred:
                     size_expr = f"{safe_iname}.size()"
-                else:
-                    # EQUIVALENCE base variable whose storage was expanded:
-                    # use the original declared size for output, not the expanded group span
-                    if iname in self._equiv_write_sizes:
-                        size_expr = str(self._equiv_write_sizes[iname])
-                    else:
-                        size_expr = self._array_size_expr(dims)
-                return f"f2c::ido(1, {size_expr}, [&](f2c_integer _f2c_fi) {{ return {safe_iname}[(_f2c_fi - 1)]; }})"
+                    return f"f2c::ido(1, {size_expr}, [&](f2c_integer _f2c_fi) {{ return {safe_iname}[(_f2c_fi - 1)]; }})"
+                # Pass common_arr / fixed-size C arrays directly — write.h iterates.
+                # For pointer-based arrays (EQUIVALENCE aliases, Cray pointers,
+                # deferred-shape), still wrap in ido since write.h can't iterate
+                # a bare pointer or std::vector.
+                _cxx_type = self._local_var_types.get(iname, "")
+                _is_ptr = (_cxx_type.endswith("*") or iname in self._pointee_map
+                           or iname in getattr(self, '_pointer_vars', set())
+                           or iname in getattr(self, '_param_dims', {}))
+                # EQUIVALENCE-expanded arrays: use ido with expanded size
+                if not _is_ptr and iname in self._equiv_write_sizes:
+                    size_expr = str(self._equiv_write_sizes[iname])
+                    return f"f2c::ido(1, {size_expr}, [&](f2c_integer _f2c_fi) {{ return {safe_iname}[(_f2c_fi - 1)]; }})"
+                if _is_ptr:
+                    size_expr = self._array_size_expr(dims)
+                    return f"f2c::ido(1, {size_expr}, [&](f2c_integer _f2c_fi) {{ return {safe_iname}[(_f2c_fi - 1)]; }})"
+                return safe_iname
         # Handle array slice on member access: o%items(1:3)%value → f2c::ido loop
         if isinstance(node, dict) and node.get("__type__") == "MemberAccess":
             target = node.get("target", {})
@@ -2980,6 +2989,7 @@ class CppGenerator:
                     if elem_count == base_elem_count and types_match:
                         # Same size and same type: reference the same common_arr
                         self._emit(f"f2c::common_arr<{c_type}, {elem_count}>& {safe_name} = {safe_base};")
+                        self._local_var_types[vname] = f"f2c::common_arr<{c_type}, {elem_count}>"
                     else:
                         # Different size or different type: use reinterpret_cast from COMMON buffer
                         buf_sym = self._common_block_info.get(
@@ -3734,6 +3744,8 @@ class CppGenerator:
         self._ptr_vars = set()   # Track void* pointer variables (array params, optional params, etc.)
         self._tmp_counter = 0
         self._emitted_vars = set()
+        self._param_dims = {}
+        self._param_dims = {}
         self._local_var_types = {}
         self._pointee_map = {}
         self._pointee_dims = {}
@@ -4301,16 +4313,29 @@ class CppGenerator:
             for _varname, _vals in _file_data_map.items():
                 if _varname in common_names and _vals:
                     if not _common_data_emitted:
+                        self._emit(f"if (!_f2c_comdata_init) {{")
+                        self.indent_level += 1
                         self._emit("// DATA initialization for COMMON variables")
                         _common_data_emitted = True
                     _is_char = _varname in _common_char_vars
+                    if not _is_char and hasattr(self, '_common_var_types_info'):
+                        _info = self._common_var_types_info.get(_varname, (None, 0, 0))
+                        if _info[1] > 0:
+                            _is_char = True
+                    _is_ptr = self._local_var_types.get(_varname, "").endswith("*")
                     _safe_name = _safe_ident(_varname)
                     if len(_vals) == 1:
                         self._emit(f"{_safe_name} = {self._hollerith_or_char_str(_vals[0], _is_char)};")
+                    elif not _is_char and not _is_ptr:
+                        items = ", ".join(str(v) for v in _vals)
+                        self._emit(f"{_safe_name} = {{{items}}};")
                     else:
                         for _j, _val in enumerate(_vals):
                             self._emit(f"{_safe_name}[{_j}] = {self._hollerith_or_char_str(_val, _is_char)};")
             if _common_data_emitted:
+                self._emit(f"_f2c_comdata_init = true;")
+                self.indent_level -= 1
+                self._emit("}")
                 self._emit()
 
         # Collect ASSIGN statement variables (for ASSIGN label tracking)
@@ -4370,8 +4395,15 @@ class CppGenerator:
                             self._emit("// DATA initialization for COMMON variables via EQUIVALENCE")
                             _equiv_comdata_emitted = True
                         _safe_aname = _safe_ident(_aname)
-                        for _j, _val in enumerate(_vals):
-                            self._emit(f"{_safe_aname}[{_j}] = {self._hollerith_or_char_str(_val, False)};")
+                        _is_ptr = self._local_var_types.get(_aname, "").endswith("*")
+                        if len(_vals) == 1:
+                            self._emit(f"{_safe_aname}[0] = {self._hollerith_or_char_str(_vals[0], False)};")
+                        elif not _is_ptr:
+                            items = ", ".join(self._hollerith_or_char_str(v, False) for v in _vals)
+                            self._emit(f"{_safe_aname} = {{{items}}};")
+                        else:
+                            for _j, _val in enumerate(_vals):
+                                self._emit(f"{_safe_aname}[{_j}] = {self._hollerith_or_char_str(_val, False)};")
             if _equiv_comdata_emitted:
                 self._emit()
 
@@ -4510,6 +4542,7 @@ class CppGenerator:
                         if vn and dd:
                             param_dims[vn] = dd
                             self._declared_dims[vn] = dd
+                        self._param_dims = param_dims
                         if vt and vt not in ("", "IMPLICIT"):
                             param_types[vn] = vt
                         cl = vi.get("char_len", 0) or stmt.get("length", 0)
@@ -4794,9 +4827,17 @@ class CppGenerator:
                         self._emit("// DATA initialization for COMMON variables")
                         _common_data_emitted = True
                     _is_char = _varname in _common_char_vars
+                    if not _is_char and hasattr(self, '_common_var_types_info'):
+                        _info = self._common_var_types_info.get(_varname, (None, 0, 0))
+                        if _info[1] > 0:
+                            _is_char = True
+                    _is_ptr = self._local_var_types.get(_varname, "").endswith("*")
                     _safe_name = _safe_ident(_varname)
                     if len(_vals) == 1:
                         self._emit(f"{_safe_name} = {self._hollerith_or_char_str(_vals[0], _is_char)};")
+                    elif not _is_char and not _is_ptr:
+                        items = ", ".join(str(v) for v in _vals)
+                        self._emit(f"{_safe_name} = {{{items}}};")
                     else:
                         for _j, _val in enumerate(_vals):
                             self._emit(f"{_safe_name}[{_j}] = {self._hollerith_or_char_str(_val, _is_char)};")
@@ -5004,6 +5045,7 @@ class CppGenerator:
                         if vn and dd:
                             param_dims[vn] = dd
                             self._declared_dims[vn] = dd
+                        self._param_dims = param_dims
                         if vt and vt not in ("", "IMPLICIT"):
                             param_types[vn] = vt
                         cl = vi.get("char_len", 0) or stmt.get("length", 0)
@@ -5402,9 +5444,17 @@ class CppGenerator:
                         self._emit("// DATA initialization for COMMON variables")
                         _common_data_emitted = True
                     _is_char = _varname in _common_char_vars
+                    if not _is_char and hasattr(self, '_common_var_types_info'):
+                        _info = self._common_var_types_info.get(_varname, (None, 0, 0))
+                        if _info[1] > 0:
+                            _is_char = True
+                    _is_ptr = self._local_var_types.get(_varname, "").endswith("*")
                     _safe_name = _safe_ident(_varname)
                     if len(_vals) == 1:
                         self._emit(f"{_safe_name} = {self._hollerith_or_char_str(_vals[0], _is_char)};")
+                    elif not _is_char and not _is_ptr:
+                        items = ", ".join(str(v) for v in _vals)
+                        self._emit(f"{_safe_name} = {{{items}}};")
                     else:
                         for _j, _val in enumerate(_vals):
                             self._emit(f"{_safe_name}[{_j}] = {self._hollerith_or_char_str(_val, _is_char)};")
@@ -6017,6 +6067,7 @@ class CppGenerator:
                         if vn and dd:
                             param_dims[vn] = dd
                             self._declared_dims[vn] = dd
+                        self._param_dims = param_dims
                         if vt and vt not in ("", "IMPLICIT"):
                             param_f_types[vn] = vt
                         cl = vi.get("char_len", 0) or stmt.get("length", 0)
@@ -6158,9 +6209,17 @@ class CppGenerator:
                         self._emit("// DATA initialization for COMMON variables")
                         _common_data_emitted = True
                     _is_char = _varname in _common_char_vars
+                    if not _is_char and hasattr(self, '_common_var_types_info'):
+                        _info = self._common_var_types_info.get(_varname, (None, 0, 0))
+                        if _info[1] > 0:
+                            _is_char = True
+                    _is_ptr = self._local_var_types.get(_varname, "").endswith("*")
                     _safe_name = _safe_ident(_varname)
                     if len(_vals) == 1:
                         self._emit(f"{_safe_name} = {self._hollerith_or_char_str(_vals[0], _is_char)};")
+                    elif not _is_char and not _is_ptr:
+                        items = ", ".join(str(v) for v in _vals)
+                        self._emit(f"{_safe_name} = {{{items}}};")
                     else:
                         for _j, _val in enumerate(_vals):
                             self._emit(f"{_safe_name}[{_j}] = {self._hollerith_or_char_str(_val, _is_char)};")
@@ -7671,7 +7730,11 @@ class CppGenerator:
                             elem_type = self._c_type(val_lit_type)
                         else:
                             elem_type = self._c_type("REAL")  # safe default
-                    self._emit(f"{{ {elem_type} const _f2c_tmp[] = {{{items}}}; std::copy(&_f2c_tmp[0], &_f2c_tmp[0] + {total}, &{tgt_str}{flats}); }}")
+                    # For common_arr targets, use direct initializer_list assignment
+                    if tgt_key and tgt_key in self._common_var_names:
+                        self._emit(f"{tgt_str} = {{{items}}};")
+                    else:
+                        self._emit(f"{{ {elem_type} const _f2c_tmp[] = {{{items}}}; std::copy(&_f2c_tmp[0], &_f2c_tmp[0] + {total}, &{tgt_str}{flats}); }}")
                 else:
                     self._emit(f"{tgt_str} = {{{items}}};")
             return
@@ -9301,6 +9364,18 @@ class CppGenerator:
 
             if fmt == "*":
                 # List-directed: f2c::write(unit), a, b, c;
+                def _list_item_str(item):
+                    """Convert IO list item to string for list-directed write.
+                    For common_arr arrays (including EQUIVALENCE aliases),
+                    pass directly (write.h handles iteration).
+                    For other items, use _write_item_expr (which wraps in ido)."""
+                    if (isinstance(item, dict) and item.get("__type__") == "Identifier"):
+                        iname = item.get("name", "").lower()
+                        dims = self._get_var_dim(iname)
+                        if dims and (iname in self._common_var_names or
+                                     "common_arr" in self._local_var_types.get(iname, "")):
+                            return _safe_ident(iname)
+                    return self._write_item_expr(item)
                 has_implied = any(isinstance(i, dict) and i.get("__type__") == "ImpliedDo" for i in items)
                 if has_implied:
                     item_parts = []
@@ -9308,11 +9383,11 @@ class CppGenerator:
                         if isinstance(item, dict) and item.get("__type__") == "ImpliedDo":
                             item_parts.append(self._ido_expr(item))
                         else:
-                            item_parts.append(self._write_item_expr(item))
+                            item_parts.append(_list_item_str(item))
                     items_str = ", ".join(item_parts)
                     _emit_write(f'f2c::write({unit}){iostat_suffix}', items_str)
                 elif items:
-                    items_str = ", ".join(self._write_item_expr(i) for i in items)
+                    items_str = ", ".join(_list_item_str(i) for i in items)
                     _emit_write(f'f2c::write({unit}){iostat_suffix}', items_str)
                 else:
                     _emit_write_noitems(f'f2c::write({unit}){iostat_suffix}')
@@ -9345,14 +9420,32 @@ class CppGenerator:
             fmt = stmt.get("fmt", "*")
             items = stmt.get("io_list", [])
             # Build items_str with implied-DO support
+            def _print_item_str(item):
+                """Convert PRINT IO list item to string.
+                For list-directed PRINT with common_arr arrays, pass directly.
+                For other items, delegate to existing logic."""
+                if (fmt == "*" and isinstance(item, dict)
+                        and item.get("__type__") == "Identifier"):
+                    iname = item.get("name", "").lower()
+                    dims = self._get_var_dim(iname)
+                    if dims and (iname in self._common_var_names or
+                                 "common_arr" in self._local_var_types.get(iname, "")):
+                        return _safe_ident(iname)
+                return None  # fall through to normal handling
             def _print_items_str(its):
                 parts = []
                 for i in its:
                     if isinstance(i, dict) and i.get("__type__") == "ImpliedDo":
                         parts.append(self._ido_expr(i))
-                    elif isinstance(i, dict) and i.get("__type__") == "FunctionCall":
-                        fn = i.get("name", "")
-                        if fn.upper() in FORTRAN_INTRINSIC_TO_C:
+                    else:
+                        # Try common_arr shortcut first
+                        _short = _print_item_str(i)
+                        if _short is not None:
+                            parts.append(_short)
+                            continue
+                        # Normal handling
+                        fn = i.get("name", "") if isinstance(i, dict) else ""
+                        if isinstance(i, dict) and i.get("__type__") == "FunctionCall" and fn and fn.upper() in FORTRAN_INTRINSIC_TO_C:
                             # Fortran intrinsic: use inline call (returns value directly)
                             sym = FORTRAN_INTRINSIC_TO_C[fn.upper()]
                             args = i.get("args", [])
@@ -9379,9 +9472,7 @@ class CppGenerator:
                         else:
                             # Leave non-elemental function calls inline in the write
                             # chain so the runtime's nested-I/O suppression applies.
-                            parts.append(self._expr_str(i))
-                    else:
-                        parts.append(self._write_item_expr(i))
+                            parts.append(self._write_item_expr(i))
                 return ", ".join(parts)
             # Resolve format label references (same as WRITE)
             if stmt.get("fmt_label"):

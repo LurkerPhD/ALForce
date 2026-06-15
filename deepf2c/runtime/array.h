@@ -210,4 +210,33 @@ template<typename T> arr3d<f2c_logical> operator<=(const arr3d<T>&a,const arr3d<
 template<typename T> arr3d<f2c_logical> operator==(const arr3d<T>&a,const arr3d<T>&b){arr3d<f2c_logical>r;f2c_integer d1=a.ext1<b.ext1?a.ext1:b.ext1,d2=a.ext2<b.ext2?a.ext2:b.ext2,d3=a.ext3<b.ext3?a.ext3:b.ext3;r.allocate(d1,d2,d3);for(f2c_integer k=0;k<d3;k++)for(f2c_integer j=0;j<d2;j++)for(f2c_integer i=0;i<d1;i++)r(i+1,j+1,k+1)=a(i+1,j+1,k+1)==b(i+1,j+1,k+1)?-1:0;return r;}
 template<typename T> arr3d<f2c_logical> operator!=(const arr3d<T>&a,const arr3d<T>&b){arr3d<f2c_logical>r;f2c_integer d1=a.ext1<b.ext1?a.ext1:b.ext1,d2=a.ext2<b.ext2?a.ext2:b.ext2,d3=a.ext3<b.ext3?a.ext3:b.ext3;r.allocate(d1,d2,d3);for(f2c_integer k=0;k<d3;k++)for(f2c_integer j=0;j<d2;j++)for(f2c_integer i=0;i<d1;i++)r(i+1,j+1,k+1)=a(i+1,j+1,k+1)!=b(i+1,j+1,k+1)?-1:0;return r;}
 
+// ═══════════════════════════════════════════════════════════
+//  Variadic recursive array assignment helpers
+//  Replace temporary _f2c_tmp arrays with direct assignment
+//  for cleaner generated code.
+// ═══════════════════════════════════════════════════════════
+
+// Contiguous assignment: assign values to consecutive elements
+template<typename T, typename V>
+inline void assign_vals(T* ptr, V val) {
+    *ptr = static_cast<T>(val);
+}
+template<typename T, typename V, typename... Args>
+inline void assign_vals(T* ptr, V val, Args... args) {
+    *ptr = static_cast<T>(val);
+    assign_vals(ptr + 1, args...);
+}
+
+// Strided assignment: assign values at regular intervals
+// e.g., assign_strided(&m[0], 3, 1.0, 2.0) → m[0]=1.0, m[3]=2.0
+template<typename T, typename V>
+inline void assign_strided(T* ptr, f2c_integer stride, V val) {
+    ptr[0] = static_cast<T>(val);
+}
+template<typename T, typename V, typename... Args>
+inline void assign_strided(T* ptr, f2c_integer stride, V val, Args... args) {
+    ptr[0] = static_cast<T>(val);
+    assign_strided(ptr + stride, stride, args...);
+}
+
 } // namespace f2c

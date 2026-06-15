@@ -7486,10 +7486,11 @@ class CppGenerator:
                     start_idx = " + ".join(offset_parts) if offset_parts else "0"
                     elem_type = self._local_var_types.get(tgt_name, self._get_implicit_type({"body": []}, tgt_name))
                     if total > 1 and range_stride > 1:
-                        # Strided write (column-major row slice): loop with stride
-                        self._emit(f"{{ {elem_type} const _f2c_tmp[] = {{{items}}}; for (int _si = 0; _si < {total}; ++_si) {{ {safe_name}[{start_idx} + _si * {range_stride}] = _f2c_tmp[_si]; }} }}")
+                        # Strided write (column-major row slice): use variadic strided helper
+                        self._emit(f"f2c::assign_strided(&{safe_name}[{start_idx}], {range_stride}, {items});")
                     else:
-                        self._emit(f"{{ {elem_type} const _f2c_tmp[] = {{{items}}}; std::copy(&_f2c_tmp[0], &_f2c_tmp[0] + {total}, &{safe_name}[{start_idx}]); }}")
+                        # Contiguous write: use variadic helper instead of _f2c_tmp
+                        self._emit(f"f2c::assign_vals(&{safe_name}[{start_idx}], {items});")
                     return
 
                 # Build loop variables: one per range dimension
@@ -7764,7 +7765,7 @@ class CppGenerator:
                     if tgt_key and tgt_key in self._common_var_names:
                         self._emit(f"{tgt_str} = {{{items}}};")
                     else:
-                        self._emit(f"{{ {elem_type} const _f2c_tmp[] = {{{items}}}; std::copy(&_f2c_tmp[0], &_f2c_tmp[0] + {total}, &{tgt_str}{flats}); }}")
+                        self._emit(f"f2c::assign_vals(&{tgt_str}{flats}, {items});")
                 else:
                     self._emit(f"{tgt_str} = {{{items}}};")
             return
@@ -7811,7 +7812,7 @@ class CppGenerator:
                     if total == 0:
                         total = len(vals)
                     elem_type = self._local_var_types.get(tgt_key, "f2c_integer")
-                    self._emit(f"{{ {elem_type} const _f2c_tmp[] = {{{items}}}; std::copy(&_f2c_tmp[0], &_f2c_tmp[0] + {total}, &{tgt_str}[0]); }}")
+                    self._emit(f"f2c::assign_vals(&{tgt_str}[0], {items});")
                     return
             dims = self._get_var_dim(tgt_key)
             # Check if allocatable (deferred-shape dim with ":")

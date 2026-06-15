@@ -492,12 +492,15 @@ class CppGenerator:
                     for d in dims
                 )
                 if is_deferred:
+                    # std::vector has its own operator, overload in write.h — pass directly
+                    if iname in self._vector_vars:
+                        return safe_iname
                     size_expr = f"{safe_iname}.size()"
                     return f"f2c::ido(1, {size_expr}, [&](f2c_integer _f2c_fi) {{ return {safe_iname}[(_f2c_fi - 1)]; }})"
                 # Pass common_arr / fixed-size C arrays directly — write.h iterates.
                 # For pointer-based arrays (EQUIVALENCE aliases, Cray pointers,
-                # deferred-shape), still wrap in ido since write.h can't iterate
-                # a bare pointer or std::vector.
+                # deferred-shape non-vector), wrap in ido since write.h can't iterate
+                # a bare pointer.
                 _cxx_type = self._local_var_types.get(iname, "")
                 _is_ptr = (_cxx_type.endswith("*") or iname in self._pointee_map
                            or iname in getattr(self, '_pointer_vars', set())
@@ -1263,7 +1266,7 @@ class CppGenerator:
                     for p in params:
                         if p.get("type") == "alt_return":
                             alt_count += 1
-                            param_strs.append(f"int* _ret_label_{alt_count}")
+                            # Alt-return uses RAX return value, not hidden int* params
                         else:
                             p_idx += 1
                             pname = p.get("name", "x")
@@ -1282,7 +1285,8 @@ class CppGenerator:
                         p_idx += 1
                         param_strs.append(f"void* _p_extra_{p_idx}")
                     fwd_params = ", ".join(param_strs + hidden_fwd_params)
-                    self._emit(f"void {self._abi_name(uname)}({fwd_params});")
+                    fwd_ret = "int" if alt_count > 0 else "void"
+                    self._emit(f"{fwd_ret} {self._abi_name(uname)}({fwd_params});")
                 elif utype == "Function":
                     # Register params for padding logic (fewer call args than declared)
                     fparams = unit.get("params", [])
@@ -1394,7 +1398,7 @@ class CppGenerator:
                             for p in params:
                                 if p.get("type") == "alt_return":
                                     alt_count += 1
-                                    param_strs.append(f"int* _ret_label_{alt_count}")
+                                    # Alt-return uses RAX return value
                                 else:
                                     p_idx += 1
                                     pname = p.get('name', 'x')
@@ -1510,7 +1514,7 @@ class CppGenerator:
                     for p in eparams:
                         if p.get("type") == "alt_return":
                             e_alt_count += 1
-                            eparam_strs.append(f"int* _ret_label_{e_alt_count}")
+                            # Alt-return uses RAX return value
                         else:
                             e_p_idx += 1
                             eparam_strs.append(f"void* _p_{p.get('name', 'x')}")
@@ -1518,7 +1522,8 @@ class CppGenerator:
                         e_p_idx += 1
                         eparam_strs.append(f"void* _p_extra_{e_p_idx}")
                     e_fwd_params = ", ".join(eparam_strs)
-                    self._emit(f"{_e_c_ret} {self._abi_name(ename)}({e_fwd_params});")
+                    _e_fwd_ret = "int" if (_e_c_ret == "void" and ealt_returns > 0) else _e_c_ret
+                    self._emit(f"{_e_fwd_ret} {self._abi_name(ename)}({e_fwd_params});")
             # Forward declarations for entry Subroutine nodes inside Function body
             for unit in units:
                 if unit.get("__type__") == "Function":
@@ -1605,7 +1610,7 @@ class CppGenerator:
                     for _p in _params:
                         if _p.get("type") == "alt_return":
                             _alt_cnt += 1
-                            _p_strs.append(f"int* _ret_label_{_alt_cnt}")
+                            # Alt-return uses RAX return value
                         else:
                             _p_idx += 1
                             _pname = _p.get("name", "x")
@@ -1617,7 +1622,8 @@ class CppGenerator:
                         _p_idx += 1
                         _p_strs.append(f"void* _p_extra_{_p_idx}")
                     _fwd_p = ", ".join(_p_strs)
-                    self._emit(f"void {self._abi_name(_callee_lower)}({_fwd_p});")
+                    _fwd_ret = "int" if _alt_cnt > 0 else "void"
+                    self._emit(f"{_fwd_ret} {self._abi_name(_callee_lower)}({_fwd_p});")
 
             if any(unit.get("__type__") in ("Subroutine", "Function") for unit in units):
                 self._emit()
@@ -4582,7 +4588,7 @@ class CppGenerator:
         for p in params:
             if p.get("type") == "alt_return":
                 alt_count += 1
-                param_strs.append(f"int* _ret_label_{alt_count}")
+                # Alt-return uses RAX return value, not hidden int* params
             else:
                 pname = p.get("name", "x")
                 pname_low = pname.lower()
@@ -5109,7 +5115,7 @@ class CppGenerator:
         for p in params:
             if p.get("type") == "alt_return":
                 alt_count += 1
-                param_strs.append(f"int* _ret_label_{alt_count}")
+                # Alt-return uses RAX return value, not hidden int* params
             else:
                 pname = p.get("name", "x")
                 pname_low = pname.lower()
@@ -5249,10 +5255,15 @@ class CppGenerator:
 
         param_str = ", ".join(param_strs + hidden_len_params) if (param_strs or hidden_len_params) else ""
 
-        self._emit(f"void {sym_name}({param_str}) {{")
+        ret_type = "int" if alt_returns > 0 else "void"
+        self._emit(f"{ret_type} {sym_name}({param_str}) {{")
         self.indent_level += 1
         self.current_function = name.lower()
         self._is_function = False
+
+        # Alternate return: init local alt-ret variable to 0 (normal return)
+        if alt_returns > 0:
+            self._emit("int _f2c_alt_ret = 0;")
 
         # ── Emit void* → typed reference casts ──
         if cast_lines:
@@ -5595,7 +5606,11 @@ class CppGenerator:
                             self._emit_statement(_es)
                         # Emit return if last statement is not a Return
                         if _e_body and _e_body[-1].get("__type__") != "Return":
-                            self._emit("return;")
+                            alt_ret_count = sub.get("alternate_returns", 0)
+                            if alt_ret_count > 0:
+                                self._emit("return _f2c_alt_ret;")
+                            else:
+                                self._emit("return;")
                     else:
                         # Pure alias fallback
                         _pname = sub.get("name", "unknown")
@@ -5755,7 +5770,10 @@ class CppGenerator:
 
             # Emit return if last statement is not a Return
             if entry_body and entry_body[-1].get("__type__") != "Return":
-                self._emit("return;")
+                if entry.get("alternate_returns", 0) > 0:
+                    self._emit("return _f2c_alt_ret;")
+                else:
+                    self._emit("return;")
 
             self.indent_level -= 1
             self._emit("}")
@@ -5802,7 +5820,7 @@ class CppGenerator:
         for p in eparams:
             if p.get("type") == "alt_return":
                 alt_count += 1
-                param_strs.append(f"int* _ret_label_{alt_count}")
+                # Alt-return uses RAX return value
             else:
                 pname = p.get("name", "x")
                 pname_low = pname.lower()
@@ -5819,11 +5837,17 @@ class CppGenerator:
 
         param_str = ", ".join(param_strs) if param_strs else ""
 
+        entry_ret_type = "int" if ealt_returns > 0 else "void"
         self._emit(f"// Entry: {ename}")
-        self._emit(f"void {sym_name}({param_str}) {{")
+        self._emit(f"{entry_ret_type} {sym_name}({param_str}) {{")
         self.indent_level += 1
         self.current_function = ename.lower()
         self._is_function = False
+
+        if ealt_returns > 0:
+            self._emit("int _f2c_alt_ret = 0;")
+
+        # ── Emit void* → typed reference casts ──
 
         # ── Emit void* → typed reference casts ──
         if cast_lines:
@@ -5871,7 +5895,10 @@ class CppGenerator:
 
         # ── Emit return if last statement is not a Return ──
         if entry_body and entry_body[-1].get("__type__") != "Return":
-            self._emit("return;")
+            if ealt_returns > 0:
+                self._emit("return _f2c_alt_ret;")
+            else:
+                self._emit("return;")
 
         self.indent_level -= 1
         self._emit("}")
@@ -8387,17 +8414,18 @@ class CppGenerator:
                     return  # _resolve_generic_call already emitted the call
             sym_name = self._abi_name(name)
             args = stmt.get("args", [])
-            # Build void* argument list
+            # Build void* argument list (alt-return uses RAX, no void* slot needed)
             n_void_args = len(args)
-            if stmt.get("has_alt_return"):
-                n_void_args += 1  # alternate return label ptr
             void_param_list = ", ".join(["void*"] * n_void_args) if n_void_args else "void"
+            alt_labels_list = stmt.get("alternate_return_labels", [])
+            has_alt_ret = bool(alt_labels_list)
             # Track extern declarations to avoid duplicates
             if not hasattr(self, '_extern_sub_decls'):
                 self._extern_sub_decls = set()
             if sym_name not in self._extern_sub_decls:
                 self._extern_sub_decls.add(sym_name)
-                self._emit(f"void {sym_name}({void_param_list});")
+                ret_type = "int" if has_alt_ret else "void"
+                self._emit(f"{ret_type} {sym_name}({void_param_list});")
             # Build call arguments: wrap each as void* or address-of
             call_arg_strs = []
             for a in args:
@@ -8410,10 +8438,15 @@ class CppGenerator:
                     call_arg_strs.append(self._expr_str(a))
                 else:
                     call_arg_strs.append(str(a))
-            if stmt.get("has_alt_return"):
-                call_arg_strs.append(f"_alt_return_{stmt['name']}")
-            call_str = f"{sym_name}({', '.join(call_arg_strs)});" if call_arg_strs else f"{sym_name}();"
-            self._emit(call_str)
+            if alt_labels_list:
+                alt_ret_var = f"_f2c_alt_ret_{self._tmp_counter}"
+                self._tmp_counter += 1
+                self._emit(f"int {alt_ret_var} = {sym_name}({', '.join(call_arg_strs)});")
+                for i, lbl in enumerate(alt_labels_list):
+                    self._emit(f"if ({alt_ret_var} == {i + 1}) goto label_{lbl};")
+            else:
+                call_str = f"{sym_name}({', '.join(call_arg_strs)});" if call_arg_strs else f"{sym_name}();"
+                self._emit(call_str)
             return
         sym_name = self._abi_name(name)
         args = stmt.get("args", [])
@@ -8690,16 +8723,17 @@ class CppGenerator:
                     pre_lines.append(f"f2c_integer {tmp_name} = {expr_str};")
                     arg_strs.append(f"&{tmp_name}")
         # Handle alternate return labels (*label syntax)
-        # Interleave regular args with alt returns based on subroutine param order
+        # RAX convention: subroutine returns alt index via return value
         alt_returns = stmt.get("alternate_return_labels", [])
-        alt_vars = {}
         alt_labels = []
-        for i, lbl in enumerate(alt_returns):
-            alt_var = f"_alt_ret_{self._tmp_counter}_{i}"
+        if alt_returns:
+            # Use a single int to capture the return value
+            alt_var = f"_f2c_alt_ret_{self._tmp_counter}"
             self._tmp_counter += 1
-            pre_lines.append(f"int {alt_var} = 0;")
-            alt_vars[i] = alt_var
-            alt_labels.append((alt_var, lbl))
+            alt_labels.append((alt_var, alt_returns))
+            pre_lines.append(f"int {alt_var};")
+        else:
+            alt_labels = []
 
         # Build final arg list in proper order using subroutine params
         callee_params = getattr(self, '_subroutine_params', {}).get(name.lower(), [])
@@ -8710,9 +8744,8 @@ class CppGenerator:
             last_real_arg = None  # Track the last actually-provided arg for padding
             for p in callee_params:
                 if p.get("type") == "alt_return":
-                    if alt_idx < len(alt_returns):
-                        all_arg_strs.append(f"&{alt_vars[alt_idx]}")
-                        alt_idx += 1
+                    alt_idx += 1
+                    # Alt-return uses RAX return value, not a void* arg
                 else:
                     if arg_idx < len(arg_strs):
                         all_arg_strs.append(arg_strs[arg_idx])
@@ -8735,12 +8768,10 @@ class CppGenerator:
                                 all_arg_strs.append("nullptr")
             # Append any remaining args (shouldn't happen, but safety)
             all_arg_strs.extend(arg_strs[arg_idx:])
-            while alt_idx < len(alt_returns):
-                all_arg_strs.append(f"&{alt_vars[alt_idx]}")
-                alt_idx += 1
+            # Alt returns are communicated via RAX, not as args — nothing to append
         else:
-            # Fallback: regular args first, then alt returns
-            all_arg_strs = arg_strs + [f"&{v}" for v in alt_vars.values()]
+            # Fallback: regular args only (alt-return uses RAX)
+            all_arg_strs = arg_strs[:]
 
         # Pad with nullptr if function signature has extra params (from calls with more args)
         sub_name = name.lower()
@@ -8771,9 +8802,14 @@ class CppGenerator:
             self._emit(line)
         # Contained subprograms are lambdas — use mangled (uppercase) name
         if name.lower() in self._contained_lambda_names:
-            self._emit(f"{self._mangle_name(name)}({', '.join(all_arg_strs)});")
+            call_expr = f"{self._mangle_name(name)}({', '.join(all_arg_strs)})"
         else:
-            self._emit(f"{sym_name}({', '.join(all_arg_strs)});")
+            call_expr = f"{sym_name}({', '.join(all_arg_strs)})"
+        if alt_returns:
+            # Capture alt-return index from RAX (return value)
+            self._emit(f"{alt_var} = {call_expr};")
+        else:
+            self._emit(f"{call_expr};")
         # After a subroutine call, update pointees for Cray pointer args
         ptr_vals = set(self._pointee_map.values())
         updated_ptrs = set()  # Track which Cray pointer vars we've already handled
@@ -8808,8 +8844,9 @@ class CppGenerator:
             if pv in self._common_var_names:
                 pt = self._local_var_types.get(pn, "f2c_integer")
                 self._emit(f"{_safe_ident(pn)} = reinterpret_cast<{pt}*>(*reinterpret_cast<f2c_ptr_int*>(&{_safe_ident(pv)}));")
-        for alt_var, lbl in alt_labels:
-            self._emit(f"if ({alt_var}) goto label_{lbl};")
+        for alt_var, alt_labels_list in alt_labels:
+            for i, lbl in enumerate(alt_labels_list):
+                self._emit(f"if ({alt_var} == {i + 1}) goto label_{lbl};")
         if pre_lines or alt_labels:
             self.indent_level -= 1
             self._emit("}")
@@ -9086,21 +9123,23 @@ class CppGenerator:
             alt_count = sum(1 for p in callee_params if p.get("type") == "alt_return")
         if alt_count > 0:
             if alt > 0 and alt <= alt_count:
-                # Literal alternate return index
-                self._emit(f"*_ret_label_{alt} = {alt};")
+                # Literal alternate return index — RAX convention
+                self._emit(f"_f2c_alt_ret = {alt};")
             elif alt_var:
                 # Variable-based alternate return: emit a switch on the variable
                 self._emit(f"switch ({alt_var.lower()}) {{")
                 self.indent_level += 1
                 for i in range(1, alt_count + 1):
                     if i < alt_count:
-                        self._emit(f"case {i}: *_ret_label_{i} = 1; break;")
+                        self._emit(f"case {i}: _f2c_alt_ret = {i}; break;")
                     else:
-                        self._emit(f"default: *_ret_label_{i} = 1; break;")
+                        self._emit(f"default: _f2c_alt_ret = {i}; break;")
                 self.indent_level -= 1
                 self._emit("}")
         if getattr(self, '_is_function', False) and not self._is_char_star_return:
             self._emit("return _result_val;")
+        elif alt_count > 0:
+            self._emit("return _f2c_alt_ret;")
         else:
             self._emit("return;")
 
@@ -10425,6 +10464,7 @@ class CppGenerator:
                     # ALLOCATABLE: owns its data
                     self._emit(f"std::vector<{type_str}> {_safe_ident(vname)};")
                     self._declared_dims[vname.lower()] = dims
+                    self._vector_vars.add(vname)
                 elif is_deferred and is_pointer:
                     # F90 POINTER array: non-owning view into target data
                     self._emit(f"f2c::ptr_array<{type_str}> {_safe_ident(vname)};")
@@ -10435,6 +10475,7 @@ class CppGenerator:
                     # Deferred-shape (not allocatable, not pointer)
                     self._emit(f"std::vector<{type_str}> {_safe_ident(vname)};")
                     self._declared_dims[vname.lower()] = dims
+                    self._vector_vars.add(vname)
                 else:
                     dim_strs = []
                     param_vals = getattr(self, '_param_values', {})
@@ -12373,7 +12414,7 @@ class CppGenerator:
                 for p in params:
                     if p.get("type") == "alt_return":
                         alt_count_hdr += 1
-                        param_strs.append(f"int* _ret_label_{alt_count_hdr}")
+                        # Alt-return uses RAX return value
                     else:
                         pname = p.get("name", "x")
                         param_strs.append("void* _p_" + pname)
@@ -12405,7 +12446,10 @@ class CppGenerator:
                 pstr = ", ".join(param_strs + hidden_len_params) if (param_strs or hidden_len_params) else ""
                 abi_name = self._abi_name(name)
                 if utype == "Subroutine":
-                    lines.append(f"void {abi_name}({pstr});")
+                    if alt_count_hdr > 0:
+                        lines.append(f"int {abi_name}({pstr});")
+                    else:
+                        lines.append(f"void {abi_name}({pstr});")
                 elif ret_type.upper().startswith("CHARACTER"):
                     # Hidden result buffer for CHARACTER
                     lines.append(f"void {abi_name}(void* _result, size_t _result_len" + (f", {pstr}" if pstr else "") + ");")
@@ -12473,7 +12517,7 @@ class CppGenerator:
                     for p in eparams:
                         if p.get("type") == "alt_return":
                             e_alt_count += 1
-                            eparam_strs.append(f"int* _ret_label_{e_alt_count}")
+                            # Alt-return uses RAX return value
                         else:
                             eparam_strs.append("void* _p_" + p.get("name", "x"))
                     # Add extra params if calls pass more args than declared (for ABI compatibility)
@@ -12485,7 +12529,8 @@ class CppGenerator:
                             e_p_idx += 1
                             eparam_strs.append(f"void* _p_extra_{e_p_idx}")
                     epstr = ", ".join(eparam_strs) if eparam_strs else ""
-                    lines.append(f"{_e_c_ret} {self._abi_name(ename)}({epstr});")
+                    _e_hdr_ret = "int" if (_e_c_ret == "void" and e_alt_count > 0) else _e_c_ret
+                    lines.append(f"{_e_hdr_ret} {self._abi_name(ename)}({epstr});")
             # Add entry point declarations for Subroutine nodes inside Function body
             for u in units:
                 if u.get("__type__") == "Function":

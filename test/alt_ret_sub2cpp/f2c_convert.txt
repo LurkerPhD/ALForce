@@ -1,0 +1,2 @@
+# Only sub.f is converted to C++; main.f stays native Fortran.
+sub.f

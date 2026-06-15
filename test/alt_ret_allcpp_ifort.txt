@@ -1,0 +1,4 @@
+main: alt return 2 (i=-1)
+sub: x is zero
+main: normal return (i= 0)
+main: alt return 1 (i= 1)

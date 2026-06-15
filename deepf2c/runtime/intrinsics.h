@@ -10,6 +10,8 @@
 #pragma once
 #include <cmath>
 #include <cstdlib>
+#include <ctime>
+#include <random>
 #include <algorithm>
 #include <complex>
 
@@ -580,6 +582,32 @@ inline void init_command_args(int argc, char** argv) {
 // IARGC() — returns number of command-line arguments (excluding program name)
 inline f2c_integer iargc() {
     return static_cast<f2c_integer>(_f2c_argc > 0 ? _f2c_argc - 1 : 0);
+}
+
+// CPU_TIME — returns CPU time in seconds (Fortran 95 intrinsic subroutine)
+inline void cpu_time(f2c_real& t) {
+    t = static_cast<f2c_real>(std::clock()) / CLOCKS_PER_SEC;
+}
+
+// DATE — gfortran/ifort extension, returns date string (CCYYMMDD or YYMMDD)
+inline void date(char* d, std::size_t len) {
+    std::time_t now = std::time(nullptr);
+    std::tm* tm = std::localtime(&now);
+    std::strftime(d, len, "%Y%m%d", tm);
+}
+
+// TIME — gfortran/ifort extension, returns time string (HH:MM:SS)
+inline void time(char* t, std::size_t len) {
+    std::time_t now = std::time(nullptr);
+    std::tm* tm = std::localtime(&now);
+    std::strftime(t, len, "%H:%M:%S", tm);
+}
+
+// RANDOM_NUMBER — Fortran 95 intrinsic, returns uniform random in [0, 1)
+inline void random_number(f2c_real& r) {
+    static thread_local std::mt19937_64 _rng_64{std::random_device{}()};
+    static thread_local std::uniform_real_distribution<f2c_real> _dist{0.0, 1.0};
+    r = _dist(_rng_64);
 }
 
 } // namespace f2c

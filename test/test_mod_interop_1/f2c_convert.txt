@@ -1,0 +1,5 @@
+# Files listed here will be converted from Fortran to C++.
+# Files NOT listed remain as Fortran and are linked as native Fortran objects.
+# test_mod_interop_1: both module and main → C++ (full conversion)
+math_mod.f90
+main.f90

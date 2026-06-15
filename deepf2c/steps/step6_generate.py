@@ -11,6 +11,72 @@ from deepf2c.pipeline_utils import read_json, write_json, setup_logging
 from deepf2c.codegen.generator import CppGenerator
 
 
+def _generate_module_stub(unit: dict) -> str:
+    """Generate a minimal Fortran module stub with interface declarations only.
+    
+    The stub has CONTAINS with procedure parameter declarations but no 
+    implementation bodies. It is used by CMake to generate the .mod file
+    when the actual module source is no longer available (converted to C++).
+    """
+    mod_name = unit.get("name", "")
+    lines = [f"module {mod_name}", "  implicit none", "contains"]
+    for proc in unit.get("contains", []):
+        ptype = proc.get("__type__", "")
+        pname = proc.get("name", "")
+        params = proc.get("params", [])
+        body = proc.get("body", [])
+        # Build a param-type map from body Declaration nodes
+        param_types = {}  # name.lower() -> (type_str, intent_str)
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                vt = stmt.get("var_type", "")
+                attrs = stmt.get("attributes", [])
+                intent = ""
+                for attr in attrs:
+                    a = attr.upper()
+                    if a == "INTENT_IN" or a == "INTENT(IN)":
+                        intent = "intent(in)"
+                    elif a == "INTENT_OUT" or a == "INTENT(OUT)":
+                        intent = "intent(out)"
+                    elif a == "INTENT_INOUT" or a == "INTENT(INOUT)":
+                        intent = "intent(inout)"
+                for vi in stmt.get("variables", []):
+                    if isinstance(vi, dict):
+                        vn = vi.get("name", "").lower()
+                        if vn:
+                            param_types[vn] = (vt, intent)
+        # Build parameter declaration list
+        param_decls = []
+        for p in params:
+            pn = p.get("name", "").lower()
+            pt, pi = param_types.get(pn, ("", ""))
+            if pt:
+                if pi:
+                    param_decls.append(f"    {pt}, {pi} :: {pn}")
+                else:
+                    param_decls.append(f"    {pt} :: {pn}")
+        # Emit subroutine or function header
+        if ptype == "Subroutine":
+            lines.append("")
+            lines.append(f"  subroutine {pname}({', '.join(p['name'] for p in params)})")
+            for decl in param_decls:
+                lines.append(decl)
+            lines.append(f"  end subroutine {pname}")
+        elif ptype == "Function":
+            ret_type = proc.get("return_type", "")
+            lines.append("")
+            if ret_type:
+                lines.append(f"  {ret_type} function {pname}({', '.join(p['name'] for p in params)})")
+            else:
+                lines.append(f"  function {pname}({', '.join(p['name'] for p in params)})")
+            for decl in param_decls:
+                lines.append(decl)
+            lines.append(f"  end function {pname}")
+    lines.append(f"end module {mod_name}")
+    lines.append("")
+    return "\n".join(lines)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Step 6: Generate C++ code")
     parser.add_argument("--work-dir", default=".f2c_work", help="Working directory")
@@ -65,8 +131,25 @@ def main():
             f.write(content)
         outputs.append({"file": fpath, "size": len(content)})
 
+    # Generate Fortran module stubs for .mod compilation
+    # These are needed when the module is converted to C++ but other Fortran
+    # files still reference it via "use module_name".
+    module_stubs = {}
+    for file_info in parse_result.get("files", []):
+        src_path = file_info.get("source_path", file_info.get("path", ""))
+        for unit in file_info.get("units", []):
+            if unit.get("__type__") == "Module":
+                stub_content = _generate_module_stub(unit)
+                stub_name = f"{unit['name']}_stub.f90"
+                module_stubs[stub_name] = stub_content
+                stub_path = os.path.join(args.output_dir, stub_name)
+                with open(stub_path, "w") as f:
+                    f.write(stub_content)
+                outputs.append({"file": stub_path, "size": len(stub_content)})
+
     generate_result = {
         "step": "generate",
+        "module_stubs": module_stubs,
         "outputs": outputs,
         "total_output_size": sum(o["size"] for o in outputs),
     }

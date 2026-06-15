@@ -23,6 +23,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD_REQUIRED True)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 # ── Options ──────────────────────────────────────────────────
 option(INT8     "INTEGER is 8 bytes (Fortran -fdefault-integer-8)"  OFF)
@@ -31,7 +32,7 @@ set(FC_COMPILER "gfortran" CACHE STRING "Fortran compiler short name (gfortran, 
 
 # ── Fortran compilation flags ─────────────────────────────────
 if(FC_COMPILER MATCHES "gfortran")
-    set(FORT_FLAGS "-std=legacy -fcray-pointer -fallow-invalid-boz -fdec -finit-character=32 -finit-local-zero")
+    set(FORT_FLAGS "-std=legacy -fcray-pointer -fallow-invalid-boz -fdec -finit-character=32 -finit-local-zero -fPIE")
     if(INT8)
         string(APPEND FORT_FLAGS " -fdefault-integer-8")
     endif()
@@ -39,7 +40,7 @@ if(FC_COMPILER MATCHES "gfortran")
         string(APPEND FORT_FLAGS " -fdefault-real-8")
     endif()
 elseif(FC_COMPILER MATCHES "ifort")
-    set(FORT_FLAGS "-zero -fpscomp:general -assume:byterecl -w")
+    set(FORT_FLAGS "-zero -fpscomp:general -assume:byterecl -w -fPIE")
     if(INT8)
         string(APPEND FORT_FLAGS " -i8")
     endif()

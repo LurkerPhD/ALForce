@@ -930,4 +930,22 @@ inline bool operator> (char c, const fstring<N>& fs) { return fs <  c; }
 template<size_t N>
 inline bool operator>=(char c, const fstring<N>& fs) { return fs <= c; }
 
+// ── Fortran DATE/TIME intrinsic subroutines (fstring overloads) ──
+template<std::size_t N>
+inline void date(fstring<N>& d) {
+    std::time_t now = std::time(nullptr);
+    std::tm* tm = std::localtime(&now);
+    char buf[16];
+    std::strftime(buf, sizeof(buf), "%Y%m%d", tm);
+    d = buf;
+}
+template<std::size_t N>
+inline void time(fstring<N>& t) {
+    std::time_t now = std::time(nullptr);
+    std::tm* tm = std::localtime(&now);
+    char buf[16];
+    std::strftime(buf, sizeof(buf), "%H:%M:%S", tm);
+    t = buf;
+}
+
 } // namespace f2c

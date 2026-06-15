@@ -959,9 +959,23 @@ class CppGenerator:
                     if _rt.upper().startswith("CHARACTER") and "*" in _rt:
                         self._char_star_returns.add(_uname.lower())
 
+        # Phase 0.75: Global pre-scan — collect module procedure names across ALL files
+        # so that _abi_name() can resolve module-qualified symbols (F2C_ABI_MODULE)
+        # even when the calling file doesn't contain the module definition.
+        self._global_module_proc_map: dict[str, str] = {}
+        for _file_info in parse_result.get("files", []):
+            for _unit in _file_info.get("units", []):
+                if _unit.get("__type__") == "Module":
+                    _mod_name = _unit.get("name", "").lower()
+                    for _sub in _unit.get("contains", []):
+                        _sname = _sub.get("name", "").lower()
+                        if _sname:
+                            self._global_module_proc_map[_sname] = _mod_name
+
         for file_info in parse_result.get("files", []):
             file_id = file_info["id"]
             source_path = file_info.get("source_path", file_info.get("path", ""))
+            self._current_file_id = file_id
 
             self.output_lines = []
             self._emit_header_comment(source_path)
@@ -1073,7 +1087,8 @@ class CppGenerator:
                                         self._module_var_types[vn] = (c_type, is_param)
 
             # Build module procedure map: procname.lower() → module_name.lower()
-            self._module_proc_map = {}
+            # Seed from global map so calls across files resolve module-qualified names.
+            self._module_proc_map = dict(self._global_module_proc_map)
             for unit in units:
                 if unit.get("__type__") == "Module":
                     mod_name = unit.get("name", "").lower()
@@ -1385,7 +1400,8 @@ class CppGenerator:
                                 p_idx += 1
                                 param_strs.append(f"void* _p_extra_{p_idx}")
                             fwd_params = ", ".join(param_strs)
-                            self._emit(f"void {self._abi_name(sname)}({fwd_params});")
+                            # Forward declaration is omitted here because .h is included
+                            # in .cpp and already provides the declaration.
                         elif stype == "Function":
                             if not hasattr(self, '_func_fwd_decls'):
                                 self._func_fwd_decls = []
@@ -2031,6 +2047,7 @@ class CppGenerator:
         # Compiler-specific defines
         if self.fortran_compiler == 'ifort':
             self._emit('#define F2C_COMPILER_IFORT')
+            self._emit('#define F2C_ABI_IFORT')
         self._emit('#include "runtime/common.h"')
         self._emit('#include "runtime/abi_mangle.h"')
         # Include common_blocks.h if COMMON blocks exist (emitted during generate())
@@ -8262,6 +8279,26 @@ class CppGenerator:
             if len(args) >= 2:
                 self._emit(f"f2c::getarg({self._expr_str(args[0])}, {self._expr_str(args[1])});")
             return
+        if name_upper == "CPU_TIME" and name_upper not in self._known_subroutines:
+            args = stmt.get("args", [])
+            if args:
+                self._emit(f"f2c::cpu_time({self._expr_str(args[0])});")
+            return
+        if name_upper == "DATE" and name_upper not in self._known_subroutines:
+            args = stmt.get("args", [])
+            if args:
+                self._emit(f"f2c::date({self._expr_str(args[0])});")
+            return
+        if name_upper == "TIME" and name_upper not in self._known_subroutines:
+            args = stmt.get("args", [])
+            if args:
+                self._emit(f"f2c::time({self._expr_str(args[0])});")
+            return
+        if name_upper == "RANDOM_NUMBER" and name_upper not in self._known_subroutines:
+            args = stmt.get("args", [])
+            if args:
+                self._emit(f"f2c::random_number({self._expr_str(args[0])});")
+            return
         # Check USE rename map for aliased subroutine calls
         use_call_map = getattr(self, '_use_call_rename_map', {})
         if (name_upper not in self._known_subroutines and name_lower not in self._known_subroutines
@@ -11424,6 +11461,16 @@ class CppGenerator:
                     if name.lower() in self._contained_lambda_names:
                         return f"{self._mangle_name(name)}({', '.join(all_call_args)})"
                     abi = self._abi_name(name)
+                    # Emit forward declaration for cross-file functions (may be defined
+                    # in another converted file or in native Fortran).
+                    if not hasattr(self, '_extern_func_decls'):
+                        self._extern_func_decls = set()
+                    if abi not in self._extern_func_decls:
+                        self._extern_func_decls.add(abi)
+                        ret_type = self._func_ret_types.get(name.lower(), "f2c_integer")
+                        void_n = len(all_call_args)
+                        void_params = ", ".join(["void*"] * void_n) if void_n else "void"
+                        self._emit(f"{ret_type} {abi}({void_params});")
                     # Check for EXTERNAL type mismatch: if this function was declared
                     # with an explicit type in scope (e.g. integer real_func) that differs
                     # from the actual return type, cast the function pointer to simulate
@@ -11549,6 +11596,29 @@ class CppGenerator:
                         void_args = ", ".join(["void*"] * n_args)
                         fn_ptr_type = f"{declared_type}(*)({void_args})"
                         return f"reinterpret_cast<{fn_ptr_type}>({c_func})({', '.join(all_call_args)})"
+                # Emit forward declaration for cross-file function calls (not local to this file).
+                # Check by scanning current file's units (incl. module-contained procedures).
+                if not hasattr(self, '_extern_func_decls'):
+                    self._extern_func_decls = set()
+                _name_low = name.lower()
+                _is_local = False
+                if not _is_local:
+                    for _u in getattr(self, '_file_units', []):
+                        _uname = _u.get("name", "").lower()
+                        if _uname == _name_low:
+                            _is_local = True
+                            break
+                        if _u.get("__type__") == "Module":
+                            for _sub in _u.get("contains", []):
+                                if _sub.get("name", "").lower() == _name_low:
+                                    _is_local = True
+                                    break
+                if c_func not in self._extern_func_decls and not _is_local:
+                    self._extern_func_decls.add(c_func)
+                    _ret_type = self._func_ret_types.get(name.lower(), "f2c_integer")
+                    _void_n = len(all_call_args)
+                    _void_params = ", ".join(["void*"] * _void_n) if _void_n else "void"
+                    self._emit(f"{_ret_type} {c_func}({_void_params});")
                 return f"{c_func}({', '.join(all_call_args)})"
             return f"{c_func}({', '.join(arg_strs)})"
         elif ntype == "SubstringRef":

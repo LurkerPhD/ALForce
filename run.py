@@ -175,11 +175,11 @@ def _build_targets(targets: list[str], jobs: int,
                 log(f"    {line}")
     return result
 
-def run_exe(path: Path, timeout: int = 60) -> tuple[bool, str]:
+def run_exe(path: Path, timeout: int = 60, env: dict = None) -> tuple[bool, str]:
     try:
         p = subprocess.run([str(path)], cwd=BUILD_DIR.as_posix(),
                           capture_output=True, text=True, timeout=timeout,
-                          stdin=subprocess.DEVNULL)
+                          stdin=subprocess.DEVNULL, env=env)
         return True, p.stdout
     except subprocess.TimeoutExpired:
         return False, "TIMEOUT"
@@ -708,7 +708,7 @@ def run_tests(tests: list[TestCase],
                 continue
             ce = cpp_exe_dir / f"f2c_{t.name}_cpp"
             r.fort_ok = True
-            r.cpp_ok, co = run_exe(ce)
+            r.cpp_ok, co = run_exe(ce, env=_build_env)
             r.match = compare(fo, co) if r.cpp_ok else False
             if r.passed:
                 print(f"    [{i:>{w5}}/{len(tests)}] {green('PASS')} {t.name}")

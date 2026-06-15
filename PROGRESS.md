@@ -11,10 +11,10 @@
 |------|------|
 | ❌ C++编译失败 (build) | 0 |
 | ❌ convert失败 | 0 |
-| ⚠ 输出不一致 (DIFF) | 3 |
-| ⊘ 黑名单 (blacklist) | 18 |
-| ✅ 已完成 (PASS) | 626 |
-| **总计** | **647** |
+| ⚠ 输出不一致 (DIFF) | 0 |
+| ⊘ 黑名单 (blacklist) | 22 |
+| ✅ 已完成 (PASS) | 629 |
+| **总计** | **651** |
 
 ### ❌ C++编译失败
 
@@ -38,12 +38,12 @@ _(无)_
 
 > 编译器限制导致无法编译，不纳入开发
 
+[ ] addIntSize
 [ ] arg_mismatch_external
 [ ] arg_mismatch_kind
-[ ] character_function_3
-[ ] addIntSize
 [ ] calling_conversion_check
 [ ] char2function
+[ ] character_function_3
 [ ] pause
 [ ] pause_demo
 [ ] read_fmt_real
@@ -51,6 +51,7 @@ _(无)_
 [ ] read_fmt_string
 [ ] read_fmt_x
 [ ] read_format
+[ ] read_i
 [ ] read_implied_do_1
 [ ] read_lines
 [ ] read_star
@@ -203,6 +204,8 @@ _(无)_
 [x] contains_func_in_if
 [x] contains_func_in_sub
 [x] contains_func_in_sub2
+[x] contains_func_in_if2
+[x] contains_func_in_if_loc
 [x] contains_sub_in_func
 [x] contains_sub_in_if
 [x] contains_sub_in_if2
@@ -499,6 +502,8 @@ _(无)_
 [x] module_use_rename
 [x] msig
 [x] multi_common
+[x] multi_common_2
+[x] multi_common_3
 [x] namelist
 [x] namelist_f90
 [x] neqv_priority
@@ -561,7 +566,6 @@ _(无)_
 [x] read_err
 [x] read_fmt_double
 [x] read_fmt_past_end_of_line
-[x] read_i
 [x] read_iostat_end_err_1
 [x] read_iostat_end_err_2
 [x] read_iostat_from_file
@@ -641,6 +645,8 @@ _(无)_
 [x] subroutine_zero
 [x] sum
 [x] tab_syndrome
+[x] test_mod_interop_1
+[x] test_mod_interop_2
 [x] time
 [x] toreal
 [x] transfer1

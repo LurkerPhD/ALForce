@@ -1568,6 +1568,9 @@ class CppGenerator:
                                         _e_ret = f"f2c::fstring<{max(_cl, 1)}>" if _cl > 0 else "char"
                                     else:
                                         _e_ret = self._c_type(_ft)
+                            # Register entry point as a known subroutine for this file
+                            self._known_subroutines.add(ename.upper())
+                            self._func_ret_types[ename.lower()] = _e_ret
                             eparams = stmt.get("params", [])
                             has_params = bool(eparams and any(p.get("type") != "alt_return" for p in eparams))
                             if not has_params:
@@ -11704,6 +11707,23 @@ class CppGenerator:
                                 if _sub.get("name", "").lower() == _name_low:
                                     _is_local = True
                                     break
+                        # Check entry points (embedded Subroutine nodes in Function body)
+                        if _u.get("__type__") == "Function":
+                            for _stmt in _u.get("body", []):
+                                if isinstance(_stmt, dict) and _stmt.get("__type__") == "Subroutine":
+                                    if _stmt.get("name", "").lower() == _name_low:
+                                        _is_local = True
+                                        break
+                        if _is_local:
+                            break
+                        # Check contained subprograms (function/subroutine contained)
+                        for _sub in _u.get("contains", []):
+                            if _sub.get("name", "").lower() == _name_low:
+                                _is_local = True
+                                break
+                # Contained lambdas are local (defined in current scope)
+                if name.lower() in self._contained_lambda_names:
+                    _is_local = True
                 if c_func not in self._extern_func_decls and not _is_local:
                     self._extern_func_decls.add(c_func)
                     _ret_type = self._func_ret_types.get(name.lower(), "f2c_integer")

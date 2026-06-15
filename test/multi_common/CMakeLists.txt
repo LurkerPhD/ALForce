@@ -51,62 +51,37 @@ set_target_properties(f2c_multi_common_${FC_COMPILER} PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${FORT_EXE_DIR}"
 )
 
-# ── 2) Fortran static library (unconverted files only) ───────
-if(NATIVE_SRCS)
-    add_library(f2c_multi_common_fortlib STATIC ${NATIVE_SRCS})
-    set_target_properties(f2c_multi_common_fortlib PROPERTIES
-        ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/multi_common_fortlib"
-        POSITION_INDEPENDENT_CODE ON
-    )
+# ── 2) C++ executable (mixed: C++ + native Fortran) ─────────
+# Build source list from f2c_convert.txt (runs at configure time;
+# generated .cpp files don't exist yet, so mark as GENERATED).
+set(GENERATED_CPP "")
+foreach(S ${CPP_SRCS})
+    get_filename_component(S_BASE "${S}" NAME_WE)
+    list(APPEND GENERATED_CPP "${GEN_DIR}/${S_BASE}.cpp")
+endforeach()
+# Check if any converted file contains COMMON blocks → common_blocks.cpp
+set(HAS_COMMON FALSE)
+foreach(S ${CPP_SRCS})
+    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/${S}" COMMON_LINES REGEX "^[^cC*!].*[Cc][Oo][Mm][Mm][Oo][Nn][ \t]+/")
+    if(COMMON_LINES)
+        set(HAS_COMMON TRUE)
+    endif()
+endforeach()
+if(HAS_COMMON)
+    list(APPEND GENERATED_CPP "${GEN_DIR}/common_blocks.cpp")
 endif()
 
-# ── 3) C++ executable (mixed: C++ + Fortran static lib) ─────
-set(CPP_TARGET "${CPP_EXE_DIR}/f2c_multi_common_cpp")
-file(GLOB_RECURSE RUNTIME_HDRS "${PROJ_ROOT}/deepf2c/runtime/*.h")
+set_source_files_properties(${GENERATED_CPP} PROPERTIES GENERATED TRUE)
 
-if(NATIVE_SRCS)
-    # Mixed compilation: compile .cpp with g++, link with Fortran compiler
-    # (resolves MAIN__ and pulls in Fortran runtime automatically).
-    set(FORTLIB_PATH "${CMAKE_BINARY_DIR}/multi_common_fortlib/${CMAKE_STATIC_LIBRARY_PREFIX}f2c_multi_common_fortlib${CMAKE_STATIC_LIBRARY_SUFFIX}")
-    set(CPP_OBJ_DIR "${CMAKE_BINARY_DIR}/multi_common_cpp_obj")
-    set(CPP_OBJ_SET   "${CPP_OBJ_DIR}/set.o")
-    set(CPP_OBJ_BLOCKS "${CPP_OBJ_DIR}/common_blocks.o")
-    add_custom_command(
-        OUTPUT "${CPP_TARGET}"
-        DEPENDS f2c_multi_common_fortlib ${RUNTIME_HDRS}
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${CPP_OBJ_DIR}"
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${CPP_EXE_DIR}"
-        COMMAND ${CMAKE_CXX_COMPILER} -std=c++17 -g
-                -I"${GEN_DIR}" -I"${PROJ_ROOT}/deepf2c"
-                -c "${GEN_DIR}/set.cpp"
-                -o "${CPP_OBJ_SET}"
-        COMMAND ${CMAKE_CXX_COMPILER} -std=c++17 -g
-                -I"${GEN_DIR}" -I"${PROJ_ROOT}/deepf2c"
-                -c "${GEN_DIR}/common_blocks.cpp"
-                -o "${CPP_OBJ_BLOCKS}"
-        COMMAND ${CMAKE_Fortran_COMPILER}
-                "${CPP_OBJ_SET}" "${CPP_OBJ_BLOCKS}" "${FORTLIB_PATH}"
-                -o "${CPP_TARGET}" -lm -lstdc++
-        COMMENT "[c++/fort] multi_common (mixed)"
-        VERBATIM
-    )
-else()
-    # Pure C++ (all files converted, no native Fortran)
-    set(RSP_FILE "${GEN_DIR}/sources.rsp")
-    add_custom_command(
-        OUTPUT "${CPP_TARGET}"
-        DEPENDS ${RUNTIME_HDRS}
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${CPP_EXE_DIR}"
-        COMMAND bash -c "ls \"${GEN_DIR}\"/*.cpp 2>/dev/null | sort > \"${RSP_FILE}\""
-        COMMAND ${CMAKE_CXX_COMPILER} -std=c++17 -g
-                -I"${GEN_DIR}" -I"${PROJ_ROOT}/deepf2c"
-                "@${RSP_FILE}"
-                -o "${CPP_TARGET}" -lm
-        COMMENT "[c++] multi_common"
-        VERBATIM
-    )
-endif()
-add_custom_target(f2c_multi_common_cpp DEPENDS "${CPP_TARGET}")
+add_executable(f2c_multi_common_cpp ${GENERATED_CPP} ${NATIVE_SRCS})
+set_target_properties(f2c_multi_common_cpp PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CPP_EXE_DIR}"
+    LINKER_LANGUAGE Fortran
+)
+target_include_directories(f2c_multi_common_cpp PRIVATE
+    "${GEN_DIR}" "${PROJ_ROOT}/deepf2c"
+)
+target_link_libraries(f2c_multi_common_cpp PRIVATE m stdc++)
 
 # Wire into parent aggregate targets
 add_dependencies(all_fortran  f2c_multi_common_${FC_COMPILER})

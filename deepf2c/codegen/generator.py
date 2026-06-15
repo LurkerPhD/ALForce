@@ -8271,7 +8271,8 @@ class CppGenerator:
                 name = orig_upper.lower()  # use original name
                 name_upper = orig_upper
                 name_lower = orig_upper.lower()
-        # Skip calls to undefined subroutines (but not external function params)
+        # For undefined subroutines (defined in unconverted Fortran files),
+        # emit an extern "C" forward declaration and call with void* ABI.
         if name_upper not in self._known_subroutines and name_lower not in self._known_subroutines:
             # Check if this is a generic interface name — resolve to specific procedure
             interface_map = getattr(self, '_interface_map', {})
@@ -8281,7 +8282,35 @@ class CppGenerator:
                 resolved = self._resolve_generic_call(stmt, specific_procs)
                 if resolved:
                     return  # _resolve_generic_call already emitted the call
-            self._emit(f"// call to undefined subroutine: {name} — skipped")
+            sym_name = self._abi_name(name)
+            args = stmt.get("args", [])
+            # Build void* argument list
+            n_void_args = len(args)
+            if stmt.get("has_alt_return"):
+                n_void_args += 1  # alternate return label ptr
+            void_param_list = ", ".join(["void*"] * n_void_args) if n_void_args else "void"
+            # Track extern declarations to avoid duplicates
+            if not hasattr(self, '_extern_sub_decls'):
+                self._extern_sub_decls = set()
+            if sym_name not in self._extern_sub_decls:
+                self._extern_sub_decls.add(sym_name)
+                self._emit(f"void {sym_name}({void_param_list});")
+            # Build call arguments: wrap each as void* or address-of
+            call_arg_strs = []
+            for a in args:
+                if isinstance(a, dict) and a.get("__type__") == "Identifier":
+                    aname = a["name"].lower()
+                    call_arg_strs.append(f"&{_safe_ident(aname)}")
+                elif isinstance(a, dict) and a.get("__type__") == "ArrayRef":
+                    call_arg_strs.append(self._expr_str(a))
+                elif isinstance(a, dict):
+                    call_arg_strs.append(self._expr_str(a))
+                else:
+                    call_arg_strs.append(str(a))
+            if stmt.get("has_alt_return"):
+                call_arg_strs.append(f"_alt_return_{stmt['name']}")
+            call_str = f"{sym_name}({', '.join(call_arg_strs)});" if call_arg_strs else f"{sym_name}();"
+            self._emit(call_str)
             return
         sym_name = self._abi_name(name)
         args = stmt.get("args", [])

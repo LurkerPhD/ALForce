@@ -268,35 +268,70 @@ inline bool present_(const void* p) { return p != nullptr; }
 
 namespace f2c {
 
-template<typename T, int N>
-struct common_arr {
-    T _d[N];
+// ── Non-owning COMMON block reference for scalars ────────────
+// Provides transparent access to a T stored at an offset within
+// a COMMON block buffer.  Implicitly converts to T& so it can
+// be used anywhere a plain T or T& is expected.
+template<typename T>
+struct common_ref {
+    using value_type = T;
+    T* _ptr;
 
-    // Default-initialize to zero
-    common_arr() { for (int i = 0; i < N; i++) _d[i] = T{}; }
+    common_ref() : _ptr(nullptr) {}
 
-    // Aggregate initialization from DATA: common_arr<int,3> v{{1,2,3}};
-    common_arr(std::initializer_list<T> il) {
-        int i = 0;
-        for (auto& x : il) { if (i < N) _d[i++] = x; }
-        for (; i < N; i++) _d[i] = T{};
+    // Bind to COMMON block memory at base+offset, updating offset
+    void _bind(char* base, int& offset) {
+        _ptr = reinterpret_cast<T*>(base + offset);
+        offset += static_cast<int>(sizeof(T));
     }
 
-    // Scalar broadcast: arr = 42 sets all elements
-    void operator=(T val) { for (int i = 0; i < N; i++) _d[i] = val; }
+    // Transparent access: behaves like T&
+    operator T&()             { return *_ptr; }
+    operator const T&() const { return *_ptr; }
+    T& operator=(const T& v)  { *_ptr = v; return *_ptr; }
+
+    // Allow ptr resolution
+    T* operator&() { return _ptr; }
+};
+
+// ── Non-owning COMMON block array view ──────────────────────
+// Wraps a pointer to N elements of T residing in a COMMON block.
+// Does NOT own the memory — bind() connects it to the COMMON buffer.
+// Provides Fortran-style 1-based indexing, .data() / .capacity()
+// for write.h compatibility, and scalar broadcast assignment.
+template<typename T, int N>
+struct common_arr {
+    T* _data;
+
+    common_arr() : _data(nullptr) {}
+
+    // Bind to COMMON block memory at base+offset, updating offset
+    void _bind(char* base, int& offset) {
+        _data = reinterpret_cast<T*>(base + offset);
+        offset += static_cast<int>(sizeof(T) * N);
+    }
+
+    // Scalar broadcast: arr = 42 sets all elements (only when bound)
+    void operator=(T val) { for (int i = 0; i < N; i++) _data[i] = val; }
 
     // 1-based Fortran indexing
-    T& operator()(int i) { return _d[(i) - 1]; }
-    const T& operator()(int i) const { return _d[(i) - 1]; }
+    T& operator()(int i) { return _data[(i) - 1]; }
+    const T& operator()(int i) const { return _data[(i) - 1]; }
 
     // 0-based C++ indexing
-    T& operator[](int i) { return _d[i]; }
-    const T& operator[](int i) const { return _d[i]; }
+    T& operator[](int i) { return _data[i]; }
+    const T& operator[](int i) const { return _data[i]; }
 
-    // write.h compatibility: simulates string interface
+    // write.h compatibility
     int capacity() const { return N; }
-    const T* data() const { return _d; }
-    T* data() { return _d; }
+    const T* data() const { return _data; }
+    T* data() { return _data; }
+
+    // Address-of: returns pointer to the data (not the struct itself)
+    // Required for ABI compatibility when a COMMON array is passed
+    // by address to a subroutine (e.g. &field1).
+    T* operator&() { return _data; }
+    const T* operator&() const { return _data; }
 };
 
 // Fortran bitwise intrinsics: AND, OR, XOR, NOT, IAND, IOR, IEOR
@@ -343,7 +378,31 @@ inline T maxval(const T (&arr)[N]) {
     return m;
 }
 
+// ── COMMON block binding helper ─────────────────────────────
+// Sequentially binds each variable to the COMMON buffer at
+// increasing offsets.  Used by the F2C_COMMON macro.
+inline void common_bind_vars(char* /*base*/, int& /*offset*/) {}
+
+template<typename T, typename... Rest>
+inline void common_bind_vars(char* base, int& offset, T& var, Rest&... rest) {
+    var._bind(base, offset);
+    common_bind_vars(base, offset, rest...);
+}
+
 } // namespace f2c
+
+// ── Convenience macro for binding COMMON block variables ─────
+// Usage:  F2C_COMMON(com, num, val)
+// Expands to:
+//   do {
+//       int _f2c_ofs_ = 0;
+//       f2c::common_bind_vars(com_, _f2c_ofs_, num, val);
+//   } while(false)
+#define F2C_COMMON(block, ...) \
+    do { \
+        int _f2c_ofs_ = 0; \
+        f2c::common_bind_vars(block##_, _f2c_ofs_, __VA_ARGS__); \
+    } while(false)
 
 // ── List-directed output format macros (override with -D at compile time) ──
 // Match gfortran defaults: INTEGER→I12, REAL→F13.8, DOUBLE→1PE24.15E2

@@ -820,6 +820,17 @@ inline std::string first_printf_spec(const char* fmt) {
 template<typename U> struct is_common_arr : std::false_type {};
 template<typename U, int N> struct is_common_arr<f2c::common_arr<U, N>> : std::true_type {};
 
+template<typename U> struct is_common_ref : std::false_type {};
+template<typename U> struct is_common_ref<f2c::common_ref<U>> : std::true_type {};
+
+namespace detail {
+// Unwrap common_ref<T> to T, otherwise identity.
+template<typename T, bool = is_common_ref<T>::value>
+struct unwrap_common_ref { using type = T; };
+template<typename T>
+struct unwrap_common_ref<T, true> { using type = typename T::value_type; };
+} // namespace detail
+
 // ── Trait: detect fstring<N> types ──────────────────────────
 template<typename T> struct is_fstring : std::false_type {};
 template<size_t N> struct is_fstring<fstring<N>> : std::true_type {};
@@ -935,6 +946,9 @@ inline void write_default_fp(FILE* fp, T val) {
     for (int _i = 0; _i < val.capacity(); _i++) {
         write_default_fp(fp, val.data()[_i]);
     }
+} else if constexpr (is_common_ref<T>::value) {
+    // common_ref<T>: unwrap and print the underlying scalar
+    write_default_fp(fp, static_cast<const typename T::value_type&>(val));
 } else if constexpr (is_fstring<T>::value) {
     // fstring<N>: output full width (trailing spaces preserved)
     // Strip trailing null bytes only (zeros, not spaces)
@@ -1022,6 +1036,9 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
         for (int _i = 0; _i < val.capacity(); _i++) {
             write_default_nospace_fp(fp, val.data()[_i]);
         }
+    } else if constexpr (is_common_ref<T>::value) {
+        // common_ref<T>: unwrap and print the underlying scalar
+        write_default_nospace_fp(fp, static_cast<const typename T::value_type&>(val));
     } else if constexpr (is_fstring<T>::value) {
         // fstring<N>: output trimmed (trailing spaces removed)
         size_t _len = val.capacity();
@@ -1351,6 +1368,17 @@ struct write_builder {
                 skip_prefix = false;
             }
             auto fmt_spec = specs[item_index];
+
+            // Wrapper types: unwrap before any format-specific dispatch
+            if constexpr (is_data_var<std::decay_t<T>>::value) {
+                write_one_fmt(static_cast<const typename std::decay_t<T>::value_type&>(val));
+                return;
+            }
+            else if constexpr (is_common_ref<std::decay_t<T>>::value) {
+                write_one_fmt(static_cast<const typename std::decay_t<T>::value_type&>(val));
+                return;
+            }
+
             // Custom Fortran G format marker
             if (fmt_spec.size() >= 2 && static_cast<unsigned char>(fmt_spec[0]) == 0x01 && fmt_spec[1] == 'G') {
                 int w = 0, d = 0;
@@ -1425,12 +1453,6 @@ struct write_builder {
                     fprintf(fp, fmt_spec.c_str(), val ? 'T' : 'F');
                 else
                     fprintf(fp, fmt_spec.c_str(), val);
-            }
-            // f2c::data_var<T>: unwrap and re-dispatch with underlying type
-            // Note: recursive write_one_fmt already increments item_index, so return here
-            else if constexpr (is_data_var<std::decay_t<T>>::value) {
-                write_one_fmt(static_cast<const typename std::decay_t<T>::value_type&>(val));
-                return;
             }
             // Type-aware fprintf with Fortran-style overflow check
             else if constexpr (std::is_same_v<std::decay_t<T>, f2c_integer> ||
@@ -1591,36 +1613,40 @@ struct write_builder {
         // Line wrapping for Fortran-compatible list-directed output.
         // Estimate field width and wrap at line_width to match Fortran behavior.
         if (!first) {
+            // Unwrap wrapper types (common_ref, data_var) for est calculation.
+            // Use partial specialization via a helper to avoid instantiation
+            // errors on non-class types.
+            using est_type = typename f2c::detail::unwrap_common_ref<std::decay_t<T>>::type;
             int est = 21;  // default: f2c_integer with -i8
-            if constexpr (std::is_same<std::decay_t<T>, f2c_logical>::value) {
+            if constexpr (std::is_same<est_type, f2c_logical>::value) {
                 est = 2;
-            } else if constexpr (std::is_same<std::decay_t<T>, f2c_i2>::value) {
+            } else if constexpr (std::is_same<est_type, f2c_i2>::value) {
                 est = 7;
-            } else if constexpr (std::is_same<std::decay_t<T>, char>::value)
+            } else if constexpr (std::is_same<est_type, char>::value)
                 est = 2;
-            else if constexpr (std::is_same<std::decay_t<T>, const char*>::value ||
-                               std::is_same<std::decay_t<T>, char*>::value)
+            else if constexpr (std::is_same<est_type, const char*>::value ||
+                               std::is_same<est_type, char*>::value)
                 est = strlen(val) + 1;  // string content (bytes) + leading space
-            else if constexpr (std::is_same<std::decay_t<T>, std::string>::value)
+            else if constexpr (std::is_same<est_type, std::string>::value)
                 est = val.size() + 1;  // string content (bytes) + leading space
-            else if constexpr (is_fstring<std::decay_t<T>>::value)
+            else if constexpr (is_fstring<est_type>::value)
                 est = val.len();  // full width including trailing spaces
-            else if constexpr (std::is_same<std::decay_t<T>, f2c_real>::value)
+            else if constexpr (std::is_same<est_type, f2c_real>::value)
 #ifdef F2C_REAL_IS_DOUBLE
                 est = 24;  // match ifort -r8 field width
 #else
                 est = 17;  // right-justified in 17-char field
 #endif
-            else if constexpr (std::is_same<std::decay_t<T>, f2c_r4>::value)
+            else if constexpr (std::is_same<est_type, f2c_r4>::value)
                 est = 17;  // REAL*4: 17-char field
-            else if constexpr (std::is_same<std::decay_t<T>, f2c_double>::value)
+            else if constexpr (std::is_same<est_type, f2c_double>::value)
                 est = 24;
 #ifdef F2C_INTEGER_IS_I8
-            else if constexpr (std::is_same<std::decay_t<T>, f2c_integer>::value)
+            else if constexpr (std::is_same<est_type, f2c_integer>::value)
                 est = 22;  // " %21ld" = 22 chars
 #endif
 #ifndef F2C_INTEGER_IS_I8
-            else if constexpr (std::is_same<std::decay_t<T>, f2c_integer>::value)
+            else if constexpr (std::is_same<est_type, f2c_integer>::value)
                 est = 12;  // "%12d"
 #endif
             if (col_pos + est > line_width) {
@@ -1688,13 +1714,16 @@ struct write_builder {
         first = false;
 
         // Update column position after writing
-        if constexpr (std::is_same<std::decay_t<T>, f2c_integer>::value) {
+        // Handle wrapper types (common_ref, data_var) by unwrapping
+        // and updating col_pos based on the underlying type.
+        using col_type = typename detail::unwrap_common_ref<std::decay_t<T>>::type;
+        if constexpr (std::is_same<col_type, f2c_integer>::value) {
 #ifdef F2C_INTEGER_IS_I8
             col_pos += 22;  // " %21ld" = 22 chars
 #else
             col_pos += 13;  // " %12d" = 13 chars
 #endif
-        } else if constexpr (std::is_same<std::decay_t<T>, f2c_logical>::value)
+        } else if constexpr (std::is_same<col_type, f2c_logical>::value)
             col_pos += 2;
         else if constexpr (std::is_same<std::decay_t<T>, f2c_i2>::value)
             col_pos += 7;

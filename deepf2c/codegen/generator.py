@@ -3415,7 +3415,7 @@ class CppGenerator:
         
         # Group by block and emit references
         blocks_used: dict[str, list] = {}
-        for vn in sorted(common_names):
+        for vn in common_names:
             if vn in var_to_block:
                 bname = var_to_block[vn]
                 blocks_used.setdefault(bname, []).append(vn)
@@ -3423,25 +3423,66 @@ class CppGenerator:
             binfo = self._common_block_info.get(bname, {})
             sym = binfo.get('sym', f'{bname}_')
             total = binfo.get('total_size', 0)
+
+            # Sort variables by offset within the COMMON block
+            vnames_sorted = sorted(vnames, key=lambda vn: var_offsets.get(vn, 0))
+
+            # Emit variable declarations (non-owning views)
             self._emit(f"// COMMON /{bname}/ ({total} bytes)")
-            for vn in vnames:
-                offset = var_offsets.get(vn, 0)
+            for vn in vnames_sorted:
                 vt_name, char_len, kind = var_types.get(vn, ('INTEGER', 0, 0))
                 resolved = var_dims_resolved.get(vn, [])
                 elem_count = 1
                 for r in resolved: elem_count *= r
-                brackets = ''.join(f'[{d}]' for d in resolved) if resolved else ''
+                safe_name = _safe_ident(vn)
                 if char_len > 0:
+                    # Strings stay as reinterpret_cast references
+                    offset = var_offsets.get(vn, 0)
+                    brackets = ''.join(f'[{d}]' for d in resolved) if resolved else ''
                     if brackets:
                         self._emit(f"f2c::fstring<{char_len}>(&{vn}){brackets} = *reinterpret_cast<f2c::fstring<{char_len}>(*){brackets}>({sym} + {offset});")
                     else:
                         self._emit(f"f2c::fstring<{char_len}>& {vn} = *reinterpret_cast<f2c::fstring<{char_len}>*>({sym} + {offset});")
                 elif elem_count > 1 or resolved:
                     c_type = self._c_type(vt_name)
-                    self._emit(f"f2c::common_arr<{c_type}, {elem_count}>& {vn} = *reinterpret_cast<f2c::common_arr<{c_type}, {elem_count}>*>({sym} + {offset});")
+                    self._emit(f"f2c::common_arr<{c_type}, {elem_count}> {safe_name};")
                 else:
                     c_type = self._c_type(vt_name)
-                    self._emit(f"{c_type}& {_safe_ident(vn)} = *reinterpret_cast<{c_type}*>({sym} + {offset});")
+                    self._emit(f"f2c::common_ref<{c_type}> {safe_name};")
+
+            # Emit binding
+            nonstr_vars = [
+                vn for vn in vnames_sorted
+                if var_types.get(vn, ('', 0, 0))[1] <= 0
+            ]
+            str_vars = [
+                vn for vn in vnames_sorted
+                if var_types.get(vn, ('', 0, 0))[1] > 0
+            ]
+            # Use F2C_COMMON macro only for non-blank blocks where
+            # the symbol matches the simple block##_ convention.
+            can_use_macro = bool(bname) and sym == f"{bname}_"
+            if nonstr_vars and not str_vars and can_use_macro:
+                # Pure non-string block: use F2C_COMMON macro
+                var_list = ", ".join(_safe_ident(vn) for vn in nonstr_vars)
+                self._emit(f"F2C_COMMON({bname}, {var_list});")
+            elif nonstr_vars:
+                # Mixed string/non-string: emit explicit binding block
+                self._emit("{")
+                self.indent_level += 1
+                self._emit("int _f2c_ofs_ = 0;")
+                for vn in vnames_sorted:
+                    vt_name, char_len, kind = var_types.get(vn, ('INTEGER', 0, 0))
+                    if char_len > 0:
+                        resolved = var_dims_resolved.get(vn, [])
+                        elem_count = 1
+                        for r in resolved: elem_count *= r
+                        self._emit(f"_f2c_ofs_ += {char_len * elem_count};")
+                        continue
+                    safe_name = _safe_ident(vn)
+                    self._emit(f"{safe_name}._bind({sym}, _f2c_ofs_);")
+                self.indent_level -= 1
+                self._emit("}")
             self._emit()
 
     def _collect_first_uses(self, body: list, declared: set) -> dict[str, tuple[bool, int]]:

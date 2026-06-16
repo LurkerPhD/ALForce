@@ -10827,6 +10827,22 @@ class CppGenerator:
 
     # ── Expression helpers ────────────────────────────────────
 
+    def _fmt_1based(self, idx_expr: str, lb) -> str:
+        """Convert a Fortran-based index expr to 1-based for operator().
+        lb may be int (numeric lower bound) or str/expr (symbolic).
+        """
+        if isinstance(lb, int):
+            if lb == 1:
+                return idx_expr
+            offset = 1 - lb
+            if offset > 0:
+                return f"({idx_expr} + {offset})"
+            if offset < 0:
+                return f"({idx_expr} - {-offset})"
+            return idx_expr  # offset == 0
+        # Symbolic lb: keep general (expr + 1 - lb)
+        return f"({idx_expr} + 1 - {lb})"
+
     def _fmt_str(self, fmt: str) -> str:
         """Convert a Fortran format string to C++ format string.
         Strips outer quotes and unescapes Fortran doubled quotes ('' → ').
@@ -11340,15 +11356,37 @@ class CppGenerator:
                     if isinstance(idx, list) and len(idx) >= 2:
                         idx_strs.append(f"({self._expr_str(idx[0])} - {lb})")
                     else:
-                        idx_strs.append(f"({self._expr_str(idx)} - {lb})")
+                        e = self._expr_str(idx)
+                        # Skip redundant -0 wrapper when lb==0
+                        if lb == 0:
+                            idx_strs.append(e)
+                        else:
+                            idx_strs.append(f"({e} - {lb})")
             # For ND column-major array wrappers, use Fortran-style multi-index
+            # operator() expects 1-based indices; compute directly from Fortran
+            # source indices (expr - lb + 1) to avoid (2-1)+1 round-trip.
+            # Each dimension has its own lower bound.
             if len(idx_strs) > 1:
                 var_type = self._local_var_types.get(name_raw, "")
                 if ("common_arr2d" in var_type or "col_arr2d" in var_type) and len(idx_strs) == 2:
-                    # idx_strs are 0-based; operator() expects 1-based → add 1
-                    return f"{name}(({idx_strs[0]} + 1), ({idx_strs[1]} + 1))"
+                    idx1 = self._expr_str(indices[0]) if not (isinstance(indices[0], list) and len(indices[0]) >= 2) else self._expr_str(indices[0][0])
+                    idx2 = self._expr_str(indices[1]) if not (isinstance(indices[1], list) and len(indices[1]) >= 2) else self._expr_str(indices[1][0])
+                    lb0 = self._dim_lower_bound(0, name_raw)
+                    lb1 = self._dim_lower_bound(1, name_raw)
+                    adj0 = self._fmt_1based(idx1, lb0)
+                    adj1 = self._fmt_1based(idx2, lb1)
+                    return f"{name}({adj0}, {adj1})"
                 if ("common_arr3d" in var_type or "col_arr3d" in var_type) and len(idx_strs) == 3:
-                    return f"{name}(({idx_strs[0]} + 1), ({idx_strs[1]} + 1), ({idx_strs[2]} + 1))"
+                    idx1 = self._expr_str(indices[0]) if not (isinstance(indices[0], list) and len(indices[0]) >= 2) else self._expr_str(indices[0][0])
+                    idx2 = self._expr_str(indices[1]) if not (isinstance(indices[1], list) and len(indices[1]) >= 2) else self._expr_str(indices[1][0])
+                    idx3 = self._expr_str(indices[2]) if not (isinstance(indices[2], list) and len(indices[2]) >= 2) else self._expr_str(indices[2][0])
+                    lb0 = self._dim_lower_bound(0, name_raw)
+                    lb1 = self._dim_lower_bound(1, name_raw)
+                    lb2 = self._dim_lower_bound(2, name_raw)
+                    adj0 = self._fmt_1based(idx1, lb0)
+                    adj1 = self._fmt_1based(idx2, lb1)
+                    adj2 = self._fmt_1based(idx3, lb2)
+                    return f"{name}({adj0}, {adj1}, {adj2})"
             # Always flatten multi-D arrays to column-major for Fortran ABI compat
             if dims and len(idx_strs) > 1:
                 # Flatten to linear index (column-major) using string-based stride
@@ -11616,14 +11654,30 @@ class CppGenerator:
                             if sz_str != "1":
                                 stride_parts.append(sz_str)
                     return f"{name}[{' + '.join(flat_parts)}]"
-                # For common_arr2d/3d arrays (from COMMON blocks), use ND syntax
-                # arg_strs are 1-based Fortran indices; operator() expects 1-based
+                # For common_arr2d/3d or col_arr2d/3d arrays, use ND syntax
+                # arg_strs are Fortran-based indices (may use ido loop variables
+                # with non-1 lower bounds); operator() expects 1-based.
                 name_low = name.lower()
                 var_type = self._local_var_types.get(name_low, "")
-                if "common_arr2d" in var_type and len(arg_strs) == 2:
-                    return f"{name}({arg_strs[0]}, {arg_strs[1]})"
-                if "common_arr3d" in var_type and len(arg_strs) == 3:
-                    return f"{name}({arg_strs[0]}, {arg_strs[1]}, {arg_strs[2]})"
+                if ("common_arr2d" in var_type or "col_arr2d" in var_type) and len(arg_strs) == 2:
+                    arg0 = arg_strs[0]
+                    arg1 = arg_strs[1]
+                    lb0 = self._dim_lower_bound(0, name_low)
+                    lb1 = self._dim_lower_bound(1, name_low)
+                    adj0 = self._fmt_1based(arg0, lb0)
+                    adj1 = self._fmt_1based(arg1, lb1)
+                    return f"{name}({adj0}, {adj1})"
+                if ("common_arr3d" in var_type or "col_arr3d" in var_type) and len(arg_strs) == 3:
+                    arg0 = arg_strs[0]
+                    arg1 = arg_strs[1]
+                    arg2 = arg_strs[2]
+                    lb0 = self._dim_lower_bound(0, name_low)
+                    lb1 = self._dim_lower_bound(1, name_low)
+                    lb2 = self._dim_lower_bound(2, name_low)
+                    adj0 = self._fmt_1based(arg0, lb0)
+                    adj1 = self._fmt_1based(arg1, lb1)
+                    adj2 = self._fmt_1based(arg2, lb2)
+                    return f"{name}({adj0}, {adj1}, {adj2})"
                 # Check for struct constructor: TypeName(args) → TypeName{args}
                 derived_names = getattr(self, '_derived_type_names', set())
                 if name in derived_names:

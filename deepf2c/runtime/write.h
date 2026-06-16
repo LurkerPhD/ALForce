@@ -818,11 +818,9 @@ inline std::string first_printf_spec(const char* fmt) {
 
 // ── Traits for type detection ─────────────────────────────────
 template<typename U> struct is_common_arr : std::false_type {};
-template<typename U, int N> struct is_common_arr<f2c::common_arr<U, N>> : std::true_type {};
-template<typename U, int D1, int D2> struct is_common_arr<f2c::common_arr2d<U, D1, D2>> : std::true_type {};
-template<typename U, int D1, int D2, int D3> struct is_common_arr<f2c::common_arr3d<U, D1, D2, D3>> : std::true_type {};
-template<typename U, int D1, int D2> struct is_common_arr<f2c::col_arr2d<U, D1, D2>> : std::true_type {};
-template<typename U, int D1, int D2, int D3> struct is_common_arr<f2c::col_arr3d<U, D1, D2, D3>> : std::true_type {};
+// New Eigen-based array types
+template<typename U, int N> struct is_common_arr<f2c::arr<U, N>> : std::true_type {};
+template<typename U, int N> struct is_common_arr<f2c::arr_view<U, N>> : std::true_type {};
 
 template<typename U> struct is_common_ref : std::false_type {};
 template<typename U> struct is_common_ref<f2c::common_ref<U>> : std::true_type {};
@@ -1841,19 +1839,39 @@ struct write_builder {
         return *this;
     }
 
-    // ── operator, for f2c::arr1d (returned by array intrinsics like cshift) ──
-    template<typename T>
-    write_builder& operator,(const f2c::arr1d<T>& arr) {
+    // ── operator, for f2c::arr (unified Eigen-based array type) ──
+    template<typename T, int N>
+    write_builder& operator,(const f2c::arr<T, N>& arr) {
         if (!fp) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
-            fwrite(arr.data, sizeof(T), static_cast<size_t>(arr.extent), fp);
+            fwrite(arr.data(), sizeof(T), static_cast<size_t>(arr.capacity()), fp);
         } else if (fmt) {
-            for (f2c_integer _i = 0; _i < arr.extent; ++_i) {
+            for (int _i = 0; _i < arr.capacity(); ++_i) {
                 write_one_fmt(arr[_i]);
             }
         } else {
-            for (f2c_integer _i = 0; _i < arr.extent; ++_i) {
+            for (int _i = 0; _i < arr.capacity(); ++_i) {
+                write_one_default(arr[_i]);
+            }
+            prev_char = false;
+        }
+        return *this;
+    }
+
+    // ── operator, for f2c::arr_view (non-owning Eigen-based array view) ──
+    template<typename T, int N>
+    write_builder& operator,(const f2c::arr_view<T, N>& arr) {
+        if (!fp) return *this;
+        if (is_unformatted) {
+            _unformatted_begin_record();
+            fwrite(arr.data(), sizeof(T), static_cast<size_t>(arr.capacity()), fp);
+        } else if (fmt) {
+            for (int _i = 0; _i < arr.capacity(); ++_i) {
+                write_one_fmt(arr[_i]);
+            }
+        } else {
+            for (int _i = 0; _i < arr.capacity(); ++_i) {
                 write_one_default(arr[_i]);
             }
             prev_char = false;

@@ -297,6 +297,16 @@ def main():
     p.wait()
     code = p.returncode
 
+    # Save build output to each target's gen dir (read from cmake_build.log)
+    try:
+        with open(BUILD_DIR / "cmake_build.log") as _lf:
+            all_build_lines = _lf.read().splitlines()
+    except (FileNotFoundError, OSError):
+        all_build_lines = []
+    for t in targets:
+        lp, name = _target_label(t, fc_short)
+        _save_build_log(name, lp, all_build_lines)
+
     n_seq = len(built_targets)
     for t in targets:
         if t in built_targets:
@@ -307,10 +317,12 @@ def main():
             lp, name = _target_label(t, fc_short)
             print(f"{ts()} [{n_seq:>{w}}/{n_total}] {red(f'FAIL {lp}')} {name}", flush=True)
             log(f"FAIL {lp} {name}")
+            if not args.keep_going:
+                break
 
     if code != 0 and not args.keep_going:
-        print(f"{ts()} {yellow('Stopping at first failure')}")
-        log("Stopping at first failure")
+        # fail-fast: stop building, show summary without extra message
+        pass
 
     # Determine which tests built successfully
     if args.run == "diff":

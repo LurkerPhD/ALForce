@@ -29,7 +29,13 @@ python3 run_pipeline.py src/ --to-step parse  # Stop at parse step
 python3 test_parse.py
 ```
 
-Always pass `--clean` between development iterations. Use `--int8 --real8` by default as this matches the reference ifort configuration.
+Generated C++ code must closely mirror the original Fortran structure — no large boilerplate blocks, no unnecessary wrapper classes or abstraction layers. Complex semantics go into runtime headers; the generated code stays lean and idiomatic.
+
+Always pass `--clean` between development iterations. Run `python3 run.py --real8 --int8 -j8 --clean` to verify changes. Success is determined by:
+- No errors in `build_test/cmake_build.log`
+- All tests PASS in `build_test/test_run.log` (summary line: no FAIL, ideally no DIFF)
+
+Use `--int8 --real8` by default as this matches the reference ifort configuration. ifort support is priority.
 
 ## Architecture
 

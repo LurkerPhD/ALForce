@@ -7,7 +7,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 import argparse
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from deepf2c.pipeline_utils import read_json, write_json, setup_logging
 
@@ -27,7 +27,7 @@ def main():
     # Build report
     report = {
         "version": "0.1.0",
-        "timestamp": datetime.utcnow().isoformat() + "Z",
+        "timestamp": datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
         "config": {},
         "summary": {
             "total_files": len(generate_result.get("outputs", [])),

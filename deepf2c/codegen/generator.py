@@ -497,7 +497,7 @@ class CppGenerator:
                         return safe_iname
                     size_expr = f"{safe_iname}.size()"
                     return f"f2c::ido(1, {size_expr}, [&](f2c_integer _f2c_fi) {{ return {safe_iname}[(_f2c_fi - 1)]; }})"
-                # Pass common_arr / fixed-size C arrays directly — write.h iterates.
+                # Pass arr_view / fixed-size C arrays directly — write.h iterates.
                 # For pointer-based arrays (EQUIVALENCE aliases, Cray pointers,
                 # deferred-shape non-vector), wrap in ido since write.h can't iterate
                 # a bare pointer.
@@ -2998,12 +2998,12 @@ class CppGenerator:
                     if elem_count == base_elem_count and types_match:
                         # Same size and same type: reference the same variable
                         if len(alias_dims) == 2:
-                            alias_type = f"f2c::common_arr2d<{c_type}, {alias_dims[0]}, {alias_dims[1]}>"
+                            alias_type = f"f2c::arr_view<{c_type}, 2>"
                         elif len(alias_dims) == 3:
-                            alias_type = f"f2c::common_arr3d<{c_type}, {alias_dims[0]}, {alias_dims[1]}, {alias_dims[2]}>"
+                            alias_type = f"f2c::arr_view<{c_type}, 3>"
                         else:
-                            alias_type = f"f2c::common_arr<{c_type}, {elem_count}>"
-                        # Check if base is a different common_arr variant -> use auto&
+                            alias_type = f"f2c::arr_view<{c_type}, 1>"
+                        # Check if base is a different arr_view/common_arr variant -> use auto&
                         base_type = self._local_var_types.get(base_name, "")
                         if base_type and base_type != alias_type:
                             self._emit(f"auto& {safe_name} = {safe_base};")
@@ -3026,7 +3026,7 @@ class CppGenerator:
                         self._declared_dims[vname] = alias_dims
                 elif alias_dims:
                     # Array alias into COMMON at an offset: use pointer into the COMMON array.
-                    # The COMMON array is stored flat (common_arr<N>), so we must compute
+                    # The COMMON array is stored flat (arr_view<T,1>), so we must compute
                     # a single flat column-major offset rather than multi-dimensional subscripting.
                     base_resolved = (getattr(self, '_common_var_dims_resolved', {})
                                      .get(base_name, []))
@@ -3124,10 +3124,12 @@ class CppGenerator:
                     _ptr_off = int(_bi_str) - int(_ai_str)
                 else:
                     _ptr_off = 0  # Symbolic indices (e.g. PARAMETER refs): skip offset
+                _base_type = self._local_var_types.get(base_name, "")
+                _base_expr = f"{safe_base}.data()" if ("arr<" in _base_type or "arr_view<" in _base_type) else safe_base
                 if _ptr_off != 0:
-                    self._emit(f"{c_type}* {safe_name} = {safe_base} + {_ptr_off};")
+                    self._emit(f"{c_type}* {safe_name} = {_base_expr} + {_ptr_off};")
                 else:
-                    self._emit(f"{c_type}* {safe_name} = {safe_base};")
+                    self._emit(f"{c_type}* {safe_name} = {_base_expr};")
                 # Register alias dimensions so write/array handling still works
                 if vname not in self._declared_dims:
                     self._declared_dims[vname] = alias_dims
@@ -3493,12 +3495,17 @@ class CppGenerator:
                 elif elem_count > 1 or resolved:
                     c_type = self._c_type(vt_name)
                     if len(resolved) == 2:
-                        type_str = f"f2c::common_arr2d<{c_type}, {resolved[0]}, {resolved[1]}>"
+                        type_str = f"f2c::arr_view<{c_type}, 2>"
+                        self._emit(f"{type_str} {safe_name};")
+                        self._emit(f"{safe_name}._dims = {{{resolved[0]}, {resolved[1]}}};")
                     elif len(resolved) == 3:
-                        type_str = f"f2c::common_arr3d<{c_type}, {resolved[0]}, {resolved[1]}, {resolved[2]}>"
+                        type_str = f"f2c::arr_view<{c_type}, 3>"
+                        self._emit(f"{type_str} {safe_name};")
+                        self._emit(f"{safe_name}._dims = {{{resolved[0]}, {resolved[1]}, {resolved[2]}}};")
                     else:
-                        type_str = f"f2c::common_arr<{c_type}, {elem_count}>"
-                    self._emit(f"{type_str} {safe_name};")
+                        type_str = f"f2c::arr_view<{c_type}, 1>"
+                        self._emit(f"{type_str} {safe_name};")
+                        self._emit(f"{safe_name}._dims = {{{elem_count}}};")
                     self._local_var_types[safe_name] = type_str
                 else:
                     c_type = self._c_type(vt_name)
@@ -7500,12 +7507,18 @@ class CppGenerator:
                                     dim_stride *= total
                     start_idx = " + ".join(offset_parts) if offset_parts else "0"
                     elem_type = self._local_var_types.get(tgt_name, self._get_implicit_type({"body": []}, tgt_name))
-                    if total > 1 and range_stride > 1:
-                        # Strided write (column-major row slice): use variadic strided helper
-                        self._emit(f"f2c::assign_strided(&{safe_name}[{start_idx}], {range_stride}, {items});")
+                    # Extract scalar type for arr/arr_view targets
+                    _et_str = str(elem_type)
+                    if _et_str.startswith("f2c::arr<") or _et_str.startswith("f2c::arr_view<"):
+                        _scalar_type = _et_str.split("<", 1)[1].split(",", 1)[0].strip()
                     else:
-                        # Contiguous write: use variadic helper instead of _f2c_tmp
-                        self._emit(f"f2c::assign_vals(&{safe_name}[{start_idx}], {items});")
+                        _scalar_type = _et_str
+                    if total > 1 and range_stride > 1:
+                        # Strided write: use _f2c_tmp loop
+                        self._emit(f"{{ {_scalar_type} const _f2c_tmp[] = {{{items}}}; for (int _si = 0; _si < {total}; ++_si) {{ {safe_name}[{start_idx} + _si * {range_stride}] = _f2c_tmp[_si]; }} }}")
+                    else:
+                        # Contiguous write: use arr_view for typed access
+                        self._emit(f"{{ f2c::arr_view<{_scalar_type}, 1>(&{safe_name}[{start_idx}], {{{total}}}) = {{{items}}}; }}")
                     return
 
                 # Build loop variables: one per range dimension
@@ -7776,11 +7789,13 @@ class CppGenerator:
                             elem_type = self._c_type(val_lit_type)
                         else:
                             elem_type = self._c_type("REAL")  # safe default
-                    # For common_arr targets, use direct initializer_list assignment
+                    # For arr_view targets, use direct initializer_list assignment
                     if tgt_key and tgt_key in self._common_var_names:
                         self._emit(f"{tgt_str} = {{{items}}};")
                     else:
-                        self._emit(f"f2c::assign_vals(&{tgt_str}{flats}, {items});")
+                        _et = str(elem_type)
+                        _sc = _et.split("<", 1)[1].split(",", 1)[0].strip() if (_et.startswith("f2c::arr<") or _et.startswith("f2c::arr_view<")) else _et
+                        self._emit(f"{{ f2c::arr_view<{_sc}, 1>(&{tgt_str}{flats}, {{{total}}}) = {{{items}}}; }}")
                 else:
                     self._emit(f"{tgt_str} = {{{items}}};")
             return
@@ -7827,7 +7842,9 @@ class CppGenerator:
                     if total == 0:
                         total = len(vals)
                     elem_type = self._local_var_types.get(tgt_key, "f2c_integer")
-                    self._emit(f"f2c::assign_vals(&{tgt_str}[0], {items});")
+                    _et2 = str(elem_type)
+                    _sc2 = _et2.split("<", 1)[1].split(",", 1)[0].strip() if (_et2.startswith("f2c::arr<") or _et2.startswith("f2c::arr_view<")) else _et2
+                    self._emit(f"{{ f2c::arr_view<{_sc2}, 1>(&{tgt_str}[0], {{{total}}}) = {{{items}}}; }}")
                     return
             dims = self._get_var_dim(tgt_key)
             # Check if allocatable (deferred-shape dim with ":")
@@ -7867,7 +7884,7 @@ class CppGenerator:
                     self._emit(f"std::copy(&{val_str}{val_flats}, &{val_str}{val_flats} + {total_expr}, &{tgt_str}{flats});")
                 elif val_str:
                     # Check if the value expression involves array identifiers
-                    # Only trigger arr1d wrapper for BinaryOp (array arithmetic),
+                    # Only trigger arr_view wrapper for BinaryOp (array arithmetic),
                     # not for FunctionCall (intrinsics handle arr1d natively).
                     if isinstance(value, dict) and value.get("__type__") == "BinaryOp":
                         # Collect unique array variable names referenced in the value tree
@@ -7889,12 +7906,12 @@ class CppGenerator:
                             # Pre-assign a unique batch ID so all wrappers in this block are unique
                             self._tmp_counter += 1
                             _aw_batch = self._tmp_counter
-                            # Generate arr1d wrapper variables - compute total size from ALL dimensions
+                            # Generate arr_view wrapper variables - compute total size from ALL dimensions
                             for vn in sorted(arr_vars):
                                 fnm = _safe_ident(vn)
                                 raw_type = self._local_var_types.get(vn, "f2c_real")
-                                # For col_arr2d/3d, extract element type and use .data()
-                                if "col_arr2d" in raw_type or "col_arr3d" in raw_type:
+                                # For arr/arr_view/col_arr types, extract element type and use .data()
+                                if "arr<" in raw_type or "arr<" in raw_type or "col_arr2d" in raw_type or "col_arr3d" in raw_type:
                                     _start = raw_type.find('<')
                                     _end = raw_type.find(',')
                                     vtype = raw_type[_start+1:_end].strip() if _start >= 0 and _end > _start else "f2c_real"
@@ -7914,8 +7931,8 @@ class CppGenerator:
                                                 sz *= int(str(d[0]))
                                             except ValueError:
                                                 pass
-                                self._emit(f"f2c::arr1d<{vtype}> _aw_{vn}_{_aw_batch}({arr_ptr}, {sz});")
-                            # Replace array identifiers in the expression with arr1d wrappers
+                                self._emit(f"f2c::arr<{vtype}, 1> _aw_{vn}_{_aw_batch}({arr_ptr}, {{{sz}}});")
+                            # Replace array identifiers in the expression with arr_view wrappers
                             wrap_val_str = val_str
                             for vn in sorted(arr_vars, key=len, reverse=True):
                                 safe = _safe_ident(vn)
@@ -7925,7 +7942,7 @@ class CppGenerator:
                             # Generate the wrapper result and copy back
                             self._tmp_counter += 1
                             self._emit(f"auto _f2c_arr_res_{self._tmp_counter} = ({wrap_val_str});")
-                            self._emit(f"std::copy(_f2c_arr_res_{self._tmp_counter}.data, _f2c_arr_res_{self._tmp_counter}.data + {total}, &{tgt_str}{flats});")
+                            self._emit(f"std::copy(_f2c_arr_res_{self._tmp_counter}.data(), _f2c_arr_res_{self._tmp_counter}.data() + {total}, &{tgt_str}{flats});")
                         else:
                             self._emit(f"std::fill(&{tgt_str}{flats}, &{tgt_str}{flats} + {total}, {val_str});")
                     elif isinstance(value, dict) and value.get("__type__") == "FunctionCall":
@@ -7969,7 +7986,7 @@ class CppGenerator:
                         if fn_name in self._elemental_funcs and val_str.startswith("_f2c_el_"):
                             self._emit(f"std::copy(&{val_str}[0], &{val_str}[0] + {total}, &{tgt_str}{flats});")
                             return
-                        # Function call RHS involving arrays — wrap arrays in arr1d/arr2d views
+                        # Function call RHS involving arrays — wrap arrays in arr_view/arr2d views
                         # Check if this is a scalar-returning Fortran intrinsic (no arr wrapping needed)
                         is_array_intrinsic = fn_name.upper() in (
                             "MATMUL", "TRANSPOSE", "CSHIFT", "EOSHIFT",
@@ -8000,8 +8017,8 @@ class CppGenerator:
                             for vn in sorted(arr_vars):
                                 fnm = _safe_ident(vn)
                                 raw_type = self._local_var_types.get(vn, "f2c_real")
-                                # For col_arr2d/3d, extract element type and use .data()
-                                if "col_arr2d" in raw_type or "col_arr3d" in raw_type:
+                                # For arr/arr_view/col_arr types, extract element type and use .data()
+                                if "arr<" in raw_type or "arr<" in raw_type or "col_arr2d" in raw_type or "col_arr3d" in raw_type:
                                     # Extract element type from "<T, ...>" using string ops
                                     _start = raw_type.find('<')
                                     _end = raw_type.find(',')
@@ -8016,13 +8033,13 @@ class CppGenerator:
                                 if len(dims) == 2:
                                     d1 = self._array_dim_size(dims[0], fnm)
                                     d2 = self._array_dim_size(dims[1], fnm)
-                                    self._emit(f"f2c::arr2d<{vtype}> _aw_{vn}_{_aw_batch}({arr_ptr}, {d1}, {d2});")
+                                    self._emit(f"f2c::arr<{vtype}, 2> _aw_{vn}_{_aw_batch}({arr_ptr}, {{{d1}, {d2}}});")
                                 elif len(dims) == 1:
                                     d1 = self._array_dim_size(dims[0], fnm)
-                                    self._emit(f"f2c::arr1d<{vtype}> _aw_{vn}_{_aw_batch}({arr_ptr}, {d1});")
+                                    self._emit(f"f2c::arr<{vtype}, 1> _aw_{vn}_{_aw_batch}({arr_ptr}, {{{d1}}});")
                                 else:
                                     sz = self._compute_total_size(dims)
-                                    self._emit(f"f2c::arr1d<{vtype}> _aw_{vn}_{_aw_batch}({arr_ptr}, {sz});")
+                                    self._emit(f"f2c::arr<{vtype}, 1> _aw_{vn}_{_aw_batch}({arr_ptr}, {{{sz}}});")
                             wrap_val_str = val_str
                             for vn in sorted(arr_vars, key=len, reverse=True):
                                 safe = _safe_ident(vn)
@@ -8030,7 +8047,7 @@ class CppGenerator:
                                 wrap_val_str = _re3.sub(r'\b' + _re3.escape(safe) + r'\b', f"_aw_{vn}_{_aw_batch}", wrap_val_str)
                             self._tmp_counter += 1
                             self._emit(f"auto _f2c_arr_res_{self._tmp_counter} = ({wrap_val_str});")
-                            self._emit(f"std::copy(_f2c_arr_res_{self._tmp_counter}.data, _f2c_arr_res_{self._tmp_counter}.data + {total}, &{tgt_str}{flats});")
+                            self._emit(f"std::copy(_f2c_arr_res_{self._tmp_counter}.data(), _f2c_arr_res_{self._tmp_counter}.data() + {total}, &{tgt_str}{flats});")
                         else:
                             self._emit(f"std::fill(&{tgt_str}{flats}, &{tgt_str}{flats} + {total}, {val_str});")
                     else:
@@ -8469,7 +8486,11 @@ class CppGenerator:
             for a in args:
                 if isinstance(a, dict) and a.get("__type__") == "Identifier":
                     aname = a["name"].lower()
-                    call_arg_strs.append(f"&{_safe_ident(aname)}")
+                    _atype = self._local_var_types.get(aname, "")
+                    if "arr<" in _atype or "arr_view<" in _atype:
+                        call_arg_strs.append(f"{_safe_ident(aname)}.data()")
+                    else:
+                        call_arg_strs.append(f"&{_safe_ident(aname)}")
                 elif isinstance(a, dict) and a.get("__type__") == "ArrayRef":
                     call_arg_strs.append(self._expr_str(a))
                 elif isinstance(a, dict):
@@ -8546,6 +8567,11 @@ class CppGenerator:
                     # Scalar POINTER argument: pass address of pointer variable
                     arg_strs.append(f"&{_safe_ident(arg_name)}")
                 else:
+                    # For arr/arr_view arguments, always pass .data()
+                    _arg_type = self._local_var_types.get(arg_name, "")
+                    if "f2c::arr<" in _arg_type or "f2c::arr_view<" in _arg_type:
+                        arg_strs.append(f"{_safe_ident(arg_name)}.data()")
+                        continue
                     # Handle type mismatch between argument and callee param
                     callee_param_types = self._subroutine_decl_types.get(name.lower(), {})
                     expected_ctype = callee_param_types.get(a_idx, "")
@@ -9452,14 +9478,14 @@ class CppGenerator:
                 # List-directed: f2c::write(unit), a, b, c;
                 def _list_item_str(item):
                     """Convert IO list item to string for list-directed write.
-                    For common_arr arrays (including EQUIVALENCE aliases),
+                    For arr_view arrays (including EQUIVALENCE aliases),
                     pass directly (write.h handles iteration).
                     For other items, use _write_item_expr (which wraps in ido)."""
                     if (isinstance(item, dict) and item.get("__type__") == "Identifier"):
                         iname = item.get("name", "").lower()
                         dims = self._get_var_dim(iname)
                         if dims and (iname in self._common_var_names or
-                                     "common_arr" in self._local_var_types.get(iname, "")):
+                                     "arr_view" in self._local_var_types.get(iname, "") or "arr<" in self._local_var_types.get(iname, "")):
                             return _safe_ident(iname)
                     return self._write_item_expr(item)
                 has_implied = any(isinstance(i, dict) and i.get("__type__") == "ImpliedDo" for i in items)
@@ -9508,14 +9534,14 @@ class CppGenerator:
             # Build items_str with implied-DO support
             def _print_item_str(item):
                 """Convert PRINT IO list item to string.
-                For list-directed PRINT with common_arr arrays, pass directly.
+                For list-directed PRINT with arr_view/arr arrays, pass directly.
                 For other items, delegate to existing logic."""
                 if (fmt == "*" and isinstance(item, dict)
                         and item.get("__type__") == "Identifier"):
                     iname = item.get("name", "").lower()
                     dims = self._get_var_dim(iname)
                     if dims and (iname in self._common_var_names or
-                                 "common_arr" in self._local_var_types.get(iname, "")):
+                                 "arr_view" in self._local_var_types.get(iname, "") or "arr<" in self._local_var_types.get(iname, "")):
                         return _safe_ident(iname)
                 return None  # fall through to normal handling
             def _print_items_str(its):
@@ -9524,7 +9550,7 @@ class CppGenerator:
                     if isinstance(i, dict) and i.get("__type__") == "ImpliedDo":
                         parts.append(self._ido_expr(i))
                     else:
-                        # Try common_arr shortcut first
+                        # Try arr_view/arr shortcut first
                         _short = _print_item_str(i)
                         if _short is not None:
                             parts.append(_short)
@@ -10567,20 +10593,25 @@ class CppGenerator:
                                     _total_elems *= int(s)
                             except (ValueError, TypeError):
                                 _total_elems = 0
-                            # Use col_arr2d/3d for small multi-D arrays (stack-safe)
-                            # Skip for DATA-initialized arrays (data_var wrapper incompatible)
+                            # Use arr for multi-D arrays
                             if init_vals:
-                                total = " * ".join(f"({s})" for s in dim_strs)
-                                self._emit(f"{type_str} {_safe_ident(vname)}[{total}]{init_str};")
+                                dims_init = "{" + ", ".join(dim_strs) + "}"
+                                arr_type_new = f"f2c::arr<{c_type}, {len(dim_strs)}>"
+                                self._emit(f"{arr_type_new} {_safe_ident(vname)}{{{dims_init}}};")
+                                self._local_var_types[_safe_ident(vname)] = arr_type_new
+                                # Extract DATA values from init_str (" = {1,2,3}" -> "{1,2,3}")
+                                _vals = init_str[3:] if init_str.startswith(" = ") else init_str
+                                if _vals:
+                                    self._emit(f"{_safe_ident(vname)} = {_vals};")
                             elif _total_elems > 0 and _total_elems < 262144:
                                 if len(dim_strs) == 2:
-                                    col_type = f"f2c::col_arr2d<{c_type}, {dim_strs[0]}, {dim_strs[1]}>"
-                                    self._emit(f"{col_type} {_safe_ident(vname)} = {{}};")
-                                    self._local_var_types[_safe_ident(vname)] = col_type
+                                    dims_init = "{" + ", ".join(dim_strs) + "}"
+                                    self._emit(f"f2c::arr<{c_type}, 2> {_safe_ident(vname)}{{{dims_init}}};")
+                                    self._local_var_types[_safe_ident(vname)] = f"f2c::arr<{c_type}, 2>"
                                 elif len(dim_strs) == 3:
-                                    col_type = f"f2c::col_arr3d<{c_type}, {dim_strs[0]}, {dim_strs[1]}, {dim_strs[2]}>"
-                                    self._emit(f"{col_type} {_safe_ident(vname)} = {{}};")
-                                    self._local_var_types[_safe_ident(vname)] = col_type
+                                    dims_init = "{" + ", ".join(dim_strs) + "}"
+                                    self._emit(f"f2c::arr<{c_type}, 3> {_safe_ident(vname)}{{{dims_init}}};")
+                                    self._local_var_types[_safe_ident(vname)] = f"f2c::arr<{c_type}, 3>"
                                 else:
                                     # 4+ dims: flatten to 1D
                                     total = " * ".join(f"({s})" for s in dim_strs)
@@ -10594,23 +10625,22 @@ class CppGenerator:
                                 else:
                                     self._emit(f"{type_str} {_safe_ident(vname)}[{total}]{init_str};")
                         elif len(dim_strs) == 1:
-                            brackets = f"[{dim_strs[0]}]"
-                            # Array init needs braces: arr[2] = {1, 2};
-                            if init_str.startswith(" = ") and not init_str.startswith(" = {"):
-                                try:
-                                    total_elems = int(dim_strs[0])
-                                except (ValueError, TypeError):
-                                    total_elems = 1
-                                if total_elems > 1:
-                                    val = init_str[3:]
-                                    init_str = " = {" + ", ".join([val] * total_elems) + "}"
-                                else:
-                                    init_str = " = {" + init_str[3:] + "}"
-                            self._emit(f"{type_str} {_safe_ident(vname)}{brackets}{init_str};")
+                            dims_init = "{" + dim_strs[0] + "}"
+                            self._emit(f"f2c::arr<{c_type}, 1> {_safe_ident(vname)}{{{dims_init}}};")
+                            self._local_var_types[_safe_ident(vname)] = f"f2c::arr<{c_type}, 1>"
+                            # Emit DATA values if present
+                            if init_str.startswith(" = {"):
+                                self._emit(f"{_safe_ident(vname)} = {init_str[3:]};")
                         else:
-                            self._emit(f"{type_str} {_safe_ident(vname)}[1]{init_str};")
+                            self._emit(f"f2c::arr<{c_type}, 1> {_safe_ident(vname)}{{1}};")
+                            self._local_var_types[_safe_ident(vname)] = f"f2c::arr<{c_type}, 1>"
+                            if init_str.startswith(" = {"):
+                                self._emit(f"{_safe_ident(vname)} = {init_str[3:]};")
                     else:
-                        self._emit(f"{type_str} {_safe_ident(vname)}[1]{init_str};")
+                        self._emit(f"f2c::arr<{c_type}, 1> {_safe_ident(vname)}{{1}};")
+                        self._local_var_types[_safe_ident(vname)] = f"f2c::arr<{c_type}, 1>"
+                        if init_str.startswith(" = {"):
+                            self._emit(f"{_safe_ident(vname)} = {init_str[3:]};")
                     self._declared_dims[vname.lower()] = dims
             elif var_type == "CHARACTER":
                 # Already emitted via f2c::fstring<N> above — skip generic fallback
@@ -11368,7 +11398,7 @@ class CppGenerator:
             # Each dimension has its own lower bound.
             if len(idx_strs) > 1:
                 var_type = self._local_var_types.get(name_raw, "")
-                if ("common_arr2d" in var_type or "col_arr2d" in var_type) and len(idx_strs) == 2:
+                if ("common_arr2d" in var_type or "arr_view" in var_type or "arr<" in var_type or "col_arr2d" in var_type) and len(idx_strs) == 2:
                     idx1 = self._expr_str(indices[0]) if not (isinstance(indices[0], list) and len(indices[0]) >= 2) else self._expr_str(indices[0][0])
                     idx2 = self._expr_str(indices[1]) if not (isinstance(indices[1], list) and len(indices[1]) >= 2) else self._expr_str(indices[1][0])
                     lb0 = self._dim_lower_bound(0, name_raw)
@@ -11376,7 +11406,7 @@ class CppGenerator:
                     adj0 = self._fmt_1based(idx1, lb0)
                     adj1 = self._fmt_1based(idx2, lb1)
                     return f"{name}({adj0}, {adj1})"
-                if ("common_arr3d" in var_type or "col_arr3d" in var_type) and len(idx_strs) == 3:
+                if ("common_arr3d" in var_type or "arr_view" in var_type or "arr<" in var_type or "col_arr3d" in var_type) and len(idx_strs) == 3:
                     idx1 = self._expr_str(indices[0]) if not (isinstance(indices[0], list) and len(indices[0]) >= 2) else self._expr_str(indices[0][0])
                     idx2 = self._expr_str(indices[1]) if not (isinstance(indices[1], list) and len(indices[1]) >= 2) else self._expr_str(indices[1][0])
                     idx3 = self._expr_str(indices[2]) if not (isinstance(indices[2], list) and len(indices[2]) >= 2) else self._expr_str(indices[2][0])
@@ -11654,12 +11684,12 @@ class CppGenerator:
                             if sz_str != "1":
                                 stride_parts.append(sz_str)
                     return f"{name}[{' + '.join(flat_parts)}]"
-                # For common_arr2d/3d or col_arr2d/3d arrays, use ND syntax
+                # For arr_view/arr or col_arr2d/3d arrays, use ND syntax
                 # arg_strs are Fortran-based indices (may use ido loop variables
                 # with non-1 lower bounds); operator() expects 1-based.
                 name_low = name.lower()
                 var_type = self._local_var_types.get(name_low, "")
-                if ("common_arr2d" in var_type or "col_arr2d" in var_type) and len(arg_strs) == 2:
+                if ("common_arr2d" in var_type or "arr_view" in var_type or "arr<" in var_type or "col_arr2d" in var_type) and len(arg_strs) == 2:
                     arg0 = arg_strs[0]
                     arg1 = arg_strs[1]
                     lb0 = self._dim_lower_bound(0, name_low)
@@ -11667,7 +11697,7 @@ class CppGenerator:
                     adj0 = self._fmt_1based(arg0, lb0)
                     adj1 = self._fmt_1based(arg1, lb1)
                     return f"{name}({adj0}, {adj1})"
-                if ("common_arr3d" in var_type or "col_arr3d" in var_type) and len(arg_strs) == 3:
+                if ("common_arr3d" in var_type or "arr_view" in var_type or "arr<" in var_type or "col_arr3d" in var_type) and len(arg_strs) == 3:
                     arg0 = arg_strs[0]
                     arg1 = arg_strs[1]
                     arg2 = arg_strs[2]
@@ -12131,7 +12161,7 @@ class CppGenerator:
                     r_wrapped = f"std::string(1, {right})"
                 return f"({l_wrapped} + {r_wrapped})"
             # Relational/logical operators produce LOGICAL in Fortran.
-            # Check if either operand is a Fortran array — if so, wrap in arr1d view
+            # Check if either operand is a Fortran array — if so, wrap in arr_view
             # so the operator works element-wise (e.g. arr1d<T> > scalar).
             def _is_array_node(n):
                 if isinstance(n, dict) and n.get("__type__") == "Identifier":
@@ -12146,8 +12176,8 @@ class CppGenerator:
                         nm = orig.get("name", "").lower()
                         fnm = _safe_ident(nm)
                         raw_type = self._local_var_types.get(nm, "f2c_real")
-                        # For col_arr2d/3d, extract element type and use .data()
-                        if "col_arr2d" in raw_type or "col_arr3d" in raw_type:
+                        # For arr/arr_view/col_arr types, extract element type and use .data()
+                        if "arr<" in raw_type or "arr<" in raw_type or "col_arr2d" in raw_type or "col_arr3d" in raw_type:
                             _start = raw_type.find('<')
                             _end = raw_type.find(',')
                             vtype = raw_type[_start+1:_end].strip() if _start >= 0 and _end > _start else "f2c_real"
@@ -12162,11 +12192,11 @@ class CppGenerator:
                         if len(dims) >= 2:
                             d1 = self._array_dim_size(dims[0], fnm)
                             d2 = self._array_dim_size(dims[1], fnm)
-                            self._emit(f"f2c::arr2d<{vtype}> _aw_{nm}_{ci}({arr_ptr}, {d1}, {d2});")
+                            self._emit(f"f2c::arr<{vtype}, 2> _aw_{nm}_{ci}({arr_ptr}, {{{d1}, {d2}}});")
                             wrap_map[side] = f"_aw_{nm}_{ci}"
                         else:
                             d1 = self._array_dim_size(dims[0], fnm)
-                            self._emit(f"f2c::arr1d<{vtype}> _aw_{nm}_{ci}({arr_ptr}, {d1});")
+                            self._emit(f"f2c::arr<{vtype}, 1> _aw_{nm}_{ci}({arr_ptr}, {{{d1}}});")
                             wrap_map[side] = f"_aw_{nm}_{ci}"
                     else:
                         wrap_map[side] = expr

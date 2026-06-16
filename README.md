@@ -1,195 +1,208 @@
-# DeepF2C — Fortran to C++ 自动转换工具
+# DeepF2C — Fortran to C++ Transpiler
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.8%2B-blue.svg)](https://www.python.org/)
 
-**DeepF2C** 是一个自动化工具，将 Fortran 代码（F77/F90）转换为 C++ 代码，生成的 C++ 在**汇编级 ABI** 层面与原 Fortran 代码兼容——即可被未转换的 Fortran 调用者直接调用，也反过来可调用未转换的 Fortran 子程序。
+**DeepF2C** is an automated tool that converts Fortran code (F77/F90) into C++ code with **ABI-level binary compatibility** — the generated C++ functions can be called directly by unconverted Fortran callers, and vice versa, at the assembly level without recompilation.
 
 ---
 
-## ✨ 核心特性
+## ✨ Key Features
 
-- **🔗 ABI 级兼容** — 生成的 C++ 函数与原始 Fortran 函数在二进制接口层面完全兼容，支持互相调用
-- **📦 增量迁移** — 支持单文件、部分目录转换，无需一次性全量迁移
-- **🧩 COMMON 块共享** — Fortran 与 C++ 之间 COMMON 块共享内存布局
-- **🔧 ifort 友好** — 支持 ifort 特有行为（参数不吻合、Cray Pointer 等非标准模式）
-- **📐 固定/自由格式** — 同时支持 F77 固定格式和 F90 自由格式源码
-- **🧪 丰富测试** — 365+ 最小测试案例，覆盖常见 Fortran 语法特性
-- **⚡ 增量管线** — 7 步管线支持断点续跑和步进控制
+- **🔗 ABI-Level Compatibility** — Generated C++ functions are fully binary-compatible with the original Fortran at the calling convention level, enabling seamless cross-language calls
+- **📦 Incremental Migration** — Convert individual files or partial directories; no need for an all-or-nothing migration
+- **🧩 COMMON Block Sharing** — Fortran and C++ share COMMON block memory layout transparently
+- **🔧 ifort-Friendly** — Supports ifort-specific behaviors (argument mismatch, Cray Pointers, and other non-standard patterns)
+- **📐 Fixed & Free Format** — Supports both F77 fixed-format and F90 free-format source code
+- **🧪 Rich Test Suite** — 650+ minimal test cases covering common Fortran syntax features
+- **⚡ Incremental Pipeline** — 7-step conversion pipeline supports resume from any step and step control
 
 ---
 
-## 🔧 与同类工具对比
+## 🔧 Comparison with Similar Tools
 
-| 工具 | 方法 | ABI 兼容 | ifort 支持 | 部分转换 |
-|------|------|:---:|:---:|:---:|
+| Tool | Method | ABI Compat | ifort Support | Partial Convert |
+|------|--------|:---:|:---:|:---:|
 | f2c | Fortran→C | ❌ | ❌ | ❌ |
 | fable | Fortran→C++ | ❌ | ❌ | ❌ |
-| OpenFortranParser | 解析+分析 | — | 部分 | — |
-| **DeepF2C** | Fortran→C++ + ABI 适配 | ✅ | ✅ | ✅ |
+| OpenFortranParser | Parse+Analysis | — | Partial | — |
+| **DeepF2C** | Fortran→C++ + ABI Adapt | ✅ | ✅ | ✅ |
 
 ---
 
-## 📋 快速开始
+## 📋 Quick Start
 
-### 环境要求
+### Requirements
 
 - **Python** 3.8+
-- **C++ 编译器**：g++ 8+（用于编译生成的 C++ 代码）
-- **Fortran 编译器**：gfortran 或 ifort（验证测试用）
+- **C++ compiler**: g++ 8+ (for compiling generated C++)
+- **Fortran compiler**: gfortran or ifort (for verification testing)
 - **CMake** 3.14+
 
-### 基本用法
+### Basic Usage
 
 ```bash
-# 转换单个 Fortran 文件
+# Convert a single Fortran file
 python run_pipeline.py path/to/source.f
 
-# 转换整个目录
+# Convert an entire directory
 python run_pipeline.py src/fortran/
 
-# 步进控制 —— 只解析不生成代码
+# Step control — parse only, don't generate
 python run_pipeline.py src/ --to-step parse
 
-# 从指定步骤继续运行
+# Resume from a specific step
 python run_pipeline.py --from-step analyze
 
-# 生成 C++ 时指定整数/实数宽度
+# Specify integer/real width for C++ generation
 python run_pipeline.py src/ --int8 --real8
 
-# 查看转换进度
+# Check pipeline status
 python run_pipeline.py --status
 ```
 
-### 运行测试
+### Running Tests
 
 ```bash
-# 运行全部 365+ 测试用例
+# Run all 650+ tests (diff mode: compare C++ output against cached Fortran)
 python run.py
 
-# 运行指定测试
+# Run specific tests
 python run.py add_reals array_ops
 
-# 显示差异详情
-python run.py -v
+# Filter tests by name substring
+python run.py --filter common
 
-# 并行编译（4 线程）
+# Parallel build
 python run.py -j4
 
-# 按名称过滤
-python run.py --filter common
+# Build modes:
+python run.py --run fort add_reals   # Build & run Fortran, save output
+python run.py --run f2c  add_reals   # Convert Fortran → C++ only
+python run.py --run cpp  add_reals   # Convert → build → run C++
+python run.py --run diff add_reals   # Compare C++ vs saved Fortran (default)
+
+# Compiler selection:
+python run.py --fc ifort --cc g++            # Use ifort + g++
+python run.py --fc gfortran --cc g++         # Use gfortran + g++
+
+# 8-byte integer/real flags:
+python run.py --int8 --real8 --clean
+
+# Keep going on failure:
+python run.py -k
 ```
 
 ---
 
-## 🏗️ 项目架构
+## 🏗️ Project Architecture
 
 ```
 deepf2c/
-├── docs/spec/                  # 📖 需求文档 & 规格说明
-│   ├── 01-overview.md          #   项目概述
-│   ├── 02-functional.md        #   功能需求
-│   ├── 04-architecture.md      #   技术架构
-│   ├── 05-abi-spec.md          #   ABI 等效性规范
-│   ├── 08-syntax-matrix.md     #   语法覆盖矩阵
+├── docs/spec/                  # 📖 Requirements & specification docs
+│   ├── 01-overview.md          #   Project overview
+│   ├── 02-functional.md        #   Functional requirements
+│   ├── 04-architecture.md      #   Technical architecture
+│   ├── 05-abi-spec.md          #   ABI equivalence specification
+│   ├── 08-syntax-matrix.md     #   Syntax coverage matrix
 │   └── ...
-├── deepf2c/                    # 🐍 Python 工具链源码
-│   ├── lexer/                  #   词法分析器（F77固定+F90自由格式）
-│   ├── parser/                 #   递归下降 Fortran 解析器
-│   ├── semantic/               #   语义分析（符号表、类型推导、COMMON合并）
-│   ├── transformer/            #   AST 转换：Fortran AST → C++ AST
-│   ├── abi/                    #   ABI 适配层（调用约定、命名修饰）
-│   ├── codegen/                #   代码生成器（.cpp/.h/CMakeLists.txt）
-│   ├── runtime/                #   运行时库（字符串、内置函数、数组、COMMON）
-│   ├── steps/                  #   管线 7 步骤独立脚本
-│   ├── pipeline.py             #   管线调度器
-│   └── pipeline_utils.py       #   公用工具函数
-├── test/                       # 🧪 测试用例（365+ 个）
-├── run.py                      #   测试运行器
-└── run_pipeline.py             #   管线入口
+├── deepf2c/                    # 🐍 Python toolchain source
+│   ├── lexer/                  #   Lexer (F77 fixed + F90 free format)
+│   ├── parser/                 #   Recursive-descent Fortran parser
+│   ├── semantic/               #   Semantic analysis (symbol table, type inference, COMMON merge)
+│   ├── transformer/            #   AST transform: Fortran AST → C++ AST
+│   ├── abi/                    #   ABI adaptation layer (calling conventions, name mangling)
+│   ├── codegen/                #   Code generator (.cpp/.h output)
+│   ├── runtime/                #   Runtime library (strings, intrinsics, arrays, COMMON)
+│   ├── steps/                  #   7 pipeline step scripts
+│   ├── pipeline.py             #   Pipeline scheduler
+│   └── pipeline_utils.py       #   Shared utilities
+├── test/                       # 🧪 Test suite (650+ cases)
+│   ├── cmake/                  #   CMake modules + diff scripts
+│   └── <multi_file>/           #   Multi-file test directories
+├── build_test/                 # Build artifacts
+│   ├── fort_exe/               #   Fortran executables
+│   ├── cpp_exe/                #   C++ executables
+│   ├── gen/                    #   Generated source files
+│   ├── modules/                #   Fortran .mod files
+│   ├── cmake_config.log        #   cmake -S output
+│   ├── cmake_build.log         #   cmake --build output
+│   ├── ctest_output.log        #   ctest results
+│   └── test_run.log            #   Summary log
+├── run.py                      # Test runner
+├── run_pipeline.py             # Pipeline entry point
+└── run_blacklist.json          # Known failure classifications
 ```
 
-### 7 步转换管线
+### 7-Step Conversion Pipeline
 
-```
-S1: DISCOVER  →  S2: PREPROCESS  →  S3: PARSE  →  S4: ANALYZE
-      ↓                                                 ↓
- S5: TRANSFORM  →  S6: GENERATE  →  S7: PACKAGE  →  .cpp / .h
-```
-
-| 步骤 | 模块 | 功能 |
-|:---:|------|------|
-| S1 | `step1_discover.py` | 收集源文件 → `manifest.json` |
-| S2 | `step2_preproc.py` | INCLUDE 展开、注释处理、编码检测 |
-| S3 | `step3_parse.py` | 词法+语法分析 → AST JSON |
-| S4 | `step4_analyze.py` | 符号表构建、类型推导、调用图分析 |
-| S5 | `step5_transform.py` | Fortran AST → C++ AST + ABI 映射 |
-| S6 | `step6_generate.py` | C++ 源码 + 头文件生成 |
-| S7 | `step7_package.py` | 输出打包 → `f2c_output/` + 转换报告 |
+| Step | Module | Function |
+|:---:|------|----------|
+| S1 | `step1_discover.py` | Collect source files → `manifest.json` |
+| S2 | `step2_preproc.py` | INCLUDE expansion, comment handling, encoding detection |
+| S3 | `step3_parse.py` | Lexical + syntax analysis → AST JSON |
+| S4 | `step4_analyze.py` | Symbol table, type inference, call graph analysis |
+| S5 | `step5_transform.py` | Fortran AST → C++ AST + ABI mapping |
+| S6 | `step6_generate.py` | C++ source + header generation |
+| S7 | `step7_package.py` | Output packaging → `f2c_output/` + report |
 
 ---
 
-## 📦 运行时库
+## 📦 Runtime Library
 
-生成的 C++ 代码依赖一组轻量级运行时头文件，实现 Fortran 语义在 C++ 中的对等表达：
+Generated C++ code depends on a lightweight set of header-only runtime files:
 
-| 头文件 | 功能 |
-|--------|------|
-| `common.h` | 类型别名 (`f2c_integer`, `f2c_real`, ...)、平台导出宏 |
-| `fortran_string.h` | 定长 Fortran 字符串 `f2c_string<N>`，支持空格填充、1-based 切片 |
-| `intrinsics.h` | 内置函数封装：`SIGN`, `DIM`, `MOD`, `MODULO`, `NINT`, `AINT` 等 |
-| `array.h` | 多维数组封装，支持列优先存储、1-based 索引 |
-| `array_intrinsics.h` | 数组内置函数：`SIZE`, `SHAPE`, `LBOUND`, `UBOUND` 等 |
-| `common_manager.h` | COMMON 块内存管理与符号注册 |
-| `unit_manager.h` | I/O 单元号管理 |
-| `write.h` / `stop.h` | WRITE / STOP 语句实现 |
-
----
-
-## 🧪 测试策略
-
-测试框架位于 `run.py`，采用 **双编译对比** 策略验证 ABI 一致性：
-
-1. **Fortran 端**：gfortran 编译原始 `.f` 文件 → 运行 → 捕获 stdout
-2. **C++ 端**：DeepF2C 转换 → g++ 编译 → 运行 → 捕获 stdout
-3. **对比**：两份输出必须**完全一致**
-
-测试覆盖：
-- 基本算术运算、控制流（`IF`, `DO`, `GOTO`）
-- COMMON 块、EQUIVALENCE 语句
-- 数组操作、子程序/函数调用
-- CHARACTER 字符串处理
-- Cray Pointer、交替返回、BLOCK DATA 等非标准特性
+| Header | Purpose |
+|--------|---------|
+| `common.h` | Type aliases (`f2c_integer`, `f2c_real`, ...), platform export macros |
+| `fortran_string.h` | Fixed-length Fortran strings `f2c_string<N>`, space padding, 1-based slicing |
+| `intrinsics.h` | Intrinsic function wrappers: SIGN, DIM, MOD, MODULO, NINT, AINT, etc. |
+| `array.h` | Multi-dimensional arrays, column-major storage, 1-based indexing |
+| `array_intrinsics.h` | Array intrinsics: SIZE, SHAPE, LBOUND, UBOUND, etc. |
+| `common_manager.h` | COMMON block memory management |
+| `unit_manager.h` | I/O unit number management |
+| `write.h` / `stop.h` | WRITE / STOP statement implementations |
 
 ---
 
-## 🗺️ 路线图
+## 🧪 Testing Strategy
 
-- [x] F77 固定格式解析
-- [x] F90 自由格式解析
-- [x] 基本 AST 构建
-- [x] 符号表与语义分析
-- [x] C++ 代码生成
-- [x] ABI 兼容运行时库
-- [x] 365+ 测试用例覆盖
-- [ ] 完整 F90+ 语法支持（模块、派生类型等）
-- [ ] Windows/MSVC 平台支持
-- [ ] 性能优化报告
+The test framework uses a **dual-compilation comparison** strategy to verify ABI compatibility:
+
+1. **Fortran side**: compile the original `.f` file → run → capture stdout
+2. **C++ side**: DeepF2C converts → g++ compiles → run → capture stdout
+3. **Comparison**: both outputs must match **character-for-character**
+
+Fortran output is cached in `test/{name}_{FC}.txt` files (git-managed). When a `.txt` exists, `run.py diff` skips the Fortran build. Use `python run.py --run fort <name>` to regenerate.
+
+### Test Naming
+
+Tests are single `.f`/`.f90` files in `test/`. Multi-file tests are subdirectories with their own `CMakeLists.txt` and `f2c_convert.txt`. Each test must produce stdout output (PRINT/WRITE).
+
+### Blacklist System
+
+`run_blacklist.json` categorizes known failures by compiler:
+- `gfortran` / `ifort` — Compiler cannot compile the source
+- `convert` — Pipeline conversion failure
+- `build` — C++ compilation failure
+- `diff` — Output mismatch
 
 ---
 
-## 📖 文档
+## 📖 Documentation
 
-详细规格文档见 [`docs/spec/`](docs/spec/)，推荐阅读顺序：
+Detailed specification documents live in [`docs/spec/`](docs/spec/). Recommended reading order:
 
-1. [项目概述](docs/spec/01-overview.md)
-2. [技术架构](docs/spec/04-architecture.md)
-3. [ABI 等效性规范](docs/spec/05-abi-spec.md)
-4. [语法覆盖矩阵](docs/spec/08-syntax-matrix.md)
-5. [CLI / API 接口](docs/spec/09-cli-api.md)
+1. [Project Overview](docs/spec/01-overview.md)
+2. [Technical Architecture](docs/spec/04-architecture.md)
+3. [ABI Equivalence Specification](docs/spec/05-abi-spec.md)
+4. [Syntax Coverage Matrix](docs/spec/08-syntax-matrix.md)
+5. [CLI / API Reference](docs/spec/09-cli-api.md)
+
+Fix documents follow the pattern `NN-<kebab-case-slug>.md` with sections: problem description (Chinese), fix approach, changed files, and test results.
 
 ---
 
 ## 📄 License
 
-MIT License
+MIT License — see [LICENSE](LICENSE) for details.

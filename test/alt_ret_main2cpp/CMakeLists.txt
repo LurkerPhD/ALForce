@@ -31,7 +31,7 @@ get_filename_component(PROJ_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 # ── 1) Fortran executable (reference) ──────────────────────────
 add_executable(f2c_alt_ret_main2cpp_${FC_COMPILER} ${FORT_SRCS})
 set_target_properties(f2c_alt_ret_main2cpp_${FC_COMPILER} PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${FORT_EXE_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
 )
 
 # ── 2) Mixed C++/Fortran executable ────────────────────────────
@@ -71,25 +71,47 @@ foreach(S ${GENERATED_CPP})
     add_custom_command(OUTPUT "${CPP_OBJ}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${MIXED_WD}"
         COMMAND "${CMAKE_CXX_COMPILER}" -std=c++17
-            -I"${GEN_DIR}" -I"${PROJ_ROOT}/deepf2c"
+            -I"${GEN_DIR}" -I"${F2C_PROJ_ROOT}/deepf2c"
             -c "${S}" -o "${CPP_OBJ}"
         COMMENT "C++ compile: ${S_BASE}.cpp")
     list(APPEND CPP_OBJS "${CPP_OBJ}")
 endforeach()
 
-# Link all objects with ifort -nofor-main to resolve Fortran runtime symbols
-# while avoiding for_main.o conflict (since main comes from C++ side)
+# Link all objects — handle Fortran I/O runtime correctly.
+# C++ provides main() so we must avoid Fortran linker injecting MAIN__.
 set(ALL_OBJS ${FORT_OBJS} ${CPP_OBJS})
-add_custom_command(OUTPUT "${CPP_EXE_DIR}/f2c_alt_ret_main2cpp_cpp"
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${CPP_EXE_DIR}"
-    COMMAND "${CMAKE_Fortran_COMPILER}" -nofor-main ${ALL_OBJS}
-        -o "${CPP_EXE_DIR}/f2c_alt_ret_main2cpp_cpp"
-        -lm -lstdc++
-    DEPENDS ${ALL_OBJS}
-    COMMENT "[link] alt_ret_main2cpp")
+if(FC_COMPILER MATCHES "ifort")
+    add_custom_command(OUTPUT "${CPP_EXE_DIR}/f2c_alt_ret_main2cpp_cpp"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${GEN_DIR}"
+        COMMAND "${CMAKE_Fortran_COMPILER}" -nofor-main ${ALL_OBJS}
+            -o "${CPP_EXE_DIR}/f2c_alt_ret_main2cpp_cpp"
+            -lm -lstdc++
+        DEPENDS ${ALL_OBJS}
+        COMMENT "[link] alt_ret_main2cpp (ifort)")
+else()
+    add_custom_command(OUTPUT "${CPP_EXE_DIR}/f2c_alt_ret_main2cpp_cpp"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${GEN_DIR}"
+        COMMAND "${CMAKE_CXX_COMPILER}" ${ALL_OBJS}
+            -o "${CPP_EXE_DIR}/f2c_alt_ret_main2cpp_cpp"
+            -lm -lgfortran
+        DEPENDS ${ALL_OBJS}
+        COMMENT "[link] alt_ret_main2cpp (gfortran)")
+endif()
 
 add_custom_target(f2c_alt_ret_main2cpp_cpp ALL
     DEPENDS "${CPP_EXE_DIR}/f2c_alt_ret_main2cpp_cpp")
 
 add_dependencies(all_fortran  f2c_alt_ret_main2cpp_${FC_COMPILER})
 add_dependencies(all_cpp      f2c_alt_ret_main2cpp_cpp)
+
+# ── 3) Convert target (pipeline) ──────────────────────────────
+include(../cmake/deepf2c_test.cmake)
+deepf2c_add_convert(alt_ret_main2cpp main.f sub.f)
+
+# ── 4) CTest — compare Fortran vs C++ output ─────────────────
+add_test(NAME "alt_ret_main2cpp"
+    COMMAND ${Python3_EXECUTABLE}
+        "${F2C_PROJ_ROOT}/test/cmake/f2c_diff.py"
+        --name "alt_ret_main2cpp" --fc "${FC_COMPILER}")
+set_tests_properties("alt_ret_main2cpp" PROPERTIES
+    TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")

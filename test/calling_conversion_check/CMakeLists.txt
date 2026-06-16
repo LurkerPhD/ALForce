@@ -16,18 +16,33 @@ set(GEN_DIR "${CMAKE_BINARY_DIR}/gen/calling_conversion_check")
 # ── 1) Fortran executable ────────────────────────────────────
 add_executable(f2c_calling_conversion_check_fortran ${FORT_SRCS})
 set_target_properties(f2c_calling_conversion_check_fortran PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${FORT_EXE_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
 )
 
 # ── 2) C++ executable ────────────────────────────────────────
-add_custom_target(f2c_calling_conversion_check_cpp
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${CPP_EXE_DIR}"
-    COMMAND bash -c "\"${CMAKE_CXX_COMPILER}\" -std=c++17 \
-        -I\"${GEN_DIR}\" \"${GEN_DIR}\"/*.cpp \
-        -o \"${CPP_EXE_DIR}/f2c_calling_conversion_check_cpp\" -lm"
-    COMMENT "[c++] calling_conversion_check"
-)
+add_custom_command(
+    OUTPUT "${GEN_DIR}/f2c_calling_conversion_check_cpp"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${GEN_DIR}"
+    COMMAND ${CMAKE_CXX_COMPILER} -std=c++17 -g
+            -I"${GEN_DIR}" -I"${F2C_PROJ_ROOT}/deepf2c"
+            "${GEN_DIR}/main.cpp" "${GEN_DIR}/func.cpp"
+            -o "${GEN_DIR}/f2c_calling_conversion_check_cpp" -lm
+    DEPENDS "${GEN_DIR}/main.cpp" "${GEN_DIR}/func.cpp" ${F2C_RUNTIME_HDRS}
+    COMMENT "[c++] calling_conversion_check")
+add_custom_target(f2c_calling_conversion_check_cpp DEPENDS "${GEN_DIR}/f2c_calling_conversion_check_cpp")
 
 # Wire into parent aggregate targets
 add_dependencies(all_fortran  f2c_calling_conversion_check_fortran)
 add_dependencies(all_cpp      f2c_calling_conversion_check_cpp)
+
+# ── 3) Convert target (pipeline) ──────────────────────────────
+include(../cmake/deepf2c_test.cmake)
+deepf2c_add_convert(calling_conversion_check main.f func.f)
+
+# ── 4) CTest — compare Fortran vs C++ output ─────────────────
+add_test(NAME "calling_conversion_check"
+    COMMAND ${Python3_EXECUTABLE}
+        "${F2C_PROJ_ROOT}/test/cmake/f2c_diff.py"
+        --name "calling_conversion_check" --fc "${FC_COMPILER}")
+set_tests_properties("calling_conversion_check" PROPERTIES
+    TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")

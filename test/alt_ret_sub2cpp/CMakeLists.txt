@@ -31,7 +31,7 @@ get_filename_component(PROJ_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 # ── 1) Fortran executable (reference) ──────────────────────────
 add_executable(f2c_alt_ret_sub2cpp_${FC_COMPILER} ${FORT_SRCS})
 set_target_properties(f2c_alt_ret_sub2cpp_${FC_COMPILER} PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${FORT_EXE_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
 )
 
 # ── 2) Mixed C++/Fortran executable ────────────────────────────
@@ -44,13 +44,26 @@ set_source_files_properties(${GENERATED_CPP} PROPERTIES GENERATED TRUE)
 
 add_executable(f2c_alt_ret_sub2cpp_cpp ${GENERATED_CPP} ${NATIVE_SRCS})
 set_target_properties(f2c_alt_ret_sub2cpp_cpp PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${CPP_EXE_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
     LINKER_LANGUAGE Fortran
 )
 target_include_directories(f2c_alt_ret_sub2cpp_cpp PRIVATE
-    "${GEN_DIR}" "${PROJ_ROOT}/deepf2c"
+    "${GEN_DIR}" "${F2C_PROJ_ROOT}/deepf2c"
+    "${F2C_PROJ_ROOT}/deepf2c/runtime/eigen3"
 )
 target_link_libraries(f2c_alt_ret_sub2cpp_cpp PRIVATE m stdc++)
 
 add_dependencies(all_fortran  f2c_alt_ret_sub2cpp_${FC_COMPILER})
 add_dependencies(all_cpp      f2c_alt_ret_sub2cpp_cpp)
+
+# ── 3) Convert target (pipeline) ──────────────────────────────
+include(../cmake/deepf2c_test.cmake)
+deepf2c_add_convert(alt_ret_sub2cpp main.f sub.f)
+
+# ── 4) CTest — compare Fortran vs C++ output ─────────────────
+add_test(NAME "alt_ret_sub2cpp"
+    COMMAND ${Python3_EXECUTABLE}
+        "${F2C_PROJ_ROOT}/test/cmake/f2c_diff.py"
+        --name "alt_ret_sub2cpp" --fc "${FC_COMPILER}")
+set_tests_properties("alt_ret_sub2cpp" PROPERTIES
+    TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")

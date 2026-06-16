@@ -9,6 +9,7 @@
 #include <cstddef>   // for nullptr_t
 #include <cstdio>
 #include <cstdlib>
+#include <cerrno>    // errno macro for C++ standard library compatibility
 #include <cmath>
 #include <limits>
 #include <cstring>

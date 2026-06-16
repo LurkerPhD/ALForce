@@ -40,7 +40,7 @@ get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)
 # ── 1) Fortran executable (all files as Fortran) ─────────────
 add_executable(f2c_test_mod_interop_1_${FC_COMPILER} ${FORT_SRCS})
 set_target_properties(f2c_test_mod_interop_1_${FC_COMPILER} PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${FORT_EXE_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
 )
 
 # ── 2) C++ executable (all → C++) ────────────────────────────
@@ -54,7 +54,7 @@ set_source_files_properties(${GENERATED_CPP} PROPERTIES GENERATED TRUE)
 
 add_executable(f2c_test_mod_interop_1_cpp ${GENERATED_CPP})
 set_target_properties(f2c_test_mod_interop_1_cpp PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${CPP_EXE_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
 )
 target_include_directories(f2c_test_mod_interop_1_cpp PRIVATE
     "${GEN_DIR}" "${PROJ_ROOT}/deepf2c"
@@ -64,3 +64,15 @@ target_link_libraries(f2c_test_mod_interop_1_cpp PRIVATE m)
 # Wire into parent aggregate targets
 add_dependencies(all_fortran  f2c_test_mod_interop_1_${FC_COMPILER})
 add_dependencies(all_cpp      f2c_test_mod_interop_1_cpp)
+
+# ── 3) Convert target (pipeline) ──────────────────────────────
+include(../cmake/deepf2c_test.cmake)
+deepf2c_add_convert(test_mod_interop_1 math_mod.f90 main.f90)
+
+# ── 4) CTest — compare Fortran vs C++ output ─────────────────
+add_test(NAME "test_mod_interop_1"
+    COMMAND ${Python3_EXECUTABLE}
+        "${F2C_PROJ_ROOT}/test/cmake/f2c_diff.py"
+        --name "test_mod_interop_1" --fc "${FC_COMPILER}")
+set_tests_properties("test_mod_interop_1" PROPERTIES
+    TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")

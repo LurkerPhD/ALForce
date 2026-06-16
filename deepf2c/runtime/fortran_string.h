@@ -942,9 +942,9 @@ inline void date(fstring<N>& d) {
 template<std::size_t N>
 inline void time(fstring<N>& t) {
     std::time_t now = std::time(nullptr);
-    std::tm* tm = std::localtime(&now);
+    std::tm* tm_info = std::localtime(&now);
     char buf[16];
-    std::strftime(buf, sizeof(buf), "%H:%M:%S", tm);
+    std::strftime(buf, sizeof(buf), "%H:%M:%S", tm_info);
     t = buf;
 }
 

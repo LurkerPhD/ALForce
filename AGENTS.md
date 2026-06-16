@@ -1,0 +1,150 @@
+# AGENTS.md — Instructions for AI Coding Agents
+
+## Project Overview
+
+DeepF2C is a Fortran-to-C++ transpiler targeting ABI-level binary compatibility. It converts F77/F90 Fortran source files into C++ such that the generated code can call and be called by unconverted Fortran at the assembly level, without recompilation on the other side.
+
+## Build, Test, and Debug Commands
+
+```bash
+# Test runner (primary workflow)
+python3 run.py <test_name>       # Run single test in diff mode
+python3 run.py --filter common   # Run tests matching name pattern
+python3 run.py --run fort <name> # Build Fortran, run, save output
+python3 run.py --run f2c  <name> # Fortran → C++ conversion only
+python3 run.py --run cpp  <name> # Convert → build → run C++
+python3 run.py --run diff <name> # Compare C++ vs cached Fortran
+python3 run.py -j4               # Parallel build
+python3 run.py --clean           # Full rebuild
+python3 run.py --int8 --real8    # 8-byte integer/real flags
+python3 run.py -k                # Continue on failure
+python3 run.py --fc ifort        # Use ifort (default)
+python3 run.py --fc gfortran     # Use gfortran
+
+# Pipeline (standalone conversion)
+python3 run_pipeline.py path/to/source.f
+python3 run_pipeline.py src/ --to-step parse  # Stop at parse step
+
+# Parser-only smoke test
+python3 test_parse.py
+```
+
+Always pass `--clean` between development iterations. Use `--int8 --real8` by default as this matches the reference ifort configuration.
+
+## Architecture
+
+### 7-Step Pipeline
+
+Steps execute sequentially, each producing JSON intermediates:
+
+| Step | Script | Purpose |
+|------|--------|---------|
+| S1 discover | `steps/step1_discover.py` | Input paths → `manifest.json` |
+| S2 preprocess | `steps/step2_preproc.py` | INCLUDE expansion, encoding |
+| S3 parse | `steps/step3_parse.py` | Lex + parse → `parse.json` (AST) |
+| S4 analyze | `steps/step4_analyze.py` | Symbol tables, COMMON blocks, call graph |
+| S5 transform | `steps/step5_transform.py` | Pass-through (placeholder) |
+| S6 generate | `steps/step6_generate.py` | AST → `.cpp` / `.h` files |
+| S7 package | `steps/step7_package.py` | Copy to `f2c_output/` |
+
+Steps are incremental. Use `--force` to rerun completed steps.
+
+### Key Source Files
+
+- **`deepf2c/ast_nodes.py`** — `@dataclass` AST node definitions with `NodeType` enum. Contains type/intrinsic mapping tables.
+- **`deepf2c/lexer/lexer.py`** — Dual-mode tokenizer (`.f`/`.for`/`.f77` → fixed-format, `.f90`/`.f95`/`.f03`/`.f08` → free-format).
+- **`deepf2c/parser/parser.py`** — Recursive-descent parser using Pratt parser for expressions.
+- **`deepf2c/semantic/analyzer.py`** — Cross-file symbol table, COMMON block merging, EQUIVALENCE analysis, type inference.
+- **`deepf2c/codegen/generator.py`** — Main workhorse (~12K lines). Uses `void*` parameter strategy for ABI compatibility. Functions in `extern "C"` blocks.
+- **`deepf2c/runtime/`** — Header-only C++ runtime library (15 headers). All `.cpp` files `#include "runtime/common.h"`.
+
+### Test System
+
+- **`test/CMakeLists.txt`** — Top-level CMake, auto-discovers `.f`/`.f90` files
+- **`test/cmake/deepf2c_test.cmake`** — CMake module: `deepf2c_setup()`, `deepf2c_add_single()`, `deepf2c_add_convert()`
+- **`test/cmake/f2c_diff.py`** — CTest diff script for comparing Fortran vs C++ output
+- **Multi-file tests**: subdirectories under `test/` with their own `CMakeLists.txt` and optional `f2c_convert.txt`
+
+## Key Conventions
+
+### TDD Workflow
+
+1. Pick a non-blacklisted test case to fix
+2. Try ifort first; if it fails, try `--fc gfortran`; if both fail → mark SKIP
+3. Modify `deepf2c/runtime/` headers or pipeline scripts
+4. Test: `python3 run.py <name> --int8 --real8 --clean` — **never run full suite**
+5. After each PASS, add spec doc `docs/spec/NN-my-fix.md`
+6. Update `PROGRESS.md`: toggle `[ ]` → `[x]`, update stats table. **Do not change structure.**
+7. After each fix: `git add -A && git commit -m "..."` with `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com`
+
+### SKIP Criteria
+
+Skip (do not fix) a test when:
+- **Interactive I/O** — `READ *,`, `READ(5,*)` etc.
+- **Non-deterministic output** — time, date, random numbers
+- **Fundamental ABI differences** — C++ integer max ≠ Fortran integer max
+- **Compiler limitation** — Neither gfortran nor ifort can compile
+
+### Priority
+
+- I/O test cases first (testing relies on stdout comparison)
+- F77 before F90
+- Fix in `deepf2c/runtime/` and `deepf2c/steps/` — complex logic goes into runtime headers
+
+### Blacklist (`run_blacklist.json`)
+
+Keys: `gfortran`, `ifort`, `convert`, `build`, `diff`. **Never modify this file** — it's managed by the project owner.
+
+### Bilingual Convention
+
+- **Code comments** (Python/C++): English only
+- **README.md**: English
+- **Spec docs** (`docs/spec/`): Chinese (problem descriptions), English or Chinese (file-change lists)
+- **Git commit messages**: English
+- **Test `.f`/`.f90` files**: Fortran (no language constraint)
+
+### Generated C++ Style
+
+- Functions in `extern "C" { ... }` for ABI compatibility
+- All parameters as `void*`, cast internally via `static_cast`
+- Variables use `f2c_*` typedefs (`f2c_real`, `f2c_integer`, `f2c_logical`)
+- I/O via comma-operator chaining: `f2c::write(6), a, b, c;`
+- C++ keywords escaped via `_safe_ident()` (Fortran `and` → C++ `and_`)
+- Column-major arrays using `F2C_IDX2(i, j, d1)` macro (1-based → 0-based)
+- `CHARACTER*N` → `f2c_string<N>`, `CHARACTER*1` → `char`
+- Alternate return via RAX register convention (return `int`, not `int*` params)
+- `std::vector` passed directly to `write.h` overload (no `f2c::ido` wrap)
+
+### CMake Targets per Test
+
+Each test produces 3 targets:
+- `f2c_<name>_<FC>` — Fortran reference executable
+- `f2c_<name>_convert` — Pipeline: Fortran → C++ conversion
+- `f2c_<name>_cpp` — C++ executable
+
+Diff comparison is done via CTest (calls `f2c_diff.py`).
+
+### Build Artifacts (build_test/)
+
+```
+build_test/
+├── fort_exe/<name>       # Fortran executables
+├── cpp_exe/<name>        # C++ executables
+├── gen/<name>/           # Generated .cpp/.h (with .f symlinks)
+├── modules/              # Fortran .mod files
+├── cmake_config.log      # cmake -S output
+├── cmake_build.log       # cmake --build output (VERBOSE=1)
+├── ctest_output.log      # ctest results
+└── test_run.log          # Summary log
+```
+
+### Fortran Output Caching
+
+`test/{name}_{FC}.txt` caches Fortran stdout. If it exists, `run.py diff` skips the Fortran build and `f2c_diff.py` reads it directly. Rebuild with `--run fort`.
+
+### Compiler-Specific Notes
+
+- **ifort**: `/opt/intel/oneapi/setvars.sh` sourced automatically by `run.py`
+- `_` suffix on function names: gfortran uses `name_`, ifort does not
+- RECL: ifort uses 4-byte words, gfortran uses bytes
+- ifort blacklist tests use `wall_time`, `date`, `time` intrinsics unavailable in ifort

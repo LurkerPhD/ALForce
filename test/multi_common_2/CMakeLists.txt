@@ -36,7 +36,7 @@ get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)
 # ── 1) Fortran executable (all files as Fortran) ─────────────
 add_executable(f2c_multi_common_2_${FC_COMPILER} ${FORT_SRCS})
 set_target_properties(f2c_multi_common_2_${FC_COMPILER} PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${FORT_EXE_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
 )
 
 # ── 2) C++ executable (mixed: C++ + native Fortran) ─────────
@@ -63,7 +63,7 @@ set_source_files_properties(${GENERATED_CPP} PROPERTIES GENERATED TRUE)
 
 add_executable(f2c_multi_common_2_cpp ${GENERATED_CPP} ${NATIVE_SRCS})
 set_target_properties(f2c_multi_common_2_cpp PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${CPP_EXE_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
     LINKER_LANGUAGE Fortran
 )
 target_include_directories(f2c_multi_common_2_cpp PRIVATE
@@ -74,3 +74,15 @@ target_link_libraries(f2c_multi_common_2_cpp PRIVATE m stdc++)
 # Wire into parent aggregate targets
 add_dependencies(all_fortran  f2c_multi_common_2_${FC_COMPILER})
 add_dependencies(all_cpp      f2c_multi_common_2_cpp)
+
+# ── 3) Convert target (pipeline) ──────────────────────────────
+include(../cmake/deepf2c_test.cmake)
+deepf2c_add_convert(multi_common_2 main.f set.f show.f)
+
+# ── 4) CTest — compare Fortran vs C++ output ─────────────────
+add_test(NAME "multi_common_2"
+    COMMAND ${Python3_EXECUTABLE}
+        "${F2C_PROJ_ROOT}/test/cmake/f2c_diff.py"
+        --name "multi_common_2" --fc "${FC_COMPILER}")
+set_tests_properties("multi_common_2" PROPERTIES
+    TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")

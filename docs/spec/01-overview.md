@@ -53,8 +53,9 @@
 
 ```
 deepf2c/
-├── docs/                     # 需求文档（本目录）
-│   ├── spec/                 # 规格说明（拆分后的需求文档）
+├── AGENTS.md                  # AI agent instructions
+├── docs/                      # 需求文档（本目录）
+│   ├── spec/                  # 规格说明（拆分后的需求文档）
 │   │   ├── 01-overview.md    # 本文：项目概述
 │   │   ├── 02-functional.md  # 功能需求
 │   │   ├── 03-nonfunctional.md # 非功能需求
@@ -63,11 +64,34 @@ deepf2c/
 │   │   ├── 06-testing.md     # 验证与测试
 │   │   ├── 07-deliverables.md # 里程碑与交付
 │   │   ├── 08-syntax-matrix.md # 语法覆盖矩阵
-│   │   └── 09-cli-api.md     # CLI/API/CMake 接口
-│   └── 需求文档.md           # 原始完整需求文档（历史）
-├── deepf2c/                  # Python 工具链源码
-├── test/                     # 最小测试案例集（648 个 Fortran 文件）
-├── run.py                    # 测试运行器
-├── run_pipeline.py           # 管线入口
-└── run_blacklist.json        # 已知问题分类黑名单
+│   │   ├── 09-cli-api.md     # CLI/API/CMake 接口
+│   │   └── NN-*.md           # 问题修复文档
+├── deepf2c/                   # Python 工具链源码
+│   ├── lexer/                  # 词法分析器
+│   ├── parser/                 # 递归下降 Fortran 解析器
+│   ├── semantic/               # 语义分析
+│   ├── transformer/            # AST 转换（占位）
+│   ├── abi/                    # ABI 适配层（占位）
+│   ├── codegen/                # 代码生成器
+│   ├── runtime/                # C++ 运行时库
+│   ├── steps/                  # 管线步骤脚本
+│   ├── pipeline.py             # 管线调度器
+│   └── pipeline_utils.py       # 公用工具
+├── test/                       # 测试案例集（650+ 个文件）
+│   ├── cmake/                  # CMake 模块 + diff 脚本
+│   └── <name>/                 # 多文件测试目录
+├── build_test/                 # 构建产物
+│   ├── fort_exe/               # Fortran 可执行文件
+│   ├── cpp_exe/                # C++ 可执行文件
+│   ├── gen/                    # 生成的源码
+│   ├── modules/                # Fortran .mod 文件
+│   ├── cmake_config.log        # cmake 配置输出
+│   ├── cmake_build.log         # cmake 构建输出
+│   ├── ctest_output.log        # ctest 结果
+│   └── test_run.log            # 汇总日志
+├── run.py                      # 测试运行器（CMake 封装）
+├── run_pipeline.py             # 管线入口
+├── run_blacklist.json          # 已知问题分类黑名单
+├── PROGRESS.md                 # 测试进度追踪
+└── AGENTS.md                   # AI 代理说明
 ```

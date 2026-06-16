@@ -20,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 
 FINISHED_FLAG = "finished.txt"
-DEFAULT_WAIT = 1
+DEFAULT_WAIT = 10
 DEFAULT_MAX_ITER = 100
 
 # copilot 环境变量
@@ -39,12 +39,32 @@ COPILOT_ENV = {
 PROMPT = (
     "根据 build_test/cmake_build.log 和 test_run.log 来判断失败的案例，"
     "如果全部案例成功PASS，则在根目录新建文件 finished.txt，否则修复案例问题。"
-    "本次修复完后进行一次提交。"
+    "本次修复完后进行一次提交，提交信息用英文写。"
 )
 
 
 def ts() -> str:
     return datetime.now().strftime("%H:%M:%S")
+
+
+def run_command(command):
+    # 创建子进程
+    process = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,  # 合并错误输出
+        text=True,  # 以文本模式处理
+        bufsize=1,  # 行缓冲
+        universal_newlines=True
+    )
+    
+    # 逐行读取并实时打印
+    for line in process.stdout:
+        print(line, end='')  # 实时打印
+        sys.stdout.flush()   # 强制刷新缓冲区
+    
+    # 等待进程结束
+    return process.wait()
 
 
 def main():
@@ -65,12 +85,10 @@ def main():
             print(f"[{ts()}] ✅ 检测到 {FINISHED_FLAG}，所有案例通过！")
             sys.exit(0)
 
-        # 调用 copilot
+        # 调用 copilot（实时输出到终端）
         cmd = ["copilot", "-p", PROMPT, "--allow-all-tools", "--resume"]
-        print(f"[{ts()}] 调用 {" ".join(cmd)}")
-        env = os.environ.copy()
-        env.update(COPILOT_ENV)
-        rc = subprocess.run(cmd, env=env).returncode
+        print(f"[{ts()}] 调用 {' '.join(cmd)}")
+        run_command(cmd)
 
         # copilot 执行过程中可能已创建 finished.txt
         if Path(FINISHED_FLAG).exists():

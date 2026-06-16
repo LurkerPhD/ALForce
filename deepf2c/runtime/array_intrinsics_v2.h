@@ -126,4 +126,54 @@ inline arr<T, N> pow_int(const arr<T, N>& a, f2c_integer m) {
     return r;
 }
 
+// ── RESHAPE ────────────────────────────────────────────────────
+// Basic reshape (no PAD, no ORDER)
+template<typename T>
+inline arr<T, 2> reshape(const arr<T, 1>& source, std::initializer_list<int> shape) {
+    if (shape.size() < 2) return arr<T, 2>(source.data(), {1, 1});
+    auto it = shape.begin();
+    int nr = *it++, nc = *it++;
+    arr<T, 2> r; r._dims = {nr, nc};
+    r._data.resize(nr * nc);
+    f2c_integer m = static_cast<f2c_integer>(source._data.size());
+    for (int i = 0; i < nr * nc; i++) r._data[i] = (i < m) ? source._data[i] : T(0);
+    return r;
+}
+// RESHAPE with PAD (explicit type to avoid deduction conflict with int vs long)
+template<typename T, typename P>
+inline arr<T, 2> reshape(const arr<T, 1>& source, std::initializer_list<int> shape, P pad) {
+    if (shape.size() < 2) return arr<T, 2>(source.data(), {1, 1});
+    auto it = shape.begin();
+    int nr = *it++, nc = *it++;
+    arr<T, 2> r; r._dims = {nr, nc};
+    r._data.resize(nr * nc); r._data.setConstant(static_cast<T>(pad));
+    f2c_integer m = static_cast<f2c_integer>(source._data.size());
+    for (int i = 0; i < nr * nc; i++) r._data[i] = (i < m) ? source._data[i] : static_cast<T>(pad);
+    return r;
+}
+// RESHAPE with ORDER
+template<typename T>
+inline arr<T, 2> reshape(const arr<T, 1>& source, std::initializer_list<int> shape,
+                          std::initializer_list<int> order) {
+    if (shape.size() < 2) return arr<T, 2>(source.data(), {1, 1});
+    auto sit = shape.begin();
+    int nr = *sit++, nc = *sit++;
+    arr<T, 2> r; r._dims = {nr, nc};
+    r._data.resize(nr * nc);
+    f2c_integer m = static_cast<f2c_integer>(source._data.size());
+    auto oit = order.begin();
+    int o1 = (oit != order.end()) ? *oit : 1; ++oit;
+    int o2 = (oit != order.end()) ? *oit : 2;
+    for (int k = 0; k < nr * nc; k++) {
+        int i, j;
+        if (o1 == 2 && o2 == 1) {
+            i = k / nc; j = k % nc;
+        } else {
+            i = k % nr; j = k / nr;
+        }
+        r._data[j * nr + i] = (k < m) ? source._data[k] : T(0);
+    }
+    return r;
+}
+
 } // namespace f2c

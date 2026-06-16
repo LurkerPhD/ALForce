@@ -7957,7 +7957,13 @@ class CppGenerator:
                             if not elem_type or elem_type == "f2c_real" and tgt_key:
                                 # Get element type from assignment target
                                 pass
-                            self._emit(f"{elem_type} {tmp_res}[{total}] = {{0}};")
+                            # Extract scalar type from arr<T,N> for the temp array
+                            _et_str = str(elem_type)
+                            if "arr<" in _et_str or "arr_view<" in _et_str:
+                                _scalar_et = _et_str.split("<", 1)[1].split(",", 1)[0].strip()
+                            else:
+                                _scalar_et = _et_str
+                            self._emit(f"{_scalar_et} {tmp_res}[{total}] = {{0}};")
                             # Build call with hidden result param + ABI args
                             abi = self._abi_name(fn_name)
                             pre_lines = []
@@ -10596,13 +10602,20 @@ class CppGenerator:
                             # Use arr for multi-D arrays
                             if init_vals:
                                 dims_init = "{" + ", ".join(dim_strs) + "}"
-                                arr_type_new = f"f2c::arr<{c_type}, {len(dim_strs)}>"
-                                self._emit(f"{arr_type_new} {_safe_ident(vname)}{{{dims_init}}};")
-                                self._local_var_types[_safe_ident(vname)] = arr_type_new
-                                # Extract DATA values from init_str (" = {1,2,3}" -> "{1,2,3}")
+                                _arr_type = f"f2c::arr<{c_type}, {len(dim_strs)}>"
+                                _sn = _safe_ident(vname)
                                 _vals = init_str[3:] if init_str.startswith(" = ") else init_str
                                 if _vals:
-                                    self._emit(f"{_safe_ident(vname)} = {_vals};")
+                                    # At file scope, use temporary C array + pointer constructor
+                                    if not self.current_function:
+                                        self._emit(f"static constexpr {c_type} _f2c_tmp_{_sn}[] = {_vals};")
+                                        self._emit(f"{_arr_type} {_sn}(_f2c_tmp_{_sn}, {dims_init});")
+                                    else:
+                                        self._emit(f"{_arr_type} {_sn}{{{dims_init}}};")
+                                        self._emit(f"{_sn} = {_vals};")
+                                else:
+                                    self._emit(f"{_arr_type} {_sn}{{{dims_init}}};")
+                                self._local_var_types[_sn] = _arr_type
                             elif _total_elems > 0 and _total_elems < 262144:
                                 if len(dim_strs) == 2:
                                     dims_init = "{" + ", ".join(dim_strs) + "}"
@@ -10626,11 +10639,16 @@ class CppGenerator:
                                     self._emit(f"{type_str} {_safe_ident(vname)}[{total}]{init_str};")
                         elif len(dim_strs) == 1:
                             dims_init = "{" + dim_strs[0] + "}"
-                            self._emit(f"f2c::arr<{c_type}, 1> {_safe_ident(vname)}{{{dims_init}}};")
-                            self._local_var_types[_safe_ident(vname)] = f"f2c::arr<{c_type}, 1>"
-                            # Emit DATA values if present
-                            if init_str.startswith(" = {"):
-                                self._emit(f"{_safe_ident(vname)} = {init_str[3:]};")
+                            _sn1 = _safe_ident(vname)
+                            if init_str.startswith(" = {") and not self.current_function:
+                                _vals1 = init_str[3:]
+                                self._emit(f"static constexpr {c_type} _f2c_tmp_{_sn1}[] = {_vals1};")
+                                self._emit(f"f2c::arr<{c_type}, 1> {_sn1}(_f2c_tmp_{_sn1}, {dims_init});")
+                            else:
+                                self._emit(f"f2c::arr<{c_type}, 1> {_sn1}{{{dims_init}}};")
+                                if init_str.startswith(" = {"):
+                                    self._emit(f"{_sn1} = {init_str[3:]};")
+                            self._local_var_types[_sn1] = f"f2c::arr<{c_type}, 1>"
                         else:
                             self._emit(f"f2c::arr<{c_type}, 1> {_safe_ident(vname)}{{1}};")
                             self._local_var_types[_safe_ident(vname)] = f"f2c::arr<{c_type}, 1>"
@@ -11584,18 +11602,28 @@ class CppGenerator:
                     else:
                         shape_args.append(self._expr_str(a))
                 # Build return expression
-                if len(shape_args) == 1 and isinstance(args[1], dict) and args[1].get("__type__") == "ArrayConstructor":
-                    # shape is ArrayConstructor; it was serialized as comma-separated
-                    dim_strs = [self._expr_str(v) for v in args[1].get("values", [])]
-                    result = f"f2c::reshape({src_str}, {', '.join(dim_strs)}"
+                # If shape was serialized as an ArrayConstructor, extract values from args
+                _needs_unpack = (len(shape_args) == 1 and 
+                    isinstance(args[1], dict) and args[1].get("__type__") == "ArrayConstructor")
+                if _needs_unpack:
+                    _flat_shape = [self._expr_str(v) for v in args[1].get("values", [])]
+                elif len(shape_args) == 0:
+                    _flat_shape = []
+                    for a in args[1:]:
+                        if isinstance(a, dict) and a.get("__type__") == "ArrayConstructor":
+                            _flat_shape = [self._expr_str(v) for v in a.get("values", [])]
+                            break
                 else:
-                    result = f"f2c::reshape({src_str}, {', '.join(shape_args)}"
+                    _flat_shape = list(shape_args)
+                shape_init = "{" + ", ".join(_flat_shape) + "}" if _flat_shape else "{}"
+                result = f"f2c::reshape({src_str}, {shape_init}"
                 # Handle pad_value
                 if pad_value is not None:
                     result += f", {pad_value}"
                 # Handle order_args  
                 if order_args:
-                    result += f", {', '.join(order_args)}"
+                    order_init = "{" + ", ".join(order_args) + "}"
+                    result += f", {order_init}"
                 result += ")"
                 return result
             c_func = FORTRAN_INTRINSIC_TO_C.get(name.upper(), "")

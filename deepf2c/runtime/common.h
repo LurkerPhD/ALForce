@@ -133,10 +133,22 @@ struct f2c_c32;
 struct f2c_complex;
 struct f2c_dcomplex {
     f2c_r8 r, i;   // Always 8 bytes per component (COMPLEX*16 = 16 bytes total)
+    f2c_dcomplex() : r(0), i(0) {}
+    f2c_dcomplex(int v) : r(static_cast<f2c_r8>(v)), i(0) {}
+    f2c_dcomplex(f2c_r4 v) : r(static_cast<f2c_r8>(v)), i(0) {}
+    f2c_dcomplex(f2c_r8 vr, f2c_r8 vi = 0) : r(vr), i(vi) {}
+    f2c_dcomplex& operator=(f2c_r8 v) { r = v; i = 0; return *this; }
+    f2c_dcomplex& operator=(int v) { r = static_cast<f2c_r8>(v); i = 0; return *this; }
     f2c_dcomplex& operator=(const f2c_complex& o);
 };
 struct f2c_complex  {
     f2c_r4 r, i;   // Always 4-byte float per component (COMPLEX*8 = 8 bytes total)
+    f2c_complex() : r(0), i(0) {}
+    f2c_complex(int v) : r(static_cast<f2c_r4>(v)), i(0) {}
+    f2c_complex(f2c_r4 vr, f2c_r4 vi = 0) : r(vr), i(vi) {}
+    f2c_complex& operator=(f2c_r4 v) { r = v; i = 0; return *this; }
+    f2c_complex& operator=(f2c_r8 v) { r = static_cast<f2c_r4>(v); i = 0; return *this; }
+    f2c_complex& operator=(int v) { r = static_cast<f2c_r4>(v); i = 0; return *this; }
     // Allow implicit conversion from f2c_dcomplex (narrowing double → float for COMPLEX*8)
     f2c_complex& operator=(const f2c_dcomplex& o) {
         r = static_cast<f2c_r4>(o.r);
@@ -148,6 +160,8 @@ struct f2c_complex  {
 // COMPLEX*32 (32 bytes total) — must be defined after f2c_complex and f2c_dcomplex
 struct f2c_c32 {
     f2c_r16 r, i;
+    f2c_c32() : r(0), i(0) {}
+    f2c_c32(int v) : r(static_cast<f2c_r16>(v)), i(0) {}
     f2c_c32& operator=(const f2c_complex& o) {
         r = static_cast<f2c_r16>(o.r);
         i = static_cast<f2c_r16>(o.i);

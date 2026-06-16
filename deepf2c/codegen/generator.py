@@ -5920,10 +5920,7 @@ class CppGenerator:
             contained_subs = []
         name = func.get("name", "unknown")
         sym_name = self._mangle_name(name)       # e.g., DYNFMT (C++ wrapper)
-        if name.lower() in self._module_proc_map:
-            abi_name = self._abi_name(name)       # e.g., __mymod_MOD_mysub (module ABI)
-        else:
-            abi_name = sym_name.lower() + "_"     # e.g., dynfmt_ (non-module ABI)
+        abi_name = self._abi_name(name)           # e.g., F2C_ABI_PROC(dynfmt) or __mymod_MOD_mysub
         self._contained_lambda_names = set()  # Reset for each scope
         self._char_vars = set()
         self._ptr_vars = set()   # Track void* pointer variables
@@ -6140,7 +6137,7 @@ class CppGenerator:
         cast_lines.extend(host_cast_lines)
 
         self._emit(f"// ABI-compatible entry: {abi_name}")
-        self._emit(f"extern \"C\" {abi_return} {abi_name}({abi_param_str}) {{")
+        self._emit(f"{abi_return} {abi_name}({abi_param_str}) {{")
         self.indent_level += 1
         self.current_function = name.lower()
         self.current_result_name = func.get("result_name", "").lower()
@@ -6162,7 +6159,7 @@ class CppGenerator:
             # CHARACTER*(*) result: use _ret (char* buffer) directly, no _result_val
             pass
         else:
-            result_decl = f"    {c_ret} _result_val = {{}};"
+            result_decl = f"{c_ret} _result_val = {{}};"
             self._emit(result_decl)
 
         body = func.get("body", [])
@@ -6380,9 +6377,9 @@ class CppGenerator:
             # CHARACTER*(*) result written through _ret buffer, no copy-back needed
             pass
         elif is_char_return:
-            self._emit(f"    _ret = _result_val;  // copy result back through void*")
+            self._emit(f"_ret = _result_val;  // copy result back through void*")
         else:
-            self._emit(f"    return _result_val;")
+            self._emit(f"return _result_val;")
         self.indent_level -= 1
         self._emit("}")
         self._emit()
@@ -8625,27 +8622,25 @@ class CppGenerator:
                 else:
                     # Real function call: create temp for the result value
                     expr_str = self._expr_str(a)
-                    self._tmp_counter += 1
-                    tmp_name = f"_f2c_arg_{self._tmp_counter}"
                     if a_idx in char_star_param_indices:
                         # Callee expects CHARACTER*(*) at this position.
                         # Keep the auto temp and pass its data + size as hidden length.
+                        self._tmp_counter += 1
                         str_tmp = f"_f2c_str_{self._tmp_counter}"
                         pre_lines.append(f"auto {str_tmp} = {expr_str};")
                         len_expr = f"{str_tmp}.size()"
                         hidden_len_args.append(len_expr)
                         arg_strs.append(f"{str_tmp}.data()")
                     else:
-                        pre_lines.append(f"f2c_integer {tmp_name} = {expr_str};")
-                        arg_strs.append(f"&{tmp_name}")
+                        arg_strs.append(f"f2c_arg({expr_str})")
             elif isinstance(a, dict) and a.get("__type__") == "Literal":
                 lit_type = a.get("lit_type", "INTEGER")
                 lit_val = self._expr_str(a)
-                self._tmp_counter += 1
-                tmp_name = f"_f2c_arg_{self._tmp_counter}"
                 if a_idx in char_star_param_indices and lit_type == "HOLLERITH":
                     # HOLLERITH literal passed to CHARACTER*(*) param:
                     # create a proper character temporary with the correct content and length
+                    self._tmp_counter += 1
+                    tmp_name = f"_f2c_str_{self._tmp_counter}"
                     h_str = str(a.get("value", "0"))
                     chars = CppGenerator._hollerith_to_chars(h_str)
                     str_len = len(chars)
@@ -8656,15 +8651,15 @@ class CppGenerator:
                 elif a_idx in char_star_param_indices and lit_type != "CHARACTER":
                     # Non-character literal passed to CHARACTER*(*) param
                     # Create a null-like empty string view: nullptr + 0 length
+                    self._tmp_counter += 1
+                    tmp_name = f"_f2c_arg_{self._tmp_counter}"
                     pre_lines.append(f"void* {tmp_name} = nullptr;")
                     hidden_len_args.append("0")
                     arg_strs.append(f"{tmp_name}")
                 elif lit_type == "INTEGER":
-                    pre_lines.append(f"f2c_integer {tmp_name} = {lit_val};")
-                    arg_strs.append(f"&{tmp_name}")
+                    arg_strs.append(f"f2c_arg(f2c_integer({lit_val}))")
                 elif lit_type in ("REAL", "DOUBLE"):
-                    pre_lines.append(f"f2c_real {tmp_name} = {lit_val};")
-                    arg_strs.append(f"&{tmp_name}")
+                    arg_strs.append(f"f2c_arg(f2c_real({lit_val}))")
                 elif lit_type == "CHARACTER":
                     raw = str(a.get("value", ""))
                     if (raw.startswith("'") and raw.endswith("'")) or (raw.startswith('"') and raw.endswith('"')):
@@ -8672,22 +8667,22 @@ class CppGenerator:
                     else:
                         str_len = len(raw)
                     if str_len < 1: str_len = 1
-                    pre_lines.append(f"f2c::fstring<{str_len}> {tmp_name} = {lit_val};")
                     if a_idx in char_star_param_indices:
+                        self._tmp_counter += 1
+                        tmp_name = f"_f2c_str_{self._tmp_counter}"
+                        pre_lines.append(f"f2c::fstring<{str_len}> {tmp_name} = {lit_val};")
                         hidden_len_args.append(str(str_len))
-                    arg_strs.append(f"&{tmp_name}")
+                        arg_strs.append(f"&{tmp_name}")
+                    else:
+                        arg_strs.append(f"f2c_arg({lit_val})")
                 elif lit_type == "HOLLERITH":
                     # Hollerith literal: store bit pattern as f2c_real (matches hollerith_to_real return type)
-                    pre_lines.append(f"f2c_real {tmp_name} = {lit_val};")
-                    arg_strs.append(f"&{tmp_name}")
+                    arg_strs.append(f"f2c_arg(f2c_real({lit_val}))")
                 else:
-                    pre_lines.append(f"f2c_integer {tmp_name} = {lit_val};")
-                    arg_strs.append(f"&{tmp_name}")
+                    arg_strs.append(f"f2c_arg(f2c_integer({lit_val}))")
             else:
                 # Complex expression or literal: create temp var and pass address
                 expr_str = self._expr_str(a)
-                self._tmp_counter += 1
-                tmp_name = f"_f2c_arg_{self._tmp_counter}"
                 # Detect string concatenation (BinaryOp with //)
                 is_string_concat = (isinstance(a, dict) and a.get("__type__") == "BinaryOp" and a.get("op", "").upper() == "//")
                 # Detect SubstringRef (returns std::string)
@@ -8700,20 +8695,24 @@ class CppGenerator:
                         if isinstance(inner, dict):
                             lit_t = inner.get("lit_type", "INTEGER")
                             cpp_t = "f2c_real" if lit_t in ("REAL", "DOUBLE") else "f2c_integer"
-                            pre_lines.append(f"{cpp_t} {tmp_name} = {expr_str};")
-                            arg_strs.append(f"&{tmp_name}")
+                            arg_strs.append(f"f2c_arg({cpp_t}({expr_str}))")
                             continue
                 if is_string_concat:
+                    self._tmp_counter += 1
                     concat_tmp = f"_f2c_cat_{self._tmp_counter}"
                     pre_lines.append(f"auto {concat_tmp} = {expr_str};")
                     if a_idx in char_star_param_indices:
                         hidden_len_args.append(f"{concat_tmp}.size()")
                         arg_strs.append(f"{concat_tmp}.data()")
                     else:
-                        pre_lines.append(f"std::string {tmp_name}({concat_tmp}.data(), {concat_tmp}.capacity());")
-                        arg_strs.append(f"&{tmp_name}")
+                        self._tmp_counter += 1
+                        str_tmp = f"_f2c_str_{self._tmp_counter}"
+                        pre_lines.append(f"std::string {str_tmp}({concat_tmp}.data(), {concat_tmp}.capacity());")
+                        arg_strs.append(f"&{str_tmp}")
                 elif is_substring_ref:
                     # SubstringRef returns std::string; store as auto temp and pass data+size
+                    self._tmp_counter += 1
+                    tmp_name = f"_f2c_arg_{self._tmp_counter}"
                     pre_lines.append(f"auto {tmp_name} = {expr_str};")
                     if a_idx in char_star_param_indices:
                         hidden_len_args.append(f"{tmp_name}.size()")
@@ -8721,8 +8720,7 @@ class CppGenerator:
                     else:
                         arg_strs.append(f"&{tmp_name}")
                 else:
-                    pre_lines.append(f"f2c_integer {tmp_name} = {expr_str};")
-                    arg_strs.append(f"&{tmp_name}")
+                    arg_strs.append(f"f2c_arg({expr_str})")
         # Handle alternate return labels (*label syntax)
         # RAX convention: subroutine returns alt index via return value
         alt_returns = stmt.get("alternate_return_labels", [])
@@ -11083,6 +11081,9 @@ class CppGenerator:
         elif ntype == "Literal":
             val = node.get("value", 0)
             lit_type = node.get("lit_type", "INTEGER")
+            raw = node.get("raw", "")
+            if lit_type == "INTEGER" and raw:
+                return raw
             if lit_type == "CHARACTER":
                 # Fortran CHARACTER literals
                 raw = str(val)

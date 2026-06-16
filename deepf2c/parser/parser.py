@@ -4339,7 +4339,7 @@ class FortranParser:
                     else:
                         # Prefix form: Z'fe' or X'fe'
                         hex_raw = hex_raw[1:].strip("'\"")
-                    return Literal(value=int(hex_raw, 16), lit_type=lit_type)
+                    return Literal(value=int(hex_raw, 16), lit_type=lit_type, raw=f"0x{hex_raw}")
                 return Literal(value=int(tok.value), lit_type=lit_type)
             except ValueError:
                 return Literal(value=tok.value, lit_type=lit_type)

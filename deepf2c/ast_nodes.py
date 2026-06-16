@@ -462,6 +462,7 @@ class UnaryOp(ASTNode):
 class Literal(ASTNode):
     value: Any = None
     lit_type: str = ""  # INTEGER, REAL, DOUBLE, COMPLEX, LOGICAL, CHARACTER, HOLLERITH, HEX
+    raw: str = ""       # Original source form (e.g., "0xFFFF" for BOZ hex literals)
 
     def __post_init__(self):
         self.node_type = NodeType.LITERAL

@@ -397,6 +397,24 @@ inline void common_bind_vars(char* base, int& offset, T& var, Rest&... rest) {
 
 } // namespace f2c
 
+// ═══════════════════════════════════════════════════════════════
+//  f2c_arg — ABI-compatible void* argument helper
+//  Pass scalar literals/expressions directly to void*-based ABI
+//  functions without explicit temporaries.
+//
+//  Usage:
+//    F2C_ABI_MODULE(mod, sub)(&arr, f2c_arg(5));
+//
+//  The temporary's lifetime is extended to the end of the full
+//  expression, so the void* remains valid throughout the call.
+// ═══════════════════════════════════════════════════════════════
+template<typename T>
+inline void* f2c_arg(T&& val) {
+    return &val;
+}
+
+
+
 // ── Convenience macro for binding COMMON block variables ─────
 // Usage:  F2C_COMMON(com, num, val)
 // Expands to:

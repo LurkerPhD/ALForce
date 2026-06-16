@@ -340,6 +340,123 @@ struct common_arr {
     const T* operator&() const { return _data; }
 };
 
+// ═══════════════════════════════════════════════════════════════
+//  common_arr2d<T, D1, D2> — 2D COMMON block array view
+//  Preserves column-major shape: a(i,j) = data[(j-1)*D1 + (i-1)]
+// ═══════════════════════════════════════════════════════════════
+template<typename T, int D1, int D2>
+struct common_arr2d {
+    T* _data;
+
+    common_arr2d() : _data(nullptr) {}
+
+    void _bind(char* base, int& offset) {
+        _data = reinterpret_cast<T*>(base + offset);
+        offset += static_cast<int>(sizeof(T) * D1 * D2);
+    }
+
+    void operator=(T val) { for (int i = 0; i < D1 * D2; i++) _data[i] = val; }
+    void operator=(std::initializer_list<T> il) {
+        int n = static_cast<int>(il.size()) < D1*D2 ? static_cast<int>(il.size()) : D1*D2;
+        std::copy(il.begin(), il.begin() + n, _data);
+    }
+
+    // Column-major 1-based Fortran indexing
+    T& operator()(int i, int j) { return _data[(j-1) * D1 + (i-1)]; }
+    const T& operator()(int i, int j) const { return _data[(j-1) * D1 + (i-1)]; }
+
+    // 0-based flat access
+    T& operator[](int i) { return _data[i]; }
+    const T& operator[](int i) const { return _data[i]; }
+
+    int size() const { return D1 * D2; }
+    int capacity() const { return D1 * D2; }
+    const T* data() const { return _data; }
+    T* data() { return _data; }
+
+    T* operator&() { return _data; }
+    const T* operator&() const { return _data; }
+};
+
+// ═══════════════════════════════════════════════════════════════
+//  common_arr3d<T, D1, D2, D3> — 3D COMMON block array view
+//  Column-major: a(i,j,k) = data[(k-1)*D1*D2 + (j-1)*D1 + (i-1)]
+// ═══════════════════════════════════════════════════════════════
+template<typename T, int D1, int D2, int D3>
+struct common_arr3d {
+    T* _data;
+
+    common_arr3d() : _data(nullptr) {}
+
+    void _bind(char* base, int& offset) {
+        _data = reinterpret_cast<T*>(base + offset);
+        offset += static_cast<int>(sizeof(T) * D1 * D2 * D3);
+    }
+
+    void operator=(T val) { for (int i = 0; i < D1 * D2 * D3; i++) _data[i] = val; }
+    void operator=(std::initializer_list<T> il) {
+        int n = static_cast<int>(il.size()) < D1*D2*D3 ? static_cast<int>(il.size()) : D1*D2*D3;
+        std::copy(il.begin(), il.begin() + n, _data);
+    }
+
+    // Column-major 1-based Fortran indexing
+    T& operator()(int i, int j, int k) { return _data[(k-1) * D1 * D2 + (j-1) * D1 + (i-1)]; }
+    const T& operator()(int i, int j, int k) const { return _data[(k-1) * D1 * D2 + (j-1) * D1 + (i-1)]; }
+
+    T& operator[](int i) { return _data[i]; }
+    const T& operator[](int i) const { return _data[i]; }
+
+    int size() const { return D1 * D2 * D3; }
+    int capacity() const { return D1 * D2 * D3; }
+    const T* data() const { return _data; }
+    T* data() { return _data; }
+
+    T* operator&() { return _data; }
+    const T* operator&() const { return _data; }
+};
+
+// ═══════════════════════════════════════════════════════════════
+//  col_arr2d<T, D1, D2> — Column-major 2D stack array
+//  Owns its storage; a(i,j) = _data[(j-1)*D1 + (i-1)]
+// ═══════════════════════════════════════════════════════════════
+template<typename T, int D1, int D2>
+struct col_arr2d {
+    T _data[D1 * D2] = {};
+
+    T& operator()(int i, int j) { return _data[(j-1) * D1 + (i-1)]; }
+    const T& operator()(int i, int j) const { return _data[(j-1) * D1 + (i-1)]; }
+    T& operator[](int i) { return _data[i]; }
+    const T& operator[](int i) const { return _data[i]; }
+
+    int size() const { return D1 * D2; }
+    int capacity() const { return D1 * D2; }
+    T* data() { return _data; }
+    const T* data() const { return _data; }
+    T* operator&() { return _data; }
+    const T* operator&() const { return _data; }
+};
+
+// ═══════════════════════════════════════════════════════════════
+//  col_arr3d<T, D1, D2, D3> — Column-major 3D stack array
+//  a(i,j,k) = _data[(k-1)*D1*D2 + (j-1)*D1 + (i-1)]
+// ═══════════════════════════════════════════════════════════════
+template<typename T, int D1, int D2, int D3>
+struct col_arr3d {
+    T _data[D1 * D2 * D3] = {};
+
+    T& operator()(int i, int j, int k) { return _data[(k-1) * D1 * D2 + (j-1) * D1 + (i-1)]; }
+    const T& operator()(int i, int j, int k) const { return _data[(k-1) * D1 * D2 + (j-1) * D1 + (i-1)]; }
+    T& operator[](int i) { return _data[i]; }
+    const T& operator[](int i) const { return _data[i]; }
+
+    int size() const { return D1 * D2 * D3; }
+    int capacity() const { return D1 * D2 * D3; }
+    T* data() { return _data; }
+    const T* data() const { return _data; }
+    T* operator&() { return _data; }
+    const T* operator&() const { return _data; }
+};
+
 // Fortran bitwise intrinsics: AND, OR, XOR, NOT, IAND, IOR, IEOR
 // constexpr for use in PARAMETER initializers (Fortran named constants)
 constexpr f2c_integer bit_and(f2c_integer a, f2c_integer b) { return a & b; }
@@ -410,7 +527,7 @@ inline void common_bind_vars(char* base, int& offset, T& var, Rest&... rest) {
 // ═══════════════════════════════════════════════════════════════
 template<typename T>
 inline void* f2c_arg(T&& val) {
-    return &val;
+    return const_cast<void*>(static_cast<const volatile void*>(&val));
 }
 
 

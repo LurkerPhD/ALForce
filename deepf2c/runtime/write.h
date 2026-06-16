@@ -819,6 +819,10 @@ inline std::string first_printf_spec(const char* fmt) {
 // ── Traits for type detection ─────────────────────────────────
 template<typename U> struct is_common_arr : std::false_type {};
 template<typename U, int N> struct is_common_arr<f2c::common_arr<U, N>> : std::true_type {};
+template<typename U, int D1, int D2> struct is_common_arr<f2c::common_arr2d<U, D1, D2>> : std::true_type {};
+template<typename U, int D1, int D2, int D3> struct is_common_arr<f2c::common_arr3d<U, D1, D2, D3>> : std::true_type {};
+template<typename U, int D1, int D2> struct is_common_arr<f2c::col_arr2d<U, D1, D2>> : std::true_type {};
+template<typename U, int D1, int D2, int D3> struct is_common_arr<f2c::col_arr3d<U, D1, D2, D3>> : std::true_type {};
 
 template<typename U> struct is_common_ref : std::false_type {};
 template<typename U> struct is_common_ref<f2c::common_ref<U>> : std::true_type {};

@@ -39,7 +39,7 @@ COPILOT_ENV = {
 
 
 def gen_prompt(first_todo):
-    return f"处理问题: {first_todo}，处理完后提交，提交信息用英文写。"
+    return f"处理问题: {first_todo}，处理完后先做全量回归测试，用gen_process.py更新todo.md，然后提交，提交信息用英文写。"
 
 
 def ts() -> str:
@@ -122,23 +122,18 @@ def main():
             except Exception as e:
                 print(f"[{ts()}] ⚠ 更新 todo.md 失败: {e}")
 
-        # 更新 todo
-        from gen_progress import main
-        main()
-
         if "(测试案例 " not in test_name:
             print(f"[{ts()}] 非案例 todo，直接打勾: {test_name}")
             _check_todo(test_name)
 
-        if iteration < args.max_iter:
-            print(f"[{ts()}] ⏳ 等待 {args.wait} 秒后开始下一轮 ...")
-            time.sleep(args.wait)
+        print(f"[{ts()}] ⏳ 等待 {args.wait} 秒后开始下一轮 ...")
+        time.sleep(args.wait)
 
     if all_pass:
         print(f"\n[{ts()}] 🎉 全部测试通过！任务完成")
         sys.exit(0)
     else:
-        print(f"\n[{ts()}] ❌ 达到最大迭代次数 {args.max_iter}，尚未全部通过")
+        print(f"\n[{ts()}] ❌ 尚未全部通过")
         sys.exit(1)
 
 

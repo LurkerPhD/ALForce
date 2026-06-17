@@ -7,6 +7,8 @@ DeepF2C is a Fortran-to-C++ transpiler targeting ABI-level binary compatibility.
 ## Build, Test, and Debug Commands
 
 > **Python runner**: Prefer `pypy3` (faster). If `pypy3` is not available, replace with `python3`.
+>
+> **PyPy3 compatibility note**: `pypy3` on this system is Python 3.9, which does NOT support PEP 604 union syntax (`str | None` → use `Optional[str]`) or PEP 701 nested f-string quotes (`f"{"x" if cond else "y"}"` → extract to temp variable first). PEP 585 generics (`list[str]`, `dict[str, int]`) work fine.
 
 ```bash
 # Test runner (primary workflow)
@@ -33,11 +35,11 @@ pypy3 test_parse.py
 
 Generated C++ code must closely mirror the original Fortran structure — no large boilerplate blocks, no unnecessary wrapper classes or abstraction layers. Complex semantics go into runtime headers; the generated code stays lean and idiomatic.
 
-Run `pypy3 run.py --real8 --int8 -j8 <name>` to verify changes. Success is determined by:
+Always run `pypy3 run.py --real8 --int8 --clean` to verify changes. Especially before git commit. Success is determined by:
 - No errors in `build_test/cmake_build.log`
 - All tests PASS in `build_test/test_run.log` (summary line: no FAIL, ideally no DIFF)
 
-Use `--int8 --real8` by default as this matches the reference ifort configuration. `-k` is not allowed. ifort support is priority.
+Use `--int8 --real8` by default as this matches the reference ifort configuration. ifort support is priority.
 
 ## Architecture
 
@@ -64,7 +66,9 @@ Steps are incremental. Use `--force` to rerun completed steps.
 - **`deepf2c/parser/parser.py`** — Recursive-descent parser using Pratt parser for expressions.
 - **`deepf2c/semantic/analyzer.py`** — Cross-file symbol table, COMMON block merging, EQUIVALENCE analysis, type inference.
 - **`deepf2c/codegen/generator.py`** — Main workhorse (~12K lines). Uses `void*` parameter strategy for ABI compatibility. Functions in `extern "C"` blocks.
-- **`deepf2c/runtime/`** — Header-only C++ runtime library (15 headers). All `.cpp` files `#include "runtime/common.h"`.
+- **`deepf2c/runtime/`** — Header-only C++ runtime library (17 headers, including `eigen3/` subdirectory). All `.cpp` files `#include "runtime/common.h"`.
+- **`deepf2c/abi/`** — ABI module (placeholder, currently empty).
+- **`deepf2c/transformer/`** — AST-to-AST transformation module (placeholder for future S5 use; currently S5 is a pass-through).
 
 ### Test System
 
@@ -103,10 +107,6 @@ Skip (do not fix) a test when:
 ### Blacklist (`run_blacklist.json`)
 
 Keys: `gfortran`, `ifort`, `convert`, `build`, `diff`. **Never modify this file** — it's managed by the project owner.
-
-### Prohibited Scripts
-
-**Do not call `gen_progress.py`** under any circumstances. Progress tracking is maintained manually via `todo.md`. `gen_progress.py` is a utility used by `loop.py` — agents should never invoke it directly.
 
 ### Intermediate JSON Format
 

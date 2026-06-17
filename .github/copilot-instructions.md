@@ -13,6 +13,8 @@ DeepF2C is a Fortran-to-C++ transpiler targeting **ABI-level compatibility**. Mi
 
 **Requirements**: Python 3.8+, g++ 8+, ifort (2021.4.0), CMake 3.14+. Prefer `pypy3` over `python3` when running scripts (faster); fall back to `python3` if `pypy3` is unavailable.
 
+> **PyPy3 compatibility**: `pypy3` on this system is Python 3.9, which does NOT support PEP 604 union syntax (`str | None` → use `Optional[str]`) or PEP 701 nested f-string quotes (`f"{"x" if c else "y"}"` → extract to temp variable first). PEP 585 generics (`list[str]`, `dict[str, int]`) work fine.
+
 ## Intermediate JSON Format
 
 Pipeline steps communicate through JSON files. AST is serialized via `ast_to_dict()` using `__type__` discriminator keys. When reading intermediate JSON, always check for `__type__` before inspecting fields. `NodeType` enum values serialize as their `.value` (integer).

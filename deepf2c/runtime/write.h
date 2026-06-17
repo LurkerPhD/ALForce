@@ -843,6 +843,18 @@ template<typename T> struct is_fstring : std::false_type {};
 template<size_t N> struct is_fstring<fstring<N>> : std::true_type {};
 template<> struct is_fstring<fstring_view> : std::true_type {};
 
+// ── Trait: detect types with size() and operator[] ───────────
+template<typename T, typename = void>
+struct has_size_and_bracket : std::false_type {};
+template<typename T>
+struct has_size_and_bracket<T, std::void_t<
+    decltype(std::declval<const T&>().size()),
+    decltype(std::declval<const T&>()[0])
+>> : std::bool_constant<
+    !std::is_same_v<std::decay_t<T>, std::string> &&
+    !is_fstring<std::decay_t<T>>::value
+  > {};
+
 template<typename T>
 inline void write_default_fp(FILE* fp, T val) {
     if constexpr (std::is_same_v<T, f2c_integer>) {
@@ -1973,6 +1985,11 @@ struct write_builder {
                 for (int _i = 0; _i < val.capacity(); _i++) {
                     fwrite(val.data() + _i, sizeof(val.data()[0]), 1, fp);
                 }
+            } else if constexpr (has_size_and_bracket<T>::value) {
+                for (int _i = 0; _i < static_cast<int>(val.size()); ++_i) {
+                    auto _elem = val[_i];
+                    fwrite(&_elem, sizeof(_elem), 1, fp);
+                }
             } else {
                 fwrite(&val, sizeof(T), 1, fp);
             }
@@ -1986,11 +2003,21 @@ struct write_builder {
                 for (int _i = 0; _i < val.capacity(); _i++) {
                     write_one_fmt(val.data()[_i]);
                 }
+            } else if constexpr (has_size_and_bracket<T>::value) {
+                for (int _i = 0; _i < static_cast<int>(val.size()); ++_i) {
+                    write_one_fmt(val[_i]);
+                }
             } else {
                 write_one_fmt(val);
             }
         } else {
-            write_one_default(val);
+            if constexpr (has_size_and_bracket<T>::value) {
+                for (int _i = 0; _i < static_cast<int>(val.size()); ++_i) {
+                    write_one_default(val[_i]);
+                }
+            } else {
+                write_one_default(val);
+            }
         }
         return *this;
     }

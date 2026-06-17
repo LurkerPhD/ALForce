@@ -234,8 +234,11 @@ struct arr {
             for (int i = 0; i < n; i++) _row_start[i * _stride] = *it++;
             return *this;
         }
-        // write.h: iterate with step
+        // write.h compatibility: iterates element by element with operator[]
         int size() const { return _count; }
+        int capacity() const { return _count; }
+        T* data() { return _row_start; }
+        const T* data() const { return _row_start; }
         T& operator[](int i) { return _row_start[i * _stride]; }
         const T& operator[](int i) const { return _row_start[i * _stride]; }
     };
@@ -248,7 +251,11 @@ struct arr {
             std::copy(il.begin(), il.begin() + n, _col_start);
             return *this;
         }
+        // write.h compatibility
         int size() const { return _count; }
+        int capacity() const { return _count; }
+        T* data() { return _col_start; }
+        const T* data() const { return _col_start; }
         T& operator[](int i) { return _col_start[i]; }
         const T& operator[](int i) const { return _col_start[i]; }
     };

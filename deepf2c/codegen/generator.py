@@ -594,6 +594,30 @@ class CppGenerator:
                     # element count and use a single flat ido that indexes
                     # in column-major order (first dim varies fastest).
                     # This avoids nested f2c::ido which has runtime issues.
+                    #
+                    # For 2D arr with a single range: attempt row()/col() detection.
+                    _vtype = self._local_var_types.get(name, "")
+                    if _is_arr and len(dims) == 2 and len(range_dims) == 1:
+                        # Row access: dim 0 is scalar, dim 1 is range
+                        if range_dims[0] == 1:
+                            _raw0 = indices[0]
+                            if isinstance(_raw0, list) and len(_raw0) >= 2:
+                                _row_safe_idx = self._expr_str(_raw0[0]) if _raw0[0] is not None else "1"
+                            else:
+                                _row_safe_idx = self._expr_str(_raw0)
+                            _lb0 = self._dim_lower_bound(0, name)
+                            _row_adj = self._fmt_1based(_row_safe_idx, _lb0, name)
+                            return f"{safe_name}.row({_row_adj})"
+                        # Column access: dim 0 is range, dim 1 is scalar
+                        elif range_dims[0] == 0 and len(indices) > 1 and indices[1] is not None:
+                            _raw1 = indices[1]
+                            if isinstance(_raw1, list) and len(_raw1) >= 2:
+                                _col_safe_idx = self._expr_str(_raw1[0]) if _raw1[0] is not None else "1"
+                            else:
+                                _col_safe_idx = self._expr_str(_raw1)
+                            _lb1 = self._dim_lower_bound(1, name)
+                            _col_adj = self._fmt_1based(_col_safe_idx, _lb1, name)
+                            return f"{safe_name}.col({_col_adj})"
                     flat_param = "_f2c_fi"
                     total_elements = 1
                     range_sizes = []

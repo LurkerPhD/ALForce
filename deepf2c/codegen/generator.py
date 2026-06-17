@@ -10392,7 +10392,8 @@ class CppGenerator:
                 type_str = f"{static_kw}{constexpr_kw}{c_type}"
             self._emitted_vars.add(vname)
             # Track variable type for call-site type mismatch detection
-            if c_type and vname and vname != '_':
+            # Skip for arr types (already set by the arr declaration path)
+            if c_type and vname and vname != '_' and "arr<" not in self._local_var_types.get(vname, ""):
                 self._local_var_types[vname] = c_type
             # Handle negative or zero char_len (parser couldn't determine length)
             # Use init value length as fallback, or default to 1
@@ -10661,17 +10662,14 @@ class CppGenerator:
                                 self._local_var_types[_safe_ident(vname)] = f"f2c::arr<{c_type}, {_nd}>"
                                 self._vector_vars.add(vname)
                         elif len(dim_strs) == 1:
-                            # Wrap with static_cast<int> to avoid narrowing warning
-                            # when dimension is f2c_integer (int64_t) in --int8 mode
-                            dim_expr = f"static_cast<int>({dim_strs[0]})"
-                            dims_init = "{" + dim_expr + "}"
+                            dim_expr = dim_strs[0]
                             _sn1 = _safe_ident(vname)
                             if init_str.startswith(" = {") and not self.current_function:
                                 _vals1 = init_str[3:]
                                 self._emit(f"static constexpr {c_type} _f2c_tmp_{_sn1}[] = {_vals1};")
-                                self._emit(f"f2c::arr<{c_type}, 1> {_sn1}(_f2c_tmp_{_sn1}, {dims_init});")
+                                self._emit(f"f2c::arr<{c_type}, 1> {_sn1}(_f2c_tmp_{_sn1}, {{{dim_expr}}});")
                             else:
-                                self._emit(f"f2c::arr<{c_type}, 1> {_sn1}{{{dims_init}}};")
+                                self._emit(f"f2c::arr<{c_type}, 1> {_sn1}({dim_expr});")
                                 if init_str.startswith(" = {"):
                                     self._emit(f"{_sn1} = {init_str[3:]};")
                             self._local_var_types[_sn1] = f"f2c::arr<{c_type}, 1>"
@@ -11672,6 +11670,20 @@ class CppGenerator:
                         aname = a.get("name", "").lower()
                         if aname in self._pointer_vars and not self._get_var_dim(aname):
                             arg_strs.append(_safe_ident(aname))
+                        else:
+                            arg_strs.append(self._expr_str(a))
+                    else:
+                        arg_strs.append(self._expr_str(a))
+            elif name.upper() == "LOC":
+                # LOC on arr/arr_view: use .data() to get data pointer, not struct address
+                arg_strs = []
+                for a in args:
+                    if isinstance(a, dict) and a.get("__type__") == "Identifier":
+                        aname = a.get("name", "").lower()
+                        vtype = self._local_var_types.get(aname, "")
+                        mtype = self._module_var_types.get(aname, ("", False))[0] if hasattr(self, "_module_var_types") else ""
+                        if "arr<" in vtype or "arr_view<" in vtype or "arr<" in mtype or (self._get_var_dim(aname) and aname not in self._pointee_map and aname not in self._current_param_names and aname not in getattr(self, '_char_star_array_params', set())):
+                            arg_strs.append(f"{_safe_ident(aname)}.data()")
                         else:
                             arg_strs.append(self._expr_str(a))
                     else:

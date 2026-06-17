@@ -11589,8 +11589,8 @@ class CppGenerator:
         Only generates arr_view when all dimension sizes are numeric constants,
         since symbolic dims (e.g. n, m) may not be in scope at declaration point.
         Assumed-size (*) or deferred-shape (:) dimensions are replaced with 0
-        (stride is computed from the first dimension only; last-* dim is unused
-        in column-major operator() formulas).
+        ONLY for 1D arrays (stride is unused in flat operator()).
+        Multi-D arrays with any assumed dim fall back to raw pointer.
         Character types are excluded — character array params need raw pointer
         for fstring::write_substr() and other character-specific operations.
         """
@@ -11601,6 +11601,7 @@ class CppGenerator:
         if not dims:
             return None
         dim_strs = []
+        _has_assumed = False
         for d in dims:
             if isinstance(d, list) and len(d) > 0:
                 is_assumed = False
@@ -11609,6 +11610,8 @@ class CppGenerator:
                 if len(d) == 1 and d[0] in ("*", ":"):
                     is_assumed = True
                 if is_assumed:
+                    _has_assumed = True
+                    # Use 0 placeholder only for 1D arrays
                     dim_strs.append("0")
                     continue
                 sz = self._array_dim_size(d, pname)
@@ -11621,6 +11624,9 @@ class CppGenerator:
             else:
                 return None
         if not dim_strs:
+            return None
+        # Multi-D arrays with assumed dims: fall back to raw pointer
+        if _has_assumed and len(dim_strs) > 1:
             return None
         n_dim = len(dim_strs)
         dim_arg = "{" + ", ".join(dim_strs) + "}"
@@ -12164,14 +12170,19 @@ class CppGenerator:
                 arr_dims = self._get_var_dim(name)
                 needs_flatten_fn = False
                 if arr_dims and len(arg_strs) > 1:
-                    for d in arr_dims:
-                        if isinstance(d, list) and len(d) > 0:
-                            if d[0] == "*" or d[0] == ":":
-                                needs_flatten_fn = True
-                                break
-                            if isinstance(d[0], str) and not d[0].lstrip('-').isdigit():
-                                needs_flatten_fn = True
-                                break
+                    # Skip flattening for f2c::arr types — operator() handles it
+                    _ftype = self._local_var_types.get(name.lower(), "")
+                    if "arr<" in _ftype or "arr_view" in _ftype:
+                        needs_flatten_fn = False
+                    else:
+                        for d in arr_dims:
+                            if isinstance(d, list) and len(d) > 0:
+                                if d[0] == "*" or d[0] == ":":
+                                    needs_flatten_fn = True
+                                    break
+                                if isinstance(d[0], str) and not d[0].lstrip('-').isdigit():
+                                    needs_flatten_fn = True
+                                    break
                 if needs_flatten_fn:
                     # Column-major flattening for pointer-based arrays
                     flat_parts = []

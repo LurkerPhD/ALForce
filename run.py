@@ -84,17 +84,6 @@ def cmake(cmd: list[str], env: dict, log_cb=None) -> tuple[int, list[str]]:
     p.wait()
     return p.returncode, lines
 
-def cmake_verbose(target: str, env: dict, jobs: int = 1) -> tuple[int, list[str]]:
-    env_v = {**env, "VERBOSE": "1"}
-    cmd = ["cmake", "--build", str(BUILD_DIR), "--target", target]
-    if jobs > 1:
-        cmd.extend(["-j", str(jobs)])
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                         text=True, bufsize=1, env=env_v)
-    lines = [l.rstrip() for l in p.stdout]
-    p.wait()
-    return p.returncode, lines
-
 def _target_label(t: str, fc_short: str) -> tuple[str, str]:
     """Extract (label_prefix, test_name) from a CMake target name."""
     if t.endswith("_cpp"):
@@ -201,24 +190,15 @@ def main():
         cmake_build_log.write(msg + "\n")
         cmake_build_log.flush()
 
-    # test_run.log: summary/progress only (no raw cmake output)
-    log_fh = (BUILD_DIR / "test_run.log").open("w", encoding="utf-8", buffering=1)
-
-    def log(msg=""):
-        log_fh.write(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}\n")
-        log_fh.flush()
-
     t0 = time.time()
     code, lines = cmake(cfg_cmd, build_env, log_cb=log_cfg)
     cfg_time = time.time() - t0
     if code != 0:
         print(f"{ts()} {red('CONFIGURE FAILED')}")
-        log("CONFIGURE FAILED")
         for l in lines[-20:]:
-            print(f"  {l}"); log(l)
-        log_fh.close(); sys.exit(1)
+            print(f"  {l}");
+        sys.exit(1)
     print(f"{ts()} {green('OK')} Configure ({cfg_time:.1f}s)")
-    log("Configure OK")
     # Clean any stale build.log files from previous runs
     import glob
     for f in glob.glob(str(BUILD_DIR / "gen" / "*" / "build.log")):
@@ -254,7 +234,7 @@ def main():
             [f"f2c_{t}_{fc_short}" for t in build_fort] +
             [f"f2c_{t}_cpp" for t in todo]
         )
-        log(f"fort cached={cached_tests}  need_build={set(todo) - cached_tests}")
+        print(f"fort cached={cached_tests}  need_build={set(todo) - cached_tests}")
 
     # ── Compute blacklisted targets ────────────────────────────
     other_skip = (set(active) - set(todo)) if args.run != "fort" else set()
@@ -265,11 +245,10 @@ def main():
     w_skip = len(str(n_skip)) if n_skip else 1
     for i, t in enumerate(all_skipped, 1):
         print(f"{ts()} [{i:>{w_skip}}/{n_skip}] {yellow('SKIP')} {t}", flush=True)
-        log(f"SKIP {t}")
 
     if not targets:
         print(f"{ts()} {yellow('No targets to build')}")
-        log_fh.close(); return
+        return
 
     # ── Build targets (single batch, real-time monitoring) ──
     ok_list = []
@@ -283,9 +262,9 @@ def main():
     if args.keep_going:
         batch_cmd.extend(["--", "-k"])
 
-    env_v = {**build_env, "VERBOSE": "1"}
     p = subprocess.Popen(batch_cmd, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, text=True, bufsize=1, env=env_v)
+                         stderr=subprocess.STDOUT, text=True, bufsize=1,
+                         env=build_env)
     built_targets = set()
     n_total = len(targets)
     w = len(str(n_total))
@@ -298,7 +277,6 @@ def main():
                 built_targets.add(tname)
                 lp, name = _target_label(tname, fc_short)
                 print(f"{ts()} [{len(built_targets):>{w}}/{n_total}] {green(f'OK {lp}')} {name}", flush=True)
-                log(f"OK {lp} {name}")
     p.wait()
     code = p.returncode
 
@@ -321,7 +299,6 @@ def main():
             fail_list.append(t)
             lp, name = _target_label(t, fc_short)
             print(f"{ts()} [{n_seq:>{w}}/{n_total}] {red(f'FAIL {lp}')} {name}", flush=True)
-            log(f"FAIL {lp} {name}")
             if not args.keep_going:
                 break
 
@@ -346,7 +323,7 @@ def main():
 
     # ── Run executables and save / compare output ──────────────
     passed = []
-    failed_ctest = []
+    diffs = []
     
     if args.run == "fort":
         # Build succeeded: run Fortran executables and save output
@@ -360,10 +337,8 @@ def main():
                     (TEST_DIR / f"{t}_{fc_short}.txt").write_text(r.stdout)
                     saved += 1
                     print(f"  {green(f'Saved {t}_{fc_short}.txt')}")
-                    log(f"Saved {t}_{fc_short}.txt")
                 except Exception as e:
                     print(f"  {red(f'FAIL {t}: {e}')}")
-                    log(f"FAIL run {t}: {e}")
         if saved:
             print(f"  {green(f'{saved} output files saved')}")
 
@@ -375,9 +350,7 @@ def main():
             ctest_cmd.extend(["-j", str(args.jobs)])
         pattern = "|".join(f"^{tn}$" for tn in test_names)
         ctest_cmd.extend(["-R", pattern])
-        log(f"CTest: {' '.join(ctest_cmd)}")
         code, ctest_out = cmake(ctest_cmd, build_env)
-        log(f"CTest exit: {code}")
         # Write full ctest output to separate file
         ctest_log = BUILD_DIR / "ctest_output.log"
         with open(ctest_log, "w") as cf:
@@ -385,22 +358,20 @@ def main():
             cf.write(f"Exit: {code}\n\n")
             for l in ctest_out:
                 cf.write(l + "\n")
-        for l in ctest_out:
-            log(f"  {l}")
 
         passed = [l for l in ctest_out if " Passed " in l]
-        failed_ctest = [l for l in ctest_out if "***Failed" in l]
+        diffs = [l for l in ctest_out if "***Failed" in l]
         for l in passed:
             import re as _re
             m = _re.search(r'Test\s+#\d+:\s+(\S+)', l)
             name = m.group(1) if m else ""
             print(f"{ts()} {green('PASS')} {name}")
-        for l in failed_ctest:
+        for l in diffs:
             import re as _re
             m = _re.search(r'Test\s+#\d+:\s+(\S+)', l)
             name = m.group(1) if m else ""
             print(f"{ts()} {red('DIFF')} {name}")
-        if not failed_ctest:
+        if not diffs:
             print(f"{ts()} {green('All ctest passed')}")
 
     # ── Summary ────────────────────────────────────────────────
@@ -415,7 +386,7 @@ def main():
 
     if args.run == "diff":
         n_pass = len(passed)
-        n_diff = len(failed_ctest)
+        n_diff = len(diffs)
         n_fail_build = len(failed_test_names)
         n_skip = total_skip
         n_total_sum = n_pass + n_diff + n_fail_build + n_skip
@@ -441,12 +412,7 @@ def main():
               f"{len(fail_list):>8} {total_skip:>8}")
         print(f"{ts()} {bold(sep_s)}")
     
-    print(f"\n  Log: {BUILD_DIR / 'test_run.log'}")
-
-    has_diff = bool(failed_ctest)
-    log(f"\nResults: {len(ok_list)} OK, {len(fail_list)} FAIL, "
-        f"{len(failed_ctest)} DIFF, {total_skip} SKIP")
-    log_fh.close()
+    has_diff = bool(diffs)
     if fail_list or has_diff:
         sys.exit(1)
     sys.exit(0)

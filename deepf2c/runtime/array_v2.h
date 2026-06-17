@@ -69,14 +69,6 @@ struct arr {
         if constexpr (std::is_arithmetic_v<T>) _data.setZero();
     }
 
-    // Direct dimension constructors (supports gm2def{40} / gm2def(40))
-    template<int M = N, std::enable_if_t<M == 1, int> = 0>
-    explicit arr(int d1) : arr(std::array<int, 1>{d1}) {}
-    template<int M = N, std::enable_if_t<M == 2, int> = 0>
-    explicit arr(int d1, int d2) : arr(std::array<int, 2>{d1, d2}) {}
-    template<int M = N, std::enable_if_t<M == 3, int> = 0>
-    explicit arr(int d1, int d2, int d3) : arr(std::array<int, 3>{d1, d2, d3}) {}
-
     // Construct from pointer + dims (copy data, own storage)
     arr(const T* src, std::array<int, N> dims)
         : _data([&]() {
@@ -88,11 +80,13 @@ struct arr {
     arr(Storage&& data, std::array<int, N> dims)
         : _data(std::move(data)), _dims(dims) {}
 
-    // 1-based Fortran indexing (flat, works for all dimensions)
+    // 1-based Fortran indexing
     T& operator()(int i) {
+        static_assert(N == 1, "1-arg call requires 1D array");
         return _data(i - 1);
     }
     const T& operator()(int i) const {
+        static_assert(N == 1, "1-arg call requires 1D array");
         return _data(i - 1);
     }
 
@@ -128,47 +122,14 @@ struct arr {
         std::copy(il.begin(), il.begin() + n, _data.data());
     }
 
-    // ── Segmented access via proxy (supports segment(1,n) = {...}) ──
-    struct segment_proxy {
-        T* _ptr;
-        int _count;
-        void operator=(std::initializer_list<T> il) {
-            int n = static_cast<int>(il.size()) < _count ? static_cast<int>(il.size()) : _count;
-            std::copy(il.begin(), il.begin() + n, _ptr);
-        }
-    };
-    // 1D segment: a.segment(1, 5) returns proxy, a.segment(1, 5) = {1,2,3,4,5};
-    segment_proxy segment(int start_1based, int count) {
-        return {&_data[start_1based - 1], count};
-    }
-
-    // Fill 2D column: a.set_col(j, {vals...})
-    void set_col(int j_1based, std::initializer_list<T> il) {
-        int nr = _dims[0];
-        int n = static_cast<int>(il.size()) < nr ? static_cast<int>(il.size()) : nr;
-        T* col_ptr = &_data[(j_1based - 1) * nr];
-        std::copy(il.begin(), il.begin() + n, col_ptr);
-    }
-
-    // Fill 2D row: a.set_row(i, {vals...})
-    void set_row(int i_1based, std::initializer_list<T> il) {
-        int nc = _dims[1];
-        int n = static_cast<int>(il.size()) < nc ? static_cast<int>(il.size()) : nc;
-        for (int j = 0; j < n; j++)
-            _data[j * _dims[0] + (i_1based - 1)] = il.begin()[j];
-    }
-
     // write.h compatibility
     int capacity() const { return static_cast<int>(_data.size()); }
     int size() const { return capacity(); }
     const T* data() const { return _data.data(); }
     T* data() { return _data.data(); }
 
-    // Resize storage (for ALLOCATE compat)
-    void resize(int n) { _data.resize(n); _dims[0] = n; }
-    // DEALLOCATE compat
-    void clear() { _data.resize(0); _dims[0] = 0; }
-    void shrink_to_fit() {}
+    // Resize storage if needed (for std::copy into empty arr)
+    void resize_if_needed(int n) { if (_data.size() != n) _data.resize(n); }
 
     // Dimension queries
     int extent(int dim) const { return _dims[dim]; }

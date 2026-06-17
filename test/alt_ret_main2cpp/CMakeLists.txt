@@ -27,6 +27,7 @@ message(STATUS "  alt_ret_main2cpp: C++-converted=${CPP_SRCS}  native-fortran=${
 
 set(GEN_DIR "${CMAKE_BINARY_DIR}/gen/alt_ret_main2cpp")
 get_filename_component(PROJ_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+set(CPP_EXE_DIR "${GEN_DIR}")
 
 # ── 1) Fortran executable (reference) ──────────────────────────
 add_executable(f2c_alt_ret_main2cpp_${FC_COMPILER} ${FORT_SRCS})

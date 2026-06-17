@@ -80,7 +80,7 @@ def main():
         print(f"{'='*60}")
 
         # 先进行回归测试
-        test_cmd = ["python3", "run.py", "--real8", "--int8", "-j8", "--clean"]
+        test_cmd = ["python3", "run.py", "--real8", "--int8", "-j8"]
         print(f"[{ts()}] 运行回归测试: {' '.join(test_cmd)}")
         test_rc = run_command(test_cmd)
         run_command(["python3", "gen_progress.py"])

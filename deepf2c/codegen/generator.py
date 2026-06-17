@@ -10812,8 +10812,16 @@ class CppGenerator:
                                     else:
                                         dim_strs.append("1")
                     if dim_strs:
-                        brackets = "".join(f"[{s}]" for s in dim_strs)
-                        self._emit(f"f2c::fstring<{effective_char_len}> {_safe_ident(vname)}{brackets}{init_str};")
+                        args = ", ".join(dim_strs)
+                        ndim = len(dim_strs)
+                        arr_type = f"f2c::arr<f2c::fstring<{effective_char_len}>, {ndim}>"
+                        # Emit declaration + separate assignment for init
+                        self._emit(f"{arr_type} {_safe_ident(vname)}({args});")
+                        # Strip leading " = " from init_str if present
+                        _assign = init_str
+                        if _assign.startswith(" = "):
+                            _assign = _assign[3:]
+                        self._emit(f"{_safe_ident(vname)} = {_assign};")
                     else:
                         self._emit(f"f2c::fstring<{effective_char_len}> {_safe_ident(vname)}[1]{init_str};")
                     self._declared_dims[vname.lower()] = char_dims
@@ -10841,20 +10849,25 @@ class CppGenerator:
                                     else:
                                         dim_strs.append("1")
                     if dim_strs:
-                        if len(dim_strs) > 1:
-                            total = " * ".join(dim_strs)
-                            brackets = f"[{total}]"
+                        ndim = len(dim_strs)
+                        if ndim >= 1:
+                            args = ", ".join(dim_strs)
+                            arr_type = f"f2c::arr<f2c::fstring<{effective_char_len}>, {ndim}>"
+                            self._emit(f"{arr_type} {_safe_ident(vname)}({args});")
                         else:
-                            brackets = "".join(f"[{s}]" for s in dim_strs)
-                        self._emit(f"f2c::fstring<{effective_char_len}> {_safe_ident(vname)}{brackets} = {{}};")
+                            self._emit(f"f2c::fstring<{effective_char_len}> {_safe_ident(vname)};")
                     else:
-                        self._emit(f"f2c::fstring<{effective_char_len}> {_safe_ident(vname)}[1] = {{}};")
+                        self._emit(f"f2c::fstring<{effective_char_len}> {_safe_ident(vname)};")
                     self._declared_dims[vname.lower()] = char_dims
                 else:
                     self._emit(f"f2c::fstring<{effective_char_len}> {_safe_ident(vname)} = {{}};")
-            # Update local_var_types with the correct fstring<N> type
+            # Update local_var_types with the correct type
             if var_type == "CHARACTER":
-                self._local_var_types[vname] = f"f2c::fstring<{effective_char_len}>"
+                if char_dims:
+                    ndim = len(char_dims)
+                    self._local_var_types[vname] = f"f2c::arr<f2c::fstring<{effective_char_len}>, {ndim}>"
+                else:
+                    self._local_var_types[vname] = f"f2c::fstring<{effective_char_len}>"
             # CHARACTER handling done; skip generic array/fallback paths below
             if var_type == "CHARACTER":
                 continue
@@ -11801,6 +11814,15 @@ class CppGenerator:
                         else:
                             idx_strs.append(f"({self._expr_str(idx)} - {lb})")
                 if len(idx_strs) > 1:
+                    # Check for arr-based char arrays — use operator()
+                    _vtype = self._local_var_types.get(name_raw, "")
+                    if "arr<" in _vtype or "arr_view" in _vtype:
+                        _adj = []
+                        for i, idx in enumerate(indices):
+                            raw_idx = self._expr_str(idx[0]) if isinstance(idx, list) and len(idx) >= 2 else self._expr_str(idx)
+                            lb = self._dim_lower_bound(i, name_raw)
+                            _adj.append(self._fmt_1based(raw_idx, lb, name_raw))
+                        return f"{name}({', '.join(_adj)})"
                     dims = self._get_var_dim(name_raw)
                     flat_parts = []
                     stride_parts = []

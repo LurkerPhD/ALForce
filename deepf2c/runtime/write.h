@@ -1866,7 +1866,7 @@ struct write_builder {
             for (int _i = 0; _i < arr.capacity(); ++_i) {
                 write_one_default(arr[_i]);
             }
-            prev_char = false;
+            prev_char = is_fstring<T>::value;
         }
         return *this;
     }

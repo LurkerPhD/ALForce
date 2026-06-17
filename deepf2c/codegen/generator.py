@@ -6818,6 +6818,8 @@ class CppGenerator:
         # If mask exists, wrap body in if statement
         if mask is not None:
             mask_str = self._expr_str(mask)
+            if mask_str.startswith("f2c_logical(") and mask_str.endswith(")"):
+                mask_str = mask_str[12:-1]
             self._emit(f"if ({mask_str}) {{")
             self.indent_level += 1
 
@@ -6863,6 +6865,8 @@ class CppGenerator:
         # Emit mask condition (element-wise)
         mask_ew = self._where_make_elementwise(mask_expr, self._where_idx_var)
         mask_str = self._expr_str(mask_ew)
+        if mask_str.startswith("f2c_logical(") and mask_str.endswith(")"):
+            mask_str = mask_str[12:-1]
         self._emit(f"if ({mask_str}) {{")
 
         for s in body:
@@ -6874,6 +6878,8 @@ class CppGenerator:
             if cond is not None:
                 cond_ew = self._where_make_elementwise(cond, self._where_idx_var)
                 cond_str = self._expr_str(cond_ew)
+                if cond_str.startswith("f2c_logical(") and cond_str.endswith(")"):
+                    cond_str = cond_str[12:-1]
                 self._emit(f"}} else if ({cond_str}) {{")
             else:
                 self._emit(f"}} else {{")
@@ -9097,6 +9103,11 @@ class CppGenerator:
                 self._emitted_vars.add(vlow)
 
         cond = self._expr_str(stmt.get("condition", {}))
+        # Strip f2c_logical(...) wrapper — redundant in if() context since
+        # f2c_logical::operator bool() is explicit (valid in if), but the
+        # wrapper is needed for WRITE output (prints T/F instead of 0/1).
+        if cond.startswith("f2c_logical(") and cond.endswith(")"):
+            cond = cond[12:-1]
         self._emit(f"if ({cond}) {{")
         self.indent_level += 1
         for s in stmt.get("then_body", []):
@@ -9106,6 +9117,8 @@ class CppGenerator:
         # ELSEIF blocks
         for eif in stmt.get("else_if_blocks", []):
             econd = self._expr_str(eif.get("condition", {}))
+            if econd.startswith("f2c_logical(") and econd.endswith(")"):
+                econd = econd[12:-1]
             self._emit(f"}} else if ({econd}) {{")
             self.indent_level += 1
             for s in eif.get("then_body", []):

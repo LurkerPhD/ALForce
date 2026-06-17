@@ -1294,7 +1294,7 @@ class CppGenerator:
                                             _cl = _vi.get("char_len", 0) or _s.get("length", 0)
                                             # Only add hidden len for assumed-length (*), not bare CHARACTER (CHARACTER*1 implied)
                                             if _cl < 0:
-                                                hidden_fwd_params.append(f"f2c_integer _f2c_len_{pname}")
+                                                hidden_fwd_params.append(f"f2c_len _f2c_len_{pname}")
                     # Add extra params if calls pass more args than declared
                     while p_idx + alt_count < actual_param_count:
                         p_idx += 1
@@ -1601,7 +1601,7 @@ class CppGenerator:
                             for _pe in eparams:
                                 _pn = _pe.get("name", "").lower()
                                 if _pn in _f_parent_types and _f_parent_types[_pn] <= 0:
-                                    e_hidden.append(f"f2c_integer _f2c_len_{_pn}")
+                                    e_hidden.append(f"f2c_len _f2c_len_{_pn}")
                             e_fwd_params = ", ".join(eparam_strs + e_hidden) if (eparam_strs or e_hidden) else ""
                             self._emit(f"{_e_ret} {self._abi_name(ename)}({e_fwd_params});")
 
@@ -4702,7 +4702,7 @@ class CppGenerator:
                     is_array_param = True
                 if is_char and cl <= 0:
                     _len_param = f"_f2c_len_{pname}"
-                    hidden_len_params.append(f"f2c_integer {_len_param}")
+                    hidden_len_params.append(f"f2c_len {_len_param}")
                     # Check if this is a character*(*) array (has dimensions)
                     is_char_star_array = pname_low in param_dims
                     if is_char_star_array:
@@ -5289,7 +5289,7 @@ class CppGenerator:
                         is_array_param = True
                     if is_char and cl <= 0:
                         _len_param = f"_f2c_len_{pname}"
-                        hidden_len_params.append(f"f2c_integer {_len_param}")
+                        hidden_len_params.append(f"f2c_len {_len_param}")
                         # Check if this is a character*(*) array (has dimensions)
                         is_char_star_array = pname_low in param_dims
                         if is_char_star_array:
@@ -6184,7 +6184,7 @@ class CppGenerator:
                     _pn = _p.get('name', 'x').lower()
                     _pcl = _pre_param_f_char_lens.get(_pn, 1)
                     if _pcl <= 0:
-                        abi_param_strs.append(f"f2c_integer _f2c_len_{_pn}")
+                        abi_param_strs.append(f"f2c_len _f2c_len_{_pn}")
             abi_return = c_ret
 
         # Add parent host variable parameters for contained subprograms
@@ -6639,7 +6639,7 @@ class CppGenerator:
                     if _ft == "CHARACTER" and _cl <= 0:
                         _entry_char_star.add(p_idx)
                         _len_name = f"_f2c_len_{pname}"
-                        hidden_len_params.append(f"f2c_integer {_len_name}")
+                        hidden_len_params.append(f"f2c_len {_len_name}")
             # Register in _char_star_params so call sites pass hidden length
             if _entry_char_star:
                 _star_set = self._char_star_params.setdefault(ename.lower(), set())
@@ -13183,7 +13183,7 @@ class CppGenerator:
                                             _cl = _vi.get("char_len", 0) or _s.get("length", 0)
                                             # Only add hidden len for assumed-length (*), not bare CHARACTER (CHARACTER*1 implied)
                                             if _cl < 0:
-                                                hidden_len_params.append(f"f2c_integer _f2c_len_{pname}")
+                                                hidden_len_params.append(f"f2c_len _f2c_len_{pname}")
                 # Add extra params if calls pass more args than declared (for ABI compatibility)
                 call_arg_counts_hdr = getattr(self, '_call_arg_counts', {})
                 if name.lower() in call_arg_counts_hdr:
@@ -13353,7 +13353,7 @@ class CppGenerator:
                                         if isinstance(_evi, dict) and _evi.get("name", "").lower() in _pnames:
                                             _ecl = _evi.get("char_len", 0) or _es.get("length", 0)
                                             if _ecl <= 0:
-                                                _ehidden_len.append(f"f2c_integer _f2c_len_{_evi.get('name', '').lower()}")
+                                                _ehidden_len.append(f"f2c_len _f2c_len_{_evi.get('name', '').lower()}")
                             epstr = ", ".join(eparam_strs + _ehidden_len) if (eparam_strs or _ehidden_len) else ""
                             lines.append(f"{_e_crt} {self._abi_name(ename)}({epstr});")
             lines.append("}")

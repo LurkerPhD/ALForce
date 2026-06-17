@@ -54,6 +54,7 @@ using f2c_integer = int64_t;     // INTEGER (default kind) → int64_t (-i8)
 #else
 using f2c_integer = int32_t;     // INTEGER (default kind)
 #endif
+using f2c_len     = f2c_integer; // Hidden CHARACTER length parameter (same size)
 
 using f2c_i1      = int8_t;      // INTEGER*1 / BYTE (always 1 byte)
 using f2c_i2      = int16_t;     // INTEGER*2

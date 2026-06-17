@@ -124,6 +124,8 @@ def main():
     p.add_argument("--real8", action="store_true", help="REAL is 8 bytes")
     p.add_argument("--fc", "--fortran-compiler", dest="fc", default="ifort")
     p.add_argument("--cc", "--cpp-compiler", dest="cc", default="g++")
+    p.add_argument("--mode", "-m", choices=["debug", "release", "d", "r"],
+                   default="debug", help="Build type: debug/release (default: debug)")
     p.add_argument("--run", choices=["fort", "f2c", "cpp", "diff"], default="diff")
     p.add_argument("-k", "--keep-going", action="store_true",
                    help="Continue building remaining targets after a failure")
@@ -171,9 +173,12 @@ def main():
             import shutil
             shutil.rmtree(BUILD_DIR)
 
+    # Map short mode names
+    _bt = {"debug": "Debug", "release": "Release", "d": "Debug", "r": "Release"}[args.mode]
+
     cfg_cmd = [
         "cmake", "-S", str(TEST_DIR), "-B", str(BUILD_DIR),
-        "-DCMAKE_BUILD_TYPE=Debug",
+        f"-DCMAKE_BUILD_TYPE={_bt}",
         "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
         f"-DFC_COMPILER={fc_short}",
         f"-DCMAKE_Fortran_COMPILER={args.fc}",

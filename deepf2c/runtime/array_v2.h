@@ -80,13 +80,11 @@ struct arr {
     arr(Storage&& data, std::array<int, N> dims)
         : _data(std::move(data)), _dims(dims) {}
 
-    // 1-based Fortran indexing
+    // 1-based Fortran indexing (flat, works for all dimensions)
     T& operator()(int i) {
-        static_assert(N == 1, "1-arg call requires 1D array");
         return _data(i - 1);
     }
     const T& operator()(int i) const {
-        static_assert(N == 1, "1-arg call requires 1D array");
         return _data(i - 1);
     }
 
@@ -122,14 +120,46 @@ struct arr {
         std::copy(il.begin(), il.begin() + n, _data.data());
     }
 
+    // ── Segmented access (Eigen-based slicing) ─────────────────
+    // 1D segment: a.segment(1, 5) returns elements 1..5
+    auto segment(int start_1based, int count) {
+        return _data.segment(start_1based - 1, count);
+    }
+
+    // Fill a 1D contiguous range from initializer list
+    void set_range(int start_1based, std::initializer_list<T> il) {
+        int n = static_cast<int>(il.size()) < static_cast<int>(_data.size() - start_1based + 1)
+                ? static_cast<int>(il.size()) : static_cast<int>(_data.size() - start_1based + 1);
+        std::copy(il.begin(), il.begin() + n, &_data[start_1based - 1]);
+    }
+
+    // Fill 2D column: a.set_col(j, {vals...})
+    void set_col(int j_1based, std::initializer_list<T> il) {
+        int nr = _dims[0];
+        int n = static_cast<int>(il.size()) < nr ? static_cast<int>(il.size()) : nr;
+        T* col_ptr = &_data[(j_1based - 1) * nr];
+        std::copy(il.begin(), il.begin() + n, col_ptr);
+    }
+
+    // Fill 2D row: a.set_row(i, {vals...})
+    void set_row(int i_1based, std::initializer_list<T> il) {
+        int nc = _dims[1];
+        int n = static_cast<int>(il.size()) < nc ? static_cast<int>(il.size()) : nc;
+        for (int j = 0; j < n; j++)
+            _data[j * _dims[0] + (i_1based - 1)] = il.begin()[j];
+    }
+
     // write.h compatibility
     int capacity() const { return static_cast<int>(_data.size()); }
     int size() const { return capacity(); }
     const T* data() const { return _data.data(); }
     T* data() { return _data.data(); }
 
-    // Resize storage if needed (for std::copy into empty arr)
-    void resize_if_needed(int n) { if (_data.size() != n) _data.resize(n); }
+    // Resize storage (for ALLOCATE compat)
+    void resize(int n) { _data.resize(n); _dims[0] = n; }
+    // DEALLOCATE compat
+    void clear() { _data.resize(0); _dims[0] = 0; }
+    void shrink_to_fit() {}
 
     // Dimension queries
     int extent(int dim) const { return _dims[dim]; }

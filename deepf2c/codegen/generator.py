@@ -496,6 +496,9 @@ class CppGenerator:
                     if iname in self._vector_vars:
                         return safe_iname
                     size_expr = f"{safe_iname}.size()"
+                    _atype = self._local_var_types.get(iname, "")
+                    if "arr<" in _atype or "arr_view<" in _atype:
+                        return f"f2c::ido(1, {size_expr}, [&](f2c_integer _f2c_fi) {{ return {safe_iname}(_f2c_fi); }})"
                     return f"f2c::ido(1, {size_expr}, [&](f2c_integer _f2c_fi) {{ return {safe_iname}[(_f2c_fi - 1)]; }})"
                 # Pass arr_view / fixed-size C arrays directly — write.h iterates.
                 # For pointer-based arrays (EQUIVALENCE aliases, Cray pointers,
@@ -508,6 +511,8 @@ class CppGenerator:
                 # EQUIVALENCE-expanded arrays: use ido with expanded size
                 if not _is_ptr and iname in self._equiv_write_sizes:
                     size_expr = str(self._equiv_write_sizes[iname])
+                    if "arr<" in _cxx_type or "arr_view<" in _cxx_type:
+                        return f"f2c::ido(1, {size_expr}, [&](f2c_integer _f2c_fi) {{ return {safe_iname}(_f2c_fi); }})"
                     return f"f2c::ido(1, {size_expr}, [&](f2c_integer _f2c_fi) {{ return {safe_iname}[(_f2c_fi - 1)]; }})"
                 if _is_ptr:
                     size_expr = self._array_size_expr(dims)
@@ -557,22 +562,36 @@ class CppGenerator:
                             else:
                                 idx_strs.append(f"({self._expr_str(idx)} - {lb})")
                     # Flatten to column-major (same logic as _expr_str)
-                    if len(idx_strs) > 1:
-                        flat_parts = []
-                        stride_parts = []
-                        for i, idx in enumerate(idx_strs):
-                            if not stride_parts:
-                                flat_parts.append(f"({idx})")
-                            else:
-                                stride_expr = " * ".join(stride_parts)
-                                flat_parts.append(f"({idx}) * ({stride_expr})")
-                            if i < len(dims):
-                                sz_str = self._dim_stride_str(dims[i], name)
-                                if sz_str != "1":
-                                    stride_parts.append(sz_str)
-                        inner_expr = f"{safe_name}[{' + '.join(flat_parts)}]"
+                    var_type = self._local_var_types.get(name, "")
+                    is_arr_type = "arr<" in var_type or "arr_view<" in var_type
+                    if is_arr_type:
+                        # Use operator() with 1-based indices
+                        adj_strs = []
+                        for i, idx in enumerate(indices):
+                            if idx is not None:
+                                lb = self._dim_lower_bound(i, name)
+                                if i in range_params:
+                                    adj_strs.append(range_params[i])
+                                else:
+                                    adj_strs.append(self._expr_str(idx))
+                        inner_expr = f"{safe_name}({', '.join(adj_strs)})" if len(adj_strs) > 1 else f"{safe_name}({adj_strs[0]})"
                     else:
-                        inner_expr = f"{safe_name}[{idx_strs[0]}]"
+                        if len(idx_strs) > 1:
+                            flat_parts = []
+                            stride_parts = []
+                            for i, idx in enumerate(idx_strs):
+                                if not stride_parts:
+                                    flat_parts.append(f"({idx})")
+                                else:
+                                    stride_expr = " * ".join(stride_parts)
+                                    flat_parts.append(f"({idx}) * ({stride_expr})")
+                                if i < len(dims):
+                                    sz_str = self._dim_stride_str(dims[i], name)
+                                    if sz_str != "1":
+                                        stride_parts.append(sz_str)
+                            inner_expr = f"{safe_name}[{' + '.join(flat_parts)}]"
+                        else:
+                            inner_expr = f"{safe_name}[{idx_strs[0]}]"
                     # Build flattened f2c::ido for array sections.
                     # For multi-range (e.g. smat(1:2, 1:36)), compute total
                     # element count and use a single flat ido that indexes
@@ -7515,10 +7534,18 @@ class CppGenerator:
                         _scalar_type = _et_str
                     if total > 1 and range_stride > 1:
                         # Strided write: use _f2c_tmp loop
-                        self._emit(f"{{ {_scalar_type} const _f2c_tmp[] = {{{items}}}; for (int _si = 0; _si < {total}; ++_si) {{ {safe_name}[{start_idx} + _si * {range_stride}] = _f2c_tmp[_si]; }} }}")
+                        _is_arr = ("arr<" in _et_str or "arr_view<" in _et_str)
+                        if _is_arr:
+                            self._emit(f"{{ {_scalar_type} const _f2c_tmp[] = {{{items}}}; for (int _si = 0; _si < {total}; ++_si) {{ {safe_name}._data[{start_idx} + _si * {range_stride}] = _f2c_tmp[_si]; }} }}")
+                        else:
+                            self._emit(f"{{ {_scalar_type} const _f2c_tmp[] = {{{items}}}; for (int _si = 0; _si < {total}; ++_si) {{ {safe_name}[{start_idx} + _si * {range_stride}] = _f2c_tmp[_si]; }} }}")
                     else:
-                        # Contiguous write: use arr_view for typed access
-                        self._emit(f"{{ f2c::arr_view<{_scalar_type}, 1>(&{safe_name}[{start_idx}], {{{total}}}) = {{{items}}}; }}")
+                        # Contiguous write: use set_range for arr types, arr_view for others
+                        _is_arr = ("arr<" in _et_str or "arr_view<" in _et_str)
+                        if _is_arr:
+                            self._emit(f"{safe_name}.set_range(1 + {start_idx}, {{{items}}});")
+                        else:
+                            self._emit(f"{{ f2c::arr_view<{_scalar_type}, 1>(&{safe_name}[{start_idx}], {{{total}}}) = {{{items}}}; }}")
                     return
 
                 # Build loop variables: one per range dimension
@@ -10543,8 +10570,8 @@ class CppGenerator:
                         is_deferred = True
                 
                 if is_allocatable:
-                    # ALLOCATABLE: owns its data
-                    self._emit(f"std::vector<{type_str}> {_safe_ident(vname)};")
+                    # ALLOCATABLE: use f2c::arr (dynamic, owns its data)
+                    self._emit(f"f2c::arr<{c_type}, 1> {_safe_ident(vname)};")
                     self._declared_dims[vname.lower()] = dims
                     self._vector_vars.add(vname)
                 elif is_deferred and is_pointer:
@@ -10554,8 +10581,8 @@ class CppGenerator:
                     self._vector_vars.add(vname)
                     self._pointer_vars.add(vname)
                 elif is_deferred:
-                    # Deferred-shape (not allocatable, not pointer)
-                    self._emit(f"std::vector<{type_str}> {_safe_ident(vname)};")
+                    # Deferred-shape (not allocatable, not pointer): use f2c::arr
+                    self._emit(f"f2c::arr<{c_type}, 1> {_safe_ident(vname)};")
                     self._declared_dims[vname.lower()] = dims
                     self._vector_vars.add(vname)
                 else:
@@ -11463,6 +11490,13 @@ class CppGenerator:
                     else:
                         pass  # assumed-size: zero stride for trailing dims
                 return f"{name}[{' + '.join(flat_parts)}]"
+            # 1D arr/arr_view: use operator() with 1-based index
+            var_type = self._local_var_types.get(name_raw, "")
+            if ("arr<" in var_type or "arr_view" in var_type or "col_arr2d" in var_type or "col_arr3d" in var_type) and len(idx_strs) == 1:
+                idx = self._expr_str(indices[0]) if not (isinstance(indices[0], list) and len(indices[0]) >= 2) else self._expr_str(indices[0][0])
+                lb = self._dim_lower_bound(0, name_raw)
+                adj = self._fmt_1based(idx, lb)
+                return f"{name}({adj})"
             return f"{name}[{'][' .join(idx_strs)}]"
         elif ntype == "MemberAccess":
             target = node.get("target", {})

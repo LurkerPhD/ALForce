@@ -4704,8 +4704,15 @@ class CppGenerator:
                     self._optional_params.add(pname_low)
                     self._optional_param_ptrs[pname_low] = pname_low
                 elif is_array_param:
-                    cast_lines.append(f"{ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
-                    self._ptr_vars.add(pname_low)
+                    # Array parameter: use arr_view instead of raw pointer
+                    av_result = self._arr_view_param_decl(pname, ptype, param_dims) if param_dims else None
+                    if av_result:
+                        decl_line, av_type = av_result
+                        cast_lines.append(f"{decl_line};")
+                        self._local_var_types[pname_low] = av_type
+                    else:
+                        cast_lines.append(f"{ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
+                        self._ptr_vars.add(pname_low)
                 else:
                     cast_lines.append(f"{ptype}& {pname_low} = *static_cast<{ptype}*>(_p_{pname});")
 
@@ -5293,9 +5300,15 @@ class CppGenerator:
                         self._optional_params.add(pname_low)
                         self._optional_param_ptrs[pname_low] = pname_low
                     elif is_array_param:
-                        # Array parameter: cast to pointer, not reference
-                        cast_lines.append(f"{ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
-                        self._ptr_vars.add(pname_low)
+                        # Array parameter: use arr_view instead of raw pointer
+                        av_result = self._arr_view_param_decl(pname, ptype, param_dims) if param_dims else None
+                        if av_result:
+                            decl_line, av_type = av_result
+                            cast_lines.append(f"{decl_line};")
+                            self._local_var_types[pname_low] = av_type
+                        else:
+                            cast_lines.append(f"{ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
+                            self._ptr_vars.add(pname_low)
                     else:
                         cast_lines.append(f"{ptype}& {pname_low} = *static_cast<{ptype}*>(_p_{pname});")
         # Add extra params if calls pass more args than declared
@@ -5308,8 +5321,29 @@ class CppGenerator:
         for hv_name, hv_ctype, hv_is_array in parent_host_vars:
             param_strs.append(f"void* _p_host_{hv_name}")
             if hv_is_array:
-                host_cast_lines.append(f"{hv_ctype}* {hv_name} = static_cast<{hv_ctype}*>(_p_host_{hv_name});")
-                self._ptr_vars.add(hv_name)
+                # Host array var: create arr_view from void*
+                _hv_low = hv_name.lower()
+                _hv_dims = self._get_var_dim(_hv_low)
+                if _hv_dims:
+                    _hv_dim_strs = []
+                    for d in _hv_dims:
+                        if isinstance(d, list) and len(d) > 0:
+                            _sz = self._array_dim_size(d, hv_name)
+                            _hv_dim_strs.append(_sz)
+                        elif isinstance(d, int):
+                            _hv_dim_strs.append(str(d))
+                    if _hv_dim_strs:
+                        _hv_n = len(_hv_dim_strs)
+                        _hv_da = "{" + ", ".join(_hv_dim_strs) + "}"
+                        _hv_av = f"f2c::arr_view<{hv_ctype}, {_hv_n}>" if _hv_n > 1 else f"f2c::arr_view<{hv_ctype}>"
+                        host_cast_lines.append(f"{_hv_av} {hv_name}(static_cast<{hv_ctype}*>(_p_host_{hv_name}), {_hv_da});")
+                        self._local_var_types[_hv_low] = _hv_av
+                    else:
+                        host_cast_lines.append(f"{hv_ctype}* {hv_name} = static_cast<{hv_ctype}*>(_p_host_{hv_name});")
+                        self._ptr_vars.add(hv_name)
+                else:
+                    host_cast_lines.append(f"{hv_ctype}* {hv_name} = static_cast<{hv_ctype}*>(_p_host_{hv_name});")
+                    self._ptr_vars.add(hv_name)
             else:
                 host_cast_lines.append(f"{hv_ctype}& {hv_name} = *static_cast<{hv_ctype}*>(_p_host_{hv_name});")
         cast_lines.extend(host_cast_lines)
@@ -6144,8 +6178,29 @@ class CppGenerator:
         for hv_name, hv_ctype, hv_is_array in parent_host_vars:
             abi_param_strs.append(f"void* _p_host_{hv_name}")
             if hv_is_array:
-                host_cast_lines.append(f"    {hv_ctype}* {hv_name} = static_cast<{hv_ctype}*>(_p_host_{hv_name});")
-                self._ptr_vars.add(hv_name)
+                # Host array var: create arr_view from void*
+                _hv_low = hv_name.lower()
+                _hv_dims = self._get_var_dim(_hv_low)
+                if _hv_dims:
+                    _hv_dim_strs = []
+                    for d in _hv_dims:
+                        if isinstance(d, list) and len(d) > 0:
+                            _sz = self._array_dim_size(d, hv_name)
+                            _hv_dim_strs.append(_sz)
+                        elif isinstance(d, int):
+                            _hv_dim_strs.append(str(d))
+                    if _hv_dim_strs:
+                        _hv_n = len(_hv_dim_strs)
+                        _hv_da = "{" + ", ".join(_hv_dim_strs) + "}"
+                        _hv_av = f"f2c::arr_view<{hv_ctype}, {_hv_n}>" if _hv_n > 1 else f"f2c::arr_view<{hv_ctype}>"
+                        host_cast_lines.append(f"    {_hv_av} {hv_name}(static_cast<{hv_ctype}*>(_p_host_{hv_name}), {_hv_da});")
+                        self._local_var_types[_hv_low] = _hv_av
+                    else:
+                        host_cast_lines.append(f"    {hv_ctype}* {hv_name} = static_cast<{hv_ctype}*>(_p_host_{hv_name});")
+                        self._ptr_vars.add(hv_name)
+                else:
+                    host_cast_lines.append(f"    {hv_ctype}* {hv_name} = static_cast<{hv_ctype}*>(_p_host_{hv_name});")
+                    self._ptr_vars.add(hv_name)
             else:
                 host_cast_lines.append(f"    {hv_ctype}& {hv_name} = *static_cast<{hv_ctype}*>(_p_host_{hv_name});")
 
@@ -6218,9 +6273,15 @@ class CppGenerator:
                 ptype = self._get_implicit_type(func, pname)
             # Check if this parameter is an array
             if pname_low in param_dims:
-                # Array parameter: cast to pointer, not reference
-                cast_lines.append(f"    {ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
-                self._ptr_vars.add(pname_low)
+                # Array parameter: use arr_view instead of raw pointer
+                av_result = self._arr_view_param_decl(pname, ptype, param_dims)
+                if av_result:
+                    decl_line, av_type = av_result
+                    cast_lines.append(f"    {decl_line};")
+                    self._local_var_types[pname_low] = av_type
+                else:
+                    cast_lines.append(f"    {ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
+                    self._ptr_vars.add(pname_low)
             else:
                 cast_lines.append(f"    {ptype}& {pname_low} = *static_cast<{ptype}*>(_p_{pname});")
 
@@ -8057,7 +8118,7 @@ class CppGenerator:
                                 fnm = _safe_ident(vn)
                                 raw_type = self._local_var_types.get(vn, "f2c_real")
                                 # For arr/arr_view/col_arr types, extract element type and use .data()
-                                if "arr<" in raw_type or "arr<" in raw_type or "col_arr2d" in raw_type or "col_arr3d" in raw_type:
+                                if "arr_view<" in raw_type or "arr<" in raw_type or "col_arr2d" in raw_type or "col_arr3d" in raw_type:
                                     _start = raw_type.find('<')
                                     _end = raw_type.find(',')
                                     if _end < 0:
@@ -8172,7 +8233,7 @@ class CppGenerator:
                                 fnm = _safe_ident(vn)
                                 raw_type = self._local_var_types.get(vn, "f2c_real")
                                 # For arr/arr_view/col_arr types, extract element type and use .data()
-                                if "arr<" in raw_type or "arr<" in raw_type or "col_arr2d" in raw_type or "col_arr3d" in raw_type:
+                                if "arr_view<" in raw_type or "arr<" in raw_type or "col_arr2d" in raw_type or "col_arr3d" in raw_type:
                                     # Extract element type from "<T, ...>" using string ops
                                     _start = raw_type.find('<')
                                     _end = raw_type.find(',')
@@ -11408,6 +11469,46 @@ class CppGenerator:
             end = gt
         return inner[:end].strip()
 
+    def _arr_view_param_decl(self, pname: str, ptype: str, param_dims: dict) -> tuple[str, str] | None:
+        """Generate arr_view declaration for array parameter.
+        
+        Returns (decl_line, arrview_type_str) or None if dimensions are not usable.
+        Only generates arr_view when all dimension sizes are numeric constants,
+        since symbolic dims (e.g. n, m) may not be in scope at declaration point.
+        """
+        pname_low = pname.lower()
+        dims = param_dims.get(pname_low, [])
+        if not dims:
+            return None
+        dim_strs = []
+        for d in dims:
+            if isinstance(d, list) and len(d) > 0:
+                # Check for assumed-size (*) or deferred-shape (:) dimensions
+                if len(d) >= 2 and d[1] in ("*", ":", None):
+                    return None
+                if len(d) == 1 and d[0] in ("*", ":"):
+                    return None
+                sz = self._array_dim_size(d, pname)
+                # Only use numeric constants — symbolic dims (e.g. n) may not be in scope
+                if sz.lstrip('-').isdigit():
+                    dim_strs.append(sz)
+                else:
+                    return None
+            elif isinstance(d, int):
+                dim_strs.append(str(d))
+            else:
+                return None
+        if not dim_strs:
+            return None
+        n_dim = len(dim_strs)
+        dim_arg = "{" + ", ".join(dim_strs) + "}"
+        if n_dim == 1:
+            av_type = f"f2c::arr_view<{ptype}>"
+        else:
+            av_type = f"f2c::arr_view<{ptype}, {n_dim}>"
+        decl = f"{av_type} {_safe_ident(pname)}(static_cast<{ptype}*>(_p_{pname}), {dim_arg})"
+        return decl, av_type
+
     def _expr_str(self, node) -> str:
         """Convert an AST expression node to C++ string."""
         if node is None:
@@ -12467,9 +12568,11 @@ class CppGenerator:
                         fnm = _safe_ident(nm)
                         raw_type = self._local_var_types.get(nm, "f2c_real")
                         # For arr/arr_view/col_arr types, extract element type and use .data()
-                        if "arr<" in raw_type or "arr<" in raw_type or "col_arr2d" in raw_type or "col_arr3d" in raw_type:
+                        if "arr_view<" in raw_type or "arr<" in raw_type or "col_arr2d" in raw_type or "col_arr3d" in raw_type:
                             _start = raw_type.find('<')
                             _end = raw_type.find(',')
+                            if _end < 0:
+                                _end = raw_type.find('>')
                             if _end < 0:
                                 _end = raw_type.find('>')
                             vtype = raw_type[_start+1:_end].strip() if _start >= 0 and _end > _start else "f2c_real"

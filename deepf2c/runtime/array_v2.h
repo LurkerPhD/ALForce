@@ -293,8 +293,7 @@ struct arr_view {
 
     arr_view(T* ptr, std::array<int, N> dims, std::array<int, N> lb = {})
         : _ptr(ptr), _dims(dims) {
-        _lb.fill(1);
-        for (int i = 0; i < N; i++) _lb[i] = lb[i];
+        for (int i = 0; i < N; i++) _lb[i] = lb[i] ? lb[i] : 1;
         _total = 1;
         for (auto d : dims) _total *= d;
     }

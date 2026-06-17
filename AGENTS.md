@@ -103,7 +103,23 @@ Keys: `gfortran`, `ifort`, `convert`, `build`, `diff`. **Never modify this file*
 
 ### Prohibited Scripts
 
-**Do not call `gen_progress.py`** under any circumstances. Progress tracking is maintained manually via `todo.md`.
+**Do not call `gen_progress.py`** under any circumstances. Progress tracking is maintained manually via `todo.md`. `gen_progress.py` is a utility used by `loop.py` — agents should never invoke it directly.
+
+### Intermediate JSON Format
+
+Pipeline steps communicate through JSON files. AST is serialized via `ast_to_dict()` using `__type__` discriminator keys. When reading intermediate JSON, always check for `__type__` before inspecting fields. `NodeType` enum values serialize as their `.value` (integer).
+
+### Type System
+
+All Fortran types map to `f2c_*` typedefs in `runtime/common.h` (e.g., `f2c_integer`, `f2c_real`, `f2c_logical`). Compile-time configurable via `-DF2C_INTEGER_IS_I8` and `-DF2C_REAL_IS_DOUBLE`. `f2c_complex` always uses `f2c_r4` (float) components even with `--real8` — explicit `static_cast<f2c_r4>` needed in intrinsics to avoid narrowing warnings.
+
+### Naming Conventions
+
+- **Test names**: `lowercase_with_underscores` matching filename stem
+- **Pipeline steps**: `step<N>_<name>.py` following the 7-step order
+- **AST nodes**: `CamelCase` class names, `NodeType` enum in `UPPER_SNAKE_CASE`
+- **Runtime headers**: `lowercase_with_underscores.h` in `deepf2c/runtime/`
+- **CMake targets**: `f2c_<test_name>_${FC}` for Fortran, `f2c_<test_name>_cpp` for C++
 
 ### Bilingual Convention
 

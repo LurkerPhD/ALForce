@@ -142,8 +142,18 @@ struct arr {
         try { _data.resize(n); _dims[0] = n; return 0; }
         catch (...) { return 1; }
     }
+    template<int M = N, std::enable_if_t<M == 2, int> = 0>
+    int resize(int d1, int d2) {
+        try { _data.resize(d1 * d2); _dims = {d1, d2}; return 0; }
+        catch (...) { return 1; }
+    }
+    template<int M = N, std::enable_if_t<M == 3, int> = 0>
+    int resize(int d1, int d2, int d3) {
+        try { _data.resize(d1 * d2 * d3); _dims = {d1, d2, d3}; return 0; }
+        catch (...) { return 1; }
+    }
     // DEALLOCATE compat
-    void clear() { _data.resize(0); _dims[0] = 0; }
+    void clear() { _data.resize(0); _dims.fill(0); }
     void shrink_to_fit() {}
     void resize_if_needed(int n) { if (_data.size() != n) _data.resize(n); }
 

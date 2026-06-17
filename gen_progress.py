@@ -163,7 +163,7 @@ def build_todo(results: dict[str, str], build_errors: list[str]) -> str:
     lines.append("> 需要修复的编译错误\n\n")
     if fail_set:
         for t in sorted(fail_set):
-            lines.append(f"[ ] {t}\n")
+            lines.append(f"[ ] {t} 案例CPP BUILD失败\n")
     else:
         lines.append("_(无)_\n")
     lines.append("\n")
@@ -173,7 +173,7 @@ def build_todo(results: dict[str, str], build_errors: list[str]) -> str:
     lines.append("> C++ 输出与 Fortran 基准对比不一致\n\n")
     if diff_set:
         for t in sorted(diff_set):
-            lines.append(f"[ ] {t}\n")
+            lines.append(f"[ ] {t} 案例DIFF失败\n")
     else:
         lines.append("_(无)_\n")
     lines.append("\n")
@@ -212,6 +212,14 @@ def main():
 
     build_errors = get_build_errors(args.build_log)
     content = build_todo(results, build_errors)
+
+    # Preserve everything from "### 其他需求" onwards (user-maintained section)
+    if args.output.is_file():
+        existing = args.output.read_text(encoding="utf-8")
+        m = re.search(r"^### .+需求", existing, re.MULTILINE)
+        if m:
+            tail = existing[m.start():]
+            content += tail + "\n"
 
     with open(args.output, "w", encoding="utf-8") as f:
         f.write(content)

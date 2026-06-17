@@ -37,7 +37,7 @@ COPILOT_ENV = {
 
 
 def gen_prompt(first_todo):
-    return f"修复案例问题{first_todo}，该问题是由于使用Eigen对cpp版代码的数组数据结构进行底层重构导致，修复完后提交，提交信息用英文写。"
+    return f"处理问题: {first_todo}，处理完后提交，提交信息用英文写。"
 
 
 def ts() -> str:
@@ -64,16 +64,17 @@ def run_command(command):
     return process.wait()
 
 
-def find_first_todo(todo_path: str = "todo.md") -> str | None:
+def find_first_todo(todo_path: str = "todo.md") -> list | None:
     """Return the first unchecked checkbox item from todo.md, or None if all done."""
     try:
         with open(todo_path) as f:
+            todos = []
             for line in f:
                 if line.strip().startswith("[ ]"):
-                    return line.strip()
+                    todos.append(line.strip().removeprefix("[ ] ").strip())
+            return todos
     except FileNotFoundError:
         return None
-    return None
 
 
 def main():
@@ -101,22 +102,23 @@ def main():
             print(f"[{ts()}] 形成todo列表") 
 
         # 解析 todo.md，如果没有待修复项则退出
-        first_todo = find_first_todo()
-        if first_todo is None:
+        todos = find_first_todo()
+        if not todos:
             print(f"[{ts()}] ✅ todo.md 中已无待修复项，任务完成")
             all_pass = True
             break
-        print(f"[{ts()}] 首个待修复: {first_todo}")
+        test_name = todos[0]
+        print(f"[{ts()}] 本次迭代总共{len(todos)}个需求，当前处理: {test_name}")
 
         # 调用 copilot（实时输出到终端）
-        cmd = ["copilot", "-p", gen_prompt(first_todo), "--allow-all-tools", "--resume"]
+        cmd = ["copilot", "-p", gen_prompt(test_name), "--allow-all-tools", "--resume"]
         print(f"[{ts()}] 调用 {' '.join(cmd)}")
         run_command(cmd)
 
-        # 独立测试刚修复的案例，通过则更新 todo.md
-        test_name = first_todo.removeprefix("[ ] ").strip()
-        if test_name:
-            test_cmd = ["python3", "run.py", "--real8", "--int8", test_name]
+        # 针对案例，通过则更新 todo.md
+        if "案例" in test_name:
+            test_cmd = ["python3", "run.py", "--real8", "--int8"]
+            test_cmd += test_name.split(" ")[0]
             print(f"[{ts()}] 验证修复: {' '.join(test_cmd)}")
             test_rc = run_command(test_cmd)
             if test_rc == 0:
@@ -135,6 +137,8 @@ def main():
                     print(f"[{ts()}] ⚠ 更新 todo.md 失败: {e}")
             else:
                 print(f"[{ts()}] ⚠ {test_name} 测试未通过 (退出码 {test_rc})")
+        else:
+            pass
 
         if iteration < args.max_iter:
             print(f"[{ts()}] ⏳ 等待 {args.wait} 秒后开始下一轮 ...")

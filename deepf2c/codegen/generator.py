@@ -7348,11 +7348,15 @@ class CppGenerator:
             shape = alloc.get("shape", [])
             if shape:
                 size_exprs = [self._expr_str(s) for s in shape]
-                size_expr = " * ".join(f"({s})" for s in size_exprs) if len(size_exprs) > 1 else size_exprs[0]
-                if stat_var:
-                    self._emit(f"{_safe_ident(stat_var)} = {var_name}.resize({size_expr});")
+                # Pass individual dimensions for multi-D arrays
+                if len(size_exprs) == 1:
+                    dim_args = size_exprs[0]
                 else:
-                    self._emit(f"{var_name}.resize({size_expr});")
+                    dim_args = ", ".join(size_exprs)
+                if stat_var:
+                    self._emit(f"{_safe_ident(stat_var)} = {var_name}.resize({dim_args});")
+                else:
+                    self._emit(f"{var_name}.resize({dim_args});")
             else:
                 if stat_var:
                     self._emit(f"{_safe_ident(stat_var)} = {var_name}.resize(1);")
@@ -10548,10 +10552,14 @@ class CppGenerator:
                         is_deferred = True
                 
                 if is_allocatable:
-                    # ALLOCATABLE: use f2c::arr (dynamic, owns its data)
-                    self._emit(f"f2c::arr<{c_type}, 1> {_safe_ident(vname)};")
+                    # ALLOCATABLE: use f2c::arr with correct rank
+                    _rank = len(dims) if dims else 1
+                    _arr_type = f"f2c::arr<{c_type}, {_rank}>"
+                    self._emit(f"{_arr_type} {_safe_ident(vname)};")
+                    self._local_var_types[vname] = _arr_type
                     self._declared_dims[vname.lower()] = dims
                     self._vector_vars.add(vname)
+                    continue
                 elif is_deferred and is_pointer:
                     # F90 POINTER array: non-owning view into target data
                     self._emit(f"f2c::ptr_array<{type_str}> {_safe_ident(vname)};")
@@ -10560,9 +10568,13 @@ class CppGenerator:
                     self._pointer_vars.add(vname)
                 elif is_deferred:
                     # Deferred-shape (not allocatable, not pointer): use f2c::arr
-                    self._emit(f"f2c::arr<{c_type}, 1> {_safe_ident(vname)};")
+                    _rank = len(dims) if dims else 1
+                    _arr_type = f"f2c::arr<{c_type}, {_rank}>"
+                    self._emit(f"{_arr_type} {_safe_ident(vname)};")
+                    self._local_var_types[vname] = _arr_type
                     self._declared_dims[vname.lower()] = dims
                     self._vector_vars.add(vname)
+                    continue
                 else:
                     dim_strs = []
                     param_vals = getattr(self, '_param_values', {})

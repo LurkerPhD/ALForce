@@ -158,9 +158,8 @@ def main():
     _bt = {"debug": "Debug", "release": "Release", "d": "Debug", "r": "Release"}[args.mode]
 
     cfg_cmd = [
-        "cmake", "-S", str(TEST_DIR), "-B", str(BUILD_DIR),
+        "cmake", "-G", "Ninja", "-S", str(TEST_DIR), "-B", str(BUILD_DIR),
         f"-DCMAKE_BUILD_TYPE={_bt}",
-        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
         f"-DFC_COMPILER={fc_short}",
         f"-DCMAKE_Fortran_COMPILER={args.fc}",
         f"-DCMAKE_CXX_COMPILER={args.cc}",
@@ -246,60 +245,49 @@ def main():
     ok_list = []
     fail_list = []
 
-    batch_cmd = ["make"]
+    # Ninja: always keep going through failures (like old Make -k behavior)
+    batch_cmd = ["ninja", "-k", "1000"]
     if args.jobs > 1:
         batch_cmd.extend(["-j", str(args.jobs)])
-    for t in targets:
-        batch_cmd.extend([t])
-    if args.keep_going:
-        batch_cmd.extend(["-k"])
+    batch_cmd.extend(targets)
 
-    log_build("make command: " + " ".join(batch_cmd))
-    make_env = {**build_env}
+    log_build("ninja command: " + " ".join(batch_cmd))
+    ninja_env = {**build_env}
     if args.verbose:
-        make_env["VERBOSE"] = "1"
+        ninja_env["VERBOSE"] = "1"
     p = subprocess.Popen(batch_cmd, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, cwd=BUILD_DIR, text=True, bufsize=1,
-                         env=make_env)
-    built_targets = set()
+                         env=ninja_env)
     n_total = len(targets)
     w = len(str(n_total))
     for line in p.stdout:
         line = line.rstrip()
         log_build(line)
-        if "Built target " in line:
-            tname = line.split("Built target ", 1)[1].strip()
-            if tname in targets:
-                built_targets.add(tname)
-                lp, name = _target_label(tname, fc_short)
-                print(f"{ts()} [{len(built_targets):>{w}}/{n_total}] {green(f'OK {lp}')} {name}", flush=True)
     p.wait()
     code = p.returncode
 
-    # Save build output to each target's gen dir (read from cmake_build.log)
-    try:
-        with open(BUILD_DIR / "cmake_build.log") as _lf:
-            all_build_lines = _lf.read().splitlines()
-    except (FileNotFoundError, OSError):
-        all_build_lines = []
+    # Determine which targets succeeded: check executable/artifact existence.
+    # Ninja returns non-zero when *any* target fails, even with -k.
+    # We check individual artifacts to determine per-target success.
     for t in targets:
         lp, name = _target_label(t, fc_short)
-
-    n_seq = len(built_targets)
-    for t in targets:
-        if t in built_targets:
+        _artifact = None
+        if lp == "C++":
+            _artifact = BUILD_DIR / "gen" / name / f"f2c_{name}_cpp"
+        elif lp == "Fortran":
+            _artifact = BUILD_DIR / "gen" / name / f"f2c_{name}_{fc_short}"
+        elif lp == "f2c":
+            _artifact = BUILD_DIR / "gen" / name / f"{name}.cpp"
+        if _artifact and _artifact.exists():
             ok_list.append(t)
+            print(f"{ts()} [{len(ok_list):>{w}}/{n_total}] {green(f'OK {lp}')} {name}", flush=True)
         else:
-            n_seq += 1
             fail_list.append(t)
-            lp, name = _target_label(t, fc_short)
+            n_seq = len(ok_list) + len(fail_list)
             print(f"{ts()} [{n_seq:>{w}}/{n_total}] {red(f'FAIL {lp}')} {name}", flush=True)
-            if not args.keep_going:
-                break
 
-    if code != 0 and not args.keep_going:
-        # fail-fast: stop building, show summary without extra message
-        pass
+
+
 
     # Determine which tests built successfully
     if args.run == "diff":

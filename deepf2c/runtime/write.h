@@ -826,7 +826,6 @@ inline std::string first_printf_spec(const char* fmt) {
 template<typename U> struct is_common_arr : std::false_type {};
 // New Eigen-based array types
 template<typename U, int N> struct is_common_arr<f2c::arr<U, N>> : std::true_type {};
-template<typename U, int N> struct is_common_arr<f2c::arr_view<U, N>> : std::true_type {};
 
 template<typename U> struct is_common_ref : std::false_type {};
 template<typename U> struct is_common_ref<f2c::common_ref<U>> : std::true_type {};
@@ -1852,29 +1851,9 @@ struct write_builder {
         return *this;
     }
 
-    // ── operator, for f2c::arr (unified Eigen-based array type) ──
+    // ── operator, for f2c::arr (unified Eigen-based array type, owns or view) ──
     template<typename T, int N>
     write_builder& operator,(const f2c::arr<T, N>& arr) {
-        if (!fp) return *this;
-        if (is_unformatted) {
-            _unformatted_begin_record();
-            fwrite(arr.data(), sizeof(T), static_cast<size_t>(arr.capacity()), fp);
-        } else if (fmt) {
-            for (int _i = 0; _i < arr.capacity(); ++_i) {
-                write_one_fmt(arr[_i]);
-            }
-        } else {
-            for (int _i = 0; _i < arr.capacity(); ++_i) {
-                write_one_default(arr[_i]);
-            }
-            prev_char = false;
-        }
-        return *this;
-    }
-
-    // ── operator, for f2c::arr_view (non-owning Eigen-based array view) ──
-    template<typename T, int N>
-    write_builder& operator,(const f2c::arr_view<T, N>& arr) {
         if (!fp) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();

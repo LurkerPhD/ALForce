@@ -3085,11 +3085,11 @@ class CppGenerator:
                     if elem_count == base_elem_count and types_match:
                         # Same size and same type: reference the same variable
                         if len(alias_dims) == 2:
-                            alias_type = f"f2c::arr_view<{c_type}, 2>"
+                            alias_type = f"f2c::arr<{c_type}, 2>"
                         elif len(alias_dims) == 3:
-                            alias_type = f"f2c::arr_view<{c_type}, 3>"
+                            alias_type = f"f2c::arr<{c_type}, 3>"
                         else:
-                            alias_type = f"f2c::arr_view<{c_type}>"
+                            alias_type = f"f2c::arr<{c_type}>"
                         # Check if base is a different arr_view/common_arr variant -> use auto&
                         base_type = self._local_var_types.get(base_name, "")
                         if base_type and base_type != alias_type:
@@ -3582,15 +3582,15 @@ class CppGenerator:
                 elif elem_count > 1 or resolved:
                     c_type = self._c_type(vt_name)
                     if len(resolved) == 2:
-                        type_str = f"f2c::arr_view<{c_type}, 2>"
+                        type_str = f"f2c::arr<{c_type}, 2>"
                         self._emit(f"{type_str} {safe_name};")
                         self._emit(f"{safe_name}._dims = {{{resolved[0]}, {resolved[1]}}};")
                     elif len(resolved) == 3:
-                        type_str = f"f2c::arr_view<{c_type}, 3>"
+                        type_str = f"f2c::arr<{c_type}, 3>"
                         self._emit(f"{type_str} {safe_name};")
                         self._emit(f"{safe_name}._dims = {{{resolved[0]}, {resolved[1]}, {resolved[2]}}};")
                     else:
-                        type_str = f"f2c::arr_view<{c_type}>"
+                        type_str = f"f2c::arr<{c_type}>"
                         self._emit(f"{type_str} {safe_name};")
                         self._emit(f"{safe_name}._dims = {{{elem_count}}};")
                     self._local_var_types[safe_name] = type_str
@@ -5335,7 +5335,7 @@ class CppGenerator:
                     if _hv_dim_strs:
                         _hv_n = len(_hv_dim_strs)
                         _hv_da = "{" + ", ".join(_hv_dim_strs) + "}"
-                        _hv_av = f"f2c::arr_view<{hv_ctype}, {_hv_n}>" if _hv_n > 1 else f"f2c::arr_view<{hv_ctype}>"
+                        _hv_av = f"f2c::arr<{hv_ctype}, {_hv_n}>" if _hv_n > 1 else f"f2c::arr<{hv_ctype}>"
                         host_cast_lines.append(f"{_hv_av} {hv_name}(static_cast<{hv_ctype}*>(_p_host_{hv_name}), {_hv_da});")
                         self._local_var_types[_hv_low] = _hv_av
                     else:
@@ -6192,7 +6192,7 @@ class CppGenerator:
                     if _hv_dim_strs:
                         _hv_n = len(_hv_dim_strs)
                         _hv_da = "{" + ", ".join(_hv_dim_strs) + "}"
-                        _hv_av = f"f2c::arr_view<{hv_ctype}, {_hv_n}>" if _hv_n > 1 else f"f2c::arr_view<{hv_ctype}>"
+                        _hv_av = f"f2c::arr<{hv_ctype}, {_hv_n}>" if _hv_n > 1 else f"f2c::arr<{hv_ctype}>"
                         host_cast_lines.append(f"    {_hv_av} {hv_name}(static_cast<{hv_ctype}*>(_p_host_{hv_name}), {_hv_da});")
                         self._local_var_types[_hv_low] = _hv_av
                     else:
@@ -7670,7 +7670,7 @@ class CppGenerator:
                     elem_type = self._local_var_types.get(tgt_name, self._get_implicit_type({"body": []}, tgt_name))
                     # Extract scalar type for arr/arr_view targets
                     _et_str = str(elem_type)
-                    if _et_str.startswith("f2c::arr<") or _et_str.startswith("f2c::arr_view<"):
+                    if _et_str.startswith("f2c::arr<") or _et_str.startswith("f2c::arr<"):
                         _scalar_type = self._arr_element_type(_et_str)
                     else:
                         _scalar_type = _et_str
@@ -7717,7 +7717,7 @@ class CppGenerator:
                         if _is_full_arr:
                             self._emit(f"{safe_name} = {{{items}}};")
                         else:
-                            self._emit(f"{{ f2c::arr_view<{_scalar_type}>(&{safe_name}[{start_idx}], {{{total}}}) = {{{items}}}; }}")
+                            self._emit(f"{{ f2c::arr<{_scalar_type}>(&{safe_name}[{start_idx}], {{{total}}}) = {{{items}}}; }}")
                     return
 
                 # Build loop variables: one per range dimension
@@ -8002,7 +8002,7 @@ class CppGenerator:
                     else:
                         _et = str(elem_type)
                         _sc = self._arr_element_type(_et)
-                        self._emit(f"{{ f2c::arr_view<{_sc}>(&{tgt_str}{flats}, {{{total}}}) = {{{items}}}; }}")
+                        self._emit(f"{{ f2c::arr<{_sc}>(&{tgt_str}{flats}, {{{total}}}) = {{{items}}}; }}")
                 else:
                     self._emit(f"{tgt_str} = {{{items}}};")
             return
@@ -8051,7 +8051,7 @@ class CppGenerator:
                     elem_type = self._local_var_types.get(tgt_key, "f2c_integer")
                     _et2 = str(elem_type)
                     _sc2 = self._arr_element_type(_et2)
-                    self._emit(f"{{ f2c::arr_view<{_sc2}>(&{tgt_str}[0], {{{total}}}) = {{{items}}}; }}")
+                    self._emit(f"{{ f2c::arr<{_sc2}>(&{tgt_str}[0], {{{total}}}) = {{{items}}}; }}")
                     return
             dims = self._get_var_dim(tgt_key)
             # Check if allocatable (deferred-shape dim with ":")
@@ -8786,7 +8786,7 @@ class CppGenerator:
                 else:
                     # For arr/arr_view arguments, always pass .data()
                     _arg_type = self._local_var_types.get(arg_name, "")
-                    if "f2c::arr<" in _arg_type or "f2c::arr_view<" in _arg_type:
+                    if "f2c::arr<" in _arg_type or "f2c::arr<" in _arg_type:
                         arg_strs.append(f"{_safe_ident(arg_name)}.data()")
                         continue
                     # Handle type mismatch between argument and callee param
@@ -11459,7 +11459,7 @@ class CppGenerator:
     @staticmethod
     def _arr_element_type(vtype: str) -> str:
         """Extract scalar element type from f2c::arr<T,N> or f2c::arr<T> type string."""
-        if not vtype.startswith("f2c::arr<") and not vtype.startswith("f2c::arr_view<"):
+        if not vtype.startswith("f2c::arr<") and not vtype.startswith("f2c::arr<"):
             return vtype
         inner = vtype.split("<", 1)[1]
         comma = inner.find(",")
@@ -11503,9 +11503,9 @@ class CppGenerator:
         n_dim = len(dim_strs)
         dim_arg = "{" + ", ".join(dim_strs) + "}"
         if n_dim == 1:
-            av_type = f"f2c::arr_view<{ptype}>"
+            av_type = f"f2c::arr<{ptype}>"
         else:
-            av_type = f"f2c::arr_view<{ptype}, {n_dim}>"
+            av_type = f"f2c::arr<{ptype}, {n_dim}>"
         decl = f"{av_type} {_safe_ident(pname)}(static_cast<{ptype}*>(_p_{pname}), {dim_arg})"
         return decl, av_type
 

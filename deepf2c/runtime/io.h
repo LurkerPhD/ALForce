@@ -613,25 +613,9 @@ struct read_builder {
         return *this;
     }
 
-    // ── operator, for f2c::arr (Eigen-based array type) ──
+    // ── operator, for f2c::arr (Eigen-based array type, owns or view) ──
     template<typename T, int N>
     read_builder& operator,(f2c::arr<T, N>& arr) {
-        if (!fp) { read_error = true; end_of_file = false; return *this; }
-        if (is_unformatted) {
-            _unformatted_read_marker();
-            _seek_to_record();
-            fread(arr.data(), sizeof(T), static_cast<size_t>(arr.capacity()), fp);
-        } else {
-            for (int _i = 0; _i < arr.capacity(); ++_i) {
-                (*this), arr[_i];
-            }
-        }
-        return *this;
-    }
-
-    // ── operator, for f2c::arr_view (non-owning array view) ──
-    template<typename T, int N>
-    read_builder& operator,(f2c::arr_view<T, N>& arr) {
         if (!fp) { read_error = true; end_of_file = false; return *this; }
         if (is_unformatted) {
             _unformatted_read_marker();

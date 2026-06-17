@@ -7342,17 +7342,24 @@ class CppGenerator:
 
     def _emit_allocate(self, stmt: dict):
         """Emit ALLOCATE statement."""
+        stat_var = stmt.get("stat_var", "")
         for alloc in stmt.get("allocations", []):
             var_name = alloc.get("name", "").lower().replace("%", ".")
             shape = alloc.get("shape", [])
             if shape:
-                # Multiply all shape dimensions: allocate(mat(2,3)) → resize(6)
                 size_exprs = [self._expr_str(s) for s in shape]
                 size_expr = " * ".join(f"({s})" for s in size_exprs) if len(size_exprs) > 1 else size_exprs[0]
-                self._emit(f"{var_name}.resize({size_expr});")
+                if stat_var:
+                    safe_stat = _safe_ident(stat_var)
+                    self._emit(f"{{ {safe_stat} = 0; try {{ {var_name}.resize({size_expr}); }} catch (...) {{ {safe_stat} = 1; }} }}")
+                else:
+                    self._emit(f"{var_name}.resize({size_expr});")
             else:
-                # No shape: allocate(var) without explicit size
-                self._emit(f"{var_name}.resize(1);")
+                if stat_var:
+                    safe_stat = _safe_ident(stat_var)
+                    self._emit(f"{{ {safe_stat} = 0; try {{ {var_name}.resize(1); }} catch (...) {{ {safe_stat} = 1; }} }}")
+                else:
+                    self._emit(f"{var_name}.resize(1);")
 
     def _emit_deallocate(self, stmt: dict):
         """Emit DEALLOCATE statement."""

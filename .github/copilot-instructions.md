@@ -31,7 +31,7 @@ python3 run.py --fc ifort --cc g++     # Use ifort (default)
 python3 run.py --fc gfortran           # Use gfortran
 
 # Essential flags:
-python3 run.py --int8 --real8 --clean  # 8-byte types + full rebuild
+python3 run.py --int8 --real8  # 8-byte types 
 python3 run.py -j4 -k                  # Parallel build, continue on error
 
 # Pipeline (standalone conversion):

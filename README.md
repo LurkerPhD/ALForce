@@ -87,7 +87,7 @@ python run.py --fc ifort --cc g++            # Use ifort + g++
 python run.py --fc gfortran --cc g++         # Use gfortran + g++
 
 # 8-byte integer/real flags:
-python run.py --int8 --real8 --clean
+python run.py --int8 --real8
 
 # Keep going on failure:
 python run.py -k

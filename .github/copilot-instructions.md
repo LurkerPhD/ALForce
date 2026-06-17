@@ -44,7 +44,7 @@ python3 run_pipeline.py --status               # Show pipeline progress
 python3 test_parse.py
 ```
 
-Always pass `--clean` between development iterations. Use `--int8 --real8` by default (matches reference ifort config). ifort support is priority.
+Use `--int8 --real8` by default (matches reference ifort config). ifort support is priority.
 
 ## Architecture
 
@@ -126,7 +126,7 @@ build_test/test_run.log      # Summary with [HH:MM:SS]
 1. Pick one non-blacklisted test case to fix
 2. Try ifort first; if it fails, try `--fc gfortran`. If both fail → mark SKIP
 3. Modify `deepf2c/runtime/` headers or pipeline `.py` scripts
-4. Test: `python3 run.py <name> --int8 --real8 --clean` — **never run the full suite**
+4. Test: `python3 run.py <name> --int8 --real8` — **never run the full suite**
 5. After each PASS, add a numbered spec file to `docs/spec/NN-my-fix.md`
 6. Manually update `PROGRESS.md`: toggle `[ ]` → `[x]`, update stats table. **Do not change structure.**
 7. After each fix: `git add -A && git commit -m "..."` with `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com`

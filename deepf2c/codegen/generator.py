@@ -10543,8 +10543,8 @@ class CppGenerator:
                         is_deferred = True
                 
                 if is_allocatable:
-                    # ALLOCATABLE: owns its data
-                    self._emit(f"std::vector<{type_str}> {_safe_ident(vname)};")
+                    # ALLOCATABLE: use f2c::arr (dynamic, owns its data)
+                    self._emit(f"f2c::arr<{c_type}, 1> {_safe_ident(vname)};")
                     self._declared_dims[vname.lower()] = dims
                     self._vector_vars.add(vname)
                 elif is_deferred and is_pointer:
@@ -10554,8 +10554,8 @@ class CppGenerator:
                     self._vector_vars.add(vname)
                     self._pointer_vars.add(vname)
                 elif is_deferred:
-                    # Deferred-shape (not allocatable, not pointer)
-                    self._emit(f"std::vector<{type_str}> {_safe_ident(vname)};")
+                    # Deferred-shape (not allocatable, not pointer): use f2c::arr
+                    self._emit(f"f2c::arr<{c_type}, 1> {_safe_ident(vname)};")
                     self._declared_dims[vname.lower()] = dims
                     self._vector_vars.add(vname)
                 else:
@@ -10623,26 +10623,26 @@ class CppGenerator:
                                     self._emit(f"{_arr_type} {_sn}{{{dims_init}}};")
                                 self._local_var_types[_sn] = _arr_type
                             elif _total_elems > 0 and _total_elems < 262144:
-                                if len(dim_strs) == 2:
-                                    dims_init = "{" + ", ".join(dim_strs) + "}"
-                                    self._emit(f"f2c::arr<{c_type}, 2> {_safe_ident(vname)}{{{dims_init}}};")
+                                # All multi-D arrays use f2c::arr<T, N>
+                                _nd = len(dim_strs)
+                                if _nd == 2:
+                                    self._emit(f"f2c::arr<{c_type}, 2> {_safe_ident(vname)}({dim_strs[0]}, {dim_strs[1]});")
                                     self._local_var_types[_safe_ident(vname)] = f"f2c::arr<{c_type}, 2>"
-                                elif len(dim_strs) == 3:
-                                    dims_init = "{" + ", ".join(dim_strs) + "}"
-                                    self._emit(f"f2c::arr<{c_type}, 3> {_safe_ident(vname)}{{{dims_init}}};")
+                                elif _nd == 3:
+                                    self._emit(f"f2c::arr<{c_type}, 3> {_safe_ident(vname)}({dim_strs[0]}, {dim_strs[1]}, {dim_strs[2]});")
                                     self._local_var_types[_safe_ident(vname)] = f"f2c::arr<{c_type}, 3>"
                                 else:
-                                    # 4+ dims: flatten to 1D
-                                    total = " * ".join(f"({s})" for s in dim_strs)
-                                    self._emit(f"{type_str} {_safe_ident(vname)}[{total}]{init_str};")
+                                    # 4+ dims: use f2c::arr<T, N> with proper rank, flat operator() access
+                                    _dim_args = ", ".join(dim_strs)
+                                    self._emit(f"f2c::arr<{c_type}, {_nd}> {_safe_ident(vname)}({_dim_args});")
+                                    self._local_var_types[_safe_ident(vname)] = f"f2c::arr<{c_type}, {_nd}>"
                             else:
-                                # Large or variable-sized array: use std::vector
-                                total = " * ".join(f"({s})" for s in dim_strs)
-                                if not static_kw:
-                                    self._emit(f"std::vector<{type_str}> {_safe_ident(vname)}({total});")
-                                    self._vector_vars.add(vname)
-                                else:
-                                    self._emit(f"{type_str} {_safe_ident(vname)}[{total}]{init_str};")
+                                # Large or variable-sized array: use f2c::arr
+                                _nd = len(dim_strs)
+                                _dim_args = ", ".join(dim_strs)
+                                self._emit(f"f2c::arr<{c_type}, {_nd}> {_safe_ident(vname)}({_dim_args});")
+                                self._local_var_types[_safe_ident(vname)] = f"f2c::arr<{c_type}, {_nd}>"
+                                self._vector_vars.add(vname)
                         elif len(dim_strs) == 1:
                             # Wrap with static_cast<int> to avoid narrowing warning
                             # when dimension is f2c_integer (int64_t) in --int8 mode

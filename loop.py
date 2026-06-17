@@ -3,7 +3,7 @@
 DeepF2C 迭代修复循环
 
 每次迭代:
-  1. 运行回归测试: python3 run.py --real8 --int8 -j8 --clean
+  1. 运行回归测试: python3 run.py --real8 --int8 -j8
   2. 如果回归测试全部通过（退出码 0）→ 跳出循环，成功结束
   3. 如果存在失败案例（退出码非 0）→ 调用 copilot -p 修复
   4. 等待后回到步骤 1

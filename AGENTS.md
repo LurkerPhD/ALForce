@@ -31,7 +31,7 @@ python3 test_parse.py
 
 Generated C++ code must closely mirror the original Fortran structure — no large boilerplate blocks, no unnecessary wrapper classes or abstraction layers. Complex semantics go into runtime headers; the generated code stays lean and idiomatic.
 
-Always pass `--clean` between development iterations. Run `python3 run.py --real8 --int8 -j8 --clean` to verify changes. Success is determined by:
+Run `python3 run.py --real8 --int8 -j8 <name>` to verify changes. Success is determined by:
 - No errors in `build_test/cmake_build.log`
 - All tests PASS in `build_test/test_run.log` (summary line: no FAIL, ideally no DIFF)
 
@@ -78,7 +78,7 @@ Steps are incremental. Use `--force` to rerun completed steps.
 1. Pick a non-blacklisted test case to fix
 2. Try ifort first; if it fails, try `--fc gfortran`; if both fail → mark SKIP
 3. Modify `deepf2c/runtime/` headers or pipeline scripts
-4. Test: `python3 run.py <name> --int8 --real8 --clean` — **never run full suite**
+4. Test: `python3 run.py <name> --int8 --real8` — **never run full suite**
 5. After each PASS, add spec doc `docs/spec/NN-my-fix.md`
 6. Update `PROGRESS.md`: toggle `[ ]` → `[x]`, update stats table. **Do not change structure.**
 7. After each fix: `git add -A && git commit -m "..."` with `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com`

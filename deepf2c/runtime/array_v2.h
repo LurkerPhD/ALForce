@@ -69,6 +69,14 @@ struct arr {
         if constexpr (std::is_arithmetic_v<T>) _data.setZero();
     }
 
+    // Variadic dimension constructor (works for all N, e.g. gm2def(40) or gm2def(2,3))
+    template<typename... D, std::enable_if_t<(sizeof...(D) == N) && (std::is_integral_v<D> && ...), int> = 0>
+    explicit arr(D... dims) : _dims{static_cast<int>(dims)...} {
+        int s = 1; for (auto d : _dims) s *= d;
+        _data.resize(s);
+        if constexpr (std::is_arithmetic_v<T>) _data.setZero();
+    }
+
     // Construct from pointer + dims (copy data, own storage)
     arr(const T* src, std::array<int, N> dims)
         : _data([&]() {
@@ -115,7 +123,7 @@ struct arr {
     // Scalar broadcast
     void operator=(T val) { _data.setConstant(val); }
 
-    // Initializer list
+    // Initializer list (copies into existing storage, does not resize)
     void operator=(std::initializer_list<T> il) {
         int n = static_cast<int>(il.size()) < _data.size()
                 ? static_cast<int>(il.size()) : _data.size();
@@ -129,6 +137,11 @@ struct arr {
     T* data() { return _data.data(); }
 
     // Resize storage if needed (for std::copy into empty arr)
+    // Resize storage (for ALLOCATE compat)
+    void resize(int n) { _data.resize(n); _dims[0] = n; }
+    // DEALLOCATE compat
+    void clear() { _data.resize(0); _dims[0] = 0; }
+    void shrink_to_fit() {}
     void resize_if_needed(int n) { if (_data.size() != n) _data.resize(n); }
 
     // Dimension queries

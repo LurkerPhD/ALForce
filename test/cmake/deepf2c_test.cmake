@@ -183,7 +183,6 @@ function(deepf2c_add_single NAME FORT_SRC)
         set_source_files_properties("${GEN_DIR}/common_blocks.cpp" PROPERTIES GENERATED TRUE)
     endif()
     target_include_directories(f2c_${NAME}_cpp PRIVATE
-        "${GEN_DIR}"
         "${F2C_PROJ_ROOT}/deepf2c")
     target_link_libraries(f2c_${NAME}_cpp PRIVATE m)
     add_dependencies(f2c_${NAME}_cpp f2c_${NAME}_convert)

@@ -137,8 +137,11 @@ struct arr {
     T* data() { return _data.data(); }
 
     // Resize storage if needed (for std::copy into empty arr)
-    // Resize storage (for ALLOCATE compat)
-    void resize(int n) { _data.resize(n); _dims[0] = n; }
+    // Resize storage (returns 0 on success, non-zero on failure for ALLOCATE stat= compat)
+    int resize(int n) {
+        try { _data.resize(n); _dims[0] = n; return 0; }
+        catch (...) { return 1; }
+    }
     // DEALLOCATE compat
     void clear() { _data.resize(0); _dims[0] = 0; }
     void shrink_to_fit() {}

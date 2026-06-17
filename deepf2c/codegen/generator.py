@@ -7350,14 +7350,12 @@ class CppGenerator:
                 size_exprs = [self._expr_str(s) for s in shape]
                 size_expr = " * ".join(f"({s})" for s in size_exprs) if len(size_exprs) > 1 else size_exprs[0]
                 if stat_var:
-                    safe_stat = _safe_ident(stat_var)
-                    self._emit(f"{{ {safe_stat} = 0; try {{ {var_name}.resize({size_expr}); }} catch (...) {{ {safe_stat} = 1; }} }}")
+                    self._emit(f"{_safe_ident(stat_var)} = {var_name}.resize({size_expr});")
                 else:
                     self._emit(f"{var_name}.resize({size_expr});")
             else:
                 if stat_var:
-                    safe_stat = _safe_ident(stat_var)
-                    self._emit(f"{{ {safe_stat} = 0; try {{ {var_name}.resize(1); }} catch (...) {{ {safe_stat} = 1; }} }}")
+                    self._emit(f"{_safe_ident(stat_var)} = {var_name}.resize(1);")
                 else:
                     self._emit(f"{var_name}.resize(1);")
 

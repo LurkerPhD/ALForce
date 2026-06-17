@@ -7936,6 +7936,8 @@ class CppGenerator:
                     # For arr_view targets, use direct initializer_list assignment
                     if tgt_key and tgt_key in self._common_var_names:
                         self._emit(f"{tgt_str} = {{{items}}};")
+                    elif tgt_key and ("arr<" in str(self._local_var_types.get(tgt_key, "")) or "arr_view" in str(self._local_var_types.get(tgt_key, ""))):
+                        self._emit(f"{tgt_str} = {{{items}}};")
                     else:
                         _et = str(elem_type)
                         _sc = self._arr_element_type(_et)

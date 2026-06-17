@@ -363,14 +363,6 @@ constexpr f2c_integer ishft(f2c_integer i, f2c_integer shift) {
     return i;
 }
 
-// Fortran MAXVAL(arr): maximum value in an array
-template<typename T, std::size_t N>
-inline T maxval(const T (&arr)[N]) {
-    T m = arr[0];
-    for (std::size_t i = 1; i < N; i++) if (arr[i] > m) m = arr[i];
-    return m;
-}
-
 // ── COMMON block binding helper ─────────────────────────────
 // Sequentially binds each variable to the COMMON buffer at
 // increasing offsets.  Used by the F2C_COMMON macro.

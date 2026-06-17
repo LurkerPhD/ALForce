@@ -10556,7 +10556,7 @@ class CppGenerator:
                     # ALLOCATABLE: use f2c::arr with correct rank
                     _rank = len(dims) if dims else 1
                     _arr_type = f"f2c::arr<{c_type}, {_rank}>"
-                    self._emit(f"{_arr_type} {_safe_ident(vname)};")
+                    self._emit(f"f2c::arr<{c_type}, {_rank}> {_safe_ident(vname)};")
                     self._local_var_types[vname] = _arr_type
                     self._declared_dims[vname.lower()] = dims
                     self._vector_vars.add(vname)
@@ -10625,63 +10625,71 @@ class CppGenerator:
                                 _total_elems = 0
                             # Use arr for multi-D arrays
                             if init_vals:
-                                dims_init = "{" + ", ".join(dim_strs) + "}"
                                 _arr_type = f"f2c::arr<{c_type}, {len(dim_strs)}>"
                                 _sn = _safe_ident(vname)
                                 _vals = init_str[3:] if init_str.startswith(" = ") else init_str
+                                _dim_args = ", ".join(dim_strs)
                                 if _vals:
                                     # At file scope, use temporary C array + pointer constructor
                                     if not self.current_function:
                                         self._emit(f"static constexpr {c_type} _f2c_tmp_{_sn}[] = {_vals};")
-                                        self._emit(f"{_arr_type} {_sn}(_f2c_tmp_{_sn}, {dims_init});")
+                                        self._emit(f"{_arr_type} {_sn}(_f2c_tmp_{_sn}, {{{_dim_args}}});")
                                     else:
-                                        self._emit(f"{_arr_type} {_sn}{{{dims_init}}};")
-                                        self._emit(f"{_sn} = {_vals};")
+                                        _static_kw2 = "static " if is_static else ""
+                                        _skip_init2 = (is_static and init_str == " = {0}")
+                                        self._emit(f"{_static_kw2}{_arr_type} {_sn}({_dim_args});")
+                                        if _vals and not _skip_init2:
+                                            self._emit(f"{_sn} = {_vals};")
                                 else:
-                                    self._emit(f"{_arr_type} {_sn}{{{dims_init}}};")
+                                    _static_kw2 = "static " if (is_static and self.current_function) else ""
+                                    self._emit(f"{_static_kw2}{_arr_type} {_sn}({_dim_args});")
                                 self._local_var_types[_sn] = _arr_type
                             elif _total_elems > 0 and _total_elems < 262144:
                                 # All multi-D arrays use f2c::arr<T, N>
                                 _nd = len(dim_strs)
                                 if _nd == 2:
-                                    self._emit(f"f2c::arr<{c_type}, 2> {_safe_ident(vname)}({dim_strs[0]}, {dim_strs[1]});")
+                                    self._emit(f"{"static " if (is_static and self.current_function) else ""}f2c::arr<{c_type}, 2> {_safe_ident(vname)}({dim_strs[0]}, {dim_strs[1]});")
                                     self._local_var_types[_safe_ident(vname)] = f"f2c::arr<{c_type}, 2>"
                                 elif _nd == 3:
-                                    self._emit(f"f2c::arr<{c_type}, 3> {_safe_ident(vname)}({dim_strs[0]}, {dim_strs[1]}, {dim_strs[2]});")
+                                    self._emit(f"{"static " if (is_static and self.current_function) else ""}f2c::arr<{c_type}, 3> {_safe_ident(vname)}({dim_strs[0]}, {dim_strs[1]}, {dim_strs[2]});")
                                     self._local_var_types[_safe_ident(vname)] = f"f2c::arr<{c_type}, 3>"
                                 else:
                                     # 4+ dims: use f2c::arr<T, N> with proper rank, flat operator() access
                                     _dim_args = ", ".join(dim_strs)
-                                    self._emit(f"f2c::arr<{c_type}, {_nd}> {_safe_ident(vname)}({_dim_args});")
+                                    self._emit(f"{"static " if (is_static and self.current_function) else ""}f2c::arr<{c_type}, {_nd}> {_safe_ident(vname)}({_dim_args});")
                                     self._local_var_types[_safe_ident(vname)] = f"f2c::arr<{c_type}, {_nd}>"
                             else:
                                 # Large or variable-sized array: use f2c::arr
                                 _nd = len(dim_strs)
                                 _dim_args = ", ".join(dim_strs)
-                                self._emit(f"f2c::arr<{c_type}, {_nd}> {_safe_ident(vname)}({_dim_args});")
+                                self._emit(f"{"static " if (is_static and self.current_function) else ""}f2c::arr<{c_type}, {_nd}> {_safe_ident(vname)}({_dim_args});")
                                 self._local_var_types[_safe_ident(vname)] = f"f2c::arr<{c_type}, {_nd}>"
                                 self._vector_vars.add(vname)
                         elif len(dim_strs) == 1:
                             dim_expr = dim_strs[0]
                             _sn1 = _safe_ident(vname)
+                            _static_kw = "static " if (is_static and self.current_function) else ""
+                            _skip_init = (is_static and self.current_function and init_str == " = {0}")
                             if init_str.startswith(" = {") and not self.current_function:
                                 _vals1 = init_str[3:]
-                                self._emit(f"static constexpr {c_type} _f2c_tmp_{_sn1}[] = {_vals1};")
-                                self._emit(f"f2c::arr<{c_type}, 1> {_sn1}(_f2c_tmp_{_sn1}, {{{dim_expr}}});")
+                                self._emit(f"{_static_kw}static constexpr {c_type} _f2c_tmp_{_sn1}[] = {_vals1};")
+                                self._emit(f"{_static_kw}f2c::arr<{c_type}, 1> {_sn1}(_f2c_tmp_{_sn1}, {{{dim_expr}}});")
                             else:
-                                self._emit(f"f2c::arr<{c_type}, 1> {_sn1}({dim_expr});")
-                                if init_str.startswith(" = {"):
+                                self._emit(f"{_static_kw}f2c::arr<{c_type}, 1> {_sn1}({dim_expr});")
+                                if init_str.startswith(" = {") and not _skip_init:
                                     self._emit(f"{_sn1} = {init_str[3:]};")
                             self._local_var_types[_sn1] = f"f2c::arr<{c_type}, 1>"
                         else:
-                            self._emit(f"f2c::arr<{c_type}, 1> {_safe_ident(vname)}{{1}};")
+                            self._emit(f"{static_kw}f2c::arr<{c_type}, 1> {_safe_ident(vname)}(1);")
                             self._local_var_types[_safe_ident(vname)] = f"f2c::arr<{c_type}, 1>"
-                            if init_str.startswith(" = {"):
+                            _skip_init = (is_static and self.current_function and init_str == " = {0}")
+                            if init_str.startswith(" = {") and not _skip_init:
                                 self._emit(f"{_safe_ident(vname)} = {init_str[3:]};")
                     else:
-                        self._emit(f"f2c::arr<{c_type}, 1> {_safe_ident(vname)}{{1}};")
+                        self._emit(f"{static_kw}f2c::arr<{c_type}, 1> {_safe_ident(vname)}(1);")
                         self._local_var_types[_safe_ident(vname)] = f"f2c::arr<{c_type}, 1>"
-                        if init_str.startswith(" = {"):
+                        _skip_init = (is_static and init_str == " = {0}")
+                        if init_str.startswith(" = {") and not _skip_init:
                             self._emit(f"{_safe_ident(vname)} = {init_str[3:]};")
                     self._declared_dims[vname.lower()] = dims
             elif var_type == "CHARACTER":

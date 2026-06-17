@@ -359,6 +359,7 @@ struct arr_view {
         for (auto d : _dims) total *= d;
         _ptr = reinterpret_cast<T*>(base + offset);
         _total = total;
+        _lb.fill(1);
         offset += static_cast<int>(sizeof(T) * total);
     }
 

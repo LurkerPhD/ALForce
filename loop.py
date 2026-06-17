@@ -19,7 +19,7 @@ from datetime import datetime
 from pathlib import Path
 
 FINISHED_FLAG = "finished.txt"
-DEFAULT_WAIT = 10
+DEFAULT_WAIT = 1
 DEFAULT_MAX_ITER = 100
 
 # copilot 环境变量

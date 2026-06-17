@@ -9670,6 +9670,16 @@ class CppGenerator:
                             sym = FORTRAN_INTRINSIC_TO_C[fn.upper()]
                             args = i.get("args", [])
                             arg_strs = [self._expr_str(a) for a in args]
+                            # SIZEOF on arr/arr_view: total bytes = element_count * sizeof(element)
+                            if fn.upper() == "SIZEOF" and args:
+                                first_arg = args[0]
+                                if isinstance(first_arg, dict) and first_arg.get("__type__") == "Identifier":
+                                    aname = first_arg.get("name", "").lower()
+                                    vtype = self._local_var_types.get(aname, "")
+                                    if "arr<" in vtype or "arr_view<" in vtype:
+                                        _et = vtype.split("<", 1)[1].split(",", 1)[0].strip()
+                                        parts.append(f"({_safe_ident(aname)}.size() * sizeof({_et}))")
+                                        continue
                             # Handle multi-arg min/max: wrap in {} for initializer_list
                             if sym in ("std::min", "std::max") and len(arg_strs) > 2:
                                 parts.append(f"{sym}({{{', '.join(arg_strs)}}})")
@@ -11811,6 +11821,15 @@ class CppGenerator:
                 arg_strs = [self._expr_str(a) for a in args]
             # Known intrinsic: generate inline call (e.g. f2c::sum(a), f2c::maxloc(a))
             if c_func:
+                # SIZEOF on arr/arr_view: total bytes = element_count * sizeof(element)
+                if name.upper() == "SIZEOF" and args:
+                    first_arg = args[0]
+                    if isinstance(first_arg, dict) and first_arg.get("__type__") == "Identifier":
+                        aname = first_arg.get("name", "").lower()
+                        vtype = self._local_var_types.get(aname, "")
+                        if "arr<" in vtype or "arr_view<" in vtype:
+                            _et = vtype.split("<", 1)[1].split(",", 1)[0].strip()
+                            return f"({_safe_ident(aname)}.size() * sizeof({_et}))"
                 # SIZE on an assumed-shape parameter → use hidden shape param
                 if name.upper() == "SIZE" and args:
                     first_arg = args[0]

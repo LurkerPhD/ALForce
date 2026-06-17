@@ -8011,12 +8011,15 @@ class CppGenerator:
                 dims = self._get_var_dim(tgt_key)
                 # Check if target has deferred-shape dims on a non-pointer std::vector
                 # (allocatable or deferred-shape, but NOT a POINTER array)
-                # → use initializer_list assignment for automatic reallocation
+                # → use initializer_list assignment, with resize for
+                # Fortran 2003+ reallocation-on-assignment semantics
                 if (tgt_key and tgt_key not in self._pointer_vars
                     and any(
                         isinstance(d, list) and len(d) == 1 and d[0] == ":"
                         for d in dims
                     )):
+                    _n_vals = len(vals)
+                    self._emit(f"{tgt_str}.resize({_n_vals});")
                     self._emit(f"{tgt_str} = {{{items}}};")
                     return
                 total = 1

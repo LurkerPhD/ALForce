@@ -10679,6 +10679,8 @@ class CppGenerator:
                                 self._emit(f"{_static_kw}f2c::arr<{c_type}, 1> {_sn1}({dim_expr});")
                                 if init_str.startswith(" = {") and not _skip_init:
                                     self._emit(f"{_sn1} = {init_str[3:]};")
+                                elif init_str.startswith(" = ") and not _skip_init:
+                                    self._emit(f"{_sn1} = {init_str[3:]};")
                             self._local_var_types[_sn1] = f"f2c::arr<{c_type}, 1>"
                         else:
                             self._emit(f"{static_kw}f2c::arr<{c_type}, 1> {_safe_ident(vname)}(1);")

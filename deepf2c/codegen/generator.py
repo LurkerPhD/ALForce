@@ -8195,22 +8195,35 @@ class CppGenerator:
                                     _collect_arr_ids(v)
                         _collect_arr_ids(value)
                         if arr_vars:
-                            # Pre-assign a unique batch ID so all wrappers in this block are unique
-                            self._tmp_counter += 1
-                            _aw_batch = self._tmp_counter
-                            # Generate arr_view wrapper variables - compute total size from ALL dimensions
-                            for vn in sorted(arr_vars):
-                                fnm = _safe_ident(vn)
-                                raw_type = self._local_var_types.get(vn, "f2c_real")
-                                # For arr/arr_view/col_arr types, extract element type and use .data()
-                                if "arr_view<" in raw_type or "arr<" in raw_type or "col_arr2d" in raw_type or "col_arr3d" in raw_type:
-                                    _start = raw_type.find('<')
-                                    _end = raw_type.find(',')
-                                    if _end < 0:
-                                        _end = raw_type.find('>')
-                                    vtype = raw_type[_start+1:_end].strip() if _start >= 0 and _end > _start else "f2c_real"
-                                    vtype = vtype.replace('static ', '').replace('f2c::data_var<', '').replace('>', '')
-                                    arr_ptr = f"{fnm}.data()"
+                            # Check if ALL array variables in the expression are
+                            # f2c::arr types (not raw C arrays or pointers).
+                            # With unified arr, we can pass them directly — wrapper
+                            # variables are only needed for non-arr array types.
+                            _all_are_arr = True
+                            for vn in arr_vars:
+                                _vt = self._local_var_types.get(vn, "")
+                                if "arr<" not in _vt and "arr_view" not in _vt and "col_arr" not in _vt:
+                                    _all_are_arr = False
+                                    break
+                            if _all_are_arr:
+                                # Direct assignment — operators use Eigen::Map internally
+                                self._emit(f"{tgt_str} = ({val_str});")
+                                return
+                            else:
+                                # Generate arr wrapper variables for non-arr types
+                                self._tmp_counter += 1
+                                _aw_batch = self._tmp_counter
+                                for vn in sorted(arr_vars):
+                                    fnm = _safe_ident(vn)
+                                    raw_type = self._local_var_types.get(vn, "f2c_real")
+                                    if "arr<" in raw_type or "col_arr2d" in raw_type or "col_arr3d" in raw_type:
+                                        _start = raw_type.find('<')
+                                        _end = raw_type.find(',')
+                                        if _end < 0:
+                                            _end = raw_type.find('>')
+                                        vtype = raw_type[_start+1:_end].strip() if _start >= 0 and _end > _start else "f2c_real"
+                                        vtype = vtype.replace('static ', '').replace('f2c::data_var<', '').replace('>', '')
+                                        arr_ptr = f"{fnm}.data()"
                                 else:
                                     vtype = raw_type
                                     arr_ptr = fnm
@@ -8312,22 +8325,31 @@ class CppGenerator:
                                     _collect_arr_ids2(v)
                         _collect_arr_ids2(value)
                         if arr_vars:
-                            self._tmp_counter += 1
-                            _aw_batch = self._tmp_counter
-                            for vn in sorted(arr_vars):
-                                fnm = _safe_ident(vn)
-                                raw_type = self._local_var_types.get(vn, "f2c_real")
-                                # For arr/arr_view/col_arr types, extract element type and use .data()
-                                if "arr_view<" in raw_type or "arr<" in raw_type or "col_arr2d" in raw_type or "col_arr3d" in raw_type:
-                                    # Extract element type from "<T, ...>" using string ops
-                                    _start = raw_type.find('<')
-                                    _end = raw_type.find(',')
-                                    if _end < 0:
-                                        _end = raw_type.find('>')
-                                    vtype = raw_type[_start+1:_end].strip() if _start >= 0 and _end > _start else "f2c_real"
-                                    # Strip "static " prefix and "f2c::data_var<...>" wrapper
-                                    vtype = vtype.replace('static ', '').replace('f2c::data_var<', '').replace('>', '')
-                                    arr_ptr = f"{fnm}.data()"
+                            # Check if ALL array variables are f2c::arr — no wrapping needed
+                            _all_are_arr = True
+                            for vn in arr_vars:
+                                _vt = self._local_var_types.get(vn, "")
+                                if "arr<" not in _vt and "col_arr" not in _vt:
+                                    _all_are_arr = False
+                                    break
+                            if _all_are_arr:
+                                # Direct intrinsic call — operators use Eigen::Map internally
+                                self._emit(f"{tgt_str} = {val_str};")
+                                return
+                            else:
+                                self._tmp_counter += 1
+                                _aw_batch = self._tmp_counter
+                                for vn in sorted(arr_vars):
+                                    fnm = _safe_ident(vn)
+                                    raw_type = self._local_var_types.get(vn, "f2c_real")
+                                    if "arr<" in raw_type or "col_arr2d" in raw_type or "col_arr3d" in raw_type:
+                                        _start = raw_type.find('<')
+                                        _end = raw_type.find(',')
+                                        if _end < 0:
+                                            _end = raw_type.find('>')
+                                        vtype = raw_type[_start+1:_end].strip() if _start >= 0 and _end > _start else "f2c_real"
+                                        vtype = vtype.replace('static ', '').replace('f2c::data_var<', '').replace('>', '')
+                                        arr_ptr = f"{fnm}.data()"
                                 else:
                                     vtype = raw_type
                                     arr_ptr = fnm
@@ -12666,12 +12688,13 @@ class CppGenerator:
                         nm = orig.get("name", "").lower()
                         fnm = _safe_ident(nm)
                         raw_type = self._local_var_types.get(nm, "f2c_real")
-                        # For arr/arr_view/col_arr types, extract element type and use .data()
-                        if "arr_view<" in raw_type or "arr<" in raw_type or "col_arr2d" in raw_type or "col_arr3d" in raw_type:
+                        # Skip wrapper for f2c::arr types — unified arr uses Eigen::Map internally
+                        if "arr<" in raw_type or "col_arr" in raw_type:
+                            # Just record to prevent fallthrough to else
+                            pass
+                        elif "fstring" in raw_type or "arr_view" in raw_type:
                             _start = raw_type.find('<')
                             _end = raw_type.find(',')
-                            if _end < 0:
-                                _end = raw_type.find('>')
                             if _end < 0:
                                 _end = raw_type.find('>')
                             vtype = raw_type[_start+1:_end].strip() if _start >= 0 and _end > _start else "f2c_real"
@@ -12680,18 +12703,22 @@ class CppGenerator:
                         else:
                             vtype = raw_type
                             arr_ptr = fnm
-                        dims = self._get_var_dim(nm)
-                        self._tmp_counter += 1
-                        ci = self._tmp_counter
-                        if len(dims) >= 2:
-                            d1 = self._array_dim_size(dims[0], fnm)
-                            d2 = self._array_dim_size(dims[1], fnm)
-                            self._emit(f"f2c::arr<{vtype}, 2> _aw_{nm}_{ci}({arr_ptr}, {{{d1}, {d2}}});")
-                            wrap_map[side] = f"_aw_{nm}_{ci}"
+                        # Only emit wrapper for non-arr types
+                        if not ("arr<" in raw_type or "col_arr" in raw_type):
+                            dims = self._get_var_dim(nm)
+                            self._tmp_counter += 1
+                            ci = self._tmp_counter
+                            if len(dims) >= 2:
+                                d1 = self._array_dim_size(dims[0], fnm)
+                                d2 = self._array_dim_size(dims[1], fnm)
+                                self._emit(f"f2c::arr<{vtype}, 2> _aw_{nm}_{ci}({arr_ptr}, {{{d1}, {d2}}});")
+                                wrap_map[side] = f"_aw_{nm}_{ci}"
+                            else:
+                                d1 = self._array_dim_size(dims[0], fnm)
+                                self._emit(f"f2c::arr<{vtype}> _aw_{nm}_{ci}({arr_ptr}, {{{d1}}});")
+                                wrap_map[side] = f"_aw_{nm}_{ci}"
                         else:
-                            d1 = self._array_dim_size(dims[0], fnm)
-                            self._emit(f"f2c::arr<{vtype}> _aw_{nm}_{ci}({arr_ptr}, {{{d1}}});")
-                            wrap_map[side] = f"_aw_{nm}_{ci}"
+                            wrap_map[side] = expr
                     else:
                         wrap_map[side] = expr
                 left = wrap_map["left"]

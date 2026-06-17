@@ -11,7 +11,7 @@ DeepF2C is a Fortran-to-C++ transpiler targeting **ABI-level compatibility**. Mi
 
 **Reference compiler**: ifort (2021.4.0). gfortran is secondary.
 
-**Requirements**: Python 3.8+, g++ 8+, ifort (2021.4.0), CMake 3.14+.
+**Requirements**: Python 3.8+, g++ 8+, ifort (2021.4.0), CMake 3.14+. Prefer `pypy3` over `python3` when running scripts (faster); fall back to `python3` if `pypy3` is unavailable.
 
 ## Intermediate JSON Format
 
@@ -31,3 +31,11 @@ Pipeline steps communicate through JSON files. AST is serialized via `ast_to_dic
 ## Copilot Task Runner (Meta-Tooling)
 
 `loop.py` iterates through `todo.md` pending items and calls `copilot -p` for each. Supports `--wait N`, `--max-iter N`, `--no-todo`. Not to be confused with `run.py`.
+
+## Pre-Commit Checklist
+
+Before every commit, run full regression test and verify all tests PASS:
+```bash
+pypy3 run.py --real8 --int8 --clean
+```
+If `pypy3` is unavailable, use `python3` instead.

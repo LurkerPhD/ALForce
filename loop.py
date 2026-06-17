@@ -3,7 +3,7 @@
 DeepF2C 迭代修复循环
 
 每次迭代:
-  1. 运行回归测试: python3 run.py --real8 --int8 -j8
+  1. 运行回归测试: pypy3 run.py --real8 --int8 -j8  (优先 pypy3，回退 python3)
   2. 如果回归测试全部通过（退出码 0）→ 跳出循环，成功结束
   3. 如果存在失败案例（退出码非 0）→ 调用 copilot -p 修复
   4. 等待后回到步骤 1
@@ -14,14 +14,15 @@ DeepF2C 迭代修复循环
   python3 loop.py --max-iter 20    # 最大迭代次数
 """
 
-import subprocess, sys, time, argparse, os
+import subprocess, sys, time, argparse, os, shutil
 from datetime import datetime
 from pathlib import Path
 
 FINISHED_FLAG = "finished.txt"
 DEFAULT_WAIT = 1
 DEFAULT_MAX_ITER = 100
-
+# Python 解释器：优先 pypy3，回退到当前解释器
+PYTHON_RUNNER = shutil.which("pypy3") or sys.executable
 # copilot 环境变量
 COPILOT_ENV = {
     key: val for key, val in {
@@ -88,17 +89,17 @@ def main():
     args = ap.parse_args()
 
     all_pass = False
-    for iteration in range(1, args.max_iter + 1):
+    while True:
         print(f"\n{'='*60}")
         print(f"[{ts()}] 迭代 {iteration}/{args.max_iter}")
         print(f"{'='*60}")
 
         if args.update_todo:
             # 先进行回归测试
-            test_cmd = ["python3", "run.py", "--real8", "--int8", "-j8"]
+            test_cmd = [PYTHON_RUNNER, "run.py", "--real8", "--int8", "-j8"]
             print(f"[{ts()}] 运行回归测试: {' '.join(test_cmd)}")
             test_rc = run_command(test_cmd)
-            run_command(["python3", "gen_progress.py", "--quiet"])
+            run_command([PYTHON_RUNNER, "gen_progress.py", "--quiet"])
             print(f"[{ts()}] 形成todo列表") 
 
         # 解析 todo.md，如果没有待修复项则退出
@@ -132,7 +133,7 @@ def main():
 
         if "案例" in test_name:
             test_name_clean = test_name.split(" ")[0]
-            test_cmd = ["python3", "run.py", "--real8", "--int8", test_name_clean]
+            test_cmd = [PYTHON_RUNNER, "run.py", "--real8", "--int8", test_name_clean]
             print(f"[{ts()}] 验证修复: {' '.join(test_cmd)}")
             test_rc = run_command(test_cmd)
             if test_rc == 0:

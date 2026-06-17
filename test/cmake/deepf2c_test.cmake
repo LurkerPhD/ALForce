@@ -23,6 +23,16 @@ macro(deepf2c_setup)
     option(REAL8  "REAL is 8 bytes"    OFF)
     set(FC_COMPILER "gfortran" CACHE STRING "Fortran compiler short name")
 
+    # ── Python interpreter: prefer pypy3 for speed, fallback to python3 ──
+    find_program(F2C_PYTHON3 pypy3)
+    if(F2C_PYTHON3)
+        set(F2C_PYTHON_EXECUTABLE "${F2C_PYTHON3}" CACHE INTERNAL "Python for pipeline")
+        message(STATUS "  deepf2c: using pypy3 for pipeline")
+    else()
+        set(F2C_PYTHON_EXECUTABLE "${Python3_EXECUTABLE}" CACHE INTERNAL "Python for pipeline")
+        message(STATUS "  deepf2c: pypy3 not found, using ${Python3_EXECUTABLE}")
+    endif()
+
     # ── Fortran flags ──────────────────────────────────────────
     if(FC_COMPILER MATCHES "gfortran")
         set(FORT_BASE "-std=legacy -fcray-pointer -fallow-invalid-boz -fdec -finit-character=32 -finit-local-zero -fPIE")
@@ -97,7 +107,7 @@ macro(deepf2c_setup)
 endmacro()
 
 function(deepf2c_pipeline_cmd out_var name source_files gen_dir work_dir)
-    set(cmd "${Python3_EXECUTABLE}" "${F2C_PROJ_ROOT}/run_pipeline.py")
+    set(cmd "${F2C_PYTHON_EXECUTABLE}" "${F2C_PROJ_ROOT}/run_pipeline.py")
     foreach(f ${source_files})
         list(APPEND cmd "${f}")
     endforeach()

@@ -7,7 +7,7 @@ COMMON block declarations.
 """
 
 import re
-from typing import List, Set
+from typing import Dict, List, Optional, Set, Tuple
 from deepf2c.ast_nodes import (
     ASTNode, NodeType, Program, Subroutine, Function,
     Declaration, Assignment, PointerAssignment, Call, IfBlock, DoLoop,
@@ -205,7 +205,7 @@ class CppGenerator:
             return False
         return all(isinstance(i, dict) and i.get("__type__") == "Identifier" for i in indices)
 
-    def _collect_stmt_func_info(self, body: list, declared: set = None) -> tuple[set, set]:
+    def _collect_stmt_func_info(self, body: list, declared: set = None) -> Tuple[set, set]:
         """Scan body for statement function definitions.
         declared: set of explicitly declared variable names (lowered) to exclude.
         Returns: (func_names, param_names) as sets of lowercased names.
@@ -3633,11 +3633,11 @@ class CppGenerator:
                 self._emit("}")
             self._emit()
 
-    def _collect_first_uses(self, body: list, declared: set) -> dict[str, tuple[bool, int]]:
+    def _collect_first_uses(self, body: list, declared: set) -> Dict[str, Tuple[bool, int]]:
         """Scan body in order.  Returns {name: (needs_init, first_stmt_index)}.
         needs_init=True means first use is a read (needs = {0} initialiser)."""
-        first: dict[str, tuple[bool, int]] = {}
-        seen: set[str] = set()
+        first: Dict[str, Tuple[bool, int]] = {}
+        seen: Set[str] = set()
         stmt_idx = [0]  # boxed counter
 
         def _visit_read(n: str):
@@ -8584,7 +8584,7 @@ class CppGenerator:
                 arg_types.append("")
         return arg_types
 
-    def _match_generic_procedure(self, specific_procs: list, args: list, arg_types: list) -> str | None:
+    def _match_generic_procedure(self, specific_procs: list, args: list, arg_types: list) -> Optional[str]:
         """Match argument types against specific procedures and return the resolved
         procedure name, or None if no match."""
         for proc_name in specific_procs:
@@ -10884,22 +10884,24 @@ class CppGenerator:
                             elif _total_elems > 0 and _total_elems < 262144:
                                 # All multi-D arrays use f2c::arr<T, N>
                                 _nd = len(dim_strs)
+                                _static_kw2 = "static " if (is_static and self.current_function) else ""
                                 if _nd == 2:
-                                    self._emit(f"{"static " if (is_static and self.current_function) else ""}f2c::arr<{c_type}, 2> {_safe_ident(vname)}({dim_strs[0]}, {dim_strs[1]});")
+                                    self._emit(f"{_static_kw2}f2c::arr<{c_type}, 2> {_safe_ident(vname)}({dim_strs[0]}, {dim_strs[1]});")
                                     self._local_var_types[_safe_ident(vname)] = f"f2c::arr<{c_type}, 2>"
                                 elif _nd == 3:
-                                    self._emit(f"{"static " if (is_static and self.current_function) else ""}f2c::arr<{c_type}, 3> {_safe_ident(vname)}({dim_strs[0]}, {dim_strs[1]}, {dim_strs[2]});")
+                                    self._emit(f"{_static_kw2}f2c::arr<{c_type}, 3> {_safe_ident(vname)}({dim_strs[0]}, {dim_strs[1]}, {dim_strs[2]});")
                                     self._local_var_types[_safe_ident(vname)] = f"f2c::arr<{c_type}, 3>"
                                 else:
                                     # 4+ dims: use f2c::arr<T, N> with proper rank, flat operator() access
                                     _dim_args = ", ".join(dim_strs)
-                                    self._emit(f"{"static " if (is_static and self.current_function) else ""}f2c::arr<{c_type}, {_nd}> {_safe_ident(vname)}({_dim_args});")
+                                    self._emit(f"{_static_kw2}f2c::arr<{c_type}, {_nd}> {_safe_ident(vname)}({_dim_args});")
                                     self._local_var_types[_safe_ident(vname)] = f"f2c::arr<{c_type}, {_nd}>"
                             else:
                                 # Large or variable-sized array: use f2c::arr
                                 _nd = len(dim_strs)
+                                _static_kw2 = "static " if (is_static and self.current_function) else ""
                                 _dim_args = ", ".join(dim_strs)
-                                self._emit(f"{"static " if (is_static and self.current_function) else ""}f2c::arr<{c_type}, {_nd}> {_safe_ident(vname)}({_dim_args});")
+                                self._emit(f"{_static_kw2}f2c::arr<{c_type}, {_nd}> {_safe_ident(vname)}({_dim_args});")
                                 self._local_var_types[_safe_ident(vname)] = f"f2c::arr<{c_type}, {_nd}>"
                                 self._vector_vars.add(vname)
                         elif len(dim_strs) == 1:
@@ -11486,7 +11488,7 @@ class CppGenerator:
             end = gt
         return inner[:end].strip()
 
-    def _arr_view_param_decl(self, pname: str, ptype: str, param_dims: dict) -> tuple[str, str] | None:
+    def _arr_view_param_decl(self, pname: str, ptype: str, param_dims: dict) -> Optional[Tuple[str, str]]:
         """Generate arr_view declaration for array parameter.
         
         Returns (decl_line, arrview_type_str) or None if dimensions are not usable.

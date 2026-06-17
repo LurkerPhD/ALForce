@@ -41,21 +41,23 @@
 
 ### Basic Usage
 
+> **Python runner**: Prefer `pypy3` (faster). If `pypy3` is not available, replace with `python3` or `python`.
+
 ```bash
 # Convert a single Fortran file
-python run_pipeline.py path/to/source.f
+pypy3 run_pipeline.py path/to/source.f
 
 # Convert an entire directory
-python run_pipeline.py src/fortran/
+pypy3 run_pipeline.py src/fortran/
 
 # Step control — parse only, don't generate
-python run_pipeline.py src/ --to-step parse
+pypy3 run_pipeline.py src/ --to-step parse
 
 # Resume from a specific step
-python run_pipeline.py --from-step analyze
+pypy3 run_pipeline.py --from-step analyze
 
 # Specify integer/real width for C++ generation
-python run_pipeline.py src/ --int8 --real8
+pypy3 run_pipeline.py src/ --int8 --real8
 
 # Check pipeline status
 python run_pipeline.py --status

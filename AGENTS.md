@@ -6,32 +6,34 @@ DeepF2C is a Fortran-to-C++ transpiler targeting ABI-level binary compatibility.
 
 ## Build, Test, and Debug Commands
 
+> **Python runner**: Prefer `pypy3` (faster). If `pypy3` is not available, replace with `python3`.
+
 ```bash
 # Test runner (primary workflow)
-python3 run.py <test_name>       # Run single test in diff mode
-python3 run.py --filter common   # Run tests matching name pattern
-python3 run.py --run fort <name> # Build Fortran, run, save output
-python3 run.py --run f2c  <name> # Fortran → C++ conversion only
-python3 run.py --run cpp  <name> # Convert → build → run C++
-python3 run.py --run diff <name> # Compare C++ vs cached Fortran
-python3 run.py -j4               # Parallel build
-python3 run.py --clean           # Full rebuild
-python3 run.py --int8 --real8    # 8-byte integer/real flags
-python3 run.py -k                # Continue on failure
-python3 run.py --fc ifort        # Use ifort (default)
-python3 run.py --fc gfortran     # Use gfortran
+pypy3 run.py <test_name>       # Run single test in diff mode
+pypy3 run.py --filter common   # Run tests matching name pattern
+pypy3 run.py --run fort <name> # Build Fortran, run, save output
+pypy3 run.py --run f2c  <name> # Fortran → C++ conversion only
+pypy3 run.py --run cpp  <name> # Convert → build → run C++
+pypy3 run.py --run diff <name> # Compare C++ vs cached Fortran
+pypy3 run.py -j4               # Parallel build
+pypy3 run.py --clean           # Full rebuild
+pypy3 run.py --int8 --real8    # 8-byte integer/real flags
+pypy3 run.py -k                # Continue on failure
+pypy3 run.py --fc ifort        # Use ifort (default)
+pypy3 run.py --fc gfortran     # Use gfortran
 
 # Pipeline (standalone conversion)
-python3 run_pipeline.py path/to/source.f
-python3 run_pipeline.py src/ --to-step parse  # Stop at parse step
+pypy3 run_pipeline.py path/to/source.f
+pypy3 run_pipeline.py src/ --to-step parse  # Stop at parse step
 
 # Parser-only smoke test
-python3 test_parse.py
+pypy3 test_parse.py
 ```
 
 Generated C++ code must closely mirror the original Fortran structure — no large boilerplate blocks, no unnecessary wrapper classes or abstraction layers. Complex semantics go into runtime headers; the generated code stays lean and idiomatic.
 
-Run `python3 run.py --real8 --int8 -j8 <name>` to verify changes. Success is determined by:
+Run `pypy3 run.py --real8 --int8 -j8 <name>` to verify changes. Success is determined by:
 - No errors in `build_test/cmake_build.log`
 - All tests PASS in `build_test/test_run.log` (summary line: no FAIL, ideally no DIFF)
 
@@ -78,10 +80,11 @@ Steps are incremental. Use `--force` to rerun completed steps.
 1. Pick a non-blacklisted test case to fix
 2. Try ifort first; if it fails, try `--fc gfortran`; if both fail → mark SKIP
 3. Modify `deepf2c/runtime/` headers or pipeline scripts
-4. Test: `python3 run.py <name> --int8 --real8` — **never run full suite**
+4. Test: `pypy3 run.py <name> --int8 --real8` — **never run full suite**
 5. After each PASS, add spec doc `docs/spec/NN-my-fix.md`
 6. Update `PROGRESS.md`: toggle `[ ]` → `[x]`, update stats table. **Do not change structure.**
-7. After each fix: `git add -A && git commit -m "..."` with `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com`
+7. Run full regression test: `pypy3 run.py --real8 --int8 --clean` — **all tests must PASS before commit**
+8. After each fix: `git add -A && git commit -m "..."` with `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com`
 
 ### SKIP Criteria
 

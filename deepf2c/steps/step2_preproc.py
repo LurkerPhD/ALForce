@@ -6,6 +6,7 @@ import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 import argparse
+from typing import List, Optional, Tuple
 from deepf2c.pipeline_utils import read_json, write_json, setup_logging, text_sha256
 
 
@@ -90,7 +91,7 @@ def _is_inside_string(text: str) -> bool:
     return in_string
 
 
-def _join_fixed_format(lines: list[str]) -> list[str]:
+def _join_fixed_format(lines: List[str]) -> List[str]:
     """Join fixed-format Fortran continuation lines.
 
     Returns logical lines with 6-column padding preserved so the
@@ -160,7 +161,7 @@ def _join_fixed_format(lines: list[str]) -> list[str]:
     return [l + '\n' for l in result]
 
 
-def _join_free_format(lines: list[str]) -> list[str]:
+def _join_free_format(lines: List[str]) -> List[str]:
     """Join free-format Fortran continuation lines.
 
     Free format rules:
@@ -195,7 +196,7 @@ def _join_free_format(lines: list[str]) -> list[str]:
     return result
 
 
-def _resolve_include_line(line: str, source_dir: str, include_dirs: list[str]) -> str | None:
+def _resolve_include_line(line: str, source_dir: str, include_dirs: List[str]) -> Optional[str]:
     """Resolve an INCLUDE line to the full path of the included file.
 
     Returns the resolved path as a string, or None if not found.
@@ -225,7 +226,7 @@ def _resolve_include_line(line: str, source_dir: str, include_dirs: list[str]) -
     return None
 
 
-def _inline_includes(text: str, filepath: str, include_dirs: list[str]) -> tuple[str, list[dict]]:
+def _inline_includes(text: str, filepath: str, include_dirs: List[str]) -> Tuple[str, List[dict]]:
     """Resolve and inline INCLUDE directives in preprocessed text.
 
     Returns (new_text, included_file_infos) where included_file_infos is a
@@ -269,7 +270,7 @@ def _inline_includes(text: str, filepath: str, include_dirs: list[str]) -> tuple
     return "\n".join(new_lines), resolved
 
 
-def preprocess_file(filepath: str, include_dirs: list[str] | None = None) -> dict:
+def preprocess_file(filepath: str, include_dirs: Optional[List[str]] = None) -> dict:
     """Preprocess a single Fortran file."""
     if include_dirs is None:
         include_dirs = []

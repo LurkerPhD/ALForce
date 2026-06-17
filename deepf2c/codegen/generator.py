@@ -11494,7 +11494,14 @@ class CppGenerator:
         Returns (decl_line, arrview_type_str) or None if dimensions are not usable.
         Only generates arr_view when all dimension sizes are numeric constants,
         since symbolic dims (e.g. n, m) may not be in scope at declaration point.
+        Assumed-size (*) or deferred-shape (:) dimensions are replaced with 0
+        (stride is computed from the first dimension only; last-* dim is unused
+        in column-major operator() formulas).
+        Character types are excluded — character array params need raw pointer
+        for fstring::write_substr() and other character-specific operations.
         """
+        if "fstring" in ptype:
+            return None
         pname_low = pname.lower()
         dims = param_dims.get(pname_low, [])
         if not dims:
@@ -11502,13 +11509,19 @@ class CppGenerator:
         dim_strs = []
         for d in dims:
             if isinstance(d, list) and len(d) > 0:
-                # Check for assumed-size (*) or deferred-shape (:) dimensions
+                # Check for assumed-size (*) or deferred-shape (:)
+                is_assumed = False
                 if len(d) >= 2 and d[1] in ("*", ":", None):
-                    return None
+                    is_assumed = True
                 if len(d) == 1 and d[0] in ("*", ":"):
-                    return None
+                    is_assumed = True
+                if is_assumed:
+                    # Use 0 for assumed-size dim — operator() formula doesn't
+                    # need the last dimension's size (stride comes from d1).
+                    dim_strs.append("0")
+                    continue
                 sz = self._array_dim_size(d, pname)
-                # Only use numeric constants — symbolic dims (e.g. n) may not be in scope
+                # Only use numeric constants — symbolic dims may not be in scope
                 if sz.lstrip('-').isdigit():
                     dim_strs.append(sz)
                 else:
@@ -11525,7 +11538,7 @@ class CppGenerator:
             av_type = f"f2c::arr<{ptype}>"
         else:
             av_type = f"f2c::arr<{ptype}, {n_dim}>"
-        decl = f"{av_type} {_safe_ident(pname)}(static_cast<{ptype}*>(_p_{pname}), {dim_arg})"
+        decl = f"{av_type} {_safe_ident(pname_low)}(static_cast<{ptype}*>(_p_{pname}), {dim_arg})"
         return decl, av_type
 
     def _expr_str(self, node) -> str:

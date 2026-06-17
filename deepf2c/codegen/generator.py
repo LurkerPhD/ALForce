@@ -115,6 +115,7 @@ class CppGenerator:
         self._current_param_names: set = set()
         self._tmp_counter: int = 0
         self._pending_merge_decls: dict = {}  # name→ctype for merged decl+assignment
+        self._static_arr_inits: list = []  # init stmts for SAVE'd arrays (one-time guard)
         self._known_subroutines: set = set()  # track defined subroutine/function names
         self._elemental_funcs: set = set()  # track ELEMENTAL function names
         self._optional_params: Set[str] = set()  # param names OPTIONAL in current scope
@@ -1634,6 +1635,7 @@ class CppGenerator:
             # identically-named variables in the main program).
             saved_dims = dict(self._declared_dims)
             for unit in units:
+                self._static_arr_inits = []
                 self._emit_unit(unit)
                 self._declared_dims.clear()
                 self._declared_dims.update(saved_dims)
@@ -4459,6 +4461,17 @@ class CppGenerator:
                         if tname in equiv_names or tname in equiv_skip_base:
                             self._emit_data(stmt)
 
+        # One-time init for SAVE arrays
+        if self._static_arr_inits:
+            self._emit("// One-time init for SAVE arrays")
+            self._emit("{ static bool _f2c_init = false; if (!_f2c_init) {")
+            self.indent_level += 1
+            for _s in self._static_arr_inits:
+                self._emit(_s)
+            self._emit("_f2c_init = true;")
+            self.indent_level -= 1
+            self._emit("} }")
+            self._emit()
         # Emit body statements (declarations already emitted upfront)
         # Pre-process EXTERNAL declarations to populate _external_names and _local_var_types
         # (Declaration statements are skipped in the main loop below)
@@ -5597,6 +5610,16 @@ class CppGenerator:
                 self.indent_level -= 1
                 self._emit("}")
             self._emit()
+        if self._static_arr_inits:
+            self._emit("// One-time init for SAVE arrays")
+            self._emit("{ static bool _f2c_init = false; if (!_f2c_init) {")
+            self.indent_level += 1
+            for _s in self._static_arr_inits:
+                self._emit(_s)
+            self._emit("_f2c_init = true;")
+            self.indent_level -= 1
+            self._emit("} }")
+            self._emit()
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") in ("Declaration", "Format"):
                 continue
@@ -6214,6 +6237,16 @@ class CppGenerator:
 
         # Collect all explicitly declared variable names
         declared_func = set()
+        if self._static_arr_inits:
+            self._emit("// One-time init for SAVE arrays")
+            self._emit("{ static bool _f2c_init = false; if (!_f2c_init) {")
+            self.indent_level += 1
+            for _s in self._static_arr_inits:
+                self._emit(_s)
+            self._emit("_f2c_init = true;")
+            self.indent_level -= 1
+            self._emit("} }")
+            self._emit()
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                 for vi in stmt.get("variables", []):
@@ -10677,10 +10710,14 @@ class CppGenerator:
                                 self._emit(f"{_static_kw}f2c::arr<{c_type}, 1> {_sn1}(_f2c_tmp_{_sn1}, {{{dim_expr}}});")
                             else:
                                 self._emit(f"{_static_kw}f2c::arr<{c_type}, 1> {_sn1}({dim_expr});")
-                                if init_str.startswith(" = {") and not _skip_init:
+                                if init_str.startswith(" = {") and not _skip_init and not is_static:
                                     self._emit(f"{_sn1} = {init_str[3:]};")
-                                elif init_str.startswith(" = ") and not _skip_init:
+                                elif init_str.startswith(" = {") and is_static and self.current_function:
+                                    self._static_arr_inits.append(f"{_sn1} = {init_str[3:]};")
+                                elif init_str.startswith(" = ") and not _skip_init and not is_static:
                                     self._emit(f"{_sn1} = {init_str[3:]};")
+                                elif init_str.startswith(" = ") and is_static and self.current_function:
+                                    self._static_arr_inits.append(f"{_sn1} = {init_str[3:]};")
                             self._local_var_types[_sn1] = f"f2c::arr<{c_type}, 1>"
                         else:
                             self._emit(f"{static_kw}f2c::arr<{c_type}, 1> {_safe_ident(vname)}(1);")

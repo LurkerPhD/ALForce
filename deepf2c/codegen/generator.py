@@ -1300,7 +1300,7 @@ class CppGenerator:
                         p_idx += 1
                         param_strs.append(f"void* _p_extra_{p_idx}")
                     fwd_params = ", ".join(param_strs + hidden_fwd_params)
-                    fwd_ret = "int" if alt_count > 0 else "void"
+                    fwd_ret = "f2c_integer" if alt_count > 0 else "void"
                     self._emit(f"{fwd_ret} {self._abi_name(uname)}({fwd_params});")
                 elif utype == "Function":
                     # Register params for padding logic (fewer call args than declared)
@@ -1537,7 +1537,7 @@ class CppGenerator:
                         e_p_idx += 1
                         eparam_strs.append(f"void* _p_extra_{e_p_idx}")
                     e_fwd_params = ", ".join(eparam_strs)
-                    _e_fwd_ret = "int" if (_e_c_ret == "void" and ealt_returns > 0) else _e_c_ret
+                    _e_fwd_ret = "f2c_integer" if (_e_c_ret == "void" and ealt_returns > 0) else _e_c_ret
                     self._emit(f"{_e_fwd_ret} {self._abi_name(ename)}({e_fwd_params});")
             # Forward declarations for entry Subroutine nodes inside Function body
             for unit in units:
@@ -1637,7 +1637,7 @@ class CppGenerator:
                         _p_idx += 1
                         _p_strs.append(f"void* _p_extra_{_p_idx}")
                     _fwd_p = ", ".join(_p_strs)
-                    _fwd_ret = "int" if _alt_cnt > 0 else "void"
+                    _fwd_ret = "f2c_integer" if _alt_cnt > 0 else "void"
                     self._emit(f"{_fwd_ret} {self._abi_name(_callee_lower)}({_fwd_p});")
 
             if any(unit.get("__type__") in ("Subroutine", "Function") for unit in units):
@@ -5361,7 +5361,7 @@ class CppGenerator:
 
         param_str = ", ".join(param_strs + hidden_len_params) if (param_strs or hidden_len_params) else ""
 
-        ret_type = "int" if alt_returns > 0 else "void"
+        ret_type = "f2c_integer" if alt_returns > 0 else "void"
         self._emit(f"{ret_type} {sym_name}({param_str}) {{")
         self.indent_level += 1
         self.current_function = name.lower()
@@ -5369,7 +5369,7 @@ class CppGenerator:
 
         # Alternate return: init local alt-ret variable to 0 (normal return)
         if alt_returns > 0:
-            self._emit("int _f2c_alt_ret = 0;")
+            self._emit("f2c_integer _f2c_alt_ret = 0;")
 
         # ── Emit void* → typed reference casts ──
         if cast_lines:
@@ -5962,7 +5962,7 @@ class CppGenerator:
 
         param_str = ", ".join(param_strs) if param_strs else ""
 
-        entry_ret_type = "int" if ealt_returns > 0 else "void"
+        entry_ret_type = "f2c_integer" if ealt_returns > 0 else "void"
         self._emit(f"// Entry: {ename}")
         self._emit(f"{entry_ret_type} {sym_name}({param_str}) {{")
         self.indent_level += 1
@@ -5970,7 +5970,7 @@ class CppGenerator:
         self._is_function = False
 
         if ealt_returns > 0:
-            self._emit("int _f2c_alt_ret = 0;")
+            self._emit("f2c_integer _f2c_alt_ret = 0;")
 
         # ── Emit void* → typed reference casts ──
 
@@ -8713,7 +8713,7 @@ class CppGenerator:
                 self._extern_sub_decls = set()
             if sym_name not in self._extern_sub_decls:
                 self._extern_sub_decls.add(sym_name)
-                ret_type = "int" if has_alt_ret else "void"
+                ret_type = "f2c_integer" if has_alt_ret else "void"
                 self._emit(f"{ret_type} {sym_name}({void_param_list});")
             # Build call arguments: wrap each as void* or address-of
             call_arg_strs = []
@@ -8734,7 +8734,7 @@ class CppGenerator:
             if alt_labels_list:
                 alt_ret_var = f"_f2c_alt_ret_{self._tmp_counter}"
                 self._tmp_counter += 1
-                self._emit(f"int {alt_ret_var} = {sym_name}({', '.join(call_arg_strs)});")
+                self._emit(f"f2c_integer {alt_ret_var} = {sym_name}({', '.join(call_arg_strs)});")
                 for i, lbl in enumerate(alt_labels_list):
                     self._emit(f"if ({alt_ret_var} == {i + 1}) goto label_{lbl};")
             else:
@@ -13090,7 +13090,7 @@ class CppGenerator:
                 abi_name = self._abi_name(name)
                 if utype == "Subroutine":
                     if alt_count_hdr > 0:
-                        lines.append(f"int {abi_name}({pstr});")
+                        lines.append(f"f2c_integer {abi_name}({pstr});")
                     else:
                         lines.append(f"void {abi_name}({pstr});")
                 elif ret_type.upper().startswith("CHARACTER"):
@@ -13172,7 +13172,7 @@ class CppGenerator:
                             e_p_idx += 1
                             eparam_strs.append(f"void* _p_extra_{e_p_idx}")
                     epstr = ", ".join(eparam_strs) if eparam_strs else ""
-                    _e_hdr_ret = "int" if (_e_c_ret == "void" and e_alt_count > 0) else _e_c_ret
+                    _e_hdr_ret = "f2c_integer" if (_e_c_ret == "void" and e_alt_count > 0) else _e_c_ret
                     lines.append(f"{_e_hdr_ret} {self._abi_name(ename)}({epstr});")
             # Add entry point declarations for Subroutine nodes inside Function body
             for u in units:

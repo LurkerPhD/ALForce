@@ -61,7 +61,7 @@ macro(deepf2c_setup)
     set(F2C_MODULES_DIR "${CMAKE_BINARY_DIR}/modules" CACHE INTERNAL "" FORCE)
     file(MAKE_DIRECTORY "${F2C_MODULES_DIR}")
 
-    # Build Fortran flags as flat string
+    # Build Fortran flags as flat string and store in a dedicated var (not CMAKE_Fortran_FLAGS)
     set(F2C_FORT_FLAGS "${FORT_BASE}${FORT_INT8}${FORT_REAL8}")
     set(F2C_FORT_FLAGS "${F2C_FORT_FLAGS} -I${CMAKE_CURRENT_SOURCE_DIR}")
     if(IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include")
@@ -69,6 +69,8 @@ macro(deepf2c_setup)
     endif()
     set(F2C_FORT_FLAGS "${F2C_FORT_FLAGS} ${FORT_MOD_PREFIX}${F2C_MODULES_DIR}")
     set(F2C_FORT_FLAGS "${F2C_FORT_FLAGS} -I${F2C_MODULES_DIR}")
+    # Also set the standard CMake variable for use by add_executable with Fortran sources
+    set(CMAKE_Fortran_FLAGS "${F2C_FORT_FLAGS}" CACHE STRING "Fortran compiler flags" FORCE)
 
     # Project root
     get_filename_component(_ROOT "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)

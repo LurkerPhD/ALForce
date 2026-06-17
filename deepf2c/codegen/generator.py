@@ -8017,11 +8017,6 @@ class CppGenerator:
                         isinstance(d, list) and len(d) == 1 and d[0] == ":"
                         for d in dims
                     )):
-                    # Fortran reallocates allocatable arrays on shape-mismatched assignment.
-                    # The initializer_list operator= copies into existing storage without
-                    # resizing, so emit resize first to drop trailing undefined elements.
-                    _n_vals = len(vals)
-                    self._emit(f"{tgt_str}.resize({_n_vals});")
                     self._emit(f"{tgt_str} = {{{items}}};")
                     return
                 total = 1

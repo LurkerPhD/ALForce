@@ -116,9 +116,9 @@ struct arr {
         return _data(((k - 1) * _dims[1] + (j - 1)) * _dims[0] + (i - 1));
     }
 
-    // 0-based flat access
-    T& operator[](int i) { return _data[i]; }
-    const T& operator[](int i) const { return _data[i]; }
+    // 0-based flat access (raw pointer — matches Fortran UB behavior)
+    T& operator[](int i) { return _data.data()[i]; }
+    const T& operator[](int i) const { return _data.data()[i]; }
 
     // Scalar broadcast
     void operator=(T val) { _data.setConstant(val); }

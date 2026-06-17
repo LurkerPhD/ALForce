@@ -558,22 +558,35 @@ class CppGenerator:
                             else:
                                 idx_strs.append(f"({self._expr_str(idx)} - {lb})")
                     # Flatten to column-major (same logic as _expr_str)
-                    if len(idx_strs) > 1:
-                        flat_parts = []
-                        stride_parts = []
-                        for i, idx in enumerate(idx_strs):
-                            if not stride_parts:
-                                flat_parts.append(f"({idx})")
-                            else:
-                                stride_expr = " * ".join(stride_parts)
-                                flat_parts.append(f"({idx}) * ({stride_expr})")
-                            if i < len(dims):
-                                sz_str = self._dim_stride_str(dims[i], name)
-                                if sz_str != "1":
-                                    stride_parts.append(sz_str)
-                        inner_expr = f"{safe_name}[{' + '.join(flat_parts)}]"
+                    _is_arr = ("arr<" in self._local_var_types.get(name, "") or "arr_view" in self._local_var_types.get(name, ""))
+                    if _is_arr:
+                        _adj_strs = []
+                        for _ai in sorted(range_params.keys()):
+                            _adj_strs.append(range_params[_ai])
+                        for _aj, _idx in enumerate(indices):
+                            if _aj not in range_params and _idx is not None:
+                                _adj_strs.append(self._expr_str(_idx[0] if isinstance(_idx, list) else _idx))
+                        if len(_adj_strs) == 1:
+                            inner_expr = f"{safe_name}({_adj_strs[0]})"
+                        else:
+                            inner_expr = f"{safe_name}({', '.join(_adj_strs)})"
                     else:
-                        inner_expr = f"{safe_name}[{idx_strs[0]}]"
+                        if len(idx_strs) > 1:
+                            flat_parts = []
+                            stride_parts = []
+                            for i, idx in enumerate(idx_strs):
+                                if not stride_parts:
+                                    flat_parts.append(f"({idx})")
+                                else:
+                                    stride_expr = " * ".join(stride_parts)
+                                    flat_parts.append(f"({idx}) * ({stride_expr})")
+                                if i < len(dims):
+                                    sz_str = self._dim_stride_str(dims[i], name)
+                                    if sz_str != "1":
+                                        stride_parts.append(sz_str)
+                            inner_expr = f"{safe_name}[{' + '.join(flat_parts)}]"
+                        else:
+                            inner_expr = f"{safe_name}[{idx_strs[0]}]"
                     # Build flattened f2c::ido for array sections.
                     # For multi-range (e.g. smat(1:2, 1:36)), compute total
                     # element count and use a single flat ido that indexes
@@ -11446,6 +11459,13 @@ class CppGenerator:
                             if sz_str != "1":
                                 stride_parts.append(sz_str)
                     return f"{name}[{' + '.join(flat_parts)}]"
+                # 1D arr/arr_view: use operator() with 1-based index
+                _vtype = self._local_var_types.get(name_raw, "")
+                if ("arr<" in _vtype or "arr_view" in _vtype) and len(idx_strs) == 1:
+                    _idx = self._expr_str(indices[0]) if not (isinstance(indices[0], list) and len(indices[0]) >= 2) else self._expr_str(indices[0][0])
+                    _lb = self._dim_lower_bound(0, name_raw)
+                    _adj = self._fmt_1based(_idx, _lb)
+                    return f"{name}({_adj})"
                 return f"{name}[{idx_strs[0]}]"
             if name.lower() in getattr(self, "_char_vars", set()):
                 # Flatten range indices: if an index is [lo, hi], expand to lo, hi

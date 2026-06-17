@@ -11003,7 +11003,10 @@ class CppGenerator:
                                 self._emit(f"{_static_kw}f2c::arr<{c_type}> {_sn1}(_f2c_tmp_{_sn1}, {{{dim_expr}}});")
                             else:
                                 self._emit(f"{_static_kw}f2c::arr<{c_type}> {_sn1}({dim_expr});")
-                                if init_str.startswith(" = {") and not _skip_init and not is_static:
+                                # Skip redundant '= {0}' — arr constructor already zero-initializes
+                                if init_str.startswith(" = {0}") and not is_static:
+                                    pass
+                                elif init_str.startswith(" = {") and not _skip_init and not is_static:
                                     self._emit(f"{_sn1} = {init_str[3:]};")
                                 elif init_str.startswith(" = {") and is_static and self.current_function:
                                     self._static_arr_inits.append(f"{_sn1} = {init_str[3:]};")

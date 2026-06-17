@@ -69,6 +69,14 @@ struct arr {
         if constexpr (std::is_arithmetic_v<T>) _data.setZero();
     }
 
+    // Direct dimension constructors (supports gm2def{40} / gm2def(40))
+    template<int M = N, std::enable_if_t<M == 1, int> = 0>
+    explicit arr(int d1) : arr(std::array<int, 1>{d1}) {}
+    template<int M = N, std::enable_if_t<M == 2, int> = 0>
+    explicit arr(int d1, int d2) : arr(std::array<int, 2>{d1, d2}) {}
+    template<int M = N, std::enable_if_t<M == 3, int> = 0>
+    explicit arr(int d1, int d2, int d3) : arr(std::array<int, 3>{d1, d2, d3}) {}
+
     // Construct from pointer + dims (copy data, own storage)
     arr(const T* src, std::array<int, N> dims)
         : _data([&]() {

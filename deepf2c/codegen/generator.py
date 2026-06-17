@@ -506,7 +506,7 @@ class CppGenerator:
                            or iname in getattr(self, '_pointer_vars', set())
                            or iname in getattr(self, '_param_dims', {}))
                 # EQUIVALENCE-expanded arrays: use ido with expanded size
-                if not _is_ptr and iname in self._equiv_write_sizes:
+                if iname in self._equiv_write_sizes:
                     size_expr = str(self._equiv_write_sizes[iname])
                     return f"f2c::ido(1, {size_expr}, [&](f2c_integer _f2c_fi) {{ return {safe_iname}[(_f2c_fi - 1)]; }})"
                 if _is_ptr:
@@ -1637,7 +1637,6 @@ class CppGenerator:
                 self._emit_unit(unit)
                 self._declared_dims.clear()
                 self._declared_dims.update(saved_dims)
-                self._equiv_write_sizes.clear()
 
             # Close extern "C" block
             self._emit("} // extern \"C\"")
@@ -9502,6 +9501,8 @@ class CppGenerator:
                         dims = self._get_var_dim(iname)
                         if dims and (iname in self._common_var_names or
                                      "arr_view" in self._local_var_types.get(iname, "") or "arr<" in self._local_var_types.get(iname, "")):
+                            if iname in self._equiv_write_sizes:
+                                return self._write_item_expr(item)
                             return _safe_ident(iname)
                     return self._write_item_expr(item)
                 has_implied = any(isinstance(i, dict) and i.get("__type__") == "ImpliedDo" for i in items)

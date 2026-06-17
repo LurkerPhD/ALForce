@@ -93,16 +93,6 @@ def _target_label(t: str, fc_short: str) -> tuple[str, str]:
     else:
         return "Fortran", t.removeprefix("f2c_").removesuffix(f"_{fc_short}")
 
-def _save_build_log(name: str, lp: str, lines: list[str]):
-    """Append build output to gen/<name>/build.log."""
-    gen_dir = os.path.join("build_test", "gen", name)
-    os.makedirs(gen_dir, exist_ok=True)
-    out_path = os.path.join(gen_dir, "build.log")
-    with open(out_path, "a") as f:
-        f.write(f"--- {lp} build ---\n")
-        for l in lines:
-            f.write(l + "\n")
-
 def main():
     p = argparse.ArgumentParser(description="DeepF2C Test Runner")
     p.add_argument("names", nargs="*", help="Test names (default: all)")
@@ -294,7 +284,6 @@ def main():
         all_build_lines = []
     for t in targets:
         lp, name = _target_label(t, fc_short)
-        _save_build_log(name, lp, all_build_lines)
 
     n_seq = len(built_targets)
     for t in targets:

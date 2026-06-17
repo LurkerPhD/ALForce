@@ -118,6 +118,8 @@ def main():
     p.add_argument("--run", choices=["fort", "f2c", "cpp", "diff"], default="diff")
     p.add_argument("-k", "--keep-going", action="store_true",
                    help="Continue building remaining targets after a failure")
+    p.add_argument("-v", "--verbose", action="store_true",
+                   help="Show full compiler commands in build output")
     args = p.parse_args()
 
     fc_short = compiler_short(args.fc)
@@ -234,7 +236,7 @@ def main():
             [f"f2c_{t}_{fc_short}" for t in build_fort] +
             [f"f2c_{t}_cpp" for t in todo]
         )
-        print(f"fort cached={cached_tests}  need_build={set(todo) - cached_tests}")
+        print(f"fort cached, need_build={set(todo) - cached_tests}")
 
     # ── Compute blacklisted targets ────────────────────────────
     other_skip = (set(active) - set(todo)) if args.run != "fort" else set()
@@ -254,17 +256,21 @@ def main():
     ok_list = []
     fail_list = []
 
-    batch_cmd = ["cmake", "--build", str(BUILD_DIR)]
+    batch_cmd = ["make"]
     if args.jobs > 1:
         batch_cmd.extend(["-j", str(args.jobs)])
     for t in targets:
-        batch_cmd.extend(["--target", t])
+        batch_cmd.extend([t])
     if args.keep_going:
-        batch_cmd.extend(["--", "-k"])
+        batch_cmd.extend(["-k"])
 
+    log_build("make command: " + " ".join(batch_cmd))
+    make_env = {**build_env}
+    if args.verbose:
+        make_env["VERBOSE"] = "1"
     p = subprocess.Popen(batch_cmd, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, text=True, bufsize=1,
-                         env=build_env)
+                         stderr=subprocess.STDOUT, cwd=BUILD_DIR, text=True, bufsize=1,
+                         env=make_env)
     built_targets = set()
     n_total = len(targets)
     w = len(str(n_total))

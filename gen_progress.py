@@ -41,7 +41,7 @@ def parse_ctest_output(log_path: Path) -> dict[str, str]:
             results[m.group(1)] = "pass"
             continue
         # Test #N: testname ...................***Failed    0.XX sec
-        m = re.search(r"Test #\d+: (\S+)\s+\.+\*+\*+\*Failed\s", line)
+        m = re.search(r"Test\s+#\d+: (\S+)\s+\.+\*+\*+\*Failed\s", line)
         if m:
             results[m.group(1)] = "diff"
             continue

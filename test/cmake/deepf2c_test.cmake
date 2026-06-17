@@ -87,6 +87,21 @@ macro(deepf2c_setup)
     file(GLOB_RECURSE F2C_RUNTIME_HDRS "${F2C_PROJ_ROOT}/deepf2c/runtime/*.h")
     set(F2C_RUNTIME_HDRS "${F2C_RUNTIME_HDRS}" CACHE INTERNAL "")
 
+    # Pipeline Python scripts for incremental conversion
+    file(GLOB_RECURSE F2C_PIPELINE_DEPS
+        "${F2C_PROJ_ROOT}/run_pipeline.py"
+        "${F2C_PROJ_ROOT}/deepf2c/pipeline.py"
+        "${F2C_PROJ_ROOT}/deepf2c/pipeline_utils.py"
+        "${F2C_PROJ_ROOT}/deepf2c/ast_nodes.py"
+        "${F2C_PROJ_ROOT}/deepf2c/steps/*.py"
+        "${F2C_PROJ_ROOT}/deepf2c/codegen/*.py"
+        "${F2C_PROJ_ROOT}/deepf2c/parser/*.py"
+        "${F2C_PROJ_ROOT}/deepf2c/lexer/*.py"
+        "${F2C_PROJ_ROOT}/deepf2c/semantic/*.py"
+        "${F2C_PROJ_ROOT}/deepf2c/transformer/*.py"
+        "${F2C_PROJ_ROOT}/deepf2c/abi/*.py")
+    set(F2C_PIPELINE_DEPS "${F2C_PIPELINE_DEPS}" CACHE INTERNAL "")
+
     # Eigen include
     if(IS_DIRECTORY "${F2C_PROJ_ROOT}/deepf2c/runtime/eigen3")
         include_directories("${F2C_PROJ_ROOT}/deepf2c/runtime/eigen3")
@@ -168,7 +183,7 @@ function(deepf2c_add_single NAME FORT_SRC)
         COMMAND ${CMAKE_COMMAND} -E make_directory "${GEN_DIR}" "${WORK_DIR}"
         COMMAND ${CMAKE_COMMAND} -E create_symlink "${FORT_SRC_ABS}" "${FORT_SRC_LINK}"
         COMMAND ${PCMD}
-        DEPENDS ${F2C_RUNTIME_HDRS}
+        DEPENDS ${F2C_RUNTIME_HDRS} ${F2C_PIPELINE_DEPS}
         COMMENT "[f2c] ${NAME}")
     add_custom_target(f2c_${NAME}_convert DEPENDS ${F2C_CONVERT_OUTPUTS})
     add_dependencies(all_convert f2c_${NAME}_convert)
@@ -263,7 +278,7 @@ function(deepf2c_add_convert NAME)
         COMMAND ${CMAKE_COMMAND} -E make_directory "${GEN_DIR}" "${WORK_DIR}"
         ${SYMLINK_COMMANDS}
         COMMAND ${PCMD}
-        DEPENDS ${F2C_RUNTIME_HDRS}
+        DEPENDS ${F2C_RUNTIME_HDRS} ${F2C_PIPELINE_DEPS}
         COMMENT "[f2c] ${NAME}")
     add_custom_target(f2c_${NAME}_convert DEPENDS ${CONVERT_OUTPUTS})
     add_dependencies(f2c_${NAME}_cpp f2c_${NAME}_convert)

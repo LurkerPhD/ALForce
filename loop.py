@@ -35,10 +35,9 @@ COPILOT_ENV = {
     }.items()
 }
 
-PROMPT = (
-    "只根据已有的 todo.md 来找到失败的案例，"
-    "只针对失败案例，修复案例问题，修复完后提交，提交信息用英文写。"
-)
+
+def gen_prompt(first_todo):
+    return f"修复案例问题{first_todo}，该问题是由于使用Eigen对cpp版代码的数组数据结构进行底层重构导致，修复完后提交，提交信息用英文写。"
 
 
 def ts() -> str:
@@ -65,12 +64,26 @@ def run_command(command):
     return process.wait()
 
 
+def find_first_todo(todo_path: str = "todo.md") -> str | None:
+    """Return the first unchecked checkbox item from todo.md, or None if all done."""
+    try:
+        with open(todo_path) as f:
+            for line in f:
+                if line.strip().startswith("[ ]"):
+                    return line.strip()
+    except FileNotFoundError:
+        return None
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser(description="DeepF2C 迭代修复循环")
     ap.add_argument("--wait", type=int, default=DEFAULT_WAIT,
                     help="copilot 结束后等待秒数 (默认: 10)")
     ap.add_argument("--max-iter", type=int, default=DEFAULT_MAX_ITER,
                     help="最大迭代次数 (默认: 100)")
+    ap.add_argument("-upd", "--update_todo", action="store_true",
+                    help="每次迭代开始时更新 todo.md")
     args = ap.parse_args()
 
     all_pass = False
@@ -79,24 +92,49 @@ def main():
         print(f"[{ts()}] 迭代 {iteration}/{args.max_iter}")
         print(f"{'='*60}")
 
-        # 先进行回归测试
-        test_cmd = ["python3", "run.py", "--real8", "--int8", "-j8"]
-        print(f"[{ts()}] 运行回归测试: {' '.join(test_cmd)}")
-        test_rc = run_command(test_cmd)
-        run_command(["python3", "gen_progress.py"])
-        print(f"[{ts()}] 形成todo列表") 
+        if args.update_todo:
+            # 先进行回归测试
+            test_cmd = ["python3", "run.py", "--real8", "--int8", "-j8"]
+            print(f"[{ts()}] 运行回归测试: {' '.join(test_cmd)}")
+            test_rc = run_command(test_cmd)
+            run_command(["python3", "gen_progress.py", "--quiet"])
+            print(f"[{ts()}] 形成todo列表") 
 
-        if test_rc == 0:
-            print(f"[{ts()}] ✅ 回归测试全部通过！")
+        # 解析 todo.md，如果没有待修复项则退出
+        first_todo = find_first_todo()
+        if first_todo is None:
+            print(f"[{ts()}] ✅ todo.md 中已无待修复项，任务完成")
             all_pass = True
             break
-
-        print(f"[{ts()}] ⚠ 回归测试退出码 {test_rc}，存在失败案例，启动 copilot 修复")
+        print(f"[{ts()}] 首个待修复: {first_todo}")
 
         # 调用 copilot（实时输出到终端）
-        cmd = ["copilot", "-p", PROMPT, "--allow-all-tools", "--resume"]
+        cmd = ["copilot", "-p", gen_prompt(first_todo), "--allow-all-tools", "--resume"]
         print(f"[{ts()}] 调用 {' '.join(cmd)}")
         run_command(cmd)
+
+        # 独立测试刚修复的案例，通过则更新 todo.md
+        test_name = first_todo.removeprefix("[ ] ").strip()
+        if test_name:
+            test_cmd = ["python3", "run.py", "--real8", "--int8", test_name]
+            print(f"[{ts()}] 验证修复: {' '.join(test_cmd)}")
+            test_rc = run_command(test_cmd)
+            if test_rc == 0:
+                print(f"[{ts()}] ✅ {test_name} 测试通过，更新 todo.md")
+                # 将 todo.md 中对应的 [ ] 替换为 [x]
+                todo_path = "todo.md"
+                try:
+                    with open(todo_path) as f:
+                        content = f.read()
+                    old_line = first_todo
+                    new_line = old_line.replace("[ ]", "[x]", 1)
+                    content = content.replace(old_line, new_line, 1)
+                    with open(todo_path, "w") as f:
+                        f.write(content)
+                except Exception as e:
+                    print(f"[{ts()}] ⚠ 更新 todo.md 失败: {e}")
+            else:
+                print(f"[{ts()}] ⚠ {test_name} 测试未通过 (退出码 {test_rc})")
 
         if iteration < args.max_iter:
             print(f"[{ts()}] ⏳ 等待 {args.wait} 秒后开始下一轮 ...")

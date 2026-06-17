@@ -42,7 +42,8 @@ _STEP_SCRIPTS = {
 def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
              config_path: str = None, output_dir: str = "f2c_output", force: bool = False,
              int8: bool = False, real8: bool = False,
-             fc: str = "gfortran", include_dirs: list = None):
+             fc: str = "gfortran", include_dirs: list = None,
+             quiet: bool = False):
     """Run a single pipeline step."""
     script_path = _STEP_SCRIPTS.get(step_name, script)
     cmd = [sys.executable, script_path, "--work-dir", work_dir]
@@ -66,16 +67,22 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
     if force:
         cmd.append("--force")
 
-    print(f"[RUN ] {step_name} — {os.path.basename(script_path)}")
-    result = subprocess.run(cmd, cwd=os.getcwd())
+    if not quiet:
+        print(f"[RUN ] {step_name} — {os.path.basename(script_path)}")
+    stdout_val = subprocess.DEVNULL if quiet else None
+    result = subprocess.run(cmd, cwd=os.getcwd(), stdout=stdout_val, stderr=stdout_val)
     if result.returncode != 0:
-        print(f"[FAIL] {step_name} exited with code {result.returncode}")
+        if not quiet:
+            print(f"[FAIL] {step_name} exited with code {result.returncode}")
         sys.exit(result.returncode)
-    print(f"[DONE] {step_name}")
+    if not quiet:
+        print(f"[DONE] {step_name}")
 
 
-def cmd_status(work_dir: str):
+def cmd_status(work_dir: str, quiet: bool = False):
     """Show pipeline status."""
+    if quiet:
+        return
     completed = get_completed_steps(work_dir)
     next_step = get_next_step(work_dir)
 
@@ -88,17 +95,19 @@ def cmd_status(work_dir: str):
     print()
 
 
-def cmd_clean(work_dir: str):
+def cmd_clean(work_dir: str, quiet: bool = False):
     """Clean intermediate files."""
     import shutil
     wd = Path(work_dir)
     if wd.exists():
         shutil.rmtree(wd)
-        print(f"Cleaned {work_dir}/")
+        if not quiet:
+            print(f"Cleaned {work_dir}/")
     out = Path("f2c_output")
     if out.exists():
         shutil.rmtree(out)
-        print(f"Cleaned f2c_output/")
+        if not quiet:
+            print(f"Cleaned f2c_output/")
 
 
 def main():
@@ -137,16 +146,18 @@ Examples:
     parser.add_argument("--fc", default="gfortran", help="Fortran compiler name (gfortran, ifort, etc.)")
     parser.add_argument("--include-dir", action="append", default=[],
                         help="Additional directory to search for INCLUDE files (may be repeated)")
+    parser.add_argument("--quiet", "-q", action="store_true",
+                        help="Suppress all stdout output")
 
     args = parser.parse_args()
 
     # Handle meta-commands
     if args.clean:
-        cmd_clean(args.work_dir)
+        cmd_clean(args.work_dir, quiet=args.quiet)
         return
 
     if args.status:
-        cmd_status(args.work_dir)
+        cmd_status(args.work_dir, quiet=args.quiet)
         return
 
     # Determine paths
@@ -185,15 +196,17 @@ Examples:
     os.makedirs(args.work_dir, exist_ok=True)
 
     # Show plan
-    print(f"DeepF2C Pipeline: steps {STEPS[start_idx][0]} → {STEPS[end_idx][0]}")
-    print(f"Work dir: {args.work_dir}/")
-    print(f"Output dir: {args.output_dir}/")
-    if paths:
-        print(f"Input: {len(paths)} path(s)")
-    print()
+    if not args.quiet:
+        print(f"DeepF2C Pipeline: steps {STEPS[start_idx][0]} \u2192 {STEPS[end_idx][0]}")
+        print(f"Work dir: {args.work_dir}/")
+        print(f"Output dir: {args.output_dir}/")
+        if paths:
+            print(f"Input: {len(paths)} path(s)")
+        print()
 
     if args.dry_run:
-        print("Dry run — no files will be modified.")
+        if not args.quiet:
+            print("Dry run \u2014 no files will be modified.")
         return
 
     # Run steps
@@ -202,7 +215,8 @@ Examples:
 
         # Check if step is already done (skip for incremental)
         if check_step_done(step_name, args.work_dir) and not args.force and not args.step:
-            print(f"[SKIP] {step_name} — already done (use --force to re-run)")
+            if not args.quiet:
+                print(f"[SKIP] {step_name} \u2014 already done (use --force to re-run)")
             continue
 
         run_step(step_name, script, args.work_dir,
@@ -213,10 +227,12 @@ Examples:
                 int8=args.int8,
                 real8=args.real8,
                 fc=args.fc,
-                include_dirs=args.include_dir)
+                include_dirs=args.include_dir,
+                quiet=args.quiet)
 
-    print()
-    print("Pipeline complete.")
+    if not args.quiet:
+        print()
+        print("Pipeline complete.")
 
 
 if __name__ == "__main__":

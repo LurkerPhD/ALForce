@@ -101,6 +101,10 @@ Skip (do not fix) a test when:
 
 Keys: `gfortran`, `ifort`, `convert`, `build`, `diff`. **Never modify this file** — it's managed by the project owner.
 
+### Prohibited Scripts
+
+**Do not call `gen_progress.py`** under any circumstances. Progress tracking is maintained manually via `todo.md`.
+
 ### Bilingual Convention
 
 - **Code comments** (Python/C++): English only

@@ -8082,13 +8082,30 @@ class CppGenerator:
                                 total_parts.append(str(val).lower())
                 total_expr = " * ".join(total_parts) if total_parts else "1"
                 total = total_expr
+                _tgt_type = self._local_var_types.get(tgt_key, "")
+                _is_arr_target = "arr<" in _tgt_type and "arr_view" not in _tgt_type
                 # Check if value is also an array variable → array copy
                 val_name = value.get("name", "") if isinstance(value, dict) else ""
                 val_dims = self._get_var_dim(val_name.lower()) if val_name else []
+                _val_type = self._local_var_types.get(val_name.lower(), "") if val_name else ""
+                _is_arr_val = "arr<" in _val_type and "arr_view" not in _val_type
                 if val_dims:
-                    # Array-to-array copy: target = source
+                    if _is_arr_target and _is_arr_val:
+                        # arr-to-arr copy: use operator=
+                        self._emit(f"{tgt_str} = {val_str};")
+                        return
+                    # Non-arr array copy: use std::copy
                     val_flats = "[0]"
                     self._emit(f"std::copy(&{val_str}{val_flats}, &{val_str}{val_flats} + {total_expr}, &{tgt_str}{flats});")
+                    return
+                elif _is_arr_target and isinstance(value, dict) and value.get("__type__") == "Literal":
+                    # Scalar literal to arr: use operator=
+                    self._emit(f"{tgt_str} = {val_str};")
+                    return
+                elif _is_arr_target and isinstance(value, dict) and value.get("__type__") == "Identifier" and not val_dims and not _val_type.startswith("f2c::arr"):
+                    # Scalar identifier (non-arr) to arr: use operator=
+                    self._emit(f"{tgt_str} = {val_str};")
+                    return
                 elif val_str:
                     # Check if the value expression involves array identifiers
                     # Only trigger arr_view wrapper for BinaryOp (array arithmetic),

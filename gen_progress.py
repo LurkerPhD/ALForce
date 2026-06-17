@@ -194,7 +194,7 @@ def build_todo(results: dict[str, str]) -> str:
     lines.append("> 需要修复的编译错误\n\n")
     if fail_set:
         for t in sorted(fail_set):
-            lines.append(f"[ ] {t} 案例CPP BUILD失败\n")
+            lines.append(f"[ ] {t} (测试案例 CPP BUILD 失败)\n")
     else:
         lines.append("_(无)_\n")
     lines.append("\n")
@@ -204,7 +204,7 @@ def build_todo(results: dict[str, str]) -> str:
     lines.append("> C++ 输出与 Fortran 基准对比不一致\n\n")
     if diff_set:
         for t in sorted(diff_set):
-            lines.append(f"[ ] {t} 案例DIFF失败\n")
+            lines.append(f"[ ] {t} (测试案例 DIFF 失败)\n")
     else:
         lines.append("_(无)_\n")
     lines.append("\n")

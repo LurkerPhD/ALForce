@@ -74,6 +74,7 @@ foreach(S ${GENERATED_CPP})
         COMMAND "${CMAKE_CXX_COMPILER}" -std=c++17
             -I"${GEN_DIR}" -I"${F2C_PROJ_ROOT}/deepf2c"
             -c "${S}" -o "${CPP_OBJ}"
+        DEPENDS "${S}"
         COMMENT "C++ compile: ${S_BASE}.cpp")
     list(APPEND CPP_OBJS "${CPP_OBJ}")
 endforeach()

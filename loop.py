@@ -15,6 +15,7 @@ DeepF2C 迭代修复循环
 """
 
 import subprocess, sys, time, argparse, os, shutil
+from typing import Optional
 from datetime import datetime
 from pathlib import Path
 
@@ -65,7 +66,7 @@ def run_command(command):
     return process.wait()
 
 
-def find_first_todo(todo_path: str = "todo.md") -> list | None:
+def find_first_todo(todo_path: str = "todo.md") -> Optional[list]:
     """Return the first unchecked checkbox item from todo.md, or None if all done."""
     try:
         with open(todo_path) as f:
@@ -82,25 +83,15 @@ def main():
     ap = argparse.ArgumentParser(description="DeepF2C 迭代修复循环")
     ap.add_argument("--wait", type=int, default=DEFAULT_WAIT,
                     help="copilot 结束后等待秒数 (默认: 10)")
-    ap.add_argument("--max-iter", type=int, default=DEFAULT_MAX_ITER,
-                    help="最大迭代次数 (默认: 100)")
-    ap.add_argument("-upd", "--update_todo", action="store_true",
-                    help="每次迭代开始时更新 todo.md")
     args = ap.parse_args()
 
     all_pass = False
+    iteration = 1
     while True:
         print(f"\n{'='*60}")
-        print(f"[{ts()}] 迭代 {iteration}/{args.max_iter}")
+        print(f"[{ts()}] 迭代 {iteration}")
+        iteration += 1
         print(f"{'='*60}")
-
-        if args.update_todo:
-            # 先进行回归测试
-            test_cmd = [PYTHON_RUNNER, "run.py", "--real8", "--int8", "-j8"]
-            print(f"[{ts()}] 运行回归测试: {' '.join(test_cmd)}")
-            test_rc = run_command(test_cmd)
-            run_command([PYTHON_RUNNER, "gen_progress.py", "--quiet"])
-            print(f"[{ts()}] 形成todo列表") 
 
         # 解析 todo.md，如果没有待修复项则退出
         todos = find_first_todo()
@@ -131,17 +122,11 @@ def main():
             except Exception as e:
                 print(f"[{ts()}] ⚠ 更新 todo.md 失败: {e}")
 
-        if "案例" in test_name:
-            test_name_clean = test_name.split(" ")[0]
-            test_cmd = [PYTHON_RUNNER, "run.py", "--real8", "--int8", test_name_clean]
-            print(f"[{ts()}] 验证修复: {' '.join(test_cmd)}")
-            test_rc = run_command(test_cmd)
-            if test_rc == 0:
-                print(f"[{ts()}] ✅ {test_name} 测试通过，更新 todo.md")
-                _check_todo(test_name)
-            else:
-                print(f"[{ts()}] ⚠ {test_name} 测试未通过 (退出码 {test_rc})")
-        else:
+        # 更新 todo
+        from gen_progress import main
+        main()
+
+        if "(测试案例 " not in test_name:
             print(f"[{ts()}] 非案例 todo，直接打勾: {test_name}")
             _check_todo(test_name)
 

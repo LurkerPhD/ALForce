@@ -181,6 +181,7 @@ struct arr {
     // Dimension queries
     int extent(int dim) const { return _dims[dim]; }
     int lbound(int dim) const { return _lb[dim]; }
+    void set_lbound(int dim, int val) { _lb[dim] = val; }
     const std::array<int, N>& dims() const { return _dims; }
 
     // Address-of: returns pointer to data (ABI compat for &arr)
@@ -192,7 +193,6 @@ struct arr {
         int total = 1;
         for (auto d : _dims) total *= d;
         _view_ptr = reinterpret_cast<T*>(base + offset);
-        _lb.fill(1);
         offset += static_cast<int>(sizeof(T) * total);
     }
     void _bind(T* ptr) { _view_ptr = ptr; }

@@ -123,6 +123,7 @@ class CppGenerator:
         self._func_ret_types: dict = {}  # function name -> C++ return type
         self._array_return_funcs: set = set()  # function names whose result is an array
         self._declared_dims: dict[str, list] = {}  # name -> dimensions for declared variables
+        self._has_explicit_lb: set = set()  # variables where set_lbound() was emitted
         self._equiv_write_sizes: dict[str, int] = {}  # equiv base -> original element count (before group expansion)
         self._equiv_expanded_sizes: dict[str, int] = {}  # var -> expanded element count for EQUIVALENCE groups
         self._format_labels: dict[int, str] = {}
@@ -3564,6 +3565,7 @@ class CppGenerator:
             vnames_sorted = sorted(vnames, key=lambda vn: var_offsets.get(vn, 0))
 
             # Emit variable declarations (non-owning views)
+            _lb_setters = []
             self._emit(f"// COMMON /{bname}/ ({total} bytes)")
             for vn in vnames_sorted:
                 vt_name, char_len, kind = var_types.get(vn, ('INTEGER', 0, 0))
@@ -3581,32 +3583,29 @@ class CppGenerator:
                         self._emit(f"f2c::fstring<{char_len}>& {vn} = *reinterpret_cast<f2c::fstring<{char_len}>*>({sym} + {offset});")
                 elif elem_count > 1 or resolved:
                     c_type = self._c_type(vt_name)
-                    # Get original lower bounds from declared dims for comment
+                    # Collect lower bound setters for emission after binding
                     _orig_dims = self._declared_dims.get(vn, [])
-                    _lb_doc_lines = []
+                    if len(resolved) == 2:
+                        type_str = f"f2c::arr<{c_type}, 2>"
+                        self._emit(f"{type_str} {safe_name};")
+                        self._emit(f"{safe_name}._dims = {{{resolved[0]}, {resolved[1]}}};")
+                    elif len(resolved) == 3:
+                        type_str = f"f2c::arr<{c_type}, 3>"
+                        self._emit(f"{type_str} {safe_name};")
+                        self._emit(f"{safe_name}._dims = {{{resolved[0]}, {resolved[1]}, {resolved[2]}}};")
+                    else:
+                        type_str = f"f2c::arr<{c_type}>"
+                        self._emit(f"{type_str} {safe_name};")
+                        self._emit(f"{safe_name}._dims = {{{elem_count}}};")
                     for _di, _od in enumerate(_orig_dims):
                         if isinstance(_od, list) and len(_od) >= 2:
                             try:
                                 _lbv = int(_od[0])
                                 if _lbv != 1:
-                                    _lb_doc_lines.append(f"// {safe_name}._lb[{_di}] = {_lbv}  (declared {_od[0]}:{_od[1]})")
+                                    _lb_setters.append(f"{safe_name}.set_lbound({_di}, {_lbv});  // declared {_od[0]}:{_od[1]}")
+                                    self._has_explicit_lb.add(safe_name)
                             except (ValueError, TypeError):
                                 pass
-                    if len(resolved) == 2:
-                        type_str = f"f2c::arr<{c_type}, 2>"
-                        self._emit(f"{type_str} {safe_name};")
-                        self._emit(f"{safe_name}._dims = {{{resolved[0]}, {resolved[1]}}};")
-                        for _l in _lb_doc_lines: self._emit(_l)
-                    elif len(resolved) == 3:
-                        type_str = f"f2c::arr<{c_type}, 3>"
-                        self._emit(f"{type_str} {safe_name};")
-                        self._emit(f"{safe_name}._dims = {{{resolved[0]}, {resolved[1]}, {resolved[2]}}};")
-                        for _l in _lb_doc_lines: self._emit(_l)
-                    else:
-                        type_str = f"f2c::arr<{c_type}>"
-                        self._emit(f"{type_str} {safe_name};")
-                        self._emit(f"{safe_name}._dims = {{{elem_count}}};")
-                        for _l in _lb_doc_lines: self._emit(_l)
                     self._local_var_types[safe_name] = type_str
                 else:
                     c_type = self._c_type(vt_name)
@@ -3645,6 +3644,9 @@ class CppGenerator:
                     self._emit(f"{safe_name}._bind({sym}, _f2c_ofs_);")
                 self.indent_level -= 1
                 self._emit("}")
+            # Emit lower bound setter calls after binding (binding resets _lb to 1)
+            for _lb_set in _lb_setters:
+                self._emit(_lb_set)
             self._emit()
 
     def _collect_first_uses(self, body: list, declared: set) -> Dict[str, Tuple[bool, int]]:
@@ -11243,15 +11245,15 @@ class CppGenerator:
 
     # ── Expression helpers ────────────────────────────────────
 
-    def _fmt_1based(self, idx_expr: str, lb) -> str:
+    def _fmt_1based(self, idx_expr: str, lb, name: str = "") -> str:
         """Convert a Fortran-based index expr to 1-based for operator().
         lb may be int (numeric lower bound) or str/expr (symbolic).
-        operator() subtracts _lb[dim] internally, so when _lb == 1 (default),
-        the raw Fortran index works directly.  When lb != 1, add (1-lb) offset
-        to convert to the 1-based system that operator() expects.
+        operator() subtracts _lb[dim] internally, so when _lb matches the
+        Fortran lower bound (via set_lbound), the raw index works directly.
+        Otherwise, add (1-lb) offset to convert to 1-based for default _lb=1.
         """
         if isinstance(lb, int):
-            if lb == 1:
+            if lb == 1 or name.lower() in self._has_explicit_lb:
                 return idx_expr
             offset = 1 - lb
             if offset > 0:
@@ -11818,7 +11820,7 @@ class CppGenerator:
                 if ("arr<" in _vtype or "arr_view" in _vtype) and len(idx_strs) == 1:
                     _idx = self._expr_str(indices[0]) if not (isinstance(indices[0], list) and len(indices[0]) >= 2) else self._expr_str(indices[0][0])
                     _lb = self._dim_lower_bound(0, name_raw)
-                    _adj = self._fmt_1based(_idx, _lb)
+                    _adj = self._fmt_1based(_idx, _lb, name_raw)
                     return f"{name}({_adj})"
                 return f"{name}[{idx_strs[0]}]"
             if name.lower() in getattr(self, "_char_vars", set()):
@@ -11867,8 +11869,8 @@ class CppGenerator:
                     idx2 = self._expr_str(indices[1]) if not (isinstance(indices[1], list) and len(indices[1]) >= 2) else self._expr_str(indices[1][0])
                     lb0 = self._dim_lower_bound(0, name_raw)
                     lb1 = self._dim_lower_bound(1, name_raw)
-                    adj0 = self._fmt_1based(idx1, lb0)
-                    adj1 = self._fmt_1based(idx2, lb1)
+                    adj0 = self._fmt_1based(idx1, lb0, name_raw)
+                    adj1 = self._fmt_1based(idx2, lb1, name_raw)
                     return f"{name}({adj0}, {adj1})"
                 if ("common_arr3d" in var_type or "arr_view" in var_type or "arr<" in var_type or "col_arr3d" in var_type) and len(idx_strs) == 3:
                     idx1 = self._expr_str(indices[0]) if not (isinstance(indices[0], list) and len(indices[0]) >= 2) else self._expr_str(indices[0][0])
@@ -11877,9 +11879,9 @@ class CppGenerator:
                     lb0 = self._dim_lower_bound(0, name_raw)
                     lb1 = self._dim_lower_bound(1, name_raw)
                     lb2 = self._dim_lower_bound(2, name_raw)
-                    adj0 = self._fmt_1based(idx1, lb0)
-                    adj1 = self._fmt_1based(idx2, lb1)
-                    adj2 = self._fmt_1based(idx3, lb2)
+                    adj0 = self._fmt_1based(idx1, lb0, name_raw)
+                    adj1 = self._fmt_1based(idx2, lb1, name_raw)
+                    adj2 = self._fmt_1based(idx3, lb2, name_raw)
                     return f"{name}({adj0}, {adj1}, {adj2})"
             # Always flatten multi-D arrays to column-major for Fortran ABI compat
             if dims and len(idx_strs) > 1:
@@ -11906,7 +11908,7 @@ class CppGenerator:
                 if "arr<" in _vtype or "arr_view" in _vtype:
                     _idx0 = self._expr_str(indices[0]) if not (isinstance(indices[0], list) and len(indices[0]) >= 2) else self._expr_str(indices[0][0])
                     _lb0 = self._dim_lower_bound(0, name_raw)
-                    _adj0 = self._fmt_1based(_idx0, _lb0)
+                    _adj0 = self._fmt_1based(_idx0, _lb0, name_raw)
                     return f"{name}({_adj0})"
             return f"{name}[{'][' .join(idx_strs)}]"
         elif ntype == "MemberAccess":
@@ -12210,8 +12212,8 @@ class CppGenerator:
                     arg1 = arg_strs[1]
                     lb0 = self._dim_lower_bound(0, name_low)
                     lb1 = self._dim_lower_bound(1, name_low)
-                    adj0 = self._fmt_1based(arg0, lb0)
-                    adj1 = self._fmt_1based(arg1, lb1)
+                    adj0 = self._fmt_1based(arg0, lb0, name_low)
+                    adj1 = self._fmt_1based(arg1, lb1, name_low)
                     return f"{name}({adj0}, {adj1})"
                 if ("common_arr3d" in var_type or "arr_view" in var_type or "arr<" in var_type or "col_arr3d" in var_type) and len(arg_strs) == 3:
                     arg0 = arg_strs[0]
@@ -12220,15 +12222,15 @@ class CppGenerator:
                     lb0 = self._dim_lower_bound(0, name_low)
                     lb1 = self._dim_lower_bound(1, name_low)
                     lb2 = self._dim_lower_bound(2, name_low)
-                    adj0 = self._fmt_1based(arg0, lb0)
-                    adj1 = self._fmt_1based(arg1, lb1)
-                    adj2 = self._fmt_1based(arg2, lb2)
+                    adj0 = self._fmt_1based(arg0, lb0, name_low)
+                    adj1 = self._fmt_1based(arg1, lb1, name_low)
+                    adj2 = self._fmt_1based(arg2, lb2, name_low)
                     return f"{name}({adj0}, {adj1}, {adj2})"
                 # 1D arr/arr_view: use 1-based operator()
                 if ("arr<" in var_type or "arr_view" in var_type) and len(arg_strs) == 1:
                     arg0 = arg_strs[0]
                     lb0 = self._dim_lower_bound(0, name_low)
-                    adj0 = self._fmt_1based(arg0, lb0)
+                    adj0 = self._fmt_1based(arg0, lb0, name_low)
                     return f"{name}({adj0})"
                 # Check for struct constructor: TypeName(args) → TypeName{args}
                 derived_names = getattr(self, '_derived_type_names', set())

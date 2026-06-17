@@ -11652,6 +11652,14 @@ class CppGenerator:
                     else:
                         pass  # assumed-size: zero stride for trailing dims
                 return f"{name}[{' + '.join(flat_parts)}]"
+            # For 1D f2c::arr/arr_view, use 1-based operator() instead of 0-based operator[]
+            if len(idx_strs) == 1:
+                _vtype = self._local_var_types.get(name_raw, "")
+                if "arr<" in _vtype or "arr_view" in _vtype:
+                    _idx0 = self._expr_str(indices[0]) if not (isinstance(indices[0], list) and len(indices[0]) >= 2) else self._expr_str(indices[0][0])
+                    _lb0 = self._dim_lower_bound(0, name_raw)
+                    _adj0 = self._fmt_1based(_idx0, _lb0)
+                    return f"{name}({_adj0})"
             return f"{name}[{'][' .join(idx_strs)}]"
         elif ntype == "MemberAccess":
             target = node.get("target", {})
@@ -11963,6 +11971,12 @@ class CppGenerator:
                     adj1 = self._fmt_1based(arg1, lb1)
                     adj2 = self._fmt_1based(arg2, lb2)
                     return f"{name}({adj0}, {adj1}, {adj2})"
+                # 1D arr/arr_view: use 1-based operator()
+                if ("arr<" in var_type or "arr_view" in var_type) and len(arg_strs) == 1:
+                    arg0 = arg_strs[0]
+                    lb0 = self._dim_lower_bound(0, name_low)
+                    adj0 = self._fmt_1based(arg0, lb0)
+                    return f"{name}({adj0})"
                 # Check for struct constructor: TypeName(args) → TypeName{args}
                 derived_names = getattr(self, '_derived_type_names', set())
                 if name in derived_names:

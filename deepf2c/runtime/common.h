@@ -4,6 +4,12 @@
 // ═══════════════════════════════════════════════════════════════
 #pragma once
 
+// Disable Eigen internal assertions (bounds checking in operator() etc.)
+// so that generated code can match Fortran's out-of-bounds semantics.
+#ifndef EIGEN_NO_DEBUG
+#define EIGEN_NO_DEBUG
+#endif
+
 // ── Standard headers ──
 #include <cstdint>
 #include <cstddef>   // for nullptr_t

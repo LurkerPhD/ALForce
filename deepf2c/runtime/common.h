@@ -326,14 +326,16 @@ struct common_ref {
 };
 
 // Fortran bitwise intrinsics: AND, OR, XOR, NOT, IAND, IOR, IEOR
+// AND/IAND, OR/IOR, XOR/IEOR are respectively identical (Fortran generic vs specific).
+// IAND/IOR/IEOR just forward to AND/OR/XOR.
 // constexpr for use in PARAMETER initializers (Fortran named constants)
 constexpr f2c_integer bit_and(f2c_integer a, f2c_integer b) { return a & b; }
 constexpr f2c_integer bit_or(f2c_integer a, f2c_integer b) { return a | b; }
 constexpr f2c_integer bit_xor(f2c_integer a, f2c_integer b) { return a ^ b; }
 constexpr f2c_integer bit_not(f2c_integer a) { return ~a; }
-constexpr f2c_integer bit_iand(f2c_integer a, f2c_integer b) { return a & b; }
-constexpr f2c_integer bit_ior(f2c_integer a, f2c_integer b) { return a | b; }
-constexpr f2c_integer bit_ieor(f2c_integer a, f2c_integer b) { return a ^ b; }
+constexpr f2c_integer bit_iand(f2c_integer a, f2c_integer b) { return bit_and(a, b); }
+constexpr f2c_integer bit_ior(f2c_integer a, f2c_integer b) { return bit_or(a, b); }
+constexpr f2c_integer bit_ieor(f2c_integer a, f2c_integer b) { return bit_xor(a, b); }
 
 // Fortran BTEST(i, pos): test bit at position pos
 constexpr f2c_logical btest(f2c_integer i, f2c_integer pos) {

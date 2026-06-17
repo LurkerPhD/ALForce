@@ -7689,12 +7689,66 @@ class CppGenerator:
                     else:
                         _scalar_type = _et_str
                     if total > 1 and range_stride > 1:
-                        # Strided write: use _f2c_tmp loop
-                        self._emit(f"{{ {_scalar_type} const _f2c_tmp[] = {{{items}}}; for (int _si = 0; _si < {total}; ++_si) {{ {safe_name}[{start_idx} + _si * {range_stride}] = _f2c_tmp[_si]; }} }}")
+                        # Strided write: detect row access on 2D f2c::arr
+                        # Row case: dim 0 is fixed (scalar), dim 1+ is range (explicit or implied).
+                        _needs_row_col = False
+                        _row_idx = None
+                        _is_row = False
+                        if "arr<" in self._local_var_types.get(tgt_name, "") and dims and len(dims) == 2:
+                            # Check if dim 0 is scalar and dim 1 is range (explicit or implied)
+                            if len(tgt_ranges) == 1 and tgt_ranges[0][0] == 1:
+                                # Explicit second-dim range, first dim is scalar
+                                for _di, _ix in enumerate(tgt_indices):
+                                    if _di == 0:
+                                        if not isinstance(_ix, list):
+                                            _row_idx = self._expr_str(_ix)
+                                        elif isinstance(_ix, list) and len(_ix) == 2 and _ix[1] is None:
+                                            _row_idx = self._expr_str(_ix[0])
+                                        break
+                                if _row_idx:
+                                    _lb0 = self._dim_lower_bound(0, tgt_name)
+                                    _row_idx = _row_idx if _lb0 == 1 else f"({_row_idx} + 1 - {_lb0})"
+                                    _needs_row_col = True
+                                    _is_row = True
+                            elif has_implied_all and len(tgt_indices) == 1:
+                                # Implicit second-dim range (m1(1,:) style)
+                                _ix0 = tgt_indices[0]
+                                if not isinstance(_ix0, list):
+                                    _row_idx = self._expr_str(_ix0)
+                                elif isinstance(_ix0, list) and len(_ix0) == 2 and _ix0[1] is None:
+                                    _row_idx = self._expr_str(_ix0[0])
+                                if _row_idx:
+                                    _lb0 = self._dim_lower_bound(0, tgt_name)
+                                    _row_idx = _row_idx if _lb0 == 1 else f"({_row_idx} + 1 - {_lb0})"
+                                    _needs_row_col = True
+                                    _is_row = True
+                        if _needs_row_col and _is_row:
+                            self._emit(f"{safe_name}.row({_row_idx}) = {{{items}}};")
+                        else:
+                            self._emit(f"{{ {_scalar_type} const _f2c_tmp[] = {{{items}}}; for (int _si = 0; _si < {total}; ++_si) {{ {safe_name}[{start_idx} + _si * {range_stride}] = _f2c_tmp[_si]; }} }}")
                     else:
                         # Contiguous write.
                         # Check if target is f2c::arr and range covers the whole array,
                         # in which case direct arr = {...} is cleaner than arr_view proxy.
+                        # Also detect column access on 2D: m2(:,1) where range is first dim.
+                        _needs_col = False
+                        _col_idx = None
+                        if "arr<" in self._local_var_types.get(tgt_name, "") and len(tgt_ranges) == 1:
+                            _range_dim = tgt_ranges[0][0]
+                            for _di, _ix in enumerate(tgt_indices):
+                                if _di != _range_dim:
+                                    if not isinstance(_ix, list):
+                                        _col_idx = self._expr_str(_ix)
+                                    elif isinstance(_ix, list) and len(_ix) == 2 and _ix[1] is None and _ix[0] is not None:
+                                        _col_idx = self._expr_str(_ix[0])
+                                    if _col_idx:
+                                        _lb = self._dim_lower_bound(_di, tgt_name)
+                                        _col_idx = _col_idx if _lb == 1 else f"({_col_idx} + 1 - {_lb})"
+                                        _needs_col = (_range_dim == 0)  # range on first dim = column access
+                                        break
+                        if _needs_col and _col_idx is not None:
+                            self._emit(f"{safe_name}.col({_col_idx}) = {{{items}}};")
+                            return
                         _is_full_arr = False
                         if _et_str.startswith("f2c::arr<"):
                             try:

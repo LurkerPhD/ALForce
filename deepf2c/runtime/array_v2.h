@@ -197,6 +197,49 @@ struct arr {
     }
     void _bind(T* ptr) { _view_ptr = ptr; }
 
+    // ── Row/column proxy for strided assignment ──
+    struct row_proxy {
+        T* _row_start;
+        int _stride;
+        int _count;
+        row_proxy(T* start, int stride, int count) : _row_start(start), _stride(stride), _count(count) {}
+        row_proxy& operator=(std::initializer_list<T> il) {
+            int n = static_cast<int>(il.size()) < _count ? static_cast<int>(il.size()) : _count;
+            auto it = il.begin();
+            for (int i = 0; i < n; i++) _row_start[i * _stride] = *it++;
+            return *this;
+        }
+        // write.h: iterate with step
+        int size() const { return _count; }
+        T& operator[](int i) { return _row_start[i * _stride]; }
+        const T& operator[](int i) const { return _row_start[i * _stride]; }
+    };
+    struct col_proxy {
+        T* _col_start;
+        int _count;
+        col_proxy(T* start, int count) : _col_start(start), _count(count) {}
+        col_proxy& operator=(std::initializer_list<T> il) {
+            int n = static_cast<int>(il.size()) < _count ? static_cast<int>(il.size()) : _count;
+            std::copy(il.begin(), il.begin() + n, _col_start);
+            return *this;
+        }
+        int size() const { return _count; }
+        T& operator[](int i) { return _col_start[i]; }
+        const T& operator[](int i) const { return _col_start[i]; }
+    };
+
+    // Fortran 1-based row/column access (2D only)
+    template<int M = N, std::enable_if_t<M == 2, int> = 0>
+    row_proxy row(int i) {
+        T* base = _is_view() ? _view_ptr : _data.data();
+        return row_proxy(base + (i - _lb[0]), _dims[0], _dims[1]);
+    }
+    template<int M = N, std::enable_if_t<M == 2, int> = 0>
+    col_proxy col(int j) {
+        T* base = _is_view() ? _view_ptr : _data.data();
+        return col_proxy(base + (j - _lb[1]) * _dims[0], _dims[0]);
+    }
+
     // Compound assignment
     arr& operator+=(const arr& o) {
         if (_is_view()) { for (int i = 0; i < capacity(); i++) _view_ptr[i] += o.data()[i]; }

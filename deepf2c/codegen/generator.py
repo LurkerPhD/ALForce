@@ -3581,18 +3581,32 @@ class CppGenerator:
                         self._emit(f"f2c::fstring<{char_len}>& {vn} = *reinterpret_cast<f2c::fstring<{char_len}>*>({sym} + {offset});")
                 elif elem_count > 1 or resolved:
                     c_type = self._c_type(vt_name)
+                    # Get original lower bounds from declared dims for comment
+                    _orig_dims = self._declared_dims.get(vn, [])
+                    _lb_doc_lines = []
+                    for _di, _od in enumerate(_orig_dims):
+                        if isinstance(_od, list) and len(_od) >= 2:
+                            try:
+                                _lbv = int(_od[0])
+                                if _lbv != 1:
+                                    _lb_doc_lines.append(f"// {safe_name}._lb[{_di}] = {_lbv}  (declared {_od[0]}:{_od[1]})")
+                            except (ValueError, TypeError):
+                                pass
                     if len(resolved) == 2:
                         type_str = f"f2c::arr<{c_type}, 2>"
                         self._emit(f"{type_str} {safe_name};")
                         self._emit(f"{safe_name}._dims = {{{resolved[0]}, {resolved[1]}}};")
+                        for _l in _lb_doc_lines: self._emit(_l)
                     elif len(resolved) == 3:
                         type_str = f"f2c::arr<{c_type}, 3>"
                         self._emit(f"{type_str} {safe_name};")
                         self._emit(f"{safe_name}._dims = {{{resolved[0]}, {resolved[1]}, {resolved[2]}}};")
+                        for _l in _lb_doc_lines: self._emit(_l)
                     else:
                         type_str = f"f2c::arr<{c_type}>"
                         self._emit(f"{type_str} {safe_name};")
                         self._emit(f"{safe_name}._dims = {{{elem_count}}};")
+                        for _l in _lb_doc_lines: self._emit(_l)
                     self._local_var_types[safe_name] = type_str
                 else:
                     c_type = self._c_type(vt_name)
@@ -11155,6 +11169,9 @@ class CppGenerator:
     def _fmt_1based(self, idx_expr: str, lb) -> str:
         """Convert a Fortran-based index expr to 1-based for operator().
         lb may be int (numeric lower bound) or str/expr (symbolic).
+        operator() subtracts _lb[dim] internally, so when _lb == 1 (default),
+        the raw Fortran index works directly.  When lb != 1, add (1-lb) offset
+        to convert to the 1-based system that operator() expects.
         """
         if isinstance(lb, int):
             if lb == 1:
@@ -11509,19 +11526,15 @@ class CppGenerator:
         dim_strs = []
         for d in dims:
             if isinstance(d, list) and len(d) > 0:
-                # Check for assumed-size (*) or deferred-shape (:)
                 is_assumed = False
                 if len(d) >= 2 and d[1] in ("*", ":", None):
                     is_assumed = True
                 if len(d) == 1 and d[0] in ("*", ":"):
                     is_assumed = True
                 if is_assumed:
-                    # Use 0 for assumed-size dim — operator() formula doesn't
-                    # need the last dimension's size (stride comes from d1).
                     dim_strs.append("0")
                     continue
                 sz = self._array_dim_size(d, pname)
-                # Only use numeric constants — symbolic dims may not be in scope
                 if sz.lstrip('-').isdigit():
                     dim_strs.append(sz)
                 else:

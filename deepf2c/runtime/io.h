@@ -325,6 +325,12 @@ struct read_builder {
     long _unformatted_rec_start_pos = -1;     // ftell at start of record (for header marker)
     bool _unformatted_rec_marker_read = false; // have we read the header marker?
 
+    bool _is_stream() const {
+        if (unit_num <= 0) return false;
+        try { auto& _i = units().get_info(unit_num); return strcasecmp(_i.access.c_str(), "STREAM") == 0; }
+        catch (...) { return false; }
+    }
+
     // ── Formatted constructor ──
     read_builder(FILE* f, const char* fm, int u = 0) : fp(f), fmt(fm), unit_num(u) { _record_buf[0] = '\0'; _record_offset = 0; _x_skip = 0; _blank_mode = 0; _scale_factor = 0; }
 
@@ -555,9 +561,11 @@ struct read_builder {
     read_builder& unformatted() { is_unformatted = true; return *this; }
 
     // ── Before reading unformatted data: read the header marker (4-byte data size) ──
+    // STREAM access has no record markers — skip entirely.
     void _unformatted_read_marker() {
         if (_unformatted_rec_marker_read) return;
         if (!fp || rec_num != 0) return;  // direct access doesn't use markers
+        if (_is_stream()) { _unformatted_rec_marker_read = true; return; }
         _unformatted_rec_marker_read = true;
         size_t _got = fread(&_unformatted_rec_data_size, sizeof(int32_t), 1, fp);
         if (_got != 1) {
@@ -599,6 +607,38 @@ struct read_builder {
             fread(arr, sizeof(T), N, fp);
         } else {
             for (size_t _i = 0; _i < N; ++_i) {
+                (*this), arr[_i];
+            }
+        }
+        return *this;
+    }
+
+    // ── operator, for f2c::arr (Eigen-based array type) ──
+    template<typename T, int N>
+    read_builder& operator,(f2c::arr<T, N>& arr) {
+        if (!fp) { read_error = true; end_of_file = false; return *this; }
+        if (is_unformatted) {
+            _unformatted_read_marker();
+            _seek_to_record();
+            fread(arr.data(), sizeof(T), static_cast<size_t>(arr.capacity()), fp);
+        } else {
+            for (int _i = 0; _i < arr.capacity(); ++_i) {
+                (*this), arr[_i];
+            }
+        }
+        return *this;
+    }
+
+    // ── operator, for f2c::arr_view (non-owning array view) ──
+    template<typename T, int N>
+    read_builder& operator,(f2c::arr_view<T, N>& arr) {
+        if (!fp) { read_error = true; end_of_file = false; return *this; }
+        if (is_unformatted) {
+            _unformatted_read_marker();
+            _seek_to_record();
+            fread(arr.data(), sizeof(T), static_cast<size_t>(arr.capacity()), fp);
+        } else {
+            for (int _i = 0; _i < arr.capacity(); ++_i) {
                 (*this), arr[_i];
             }
         }

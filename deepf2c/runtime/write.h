@@ -1143,6 +1143,12 @@ struct write_builder {
     // ── Unformatted record markers ──
     long _unformatted_data_start = -1;  // ftell at start of unformatted record data (after header marker)
 
+    bool _is_stream() const {
+        if (unit_num <= 0) return false;
+        try { auto& _i = units().get_info(unit_num); return strcasecmp(_i.access.c_str(), "STREAM") == 0; }
+        catch (...) { return false; }
+    }
+
     // ── Formatted constructor ──
     write_builder(FILE* f, const char* fm, int u = 0) : fp(f), fmt(fm), unit_num(u) {
         // Check if format contains $ (suppress trailing newline).
@@ -1200,6 +1206,7 @@ struct write_builder {
         if (!fp) return;
         _seek_to_record();  // handle direct access positioning (no-op for sequential)
         if (rec_num != 0) return;  // direct access doesn't use markers
+        if (_is_stream()) { _unformatted_data_start = ftell(fp); if (_unformatted_data_start < 0) _unformatted_data_start = 0; return; }
         int32_t _zero = 0;
         fwrite(&_zero, sizeof(int32_t), 1, fp);     // placeholder header marker
         _unformatted_data_start = ftell(fp);
@@ -2064,18 +2071,26 @@ struct write_builder {
         if (is_unformatted) {
             if (_unformatted_data_start >= 0 && rec_num == 0) {
                 // Finalize record markers: write end marker, then fix up header marker
-                long _data_end = ftell(fp);
-                int32_t _data_size = (int32_t)(_data_end - _unformatted_data_start);
-                // Write end marker (same as header)
-                fwrite(&_data_size, sizeof(int32_t), 1, fp);
-                // Seek back to header marker and write actual data size
-                long _file_end = ftell(fp);
-                fseeko(fp, _unformatted_data_start - sizeof(int32_t), SEEK_SET);
-                fwrite(&_data_size, sizeof(int32_t), 1, fp);
-                // Seek back to end for subsequent appending
-                fseeko(fp, _file_end, SEEK_SET);
-                // Record file position for boundary tracking
-                try { units().get_info(unit_num).unformatted_rec_end = _file_end; } catch (...) {}
+                // STREAM access has no record markers — just record the file position.
+                if (_is_stream()) {
+                    long _pos = ftell(fp);
+                    if (_pos >= 0) {
+                        try { units().get_info(unit_num).unformatted_rec_end = _pos; } catch (...) {}
+                    }
+                } else {
+                    long _data_end = ftell(fp);
+                    int32_t _data_size = (int32_t)(_data_end - _unformatted_data_start);
+                    // Write end marker (same as header)
+                    fwrite(&_data_size, sizeof(int32_t), 1, fp);
+                    // Seek back to header marker and write actual data size
+                    long _file_end = ftell(fp);
+                    fseeko(fp, _unformatted_data_start - sizeof(int32_t), SEEK_SET);
+                    fwrite(&_data_size, sizeof(int32_t), 1, fp);
+                    // Seek back to end for subsequent appending
+                    fseeko(fp, _file_end, SEEK_SET);
+                    // Record file position for boundary tracking
+                    try { units().get_info(unit_num).unformatted_rec_end = _file_end; } catch (...) {}
+                }
             } else {
                 // No data written or direct access: just record position
                 long _pos = ftell(fp);

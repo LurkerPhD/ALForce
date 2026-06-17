@@ -140,6 +140,8 @@ struct f2c_dcomplex {
     f2c_dcomplex& operator=(f2c_r8 v) { r = v; i = 0; return *this; }
     f2c_dcomplex& operator=(int v) { r = static_cast<f2c_r8>(v); i = 0; return *this; }
     f2c_dcomplex& operator=(const f2c_complex& o);
+    // Fortran COMPLEX-to-REAL assignment: take real part
+    operator f2c_r8() const { return r; }
 };
 struct f2c_complex  {
     f2c_r4 r, i;   // Always 4-byte float per component (COMPLEX*8 = 8 bytes total)
@@ -149,6 +151,8 @@ struct f2c_complex  {
     f2c_complex& operator=(f2c_r4 v) { r = v; i = 0; return *this; }
     f2c_complex& operator=(f2c_r8 v) { r = static_cast<f2c_r4>(v); i = 0; return *this; }
     f2c_complex& operator=(int v) { r = static_cast<f2c_r4>(v); i = 0; return *this; }
+    // Fortran COMPLEX-to-REAL assignment: take real part
+    operator f2c_r4() const { return r; }
     // Allow implicit conversion from f2c_dcomplex (narrowing double → float for COMPLEX*8)
     f2c_complex& operator=(const f2c_dcomplex& o) {
         r = static_cast<f2c_r4>(o.r);
@@ -233,6 +237,12 @@ inline f2c_complex operator*(f2c_double s, f2c_complex a) { return {static_cast<
 // f2c_dcomplex conversion from f2c_complex (defined after f2c_complex is complete)
 inline f2c_dcomplex& f2c_dcomplex::operator=(const f2c_complex& o) { r = static_cast<f2c_r8>(o.r); i = static_cast<f2c_r8>(o.i); return *this; }
 inline f2c_dcomplex to_dcomplex(const f2c_complex& o) { return {static_cast<f2c_r8>(o.r), static_cast<f2c_r8>(o.i)}; }
+
+// f2c_dcomplex compound assignment (needed by Eigen matmul)
+inline f2c_dcomplex& operator+=(f2c_dcomplex& a, f2c_dcomplex b) { a.r += b.r; a.i += b.i; return a; }
+inline f2c_dcomplex& operator-=(f2c_dcomplex& a, f2c_dcomplex b) { a.r -= b.r; a.i -= b.i; return a; }
+inline f2c_dcomplex& operator*=(f2c_dcomplex& a, f2c_dcomplex b) { f2c_r8 tr = a.r*b.r - a.i*b.i; a.i = a.r*b.i + a.i*b.r; a.r = tr; return a; }
+inline f2c_dcomplex& operator/=(f2c_dcomplex& a, f2c_dcomplex b) { f2c_double d = b.r*b.r + b.i*b.i; f2c_r8 tr = (a.r*b.r + a.i*b.i)/d; a.i = (a.i*b.r - a.r*b.i)/d; a.r = tr; return a; }
 
 // f2c_dcomplex arithmetic with scalars
 inline f2c_dcomplex operator+(f2c_dcomplex a, f2c_dcomplex b) { return {a.r + b.r, a.i + b.i}; }

@@ -496,8 +496,11 @@ inline std::string fortran_g_format(double val, int width, int decimals) {
         int fw = width - 4, fd = decimals - 1;
         if (fd < 0) fd = 0;
         if (fw < fd + 2) fw = fd + 2;
-        char buf[64];
-        snprintf(buf, sizeof(buf), "%*.*f", fw, fd, 0.0);
+        // Clamp to avoid -Wformat-truncation false positive with large width
+        int clamped_fw = (fw < 1000) ? fw : 32;
+        int clamped_fd = (fd < 100) ? fd : 10;
+        char buf[1024];
+        snprintf(buf, sizeof(buf), "%*.*f", clamped_fw, clamped_fd, 0.0);
         std::string s(buf);
         if ((int)s.size() > width - 4) s = s.substr(0, width - 4);
         s.append(width - (int)s.size(), ' ');
@@ -509,8 +512,11 @@ inline std::string fortran_g_format(double val, int width, int decimals) {
         int fw = width - 4, fd = decimals - 1;
         if (fd < 0) fd = 0;
         if (fw < fd + 2) fw = fd + 2;
-        char buf[64];
-        snprintf(buf, sizeof(buf), "%*.*f", fw, fd, val);
+        // Clamp to avoid -Wformat-truncation false positive
+        int clamped_fw = (fw < 1000) ? fw : 32;
+        int clamped_fd = (fd < 100) ? fd : 10;
+        char buf[1024];
+        snprintf(buf, sizeof(buf), "%*.*f", clamped_fw, clamped_fd, val);
         std::string s(buf);
         if ((int)s.size() > width - 4) s = s.substr(0, width - 4);
         s.append(width - (int)s.size(), ' ');

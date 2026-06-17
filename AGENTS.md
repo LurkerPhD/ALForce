@@ -35,7 +35,7 @@ Always pass `--clean` between development iterations. Run `python3 run.py --real
 - No errors in `build_test/cmake_build.log`
 - All tests PASS in `build_test/test_run.log` (summary line: no FAIL, ideally no DIFF)
 
-Use `--int8 --real8` by default as this matches the reference ifort configuration. ifort support is priority.
+Use `--int8 --real8` by default as this matches the reference ifort configuration. `-k` is not allowed. ifort support is priority.
 
 ## Architecture
 

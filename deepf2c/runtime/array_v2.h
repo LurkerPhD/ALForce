@@ -66,7 +66,7 @@ struct arr {
         : _dims(dims) {
         int s = 1; for (auto d : dims) s *= d;
         _data.resize(s);
-        _data.setZero();
+        if constexpr (std::is_arithmetic_v<T>) _data.setZero();
     }
 
     // Construct from pointer + dims (copy data, own storage)

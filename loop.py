@@ -3,11 +3,10 @@
 DeepF2C 迭代修复循环
 
 每次迭代:
-  1. 如果根目录存在 finished.txt → 退出（任务完成）
-  2. 删除 finished.txt（防止残留干扰）
-  3. 调用 copilot -p 执行修复指令
-  4. 如果 copilot 执行过程中根目录出现了 finished.txt → 退出
-  5. 等待后回到步骤 1
+  1. 运行回归测试: python3 run.py --real8 --int8 -j8 --clean
+  2. 如果回归测试全部通过（退出码 0）→ 跳出循环，成功结束
+  3. 如果存在失败案例（退出码非 0）→ 调用 copilot -p 修复
+  4. 等待后回到步骤 1
 
 用法:
   python3 loop.py
@@ -37,9 +36,8 @@ COPILOT_ENV = {
 }
 
 PROMPT = (
-    "根据 build_test/cmake_build.log 和 test_run.log 来判断失败的案例，"
-    "如果全部案例成功PASS，则在根目录新建文件 finished.txt，否则修复案例问题。"
-    "本次修复完后进行一次提交，提交信息用英文写。"
+    "只根据已有的 todo.md 来找到失败的案例，"
+    "只针对失败案例，修复案例问题，修复完后提交，提交信息用英文写。"
 )
 
 
@@ -75,35 +73,41 @@ def main():
                     help="最大迭代次数 (默认: 100)")
     args = ap.parse_args()
 
+    all_pass = False
     for iteration in range(1, args.max_iter + 1):
         print(f"\n{'='*60}")
         print(f"[{ts()}] 迭代 {iteration}/{args.max_iter}")
         print(f"{'='*60}")
 
-        # 检查 finished.txt
-        if Path(FINISHED_FLAG).exists():
-            print(f"[{ts()}] ✅ 检测到 {FINISHED_FLAG}，所有案例通过！")
-            sys.exit(0)
+        # 先进行回归测试
+        test_cmd = ["python3", "run.py", "--real8", "--int8", "-j8", "--clean"]
+        print(f"[{ts()}] 运行回归测试: {' '.join(test_cmd)}")
+        test_rc = run_command(test_cmd)
+        run_command(["python3", "gen_progress.py"])
+        print(f"[{ts()}] 形成todo列表") 
+
+        if test_rc == 0:
+            print(f"[{ts()}] ✅ 回归测试全部通过！")
+            all_pass = True
+            break
+
+        print(f"[{ts()}] ⚠ 回归测试退出码 {test_rc}，存在失败案例，启动 copilot 修复")
 
         # 调用 copilot（实时输出到终端）
         cmd = ["copilot", "-p", PROMPT, "--allow-all-tools", "--resume"]
         print(f"[{ts()}] 调用 {' '.join(cmd)}")
         run_command(cmd)
 
-        # copilot 执行过程中可能已创建 finished.txt
-        if Path(FINISHED_FLAG).exists():
-            print(f"[{ts()}] ✅ copilot 执行期间创建了 {FINISHED_FLAG}，所有案例通过！")
-            sys.exit(0)
-
-        if rc != 0:
-            print(f"[{ts()}] ⚠ copilot 退出码 {rc}，继续下一轮")
-
         if iteration < args.max_iter:
             print(f"[{ts()}] ⏳ 等待 {args.wait} 秒后开始下一轮 ...")
             time.sleep(args.wait)
 
-    print(f"\n[{ts()}] ❌ 达到最大迭代次数 {args.max_iter}，尚未全部通过")
-    sys.exit(1)
+    if all_pass:
+        print(f"\n[{ts()}] 🎉 全部测试通过！任务完成")
+        sys.exit(0)
+    else:
+        print(f"\n[{ts()}] ❌ 达到最大迭代次数 {args.max_iter}，尚未全部通过")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

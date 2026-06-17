@@ -79,6 +79,7 @@ add_dependencies(f2c_test_mod_interop_2_cpp f2c_math_mod2_mod)
 add_dependencies(f2c_test_mod_interop_2_cpp f2c_math_mod2_mod)
 
 # Wire into parent aggregate targets
+add_dependencies(f2c_math_mod2_mod f2c_test_mod_interop_2_convert)
 add_dependencies(all_fortran  f2c_test_mod_interop_2_${FC_COMPILER})
 add_dependencies(all_cpp      f2c_test_mod_interop_2_cpp)
 

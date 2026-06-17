@@ -54,7 +54,7 @@ inline arr<T, 2> matmul(const arr<T, 2>& a, const arr<T, 2>& b) {
     Eigen::Map<const Mat> bm(b._data.data(), b._dims[0], b._dims[1]);
     Mat cm = am * bm;
     arr<T, 2> r; r._data = Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(cm.data(), cm.size());
-    r._dims = {cm.rows(), cm.cols()}; return r;
+    r._dims = {static_cast<int>(cm.rows()), static_cast<int>(cm.cols())}; return r;
 }
 
 // ── TRANSPOSE ───────────────────────────────────────────────────
@@ -64,7 +64,7 @@ inline arr<T, 2> transpose(const arr<T, 2>& a) {
     Eigen::Map<const Mat> am(a._data.data(), a._dims[0], a._dims[1]);
     Mat tm = am.transpose();
     arr<T, 2> r; r._data = Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(tm.data(), tm.size());
-    r._dims = {tm.rows(), tm.cols()}; return r;
+    r._dims = {static_cast<int>(tm.rows()), static_cast<int>(tm.cols())}; return r;
 }
 
 // ── ANY / ALL / COUNT ───────────────────────────────────────────
@@ -100,7 +100,7 @@ template<typename T>
 inline arr<T, 1> pack(const arr<T, 1>& a, const arr<f2c_logical, 1>& mask) {
     f2c_integer cnt = 0;
     for (f2c_integer i = 0; i < a._data.size(); i++) if (mask._data[i]) cnt++;
-    arr<T, 1> r; r._dims = {cnt}; r._data.resize(cnt);
+    arr<T, 1> r; r._dims = {static_cast<int>(cnt)}; r._data.resize(static_cast<int>(cnt));
     f2c_integer j = 0;
     for (f2c_integer i = 0; i < a._data.size(); i++) if (mask._data[i]) r._data[j++] = a._data[i];
     return r;

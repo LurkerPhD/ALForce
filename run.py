@@ -438,10 +438,13 @@ def main():
     
     print(f"\n  Log: {BUILD_DIR / 'test_run.log'}")
 
-    log(f"\nResults: {len(ok_list)} OK, {len(fail_list)} FAIL, {total_skip} SKIP")
+    has_diff = bool(failed_ctest)
+    log(f"\nResults: {len(ok_list)} OK, {len(fail_list)} FAIL, "
+        f"{len(failed_ctest)} DIFF, {total_skip} SKIP")
     log_fh.close()
-    if fail_list:
+    if fail_list or has_diff:
         sys.exit(1)
+    sys.exit(0)
 
 if __name__ == "__main__":
     main()

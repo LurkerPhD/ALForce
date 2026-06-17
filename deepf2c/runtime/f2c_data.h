@@ -41,7 +41,7 @@ struct data_var {
     explicit operator bool() const { return static_cast<bool>(val); }
 
     // Assignment through the wrapper
-    template<typename U>
+    template<typename U, typename = std::enable_if_t<std::is_convertible_v<U, T>>>
     T& operator=(U&& v) { val = std::forward<U>(v); return val; }
 
     // Arithmetic operators

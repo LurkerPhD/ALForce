@@ -198,7 +198,7 @@ inline f2c_real   real(f2c_real a)              { return a; }
 #ifndef F2C_REAL_IS_DOUBLE
 inline f2c_double real(f2c_double a)            { return a; }
 #endif
-inline f2c_integer real(f2c_integer a)          { return static_cast<f2c_real>(a); }
+inline f2c_real    real(f2c_integer a)          { return static_cast<f2c_real>(a); }
 inline f2c_real   real(const f2c_complex& z)    { return z.r; }
 inline f2c_double real(const f2c_dcomplex& z)   { return z.r; }
 

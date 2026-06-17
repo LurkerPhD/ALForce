@@ -7688,7 +7688,8 @@ class CppGenerator:
             tgt_ctype = self._local_var_types.get(tgt_key, "")
             if tgt_ctype and "integer" in tgt_ctype.lower():
                 h_str = str(value.get("value", "0"))
-                val_str = CppGenerator._hollerith_to_int_str(h_str)
+                int_size = self._hollerith_int_size(tgt_ctype)
+                val_str = CppGenerator._hollerith_to_int_str(h_str, int_size)
 
         # CHARACTER literal to integer target: pack chars into little-endian integer
         if (isinstance(value, dict) and value.get("lit_type") == "CHARACTER"
@@ -10155,7 +10156,8 @@ class CppGenerator:
                 # Handle HOLLERITH PARAMETER for INTEGER type: 4hSTAT → int bit pattern
                 elif isinstance(value, dict) and value.get("lit_type") == "HOLLERITH":
                     h_str = str(value.get("value", "0"))
-                    int_str = CppGenerator._hollerith_to_int_str(h_str)
+                    int_size = self._hollerith_int_size(c_type)
+                    int_str = CppGenerator._hollerith_to_int_str(h_str, int_size)
                     self._emit(f"constexpr {c_type} {_safe_ident(vlow)} = {int_str};")
                     self._local_var_types[vlow] = c_type
                 else:
@@ -10171,6 +10173,8 @@ class CppGenerator:
                     if self._has_non_constexpr_dep(value):
                         is_constexpr = False
                     elif "::" in expr_str:
+                        is_constexpr = False
+                    elif c_type in ("f2c_dcomplex", "f2c_complex", "f2c::f2c_dcomplex", "f2c::f2c_complex"):
                         is_constexpr = False
                     else:
                         is_constexpr = True
@@ -10351,12 +10355,14 @@ class CppGenerator:
                         val_strs = []
                         for v in init_vals:
                             if isinstance(v, tuple) and v[0] == "HOLLERITH":
-                                val_strs.append(self._hollerith_to_int_str(v[1]))
+                                int_size = self._hollerith_int_size(c_type)
+                                val_strs.append(self._hollerith_to_int_str(v[1], int_size))
                             else:
                                 val_strs.append(self._data_value_to_cpp(v, c_type))
                         init_str = " = {" + ", ".join(val_strs) + "}"
                     elif isinstance(first_val, tuple) and first_val[0] == "HOLLERITH":
-                        init_str = " = " + self._hollerith_to_int_str(first_val[1])
+                        int_size = self._hollerith_int_size(c_type)
+                        init_str = " = " + self._hollerith_to_int_str(first_val[1], int_size)
                     else:
                         init_str = " = " + self._data_value_to_cpp(first_val, c_type)
             elif var_type == "COMMON":
@@ -10638,7 +10644,10 @@ class CppGenerator:
                                 else:
                                     self._emit(f"{type_str} {_safe_ident(vname)}[{total}]{init_str};")
                         elif len(dim_strs) == 1:
-                            dims_init = "{" + dim_strs[0] + "}"
+                            # Wrap with static_cast<int> to avoid narrowing warning
+                            # when dimension is f2c_integer (int64_t) in --int8 mode
+                            dim_expr = f"static_cast<int>({dim_strs[0]})"
+                            dims_init = "{" + dim_expr + "}"
                             _sn1 = _safe_ident(vname)
                             if init_str.startswith(" = {") and not self.current_function:
                                 _vals1 = init_str[3:]
@@ -12047,7 +12056,8 @@ class CppGenerator:
                         chars = CppGenerator._hollerith_to_chars(str(right_node.get("value", "0")))
                         right = '"' + chars + '"'
                     elif other_type and "integer" in other_type.lower():
-                        right = CppGenerator._hollerith_to_int_str(str(right_node.get("value", "0")))
+                        int_size = self._hollerith_int_size(other_type)
+                        right = CppGenerator._hollerith_to_int_str(str(right_node.get("value", "0")), int_size)
                     # else: keep hollerith_to_real (default from _expr_str)
                 # Check right side: if left is HOLLERITH, determine type from right
                 if isinstance(left_node, dict) and left_node.get("__type__") == "Literal" and left_node.get("lit_type") == "HOLLERITH":
@@ -12057,7 +12067,8 @@ class CppGenerator:
                         chars = CppGenerator._hollerith_to_chars(str(left_node.get("value", "0")))
                         left = '"' + chars + '"'
                     elif other_type and "integer" in other_type.lower():
-                        left = CppGenerator._hollerith_to_int_str(str(left_node.get("value", "0")))
+                        int_size = self._hollerith_int_size(other_type)
+                        left = CppGenerator._hollerith_to_int_str(str(left_node.get("value", "0")), int_size)
                     # else: keep hollerith_to_real (default from _expr_str)
                 # CHARACTER literal compared with real target: wrap with hollerith_to_real
                 if isinstance(right_node, dict) and right_node.get("__type__") == "Literal" and right_node.get("lit_type") == "CHARACTER":
@@ -12344,6 +12355,23 @@ class CppGenerator:
         chars = m.group(2)[:count]
         return chars.ljust(count, ' ')
 
+    @staticmethod
+    def _hollerith_int_size_static(c_type: str) -> int:
+        """Determine integer byte size from C++ type name for Hollerith packing."""
+        ct = c_type.lower()
+        if 'f2c_i4' in ct or 'int32_t' in ct:
+            return 4
+        elif 'f2c_i2' in ct or 'int16_t' in ct:
+            return 2
+        elif 'f2c_i1' in ct or 'int8_t' in ct:
+            return 1
+        else:
+            return 8  # f2c_integer, f2c_i8, int64_t
+
+    def _hollerith_int_size(self, c_type: str) -> int:
+        """Instance method wrapper for _hollerith_int_size_static."""
+        return CppGenerator._hollerith_int_size_static(c_type)
+
     def _hollerith_or_char_str(self, val_node, is_char_context):
         """For HOLLERITH Literal AST nodes in a CHARACTER context, return a C++ string literal.
         Otherwise, delegate to _expr_str."""
@@ -12402,9 +12430,10 @@ class CppGenerator:
         if isinstance(raw, tuple) and len(raw) == 2 and raw[0] == "HOLLERITH":
             h_str = raw[1]
             chars = CppGenerator._hollerith_to_chars(h_str)
-            # If target is integer type, emit integer literal
+            # If target is integer type, emit integer literal sized to the target type
             if 'char' not in ctype.lower() and 'fstring' not in ctype.lower():
-                return CppGenerator._hollerith_to_int_str(h_str)
+                int_size = CppGenerator._hollerith_int_size_static(ctype)
+                return CppGenerator._hollerith_to_int_str(h_str, int_size)
             else:
                 # String type: emit as C string literal
                 return '"' + chars + '"'

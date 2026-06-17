@@ -934,12 +934,14 @@ struct read_builder {
             if constexpr (is_fstring<T>::value) {
                 std::memset(val.data(), ' ', val.capacity());
                 n = fscanf(fp, "%s", val.data());
-            } else if constexpr (std::is_same_v<T, f2c_integer> || std::is_same_v<T, int>)
+            } else if constexpr (std::is_same_v<T, f2c_integer>)
 #ifdef F2C_INTEGER_IS_I8
                 n = fscanf(fp, "%ld", &val);
 #else
                 n = fscanf(fp, "%d", &val);
 #endif
+            else if constexpr (std::is_same_v<T, int>)
+                n = fscanf(fp, "%d", &val);
             else if constexpr (std::is_same_v<T, f2c_real>)
 #ifdef F2C_REAL_IS_DOUBLE
                 n = fscanf(fp, "%lf", &val);
@@ -953,7 +955,7 @@ struct read_builder {
             else if constexpr (std::is_same_v<T, f2c_double> || std::is_same_v<T, double>)
                 n = fscanf(fp, "%lf", &val);
             else
-                n = fscanf(fp, "%s", &val);
+                n = fscanf(fp, "%s", reinterpret_cast<char*>(&val));
             if (n >= 1) clearerr(fp);
             else if (n == 0 && !feof(fp)) read_error = true;
         }

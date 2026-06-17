@@ -23,8 +23,8 @@
 namespace f2c {
 
 // ── Forward declaration ───────────────────────────────────────
-template<typename T, int N> struct arr;
-template<typename T, int N> struct arr_view;
+template<typename T, int N = 1> struct arr;
+template<typename T, int N = 1> struct arr_view;
 
 // ── Helper: compute column-major flat index ───────────────────
 // Fortran: a(i,j) = data[(j-1)*dim1 + (i-1)]

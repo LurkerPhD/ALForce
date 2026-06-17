@@ -120,17 +120,18 @@ struct arr {
         std::copy(il.begin(), il.begin() + n, _data.data());
     }
 
-    // ── Segmented access (Eigen-based slicing) ─────────────────
-    // 1D segment: a.segment(1, 5) returns elements 1..5
-    auto segment(int start_1based, int count) {
-        return _data.segment(start_1based - 1, count);
-    }
-
-    // Fill a 1D contiguous range from initializer list
-    void set_range(int start_1based, std::initializer_list<T> il) {
-        int n = static_cast<int>(il.size()) < static_cast<int>(_data.size() - start_1based + 1)
-                ? static_cast<int>(il.size()) : static_cast<int>(_data.size() - start_1based + 1);
-        std::copy(il.begin(), il.begin() + n, &_data[start_1based - 1]);
+    // ── Segmented access via proxy (supports segment(1,n) = {...}) ──
+    struct segment_proxy {
+        T* _ptr;
+        int _count;
+        void operator=(std::initializer_list<T> il) {
+            int n = static_cast<int>(il.size()) < _count ? static_cast<int>(il.size()) : _count;
+            std::copy(il.begin(), il.begin() + n, _ptr);
+        }
+    };
+    // 1D segment: a.segment(1, 5) returns proxy, a.segment(1, 5) = {1,2,3,4,5};
+    segment_proxy segment(int start_1based, int count) {
+        return {&_data[start_1based - 1], count};
     }
 
     // Fill 2D column: a.set_col(j, {vals...})

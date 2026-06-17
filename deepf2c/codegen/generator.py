@@ -7540,10 +7540,10 @@ class CppGenerator:
                         else:
                             self._emit(f"{{ {_scalar_type} const _f2c_tmp[] = {{{items}}}; for (int _si = 0; _si < {total}; ++_si) {{ {safe_name}[{start_idx} + _si * {range_stride}] = _f2c_tmp[_si]; }} }}")
                     else:
-                        # Contiguous write: use set_range for arr types, arr_view for others
+                        # Contiguous write: use segment for arr types, arr_view for others
                         _is_arr = ("arr<" in _et_str or "arr_view<" in _et_str)
                         if _is_arr:
-                            self._emit(f"{safe_name}.set_range(1 + {start_idx}, {{{items}}});")
+                            self._emit(f"{safe_name}.segment(1 + {start_idx}, {total}) = {{{items}}};")
                         else:
                             self._emit(f"{{ f2c::arr_view<{_scalar_type}, 1>(&{safe_name}[{start_idx}], {{{total}}}) = {{{items}}}; }}")
                     return

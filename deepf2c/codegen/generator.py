@@ -7617,8 +7617,46 @@ class CppGenerator:
                         # Strided write: use _f2c_tmp loop
                         self._emit(f"{{ {_scalar_type} const _f2c_tmp[] = {{{items}}}; for (int _si = 0; _si < {total}; ++_si) {{ {safe_name}[{start_idx} + _si * {range_stride}] = _f2c_tmp[_si]; }} }}")
                     else:
-                        # Contiguous write: use arr_view for typed access
-                        self._emit(f"{{ f2c::arr_view<{_scalar_type}, 1>(&{safe_name}[{start_idx}], {{{total}}}) = {{{items}}}; }}")
+                        # Contiguous write.
+                        # Check if target is f2c::arr and range covers the whole array,
+                        # in which case direct arr = {...} is cleaner than arr_view proxy.
+                        _is_full_arr = False
+                        if _et_str.startswith("f2c::arr<"):
+                            try:
+                                _tdims = self._get_var_dim(tgt_name)
+                                _arr_tot = self._compute_total_size(_tdims)
+                                # Check if start offset is zero: first range starts at lower bound
+                                # Check if start offset is zero: first range starts at lower bound
+                                _starts_at_lb = True
+                                for dim_idx, idx in enumerate(tgt_indices):
+                                    lb = self._dim_lower_bound(dim_idx, tgt_name)
+                                    is_range = isinstance(idx, list) and len(idx) == 2 and (idx[1] is not None or idx[0] is None)
+                                    if is_range:
+                                        lo_val = idx[0]
+                                        if lo_val is not None:
+                                            # Extract literal integer value from dict
+                                            _lo_int = None
+                                            if isinstance(lo_val, dict) and lo_val.get("__type__") == "Literal":
+                                                try: _lo_int = int(str(lo_val.get("value", 0)))
+                                                except: pass
+                                            elif isinstance(lo_val, (int, str)):
+                                                try: _lo_int = int(str(lo_val))
+                                                except: pass
+                                            if _lo_int is not None and _lo_int != lb:
+                                                _starts_at_lb = False
+                                        break
+                                    else:
+                                        # Scalar index at this dim means partial coverage
+                                        _starts_at_lb = False
+                                        break
+                                if _starts_at_lb and _arr_tot == total:
+                                    _is_full_arr = True
+                            except (ValueError, TypeError, SyntaxError):
+                                pass
+                        if _is_full_arr:
+                            self._emit(f"{safe_name} = {{{items}}};")
+                        else:
+                            self._emit(f"{{ f2c::arr_view<{_scalar_type}, 1>(&{safe_name}[{start_idx}], {{{total}}}) = {{{items}}}; }}")
                     return
 
                 # Build loop variables: one per range dimension

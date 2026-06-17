@@ -11784,13 +11784,19 @@ class CppGenerator:
                         arg_strs.append(self._expr_str(a))
             elif name.upper() == "LOC":
                 # LOC on arr/arr_view: use .data() to get data pointer, not struct address
+                # LOC on raw C-style fstring array (e.g. f2c::fstring<32> buf[5]):
+                # use the variable name directly (decays to pointer) — .data() not available
                 arg_strs = []
                 for a in args:
                     if isinstance(a, dict) and a.get("__type__") == "Identifier":
                         aname = a.get("name", "").lower()
                         vtype = self._local_var_types.get(aname, "")
                         mtype = self._module_var_types.get(aname, ("", False))[0] if hasattr(self, "_module_var_types") else ""
-                        if "arr<" in vtype or "arr_view<" in vtype or "arr<" in mtype or (self._get_var_dim(aname) and aname not in self._pointee_map and aname not in self._current_param_names and aname not in getattr(self, '_char_star_array_params', set())):
+                        _is_fstring_arr = vtype.startswith("f2c::fstring<") and bool(self._get_var_dim(aname))
+                        if _is_fstring_arr:
+                            # Raw fstring array (e.g. f2c::fstring<32> buf[5]): just use name
+                            arg_strs.append(_safe_ident(aname))
+                        elif "arr<" in vtype or "arr_view<" in vtype or "arr<" in mtype or (self._get_var_dim(aname) and aname not in self._pointee_map and aname not in self._current_param_names and aname not in getattr(self, '_char_star_array_params', set())):
                             arg_strs.append(f"{_safe_ident(aname)}.data()")
                         else:
                             arg_strs.append(self._expr_str(a))

@@ -273,7 +273,7 @@ inline f2c_complex f2c_ccosh(f2c_complex z) {
 inline f2c_dcomplex f2c_ccosh(f2c_dcomplex z) {
     std::complex<f2c_double> cz(z.r, z.i);
     auto r = std::cosh(cz);
-    return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
+    return {r.real(), r.imag()};
 }
 inline f2c_complex f2c_csinh(f2c_complex z) {
     std::complex<f2c_real> cz(z.r, z.i);
@@ -283,7 +283,7 @@ inline f2c_complex f2c_csinh(f2c_complex z) {
 inline f2c_dcomplex f2c_csinh(f2c_dcomplex z) {
     std::complex<f2c_double> cz(z.r, z.i);
     auto r = std::sinh(cz);
-    return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
+    return {r.real(), r.imag()};
 }
 inline f2c_complex f2c_ctanh(f2c_complex z) {
     std::complex<f2c_real> cz(z.r, z.i);
@@ -293,7 +293,7 @@ inline f2c_complex f2c_ctanh(f2c_complex z) {
 inline f2c_dcomplex f2c_ctanh(f2c_dcomplex z) {
     std::complex<f2c_double> cz(z.r, z.i);
     auto r = std::tanh(cz);
-    return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
+    return {r.real(), r.imag()};
 }
 
 inline f2c_real    cosh(f2c_real a)             { return std::cosh(a); }
@@ -339,7 +339,7 @@ inline f2c_complex f2c_cexp(f2c_complex z) {
 inline f2c_dcomplex f2c_cexp(f2c_dcomplex z) {
     std::complex<f2c_double> cz(z.r, z.i);
     auto r = std::exp(cz);
-    return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
+    return {r.real(), r.imag()};
 }
 inline f2c_complex f2c_ccos(f2c_complex z) {
     std::complex<f2c_real> cz(z.r, z.i);
@@ -349,7 +349,7 @@ inline f2c_complex f2c_ccos(f2c_complex z) {
 inline f2c_dcomplex f2c_ccos(f2c_dcomplex z) {
     std::complex<f2c_double> cz(z.r, z.i);
     auto r = std::cos(cz);
-    return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
+    return {r.real(), r.imag()};
 }
 inline f2c_complex f2c_csin(f2c_complex z) {
     std::complex<f2c_real> cz(z.r, z.i);
@@ -359,7 +359,7 @@ inline f2c_complex f2c_csin(f2c_complex z) {
 inline f2c_dcomplex f2c_csin(f2c_dcomplex z) {
     std::complex<f2c_double> cz(z.r, z.i);
     auto r = std::sin(cz);
-    return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
+    return {r.real(), r.imag()};
 }
 inline f2c_complex f2c_clog(f2c_complex z) {
     std::complex<f2c_real> cz(z.r, z.i);
@@ -369,7 +369,7 @@ inline f2c_complex f2c_clog(f2c_complex z) {
 inline f2c_dcomplex f2c_clog(f2c_dcomplex z) {
     std::complex<f2c_double> cz(z.r, z.i);
     auto r = std::log(cz);
-    return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
+    return {r.real(), r.imag()};
 }
 inline f2c_complex f2c_csqrt(f2c_complex z) {
     std::complex<f2c_real> cz(z.r, z.i);
@@ -379,7 +379,7 @@ inline f2c_complex f2c_csqrt(f2c_complex z) {
 inline f2c_dcomplex f2c_csqrt(f2c_dcomplex z) {
     std::complex<f2c_double> cz(z.r, z.i);
     auto r = std::sqrt(cz);
-    return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
+    return {r.real(), r.imag()};
 }
 
 // ── ASSOCIATED — Fortran pointer/allocatable association check ──
@@ -531,7 +531,7 @@ inline f2c_dcomplex pow(f2c_dcomplex x, f2c_double y) {
     f2c_double theta = std::atan2(x.i, x.r);
     f2c_double r_y = std::pow(r, y);
     f2c_double theta_y = theta * y;
-    return {static_cast<f2c_r4>(r_y * std::cos(theta_y)), static_cast<f2c_r4>(r_y * std::sin(theta_y))};
+    return {r_y * std::cos(theta_y), r_y * std::sin(theta_y)};
 }
 
 // ── LOC(x) — address of variable (Cray pointer / LOC() intrinsic) ──

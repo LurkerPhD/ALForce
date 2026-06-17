@@ -108,37 +108,41 @@ def main():
             all_pass = True
             break
         test_name = todos[0]
-        print(f"[{ts()}] 本次迭代总共{len(todos)}个需求，当前处理: {test_name}")
+        print(f"[{ts()}] 剩余需求数量:{len(todos)}，当前处理: {test_name}")
 
         # 调用 copilot（实时输出到终端）
         cmd = ["copilot", "-p", gen_prompt(test_name), "--allow-all-tools", "--resume"]
         print(f"[{ts()}] 调用 {' '.join(cmd)}")
         run_command(cmd)
 
-        # 针对案例，通过则更新 todo.md
+        # 更新 todo.md：案例类需验证通过才打勾，非案例类直接打勾
+        def _check_todo(name: str) -> None:
+            todo_path = "todo.md"
+            try:
+                with open(todo_path) as f:
+                    content = f.read()
+                old_line = f"[ ] {name}"
+                new_line = f"[x] {name}"
+                content = content.replace(old_line, new_line, 1)
+                with open(todo_path, "w") as f:
+                    f.write(content)
+                print(f"[{ts()}] ✅ 已打勾: {name}")
+            except Exception as e:
+                print(f"[{ts()}] ⚠ 更新 todo.md 失败: {e}")
+
         if "案例" in test_name:
-            test_cmd = ["python3", "run.py", "--real8", "--int8"]
-            test_cmd += test_name.split(" ")[0]
+            test_name_clean = test_name.split(" ")[0]
+            test_cmd = ["python3", "run.py", "--real8", "--int8", test_name_clean]
             print(f"[{ts()}] 验证修复: {' '.join(test_cmd)}")
             test_rc = run_command(test_cmd)
             if test_rc == 0:
                 print(f"[{ts()}] ✅ {test_name} 测试通过，更新 todo.md")
-                # 将 todo.md 中对应的 [ ] 替换为 [x]
-                todo_path = "todo.md"
-                try:
-                    with open(todo_path) as f:
-                        content = f.read()
-                    old_line = first_todo
-                    new_line = old_line.replace("[ ]", "[x]", 1)
-                    content = content.replace(old_line, new_line, 1)
-                    with open(todo_path, "w") as f:
-                        f.write(content)
-                except Exception as e:
-                    print(f"[{ts()}] ⚠ 更新 todo.md 失败: {e}")
+                _check_todo(test_name)
             else:
                 print(f"[{ts()}] ⚠ {test_name} 测试未通过 (退出码 {test_rc})")
         else:
-            pass
+            print(f"[{ts()}] 非案例 todo，直接打勾: {test_name}")
+            _check_todo(test_name)
 
         if iteration < args.max_iter:
             print(f"[{ts()}] ⏳ 等待 {args.wait} 秒后开始下一轮 ...")

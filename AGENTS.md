@@ -140,6 +140,8 @@ All Fortran types map to `f2c_*` typedefs in `runtime/common.h` (e.g., `f2c_inte
 - `CHARACTER*N` → `f2c_string<N>`, `CHARACTER*1` → `char`
 - Alternate return via RAX register convention (return `int`, not `int*` params)
 - `std::vector` passed directly to `write.h` overload (no `f2c::ido` wrap)
+- **Prefer runtime helper classes and their member functions** to encapsulate complex operations, keeping generated C++ code simple, readable, and structurally close to the original Fortran
+- **Arrays as first-class citizens** — Fortran treats arrays as first-class citizens; with the runtime's help, the converted C++ code should do the same, avoiding degradation to raw-pointer-plus-length C-style passing
 
 ### CMake Targets per Test
 

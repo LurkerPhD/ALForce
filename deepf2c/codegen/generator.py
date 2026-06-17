@@ -124,6 +124,7 @@ class CppGenerator:
         self._array_return_funcs: set = set()  # function names whose result is an array
         self._declared_dims: dict[str, list] = {}  # name -> dimensions for declared variables
         self._equiv_write_sizes: dict[str, int] = {}  # equiv base -> original element count (before group expansion)
+        self._equiv_expanded_sizes: dict[str, int] = {}  # var -> expanded element count for EQUIVALENCE groups
         self._format_labels: dict[int, str] = {}
         self._emitted_vars: set = set()  # track variable names already emitted to avoid duplicates
         self._char_star_params: dict[str, set] = {}  # sub_name → set of param indices that are CHARACTER*(*)
@@ -2812,6 +2813,78 @@ class CppGenerator:
                 merged[aname] = eq_list[0]
         return merged
 
+    def _expand_equiv_storage(self, equiv_map: dict, body: list, common_names: set):
+        """Expand EQUIVALENCE storage variables to accommodate aliases.
+        
+        When an alias extends beyond the base variable's allocation, the base
+        (storage) variable's first dimension must be expanded to avoid buffer
+        overflow. Also tracks expanded sizes in _equiv_expanded_sizes for use
+        during C++ declaration emission.
+        """
+        if not equiv_map:
+            return
+        # Build body_dims: dimension info from body declarations
+        body_dims: dict[str, list] = {}
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                for vi in stmt.get("variables", []):
+                    vn = vi.get("name", "").lower()
+                    dd = vi.get("dimension", [])
+                    if vn and dd:
+                        body_dims[vn] = dd
+        for aname, (bname, bindices, aindices) in list(equiv_map.items()):
+            if bname in common_names:
+                # COMMON-based: already handled by COMMON block extension
+                continue
+            alias_dims = body_dims.get(aname)
+            if not alias_dims:
+                continue
+            alias_size = self._compute_total_size(alias_dims)
+            if alias_size <= 1:
+                continue
+            base_dims = body_dims.get(bname)
+            if not base_dims:
+                continue
+            base_size = self._compute_total_size(base_dims)
+            # Compute 0-based pointer offset
+            _bi_str = str(bindices[0]) if bindices else ""
+            _ai_str = str(aindices[0]) if aindices else ""
+            _bi_ok = _bi_str.lstrip('-').isdigit()
+            _ai_ok = _ai_str.lstrip('-').isdigit()
+            if _bi_ok and _ai_ok:
+                _ptr_off = int(_bi_str) - int(_ai_str)
+            else:
+                _ptr_off = 0
+            if _ptr_off < 0:
+                # Swap: alias becomes base (storage), base becomes alias
+                new_base_name = aname
+                new_alias_name = bname
+                new_bindices = aindices
+                new_aindices = bindices
+                if new_alias_name.lower() not in equiv_map:
+                    equiv_map[new_alias_name.lower()] = (new_base_name, new_bindices, new_aindices)
+                if aname.lower() in equiv_map:
+                    del equiv_map[aname.lower()]
+                _bi2 = int(new_bindices[0])
+                _ai2 = int(new_aindices[0])
+                _ptr_off = _bi2 - _ai2
+                alias_size, base_size = base_size, alias_size
+                alias_dims, base_dims = base_dims, alias_dims
+                bname = new_base_name
+            # Save original write size and track expanded size
+            if bname.lower() not in self._equiv_write_sizes:
+                self._equiv_write_sizes[bname.lower()] = base_size if base_size > 0 else 1
+            group_span = max(base_size, _ptr_off + alias_size)
+            if base_size > 0 and group_span > base_size:
+                self._equiv_expanded_sizes[bname.lower()] = group_span
+                # Modify body AST declaration directly
+                for stmt in body:
+                    if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                        for vi in stmt.get("variables", []):
+                            if isinstance(vi, dict) and vi.get("name", "").lower() == bname:
+                                vi["dimension"] = [[group_span]]
+                                break
+
     def _emit_equivalence_refs(self, equiv_map: dict, scope_unit: dict, common_names: set):
         """Emit C++ reference declarations for EQUIVALENCE aliases."""
         if not equiv_map:
@@ -4247,71 +4320,10 @@ class CppGenerator:
                     if needed_bytes > curr_size:
                         self._common_block_info[cname]['total_size'] = needed_bytes
                 continue
-            alias_dims = body_dims.get(aname)
-            if not alias_dims:
-                continue
-            alias_size = self._compute_total_size(alias_dims)
-            if alias_size <= 1:
-                continue
-            base_dims = body_dims.get(bname)
-            if not base_dims:
-                continue
-            base_size = self._compute_total_size(base_dims)
-            # Compute 0-based pointer offset: alias_ptr = base_ptr + (bindices[0] - aindices[0])
-            # Only apply offset when both indices are simple integers.
-            _bi_str = str(bindices[0]) if bindices else ""
-            _ai_str = str(aindices[0]) if aindices else ""
-            _bi_ok = _bi_str.lstrip('-').isdigit()
-            _ai_ok = _ai_str.lstrip('-').isdigit()
-            if _bi_ok and _ai_ok:
-                _ptr_off = int(_bi_str) - int(_ai_str)
-            else:
-                _ptr_off = 0  # Symbolic indices (e.g. PARAMETER refs): skip swap and offset
-            if _ptr_off < 0:
-                # Alias starts before base: swap base and alias so the pointer
-                # offset becomes positive (avoids negative array indexing).
-                # Update equiv_map: old alias becomes new base, old base becomes new alias.
-                new_base_name = aname
-                new_alias_name = bname
-                new_bindices = aindices
-                new_aindices = bindices
-                # Old alias (now base) is no longer an equiv alias; old base (now alias) is.
-                if new_alias_name.lower() not in equiv_names:
-                    equiv_names.add(new_alias_name.lower())
-                if new_base_name.lower() in equiv_names:
-                    equiv_names.discard(new_base_name.lower())
-                # Remove old entry from equiv_map and add swapped entry
-                if aname.lower() in equiv_map:
-                    del equiv_map[aname.lower()]
-                if new_alias_name.lower() in equiv_map:
-                    del equiv_map[new_alias_name.lower()]
-                equiv_map[new_alias_name.lower()] = (new_base_name, new_bindices, new_aindices)
-                # Compute new offset = new_bindices[0] - new_aindices[0] (positive)
-                _bi2 = int(new_bindices[0])
-                _ai2 = int(new_aindices[0])
-                _ptr_off = _bi2 - _ai2
-                # Swap sizes for span calculation below
-                alias_size, base_size = base_size, alias_size
-                alias_dims, base_dims = base_dims, alias_dims
-                bname = new_base_name
-            else:
-                # No swap needed: compute group span from base[0] to max
-                # of base end or alias end (which starts at _ptr_off)
-                pass
-            # Save original write size before expanding
-            if bname.lower() not in self._equiv_write_sizes:
-                self._equiv_write_sizes[bname.lower()] = base_size if base_size > 0 else 1
-            # Group span = max(base_size, ptr_off + alias_size)
-            group_span = max(base_size, _ptr_off + alias_size)
-            if base_size > 0 and group_span > base_size:
-                # Expand base's first dimension to accommodate alias by
-                # modifying the body declaration AST directly
-                for stmt in body:
-                    if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
-                        for vi in stmt.get("variables", []):
-                            if isinstance(vi, dict) and vi.get("name", "").lower() == bname:
-                                vi["dimension"] = [[group_span]]
-                                break
+        # Expand local (non-COMMON) EQUIVALENCE storage dimensions
+        self._expand_equiv_storage(equiv_map, body, common_names)
+        # Rebuild equiv_names set after potential swaps
+        equiv_names = set(equiv_map.keys())
 
         # Pre-scan for statement function definitions to exclude their names
         # from implicit variable declaration.
@@ -4480,7 +4492,13 @@ class CppGenerator:
             self._emit("{ static bool _f2c_init = false; if (!_f2c_init) {")
             self.indent_level += 1
             for _s in self._static_arr_inits:
-                self._emit(_s)
+                # For one-element init on arr types, zero the full buffer
+                # (handles EQUIVALENCE-expanded storage beyond declared size)
+                if _s.endswith(" = {0};"):
+                    _vname = _s.split(" = ")[0]
+                    self._emit(f"{_vname}._data.setZero();")
+                else:
+                    self._emit(_s)
             self._emit("_f2c_init = true;")
             self.indent_level -= 1
             self._emit("} }")
@@ -4854,6 +4872,10 @@ class CppGenerator:
 
         # Collect EQUIVALENCE info (needed before _pending_merge_decls)
         equiv_map = self._collect_equivalence_info(body, common_names)
+        equiv_names = set(equiv_map.keys())
+
+        # Expand EQUIVALENCE storage dimensions before merge_declarations
+        self._expand_equiv_storage(equiv_map, body, common_names)
         equiv_names = set(equiv_map.keys())
 
         first_use_locs = self._collect_first_uses(body, implicit_skip)
@@ -5442,6 +5464,10 @@ class CppGenerator:
         equiv_map = self._collect_equivalence_info(body, common_names)
         equiv_names = set(equiv_map.keys())
 
+        # Expand EQUIVALENCE storage dimensions before merge_declarations
+        self._expand_equiv_storage(equiv_map, body, common_names)
+        equiv_names = set(equiv_map.keys())
+
         # Collect implicit (undeclared) names
         _sf_names, _sf_params = self._collect_stmt_func_info(body)
         _sf_all_names = _sf_names | _sf_params
@@ -5628,7 +5654,12 @@ class CppGenerator:
             self._emit("{ static bool _f2c_init = false; if (!_f2c_init) {")
             self.indent_level += 1
             for _s in self._static_arr_inits:
-                self._emit(_s)
+                # For one-element init on arr types, zero the full buffer
+                if _s.endswith(" = {0};"):
+                    _vname = _s.split(" = ")[0]
+                    self._emit(f"{_vname}._data.setZero();")
+                else:
+                    self._emit(_s)
             self._emit("_f2c_init = true;")
             self.indent_level -= 1
             self._emit("} }")
@@ -6248,6 +6279,10 @@ class CppGenerator:
         equiv_map = self._collect_equivalence_info(body, common_names)
         equiv_names = set(equiv_map.keys())
 
+        # Expand EQUIVALENCE storage dimensions before merge_declarations
+        self._expand_equiv_storage(equiv_map, body, common_names)
+        equiv_names = set(equiv_map.keys())
+
         # Collect all explicitly declared variable names
         declared_func = set()
         if self._static_arr_inits:
@@ -6255,7 +6290,12 @@ class CppGenerator:
             self._emit("{ static bool _f2c_init = false; if (!_f2c_init) {")
             self.indent_level += 1
             for _s in self._static_arr_inits:
-                self._emit(_s)
+                # For one-element init on arr types, zero the full buffer
+                if _s.endswith(" = {0};"):
+                    _vname = _s.split(" = ")[0]
+                    self._emit(f"{_vname}._data.setZero();")
+                else:
+                    self._emit(_s)
             self._emit("_f2c_init = true;")
             self.indent_level -= 1
             self._emit("} }")

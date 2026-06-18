@@ -100,7 +100,7 @@ python run.py -k
 ## 🏗️ Project Architecture
 
 ```
-deepf2c/
+src/
 ├── docs/spec/                  # 📖 Requirements & specification docs
 │   ├── 01-overview.md          #   Project overview
 │   ├── 02-functional.md        #   Functional requirements
@@ -108,7 +108,7 @@ deepf2c/
 │   ├── 05-abi-spec.md          #   ABI equivalence specification
 │   ├── 08-syntax-matrix.md     #   Syntax coverage matrix
 │   └── ...
-├── deepf2c/                    # 🐍 Python toolchain source
+├── src/                        # 🐍 Python toolchain source
 │   ├── lexer/                  #   Lexer (F77 fixed + F90 free format)
 │   ├── parser/                 #   Recursive-descent Fortran parser
 │   ├── semantic/               #   Semantic analysis (symbol table, type inference, COMMON merge)

@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-TEST_DIR = PROJECT_ROOT / "test"
+TEST_DIR = PROJECT_ROOT / "tests"
 BUILD_DIR = PROJECT_ROOT / "build_test"
 BLACKLIST_PATH = PROJECT_ROOT / "run_blacklist.json"
 FORTRAN_EXTS = {".f", ".for", ".f77", ".f90", ".f95", ".f03", ".f08",
@@ -99,8 +99,8 @@ def main():
     p.add_argument("-j", "--jobs", type=int, default=1, help="Parallel jobs")
     p.add_argument("--filter", default="", help="Filter by name substring")
     p.add_argument("--clean", action="store_true", help="Wipe build dir")
-    p.add_argument("--int8", action="store_true", help="INTEGER is 8 bytes")
-    p.add_argument("--real8", action="store_true", help="REAL is 8 bytes")
+    p.add_argument("-i8", "--int8", action="store_true", help="INTEGER is 8 bytes")
+    p.add_argument("-r8", "--real8", action="store_true", help="REAL is 8 bytes")
     p.add_argument("--fc", "--fortran-compiler", dest="fc", default="ifort")
     p.add_argument("--cc", "--cpp-compiler", dest="cc", default="g++")
     p.add_argument("--mode", "-m", choices=["debug", "release", "d", "r"],
@@ -251,7 +251,7 @@ def main():
         batch_cmd.extend(["-j", str(args.jobs)])
     batch_cmd.extend(targets)
 
-    log_build("ninja command: " + " ".join(batch_cmd))
+    log_build(f"{ts()} ninja command: " + " ".join(batch_cmd))
     ninja_env = {**build_env}
     if args.verbose:
         ninja_env["VERBOSE"] = "1"

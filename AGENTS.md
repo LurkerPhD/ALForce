@@ -61,19 +61,19 @@ Steps are incremental. Use `--force` to rerun completed steps.
 
 ### Key Source Files
 
-- **`deepf2c/ast_nodes.py`** — `@dataclass` AST node definitions with `NodeType` enum. Contains type/intrinsic mapping tables.
-- **`deepf2c/lexer/lexer.py`** — Dual-mode tokenizer (`.f`/`.for`/`.f77` → fixed-format, `.f90`/`.f95`/`.f03`/`.f08` → free-format).
-- **`deepf2c/parser/parser.py`** — Recursive-descent parser using Pratt parser for expressions.
-- **`deepf2c/semantic/analyzer.py`** — Cross-file symbol table, COMMON block merging, EQUIVALENCE analysis, type inference.
-- **`deepf2c/codegen/generator.py`** — Main workhorse (~12K lines). Uses `void*` parameter strategy for ABI compatibility. Functions in `extern "C"` blocks.
-- **`deepf2c/runtime/`** — Header-only C++ runtime library (17 headers, including `eigen3/` subdirectory). All `.cpp` files `#include "runtime/common.h"`.
-- **`deepf2c/abi/`** — ABI module (placeholder, currently empty).
-- **`deepf2c/transformer/`** — AST-to-AST transformation module (placeholder for future S5 use; currently S5 is a pass-through).
+- **`src/ast_nodes.py`** — `@dataclass` AST node definitions with `NodeType` enum. Contains type/intrinsic mapping tables.
+- **`src/lexer/lexer.py`** — Dual-mode tokenizer (`.f`/`.for`/`.f77` → fixed-format, `.f90`/`.f95`/`.f03`/`.f08` → free-format).
+- **`src/parser/parser.py`** — Recursive-descent parser using Pratt parser for expressions.
+- **`src/semantic/analyzer.py`** — Cross-file symbol table, COMMON block merging, EQUIVALENCE analysis, type inference.
+- **`src/codegen/generator.py`** — Main workhorse (~12K lines). Uses `void*` parameter strategy for ABI compatibility. Functions in `extern "C"` blocks.
+- **`src/runtime/`** — Header-only C++ runtime library (17 headers, including `eigen3/` subdirectory). All `.cpp` files `#include "runtime/common.h"`.
+- **`src/abi/`** — ABI module (placeholder, currently empty).
+- **`src/transformer/`** — AST-to-AST transformation module (placeholder for future S5 use; currently S5 is a pass-through).
 
 ### Test System
 
 - **`test/CMakeLists.txt`** — Top-level CMake, auto-discovers `.f`/`.f90` files
-- **`test/cmake/deepf2c_test.cmake`** — CMake module: `deepf2c_setup()`, `deepf2c_add_single()`, `deepf2c_add_convert()`
+- **`tests/cmake/deepf2c_test.cmake`** — CMake module: `deepf2c_setup()`, `deepf2c_add_single()`, `deepf2c_add_convert()`
 - **`test/cmake/f2c_diff.py`** — CTest diff script for comparing Fortran vs C++ output
 - **Multi-file tests**: subdirectories under `test/` with their own `CMakeLists.txt` and optional `f2c_convert.txt`
 
@@ -83,7 +83,7 @@ Steps are incremental. Use `--force` to rerun completed steps.
 
 1. Pick a non-blacklisted test case to fix
 2. Try ifort first; if it fails, try `--fc gfortran`; if both fail → mark SKIP
-3. Modify `deepf2c/runtime/` headers or pipeline scripts
+3. Modify `src/runtime/` headers or pipeline scripts
 4. Test: `pypy3 run.py <name> --int8 --real8` — **never run full suite**
 5. After each PASS, add spec doc `docs/spec/NN-my-fix.md`
 6. Update `PROGRESS.md`: toggle `[ ]` → `[x]`, update stats table. **Do not change structure.**
@@ -102,7 +102,7 @@ Skip (do not fix) a test when:
 
 - I/O test cases first (testing relies on stdout comparison)
 - F77 before F90
-- Fix in `deepf2c/runtime/` and `deepf2c/steps/` — complex logic goes into runtime headers
+- Fix in `src/runtime/` and `src/steps/` — complex logic goes into runtime headers
 
 ### Blacklist (`run_blacklist.json`)
 
@@ -121,7 +121,7 @@ All Fortran types map to `f2c_*` typedefs in `runtime/common.h` (e.g., `f2c_inte
 - **Test names**: `lowercase_with_underscores` matching filename stem
 - **Pipeline steps**: `step<N>_<name>.py` following the 7-step order
 - **AST nodes**: `CamelCase` class names, `NodeType` enum in `UPPER_SNAKE_CASE`
-- **Runtime headers**: `lowercase_with_underscores.h` in `deepf2c/runtime/`
+- **Runtime headers**: `lowercase_with_underscores.h` in `src/runtime/`
 - **CMake targets**: `f2c_<test_name>_${FC}` for Fortran, `f2c_<test_name>_cpp` for C++
 
 ### Bilingual Convention

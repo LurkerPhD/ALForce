@@ -26,45 +26,60 @@ _RE_FUNC_TYPED = re.compile(
     r'(?:\s*\*?\s*\d+)?\s+\w+\s*function\s+(\w+)\s*\(', re.I | re.M)
 
 
-def _fallback_header(filename: str, func_names: list) -> str:
-    """Generate a .h file with extern 'C' declarations for the given functions."""
+def _fallback_header(filename: str, func_names: list,
+                     common_blocks: list = None) -> str:
+    """Generate a .h file with ABI-compatible extern 'C' declarations
+    and COMMON block extern references."""
     guard = filename.replace(".", "_").replace("-", "_").upper()
     lines = [
-        f"// Fallback header for unparseable Fortran file: {filename}",
+        f"// Fallback header for unconverted Fortran file: {filename}",
         f"#ifndef F2C_FALLBACK_{guard}_H",
         f"#define F2C_FALLBACK_{guard}_H",
         "",
         '#include "runtime/common.h"',
         '#include "runtime/abi_mangle.h"',
         "",
-        'extern "C" {',
     ]
-    for func_name in sorted(set(func_names)):
-        safe = func_name.replace("-", "_")
-        lines.append(f"void F2C_ABI_PROC({safe})();")
-    lines.append("}")
-    lines.append("")
+    # ── COMMON block extern declarations ──
+    if common_blocks:
+        lines.append('// COMMON block references')
+        lines.append('extern "C" {')
+        for cb in sorted(set(common_blocks), key=str.lower):
+            safe_name = cb.replace("-", "_").lower()
+            lines.append(f'    extern char {safe_name}_[];')
+        lines.append('} // extern "C"')
+        lines.append("")
+
+    # ── ABI-compatible function declarations ──
+    if func_names:
+        lines.append('// ABI entry points (extern "C", void* convention)')
+        lines.append('extern "C" {')
+        for func_name in sorted(set(func_names)):
+            safe = func_name.replace("-", "_")
+            lines.append(f'void F2C_ABI_PROC({safe})(void);')
+        lines.append('} // extern "C"')
+        lines.append("")
+
     lines.append(f"#endif // F2C_FALLBACK_{guard}_H")
-    lines.append("")
     return "\n".join(lines)
 
 
 def _fallback_cpp(filename: str, func_names: list) -> str:
     """Generate a placeholder .cpp to accompany the fallback .h."""
+    base = os.path.splitext(filename)[0]
     lines = [
-        f"// Fallback stub for unparseable Fortran file: {filename}",
+        f"// Fallback stub for unconverted Fortran file: {filename}",
         f'#include "runtime/common.h"',
         f'#include "runtime/abi_mangle.h"',
-        f'#include "{filename.replace(".f", ".h")}"' if filename.endswith(".f") else "",
+        f'#include "{base}.h"',
         "",
         'extern "C" {',
     ]
     for func_name in sorted(set(func_names)):
         safe = func_name.replace("-", "_")
-        lines.append(f"void F2C_ABI_PROC({safe})() {{}}")
-    lines.append("}")
-    lines.append("")
-    return "\n".join(lines)
+        lines.append(f'void F2C_ABI_PROC({safe})(void) {{}}')
+    lines.append("} // extern \"C\"")
+    return "\n".join(lines) + "\n"
 
 
 def _scan_source(source_path: str) -> list:
@@ -140,17 +155,29 @@ def main():
     outputs = []
     for ff in failed_files:
         source_path = ff["source_path"]
+        src_filename = ff["filename"]
         func_names = _scan_source(source_path)
-        base = os.path.splitext(ff["filename"])[0]
+        base = os.path.splitext(src_filename)[0]
 
-        # Write .h
-        hdr_content = _fallback_header(ff["filename"], func_names)
+        # Look up COMMON blocks referenced in this file from survey data
+        common_blocks = set()
+        for f_info in survey.get("files", []):
+            if os.path.basename(f_info.get("filepath", "")) == src_filename:
+                for cb in f_info.get("common_blocks", []):
+                    bn = cb.get("block", "")
+                    if bn:
+                        common_blocks.add(bn)
+                break
+
+        # Write .h with ABI signatures + COMMON externs
+        hdr_content = _fallback_header(src_filename, func_names,
+                                       common_blocks=list(common_blocks))
         hdr_path = os.path.join(args.output_dir, f"{base}.h")
         with open(hdr_path, "w") as f:
             f.write(hdr_content)
 
-        # Write .cpp (empty stub for build system tracking)
-        cpp_content = _fallback_cpp(ff["filename"], func_names)
+        # Write .cpp placeholder
+        cpp_content = _fallback_cpp(src_filename, func_names)
         cpp_path = os.path.join(args.output_dir, f"{base}.cpp")
         with open(cpp_path, "w") as f:
             f.write(cpp_content)
@@ -160,8 +187,10 @@ def main():
             "header": hdr_path,
             "source_path": source_path,
             "functions": func_names,
+            "common_blocks": sorted(common_blocks),
         })
-        print(f"  Fallback: {ff['filename']} → {base}.h ({len(func_names)} functions)")
+        print(f"  Fallback: {src_filename} → {base}.h"
+              f" ({len(func_names)} funcs, {len(common_blocks)} common blocks)")
 
     fallback_result = {
         "step": "fallback",

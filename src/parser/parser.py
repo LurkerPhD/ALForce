@@ -446,12 +446,28 @@ class FortranParser:
         self._parse_remaining_into_body(prog.body)
         return prog
 
+    def _read_spaced_name(self) -> str:
+        """Read an identifier that may contain spaces (Fortran ignores
+        spaces within names). Reads consecutive tokens that could form
+        part of a name until a DELIMITER ( or ) or end-of-line."""
+        parts = []
+        while self.peek().kind not in (TokenKind.EOF, TokenKind.EOL):
+            tok = self.peek()
+            if tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD,
+                            TokenKind.INTEGER_LIT):
+                parts.append(self.advance().value)
+            elif tok.kind == TokenKind.DELIMITER and tok.value == "(":
+                break
+            elif tok.kind == TokenKind.DELIMITER and tok.value == ")":
+                break
+            else:
+                break
+        return "".join(parts).upper() if parts else ""
+
     def parse_subroutine(self) -> Subroutine:
         self.advance()  # SUBROUTINE
-        name = ""
-        if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-            name = self.advance().value
-        else:
+        name = self._read_spaced_name()
+        if not name:
             raise ParseError("Expected subroutine name", self.peek())
 
         # Parse parameters

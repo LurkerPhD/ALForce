@@ -78,13 +78,14 @@ STEP_OUTPUT_FILES = {
     "survey":     "survey.json",
     "preproc":    "preproc.json",
     "parse":      "parse.json",
+    "fallback":   "fallback.json",
     "analyze":    "analyze.json",
     "transform":  "transform.json",
     "generate":   "generate.json",
     "package":    "f2c_report.json",
 }
 
-STEP_ORDER = ["discover", "survey", "preproc", "parse", "analyze", "transform", "generate", "package"]
+STEP_ORDER = ["discover", "survey", "preproc", "parse", "fallback", "analyze", "transform", "generate", "package"]
 
 
 def check_step_done(step_name: str, work_dir: str) -> bool:

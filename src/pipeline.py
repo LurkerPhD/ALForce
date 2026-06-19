@@ -20,6 +20,7 @@ STEPS = [
     ("survey",     "src.steps.step_survey"),
     ("preproc",    "src.steps.step2_preproc"),
     ("parse",      "src.steps.step3_parse"),
+    ("fallback",   "src.steps.step_fallback"),
     ("analyze",    "src.steps.step4_analyze"),
     ("transform",  "src.steps.step5_transform"),
     ("generate",   "src.steps.step6_generate"),
@@ -35,6 +36,7 @@ _STEP_SCRIPTS = {
     "survey":     os.path.join(_PROJECT_ROOT, "src", "steps", "step_survey.py"),
     "preproc":    os.path.join(_PROJECT_ROOT, "src", "steps", "step2_preproc.py"),
     "parse":      os.path.join(_PROJECT_ROOT, "src", "steps", "step3_parse.py"),
+    "fallback":   os.path.join(_PROJECT_ROOT, "src", "steps", "step_fallback.py"),
     "analyze":    os.path.join(_PROJECT_ROOT, "src", "steps", "step4_analyze.py"),
     "transform":  os.path.join(_PROJECT_ROOT, "src", "steps", "step5_transform.py"),
     "generate":   os.path.join(_PROJECT_ROOT, "src", "steps", "step6_generate.py"),
@@ -65,6 +67,8 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
             cmd.append("--int8")
         if real8:
             cmd.append("--real8")
+    if step_name == "fallback":
+        cmd.extend(["--output-dir", output_dir])
     if step_name == "package":
         cmd.extend(["--output-dir", output_dir])
     if force:

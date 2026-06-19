@@ -1,0 +1,3 @@
+# Only main.f is converted to C++. All other files stay as native Fortran.
+# The native Fortran files share COMMON /mock/ across mis/ and mds/ directories.
+main.f

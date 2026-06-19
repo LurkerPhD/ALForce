@@ -24,10 +24,10 @@ def _get_intel_env() -> dict:
     try:
         p = subprocess.run(
             ["bash", "-c", f"source '{ivar}' 2>/dev/null; env -0"],
-            capture_output=True, text=True, timeout=30
+            capture_output=True, timeout=30
         )
         env = {}
-        for line in p.stdout.split("\0"):
+        for line in p.stdout.decode('utf-8', errors='replace').split("\0"):
             if "=" in line:
                 k, v = line.split("=", 1)
                 env[k] = v
@@ -93,11 +93,12 @@ def run_exe(path: str, timeout: int = 60) -> tuple[bool, str]:
             if k in ("LD_LIBRARY_PATH", "PATH", "LIBRARY_PATH"):
                 env[k] = v
     try:
-        p = subprocess.run([path], capture_output=True, text=True,
+        p = subprocess.run([path], capture_output=True,
                            timeout=timeout, stdin=subprocess.DEVNULL, env=env)
         # Accept stdout even if process exited with signal/error,
         # as some programs produce valid output before crashing.
-        return True, p.stdout
+        out = p.stdout.decode('utf-8', errors='replace')
+        return True, out
     except subprocess.TimeoutExpired:
         return False, "TIMEOUT"
     except Exception as e:

@@ -149,8 +149,28 @@ function(deepf2c_add_single NAME FORT_SRC)
 
     # ── 1. Fortran executable ──────────────────────────────────
     add_executable(f2c_${NAME}_${FC_COMPILER} "${FORT_SRC_ABS}")
+    # Some files need special handling:
+    #   - Fortran_PREPROCESS OFF: files where Ninja's 72-col padding breaks
+    #     Hollerith constants spanning continuation lines (e.g. hollerith.f)
+    #   - COMPILE_FLAGS "-fixed": .f90 files using fixed-format features
+    #     (c-in-col-1 comments, DEC STRUCTURE/RECORD, etc.)
+    set(_no_preprocess
+        hollerith.f
+    )
+    set(_fixed_format
+        structure_record.f90
+    )
+    if(FORT_SRC_NAME IN_LIST _no_preprocess)
+        set_source_files_properties("${FORT_SRC_ABS}" PROPERTIES
+            Fortran_PREPROCESS OFF)
+    endif()
+    if(FORT_SRC_NAME IN_LIST _fixed_format)
+        set_source_files_properties("${FORT_SRC_ABS}" PROPERTIES
+            COMPILE_FLAGS "-fixed")
+    endif()
     set_target_properties(f2c_${NAME}_${FC_COMPILER} PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}")
+        RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
+        Fortran_MODULE_DIRECTORY "${GEN_DIR}/modules")
     add_dependencies(all_fortran f2c_${NAME}_${FC_COMPILER})
 
     # Build output list for convert

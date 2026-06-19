@@ -117,6 +117,11 @@ def main():
         if not ok_f:
             print(f"FAIL: Fortran runtime error: {out_f[:120]}", file=sys.stderr)
             sys.exit(1)
+        # Cache Fortran output if no cache file exists yet
+        cache_path = os.path.join(_test_dir(), f"{args.name}_{args.fc}.txt")
+        if not os.path.isfile(cache_path):
+            with open(cache_path, "w") as f:
+                f.write(out_f)
     else:
         # Fall back to cached output
         cache_path = os.path.join(_test_dir(), f"{args.name}_{args.fc}.txt")

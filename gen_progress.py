@@ -52,8 +52,9 @@ def parse_build_status(build_log_path: Path, build_system: str = "ninja") -> dic
     """Extract build results from cmake_build.log.
 
     Returns {name: status} where status is one of:
-      "pass" - C++ compilation succeeded
-      "fail" - C++ compilation failed
+      "pass"       - all targets built successfully
+      "fail_cpp"   - C++ compilation failed
+      "fail_f2c"   - f2c pipeline (Fortran→C++ conversion) failed
 
     Supports ninja (default) and make log formats.
     """
@@ -89,29 +90,45 @@ def _parse_build_status_ninja(lines: list[str]) -> dict[str, str]:
     if not all_targets:
         return {}
 
-    # Phase 2: collect failed targets from FAILED: lines
-    failed: set[str] = set()
+    # Phase 2: collect failed targets from FAILED: lines, distinguishing
+    # f2c pipeline failures from C++ compilation failures.
+    fail_f2c: set[str] = set()
+    fail_cpp: set[str] = set()
     for line in lines:
         if line.startswith("FAILED:"):
             remainder = line[len("FAILED:"):].strip()
             first_path = remainder.split()[0] if remainder else ""
-            # Pattern 1: .../gen/<name>/...
-            m = re.search(r"/gen/(\w+)/", first_path)
+            # Pattern 1: .../gen/<name>/<name>.cpp → f2c pipeline failure
+            #            .../gen/<name>/<name>.cpp.o → C++ compilation failure
+            m = re.search(r"(?:^|/)gen/(\w+)/(\w+)(\.cpp(?:\.o)?)", first_path)
             if m:
-                failed.add(m.group(1))
+                name = m.group(1)
+                suffix = m.group(3)
+                if suffix == ".cpp":
+                    fail_f2c.add(name)
+                else:
+                    fail_cpp.add(name)
                 continue
-            # Pattern 2: explicit f2c_<name>_cpp in the path
+            # Pattern 2: explicit f2c_<name>_cpp in the path → C++ failure
             m = re.search(r"\bf2c_(\w+)_cpp\b", first_path)
             if m:
-                failed.add(m.group(1))
+                fail_cpp.add(m.group(1))
                 continue
             # Pattern 3: <test_name>/<file>.o — extract the directory name
             if "/" in first_path:
                 dir_name = first_path.split("/")[0]
                 if dir_name in all_targets:
-                    failed.add(dir_name)
+                    fail_cpp.add(dir_name)
 
-    return {name: "fail" if name in failed else "pass" for name in all_targets}
+    results: dict[str, str] = {}
+    for name in all_targets:
+        if name in fail_f2c:
+            results[name] = "fail_f2c"
+        elif name in fail_cpp:
+            results[name] = "fail_cpp"
+        else:
+            results[name] = "pass"
+    return results
 
 
 def _parse_build_status_make(lines: list[str]) -> dict[str, str]:
@@ -170,7 +187,8 @@ def merge_results(build_results: dict[str, str],
 def build_todo(results: dict[str, str]) -> str:
     """Generate todo.md content."""
     pass_set = {n for n, s in results.items() if s == "pass"}
-    fail_set = {n for n, s in results.items() if s == "fail"}
+    fail_cpp_set = {n for n, s in results.items() if s == "fail_cpp"}
+    fail_f2c_set = {n for n, s in results.items() if s == "fail_f2c"}
     diff_set = {n for n, s in results.items() if s == "diff"}
 
     total = len(results)
@@ -184,17 +202,28 @@ def build_todo(results: dict[str, str]) -> str:
     lines.append("## 统计\n\n")
     lines.append("| 状态 | 数量 |\n")
     lines.append("|------|------|\n")
-    lines.append(f"| ❌ 编译失败 (FAIL) | {len(fail_set)} |\n")
+    lines.append(f"| ❌ 编译失败 FAIL(f2c) | {len(fail_f2c_set)} |\n")
+    lines.append(f"| ❌ 编译失败 FAIL(CPP) | {len(fail_cpp_set)} |\n")
     lines.append(f"| ⚠ 输出不一致 (DIFF) | {len(diff_set)} |\n")
     lines.append(f"| ✅ 通过 (PASS) | {len(pass_set)} |\n")
     lines.append(f"| **总计** | **{total}** |\n\n")
 
-    # FAIL
-    lines.append("### ❌ 编译失败 (FAIL)\n\n")
-    lines.append("> 需要修复的编译错误\n\n")
-    if fail_set:
-        for t in sorted(fail_set):
-            lines.append(f"[ ] {t} (测试案例 CPP BUILD 失败)\n")
+    # FAIL(f2c)
+    lines.append("### ❌ 编译失败 FAIL(f2c)\n\n")
+    lines.append("> Fortran→C++ 转换错误\n\n")
+    if fail_f2c_set:
+        for t in sorted(fail_f2c_set):
+            lines.append(f"[ ] {t} (测试案例 f2c 失败)\n")
+    else:
+        lines.append("_(无)_\n")
+    lines.append("\n")
+
+    # FAIL(CPP)
+    lines.append("### ❌ 编译失败 FAIL(CPP)\n\n")
+    lines.append("> C++ 编译错误\n\n")
+    if fail_cpp_set:
+        for t in sorted(fail_cpp_set):
+            lines.append(f"[ ] {t} (测试案例 BUILD 失败)\n")
     else:
         lines.append("_(无)_\n")
     lines.append("\n")
@@ -259,14 +288,16 @@ def main():
         f.write(content)
 
     n_pass = sum(1 for s in results.values() if s == "pass")
-    n_fail = sum(1 for s in results.values() if s == "fail")
+    n_fail_cpp = sum(1 for s in results.values() if s == "fail_cpp")
+    n_fail_f2c = sum(1 for s in results.values() if s == "fail_f2c")
     n_diff = sum(1 for s in results.values() if s == "diff")
     print(f"{args.output} generated")
     print(f"  Sources: {args.ctest_log}, {args.build_log}")
-    print(f"  FAIL (build): {n_fail}")
-    print(f"  DIFF (output): {n_diff}")
+    print(f"  FAIL(CPP): {n_fail_cpp}")
+    print(f"  FAIL(f2c): {n_fail_f2c}")
+    print(f"  DIFF: {n_diff}")
     print(f"  PASS: {n_pass}")
-    print(f"  Build errors: (omitted)")
+    # print(f"  Build errors: (omitted)")
     return 0
 
 

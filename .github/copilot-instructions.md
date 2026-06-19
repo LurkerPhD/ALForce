@@ -34,6 +34,10 @@ Pipeline steps communicate through JSON files. AST is serialized via `ast_to_dic
 
 `loop.py` iterates through `todo.md` pending items and calls `copilot -p` for each. Supports `--wait N`, `--max-iter N`, `--no-todo`. Not to be confused with `run.py`.
 
+## ⚠️ Critical Rule: Never Modify `run_blacklist.json`
+
+The file `run_blacklist.json` is **managed exclusively by the project owner**. Do NOT add, remove, or change any entry in it under any circumstances. If a test cannot be fixed due to a compiler limitation or external factor, report it to the project owner instead.
+
 ## Pre-Commit Checklist
 
 Before every commit, run full regression test and verify all tests PASS:

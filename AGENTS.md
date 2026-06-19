@@ -61,21 +61,21 @@ Steps are incremental. Use `--force` to rerun completed steps.
 
 ### Key Source Files
 
-- **`src/ast_nodes.py`** — `@dataclass` AST node definitions with `NodeType` enum. Contains type/intrinsic mapping tables.
-- **`src/lexer/lexer.py`** — Dual-mode tokenizer (`.f`/`.for`/`.f77` → fixed-format, `.f90`/`.f95`/`.f03`/`.f08` → free-format).
-- **`src/parser/parser.py`** — Recursive-descent parser using Pratt parser for expressions.
-- **`src/semantic/analyzer.py`** — Cross-file symbol table, COMMON block merging, EQUIVALENCE analysis, type inference.
-- **`src/codegen/generator.py`** — Main workhorse (~12K lines). Uses `void*` parameter strategy for ABI compatibility. Functions in `extern "C"` blocks.
-- **`src/runtime/`** — Header-only C++ runtime library (17 headers, including `eigen3/` subdirectory). All `.cpp` files `#include "runtime/common.h"`.
-- **`src/abi/`** — ABI module (placeholder, currently empty).
-- **`src/transformer/`** — AST-to-AST transformation module (placeholder for future S5 use; currently S5 is a pass-through).
+- **`deepf2c/ast_nodes.py`** — `@dataclass` AST node definitions with `NodeType` enum. Contains type/intrinsic mapping tables.
+- **`deepf2c/lexer/lexer.py`** — Dual-mode tokenizer (`.f`/`.for`/`.f77` → fixed-format, `.f90`/`.f95`/`.f03`/`.f08` → free-format).
+- **`deepf2c/parser/parser.py`** — Recursive-descent parser using Pratt parser for expressions.
+- **`deepf2c/semantic/analyzer.py`** — Cross-file symbol table, COMMON block merging, EQUIVALENCE analysis, type inference.
+- **`deepf2c/codegen/generator.py`** — Main workhorse (~12K lines). Uses `void*` parameter strategy for ABI compatibility. Functions in `extern "C"` blocks.
+- **`deepf2c/runtime/`** — Header-only C++ runtime library (17 headers, including `eigen3/` subdirectory). All `.cpp` files `#include "runtime/common.h"`.
+- **`deepf2c/abi/`** — ABI module (placeholder, currently empty).
+- **`deepf2c/transformer/`** — AST-to-AST transformation module (placeholder for future S5 use; currently S5 is a pass-through).
 
 ### Test System
 
-- **`test/CMakeLists.txt`** — Top-level CMake, auto-discovers `.f`/`.f90` files
+- **`tests/CMakeLists.txt`** — Top-level CMake, auto-discovers `.f`/`.f90` files
 - **`tests/cmake/deepf2c_test.cmake`** — CMake module: `deepf2c_setup()`, `deepf2c_add_single()`, `deepf2c_add_convert()`
-- **`test/cmake/f2c_diff.py`** — CTest diff script for comparing Fortran vs C++ output
-- **Multi-file tests**: subdirectories under `test/` with their own `CMakeLists.txt` and optional `f2c_convert.txt`
+- **`tests/cmake/f2c_diff.py`** — CTest diff script for comparing Fortran vs C++ output
+- **Multi-file tests**: subdirectories under `tests/` with their own `CMakeLists.txt` and optional `f2c_convert.txt`
 
 ## Key Conventions
 
@@ -83,7 +83,7 @@ Steps are incremental. Use `--force` to rerun completed steps.
 
 1. Pick a non-blacklisted test case to fix
 2. Try ifort first; if it fails, try `--fc gfortran`; if both fail → mark SKIP
-3. Modify `src/runtime/` headers or pipeline scripts
+3. Modify `deepf2c/runtime/` headers or pipeline scripts
 4. Test: `pypy3 run.py <name> --int8 --real8` — **never run full suite**
 5. After each PASS, add spec doc `docs/spec/NN-my-fix.md`
 6. Update `PROGRESS.md`: toggle `[ ]` → `[x]`, update stats table. **Do not change structure.**
@@ -97,12 +97,16 @@ Skip (do not fix) a test when:
 - **Non-deterministic output** — time, date, random numbers
 - **Fundamental ABI differences** — C++ integer max ≠ Fortran integer max
 - **Compiler limitation** — Neither gfortran nor ifort can compile
+### ⚠️ Never Modify `run_blacklist.json`
 
+The file `run_blacklist.json` is **managed exclusively by the project owner**. Do not add, remove, or change any entry in it. If a test fails due to a compiler limitation, it should still be fixed in DeepF2C (parser/generator/runtime) — the blacklist is only for tests that cannot possibly pass due to external factors.
+
+If you think a test should be blacklisted, report the issue to the project owner. The only exception is `hollerith` and `structure_record` — these are known ifort compilation issues (DEC extensions) and are intentionally left out of the blacklist to track their eventual resolution.
 ### Priority
 
 - I/O test cases first (testing relies on stdout comparison)
 - F77 before F90
-- Fix in `src/runtime/` and `src/steps/` — complex logic goes into runtime headers
+- Fix in `deepf2c/runtime/` and `deepf2c/steps/` — complex logic goes into runtime headers
 
 ### Blacklist (`run_blacklist.json`)
 
@@ -121,7 +125,7 @@ All Fortran types map to `f2c_*` typedefs in `runtime/common.h` (e.g., `f2c_inte
 - **Test names**: `lowercase_with_underscores` matching filename stem
 - **Pipeline steps**: `step<N>_<name>.py` following the 7-step order
 - **AST nodes**: `CamelCase` class names, `NodeType` enum in `UPPER_SNAKE_CASE`
-- **Runtime headers**: `lowercase_with_underscores.h` in `src/runtime/`
+- **Runtime headers**: `lowercase_with_underscores.h` in `deepf2c/runtime/`
 - **CMake targets**: `f2c_<test_name>_${FC}` for Fortran, `f2c_<test_name>_cpp` for C++
 
 ### Bilingual Convention
@@ -155,6 +159,16 @@ Each test produces 3 targets:
 
 Diff comparison is done via CTest (calls `f2c_diff.py`).
 
+### Gap Tests (Known Parse Failures)
+
+Test files prefixed with `gap_` in `tests/` are **intentional failures** — they document Fortran syntax patterns that DeepF2C cannot yet parse. Each gap test:
+- Compiles and runs correctly with ifort, producing expected output
+- Fails when processed by DeepF2C pipeline (parse error)
+- Has a corresponding `tests/{name}_ifort.txt` cache file for Fortran reference output
+- Traces back to a real NASTRAN source file
+
+These gap tests show up as FAIL in the regression suite. Do NOT fix them — they serve as TODO items for future DeepF2C development. The `extract-f2c-gap` skill can create new gap tests from other failing files.
+
 ### Build Artifacts (build_test/)
 
 ```
@@ -171,7 +185,7 @@ build_test/
 
 ### Fortran Output Caching
 
-`test/{name}_{FC}.txt` caches Fortran stdout. If it exists, `run.py diff` skips the Fortran build and `f2c_diff.py` reads it directly. Rebuild with `--run fort`.
+`tests/{name}_{FC}.txt` caches Fortran stdout. If it exists, `run.py diff` skips the Fortran build and `f2c_diff.py` reads it directly. Rebuild with `--run fort`.
 
 ### Compiler-Specific Notes
 

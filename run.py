@@ -19,7 +19,8 @@ Usage:
   python run.py --int8 --real8            # 8-byte flags
 """
 
-import sys, subprocess, argparse, time, os, json
+import sys, subprocess, argparse, time, os, json, re
+from typing import Optional
 from datetime import datetime
 from pathlib import Path
 
@@ -96,7 +97,7 @@ def _target_label(t: str, fc_short: str) -> tuple[str, str]:
 def main():
     p = argparse.ArgumentParser(description="DeepF2C Test Runner")
     p.add_argument("names", nargs="*", help="Test names (default: all)")
-    p.add_argument("-j", "--jobs", type=int, default=1, help="Parallel jobs")
+    p.add_argument("-j", "--jobs", type=int, default=0, help="Parallel jobs")
     p.add_argument("--filter", default="", help="Filter by name substring")
     p.add_argument("--clean", action="store_true", help="Wipe build dir")
     p.add_argument("-i8", "--int8", action="store_true", help="INTEGER is 8 bytes")
@@ -110,6 +111,8 @@ def main():
                    help="Continue building remaining targets after a failure")
     p.add_argument("-v", "--verbose", action="store_true",
                    help="Show full compiler commands in build output")
+    p.add_argument("-rc", "--refresh-cache", action="store_true",
+                   help="Delete cached Fortran .txt files before build")
     args = p.parse_args()
 
     fc_short = compiler_short(args.fc)
@@ -131,6 +134,16 @@ def main():
 
     active   = [t for t in selected if t not in bl]
     skipped  = [t for t in selected if t in bl]
+
+    if args.refresh_cache:
+        removed = 0
+        for t in active:
+            txt = TEST_DIR / f"{t}_{fc_short}.txt"
+            if txt.exists():
+                txt.unlink()
+                removed += 1
+        if removed:
+            print(f"{ts()} {yellow(f'Removed {removed} cached .txt file(s)')}")
 
     if args.clean and BUILD_DIR.exists():
         import shutil
@@ -190,7 +203,6 @@ def main():
             print(f"  {l}");
         sys.exit(1)
     print(f"{ts()} {green('OK')} Configure ({cfg_time:.1f}s)")
-    # Clean any stale build.log files from previous runs
     import glob
     for f in glob.glob(str(BUILD_DIR / "gen" / "*" / "build.log")):
         os.remove(f)
@@ -246,7 +258,7 @@ def main():
     fail_list = []
 
     # Ninja: always keep going through failures (like old Make -k behavior)
-    batch_cmd = ["ninja", "-k", "1000"]
+    batch_cmd = ["ninja", "-k", "0"]
     if args.jobs > 1:
         batch_cmd.extend(["-j", str(args.jobs)])
     batch_cmd.extend(targets)
@@ -255,49 +267,132 @@ def main():
     ninja_env = {**build_env}
     if args.verbose:
         ninja_env["VERBOSE"] = "1"
+    t1 = time.time()
     p = subprocess.Popen(batch_cmd, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, cwd=BUILD_DIR, text=True, bufsize=1,
                          env=ninja_env)
     n_total = len(targets)
-    w = len(str(n_total))
+    n_ok = n_fail = 0
+    reported: set[str] = set()
+    prev_f2c: Optional[str] = None
+    try:
+        _term_w = os.get_terminal_size().columns
+    except OSError:
+        _term_w = 80
+
+    def _pbar(pct: int) -> str:
+        w = 10
+        f = w * pct // 100
+        return "[" + "#" * f + "." * (w - f) + "]"
+
+    def _report(name: str, kind: Optional[str] = None) -> None:
+        nonlocal n_ok, n_fail
+        if name in reported:
+            return
+        reported.add(name)
+        if kind is None:
+            for t in targets:
+                lp, n = _target_label(t, fc_short)
+                if n == name:
+                    kind = lp
+                    break
+        if kind is None:
+            return
+        art = None
+        if kind == "C++":
+            art = BUILD_DIR / "gen" / name / f"f2c_{name}_cpp"
+        elif kind == "Fortran":
+            art = BUILD_DIR / "gen" / name / f"f2c_{name}_{fc_short}"
+        elif kind == "f2c":
+            art = BUILD_DIR / "gen" / name / f"{name}.cpp"
+        elif kind == "pipeline":
+            art = BUILD_DIR / "gen" / name / "f2c_report.json"
+        ok = art and art.exists()
+        if ok:  n_ok += 1
+        else:   n_fail += 1
+        pct = (n_ok + n_fail) * 100 // n_total
+        cnt = f"[{green(n_ok)}/{red(n_fail)}/{n_total}]"
+        bar = _pbar(pct)
+        status = green('OK BUILD') if ok else f"{red('FAIL')} {'f2c' if kind == 'pipeline' else kind}"
+        visible = f"{ts()} {cnt} {bar} {pct}% {status} {name}"
+        plain = re.sub(r'\033\[[0-9;]*m', '', visible)
+        pad = _term_w - len(plain)
+        if pad < 1:
+            pad = 1
+        line = "\r" + visible + " " * pad
+        print(line, end="\n" if not ok else "", flush=True)
+
     for line in p.stdout:
         line = line.rstrip()
         log_build(line)
+        # [f2c] <name> — pipeline (Fortran→C++ conversion) started.
+        # Previous pipeline just finished; report it separately from C++ compile.
+        m = re.search(r"\[f2c\] (\S+)", line)
+        if m:
+            if prev_f2c:
+                _report(prev_f2c, "pipeline")
+            prev_f2c = m.group(1)
+        # FAILED: — report immediately, determine type from path
+        if line.startswith("FAILED:"):
+            fp = line[len("FAILED:"):].strip().split()[0] if len(line) > 7 else ""
+            if not fp:
+                continue
+            # Match both gen/<name>/... (relative) and /.../gen/<name>/... (absolute)
+            if "/gen/" in fp or fp.startswith("gen/"):
+                # gen/<name>/<name>.cpp → pipeline failed
+                if re.search(r"(?:^|/)gen/(\w+)/\1\.cpp(?:$| )", fp):
+                    m = re.search(r"(?:^|/)gen/(\w+)/", fp)
+                    if m:
+                        _report(m.group(1), "pipeline")
+                else:
+                    m = re.search(r"(?:^|/)gen/(\w+)/", fp)
+                    if m:
+                        _report(m.group(1), "C++")
+            elif re.search(r"f2c_(\w+)_cpp\.dir", fp):
+                # CMakeFiles/f2c_<name>_cpp.dir/... → C++ compile
+                m = re.search(r"f2c_(\w+)_cpp", fp)
+                if m:
+                    _report(m.group(1), "C++")
+            elif re.search(r"f2c_(\w+)_" + re.escape(fc_short) + r"\.dir", fp):
+                # CMakeFiles/f2c_<name>_<fc>.dir/... → Fortran compile
+                m = re.search(r"f2c_(\w+)_" + re.escape(fc_short), fp)
+                if m:
+                    _report(m.group(1), "Fortran")
     p.wait()
-    code = p.returncode
+    # Last pipeline completed
+    if prev_f2c:
+        _report(prev_f2c, "pipeline")
+    # Report all remaining targets (compilation targets complete at ninja exit)
+    for t in targets:
+        _, name = _target_label(t, fc_short)
+        if name not in reported:
+            _report(name)
 
-    # Determine which targets succeeded: check executable/artifact existence.
-    # Ninja returns non-zero when *any* target fails, even with -k.
-    # We check individual artifacts to determine per-target success.
+    build_time = time.time() - t1
+    print(f"{ts()} {green('OK Build')} ({build_time:.1f}s)")
+
+    # Rebuild ok_list from artifact checks
+    ok_list = []
     for t in targets:
         lp, name = _target_label(t, fc_short)
-        _artifact = None
+        art = None
         if lp == "C++":
-            _artifact = BUILD_DIR / "gen" / name / f"f2c_{name}_cpp"
+            art = BUILD_DIR / "gen" / name / f"f2c_{name}_cpp"
         elif lp == "Fortran":
-            _artifact = BUILD_DIR / "gen" / name / f"f2c_{name}_{fc_short}"
+            art = BUILD_DIR / "gen" / name / f"f2c_{name}_{fc_short}"
         elif lp == "f2c":
-            _artifact = BUILD_DIR / "gen" / name / f"{name}.cpp"
-        if _artifact and _artifact.exists():
+            art = BUILD_DIR / "gen" / name / f"{name}.cpp"
+        if art and art.exists():
             ok_list.append(t)
-            print(f"{ts()} [{len(ok_list):>{w}}/{n_total}] {green(f'OK {lp}')} {name}", flush=True)
-        else:
-            fail_list.append(t)
-            n_seq = len(ok_list) + len(fail_list)
-            print(f"{ts()} [{n_seq:>{w}}/{n_total}] {red(f'FAIL {lp}')} {name}", flush=True)
-
-
-
 
     # Determine which tests built successfully
     if args.run == "diff":
-        fort_ok = {t.removeprefix("f2c_").removesuffix(f"_{fc_short}") for t in ok_list
-                   if t.endswith(f"_{fc_short}")}
-        # Tests with cached .txt count as having Fortran built
-        fort_ok |= cached_tests
-        cpp_ok  = {t.removeprefix("f2c_").removesuffix("_cpp") for t in ok_list
-                   if t.endswith("_cpp")}
-        test_names = sorted(fort_ok & cpp_ok)
+        fort_built = {t.removeprefix("f2c_").removesuffix(f"_{fc_short}") for t in ok_list
+                      if t.endswith(f"_{fc_short}")}
+        fort_built |= cached_tests
+        cpp_built = {t.removeprefix("f2c_").removesuffix("_cpp") for t in ok_list
+                     if t.endswith("_cpp")}
+        test_names = sorted(fort_built & cpp_built)
     else:
         test_names = [t for t in todo if f"f2c_{t}_{fc_short}" in ok_list
                       or f"f2c_{t}_cpp" in ok_list
@@ -328,49 +423,78 @@ def main():
     if args.run == "diff" and test_names:
         print()
         print(f"{ts()} {bold('Running ctest...')}")
+        t2 = time.time()
         ctest_cmd = ["ctest", "--test-dir", str(BUILD_DIR)]
         if args.jobs > 1:
             ctest_cmd.extend(["-j", str(args.jobs)])
         pattern = "|".join(f"^{tn}$" for tn in test_names)
         ctest_cmd.extend(["-R", pattern])
-        code, ctest_out = cmake(ctest_cmd, build_env)
-        # Write full ctest output to separate file
-        ctest_log = BUILD_DIR / "ctest_output.log"
-        with open(ctest_log, "w") as cf:
-            cf.write(f"Command: {' '.join(ctest_cmd)}\n")
-            cf.write(f"Exit: {code}\n\n")
-            for l in ctest_out:
-                cf.write(l + "\n")
 
-        passed = [l for l in ctest_out if " Passed " in l]
-        diffs = [l for l in ctest_out if "***Failed" in l]
-        for l in passed:
-            import re as _re
-            m = _re.search(r'Test\s+#\d+:\s+(\S+)', l)
+        ctest_log = BUILD_DIR / "ctest_output.log"
+        cf = open(ctest_log, "w", encoding="utf-8", buffering=1)
+        cf.write(f"Command: {' '.join(ctest_cmd)}\n\n")
+
+        p_ctest = subprocess.Popen(ctest_cmd, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, bufsize=1)
+        ct_pass = ct_diff = 0
+        ct_total = len(test_names)
+        for line in p_ctest.stdout:
+            line = line.rstrip()
+            cf.write(line + "\n")
+            is_pass = " Passed " in line
+            is_diff = "***Failed" in line
+            if is_pass:
+                ct_pass += 1
+            elif is_diff:
+                ct_diff += 1
+            else:
+                continue
+            m = re.search(r'Test\s+#\d+:\s+(\S+)', line)
             name = m.group(1) if m else ""
-            print(f"{ts()} {green('PASS')} {name}")
-        for l in diffs:
-            import re as _re
-            m = _re.search(r'Test\s+#\d+:\s+(\S+)', l)
-            name = m.group(1) if m else ""
-            print(f"{ts()} {red('DIFF')} {name}")
-        if not diffs:
-            print(f"{ts()} {green('All ctest passed')}")
+            pct = (ct_pass + ct_diff) * 100 // ct_total
+            cnt = f"[{green(ct_pass)}/{red(ct_diff)}/{ct_total}]"
+            bar = _pbar(pct)
+            status = f"{green('PASS')}" if is_pass else f"{red('DIFF')}"
+            visible = f"{ts()} {cnt} {bar} {pct}% {status} {name}"
+            plain = re.sub(r'\033\[[0-9;]*m', '', visible)
+            pad = _term_w - len(plain)
+            if pad < 1:
+                pad = 1
+            line_out = "\r" + visible + " " * pad
+            print(line_out, end="\n" if is_diff else "", flush=True)
+        p_ctest.wait()
+        cf.close()
+        ctest_time = time.time() - t2
+
+        passed = []  # kept for summary table
+        diffs = []
+        if ct_pass:
+            print(f"{ts()} {green(f'{ct_pass}/{ct_total} tests passed')} ({ctest_time:.1f}s)")
+        if ct_diff:
+            print(f"{ts()} {red(f'{ct_diff}/{ct_total} tests DIFFER')}")
+
+    # ── Phase timing summary ───────────────────────────────────
+    total_time = time.time() - t0
+    print(f"{ts()} {'─' * 42}")
+    print(f"{ts()} {'Phase':<20} {'Time':>8}")
+    print(f"{ts()} {'─' * 28}")
+    print(f"{ts()} {'Configure':<20} {cfg_time:>8.1f}s")
+    if targets:
+        print(f"{ts()} {'Build':<20} {build_time:>8.1f}s")
+    if args.run == "diff" and test_names:
+        print(f"{ts()} {'CTest':<20} {ctest_time:>8.1f}s")
+    print(f"{ts()} {'─' * 28}")
+    print(f"{ts()} {green(bold('Total')):<20} {green(bold(f'{total_time:.1f}s')):>8}")
+    print(f"{ts()} {'─' * 42}")
 
     # ── Summary ────────────────────────────────────────────────
     sep_s = "-" * 55
     total_skip = len(skipped) + len(other_skip)
     
-    # Compute unique test-level counts
-    failed_test_names = set()
-    for t in fail_list:
-        _, n = _target_label(t, fc_short)
-        failed_test_names.add(n)
-
     if args.run == "diff":
-        n_pass = len(passed)
-        n_diff = len(diffs)
-        n_fail_build = len(failed_test_names)
+        n_pass = ct_pass if 'ct_pass' in dir() else 0
+        n_diff = ct_diff if 'ct_diff' in dir() else 0
+        n_fail_build = n_total - len(ok_list) if targets else 0
         n_skip = total_skip
         n_total_sum = n_pass + n_diff + n_fail_build + n_skip
         

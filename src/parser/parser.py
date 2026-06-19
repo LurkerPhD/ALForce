@@ -1889,15 +1889,27 @@ class FortranParser:
         # For DIMENSION, we just record dimension info
         return decl
 
+    def _read_slash_name(self) -> str:
+        """Read a name between two /'s (COMMON block name, NAMELIST group name).
+        Fortran ignores spaces within a //-delimited name, so /L15 L8/ is /L15L8/."""
+        self.advance()  # consume opening /
+        name_parts = []
+        while self.peek().kind not in (TokenKind.EOF, TokenKind.EOL):
+            if self.match(TokenKind.OPERATOR, "/"):
+                self.advance()  # consume closing /
+                break
+            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                name_parts.append(self.advance().value)
+            else:
+                self.advance()  # skip unexpected tokens
+        return "".join(name_parts)
+
     def parse_common(self) -> ASTNode:
         """Parse COMMON statement."""
         self.advance()  # COMMON
         common_name = ""
         if self.match(TokenKind.OPERATOR, "/"):
-            self.advance()
-            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                common_name = self.advance().value
-            self.expect(TokenKind.OPERATOR, "/")
+            common_name = self._read_slash_name()
         elif self.match(TokenKind.OPERATOR, "//"):
             # Blank COMMON: common // name
             self.advance()
@@ -1911,13 +1923,10 @@ class FortranParser:
     def parse_namelist(self) -> Declaration:
         """Parse NAMELIST statement: namelist /group_name/ var1, var2, ..."""
         self.advance()  # NAMELIST
-        # Expect /group_name/
+        # Expect /group_name/ (with possible spaces in name)
         nml_name = ""
         if self.match(TokenKind.OPERATOR, "/"):
-            self.advance()
-            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                nml_name = self.advance().value
-            self.expect(TokenKind.OPERATOR, "/")
+            nml_name = self._read_slash_name()
         decl = Declaration(var_type="NAMELIST")
         decl.common_name = nml_name
         if nml_name:

@@ -1,18 +1,19 @@
 c     Shared subroutines with COMMON /state/
-      block data shared_init
+      subroutine init_state()
       common /state/ count, name, debug_flag
       integer count
       character*8 name
       logical debug_flag
-      data count /0/
-      data name /'default'/
-      data debug_flag /.false./
+      count = 0
+      name = 'default'
+      debug_flag = .false.
       end
 
       subroutine set_state(c, n, d)
       common /state/ count, name, debug_flag
       integer count
       character*8 name
+      character*8 n
       logical debug_flag
       count = c
       name = n

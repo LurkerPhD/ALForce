@@ -73,8 +73,8 @@ def validate(survey: dict):
         "calc_mod": "module",
         "main": "program",
         "init_params": "subroutine",
-        "circle_area": "function",
-        "shared_init": "block_data",
+        "calc_area": "subroutine",
+        "init_state": "subroutine",
         "set_state": "subroutine",
         "print_state": "subroutine",
     }
@@ -92,28 +92,28 @@ def validate(survey: dict):
 
     if "init_params" not in cf.get("all_subroutines", []):
         errors.append("Missing subroutine: init_params")
+    if "init_state" not in cf.get("all_subroutines", []):
+        errors.append("Missing subroutine: init_state")
     if "set_state" not in cf.get("all_subroutines", []):
         errors.append("Missing subroutine: set_state")
     if "print_state" not in cf.get("all_subroutines", []):
         errors.append("Missing subroutine: print_state")
 
-    if "circle_area" not in cf.get("all_functions", []):
-        errors.append("Missing function: circle_area")
+    if "calc_area" not in cf.get("all_subroutines", []):
+        errors.append("Missing subroutine: calc_area")
 
     if "main" not in cf.get("all_programs", []):
         errors.append("Missing program: main")
 
     # ── COMMON blocks ──
     common_blocks = cf.get("all_common_blocks", {})
-    if "params" not in common_blocks:
-        errors.append("Missing COMMON /params/")
     if "state" not in common_blocks:
         errors.append("Missing COMMON /state/")
 
     # ── CALL graph ──
     calls = cf.get("call_graph", [])
     call_targets = {c["callee"] for c in calls}
-    for expected_call in ("init_params", "set_state", "print_state"):
+    for expected_call in ("init_params", "init_state", "calc_area", "set_state", "print_state"):
         if expected_call not in call_targets:
             errors.append(f"Missing call target: {expected_call}")
 

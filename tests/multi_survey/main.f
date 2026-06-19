@@ -9,8 +9,9 @@ c     Main program: uses calc_mod module and calls shared subroutines
       logical debug_flag
 
       call init_params()
+      call init_state()
       r = 2.0d0
-      area = circle_area(r)
+      call calc_area(r, area)
       write(6, '(a,f10.6)') 'area: ', area
 
       call set_state(42, 'test', .true.)

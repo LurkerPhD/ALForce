@@ -1,149 +1,146 @@
 #!/usr/bin/env python3
 """
-Copilot Task Runner
+DeepF2C 迭代修复循环
 
-读取 PROGRESS.md → 找出未处理且非黑名单的案例 → 逐一让 copilot 修复。
+每次迭代:
+  1. 运行回归测试: pypy3 run.py --real8 --int8 -j8  (优先 pypy3，回退 python3)
+  2. 如果回归测试全部通过（退出码 0）→ 跳出循环，成功结束
+  3. 如果存在失败案例（退出码非 0）→ 调用 copilot -p 修复
+  4. 等待后回到步骤 1
 
 用法:
-  python3 loop.py                        # 正常执行
-  python3 loop.py --dry-run              # 预览模式
-  python3 loop.py --wait 10              # 每次任务后等待 10 秒
+  python3 loop.py
+  python3 loop.py --wait 10        # copilot 结束后等待秒数
+  python3 loop.py --max-iter 20    # 最大迭代次数
 """
 
-import subprocess, sys, re, time, argparse, os
+import subprocess, sys, time, argparse, os, shutil
+from typing import Optional
 from datetime import datetime
 from pathlib import Path
 
-# ── 配置 ──────────────────────────────────────────────────────
-PROGRESS_FILE = "PROGRESS.md"
-PROMPT_FILE   = "prompt.txt"
-WAIT_SECONDS  = 5
-TEST_DIR      = "test"
-# ───────────────────────────────────────────────────────────────
+FINISHED_FLAG = "finished.txt"
+DEFAULT_WAIT = 1
+DEFAULT_MAX_ITER = 100
+# Python 解释器：优先 pypy3，回退到当前解释器
+PYTHON_RUNNER = shutil.which("pypy3") or sys.executable
+# copilot 环境变量
+COPILOT_ENV = {
+    key: val for key, val in {
+        "COPILOT_PROVIDER_TYPE": "anthropic",
+        "COPILOT_PROVIDER_BASE_URL": "https://api.deepseek.com/anthropic",
+        "COPILOT_PROVIDER_API_KEY": "sk-3616ac9fb60c4d05b01a87f164cd43be",
+        "COPILOT_MODEL": "deepseek-v4-flash",
+        "COPILOT_PROVIDER_MAX_PROMPT_TOKENS": "840000",
+        "COPILOT_PROVIDER_MAX_OUTPUT_TOKENS": "128000",
+        "COPILOT_OFFLINE": "true",
+    }.items()
+}
 
 
-def parse_checkboxes(path: str) -> list[dict]:
-    """解析 PROGRESS.md，返回 [{status, text, reason, section, is_blacklist}, ...]。"""
-    text = Path(path).read_text(encoding="utf-8")
-    tasks = []
-    current_section = ""
-    for line in text.splitlines():
-        # Track section headings
-        hm = re.match(r'^###\s+(.+)', line)
-        if hm:
-            current_section = hm.group(1).strip()
-        m = re.match(r'^\s*\[([ xX])\]\s+(.+)', line)
-        if not m:
-            continue
-        status = "done" if m.group(1).lower() == "x" else "pending"
-        raw = m.group(2).strip()
-        # 提取括号中的失败原因
-        reason = ""
-        name = raw
-        if raw.endswith(")") and "(" in raw:
-            idx = raw.rfind("(")
-            reason = raw[idx+1:-1].strip()
-            name = raw[:idx].strip()
-        is_blacklist = "黑名单" in current_section
-        tasks.append({
-            "status": status, "name": name, "reason": reason,
-            "section": current_section, "is_blacklist": is_blacklist,
-        })
-    return tasks
+def gen_prompt(first_todo):
+    return f"处理问题: {first_todo}，处理完后先做全量回归测试，用gen_process.py更新todo.md，然后提交，提交信息用英文写。"
 
 
-def find_test_file(name: str) -> str:
-    """在 test/ 下查找 .f 或 .f90 文件，返回相对路径或 None。"""
-    for ext in (".f", ".f90", ".F", ".F90", ".for", ".f77"):
-        p = Path(TEST_DIR) / f"{name}{ext}"
-        if p.exists():
-            return str(p)
-    return None
+def ts() -> str:
+    return datetime.now().strftime("%H:%M:%S")
 
 
-def build_prompt(template: str, task: dict) -> str:
-    """拼装完整的 prompt 字符串。"""
-    test_path = find_test_file(task["name"]) or task["name"]
-    reason = f" ({task['reason']})" if task["reason"] else ""
-    task_line = f"[ ] `{test_path}`{reason}"
-    return f"{template}\n\n处理案例: {task_line}"
+def run_command(command):
+    # 创建子进程
+    process = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,  # 合并错误输出
+        text=True,  # 以文本模式处理
+        bufsize=1,  # 行缓冲
+        universal_newlines=True
+    )
+    
+    # 逐行读取并实时打印
+    for line in process.stdout:
+        print(line, end='')  # 实时打印
+        sys.stdout.flush()   # 强制刷新缓冲区
+    
+    # 等待进程结束
+    return process.wait()
+
+
+def find_first_todo(todo_path: str = "todo.md") -> Optional[list]:
+    """Return the first unchecked checkbox item from todo.md, or None if all done."""
+    try:
+        with open(todo_path) as f:
+            todos = []
+            for line in f:
+                if line.strip().startswith("[ ]"):
+                    todos.append(line.strip().removeprefix("[ ] ").strip())
+            return todos
+    except FileNotFoundError:
+        return None
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Copilot Task Runner")
-    ap.add_argument("--dry-run", action="store_true", help="仅预览不执行")
-    ap.add_argument("--wait", type=int, default=WAIT_SECONDS, help="任务间隔秒数")
-    ap.add_argument("--progress-file", default=PROGRESS_FILE)
-    ap.add_argument("--prompt-file",   default=PROMPT_FILE)
+    ap = argparse.ArgumentParser(description="DeepF2C 迭代修复循环")
+    ap.add_argument("--wait", type=int, default=DEFAULT_WAIT,
+                    help="copilot 结束后等待秒数 (默认: 10)")
     args = ap.parse_args()
 
-    # 1) 读模板
-    try:
-        template = Path(args.prompt_file).read_text(encoding="utf-8").strip()
-    except FileNotFoundError:
-        print(f"✗ 找不到提示词文件: {args.prompt_file}"); sys.exit(1)
-
-    # 2) 解析 checkbox
-    all_tasks = parse_checkboxes(args.progress_file)
-    todo = [t for t in all_tasks if t["status"] == "pending"
-            and not t["is_blacklist"]]
-
-    if not todo:
-        print("🎉 所有任务已完成！"); return
-
-    print(f"总计 {len(all_tasks)} 项，待处理 {len(todo)} 项"
-          f"（已跳过 {len(all_tasks) - len(todo)} 项）\n")
-
-    if args.dry_run:
-        print("🔍 待处理列表：")
-        for t in todo:
-            fp = find_test_file(t["name"]) or "(未找到文件)"
-            r = f"  [{t['reason']}]" if t["reason"] else ""
-            print(f"  {fp}{r}")
-        return
-
-    # 3) 逐一处理
-    ok = fail = 0
-    for idx, task in enumerate(todo, 1):
-        prompt = build_prompt(template, task)
-        fp = find_test_file(task["name"]) or task["name"]
-        r = f" ({task['reason']})" if task["reason"] else ""
+    all_pass = False
+    iteration = 1
+    while True:
         print(f"\n{'='*60}")
-        print(f"[{datetime.now():%H:%M:%S}] 任务 {idx}/{len(todo)}: {fp}{r}")
+        print(f"[{ts()}] 迭代 {iteration}")
+        iteration += 1
         print(f"{'='*60}")
-        cmd = ["copilot", "-p", prompt, "--allow-all-tools", "--resume"]
-        print(f"执行指令： {" ".join(cmd)}")
 
-        env=os.environ.copy()
-        env["COPILOT_PROVIDER_TYPE"]="anthropic"
-        env["COPILOT_PROVIDER_BASE_URL"]="https://api.deepseek.com/anthropic"
-        env["COPILOT_PROVIDER_API_KEY"]="sk-3616ac9fb60c4d05b01a87f164cd43be"
-        env["COPILOT_MODEL"]="deepseek-v4-pro"
-        env["COPILOT_MODEL"]="deepseek-v4-flash"
-        env["COPILOT_PROVIDER_MAX_PROMPT_TOKENS"]="840000"
-        env["COPILOT_PROVIDER_MAX_OUTPUT_TOKENS"]="128000"
-        env["COPILOT_OFFLINE"]="true"
+        # 解析 todo.md，如果没有待修复项则退出
+        todos = find_first_todo()
+        if not todos:
+            print(f"[{ts()}] ✅ todo.md 中已无待修复项，任务完成")
+            all_pass = True
+            break
+        test_name = todos[0]
+        print(f"[{ts()}] 剩余需求数量:{len(todos)}，当前处理: {test_name}")
 
-        rc = subprocess.run(cmd, env=env).returncode
+        # 调用 copilot（实时输出到终端）
+        cmd = ["copilot", "-p", gen_prompt(test_name), "--allow-all-tools", "--resume"]
+        print(f"[{ts()}] 调用 {' '.join(cmd)}")
+        run_command(cmd)
 
-        if rc == 0:
-            ok += 1
-            print(f"\n✅ 完成")
-        else:
-            fail += 1
-            print(f"\n❌ copilot 退出码 {rc}")
+        # 更新 todo.md：案例类需验证通过才打勾，非案例类直接打勾
+        def _check_todo(name: str) -> None:
+            todo_path = "todo.md"
+            try:
+                with open(todo_path) as f:
+                    content = f.read()
+                old_line = f"[ ] {name}"
+                new_line = f"[x] {name}"
+                content = content.replace(old_line, new_line, 1)
+                with open(todo_path, "w") as f:
+                    f.write(content)
+                print(f"[{ts()}] ✅ 已打勾: {name}")
+            except Exception as e:
+                print(f"[{ts()}] ⚠ 更新 todo.md 失败: {e}")
 
-        if idx < len(todo):
-            print(f"\n⏳ 等待 {args.wait} 秒…")
-            time.sleep(args.wait)
+        if "(测试案例 " not in test_name:
+            print(f"[{ts()}] 非案例 todo，直接打勾: {test_name}")
+            _check_todo(test_name)
 
-    print(f"\n{'='*60}")
-    print(f"完成: {ok}  失败: {fail}  (共 {len(todo)} 个任务)")
+        print(f"[{ts()}] ⏳ 等待 {args.wait} 秒后开始下一轮 ...")
+        time.sleep(args.wait)
+
+    if all_pass:
+        print(f"\n[{ts()}] 🎉 全部测试通过！任务完成")
+        sys.exit(0)
+    else:
+        print(f"\n[{ts()}] ❌ 尚未全部通过")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
-        print("\n\n⚠️ 用户中断"); sys.exit(0)
+        print(f"\n[{ts()}] ⚠ 用户中断")
+        sys.exit(0)
 

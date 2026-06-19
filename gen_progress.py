@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
-"""Rebuild PROGRESS.md from build_test/test_run.log.
+"""Generate todo.md from build_test/ctest_output.log and build_test/cmake_build.log.
+
+Parses:
+  - cmake_build.log: Built target f2c_<name>_cpp for build status, error: for failures
+  - ctest_output.log: Passed / ***Failed for test comparison results
+
+Outputs todo.md with categorized pending/fixed tasks.
 
 Usage:
     python3 gen_progress.py
-    python3 gen_progress.py --log build_test/test_run.log
-    python3 gen_progress.py --output PROGRESS.md
+    python3 gen_progress.py --ctest-log build_test/ctest_output.log
+    python3 gen_progress.py --build-log build_test/cmake_build.log
+    python3 gen_progress.py --output todo.md
 """
 
 import argparse
@@ -12,166 +19,192 @@ import re
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-DEFAULT_LOG = PROJECT_ROOT / "build_test" / "test_run.log"
-DEFAULT_OUT = PROJECT_ROOT / "PROGRESS.md"
-
-# SKIP reason keywords for categorization
-RE_BLACKLIST = re.compile(r"blacklist")
-RE_CONVERT_FAIL = re.compile(r"convert", re.IGNORECASE)
-RE_BUILD_FAIL = re.compile(r"build", re.IGNORECASE)
+DEFAULT_CTEST_LOG = PROJECT_ROOT / "build_test" / "ctest_output.log"
+DEFAULT_BUILD_LOG = PROJECT_ROOT / "build_test" / "cmake_build.log"
+DEFAULT_OUT = PROJECT_ROOT / "todo.md"
 
 
-def strip_ansi(text: str) -> str:
-    """Remove ANSI escape codes from text."""
-    return re.sub(r'\x1b\[[0-9;]*m', '', text)
+def parse_ctest_output(log_path: Path) -> dict[str, str]:
+    """Extract test comparison results from ctest_output.log.
 
-
-def extract_tests(log_path: Path) -> dict[str, set[str]]:
-    """Extract test results from the build log.
-
-    Tracks current phase by looking for Phase headers, so PASS/DIFF
-    are only taken from the compare (Run & compare) phase.
-
-    Returns dict with keys: convert, build, pass, diff, blacklist
+    Returns {name: status} where status is one of:
+      "pass" - output matches Fortran reference
+      "diff" - output mismatch
     """
-    with open(log_path, "rb") as f:
-        raw = f.read()
-    text = strip_ansi(raw.decode("utf-8", errors="replace"))
-
-    convert_fail: set[str] = set()
-    build_fail: set[str] = set()
-    pass_set: set[str] = set()
-    diff_set: set[str] = set()
-    blacklist_set: set[str] = set()
-
-    phase_id = ""  # "convert", "cpp_build", "compare"
-
-    for line in text.splitlines():
-        line = line.strip()
-        # Track current phase
-        if "Convert" in line and "tests)" in line:
-            phase_id = "convert"
-        elif "Build C++" in line and "tests)" in line:
-            phase_id = "cpp_build"
-        elif "Run & compare" in line and "tests)" in line:
-            phase_id = "compare"
-
-        # CONVERT FAILED: <name>
-        if "CONVERT FAILED:" in line:
-            name = line.split("CONVERT FAILED:", 1)[1].strip()
-            convert_fail.add(name)
-            continue
-        # BUILD FAILED: f2c_<name>_cpp
-        m = re.search(r"BUILD FAILED: f2c_(.*)_cpp", line)
+    if not log_path.is_file():
+        return {}
+    results: dict[str, str] = {}
+    for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        # Test #N: testname ...................   Passed    0.XX sec
+        m = re.search(r"Test #\d+: (\S+)\s+\.+?\s+Passed\s", line)
         if m:
-            build_fail.add(m.group(1))
+            results[m.group(1)] = "pass"
             continue
-        # SKIP <name> (<reason>) — process before PASS/DIFF
-        m = re.search(r"SKIP\s+(\S+)\s+\((.+)\)", line)
+        # Test #N: testname ...................***Failed    0.XX sec
+        m = re.search(r"Test\s+#\d+: (\S+)\s+\.+\*+\*+\*Failed\s", line)
         if m:
-            name, reason = m.group(1), m.group(2)
-            if RE_BLACKLIST.search(reason):
-                blacklist_set.add(name)
-            elif RE_CONVERT_FAIL.search(reason):
-                convert_fail.add(name)
-            elif RE_BUILD_FAIL.search(reason):
-                build_fail.add(name)
-            else:
-                build_fail.add(name)
+            results[m.group(1)] = "diff"
             continue
-        # PASS / DIFF — only from compare phase
-        if phase_id == "compare":
-            m = re.search(r"\]\s+PASS\s+(\S+)", line)
+    return results
+
+
+def parse_build_status(build_log_path: Path, build_system: str = "ninja") -> dict[str, str]:
+    """Extract build results from cmake_build.log.
+
+    Returns {name: status} where status is one of:
+      "pass" - C++ compilation succeeded
+      "fail" - C++ compilation failed
+
+    Supports ninja (default) and make log formats.
+    """
+    if not build_log_path.is_file():
+        return {}
+
+    text = build_log_path.read_text(encoding="utf-8", errors="replace")
+    lines = text.splitlines()
+
+    if build_system == "make":
+        return _parse_build_status_make(lines)
+    else:
+        return _parse_build_status_ninja(lines)
+
+
+def _parse_build_status_ninja(lines: list[str]) -> dict[str, str]:
+    """Parse ninja-format build log.
+
+    Detection:
+      - First line: 'ninja command: ninja ... f2c_<name>_cpp ...' lists all targets
+      - 'FAILED: .../gen/<name>/...' or 'FAILED: ...f2c_<name>_cpp...' → build fail
+      - Targets not in FAILED lines → build pass
+    """
+    # Phase 1: collect all C++ target names from ninja command line
+    all_targets: set[str] = set()
+    for line in lines:
+        # The first line is "ninja command: ninja ... f2c_<name>_cpp ..."
+        if "ninja command:" in line:
+            for m in re.finditer(r"\bf2c_(\w+)_cpp\b", line):
+                all_targets.add(m.group(1))
+            break
+
+    if not all_targets:
+        return {}
+
+    # Phase 2: collect failed targets from FAILED: lines
+    failed: set[str] = set()
+    for line in lines:
+        if line.startswith("FAILED:"):
+            remainder = line[len("FAILED:"):].strip()
+            first_path = remainder.split()[0] if remainder else ""
+            # Pattern 1: .../gen/<name>/...
+            m = re.search(r"/gen/(\w+)/", first_path)
             if m:
-                pass_set.add(m.group(1))
+                failed.add(m.group(1))
                 continue
-            m = re.search(r"\]\s+DIFF\s+(\S+)", line)
+            # Pattern 2: explicit f2c_<name>_cpp in the path
+            m = re.search(r"\bf2c_(\w+)_cpp\b", first_path)
             if m:
-                diff_set.add(m.group(1))
+                failed.add(m.group(1))
                 continue
+            # Pattern 3: <test_name>/<file>.o — extract the directory name
+            if "/" in first_path:
+                dir_name = first_path.split("/")[0]
+                if dir_name in all_targets:
+                    failed.add(dir_name)
 
-    return {
-        "convert": convert_fail,
-        "build": build_fail,
-        "pass": pass_set,
-        "diff": diff_set,
-        "blacklist": blacklist_set,
-    }
+    return {name: "fail" if name in failed else "pass" for name in all_targets}
 
 
-def build_progress(tests: dict[str, set[str]]) -> str:
-    """Build the PROGRESS.md content from categorized test results."""
-    convert = sorted(tests["convert"])
-    build = sorted(tests["build"])
-    diff = sorted(tests["diff"])
-    passed = sorted(tests["pass"])
-    bl = sorted(tests["blacklist"])
+def _parse_build_status_make(lines: list[str]) -> dict[str, str]:
+    """Parse make-format build log (gmake).
 
-    total = len(bl) + len(convert) + len(build) + len(diff) + len(passed)
+    Detection:
+      - 'Built target f2c_<name>_cpp' → build pass
+      - compile errors referencing /gen/<name>/ → build fail
+    """
+    built: set[str] = set()
+    for line in lines:
+        m = re.search(r"Built target f2c_(\w+)_cpp", line)
+        if m:
+            built.add(m.group(1))
+
+    failed: set[str] = set()
+    for line in lines:
+        if "error:" in line:
+            m = re.search(r"/gen/(\w+)/", line)
+            if m:
+                name = m.group(1)
+                if name not in built:
+                    failed.add(name)
+
+    results: dict[str, str] = {}
+    for name in built:
+        results[name] = "pass"
+    for name in failed:
+        results[name] = "fail"
+    return results
+
+
+def merge_results(build_results: dict[str, str],
+                  test_results: dict[str, str]) -> dict[str, str]:
+    """Merge build and test results into a single status dict.
+
+    Priority (highest first):
+      1. test "diff" — output mismatch (overrides build "pass")
+      2. build "fail" — compilation error
+      3. build "pass" — compiled OK
+      4. test "pass" — output match (same as build "pass")
+    """
+    merged: dict[str, str] = {}
+    # Start with build results
+    for name, status in build_results.items():
+        merged[name] = status
+    # Override with test results where applicable
+    for name, status in test_results.items():
+        if status == "diff":
+            merged[name] = "diff"
+        elif status == "pass" and name not in merged:
+            merged[name] = "pass"
+    return merged
+
+
+def build_todo(results: dict[str, str]) -> str:
+    """Generate todo.md content."""
+    pass_set = {n for n, s in results.items() if s == "pass"}
+    fail_set = {n for n, s in results.items() if s == "fail"}
+    diff_set = {n for n, s in results.items() if s == "diff"}
+
+    total = len(results)
 
     lines = []
-    lines.append("# DeepF2C 测试驱动开发计划\n")
-    lines.append("> **基线**: 所有测试（双编译器 gfortran / ifort）\n")
-    lines.append("> **验证方式**: `python run.py` 全 Phase PASS 则勾选\n")
-    lines.append("> **自动生成**: `python3 gen_progress.py`\n\n")
-    lines.append("**状态标记**: `[ ]` 未通过 | `[x]` 已 PASS\n\n")
+    lines.append("# DeepF2C 待办列表\n\n")
+    lines.append(f"> 自动生成: `python3 gen_progress.py` (优先使用 `pypy3`)\n")
+    lines.append(f"> 来源: `build_test/ctest_output.log` + `build_test/cmake_build.log`\n\n")
+    lines.append("**状态标记**: `[ ]` 待修复 | `[x]` 已完成\n\n")
 
     lines.append("## 统计\n\n")
     lines.append("| 状态 | 数量 |\n")
     lines.append("|------|------|\n")
-    lines.append(f"| ❌ C++编译失败 (build) | {len(build)} |\n")
-    lines.append(f"| ❌ convert失败 | {len(convert)} |\n")
-    lines.append(f"| ⚠ 输出不一致 (DIFF) | {len(diff)} |\n")
-    lines.append(f"| ⊘ 黑名单 (blacklist) | {len(bl)} |\n")
-    lines.append(f"| ✅ 已完成 (PASS) | {len(passed)} |\n")
+    lines.append(f"| ❌ 编译失败 (FAIL) | {len(fail_set)} |\n")
+    lines.append(f"| ⚠ 输出不一致 (DIFF) | {len(diff_set)} |\n")
+    lines.append(f"| ✅ 通过 (PASS) | {len(pass_set)} |\n")
     lines.append(f"| **总计** | **{total}** |\n\n")
 
-    # Build failures
-    lines.append("### ❌ C++编译失败\n\n")
-    lines.append("> C++ 编译失败或有链接错误\n\n")
-    if build:
-        for t in build:
-            lines.append(f"[ ] {t}\n")
-    else:
-        lines.append("_(无)_\n")
-    lines.append("\n")
-
-    # Convert failures
-    lines.append("### ❌ convert失败\n\n")
-    lines.append("> Pipeline 转换（Fortran → C++）失败\n\n")
-    if convert:
-        for t in convert:
-            lines.append(f"[ ] {t}\n")
+    # FAIL
+    lines.append("### ❌ 编译失败 (FAIL)\n\n")
+    lines.append("> 需要修复的编译错误\n\n")
+    if fail_set:
+        for t in sorted(fail_set):
+            lines.append(f"[ ] {t} (测试案例 CPP BUILD 失败)\n")
     else:
         lines.append("_(无)_\n")
     lines.append("\n")
 
     # DIFF
-    lines.append("### ⚠ 输出不一致\n\n")
+    lines.append("### ⚠ 输出不一致 (DIFF)\n\n")
     lines.append("> C++ 输出与 Fortran 基准对比不一致\n\n")
-    if diff:
-        for t in diff:
-            lines.append(f"[ ] {t}\n")
-    else:
-        lines.append("_(无)_\n")
-    lines.append("\n")
-
-    # Blacklist
-    lines.append("### ⊘ 黑名单\n\n")
-    lines.append("> 编译器限制导致无法编译，不纳入开发\n\n")
-    if bl:
-        for t in bl:
-            lines.append(f"[ ] {t}\n")
-    else:
-        lines.append("_(无)_\n")
-    lines.append("\n")
-
-    # PASS
-    lines.append("### ✅ 已完成\n\n")
-    lines.append("> 编译 + 运行 + 输出对比全部通过\n\n")
-    if passed:
-        for t in passed:
-            lines.append(f"[x] {t}\n")
+    if diff_set:
+        for t in sorted(diff_set):
+            lines.append(f"[ ] {t} (测试案例 DIFF 失败)\n")
     else:
         lines.append("_(无)_\n")
     lines.append("\n")
@@ -181,35 +214,59 @@ def build_progress(tests: dict[str, set[str]]) -> str:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Rebuild PROGRESS.md from build_test/test_run.log"
+        description="Generate todo.md from ctest_output.log and cmake_build.log"
     )
     parser.add_argument(
-        "--log", type=Path, default=DEFAULT_LOG,
-        help="Path to test_run.log (default: build_test/test_run.log)",
+        "--ctest-log", type=Path, default=DEFAULT_CTEST_LOG,
+        help="Path to ctest_output.log (default: build_test/ctest_output.log)",
+    )
+    parser.add_argument(
+        "--build-log", type=Path, default=DEFAULT_BUILD_LOG,
+        help="Path to cmake_build.log (default: build_test/cmake_build.log)",
+    )
+    parser.add_argument(
+        "--build-system", choices=("ninja", "make"), default="ninja",
+        help="Build system used for cmake_build.log format (default: ninja)",
     )
     parser.add_argument(
         "--output", "-o", type=Path, default=DEFAULT_OUT,
-        help="Output path (default: PROGRESS.md)",
+        help="Output path (default: todo.md)",
     )
     args = parser.parse_args()
 
-    if not args.log.is_file():
-        print(f"ERROR: Log file not found: {args.log}")
-        print(f"  Run `python3 run.py` first to generate the log.")
+    test_results = parse_ctest_output(args.ctest_log)
+    build_results = parse_build_status(args.build_log, args.build_system)
+    results = merge_results(build_results, test_results)
+
+    if not results:
+        print(f"ERROR: No test or build results found.")
+        print(f"  Checked ctest log: {args.ctest_log}")
+        print(f"  Checked build log: {args.build_log}")
+        print(f"  Run `python3 run.py` first to generate the logs.")
         return 1
 
-    tests = extract_tests(args.log)
-    content = build_progress(tests)
+    content = build_todo(results)
+
+    # Preserve everything from "### 其他需求" onwards (user-maintained section)
+    if args.output.is_file():
+        existing = args.output.read_text(encoding="utf-8")
+        m = re.search(r"^### .+需求", existing, re.MULTILINE)
+        if m:
+            tail = existing[m.start():]
+            content += tail + "\n"
 
     with open(args.output, "w", encoding="utf-8") as f:
         f.write(content)
 
-    print(f"PROGRESS.md rebuilt from {args.log}")
-    print(f"  Blacklist: {len(tests['blacklist'])}")
-    print(f"  Convert fail: {len(tests['convert'])}")
-    print(f"  Build fail: {len(tests['build'])}")
-    print(f"  DIFF: {len(tests['diff'])}")
-    print(f"  PASS: {len(tests['pass'])}")
+    n_pass = sum(1 for s in results.values() if s == "pass")
+    n_fail = sum(1 for s in results.values() if s == "fail")
+    n_diff = sum(1 for s in results.values() if s == "diff")
+    print(f"{args.output} generated")
+    print(f"  Sources: {args.ctest_log}, {args.build_log}")
+    print(f"  FAIL (build): {n_fail}")
+    print(f"  DIFF (output): {n_diff}")
+    print(f"  PASS: {n_pass}")
+    print(f"  Build errors: (omitted)")
     return 0
 
 

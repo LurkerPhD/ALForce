@@ -1,0 +1,2445 @@
+// ═══════════════════════════════════════════════════════════════
+// deepf2c runtime — Fortran FORMAT → C++ format conversion
+//
+// Converts Fortran format specifiers to C printf/scanf format strings.
+// Handles: I, F, E, D, A, L, X, /, repeat counts, nested groups.
+// ═══════════════════════════════════════════════════════════════
+#pragma once
+#include <string>
+#include <cstring>
+#include <cstdio>
+#include <cstdlib>
+#include <cmath>
+#include <type_traits>
+#include <functional>
+#include <algorithm>
+#include <unistd.h>
+#include "f2c_data.h"
+
+namespace f2c {
+
+// ── Nested I/O depth counter ──
+// Fortran (ifort) suppresses I/O from functions called within I/O
+// statements. This counter tracks write nesting depth; nested writes
+// (depth > 1) are silently suppressed to match ifort behavior.
+static thread_local int f2c_write_depth = 0;
+
+// ── Nested-write detection for record advance ──
+// When a function call in an I/O list performs a nested write (depth > 1),
+// this flag is set so the outer write_builder can advance the record
+// (emit newline) before writing the function's return value, matching
+// ifort's behavior of starting a new record after a nested I/O call.
+static thread_local bool f2c_nested_write_occurred = false;
+
+// ── Fortran list-directed real formatting ─────────────────────
+// Matches gfortran's list-directed REAL output format.
+// sig_digits: 9 for real(4), 17 for double
+// Field width: 17 for real(4), 26 for double
+// E exponent digits: 2 for real(4), 3 for double
+
+// ── ifort REAL*4 list-directed formatting ─────────────────────
+// Matches ifort's REAL*4 list-directed output exactly.
+// Uses 7 significant digits, 1P scale for E format, 15-char field.
+inline std::string fortran_list_real_r4(double val) {
+    constexpr int FieldWidth = 15;
+    constexpr int SigDigits = 7;
+    double absv = std::fabs(val);
+
+    // Handle NaN
+    if (std::isnan(val)) {
+        int leading = FieldWidth - 3;
+        if (leading < 0) leading = 0;
+        return std::string(leading, ' ') + "NaN";
+    }
+
+    if (absv == 0.0) {
+        // Zero: E format "0.0000000E+00" (15 chars incl 2 leading spaces)
+        std::string mantissa = "0." + std::string(SigDigits, '0');
+        // Determine exponent part: "E+00" or "E-00"
+        std::string result = mantissa + "E+00";
+        if (static_cast<int>(result.size()) + 2 < FieldWidth) {
+            result = std::string(FieldWidth - 2 - result.size(), ' ') + result;
+        }
+        return std::string(2, ' ') + result;
+    }
+
+    // ifort REAL*4 threshold: E for |val|<0.1 or |val|>=10^7
+    constexpr double hi_thresh = 1.0e7;
+    bool use_e = (absv < 0.1) || (absv >= hi_thresh);
+
+    if (use_e) {
+        // E format with 1P scale: SigDigits digits after decimal.
+        // snprintf %e already gives 1P format (1.ddddddde±ee).
+        char fmt_buf[80];
+        std::snprintf(fmt_buf, sizeof(fmt_buf), "%.*e", SigDigits, val);
+        std::string e_str(fmt_buf);  // e.g. "1.2345678e-30"
+
+        // Split mantissa and exponent at 'e'
+        auto epos = e_str.find('e');
+        std::string mant_str = e_str.substr(0, epos);
+        int e_val = std::stoi(e_str.substr(epos + 1));
+
+        // Ensure exactly SigDigits digits after decimal point
+        auto dotpos = mant_str.find('.');
+        if (dotpos != std::string::npos) {
+            std::string before_dot = mant_str.substr(0, dotpos);
+            std::string after_dot = mant_str.substr(dotpos + 1);
+            if (after_dot.size() > static_cast<size_t>(SigDigits)) {
+                after_dot = after_dot.substr(0, SigDigits);
+            } else {
+                while (after_dot.size() < static_cast<size_t>(SigDigits))
+                    after_dot += '0';
+            }
+            mant_str = before_dot + "." + after_dot;
+        }
+
+        // Build exponent string: sign + at least 2 digits
+        char exp_buf[16];
+        if (e_val < 0) {
+            std::snprintf(exp_buf, sizeof(exp_buf), "-%02d", -e_val);
+        } else {
+            std::snprintf(exp_buf, sizeof(exp_buf), "+%02d", e_val);
+        }
+
+        std::string result = mant_str + "E" + exp_buf;
+        // Pad content to FieldWidth - 2 (reserve 2 leading separator spaces)
+        if (static_cast<int>(result.size()) + 2 < FieldWidth) {
+            result = std::string(FieldWidth - 2 - result.size(), ' ') + result;
+        }
+        return std::string(2, ' ') + result;
+    }
+
+    // F format: exactly SigDigits significant digits
+    if (absv < 1.0) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%.*f", SigDigits, val);
+        std::string s(buf);
+        // "0." + SigDigits digits = 2 + SigDigits chars
+        size_t sig_len = SigDigits + 2;
+        if (val < 0) sig_len += 1;
+        s = s.substr(0, std::min<size_t>(sig_len, s.size()));
+        while (static_cast<int>(s.size()) < static_cast<int>(sig_len)) s += '0';
+        // Format: 2 leading spaces + s + trailing spaces = FieldWidth
+        int trailing = FieldWidth - 2 - static_cast<int>(s.size());
+        if (trailing < 0) trailing = 0;
+        return std::string(2, ' ') + s + std::string(trailing, ' ');
+    } else {
+        int num_int_digits = static_cast<int>(std::floor(std::log10(absv))) + 1;
+        int dec_places = std::max(0, SigDigits - num_int_digits);
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%.*f", dec_places, val);
+        std::string s(buf);
+        if (dec_places == 0 && s.find('.') == std::string::npos) s += '.';
+        // Content: exactly SigDigits significant digits
+        int num_part_len = SigDigits + 1;
+        if (val < 0) num_part_len += 1;
+        if (static_cast<int>(s.size()) > num_part_len) {
+            s = s.substr(0, num_part_len);
+        } else {
+            while (static_cast<int>(s.size()) < num_part_len) s += '0';
+        }
+        // Format: 3 leading spaces + s + 4 trailing spaces = FieldWidth
+        int content_plus_trailing = FieldWidth - 3;
+        int trailing = content_plus_trailing - static_cast<int>(s.size());
+        if (trailing < 0) trailing = 0;
+        return std::string(3, ' ') + s + std::string(trailing, ' ');
+    }
+}
+
+template<int SigDigits = 9>
+inline std::string fortran_list_real(double val) {
+    // ifort -r8: doubles get 24-char fields (2 leading spaces + 22-char value);
+    //            -r4: singles get 17-char fields
+    constexpr int FieldWidth = (SigDigits == 9) ? 17 : 24;
+    constexpr int ExpDigits = (SigDigits == 9) ? 2 : 3;
+    char buf[64];
+    double absv = std::fabs(val);
+
+    // Handle NaN: match gfortran list-directed output (right-justified "NaN" in field)
+    if (std::isnan(val)) {
+        int leading = FieldWidth - 3;
+        if (leading < 0) leading = 0;
+        return std::string(leading, ' ') + "NaN";
+    }
+
+    if (absv == 0.0) {
+        // Use E format for zero: "0.000...E+000" to match ifort
+        // ifort uses SigDigits digits after decimal for zero in E format
+        std::string mantissa = "0." + std::string(SigDigits, '0');
+        char exp_buf[16];
+        std::snprintf(exp_buf, sizeof(exp_buf), "E+%0*d", ExpDigits, 0);
+        std::string result = mantissa + exp_buf;
+        if (static_cast<int>(result.size()) < FieldWidth) {
+            result = std::string(FieldWidth - result.size(), ' ') + result;
+        }
+        return result;
+    }
+
+    // gfortran thresholds: E for |val|<0.1 or |val|>=10^SigDigits
+    double hi_thresh = std::pow(10.0, SigDigits);
+    bool use_e = (absv < 0.1) || (absv >= hi_thresh);
+
+    if (use_e) {
+        // E format: use snprintf %e (handles subnormal values correctly)
+        // where pow(10.0, large_negative) loses precision).
+        char fmt_buf[80];
+        std::snprintf(fmt_buf, sizeof(fmt_buf), "%.*e", SigDigits - 1, val);
+        std::string e_str(fmt_buf);  // e.g. "6.0770074438473325e-322"
+
+        // Split mantissa and exponent at 'e'
+        auto epos = e_str.find('e');
+        std::string mant_str = e_str.substr(0, epos);
+        int e_val = std::stoi(e_str.substr(epos + 1));
+
+        // Re-format exponent: always show sign, at least ExpDigits digits
+        char exp_buf[16];
+        if (e_val < 0) {
+            std::snprintf(exp_buf, sizeof(exp_buf), "-%0*d", ExpDigits, -e_val);
+        } else {
+            std::snprintf(exp_buf, sizeof(exp_buf), "+%0*d", ExpDigits, e_val);
+        }
+
+        std::string result = mant_str + "E" + exp_buf;
+        if (static_cast<int>(result.size()) < FieldWidth) {
+            result = std::string(FieldWidth - result.size(), ' ') + result;
+        }
+        return result;
+
+    } else {
+        // F format: exactly SigDigits significant digits
+        if (absv < 1.0) {
+            std::snprintf(buf, sizeof(buf), "%.*f", SigDigits, val);
+            std::string s(buf);
+            // For negative numbers, "0." becomes "-0." so we need one extra char
+            size_t sig_len = SigDigits + 2;
+            if (val < 0) sig_len += 1;  // account for leading '-'
+            s = s.substr(0, std::min<size_t>(sig_len, s.size()));
+            while (static_cast<int>(s.size()) < static_cast<int>(sig_len)) s += '0';
+            int leading = 2;
+            int trailing = FieldWidth - leading - static_cast<int>(s.size());
+            if (trailing < 0) trailing = 0;
+            return std::string(leading, ' ') + s + std::string(trailing, ' ');
+        } else {
+            int num_int_digits = static_cast<int>(std::floor(std::log10(absv))) + 1;
+            int dec_places = std::max(0, SigDigits - num_int_digits);
+            std::snprintf(buf, sizeof(buf), "%.*f", dec_places, val);
+            std::string s(buf);
+            if (dec_places == 0 && s.find('.') == std::string::npos) s += '.';
+            int num_part_len = SigDigits + 1;
+            // Account for negative sign: -7.40000010 is 11 chars (not 10)
+            if (val < 0) num_part_len += 1;
+            if (static_cast<int>(s.size()) > num_part_len) {
+                s = s.substr(0, num_part_len);
+            } else {
+                while (static_cast<int>(s.size()) < num_part_len) s += '0';
+            }
+            int leading = 3;
+            int trailing = FieldWidth - leading - num_part_len;
+            if (trailing < 0) trailing = 0;
+            return std::string(leading, ' ') + s + std::string(trailing, ' ');
+        }
+    }
+}
+
+// ── Long-double list-directed format (for COMPLEX*32) ──────────
+// Matches ifort's complex*32 list-directed output format (~33 significant digits)
+inline std::string fortran_list_real_ld(long double val) {
+    constexpr int SigDigits = 33;
+    constexpr int FieldWidth = 44;
+    constexpr int ExpDigits = 4;
+    char buf[128];
+    long double absv = fabsl(val);
+
+    if (std::isnan(val)) {
+        int leading = FieldWidth - 3;
+        if (leading < 0) leading = 0;
+        return std::string(leading, ' ') + "NaN";
+    }
+
+    if (absv == 0.0L) {
+        std::string s = "0." + std::string(SigDigits - 1, '0');
+        int leading = 3;
+        int trailing = FieldWidth - leading - static_cast<int>(s.size());
+        if (trailing < 0) trailing = 0;
+        return std::string(leading, ' ') + s + std::string(trailing, ' ');
+    }
+
+    long double hi_thresh = powl(10.0L, SigDigits);
+    bool use_e = (absv < 0.1L) || (absv >= hi_thresh);
+
+    if (use_e) {
+        char fmt_buf[80];
+        std::snprintf(fmt_buf, sizeof(fmt_buf), "%.*Le", SigDigits - 1, val);
+        std::string e_str(fmt_buf);
+        auto epos = e_str.find('e');
+        std::string mant_str = e_str.substr(0, epos);
+        int e_val = std::stoi(e_str.substr(epos + 1));
+        char exp_buf[16];
+        if (e_val < 0) {
+            std::snprintf(exp_buf, sizeof(exp_buf), "-%0*d", ExpDigits, -e_val);
+        } else {
+            std::snprintf(exp_buf, sizeof(exp_buf), "+%0*d", ExpDigits, e_val);
+        }
+        std::string result = mant_str + "E" + exp_buf;
+        if (static_cast<int>(result.size()) < FieldWidth) {
+            result = std::string(FieldWidth - result.size(), ' ') + result;
+        }
+        return result;
+    } else {
+        if (absv < 1.0L) {
+            std::snprintf(buf, sizeof(buf), "%.*Lf", SigDigits, val);
+            std::string s(buf);
+            size_t sig_len = SigDigits + 2;
+            if (val < 0) sig_len += 1;
+            s = s.substr(0, std::min<size_t>(sig_len, s.size()));
+            while (static_cast<int>(s.size()) < static_cast<int>(sig_len)) s += '0';
+            int leading = 2;
+            int trailing = FieldWidth - leading - static_cast<int>(s.size());
+            if (trailing < 0) trailing = 0;
+            return std::string(leading, ' ') + s + std::string(trailing, ' ');
+        } else {
+            int num_int_digits = static_cast<int>(std::floor(std::log10(absv))) + 1;
+            int dec_places = std::max(0, SigDigits - num_int_digits);
+            std::snprintf(buf, sizeof(buf), "%.*Lf", dec_places, val);
+            std::string s(buf);
+            if (dec_places == 0 && s.find('.') == std::string::npos) s += '.';
+            int num_part_len = SigDigits + 1;
+            if (val < 0) num_part_len += 1;
+            if (static_cast<int>(s.size()) > num_part_len) {
+                s = s.substr(0, num_part_len);
+            } else {
+                while (static_cast<int>(s.size()) < num_part_len) s += '0';
+            }
+            int leading = 3;
+            int trailing = FieldWidth - leading - num_part_len;
+            if (trailing < 0) trailing = 0;
+            return std::string(leading, ' ') + s + std::string(trailing, ' ');
+        }
+    }
+}
+
+// ── Fortran E/D format ──────────────────────────────────────────
+// Formats a value using Fortran E-format convention:
+// mantissa has 0 before decimal: 0.ddd×10^exp
+// exp_char: 'E' for E format, 'D' for D format
+// width: total field width, decimals: digits after decimal
+// scale_factor: P scale factor (kP: multiply mantissa by 10^k, reduce exponent by k)
+inline std::string fortran_e_format(double val, int width, int decimals, char exp_char, int scale_factor = 0) {
+    char buf[128];
+    double absv = std::fabs(val);
+
+    // Check for scale factor overflow BEFORE handling zero:
+    // positive P >= d+2, negative |P| >= d (ifort uses |P| >= d for negative)
+    if (scale_factor >= decimals + 2) return std::string(width, '*');
+    if (scale_factor < 0 && (-scale_factor) >= decimals) return std::string(width, '*');
+
+    // Handle zero
+    if (absv == 0.0) {
+        // Build "0.D+00" style with proper decimal count
+        std::snprintf(buf, sizeof(buf), "0.%0*d%c+00", decimals, 0, exp_char);
+        std::string s(buf);
+        if (static_cast<int>(s.size()) <= width) {
+            int pad = width - static_cast<int>(s.size());
+            if (pad > 0) s = std::string(pad, ' ') + s;
+            return s;
+        }
+        // Standard format overflows. Try compact format without leading zero.
+        if (decimals > 0) {
+            std::snprintf(buf, sizeof(buf), ".%0*d%c+00", decimals, 0, exp_char);
+            std::string cs(buf);
+            if (static_cast<int>(cs.size()) <= width) {
+                int pad = width - static_cast<int>(cs.size());
+                if (pad > 0) cs = std::string(pad, ' ') + cs;
+                return cs;
+            }
+        }
+        return std::string(width, '*');
+    }
+
+    // Compute exponent for Fortran E format (mantissa in [0.1, 1.0))
+    double dec_exp = std::floor(std::log10(absv));
+    double n_mant = val / std::pow(10.0, dec_exp + 1.0);
+    int e_val = static_cast<int>(dec_exp) + 1;
+
+    // Apply P scale factor
+    if (scale_factor != 0) {
+        e_val -= scale_factor;
+    }
+
+    // Adjust decimals for positive scale (mantissa has more digits before decimal)
+    int effective_decimals = decimals;
+    if (scale_factor > 0) {
+        effective_decimals = decimals - scale_factor + 1;
+        if (effective_decimals < 0) effective_decimals = 0;
+    }
+
+    // Build mantissa string
+    std::string mant_str;
+    if (scale_factor > 0) {
+        // For positive scale: use string manipulation on the normalized mantissa
+        // (in [0.1, 1.0)) to avoid floating-point noise from double multiplication.
+        // Format n_mant with enough total precision for the final output.
+        int total_precision = scale_factor + effective_decimals;
+        if (total_precision < 1) total_precision = 1;
+        std::snprintf(buf, sizeof(buf), "%.*f", total_precision, n_mant);
+        std::string s(buf);  // e.g. "0.476837158203125000000000" or "-0.476837158203125000000000"
+        // Remove leading "0." or "-0." to get raw digit string
+        bool neg = (s[0] == '-');
+        std::string raw_digits;
+        if (neg) {
+            // "-0.xxxx..." → omit "-0."
+            raw_digits = s.substr(3); // skip "-0."
+        } else {
+            // "0.xxxx..." → omit "0."
+            raw_digits = s.substr(2); // skip "0."
+        }
+        // Split into integer part (first scale_factor chars) and fractional part
+        std::string int_part = raw_digits.substr(0, scale_factor);
+        std::string frac_part = raw_digits.substr(scale_factor);
+        if (frac_part.empty() && effective_decimals > 0) frac_part = "0";
+        if (neg) int_part = "-" + int_part;
+        // Handle rounding overflow: if integer part gained an extra digit
+        if (static_cast<int>(int_part.size()) > scale_factor + (neg ? 1 : 0)) {
+            // Too many digits; re-normalize: shift one digit from int to frac
+            if (neg) {
+                frac_part = int_part.substr(int_part.size() - 1, 1) + frac_part;
+                int_part = int_part.substr(0, int_part.size() - 1);
+            } else {
+                frac_part = int_part.substr(int_part.size() - 1, 1) + frac_part;
+                int_part = int_part.substr(0, int_part.size() - 1);
+            }
+            e_val += 1;
+        }
+        mant_str = int_part + "." + frac_part;
+        // If effective_decimals == 0 and mantissa string has trailing ".0", strip the 0
+        if (effective_decimals == 0 && mant_str.size() >= 2
+            && mant_str.back() == '0' && mant_str[mant_str.size()-2] == '.') {
+            mant_str.pop_back(); // remove the trailing '0' → "1234."
+        }
+    } else {
+        // scale_factor <= 0: mantissa stays in small range, direct computation is fine
+        // Apply negative scale factor by multiplication
+        double mant = n_mant;
+        if (scale_factor < 0) {
+            mant *= std::pow(10.0, scale_factor);
+        } else {
+            // scale_factor == 0: ensure mantissa in [0.1, 1.0)
+            if (std::fabs(mant) >= 1.0) { mant /= 10.0; e_val += 1; }
+            if (std::fabs(mant) < 0.1 && std::fabs(mant) > 0) { mant *= 10.0; e_val -= 1; }
+        }
+        std::snprintf(buf, sizeof(buf), "%.*f", effective_decimals, mant);
+        mant_str = buf;
+
+        // Handle rounding overflow for scale_factor == 0
+        if (scale_factor == 0) {
+            double rounded = std::fabs(std::round(mant * std::pow(10.0, effective_decimals)) / std::pow(10.0, effective_decimals));
+            if (rounded >= 1.0 && std::fabs(mant) < 1.0) {
+                mant /= 10.0; e_val += 1;
+                std::snprintf(buf, sizeof(buf), "%.*f", effective_decimals, mant);
+                mant_str = buf;
+            } else if (rounded < 0.1 && rounded > 0) {
+                mant *= 10.0; e_val -= 1;
+                std::snprintf(buf, sizeof(buf), "%.*f", effective_decimals, mant);
+                mant_str = buf;
+            }
+        }
+
+        // If decimals == 0 and mantissa string has no decimal point, append one
+        if (effective_decimals == 0 && mant_str.find('.') == std::string::npos) {
+            mant_str += '.';
+        }
+    }
+
+    // Build exponent string. When |e_val| >= 100, drop exp_char and use 3-digit exponent.
+    bool large_exp = (e_val >= 100 || e_val <= -100);
+    char exp_buf[16];
+    std::string exp_result;
+    if (large_exp) {
+        if (e_val < 0) std::snprintf(exp_buf, sizeof(exp_buf), "-%03d", -e_val);
+        else std::snprintf(exp_buf, sizeof(exp_buf), "+%03d", e_val);
+        exp_result = exp_buf; // no exp_char
+    } else {
+        if (e_val < 0) std::snprintf(exp_buf, sizeof(exp_buf), "-%02d", -e_val);
+        else std::snprintf(exp_buf, sizeof(exp_buf), "+%02d", e_val);
+        exp_result = std::string(1, exp_char) + exp_buf;
+    }
+
+    // Build standard result: mant_str + exp_result
+    std::string result = mant_str + exp_result;
+    if (static_cast<int>(result.size()) <= width) {
+        if (static_cast<int>(result.size()) < width)
+            result = std::string(width - result.size(), ' ') + result;
+        return result;
+    }
+
+    // Standard format overflows. Try compact format: drop leading zero before decimal.
+    // e.g. "0.123" -> ".123", "-0.123" -> "-.123"
+    auto dot_pos = mant_str.find('.');
+    if (dot_pos != std::string::npos && dot_pos > 0 && mant_str[dot_pos - 1] == '0') {
+        // Remove the '0' immediately before the decimal point
+        std::string compact_mant = mant_str.substr(0, dot_pos - 1) + mant_str.substr(dot_pos);
+        std::string compact_result = compact_mant + exp_result;
+        if (static_cast<int>(compact_result.size()) <= width) {
+            if (static_cast<int>(compact_result.size()) < width)
+                compact_result = std::string(width - compact_result.size(), ' ') + compact_result;
+            return compact_result;
+        }
+    }
+
+    return std::string(width, '*');
+}
+
+// ── Fortran G format: Gw.d → F(w-4).(d-1) + 4 trailing spaces, or Ew.d ──
+inline std::string fortran_g_format(double val, int width, int decimals) {
+    double absv = std::fabs(val);
+    if (absv == 0.0) {
+        int fw = width - 4, fd = decimals - 1;
+        if (fd < 0) fd = 0;
+        if (fw < fd + 2) fw = fd + 2;
+        // Clamp to avoid -Wformat-truncation false positive with large width
+        int clamped_fw = (fw < 1000) ? fw : 32;
+        int clamped_fd = (fd < 100) ? fd : 10;
+        char buf[1024];
+        snprintf(buf, sizeof(buf), "%*.*f", clamped_fw, clamped_fd, 0.0);
+        std::string s(buf);
+        if ((int)s.size() > width - 4) s = s.substr(0, width - 4);
+        s.append(width - (int)s.size(), ' ');
+        return s;
+    }
+    double lower = std::pow(10.0, -(decimals));
+    double upper = std::pow(10.0, decimals);
+    if (absv >= lower && absv < upper) {
+        int fw = width - 4, fd = decimals - 1;
+        if (fd < 0) fd = 0;
+        if (fw < fd + 2) fw = fd + 2;
+        // Clamp to avoid -Wformat-truncation false positive
+        int clamped_fw = (fw < 1000) ? fw : 32;
+        int clamped_fd = (fd < 100) ? fd : 10;
+        char buf[1024];
+        snprintf(buf, sizeof(buf), "%*.*f", clamped_fw, clamped_fd, val);
+        std::string s(buf);
+        if ((int)s.size() > width - 4) s = s.substr(0, width - 4);
+        s.append(width - (int)s.size(), ' ');
+        return s;
+    }
+    return fortran_e_format(val, width, decimals, 'E');
+}
+
+// Convert a Fortran FORMAT string to a C printf-style format.
+// e.g. "(I5, F10.3)"  →  "%5d %10.3f"
+//      "(4('one',i2,:))" → "one%2done%2done%2done%2d"
+inline std::string fortran_format_to_printf(const char* fmt) {
+    if (!fmt || !*fmt) return "%g\n";
+
+    std::string result;
+    const char* p = fmt;
+    int current_scale = 0; // P scale factor for E/D format
+    int current_depth = 0; // group nesting depth
+
+    // Skip leading '(' and trailing ')'
+    if (*p == '(') p++;
+
+    // Recursive helper: parse a format group until ')' or end
+    std::function<void(int)> parse_group = [&](int outer_repeat) {
+        for (int rep = 0; rep < outer_repeat; rep++) {
+            const char* start = p;
+            while (*p && *p != ')') {
+                char c = *p;
+
+                // Skip whitespace (spaces between format specifiers)
+                if (c == ' ' || c == '\t') { p++; continue; }
+                // Skip commas
+                if (c == ',') { p++; continue; }
+                // Slash: newline
+                if (c == '/') { result += "\n"; p++; continue; }
+                // Colon: stop if no more items (runtime handles this)
+                if (c == ':') { p++; continue; }
+                // Dollar: suppress newline
+                if (c == '$') { p++; continue; }
+
+                // String literal: '...' or "..."
+                // Fortran doubled quotes: '' → '  and  "" → "
+                if (c == '\'' || c == '"') {
+                    char quote = c;
+                    p++; // skip opening quote
+                    while (*p) {
+                        if (*p == quote) {
+                            if (*(p+1) == quote) {
+                                // Fortran doubled quote → one literal quote
+                                result += quote;
+                                p += 2;
+                            } else {
+                                // Single quote → end of literal
+                                p++;
+                                break;
+                            }
+                        } else {
+                            result += *p;
+                            p++;
+                        }
+                    }
+                    continue;
+                }
+
+                // Repeat count (digits before a format letter or '(')
+                int repeat = 0;
+                const char* num_start = p;
+                while (*p >= '0' && *p <= '9') {
+                    repeat = repeat * 10 + (*p - '0');
+                    p++;
+                }
+                // Handle scale factor: nP, +nP, -nP (e.g. 1pe21.13, +2pe9.2)
+                // IMPORTANT: Check for P BEFORE defaulting repeat to 1,
+                // otherwise 0p would store scale=1 instead of scale=0.
+                if (*p && toupper((unsigned char)*p) == 'P') {
+                    // If no digits before P (bare "P"), default to scale=1 (ifort behavior).
+                    // If digits were present, use the parsed repeat value (0 for "0p", etc.).
+                    current_scale = (p == num_start) ? 1 : repeat;
+                    p++; // skip P
+                    // Now re-parse the next specifier
+                    num_start = p;
+                    repeat = 0;
+                    while (*p >= '0' && *p <= '9') {
+                        repeat = repeat * 10 + (*p - '0');
+                        p++;
+                    }
+                    if (repeat == 0) repeat = 1;
+                    continue; // re-start the while loop with the new position
+                }
+                if (repeat == 0) repeat = 1;
+                if (*p == '+' || *p == '-') {
+                    // Try to parse as signed P scale factor: +kP or -kP
+                    const char* after = p + 1;
+                    int sv = 0, sign = (*p == '-') ? -1 : 1;
+                    while (*after >= '0' && *after <= '9') { sv = sv * 10 + (*after - '0'); after++; }
+                    if (sv > 0 && *after && toupper((unsigned char)*after) == 'P') {
+                        current_scale = sign * sv;
+                        p = after + 1; // skip past P (point to next format spec start)
+                        // Do NOT re-parse repeat here — let the while loop do it
+                        continue; // re-start the while loop to parse the next spec
+                    }
+                    // else fall through to switch(default) which outputs the sign as literal
+                } else if (*p && strchr("IFAGXZifagxzL", *p)) {
+                    // Non-E/D output format letter: reset scale factor
+                    current_scale = 0;
+                }
+                // E/D format preserves the scale (it was set by the previous nP)
+                // If digits were followed by non-format char, backtrack
+                if (p > num_start && *p && !strchr("IFEEDALGXZifedalgxzHh(", *p)) {
+                    p = num_start;
+                    repeat = 1;
+                    // fall through to default
+                }
+
+                c = *p;
+                if (!c || c == ')' || c == ',') break;
+
+                switch (c) {
+                    case 'I': case 'i': {
+                        int w = 0, d = -1;
+                        p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                        if (*p == '.') { p++; d = 0; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
+                        for (int r = 0; r < repeat; r++) {
+                            if (w == 0) {
+                                // I0: minimum width - just enough digits with no padding
+                                if (d >= 0) result += "%." + std::to_string(d) + "d";
+                                else result += "%d";
+                            } else {
+                                if (d >= 0) result += "%" + std::to_string(w) + "." + std::to_string(d) + "d";
+                                else result += "%" + std::to_string(w) + "d";
+                            }
+                        }
+                        break;
+                    }
+                    case 'F': case 'f': {
+                        int w = 0, d = 0;
+                        p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                        if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
+                        if (w == 0) w = 12; if (d == 0) d = 6;
+                        for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "." + std::to_string(d) + "f";
+                        break;
+                    }
+                    case 'E': case 'e': {
+                        int w = 0, d = 0;
+                        p++; 
+                        // Handle two-letter codes: ES, EN, es, en
+                        char spec_type = 'E';
+                        if (*p && toupper((unsigned char)*p) == 'S') { spec_type = 'S'; p++; }
+                        else if (*p && toupper((unsigned char)*p) == 'N') { spec_type = 'N'; p++; }
+                        while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                        if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
+                        if (w == 0) w = 12; if (d == 0) d = 6;
+                        for (int r = 0; r < repeat; r++) {
+                            // ES/EN format is not affected by P scale factor: always use scale=0
+                            int eff_scale = (spec_type == 'S' || spec_type == 'N') ? 0 : current_scale;
+                            result += "\x01" + std::string(1, spec_type) + std::to_string(w) + "." + std::to_string(d) + "," + std::to_string(eff_scale);
+                        }
+                        break;
+                    }
+                    case 'D': case 'd': {
+                        int w = 0, d = 0;
+                        p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                        if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
+                        if (w == 0) w = 23; if (d == 0) d = 10;
+                        for (int r = 0; r < repeat; r++) {
+                            result += "\x01" "D" + std::to_string(w) + "." + std::to_string(d) + "," + std::to_string(current_scale);
+                        }
+                        break;
+                    }
+                    case 'A': case 'a': {
+                        int w = 0;
+                        p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                        if (w == 0) {
+                            for (int r = 0; r < repeat; r++) result += "%s";
+                        } else {
+                            for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "s";
+                        }
+                        break;
+                    }
+                    case 'L': case 'l': {
+                        int w = 0;
+                        p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                        if (w == 0) {
+#ifdef F2C_COMPILER_IFORT
+                            w = 2;
+#else
+                            w = 1;
+#endif
+                        }
+                        for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "c";
+                        break;
+                    }
+                    case 'X': case 'x': {
+                        // X = spaces: nX outputs n spaces
+                        // The repeat already captured the count (since nX is special)
+                        if (repeat > 0) {
+                            for (int r = 0; r < repeat; r++) result += " ";
+                        } else {
+                            result += " ";
+                        }
+                        p++;
+                        break;
+                    }
+                    case 'H': case 'h': {
+                        // Hollerith: nH followed by n literal characters
+                        int hcount = repeat;  // repeat has the count from nH
+                        p++; // skip H
+                        for (int r = 0; r < hcount && *p; r++) {
+                            result += *p;
+                            p++;
+                        }
+                        break;
+                    }
+                    case 'Z': case 'z': {
+                        int w = 0, d = 0;
+                        p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                        if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
+                        if (w == 0) w = 1;
+                        for (int r = 0; r < repeat; r++) {
+                            result += "\x01Z" + std::to_string(w) + "." + std::to_string(d);
+                        }
+                        break;
+                    }
+                    case 'G': case 'g': {
+                        int w = 0, d = 0;
+                        p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                        if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
+                        if (w == 0) w = 12; if (d == 0) d = 6;
+                        for (int r = 0; r < repeat; r++) {
+                            // Use custom \x01G marker for Fortran G format
+                            result += "\x01" "G" + std::to_string(w) + "." + std::to_string(d);
+                        }
+                        break;
+                    }
+                    case '(': {
+                        p++; // skip '('
+                        const char* group_start = p; // save position for repeats
+                        // Determine group depth: depth 1 = top-level (direct child
+                        // of format spec), depth >= 2 = nested inside another group.
+                        int group_depth = ++current_depth;
+                        if (repeat > 1 && group_depth == 1) {
+                            // \x02: top-level group with repeat > 1.
+                            // Always the reversion point.
+                            result += '\x02';
+                        } else if (repeat > 1) {
+                            // Nested group with repeat > 1: no marker needed since
+                            // it's not a reversion point. Its content is processed
+                            // inline within the outer group.
+                        } else if (group_depth == 1) {
+                            // \x03: top-level group with repeat == 1.
+                            // Reversion point only if no top-level repeat>1 group.
+                            result += '\x03';
+                        } else {
+                            // \x06: nested group with repeat == 1.
+                            result += '\x06';
+                        }
+                        for (int r = 0; r < repeat; r++) {
+                            p = group_start; // reset to group start for each repeat
+                            parse_group(1);  // process one iteration
+                            if (r < repeat - 1) {
+                                // \x04 marks iteration boundaries within a group.
+                                // The literal text between iterations (e.g., format
+                                // constants like '_' between i2,i3 iterations) must be
+                                // re-emitted when the group restarts on a wrapped record.
+                                result += '\x04';
+                            }
+                        }
+                        current_depth--;
+                        break;
+                    }
+                    default: {
+                        result += c;
+                        p++;
+                        break;
+                    }
+                }
+            }
+            if (*p == ')') p++; // skip closing ')'
+        }
+    };
+
+    parse_group(1);
+
+    // Add newline
+    if (result.find('\n') == std::string::npos) {
+        result += "\n";
+    }
+    return result;
+}
+
+inline std::string first_printf_spec(const char* fmt) {
+    std::string pf = fortran_format_to_printf(fmt);
+    while (!pf.empty() && (pf.back() == '\n' || pf.back() == '\r')) pf.pop_back();
+    size_t pct = pf.find('%');
+    if (pct == std::string::npos) return "%g";
+    size_t end = pct + 1;
+    while (end < pf.size() && !std::isalpha((unsigned char)pf[end])) end++;
+    if (end < pf.size()) end++;
+    return pf.substr(pct, end - pct);
+}
+
+// ── Write helpers ───────────────────────────────────────────────
+
+// ── FILE*-level (internal, suffixed _fp) ────────────────────────
+
+// ── Traits for type detection ─────────────────────────────────
+template<typename U> struct is_common_arr : std::false_type {};
+// New Eigen-based array types
+template<typename U, int N> struct is_common_arr<f2c::arr<U, N>> : std::true_type {};
+
+template<typename U> struct is_common_ref : std::false_type {};
+template<typename U> struct is_common_ref<f2c::common_ref<U>> : std::true_type {};
+
+namespace detail {
+// Unwrap common_ref<T> to T, otherwise identity.
+template<typename T, bool = is_common_ref<T>::value>
+struct unwrap_common_ref { using type = T; };
+template<typename T>
+struct unwrap_common_ref<T, true> { using type = typename T::value_type; };
+} // namespace detail
+
+// ── Trait: detect fstring<N> types ──────────────────────────
+template<typename T> struct is_fstring : std::false_type {};
+template<size_t N> struct is_fstring<fstring<N>> : std::true_type {};
+template<> struct is_fstring<fstring_view> : std::true_type {};
+
+// ── Trait: detect types with size() and operator[] ───────────
+template<typename T, typename = void>
+struct has_size_and_bracket : std::false_type {};
+template<typename T>
+struct has_size_and_bracket<T, std::void_t<
+    decltype(std::declval<const T&>().size()),
+    decltype(std::declval<const T&>()[0])
+>> : std::bool_constant<
+    !std::is_same_v<std::decay_t<T>, std::string> &&
+    !is_fstring<std::decay_t<T>>::value
+  > {};
+
+template<typename T>
+inline void write_default_fp(FILE* fp, T val) {
+    if constexpr (std::is_same_v<T, f2c_integer>) {
+        fprintf(fp, F2C_FMT_INTEGER, val);
+    } else if constexpr (std::is_same_v<T, f2c_real>) {
+#ifdef F2C_REAL_IS_DOUBLE
+        std::string s = fortran_list_real<15>((double)val);
+        fprintf(fp, "%s", s.c_str());
+#else
+        std::string s = fortran_list_real<9>((double)val);
+        fprintf(fp, "%s", s.c_str());
+#endif
+    }
+    else if constexpr (std::is_same_v<T, f2c_double>) {
+        double dval = (double)val;
+        if (std::isinf(dval) && dval > 0) {
+            // long double value exceeds double range (e.g. HUGE(long double)).
+            // Format directly with long double to avoid overflow to inf/nan.
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "%.21Le", static_cast<long double>(val));
+            // Convert lowercase 'e' to uppercase 'E' for Fortran compat
+            for (char* p = buf; *p; p++) if (*p == 'e') *p = 'E';
+            // Gfortran: no leading '+' in exponent sign
+            // snprintf with %Le gives "1.2e+4932" — remove the '+' after 'E'
+            std::string s(buf);
+            auto epos = s.find('E');
+            if (epos != std::string::npos && epos + 2 < s.size() && s[epos+1] == '+') {
+                s.erase(epos+1, 1);  // "E+4932" -> "E4932"
+            }
+            fprintf(fp, " %s", s.c_str());
+        } else {
+            std::string s = fortran_list_real<15>(dval);
+            fprintf(fp, "%s", s.c_str());
+        }
+    }
+    else if constexpr (std::is_same_v<T, f2c_r4>) {
+        // REAL*4 (float): match ifort REAL*4 list-directed format
+        std::string s = fortran_list_real_r4((double)val);
+        fprintf(fp, "%s", s.c_str());
+    }
+    else if constexpr (std::is_same_v<T, f2c_logical>) {
+        fprintf(fp, " %c", val.val ? 'T' : 'F');    // Fortran: T/F
+    } else if constexpr (std::is_same_v<T, const char*> || std::is_same_v<T, char*>) {
+        fprintf(fp, " %s", val);
+    } else if constexpr (std::is_same_v<T, char>) {
+        fprintf(fp, " %c", val);
+    } else if constexpr (std::is_same_v<T, f2c_complex>) {
+        // Fortran format: leading space, then (re,im) with no inner spaces
+        // Format each component using fortran_list_real (f2c_complex always has float components)
+        constexpr int cp = 9;  // always single-precision (9 significant digits)
+        {
+            std::string rs = fortran_list_real<cp>((double)val.r);
+            std::string is = fortran_list_real<cp>((double)val.i);
+            // Strip leading spaces
+            size_t rs_start = rs.find_first_not_of(' ');
+            size_t is_start = is.find_first_not_of(' ');
+            if (rs_start != std::string::npos) rs = rs.substr(rs_start);
+            if (is_start != std::string::npos) is = is.substr(is_start);
+            // Strip trailing spaces
+            while (!rs.empty() && rs.back() == ' ') rs.pop_back();
+            while (!is.empty() && is.back() == ' ') is.pop_back();
+            fprintf(fp, " (%s,%s)", rs.c_str(), is.c_str());
+        }
+    } else if constexpr (std::is_same_v<T, f2c_dcomplex>) {
+        {
+            std::string rs = fortran_list_real<15>((double)val.r);
+            std::string is = fortran_list_real<15>((double)val.i);
+            size_t rs_start = rs.find_first_not_of(' ');
+            size_t is_start = is.find_first_not_of(' ');
+            if (rs_start != std::string::npos) rs = rs.substr(rs_start);
+            if (is_start != std::string::npos) is = is.substr(is_start);
+            while (!rs.empty() && rs.back() == ' ') rs.pop_back();
+            while (!is.empty() && is.back() == ' ') is.pop_back();
+            fprintf(fp, " (%s,%s)", rs.c_str(), is.c_str());
+        }
+    } else if constexpr (std::is_same_v<T, f2c_c32>) {
+        {
+            std::string rs = fortran_list_real_ld(val.r);
+            std::string is = fortran_list_real_ld(val.i);
+            size_t rs_start = rs.find_first_not_of(' ');
+            size_t is_start = is.find_first_not_of(' ');
+            if (rs_start != std::string::npos) rs = rs.substr(rs_start);
+            if (is_start != std::string::npos) is = is.substr(is_start);
+            while (!rs.empty() && rs.back() == ' ') rs.pop_back();
+            while (!is.empty() && is.back() == ' ') is.pop_back();
+            fprintf(fp, " (%s,%s)", rs.c_str(), is.c_str());
+        }
+    } else if constexpr (std::is_same_v<T, f2c_i2>) {
+        // INTEGER*2: 6-char field (gfortran I6)
+        fprintf(fp, " %6d", (int)val);
+    } else if constexpr (std::is_same_v<T, bool>) {
+        fprintf(fp, " %c", val ? 'T' : 'F');
+    } else if constexpr (std::is_same_v<T, f2c_i4>) {
+        // INTEGER*4: 12-char field (gfortran I12 / standard F2C_FMT_INTEGER)
+        fprintf(fp, " %12d", (int32_t)val);
+    } else if constexpr (std::is_integral_v<T>) {
+        // Integer literal fallback: cast to match F2C_FMT_INTEGER
+#ifdef F2C_INTEGER_IS_I8
+        fprintf(fp, F2C_FMT_INTEGER, (int64_t)val);
+#else
+        fprintf(fp, F2C_FMT_INTEGER, (int)val);
+#endif
+    } else if constexpr (std::is_floating_point_v<T>) {
+        // Float/double literal fallback
+        fprintf(fp, F2C_FMT_DOUBLE, (double)val);
+} else if constexpr (is_common_arr<T>::value) {
+    // common_arr<T,N>: print each element space-separated
+    for (int _i = 0; _i < val.capacity(); _i++) {
+        write_default_fp(fp, val.data()[_i]);
+    }
+} else if constexpr (is_common_ref<T>::value) {
+    // common_ref<T>: unwrap and print the underlying scalar
+    write_default_fp(fp, static_cast<const typename T::value_type&>(val));
+} else if constexpr (is_fstring<T>::value) {
+    // fstring<N>: output full width (trailing spaces preserved)
+    // Strip trailing null bytes only (zeros, not spaces)
+    fprintf(fp, " ");
+    size_t _len = val.capacity();
+    while (_len > 0 && val.data()[_len-1] == '\0') _len--;
+    if (_len > 0) fwrite(val.data(), 1, _len, fp);
+} else if constexpr (std::is_same_v<T, std::string> || std::is_same_v<T, const std::string>) {
+    // std::string: use size(), not capacity()
+    fprintf(fp, " %s", val.c_str());
+} else {
+    // For other types with .data() / .capacity():
+    fprintf(fp, " ");
+    // Use size() for std::string, capacity() otherwise
+    size_t _sz = val.size();
+    if (_sz > 0) fwrite(val.data(), 1, _sz, fp);
+}
+}
+
+inline void write_end_record_fp(FILE* fp = stdout) {
+    fprintf(fp, "\n");
+}
+
+// ── Write without leading space for char/string (consecutive items) ──
+template<typename T>
+inline void write_default_nospace_fp(FILE* fp, T val) {
+    if constexpr (std::is_same_v<T, const char*> || std::is_same_v<T, char*>) {
+        fprintf(fp, "%s", val);
+    } else if constexpr (std::is_same_v<T, char>) {
+        fprintf(fp, "%c", val);
+    } else if constexpr (std::is_same_v<T, f2c_complex>) {
+        {
+            // f2c_complex always has float components (single precision)
+            constexpr int cp = 9;  // always single-precision (9 significant digits)
+            std::string rs = fortran_list_real<cp>((double)val.r);
+            std::string is = fortran_list_real<cp>((double)val.i);
+            size_t rs_start = rs.find_first_not_of(' ');
+            size_t is_start = is.find_first_not_of(' ');
+            if (rs_start != std::string::npos) rs = rs.substr(rs_start);
+            if (is_start != std::string::npos) is = is.substr(is_start);
+            while (!rs.empty() && rs.back() == ' ') rs.pop_back();
+            while (!is.empty() && is.back() == ' ') is.pop_back();
+            fprintf(fp, "(%s,%s)", rs.c_str(), is.c_str());
+        }
+    } else if constexpr (std::is_same_v<T, f2c_dcomplex>) {
+        {
+            std::string rs = fortran_list_real<15>((double)val.r);
+            std::string is = fortran_list_real<15>((double)val.i);
+            size_t rs_start = rs.find_first_not_of(' ');
+            size_t is_start = is.find_first_not_of(' ');
+            if (rs_start != std::string::npos) rs = rs.substr(rs_start);
+            if (is_start != std::string::npos) is = is.substr(is_start);
+            while (!rs.empty() && rs.back() == ' ') rs.pop_back();
+            while (!is.empty() && is.back() == ' ') is.pop_back();
+            fprintf(fp, "(%s,%s)", rs.c_str(), is.c_str());
+        }
+    } else if constexpr (std::is_same_v<T, f2c_c32>) {
+        {
+            std::string rs = fortran_list_real_ld(val.r);
+            std::string is = fortran_list_real_ld(val.i);
+            size_t rs_start = rs.find_first_not_of(' ');
+            size_t is_start = is.find_first_not_of(' ');
+            if (rs_start != std::string::npos) rs = rs.substr(rs_start);
+            if (is_start != std::string::npos) is = is.substr(is_start);
+            while (!rs.empty() && rs.back() == ' ') rs.pop_back();
+            while (!is.empty() && is.back() == ' ') is.pop_back();
+            fprintf(fp, "(%s,%s)", rs.c_str(), is.c_str());
+        }
+    } else if constexpr (std::is_same_v<T, f2c_r4>) {
+        // REAL*4 (float): match ifort REAL*4 list-directed format
+        std::string s = fortran_list_real_r4((double)val);
+        fprintf(fp, "%s", s.c_str());
+    } else if constexpr (std::is_same_v<T, bool>) {
+        fprintf(fp, "%c", val ? 'T' : 'F');
+    } else if constexpr (std::is_integral_v<T>) {
+#ifdef F2C_INTEGER_IS_I8
+        fprintf(fp, F2C_FMT_INTEGER, (int64_t)val);
+#else
+        fprintf(fp, F2C_FMT_INTEGER, (int)val);
+#endif
+    } else if constexpr (std::is_floating_point_v<T>) {
+        fprintf(fp, F2C_FMT_DOUBLE, (double)val);
+    } else if constexpr (is_common_arr<T>::value) {
+        // common_arr<T,N>: print each element space-separated
+        for (int _i = 0; _i < val.capacity(); _i++) {
+            write_default_nospace_fp(fp, val.data()[_i]);
+        }
+    } else if constexpr (is_common_ref<T>::value) {
+        // common_ref<T>: unwrap and print the underlying scalar
+        write_default_nospace_fp(fp, static_cast<const typename T::value_type&>(val));
+    } else if constexpr (is_fstring<T>::value) {
+        // fstring<N>: output trimmed (trailing spaces removed)
+        size_t _len = val.capacity();
+        while (_len > 0 && (val.data()[_len-1] == ' ' || val.data()[_len-1] == '\0')) _len--;
+        if (_len > 0) fwrite(val.data(), 1, _len, fp);
+    } else if constexpr (std::is_same_v<T, std::string> || std::is_same_v<T, const std::string>) {
+        fprintf(fp, "%s", val.c_str());
+    } else {
+        // fallback
+        fwrite(val.data(), 1, val.capacity(), fp);
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════
+// Unified WRITE builder — handles all Fortran WRITE variants
+//
+//   Fortran                              → C++
+//   ────────────────────────────────────────────────────────────
+//   WRITE(6, *) a, b                     → f2c::write(6), a, b;
+//   WRITE(6, '(A)') 'Hello'              → f2c::write(6, "(A)"), "Hello";
+//   WRITE(6, '(A)', ADVANCE='NO') 'Hi '  → f2c::write(6, "(A)").advance("NO"), "Hi ";
+//   WRITE(10) a, b                       → f2c::write(10).unformatted(), a, b;
+//   WRITE(6, *)                          → f2c::write(6);        // newline
+//
+// All variants support implied-DO via f2c::ido(...).
+// ═══════════════════════════════════════════════════════════════
+
+// ── UTF-8 character count (not byte count) ──
+// Returns the number of Unicode code points (characters) in a null-terminated
+// UTF-8 string. Skips continuation bytes (0x80-0xBF) to count only leading bytes.
+inline int utf8_char_count(const char* s) {
+    int count = 0;
+    for (const char* p = s; *p; ++p) {
+        // Continuation bytes have the form 10xxxxxx (0x80-0xBF); skip them
+        if ((static_cast<unsigned char>(*p) & 0xC0) != 0x80)
+            ++count;
+    }
+    return count;
+}
+
+struct write_builder {
+    FILE* fp;
+    int unit_num = 0;
+    const char* fmt = nullptr;          // nullptr → list-directed
+    const char* advance_val = "YES";
+    bool is_unformatted = false;
+    bool fmt_parsed = false;             // have we parsed fmt into specs yet?
+    bool _nested = false;                // true → this is a nested (suppressed) write
+
+    // ── List-directed state ──
+    bool first = true;
+    bool prev_char = false;
+    int item_index = 0;                 // for consuming format specifiers in order
+    int col_pos = 0;                    // current column position (list-directed wrapping)
+#ifdef F2C_COMPILER_IFORT
+    static constexpr int line_width = 80;  // ifort default: 80 cols
+#else
+    static constexpr int line_width = 132; // gfortran: large default (effectively unlimited)
+#endif
+
+    // ── Parsed format state ──
+    std::string pf_full;                 // full printf format string
+    std::string specs[32];
+    std::string spec_prefixes[32];       // literal text before each %
+    int nspec = 0;
+    std::string trailing;                // literal text after last spec
+    bool trailing_emitted = false;       // trailing has been output during a wrap
+    bool ever_wrapped = false;           // true if any format wrap-around occurred
+    int data_spec_start = 0;             // first non-prefix data spec for wrap-around
+    bool skip_prefix = false;            // suppress prefix output during wrap
+    // Group tracking for format reversion with repeat counts
+    int group_break_spec = -1;           // spec index of the LAST reversion group
+    int group_break2_spec = -1;          // (unused, reserved)
+    bool has_repeat_group = false;       // true if any \x02 (repeat>1 group) was seen
+    int group_start_spec = -1;           // spec index of the LAST group start (for wrap)
+    int group_size = 0;                  // specs per group iteration
+    std::string iter_trailing;           // trailing text emitted after each complete iteration
+    std::string group_trailing[16];      // (unused, reserved)
+    int ngroups = 0;                     // number of tracked groups
+    int cur_group = 0;                   // current group index being processed
+    int group_item_count = 0;            // items consumed in current group
+
+    // ── IOSTAT ──
+    iostat_var iostat_ptr;
+
+    // ── Error tracking (for err= branches) ──
+    bool write_error = false;
+    bool ok() const { return !write_error; }
+
+    // ── Direct access ──
+    int rec_num = 0;
+    bool direct_seek_done = false;   // track whether we've already seeked to record
+
+    // ── Unformatted record markers ──
+    long _unformatted_data_start = -1;  // ftell at start of unformatted record data (after header marker)
+
+    bool _is_stream() const {
+        if (unit_num <= 0) return false;
+        try { auto& _i = units().get_info(unit_num); return strcasecmp(_i.access.c_str(), "STREAM") == 0; }
+        catch (...) { return false; }
+    }
+
+    // ── Formatted constructor ──
+    write_builder(FILE* f, const char* fm, int u = 0) : fp(f), fmt(fm), unit_num(u) {
+        // Check if format contains $ (suppress trailing newline).
+        // The $ must NOT be inside a Hollerith constant nH<chars>, otherwise
+        // literal $ characters in Hollerith content (e.g. 1h$) would
+        // incorrectly suppress the newline.
+        if (fm) {
+            for (const char* p = fm; *p; p++) {
+                if (*p == '$') {
+                    // Check $ is NOT inside a Hollerith constant by scanning
+                    // backward: if preceded by digits+H/h, it's part of nH content.
+                    bool inside_hollerith = false;
+                    if (p > fm) {
+                        const char* q = p - 1;
+                        // Skip digits backward
+                        while (q >= fm && *q >= '0' && *q <= '9') q--;
+                        if (q >= fm && (*q == 'H' || *q == 'h')) {
+                            inside_hollerith = true;
+                        }
+                    }
+                    if (!inside_hollerith) {
+                        advance_val = "NO";
+                        break;
+                    }
+                }
+            }
+        }
+        f2c_write_depth++;
+        if (f2c_write_depth > 1) {
+            _nested = true;
+        }
+    }
+
+    // ── List-directed constructor ──
+    explicit write_builder(FILE* f, int u = 0) : fp(f), unit_num(u) {
+        f2c_write_depth++;
+        if (f2c_write_depth > 1) {
+            _nested = true;
+        }
+    }
+
+    write_builder(const write_builder&) = delete;
+    write_builder& operator=(const write_builder&) = delete;
+
+    // ── Chainable options ──
+    write_builder& advance(const char* v) { advance_val = v; return *this; }
+    write_builder& unformatted()          { is_unformatted = true; return *this; }
+    template<typename T>
+    write_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
+    write_builder& rec(int r)             { rec_num = r; return *this; }
+
+    // ── Begin an unformatted record: write header marker (4-byte length placeholder) ──
+    void _unformatted_begin_record() {
+        if (_unformatted_data_start >= 0) return;  // already started
+        if (!fp) return;
+        _seek_to_record();  // handle direct access positioning (no-op for sequential)
+        if (rec_num != 0) return;  // direct access doesn't use markers
+        if (_is_stream()) { _unformatted_data_start = ftell(fp); if (_unformatted_data_start < 0) _unformatted_data_start = 0; return; }
+        int32_t _zero = 0;
+        fwrite(&_zero, sizeof(int32_t), 1, fp);     // placeholder header marker
+        _unformatted_data_start = ftell(fp);
+        if (_unformatted_data_start < 0) _unformatted_data_start = 0;
+    }
+
+    // ── Write a Fortran Fw.d formatted real with overflow detection ──
+    // ifort behavior: Fw.d right-justifies the signed number (including '-'
+    // for negative) in a field of width w, padded with leading spaces.
+    // No leading blank is added for positive values.
+    // If the signed representation exceeds w, output w asterisks.
+    static void _write_fortran_real(FILE* fp, const char* fmt_spec, double val) {
+        int w = 0, d = 6;
+        if (fmt_spec && fmt_spec[0] == '%') {
+            sscanf(fmt_spec, "%%%d.%df", &w, &d);
+            if (w == 0) sscanf(fmt_spec, "%%%df", &w);
+        }
+        if (w <= 0) w = 12;
+        if (d < 0) d = 6;
+        // Format using printf's limited format to get the digits
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "%.*f", d, val);
+        int n = (int)std::strlen(buf);
+        if (n > w) {
+            for (int i = 0; i < w; i++) fputc('*', fp);
+        } else {
+            // Right-justify with leading spaces: pad = w - n
+            for (int i = n; i < w; i++) fputc(' ', fp);
+            fputs(buf, fp);
+        }
+    }
+
+    // ── Write a Fortran Iw integer with overflow detection ──
+    // ifort behavior: Iw formats right-justify digits (with leading '-' if negative)
+    // in a field of width w. No leading blank is added for positive values.
+    // If digit count (including sign) > w, output w asterisks.
+    template<typename T>
+    static void _write_fortran_int(FILE* fp, const char* fmt_spec, const T& val) {
+        // Extract width and precision from printf-style format spec (e.g. %9.2d)
+        int w = 0, d = -1;
+        if (fmt_spec && fmt_spec[0] == '%') {
+            const char* p = fmt_spec + 1;
+            while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+            if (*p == '.') { p++; d = 0; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
+        }
+        if (w <= 0) {
+            fprintf(fp, fmt_spec, val);
+            return;
+        }
+        // Build type-safe format using %lld to avoid UB from %d with int64_t
+        std::string _fmt_buf = "%" + std::to_string(w);
+        if (d >= 0) _fmt_buf += "." + std::to_string(d);
+        _fmt_buf += "lld";
+        char _buf[128];
+        std::snprintf(_buf, sizeof(_buf), _fmt_buf.c_str(), (long long)val);
+        int _n = (int)std::strlen(_buf);
+        if (_n > w) {
+            for (int _i = 0; _i < w; _i++) fputc('*', fp);
+        } else {
+            fputs(_buf, fp);
+        }
+    }
+
+    // ── Write a single formatted value by index ──
+    template<typename T>
+    void write_one_fmt(const T& val) {
+        if (!fp || !fmt) return;
+        // Array types: iterate elements, each uses one format spec
+        if constexpr (std::is_array_v<std::decay_t<T>>) {
+            for (auto& _elem : val) {
+                write_one_fmt(_elem);
+            }
+            return;
+        }
+        if constexpr (is_common_arr<std::decay_t<T>>::value) {
+            for (int _i = 0; _i < val.capacity(); _i++) {
+                write_one_fmt(val.data()[_i]);
+            }
+            return;
+        }
+        // Parse format once
+        if (!fmt_parsed) {
+            fmt_parsed = true;
+            pf_full = fortran_format_to_printf(fmt);
+            while (!pf_full.empty() && (pf_full.back() == '\n' || pf_full.back() == '\r'))
+                pf_full.pop_back();
+            // Extract format specifiers (both printf %-specs and custom markers)
+            has_repeat_group = false;
+            std::string current_prefix;
+            const char* s = pf_full.c_str();
+            // First collect any prefix before first % or special markers
+            while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
+            while (*s && nspec < 32) {
+                if (*s == '%') {
+                    const char* start = s++;
+                    while (*s && !isalpha((unsigned char)*s)) s++;
+                    if (*s) s++;
+                    spec_prefixes[nspec] = current_prefix;
+                    specs[nspec] = std::string(start, s - start);
+                    current_prefix.clear();
+                    nspec++;
+            } else if (static_cast<unsigned char>(*s) == 0x01) {
+                    s++; // skip \x01 marker
+                    char spec_type = *s++; // E, D, or G
+                    // Read width.digits[,scale] (scale is optional for E/D)
+                    const char* start = s;
+                    while (*s && (*s == '.' || (*s >= '0' && *s <= '9'))) s++;
+                    if (*s == ',') {
+                        // Include scale factor in the spec
+                        s++;
+                        if (*s == '-') s++; // negative scale
+                        while (*s && *s >= '0' && *s <= '9') s++;
+                    }
+                    spec_prefixes[nspec] = current_prefix;
+                    specs[nspec] = std::string("\x01") + spec_type + std::string(start, s - start);
+                    current_prefix.clear();
+                    nspec++;
+                } else if (*s == '\x02') {
+                    // Group start marker: top-level group with repeat>1.
+                    // This always becomes the reversion point.
+                    s++;
+                    has_repeat_group = true;
+                    group_break_spec = nspec;
+                    // Reset iteration state
+                    iter_trailing.clear();
+                    group_size = 0;
+                    group_start_spec = nspec;
+                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
+                } else if (*s == '\x03') {
+                    // Group start marker: top-level group with repeat=1.
+                    // The LAST top-level group is always the reversion point,
+                    // regardless of repeat count.
+                    s++;
+                    group_break_spec = nspec;
+                    group_start_spec = nspec;
+                    iter_trailing.clear();
+                    group_size = 0;
+                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x06') current_prefix += *s++;
+                } else if (*s == '\x06') {
+                    // Group start marker: nested group with repeat=1.
+                    // Never serves as a reversion point.
+                    s++;
+                    group_start_spec = nspec;
+                    iter_trailing.clear();
+                    group_size = 0;
+                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
+                } else if (*s == '\x07') {
+                    // Group start marker: nested group with repeat>1.
+                    // Not used as format reversion point (would skip outer items).
+                    s++;
+                    group_start_spec = nspec;
+                    iter_trailing.clear();
+                    group_size = 0;
+                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
+                } else if (*s == '\x04') {
+                    // Between-iteration boundary marker: save iteration trailing
+                    // for group completion output on wrapped records.
+                    s++;
+                    if (group_start_spec >= 0 && iter_trailing.empty()) {
+                        iter_trailing = current_prefix;
+                        group_size = nspec - group_start_spec;
+                    }
+                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
+                } else {
+                    current_prefix += *s;
+                    s++;
+                }
+            }
+            trailing = current_prefix;
+            // Determine first data spec for wrap-around using group boundaries.
+            // group_break_spec tracks the LAST group with repeat>1.
+            // data_spec_start = group start spec index for reversion.
+            if (group_break_spec >= 0) {
+                data_spec_start = group_break_spec;
+            } else {
+                data_spec_start = 0;
+            }
+        }
+
+        if (item_index < nspec) {
+            if (!skip_prefix) {
+                if (item_index == 0 && !spec_prefixes[0].empty())
+                    fprintf(fp, "%s", spec_prefixes[0].c_str());
+                else if (item_index > 0 && !spec_prefixes[item_index].empty())
+                    fprintf(fp, "%s", spec_prefixes[item_index].c_str());
+            } else {
+                skip_prefix = false;
+            }
+            auto fmt_spec = specs[item_index];
+
+            // Wrapper types: unwrap before any format-specific dispatch
+            if constexpr (is_data_var<std::decay_t<T>>::value) {
+                write_one_fmt(static_cast<const typename std::decay_t<T>::value_type&>(val));
+                return;
+            }
+            else if constexpr (is_common_ref<std::decay_t<T>>::value) {
+                write_one_fmt(static_cast<const typename std::decay_t<T>::value_type&>(val));
+                return;
+            }
+
+            // Custom Fortran G format marker
+            if (fmt_spec.size() >= 2 && static_cast<unsigned char>(fmt_spec[0]) == 0x01 && fmt_spec[1] == 'G') {
+                int w = 0, d = 0;
+                sscanf(fmt_spec.c_str() + 2, "%d.%d", &w, &d);
+                if (w == 0) w = 12; if (d == 0) d = 6;
+                if constexpr (std::is_floating_point_v<std::decay_t<T>> || std::is_same_v<std::decay_t<T>, f2c_real> || std::is_same_v<std::decay_t<T>, f2c_double>) {
+                    std::string s = fortran_g_format((double)val, w, d);
+                    fprintf(fp, "%s", s.c_str());
+                } else {
+                    fprintf(fp, "%*s", w, "");
+                }
+                item_index++;
+                return;
+            }
+            // Custom Fortran Z format marker (hex output)
+            // Format: \x01Z<w>.<d> where w=width, d=minimum digits (precision)
+            if (fmt_spec.size() >= 2 && static_cast<unsigned char>(fmt_spec[0]) == 0x01 && fmt_spec[1] == 'Z') {
+                int w = 0, d = 0;
+                sscanf(fmt_spec.c_str() + 2, "%d.%d", &w, &d);
+                if (w == 0) w = 1;
+                // Build printf-style hex format string
+                std::string hex_fmt = "%" + std::to_string(w);
+                if (d > 0) hex_fmt += "." + std::to_string(d);
+                hex_fmt += "X";
+                if constexpr (std::is_integral_v<std::decay_t<T>> ||
+                              std::is_same_v<std::decay_t<T>, f2c_integer> ||
+                              std::is_same_v<std::decay_t<T>, f2c_i4> ||
+                              std::is_same_v<std::decay_t<T>, f2c_i8>) {
+                    // Check overflow: hex representation might exceed width
+                    std::string hex_str(64, '\0');
+                    std::snprintf(&hex_str[0], hex_str.size(), "%llX", (unsigned long long)(int64_t)val);
+                    hex_str.resize(strlen(hex_str.c_str()));
+                    int hex_len = (int)hex_str.size();
+                    int min_digits = (d > hex_len) ? d : hex_len;
+                    if (min_digits > w && w > 0) {
+                        for (int _i = 0; _i < w; _i++) fputc('*', fp);
+                    } else {
+                        fprintf(fp, hex_fmt.c_str(), (unsigned long long)(int64_t)val);
+                    }
+                } else {
+                    fprintf(fp, "%*s", w, "");
+                }
+                item_index++;
+                return;
+            }
+            // Custom Fortran E/D/ES/EN format marker
+            // Format: \x01E<w>.<d>,<scale>  or  \x01D<w>.<d>,<scale>
+            //         \x01S<w>.<d>,0        (ES format — scientific notation, mantissa in [1,10))
+            //         \x01N<w>.<d>,0        (EN format — engineering notation)
+            if (fmt_spec.size() >= 2 && static_cast<unsigned char>(fmt_spec[0]) == 0x01 && (fmt_spec[1] == 'E' || fmt_spec[1] == 'D' || fmt_spec[1] == 'S' || fmt_spec[1] == 'N')) {
+                int w = 0, d = 0, scale = 0;
+                sscanf(fmt_spec.c_str() + 2, "%d.%d,%d", &w, &d, &scale);
+                if (w == 0) w = 12; if (d == 0) d = 6;
+                if constexpr (std::is_floating_point_v<std::decay_t<T>> || std::is_same_v<std::decay_t<T>, f2c_real> || std::is_same_v<std::decay_t<T>, f2c_double>) {
+                    // ES/EN format ignores P scale factor: use scale=1 for scientific notation (mantissa in [1,10))
+                    int eff_scale = (fmt_spec[1] == 'S' || fmt_spec[1] == 'N') ? 1 : scale;
+                    char exp_char = (fmt_spec[1] == 'D') ? 'D' : 'E';  // D format uses 'D', everything else uses 'E'
+                    std::string s = fortran_e_format((double)val, w, d, exp_char, eff_scale);
+                    fprintf(fp, "%s", s.c_str());
+                } else {
+                    fprintf(fp, "%*s", w, "");
+                }
+                item_index++;
+                return;
+            }
+            // Logical format (%c): convert to 'T'/'F'
+            // Check for %c, %1c, %8c etc (width between % and c)
+            if (fmt_spec.size() >= 2 && fmt_spec.front() == '%' && fmt_spec.back() == 'c') {
+                if constexpr (std::is_same_v<T, f2c_logical>)
+                    fprintf(fp, fmt_spec.c_str(), val.val ? 'T' : 'F');
+                else if constexpr (std::is_integral_v<T> || std::is_same_v<T, bool>)
+                    fprintf(fp, fmt_spec.c_str(), val ? 'T' : 'F');
+                else
+                    fprintf(fp, fmt_spec.c_str(), val);
+            }
+            // Type-aware fprintf with Fortran-style overflow check
+            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_integer> ||
+                               std::is_same_v<std::decay_t<T>, f2c_i4> ||
+                               std::is_same_v<std::decay_t<T>, f2c_i8>) {
+                // Check for %s format (Hollerith byte output with A format)
+                bool _is_char_fmt = fmt_spec.size() >= 2 && 
+                    fmt_spec.front() == '%' && fmt_spec.back() == 's';
+                if (_is_char_fmt) {
+                    char _hbuf[64]; int _hblen = (int)sizeof(std::decay_t<T>);
+                    std::memcpy(_hbuf, &val, _hblen);
+                    // Write raw bytes (space-padded from read), strip trailing nulls
+                    while (_hblen > 0 && _hbuf[_hblen-1] == '\0') _hblen--;
+                    if (_hblen > 0) fwrite(_hbuf, 1, _hblen, fp);
+                } else {
+                    _write_fortran_int(fp, fmt_spec.c_str(), val);
+                }
+            }
+            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_complex>) {
+                write_one_fmt(val.r);
+                write_one_fmt(val.i);
+                return;
+            }
+            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_dcomplex>) {
+                write_one_fmt(val.r);
+                write_one_fmt(val.i);
+                return;
+            }
+            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_c32>) {
+                write_one_fmt(val.r);
+                write_one_fmt(val.i);
+                return;
+            }
+            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_real> ||
+                               std::is_same_v<std::decay_t<T>, f2c_double> ||
+                               std::is_same_v<std::decay_t<T>, f2c_r4>)
+                _write_fortran_real(fp, fmt_spec.c_str(), (double)val);
+            else if constexpr (std::is_same_v<std::decay_t<T>, char>) {
+                // Single char: format with %c, not %s (ptr)
+                // Check for %s, %1s, %8s etc — any %[width]s format
+                if (fmt_spec.size() >= 2 && fmt_spec.front() == '%' && fmt_spec.back() == 's')
+                    fprintf(fp, "%c", val);
+                else
+                    fprintf(fp, fmt_spec.c_str(), val);
+            }
+            else if constexpr (is_fstring<std::decay_t<T>>::value) {
+                // Fortran CHARACTER: respect format width for A format
+                // Extract width from fmt_spec (e.g., "%2s" → width=2)
+                int _spec_w = 0;
+                if (fmt_spec.size() >= 3 && fmt_spec.front() == '%' && fmt_spec.back() == 's') {
+                    _spec_w = std::atoi(fmt_spec.c_str() + 1);
+                }
+                {
+                    size_t _len = val.capacity();
+                    if (_spec_w > 0) {
+                        // Fortran Aw: output in field of width w.
+                        // If w < len: rightmost w characters.
+                        // If w > len: right-justified with leading spaces.
+                        size_t _blen = _len;
+                        // Strip trailing spaces for content-length calculation
+                        while (_blen > 0 && (val.data()[_blen-1] == ' ' || val.data()[_blen-1] == '\0')) _blen--;
+                        if (_spec_w <= (int)_blen) {
+                            // Take rightmost _spec_w characters
+                            fwrite(val.data() + _blen - _spec_w, 1, _spec_w, fp);
+                        } else {
+                            // Right-justify with leading spaces
+                            int _pad = _spec_w - (int)_blen;
+                            for (int _i = 0; _i < _pad; _i++) fputc(' ', fp);
+                            fwrite(val.data(), 1, _blen, fp);
+                        }
+                    } else {
+                        // Fortran A (no width): output full length including trailing
+                        // spaces (Fortran standard: field width = len of variable)
+                        fwrite(val.data(), 1, _len, fp);
+                    }
+                }
+            }
+            else if constexpr (std::is_same_v<std::decay_t<T>, std::string>) {
+                // std::string from caller-side temp (string concat, etc.)
+                // Use c_str() for %s format
+                if (fmt_spec.size() >= 2 && fmt_spec.front() == '%' && fmt_spec.back() == 's')
+                    fprintf(fp, fmt_spec.c_str(), val.c_str());
+                else
+                    fprintf(fp, fmt_spec.c_str(), val.c_str());
+            }
+            else
+                fprintf(fp, fmt_spec.c_str(), val);
+        } else if (nspec > 0) {
+            // Wrap around: end current line, start new line with data format
+            // Output the trailing literal text before advancing to new record
+            if (!trailing.empty() && !trailing_emitted) {
+                fprintf(fp, "%s", trailing.c_str());
+                trailing_emitted = true;
+            }
+            ever_wrapped = true;
+            item_index = data_spec_start;
+            fprintf(fp, "\n");
+            // Next call will process through normal flow, but we need to
+            // output the value immediately. Call recursively with a flag
+            // that suppresses prefix output since we already added \n.
+            // Reset trailing_emitted for the new record
+            trailing_emitted = false;
+            skip_prefix = true;
+            write_one_fmt(val);
+            skip_prefix = false;
+            return;
+        } else {
+            // No format specifiers — print literal text + newline
+            fprintf(fp, "%s\n", pf_full.c_str());
+        }
+        item_index++;
+    }
+
+    // ── Write a single list-directed value ──
+    template<typename T>
+    void write_one_default(const T& val) {
+        if (!fp) return;
+
+        // ── Complex types: compute actual formatted width for accurate wrapping ──
+        if constexpr (std::is_same_v<std::decay_t<T>, f2c_complex> ||
+                      std::is_same_v<std::decay_t<T>, f2c_dcomplex> ||
+                      std::is_same_v<std::decay_t<T>, f2c_c32>) {
+            std::string rs, is;
+            if constexpr (std::is_same_v<std::decay_t<T>, f2c_complex>) {
+                constexpr int cp = 9;
+                rs = fortran_list_real<cp>((double)val.r);
+                is = fortran_list_real<cp>((double)val.i);
+            } else if constexpr (std::is_same_v<std::decay_t<T>, f2c_dcomplex>) {
+                rs = fortran_list_real<15>((double)val.r);
+                is = fortran_list_real<15>((double)val.i);
+            } else {
+                rs = fortran_list_real_ld(val.r);
+                is = fortran_list_real_ld(val.i);
+            }
+            // Strip leading/trailing spaces from components
+            size_t rs_start = rs.find_first_not_of(' ');
+            size_t is_start = is.find_first_not_of(' ');
+            if (rs_start != std::string::npos) rs = rs.substr(rs_start);
+            if (is_start != std::string::npos) is = is.substr(is_start);
+            while (!rs.empty() && rs.back() == ' ') rs.pop_back();
+            while (!is.empty() && is.back() == ' ') is.pop_back();
+            int actual_width = 2 + static_cast<int>(rs.size()) + 1 +
+                               static_cast<int>(is.size()) + 1;  // " (rs,is)"
+            // Wrapping check using actual width
+            if (!first) {
+                if (col_pos + actual_width > line_width) {
+                    fputc('\n', fp);
+                    col_pos = 0;
+                }
+            }
+            fprintf(fp, " (%s,%s)", rs.c_str(), is.c_str());
+            col_pos += actual_width;
+            prev_char = false;
+            first = false;
+            return;
+        }
+
+        // Line wrapping for Fortran-compatible list-directed output.
+        // Estimate field width and wrap at line_width to match Fortran behavior.
+        if (!first) {
+            // Unwrap wrapper types (common_ref, data_var) for est calculation.
+            // Use partial specialization via a helper to avoid instantiation
+            // errors on non-class types.
+            using est_type = typename f2c::detail::unwrap_common_ref<std::decay_t<T>>::type;
+            int est = 21;  // default: f2c_integer with -i8
+            if constexpr (std::is_same<est_type, f2c_logical>::value) {
+                est = 2;
+            } else if constexpr (std::is_same<est_type, f2c_i2>::value) {
+                est = 7;
+            } else if constexpr (std::is_same<est_type, char>::value)
+                est = 2;
+            else if constexpr (std::is_same<est_type, const char*>::value ||
+                               std::is_same<est_type, char*>::value)
+                est = strlen(val) + 1;  // string content (bytes) + leading space
+            else if constexpr (std::is_same<est_type, std::string>::value)
+                est = val.size() + 1;  // string content (bytes) + leading space
+            else if constexpr (is_fstring<est_type>::value)
+                est = val.len();  // full width including trailing spaces
+            else if constexpr (std::is_same<est_type, f2c_real>::value)
+#ifdef F2C_REAL_IS_DOUBLE
+                est = 24;  // match ifort -r8 field width
+#else
+                est = 17;  // right-justified in 17-char field
+#endif
+            else if constexpr (std::is_same<est_type, f2c_r4>::value)
+                est = 17;  // REAL*4: 17-char field
+            else if constexpr (std::is_same<est_type, f2c_double>::value)
+                est = 24;
+#ifdef F2C_INTEGER_IS_I8
+            else if constexpr (std::is_same<est_type, f2c_integer>::value)
+                est = 22;  // " %21ld" = 22 chars
+#endif
+#ifndef F2C_INTEGER_IS_I8
+            else if constexpr (std::is_same<est_type, f2c_integer>::value)
+                est = 12;  // "%12d"
+#endif
+            if (col_pos + est > line_width) {
+                fputc('\n', fp);
+                col_pos = 0;
+            }
+        }
+
+        constexpr bool is_char = std::is_same_v<std::decay_t<decltype(val)>, char> ||
+                                 std::is_same_v<std::decay_t<decltype(val)>, const char*> ||
+                                 std::is_same_v<std::decay_t<decltype(val)>, char*> ||
+                                 std::is_same_v<std::decay_t<T>, std::string>;
+        // Track whether we used nospace for char (for col_pos calculation below)
+        bool _wrote_char_nospace = false;
+        if constexpr (is_char) {
+            bool _use_nospace = (!first && prev_char);
+            if (_use_nospace) {
+                write_default_nospace_fp(fp, val);
+                _wrote_char_nospace = true;
+            } else
+                write_default_fp(fp, val);
+            prev_char = true;
+        } else if constexpr (is_fstring<std::decay_t<T>>::value) {
+            // fstring<N>: check DELIM setting from unit info
+            std::string delim;
+            if (unit_num > 0) {
+                try { delim = units().get_info(unit_num).delim; } catch (...) {}
+            }
+            bool is_apostrophe = (delim == "APOSTROPHE" || delim == "apostrophe");
+            bool is_quote = (delim == "QUOTE" || delim == "quote");
+            // Add separator space between items on the same record.
+            // Fortran list-directed output: no separator before the first item
+            // on a record, no separator between consecutive character items,
+            // separator space between non-character and character items.
+            if (!first && (col_pos == 0 || !prev_char))
+                fprintf(fp, " ");
+            // Record-leading space for the first item (Fortran carriage control)
+            if (first)
+                fprintf(fp, " ");
+            if (is_apostrophe || is_quote) {
+                char q = is_apostrophe ? '\'' : '"';
+                fputc(q, fp);
+                // Write full content including trailing spaces (Fortran includes
+                // the full field width when delim is set)
+                fwrite(val.data(), 1, val.capacity(), fp);
+                fputc(q, fp);
+            } else {
+                // Fortran list-directed: output full width including trailing spaces
+                fwrite(val.data(), 1, val.capacity(), fp);
+            }
+            prev_char = true;
+        } else if constexpr (is_common_arr<std::decay_t<T>>::value) {
+            // common_arr<T,N>: iterate elements through write_one_default
+            // (which handles wrapping/col_pos tracking per element).
+            for (int _i = 0; _i < val.capacity(); _i++) {
+                write_one_default(val.data()[_i]);
+            }
+            prev_char = false;
+        } else if constexpr (std::is_array_v<std::decay_t<T>>) {
+            // C-style array: iterate each element through write_one_default
+            for (auto& _elem : val) {
+                write_one_default(_elem);
+            }
+            prev_char = false;
+        } else if constexpr (std::is_same_v<std::decay_t<T>, f2c_integer>) {
+            // List-directed integer: match ifort output width
+            // (22 chars for 8-byte, same as formatted via F2C_FMT_INTEGER " %21ld").
+#ifdef F2C_INTEGER_IS_I8
+            fprintf(fp, " %21ld", (int64_t)val);
+#else
+            fprintf(fp, " %12d", (int)val);
+#endif
+            prev_char = false;
+        } else {
+            write_default_fp(fp, val);
+            prev_char = false;
+        }
+        first = false;
+
+        // Update column position after writing
+        // Handle wrapper types (common_ref, data_var) by unwrapping
+        // and updating col_pos based on the underlying type.
+        using col_type = typename detail::unwrap_common_ref<std::decay_t<T>>::type;
+        if constexpr (std::is_same<col_type, f2c_integer>::value) {
+#ifdef F2C_INTEGER_IS_I8
+            col_pos += 22;  // " %21ld" = 22 chars
+#else
+            col_pos += 13;  // " %12d" = 13 chars
+#endif
+        } else if constexpr (std::is_same<col_type, f2c_logical>::value)
+            col_pos += 2;
+        else if constexpr (std::is_same<std::decay_t<T>, f2c_i2>::value)
+            col_pos += 7;
+        else if constexpr (std::is_same<std::decay_t<T>, f2c_real>::value)
+#ifdef F2C_REAL_IS_DOUBLE
+            col_pos += 24;  // match ifort -r8 field width
+#else
+            col_pos += 17;
+#endif
+        else if constexpr (std::is_same<std::decay_t<T>, f2c_r4>::value)
+            col_pos += 17;  // REAL*4: 17-char field
+        else if constexpr (std::is_same<std::decay_t<T>, f2c_double>::value)
+            col_pos += 24;
+        else {
+            // For variable-width types (char, string, fstring), compute
+            // column position from content rather than absolute ftell.
+            // The ftell approach is wrong because it gives the absolute
+            // file position, not the column on the current line.
+            if constexpr (std::is_same<std::decay_t<T>, const char*>::value ||
+                          std::is_same<std::decay_t<T>, char*>::value) {
+                if (val) {
+                    const char* s = val;
+                    const char* last_nl = nullptr;
+                    for (const char* p = s; *p; ++p) {
+                        if (*p == '\n') last_nl = p;
+                    }
+                    if (last_nl) {
+                        col_pos = strlen(last_nl + 1);
+                    } else {
+                        // Fortran treats each byte as one character (no UTF-8 awareness),
+                        // so use byte count, not Unicode char count.
+                        col_pos += strlen(s);
+                        // Also account for the leading space added by write_default_fp
+                        col_pos += 1;
+                    }
+                }
+            } else if constexpr (is_fstring<std::decay_t<T>>::value) {
+                col_pos += val.len();
+            } else if constexpr (std::is_same<std::decay_t<T>, char>::value) {
+                // char: write_default_fp prints " %c" (2 chars: space + char)
+                // or write_default_nospace_fp prints "%c" (1 char, no leading space)
+                col_pos += _wrote_char_nospace ? 1 : 2;
+            } else {
+                long cur = ftell(fp);
+                if (cur >= 0) col_pos = static_cast<int>(cur);
+            }
+        }
+    }
+
+    // ── Array write (Fortran DIMENSION) ──
+    template<typename T, size_t N>
+    write_builder& operator,(const T (&arr)[N]) {
+        if (!fp) return *this;
+        if (is_unformatted) {
+            _unformatted_begin_record();
+            fwrite(arr, sizeof(T), N, fp);
+        } else if (fmt) {
+            for (size_t _i = 0; _i < N; ++_i) {
+                write_one_fmt(arr[_i]);
+            }
+        } else {
+            for (size_t _i = 0; _i < N; ++_i) {
+                write_one_default(arr[_i]);
+            }
+        }
+        return *this;
+    }
+
+    // ── operator, for std::vector (allocatable arrays) ──
+    template<typename T>
+    write_builder& operator,(const std::vector<T>& vec) {
+        if (!fp) return *this;
+        if (is_unformatted) {
+            _unformatted_begin_record();
+            fwrite(vec.data(), sizeof(T), vec.size(), fp);
+        } else if (fmt) {
+            for (size_t _i = 0; _i < vec.size(); ++_i) {
+                write_one_fmt(vec[_i]);
+            }
+        } else {
+            for (size_t _i = 0; _i < vec.size(); ++_i) {
+                write_one_default(vec[_i]);
+            }
+        }
+        return *this;
+    }
+
+    // ── operator, for f2c::arr (unified Eigen-based array type, owns or view) ──
+    template<typename T, int N>
+    write_builder& operator,(const f2c::arr<T, N>& arr) {
+        if (!fp) return *this;
+        if (is_unformatted) {
+            _unformatted_begin_record();
+            fwrite(arr.data(), sizeof(T), static_cast<size_t>(arr.capacity()), fp);
+        } else if (fmt) {
+            for (int _i = 0; _i < arr.capacity(); ++_i) {
+                write_one_fmt(arr[_i]);
+            }
+        } else {
+            for (int _i = 0; _i < arr.capacity(); ++_i) {
+                write_one_default(arr[_i]);
+            }
+            prev_char = is_fstring<T>::value;
+        }
+        return *this;
+    }
+
+    // ── operator, for f2c::ptr_array (F90 POINTER arrays) ──
+    template<typename T>
+    write_builder& operator,(const f2c::ptr_array<T>& parr) {
+        if (!fp) return *this;
+        if (is_unformatted) {
+            _unformatted_begin_record();
+            fwrite(parr.data(), sizeof(T), parr.size(), fp);
+        } else if (fmt) {
+            for (size_t _i = 0; _i < parr.size(); ++_i) {
+                write_one_fmt(parr[_i]);
+            }
+        } else {
+            for (size_t _i = 0; _i < parr.size(); ++_i) {
+                write_one_default(parr[_i]);
+            }
+        }
+        return *this;
+    }
+
+    // ── operator, for implied-DO with external var ref ──
+    template<typename T>
+    write_builder& operator,(const implied_do_ref<T>& ido) {
+        if (!fp) return *this;
+        if (is_unformatted) {
+            _unformatted_begin_record();
+            ido.for_each([this](const T& val) { fwrite(&val, sizeof(T), 1, fp); });
+        } else if (fmt) {
+            ido.for_each([this](const T& val) { write_one_fmt(val); });
+        } else {
+            ido.for_each([this](const T& val) { this->write_one_default(val); });
+            // prev_char is preserved from the last write_one_default call
+            first = false;
+        }
+        return *this;
+    }
+
+    // ── operator, for implied-DO (formatted mode) ──
+    template<typename F>
+    write_builder& operator,(const implied_do<F>& ido) {
+        if (!fp) return *this;
+        if (is_unformatted) {
+            _unformatted_begin_record();
+            ido.for_each([this](const auto& val) {
+                fwrite(&val, sizeof(std::decay_t<decltype(val)>), 1, fp);
+            });
+        } else if (fmt) {
+            ido.for_each([this](const auto& val) {
+                write_one_fmt(val);
+            });
+        } else {
+            // List-directed
+            ido.for_each([this](const auto& val) {
+                this->write_one_default(val);
+            });
+            // prev_char is preserved from the last write_one_default call
+            first = false;
+        }
+        return *this;
+    }
+
+    // ── Direct-access seek ──
+    void _seek_to_record() {
+        if (rec_num != 0) {
+            auto& info = units().get_info(unit_num);
+            if (info.recl > 0 && fp) {
+                fseeko(fp, (off_t)(rec_num - 1) * info.recl, SEEK_SET);
+            }
+        }
+    }
+
+    // ── operator, for data_var<T> (unwraps to plain T) ──
+    template<typename T>
+    write_builder& operator,(const f2c::data_var<T>& val) {
+        // Unwrap so write_one_default sees the plain type T and applies
+        // correct formatting instead of falling into the generic branch.
+        return (*this), static_cast<const T&>(val.val);
+    }
+
+    // ── operator, for regular values ──
+    template<typename T>
+    write_builder& operator,(const T& val) {
+        if (!fp || _nested) return *this;
+        // If a nested write occurred since the last comma (e.g. from a
+        // function call in the I/O list), advance the record to match
+        // ifort behavior where the outer write starts a new record.
+        if (f2c_nested_write_occurred) {
+            f2c_nested_write_occurred = false;
+            write_end_record_fp(fp);
+            first = true;
+            col_pos = 0;
+            prev_char = false;
+        }
+        if (is_unformatted) {
+            _unformatted_begin_record();
+            if constexpr (std::is_array_v<std::decay_t<T>>) {
+                for (auto& _elem : val) {
+                    fwrite(&_elem, sizeof(_elem), 1, fp);
+                }
+            } else if constexpr (is_common_arr<std::decay_t<T>>::value) {
+                for (int _i = 0; _i < val.capacity(); _i++) {
+                    fwrite(val.data() + _i, sizeof(val.data()[0]), 1, fp);
+                }
+            } else if constexpr (has_size_and_bracket<T>::value) {
+                for (int _i = 0; _i < static_cast<int>(val.size()); ++_i) {
+                    auto _elem = val[_i];
+                    fwrite(&_elem, sizeof(_elem), 1, fp);
+                }
+            } else {
+                fwrite(&val, sizeof(T), 1, fp);
+            }
+        } else if (fmt) {
+            if (rec_num != 0 && !direct_seek_done) { _seek_to_record(); direct_seek_done = true; }
+            if constexpr (std::is_array_v<std::decay_t<T>>) {
+                for (auto& _elem : val) {
+                    write_one_fmt(_elem);
+                }
+            } else if constexpr (is_common_arr<std::decay_t<T>>::value) {
+                for (int _i = 0; _i < val.capacity(); _i++) {
+                    write_one_fmt(val.data()[_i]);
+                }
+            } else if constexpr (has_size_and_bracket<T>::value) {
+                for (int _i = 0; _i < static_cast<int>(val.size()); ++_i) {
+                    write_one_fmt(val[_i]);
+                }
+            } else {
+                write_one_fmt(val);
+            }
+        } else {
+            if constexpr (has_size_and_bracket<T>::value) {
+                for (int _i = 0; _i < static_cast<int>(val.size()); ++_i) {
+                    write_one_default(val[_i]);
+                }
+            } else {
+                write_one_default(val);
+            }
+        }
+        return *this;
+    }
+
+    template<size_t N>
+    write_builder& operator,(const char (&val)[N]) {
+        if (!fp || _nested) return *this;
+        if (f2c_nested_write_occurred) {
+            f2c_nested_write_occurred = false;
+            write_end_record_fp(fp);
+            first = true;
+            col_pos = 0;
+            prev_char = false;
+        }
+        if (is_unformatted) {
+            _unformatted_begin_record();
+            fwrite(val, 1, N - 1, fp);
+        } else if (fmt) {
+            if (rec_num != 0 && !direct_seek_done) { _seek_to_record(); direct_seek_done = true; }
+            write_one_fmt(val);
+        } else {
+            write_one_default(val);
+        }
+        return *this;
+    }
+
+    template<typename T, size_t N, size_t M>
+    write_builder& operator,(const T (&arr)[N][M]) {
+        for (size_t j = 0; j < M; ++j) {
+            for (size_t i = 0; i < N; ++i) {
+                (*this), arr[i][j];
+            }
+        }
+        return *this;
+    }
+
+    // ── Destructor: finalize output ──
+    ~write_builder() {
+        f2c_write_depth--;
+        if (_nested) {
+            f2c_nested_write_occurred = true;
+            iostat_ptr.assign(0);
+            return;
+        }
+        if (!fp) { write_error = true; iostat_ptr.assign(5007); return; }
+        // Check write access
+        if (!units().can_write(unit_num)) {
+            write_error = true;
+            // Compiler-specific iostat values: gfortran uses 5007, ifort uses 47
+#ifdef F2C_COMPILER_IFORT
+            iostat_ptr.assign(47);
+#else
+            iostat_ptr.assign(5007);
+#endif
+            return;  // silently skip writes to read-only units
+        }
+        if (is_unformatted) {
+            if (_unformatted_data_start >= 0 && rec_num == 0) {
+                // Finalize record markers: write end marker, then fix up header marker
+                // STREAM access has no record markers — just record the file position.
+                if (_is_stream()) {
+                    long _pos = ftell(fp);
+                    if (_pos >= 0) {
+                        try { units().get_info(unit_num).unformatted_rec_end = _pos; } catch (...) {}
+                    }
+                } else {
+                    long _data_end = ftell(fp);
+                    int32_t _data_size = (int32_t)(_data_end - _unformatted_data_start);
+                    // Write end marker (same as header)
+                    fwrite(&_data_size, sizeof(int32_t), 1, fp);
+                    // Seek back to header marker and write actual data size
+                    long _file_end = ftell(fp);
+                    fseeko(fp, _unformatted_data_start - sizeof(int32_t), SEEK_SET);
+                    fwrite(&_data_size, sizeof(int32_t), 1, fp);
+                    // Seek back to end for subsequent appending
+                    fseeko(fp, _file_end, SEEK_SET);
+                    // Record file position for boundary tracking
+                    try { units().get_info(unit_num).unformatted_rec_end = _file_end; } catch (...) {}
+                }
+            } else {
+                // No data written or direct access: just record position
+                long _pos = ftell(fp);
+                if (_pos >= 0) {
+                    try { units().get_info(unit_num).unformatted_rec_end = _pos; } catch (...) {}
+                }
+            }
+            iostat_ptr.assign(0);
+            fflush(fp);
+            return;
+        }
+        if (rec_num != 0) {
+            // Direct access: position past the record, no newline
+            auto& info = units().get_info(unit_num);
+            if (info.recl > 0 && fp) {
+                fseeko(fp, (off_t)rec_num * info.recl, SEEK_SET);
+            }
+            if (fflush(fp) != 0) {
+                write_error = true;
+                iostat_ptr.assign(5007);
+            } else {
+                iostat_ptr.assign(0);
+            }
+            return;
+        }
+        if (!fmt) {
+            // List-directed: emit newline
+            write_end_record_fp(fp);
+        } else {
+            if (!fmt_parsed) {
+                // No items were written (format has only literal text).
+                // Convert the format now and output it.
+                pf_full = fortran_format_to_printf(fmt);
+                while (!pf_full.empty() && (pf_full.back() == '\n' || pf_full.back() == '\r'))
+                    pf_full.pop_back();
+                fmt_parsed = true;
+                // Strip group boundary markers since no data-driven specs will
+                // consume them and they'd leak into output.
+                {
+                    std::string clean;
+                    for (char c : pf_full) {
+                        if (c != '\x02' && c != '\x03' && c != '\x04' && c != '\x06' && c != '\x07') clean += c;
+                    }
+                    trailing = clean;
+                }
+            }
+            // Output trailing literal text (e.g. ')' after last %s).
+            // On the original record, trailing is output when all specs consumed.
+            // On wrapped records, iter_trailing is output for each completed
+            // group iteration when the full trailing is not yet reachable.
+            if (fmt_parsed && !trailing.empty() && item_index >= nspec) {
+                fprintf(fp, "%s", trailing.c_str());
+            } else if (ever_wrapped && group_size > 0 && !iter_trailing.empty()) {
+                int consumed = item_index - data_spec_start;
+                if (consumed > 0 && consumed % group_size == 0) {
+                    fprintf(fp, "%s", iter_trailing.c_str());
+                }
+            }
+            if (!advance_val || strcasecmp(advance_val, "NO") != 0) {
+                // Formatted with ADVANCE='YES': emit newline
+                fprintf(fp, "\n");
+            }
+        }
+        if (fflush(fp) != 0) {
+            write_error = true;
+            iostat_ptr.assign(5007);
+        } else {
+            iostat_ptr.assign(0);
+        }
+        // Check if write errors occurred
+        if (ferror(fp)) { write_error = true; iostat_ptr.assign(5007); }
+        // Truncate file to current position after write (Fortran semantics:
+        // sequential write to existing file truncates remaining old content)
+        if (fp != stdout && fp != stderr && unit_num > 0) {
+            long _pos = ftell(fp);
+            if (_pos > 0) ftruncate(fileno(fp), _pos);
+        }
+    }
+};
+
+// ── Factory functions ──────────────────────────────────────────
+
+inline write_builder write(int unit) {
+    return write_builder(units().get_fp(unit), unit);
+}
+
+inline write_builder write(int unit, const char* fmt) {
+    return write_builder(units().get_fp(unit), fmt, unit);
+}
+
+// ── Unformatted WRITE helper ───────────────────────────────────
+// Usage: f2c::write(10).unformatted(), val;
+// The .unformatted() marks the builder; operator, writes binary.
+
+// ── Internal WRITE (to CHARACTER variable) ─────────────────────
+// Fortran:  WRITE(buf, '(i3)') num
+// C++:      f2c::sprintf(buf, "(i3)"), num;
+//
+// Formats each value into a temp buffer, then assigns to the
+// target fstring<N> (which space-pads).  No trailing newline.
+
+template<size_t N>
+struct sprintf_builder {
+    fstring<N>& target;
+    const char* fmt;
+    char _buf[512];
+    size_t _pos;
+    bool parsed = false;
+    int nspec = 0;
+    int spec_idx = 0;
+    std::string specs[32];
+
+    sprintf_builder(fstring<N>& t, const char* f)
+        : target(t), fmt(f), _pos(0) { _buf[0] = '\0'; }
+
+    sprintf_builder(const sprintf_builder&) = delete;
+    sprintf_builder& operator=(const sprintf_builder&) = delete;
+
+    void parse_format() {
+        if (parsed) return;
+        parsed = true;
+        std::string pf = fortran_format_to_printf(fmt);
+        while (!pf.empty() && (pf.back() == '\n' || pf.back() == '\r'))
+            pf.pop_back();
+        // Split into individual format specifiers (starting with %)
+        // Preserve literal text before/between specifiers
+        const char* s = pf.c_str();
+        // First, collect any literal prefix before the first %
+        std::string prefix;
+        while (*s && *s != '%') { prefix += *s; s++; }
+        while (*s && nspec < 32) {
+            if (*s == '%') {
+                const char* start = s;
+                s++;
+                while (*s && !std::isalpha((unsigned char)*s)) s++;
+                if (*s) s++;
+                // Combine prefix with specifier
+                specs[nspec++] = prefix + std::string(start, s - start);
+                prefix.clear();
+                // Collect any literal text after this spec
+                while (*s && *s != '%') { prefix += *s; s++; }
+            }
+        }
+        // If there's remaining trailing text, it's already handled
+        (void)prefix;
+    }
+
+    // ── Format a single value (consumes one specifier) ──
+    template<typename T>
+    sprintf_builder& operator,(const T& val) {
+        if (!fmt) return *this;
+        parse_format();
+        char part[128];
+        const char* spec = nullptr;
+        if (spec_idx < nspec) {
+            spec = specs[spec_idx].c_str();
+            spec_idx++;
+        } else {
+            spec_idx = 0;
+            spec = specs[0].c_str();
+            spec_idx = 1;
+        }
+        // Handle char + %s format: use %c to avoid undefined behavior
+        if constexpr (std::is_same_v<std::decay_t<T>, char>) {
+            std::string s = spec;
+            if (s.size() >= 2 && s.front() == '%' && s.back() == 's')
+                snprintf(part, sizeof(part), "%c", val);
+            else
+                snprintf(part, sizeof(part), spec, val);
+        } else {
+            snprintf(part, sizeof(part), spec, val);
+        }
+        // Append to buffer
+        size_t clen = strlen(part);
+        if (clen > sizeof(_buf) - _pos - 1)
+            clen = sizeof(_buf) - _pos - 1;
+        memcpy(_buf + _pos, part, clen);
+        _pos += clen;
+        _buf[_pos] = '\0';
+        return *this;
+    }
+
+    // ── Implied-DO ──
+    template<typename Func>
+    sprintf_builder& operator,(const implied_do<Func>& ido) {
+        ido.for_each([this](const auto& val) {
+            (*this), val;
+        });
+        return *this;
+    }
+
+    // ── Implied-DO ref (for (i,i=1,N): uses external var) ──
+    template<typename T>
+    sprintf_builder& operator,(const implied_do_ref<T>& ido) {
+        ido.for_each([this](const auto& val) {
+            (*this), val;
+        });
+        return *this;
+    }
+
+    // ── Destructor: copy to target ──
+    ~sprintf_builder() {
+        target = _buf;
+    }
+};
+
+template<size_t N>
+inline sprintf_builder<N> sprintf(fstring<N>& target, const char* fmt) {
+    return sprintf_builder<N>(target, fmt);
+}
+
+// ── List-directed sprintf (no format string) ──
+// For internal WRITE with list-directed formatting.
+// Formats each value using write_default_fp into a temp buffer,
+// then copies result to the target fstring.
+template<size_t N>
+struct sprintf_list_builder {
+    fstring<N>& target;
+    char _buf[512];
+    size_t _pos;
+
+    sprintf_list_builder(fstring<N>& t) : target(t), _pos(0) { _buf[0] = '\0'; }
+
+    sprintf_list_builder(const sprintf_list_builder&) = delete;
+    sprintf_list_builder& operator=(const sprintf_list_builder&) = delete;
+
+    template<typename T>
+    sprintf_list_builder& operator,(const T& val) {
+        // Format using snprintf into a temp string, then append
+        char tmp[128];
+        if constexpr (std::is_same_v<T, f2c_integer> || std::is_integral_v<T>) {
+            // Fortran list-directed internal write uses I12 format without leading space
+            // F2C_FMT_INTEGER has leading space which is correct for stdout but not for internal
+            snprintf(tmp, sizeof(tmp), "%12d", (int)val);
+        } else if constexpr (std::is_same_v<T, f2c_real>) {
+            std::string s = fortran_list_real<9>((double)val);
+            snprintf(tmp, sizeof(tmp), "%s", s.c_str());
+        } else {
+            snprintf(tmp, sizeof(tmp), " %d", (int)val);
+        }
+        size_t clen = strlen(tmp);
+        if (clen > sizeof(_buf) - _pos - 1)
+            clen = sizeof(_buf) - _pos - 1;
+        memcpy(_buf + _pos, tmp, clen);
+        _pos += clen;
+        _buf[_pos] = '\0';
+        return *this;
+    }
+
+    ~sprintf_list_builder() {
+        target = _buf;
+    }
+
+    // ── Implied-DO ──
+    template<typename Func>
+    sprintf_list_builder& operator,(const implied_do<Func>& ido) {
+        ido.for_each([this](const auto& val) {
+            (*this), val;
+        });
+        return *this;
+    }
+
+    // ── Implied-DO ref ──
+    template<typename T>
+    sprintf_list_builder& operator,(const implied_do_ref<T>& ido) {
+        ido.for_each([this](const auto& val) {
+            (*this), val;
+        });
+        return *this;
+    }
+};
+
+template<size_t N>
+inline sprintf_list_builder<N> sprintf(fstring<N>& target) {
+    return sprintf_list_builder<N>(target);
+}
+
+// ── Helper: normalise char → const char* for snprintf ──
+// snprintf %s with a char argument is UB; wrap it to a single-char string.
+template<typename T>
+inline T&& _sprintf_arg(T&& arg) { return std::forward<T>(arg); }
+inline const char* _sprintf_arg(char c) {
+    thread_local char _f2c_buf[2] = "";
+    _f2c_buf[0] = c;
+    return _f2c_buf;
+}
+
+// ── Single-format sprintf (variadic) ──
+// Formats values according to Fortran format, strips trailing newline,
+// writes result into an fstring<N> target.
+// Usage: f2c::sprintf_to(buf, "(i1,a1)", i, "*");
+template<size_t N, typename... Args>
+inline void sprintf_to(fstring<N>& target, const char* fmt, Args... args) {
+    std::string pf = fortran_format_to_printf(fmt);
+    while (!pf.empty() && (pf.back() == '\n' || pf.back() == '\r'))
+        pf.pop_back();
+    char buf[256];
+    snprintf(buf, sizeof(buf), pf.c_str(), _sprintf_arg(args)...);
+    target = buf;
+}
+
+// ── sprintf_to for substring target ──
+// Formats values, strips newline, copies to target(start..end).
+// Usage: f2c::sprintf_to(buf(2:3), "(i1,a1)", i, "*");
+// In C++: f2c::sprintf_sub(buf, start, end, fmt, args...);
+template<size_t N, typename... Args>
+inline void sprintf_sub(fstring<N>& target, int start, int end, const char* fmt, Args... args) {
+    std::string pf = fortran_format_to_printf(fmt);
+    while (!pf.empty() && (pf.back() == '\n' || pf.back() == '\r'))
+        pf.pop_back();
+    char buf[256];
+    snprintf(buf, sizeof(buf), pf.c_str(), _sprintf_arg(args)...);
+    for (int k = start, j = 0; k <= end && buf[j]; k++, j++)
+        target(k) = buf[j];
+}
+
+inline void write_unformatted(int unit, const void* data, size_t size) {
+    FILE* fp = units().get_fp(unit);
+    if (fp) fwrite(data, 1, size, fp);
+}
+
+inline void read_unformatted(int unit, void* data, size_t size) {
+    FILE* fp = units().get_fp(unit);
+    if (fp) fread(data, 1, size, fp);
+}
+
+} // namespace f2c
+
+// ── I/O support for f2c::data_var ──────────────────────────────
+// Unwrap data_var before formatting to avoid template mismatch
+
+#include "f2c_data.h"
+
+namespace f2c {
+
+template<typename T>
+inline void write_default_fp(FILE* fp, const data_var<T>& dv) {
+    write_default_fp(fp, static_cast<const T&>(dv));
+}
+
+template<typename T>
+inline void write_default_nospace_fp(FILE* fp, const data_var<T>& dv) {
+    write_default_nospace_fp(fp, static_cast<const T&>(dv));
+}
+
+} // namespace f2c

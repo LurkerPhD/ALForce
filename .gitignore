@@ -56,7 +56,9 @@ htmlcov/
 
 
 build_testtasks_done.txt
-build_test/
+build_test*/
 
 *.bak
 my_math.mod
+
+NASTRAN

@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""
+DeepF2C — Fortran to C++ Transpiler Pipeline Scheduler.
+"""
+import sys, os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import argparse
+import subprocess
+from pathlib import Path
+from src.pipeline_utils import (
+    STEP_ORDER, check_step_done, get_completed_steps, get_next_step,
+    load_config, collect_fortran_files,
+)
+
+
+STEPS = [
+    ("discover",   "src.steps.step1_discover"),
+    ("preproc",    "src.steps.step2_preproc"),
+    ("parse",      "src.steps.step3_parse"),
+    ("analyze",    "src.steps.step4_analyze"),
+    ("transform",  "src.steps.step5_transform"),
+    ("generate",   "src.steps.step6_generate"),
+    ("package",    "src.steps.step7_package"),
+]
+
+STEP_INDEX = {name: i for i, (name, _) in enumerate(STEPS)}
+
+# Determine the project root directory
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_STEP_SCRIPTS = {
+    "discover":   os.path.join(_PROJECT_ROOT, "src", "steps", "step1_discover.py"),
+    "preproc":    os.path.join(_PROJECT_ROOT, "src", "steps", "step2_preproc.py"),
+    "parse":      os.path.join(_PROJECT_ROOT, "src", "steps", "step3_parse.py"),
+    "analyze":    os.path.join(_PROJECT_ROOT, "src", "steps", "step4_analyze.py"),
+    "transform":  os.path.join(_PROJECT_ROOT, "src", "steps", "step5_transform.py"),
+    "generate":   os.path.join(_PROJECT_ROOT, "src", "steps", "step6_generate.py"),
+    "package":    os.path.join(_PROJECT_ROOT, "src", "steps", "step7_package.py"),
+}
+
+
+def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
+             config_path: str = None, output_dir: str = "f2c_output", force: bool = False,
+             int8: bool = False, real8: bool = False,
+             fc: str = "gfortran", include_dirs: list = None,
+             quiet: bool = False):
+    """Run a single pipeline step."""
+    script_path = _STEP_SCRIPTS.get(step_name, script)
+    cmd = [sys.executable, script_path, "--work-dir", work_dir]
+
+    if paths and step_name == "discover":
+        cmd.extend(["--paths"] + paths)
+    if config_path:
+        cmd.extend(["--config", config_path])
+    if step_name == "preproc" and include_dirs:
+        for d in include_dirs:
+            cmd.extend(["--include-dir", d])
+    if step_name == "generate":
+        cmd.extend(["--output-dir", output_dir])
+        cmd.extend(["--fc", fc])
+        if int8:
+            cmd.append("--int8")
+        if real8:
+            cmd.append("--real8")
+    if step_name == "package":
+        cmd.extend(["--output-dir", output_dir])
+    if force:
+        cmd.append("--force")
+
+    if not quiet:
+        print(f"[RUN ] {step_name} — {os.path.basename(script_path)}")
+    stdout_val = subprocess.DEVNULL if quiet else None
+    result = subprocess.run(cmd, cwd=os.getcwd(), stdout=stdout_val, stderr=stdout_val)
+    if result.returncode != 0:
+        if not quiet:
+            print(f"[FAIL] {step_name} exited with code {result.returncode}")
+        sys.exit(result.returncode)
+    if not quiet:
+        print(f"[DONE] {step_name}")
+
+
+def cmd_status(work_dir: str, quiet: bool = False):
+    """Show pipeline status."""
+    if quiet:
+        return
+    completed = get_completed_steps(work_dir)
+    next_step = get_next_step(work_dir)
+
+    print(f"Work directory: {work_dir}")
+    print(f"Completed steps: {completed if completed else '(none)'}")
+    if next_step:
+        print(f"Next step: {next_step}")
+    else:
+        print("All steps completed.")
+    print()
+
+
+def cmd_clean(work_dir: str, quiet: bool = False):
+    """Clean intermediate files."""
+    import shutil
+    wd = Path(work_dir)
+    if wd.exists():
+        shutil.rmtree(wd)
+        if not quiet:
+            print(f"Cleaned {work_dir}/")
+    out = Path("f2c_output")
+    if out.exists():
+        shutil.rmtree(out)
+        if not quiet:
+            print(f"Cleaned f2c_output/")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="DeepF2C — Fortran to C++ Transpiler",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  deepf2c src/                          # Convert all Fortran files in src/
+  deepf2c src/main.f                    # Convert a single file
+  deepf2c --config project.json         # Use JSON config
+  deepf2c --to-step parse src/          # Only parse, don't generate
+  deepf2c --from-step generate          # Resume from code generation
+  deepf2c --step parse src/             # Run only the parse step
+  deepf2c --status                      # Show pipeline status
+  deepf2c --clean                       # Clean intermediate files
+        """
+    )
+
+    parser.add_argument("paths", nargs="*", help="Input paths (files, dirs, globs, or JSON config)")
+    parser.add_argument("--config", "-c", default=None, help="JSON config file path")
+    parser.add_argument("--work-dir", "-w", default=".f2c_work", help="Working directory for intermediates")
+    parser.add_argument("--output-dir", "-o", default="f2c_output", help="Output directory for generated C++")
+    parser.add_argument("--from-step", default=None, choices=[s[0] for s in STEPS],
+                       help="Start from this step")
+    parser.add_argument("--to-step", default=None, choices=[s[0] for s in STEPS],
+                       help="Stop after this step")
+    parser.add_argument("--step", default=None, choices=[s[0] for s in STEPS],
+                       help="Run only this single step")
+    parser.add_argument("--force", "-f", action="store_true", help="Force re-run all steps")
+    parser.add_argument("--dry-run", action="store_true", help="Show what would be done")
+    parser.add_argument("--status", action="store_true", help="Show pipeline status")
+    parser.add_argument("--clean", action="store_true", help="Clean intermediate files")
+    parser.add_argument("--int8", action="store_true", help="Assume INTEGER is 8 bytes (Fortran -i8)")
+    parser.add_argument("--real8", action="store_true", help="Assume REAL is 8 bytes (Fortran -r8)")
+    parser.add_argument("--fc", default="gfortran", help="Fortran compiler name (gfortran, ifort, etc.)")
+    parser.add_argument("--include-dir", action="append", default=[],
+                        help="Additional directory to search for INCLUDE files (may be repeated)")
+    parser.add_argument("--quiet", "-q", action="store_true",
+                        help="Suppress all stdout output")
+
+    args = parser.parse_args()
+
+    # Handle meta-commands
+    if args.clean:
+        cmd_clean(args.work_dir, quiet=args.quiet)
+        return
+
+    if args.status:
+        cmd_status(args.work_dir, quiet=args.quiet)
+        return
+
+    # Determine paths
+    paths = list(args.paths) if args.paths else []
+
+    # Load config if specified
+    config = {}
+    if args.config:
+        config = load_config(args.config)
+        if not paths and "f" in config:
+            paths = config["f"]
+
+    # Check for JSON config passed as path argument
+    if len(paths) == 1 and paths[0].endswith(".json"):
+        config = load_config(paths[0])
+        if "f" in config:
+            paths = config["f"]
+        else:
+            paths = [paths[0]]  # might be a JSON that is also a config
+
+    if not paths and not args.from_step:
+        print("ERROR: No input paths specified.", file=sys.stderr)
+        print("Usage: deepf2c <paths...>  or  deepf2c --from-step <step>", file=sys.stderr)
+        sys.exit(1)
+
+    # Determine step range
+    if args.step:
+        # Single step
+        start_idx = STEP_INDEX[args.step]
+        end_idx = start_idx
+    else:
+        start_idx = STEP_INDEX.get(args.from_step, 0)
+        end_idx = STEP_INDEX.get(args.to_step, len(STEPS) - 1)
+
+    # Create work dir
+    os.makedirs(args.work_dir, exist_ok=True)
+
+    # Show plan
+    if not args.quiet:
+        print(f"DeepF2C Pipeline: steps {STEPS[start_idx][0]} \u2192 {STEPS[end_idx][0]}")
+        print(f"Work dir: {args.work_dir}/")
+        print(f"Output dir: {args.output_dir}/")
+        if paths:
+            print(f"Input: {len(paths)} path(s)")
+        print()
+
+    if args.dry_run:
+        if not args.quiet:
+            print("Dry run \u2014 no files will be modified.")
+        return
+
+    # Run steps
+    for i in range(start_idx, end_idx + 1):
+        step_name, script = STEPS[i]
+
+        # Check if step is already done (skip for incremental)
+        if check_step_done(step_name, args.work_dir) and not args.force and not args.step:
+            if not args.quiet:
+                print(f"[SKIP] {step_name} \u2014 already done (use --force to re-run)")
+            continue
+
+        run_step(step_name, script, args.work_dir,
+                paths=paths if step_name == "discover" else None,
+                config_path=args.config,
+                output_dir=args.output_dir,
+                force=args.force,
+                int8=args.int8,
+                real8=args.real8,
+                fc=args.fc,
+                include_dirs=args.include_dir,
+                quiet=args.quiet)
+
+    if not args.quiet:
+        print()
+        print("Pipeline complete.")
+
+
+if __name__ == "__main__":
+    main()

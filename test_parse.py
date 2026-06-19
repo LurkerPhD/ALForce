@@ -3,11 +3,11 @@
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from deepf2c.pipeline_utils import collect_fortran_files
-from deepf2c.lexer.lexer import FortranLexer
-from deepf2c.parser.parser import FortranParser, ParseError
+from src.pipeline_utils import collect_fortran_files
+from src.lexer.lexer import FortranLexer
+from src.parser.parser import FortranParser, ParseError
 
-files = collect_fortran_files(['test/'])
+files = collect_fortran_files(['tests/'])
 ok = 0
 fail = 0
 fail_list = []

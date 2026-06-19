@@ -13640,7 +13640,7 @@ class CppGenerator:
             lines.append("")
         return "\n".join(lines)
 
-    def _generate_common_blocks_cpp(self) -> str:
+    def _generate_common_blocks_cpp(self, extern_only: bool = False) -> str:
         """Generate common_blocks.cpp with COMMON block buffer definitions.
         
         Defines the extern \"C\" char arrays that back each COMMON block.
@@ -13657,7 +13657,8 @@ class CppGenerator:
             sym = binfo.get('sym', f'{bname}_')
             total = binfo.get('total_size', 0)
             lines.append(f"    // COMMON /{bname}/ ({total} bytes)")
-            lines.append(f"    char {sym}[{total}] = {{0}};")
+            if not extern_only:
+                lines.append(f"    char {sym}[{total}] = {{0}};")
         lines.append("} // extern \"C\"")
         lines.append("")
         return "\n".join(lines)

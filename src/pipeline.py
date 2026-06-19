@@ -124,6 +124,7 @@ Examples:
   deepf2c --config project.json         # Use JSON config
   deepf2c --project /path/to/proj       # Scan project directory
   deepf2c --project /path --manifest m.json  # With manifest
+  deepf2c --single path/to/a.f          # Single file (directory as project root)
   deepf2c --to-step parse src/          # Only parse, don't generate
   deepf2c --from-step generate          # Resume from code generation
   deepf2c --step parse src/             # Run only the parse step
@@ -136,6 +137,7 @@ Examples:
     parser.add_argument("--config", "-c", default=None, help="JSON config file path")
     parser.add_argument("--project", default=None, help="Scan project directory recursively")
     parser.add_argument("--manifest", default=None, help="Manifest JSON file (with --project)")
+    parser.add_argument("--single", default=None, help="Single file: treat file's parent dir as project root")
     parser.add_argument("--work-dir", "-w", default=".f2c_work", help="Working directory for intermediates")
     parser.add_argument("--output-dir", "-o", default="f2c_output", help="Output directory for generated C++")
     parser.add_argument("--from-step", default=None, choices=[s[0] for s in STEPS],
@@ -185,6 +187,14 @@ Examples:
     if args.manifest and not args.project:
         # Standalone manifest (paths relative to manifest's parent dir)
         paths = load_manifest(args.manifest)
+
+    # Single file mode: treat file's parent directory as project root
+    if args.single and not paths:
+        single_path = args.single
+        if not os.path.isfile(single_path):
+            print(f"ERROR: Single file not found: {single_path}", file=sys.stderr)
+            sys.exit(1)
+        paths = [os.path.abspath(single_path)]
 
     # Load config if specified (only if no paths from project/manifest)
     config = {}

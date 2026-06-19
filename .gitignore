@@ -61,4 +61,4 @@ build_test*/
 *.bak
 my_math.mod
 
-NASTRAN
+benchmarks/output

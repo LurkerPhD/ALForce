@@ -75,6 +75,7 @@ def setup_logging(work_dir: str, step_name: str):
 
 STEP_OUTPUT_FILES = {
     "discover":   "manifest.json",
+    "survey":     "survey.json",
     "preproc":    "preproc.json",
     "parse":      "parse.json",
     "analyze":    "analyze.json",
@@ -83,7 +84,7 @@ STEP_OUTPUT_FILES = {
     "package":    "f2c_report.json",
 }
 
-STEP_ORDER = ["discover", "preproc", "parse", "analyze", "transform", "generate", "package"]
+STEP_ORDER = ["discover", "survey", "preproc", "parse", "analyze", "transform", "generate", "package"]
 
 
 def check_step_done(step_name: str, work_dir: str) -> bool:

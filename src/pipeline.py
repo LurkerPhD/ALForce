@@ -16,6 +16,7 @@ from src.pipeline_utils import (
 
 STEPS = [
     ("discover",   "src.steps.step1_discover"),
+    ("survey",     "src.steps.step_survey"),
     ("preproc",    "src.steps.step2_preproc"),
     ("parse",      "src.steps.step3_parse"),
     ("analyze",    "src.steps.step4_analyze"),
@@ -30,6 +31,7 @@ STEP_INDEX = {name: i for i, (name, _) in enumerate(STEPS)}
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _STEP_SCRIPTS = {
     "discover":   os.path.join(_PROJECT_ROOT, "src", "steps", "step1_discover.py"),
+    "survey":     os.path.join(_PROJECT_ROOT, "src", "steps", "step_survey.py"),
     "preproc":    os.path.join(_PROJECT_ROOT, "src", "steps", "step2_preproc.py"),
     "parse":      os.path.join(_PROJECT_ROOT, "src", "steps", "step3_parse.py"),
     "analyze":    os.path.join(_PROJECT_ROOT, "src", "steps", "step4_analyze.py"),

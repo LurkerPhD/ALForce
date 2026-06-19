@@ -1,0 +1,4 @@
+# Only main.f is converted to C++. All other files stay
+# as native Fortran and are linked as Fortran objects.
+# The native Fortran files share COMMON /data/.
+main.f

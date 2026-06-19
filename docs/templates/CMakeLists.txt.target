@@ -1,0 +1,74 @@
+# ═════════════════════════════════════════════════════════════════════════
+# DeepF2C  Target Project CMake Integration Template
+#
+# Usage:
+#   1. Run pipeline to generate C++ code into f2c_output/
+#   2. Place this CMakeLists.txt in the project root
+#   3. cmake . && make
+# ═════════════════════════════════════════════════════════════════════════
+
+cmake_minimum_required(VERSION 3.16)
+project(my_project LANGUAGES C CXX Fortran)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED True)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+# ── Configuration ────────────────────────────────────────────
+option(INT8   "INTEGER is 8 bytes" ON)
+option(REAL8  "REAL is 8 bytes"    ON)
+set(FC_COMPILER "ifort" CACHE STRING "Fortran compiler short name")
+
+# ── Compiler flags ───────────────────────────────────────────
+if(FC_COMPILER MATCHES "ifort")
+    set(F2C_FORT_FLAGS "-zero -fpscomp:general -assume:byterecl -w -fPIE")
+    if(INT8)  set(F2C_FORT_FLAGS "${F2C_FORT_FLAGS} -i8")  endif()
+    if(REAL8) set(F2C_FORT_FLAGS "${F2C_FORT_FLAGS} -r8")  endif()
+else()
+    set(F2C_FORT_FLAGS "-std=legacy -fPIE")
+    if(INT8)  set(F2C_FORT_FLAGS "${F2C_FORT_FLAGS} -fdefault-integer-8")  endif()
+    if(REAL8) set(F2C_FORT_FLAGS "${F2C_FORT_FLAGS} -fdefault-real-8")     endif()
+endif()
+
+set(CMAKE_Fortran_FLAGS "${F2C_FORT_FLAGS}" CACHE STRING "Fortran flags" FORCE)
+
+# ── DeepF2C paths ────────────────────────────────────────────
+set(F2C_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src")
+set(F2C_GEN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/f2c_output")
+
+# ── Native Fortran sources ───────────────────────────────────
+file(GLOB_RECURSE FORT_SRCS
+    "${CMAKE_CURRENT_SOURCE_DIR}/fortran/*.f"
+    "${CMAKE_CURRENT_SOURCE_DIR}/fortran/*.f90"
+)
+
+# ── Generated C++ sources ────────────────────────────────────
+file(GLOB GENERATED_CPP "${F2C_GEN_DIR}/*.cpp")
+list(FILTER GENERATED_CPP EXCLUDE REGEX "common_blocks\\.cpp$")
+
+set(COMMON_CPP "${F2C_GEN_DIR}/common_blocks.cpp")
+if(EXISTS "${COMMON_CPP}")
+    set(CPP_SOURCES ${GENERATED_CPP} "${COMMON_CPP}")
+else()
+    set(CPP_SOURCES ${GENERATED_CPP})
+endif()
+
+# ── Mixed executable (C++ converted + native Fortran) ────────
+add_executable(my_project_cpp ${CPP_SOURCES} ${FORT_SRCS})
+set_source_files_properties(${FORT_SRCS} PROPERTIES COMPILE_FLAGS "-fPIE")
+
+target_include_directories(my_project_cpp PRIVATE
+    "${F2C_GEN_DIR}"        # Generated .h with ABI declarations
+    "${F2C_SRC_DIR}"        # Runtime headers
+)
+target_link_libraries(my_project_cpp PRIVATE m)
+
+# ── Native Fortran reference executable ──────────────────────
+add_executable(my_project_fort ${FORT_SRCS})
+
+# ── Optional: libf2c_common.so ──────────────────────────────
+option(USE_F2C_COMMON_SO "Use libf2c_common.so for COMMON blocks" OFF)
+if(USE_F2C_COMMON_SO)
+    add_subdirectory(common_so)
+    target_link_libraries(my_project_cpp PRIVATE f2c_common)
+endif()

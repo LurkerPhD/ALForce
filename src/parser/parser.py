@@ -4094,7 +4094,7 @@ class FortranParser:
             left = UnaryOp(op=tok.value, operand=operand)
         elif tok.kind == TokenKind.OPERATOR and tok.value.upper() == ".NOT.":
             self.advance()
-            operand = self.parse_primary()
+            operand = self.parse_expression(min_prec=self._get_prec(".NOT."))
             if operand is None:
                 return None
             left = UnaryOp(op=".NOT.", operand=operand)

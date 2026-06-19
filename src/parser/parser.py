@@ -242,13 +242,21 @@ class FortranParser:
             elif keyword == "FUNCTION":
                 units.append(self.parse_function())
             elif keyword == "BLOCK":
-                # Could be BLOCK DATA or just BLOCK
-                self.advance()
-                if self.peek().value.upper() == "DATA":
-                    self.advance()
+                # Could be BLOCK DATA program unit, BLOCK construct, or BLOCK as identifier
+                # Check next token to decide.
+                _next_kind = self.tokens[self.pos + 1].kind if self.pos + 1 < len(self.tokens) else TokenKind.EOF
+                _next_val = self.tokens[self.pos + 1].value.upper() if _next_kind == TokenKind.KEYWORD else ""
+                if _next_val == "DATA":
+                    self.advance()  # consume BLOCK
+                    self.advance()  # consume DATA
                     units.append(self.parse_block_data())
                 else:
-                    raise ParseError("Expected BLOCK DATA", tok)
+                    # BLOCK used as identifier — parse as statement in implied program
+                    stmt = self.parse_assignment_or_call()
+                    prog = Program(name="implied_program", source_file=self.source_file)
+                    prog.body.append(stmt)
+                    self._parse_remaining_into_body(prog.body)
+                    units.append(prog)
             elif keyword == "MODULE":
                 units.append(self.parse_module())
             elif keyword == "TYPE":
@@ -314,10 +322,18 @@ class FortranParser:
 
             # New program unit keywords terminate the current implied program body
             # so they can be properly handled by the main parse() loop.
+            # BLOCK only terminates when followed by DATA (BLOCK DATA program unit).
             if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() in (
-                "SUBROUTINE", "FUNCTION", "PROGRAM", "MODULE", "BLOCK",
+                "SUBROUTINE", "FUNCTION", "PROGRAM", "MODULE",
             ):
                 break
+            if (self.peek().kind == TokenKind.KEYWORD and
+                self.peek().value.upper() == "BLOCK"):
+                # Only break for BLOCK DATA, not for BLOCK used as variable name
+                if (self.pos + 1 < len(self.tokens) and
+                    self.tokens[self.pos + 1].kind == TokenKind.KEYWORD and
+                    self.tokens[self.pos + 1].value.upper() == "DATA"):
+                    break
 
             # Check for TYPE :: name ... END TYPE block inside body
             if (self.peek().kind == TokenKind.KEYWORD and
@@ -1353,7 +1369,7 @@ class FortranParser:
             "EXTERNAL", "INTRINSIC", "DATA", "EQUIVALENCE", "POINTER",
             "IF", "DO", "GOTO", "GO", "CALL", "RETURN", "STOP", "PAUSE",
             "CONTINUE", "CYCLE", "EXIT", "END", "PROGRAM", "SUBROUTINE",
-            "FUNCTION", "BLOCK", "MODULE", "READ", "WRITE", "PRINT",
+            "FUNCTION", "MODULE", "READ", "WRITE", "PRINT",
             "OPEN", "CLOSE", "REWIND", "BACKSPACE", "ENDFILE", "INQUIRE",
             "FORMAT", "WHERE", "FORALL", "SELECT", "ALLOCATE", "DEALLOCATE",
             "NULLIFY", "ASSIGN", "ENTRY", "NAMELIST", "ELSE", "ELSEIF", "ENDIF",

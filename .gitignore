@@ -66,3 +66,6 @@ benchmarks/output
 # tests cache txt
 tests/*_ifort.txt
 tests/*_gfortran.txt
+
+# benchmarks
+benchmarks/

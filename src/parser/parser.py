@@ -438,7 +438,7 @@ class FortranParser:
     def parse_program(self) -> Program:
         self.advance()  # PROGRAM
         name = ""
-        if self.peek().kind == TokenKind.IDENTIFIER:
+        if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
             name = self.advance().value
         self.skip_eol()
 
@@ -449,7 +449,7 @@ class FortranParser:
     def parse_subroutine(self) -> Subroutine:
         self.advance()  # SUBROUTINE
         name = ""
-        if self.peek().kind == TokenKind.IDENTIFIER:
+        if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
             name = self.advance().value
         else:
             raise ParseError("Expected subroutine name", self.peek())
@@ -612,7 +612,7 @@ class FortranParser:
                 return_type = "DOUBLE PRECISION"
 
         name = ""
-        if self.peek().kind == TokenKind.IDENTIFIER:
+        if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
             name = self.advance().value
 
         # Parse parameters
@@ -620,7 +620,7 @@ class FortranParser:
         if self.match(TokenKind.DELIMITER, "("):
             self.advance()
             while not self.match(TokenKind.DELIMITER, ")"):
-                if self.peek().kind == TokenKind.IDENTIFIER:
+                if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                     params.append({"type": "variable", "name": self.advance().value})
                 elif self.match(TokenKind.DELIMITER, ","):
                     self.advance()
@@ -750,7 +750,7 @@ class FortranParser:
         self.advance()  # skip FUNCTION
 
         name = ""
-        if self.peek().kind == TokenKind.IDENTIFIER:
+        if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
             name = self.advance().value
 
         # Parse parameters
@@ -758,7 +758,7 @@ class FortranParser:
         if self.match(TokenKind.DELIMITER, "("):
             self.advance()
             while not self.match(TokenKind.DELIMITER, ")"):
-                if self.peek().kind == TokenKind.IDENTIFIER:
+                if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                     params.append({"type": "variable", "name": self.advance().value})
                 elif self.match(TokenKind.DELIMITER, ","):
                     self.advance()

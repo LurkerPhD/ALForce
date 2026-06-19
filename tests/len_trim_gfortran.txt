@@ -1,9 +1,0 @@
-Abc  P
-Abc Q
-AbcR
-AbS
-AbcT
-AbcU
-AbcV
-AbW
-X

@@ -1,2 +1,0 @@
-str starts with a blank
-str does not start with a blank

@@ -1,5 +1,0 @@
- foo
- bar                    1
- 200 correct
- bar                    2
- 500 correct

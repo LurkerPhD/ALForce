@@ -1,9 +1,0 @@
-Buffer via COMMON + EQUIVALENCE:
-   1.0   2.0   3.0   4.0  41.0  42.0  43.0  44.0
-Accessed via Cray pointer:
-   3.0   4.0  41.0
-After Cray pointer modification:
-   1.0   2.0  77.0  88.0
-  41.0  42.0  43.0  44.0
-After sub_worker:
-  -1.0   2.0  77.0  88.0  41.0  42.0  43.0 -99.0

@@ -1,2 +1,0 @@
- Hollerith to Integer Array:          302         303
- Hollerith to Integer Array: 302 303 

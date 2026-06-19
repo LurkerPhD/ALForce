@@ -1,1 +1,0 @@
- IAND(ICODE,2**IPROC) =                    8

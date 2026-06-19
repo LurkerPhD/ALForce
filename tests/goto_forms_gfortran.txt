@@ -1,4 +1,0 @@
- the value of i is                   20
- jumped into label 10.
- jumped into label 15.
- jumped into label 20.

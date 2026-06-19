@@ -1,2 +1,0 @@
- LOC of integer array (first element):                    32
- LOC of real array (first element):                    64

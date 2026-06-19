@@ -1,6 +1,0 @@
- file 12 err at 15, ios=                 5001
- file 12 end at 20, ios=                   -1
- file 12 err at 25, ios=                   -1
- file 13 err at 35, ios=                 5001
- file 14 end at 40, ios=                   -1
- file 14 err at 45, ios=                   -1

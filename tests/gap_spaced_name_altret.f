@@ -1,0 +1,11 @@
+C Source: NASTRAN/mis/a82int.f (line 1) — subroutine name with spaces + alternate return
+C Pattern: spaced_identifier — 'A8 2 INT' == 'A82INT'; combined with '*' alt return
+C ifort:     OK (prints: OK)
+C deepf2c:   FAIL (parse: Expected DELIMITER at line 9, col 28: '*')
+      PROGRAM GAP_SPACED_NAME_ALTRET
+      CALL A82INT(1)
+      END
+      SUBROUTINE A8 2 INT (*,N)
+      INTEGER N
+      PRINT *, 'OK'
+      END

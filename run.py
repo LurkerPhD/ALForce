@@ -225,7 +225,7 @@ def main():
             [f"f2c_{t}_{fc_short}" for t in build_fort] +
             [f"f2c_{t}_cpp" for t in todo]
         )
-        print(f"fort cached, need_build={set(todo) - cached_tests}")
+        print(f"fort cached={len(cached_tests)}, need_build={len(set(todo) - cached_tests)}")
 
     # ── Compute blacklisted targets ────────────────────────────
     other_skip = (set(active) - set(todo)) if args.run != "fort" else set()

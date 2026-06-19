@@ -1,9 +1,0 @@
-T EQV T:T
-T NEQV T:F
-T EQV F:F
-T NEQV F:T
-F EQV F:T
-F NEQV F:F
-T
-T
-T

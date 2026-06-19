@@ -1,3 +1,0 @@
-NULL:   123    0
-ZERO:   123    0
-blank=zero read:    42

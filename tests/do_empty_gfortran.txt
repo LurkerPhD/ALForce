@@ -1,3 +1,0 @@
-counter:  0
-i after loop:  6
-final counter:  5

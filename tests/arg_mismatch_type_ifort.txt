@@ -1,6 +1,0 @@
-Pass INTEGER to REAL parameter:
-      0.00
-Pass REAL to INTEGER parameter:
-**********
-Pass REAL to DOUBLE parameter (UB but common):
-        1.50000

@@ -1,2 +1,0 @@
-success exercise_file_fmt
-success exercise_internal_star

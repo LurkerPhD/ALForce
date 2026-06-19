@@ -1,2 +1,0 @@
- test: sharing comm-block addr via equivalence
- test: block name overlaps variable name

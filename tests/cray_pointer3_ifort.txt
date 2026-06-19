@@ -1,5 +1,0 @@
- Original 值:                     42
- VALUE 值:                    100
- IPTR 值:                    100
- PTR 值:                    200
- VALUE 值:                    100

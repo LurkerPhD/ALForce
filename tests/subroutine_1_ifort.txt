@@ -1,6 +1,0 @@
- first line in prog.
- output from sub1.
- output from sub1.
- output from sub2.
- output from sub2.
- last line in prog.

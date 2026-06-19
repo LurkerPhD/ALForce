@@ -1,6 +1,0 @@
- value from file =   0.000000000000000E+000 ios =           0
- value from file =   0.000000000000000E+000 ios =           0
- value from txt =   0.000000000000000E+000 ios =           0
- value from buf =   7.000000000000000E-003 ios =           0
- buf33 from buf = "7  " ios =           0
- OK

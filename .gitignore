@@ -62,3 +62,7 @@ build_test*/
 my_math.mod
 
 benchmarks/output
+
+# tests cache txt
+tests/*_ifort.txt
+tests/*_gfortran.txt

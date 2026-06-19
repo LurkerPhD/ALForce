@@ -1,6 +1,0 @@
- F T F "12 "
- T F F
- T F F
- T F F
- F F T
- OK

@@ -1,3 +1,0 @@
- i is zero.
- i is one.
- i is not zero or one.

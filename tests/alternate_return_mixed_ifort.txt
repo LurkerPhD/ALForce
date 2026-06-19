@@ -1,6 +1,0 @@
-Test 1: both positive
-   1.0   2.0
-Test 2: a negative
-alt1 triggered
-Test 3: b negative
-alt2 triggered

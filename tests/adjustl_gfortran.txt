@@ -1,2 +1,0 @@
- Original string: "   Fortran          "
- After ADJUSTL: "Fortran             "

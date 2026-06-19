@@ -1,2 +1,0 @@
- 问题1转出来的MAXCH len无法使用
- Name=MSGName! 问题2 反向赋值

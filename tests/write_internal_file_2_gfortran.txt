@@ -1,6 +1,0 @@
-nums = ( -2  3  )
- 1 2
- aBcDeFgHiJkL            MnOpQrStUvWx            
-                  -56
- 124                     MnOpQrStUvWx            
-                   -56   MnOpQrStUvWx            

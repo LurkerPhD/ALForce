@@ -1,2 +1,0 @@
- i is less than four.
- i is greater than or equal to four.

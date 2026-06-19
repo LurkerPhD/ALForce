@@ -1,5 +1,0 @@
- value from file =   0.000000000000000E+000
- value from file =   0.000000000000000E+000
- value from txt =   0.000000000000000E+000
- value from buf =   7.000000000000000E-003
- OK

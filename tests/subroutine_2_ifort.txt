@@ -1,6 +1,0 @@
- first line in prog.
- sub1                     3
- prog                     7
- sub2                     7                     4
- prog                     8                     5
- last line in prog.

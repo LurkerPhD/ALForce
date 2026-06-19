@@ -146,6 +146,51 @@ def is_free_format(filepath: str) -> bool:
     return Path(filepath).suffix in FREE_FORMAT_EXTENSIONS
 
 
+def scan_project(root: str) -> dict:
+    """Recursively scan a directory for Fortran source files.
+    
+    Returns a manifest dict with keys:
+    - "f": relative paths to .f/.for/.f77 files
+    - "f90": relative paths to .f90/.f95/.f03/.f08 files
+    """
+    root_path = Path(root).resolve()
+    if not root_path.is_dir():
+        print(f"ERROR: Project root not found: {root}", file=sys.stderr)
+        sys.exit(1)
+    
+    f_files = []
+    f90_files = []
+    for root_dir, _, filenames in os.walk(str(root_path)):
+        for fn in sorted(filenames):
+            fp = os.path.join(root_dir, fn)
+            if not is_fortran_file(fp):
+                continue
+            rel = os.path.relpath(fp, str(root_path))
+            ext = os.path.splitext(fn)[1].lower()
+            if ext in (".f90", ".f95", ".f03", ".f08"):
+                f90_files.append(rel)
+            else:
+                f_files.append(rel)
+    return {"f": f_files, "f90": f90_files}
+
+
+def load_manifest(path: str, root: str = "") -> list:
+    """Load a manifest.json and return a list of absolute file paths."""
+    import json
+    with open(path) as f:
+        manifest = json.load(f)
+    paths = []
+    root_path = Path(root).resolve() if root else Path(path).parent.resolve()
+    for key in ("f", "f90"):
+        for rel in manifest.get(key, []):
+            abs_path = os.path.join(str(root_path), rel)
+            if os.path.isfile(abs_path):
+                paths.append(abs_path)
+            else:
+                print(f"WARNING: file not found: {abs_path}", file=sys.stderr)
+    return paths
+
+
 def collect_fortran_files(paths: list) -> list:
     """Collect all Fortran files from a list of paths (files, dirs, or globs)."""
     import glob as globmod

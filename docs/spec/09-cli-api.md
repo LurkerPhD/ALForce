@@ -6,6 +6,10 @@
 # 基本用法
 python pipeline.py <路径...>
 
+# 项目模式
+python pipeline.py --project /path/to/project           # 自动扫描目录
+python pipeline.py --project /path --manifest m.json    # 使用已有清单
+
 # 示例
 python pipeline.py src/myfile.f              # 单个 Fortran 文件
 python pipeline.py src/file1.f file2.f90     # 多个文件
@@ -23,7 +27,20 @@ python pipeline.py -c config.json            # JSON 配置文件
   └── 其他              → 单文件模式
 ```
 
-## 3. JSON 配置文件
+## 3. JSON 配置文件 / manifest.json
+
+支持两种 JSON 格式：传统 config（`{"f": [...], ...}`）和项目清单（manifest.json）。
+
+### manifest.json 格式（仅含文件列表）
+
+```json
+{"f": ["src/main.f", "lib/sub.f"], "f90": ["mod/types.f90"]}
+```
+
+`--project ROOT --manifest manifest.json` 模式下，文件路径相对于 `ROOT` 解析。
+不指定 `--project` 时，相对于 `manifest.json` 所在目录解析。
+
+### 传统 config 格式（含配置选项）
 
 ```json
 {
@@ -69,9 +86,18 @@ python pipeline.py -c config.json            # JSON 配置文件
 from deepf2c.pipeline import run_pipeline
 from deepf2c.codegen.generator import CppGenerator
 from deepf2c.pipeline_utils import collect_fortran_files, read_json, write_json
+from deepf2c.pipeline_utils import scan_project, load_manifest
 
 # 发现文件
 files = collect_fortran_files(["src/", "extra/file.f"])
+
+# 扫描项目目录（manifest 模式）
+manifest = scan_project("/path/to/project")
+# → {"f": ["src/main.f", ...], "f90": ["mod/types.f90", ...]}
+
+# 加载 manifest.json
+paths = load_manifest("manifest.json", root="/path/to/project")
+# → ["/path/to/project/src/main.f", ...]
 
 # 运行单步骤
 from deepf2c.steps import step3_parse

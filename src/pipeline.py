@@ -10,7 +10,7 @@ import subprocess
 from pathlib import Path
 from src.pipeline_utils import (
     STEP_ORDER, check_step_done, get_completed_steps, get_next_step,
-    load_config, collect_fortran_files,
+    load_config, collect_fortran_files, scan_project, load_manifest,
 )
 
 
@@ -121,6 +121,8 @@ Examples:
   deepf2c src/                          # Convert all Fortran files in src/
   deepf2c src/main.f                    # Convert a single file
   deepf2c --config project.json         # Use JSON config
+  deepf2c --project /path/to/proj       # Scan project directory
+  deepf2c --project /path --manifest m.json  # With manifest
   deepf2c --to-step parse src/          # Only parse, don't generate
   deepf2c --from-step generate          # Resume from code generation
   deepf2c --step parse src/             # Run only the parse step
@@ -131,6 +133,8 @@ Examples:
 
     parser.add_argument("paths", nargs="*", help="Input paths (files, dirs, globs, or JSON config)")
     parser.add_argument("--config", "-c", default=None, help="JSON config file path")
+    parser.add_argument("--project", default=None, help="Scan project directory recursively")
+    parser.add_argument("--manifest", default=None, help="Manifest JSON file (with --project)")
     parser.add_argument("--work-dir", "-w", default=".f2c_work", help="Working directory for intermediates")
     parser.add_argument("--output-dir", "-o", default="f2c_output", help="Output directory for generated C++")
     parser.add_argument("--from-step", default=None, choices=[s[0] for s in STEPS],
@@ -164,6 +168,18 @@ Examples:
 
     # Determine paths
     paths = list(args.paths) if args.paths else []
+
+    # Project mode: scan directory or use existing manifest
+    if args.project:
+        if args.manifest:
+            paths = load_manifest(args.manifest, root=args.project)
+        else:
+            manifest = scan_project(args.project)
+            paths = [os.path.join(args.project, p)
+                     for p in manifest.get("f", []) + manifest.get("f90", [])]
+        if not paths:
+            print("ERROR: No Fortran files found in project", file=sys.stderr)
+            sys.exit(1)
 
     # Load config if specified
     config = {}

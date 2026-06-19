@@ -123,6 +123,35 @@ def validate(survey: dict):
     if "calc_mod" not in use_modules:
         errors.append("Missing USE: calc_mod")
 
+    # ── Enhanced: function signatures ──
+    sigs = cf.get("function_signatures", {})
+    for expected_name in ("init_params", "init_state", "set_state", "print_state", "calc_area"):
+        if expected_name not in sigs:
+            errors.append(f"Missing function signature: {expected_name}")
+
+    # ── Enhanced: module relations ──
+    mod_rels = cf.get("module_relations", {})
+    if "calc_mod" not in mod_rels:
+        errors.append("Missing module relations: calc_mod")
+    else:
+        definer_file = mod_rels["calc_mod"].get("definer", "")
+        if "calc_mod" not in definer_file:
+            errors.append(f"calc_mod defined in unexpected file: {definer_file}")
+
+    # ── Enhanced: COMMON topology ──
+    common_top = cf.get("common_topology", {})
+    if "state" not in common_top:
+        errors.append("Missing COMMON topology: state")
+    elif common_top["state"].get("count", 0) < 2:
+        errors.append(f"COMMON /state/ should appear in >=2 files, got {common_top['state']['count']}")
+
+    # ── Module definers ──
+    mod_defs = cf.get("module_definers", {})
+    if "calc_mod" not in mod_defs:
+        errors.append("Missing module definer: calc_mod")
+    elif "calc_mod" not in mod_defs.get("calc_mod", ""):
+        errors.append(f"calc_mod defined in unexpected file: {mod_defs.get('calc_mod')}")
+
     if errors:
         print("FAIL: survey validation errors:", file=sys.stderr)
         for e in errors:

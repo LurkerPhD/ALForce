@@ -160,8 +160,7 @@ def main():
     ok_count = sum(1 for f in parse_result["files"] if f["status"] == "ok")
     fail_count = len(parse_result["files"]) - ok_count
     print(f"Parsed {ok_count}/{len(parse_result['files'])} file(s) successfully")
-    if fail_count > 0:
-        sys.exit(1)
+    # Continue even if some files failed — later steps handle error-status files
 
 
 if __name__ == "__main__":

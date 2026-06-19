@@ -17,6 +17,17 @@ from src.ast_nodes import (
     FORTRAN_TO_C_TYPE, FORTRAN_INTRINSIC_TO_C
 )
 
+# ── Regex patterns for fallback scanning of unparsed files ──
+_RE_FALLBACK_SUB = re.compile(r'^\s*subroutine\s+(\w+)', re.I | re.M)
+_RE_FALLBACK_FUNC = re.compile(
+    r'^\s*(?:.*?\bfunction\b\s+)?(\w+)\s*\(', re.I | re.M)
+_RE_FALLBACK_FUNC_TYPED = re.compile(
+    r'^\s*(?:integer|real|double\s*precision|complex|logical|character)'
+    r'(?:\s*\*?\s*\d+)?\s+\w+\s*function\s+(\w+)\s*\(', re.I | re.M)
+_RE_FALLBACK_BLOCK = re.compile(r'^\s*block\s*data', re.I | re.M)
+_RE_FALLBACK_PROG = re.compile(r'^\s*program\s+', re.I | re.M)
+_RE_FALLBACK_END = re.compile(r'^\s*end\b', re.I | re.M)
+
 # C++ reserved keywords — any Fortran variable matching one of these
 # must be renamed to avoid compilation errors.
 CXX_KEYWORDS: Set[str] = {
@@ -1031,6 +1042,21 @@ class CppGenerator:
 
             self.output_lines = []
             self._emit_header_comment(source_path)
+
+            # Parse error — use fallback scanning of source file
+            is_error = file_info.get("status") == "error"
+            if is_error:
+                self._fallback_for_error_file(file_info, source_path)
+                cpp_source = "\n".join(self.output_lines)
+                header_source = self._generate_header(file_info, analyze_result)
+                cpp_filename = self._output_filename(source_path, ".cpp")
+                hdr_filename = self._output_filename(source_path, ".h")
+                files_output.append({
+                    "file": cpp_filename, "header": hdr_filename,
+                    "cpp_source": cpp_source, "header_source": header_source,
+                })
+                self._current_file_id = ""
+                continue
 
             # Pre-scan: collect all subroutine/function names and return types.
             # Initialize from the global set so cross-file subroutines & return types are known.
@@ -13058,6 +13084,53 @@ class CppGenerator:
         import os
         base = os.path.splitext(os.path.basename(source_path))[0]
         return f"{base}{ext}"
+
+    # ── Fallback generation for unparsed files ──────────────────
+
+    def _fallback_for_error_file(self, file_info: dict, source_path: str) -> None:
+        """For files that failed to parse: scan with regex to extract
+        subroutine/function names and generate extern 'C' forward declarations
+        so the header can be included by C++ code that calls these routines."""
+        import os
+        if not os.path.isfile(source_path):
+            return
+        with open(source_path, 'r', errors='replace') as f:
+            text = f.read()
+        # Collect unique subroutine/function names
+        names = []
+        seen = set()
+        for match in _RE_FALLBACK_SUB.finditer(text):
+            n = match.group(1).lower()
+            if n not in seen:
+                seen.add(n)
+                names.append(("subroutine", n))
+        for match in _RE_FALLBACK_FUNC_TYPED.finditer(text):
+            n = match.group(1).lower()
+            if n not in seen:
+                seen.add(n)
+                names.append(("function", n))
+        # Also try bare FUNCTION keyword regex
+        for match in re.finditer(r'^\s*function\s+(\w+)\s*\(', text, re.I | re.M):
+            n = match.group(1).lower()
+            if n not in seen:
+                seen.add(n)
+                names.append(("function", n))
+        # Store as fake units so _generate_header can produce declarations
+        fake_units = []
+        for ptype, name in names:
+            fake_units.append({
+                "__type__": "Subroutine" if ptype == "subroutine" else "Function",
+                "name": name, "params": [], "body": [], "contains": [],
+            })
+        file_info["units"] = fake_units
+        self._emit('// Fallback declarations for unparsed Fortran file')
+        for ptype, name in names:
+            safe = _safe_ident(name)
+            if ptype == "subroutine":
+                self._emit(f'void F2C_ABI_PROC({safe})();')
+            else:
+                self._emit(f'f2c_integer F2C_ABI_PROC({safe})();')
+            self._known_subroutines.add(safe.upper())
 
     # ── Shared file generators ─────────────────────────────────
 

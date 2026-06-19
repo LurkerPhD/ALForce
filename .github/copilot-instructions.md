@@ -1,6 +1,7 @@
 # Copilot Instructions for DeepF2C
 
-> 完整的 Agent 指令见 [`AGENTS.md`](../AGENTS.md)。本文件仅包含 Copilot 聊天专属的补充规则。
+> 完整的 Agent 指令见 [`AGENTS.md`](../AGENTS.md)。
+> 通用行为准则见 [`CLAUDE.md`](../CLAUDE.md)（Think Before Coding / Simplicity First / Surgical Changes）。
 
 ## Project Overview
 
@@ -40,8 +41,21 @@ The file `run_blacklist.json` is **managed exclusively by the project owner**. D
 
 ## Pre-Commit Checklist
 
-Before every commit, run full regression test and verify all tests PASS:
-```bash
-pypy3 run.py --real8 --int8 --clean
-```
+Before every commit:
+1. Run full regression: `pypy3 run.py --real8 --int8 --clean`
+2. Update `PROGRESS.md` (toggle `[ ]` → `[x]`, update stats)
+3. Add spec doc `docs/spec/NN-my-fix.md` if fixing a test
+4. Commit with `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>`
+
 If `pypy3` is unavailable, use `python3` instead.
+
+## Common Friction Patterns (Historical)
+
+| Issue | Prevention |
+|-------|-----------|
+| False DIFF from stale Fortran cache | Suspect DIFF? Run `--run fort <name>` first to refresh |
+| Forgetting `PROGRESS.md` update | Update immediately after each PASS |
+| Skipping full regression before commit | Always `run.py --real8 --int8 --clean` — single-test is not enough |
+| C++ keyword collision (`short`, `long`, `class`, `delete`) | Check against C++ keywords during codegen |
+| `f2c_complex` narrowing under `--real8` | Use `static_cast<f2c_r4>` explicitly |
+| 0-based indexing in generated code | Always use `operator()` (1-based), never `operator[]` |

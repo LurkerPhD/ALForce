@@ -197,7 +197,7 @@ def build_todo(results: dict[str, str]) -> str:
     lines.append("# DeepF2C 待办列表\n\n")
     lines.append(f"> 自动生成: `python3 gen_progress.py` (优先使用 `pypy3`)\n")
     lines.append(f"> 来源: `build_test/ctest_output.log` + `build_test/cmake_build.log`\n\n")
-    lines.append("**状态标记**: `[ ]` 待修复 | `[x]` 已完成\n\n")
+    lines.append("**状态标记**: ` - [ ]` 待修复 | `[x]` 已完成\n\n")
 
     lines.append("## 统计\n\n")
     lines.append("| 状态 | 数量 |\n")
@@ -213,7 +213,7 @@ def build_todo(results: dict[str, str]) -> str:
     lines.append("> Fortran→C++ 转换错误\n\n")
     if fail_f2c_set:
         for t in sorted(fail_f2c_set):
-            lines.append(f"[ ] {t} (测试案例 f2c 失败)\n")
+            lines.append(f" - [ ] {t} (测试案例 f2c 失败)\n")
     else:
         lines.append("_(无)_\n")
     lines.append("\n")
@@ -223,7 +223,7 @@ def build_todo(results: dict[str, str]) -> str:
     lines.append("> C++ 编译错误\n\n")
     if fail_cpp_set:
         for t in sorted(fail_cpp_set):
-            lines.append(f"[ ] {t} (测试案例 BUILD 失败)\n")
+            lines.append(f" - [ ] {t} (测试案例 BUILD 失败)\n")
     else:
         lines.append("_(无)_\n")
     lines.append("\n")
@@ -233,7 +233,7 @@ def build_todo(results: dict[str, str]) -> str:
     lines.append("> C++ 输出与 Fortran 基准对比不一致\n\n")
     if diff_set:
         for t in sorted(diff_set):
-            lines.append(f"[ ] {t} (测试案例 DIFF 失败)\n")
+            lines.append(f" - [ ] {t} (测试案例 DIFF 失败)\n")
     else:
         lines.append("_(无)_\n")
     lines.append("\n")

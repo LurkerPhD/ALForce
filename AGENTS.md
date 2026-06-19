@@ -101,12 +101,26 @@ Skip (do not fix) a test when:
 
 The file `run_blacklist.json` is **managed exclusively by the project owner**. Do not add, remove, or change any entry in it. If a test fails due to a compiler limitation, it should still be fixed in DeepF2C (parser/generator/runtime) — the blacklist is only for tests that cannot possibly pass due to external factors.
 
-If you think a test should be blacklisted, report the issue to the project owner. The only exception is `hollerith` and `structure_record` — these are known ifort compilation issues (DEC extensions) and are intentionally left out of the blacklist to track their eventual resolution.
+If you think a test should be blacklisted, report the issue to the project owner. 
 ### Priority
 
 - I/O test cases first (testing relies on stdout comparison)
 - F77 before F90
 - Fix in `deepf2c/runtime/` and `deepf2c/steps/` — complex logic goes into runtime headers
+
+### Common Pitfalls
+
+| Pitfall | Symptom | Fix |
+|---------|---------|-----|
+| **Stale Fortran cache** | False DIFF on a previously passing test | `pypy3 run.py --run fort <name>` to refresh |
+| **`f2c_logical` size** | ABI mismatch under `--int8` | `f2c_logical` is affected by `F2C_INTEGER_IS_I8` — use `f2c_logical_t` for ABI-sensitive code |
+| **Template deduction (1-param)** | `operator>(arr1d<T>, T)` fails with mismatched types | Use 2-param `template<T, S>` to avoid deduction ambiguity |
+| **COMMON block order** | Wrong member binding at runtime | Sort members by offset within the block; use `_f2c_comdata_init` guard |
+| **`f2c_complex` narrowing** | Compiler warning under `--real8` | `f2c_complex` always uses `f2c_r4` components; add `static_cast<f2c_r4>` in intrinsics |
+| **0-based indexing** | Generated code inconsistent with Fortran | Always use `operator()` (1-based), never `operator[]` or raw pointer arithmetic |
+| **Missing intrinsic mapping** | Intrinsic not recognized | Add to `FORTRAN_INTRINSIC_TO_C` table in `ast_nodes.py` |
+| **PyPy3 syntax** | `SyntaxError` at runtime | No `str | None` (PEP 604), no nested f-string quotes (PEP 701) |
+| **C++ keyword collision** | Compile error: `short`, `long`, `class`, `delete`, `errno` | `_safe_ident()` handles this — ensure it's called |
 
 ### Blacklist (`run_blacklist.json`)
 

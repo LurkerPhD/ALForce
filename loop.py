@@ -39,7 +39,7 @@ COPILOT_ENV = {
 
 
 def gen_prompt(first_todo):
-    return f"处理问题: {first_todo}，处理完后先做全量回归测试，用gen_process.py更新todo.md，然后提交，提交信息用英文写。"
+    return f"处理问题: {first_todo}，处理完后先做全量回归测试，用gen_progress.py更新todo.md，然后提交，提交信息用英文写。"
 
 
 def ts() -> str:
@@ -67,14 +67,53 @@ def run_command(command):
 
 
 def find_first_todo(todo_path: str = "todo.md") -> Optional[list]:
-    """Return the first unchecked checkbox item from todo.md, or None if all done."""
+    """Return unchecked checkbox items (multi-line supported) from todo.md.
+    Each item is a (line_index, text) tuple where line_index is the first
+    line of the checkbox and text is the full joined text.
+
+    Rules:
+    - Blank lines inside an item are skipped (not a break).
+    - Lines starting with "#" (section headers) end the continuation.
+    - Nested checkboxes (more indented) are included as part of the parent.
+    - Same/outer-level checkboxes start a new todo."""
     try:
         with open(todo_path) as f:
-            todos = []
-            for line in f:
-                if line.strip().startswith("[ ]"):
-                    todos.append(line.strip().removeprefix("[ ] ").strip())
-            return todos
+            lines = f.readlines()
+        todos = []
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            stripped = line.strip()
+            if stripped.startswith("- [ ]") or stripped.startswith("[ ]"):
+                start = i
+                base_indent = len(line) - len(line.lstrip())
+                parts = [stripped]
+                i += 1
+                while i < len(lines):
+                    raw = lines[i]
+                    s = raw.strip()
+                    if not s:
+                        i += 1
+                        continue  # skip blank lines inside an item
+                    if s.startswith("#"):
+                        break  # section header → end continuation
+                    indent = len(raw) - len(raw.lstrip())
+                    if s.startswith("- [") or s.startswith("["):
+                        if indent > base_indent:
+                            # Nested checkbox → include in parent text
+                            parts.append(s)
+                            i += 1
+                            continue
+                        else:
+                            # Same/outer level → new todo starts here
+                            break
+                    # Non-checkbox line → continuation
+                    parts.append(s)
+                    i += 1
+                todos.append((start, " ".join(parts)))
+            else:
+                i += 1
+        return todos
     except FileNotFoundError:
         return None
 
@@ -99,7 +138,7 @@ def main():
             print(f"[{ts()}] ✅ todo.md 中已无待修复项，任务完成")
             all_pass = True
             break
-        test_name = todos[0]
+        test_line_idx, test_name = todos[0]
         print(f"[{ts()}] 剩余需求数量:{len(todos)}，当前处理: {test_name}")
 
         # 调用 copilot（实时输出到终端）
@@ -108,23 +147,39 @@ def main():
         run_command(cmd)
 
         # 更新 todo.md：案例类需验证通过才打勾，非案例类直接打勾
-        def _check_todo(name: str) -> None:
+        def _check_todo(line_idx: int, full_text: str) -> None:
+            """Mark checkbox (and its nested children) as done by line index."""
             todo_path = "todo.md"
             try:
                 with open(todo_path) as f:
-                    content = f.read()
-                old_line = f"[ ] {name}"
-                new_line = f"[x] {name}"
-                content = content.replace(old_line, new_line, 1)
-                with open(todo_path, "w") as f:
-                    f.write(content)
-                print(f"[{ts()}] ✅ 已打勾: {name}")
+                    lines = f.readlines()
+                if line_idx < len(lines):
+                    base_indent = len(lines[line_idx]) - len(lines[line_idx].lstrip())
+                    # Mark parent
+                    lines[line_idx] = lines[line_idx].replace("[ ]", "[x]", 1)
+                    # Mark nested child checkboxes
+                    j = line_idx + 1
+                    while j < len(lines):
+                        raw = lines[j]
+                        s = raw.strip()
+                        if not s:
+                            j += 1
+                            continue
+                        indent = len(raw) - len(raw.lstrip())
+                        if indent <= base_indent:
+                            break
+                        if s.startswith("- [ ]") or s.startswith("[ ]"):
+                            lines[j] = lines[j].replace("[ ]", "[x]", 1)
+                        j += 1
+                    with open(todo_path, "w") as f:
+                        f.writelines(lines)
+                    print(f"[{ts()}] ✅ 已打勾: {full_text[:60]}...")
             except Exception as e:
                 print(f"[{ts()}] ⚠ 更新 todo.md 失败: {e}")
 
         if "(测试案例 " not in test_name:
             print(f"[{ts()}] 非案例 todo，直接打勾: {test_name}")
-            _check_todo(test_name)
+            _check_todo(test_line_idx, test_name)
 
         print(f"[{ts()}] ⏳ 等待 {args.wait} 秒后开始下一轮 ...")
         time.sleep(args.wait)

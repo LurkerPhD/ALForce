@@ -11,6 +11,7 @@ from pathlib import Path
 from src.pipeline_utils import (
     STEP_ORDER, check_step_done, get_completed_steps, get_next_step,
     load_config, collect_fortran_files, scan_project, load_manifest,
+    is_manifest,
 )
 
 
@@ -181,20 +182,34 @@ Examples:
             print("ERROR: No Fortran files found in project", file=sys.stderr)
             sys.exit(1)
 
-    # Load config if specified
+    if args.manifest and not args.project:
+        # Standalone manifest (paths relative to manifest's parent dir)
+        paths = load_manifest(args.manifest)
+
+    # Load config if specified (only if no paths from project/manifest)
     config = {}
-    if args.config:
+    if args.config and not paths:
         config = load_config(args.config)
-        if not paths and "f" in config:
+        if is_manifest(config):
+            # Resolve relative paths against config file's parent dir
+            config_dir = os.path.dirname(os.path.abspath(args.config))
+            paths = [os.path.join(config_dir, p)
+                     for p in config.get("f", []) + config.get("f90", [])]
+        elif "f" in config:
             paths = config["f"]
 
-    # Check for JSON config passed as path argument
-    if len(paths) == 1 and paths[0].endswith(".json"):
-        config = load_config(paths[0])
-        if "f" in config:
+    # Check for JSON config/manifest passed as path argument
+    if not paths and len(args.paths) == 1 and args.paths[0].endswith(".json"):
+        config_path = args.paths[0]
+        config = load_config(config_path)
+        if is_manifest(config):
+            config_dir = os.path.dirname(os.path.abspath(config_path))
+            paths = [os.path.join(config_dir, p)
+                     for p in config.get("f", []) + config.get("f90", [])]
+        elif "f" in config:
             paths = config["f"]
         else:
-            paths = [paths[0]]  # might be a JSON that is also a config
+            paths = [config_path]
 
     if not paths and not args.from_step:
         print("ERROR: No input paths specified.", file=sys.stderr)

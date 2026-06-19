@@ -110,6 +110,12 @@ def get_next_step(work_dir: str) -> Optional[str]:
 
 # ── Configuration ──────────────────────────────────────────────────
 
+def is_manifest(config: dict) -> bool:
+    """Detect if a loaded JSON config is a manifest.json (only has f/f90 keys)."""
+    allowed = {"f", "f90"}
+    return set(config.keys()) <= allowed and ("f" in config or "f90" in config)
+
+
 def load_config(config_path: Optional[str] = None) -> dict:
     """Load a JSON or YAML configuration file."""
     if config_path is None:

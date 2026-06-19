@@ -37,8 +37,29 @@ python pipeline.py -c config.json            # JSON 配置文件
 {"f": ["src/main.f", "lib/sub.f"], "f90": ["mod/types.f90"]}
 ```
 
-`--project ROOT --manifest manifest.json` 模式下，文件路径相对于 `ROOT` 解析。
-不指定 `--project` 时，相对于 `manifest.json` 所在目录解析。
+### Manifest format vs config format
+
+管道通过 `is_manifest()` 启发式判断文件格式：
+
+| 格式 | 键 | 检测方式 |
+|------|-----|---------|
+| manifest.json | 仅 `f` + `f90` | `set(config.keys()) <= {"f", "f90"}` |
+| 传统 config | `f` + 其他配置键 | 有额外键 |
+
+```python
+from deepf2c.pipeline_utils import is_manifest
+
+config = {"f": ["src/main.f"], "f90": ["mod/types.f90"]}
+is_manifest(config)  # → True
+
+config = {"f": ["src/main.f"], "target": {"platform": "linux"}}
+is_manifest(config)  # → False
+```
+
+manifest 模式下文件路径解析规则：
+- `--project ROOT --manifest m.json` → 相对于 `ROOT`
+- `--manifest m.json`（无 `--project`）→ 相对于 `m.json` 所在目录
+- `--config config.json`（manifest 格式）→ 相对于 `config.json` 所在目录
 
 ### 传统 config 格式（含配置选项）
 

@@ -291,3 +291,41 @@ function(deepf2c_add_convert NAME)
     add_custom_target(f2c_${NAME}_convert DEPENDS ${CONVERT_OUTPUTS})
     add_dependencies(all_convert f2c_${NAME}_convert)
 endfunction()
+
+# ── Fallback source linker ──────────────────────────────────
+function(deepf2c_add_fallback NAME)
+    # Link unconverted Fortran sources into the C++ executable.
+    set(GEN_DIR  "${CMAKE_BINARY_DIR}/gen/${NAME}")
+    set(WORK_DIR "${CMAKE_BINARY_DIR}/work/${NAME}")
+    get_filename_component(PROJ_ROOT "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
+    get_filename_component(PROJ_ROOT "${PROJ_ROOT}" DIRECTORY)
+
+    # Read f2c_convert.txt — files NOT listed are fallback
+    set(CONVERT_LIST "${CMAKE_CURRENT_SOURCE_DIR}/f2c_convert.txt")
+    set(FALLBACK_SRCS "")
+    if(EXISTS "${CONVERT_LIST}")
+        file(STRINGS "${CONVERT_LIST}" CONVERT_NAMES REGEX "^[^#].+")
+        foreach(f ${ARGN})
+            get_filename_component(f_name "${f}" NAME)
+            list(FIND CONVERT_NAMES "${f_name}" _idx)
+            if(_idx EQUAL -1)  # NOT in convert list → fallback
+                list(APPEND FALLBACK_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/${f}")
+            endif()
+        endforeach()
+    endif()
+
+    if(NOT FALLBACK_SRCS)
+        message(STATUS "  [${NAME}] no fallback files")
+        return()
+    endif()
+
+    # Add fallback Fortran sources to the C++ target
+    if(TARGET f2c_${NAME}_cpp)
+        target_sources(f2c_${NAME}_cpp PRIVATE ${FALLBACK_SRCS})
+        set_source_files_properties(${FALLBACK_SRCS} PROPERTIES COMPILE_FLAGS "-fPIE")
+        list(LENGTH FALLBACK_SRCS _fs_count)
+        message(STATUS "  [${NAME}] ${_fs_count} fallback Fortran source(s) linked")
+    else()
+        message(WARNING "  [${NAME}] target f2c_${NAME}_cpp not found")
+    endif()
+endfunction()

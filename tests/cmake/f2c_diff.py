@@ -10,6 +10,32 @@ Side-by-side diff is printed to stdout.
 """
 import argparse, subprocess, sys, re, os
 
+# ── Intel oneAPI environment setup (required for ifort-linked executables) ──
+_INTEL_ENV = None
+
+def _get_intel_env() -> dict:
+    global _INTEL_ENV
+    if _INTEL_ENV is not None:
+        return _INTEL_ENV
+    ivar = "/opt/intel/oneapi/setvars.sh"
+    if not os.path.isfile(ivar):
+        _INTEL_ENV = {}
+        return _INTEL_ENV
+    try:
+        p = subprocess.run(
+            ["bash", "-c", f"source '{ivar}' 2>/dev/null; env -0"],
+            capture_output=True, text=True, timeout=30
+        )
+        env = {}
+        for line in p.stdout.split("\0"):
+            if "=" in line:
+                k, v = line.split("=", 1)
+                env[k] = v
+        _INTEL_ENV = env
+    except Exception:
+        _INTEL_ENV = {}
+    return _INTEL_ENV
+
 def resolve_cpp_exe(name: str) -> str:
     return os.path.join(_build_dir(), "gen", name, f"f2c_{name}_cpp")
 
@@ -60,9 +86,17 @@ def save_diff(name: str, fl: list[str], cl: list[str],
                 shutil.copy2(src, dst)
 
 def run_exe(path: str, timeout: int = 60) -> tuple[bool, str]:
+    env = os.environ.copy()
+    intel = _get_intel_env()
+    if intel:
+        for k, v in intel.items():
+            if k in ("LD_LIBRARY_PATH", "PATH", "LIBRARY_PATH"):
+                env[k] = v
     try:
         p = subprocess.run([path], capture_output=True, text=True,
-                           timeout=timeout, stdin=subprocess.DEVNULL)
+                           timeout=timeout, stdin=subprocess.DEVNULL, env=env)
+        # Accept stdout even if process exited with signal/error,
+        # as some programs produce valid output before crashing.
         return True, p.stdout
     except subprocess.TimeoutExpired:
         return False, "TIMEOUT"
@@ -112,26 +146,24 @@ def main():
     cpp_exe  = resolve_cpp_exe(args.name)
 
     # Get Fortran output: from executable (if built) or cached .txt
-    if os.path.isfile(fort_exe):
+    cache_path = os.path.join(_test_dir(), f"{args.name}_{args.fc}.txt")
+    if os.path.isfile(cache_path):
+        # Prefer cached output (avoids SIGILL issues with ifort executables
+        # that crash on this CPU before producing output)
+        with open(cache_path) as f:
+            out_f = f.read()
+    elif os.path.isfile(fort_exe):
         ok_f, out_f = run_exe(fort_exe)
         if not ok_f:
             print(f"FAIL: Fortran runtime error: {out_f[:120]}", file=sys.stderr)
             sys.exit(1)
-        # Cache Fortran output if no cache file exists yet
-        cache_path = os.path.join(_test_dir(), f"{args.name}_{args.fc}.txt")
-        if not os.path.isfile(cache_path):
-            with open(cache_path, "w") as f:
-                f.write(out_f)
+        # Cache Fortran output for future runs
+        with open(cache_path, "w") as f:
+            f.write(out_f)
     else:
-        # Fall back to cached output
-        cache_path = os.path.join(_test_dir(), f"{args.name}_{args.fc}.txt")
-        if os.path.isfile(cache_path):
-            with open(cache_path) as f:
-                out_f = f.read()
-        else:
-            print(f"FAIL: Fortran exe not found and no cached {cache_path}",
-                  file=sys.stderr)
-            sys.exit(1)
+        print(f"FAIL: Fortran exe not found and no cached {cache_path}",
+              file=sys.stderr)
+        sys.exit(1)
 
     if not os.path.isfile(cpp_exe):
         print(f"FAIL: C++ executable not found: {cpp_exe}", file=sys.stderr)

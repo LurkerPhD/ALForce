@@ -336,6 +336,14 @@ inline f2c_complex f2c_cexp(f2c_complex z) {
     auto r = std::exp(cz);
     return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
 }
+
+// f2c_cexp(f2c_r4): Handle when complex*float chain degenerates to float
+// via implicit f2c_complex→f2c_r4 conversion. Without this overload,
+// f2c_cexp(f2c_r4) is ambiguous between f2c_complex and f2c_dcomplex.
+inline f2c_complex f2c_cexp(f2c_r4 z) {
+    return f2c_cexp(f2c_complex{z, 0.0f});
+}
+
 inline f2c_dcomplex f2c_cexp(f2c_dcomplex z) {
     std::complex<f2c_double> cz(z.r, z.i);
     auto r = std::exp(cz);

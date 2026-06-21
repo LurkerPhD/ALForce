@@ -329,6 +329,13 @@ struct common_ref {
     T* operator&() { return _ptr; }
 };
 
+// common_ref<T> overloads for intrinsics that use template argument deduction.
+// Without these, pow_int(common_ref<T>, int) would deduce T=common_ref<T> and fail.
+template<typename T>
+inline T pow_int(common_ref<T> x, f2c_integer m) {
+    return f2c::pow_int(static_cast<T>(x), m);
+}
+
 // Fortran bitwise intrinsics: AND, OR, XOR, NOT, IAND, IOR, IEOR
 // AND/IAND, OR/IOR, XOR/IEOR are respectively identical (Fortran generic vs specific).
 // IAND/IOR/IEOR just forward to AND/OR/XOR.

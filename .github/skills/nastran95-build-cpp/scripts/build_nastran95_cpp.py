@@ -44,7 +44,7 @@ BENCHMARK_SCRIPT = (
     / 'scripts' / 'benchmark.py')
 RUN_PIPELINE = PROJECT_ROOT / 'run_pipeline.py'
 
-DEFAULT_BUILD_DIR = PROJECT_ROOT / 'build_test' / 'nastran_cpp'
+DEFAULT_BUILD_DIR = PROJECT_ROOT / 'build_nastran' / 'nastran_cpp'
 
 # ── Compiler flags ─────────────────────────────────────────────
 FFLAGS = ' '.join([
@@ -99,16 +99,19 @@ def run_pipeline(sources: list[Path], output_dir: Path, jobs: int) -> None:
     # Pipeline output is verbose; capture only last lines on error
     proc = subprocess.run(
         cmd, capture_output=True, text=True, timeout=1800)
+    log_path = output_dir.parent / 'pipeline.log'
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text(
+        f"# deepf2c pipeline log\n"
+        f"# {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+        f"# command: {' '.join(cmd)}\n"
+        f"# return code: {proc.returncode}\n\n"
+        f"=== STDOUT ===\n{proc.stdout}\n\n"
+        f"=== STDERR ===\n{proc.stderr}\n")
     if proc.returncode != 0:
-        print("[CONVERT] Pipeline failed! Last 40 lines of output:")
-        for line in proc.stdout.strip().split('\n')[-40:]:
-            print(f"  {line}")
-        if proc.stderr.strip():
-            print("[CONVERT] stderr:")
-            for line in proc.stderr.strip().split('\n')[-20:]:
-                print(f"  {line}")
+        print(f"[CONVERT] Pipeline failed! Full output written to {log_path}")
         sys.exit(1)
-    print(f"[CONVERT] Pipeline complete — output in {output_dir}/")
+    print(f"[CONVERT] Pipeline complete — Full output written to {log_path}/")
 
 
 def _source_map(sources: list[Path]) -> dict[str, str]:
@@ -514,19 +517,26 @@ def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
         print("BUILD FAILED")
         return False, err_detail or "build failed"
 
-    print("benchmark ...", end=' ', flush=True)
+    # Print nastran binary info before benchmark
+    nastran_exe = build_dir / 'bin' / 'nastran'
+    if nastran_exe.exists():
+        mtime = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(nastran_exe.stat().st_mtime))
+        h = _file_sha256(nastran_exe)
+        print(f"    nastran: mtime={mtime} hash={h[:12]}...")
+    else:
+        print("    nastran: (not found)")
+    print("    benchmark ...", end=' ', flush=True)
     passed, output = run_benchmark(build_dir)
     if not passed:
         dst_cpp.unlink(missing_ok=True)
         if dst_h.exists():
             dst_h.unlink()
         print("BENCHMARK FAILED")
-        summary = ''
-        for line in output.split('\n'):
-            if 'FAIL' in line and 'PASS' in line:
-                summary = line.strip()
-                break
-        return False, f"benchmark failed: {summary}"
+        # Write full benchmark output to log immediately
+        log_file = build_dir / 'f2c_log' / f'{stem}.log'
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        log_file.write_text(output)
+        return False, f"benchmark failed (see {log_file})"
 
     print("PASS")
     return True, ''
@@ -583,6 +593,52 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
 STATE_FILE = 'f2c_state.json'
 
 
+def _file_sha256(path: Path) -> str:
+    """Compute SHA-256 hash of a file, returning hex digest."""
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+BUILD_TAG_FILENAME = ".build_tag"
+
+
+def _update_build_tag(build_dir: Path, clean_first: bool):
+    """Write a build-tag file recording the binary hash and build time.
+
+    The tag file contains:
+      BINARY_HASH=<sha256 of the nastran executable>
+      BUILD_TIME=<timestamp>
+
+    On subsequent builds, compares the current binary hash against the
+    recorded hash. Only updates the timestamp when the binary changed
+    (i.e., a rebuild produced a different executable).
+    """
+    tag_file = build_dir / BUILD_TAG_FILENAME
+    nastran_exe = build_dir / 'bin' / 'nastran'
+
+    if not nastran_exe.exists():
+        return False
+
+    current_hash = _file_sha256(nastran_exe)
+
+    if not clean_first and tag_file.exists():
+        prev_hash = ""
+        for line in tag_file.read_text().splitlines():
+            if line.startswith("BINARY_HASH="):
+                prev_hash = line.split("=", 1)[1]
+                break
+        if current_hash == prev_hash:
+            return False
+
+    timestamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+    tag_file.write_text(f"BINARY_HASH={current_hash}\nBUILD_TIME={timestamp}\n")
+    print(f"[BUILD] Build tag updated: {timestamp} (hash={current_hash[:12]}...)")
+    return True
+
+
 def _save_state(build_dir: Path, converted: set[str],
                 failures: list[dict]) -> None:
     """Write current progress to state file."""
@@ -613,6 +669,8 @@ def write_failure_logs(log_dir: Path, failures: list[dict]) -> None:
     for f in failures:
         stem = f['stem']
         log_path = log_dir / f'{stem}.log'
+        if log_path.exists():
+            continue  # already written by _per_file_test_stem
         reason = f.get('reason', 'unknown')
         log_path.write_text(
             f"# F2C conversion fallback log\n"
@@ -767,6 +825,9 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
     # ── Write failure logs ──
     if all_failures:
         write_failure_logs(log_dir, all_failures)
+
+    # ── Build tag (hash of nastran binary) ──
+    _update_build_tag(build_dir, clean)
 
     # ── Summary ──
     print()

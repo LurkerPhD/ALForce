@@ -275,8 +275,12 @@ def _update_build_tag(build_dir, clean_first):
     """
     tag_file = build_dir / BUILD_TAG_FILENAME
     nastran_exe = build_dir / 'mds' / 'nastran'
+    # Fallback: also check bin/ (some setups copy there after build)
+    if not nastran_exe.exists():
+        nastran_exe = build_dir / 'bin' / 'nastran'
 
     if not nastran_exe.exists():
+        print(f"[BUILD] WARNING: nastran binary not found at {build_dir / 'mds' / 'nastran'} — skipping build tag")
         return False
 
     current_hash = _file_sha256(nastran_exe)
@@ -325,7 +329,7 @@ def build(build_dir, jobs, clean_first=False):
     build_executables(build_mds, build_bd, build_mis, jobs)
 
     # Copy executables to build/bin/ and project executables/
-    project_bin = PROJECT_ROOT / 'build_test' / 'nastran_fort' / 'bin'
+    project_bin = PROJECT_ROOT / 'build_nastran' / 'nastran_fort' / 'bin'
     project_bin.mkdir(parents=True, exist_ok=True)
     for exe in ['nastran', 'chkfil', 'ff', 'nastplot']:
         src = build_mds / exe
@@ -352,7 +356,7 @@ def main():
                         help='Clean build directory before building')
     args = parser.parse_args()
 
-    build_dir = Path(args.build_dir) if args.build_dir else PROJECT_ROOT / 'build_test' / 'nastran_fort'
+    build_dir = Path(args.build_dir) if args.build_dir else PROJECT_ROOT / 'build_nastran' / 'nastran_fort'
     build(build_dir, args.jobs, clean_first=args.clean)
 
 

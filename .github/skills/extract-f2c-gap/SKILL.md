@@ -73,6 +73,12 @@ C deepf2c:   FAIL (<failure_mode>)
 - `PROGRAM` with a name
 - At least one `PRINT *` or `WRITE(*,*)` statement showing the behavior
 - All necessary type declarations
+- **Provenance comment** at the top identifying the real source file:
+  ```fortran
+C Extracted from: benchmarks/NASTRAN-95/source/mis/<original>.f
+C Original: <specific construct that triggers the gap, e.g. "ENTRY FOO (A, B, C) where C is CHARACTER*(*)">
+  ```
+  Without provenance, the test case is useless for prioritization and regression tracking.
 
 **Multi-file reduction:** If the failure involves cross-file interaction (COMMON block, CALL, ENTRY), create a directory `tests/<name>/` with:
 - `CMakeLists.txt` (single test only — for manual conversion; main regression suite not required)

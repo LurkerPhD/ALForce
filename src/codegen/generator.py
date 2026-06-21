@@ -7,6 +7,7 @@ COMMON block declarations.
 """
 
 import re
+import sys
 from typing import Dict, List, Optional, Set, Tuple
 from src.ast_nodes import (
     ASTNode, NodeType, Program, Subroutine, Function,
@@ -1704,7 +1705,12 @@ class CppGenerator:
             saved_dims = dict(self._declared_dims)
             for unit in units:
                 self._static_arr_inits = []
-                self._emit_unit(unit)
+                try:
+                    self._emit_unit(unit)
+                except Exception as _e:
+                    _uname = unit.get("name", "unknown")
+                    print(f"[WARN] Generator failed on unit '{_uname}' in {source_path}: {_e}", file=sys.stderr)
+                    self._emit(f"// [FALLBACK] {_uname} — generator error, skipped")
                 self._declared_dims.clear()
                 self._declared_dims.update(saved_dims)
 

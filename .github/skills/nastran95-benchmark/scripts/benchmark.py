@@ -434,7 +434,7 @@ def compare_outputs(generated_text, baseline_text, filters, rtol=0.05):
 
 def run_benchmark(args):
     """Main benchmark entry point."""
-    build_dir = Path(args.build_dir) if args.build_dir else PROJECT_ROOT / 'build_test' / 'nastran_fort'
+    build_dir = Path(args.build_dir) if args.build_dir else PROJECT_ROOT / 'build_nastran' / 'nastran_fort'
     nastran_exe = build_dir / 'bin' / 'nastran'
 
     # Create results directory

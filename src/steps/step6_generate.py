@@ -113,7 +113,23 @@ def main():
         "name_suffix": "_",  # Both gfortran and ifort use _ suffix for COMMON blocks
         "fortran_compiler": args.fc,
     })
-    result = gen.generate(parse_result, analyze_result)
+    try:
+        result = gen.generate(parse_result, analyze_result)
+    except Exception as e:
+        # Try to find which source file was being processed
+        current_file_id = getattr(gen, '_current_file_id', '')
+        current_unit = getattr(gen, 'current_function', '')
+        # Look up the source path from the file ID
+        current_src = current_file_id
+        if analyze_result and 'files' in analyze_result:
+            for af in analyze_result['files']:
+                if af.get('id', '') == current_file_id:
+                    current_src = af.get('source_path', current_file_id)
+                    break
+        print(f"[ERROR] Generator crashed while processing: {current_src}", file=sys.stderr)
+        if current_unit:
+            print(f"[ERROR] Current function/subroutine: {current_unit}", file=sys.stderr)
+        raise
 
     # Write per-file outputs
     outputs = []

@@ -1,0 +1,816 @@
+#!/usr/bin/env python3
+"""
+NASTRAN-95 Incremental C++ Conversion & Build Script
+=====================================================
+1. Scans all .f files in NASTRAN-95/source/{mis,mds,bd}/
+2. Converts ALL .f → .cpp using deepf2c pipeline (one batch)
+3. Incrementally replaces .f with .cpp — one file at a time:
+   — build with the .cpp version  →  run benchmark
+   — if both pass: keep .cpp;  if fail: revert to .f, log reason
+4. Logs fallback reasons to build_test/f2c_log/
+
+Usage:
+    pypy3 scripts/build_nastran95_cpp.py                    # Full run
+    pypy3 scripts/build_nastran95_cpp.py --clean            # Fresh start
+    pypy3 scripts/build_nastran95_cpp.py --jobs 8           # Parallel build
+    pypy3 scripts/build_nastran95_cpp.py --resume           # Resume from last progress
+    pypy3 scripts/build_nastran95_cpp.py --dry-run          # Show what would happen
+
+Workflow:
+  Phase 1  — scan → .f files set
+  Phase 2  — deepf2c pipeline → .cpp/.h  (one batch; fallback .h for failures)
+  Phase 3  — per-file: build with .cpp → benchmark → keep or revert
+"""
+
+import sys
+import shutil
+import subprocess
+import argparse
+import json
+import hashlib
+import time
+from pathlib import Path
+from os import cpu_count
+
+# ── Paths ──────────────────────────────────────────────────────
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent.parent
+NASTRAN_ROOT = PROJECT_ROOT / "benchmarks" / "NASTRAN-95"
+SOURCE_MIS   = NASTRAN_ROOT / 'source' / 'mis'
+SOURCE_MDS   = NASTRAN_ROOT / 'source' / 'mds'
+SOURCE_BD    = NASTRAN_ROOT / 'source' / 'bd'
+
+BENCHMARK_SCRIPT = (
+    PROJECT_ROOT / '.github' / 'skills' / 'nastran95-benchmark'
+    / 'scripts' / 'benchmark.py')
+RUN_PIPELINE = PROJECT_ROOT / 'run_pipeline.py'
+
+DEFAULT_BUILD_DIR = PROJECT_ROOT / 'build_test' / 'nastran_cpp'
+
+# ── Compiler flags ─────────────────────────────────────────────
+FFLAGS = ' '.join([
+    '-g -w', '-fno-range-check', '-fno-automatic', '-fcray-pointer',
+    '-fallow-argument-mismatch', '-fallow-invalid-boz',
+])
+CXXFLAGS = ' '.join([
+    '-std=c++17', '-O0', '-g',
+    # Flags are set by the generated .cpp itself.
+    # ABI settings below match the NASTRAN Fortran build (gfortran, default sizes):
+    #   integer = 4 bytes, real = 4 bytes, compiler = gfortran
+    # (No -DF2C_INTEGER_IS_I8, -DF2C_REAL_IS_DOUBLE, etc.)
+    '',
+])
+
+# Runtime include paths for generated C++
+RUNTIME_DIR = PROJECT_ROOT / 'src'
+
+
+# ═══════════════════════════════════════════════════════════════
+# Phase 1 — Scan
+# ═══════════════════════════════════════════════════════════════
+
+def scan_sources() -> list[Path]:
+    """Return all .f source files, sorted by path."""
+    sources: list[Path] = []
+    for d in (SOURCE_MIS, SOURCE_MDS, SOURCE_BD):
+        for f in sorted(d.glob('*.f')):
+            sources.append(f)
+    return sources
+
+
+# ═══════════════════════════════════════════════════════════════
+# Phase 2 — Conversion (deepf2c pipeline)
+# ═══════════════════════════════════════════════════════════════
+
+def run_pipeline(sources: list[Path], output_dir: Path, jobs: int) -> None:
+    """Convert ALL .f files to C++ in one batch via run_pipeline.py."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[CONVERT] Running deepf2c pipeline on {len(sources)} source files ...")
+    cmd = [
+        sys.executable, str(RUN_PIPELINE),
+        '--to-step', 'generate',
+        # Match NASTRAN Fortran build: gfortran, default integer/real sizes.
+        '--fc', 'gfortran',
+        '--output-dir', str(output_dir),
+        '--include-dir', str(SOURCE_MIS),
+        '--include-dir', str(SOURCE_MDS),
+        '--include-dir', str(SOURCE_BD),
+        '--force',
+    ] + [str(s) for s in sources]
+    # Pipeline output is verbose; capture only last lines on error
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, timeout=1800)
+    if proc.returncode != 0:
+        print("[CONVERT] Pipeline failed! Last 40 lines of output:")
+        for line in proc.stdout.strip().split('\n')[-40:]:
+            print(f"  {line}")
+        if proc.stderr.strip():
+            print("[CONVERT] stderr:")
+            for line in proc.stderr.strip().split('\n')[-20:]:
+                print(f"  {line}")
+        sys.exit(1)
+    print(f"[CONVERT] Pipeline complete — output in {output_dir}/")
+
+
+def _source_map(sources: list[Path]) -> dict[str, str]:
+    """Build {stem: subdir_name} from source paths.
+    
+    Used to organize pipeline output into f2c_temp/{mis,mds,bd}/.
+    """
+    m: dict[str, str] = {}
+    for src in sources:
+        m[src.stem] = src.parent.name
+    return m
+
+
+def organize_pipeline_output(f2c_temp: Path, source_map: dict[str, str]) -> None:
+    """Move flat pipeline output into f2c_temp/{mis,mds,bd}/ subdirs."""
+    for subname in ('mis', 'mds', 'bd'):
+        (f2c_temp / subname).mkdir(parents=True, exist_ok=True)
+    # Also copy common_blocks to root (shared)
+    for f in list(f2c_temp.iterdir()):
+        if f.suffix not in ('.cpp', '.h') or f.parent != f2c_temp:
+            continue
+        stem = f.stem
+        if stem in source_map:
+            sub = source_map[stem]
+            dst = f2c_temp / sub / f.name
+            if not dst.exists():
+                shutil.move(str(f), str(dst))
+        # common_blocks stays at root level
+
+
+# ═══════════════════════════════════════════════════════════════
+# Phase 3 — Build directory setup
+# ═══════════════════════════════════════════════════════════════
+
+def setup_build_dir(build_dir: Path) -> None:
+    """Create build/{mis,mds,bd}/ with symlinks to ALL source files.
+    
+    Symlinks everything from each source directory (.f, .com, .inc, etc.)
+    matching build_nastran95_fort.py.  No .cpp/.h copies — those are added
+    one by one during incremental testing from f2c_temp/.
+    """
+    source_root_map = {
+        'mis': SOURCE_MIS,
+        'mds': SOURCE_MDS,
+        'bd':  SOURCE_BD,
+    }
+    for subname, src_dir in source_root_map.items():
+        d = build_dir / subname
+        d.mkdir(parents=True, exist_ok=True)
+        for item in src_dir.iterdir():
+            dst = d / item.name
+            if not dst.exists():
+                dst.symlink_to(item.resolve())
+    (build_dir / 'bin').mkdir(parents=True, exist_ok=True)
+
+    # Always copy common_blocks.h/cpp to build root (needed for all builds)
+    f2c_temp = build_dir / 'f2c_temp'
+    for shared_name in ('common_blocks.h', 'common_blocks.cpp'):
+        src = f2c_temp / shared_name
+        if src.exists():
+            shutil.copy2(str(src), str(build_dir / shared_name))
+
+
+# ═══════════════════════════════════════════════════════════════
+# Phase 3 — Makefile generation (mixed .f / .cpp)
+# ═══════════════════════════════════════════════════════════════
+
+def _gen_mis_makefile(build_mis: Path, converted: set[str]) -> str:
+    """Makefile for MIS library with explicit .f/.cpp lists."""
+    all_stems = sorted({p.stem for p in build_mis.glob('*.f')})
+    f_list  = [f'{s}.f' for s in all_stems if s not in converted]
+    cpp_list = [f'{s}.cpp' for s in all_stems
+                if s in converted and (build_mis / f'{s}.cpp').exists()]
+    f_objs  = [f'{s}.o' for s in all_stems if s not in converted]
+    cpp_objs = [f'{s}.o' for s in all_stems
+                if s in converted and (build_mis / f'{s}.cpp').exists()]
+
+    all_objs = f_objs + cpp_objs
+
+    rules_f = '\n'.join(
+        f'{o}: {f}\n\t$(FC) $(FFLAGS) -c -o $@ $<'
+        for f, o in zip(f_list, f_objs)
+    ) if f_list else '# (no Fortran sources)'
+
+    rules_cpp = '\n'.join(
+        f'{o}: {c}\n\t$(CXX) $(CXXFLAGS) -c -o $@ $<'
+        for c, o in zip(cpp_list, cpp_objs)
+    ) if cpp_list else '# (no C++ sources)'
+
+    return f"""# MIS Library Makefile — mixed Fortran / C++
+DELETE = rm -f
+FC = gfortran
+CXX = g++
+FFLAGS += {FFLAGS}
+CXXFLAGS += {CXXFLAGS} -I$(RUNTIME_DIR) -I$(BUILD_DIR)
+AR = ar
+MOD = cr
+RUNTIME_DIR = {RUNTIME_DIR}
+BUILD_DIR = {build_mis.parent}
+
+ALL_OBJS = {' '.join(all_objs)}
+
+default: libnastran.a
+all: libnastran.a
+
+libnastran.a: $(ALL_OBJS)
+\t$(AR) $(MOD) -o $@ $(ALL_OBJS)
+
+{rules_f}
+
+{rules_cpp}
+
+.PHONY: clean distclean
+distclean: clean
+\t-$(DELETE) libnastran.a
+clean:
+\t-$(DELETE) *.o
+"""
+
+
+def _gen_bd_makefile(build_bd: Path, converted: set[str]) -> str:
+    """Makefile for Block Data objects — explicit source paths."""
+    all_stems = sorted({p.stem for p in build_bd.glob('*.f')})
+    f_list  = [f'{s}.f' for s in all_stems if s not in converted]
+    cpp_list = [f'{s}.cpp' for s in all_stems
+                if s in converted and (build_bd / f'{s}.cpp').exists()]
+
+    rules_f = '\n'.join(
+        f'{s}.o: {s}.f\n\t$(FC) $(FFLAGS) -c -o $@ $<'
+        for s in all_stems if s not in converted
+    ) if any(s not in converted for s in all_stems) else '# (no Fortran sources)'
+
+    rules_cpp = '\n'.join(
+        f'{s}.o: {s}.cpp\n\t$(CXX) $(CXXFLAGS) -c -o $@ $<'
+        for s in all_stems
+        if s in converted and (build_bd / f'{s}.cpp').exists()
+    ) if any(s in converted and (build_bd / f'{s}.cpp').exists()
+            for s in all_stems) else '# (no C++ sources)'
+
+    all_objs = []
+    for s in all_stems:
+        if s in converted and (build_bd / f'{s}.cpp').exists():
+            all_objs.append(f'{s}.o')
+        else:
+            all_objs.append(f'{s}.o')
+
+    return f"""# BD Objects Makefile — mixed Fortran / C++
+DELETE = rm -f
+FC = gfortran
+CXX = g++
+FFLAGS += {FFLAGS}
+CXXFLAGS += {CXXFLAGS} -I$(RUNTIME_DIR) -I$(BUILD_DIR)
+RUNTIME_DIR = {RUNTIME_DIR}
+BUILD_DIR = {build_bd.parent}
+
+ALL_OBJS = {' '.join(sorted(set(all_objs)))}
+
+default: all
+all: $(ALL_OBJS)
+
+{rules_f}
+
+{rules_cpp}
+
+.PHONY: clean
+clean:
+\t-$(DELETE) *.o
+"""
+
+
+def _gen_mds_makefile(build_mds: Path, build_bd: Path, build_mis: Path,
+                      converted: set[str]) -> str:
+    """Makefile for MDS executables — mixed Fortran / C++."""
+    all_stems = sorted({p.stem for p in build_mds.glob('*.f')})
+    f_list  = [f'{s}.f' for s in all_stems if s not in converted]
+    cpp_list = [f'{s}.cpp' for s in all_stems
+                if s in converted and (build_mds / f'{s}.cpp').exists()]
+
+    # Helper: all objects (both Fortran and C++)
+    all_objs_local = []
+    for s in all_stems:
+        all_objs_local.append(f'{s}.o')
+
+    # BD objects — prefixed with ../bd/ since make runs from build_mds/
+    bd_objs = sorted(
+        f'../bd/{p.stem}.o' for p in build_bd.glob('*.f')
+        if p.stem not in converted or not (build_bd / f'{p.stem}.cpp').exists()
+    )
+    bd_cpp_objs = sorted(
+        f'../bd/{p.stem}.o' for p in build_bd.glob('*.f')
+        if p.stem in converted and (build_bd / f'{p.stem}.cpp').exists()
+    )
+
+    # Build rules (pattern-based for Fortran, explicit for C++)
+    rules_f = '\n'.join(
+        f'{s}.o: {s}.f\n\t$(FC) $(FFLAGS) -c -o $@ $<'
+        for s in all_stems if s not in converted
+    ) if any(s not in converted for s in all_stems) else '# (no Fortran sources)'
+
+    rules_cpp = '\n'.join(
+        f'{s}.o: {s}.cpp\n\t$(CXX) $(CXXFLAGS) -c -o $@ $<'
+        for s in all_stems
+        if s in converted and (build_mds / f'{s}.cpp').exists()
+    ) if any(s in converted and (build_mds / f'{s}.cpp').exists()
+            for s in all_stems) else '# (no C++ sources)'
+
+    # nastran_objs — the hand-picked list of required objects
+    nastran_objs = [
+        'bldpk.o', 'bldpki.o', 'bldpkn.o', 'bpack.o', 'bunpak.o', 'bunpk.o',
+        'btstrp.o', 'corwds.o', 'dbmalb.o', 'dbmdia.o', 'dbmdmp.o', 'dbmfdp.o',
+        'dbmint.o', 'dbmio.o', 'dbmlbk.o', 'dbmnam.o', 'dbmmov.o', 'dbmrel.o',
+        'dbmrlb.o', 'dbmstf.o', 'dbmmgr.o', 'defcor.o', 'dsblpk.o', 'dsbpnk.o',
+        'dsbrc1.o', 'dscpos.o', 'dsclos.o', 'dsopen.o', 'dsefwr.o', 'dsinqr.o',
+        'dsfwr1.o', 'dsgefl.o', 'dsgncl.o', 'dsgnop.o', 'dsgnrd.o', 'dsgnwr.o',
+        'dshxdd.o', 'dshxdp.o', 'dsiodd.o', 'dsipk1.o', 'dsmsg.o', 'dsmsg1.o',
+        'dsocff.o', 'dsopff.o', 'dsprcl.o', 'dsread.o', 'dswrit.o', 'dsrdmb.o',
+        'dsrdnb.o', 'dsrdpb.o', 'dsrlse.o', 'dssdcb.o', 'dssend.o', 'dssize.o',
+        'dsskfb.o', 'dsskff.o', 'dsskrc.o', 'dsspos.o', 'dsupkc.o', 'dswrnb.o',
+        'dswrt1.o', 'dsxfsz.o', 'dummy.o', 'emgsoc.o', 'endget.o', 'endgtb.o',
+        'endput.o', 'eof.o', 'errtrc.o', 'exfort.o', 'forwrt.o', 'getstb.o',
+        'getstr.o', 'geturn.o', 'gnfiat.o', 'intpk.o', 'intpki.o', 'k2b.o',
+        'khrbcd.o', 'khrfn1.o', 'khrfn4.o', 'nasopn.o', 'numtyp.o', 'putstr.o',
+        'rectyp.o', 'rdblk.o', 'rfopen.o', 'sgino.o', 'skpfil.o', 'sofio.o',
+        'umffd.o', 'wrtblk.o', 'wrtfmt.o', 'zblpki.o', 'zntpki.o',
+        'bckrec.o', 'fwdrec.o', 'close.o', 'open.o', 'qopen.o', 'rewind.o',
+        'filpos.o', 'savpos.o', 'pack.o', 'unpack.o', 'read.o', 'write.o',
+        'klock.o', 'tdate.o', 'cputim.o', 'nastim.o', 'waltim.o',
+    ]
+
+    all_bd_objs = ' '.join(bd_objs + bd_cpp_objs)
+    lib_path = (build_mis / 'libnastran.a').as_posix()
+
+    return f"""# MDS Executables Makefile — mixed Fortran / C++
+DELETE = rm -f
+FC = gfortran
+CXX = g++
+FFLAGS += {FFLAGS}
+CXXFLAGS += {CXXFLAGS} -I$(RUNTIME_DIR) -I$(BUILD_DIR)
+RUNTIME_DIR = {RUNTIME_DIR}
+BUILD_DIR = {build_mds.parent}
+NASTTRAN_OBJS = {' '.join(nastran_objs)}
+BD_OBJS = {all_bd_objs}
+LIBNASTRAN = {lib_path}
+
+default: nastran
+all: nastran chkfil ff nastplot
+
+nastran: nastran.f90 $(NASTTRAN_OBJS) $(BD_OBJS) text77.o
+\t$(FC) $(FFLAGS) -o $@ $< $(NASTTRAN_OBJS) $(BD_OBJS) text77.o $(LIBNASTRAN)
+
+chkfil: chkfil.f
+\t$(FC) $(FFLAGS) -o $@ $<
+
+ff: ff.f dbmstf.o dummy.o k2b.o khrbcd.o khrfn1.o errtrc.o cputim.o waltim.o
+\t$(FC) $(FFLAGS) -o $@ $< dbmstf.o dummy.o k2b.o khrbcd.o khrfn1.o errtrc.o cputim.o waltim.o $(LIBNASTRAN)
+
+nastplot: nastplot.f
+\t$(FC) $(FFLAGS) -o $@ $<
+
+{rules_f}
+
+{rules_cpp}
+
+.PHONY: clean distclean
+distclean: clean
+\t-$(DELETE) nastran chkfil ff nastplot
+clean:
+\t-$(DELETE) *.o
+"""
+
+
+def regenerate_makefiles(build_dir: Path, converted: set[str]) -> None:
+    """Write Makefiles for mis/, bd/, mds/ with current converted set."""
+    build_mis = build_dir / 'mis'
+    build_bd  = build_dir / 'bd'
+    build_mds = build_dir / 'mds'
+
+    (build_mis / 'Makefile').write_text(
+        _gen_mis_makefile(build_mis, converted))
+    (build_bd / 'Makefile').write_text(
+        _gen_bd_makefile(build_bd, converted))
+    (build_mds / 'Makefile').write_text(
+        _gen_mds_makefile(build_mds, build_bd, build_mis, converted))
+
+
+# ═══════════════════════════════════════════════════════════════
+# Phase 3 — Build
+# ═══════════════════════════════════════════════════════════════
+
+def build_all(build_dir: Path, jobs: int) -> tuple[bool, str]:
+    """Build MIS library + BD objects + MDS executables.
+
+    Returns (success, error_detail).
+    """
+    build_mis = build_dir / 'mis'
+    build_bd  = build_dir / 'bd'
+    build_mds = build_dir / 'mds'
+    build_bin = build_dir / 'bin'
+
+    # ── MIS library ──
+    result = subprocess.run(
+        ['make', '-j', str(jobs)],
+        cwd=build_mis, capture_output=True, text=True)
+    if result.returncode != 0:
+        err = result.stdout + result.stderr
+        print("[BUILD] MIS library FAILED")
+        for line in err.strip().split('\n')[-15:]:
+            print(f"  {line}")
+        return False, err[:2000]
+
+    # ── BD objects ──
+    result = subprocess.run(
+        ['make', '-j', str(jobs)],
+        cwd=build_bd, capture_output=True, text=True)
+    if result.returncode != 0:
+        err = result.stdout + result.stderr
+        print("[BUILD] BD objects FAILED")
+        for line in err.strip().split('\n')[-15:]:
+            print(f"  {line}")
+        return False, err[:2000]
+
+    # ── MDS executables ──
+    result = subprocess.run(
+        ['make', '-j', str(jobs), 'all'],
+        cwd=build_mds, capture_output=True, text=True)
+    if result.returncode != 0:
+        err = result.stdout + result.stderr
+        print("[BUILD] MDS executables FAILED")
+        for line in err.strip().split('\n')[-15:]:
+            print(f"  {line}")
+        return False, err[:2000]
+
+    # ── Install executables ──
+    build_bin.mkdir(parents=True, exist_ok=True)
+    for exe in ('nastran', 'chkfil', 'ff', 'nastplot'):
+        src = build_mds / exe
+        if src.exists():
+            shutil.copy2(str(src), str(build_bin / exe))
+    return True, ''
+
+
+# ═══════════════════════════════════════════════════════════════
+# Phase 3 — Benchmark
+# ═══════════════════════════════════════════════════════════════
+
+def run_benchmark(build_dir: Path) -> tuple[bool, str]:
+    """Run the NASTRAN verification benchmark.
+
+    Returns (passed, output_summary).
+    """
+    cmd = [
+        sys.executable, str(BENCHMARK_SCRIPT),
+        '--build-dir', str(build_dir),
+    ]
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, timeout=600,
+        cwd=PROJECT_ROOT)
+    output = proc.stdout + '\n' + proc.stderr
+    passed = (proc.returncode == 0 and 'FAIL:' not in output.split('RESULTS SUMMARY')[1]
+              if 'RESULTS SUMMARY' in output else proc.returncode == 0)
+    return passed, output
+
+
+# ═══════════════════════════════════════════════════════════════
+# Phase 3 — Incremental test (one file at a time)
+# ═══════════════════════════════════════════════════════════════
+
+def _clean_objects(build_dir: Path) -> None:
+    """Delete all .o files from mis/, bd/, mds/ to force clean rebuild."""
+    for sub in ('mis', 'bd', 'mds'):
+        d = build_dir / sub
+        for o in d.glob('*.o'):
+            o.unlink(missing_ok=True)
+
+
+def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
+                        converted: set[str], jobs: int) -> tuple[bool, str]:
+    """Test a single file as .cpp: copy from f2c_temp → build, compile, benchmark.
+
+    Returns (passed, reason_if_failed).  On failure the .cpp/.h are removed
+    from the build subdir so the .f symlink is used instead.
+    """
+    # Copy .cpp (+ .h) from f2c_temp/{subdir}/ into build/{subdir}/
+    src_cpp = f2c_temp / subdir / f'{stem}.cpp'
+    src_h   = f2c_temp / subdir / f'{stem}.h'
+    dst_cpp = build_dir / subdir / f'{stem}.cpp'
+    dst_h   = build_dir / subdir / f'{stem}.h'
+    shutil.copy2(str(src_cpp), str(dst_cpp))
+    if src_h.exists():
+        shutil.copy2(str(src_h), str(dst_h))
+
+    test_set = converted | {stem}
+    regenerate_makefiles(build_dir, test_set)
+    print(f"    building with {stem}.cpp ...", end=' ', flush=True)
+
+    ok, err_detail = build_all(build_dir, jobs)
+    if not ok:
+        dst_cpp.unlink(missing_ok=True)
+        if dst_h.exists():
+            dst_h.unlink()
+        # Fallback: delete all .o to force clean rebuild next iteration
+        _clean_objects(build_dir)
+        print("BUILD FAILED")
+        return False, err_detail or "build failed"
+
+    print("benchmark ...", end=' ', flush=True)
+    passed, output = run_benchmark(build_dir)
+    if not passed:
+        dst_cpp.unlink(missing_ok=True)
+        if dst_h.exists():
+            dst_h.unlink()
+        print("BENCHMARK FAILED")
+        summary = ''
+        for line in output.split('\n'):
+            if 'FAIL' in line and 'PASS' in line:
+                summary = line.strip()
+                break
+        return False, f"benchmark failed: {summary}"
+
+    print("PASS")
+    return True, ''
+
+
+def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path,
+                     converted: set[str], f2c_temp: Path, jobs: int,
+                     keep_going: bool = False, resume_from: str = '') \
+                     -> tuple[set[str], list[dict]]:
+    """Test each successfully-converted file one at a time.
+
+    - Copy .cpp from f2c_temp/ → build/ subdir
+    - Build with .cpp → benchmark
+    - Keep .cpp if both pass; delete .cpp (revert to .f) if either fails
+    - If keep_going=False (default): stop on first failure
+    - If keep_going=True: log failure and continue to next file
+    - Returns (final_converted_set, failure_log_entries).
+    """
+    failures: list[dict] = []
+    started = (resume_from == '')
+
+    for i, (src, subdir) in enumerate(success_src_subdir):
+        stem = src.stem
+        if stem in converted:
+            continue  # already done
+
+        # Resume support
+        if not started:
+            if stem == resume_from:
+                started = True
+            else:
+                continue
+
+        print(f"  [{i+1}/{len(success_src_subdir)}] {subdir}/{stem}  ", end='', flush=True)
+        passed, reason = _per_file_test_stem(
+            stem, subdir, build_dir, f2c_temp, converted, jobs)
+        if passed:
+            converted.add(stem)
+        else:
+            failures.append({
+                'stem': stem, 'subdir': subdir,
+                'source': str(src), 'reason': reason,
+            })
+            _save_state(build_dir, converted, failures)
+            if not keep_going:
+                break
+    return converted, failures
+
+
+# ═══════════════════════════════════════════════════════════════
+# State persistence (for --resume)
+# ═══════════════════════════════════════════════════════════════
+
+STATE_FILE = 'f2c_state.json'
+
+
+def _save_state(build_dir: Path, converted: set[str],
+                failures: list[dict]) -> None:
+    """Write current progress to state file."""
+    state = {
+        'converted': sorted(converted),
+        'failures': failures,
+        'updated': time.strftime('%Y-%m-%d %H:%M:%S'),
+    }
+    (build_dir / STATE_FILE).write_text(json.dumps(state, indent=2))
+
+
+def _load_state(build_dir: Path) -> tuple[set[str], list[dict]]:
+    """Load progress from state file. Returns (converted_set, failures_list)."""
+    sf = build_dir / STATE_FILE
+    if not sf.exists():
+        return set(), []
+    state = json.loads(sf.read_text())
+    return set(state.get('converted', [])), state.get('failures', [])
+
+
+# ═══════════════════════════════════════════════════════════════
+# Logging
+# ═══════════════════════════════════════════════════════════════
+
+def write_failure_logs(log_dir: Path, failures: list[dict]) -> None:
+    """Write per-file failure logs under f2c_log/."""
+    log_dir.mkdir(parents=True, exist_ok=True)
+    for f in failures:
+        stem = f['stem']
+        log_path = log_dir / f'{stem}.log'
+        reason = f.get('reason', 'unknown')
+        log_path.write_text(
+            f"# F2C conversion fallback log\n"
+            f"source: {f['source']}\n"
+            f"timestamp: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"reason: {reason}\n")
+
+    # Write summary
+    summary_path = log_dir / '_summary.txt'
+    lines = [f"# F2C conversion fallback summary",
+             f"# {len(failures)} files reverted to Fortran",
+             f"# {time.strftime('%Y-%m-%d %H:%M:%S')}", ""]
+    for f in failures:
+        lines.append(f"  {f['stem']}: {f['reason']}")
+    summary_path.write_text('\n'.join(lines) + '\n')
+
+
+# ═══════════════════════════════════════════════════════════════
+# Main
+# ═══════════════════════════════════════════════════════════════
+
+def build(build_dir: Path, jobs: int, clean: bool = False,
+          dry_run: bool = False, resume: bool = False,
+          f2c: bool = False, keep_going: bool = False) -> None:
+    """Orchestrate the full pipeline."""
+    build_dir = build_dir.resolve()
+    f2c_temp = build_dir / 'f2c_temp'
+    log_dir = build_dir / 'f2c_log'
+
+    # ── Clean ──
+    if clean and build_dir.exists():
+        print("[CLEAN] Removing build directory ...")
+        shutil.rmtree(build_dir)
+
+    build_dir.mkdir(parents=True, exist_ok=True)
+
+    # ── Phase 1: Scan ──
+    print("=" * 60)
+    print("  Phase 1: Scanning NASTRAN-95 source tree")
+    print("=" * 60)
+    sources = scan_sources()
+    print(f"  Found {len(sources)} .f files "
+          f"(mis={sum(1 for s in sources if s.parent.name=='mis')}, "
+          f"mds={sum(1 for s in sources if s.parent.name=='mds')}, "
+          f"bd={sum(1 for s in sources if s.parent.name=='bd')})")
+    if dry_run:
+        return
+
+    # Build stem→subdir map once
+    stem_to_subdir: dict[str, str] = {}
+    for src in sources:
+        stem_to_subdir[src.stem] = src.parent.name
+
+    # ── Phase 2: Convert ──
+    print()
+    print("=" * 60)
+    print("  Phase 2: Converting .f → .cpp (deepf2c pipeline)")
+    print("=" * 60)
+
+    # Auto-enable f2c when clean or f2c_temp missing/empty
+    has_cpp = bool(f2c_temp.exists() and list(f2c_temp.rglob("*.cpp")))
+    f2c_auto = clean or not has_cpp
+    if f2c or f2c_auto:
+        if f2c_auto and not f2c:
+            print("[CONVERT] Auto-enabled (--clean or missing f2c_temp/)")
+        done_sentinel = f2c_temp / '_pipeline_done'
+        if not done_sentinel.exists() or clean:
+            run_pipeline(sources, f2c_temp, jobs)
+            organize_pipeline_output(f2c_temp, stem_to_subdir)
+            done_sentinel.touch()
+        else:
+            print("[CONVERT] Pipeline already done — skipping (use --clean to re-run)")
+    else:
+        print("[CONVERT] Skipped (use --f2c to re-run). Using existing f2c_temp/ ...")
+
+
+    # Categorize: look in f2c_temp/{mis,mds,bd}/
+    success_src_subdir: list[tuple[Path, str]] = []
+    fallback_srcs: list[Path] = []
+    for src in sources:
+        sub = stem_to_subdir[src.stem]
+        cpp = f2c_temp / sub / (src.stem + '.cpp')
+        if cpp.exists():
+            success_src_subdir.append((src, sub))
+        else:
+            fallback_srcs.append(src)
+    print(f"  Converted: {len(success_src_subdir)} / {len(sources)} files have .cpp")
+    print(f"  Fallback:  {len(fallback_srcs)} files (parse/translate failed)")
+
+    # ── Phase 3: Setup build directory ──
+    print()
+    print("=" * 60)
+    print("  Phase 3: Setting up build directory + incremental test")
+    print("=" * 60)
+    setup_build_dir(build_dir)
+
+    # Load or initialize state
+    if resume:
+        converted, prev_failures = _load_state(build_dir)
+        print(f"  Resuming: {len(converted)} already converted, "
+              f"{len(prev_failures)} previously reverted")
+        resume_from = ''
+    else:
+        converted: set[str] = set()
+        prev_failures: list[dict] = []
+        resume_from = ''
+
+    # Restore .cpp files for already-converted items (critical for --resume).
+    # For each converted stem, copy .cpp/.h from f2c_temp into build subdir.
+    for stem in list(converted):
+        if stem not in stem_to_subdir:
+            continue
+        sub = stem_to_subdir[stem]
+        src_cpp = f2c_temp / sub / f'{stem}.cpp'
+        dst_cpp = build_dir / sub / f'{stem}.cpp'
+        if src_cpp.exists() and not dst_cpp.exists():
+            shutil.copy2(str(src_cpp), str(dst_cpp))
+            src_h = f2c_temp / sub / f'{stem}.h'
+            if src_h.exists():
+                dst_h = build_dir / sub / f'{stem}.h'
+                if not dst_h.exists():
+                    shutil.copy2(str(src_h), str(dst_h))
+
+    # Write initial converted.txt + Makefiles
+    (build_dir / 'converted.txt').write_text(
+        '\n'.join(sorted(converted)) + '\n')
+    regenerate_makefiles(build_dir, converted)
+    print(f"  Current .cpp count: {len(converted)}")
+    print(f"  Candidates to test:  {len(success_src_subdir)}")
+
+    # ── Incremental test ──
+    if success_src_subdir:
+        print()
+        print(f"  Testing {len(success_src_subdir)} files one by one ...")
+        print(f"  (each: build + benchmark; failures logged to {log_dir}/)")
+        print()
+
+        final_converted, new_failures = incremental_test(
+            success_src_subdir, build_dir, converted, f2c_temp, jobs,
+            keep_going=keep_going, resume_from=resume_from)
+
+        all_failures = prev_failures + new_failures
+    else:
+        final_converted = converted
+        all_failures = prev_failures
+
+    # ── Save final state ──
+    _save_state(build_dir, final_converted, all_failures)
+    (build_dir / 'converted.txt').write_text(
+        '\n'.join(sorted(final_converted)) + '\n')
+
+    # ── Write failure logs ──
+    if all_failures:
+        write_failure_logs(log_dir, all_failures)
+
+    # ── Summary ──
+    print()
+    print("=" * 60)
+    print("  BUILD COMPLETE")
+    print("=" * 60)
+    print(f"  Total .f sources:     {len(sources)}")
+    print(f"  Pipeline converted:   {len(success_src_subdir)} .cpp generated")
+    print(f"  Pipeline fallback:    {len(fallback_srcs)} parse errors")
+    print(f"  C++ in final build:   {len(final_converted)} files")
+    print(f"  Reverted to Fortran:  {len(all_failures)} files")
+    print(f"  Executables:          {build_dir / 'bin'}/")
+    print(f"  Failure logs:         {log_dir}/")
+    print()
+    print(f"  Failure logs:         {log_dir}/")
+    print()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description='NASTRAN-95 Incremental C++ Conversion & Build')
+    parser.add_argument('--build-dir', '-b',
+                        default=str(DEFAULT_BUILD_DIR),
+                        help=f'Build directory (default: {DEFAULT_BUILD_DIR})')
+    parser.add_argument('--jobs', '-j', type=int, default=cpu_count(),
+                        help=f'Parallel jobs (default: {cpu_count()})')
+    parser.add_argument('--clean', '-c', action='store_true',
+                        help='Clean build directory and restart')
+    parser.add_argument('--resume', '-r', action='store_true',
+                        help='Resume from last saved state')
+    parser.add_argument('-k', '--keep-going', action='store_true',
+                        help='Continue testing remaining files after a failure'
+                             ' (default: stop at first failure)')
+    parser.add_argument('--dry-run', '-n', action='store_true',
+                        help='Show what would happen without doing it')
+    parser.add_argument('--f2c', action='store_true',
+                        help='Run deepf2c pipeline to regenerate .cpp/.h '
+                             '(default: skip, use existing f2c_temp/)')
+    args = parser.parse_args()
+
+    build(Path(args.build_dir), args.jobs,
+          clean=args.clean, dry_run=args.dry_run, resume=args.resume,
+          f2c=args.f2c, keep_going=args.keep_going)
+
+
+if __name__ == '__main__':
+    main()

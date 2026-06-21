@@ -11612,14 +11612,15 @@ class CppGenerator:
             if vtype.startswith("f2c::fstring"):
                 return ("", f"&{_safe_ident(aname)}")
             expr_str = self._expr_str(arg_node)
-            return f"{vtype} {tmp_name} = {expr_str};", f"&{tmp_name}"
+            # Separate decl from init to avoid C++ 'goto crosses initialization'
+            return f"{vtype} {tmp_name}; {tmp_name} = {expr_str};", f"&{tmp_name}"
         if isinstance(arg_node, dict) and arg_node.get("__type__") == "Literal":
             lit_type = arg_node.get("lit_type", "INTEGER")
             lit_val = self._expr_str(arg_node)
             if lit_type == "INTEGER":
-                return f"f2c_integer {tmp_name} = {lit_val};", f"&{tmp_name}"
+                return f"f2c_integer {tmp_name}; {tmp_name} = {lit_val};", f"&{tmp_name}"
             elif lit_type in ("REAL", "DOUBLE"):
-                return f"f2c_real {tmp_name} = {lit_val};", f"&{tmp_name}"
+                return f"f2c_real {tmp_name}; {tmp_name} = {lit_val};", f"&{tmp_name}"
             elif lit_type == "CHARACTER":
                 raw = str(arg_node.get("value", ""))
                 str_len = len(raw) - 2 if raw.startswith("'") else len(raw)
@@ -11664,14 +11665,14 @@ class CppGenerator:
                         first = aname[0].lower() if aname else ''
                         vtype = "f2c_integer" if first in 'ijklmn' else "f2c_real"
             expr_str = self._expr_str(arg_node)
-            return f"{vtype} {tmp_name} = {expr_str};", f"&{tmp_name}"
+            return f"{vtype} {tmp_name}; {tmp_name} = {expr_str};", f"&{tmp_name}"
         if isinstance(arg_node, dict) and arg_node.get("__type__") == "BinaryOp":
             # Binary expression (e.g. pa * pb): determine result type from operands
             left = arg_node.get("left", {})
             right = arg_node.get("right", {})
             vtype = self._resolve_binary_op_type(left, right)
             expr_str = self._expr_str(arg_node)
-            return f"{vtype} {tmp_name} = {expr_str};", f"&{tmp_name}"
+            return f"{vtype} {tmp_name}; {tmp_name} = {expr_str};", f"&{tmp_name}"
         if isinstance(arg_node, dict) and arg_node.get("__type__") == "ArrayRef":
             # Array reference used as argument (e.g., CALL SUB(A(3))).
             # Determine element type from the array variable's declared type,
@@ -11682,7 +11683,7 @@ class CppGenerator:
                 first = aname[0].lower() if aname else ''
                 vtype = "f2c_integer" if first in 'ijklmn' else "f2c_real"
             expr_str = self._expr_str(arg_node)
-            return f"{vtype} {tmp_name} = {expr_str};", f"&{tmp_name}"
+            return f"{vtype} {tmp_name}; {tmp_name} = {expr_str};", f"&{tmp_name}"
         if isinstance(arg_node, dict) and arg_node.get("__type__") == "FunctionCall":
             # Function call used as argument (e.g., CALL SUB(FOO(X))).
             # Determine return type from the function's known return type or
@@ -11696,7 +11697,7 @@ class CppGenerator:
                 first = aname[0].lower() if aname else ''
                 vtype = "f2c_integer" if first in 'ijklmn' else "f2c_real"
             expr_str = self._expr_str(arg_node)
-            return f"{vtype} {tmp_name} = {expr_str};", f"&{tmp_name}"
+            return f"{vtype} {tmp_name}; {tmp_name} = {expr_str};", f"&{tmp_name}"
 
         # Fallback for any other expression type (SubstringRef, FunctionCall,
         # MemberAccess, etc.): evaluate via _expr_str and determine type via
@@ -11705,7 +11706,7 @@ class CppGenerator:
         vtype = self._infer_expr_type(arg_node)
         if not vtype:
             vtype = "f2c_integer"  # safe default
-        return f"{vtype} {tmp_name} = {expr_str};", f"&{tmp_name}"
+        return f"{vtype} {tmp_name}; {tmp_name} = {expr_str};", f"&{tmp_name}"
 
     def _resolve_binary_op_type(self, left: dict, right: dict) -> str:
         """Determine the C++ type of a BinaryOp expression from its operands."""

@@ -1777,6 +1777,12 @@ class FortranParser:
             if tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                 name_tok = self.advance()
                 name = name_tok.value.lower() if name_tok.kind == TokenKind.KEYWORD else name_tok.value
+                # Fortran ignores spaces within identifiers: merge consecutive
+                # IDENTIFIER/KEYWORD/INTEGER_LIT tokens into a single name.
+                while self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD, TokenKind.INTEGER_LIT):
+                    _next = self.advance()
+                    _part = _next.value.lower() if _next.kind == TokenKind.KEYWORD else _next.value
+                    name += _part
                 dims = []
                 # Helper to read a dimension bound expression until a delimiter
                 def _read_dim_expr():
@@ -2657,6 +2663,11 @@ class FortranParser:
     def parse_assignment_or_call(self) -> ASTNode:
         """Parse an assignment or CALL statement."""
         name = self.advance().value  # variable or function name
+        # Fortran ignores spaces: merge consecutive IDENTIFIER/KEYWORD tokens
+        while self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD, TokenKind.INTEGER_LIT):
+            _next = self.advance()
+            _part = _next.value.lower() if _next.kind == TokenKind.KEYWORD else _next.value
+            name += _part
         target = None
 
         # Build initial target (Identifier or MemberAccess chain)
@@ -4223,6 +4234,12 @@ class FortranParser:
         elif tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
             name_tok = self.advance()
             name = name_tok.value.lower() if name_tok.kind == TokenKind.KEYWORD else name_tok.value
+            # Fortran ignores spaces within identifiers: merge consecutive
+            # IDENTIFIER/KEYWORD/INTEGER_LIT tokens into a single name.
+            while self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD, TokenKind.INTEGER_LIT):
+                _next = self.advance()
+                _part = _next.value.lower() if _next.kind == TokenKind.KEYWORD else _next.value
+                name += _part
             if self.match(TokenKind.DELIMITER, "("):
                 self.advance()  # consume (
                 if self.match(TokenKind.DELIMITER, ":"):

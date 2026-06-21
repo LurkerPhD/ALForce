@@ -322,6 +322,9 @@ struct common_ref {
     operator const T&() const { return *_ptr; }
     T& operator=(const T& v)  { *_ptr = v; return *_ptr; }
 
+    // Allow use in boolean contexts (if, while, etc.) for integer/logical types
+    explicit operator bool() const { return static_cast<bool>(*_ptr); }
+
     // Allow ptr resolution
     T* operator&() { return _ptr; }
 };

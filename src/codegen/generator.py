@@ -11508,6 +11508,31 @@ class CppGenerator:
             vtype = self._resolve_binary_op_type(left, right)
             expr_str = self._expr_str(arg_node)
             return f"{vtype} {tmp_name} = {expr_str};", f"&{tmp_name}"
+        if isinstance(arg_node, dict) and arg_node.get("__type__") == "ArrayRef":
+            # Array reference used as argument (e.g., CALL SUB(A(3))).
+            # Determine element type from the array variable's declared type,
+            # then emit a temp copy and pass its address.
+            aname = arg_node.get("name", "").lower()
+            vtype = self._local_var_types.get(aname, "")
+            if not vtype:
+                first = aname[0].lower() if aname else ''
+                vtype = "f2c_integer" if first in 'ijklmn' else "f2c_real"
+            expr_str = self._expr_str(arg_node)
+            return f"{vtype} {tmp_name} = {expr_str};", f"&{tmp_name}"
+        if isinstance(arg_node, dict) and arg_node.get("__type__") == "FunctionCall":
+            # Function call used as argument (e.g., CALL SUB(FOO(X))).
+            # Determine return type from the function's known return type or
+            # implicit typing.
+            aname = arg_node.get("name", "").lower()
+            # Check known function return types from analysis
+            func_ret = self._global_func_ret_types.get(aname, "")
+            if func_ret:
+                vtype = func_ret
+            else:
+                first = aname[0].lower() if aname else ''
+                vtype = "f2c_integer" if first in 'ijklmn' else "f2c_real"
+            expr_str = self._expr_str(arg_node)
+            return f"{vtype} {tmp_name} = {expr_str};", f"&{tmp_name}"
 
         # Fallback for any other expression type (SubstringRef, FunctionCall,
         # MemberAccess, etc.): evaluate via _expr_str and determine type via

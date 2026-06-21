@@ -81,6 +81,7 @@ def main():
     parser = argparse.ArgumentParser(description="Step 6: Generate C++ code")
     parser.add_argument("--work-dir", default=".f2c_work", help="Working directory")
     parser.add_argument("--output-dir", default="f2c_output", help="Output directory")
+    parser.add_argument("--inplace", action="store_true", help="Generate .cpp/.h next to original .f source")
     parser.add_argument("--force", action="store_true", help="Force re-run")
     parser.add_argument("--int8", action="store_true", help="INTEGER is 8 bytes (Fortran -i8)")
     parser.add_argument("--real8", action="store_true", help="REAL is 8 bytes (Fortran -r8)")
@@ -90,10 +91,20 @@ def main():
     setup_logging(args.work_dir, "step6_generate")
 
     parse_result = read_json(args.work_dir, "parse.json")
+    manifest_result = read_json(args.work_dir, "manifest.json")
     analyze_result = read_json(args.work_dir, "analyze.json")
 
-    # Create output directory
-    os.makedirs(args.output_dir, exist_ok=True)
+    # Build source path lookup: generated basename -> source directory
+    src_dir_map = {}
+    for entry in manifest_result.get("files", []):
+        src_path = entry.get("path", "")
+        base = os.path.splitext(os.path.basename(src_path))[0]
+        src_dir = os.path.dirname(src_path) if not args.inplace else ""
+        src_dir_map[base] = os.path.dirname(src_path)
+
+    # Create output directory (not needed for --inplace)
+    if not args.inplace:
+        os.makedirs(args.output_dir, exist_ok=True)
 
     # Generate
     gen = CppGenerator(config={
@@ -107,8 +118,16 @@ def main():
     # Write per-file outputs
     outputs = []
     for fout in result["files"]:
-        cpp_path = os.path.join(args.output_dir, fout["file"])
-        hdr_path = os.path.join(args.output_dir, fout["header"])
+        # Determine output directory
+        if args.inplace:
+            base = os.path.splitext(fout["file"])[0]
+            src_dir = src_dir_map.get(base, "")
+            out_dir = src_dir
+            os.makedirs(out_dir, exist_ok=True)
+        else:
+            out_dir = args.output_dir
+        cpp_path = os.path.join(out_dir, fout["file"])
+        hdr_path = os.path.join(out_dir, fout["header"])
 
         os.makedirs(os.path.dirname(cpp_path), exist_ok=True)
         with open(cpp_path, "w") as f:
@@ -127,6 +146,7 @@ def main():
         })
 
     # Write shared files
+    shared_dir = args.output_dir if not args.inplace else "."
     for fname, content in result["shared"].items():
         fpath = os.path.join(args.output_dir, fname)
         os.makedirs(os.path.dirname(fpath), exist_ok=True)

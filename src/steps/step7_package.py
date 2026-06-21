@@ -23,6 +23,40 @@ def main():
 
     generate_result = read_json(args.work_dir, "generate.json")
     analyze_result = read_json(args.work_dir, "analyze.json")
+    parse_result = read_json(args.work_dir, "parse.json")
+    manifest = read_json(args.work_dir, "manifest.json")
+
+    # Build a path lookup: abs_path -> relative path from project root
+    project_root = os.getcwd()
+    path_map = {}
+    for entry in manifest.get("files", []):
+        ap = entry.get("abs_path", "") or entry.get("path", "")
+        rp = entry.get("path", "")
+        # Ensure rp is relative (manifest may store absolute paths)
+        if ap.startswith("/"):
+            try:
+                rp = os.path.relpath(ap, project_root)
+            except ValueError:
+                pass
+        if ap:
+            path_map[ap] = rp
+
+    # Collect successfully parsed file paths
+    success_paths = []
+    for entry in parse_result.get("files", []):
+        if entry.get("status") == "ok":
+            src = entry.get("source_path", "")
+            rel = path_map.get(src, src)
+            success_paths.append(rel)
+    success_paths.sort()
+
+    # Write success manifest to output dir
+    success_manifest = {"f": success_paths}
+    os.makedirs(args.output_dir, exist_ok=True)
+    success_path = os.path.join(args.output_dir, "success_manifest.json")
+    with open(success_path, "w") as f:
+        json.dump(success_manifest, f, indent=2)
+    print(f"Success manifest: {success_path} ({len(success_paths)} files)")
 
     # Build report
     report = {

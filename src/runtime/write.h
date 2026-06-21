@@ -2270,6 +2270,30 @@ struct sprintf_builder {
             // fstring<N>: use .data() for variadic snprintf
             // (implicit operator const char*() does NOT trigger in variadic context)
             snprintf(part, sizeof(part), spec, val.data());
+        } else if constexpr (std::is_arithmetic_v<std::decay_t<T>>) {
+            // A format (%Ns) for non-string types: reinterpret bytes as chars
+            // (Fortran A format treats raw bytes of numeric values as characters)
+            std::string s = spec;
+            if (s.size() >= 2 && s.front() == '%' && s.back() == 's') {
+                int w = 0;
+                for (size_t i = 1; i + 1 < s.size(); i++) {
+                    if (s[i] >= '0' && s[i] <= '9') w = w * 10 + (s[i] - '0');
+                }
+                if (w <= 0) w = (int)sizeof(T);
+                char raw[sizeof(T)];
+                std::memcpy(raw, &val, sizeof(T));
+                size_t cpy = std::min((size_t)w, sizeof(T));
+                if (cpy > sizeof(part) - 1) cpy = sizeof(part) - 1;
+                std::memcpy(part, raw, cpy);
+                if (w > (int)sizeof(T)) {
+                    size_t pad = std::min((size_t)(w - (int)sizeof(T)), sizeof(part) - cpy - 1);
+                    std::memset(part + cpy, ' ', pad);
+                    cpy += pad;
+                }
+                part[cpy] = '\0';
+            } else {
+                snprintf(part, sizeof(part), spec, val);
+            }
         } else {
             snprintf(part, sizeof(part), spec, val);
         }

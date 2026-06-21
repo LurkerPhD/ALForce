@@ -125,6 +125,7 @@ class CppGenerator:
         self.current_result_name: str = ""  # RESULT variable name for the current function
         self._is_char_star_return: bool = False  # Current function returns CHARACTER*(*)
         self._current_param_names: set = set()
+        self._param_void_ptrs: dict = {}  # {lowercase_name: "_p_OriginalName"}
         self._tmp_counter: int = 0
         self._pending_merge_decls: dict = {}  # name→ctype for merged decl+assignment
         self._static_arr_inits: list = []  # init stmts for SAVE'd arrays (one-time guard)
@@ -2252,9 +2253,11 @@ class CppGenerator:
             # Emit entry ABI wrappers after subroutine body
             _entry_shift = 0
             if unit.get("entries"):
+                # Pre-compute entry positions in the parent body
+                _entry_pos_map = self._compute_entry_positions(unit)
                 self._emit()
                 for entry in unit.get("entries", []):
-                    self._emit_subroutine_entry(entry, unit, _entry_shift)
+                    self._emit_subroutine_entry(entry, unit, _entry_shift, _entry_positions=_entry_pos_map)
                     # Each entry (Subroutine node) was removed from the parent body,
                     # shifting all subsequent entries' body_pos by 1.
                     if entry.get("body", None) is not None:
@@ -2290,9 +2293,11 @@ class CppGenerator:
             # Emit entry ABI wrappers after function body
             _entry_shift = 0
             if unit.get("entries"):
+                # Pre-compute entry positions in the parent body
+                _entry_pos_map = self._compute_entry_positions(unit)
                 self._emit()
                 for entry in unit.get("entries", []):
-                    self._emit_subroutine_entry(entry, unit, _entry_shift)
+                    self._emit_subroutine_entry(entry, unit, _entry_shift, _entry_positions=_entry_pos_map)
                     # Each entry (Subroutine node) was removed from the parent body,
                     # shifting all subsequent entries' body_pos by 1.
                     if entry.get("body", None) is not None:
@@ -3632,8 +3637,8 @@ class CppGenerator:
                     var_offsets[vn] = offset
                     var_types[vn] = (vt_name, char_len, kind)
                     var_dims_resolved[vn] = resolved
-                    if vn not in self._declared_dims and resolved:
-                        # Store original dims (e.g. [[0, 2]]) to preserve lower bounds
+                    if resolved:
+                        # Store original dims for COMMON variables
                         self._declared_dims[vn] = dd
                 offset += elem_sz * elem_cnt
             block_offsets[bname] = offset
@@ -4790,6 +4795,7 @@ class CppGenerator:
                     ptype = self._get_implicit_type(sub, pname)
                 self._local_var_types[pname_low] = ptype
                 param_strs.append(f"void* _p_{pname}")
+                self._param_void_ptrs[pname_low] = f"_p_{pname}"
                 safe_vlow = _safe_ident(pname_low)
                 is_optional = p.get("is_optional", False)
                 is_array_param = (pname_low in param_dims or
@@ -5337,6 +5343,7 @@ class CppGenerator:
                     ptype = "f2c_ptr_int"
                 self._local_var_types[pname_low] = ptype
                 param_strs.append(f"void* _p_{pname}")
+                self._param_void_ptrs[pname_low] = f"_p_{pname}"
                 safe_vlow = _safe_ident(pname_low)
                 # Check if this parameter is an external function (callback)
                 if pname_low in external_param_names:
@@ -5860,7 +5867,52 @@ class CppGenerator:
         self.current_function = ""
         self._current_param_names = set()
 
-    def _emit_subroutine_entry(self, entry: dict, parent: dict, entry_shift: int = 0):
+    def _compute_entry_positions(self, unit: dict) -> dict:
+        """Compute position of each entry's body in the parent body.
+        
+        Returns {entry_name_lower: start_index} using non-overlapping matching
+        from the end of the parent body.    
+        """
+        parent_body = unit.get("body", [])
+        entries = unit.get("entries", [])
+        positions: dict = {}
+        used_ranges: list = []
+        # Process entries in reverse order (last entry is closest to end of body)
+        for _e in reversed(entries):
+            _eb = _e.get("body", [])
+            if not _eb:
+                continue
+            # Match from the end, skipping already-used ranges
+            for _si in range(len(parent_body) - len(_eb), -1, -1):
+                _match = True
+                for _ei, _es in enumerate(_eb):
+                    _ps = parent_body[_si + _ei]
+                    if _ps.get("__type__") != _es.get("__type__"):
+                        _match = False
+                        break
+                    if _es.get("__type__") == "Assignment":
+                        _pt = _ps.get("target", {})
+                        _et = _es.get("target", {})
+                        if _pt.get("name", "").lower() != _et.get("name", "").lower():
+                            _match = False
+                            break
+                    elif _es.get("__type__") == "Goto":
+                        if _ps.get("target_label", 0) != _es.get("target_label", 0):
+                            _match = False
+                            break
+                if not _match:
+                    continue
+                # Check overlap with existing positions
+                _range = (_si, _si + len(_eb))
+                _overlaps = any(max(_range[0], _r[0]) < min(_range[1], _r[1]) for _r in used_ranges)
+                if not _overlaps:
+                    positions[_e.get("name", "").lower()] = _si
+                    used_ranges.append(_range)
+                    break
+        return positions
+
+    def _emit_subroutine_entry(self, entry: dict, parent: dict, entry_shift: int = 0,
+                                _entry_positions: dict = None):
         """Emit an ABI wrapper for an ENTRY point into a subroutine/function.
 
         The entry uses the entry's own params (with alt return support)
@@ -6091,6 +6143,7 @@ class CppGenerator:
                             ptype = f"f2c::arr<{base_type}>"
                         safe_vlow = _safe_ident(pname_low)
                         param_strs.append(f"void* _p_{pname}")
+                        self._param_void_ptrs[pname_low] = f"_p_{pname}"
                         cast_lines.append(f"{ptype} {safe_vlow}(static_cast<{base_type}*>(_p_{pname}), {{")
                         # Resolve dimension values
                         _dims_resolved = []
@@ -6128,6 +6181,7 @@ class CppGenerator:
                     ptype = self._get_implicit_type(entry, pname)
                 safe_vlow = _safe_ident(pname_low)
                 param_strs.append(f"void* _p_{pname}")
+                self._param_void_ptrs[pname_low] = f"_p_{pname}"
                 cast_lines.append(f"{ptype}& {safe_vlow} = *static_cast<{ptype}*>(_p_{pname});")
 
         param_str = ", ".join(param_strs) if param_strs else ""
@@ -6182,6 +6236,33 @@ class CppGenerator:
             self._emit("// Local variables (shared from parent)")
             for decl in parent_decls:
                 self._emit_declaration(decl, skip_names=param_names)
+        # Look up this entry's position from the pre-computed map
+        _entry_start = _entry_positions.get(entry.get("name", "").lower(), -1) if _entry_positions else -1
+        # Scan entry body + shared body for implicit variables (not in explicit decls or params)
+        _entry_body = entry.get("body", [])
+        _implicit_vars: set = set()
+        _excluded = set(param_names)
+        _excluded.update(parent_save_names)
+        _excluded.update(parent_common_names)
+        for _d in parent_decls:
+            for _vi in _d.get("variables", []):
+                if isinstance(_vi, dict):
+                    _excluded.add(_vi.get("name", "").lower())
+        _scan_start = _entry_start if _entry_start >= 0 else len(parent_body)
+        _scan_shared = parent_body[_scan_start + len(_entry_body):]
+        for _s in list(_entry_body) + list(_scan_shared):
+            if isinstance(_s, dict) and _s.get("__type__") == "Assignment":
+                _tgt = _s.get("target", {})
+                if isinstance(_tgt, dict) and _tgt.get("__type__") == "Identifier":
+                    _vn = _tgt.get("name", "").lower()
+                    if _vn and _vn not in _excluded:
+                        _implicit_vars.add(_vn)
+                        _excluded.add(_vn)
+        if _implicit_vars:
+            self._emit("// Implicit variables from parent")
+            for _vn in sorted(_implicit_vars):
+                _vt = self._get_implicit_type(parent, _vn)
+                self._emit(f"{_vt} {_safe_ident(_vn)} = {{0}};")
         # Emit reference aliases for shared SAVE'd variables
         if parent_save_names:
             parent_name = parent.get("name", "unknown")
@@ -6196,6 +6277,18 @@ class CppGenerator:
         entry_body = entry.get("body", [])
         for stmt in entry_body:
             self._emit_statement(stmt)
+
+        # Also emit the shared trailing body (after the current entry) for entries
+        # that reference labels defined in the shared section.
+        if _entry_start >= 0:
+            _shared_start = _entry_start + len(entry_body)
+            if _shared_start < len(parent_body):
+                self._emit("// Shared body from parent")
+                for _s in parent_body[_shared_start:]:
+                    # Skip Declaration statements already emitted
+                    if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                        continue
+                    self._emit_statement(_s)
 
         # ── Emit return if last statement is not a Return ──
         if entry_body and entry_body[-1].get("__type__") != "Return":
@@ -8976,10 +9069,26 @@ class CppGenerator:
                     _atype = self._local_var_types.get(aname, "")
                     if "arr<" in _atype or "arr_view<" in _atype:
                         call_arg_strs.append(f"{_safe_ident(aname)}.data()")
+                    elif _atype.endswith("*"):
+                        # Already a pointer: pass directly (not &var)
+                        call_arg_strs.append(_safe_ident(aname))
                     else:
                         call_arg_strs.append(f"&{_safe_ident(aname)}")
                 elif isinstance(a, dict) and a.get("__type__") == "ArrayRef":
-                    call_arg_strs.append(self._expr_str(a))
+                    call_arg_strs.append(f"&{self._expr_str(a)}")
+                elif isinstance(a, dict) and a.get("__type__") == "FunctionCall":
+                    # Fortran CALL Z(IBUF1) is parsed as FunctionCall not ArrayRef
+                    # Pass address for ABI compatibility
+                    call_arg_strs.append(f"&{self._expr_str(a)}")
+                elif isinstance(a, dict) and a.get("__type__") == "Literal":
+                    lit_type = a.get("lit_type", "INTEGER")
+                    lit_val = self._expr_str(a)
+                    if lit_type == "INTEGER":
+                        call_arg_strs.append(f"f2c_arg(f2c_integer({lit_val}))")
+                    elif lit_type in ("REAL", "DOUBLE"):
+                        call_arg_strs.append(f"f2c_arg(f2c_real({lit_val}))")
+                    else:
+                        call_arg_strs.append(f"f2c_arg({lit_val})")
                 elif isinstance(a, dict):
                     call_arg_strs.append(self._expr_str(a))
                 else:
@@ -8987,9 +9096,13 @@ class CppGenerator:
             if alt_labels_list:
                 alt_ret_var = f"_f2c_alt_ret_{self._tmp_counter}"
                 self._tmp_counter += 1
+                self._emit("{")
+                self.indent_level += 1
                 self._emit(f"f2c_integer {alt_ret_var} = {sym_name}({', '.join(call_arg_strs)});")
                 for i, lbl in enumerate(alt_labels_list):
                     self._emit(f"if ({alt_ret_var} == {i + 1}) goto label_{lbl};")
+                self.indent_level -= 1
+                self._emit("}")
             else:
                 call_str = f"{sym_name}({', '.join(call_arg_strs)});" if call_arg_strs else f"{sym_name}();"
                 self._emit(call_str)
@@ -9069,7 +9182,7 @@ class CppGenerator:
                             # forward the raw void* pointer directly for ABI compatibility.
                             # Fortran passes addresses as-is with no type checking.
                             if arg_name in self._current_param_names:
-                                arg_strs.append(f"_p_{arg_name}")
+                                arg_strs.append(self._param_void_ptrs.get(arg_name, f"_p_{arg_name}"))
                                 continue
                             # For larger→smaller: memcpy first N bytes (matches Fortran byte-level read)
                             if arg_ctype in ("f2c_i8", "f2c_double", "f2c_r8") and \
@@ -9104,7 +9217,11 @@ class CppGenerator:
                                 # Fortran passes addresses as-is with no type checking;
                                 # callee reads however many bytes expected, even if it
                                 # extends beyond the variable in memory.
-                                arg_strs.append(f"&{_safe_ident(arg_name)}")
+                                _atype = self._local_var_types.get(arg_name, "")
+                                if _atype.endswith("*"):
+                                    arg_strs.append(_safe_ident(arg_name))
+                                else:
+                                    arg_strs.append(f"&{_safe_ident(arg_name)}")
                         else:
                             addr_name = "_result_val" if arg_name == self.current_function else _safe_ident(arg_name)
                             if arg_name in self._parameter_vars and arg_name in self._local_var_types:
@@ -9113,7 +9230,11 @@ class CppGenerator:
                             elif arg_name in self._vector_vars:
                                 arg_strs.append(f"{addr_name}.data()")
                             else:
-                                arg_strs.append(f"&{addr_name}")
+                                _atype = self._local_var_types.get(arg_name, "")
+                                if _atype.endswith("*"):
+                                    arg_strs.append(_safe_ident(arg_name))
+                                else:
+                                    arg_strs.append(f"&{addr_name}")
                     else:
                         addr_name = "_result_val" if arg_name == self.current_function else _safe_ident(arg_name)
                         if arg_name in self._parameter_vars and arg_name in self._local_var_types:
@@ -9122,7 +9243,11 @@ class CppGenerator:
                         elif arg_name in self._vector_vars:
                             arg_strs.append(f"{addr_name}.data()")
                         else:
-                            arg_strs.append(f"&{addr_name}")
+                            _atype = self._local_var_types.get(arg_name, "")
+                            if _atype.endswith("*"):
+                                arg_strs.append(_safe_ident(arg_name))
+                            else:
+                                arg_strs.append(f"&{addr_name}")
             elif isinstance(a, dict) and a.get("__type__") == "ArrayRef":
                 # Array reference argument: pass address of element directly
                 # instead of extracting value into a temp scalar
@@ -9357,6 +9482,14 @@ class CppGenerator:
             self.indent_level += 1
         for line in pre_lines:
             self._emit(line)
+        # Emit extern forward declaration for known subroutines
+        if name.lower() not in self._contained_lambda_names:
+            if not hasattr(self, '_extern_sub_decls_known'):
+                self._extern_sub_decls_known = set()
+            if sym_name not in self._extern_sub_decls_known:
+                self._extern_sub_decls_known.add(sym_name)
+                _ret = "f2c_integer" if alt_returns else "void"
+                self._emit(f"extern {_ret} {sym_name}({', '.join(['void*'] * len(all_arg_strs)) if all_arg_strs else 'void'});")
         # Contained subprograms are lambdas — use mangled (uppercase) name
         if name.lower() in self._contained_lambda_names:
             call_expr = f"{self._mangle_name(name)}({', '.join(all_arg_strs)})"
@@ -13084,8 +13217,21 @@ class CppGenerator:
             return 8  # f2c_integer, f2c_i8, int64_t
 
     def _hollerith_int_size(self, c_type: str) -> int:
-        """Instance method wrapper for _hollerith_int_size_static."""
-        return CppGenerator._hollerith_int_size_static(c_type)
+        """Determine integer byte size from C++ type name for Hollerith packing.
+        Respects the configured integer width."""
+        ct = c_type.lower()
+        if 'f2c_i4' in ct or 'int32_t' in ct:
+            return 4
+        elif 'f2c_i2' in ct or 'int16_t' in ct:
+            return 2
+        elif 'f2c_i1' in ct or 'int8_t' in ct:
+            return 1
+        elif 'f2c_i8' in ct or 'int64_t' in ct:
+            return 8
+        elif 'f2c_integer' in ct or 'f2c_ptr_int' in ct:
+            return self.int_width  # Respect configured integer width
+        else:
+            return 8
 
     def _hollerith_or_char_str(self, val_node, is_char_context):
         """For HOLLERITH Literal AST nodes in a CHARACTER context, return a C++ string literal.
@@ -13139,15 +13285,14 @@ class CppGenerator:
                 expanded.append(v)
         return expanded
 
-    @staticmethod
-    def _data_value_to_cpp(raw, ctype: str) -> str:
+    def _data_value_to_cpp(self, raw, ctype: str) -> str:
         """Convert a DATA raw value to C++ literal, handling HOLLERITH tuples and complex literals."""
         if isinstance(raw, tuple) and len(raw) == 2 and raw[0] == "HOLLERITH":
             h_str = raw[1]
             chars = CppGenerator._hollerith_to_chars(h_str)
             # If target is integer type, emit integer literal sized to the target type
             if 'char' not in ctype.lower() and 'fstring' not in ctype.lower():
-                int_size = CppGenerator._hollerith_int_size_static(ctype)
+                int_size = self._hollerith_int_size(ctype)
                 return CppGenerator._hollerith_to_int_str(h_str, int_size)
             else:
                 # String type: emit as C string literal

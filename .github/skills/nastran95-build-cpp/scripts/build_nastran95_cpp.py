@@ -473,8 +473,21 @@ def run_benchmark(build_dir: Path) -> tuple[bool, str]:
         cmd, capture_output=True, text=True, timeout=600,
         cwd=PROJECT_ROOT)
     output = proc.stdout + '\n' + proc.stderr
-    passed = (proc.returncode == 0 and 'FAIL:' not in output.split('RESULTS SUMMARY')[1]
-              if 'RESULTS SUMMARY' in output else proc.returncode == 0)
+    passed = False
+    if 'RESULTS SUMMARY' in output:
+        # Parse FAIL: count from RESULTS SUMMARY section
+        for line in output.split('RESULTS SUMMARY')[1].splitlines():
+            if line.strip().startswith('FAIL:'):
+                parts = line.strip().split()
+                if len(parts) >= 2:
+                    try:
+                        fail_count = int(parts[1])
+                        passed = (fail_count == 0)
+                    except ValueError:
+                        passed = False
+                break
+    else:
+        passed = (proc.returncode == 0)
     return passed, output
 
 
@@ -543,7 +556,8 @@ def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
 
 def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path,
                      converted: set[str], f2c_temp: Path, jobs: int,
-                     keep_going: bool = False, resume_from: str = '') \
+                     keep_going: bool = False, resume_from: str = '',
+                     fallback_after_test: bool = False) \
                      -> tuple[set[str], list[dict]]:
     """Test each successfully-converted file one at a time.
 
@@ -555,6 +569,7 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
     - Returns (final_converted_set, failure_log_entries).
     """
     failures: list[dict] = []
+    successes: list[dict] = []
     started = (resume_from == '')
 
     for i, (src, subdir) in enumerate(success_src_subdir):
@@ -572,17 +587,22 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
         print(f"  [{i+1}/{len(success_src_subdir)}] {subdir}/{stem}  ", flush=True)
         passed, reason = _per_file_test_stem(
             stem, subdir, build_dir, f2c_temp, converted, jobs)
+        ts = time.strftime('%Y-%m-%d %H:%M:%S')
         if passed:
-            converted.add(stem)
+            if not fallback_after_test:
+                converted.add(stem)
+            successes.append({'stem': stem, 'subdir': subdir, 'result': 'PASS', 'timestamp': ts})
         else:
+            result = 'BUILD_FAIL' if reason.startswith('build failed') else 'BENCHMARK_FAIL'
             failures.append({
                 'stem': stem, 'subdir': subdir,
                 'source': str(src), 'reason': reason,
+                'result': result, 'timestamp': ts,
             })
             _save_state(build_dir, converted, failures)
             if not keep_going:
                 break
-    return converted, failures
+    return converted, failures, successes
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -662,29 +682,55 @@ def _load_state(build_dir: Path) -> tuple[set[str], list[dict]]:
 # Logging
 # ═══════════════════════════════════════════════════════════════
 
-def write_failure_logs(log_dir: Path, failures: list[dict]) -> None:
-    """Write per-file failure logs under f2c_log/."""
+def write_summary(log_dir: Path, successes: list[dict], failures: list[dict],
+                  build_dir: Path) -> None:
+    """Write _summary.txt with categorized results, timestamps, and binary hash."""
     log_dir.mkdir(parents=True, exist_ok=True)
-    for f in failures:
-        stem = f['stem']
-        log_path = log_dir / f'{stem}.log'
-        if log_path.exists():
-            continue  # already written by _per_file_test_stem
-        reason = f.get('reason', 'unknown')
-        log_path.write_text(
-            f"# F2C conversion fallback log\n"
-            f"source: {f['source']}\n"
-            f"timestamp: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
-            f"reason: {reason}\n")
 
-    # Write summary
-    summary_path = log_dir / '_summary.txt'
-    lines = [f"# F2C conversion fallback summary",
-             f"# {len(failures)} files reverted to Fortran",
-             f"# {time.strftime('%Y-%m-%d %H:%M:%S')}", ""]
-    for f in failures:
-        lines.append(f"  {f['stem']}: {f['reason']}")
-    summary_path.write_text('\n'.join(lines) + '\n')
+    # Get binary hash
+    nastran_exe = build_dir / 'bin' / 'nastran'
+    bin_hash = _file_sha256(nastran_exe) if nastran_exe.exists() else 'N/A'
+    now = time.strftime('%Y-%m-%d %H:%M:%S')
+
+    lines: list[str] = [
+        f"# NASTRAN C++ conversion summary",
+        f"# Time: {now}",
+        f"# Binary hash: {bin_hash}",
+        f"# Binary: {nastran_exe}",
+        "",
+    ]
+
+    # PASS
+    pass_list = [s for s in successes if s['result'] == 'PASS']
+    lines.append(f"=== PASS ({len(pass_list)}) ===")
+    if pass_list:
+        for s in pass_list:
+            lines.append(f"  {s['subdir']}/{s['stem']}  {s['timestamp']}")
+    else:
+        lines.append("  (none)")
+    lines.append("")
+
+    # BUILD FAIL
+    bf = [f for f in failures if f.get('result') == 'BUILD_FAIL']
+    lines.append(f"=== BUILD FAILED ({len(bf)}) ===")
+    if bf:
+        for f in bf:
+            lines.append(f"  {f['subdir']}/{f['stem']}  {f['timestamp']}")
+    else:
+        lines.append("  (none)")
+    lines.append("")
+
+    # BENCHMARK FAIL
+    bmf = [f for f in failures if f.get('result') == 'BENCHMARK_FAIL']
+    lines.append(f"=== BENCHMARK FAILED ({len(bmf)}) ===")
+    if bmf:
+        for f in bmf:
+            lines.append(f"  {f['subdir']}/{f['stem']}  {f['timestamp']}")
+    else:
+        lines.append("  (none)")
+    lines.append("")
+
+    (log_dir / '_summary.txt').write_text('\n'.join(lines) + '\n')
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -694,7 +740,8 @@ def write_failure_logs(log_dir: Path, failures: list[dict]) -> None:
 def build(build_dir: Path, jobs: int, clean: bool = False,
           dry_run: bool = False, resume: bool = False,
           f2c: bool = False, keep_going: bool = False,
-          targets: 'list[str]' = None) -> None:
+          targets: 'list[str]' = None,
+          fallback_after_test: bool = False) -> None:
     """Orchestrate the full pipeline."""
     build_dir = build_dir.resolve()
     f2c_temp = build_dir / 'f2c_temp'
@@ -829,15 +876,17 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
     print(f"  Candidates to test:  {len(success_src_subdir)}")
 
     # ── Incremental test ──
+    new_successes = []
     if success_src_subdir:
         print()
         print(f"  Testing {len(success_src_subdir)} files one by one ...")
         print(f"  (each: build + benchmark; failures logged to {log_dir}/)")
         print()
 
-        final_converted, new_failures = incremental_test(
+        final_converted, new_failures, new_successes = incremental_test(
             success_src_subdir, build_dir, converted, f2c_temp, jobs,
-            keep_going=keep_going, resume_from=resume_from)
+            keep_going=keep_going, resume_from=resume_from,
+            fallback_after_test=fallback_after_test)
 
         all_failures = prev_failures + new_failures
     else:
@@ -849,9 +898,8 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
     (build_dir / 'converted.txt').write_text(
         '\n'.join(sorted(final_converted)) + '\n')
 
-    # ── Write failure logs ──
-    if all_failures:
-        write_failure_logs(log_dir, all_failures)
+    # ── Write summary log ──
+    write_summary(log_dir, new_successes, all_failures, build_dir)
 
     # ── Build tag (hash of nastran binary) ──
     _update_build_tag(build_dir, clean)
@@ -896,12 +944,16 @@ def main() -> None:
     parser.add_argument('--target', '-t', action='append', default=[],
                         help='Specific stem (e.g. "adr") or subdir/stem (e.g. "mis/adr") '
                              'to test.  May be repeated.  Skips all non-target files.')
+    parser.add_argument('--fallback-after-test', action='store_true',
+                        help='Even if build+benchmark pass, revert the file to Fortran '
+                             '(useful for testing conversion without committing to it).')
     args = parser.parse_args()
 
     build(Path(args.build_dir), args.jobs,
           clean=args.clean, dry_run=args.dry_run, resume=args.resume,
           f2c=args.f2c, keep_going=args.keep_going,
-          targets=args.target or None)
+          targets=args.target or None,
+          fallback_after_test=args.fallback_after_test)
 
 
 if __name__ == '__main__':

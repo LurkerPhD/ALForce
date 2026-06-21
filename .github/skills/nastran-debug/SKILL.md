@@ -43,7 +43,7 @@ user-invocable: true
 
 ```bash
 pypy3 .github/skills/nastran95-build-cpp/scripts/build_nastran95_cpp.py \
-  -t <target> --clean
+  -t <target> --fallback-after-test
 ```
 
 This converts the target file via deepf2c pipeline, generates Makefiles with the `.cpp` replacing the `.f`, builds MIS/BD/MDS, and produces `build_nastran/nastran_cpp/bin/nastran`.
@@ -71,12 +71,7 @@ Benchmark results go to `build_nastran/nastran_cpp/f2c_log/<stem>_test.log`.
 
 If the benchmark has FAIL cases, take the first one and:
 
-1. **Build a clean Fortran reference** (for comparison):
-   ```bash
-   pypy3 .github/skills/nastran95-build-fort/scripts/build_nastran95_fort.py --clean
-   ```
-
-2. **Run both versions on the failing test**:
+1. **Run both versions on the failing test** (Fortran reference is at `build_nastran/nastran_fort/bin/nastran`):
    ```bash
    # Set up environment
    NASTRANHOME=benchmarks/NASTRAN-95

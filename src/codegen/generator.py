@@ -6084,10 +6084,14 @@ class CppGenerator:
                                     _hi = int(_d[1])
                                     _dims_resolved.append(str(_hi - _lo + 1))
                                 except (ValueError, TypeError):
-                                    _dims_resolved.append(str(_d[1]))
+                                    # Non-constant bounds: emit runtime expression
+                                    _dims_resolved.append(f"({_d[1]} - {_d[0]} + 1)")
                             elif isinstance(_d, list) and len(_d) == 1:
-                                # Plain size dim like [2] → 2
-                                _dims_resolved.append(str(int(_d[0])))
+                                # Plain size dim like [2] → 2, or ['nr'] → nr (parameter name)
+                                try:
+                                    _dims_resolved.append(str(int(_d[0])))
+                                except (ValueError, TypeError):
+                                    _dims_resolved.append(str(_d[0]))
                             else:
                                 _dims_resolved.append(str(_d))
                         cast_lines[-1] += ", ".join(_dims_resolved) + "});"

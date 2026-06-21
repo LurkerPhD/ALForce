@@ -3576,7 +3576,7 @@ class CppGenerator:
         for stmt in body:
             if not isinstance(stmt, dict): continue
             if stmt.get("var_type") != "COMMON": continue
-            bname = stmt.get("common_name", "")
+            bname = stmt.get("common_name", "").lower()
             offset = block_offsets.get(bname, 0)
             for vi in stmt.get("variables", []):
                 if not isinstance(vi, dict): continue

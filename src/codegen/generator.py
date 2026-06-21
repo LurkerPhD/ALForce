@@ -6743,6 +6743,25 @@ class CppGenerator:
         # Explicitly-declared DO loop variables need declarations outside the
         # for-loop (Fortran semantics: loop variable accessible after loop ends).
         self._do_vars -= _func_skip_set
+        # Remove DO vars that also appear as plain assignment targets (not just
+        # as for-loop control variables). These need explicit declarations since
+        # the C++ for-loop scope would otherwise hide them.
+        _plain_assign_targets = set()
+        def _collect_assign_targets(stmts):
+            for _s in stmts:
+                if isinstance(_s, dict) and _s.get("__type__") == "Assignment":
+                    _tgt = _s.get("target", {})
+                    if isinstance(_tgt, dict) and _tgt.get("__type__") == "Identifier":
+                        _plain_assign_targets.add(_tgt.get("name", "").lower())
+                elif isinstance(_s, dict) and _s.get("__type__") == "DoLoop":
+                    _collect_assign_targets(_s.get("body", []))
+                elif isinstance(_s, dict) and _s.get("__type__") == "IfBlock":
+                    _collect_assign_targets(_s.get("then_body", []))
+                    for _eb in _s.get("else_if_blocks", []):
+                        _collect_assign_targets(_eb.get("body", []))
+                    _collect_assign_targets(_s.get("else_body", []))
+        _collect_assign_targets(main_body)
+        self._do_vars -= _plain_assign_targets
         first_use_locs = self._collect_first_uses(main_body, _func_skip_set)
 
         # Collect ASSIGN statement variables
@@ -9089,6 +9108,9 @@ class CppGenerator:
                         call_arg_strs.append(f"f2c_arg(f2c_real({lit_val}))")
                     else:
                         call_arg_strs.append(f"f2c_arg({lit_val})")
+                elif isinstance(a, dict) and a.get("__type__") == "UnaryOp":
+                    # Unary op like -7: wrap in f2c_arg for void* ABI
+                    call_arg_strs.append(f"f2c_arg({self._expr_str(a)})")
                 elif isinstance(a, dict):
                     call_arg_strs.append(self._expr_str(a))
                 else:

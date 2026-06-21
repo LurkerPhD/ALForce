@@ -438,20 +438,47 @@ class FortranLexer:
 
             # Dotted operators: .EQ. .NE. .AND. .TRUE. .FALSE. etc.
             # Only recognized dotted operator forms are valid Fortran operators.
+            # Also accept forms with optional internal spaces: .AND. ≡ . AND .
             KNOWN_DOTTED_OPS = {
                 ".EQ.", ".NE.", ".LT.", ".LE.", ".GT.", ".GE.",
                 ".NOT.", ".AND.", ".OR.", ".EQV.", ".NEQV.",
                 ".TRUE.", ".FALSE.",
             }
-            if c == "." and i + 1 < len(text) and text[i + 1].isalpha():
-                j = i + 1
-                while j < len(text) and (text[j].isalpha() or text[j] == "_"):
-                    j += 1
-                if j < len(text) and text[j] == ".":
-                    candidate = text[i:j + 1].upper()
-                    if candidate in KNOWN_DOTTED_OPS:
-                        self.tokens.append(Token(TokenKind.OPERATOR, candidate, line, col, self.source_file))
-                        i = j + 1
+            # Map operator names (without dots) to canonical dotted form
+            _OP_NAME_TO_DOTTED = {
+                "EQ": ".EQ.", "NE": ".NE.", "LT": ".LT.", "LE": ".LE.",
+                "GT": ".GT.", "GE": ".GE.",
+                "NOT": ".NOT.", "AND": ".AND.", "OR": ".OR.",
+                "EQV": ".EQV.", "NEQV": ".NEQV.",
+                "TRUE": ".TRUE.", "FALSE": ".FALSE.",
+            }
+            if c == ".":
+                # Try canonical form first: .WORD. (no spaces)
+                if i + 1 < len(text) and text[i + 1].isalpha():
+                    j = i + 1
+                    while j < len(text) and (text[j].isalpha() or text[j] == "_"):
+                        j += 1
+                    if j < len(text) and text[j] == ".":
+                        candidate = text[i:j + 1].upper()
+                        if candidate in KNOWN_DOTTED_OPS:
+                            self.tokens.append(Token(TokenKind.OPERATOR, candidate, line, col, self.source_file))
+                            i = j + 1
+                            continue
+                # Try space-separated form: . WORD . (with internal spaces)
+                _look = i + 1
+                while _look < len(text) and text[_look] in (' ', '\t'):
+                    _look += 1
+                if _look < len(text) and text[_look].isalpha():
+                    _word_start = _look
+                    while _look < len(text) and (text[_look].isalpha() or text[_look] == '_'):
+                        _look += 1
+                    _word = text[_word_start:_look].upper()
+                    while _look < len(text) and text[_look] in (' ', '\t'):
+                        _look += 1
+                    if _look < len(text) and text[_look] == '.' and _word in _OP_NAME_TO_DOTTED:
+                        self.tokens.append(Token(TokenKind.OPERATOR, _OP_NAME_TO_DOTTED[_word],
+                                                  line, col, self.source_file))
+                        i = _look + 1
                         continue
                 # Otherwise it might be a dot for DEC STRUCTURE member access (pt.x)
                 # or a range separator. Emit as a standalone delimiter.

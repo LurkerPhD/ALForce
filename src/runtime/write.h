@@ -2266,6 +2266,10 @@ struct sprintf_builder {
                 snprintf(part, sizeof(part), "%c", val);
             else
                 snprintf(part, sizeof(part), spec, val);
+        } else if constexpr (is_fstring<std::decay_t<T>>::value) {
+            // fstring<N>: use .data() for variadic snprintf
+            // (implicit operator const char*() does NOT trigger in variadic context)
+            snprintf(part, sizeof(part), spec, val.data());
         } else {
             snprintf(part, sizeof(part), spec, val);
         }

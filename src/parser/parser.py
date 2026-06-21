@@ -2323,7 +2323,7 @@ class FortranParser:
         params = []
         alt_returns = 0
         if self.peek().kind == TokenKind.IDENTIFIER:
-            name = self.advance().value
+            name = self._read_spaced_name()
         if self.peek().kind == TokenKind.DELIMITER and self.peek().value == "(":
             self.advance()  # consume (
             params, alt_returns = self._parse_entry_params(")")

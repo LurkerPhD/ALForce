@@ -110,8 +110,10 @@ def main():
         cpp_path = os.path.join(args.output_dir, fout["file"])
         hdr_path = os.path.join(args.output_dir, fout["header"])
 
+        os.makedirs(os.path.dirname(cpp_path), exist_ok=True)
         with open(cpp_path, "w") as f:
             f.write(fout["cpp_source"])
+        os.makedirs(os.path.dirname(hdr_path), exist_ok=True)
         with open(hdr_path, "w") as f:
             f.write(fout["header_source"])
 
@@ -127,6 +129,7 @@ def main():
     # Write shared files
     for fname, content in result["shared"].items():
         fpath = os.path.join(args.output_dir, fname)
+        os.makedirs(os.path.dirname(fpath), exist_ok=True)
         with open(fpath, "w") as f:
             f.write(content)
         outputs.append({"file": fpath, "size": len(content)})

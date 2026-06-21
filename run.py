@@ -273,7 +273,7 @@ def main():
                          env=ninja_env)
     n_total = len(targets)
     n_ok = n_fail = 0
-    reported: set[str] = set()
+    reported: set[tuple[str, str]] = set()
     prev_f2c: Optional[str] = None
     try:
         _term_w = os.get_terminal_size().columns
@@ -287,9 +287,6 @@ def main():
 
     def _report(name: str, kind: Optional[str] = None) -> None:
         nonlocal n_ok, n_fail
-        if name in reported:
-            return
-        reported.add(name)
         if kind is None:
             for t in targets:
                 lp, n = _target_label(t, fc_short)
@@ -298,6 +295,10 @@ def main():
                     break
         if kind is None:
             return
+        key = (name, kind)
+        if key in reported:
+            return
+        reported.add(key)
         art = None
         if kind == "C++":
             art = BUILD_DIR / "gen" / name / f"f2c_{name}_cpp"
@@ -364,9 +365,9 @@ def main():
         _report(prev_f2c, "pipeline")
     # Report all remaining targets (compilation targets complete at ninja exit)
     for t in targets:
-        _, name = _target_label(t, fc_short)
-        if name not in reported:
-            _report(name)
+        lp, name = _target_label(t, fc_short)
+        if (name, lp) not in reported:
+            _report(name, lp)
 
     build_time = time.time() - t1
     print(f"{ts()} {green('OK Build')} ({build_time:.1f}s)")

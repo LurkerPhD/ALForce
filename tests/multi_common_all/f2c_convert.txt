@@ -1,0 +1,6 @@
+# Files to convert from Fortran to C++.
+# broken.f is NOT in this list — stays as Fortran but has a parse error.
+# Its COMMON /data/ should still appear in common_blocks.cpp via fallback scan.
+main.f
+setter.f
+reader.f

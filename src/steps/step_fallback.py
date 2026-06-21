@@ -26,6 +26,18 @@ _RE_FUNC_TYPED = re.compile(
     r'(?:\s*\*?\s*\d+)?\s+\w+\s*function\s+(\w+)\s*\(', re.I | re.M)
 
 
+def _rel_output_path(source_path: str) -> str:
+    """Compute relative output path preserving /source/ subdirectory structure.
+    
+    Matches CppGenerator._output_filename(): mis/alg.f → mis/alg.
+    """
+    normalized = source_path.replace(os.sep, '/')
+    if '/source/' in normalized:
+        rel = normalized.split('/source/', 1)[1]
+        return os.path.splitext(rel)[0]
+    return os.path.splitext(os.path.basename(source_path))[0]
+
+
 def _fallback_header(filename: str, func_names: list,
                      common_blocks: list = None) -> str:
     """Generate a .h file with ABI-compatible extern 'C' declarations
@@ -64,14 +76,15 @@ def _fallback_header(filename: str, func_names: list,
     return "\n".join(lines)
 
 
-def _fallback_cpp(filename: str, func_names: list) -> str:
+def _fallback_cpp(filename: str, func_names: list, rel_base: str = None) -> str:
     """Generate a placeholder .cpp to accompany the fallback .h."""
     base = os.path.splitext(filename)[0]
+    inc_path = (rel_base or base) + '.h'
     lines = [
         f"// Fallback stub for unconverted Fortran file: {filename}",
         f'#include "runtime/common.h"',
         f'#include "runtime/abi_mangle.h"',
-        f'#include "{base}.h"',
+        f'#include "{inc_path}"',
         "",
         'extern "C" {',
     ]
@@ -135,10 +148,12 @@ def main():
     for f_info in parse_result.get("files", []):
         if f_info.get("status") == "error":
             src_path = f_info.get("source_path", "")
+            rel_base = _rel_output_path(src_path)
             failed_files.append({
                 "id": f_info.get("id", ""),
                 "source_path": src_path,
                 "filename": os.path.basename(src_path),
+                "rel_base": rel_base,
                 "errors": f_info.get("errors", []),
             })
 
@@ -156,8 +171,8 @@ def main():
     for ff in failed_files:
         source_path = ff["source_path"]
         src_filename = ff["filename"]
+        rel_base = ff["rel_base"]
         func_names = _scan_source(source_path)
-        base = os.path.splitext(src_filename)[0]
 
         # Look up COMMON blocks referenced in this file from survey data
         common_blocks = set()
@@ -172,13 +187,15 @@ def main():
         # Write .h with ABI signatures + COMMON externs
         hdr_content = _fallback_header(src_filename, func_names,
                                        common_blocks=list(common_blocks))
-        hdr_path = os.path.join(args.output_dir, f"{base}.h")
+        hdr_path = os.path.join(args.output_dir, f"{rel_base}.h")
+        os.makedirs(os.path.dirname(hdr_path), exist_ok=True)
         with open(hdr_path, "w") as f:
             f.write(hdr_content)
 
         # Write .cpp placeholder
-        cpp_content = _fallback_cpp(src_filename, func_names)
-        cpp_path = os.path.join(args.output_dir, f"{base}.cpp")
+        cpp_content = _fallback_cpp(src_filename, func_names, rel_base=rel_base)
+        cpp_path = os.path.join(args.output_dir, f"{rel_base}.cpp")
+        os.makedirs(os.path.dirname(cpp_path), exist_ok=True)
         with open(cpp_path, "w") as f:
             f.write(cpp_content)
 
@@ -189,7 +206,7 @@ def main():
             "functions": func_names,
             "common_blocks": sorted(common_blocks),
         })
-        print(f"  Fallback: {src_filename} → {base}.h"
+        print(f"  Fallback: {src_filename} → {rel_base}.h"
               f" ({len(func_names)} funcs, {len(common_blocks)} common blocks)")
 
     fallback_result = {

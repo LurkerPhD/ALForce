@@ -1,0 +1,5 @@
+# Files to convert from Fortran to C++.
+# Broken.f is NOT in this list — it stays as Fortran (but can't compile).
+# The pipeline generates a fallback .h with extern "C" declarations for it.
+src/main.f
+lib/calc.f

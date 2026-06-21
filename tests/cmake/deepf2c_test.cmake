@@ -35,7 +35,7 @@ macro(deepf2c_setup)
 
     # ── Fortran flags ──────────────────────────────────────────
     if(FC_COMPILER MATCHES "gfortran")
-        set(FORT_BASE "-std=legacy -fcray-pointer -fallow-invalid-boz -fdec -finit-character=32 -finit-local-zero -fPIE")
+        set(FORT_BASE "-std=legacy -fcray-pointer -fno-automatic -fallow-argument-mismatch -fallow-invalid-boz -fdec -finit-character=32 -finit-local-zero -fPIE")
         set(FORT_MOD_PREFIX "-J")
         if(INT8)
             set(FORT_INT8 " -fdefault-integer-8")

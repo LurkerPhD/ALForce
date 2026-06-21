@@ -1,85 +1,162 @@
 ---
 name: nastran95-benchmark
-description: 'Run NASTRAN-95 benchmark suite: build, execute all test cases, compare with demoout reference outputs, and generate a summary report. Use when: validating NASTRAN-95 correctness after changes, generating benchmark data for deepf2c conversion comparison, or running regression tests.'
+description: 'Run the NASTRAN-95 verification benchmark suite. Compares NASTRAN output against baseline (.out) files with fuzzy numerical matching. Trigger words: benchmark, nastran test, verification, nastran benchmark, run tests.'
+argument-hint: '[--test PATTERN] [--build-dir PATH] [--update-baselines] [--verbose] [--keep-temps] [--timeout N] — Run NASTRAN verification tests'
 user-invocable: true
 ---
 
-# NASTRAN-95: Benchmark Runner
+# NASTRAN-95 Benchmark — Verification Test Suite
 
-> ⚠️ NASTRAN-95 目录是只读的，禁止修改任何源文件。
+> Run all verification test cases through a pre-built NASTRAN executable and compare results with baseline (.out) files, ignoring platform-specific output, timestamps, and other non-essential differences.
 
-## 用途
+## When to Use
 
-自动执行 NASTRAN-95 的完整测试流程：
-1. 检查/构建 NASTRAN-95 可执行文件
-2. 运行所有测试用例（`inp/` 中 ~140 个 + `test/` 中 3 个冒烟测试）
-3. 将实际输出与 `demoout/` 中的参考文件做差分比较
-4. 生成汇总报告
+- **Verify** that a NASTRAN build produces correct results
+- **Regression test** after modifying Fortran source or build configuration
+- **Accept new baselines** after intentional output changes
+- **Run a single test** or a wildcard pattern for focused debugging
+- **CI/CD pipeline** — non-interactive test execution
 
-## 用法
+## How It Works
+
+The script does **not** build NASTRAN — build separately with `nastran95-build-fort` first. It:
+
+1. Discovers test cases under `benchmarks/NASTRAN-95/verification/`
+2. Runs each test through the `nastran` executable
+3. Filters output through **platform-agnostic regex patterns** (strips timestamps, page headers, system info)
+4. Performs **fuzzy numerical comparison** against baseline `.out` files
+5. Reports PASS/FAIL per test, with detailed diff output saved to `results/`
+
+### Output Filtering
+
+Lines matching any of these patterns are excluded from comparison:
+
+| Pattern | Example |
+|---------|---------|
+| Page headers | `/ 95 X86_64 Windows_NT NASTRAN / ... / PAGE` |
+| Date stamps | `DATE:  M/D/YY` |
+| End time | `END TIME: HH:MM:SS` |
+| Wall clock time | `TOTAL WALL CLOCK TIME` |
+| User info messages | `USER INFORMATION MESSAGE 3028` |
+| Warning messages | `USER WARNING MESSAGE ...` |
+| RESTART records | `RESTART ... NASTRAN,` |
+| System info | `COMPUTER SYSTEMS`, `SYSTEM RELEASE` |
+| Whitespace-only lines | `^\s*$` |
+
+### Fuzzy Numerical Matching
+
+Two lines are considered equal when all floating-point numbers match within:
+- **Absolute tolerance**: `|gen - base| <= 0.5` (for near-zero values)
+- **Relative tolerance**: `|gen - base| / max(|base|, |gen|) <= 0.05`
+
+The structure (position of numbers vs text) must also match — this catches misplaced columns.
+
+## Usage
 
 ```bash
-# 从项目根目录运行
-python3 .github/skills/nastran95-benchmark/scripts/run_benchmarks.py
+# Location
+cd /path/to/deepf2c
 
-# 指定 NASTRAN-95 目录和输出目录
-python3 .github/skills/nastran95-benchmark/scripts/run_benchmarks.py \
-    --nastran-dir benchmarks/NASTRAN-95 \
-    --output-dir .
+# Build NASTRAN first (benchmark does NOT build)
+pypy3 .github/skills/nastran95-build-fort/scripts/build_nastran95_fort.py --clean
 
-# 跳过构建检查（假设已编译好）
-python3 .github/skills/nastran95-benchmark/scripts/run_benchmarks.py --skip-build
+# Full benchmark run
+pypy3 .github/skills/nastran95-benchmark/scripts/benchmark.py
 
-# 只运行指定测试
-python3 .github/skills/nastran95-benchmark/scripts/run_benchmarks.py \
-    --test d01011a.inp d01011b.inp
+# Single test
+pypy3 .github/skills/nastran95-benchmark/scripts/benchmark.py --test D01-00-0A
+
+# Wildcard pattern
+pypy3 .github/skills/nastran95-benchmark/scripts/benchmark.py --test D01-*
+
+# Update baselines (accept current output as new reference)
+pypy3 .github/skills/nastran95-benchmark/scripts/benchmark.py --update-baselines
+
+# Verbose diff output
+pypy3 .github/skills/nastran95-benchmark/scripts/benchmark.py --verbose
 ```
 
-## 参数
+### CLI Options
 
-| 参数 | 说明 |
-|------|------|
-| `--nastran-dir` | NASTRAN-95 目录路径（默认: `NASTRAN-95`） |
-| `--output-dir` | 报告输出目录（默认: 当前目录） |
-| `--skip-build` | 跳过构建检查 |
-| `--test [names...]` | 只运行指定测试文件 |
+| Option | Short | Default | Description |
+|--------|-------|---------|-------------|
+| `--build-dir PATH` | `-b` | `build_test/nastran_fort/` | Directory containing `bin/nastran` |
+| `--test PATTERN` | `-t` | all tests | Run specific test(s) by name/pattern (e.g. `D01-00-0A`, `D01-*`) |
+| `--update-baselines` | | off | Accept current output as new baselines (overwrites `.out` files) |
+| `--verbose` | `-v` | off | Show detailed diff output and keep work directories |
+| `--keep-temps` | | off | Keep temporary working directories |
+| `--timeout N` | | 300 | Timeout per test in seconds |
 
-## 报告格式
+## Test Discovery
 
-输出文件 `nastran95-benchmark-report.log` 包含：
+Tests are found under `benchmarks/NASTRAN-95/verification/`. Each test directory contains:
+
+| File | Required | Description |
+|------|----------|-------------|
+| `{test_name}.inp` | ✅ Yes | NASTRAN input file (lowercase, no dashes) |
+| `{test_name}.out` | ❌ No | Baseline output file (for comparison) |
+| Other files | ❌ No | `RSCARDS`, `COS*`, `.optp`, `.dic`, `.sof*` — copied to work dir |
+
+Baseline `.out` files may also reside in `verification/Archive/demoout/` as a fallback.
+
+### Blacklist
+
+Tests in `BLACKLIST` are skipped unless explicitly requested with `--test`:
+
+| Test | Reason |
+|------|--------|
+| `D03-03-1A` | (blacklisted) |
+| `D12-01-1A` | (blacklisted) |
+| `T00-00-1A` | (blacklisted) |
+
+### Restart Chains
+
+Some tests depend on SOF databases built by prerequisite tests. The chain runner runs prerequisites in order in a shared directory, passing `.sof1` files between steps:
+
+```python
+TEST_DEPENDENCIES = {
+    'D02-02-2A': ['D02-02-1A'],
+    'D02-02-3A': ['D02-02-1A', 'D02-02-2A'],
+    ...
+}
+```
+
+## Output
+
+Results are saved to `{build_dir}/results/`:
 
 ```
-================================================================
-  NASTRAN-95 Benchmark Report
-================================================================
-  Timestamp:     2026-06-19 12:00:00
-  Total tests:   143
-  Passed:        140
-  Failed:        2
-  Errors:        1
-  Pass rate:     97.9%
-
-  ------------------------------------------------
-   Test                                      Status   Time     Notes
-  ------------------------------------------------
-   d01011a.inp                               PASS     2.3s
-   d02022a.sh                                FAIL     1.5s     diff: 12 lines differ
-   ...
-  ------------------------------------------------
-
-================================================================
-  Failure Details
-================================================================
-
-  --- d02022a.sh (FAIL) ---
-  Runtime: 1.5s
-  --- diff output ---
-  ...
-================================================================
-  End of Report
-================================================================
+results/
+├── summary.txt              ← Overall summary (PASS/FAIL/SKIP counts)
+├── D01-00-0A/
+│   ├── d010000a.out         ← Generated output
+│   ├── baseline.out         ← Symlink to reference
+│   ├── d010000a.inp →       ← Symlink to input
+│   └── compare.txt          ← Side-by-side diff
+└── ...
 ```
 
-## 脚本说明
+Exit code is 0 if all tests pass, 1 if any test fails.
 
-[run_benchmarks.py](./scripts/run_benchmarks.py) 是独立可执行脚本，无外部依赖（仅使用 Python 标准库）。
+## Requirements
+
+- **Pre-built NASTRAN executable** at `{build_dir}/bin/nastran` (build with `nastran95-build-fort` skill)
+- **Python 3.8+** (prefer `pypy3` for speed)
+- **NASTRAN-95 source tree** with `verification/` directory
+
+## Troubleshooting
+
+| Symptom | Likely Cause | Fix |
+|---------|-------------|-----|
+| `NASTRAN executable not found` | NASTRAN not built yet | Run `nastran95-build-fort` first |
+| Test FAIL with many diffs | Baseline outdated | Run with `--update-baselines` after verifying correctness |
+| Test TIMEOUT | Test takes too long | Increase `--timeout` (e.g. `--timeout 600`) |
+| Test SKIP (blacklist) | Test on blacklist | Run with `--test <name>` to force |
+| Test SKIP (no baseline) | Missing `.out` file | Run with `--update-baselines` to create baseline |
+| Warning: `UNABLE TO OPEN` file | Missing RSCARDS/etc. | Check test directory for required support files |
+
+## Related Skills
+
+- `nastran95-build-fort` — Build NASTRAN-95 executables from source (prerequisite)
+- `nastran95-debug` — Debug Fortran 77 compilation errors
+- `extract-f2c-gap` — Extract minimal failing test cases from NASTRAN source

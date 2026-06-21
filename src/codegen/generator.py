@@ -1035,6 +1035,9 @@ class CppGenerator:
                         if _sname:
                             self._global_module_proc_map[_sname] = _mod_name
 
+        # Pre-initialize accumulated COMMON block sizes (merged across ALL files).
+        self._accumulated_common_sizes: dict[str, int] = {}
+
         for file_info in parse_result.get("files", []):
             file_id = file_info["id"]
             source_path = file_info.get("source_path", file_info.get("path", ""))
@@ -1732,6 +1735,11 @@ class CppGenerator:
                 "cpp_source": cpp_source, "header_source": header_source,
             })
 
+        # Merge COMMON blocks from unconverted (error) files.
+        # Error files don't go through _build_common_block_info, so we scan
+        # their raw source for COMMON declarations using the fallback regex.
+        self._merge_fallback_common_blocks(parse_result)
+
         # Generate shared files (only when COMMON blocks exist)
         shared = {}
         if getattr(self, '_common_block_info', None):
@@ -2377,7 +2385,7 @@ class CppGenerator:
                 bd_sym = ""
                 for stmt in body:
                     if isinstance(stmt, dict) and stmt.get("var_type") == "COMMON":
-                        bname = stmt.get("common_name", "")
+                        bname = stmt.get("common_name", "").lower()
                         binfo = self._common_block_info.get(bname, {})
                         bd_sym = binfo.get('sym', f'{bname}_')
                         break
@@ -3353,6 +3361,9 @@ class CppGenerator:
         total_size is the MAXIMUM across all layouts (different functions may
         declare the same COMMON block with different variables of different sizes).
         
+        Accumulates across multiple calls by merging into self._accumulated_common_sizes
+        so COMMON blocks from ALL files (not just the last) are included.
+        
         Per-variable offset/layout is computed per-function in _emit_common_refs.
         """
         def _resolve_dim(d, pmap) -> int:
@@ -3375,7 +3386,7 @@ class CppGenerator:
                 except (ValueError, TypeError): return 1
             return 1
 
-        # Collect COMMON declarations across all units
+        # Collect COMMON declarations from this file's units
         block_sizes: dict[str, int] = {}   # bname -> max size seen
         param_map: dict[str, str] = {}
         # Also build a dim_map from all declarations (including DIMENSION stmts)
@@ -3417,7 +3428,7 @@ class CppGenerator:
                 if not isinstance(stmt, dict): continue
                 vt = stmt.get("var_type", "")
                 if vt != "COMMON": continue
-                cname = stmt.get("common_name", "")
+                cname = stmt.get("common_name", "").lower()
                 offset = 0
                 for vi in stmt.get("variables", []):
                     if not isinstance(vi, dict): continue
@@ -3463,8 +3474,18 @@ class CppGenerator:
                 if cname not in block_sizes or offset > block_sizes[cname]:
                     block_sizes[cname] = offset
         
-        self._common_block_info = {}
+        # Merge per-file sizes into accumulated dict (keep MAX across ALL files).
+        # This implements the Fortran longest-declaration-wins rule.
+        accum = getattr(self, '_accumulated_common_sizes', {})
         for bname, size in block_sizes.items():
+            if bname not in accum or size > accum[bname]:
+                accum[bname] = size
+        self._accumulated_common_sizes = accum
+
+        # Rebuild _common_block_info from accumulated sizes every call
+        # so it always reflects ALL files seen so far.
+        self._common_block_info = {}
+        for bname, size in accum.items():
             self._common_block_info[bname] = {
                 'sym': self._common_block_name(bname),
                 'total_size': size,
@@ -3674,9 +3695,9 @@ class CppGenerator:
             # the symbol matches the simple block##_ convention.
             can_use_macro = bool(bname) and sym == f"{bname}_"
             if nonstr_vars and not str_vars and can_use_macro:
-                # Pure non-string block: use F2C_COMMON macro
+                # Pure non-string block: use F2C_COMMON macro (lowercase for ABI)
                 var_list = ", ".join(_safe_ident(vn) for vn in nonstr_vars)
-                self._emit(f"F2C_COMMON({bname}, {var_list});")
+                self._emit(f"F2C_COMMON({bname.lower()}, {var_list});");
             elif nonstr_vars:
                 # Mixed string/non-string: emit explicit binding block
                 self._emit("{")
@@ -4369,7 +4390,7 @@ class CppGenerator:
                     if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration" and stmt.get("var_type") == "COMMON":
                         for vi in stmt.get("variables", []):
                             if isinstance(vi, dict) and vi.get("name", "").lower() == bname:
-                                cname = stmt.get("common_name", "")
+                                cname = stmt.get("common_name", "").lower()
                                 break
                         if cname:
                             break
@@ -5990,9 +6011,12 @@ class CppGenerator:
         p_idx = 0
         # Build parent declaration type map for type lookup
         parent_decl_types = {}
+        parent_decl_lengths: dict[str, int] = {}  # char_len for CHARACTER vars
+        parent_decl_dims: dict[str, list] = {}  # dimensions for array vars
         for stmt in parent.get("body", []):
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                 vt = stmt.get("var_type", "")
+                char_len = stmt.get("length", 0)  # Declaration-level CHARACTER length
                 kind = stmt.get("kind", 0)
                 if kind:
                     _kind_map = {"INTEGER": {1: "INTEGER*1", 2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
@@ -6008,6 +6032,12 @@ class CppGenerator:
                             vn = vi.get("name", "").lower()
                             if vn:
                                 parent_decl_types[vn] = vt
+                                vi_ch = vi.get("char_len", 0) or char_len
+                                if vi_ch:
+                                    parent_decl_lengths[vn] = vi_ch
+                                vi_dims = vi.get("dimension", [])
+                                if vi_dims:
+                                    parent_decl_dims[vn] = vi_dims
         for p in eparams:
             if p.get("type") == "alt_return":
                 alt_count += 1
@@ -6020,7 +6050,50 @@ class CppGenerator:
                 # Check parent declarations first, then fall back to implicit type
                 parent_type = parent_decl_types.get(pname_low, "")
                 if parent_type:
-                    ptype = self._c_type(parent_type)
+                    # For CHARACTER*(*) params, use parent's declared length for fstring<N>&
+                    pch = parent_decl_lengths.get(pname_low, 0)
+                    pdims = parent_decl_dims.get(pname_low, [])
+                    if pch and parent_type.upper().startswith("CHARACTER"):
+                        ptype = f"f2c::fstring<{pch}>"
+                    elif pdims:
+                        # Array parameter: emit as f2c::arr<T> view from void*
+                        base_type = self._c_type(parent_type)
+                        if len(pdims) == 2:
+                            ptype = f"f2c::arr<{base_type}, 2>"
+                        elif len(pdims) == 3:
+                            ptype = f"f2c::arr<{base_type}, 3>"
+                        else:
+                            ptype = f"f2c::arr<{base_type}>"
+                        param_strs.append(f"void* _p_{pname}")
+                        cast_lines.append(f"{ptype} {pname_low}(static_cast<{base_type}*>(_p_{pname}), {{")
+                        # Resolve dimension values
+                        _dims_resolved = []
+                        for _d in pdims:
+                            if isinstance(_d, (int, float)):
+                                _dims_resolved.append(str(int(_d)))
+                            elif isinstance(_d, list) and len(_d) >= 2:
+                                # Range dim like [1, 5] → count = hi - lo + 1
+                                try:
+                                    _lo = int(_d[0])
+                                    _hi = int(_d[1])
+                                    _dims_resolved.append(str(_hi - _lo + 1))
+                                except (ValueError, TypeError):
+                                    _dims_resolved.append(str(_d[1]))
+                            elif isinstance(_d, list) and len(_d) == 1:
+                                # Plain size dim like [2] → 2
+                                _dims_resolved.append(str(int(_d[0])))
+                            else:
+                                _dims_resolved.append(str(_d))
+                        cast_lines[-1] += ", ".join(_dims_resolved) + "});"
+                        # Also emit lbound setter if lower bound != 1
+                        for _di, _d in enumerate(pdims):
+                            if isinstance(_d, list) and len(_d) >= 2:
+                                _dlo = _d[0]
+                                if isinstance(_dlo, int) and _dlo != 1:
+                                    cast_lines.append(f"{pname_low}.set_lbound({_di}, {_dlo});")
+                        continue  # Skip the generic cast line below
+                    else:
+                        ptype = self._c_type(parent_type)
                 else:
                     ptype = self._get_implicit_type(entry, pname)
                 param_strs.append(f"void* _p_{pname}")
@@ -6050,6 +6123,7 @@ class CppGenerator:
         # ── Local variable declarations from parent ──
         parent_body = parent.get("body", [])
         parent_decls = []
+        parent_common_names: set = set()
         parent_save_names = set()  # SAVE'd variable names shared with parent
         # Detect SAVE variables in parent body (these are hoisted to file-scope statics)
         for _s in parent_body:
@@ -6060,6 +6134,10 @@ class CppGenerator:
                         _vn = _vi.get("name", "").lower()
                         if _vn:
                             parent_save_names.add(_vn)
+            if isinstance(_s, dict) and _s.get("var_type") == "COMMON":
+                for _vi in _s.get("variables", []):
+                    if isinstance(_vi, dict):
+                        parent_common_names.add(_vi.get("name", "").lower())
         for stmt in parent_body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                 vt = stmt.get("var_type", "")
@@ -6067,17 +6145,21 @@ class CppGenerator:
                     continue
                 for vi in stmt.get("variables", []):
                     vn = vi.get("name", "").lower()
-                    if vn and vn not in param_names and vn not in parent_save_names:
+                    if vn and vn not in parent_save_names and vn not in parent_common_names:
                         parent_decls.append(stmt)
         if parent_decls:
             self._emit("// Local variables (shared from parent)")
             for decl in parent_decls:
-                self._emit_declaration(decl)
+                self._emit_declaration(decl, skip_names=param_names)
         # Emit reference aliases for shared SAVE'd variables
         if parent_save_names:
             parent_name = parent.get("name", "unknown")
             for vn in sorted(parent_save_names):
                 self._emit(f"auto& {vn} = _f2c_save_{parent_name.lower()}_{vn};")
+
+        # ── COMMON variable references (shared from parent) ──
+        if parent_common_names:
+            self._emit_common_refs(parent_common_names, parent_body)
 
         # ── Emit entry body ──
         entry_body = entry.get("body", [])
@@ -11427,6 +11509,15 @@ class CppGenerator:
             expr_str = self._expr_str(arg_node)
             return f"{vtype} {tmp_name} = {expr_str};", f"&{tmp_name}"
 
+        # Fallback for any other expression type (SubstringRef, FunctionCall,
+        # MemberAccess, etc.): evaluate via _expr_str and determine type via
+        # _infer_expr_type.
+        expr_str = self._expr_str(arg_node)
+        vtype = self._infer_expr_type(arg_node)
+        if not vtype:
+            vtype = "f2c_integer"  # safe default
+        return f"{vtype} {tmp_name} = {expr_str};", f"&{tmp_name}"
+
     def _resolve_binary_op_type(self, left: dict, right: dict) -> str:
         """Determine the C++ type of a BinaryOp expression from its operands."""
         def _get_node_type(n: dict) -> str:
@@ -13080,8 +13171,19 @@ class CppGenerator:
         return f"F2C_ABI_PROC({name_low})"
 
     def _output_filename(self, source_path: str, ext: str) -> str:
-        """Generate output filename from source path."""
+        """Generate output filename from source path, preserving subdirectory structure.
+        
+        If the source path contains a /source/ component, the relative path
+        after /source/ is preserved (e.g., mis/alg.f → mis/alg.cpp).
+        Otherwise falls back to flat basename.
+        """
         import os
+        normalized = source_path.replace(os.sep, '/')
+        if '/source/' in normalized:
+            rel = normalized.split('/source/', 1)[1]
+            base = os.path.splitext(rel)[0]
+            return f"{base}{ext}"
+        # Fallback: flat filename (legacy behavior)
         base = os.path.splitext(os.path.basename(source_path))[0]
         return f"{base}{ext}"
 
@@ -13132,6 +13234,52 @@ class CppGenerator:
                 self._emit(f'f2c_integer F2C_ABI_PROC({safe})();')
             self._known_subroutines.add(safe.upper())
 
+    # Regex for scanning COMMON declarations in raw Fortran source
+    _RE_COMMON_SLASH = re.compile(
+        r'^\s*common\s*/\s*(\w+)\s*/\s*([^!\n]*)', re.I | re.M)
+
+    def _merge_fallback_common_blocks(self, parse_result: dict) -> None:
+        """Scan error files' raw source for COMMON blocks and merge into
+        accumulated sizes so common_blocks.cpp includes ALL blocks, even
+        from files that failed to parse.
+        
+        Estimates block size by counting comma-separated variables (8 bytes
+        each under --int8 --real8, which is the standard test configuration).
+        The longest declaration across ALL files (including fallback files)
+        determines the final buffer size in common_blocks.cpp."""
+        import os
+        for file_info in parse_result.get("files", []):
+            if file_info.get("status") != "error":
+                continue
+            source_path = file_info.get("source_path", file_info.get("path", ""))
+            if not os.path.isfile(source_path):
+                continue
+            with open(source_path, 'r', errors='replace') as f:
+                text = f.read()
+            # Find COMMON /NAME/ var1, var2, ... declarations
+            for m in self._RE_COMMON_SLASH.finditer(text):
+                bname = m.group(1).lower()
+                varlist = m.group(2).strip()
+                # Count comma-separated variables
+                var_count = 1
+                if varlist:
+                    var_count = len([v for v in varlist.split(',') if v.strip()])
+                # Estimate size: 8 bytes per variable (--int8 --real8 config)
+                estimated_size = max(var_count * 8, 8)
+                accum = getattr(self, '_accumulated_common_sizes', {})
+                if bname not in accum or estimated_size > accum[bname]:
+                    accum[bname] = estimated_size
+                    self._accumulated_common_sizes = accum
+            # Rebuild _common_block_info to include fallback blocks
+            accum = getattr(self, '_accumulated_common_sizes', {})
+            if accum:
+                for bname, size in list(accum.items()):
+                    if bname not in self._common_block_info:
+                        self._common_block_info[bname] = {
+                            'sym': self._common_block_name(bname),
+                            'total_size': size,
+                        }
+
     # ── Shared file generators ─────────────────────────────────
 
     def _generate_header(self, file_info: dict, analyze_result: dict,
@@ -13145,7 +13293,7 @@ class CppGenerator:
                 functions are called by this file (cross-file includes)
         """
         source_path = file_info.get("source_path", file_info.get("path", ""))
-        base = source_path.replace("/", "_").replace(".", "_").upper()
+        base = source_path.replace("/", "_").replace(".", "_").replace("-", "_").upper()
         lines = [
             f"// Generated by deepf2c from: {source_path}",
             f"#ifndef F2C_{base}_H",

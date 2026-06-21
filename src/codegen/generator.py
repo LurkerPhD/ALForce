@@ -1703,6 +1703,7 @@ class CppGenerator:
             # across program units (e.g. DIMENSION in a subroutine affecting
             # identically-named variables in the main program).
             saved_dims = dict(self._declared_dims)
+            file_has_errors = False
             for unit in units:
                 self._static_arr_inits = []
                 try:
@@ -1710,9 +1711,25 @@ class CppGenerator:
                 except Exception as _e:
                     _uname = unit.get("name", "unknown")
                     print(f"[WARN] Generator failed on unit '{_uname}' in {source_path}: {_e}", file=sys.stderr)
-                    self._emit(f"// [FALLBACK] {_uname} — generator error, skipped")
+                    file_has_errors = True
+                    # Skip this unit entirely by jumping past its body emissions.
+                    # The file will be treated as fallback (no valid .cpp output).
+                    self.output_lines = []
+                    break
                 self._declared_dims.clear()
                 self._declared_dims.update(saved_dims)
+
+            if file_has_errors:
+                # Mark file as error so the pipeline treats it as fallback.
+                files_output.append({
+                    "file": self._output_filename(source_path, ".cpp"),
+                    "header": self._output_filename(source_path, ".h"),
+                    "cpp_source": "",
+                    "header_source": self._generate_header(file_info, analyze_result),
+                    "error": True,
+                })
+                self._current_file_id = ""
+                continue
 
             # Close extern "C" block
             self._emit("} // extern \"C\"")
@@ -4773,6 +4790,7 @@ class CppGenerator:
                     ptype = self._get_implicit_type(sub, pname)
                 self._local_var_types[pname_low] = ptype
                 param_strs.append(f"void* _p_{pname}")
+                safe_vlow = _safe_ident(pname_low)
                 is_optional = p.get("is_optional", False)
                 is_array_param = (pname_low in param_dims or
                     (pname_low in param_array_usage and not is_char)) and not is_char
@@ -4790,12 +4808,12 @@ class CppGenerator:
                         self._char_star_array_params.add(pname_low)
                     else:
                         # CHARACTER*(*) scalar: wrap char* + hidden length as fstring_view
-                        cast_lines.append(f"f2c::fstring_view {pname_low}(static_cast<char*>(_p_{pname}), {_len_param});")
+                        cast_lines.append(f"f2c::fstring_view {safe_vlow}(static_cast<char*>(_p_{pname}), {_len_param});")
                 elif is_optional:
-                    cast_lines.append(f"{ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
+                    cast_lines.append(f"{ptype}* {safe_vlow} = static_cast<{ptype}*>(_p_{pname});")
                     self._ptr_vars.add(pname_low)
                     self._optional_params.add(pname_low)
-                    self._optional_param_ptrs[pname_low] = pname_low
+                    self._optional_param_ptrs[pname_low] = safe_vlow
                 elif is_array_param:
                     # Array parameter: use arr_view instead of raw pointer
                     av_result = self._arr_view_param_decl(pname, ptype, param_dims) if param_dims else None
@@ -4804,10 +4822,10 @@ class CppGenerator:
                         cast_lines.append(f"{decl_line};")
                         self._local_var_types[pname_low] = av_type
                     else:
-                        cast_lines.append(f"{ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
+                        cast_lines.append(f"{ptype}* {safe_vlow} = static_cast<{ptype}*>(_p_{pname});")
                         self._ptr_vars.add(pname_low)
                 else:
-                    cast_lines.append(f"{ptype}& {pname_low} = *static_cast<{ptype}*>(_p_{pname});")
+                    cast_lines.append(f"{ptype}& {safe_vlow} = *static_cast<{ptype}*>(_p_{pname});")
 
         while p_idx + alt_count + extra_idx < actual_param_count:
             extra_idx += 1
@@ -5319,6 +5337,7 @@ class CppGenerator:
                     ptype = "f2c_ptr_int"
                 self._local_var_types[pname_low] = ptype
                 param_strs.append(f"void* _p_{pname}")
+                safe_vlow = _safe_ident(pname_low)
                 # Check if this parameter is an external function (callback)
                 if pname_low in external_param_names:
                     # External function parameter: store info for callee-side call generation.
@@ -5377,21 +5396,21 @@ class CppGenerator:
                             self._char_star_array_params.add(pname_low)
                         else:
                             # CHARACTER*(*) scalar: wrap char* + hidden length as fstring_view
-                            cast_lines.append(f"f2c::fstring_view {pname_low}(static_cast<char*>(_p_{pname}), {_len_param});")
+                            cast_lines.append(f"f2c::fstring_view {safe_vlow}(static_cast<char*>(_p_{pname}), {_len_param});")
                     elif pname_low in param_pointer_vars:
                         # POINTER parameter: void* points to the pointer variable itself,
                         # so cast as pointer-to-pointer to allow reassignment
-                        cast_lines.append(f"{ptype}*& {pname_low} = *static_cast<{ptype}**>(_p_{pname});")
+                        cast_lines.append(f"{ptype}*& {safe_vlow} = *static_cast<{ptype}**>(_p_{pname});")
                         self._ptr_vars.add(pname_low)
                         if pname_low not in self._pointer_vars:
                             self._pointer_vars.add(pname_low)
                     elif is_optional:
                         # Optional parameter: cast to pointer, not reference.
                         # Dereference via *name only after present() is confirmed.
-                        cast_lines.append(f"{ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
+                        cast_lines.append(f"{ptype}* {safe_vlow} = static_cast<{ptype}*>(_p_{pname});")
                         self._ptr_vars.add(pname_low)
                         self._optional_params.add(pname_low)
-                        self._optional_param_ptrs[pname_low] = pname_low
+                        self._optional_param_ptrs[pname_low] = safe_vlow
                     elif is_array_param:
                         # Array parameter: use arr_view instead of raw pointer
                         av_result = self._arr_view_param_decl(pname, ptype, param_dims) if param_dims else None
@@ -5400,10 +5419,10 @@ class CppGenerator:
                             cast_lines.append(f"{decl_line};")
                             self._local_var_types[pname_low] = av_type
                         else:
-                            cast_lines.append(f"{ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
+                            cast_lines.append(f"{ptype}* {safe_vlow} = static_cast<{ptype}*>(_p_{pname});")
                             self._ptr_vars.add(pname_low)
                     else:
-                        cast_lines.append(f"{ptype}& {pname_low} = *static_cast<{ptype}*>(_p_{pname});")
+                        cast_lines.append(f"{ptype}& {safe_vlow} = *static_cast<{ptype}*>(_p_{pname});")
         # Add extra params if calls pass more args than declared
         while p_idx + alt_count + extra_idx < actual_param_count:
             extra_idx += 1
@@ -6070,8 +6089,9 @@ class CppGenerator:
                             ptype = f"f2c::arr<{base_type}, 3>"
                         else:
                             ptype = f"f2c::arr<{base_type}>"
+                        safe_vlow = _safe_ident(pname_low)
                         param_strs.append(f"void* _p_{pname}")
-                        cast_lines.append(f"{ptype} {pname_low}(static_cast<{base_type}*>(_p_{pname}), {{")
+                        cast_lines.append(f"{ptype} {safe_vlow}(static_cast<{base_type}*>(_p_{pname}), {{")
                         # Resolve dimension values
                         _dims_resolved = []
                         for _d in pdims:
@@ -6100,14 +6120,15 @@ class CppGenerator:
                             if isinstance(_d, list) and len(_d) >= 2:
                                 _dlo = _d[0]
                                 if isinstance(_dlo, int) and _dlo != 1:
-                                    cast_lines.append(f"{pname_low}.set_lbound({_di}, {_dlo});")
+                                    cast_lines.append(f"{safe_vlow}.set_lbound({_di}, {_dlo});")
                         continue  # Skip the generic cast line below
                     else:
                         ptype = self._c_type(parent_type)
                 else:
                     ptype = self._get_implicit_type(entry, pname)
+                safe_vlow = _safe_ident(pname_low)
                 param_strs.append(f"void* _p_{pname}")
-                cast_lines.append(f"{ptype}& {pname_low} = *static_cast<{ptype}*>(_p_{pname});")
+                cast_lines.append(f"{ptype}& {safe_vlow} = *static_cast<{ptype}*>(_p_{pname});")
 
         param_str = ", ".join(param_strs) if param_strs else ""
 

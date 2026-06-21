@@ -206,7 +206,7 @@ DELETE = rm -f
 FC = gfortran
 CXX = g++
 FFLAGS += {FFLAGS}
-CXXFLAGS += {CXXFLAGS} -I$(RUNTIME_DIR) -I$(BUILD_DIR)
+CXXFLAGS += {CXXFLAGS} -I$(RUNTIME_DIR) -I$(BUILD_DIR) -I$(BUILD_DIR)/f2c_temp -lstdc++
 AR = ar
 MOD = cr
 RUNTIME_DIR = {RUNTIME_DIR}
@@ -263,7 +263,7 @@ DELETE = rm -f
 FC = gfortran
 CXX = g++
 FFLAGS += {FFLAGS}
-CXXFLAGS += {CXXFLAGS} -I$(RUNTIME_DIR) -I$(BUILD_DIR)
+CXXFLAGS += {CXXFLAGS} -I$(RUNTIME_DIR) -I$(BUILD_DIR) -I$(BUILD_DIR)/f2c_temp
 RUNTIME_DIR = {RUNTIME_DIR}
 BUILD_DIR = {build_bd.parent}
 
@@ -344,29 +344,34 @@ def _gen_mds_makefile(build_mds: Path, build_bd: Path, build_mis: Path,
     all_bd_objs = ' '.join(bd_objs + bd_cpp_objs)
     lib_path = (build_mis / 'libnastran.a').as_posix()
 
+    # If any C++ objects are linked in, add -lstdc++ for the final link
+    has_cxx = bool(converted)
+    ldflags = '-lstdc++' if has_cxx else ''
+
     return f"""# MDS Executables Makefile — mixed Fortran / C++
 DELETE = rm -f
 FC = gfortran
 CXX = g++
 FFLAGS += {FFLAGS}
-CXXFLAGS += {CXXFLAGS} -I$(RUNTIME_DIR) -I$(BUILD_DIR)
+CXXFLAGS += {CXXFLAGS} -I$(RUNTIME_DIR) -I$(BUILD_DIR) -I$(BUILD_DIR)/f2c_temp
 RUNTIME_DIR = {RUNTIME_DIR}
 BUILD_DIR = {build_mds.parent}
 NASTTRAN_OBJS = {' '.join(nastran_objs)}
 BD_OBJS = {all_bd_objs}
 LIBNASTRAN = {lib_path}
+LDFLAGS = {ldflags}
 
 default: nastran
 all: nastran chkfil ff nastplot
 
 nastran: nastran.f90 $(NASTTRAN_OBJS) $(BD_OBJS) text77.o
-\t$(FC) $(FFLAGS) -o $@ $< $(NASTTRAN_OBJS) $(BD_OBJS) text77.o $(LIBNASTRAN)
+\t$(FC) $(FFLAGS) -o $@ $< $(NASTTRAN_OBJS) $(BD_OBJS) text77.o $(LIBNASTRAN) $(LDFLAGS)
 
 chkfil: chkfil.f
 \t$(FC) $(FFLAGS) -o $@ $<
 
 ff: ff.f dbmstf.o dummy.o k2b.o khrbcd.o khrfn1.o errtrc.o cputim.o waltim.o
-\t$(FC) $(FFLAGS) -o $@ $< dbmstf.o dummy.o k2b.o khrbcd.o khrfn1.o errtrc.o cputim.o waltim.o $(LIBNASTRAN)
+\t$(FC) $(FFLAGS) -o $@ $< dbmstf.o dummy.o k2b.o khrbcd.o khrfn1.o errtrc.o cputim.o waltim.o $(LIBNASTRAN) $(LDFLAGS)
 
 nastplot: nastplot.f
 \t$(FC) $(FFLAGS) -o $@ $<
@@ -404,45 +409,43 @@ def regenerate_makefiles(build_dir: Path, converted: set[str]) -> None:
 def build_all(build_dir: Path, jobs: int) -> tuple[bool, str]:
     """Build MIS library + BD objects + MDS executables.
 
-    Returns (success, error_detail).
-    """
+    Returns (success, full_build_output).  No output is printed to screen."""
     build_mis = build_dir / 'mis'
     build_bd  = build_dir / 'bd'
     build_mds = build_dir / 'mds'
     build_bin = build_dir / 'bin'
 
+    # Always clean old objects so every build starts from scratch
+    _clean_objects(build_dir)
+
+    parts: list[str] = []
+
     # ── MIS library ──
     result = subprocess.run(
-        ['make', '-j', str(jobs)],
+        ['make', '-j', str(jobs), 'VERBOSE=1'],
         cwd=build_mis, capture_output=True, text=True)
+    err = result.stdout + result.stderr
+    parts.append(f"=== MIS build ===\n{err}")
     if result.returncode != 0:
-        err = result.stdout + result.stderr
-        print("[BUILD] MIS library FAILED")
-        for line in err.strip().split('\n')[-15:]:
-            print(f"  {line}")
-        return False, err[:2000]
+        return False, '\n\n'.join(parts)
 
     # ── BD objects ──
     result = subprocess.run(
-        ['make', '-j', str(jobs)],
+        ['make', '-j', str(jobs), 'VERBOSE=1'],
         cwd=build_bd, capture_output=True, text=True)
+    err = result.stdout + result.stderr
+    parts.append(f"=== BD build ===\n{err}")
     if result.returncode != 0:
-        err = result.stdout + result.stderr
-        print("[BUILD] BD objects FAILED")
-        for line in err.strip().split('\n')[-15:]:
-            print(f"  {line}")
-        return False, err[:2000]
+        return False, '\n\n'.join(parts)
 
     # ── MDS executables ──
     result = subprocess.run(
-        ['make', '-j', str(jobs), 'all'],
+        ['make', '-j', str(jobs), 'VERBOSE=1', 'all'],
         cwd=build_mds, capture_output=True, text=True)
+    err = result.stdout + result.stderr
+    parts.append(f"=== MDS build ===\n{err}")
     if result.returncode != 0:
-        err = result.stdout + result.stderr
-        print("[BUILD] MDS executables FAILED")
-        for line in err.strip().split('\n')[-15:]:
-            print(f"  {line}")
-        return False, err[:2000]
+        return False, '\n\n'.join(parts)
 
     # ── Install executables ──
     build_bin.mkdir(parents=True, exist_ok=True)
@@ -450,7 +453,7 @@ def build_all(build_dir: Path, jobs: int) -> tuple[bool, str]:
         src = build_mds / exe
         if src.exists():
             shutil.copy2(str(src), str(build_bin / exe))
-    return True, ''
+    return True, '\n\n'.join(parts)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -507,36 +510,32 @@ def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
     regenerate_makefiles(build_dir, test_set)
     print(f"    building with {stem}.cpp ...", end=' ', flush=True)
 
-    ok, err_detail = build_all(build_dir, jobs)
+    log_dir = build_dir / 'f2c_log'
+    log_dir.mkdir(parents=True, exist_ok=True)
+    build_log = log_dir / f'{stem}.log'
+    test_log  = log_dir / f'{stem}_test.log'
+
+    ok, build_output = build_all(build_dir, jobs)
+    build_log.write_text(build_output)
+
     if not ok:
         dst_cpp.unlink(missing_ok=True)
         if dst_h.exists():
             dst_h.unlink()
-        # Fallback: delete all .o to force clean rebuild next iteration
-        _clean_objects(build_dir)
         print("BUILD FAILED")
-        return False, err_detail or "build failed"
+        return False, f"build failed (see {build_log})"
 
-    # Print nastran binary info before benchmark
-    nastran_exe = build_dir / 'bin' / 'nastran'
-    if nastran_exe.exists():
-        mtime = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(nastran_exe.stat().st_mtime))
-        h = _file_sha256(nastran_exe)
-        print(f"    nastran: mtime={mtime} hash={h[:12]}...")
-    else:
-        print("    nastran: (not found)")
+    print("BUILD OK")
     print("    benchmark ...", end=' ', flush=True)
-    passed, output = run_benchmark(build_dir)
+    passed, test_output = run_benchmark(build_dir)
+    test_log.write_text(test_output)
+
     if not passed:
         dst_cpp.unlink(missing_ok=True)
         if dst_h.exists():
             dst_h.unlink()
         print("BENCHMARK FAILED")
-        # Write full benchmark output to log immediately
-        log_file = build_dir / 'f2c_log' / f'{stem}.log'
-        log_file.parent.mkdir(parents=True, exist_ok=True)
-        log_file.write_text(output)
-        return False, f"benchmark failed (see {log_file})"
+        return False, f"benchmark failed (see {test_log})"
 
     print("PASS")
     return True, ''
@@ -570,7 +569,7 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
             else:
                 continue
 
-        print(f"  [{i+1}/{len(success_src_subdir)}] {subdir}/{stem}  ", end='', flush=True)
+        print(f"  [{i+1}/{len(success_src_subdir)}] {subdir}/{stem}  ", flush=True)
         passed, reason = _per_file_test_stem(
             stem, subdir, build_dir, f2c_temp, converted, jobs)
         if passed:
@@ -694,7 +693,8 @@ def write_failure_logs(log_dir: Path, failures: list[dict]) -> None:
 
 def build(build_dir: Path, jobs: int, clean: bool = False,
           dry_run: bool = False, resume: bool = False,
-          f2c: bool = False, keep_going: bool = False) -> None:
+          f2c: bool = False, keep_going: bool = False,
+          targets: 'list[str]' = None) -> None:
     """Orchestrate the full pipeline."""
     build_dir = build_dir.resolve()
     f2c_temp = build_dir / 'f2c_temp'
@@ -706,6 +706,10 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
         shutil.rmtree(build_dir)
 
     build_dir.mkdir(parents=True, exist_ok=True)
+
+    # Always start with a clean f2c_log directory
+    if log_dir.exists():
+        shutil.rmtree(log_dir)
 
     # ── Phase 1: Scan ──
     print("=" * 60)
@@ -759,6 +763,29 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
             fallback_srcs.append(src)
     print(f"  Converted: {len(success_src_subdir)} / {len(sources)} files have .cpp")
     print(f"  Fallback:  {len(fallback_srcs)} files (parse/translate failed)")
+
+    # ── Target filter ──
+    if targets:
+        # Parse each target: "mis/adr" → ("mis", "adr") or just "adr" → (None, "adr")
+        parsed: 'list' = []  # list of (subdir or None, stem)
+        for t in targets:
+            if '/' in t:
+                sub, stem = t.split('/', 1)
+                parsed.append((sub, stem))
+            else:
+                parsed.append((None, t))
+        filtered: list[tuple[Path, str]] = []
+        for src, sub in success_src_subdir:
+            for p_sub, p_stem in parsed:
+                if src.stem == p_stem and (p_sub is None or sub == p_sub):
+                    filtered.append((src, sub))
+                    break
+        if not filtered:
+            print(f"[TARGET] No matches for {targets} — check spelling and subdir prefix")
+            print(f"  Available stems (sample): {sorted(s.stem for s, _ in success_src_subdir[:5])}...")
+            return
+        print(f"  Target filter: {len(filtered)} of {len(success_src_subdir)} files selected")
+        success_src_subdir = filtered
 
     # ── Phase 3: Setup build directory ──
     print()
@@ -866,11 +893,15 @@ def main() -> None:
     parser.add_argument('--f2c', action='store_true',
                         help='Run deepf2c pipeline to regenerate .cpp/.h '
                              '(default: skip, use existing f2c_temp/)')
+    parser.add_argument('--target', '-t', action='append', default=[],
+                        help='Specific stem (e.g. "adr") or subdir/stem (e.g. "mis/adr") '
+                             'to test.  May be repeated.  Skips all non-target files.')
     args = parser.parse_args()
 
     build(Path(args.build_dir), args.jobs,
           clean=args.clean, dry_run=args.dry_run, resume=args.resume,
-          f2c=args.f2c, keep_going=args.keep_going)
+          f2c=args.f2c, keep_going=args.keep_going,
+          targets=args.target or None)
 
 
 if __name__ == '__main__':

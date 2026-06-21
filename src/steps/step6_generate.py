@@ -134,6 +134,16 @@ def main():
     # Write per-file outputs
     outputs = []
     for fout in result["files"]:
+        # Skip files that had generator errors — no .cpp emitted
+        if fout.get("error"):
+            print(f"  [SKIP] {fout['file']} — generator error, no .cpp produced", file=sys.stderr)
+            # Still write the header (other files may include it)
+            out_dir = args.output_dir
+            hdr_path = os.path.join(out_dir, fout["header"])
+            os.makedirs(os.path.dirname(hdr_path), exist_ok=True)
+            with open(hdr_path, "w") as f:
+                f.write(fout["header_source"])
+            continue
         # Determine output directory
         if args.inplace:
             base = os.path.splitext(fout["file"])[0]

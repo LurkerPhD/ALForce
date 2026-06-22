@@ -3991,6 +3991,7 @@ class CppGenerator:
         """Emit main() function with PROGRAM body."""
         name = prog.get("name", "main")
         self.current_function = "main"
+        self._used_labels = set()
         self._char_vars = set()  # Track character variables for IO spacing
         self._ptr_vars = set()   # Track void* pointer variables (array params, optional params, etc.)
         self._tmp_counter = 0

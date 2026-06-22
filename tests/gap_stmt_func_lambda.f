@@ -1,15 +1,19 @@
-C gap_stmt_func_lambda.f — Source: benchmarks/NASTRAN-95/source/mis/alg13.f
+C gap_stmt_func_lambda.f -- Source: benchmarks/NASTRAN-95/source/mis/alg13.f
 C ifort:     OK (compile & run)
-C deepf2c:   FAIL (build: statement-function lambda capture misses
+C deepf2c:   FAIL (build: statement-function lambda captures no
 C                    enclosing-scope variables)
 C
-C Issue: Fortran statement functions referencing local variables are
-C        translated to C++ lambdas with empty capture []. Non-static
-C        local variables referenced inside the lambda are not captured,
-C        causing "error: 'xx' is not captured".
+C Issue: Statement functions referencing subroutine parameters
+C (assumed-size arrays) are translated to C++ lambdas with empty
+C capture []. The local array variable is not captured, causing
+C C++ compile error 'xx is not captured'.
       PROGRAM GAP_STMT_FUNC_LAMBDA
-      SQ = 0.5
-      XD = 2.0
-      F1(A) = A * EXP(1.0 - A * SQ) * SQ
+      DIMENSION A(1)
+      A(1) = 0.5
+      CALL SUB(A)
+      END
+      SUBROUTINE SUB(X)
+      DIMENSION X(*)
+      F1(A) = A * EXP(1.0 - A * X(1)) * X(1)
       PRINT *, F1(1.0)
       END

@@ -887,33 +887,28 @@ struct read_builder {
                             }
                         }
                     } else if constexpr (std::is_floating_point_v<T>) {
-                        if (is_a_format) {
-                            // Fortran A format into floating point: copy raw bytes
-                            // directly into the variable (Hollerith semantics).
-                            // When the record contains raw binary bytes (from a
-                            // previous write with A format), strtod can't parse them.
-                            int _cpy_sz = w > 0 ? std::min(w, (int)sizeof(T)) : (int)sizeof(T);
-                            int _rec_avail = std::max(0, (int)strlen(_record_buf) - _record_offset);
+                    if (is_a_format) {
+                        // Fortran A format into floating point: copy raw bytes
+                        // directly into the variable (Hollerith semantics).
+                        // When the record contains raw binary bytes (from a
+                        // previous write with A format), strtod can't parse them.
+                        // Copy w bytes into the first (lowest address) bytes of
+                        // the value, then pad remaining bytes with spaces.
+                        // Do NOT narrow to float - match ifort behavior exactly.
+                        int _cpy_sz = w > 0 ? std::min(w, (int)sizeof(T)) : (int)sizeof(T);
+                        int _rec_avail = std::max(0, (int)strlen(_record_buf) - _record_offset);
                         // For A format, strlen may be truncated by NUL bytes
                         // in the binary data.  Assume the field width is available.
                         if (_rec_avail <= 0 && w > 0) {
                             _rec_avail = w;
                         }
                         _cpy_sz = std::min(_cpy_sz, _rec_avail);
-                            // When the raw bytes are narrower than sizeof(T) (e.g., A4
-                            // into REAL*8), first copy into a float, then widen.
-                            if (_cpy_sz <= 4 && sizeof(T) > 4) {
-                                float raw = 0.0f;
-                                std::memcpy(&raw, _record_buf + _record_offset, _cpy_sz);
-                                val = static_cast<T>(raw);
-                            } else {
-                                if (_cpy_sz > 0)
-                                    std::memcpy(&val, _record_buf + _record_offset, _cpy_sz);
-                                if (_cpy_sz < (int)sizeof(T))
-                                    std::memset((char*)&val + _cpy_sz, ' ', sizeof(T) - _cpy_sz);
-                            }
-                            n = 1;
-                            _record_offset += (w > 0 ? w : _cpy_sz);
+                        if (_cpy_sz > 0)
+                            std::memcpy(&val, _record_buf + _record_offset, _cpy_sz);
+                        if (_cpy_sz < (int)sizeof(T))
+                            std::memset((char*)&val + _cpy_sz, ' ', sizeof(T) - _cpy_sz);
+                        n = 1;
+                        _record_offset += (w > 0 ? w : _cpy_sz);
                         } else {
                         // Apply BN/BZ processing: BN skips blanks, BZ replaces with '0'
                         char processed[128];

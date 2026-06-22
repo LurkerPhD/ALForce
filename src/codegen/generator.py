@@ -1070,6 +1070,7 @@ class CppGenerator:
             units = file_info.get("units", [])
             self._file_units = units  # Store for _get_shape_args_for_call
             file_local_subs = set()  # subs defined in THIS file
+            self._file_local_subs = file_local_subs
             for unit in units:
                 utype = unit.get("__type__", "")
                 uname = unit.get("name", "")
@@ -9504,8 +9505,11 @@ class CppGenerator:
             self.indent_level += 1
         for line in pre_lines:
             self._emit(line)
-        # Emit extern forward declaration for known subroutines
-        if name.lower() not in self._contained_lambda_names:
+        # Emit extern forward declaration for known subroutines.
+        # Skip if defined in the same file (already visible, and the
+        # typed definition would conflict with the void* extern).
+        _file_local_upper = getattr(self, '_file_local_subs', set())
+        if name.lower() not in self._contained_lambda_names and name.upper() not in _file_local_upper:
             if not hasattr(self, '_extern_sub_decls_known'):
                 self._extern_sub_decls_known = set()
             if sym_name not in self._extern_sub_decls_known:

@@ -518,6 +518,7 @@ inline f2c_real pow(f2c_real x, f2c_integer m) {
     return pow_int(x, m);
 }
 
+#ifndef F2C_REAL_IS_DOUBLE
 inline f2c_double pow(f2c_double x, f2c_double y) {
     return std::pow(x, y);
 }
@@ -525,6 +526,7 @@ inline f2c_double pow(f2c_double x, f2c_double y) {
 inline f2c_double pow(f2c_double x, f2c_integer m) {
     return pow_int(x, m);
 }
+#endif
 
 inline f2c_real pow(int x, f2c_real y) {
     return static_cast<f2c_real>(std::pow(static_cast<f2c_real>(x), y));

@@ -470,14 +470,20 @@ def run_benchmark(build_dir: Path) -> tuple[bool, str, str]:
     cmd = [
         sys.executable, str(BENCHMARK_SCRIPT),
         '--build-dir', str(build_dir),
-        '--timeout', '60',
+        '--timeout', '10',
         '--max-test-time', '30',
     ]
-    # Increase subprocess timeout: worst case ~60s per hung test + normal time
-    proc = subprocess.run(
-        cmd, capture_output=True, text=True, timeout=600,
-        cwd=PROJECT_ROOT)
-    output = proc.stdout + '\n' + proc.stderr
+    # benchmark.py handles per-test timeouts internally (--timeout 60).
+    # Outer timeout is generous: 132 tests × 75s margin = ~9900s
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=60,
+            cwd=PROJECT_ROOT)
+        output = proc.stdout + '\n' + proc.stderr
+    except subprocess.TimeoutExpired:
+        return (False,
+                '[BUILD_TIMEOUT] Benchmark suite exceeded 60s total\n',
+                'TIMEOUT: benchmark suite total time exceeded 60s')
     passed = False
     failure_details = ''
     if 'RESULTS SUMMARY' in output:

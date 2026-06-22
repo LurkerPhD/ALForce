@@ -179,6 +179,37 @@ def setup_build_dir(build_dir: Path) -> None:
 # Phase 3 — Makefile generation (mixed .f / .cpp)
 # ═══════════════════════════════════════════════════════════════
 
+def _gen_root_makefile(build_dir: Path) -> str:
+    """Root Makefile: build libfcom.so from common_blocks.cpp."""
+    bin_dir = build_dir / 'bin'
+    return f"""# Root Makefile — COMMON block shared library
+DELETE = rm -f
+CXX = g++
+CXXFLAGS += {CXXFLAGS} -I$(RUNTIME_DIR) -fPIC
+RUNTIME_DIR = {RUNTIME_DIR}
+BUILD_DIR = {build_dir}
+BIN_DIR = {bin_dir}
+
+.SUFFIXES:
+.PHONY: all clean
+
+all: $(BIN_DIR)/libfcom.so
+
+common_blocks.o: common_blocks.cpp
+\t$(CXX) $(CXXFLAGS) -c -o $@ $<
+
+$(BIN_DIR)/libfcom.so: common_blocks.o | $(BIN_DIR)
+\t$(CXX) -shared -o $@ $<
+
+$(BIN_DIR):
+\t@mkdir -p $(BIN_DIR)
+
+clean:
+\t-$(DELETE) common_blocks.o
+\t-$(DELETE) $(BIN_DIR)/libfcom.so
+"""
+
+
 def _gen_mis_makefile(build_mis: Path, converted: set[str]) -> str:
     """Makefile for MIS library with explicit .f/.cpp lists."""
     all_stems = sorted({p.stem for p in build_mis.glob('*.f')})
@@ -347,6 +378,7 @@ def _gen_mds_makefile(build_mds: Path, build_bd: Path, build_mis: Path,
     # If any C++ objects are linked in, add -lstdc++ for the final link
     has_cxx = bool(converted)
     ldflags = '-lstdc++' if has_cxx else ''
+    fcomlib = '-L$(BUILD_DIR)/bin -lfcom -Wl,-rpath,$(BUILD_DIR)/bin'
 
     return f"""# MDS Executables Makefile — mixed Fortran / C++
 DELETE = rm -f
@@ -360,18 +392,19 @@ NASTTRAN_OBJS = {' '.join(nastran_objs)}
 BD_OBJS = {all_bd_objs}
 LIBNASTRAN = {lib_path}
 LDFLAGS = {ldflags}
+FCOMLIB = {fcomlib}
 
 default: nastran
 all: nastran chkfil ff nastplot
 
 nastran: nastran.f90 $(NASTTRAN_OBJS) $(BD_OBJS) text77.o
-\t$(FC) $(FFLAGS) -o $@ $< $(NASTTRAN_OBJS) $(BD_OBJS) text77.o $(LIBNASTRAN) $(LDFLAGS)
+\t$(FC) $(FFLAGS) -o $@ $< $(NASTTRAN_OBJS) $(BD_OBJS) text77.o $(LIBNASTRAN) $(FCOMLIB) $(LDFLAGS)
 
 chkfil: chkfil.f
 \t$(FC) $(FFLAGS) -o $@ $<
 
 ff: ff.f dbmstf.o dummy.o k2b.o khrbcd.o khrfn1.o errtrc.o cputim.o waltim.o
-\t$(FC) $(FFLAGS) -o $@ $< dbmstf.o dummy.o k2b.o khrbcd.o khrfn1.o errtrc.o cputim.o waltim.o $(LIBNASTRAN) $(LDFLAGS)
+\t$(FC) $(FFLAGS) -o $@ $< dbmstf.o dummy.o k2b.o khrbcd.o khrfn1.o errtrc.o cputim.o waltim.o $(LIBNASTRAN) $(FCOMLIB) $(LDFLAGS)
 
 nastplot: nastplot.f
 \t$(FC) $(FFLAGS) -o $@ $<
@@ -389,11 +422,13 @@ clean:
 
 
 def regenerate_makefiles(build_dir: Path, converted: set[str]) -> None:
-    """Write Makefiles for mis/, bd/, mds/ with current converted set."""
+    """Write Makefiles for root, mis/, bd/, mds/ with current converted set."""
     build_mis = build_dir / 'mis'
     build_bd  = build_dir / 'bd'
     build_mds = build_dir / 'mds'
 
+    (build_dir / 'Makefile').write_text(
+        _gen_root_makefile(build_dir))
     (build_mis / 'Makefile').write_text(
         _gen_mis_makefile(build_mis, converted))
     (build_bd / 'Makefile').write_text(
@@ -407,7 +442,7 @@ def regenerate_makefiles(build_dir: Path, converted: set[str]) -> None:
 # ═══════════════════════════════════════════════════════════════
 
 def build_all(build_dir: Path, jobs: int) -> tuple[bool, str]:
-    """Build MIS library + BD objects + MDS executables.
+    """Build root (libfcom.so) + MIS library + BD objects + MDS executables.
 
     Returns (success, full_build_output).  No output is printed to screen."""
     build_mis = build_dir / 'mis'
@@ -419,6 +454,15 @@ def build_all(build_dir: Path, jobs: int) -> tuple[bool, str]:
     _clean_objects(build_dir)
 
     parts: list[str] = []
+
+    # ── Root: libfcom.so (COMMON block shared library) ──
+    result = subprocess.run(
+        ['make', '-j', str(jobs), 'VERBOSE=1'],
+        cwd=build_dir, capture_output=True, text=True)
+    err = result.stdout + result.stderr
+    parts.append(f"=== Root build (libfcom.so) ===\n{err}")
+    if result.returncode != 0:
+        return False, '\n\n'.join(parts)
 
     # ── MIS library ──
     result = subprocess.run(
@@ -447,12 +491,16 @@ def build_all(build_dir: Path, jobs: int) -> tuple[bool, str]:
     if result.returncode != 0:
         return False, '\n\n'.join(parts)
 
-    # ── Install executables ──
+    # ── Install executables and shared library ──
     build_bin.mkdir(parents=True, exist_ok=True)
     for exe in ('nastran', 'chkfil', 'ff', 'nastplot'):
         src = build_mds / exe
         if src.exists():
             shutil.copy2(str(src), str(build_bin / exe))
+    # Install libfcom.so so nastran can find it at runtime
+    libfcom_src = build_dir / 'libfcom.so'
+    if libfcom_src.exists():
+        shutil.copy2(str(libfcom_src), str(build_bin / 'libfcom.so'))
     return True, '\n\n'.join(parts)
 
 
@@ -519,8 +567,8 @@ def run_benchmark(build_dir: Path) -> tuple[bool, str, str]:
 # ═══════════════════════════════════════════════════════════════
 
 def _clean_objects(build_dir: Path) -> None:
-    """Delete all .o files from mis/, bd/, mds/ to force clean rebuild."""
-    for sub in ('mis', 'bd', 'mds'):
+    """Delete all .o files from root, mis/, bd/, mds/ to force clean rebuild."""
+    for sub in ('', 'mis', 'bd', 'mds'):
         d = build_dir / sub
         for o in d.glob('*.o'):
             o.unlink(missing_ok=True)

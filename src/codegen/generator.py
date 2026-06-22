@@ -1562,7 +1562,22 @@ class CppGenerator:
                     # Determine return type: Function entries use the function return type,
                     # Subroutine entries use void
                     if utype == "Function":
-                        _e_ret_type = unit.get("return_type", "REAL")
+                        _e_ret_type = unit.get("return_type", "")
+                        # Check for per-entry explicit type declaration in parent body
+                        _e_entry_explicit = ""
+                        for _s in unit.get("body", []):
+                            if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                                _vt = _s.get("var_type", "")
+                                if _vt in ("COMMON", "PARAMETER", "IMPLICIT", "SAVE", "DATA"):
+                                    continue
+                                for _vi in _s.get("variables", []):
+                                    if isinstance(_vi, dict) and _vi.get("name", "").lower() == ename.lower():
+                                        _e_entry_explicit = _vt
+                                        break
+                        if _e_entry_explicit:
+                            _e_ret_type = _e_entry_explicit
+                        if not _e_ret_type:
+                            _e_ret_type = "INTEGER" if ename and ename[0].lower() in 'ijklmn' else "REAL"
                         _e_c_ret = self._c_type(_e_ret_type)
                         if _e_ret_type.upper().startswith("CHARACTER"):
                             import re as _re
@@ -6226,12 +6241,41 @@ class CppGenerator:
 
         param_str = ", ".join(param_strs) if param_strs else ""
 
-        entry_ret_type = "f2c_integer" if ealt_returns > 0 else "void"
+        # Determine entry return type based on parent unit type
+        parent_type = parent.get("__type__", "")
+        if parent_type == "Function":
+            # For function entries, determine the return type from parent function
+            # or from explicit type declarations in the parent body.
+            _parent_ret_type = parent.get("return_type", "")
+            if not _parent_ret_type:
+                _parent_name = parent.get("name", "")
+                first = _parent_name[0].lower() if _parent_name else ''
+                _parent_ret_type = "INTEGER" if first in 'ijklmn' else "REAL"
+            # Check for per-entry explicit type declaration in parent body
+            _entry_explicit = ""
+            for _s in parent.get("body", []):
+                if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                    _vt = _s.get("var_type", "")
+                    if _vt in ("COMMON", "PARAMETER", "IMPLICIT", "SAVE", "DATA"):
+                        continue
+                    for _vi in _s.get("variables", []):
+                        if isinstance(_vi, dict) and _vi.get("name", "").lower() == ename.lower():
+                            _entry_explicit = _vt
+                            break
+            _final_ret = _entry_explicit if _entry_explicit else _parent_ret_type
+            entry_ret_type = self._c_type(_final_ret)
+        else:
+            entry_ret_type = "f2c_integer" if ealt_returns > 0 else "void"
         self._emit(f"// Entry: {ename}")
         self._emit(f"{entry_ret_type} {sym_name}({param_str}) {{")
         self.indent_level += 1
         self.current_function = ename.lower()
-        self._is_function = False
+        self._is_function = (parent_type == "Function")
+        
+        # For function entries, declare _result_val
+        if self._is_function:
+            self._emit(f"{entry_ret_type} _result_val = {{}};")
+            self._emitted_vars.add("_result_val")
 
         if ealt_returns > 0:
             self._emit("f2c_integer _f2c_alt_ret = 0;")
@@ -6320,7 +6364,11 @@ class CppGenerator:
 
         # Also emit the shared trailing body (after the current entry) for entries
         # that reference labels defined in the shared section.
-        if _entry_start >= 0:
+        # Skip if the entry body already returns (no fall-through possible).
+        _entry_has_return = entry_body and any(
+            isinstance(s, dict) and s.get("__type__") == "Return" for s in entry_body
+        )
+        if not _entry_has_return and _entry_start >= 0:
             _shared_start = _entry_start + len(entry_body)
             if _shared_start < len(parent_body):
                 self._emit("// Shared body from parent")
@@ -13865,7 +13913,10 @@ class CppGenerator:
                     # Determine per-entry return type
                     _e_ret_type = "void"
                     if utype == "Function":
-                        _e_ret = u.get("return_type", "REAL")
+                        _e_ret = u.get("return_type", "")
+                        if not _e_ret:
+                            _fn = u.get("name", "")
+                            _e_ret = "INTEGER" if _fn and _fn[0].lower() in 'ijklmn' else "REAL"
                         if ename.lower() in _hdr_parent_ret_types:
                             _et = _hdr_parent_ret_types[ename.lower()]
                             if _et not in ("", "IMPLICIT", "SAVE"):

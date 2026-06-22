@@ -665,7 +665,9 @@ class FortranParser:
         self._parse_remaining_into_body(func.body)
         self._extract_entries(func)
         # Handle CONTAINS section (F90 nested subprograms)
+        has_contains = False
         if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "CONTAINS":
+            has_contains = True
             self.advance()
             self.skip_to_eol()
             self.skip_eol()
@@ -723,7 +725,8 @@ class FortranParser:
                 self.skip_to_eol()
                 while self.peek().kind == TokenKind.IDENTIFIER:
                     self.advance()
-        self._extract_entries(func)
+        if has_contains:
+            self._extract_entries(func)
         return func
 
     def _parse_typed_function(self) -> Function:
@@ -1414,6 +1417,8 @@ class FortranParser:
             return self.parse_dimension()
         elif value == "COMMON":
             return self.parse_common()
+        elif value == "ENTRY":
+            return self.parse_entry()
         elif value == "NAMELIST":
             return self.parse_namelist()
         elif value == "PARAMETER":
@@ -2328,7 +2333,7 @@ class FortranParser:
         name = ""
         params = []
         alt_returns = 0
-        if self.peek().kind == TokenKind.IDENTIFIER:
+        if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
             name = self._read_spaced_name()
         if self.peek().kind == TokenKind.DELIMITER and self.peek().value == "(":
             self.advance()  # consume (

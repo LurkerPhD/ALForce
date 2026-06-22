@@ -10251,6 +10251,10 @@ class CppGenerator:
                         # Normal handling
                         fn = i.get("name", "") if isinstance(i, dict) else ""
                         if isinstance(i, dict) and i.get("__type__") == "FunctionCall" and fn and fn.upper() in FORTRAN_INTRINSIC_TO_C:
+                            # Check if this name is a local array variable (shadowing the intrinsic)
+                            if self._get_var_dim(fn.lower()):
+                                parts.append(self._write_item_expr(i))
+                                continue
                             # Fortran intrinsic: use inline call (returns value directly)
                             sym = FORTRAN_INTRINSIC_TO_C[fn.upper()]
                             args = i.get("args", [])
@@ -12349,6 +12353,42 @@ class CppGenerator:
             return f"{target_name}.{member}[{'][' .join(idx_strs)}]"
         elif ntype == "FunctionCall":
             name = node.get("name", "").lower()
+            # Check if this is actually an array reference disguised as FunctionCall
+            # (e.g. DIMENSION INDEX(5) → INDEX(J) parsed as FunctionCall, not ArrayRef)
+            arr_dims = self._get_var_dim(name)
+            if arr_dims:
+                args = node.get("args", [])
+                name_raw = node.get("name", "")
+                # If this uses operator() (f2c::arr type), emit 1-based call
+                _vtype = self._local_var_types.get(name, "")
+                if "arr<" in _vtype or "arr_view" in _vtype:
+                    _adj = []
+                    for i, idx in enumerate(args):
+                        raw_idx = self._expr_str(idx)
+                        lb = self._dim_lower_bound(i, name)
+                        _adj.append(self._fmt_1based(raw_idx, lb, name))
+                    return f"{name}({', '.join(_adj)})"
+                # Otherwise flatten to column-major linear index
+                idx_strs = []
+                for i, idx in enumerate(args):
+                    if idx is not None:
+                        lb = self._dim_lower_bound(i, name)
+                        idx_strs.append(f"({self._expr_str(idx)} - {lb})")
+                if len(idx_strs) > 1:
+                    flat_parts = []
+                    stride_parts = []
+                    for i, idx_s in enumerate(idx_strs):
+                        if not stride_parts:
+                            flat_parts.append(idx_s)
+                        else:
+                            stride_expr = " * ".join(stride_parts)
+                            flat_parts.append(f"{idx_s} * ({stride_expr})")
+                        if i < len(arr_dims):
+                            sz_str = self._dim_stride_str(arr_dims[i], name)
+                            if sz_str != "1":
+                                stride_parts.append(sz_str)
+                    return f"{name}[{' + '.join(flat_parts)}]"
+                return f"{name}[{idx_strs[0]}]"
             # Statement function → lambda call
             if name in self._stmt_funcs:
                 args = node.get("args", [])

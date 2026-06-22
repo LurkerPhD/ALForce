@@ -7038,13 +7038,15 @@ class CppGenerator:
 
         # Emit label if present (skip duplicates — valid in Fortran for nested
         # DO loops sharing the same label, e.g. "do 20 … do 20 … 20 continue")
+        # DoLoop labels are DO terminal labels — emit them after the loop body,
+        # not before, so 'goto label' jumps to the loop terminal (after body,
+        # before increment/check) rather than re-initializing the loop.
+        stmt_type = stmt.get("__type__", "")
         label = stmt.get("label", 0)
-        if label:
+        if label and stmt_type != "DoLoop":
             if label not in self._used_labels:
                 self._used_labels.add(label)
                 self._emit(f"label_{label}:")
-
-        stmt_type = stmt.get("__type__", "")
 
         if stmt_type == "Assignment":
             self._emit_assignment(stmt)
@@ -9730,6 +9732,14 @@ class CppGenerator:
         # For named loops, add continue label before closing brace
         if construct_name:
             self._emit(f"f2c_continue_{construct_name}: ;")
+        # For DO loop terminal labels, emit INSIDE the loop body before the
+        # closing brace.  'goto label' then jumps to the loop terminal which
+        # falls through to the for-loop increment/check — C++'s equivalent
+        # of Fortran's DO loop terminal semantics.
+        if label:
+            if label not in self._used_labels:
+                self._used_labels.add(label)
+                self._emit(f"label_{label}:")
         self._emit("}")
 
         # For named loops, close the outer scope and add exit label
@@ -9828,12 +9838,7 @@ class CppGenerator:
             else:
                 self._emit(f"// assigned GOTO (target: {var})")
         else:
-            # If goto targets an enclosing DO loop's terminal label, use 'continue'
-            # (jumping to the loop terminal in Fortran = cycle/continue in C++)
-            if label and label in self._do_loop_labels:
-                self._emit("continue;")
-            else:
-                self._emit(f"goto label_{label};")
+            self._emit(f"goto label_{label};")
 
     def _emit_return(self, stmt: dict):
         alt = stmt.get("alternate_index", 0)

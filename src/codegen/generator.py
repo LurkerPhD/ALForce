@@ -314,8 +314,13 @@ class CppGenerator:
         return FORTRAN_TO_C_TYPE.get(fort_type, "f2c_real")
 
     def _get_var_dim(self, name: str) -> list:
-        """Return the declared dimensions for a variable name."""
-        return self._declared_dims.get(name.lower(), [])
+        """Return the declared dimensions for a variable name.
+        Also checks _param_dims for parameters with assumed-size or
+        explicit dimensions that are tracked separately from _declared_dims."""
+        result = self._declared_dims.get(name.lower(), [])
+        if not result:
+            result = getattr(self, '_param_dims', {}).get(name.lower(), [])
+        return result
 
     def _dim_lower_bound(self, dim_idx: int, name: str) -> int:
         """Extract the Fortran lower bound for dimension dim_idx of variable name.
@@ -12369,6 +12374,31 @@ class CppGenerator:
                         lb = self._dim_lower_bound(i, name)
                         _adj.append(self._fmt_1based(raw_idx, lb, name))
                     return f"{name}({', '.join(_adj)})"
+                # Handle CHARACTER*(*) array parameters
+                if self._is_char_star_array_param(name):
+                    rank = len(arr_dims)
+                    if rank and len(args) <= rank:
+                        idx_strs = []
+                        for i, idx in enumerate(args):
+                            if idx is not None:
+                                lb = self._dim_lower_bound(i, name)
+                                idx_strs.append(f"({self._expr_str(idx)} - {lb})")
+                        if len(idx_strs) == 1:
+                            return f"f2c::fstring_view(_f2c_base_{name} + {idx_strs[0]}*_f2c_len_{name}, _f2c_len_{name})"
+                        dims = arr_dims
+                        flat_parts = []
+                        stride_parts = []
+                        for i, idx_s in enumerate(idx_strs):
+                            if not stride_parts:
+                                flat_parts.append(idx_s)
+                            else:
+                                stride_expr = " * ".join(stride_parts)
+                                flat_parts.append(f"{idx_s} * ({stride_expr})")
+                            if i < len(dims):
+                                sz_str = self._dim_stride_str(dims[i], name)
+                                if sz_str != "1":
+                                    stride_parts.append(sz_str)
+                        return f"f2c::fstring_view(_f2c_base_{name} + ({' + '.join(flat_parts)})*_f2c_len_{name}, _f2c_len_{name})"
                 # Otherwise flatten to column-major linear index
                 idx_strs = []
                 for i, idx in enumerate(args):

@@ -4422,14 +4422,6 @@ class FortranParser:
             tok = self.peek()
             if tok.kind == TokenKind.DELIMITER and tok.value in (")", "]") and depth == 0:
                 break
-            if tok.kind == TokenKind.DELIMITER and tok.value == "(":
-                depth += 1
-                self.advance()
-                continue
-            if tok.kind == TokenKind.DELIMITER and tok.value == ")" and depth > 0:
-                depth -= 1
-                self.advance()
-                continue
             if tok.kind == TokenKind.DELIMITER and tok.value == "," and depth == 0:
                 self.advance()
                 continue
@@ -4468,6 +4460,14 @@ class FortranParser:
             # Handle array constructor starters: (/ ... /) and [ ... ]
             elif (tok.kind == TokenKind.DELIMITER and
                   tok.value in ("(/", "[")):
+                expr = self.parse_expression()
+                if expr is not None:
+                    exprs.append(expr)
+                else:
+                    break
+            # Handle parenthesized sub-expression — delegate to parse_expression
+            # which correctly handles (expr) * const via Pratt precedence climbing.
+            elif tok.kind == TokenKind.DELIMITER and tok.value == "(":
                 expr = self.parse_expression()
                 if expr is not None:
                     exprs.append(expr)

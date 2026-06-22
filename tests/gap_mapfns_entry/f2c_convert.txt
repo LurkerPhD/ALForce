@@ -1,0 +1,5 @@
+# All source files are converted to C++ — the gap is that ENTRY points
+# in mapfns_lib.f (ANDF, ORF, RSHIFT, etc.) are not generated as
+# standalone C++ functions, making them unreachable from external callers.
+gap_mapfns_entry.f
+mapfns_lib.f

@@ -813,6 +813,12 @@ struct read_builder {
                     int w = _spec_widths[item_index];
                     if (w <= 0) w = is_a_format ? 32 : 12;  // A format default width (no width = read up to variable size)
                     int avail = std::max(0, (int)strlen(_record_buf) - _record_offset);
+                    // For A format, strlen may give 0 if the record starts with
+                    // NUL bytes (binary A4 data).  In that case, assume the
+                    // full field width is available.
+                    if (is_a_format && avail <= 0 && w > 0) {
+                        avail = w;
+                    }
                     // PAD='NO': fail if field width exceeds available data
                     if (unit_num > 0 && avail < w) {
                         auto& _info = units().get_info(unit_num);
@@ -881,6 +887,34 @@ struct read_builder {
                             }
                         }
                     } else if constexpr (std::is_floating_point_v<T>) {
+                        if (is_a_format) {
+                            // Fortran A format into floating point: copy raw bytes
+                            // directly into the variable (Hollerith semantics).
+                            // When the record contains raw binary bytes (from a
+                            // previous write with A format), strtod can't parse them.
+                            int _cpy_sz = w > 0 ? std::min(w, (int)sizeof(T)) : (int)sizeof(T);
+                            int _rec_avail = std::max(0, (int)strlen(_record_buf) - _record_offset);
+                        // For A format, strlen may be truncated by NUL bytes
+                        // in the binary data.  Assume the field width is available.
+                        if (_rec_avail <= 0 && w > 0) {
+                            _rec_avail = w;
+                        }
+                        _cpy_sz = std::min(_cpy_sz, _rec_avail);
+                            // When the raw bytes are narrower than sizeof(T) (e.g., A4
+                            // into REAL*8), first copy into a float, then widen.
+                            if (_cpy_sz <= 4 && sizeof(T) > 4) {
+                                float raw = 0.0f;
+                                std::memcpy(&raw, _record_buf + _record_offset, _cpy_sz);
+                                val = static_cast<T>(raw);
+                            } else {
+                                if (_cpy_sz > 0)
+                                    std::memcpy(&val, _record_buf + _record_offset, _cpy_sz);
+                                if (_cpy_sz < (int)sizeof(T))
+                                    std::memset((char*)&val + _cpy_sz, ' ', sizeof(T) - _cpy_sz);
+                            }
+                            n = 1;
+                            _record_offset += (w > 0 ? w : _cpy_sz);
+                        } else {
                         // Apply BN/BZ processing: BN skips blanks, BZ replaces with '0'
                         char processed[128];
                         int pi = 0;
@@ -940,6 +974,7 @@ struct read_builder {
                             _record_offset += w;
                             if (item_index == 0) read_error = true;
                         }
+                    }
                     }
                     if (n < 1 && item_index > 0) {
                         // Zero on subsequent specs (Fortran record exhaustion)

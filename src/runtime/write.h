@@ -2280,17 +2280,55 @@ struct sprintf_builder {
                     if (s[i] >= '0' && s[i] <= '9') w = w * 10 + (s[i] - '0');
                 }
                 if (w <= 0) w = (int)sizeof(T);
-                char raw[sizeof(T)];
-                std::memcpy(raw, &val, sizeof(T));
-                size_t cpy = std::min((size_t)w, sizeof(T));
-                if (cpy > sizeof(part) - 1) cpy = sizeof(part) - 1;
-                std::memcpy(part, raw, cpy);
-                if (w > (int)sizeof(T)) {
-                    size_t pad = std::min((size_t)(w - (int)sizeof(T)), sizeof(part) - cpy - 1);
-                    std::memset(part + cpy, ' ', pad);
-                    cpy += pad;
+                // Fortran A format: when the format width is smaller than the
+                // variable's storage size, the value is first narrowed to a type
+                // of width w before byte reinterpretation.  E.g., A4 on a REAL*8
+                // (double) first converts to REAL*4 (float), then copies bytes.
+                // On little-endian x86_64, copying the first w bytes of the wider
+                // type gives garbage (low bytes of mantissa), not the value.
+                // Directly append to _buf (with width w) since the raw bytes may
+                // contain NUL chars that would truncate strlen(part).
+                if (w < (int)sizeof(T)) {
+                    if (w == 4 && std::is_floating_point_v<std::decay_t<T>>) {
+                        float narrowed = static_cast<float>(val);
+                        size_t cpy = w;
+                        if (cpy > sizeof(_buf) - _pos - 1) cpy = sizeof(_buf) - _pos - 1;
+                        std::memcpy(_buf + _pos, &narrowed, cpy);
+                        _pos += cpy;
+                        _buf[_pos] = '\0';
+                        return *this;
+                    } else if (w == 1 && std::is_integral_v<std::decay_t<T>>) {
+                        int8_t narrowed = static_cast<int8_t>(val);
+                        size_t cpy = 1;
+                        if (cpy > sizeof(_buf) - _pos - 1) cpy = sizeof(_buf) - _pos - 1;
+                        std::memcpy(_buf + _pos, &narrowed, 1);
+                        _pos += cpy;
+                        _buf[_pos] = '\0';
+                        return *this;
+                    } else {
+                        // Fallback: copy last w bytes (most significant on little-endian)
+                        char raw[sizeof(T)];
+                        std::memcpy(raw, &val, sizeof(T));
+                        size_t cpy = (size_t)w;
+                        if (cpy > sizeof(_buf) - _pos - 1) cpy = sizeof(_buf) - _pos - 1;
+                        std::memcpy(_buf + _pos, raw + sizeof(T) - cpy, cpy);
+                        _pos += cpy;
+                        _buf[_pos] = '\0';
+                        return *this;
+                    }
+                } else {
+                    char raw[sizeof(T)];
+                    std::memcpy(raw, &val, sizeof(T));
+                    size_t cpy = std::min((size_t)w, sizeof(T));
+                    if (cpy > sizeof(part) - 1) cpy = sizeof(part) - 1;
+                    std::memcpy(part, raw, cpy);
+                    if (w > (int)sizeof(T)) {
+                        size_t pad = std::min((size_t)(w - (int)sizeof(T)), sizeof(part) - cpy - 1);
+                        std::memset(part + cpy, ' ', pad);
+                        cpy += pad;
+                    }
+                    part[cpy] = '\0';
                 }
-                part[cpy] = '\0';
             } else {
                 snprintf(part, sizeof(part), spec, val);
             }
@@ -2327,7 +2365,11 @@ struct sprintf_builder {
 
     // ── Destructor: copy to target ──
     ~sprintf_builder() {
-        target = _buf;
+        // Use _pos (bytes written including A format binary data) instead of
+        // strlen, because A format may write NUL bytes into the buffer.
+        std::memset(target.data(), ' ', N);
+        size_t copy = _pos < N ? _pos : N;
+        std::memcpy(target.data(), _buf, copy);
     }
 };
 

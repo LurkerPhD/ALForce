@@ -3205,13 +3205,24 @@ class CppGenerator:
                     # a single flat column-major offset rather than multi-dimensional subscripting.
                     base_resolved = (getattr(self, '_common_var_dims_resolved', {})
                                      .get(base_name, []))
+                    # Check type compatibility: if alias type differs from COMMON
+                    # base type, use reinterpret_cast for the pointer assignment.
+                    base_fort_type = (self._common_var_types_info.get(base_name, (None, 0, 0))[0]
+                                      if hasattr(self, '_common_var_types_info') else None)
+                    types_match = True
+                    if base_fort_type is not None:
+                        base_c_type = self._c_type(base_fort_type)
+                        types_match = (base_c_type == c_type)
                     if len(indices) <= 1 or not base_resolved:
                         # Simple 1-D offset: use pointer arithmetic
                         lb = self._dim_lower_bound(0, base_name) if base_dims else 1
                         alias_ofs = f"({alias_indices[0]} - 1)" if alias_indices else "0"
                         sub = f"({indices[0]} - {lb}) - {alias_ofs}" if indices else "0"
                         self._local_var_types[vname] = f"{c_type}*"
-                        self._emit(f"{c_type}* {safe_name} = &{safe_base}[{sub}];")
+                        if types_match:
+                            self._emit(f"{c_type}* {safe_name} = &{safe_base}[{sub}];")
+                        else:
+                            self._emit(f"{c_type}* {safe_name} = reinterpret_cast<{c_type}*>(&{safe_base}[{sub}]);")
                     else:
                         # Multi-dimensional Fortran indices → flat column-major offset
                         # flat = sum_{k} (idx[k]-lb[k]) * prod_{j<k} dim[j]
@@ -3239,7 +3250,10 @@ class CppGenerator:
                         if alias_offset_parts:
                             flat_idx = f"({flat_idx}) - ({' + '.join(alias_offset_parts)})"
                         self._local_var_types[vname] = f"{c_type}*"
-                        self._emit(f"{c_type}* {safe_name} = &{safe_base}[{flat_idx}];")
+                        if types_match:
+                            self._emit(f"{c_type}* {safe_name} = &{safe_base}[{flat_idx}];")
+                        else:
+                            self._emit(f"{c_type}* {safe_name} = reinterpret_cast<{c_type}*>(&{safe_base}[{flat_idx}]);")
                     if vname not in self._declared_dims:
                         self._declared_dims[vname] = alias_dims
                 else:

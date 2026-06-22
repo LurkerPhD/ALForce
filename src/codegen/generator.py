@@ -4457,6 +4457,25 @@ class CppGenerator:
         # the variable declaration is emitted outside the for-loop, making it
         # accessible after the loop body.
         self._do_vars -= declared
+        # Remove DO vars that also appear as plain assignment targets (not just
+        # as for-loop control variables). These need explicit declarations since
+        # the C++ for-loop scope would otherwise hide them.
+        _plain_assign_targets = set()
+        def _collect_assign_targets(stmts):
+            for _s in stmts:
+                if isinstance(_s, dict) and _s.get("__type__") == "Assignment":
+                    _tgt = _s.get("target", {})
+                    if isinstance(_tgt, dict) and _tgt.get("__type__") == "Identifier":
+                        _plain_assign_targets.add(_tgt.get("name", "").lower())
+                elif isinstance(_s, dict) and _s.get("__type__") == "DoLoop":
+                    _collect_assign_targets(_s.get("body", []))
+                elif isinstance(_s, dict) and _s.get("__type__") == "IfBlock":
+                    _collect_assign_targets(_s.get("then_body", []))
+                    for _eb in _s.get("else_if_blocks", []):
+                        _collect_assign_targets(_eb.get("body", []))
+                    _collect_assign_targets(_s.get("else_body", []))
+        _collect_assign_targets(body)
+        self._do_vars -= _plain_assign_targets
         # First-use locations: {name: (needs_init, stmt_index)}
         first_use_locs = self._collect_first_uses(body, declared | _sf_all_names)
         # Vars whose first use is an assignment → merge declaration with value

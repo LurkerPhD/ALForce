@@ -8187,7 +8187,7 @@ class CppGenerator:
                     return self._c_type("INTEGER") if first in 'ijklmn' else self._c_type("REAL")
                 ret_type = _sf_type(sf_name)
                 param_list = ", ".join(f"{_sf_type(p)} {p}" for p in sf_params)
-                self._emit(f"auto {sf_name} = []({param_list}) -> {ret_type} {{")
+                self._emit(f"auto {sf_name} = [&]({param_list}) -> {ret_type} {{")
                 self.indent_level += 1
                 self._emit(f"return {val_str};")
                 self.indent_level -= 1

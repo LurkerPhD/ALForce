@@ -151,6 +151,7 @@ The build script automatically enforces:
 - **Per-test max time**: 30s (any test taking >30s → SLOW → fallback)
 
 When a test is marked TIMEOUT or SLOW in the build summary (`_summary.txt`), it means the C++ conversion introduced a performance regression. Debug steps:
+TIMEOUT is a fallback.
 
 1. **Is it reproducible?** Run the benchmark on just that test:
    ```bash

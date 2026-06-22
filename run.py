@@ -20,7 +20,6 @@ Usage:
 """
 
 import sys, subprocess, argparse, time, os, json, re
-from typing import Optional
 from datetime import datetime
 from pathlib import Path
 
@@ -253,10 +252,7 @@ def main():
         print(f"{ts()} {yellow('No targets to build')}")
         return
 
-    # ── Build targets (single batch, real-time monitoring) ──
-    ok_list = []
-    fail_list = []
-
+    # ── Build targets (single batch, progress from cmake_build.log) ──
     # Ninja: always keep going through failures (like old Make -k behavior)
     batch_cmd = ["ninja", "-k", "0"]
     if args.jobs > 1:
@@ -267,14 +263,10 @@ def main():
     ninja_env = {**build_env}
     if args.verbose:
         ninja_env["VERBOSE"] = "1"
-    t1 = time.time()
-    p = subprocess.Popen(batch_cmd, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, cwd=BUILD_DIR, text=True, bufsize=1,
-                         env=ninja_env)
+    # ── 实时进度跟踪：Linking=完成，FAILED=失败，sweep补漏 ──
     n_total = len(targets)
     n_ok = n_fail = 0
     reported: set[tuple[str, str]] = set()
-    prev_f2c: Optional[str] = None
     try:
         _term_w = os.get_terminal_size().columns
     except OSError:
@@ -285,106 +277,131 @@ def main():
         f = w * pct // 100
         return "[" + "#" * f + "." * (w - f) + "]"
 
-    def _report(name: str, kind: Optional[str] = None) -> None:
-        nonlocal n_ok, n_fail
-        if kind is None:
-            for t in targets:
-                lp, n = _target_label(t, fc_short)
-                if n == name:
-                    kind = lp
-                    break
-        if kind is None:
-            return
+    def _report_ok(name: str, kind: str) -> None:
+        """Linking 出现即认为完成，计数器+1。"""
+        nonlocal n_ok
         key = (name, kind)
         if key in reported:
             return
         reported.add(key)
-        art = None
-        if kind == "C++":
-            art = BUILD_DIR / "gen" / name / f"f2c_{name}_cpp"
-        elif kind == "Fortran":
-            art = BUILD_DIR / "gen" / name / f"f2c_{name}_{fc_short}"
-        elif kind == "f2c":
-            art = BUILD_DIR / "gen" / name / f"{name}.cpp"
-        elif kind == "pipeline":
-            art = BUILD_DIR / "gen" / name / "f2c_report.json"
-        ok = art and art.exists()
-        if ok:  n_ok += 1
-        else:   n_fail += 1
+        n_ok += 1
         pct = (n_ok + n_fail) * 100 // n_total
         cnt = f"[{green(n_ok)}/{red(n_fail)}/{n_total}]"
         bar = _pbar(pct)
-        status = green('OK BUILD') if ok else f"{red('FAIL')} {'f2c' if kind == 'pipeline' else kind}"
-        visible = f"{ts()} {cnt} {bar} {pct}% {status} {name}"
+        visible = f"{ts()} {cnt} {bar} {pct}% {green(f'Building {name}')}"
         plain = re.sub(r'\033\[[0-9;]*m', '', visible)
         pad = _term_w - len(plain)
         if pad < 1:
             pad = 1
-        line = "\r" + visible + " " * pad
-        print(line, end="\n" if not ok else "", flush=True)
+        print("\r" + visible + " " * pad, end="", flush=True)
 
+    def _report_fail(name: str, kind: str) -> None:
+        """FAILED 上报：若已从 Linking 报过 OK 则撤回，再报 FAIL。"""
+        nonlocal n_ok, n_fail
+        key = (name, kind)
+        if key in reported:
+            reported.discard(key)
+            n_ok -= 1
+        reported.add(key)
+        n_fail += 1
+        pct = (n_ok + n_fail) * 100 // n_total
+        cnt = f"[{green(n_ok)}/{red(n_fail)}/{n_total}]"
+        bar = _pbar(pct)
+        visible = f"{ts()} {cnt} {bar} {pct}% {red('FAIL')} {kind} {name}"
+        plain = re.sub(r'\033\[[0-9;]*m', '', visible)
+        pad = _term_w - len(plain)
+        if pad < 1:
+            pad = 1
+        print("\r" + visible + " " * pad, flush=True)
+
+    t1 = time.time()
+    p = subprocess.Popen(batch_cmd, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, cwd=BUILD_DIR, text=True, bufsize=1,
+                         env=ninja_env)
     for line in p.stdout:
         line = line.rstrip()
         log_build(line)
-        # [f2c] <name> — pipeline (Fortran→C++ conversion) started.
-        # Previous pipeline just finished; report it separately from C++ compile.
-        m = re.search(r"\[f2c\] (\S+)", line)
-        if m:
-            if prev_f2c:
-                _report(prev_f2c, "pipeline")
-            prev_f2c = m.group(1)
-        # FAILED: — report immediately, determine type from path
+
+        # Linking Fortran executable gen/<name>/f2c_<name>_<fc> → done
+        m_fort = re.search(r"Linking Fortran executable gen/(\S+?)/f2c_\1_" +
+                           re.escape(fc_short) + r"\b", line)
+        if m_fort:
+            _report_ok(m_fort.group(1), "Fortran")
+            continue
+
+        # Linking CXX executable gen/<name>/f2c_<name>_cpp → done
+        m_cpp = re.search(r"Linking CXX executable gen/(\S+?)/f2c_\1_cpp\b", line)
+        if m_cpp:
+            _report_ok(m_cpp.group(1), "C++")
+            continue
+
+        # FAILED: — 撤回 OK（如有），报 FAIL
         if line.startswith("FAILED:"):
             fp = line[len("FAILED:"):].strip().split()[0] if len(line) > 7 else ""
             if not fp:
                 continue
-            # Match both gen/<name>/... (relative) and /.../gen/<name>/... (absolute)
             if "/gen/" in fp or fp.startswith("gen/"):
-                # gen/<name>/<name>.cpp → pipeline failed
-                if re.search(r"(?:^|/)gen/(\w+)/\1\.cpp(?:$| )", fp):
-                    m = re.search(r"(?:^|/)gen/(\w+)/", fp)
-                    if m:
-                        _report(m.group(1), "pipeline")
-                else:
-                    m = re.search(r"(?:^|/)gen/(\w+)/", fp)
-                    if m:
-                        _report(m.group(1), "C++")
+                m = re.search(r"(?:^|/)gen/(\w+)/", fp)
+                if m:
+                    _report_fail(m.group(1), "C++")
             elif re.search(r"f2c_(\w+)_cpp\.dir", fp):
-                # CMakeFiles/f2c_<name>_cpp.dir/... → C++ compile
                 m = re.search(r"f2c_(\w+)_cpp", fp)
                 if m:
-                    _report(m.group(1), "C++")
+                    _report_fail(m.group(1), "C++")
             elif re.search(r"f2c_(\w+)_" + re.escape(fc_short) + r"\.dir", fp):
-                # CMakeFiles/f2c_<name>_<fc>.dir/... → Fortran compile
                 m = re.search(r"f2c_(\w+)_" + re.escape(fc_short), fp)
                 if m:
-                    _report(m.group(1), "Fortran")
+                    _report_fail(m.group(1), "Fortran")
     p.wait()
-    # Last pipeline completed
-    if prev_f2c:
-        _report(prev_f2c, "pipeline")
-    # Report all remaining targets (compilation targets complete at ninja exit)
+    # 清掉最后的 "Building xxx" 行
+    print()
+
+    # 扫描产物：未报告的 target 按产物存在判定
     for t in targets:
         lp, name = _target_label(t, fc_short)
-        if (name, lp) not in reported:
-            _report(name, lp)
-
-    build_time = time.time() - t1
-    print(f"{ts()} {green('OK Build')} ({build_time:.1f}s)")
-
-    # Rebuild ok_list from artifact checks
-    ok_list = []
-    for t in targets:
-        lp, name = _target_label(t, fc_short)
+        if (name, lp) in reported:
+            continue
         art = None
         if lp == "C++":
             art = BUILD_DIR / "gen" / name / f"f2c_{name}_cpp"
         elif lp == "Fortran":
             art = BUILD_DIR / "gen" / name / f"f2c_{name}_{fc_short}"
-        elif lp == "f2c":
-            art = BUILD_DIR / "gen" / name / f"{name}.cpp"
+        ok = bool(art and art.exists())
+        reported.add((name, lp))
+        if ok:
+            n_ok += 1
+        else:
+            n_fail += 1
+        pct = (n_ok + n_fail) * 100 // n_total
+        cnt = f"[{green(n_ok)}/{red(n_fail)}/{n_total}]"
+        bar = _pbar(pct)
+        status = green('OK BUILD') if ok else f"{red('FAIL')} {lp}"
+        visible = f"{ts()} {cnt} {bar} {pct}% {status} {name}"
+        plain = re.sub(r'\033\[[0-9;]*m', '', visible)
+        pad = _term_w - len(plain)
+        if pad < 1:
+            pad = 1
+        print("\r" + visible + " " * pad, flush=True)
+
+    build_time = time.time() - t1
+    print(f"{ts()} {green('OK Build')} ({build_time:.1f}s)")
+
+    # 从产物文件构建 ok_list / fail_list
+    ok_list = []
+    fail_list = []
+    for t in targets:
+        lp, name = _target_label(t, fc_short)
+        if lp == "f2c":
+            continue
+        art = None
+        if lp == "C++":
+            art = BUILD_DIR / "gen" / name / f"f2c_{name}_cpp"
+        elif lp == "Fortran":
+            art = BUILD_DIR / "gen" / name / f"f2c_{name}_{fc_short}"
         if art and art.exists():
             ok_list.append(t)
+        else:
+            fail_list.append(t)
 
     # Determine which tests built successfully
     if args.run == "diff":
@@ -436,7 +453,7 @@ def main():
         cf.write(f"Command: {' '.join(ctest_cmd)}\n\n")
 
         p_ctest = subprocess.Popen(ctest_cmd, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, text=True, bufsize=1)
+            stderr=subprocess.STDOUT, cwd=BUILD_DIR, text=True, bufsize=1)
         ct_pass = ct_diff = 0
         ct_total = len(test_names)
         for line in p_ctest.stdout:

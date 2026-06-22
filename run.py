@@ -429,7 +429,8 @@ def main():
             if exe.is_file():
                 try:
                     r = subprocess.run([str(exe)], capture_output=True, text=True,
-                                      timeout=10, stdin=subprocess.DEVNULL)
+                                      timeout=10, stdin=subprocess.DEVNULL,
+                                      cwd=BUILD_DIR)
                     (TEST_DIR / f"{t}_{fc_short}.txt").write_text(r.stdout)
                     saved += 1
                     print(f"  {green(f'Saved {t}_{fc_short}.txt')}")

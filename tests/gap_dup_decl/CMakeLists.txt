@@ -25,12 +25,22 @@ get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)
 # ── 3) C++ executable (only the library file is converted) ───
 set(GENERATED_CPP
     "${GEN_DIR}/gap_dup_decl_lib.cpp")
+# Check for COMMON blocks → common_blocks.cpp
+set(HAS_COMMON FALSE)
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/gap_dup_decl_lib.f" COMMON_LINES REGEX "^[^cC*!].*[Cc][Oo][Mm][Mm][Oo][Nn][ \t]+/")
+if(COMMON_LINES)
+    set(HAS_COMMON TRUE)
+endif()
+if(HAS_COMMON)
+    list(APPEND GENERATED_CPP "${GEN_DIR}/common_blocks.cpp")
+endif()
 set_source_files_properties(${GENERATED_CPP} PROPERTIES GENERATED TRUE)
 
+# Fortran main program + C++ subroutine: use Fortran linker for for_main.o
 add_executable(f2c_gap_dup_decl_cpp gap_dup_decl.f ${GENERATED_CPP})
 set_target_properties(f2c_gap_dup_decl_cpp PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
-    LINKER_LANGUAGE CXX
+    LINKER_LANGUAGE Fortran
 )
 target_include_directories(f2c_gap_dup_decl_cpp PRIVATE
     "${GEN_DIR}" "${PROJ_ROOT}/src"

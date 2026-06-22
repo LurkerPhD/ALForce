@@ -6319,7 +6319,7 @@ class CppGenerator:
         if parent_decls:
             self._emit("// Local variables (shared from parent)")
             for decl in parent_decls:
-                self._emit_declaration(decl, skip_names=param_names)
+                self._emit_declaration(decl, skip_names=param_names | parent_common_names)
         # Look up this entry's position from the pre-computed map
         _entry_start = _entry_positions.get(entry.get("name", "").lower(), -1) if _entry_positions else -1
         # Scan entry body + shared body for implicit variables (not in explicit decls or params)
@@ -12407,6 +12407,7 @@ class CppGenerator:
             return f"{target_name}.{member}[{'][' .join(idx_strs)}]"
         elif ntype == "FunctionCall":
             name = node.get("name", "").lower()
+            _safe_name = _safe_ident(name)
             # Check if this is actually an array reference disguised as FunctionCall
             # (e.g. DIMENSION INDEX(5) → INDEX(J) parsed as FunctionCall, not ArrayRef)
             arr_dims = self._get_var_dim(name)
@@ -12421,7 +12422,7 @@ class CppGenerator:
                         raw_idx = self._expr_str(idx)
                         lb = self._dim_lower_bound(i, name)
                         _adj.append(self._fmt_1based(raw_idx, lb, name))
-                    return f"{name}({', '.join(_adj)})"
+                    return f"{_safe_name}({', '.join(_adj)})"
                 # Handle CHARACTER*(*) array parameters
                 if self._is_char_star_array_param(name):
                     rank = len(arr_dims)
@@ -12466,8 +12467,8 @@ class CppGenerator:
                             sz_str = self._dim_stride_str(arr_dims[i], name)
                             if sz_str != "1":
                                 stride_parts.append(sz_str)
-                    return f"{name}[{' + '.join(flat_parts)}]"
-                return f"{name}[{idx_strs[0]}]"
+                    return f"{_safe_name}[{' + '.join(flat_parts)}]"
+                return f"{_safe_name}[{idx_strs[0]}]"
             # Statement function → lambda call
             if name in self._stmt_funcs:
                 args = node.get("args", [])

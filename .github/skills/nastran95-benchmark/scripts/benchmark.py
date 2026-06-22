@@ -19,6 +19,7 @@ Usage:
 import sys
 import re
 import shutil
+import time
 import argparse
 import subprocess
 import tempfile
@@ -209,8 +210,10 @@ def run_nastran(inp_file, nastran_exe, timeout=300, work_dir=None):
     Run NASTRAN on a single input file.
     If work_dir is None, creates a temp directory.
     If work_dir is provided, runs in that existing directory (for restart chains).
-    Returns (status_str, work_dir, outputs_dict).
+    Returns (status_str, work_dir, outputs_dict, elapsed_seconds).
     """
+    t_start = time.monotonic()
+
     if work_dir is None:
         work_dir = Path(tempfile.mkdtemp(prefix='nastran_test_'))
     else:
@@ -273,7 +276,10 @@ def run_nastran(inp_file, nastran_exe, timeout=300, work_dir=None):
             env=env,
         )
     except subprocess.TimeoutExpired:
-        return ('TIMEOUT', work_dir, {})
+        elapsed = time.monotonic() - t_start
+        return ('TIMEOUT', work_dir, {}, elapsed)
+
+    elapsed = time.monotonic() - t_start
 
     # Collect output files
     outputs = {}
@@ -282,9 +288,9 @@ def run_nastran(inp_file, nastran_exe, timeout=300, work_dir=None):
             outputs[f.name] = f.read_bytes()
 
     if result.returncode != 0:
-        return ('ERROR', work_dir, outputs)
+        return ('ERROR', work_dir, outputs, elapsed)
 
-    return ('OK', work_dir, outputs)
+    return ('OK', work_dir, outputs, elapsed)
 
 
 def run_test_chain(test, tests_by_name, nastran_exe, timeout=300):
@@ -292,8 +298,10 @@ def run_test_chain(test, tests_by_name, nastran_exe, timeout=300):
     Run a test and all its restart prerequisites in a shared directory.
     The SOF database is passed from each prerequisite to the next
     by renaming the .sof1 file to match the next step's basename.
-    Returns the same tuple as run_nastran: (status, work_dir, outputs).
+    Returns the same tuple as run_nastran: (status, work_dir, outputs, elapsed).
     """
+    chain_start = time.monotonic()
+
     test_name = test['name']
     deps = TEST_DEPENDENCIES.get(test_name, [])
 
@@ -307,7 +315,8 @@ def run_test_chain(test, tests_by_name, nastran_exe, timeout=300):
     for dep_name in deps:
         dep_test = tests_by_name.get(dep_name)
         if not dep_test:
-            return ('ERROR', chain_dir, f"Prerequisite {dep_name} not found")
+            return ('ERROR', chain_dir, f"Prerequisite {dep_name} not found",
+                    time.monotonic() - chain_start)
 
         dep_inp = dep_test['inp']
         dep_base = Path(dep_inp).stem
@@ -521,24 +530,40 @@ def run_benchmark(args):
 
         status = result[0]
         work_dir = result[1]
+        elapsed = result[3] if len(result) >= 4 else 0.0
 
         if status == 'TIMEOUT':
-            print("TIMEOUT")
+            print(f"TIMEOUT ({elapsed:.1f}s)")
             results['FAIL'] += 1
             if args.verbose:
                 print(f"    Work dir: {work_dir}")
+            summary_lines.append(f"TIMEOUT\t{test_name}\t{elapsed:.1f}s")
+            # Clean up temp directory
+            if not args.verbose and not args.keep_temps:
+                shutil.rmtree(work_dir, ignore_errors=True)
             continue
 
         if status == 'ERROR':
-            print("CRASHED")
+            print(f"CRASHED ({elapsed:.1f}s)")
             results['FAIL'] += 1
             if args.verbose:
-                # result[2] is outputs dict on error from new code
                 print(f"    Work dir: {work_dir}")
+            summary_lines.append(f"CRASHED\t{test_name}\t{elapsed:.1f}s")
+            if not args.verbose and not args.keep_temps:
+                shutil.rmtree(work_dir, ignore_errors=True)
             continue
 
         # OK - got output
-        _, work_dir, outputs = result
+        _, work_dir, outputs, elapsed = result
+
+        # Check max-test-time: if test took too long, treat as FAIL
+        if args.max_test_time and elapsed > args.max_test_time:
+            print(f"SLOW ({elapsed:.1f}s > {args.max_test_time}s max)")
+            results['FAIL'] += 1
+            summary_lines.append(f"SLOW\t{test_name}\t{elapsed:.1f}s")
+            if not args.verbose and not args.keep_temps:
+                shutil.rmtree(work_dir, ignore_errors=True)
+            continue
 
         # Read generated output
         out_name = Path(inp_file).name.replace('.inp', '.out')
@@ -587,6 +612,7 @@ def run_benchmark(args):
         with open(compare_path, 'w') as f:
             f.write(f"Test: {test_name}\n")
             f.write(f"Verdict: {verdict}\n")
+            f.write(f"Elapsed: {elapsed:.1f}s\n")
             f.write(f"Input: {inp_file}\n")
             f.write(f"Baseline: {base_file}\n")
             f.write(f"Generated: {gen_out_path}\n")
@@ -606,13 +632,13 @@ def run_benchmark(args):
             else:
                 f.write("No differences.\n")
 
-        summary_lines.append(f"{verdict}\t{test_name}\t{len(diffs)} diffs")
+        summary_lines.append(f"{verdict}\t{test_name}\t{len(diffs)} diffs\t{elapsed:.1f}s")
 
         if match:
-            print("PASS")
+            print(f"PASS ({elapsed:.1f}s)")
             results['PASS'] += 1
         else:
-            print("FAIL")
+            print(f"FAIL ({elapsed:.1f}s)")
             results['FAIL'] += 1
             if args.verbose:
                 for lineno, gen_line, base_line in diffs[:10]:
@@ -636,6 +662,8 @@ def run_benchmark(args):
         f.write("=" * 70 + "\n")
         f.write(f"Total: {sum(results.values())}  PASS: {results['PASS']}  "
                 f"FAIL: {results['FAIL']}  SKIP: {results['SKIP']}\n")
+        if args.max_test_time:
+            f.write(f"Max test time: {args.max_test_time}s (SLOW tests treated as FAIL)\n")
         f.write("=" * 70 + "\n")
         for line in summary_lines:
             f.write(line + "\n")
@@ -646,7 +674,9 @@ def run_benchmark(args):
     print("  RESULTS SUMMARY")
     print(f"  Results saved to: {results_dir}")
     print("=" * 70)
-    fail_lines = [l for l in summary_lines if l.startswith('FAIL')]
+    fail_lines = [l for l in summary_lines
+                  if l.startswith('FAIL') or l.startswith('TIMEOUT')
+                  or l.startswith('CRASHED') or l.startswith('SLOW')]
     if fail_lines:
         print(f"  Failures ({len(fail_lines)}):")
         for line in fail_lines:
@@ -685,6 +715,10 @@ def main():
                         help='Keep temporary working directories')
     parser.add_argument('--timeout', type=int, default=300,
                         help='Timeout per test in seconds (default: 300)')
+    parser.add_argument('--max-test-time', type=int, default=0,
+                        help='Max wall-clock seconds per test before auto-FAIL '
+                             '(0 = disabled). Since pure Fortran runs all 132 tests '
+                             'in <10s, a good threshold is ~30s to catch hung C++ builds.')
     args = parser.parse_args()
 
     run_benchmark(args)

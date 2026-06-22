@@ -142,6 +142,36 @@ Extract a standalone Fortran test that reproduces the issue:
 | `tests/gap_<desc>.f` | Minimal test case |
 | `tests/gap_<desc>_{gfortran,ifort}.txt` | Reference output |
 
+### Benchmark Timeout Guidelines
+
+Pure Fortran NASTRAN runs all 132 verification tests in **<10 seconds**. C++ builds should be comparable.
+
+The build script automatically enforces:
+- **Per-test timeout**: 60s (any test hanging beyond this → TIMEOUT → fallback)
+- **Per-test max time**: 30s (any test taking >30s → SLOW → fallback)
+
+When a test is marked TIMEOUT or SLOW in the build summary (`_summary.txt`), it means the C++ conversion introduced a performance regression. Debug steps:
+
+1. **Is it reproducible?** Run the benchmark on just that test:
+   ```bash
+   pypy3 .github/skills/nastran95-benchmark/scripts/benchmark.py \
+     --build-dir build_nastran/nastran_cpp --test <TEST_NAME> --verbose
+   ```
+
+2. **Compare with Fortran**: Run the same test with the Fortran binary:
+   ```bash
+   pypy3 .github/skills/nastran95-benchmark/scripts/benchmark.py \
+     --build-dir build_nastran/nastran_fort --test <TEST_NAME> --verbose
+   ```
+
+3. **Root cause investigation**: If the C++ version is significantly slower:
+   - Check if the generated code has infinite loops or excessive I/O
+   - Profile with `perf` or `gdb` to find the hot spot
+   - Create a minimal gap test that reproduces the slowdown
+   - Fix in `deepf2c/runtime/` or `deepf2c/codegen/generator.py`
+
+4. **Fallback**: The build script automatically reverts to the `.f` file. No manual cleanup needed.
+
 ## Related Skills
 
 - `nastran95-build-cpp` — C++ conversion and build (Phase 1 of this workflow)

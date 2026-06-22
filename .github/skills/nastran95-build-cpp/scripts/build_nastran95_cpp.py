@@ -460,23 +460,40 @@ def build_all(build_dir: Path, jobs: int) -> tuple[bool, str]:
 # Phase 3 — Benchmark
 # ═══════════════════════════════════════════════════════════════
 
-def run_benchmark(build_dir: Path) -> tuple[bool, str]:
+def run_benchmark(build_dir: Path) -> tuple[bool, str, str]:
     """Run the NASTRAN verification benchmark.
 
-    Returns (passed, output_summary).
+    Returns (passed, output_summary, failure_details).
+    failure_details includes per-test timing and classifications
+    (TIMEOUT / SLOW / CRASHED / FAIL) when available.
     """
     cmd = [
         sys.executable, str(BENCHMARK_SCRIPT),
         '--build-dir', str(build_dir),
+        '--timeout', '60',
+        '--max-test-time', '30',
     ]
+    # Increase subprocess timeout: worst case ~60s per hung test + normal time
     proc = subprocess.run(
         cmd, capture_output=True, text=True, timeout=600,
         cwd=PROJECT_ROOT)
     output = proc.stdout + '\n' + proc.stderr
     passed = False
+    failure_details = ''
     if 'RESULTS SUMMARY' in output:
+        # Parse all failure lines (TIMEOUT, SLOW, CRASHED, FAIL) from results
+        section = output.split('RESULTS SUMMARY')[1]
+        # Collect all non-PASS lines
+        fail_lines = []
+        for line in section.splitlines():
+            stripped = line.strip()
+            if (stripped.startswith('TIMEOUT') or stripped.startswith('SLOW')
+                    or stripped.startswith('CRASHED') or stripped.startswith('FAIL')):
+                fail_lines.append(stripped)
+        if fail_lines:
+            failure_details = '; '.join(fail_lines)
         # Parse FAIL: count from RESULTS SUMMARY section
-        for line in output.split('RESULTS SUMMARY')[1].splitlines():
+        for line in section.splitlines():
             if line.strip().startswith('FAIL:'):
                 parts = line.strip().split()
                 if len(parts) >= 2:
@@ -488,7 +505,7 @@ def run_benchmark(build_dir: Path) -> tuple[bool, str]:
                 break
     else:
         passed = (proc.returncode == 0)
-    return passed, output
+    return passed, output, failure_details
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -504,13 +521,14 @@ def _clean_objects(build_dir: Path) -> None:
 
 
 def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
-                        converted: set[str], jobs: int) -> tuple[bool, str]:
+                        converted: set[str], jobs: int) -> dict:
     """Test a single file as .cpp: copy from f2c_temp → build, compile, benchmark.
 
-    Returns (passed, reason_if_failed).  On failure the .cpp/.h are removed
-    from the build subdir so the .f symlink is used instead.
+    Returns a dict:
+      passed, status, reason, build_log_path, test_log_path,
+      build_time, build_hash, benchmark_time, fail_details
+    On failure the .cpp/.h are removed so the .f symlink is used instead.
     """
-    # Copy .cpp (+ .h) from f2c_temp/{subdir}/ into build/{subdir}/
     src_cpp = f2c_temp / subdir / f'{stem}.cpp'
     src_h   = f2c_temp / subdir / f'{stem}.h'
     dst_cpp = build_dir / subdir / f'{stem}.cpp'
@@ -528,6 +546,10 @@ def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
     build_log = log_dir / f'{stem}.log'
     test_log  = log_dir / f'{stem}_test.log'
 
+    now = time.strftime('%Y-%m-%d %H:%M:%S')
+    nastran_exe = build_dir / 'bin' / 'nastran'
+
+    # ── Build ──
     ok, build_output = build_all(build_dir, jobs)
     build_log.write_text(build_output)
 
@@ -536,22 +558,73 @@ def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
         if dst_h.exists():
             dst_h.unlink()
         print("BUILD FAILED")
-        return False, f"build failed (see {build_log})"
+        return {
+            'stem': stem, 'subdir': subdir,
+            'passed': False, 'status': 'BUILD_FAIL',
+            'reason': str(build_log),
+            'build_log_path': str(build_log), 'test_log_path': '',
+            'build_time': now, 'build_hash': '',
+            'benchmark_time': '', 'fail_details': '',
+        }
 
+    build_hash = _file_sha256(nastran_exe) if nastran_exe.exists() else ''
     print("BUILD OK")
+
+    # ── Benchmark ──
     print("    benchmark ...", end=' ', flush=True)
-    passed, test_output = run_benchmark(build_dir)
+    bench_start = time.monotonic()
+    passed, test_output, fail_details = run_benchmark(build_dir)
+    bench_elapsed = time.monotonic() - bench_start
+    bench_time = f"{bench_elapsed:.1f}s"
     test_log.write_text(test_output)
 
     if not passed:
         dst_cpp.unlink(missing_ok=True)
         if dst_h.exists():
             dst_h.unlink()
-        print("BENCHMARK FAILED")
-        return False, f"benchmark failed (see {test_log})"
 
-    print("PASS")
-    return True, ''
+        if fail_details:
+            first = fail_details.split(';')[0].strip()
+            if first.startswith('TIMEOUT'):
+                status = 'TIMEOUT'
+                print(f"TIMEOUT ({bench_time})")
+            elif first.startswith('SLOW'):
+                status = 'SLOW'
+                print(f"TOO SLOW ({bench_time})")
+            elif first.startswith('CRASHED'):
+                status = 'CRASHED'
+                print(f"CRASHED ({bench_time})")
+            else:
+                status = 'BENCHMARK_FAIL'
+                print(f"BENCHMARK FAILED ({bench_time})")
+            return {
+                'stem': stem, 'subdir': subdir,
+                'passed': False, 'status': status,
+                'reason': fail_details,
+                'build_log_path': '', 'test_log_path': str(test_log),
+                'build_time': now, 'build_hash': build_hash,
+                'benchmark_time': bench_time, 'fail_details': fail_details,
+            }
+        else:
+            print(f"BENCHMARK FAILED ({bench_time})")
+            return {
+                'stem': stem, 'subdir': subdir,
+                'passed': False, 'status': 'BENCHMARK_FAIL',
+                'reason': '',
+                'build_log_path': '', 'test_log_path': str(test_log),
+                'build_time': now, 'build_hash': build_hash,
+                'benchmark_time': bench_time, 'fail_details': '',
+            }
+
+    print(f"PASS ({bench_time})")
+    return {
+        'stem': stem, 'subdir': subdir,
+        'passed': True, 'status': 'PASS',
+        'reason': '',
+        'build_log_path': '', 'test_log_path': '',
+        'build_time': now, 'build_hash': build_hash,
+        'benchmark_time': bench_time, 'fail_details': '',
+    }
 
 
 def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path,
@@ -585,23 +658,23 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
                 continue
 
         print(f"  [{i+1}/{len(success_src_subdir)}] {subdir}/{stem}  ", flush=True)
-        passed, reason = _per_file_test_stem(
+        info = _per_file_test_stem(
             stem, subdir, build_dir, f2c_temp, converted, jobs)
         ts = time.strftime('%Y-%m-%d %H:%M:%S')
-        if passed:
+        if info['passed']:
             if not fallback_after_test:
                 converted.add(stem)
             successes.append({'stem': stem, 'subdir': subdir, 'result': 'PASS', 'timestamp': ts})
         else:
-            result = 'BUILD_FAIL' if reason.startswith('build failed') else 'BENCHMARK_FAIL'
             failures.append({
                 'stem': stem, 'subdir': subdir,
-                'source': str(src), 'reason': reason,
-                'result': result, 'timestamp': ts,
+                'source': str(src), 'reason': info['reason'],
+                'result': info['status'], 'timestamp': ts,
             })
             _save_state(build_dir, converted, failures)
             if not keep_going:
                 break
+        _append_result(build_dir, info)
     return converted, failures, successes
 
 
@@ -682,55 +755,53 @@ def _load_state(build_dir: Path) -> tuple[set[str], list[dict]]:
 # Logging
 # ═══════════════════════════════════════════════════════════════
 
-def write_summary(log_dir: Path, successes: list[dict], failures: list[dict],
-                  build_dir: Path) -> None:
-    """Write _summary.txt with categorized results, timestamps, and binary hash."""
-    log_dir.mkdir(parents=True, exist_ok=True)
+def _init_summary(build_dir: Path) -> None:
+    """Write summary.txt header (overwrites any previous file)."""
+    (build_dir / 'summary.txt').write_text(
+        "# NASTRAN C++ Conversion — Target Summary\n"
+        f"# Started: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+        "# ───────────────────────────────────────────────\n")
 
-    # Get binary hash
-    nastran_exe = build_dir / 'bin' / 'nastran'
-    bin_hash = _file_sha256(nastran_exe) if nastran_exe.exists() else 'N/A'
-    now = time.strftime('%Y-%m-%d %H:%M:%S')
 
-    lines: list[str] = [
-        f"# NASTRAN C++ conversion summary",
-        f"# Time: {now}",
-        f"# Binary hash: {bin_hash}",
-        f"# Binary: {nastran_exe}",
-        "",
-    ]
+def _append_result(build_dir: Path, info: dict) -> None:
+    """Append one target block to summary.txt."""
+    stem = info.get('stem', '?')
+    subdir = info.get('subdir', '?')
+    label = f"{subdir}/{stem}"
+    status = info.get('status', '?')
+    build_time = info.get('build_time', '')
+    build_hash = info.get('build_hash', '') or '-'
+    bench_time = info.get('benchmark_time', '')
+    build_log = info.get('build_log_path', '')
+    test_log = info.get('test_log_path', '')
+    reason = info.get('reason', '') or info.get('fail_details', '')
 
-    # PASS
-    pass_list = [s for s in successes if s['result'] == 'PASS']
-    lines.append(f"=== PASS ({len(pass_list)}) ===")
-    if pass_list:
-        for s in pass_list:
-            lines.append(f"  {s['subdir']}/{s['stem']}  {s['timestamp']}")
-    else:
-        lines.append("  (none)")
+    lines = [f"# ── {label} ──"]
+    lines.append(f"  Status:         {status}")
+    if build_time:
+        lines.append(f"  Build time:     {build_time}")
+    if build_hash and build_hash != '-':
+        lines.append(f"  Build hash:     {build_hash[:16]}")
+    if bench_time:
+        lines.append(f"  Benchmark:      {bench_time}")
+    if status == 'BUILD_FAIL' and build_log:
+        lines.append(f"  Build log:      {build_log}")
+    if status != 'PASS' and status != 'BUILD_FAIL' and test_log:
+        lines.append(f"  Test log:       {test_log}")
+    if reason:
+        lines.append(f"  Reason:         {reason}")
     lines.append("")
 
-    # BUILD FAIL
-    bf = [f for f in failures if f.get('result') == 'BUILD_FAIL']
-    lines.append(f"=== BUILD FAILED ({len(bf)}) ===")
-    if bf:
-        for f in bf:
-            lines.append(f"  {f['subdir']}/{f['stem']}  {f['timestamp']}")
-    else:
-        lines.append("  (none)")
-    lines.append("")
+    with (build_dir / 'summary.txt').open('a') as f:
+        f.write('\n'.join(lines) + '\n')
 
-    # BENCHMARK FAIL
-    bmf = [f for f in failures if f.get('result') == 'BENCHMARK_FAIL']
-    lines.append(f"=== BENCHMARK FAILED ({len(bmf)}) ===")
-    if bmf:
-        for f in bmf:
-            lines.append(f"  {f['subdir']}/{f['stem']}  {f['timestamp']}")
-    else:
-        lines.append("  (none)")
-    lines.append("")
 
-    (log_dir / '_summary.txt').write_text('\n'.join(lines) + '\n')
+def _append_summary_totals(build_dir: Path, n_pass: int, n_fail: int) -> None:
+    """Append totals line to summary.txt."""
+    total = n_pass + n_fail
+    with (build_dir / 'summary.txt').open('a') as f:
+        f.write(f"# ───────────────────────────────────────────────\n"
+                f"  PASS: {n_pass}  FAIL: {n_fail}  TOTAL: {total}\n")
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -876,6 +947,7 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
     print(f"  Candidates to test:  {len(success_src_subdir)}")
 
     # ── Incremental test ──
+    _init_summary(build_dir)
     new_successes = []
     if success_src_subdir:
         print()
@@ -898,8 +970,10 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
     (build_dir / 'converted.txt').write_text(
         '\n'.join(sorted(final_converted)) + '\n')
 
-    # ── Write summary log ──
-    write_summary(log_dir, new_successes, all_failures, build_dir)
+    # ── Append totals to summary ──
+    n_pass = len(new_successes)
+    n_fail = len(all_failures)
+    _append_summary_totals(build_dir, n_pass, n_fail)
 
     # ── Build tag (hash of nastran binary) ──
     _update_build_tag(build_dir, clean)
@@ -914,9 +988,18 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
     print(f"  Pipeline fallback:    {len(fallback_srcs)} parse errors")
     print(f"  C++ in final build:   {len(final_converted)} files")
     print(f"  Reverted to Fortran:  {len(all_failures)} files")
+    if all_failures:
+        n_build = sum(1 for f in all_failures if f.get('result') == 'BUILD_FAIL')
+        n_time  = sum(1 for f in all_failures if f.get('result') == 'TIMEOUT')
+        n_slow  = sum(1 for f in all_failures if f.get('result') == 'SLOW')
+        n_crash = sum(1 for f in all_failures if f.get('result') == 'CRASHED')
+        n_bench = sum(1 for f in all_failures if f.get('result') == 'BENCHMARK_FAIL')
+        print(f"    ├─ BUILD_FAIL:      {n_build}")
+        print(f"    ├─ TIMEOUT (>60s):  {n_time}")
+        print(f"    ├─ SLOW (>30s):     {n_slow}")
+        print(f"    ├─ CRASHED:         {n_crash}")
+        print(f"    └─ BENCHMARK_FAIL:  {n_bench}")
     print(f"  Executables:          {build_dir / 'bin'}/")
-    print(f"  Failure logs:         {log_dir}/")
-    print()
     print(f"  Failure logs:         {log_dir}/")
     print()
 

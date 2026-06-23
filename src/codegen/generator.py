@@ -4115,6 +4115,7 @@ class CppGenerator:
 
         # Collect all labels for assigned GOTO handling (exclude endif_labels)
         self._all_func_labels = self._collect_assign_target_labels(body)
+        self._do_body_labels = self._collect_do_body_labels(body)
         # Track ASSIGN-set label values for assigned GOTO
         self._assign_labels: dict[str, int] = {}
 
@@ -5382,6 +5383,7 @@ class CppGenerator:
         self._target_vars = set()
         self._scan_pointer_decls(sub.get("body", []))
         self._all_func_labels = self._collect_assign_target_labels(sub.get("body", []))
+        self._do_body_labels = self._collect_do_body_labels(sub.get("body", []))
         params = sub.get("params", [])
         alt_returns = sub.get("alternate_returns", 0)
 
@@ -6600,6 +6602,7 @@ class CppGenerator:
         self._current_func_call_names = self._collect_func_call_names(func.get("body", []))
         self._scan_pointer_decls(func.get("body", []))
         self._all_func_labels = self._collect_assign_target_labels(func.get("body", []))
+        self._do_body_labels = self._collect_do_body_labels(func.get("body", []))
         ret_type = func.get("return_type", "")
         if not ret_type:
             ret_type = _scan_function_body_return_type(func, name)
@@ -10229,6 +10232,29 @@ class CppGenerator:
             return result
         return all_labels - _collect_fmt_labels(body)
 
+    def _collect_do_body_labels(self, body: list) -> set:
+        """Recursively collect labels that appear inside DO loop bodies.
+        Excludes DO terminal labels. These labels cannot be used as assigned
+        GOTO targets because jumping to them would cross for-loop init."""
+        result = set()
+        for s in body:
+            if not isinstance(s, dict):
+                continue
+            if s.get("__type__") == "DoLoop":
+                body_labels = self._collect_all_labels(s.get("body", []), include_endif_labels=False)
+                terminal = s.get("label", 0)
+                if terminal:
+                    body_labels.discard(terminal)
+                result.update(body_labels)
+                result.update(self._collect_do_body_labels(s.get("body", [])))
+            elif s.get("__type__") in ("IfBlock", "SelectCase", "DoWhileLoop", "ForallConstruct"):
+                for key in ("then_body", "else_body", "body"):
+                    result.update(self._collect_do_body_labels(s.get(key, [])))
+                for eif in s.get("else_if_blocks", []):
+                    if isinstance(eif, dict):
+                        result.update(self._collect_do_body_labels(eif.get("body", [])))
+        return result
+
     def _emit_goto(self, stmt: dict):
         label = stmt.get("target_label", 0)
         if stmt.get("is_assigned"):
@@ -10238,6 +10264,10 @@ class CppGenerator:
             # loop body would cross for-loop scope boundaries (goto crosses init).
             do_labels = getattr(self, '_all_do_loop_labels', self._do_loop_labels)
             all_lbls = [l for l in all_lbls if l not in do_labels]
+            # Also exclude labels inside DO loop bodies — assigned GOTO cannot
+            # jump into for-loop scope without crossing initialization.
+            do_body_lbls = getattr(self, '_do_body_labels', set())
+            all_lbls = [l for l in all_lbls if l not in do_body_lbls]
             if var and all_lbls:
                 self._emit(f"switch (_f2c_assign_{var}) {{")
                 self.indent_level += 1

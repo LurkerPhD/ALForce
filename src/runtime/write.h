@@ -1688,11 +1688,17 @@ struct write_builder {
             else if constexpr (std::is_same<est_type, f2c_real>::value)
 #ifdef F2C_REAL_IS_DOUBLE
                 est = 24;  // match ifort -r8 field width
+#elif defined(F2C_COMPILER_IFORT)
+                est = 15;  // ifort i4: 15-char field in list-directed
 #else
                 est = 17;  // right-justified in 17-char field
 #endif
             else if constexpr (std::is_same<est_type, f2c_r4>::value)
+#ifdef F2C_COMPILER_IFORT
+                est = 15;  // ifort i4: 15-char field
+#else
                 est = 17;  // REAL*4: 17-char field
+#endif
             else if constexpr (std::is_same<est_type, f2c_double>::value)
                 est = 24;
 #ifdef F2C_INTEGER_IS_I8
@@ -1797,11 +1803,17 @@ struct write_builder {
         else if constexpr (std::is_same<std::decay_t<T>, f2c_real>::value)
 #ifdef F2C_REAL_IS_DOUBLE
             col_pos += 24;  // match ifort -r8 field width
+#elif defined(F2C_COMPILER_IFORT)
+            col_pos += 15;  // ifort i4: 15-char field
 #else
             col_pos += 17;
 #endif
         else if constexpr (std::is_same<std::decay_t<T>, f2c_r4>::value)
+#ifdef F2C_COMPILER_IFORT
+            col_pos += 15;  // ifort i4: 15-char field
+#else
             col_pos += 17;  // REAL*4: 17-char field
+#endif
         else if constexpr (std::is_same<std::decay_t<T>, f2c_double>::value)
             col_pos += 24;
         else {

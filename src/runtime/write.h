@@ -2329,27 +2329,20 @@ struct sprintf_builder {
                 // This is what ifort does; do NOT narrow to a smaller type.
                 // Directly append to _buf (with width w) since the raw bytes may
                 // contain NUL chars that would truncate strlen(part).
-                if (w < (int)sizeof(T)) {
+                {
                     char raw[sizeof(T)];
                     std::memcpy(raw, &val, sizeof(T));
                     size_t cpy = std::min((size_t)w, sizeof(T));
                     if (cpy > sizeof(_buf) - _pos - 1) cpy = sizeof(_buf) - _pos - 1;
                     std::memcpy(_buf + _pos, raw, cpy);
                     _pos += cpy;
+                    if (w > (int)sizeof(T)) {
+                        size_t pad = std::min((size_t)(w - (int)sizeof(T)), sizeof(_buf) - _pos - 1);
+                        std::memset(_buf + _pos, ' ', pad);
+                        _pos += pad;
+                    }
                     _buf[_pos] = '\0';
                     return *this;
-                } else {
-                    char raw[sizeof(T)];
-                    std::memcpy(raw, &val, sizeof(T));
-                    size_t cpy = std::min((size_t)w, sizeof(T));
-                    if (cpy > sizeof(part) - 1) cpy = sizeof(part) - 1;
-                    std::memcpy(part, raw, cpy);
-                    if (w > (int)sizeof(T)) {
-                        size_t pad = std::min((size_t)(w - (int)sizeof(T)), sizeof(part) - cpy - 1);
-                        std::memset(part + cpy, ' ', pad);
-                        cpy += pad;
-                    }
-                    part[cpy] = '\0';
                 }
             } else {
                 snprintf(part, sizeof(part), spec, val);

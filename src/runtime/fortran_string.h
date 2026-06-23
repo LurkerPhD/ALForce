@@ -228,7 +228,7 @@ public:
         if (lo > hi || !src) return;
         size_t range = hi - lo + 1;
         size_t copy = src_len < range ? src_len : range;
-        std::memcpy(data_ + (lo - 1), src, copy);
+        std::memmove(data_ + (lo - 1), src, copy);
         if (copy < range) {
             std::memset(data_ + (lo - 1) + copy, ' ', range - copy);
         }

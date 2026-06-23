@@ -153,6 +153,7 @@ class CppGenerator:
         self._do_vars: set = set()  # do-loop variables (declared inline in for-init)
         self._hoisted_do_vars: set = set()  # do-loop variables already hoisted to function scope
         self._do_loop_labels: set = set()  # labels of enclosing DO loops (for goto→continue conversion)
+        self._current_do_label: int = 0  # label of the innermost (current) DO loop
         self._all_do_loop_labels: set = set()  # ALL DO loop terminal labels (persists across function scope)
         self._used_labels: set = set()  # labels already emitted in current function scope
         self._pointee_map: dict[str, str] = {}  # pointee_name → pointer_name (cray pointer)
@@ -7395,9 +7396,19 @@ class CppGenerator:
         self.indent_level += 1
         self._emit(f"f2c_integer {tmp_var} = {expr_str};")
         if neg_lbl:
-            self._emit(f"if ({tmp_var} < 0) goto label_{neg_lbl};")
+            if neg_lbl in self._do_loop_labels and neg_lbl == self._current_do_label:
+                self._emit(f"if ({tmp_var} < 0) continue;")
+            elif neg_lbl in self._do_loop_labels:
+                self._emit(f"if ({tmp_var} < 0) goto label_{neg_lbl}_cont;")
+            else:
+                self._emit(f"if ({tmp_var} < 0) goto label_{neg_lbl};")
         if zero_lbl:
-            self._emit(f"if ({tmp_var} == 0) goto label_{zero_lbl};")
+            if zero_lbl in self._do_loop_labels and zero_lbl == self._current_do_label:
+                self._emit(f"if ({tmp_var} == 0) continue;")
+            elif zero_lbl in self._do_loop_labels:
+                self._emit(f"if ({tmp_var} == 0) goto label_{zero_lbl}_cont;")
+            else:
+                self._emit(f"if ({tmp_var} == 0) goto label_{zero_lbl};")
         if pos_lbl:
             self._emit(f"goto label_{pos_lbl};")
         self.indent_level -= 1
@@ -9971,6 +9982,9 @@ class CppGenerator:
         # Track label so gotos targeting the loop terminal emit 'continue' not 'goto label_X'
         if label:
             self._do_loop_labels.add(label)
+        saved_do_label = self._current_do_label
+        if label:
+            self._current_do_label = label
 
         # Determine comparison operator: for negative steps, use >= (Fortran semantics)
         step_negative = False
@@ -10019,12 +10033,15 @@ class CppGenerator:
         # For named loops, add continue label before closing brace
         if construct_name:
             self._emit(f"f2c_continue_{construct_name}: ;")
-        self._emit("}")
-        # For DO loop terminal labels, emit AFTER the closing brace so that
-        # 'goto label_X' from outside the loop (forward goto targeting the
-        # loop terminal) doesn't cross the for-loop header/init.
-        # Gotos from INSIDE the loop body to the terminal use 'continue'.
+        # Emit internal continuation label (before closing brace) for gotos
+        # from inside the loop body that target this DO loop terminal.
+        # These gotos should continue the loop, not exit it.
         if label:
+            self._emit(f"label_{label}_cont:")
+        self._emit("}")
+        if label:
+            # External label (after closing brace) for forward gotos from
+            # outside the loop that target this label (avoid "crosses init").
             if label not in self._used_labels:
                 self._used_labels.add(label)
                 self._emit(f"label_{label}:")
@@ -10038,6 +10055,7 @@ class CppGenerator:
         if label:
             self._do_loop_labels.discard(label)
             self._all_do_loop_labels.add(label)
+            self._current_do_label = saved_do_label
 
     def _emit_computed_goto(self, stmt: dict):
         """Emit computed GOTO as a switch statement."""
@@ -10179,11 +10197,15 @@ class CppGenerator:
             else:
                 self._emit(f"// assigned GOTO (target: {var})")
         elif label:
-            # If the goto target is a DO loop terminal label, emit 'continue'
-            # (skips to next iteration) instead of 'goto label_X' which would
-            # cross for-loop scope boundaries.
-            if label in self._do_loop_labels:
+            # If the goto target is the current (innermost) DO loop terminal
+            # label, emit 'continue' (skips to next iteration).
+            if label in self._do_loop_labels and label == self._current_do_label:
                 self._emit("continue;")
+            elif label in self._do_loop_labels:
+                # Target is an outer loop's terminal label. Use the internal
+                # continuation label placed before the outer loop's closing brace
+                # to ensure the goto continues the outer loop, not exits it.
+                self._emit(f"goto label_{label}_cont;")
             else:
                 self._emit(f"goto label_{label};")
 

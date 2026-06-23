@@ -91,8 +91,11 @@ def scan_sources() -> list[Path]:
 # Phase 2 — Conversion (deepf2c pipeline)
 # ═══════════════════════════════════════════════════════════════
 
-def run_pipeline(sources: list[Path], output_dir: Path, jobs: int) -> None:
-    """Convert ALL .f files to C++ in one batch via run_pipeline.py."""
+def run_pipeline(sources: list[Path], output_dir: Path, jobs: int) -> Path:
+    """Convert ALL .f files to C++ in one batch via run_pipeline.py.
+    
+    Returns the path to the pipeline log file.
+    """
     output_dir.mkdir(parents=True, exist_ok=True)
     print(f"[CONVERT] Running deepf2c pipeline on {len(sources)} source files ...")
     cmd = [
@@ -122,6 +125,23 @@ def run_pipeline(sources: list[Path], output_dir: Path, jobs: int) -> None:
         print(f"[CONVERT] Pipeline failed! Full output written to {log_path}")
         sys.exit(1)
     print(f"[CONVERT] Pipeline complete — Full output written to {log_path}/")
+    # Return the log path so we can parse it for [FAIL] markers
+    return log_path
+
+
+def _parse_pipeline_failures(pipeline_log: Path) -> set[str]:
+    """Parse pipeline log for [FAIL] markers and return set of failed stems."""
+    failed: set[str] = set()
+    if not pipeline_log.exists():
+        return failed
+    for line in pipeline_log.read_text().splitlines():
+        line = line.strip()
+        if line.startswith('[FAIL]'):
+            # Extract the file path: "[FAIL] /path/to/file.f"
+            parts = line.split()
+            if len(parts) >= 2:
+                failed.add(Path(parts[1]).stem)
+    return failed
 
 
 def _source_map(sources: list[Path]) -> dict[str, str]:
@@ -935,12 +955,13 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
     # Auto-enable f2c when clean or f2c_temp missing/empty
     has_cpp = bool(f2c_temp.exists() and list(f2c_temp.rglob("*.cpp")))
     f2c_auto = clean or not has_cpp
+    pipeline_log = None
     if f2c or f2c_auto:
         if f2c_auto and not f2c:
             print("[CONVERT] Auto-enabled (--clean or missing f2c_temp/)")
         done_sentinel = f2c_temp / '_pipeline_done'
         if not done_sentinel.exists() or clean:
-            run_pipeline(sources, f2c_temp, jobs)
+            pipeline_log = run_pipeline(sources, f2c_temp, jobs)
             organize_pipeline_output(f2c_temp, stem_to_subdir)
             done_sentinel.touch()
         else:
@@ -948,19 +969,66 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
     else:
         print("[CONVERT] Skipped (use --f2c to re-run). Using existing f2c_temp/ ...")
 
+    # Parse pipeline failures from log (more reliable than .cpp existence check)
+    pipeline_failed: set[str] = set()
+    if pipeline_log and pipeline_log.exists():
+        pipeline_failed = _parse_pipeline_failures(pipeline_log)
+    elif (build_dir / 'pipeline.log').exists():
+        pipeline_failed = _parse_pipeline_failures(build_dir / 'pipeline.log')
 
-    # Categorize: look in f2c_temp/{mis,mds,bd}/
+    if pipeline_failed:
+        print(f"  Pipeline [FAIL]: {len(pipeline_failed)} files")
+        log_dir = build_dir / 'f2c_log'
+        log_dir.mkdir(parents=True, exist_ok=True)
+        failed_log = log_dir / 'pipeline_failed.txt'
+        with failed_log.open('w') as f:
+            f.write(f"# Pipeline-failed files (excluded from C++ build/benchmark)\n")
+            f.write(f"# Total: {len(pipeline_failed)}\n")
+            for stem in sorted(pipeline_failed):
+                f.write(f"#   {stem}\n")
+        print(f"  Failed list: {failed_log}")
+
+
+    # Categorize: look in f2c_temp/{mis,mds,bd}/ + cross-check pipeline log
     success_src_subdir: list[tuple[Path, str]] = []
     fallback_srcs: list[Path] = []
     for src in sources:
         sub = stem_to_subdir[src.stem]
+        # Exclude if pipeline logged [FAIL] (even if a .cpp stub exists)
+        if src.stem in pipeline_failed:
+            fallback_srcs.append(src)
+            continue
         cpp = f2c_temp / sub / (src.stem + '.cpp')
         if cpp.exists():
             success_src_subdir.append((src, sub))
         else:
             fallback_srcs.append(src)
     print(f"  Converted: {len(success_src_subdir)} / {len(sources)} files have .cpp")
-    print(f"  Fallback:  {len(fallback_srcs)} files (parse/translate failed)")
+    if pipeline_failed:
+        print(f"    (excluded {len(pipeline_failed)} pipeline [FAIL] files with stub .cpp)")
+    print(f"  Fallback:  {len(fallback_srcs)} files (pipeline failed — excluded from build/benchmark)")
+
+    # Write f2c failure log for diagnostics
+    if fallback_srcs:
+        log_dir = build_dir / 'f2c_log'
+        log_dir.mkdir(parents=True, exist_ok=True)
+        failed_log = log_dir / 'fallback_files.txt'
+        lines = ["# Pipeline-failed files (excluded from C++ build/benchmark)\n"]
+        lines.append("# These files do NOT have valid .cpp output.\n")
+        lines.append(f"# Total: {len(fallback_srcs)}\n")
+        for src in sorted(fallback_srcs, key=lambda s: s.name):
+            marker = " [FAIL]" if src.stem in pipeline_failed else ""
+            lines.append(f"#   {src.parent.name}/{src.name}{marker}\n")
+        failed_log.write_text(''.join(lines))
+        print(f"  Failed list: {failed_log}")
+
+        # Also append to summary
+        with (build_dir / 'summary.txt').open('a') as f:
+            f.write(f"# Pipeline failed: {len(fallback_srcs)} files\n")
+            for src in sorted(fallback_srcs, key=lambda s: s.name):
+                marker = " [FAIL]" if src.stem in pipeline_failed else ""
+                f.write(f"#   SKIP {src.parent.name}/{src.name}{marker}\n")
+            f.write("\n")
 
     # ── Target filter ──
     if targets:
@@ -978,9 +1046,15 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
                 if src.stem == p_stem and (p_sub is None or sub == p_sub):
                     filtered.append((src, sub))
                     break
+        # Warn about targets that have no .cpp (pipeline failed)
+        matched_stems = {s.stem for s, _ in filtered}
+        for p_sub, p_stem in parsed:
+            if p_stem not in matched_stems:
+                label = f"{p_sub}/{p_stem}" if p_sub else p_stem
+                print(f"  {_C['yellow']}[SKIP]{_C['reset']} {label} — no .cpp (pipeline failed), excluded from build")
         if not filtered:
-            print(f"[TARGET] No matches for {targets} — check spelling and subdir prefix")
-            print(f"  Available stems (sample): {sorted(s.stem for s, _ in success_src_subdir[:5])}...")
+            print(f"[TARGET] No convertible targets matched {targets}")
+            print(f"  Available convertible stems (sample): {sorted(s.stem for s, _ in success_src_subdir[:5])}...")
             return
         print(f"  Target filter: {len(filtered)} of {len(success_src_subdir)} files selected")
         success_src_subdir = filtered

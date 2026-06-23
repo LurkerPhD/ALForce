@@ -1026,6 +1026,17 @@ class CppGenerator:
                 _uname = _unit.get("name", "")
                 if _utype in ("Subroutine", "Function") and _uname:
                     self._func_def_file[_uname.lower()] = _fid
+                # Track ENTRY point names for cross-file #include resolution
+                # (without this, generator falls back to inline extern declarations)
+                for _entry in _unit.get("entries", []):
+                    _ename = _entry.get("name", "")
+                    if _ename:
+                        self._func_def_file[_ename.lower()] = _fid
+                # Track contained subprograms for cross-file #include resolution
+                for _sub in _unit.get("contains", []):
+                    _sname = _sub.get("name", "")
+                    if _sname:
+                        self._func_def_file[_sname.lower()] = _fid
                 if _utype == "Function" and _uname:
                     _rt = _unit.get("return_type", "")
                     if not _rt:
@@ -9846,17 +9857,11 @@ class CppGenerator:
             self.indent_level += 1
         for line in pre_lines:
             self._emit(line)
-        # Emit extern forward declaration for known subroutines.
-        # Skip if defined in the same file (already visible, and the
-        # typed definition would conflict with the void* extern).
-        _file_local_upper = getattr(self, '_file_local_subs', set())
-        if name.lower() not in self._contained_lambda_names and name.upper() not in _file_local_upper:
-            if not hasattr(self, '_extern_sub_decls_known'):
-                self._extern_sub_decls_known = set()
-            if sym_name not in self._extern_sub_decls_known:
-                self._extern_sub_decls_known.add(sym_name)
-                _ret = "f2c_integer" if alt_returns else "void"
-                self._emit(f"extern {_ret} {sym_name}({', '.join(['void*'] * len(all_arg_strs)) if all_arg_strs else 'void'});")
+        # Cross-file declarations are handled by #include in the .h file
+        # (see _collect_cross_file_refs and func_def_file).
+        # No inline extern needed — it would be scoped inside {} anyway.
+        # Same-file calls are visible because the definition is in the
+        # same translation unit.
         # Contained subprograms are lambdas — use mangled (uppercase) name
         if name.lower() in self._contained_lambda_names:
             call_expr = f"{self._mangle_name(name)}({', '.join(all_arg_strs)})"

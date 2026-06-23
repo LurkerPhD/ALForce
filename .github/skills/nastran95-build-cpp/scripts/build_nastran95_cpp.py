@@ -711,7 +711,9 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
             else:
                 continue
 
-        print(f"  [{i+1}/{len(success_src_subdir)}] {subdir}/{stem}  ", flush=True)
+        _total = len(success_src_subdir)
+        _pct = f"{(i+1)/_total*100:.0f}%"
+        print(f"  [{i+1}/{_total} ({_pct})] {subdir}/{stem}  ", flush=True)
         info = _per_file_test_stem(
             stem, subdir, build_dir, f2c_temp, converted, jobs)
         ts = time.strftime('%Y-%m-%d %H:%M:%S')

@@ -4642,7 +4642,7 @@ class CppGenerator:
                 if isinstance(_s, dict):
                     self._collect_labeled_do_vars(_s, _labeled_do_vars)
             for _v in sorted(_labeled_do_vars):
-                if _v not in self._emitted_vars and _v not in declared and _v not in param_names and _v not in common_names and _v not in equiv_names:
+                if _v not in self._emitted_vars and _v not in declared and _v not in common_names and _v not in equiv_names:
                     self._emit(f"f2c_integer {_v} = {{0}};")
                     self._emitted_vars.add(_v)
                     self._do_vars.discard(_v)

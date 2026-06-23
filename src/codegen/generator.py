@@ -3381,10 +3381,22 @@ class CppGenerator:
                     _ptr_off = 0  # Symbolic indices (e.g. PARAMETER refs): skip offset
                 _base_type = self._local_var_types.get(base_name, "")
                 _base_expr = f"{safe_base}.data()" if ("arr<" in _base_type or "arr_view<" in _base_type) else safe_base
-                if _ptr_off != 0:
-                    self._emit(f"{c_type}* {safe_name} = {_base_expr} + {_ptr_off};")
+                # Add reinterpret_cast if alias type differs from base element type
+                _needs_cast = False
+                if "arr<" in _base_type or "arr_view<" in _base_type:
+                    _base_elem = _base_type.split('<', 1)[1].split(',')[0].split('>')[0].strip()
+                    if _base_elem and _base_elem != c_type:
+                        _needs_cast = True
+                if _needs_cast:
+                    if _ptr_off != 0:
+                        self._emit(f"{c_type}* {safe_name} = reinterpret_cast<{c_type}*>({_base_expr} + {_ptr_off});")
+                    else:
+                        self._emit(f"{c_type}* {safe_name} = reinterpret_cast<{c_type}*>({_base_expr});")
                 else:
-                    self._emit(f"{c_type}* {safe_name} = {_base_expr};")
+                    if _ptr_off != 0:
+                        self._emit(f"{c_type}* {safe_name} = {_base_expr} + {_ptr_off};")
+                    else:
+                        self._emit(f"{c_type}* {safe_name} = {_base_expr};")
                 # Register alias dimensions so write/array handling still works
                 if vname not in self._declared_dims:
                     self._declared_dims[vname] = alias_dims

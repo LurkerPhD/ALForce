@@ -6077,6 +6077,13 @@ class CppGenerator:
                     continue
             self._emit_statement(stmt)
 
+        # Emit implicit return if last statement is not Return
+        if body and body[-1].get("__type__") != "Return":
+            if alt_returns > 0:
+                self._emit("return _f2c_alt_ret;")
+            else:
+                self._emit("return;")
+
         # Emit entry labels and their bodies after the main body
         if _entry_dispatch_info:
             for _ename_e, _ in _entry_dispatch_info:

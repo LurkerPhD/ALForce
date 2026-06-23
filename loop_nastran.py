@@ -143,7 +143,8 @@ def main() -> None:
         print("=" * 60)
 
         # Invoke nastran-debug skill via copilot -p
-        prompt = (PROJECT_ROOT / 'prompt.txt').read_text().strip().format(key=key)
+        prompt_json = json.loads((PROJECT_ROOT / 'prompt.json').read_text())
+        prompt = '\n'.join(prompt_json['nastran']).format(key=key)
         env = {**os.environ, **COPILOT_ENV}
         cmd = ["copilot", "--allow-all-tools", "--resume", "-p", prompt]
         print(f"  Running: {' '.join(cmd)}")

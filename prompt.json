@@ -1,0 +1,18 @@
+{
+    "tests": [
+        "处理问题: {first_todo}，流程为：",
+        "1. 修复deepf2c使其PASS，修复的时候注意先观察git历史，理解原代码这么写的原因，不要破坏已有功能",
+        "2. 做全量回归测试，全量测试的时候指定一个单独的build目录，该目录名称为 build_test_%timestamp% 防止冲突",
+        "3. 用python3 upd_todo.py 更新todo.md",
+        "4. 然后删除该目录",
+        "5. 然后提交，提交信息用英文写"
+    ],
+    "nastran": [
+        "使用 nastran-debug skill 处理 {key}, 不允许用fortran版fallback来处理。流程为：",
+        "1. 提炼最小案例，该案例在当前deepf2c下应该失败",
+        "2. 修复deepf2c，修复的目的是使得这个最小案例PASS",
+        "3. 再次测试 {key} ，循环2-3，直到  {key} 的cpp版nastran通过PASS",
+        "4. 每次cpp从FAIL修复成PASS之后，如果有对deepf2c的改动，跑一次全量的小案例回归测试(python3 run.py -i8 -r8 --clean)，如果产生新的回归，则修复",
+        "5. 做git提交。"
+    ]
+}

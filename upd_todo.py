@@ -8,10 +8,10 @@ Parses:
 Outputs todo.md with categorized pending/fixed tasks.
 
 Usage:
-    python3 gen_progress.py
-    python3 gen_progress.py --ctest-log build_test/ctest_output.log
-    python3 gen_progress.py --build-log build_test/cmake_build.log
-    python3 gen_progress.py --output todo.md
+    python3 upd_todo.py
+    python3 upd_todo.py --ctest-log build_test/ctest_output.log
+    python3 upd_todo.py --build-log build_test/cmake_build.log
+    python3 upd_todo.py --output todo.md
 """
 
 import argparse
@@ -195,7 +195,7 @@ def build_todo(results: dict[str, str]) -> str:
 
     lines = []
     lines.append("# DeepF2C 待办列表\n\n")
-    lines.append(f"> 自动生成: `python3 gen_progress.py` (优先使用 `pypy3`)\n")
+    lines.append(f"> 自动生成: `python3 upd_todo.py` (优先使用 `pypy3`)\n")
     lines.append(f"> 来源: `build_test/ctest_output.log` + `build_test/cmake_build.log`\n\n")
     lines.append("**状态标记**: ` - [ ]` 待修复 | `[x]` 已完成\n\n")
 

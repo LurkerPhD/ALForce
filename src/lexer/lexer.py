@@ -418,6 +418,40 @@ class FortranLexer:
                     i = j
                     continue
 
+                # If the full word is not a keyword, extend it across internal
+                # spaces (Fortran ignores spaces in names: "CNT 1" → "CNT1").
+                while True:
+                    k = j
+                    while k < len(text) and text[k] in ' \t':
+                        k += 1
+                    if k >= len(text):
+                        break
+                    if text[k].isalnum() or text[k] == "_":
+                        j2 = k
+                        while j2 < len(text) and (text[j2].isalnum() or text[j2] == "_"):
+                            j2 += 1
+                        if text[k:j2].upper() in FORTRAN_KEYWORDS:
+                            break
+                        j = j2
+                    else:
+                        break
+                word = text[i:j]
+                # Strip internal spaces from identifiers (Fortran ignores them).
+                upper = word.upper().replace(' ', '')
+                word = word.replace(' ', '')
+                upper = word.upper()
+
+                # Check for .KEYWORD. operators
+                if upper in ("EQ", "NE", "LT", "LE", "GT", "GE", "NOT", "AND", "OR", "EQV", "NEQV"):
+                    # These can be both dotted operators and keywords
+                    # Check context: if preceded by . it's an operator
+                    pass
+
+                if upper in FORTRAN_KEYWORDS:
+                    self.tokens.append(Token(TokenKind.KEYWORD, upper, line, col, self.source_file))
+                    i = j
+                    continue
+
                 # If the full word is not a keyword, check if a keyword prefix
                 # followed by an identifier should be split (common when fixed-format
                 # continuation lines join without a space, e.g. 'dimensionnums(2)').

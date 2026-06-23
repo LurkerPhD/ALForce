@@ -50,7 +50,10 @@ CXX_KEYWORDS: Set[str] = {
 
 
 def _safe_ident(name: str) -> str:
-    """Append an underscore if *name* is a C++ reserved keyword."""
+    """Sanitize a Fortran identifier for use as a C++ identifier.
+    Fortran ignores spaces within names (e.g., "CNT 1" → "cnt1").
+    Also handles C++ keyword collisions by appending underscore."""
+    name = name.replace(' ', '')
     return name + "_" if name in CXX_KEYWORDS else name
 
 

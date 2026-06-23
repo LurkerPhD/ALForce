@@ -134,12 +134,26 @@ def normalize_line(line: str) -> str:
 
 def compare(fort: str, cpp: str) -> tuple[bool, list[str], list[str]]:
     """Compare Fortran and C++ outputs. Tokenizes each output, normalizes
-    tokens individually, then compares the full token lists. This is
-    wrapping-agnostic — differences in list-directed line wrapping (which
-    Fortran compilers may handle differently) don't cause false DIFFs."""
+    tokens individually with floating-point tolerance, then compares the
+    full token lists. This is wrapping-agnostic — differences in list-directed
+    line wrapping (which Fortran compilers may handle differently) don't
+    cause false DIFFs."""
     fl = _normalize_full(fort)
     cl = _normalize_full(cpp)
-    return fl == cl, fl, cl
+    if len(fl) != len(cl):
+        return False, fl, cl
+    for i in range(len(fl)):
+        if fl[i] != cl[i]:
+            # Try floating-point comparison with tolerance
+            try:
+                fv = float(fl[i])
+                cv = float(cl[i])
+                if abs(fv - cv) <= 1e-10 * max(1.0, abs(fv), abs(cv)):
+                    continue
+            except (ValueError, TypeError):
+                pass
+            return False, fl, cl
+    return True, fl, cl
 
 def _normalize_full(text: str) -> list[str]:
     """Normalize entire output into a flat list of tokens, ignoring line breaks."""

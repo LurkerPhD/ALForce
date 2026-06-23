@@ -428,7 +428,12 @@ class FortranLexer:
                     kw_part = upper[:split_pos]
                     id_part = word[split_pos:]
                     self.tokens.append(Token(TokenKind.KEYWORD, kw_part, line, col, self.source_file))
-                    self.tokens.append(Token(TokenKind.IDENTIFIER, id_part, line, col + split_pos, self.source_file))
+                    # When DO is split from a number (e.g. DO150 → DO + 150),
+                    # the suffix is a label number, not an identifier.
+                    if id_part and id_part[0].isdigit():
+                        self.tokens.append(Token(TokenKind.INTEGER_LIT, id_part, line, col + split_pos, self.source_file))
+                    else:
+                        self.tokens.append(Token(TokenKind.IDENTIFIER, id_part, line, col + split_pos, self.source_file))
                     i = j
                     continue
 
@@ -573,6 +578,9 @@ class FortranLexer:
         they commonly appear as the prefix of valid Fortran identifiers
         (e.g. ifeat, iflag, double, token, order, input).
 
+        Exception: DO followed by digits (e.g. DO150) is split as DO + label
+        (the label number), which is a common Fortran pattern for "DOnnn ...".
+
         Returns the split position (length of keyword), or 0 if no split found.
         """
         # Skip words containing underscores — they are deliberate compound
@@ -580,6 +588,9 @@ class FortranLexer:
         # run-together artifacts from fixed-format line joining.
         if '_' in upper:
             return 0
+        # Special case: DO + digits (e.g. DO150 I = ...)
+        if upper.startswith("DO") and len(upper) > 2 and upper[2].isdigit():
+            return 2  # split as DO + remainder (will be lexed as label)
         # Try longest keywords first to avoid false splits
         # Minimum keyword length is 4 to avoid splitting short keywords like
         # IF, DO, TO, GO, OR, IN that commonly prefix valid identifiers.

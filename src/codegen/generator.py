@@ -151,7 +151,9 @@ class CppGenerator:
         self._where_depth = 0  # nesting depth of WHERE constructs (for nested WHERE handling)
         self._where_idx_var = "_f2c_wi"  # current WHERE loop index variable name
         self._do_vars: set = set()  # do-loop variables (declared inline in for-init)
+        self._hoisted_do_vars: set = set()  # do-loop variables already hoisted to function scope
         self._do_loop_labels: set = set()  # labels of enclosing DO loops (for goto→continue conversion)
+        self._all_do_loop_labels: set = set()  # ALL DO loop terminal labels (persists across function scope)
         self._used_labels: set = set()  # labels already emitted in current function scope
         self._pointee_map: dict[str, str] = {}  # pointee_name → pointer_name (cray pointer)
         self._pointee_dims: dict[str, list] = {}  # pointee_name → dimension list
@@ -1003,6 +1005,11 @@ class CppGenerator:
                         _sname = _sub.get("name", "")
                         if _sname:
                             self._global_subroutines.add(_sname.upper())
+                # Entry points (declared via ENTRY statement)
+                for _entry in _unit.get("entries", []):
+                    _ename = _entry.get("name", "")
+                    if _ename:
+                        self._global_subroutines.add(_ename.upper())
 
         # Phase 0.5: Global pre-scan — collect function return types across ALL files
         # so that calls in one file can resolve function return types defined in other files.
@@ -1689,12 +1696,27 @@ class CppGenerator:
                     # Look up the subroutine definition to get its params
                     _params = []
                     for _fi in parse_result.get("files", []):
+                        # Check top-level units
                         for _u in _fi.get("units", []):
                             if _u.get("name", "").upper() == _callee_upper and _u.get("__type__") == "Subroutine":
                                 _params = _u.get("params", [])
                                 break
                         if _params:
                             break
+                        # Check entries in all units
+                        for _u in _fi.get("units", []):
+                            for _e in _u.get("entries", []):
+                                if _e.get("name", "").upper() == _callee_upper:
+                                    _params = _e.get("params", [])
+                                    break
+                            if _params:
+                                break
+                        if _params:
+                            break
+                    if not _params:
+                        # No params found — skip forward decl to avoid
+                        # conflicting with header declaration from another file.
+                        continue
                     # Build forward declaration matching the subroutine's signature
                     _p_strs = []
                     _alt_cnt = 0
@@ -1716,6 +1738,29 @@ class CppGenerator:
                     _fwd_p = ", ".join(_p_strs)
                     _fwd_ret = "f2c_integer" if _alt_cnt > 0 else "void"
                     self._emit(f"{_fwd_ret} {self._abi_name(_callee_lower)}({_fwd_p});")
+
+            # Forward declarations for cross-file function names declared EXTERNAL
+            # (used as function calls in expressions, e.g. pspa = ORF(...)).
+            # Collect from each unit's EXTERNAL declarations.
+            _ext_func_names = set()
+            for _unit in units:
+                for _s in _unit.get("body", []):
+                    if isinstance(_s, dict) and _s.get("__type__") == "Declaration" and _s.get("var_type") == "EXTERNAL":
+                        for _vi in _s.get("variables", []):
+                            _vn = _vi.get("name", "").lower()
+                            if _vn:
+                                _ext_func_names.add(_vn)
+            for _fn in sorted(_ext_func_names):
+                _fn_upper = _fn.upper()
+                # Skip if already handled by subroutine call forward declarations
+                if _fn in call_arg_counts:
+                    continue
+                if _fn_upper in self._global_subroutines and _fn_upper not in file_local_subs:
+                    _abi_fn = self._abi_name(_fn)
+                    # Use f2c_integer return type (default for external functions)
+                    # unless a return type is known
+                    _ret = self._func_ret_types.get(_fn.lower(), "f2c_integer")
+                    self._emit(f"extern {_ret} {_abi_fn}(void*, void*);")
 
             if any(unit.get("__type__") in ("Subroutine", "Function") for unit in units):
                 self._emit()
@@ -4502,6 +4547,12 @@ class CppGenerator:
                     _tgt = _s.get("target", {})
                     if isinstance(_tgt, dict) and _tgt.get("__type__") == "Identifier":
                         _plain_assign_targets.add(_tgt.get("name", "").lower())
+                elif isinstance(_s, dict) and _s.get("__type__") == "Call":
+                    for _a in _s.get("args", []):
+                        if isinstance(_a, dict) and _a.get("__type__") == "Identifier":
+                            _plain_assign_targets.add(_a.get("name", "").lower())
+                        elif isinstance(_a, dict) and _a.get("__type__") == "ArrayRef":
+                            _plain_assign_targets.add(_a.get("name", "").lower())
                 elif isinstance(_s, dict) and _s.get("__type__") == "DoLoop":
                     _collect_assign_targets(_s.get("body", []))
                 elif isinstance(_s, dict) and _s.get("__type__") == "IfBlock":
@@ -4510,7 +4561,16 @@ class CppGenerator:
                         _collect_assign_targets(_eb.get("body", []))
                     _collect_assign_targets(_s.get("else_body", []))
         _collect_assign_targets(body)
-        self._do_vars -= _plain_assign_targets
+        # If the program has ASSIGN statements, hoist all remaining DO loop
+        # variables to function scope — the assigned-goto emulation can jump
+        # to any label and may use loop variables as plain assignments.
+        assign_vars: set[str] = set()
+        self._collect_assign_stmt_vars(body, assign_vars)
+        if assign_vars:
+            self._do_vars.clear()
+            self._hoisted_do_vars.clear()
+        else:
+            self._do_vars -= _plain_assign_targets
         # First-use locations: {name: (needs_init, stmt_index)}
         first_use_locs = self._collect_first_uses(body, declared | _sf_all_names)
         # Vars whose first use is an assignment → merge declaration with value
@@ -4574,6 +4634,18 @@ class CppGenerator:
 
         if implicit or assign_vars:
             self._emit("// Local variables")
+            # Pre-declare DO loop variables with labels at function scope
+            # (needed when they're referenced after the loop body, e.g. via
+            # goto targets like label_9010 referencing iloop).
+            _labeled_do_vars = set()
+            for _s in body:
+                if isinstance(_s, dict):
+                    self._collect_labeled_do_vars(_s, _labeled_do_vars)
+            for _v in sorted(_labeled_do_vars):
+                if _v not in self._emitted_vars and _v not in declared and _v not in param_names and _v not in common_names and _v not in equiv_names:
+                    self._emit(f"f2c_integer {_v} = {{0}};")
+                    self._emitted_vars.add(_v)
+                    self._do_vars.discard(_v)
             # Emit all implicit declarations upfront to avoid C++ "crosses initialization"
             # errors when gotos jump past inline declarations
             for vname in sorted(implicit):
@@ -4753,6 +4825,7 @@ class CppGenerator:
         self._emitted_vars = set()
         self._local_var_types = {}
         self._do_vars = set()
+        self._hoisted_do_vars = set()
         self._pointee_map = {}
         self._pointee_dims = {}
         self._char_star_array_params = set()
@@ -5151,6 +5224,18 @@ class CppGenerator:
         self._emit("")
         self._current_param_names = param_names
 
+        # Pre-declare labeled DO variables at function scope
+        # (they may be referenced after the loop body via goto targets
+        # or regular statements, and need to be accessible there).
+        _labeled_do_vars = set()
+        for _s in body:
+            if isinstance(_s, dict):
+                self._collect_labeled_do_vars(_s, _labeled_do_vars)
+        for _v in sorted(_labeled_do_vars):
+            if _v in self._do_vars and _v not in self._emitted_vars and _v not in declared and _v not in param_names and _v not in parent_vars:
+                self._emit(f"f2c_integer {_v} = {{0}};")
+                self._emitted_vars.add(_v)
+                self._do_vars.discard(_v)
         # Body with inline implicit declarations
         stmt_index = 0
         for stmt in body:
@@ -5250,6 +5335,7 @@ class CppGenerator:
         self._emitted_vars = set()
         self._local_var_types = {}
         self._do_vars = set()
+        self._hoisted_do_vars = set()
         self._pointee_map = {}
         self._pointee_dims = {}
         self._used_labels = set()
@@ -5510,7 +5596,7 @@ class CppGenerator:
                         _hv_n = len(_hv_dim_strs)
                         _hv_da = "{" + ", ".join(_hv_dim_strs) + "}"
                         _hv_av = f"f2c::arr<{hv_ctype}, {_hv_n}>" if _hv_n > 1 else f"f2c::arr<{hv_ctype}>"
-                        host_cast_lines.append(f"{_hv_av} {hv_name}(static_cast<{hv_ctype}*>(_p_host_{hv_name}), {_hv_da});")
+                        host_cast_lines.append(f"{_hv_av} {hv_name}(static_cast<{hv_ctype}*>(_p_host_{hv_name}), std::array<int, {_hv_n}>{_hv_da});")
                         self._local_var_types[_hv_low] = _hv_av
                     else:
                         host_cast_lines.append(f"{hv_ctype}* {hv_name} = static_cast<{hv_ctype}*>(_p_host_{hv_name});")
@@ -5686,6 +5772,38 @@ class CppGenerator:
         # Explicitly-declared DO loop variables need declarations outside the
         # for-loop (Fortran semantics: loop variable accessible after loop ends).
         self._do_vars -= declared | param_names
+        # Remove DO vars that also appear as plain assignment targets
+        _plain_assign_targets = set()
+        def _collect_assign_targets(stmts):
+            for _s in stmts:
+                if isinstance(_s, dict) and _s.get("__type__") == "Assignment":
+                    _tgt = _s.get("target", {})
+                    if isinstance(_tgt, dict) and _tgt.get("__type__") == "Identifier":
+                        _plain_assign_targets.add(_tgt.get("name", "").lower())
+                elif isinstance(_s, dict) and _s.get("__type__") == "Call":
+                    for _a in _s.get("args", []):
+                        if isinstance(_a, dict) and _a.get("__type__") == "Identifier":
+                            _plain_assign_targets.add(_a.get("name", "").lower())
+                        elif isinstance(_a, dict) and _a.get("__type__") == "ArrayRef":
+                            _plain_assign_targets.add(_a.get("name", "").lower())
+                elif isinstance(_s, dict) and _s.get("__type__") == "DoLoop":
+                    _collect_assign_targets(_s.get("body", []))
+                elif isinstance(_s, dict) and _s.get("__type__") == "IfBlock":
+                    _collect_assign_targets(_s.get("then_body", []))
+                    for _eb in _s.get("else_if_blocks", []):
+                        _collect_assign_targets(_eb.get("body", []))
+                    _collect_assign_targets(_s.get("else_body", []))
+        _collect_assign_targets(body)
+        # If the subroutine has ASSIGN statements, hoist all remaining DO loop
+        # variables to function scope — the assigned-goto emulation can jump
+        # to any label and may use loop variables as plain assignments.
+        _sub_assign_vars: set[str] = set()
+        self._collect_assign_stmt_vars(body, _sub_assign_vars)
+        if _sub_assign_vars:
+            self._do_vars.clear()
+            self._hoisted_do_vars.clear()
+        else:
+            self._do_vars -= _plain_assign_targets
         # First-use locations
         first_use_locs = self._collect_first_uses(body, declared | param_names | _sf_all_names)
         # Vars whose first use is an assignment → merge declaration with value
@@ -5783,6 +5901,19 @@ class CppGenerator:
         # Collect ASSIGN statement variables
         assign_vars: set[str] = set()
         self._collect_assign_stmt_vars(body, assign_vars)
+
+        # Pre-declare labeled DO variables at function scope
+        # (they may be referenced after the loop body via goto targets
+        # or regular statements, and need to be accessible there).
+        _labeled_do_vars = set()
+        for _s in body:
+            if isinstance(_s, dict):
+                self._collect_labeled_do_vars(_s, _labeled_do_vars)
+        for _v in sorted(_labeled_do_vars):
+            if _v in self._do_vars and _v not in self._emitted_vars and _v not in declared and _v not in param_names and _v not in set(h[0].lower() for h in parent_host_vars):
+                self._emit(f"f2c_integer {_v} = {{0}};")
+                self._emitted_vars.add(_v)
+                self._do_vars.discard(_v)
 
         # Emit implicit variable declarations upfront to avoid C++ "crosses initialization"
         # errors when gotos jump past inline declarations
@@ -6199,7 +6330,8 @@ class CppGenerator:
                         safe_vlow = _safe_ident(pname_low)
                         param_strs.append(f"void* _p_{pname}")
                         self._param_void_ptrs[pname_low] = f"_p_{pname}"
-                        cast_lines.append(f"{ptype} {safe_vlow}(static_cast<{base_type}*>(_p_{pname}), {{")
+                        _n_dim = len(pdims) if len(pdims) >= 1 else 1
+                        cast_lines.append(f"{ptype} {safe_vlow}(static_cast<{base_type}*>(_p_{pname}), std::array<int, {_n_dim}>{{")
                         # Resolve dimension values
                         _dims_resolved = []
                         for _d in pdims:
@@ -6553,7 +6685,7 @@ class CppGenerator:
                         _hv_n = len(_hv_dim_strs)
                         _hv_da = "{" + ", ".join(_hv_dim_strs) + "}"
                         _hv_av = f"f2c::arr<{hv_ctype}, {_hv_n}>" if _hv_n > 1 else f"f2c::arr<{hv_ctype}>"
-                        host_cast_lines.append(f"    {_hv_av} {hv_name}(static_cast<{hv_ctype}*>(_p_host_{hv_name}), {_hv_da});")
+                        host_cast_lines.append(f"    {_hv_av} {hv_name}(static_cast<{hv_ctype}*>(_p_host_{hv_name}), std::array<int, {_hv_n}>{_hv_da});")
                         self._local_var_types[_hv_low] = _hv_av
                     else:
                         host_cast_lines.append(f"    {hv_ctype}* {hv_name} = static_cast<{hv_ctype}*>(_p_host_{hv_name});")
@@ -6841,6 +6973,12 @@ class CppGenerator:
                     _tgt = _s.get("target", {})
                     if isinstance(_tgt, dict) and _tgt.get("__type__") == "Identifier":
                         _plain_assign_targets.add(_tgt.get("name", "").lower())
+                elif isinstance(_s, dict) and _s.get("__type__") == "Call":
+                    for _a in _s.get("args", []):
+                        if isinstance(_a, dict) and _a.get("__type__") == "Identifier":
+                            _plain_assign_targets.add(_a.get("name", "").lower())
+                        elif isinstance(_a, dict) and _a.get("__type__") == "ArrayRef":
+                            _plain_assign_targets.add(_a.get("name", "").lower())
                 elif isinstance(_s, dict) and _s.get("__type__") == "DoLoop":
                     _collect_assign_targets(_s.get("body", []))
                 elif isinstance(_s, dict) and _s.get("__type__") == "IfBlock":
@@ -6849,7 +6987,19 @@ class CppGenerator:
                         _collect_assign_targets(_eb.get("body", []))
                     _collect_assign_targets(_s.get("else_body", []))
         _collect_assign_targets(main_body)
-        self._do_vars -= _plain_assign_targets
+        # Collect ASSIGN statement variables (for ASSIGN label tracking)
+        _func_assign_vars: set[str] = set()
+        self._collect_assign_stmt_vars(main_body, _func_assign_vars)
+        # If the function has ASSIGN statements, hoist all remaining DO loop
+        # variables to function scope — the assigned-goto emulation can jump
+        # to any label in the function, and the code there may use loop
+        # variables as plain assignment targets (which the AST-level scan
+        # above may miss when entries/fallback labels are involved).
+        if _func_assign_vars:
+            self._do_vars.clear()
+            self._hoisted_do_vars.clear()
+        else:
+            self._do_vars -= _plain_assign_targets
         first_use_locs = self._collect_first_uses(main_body, _func_skip_set)
 
         # Collect ASSIGN statement variables
@@ -9147,7 +9297,22 @@ class CppGenerator:
                 name_lower = orig_upper.lower()
         # For undefined subroutines (defined in unconverted Fortran files),
         # emit an extern "C" forward declaration and call with void* ABI.
+        # Also check _extern_sub_decls_known to avoid conflicts with
+        # declarations already emitted via the known-subroutine path.
         if name_upper not in self._known_subroutines and name_lower not in self._known_subroutines:
+            # Check if this name was already declared by the known-subroutine
+            # path (e.g., an ENTRY point registered in _global_subroutines
+            # via the entries list).
+            _maybe_known = getattr(self, '_extern_sub_decls_known', set())
+            if self._abi_name(name) in _maybe_known:
+                self._known_subroutines.add(name_upper)
+                return  # Already declared via known-subroutine path
+            # Cross-file forward declarations for known subroutines from other files
+            # happen in Phase 1 (lines 1687-1720). If the name was declared there,
+            # skip this unknown path to avoid conflicting return types.
+            if hasattr(self, '_extern_sub_decls') and self._abi_name(name) in self._extern_sub_decls:
+                self._known_subroutines.add(name_upper)
+                return
             # Check if this is a generic interface name — resolve to specific procedure
             interface_map = getattr(self, '_interface_map', {})
             if name_upper in interface_map:
@@ -9157,6 +9322,9 @@ class CppGenerator:
                 if resolved:
                     return  # _resolve_generic_call already emitted the call
             sym_name = self._abi_name(name)
+            # Also register in known_subroutines so subsequent calls don't
+            # need to re-declare (and so the name is skipped as a local var).
+            self._known_subroutines.add(name_upper)
             args = stmt.get("args", [])
             # Build void* argument list (alt-return uses RAX, no void* slot needed)
             n_void_args = len(args)
@@ -9166,7 +9334,9 @@ class CppGenerator:
             # Track extern declarations to avoid duplicates
             if not hasattr(self, '_extern_sub_decls'):
                 self._extern_sub_decls = set()
-            if sym_name not in self._extern_sub_decls:
+            if not hasattr(self, '_extern_sub_decls_known'):
+                self._extern_sub_decls_known = set()
+            if sym_name not in self._extern_sub_decls and sym_name not in self._extern_sub_decls_known:
                 self._extern_sub_decls.add(sym_name)
                 ret_type = "f2c_integer" if has_alt_ret else "void"
                 self._emit(f"{ret_type} {sym_name}({void_param_list});")
@@ -9801,6 +9971,12 @@ class CppGenerator:
         elif var:
             if var in self._do_vars:
                 self._emit(f"for (f2c_integer {var} = {start}; {var} {comp_op} {end}; {var} += {step}) {{")
+            elif var not in self._emitted_vars and var not in self._local_var_types:
+                # DO variable not tracked in _do_vars (may have been removed
+                # by -= declared logic for implicit I-N range variables).
+                # Declare inline to avoid "not declared in this scope" errors.
+                self._do_vars.add(var)
+                self._emit(f"for (f2c_integer {var} = {start}; {var} {comp_op} {end}; {var} += {step}) {{")
             else:
                 self._emit(f"for ({var} = {start}; {var} {comp_op} {end}; {var} += {step}) {{")
         else:
@@ -9819,24 +9995,25 @@ class CppGenerator:
         # For named loops, add continue label before closing brace
         if construct_name:
             self._emit(f"f2c_continue_{construct_name}: ;")
-        # For DO loop terminal labels, emit INSIDE the loop body before the
-        # closing brace.  'goto label' then jumps to the loop terminal which
-        # falls through to the for-loop increment/check — C++'s equivalent
-        # of Fortran's DO loop terminal semantics.
+        self._emit("}")
+        # For DO loop terminal labels, emit AFTER the closing brace so that
+        # 'goto label_X' from outside the loop (forward goto targeting the
+        # loop terminal) doesn't cross the for-loop header/init.
+        # Gotos from INSIDE the loop body to the terminal use 'continue'.
         if label:
             if label not in self._used_labels:
                 self._used_labels.add(label)
                 self._emit(f"label_{label}:")
-        self._emit("}")
 
         # For named loops, close the outer scope and add exit label
         if construct_name:
+            self._emit("}")
             self.indent_level -= 1
             self._emit(f"f2c_exit_{construct_name}: ;")
-            self._emit("}")
 
         if label:
             self._do_loop_labels.discard(label)
+            self._all_do_loop_labels.add(label)
 
     def _emit_computed_goto(self, stmt: dict):
         """Emit computed GOTO as a switch statement."""
@@ -9874,6 +10051,35 @@ class CppGenerator:
                 labels.update(self._collect_all_labels(s.get("body", []), include_endif_labels))
         return labels
 
+    def _collect_labeled_do_vars(self, stmt: dict, vars_set: set):
+        """Recursively collect DO loop variables whose loops have terminal labels.
+        These need function-scope declaration because they may be referenced
+        by goto targets after the loop body."""
+        t = stmt.get("__type__", "")
+        if t == "DoLoop":
+            label = stmt.get("label", 0)
+            var = stmt.get("var_name", "")
+            if label and var:
+                vars_set.add(var.lower())
+            for s in stmt.get("body", []):
+                if isinstance(s, dict):
+                    self._collect_labeled_do_vars(s, vars_set)
+        elif t == "IfBlock":
+            for s in stmt.get("then_body", []):
+                if isinstance(s, dict):
+                    self._collect_labeled_do_vars(s, vars_set)
+            for eb in stmt.get("else_if_blocks", []):
+                for s in eb.get("body", []):
+                    if isinstance(s, dict):
+                        self._collect_labeled_do_vars(s, vars_set)
+            for s in stmt.get("else_body", []):
+                if isinstance(s, dict):
+                    self._collect_labeled_do_vars(s, vars_set)
+        elif t in ("SelectCase", "DoWhileLoop", "ForallConstruct"):
+            for s in stmt.get("body", []):
+                if isinstance(s, dict):
+                    self._collect_labeled_do_vars(s, vars_set)
+
     def _collect_assign_stmt_vars(self, body: list, assign_vars: set):
         """Recursively collect ASSIGN statement target variable names from body,
         scanning into compound statements (IfBlock, DoLoop, SelectCase)."""
@@ -9906,14 +10112,38 @@ class CppGenerator:
 
     def _collect_assign_target_labels(self, body: list) -> set:
         """Collect labels that are targets of ASSIGN statements (labels on Continue/statement nodes,
-        excluding endif_labels from IfBlock which are never assign targets)."""
-        return self._collect_all_labels(body, include_endif_labels=False)
+        excluding endif_labels from IfBlock which are never assign targets, and excluding FORMAT
+        labels which cannot be assigned goto targets)."""
+        all_labels = self._collect_all_labels(body, include_endif_labels=False)
+        # Remove FORMAT labels (labels on Format statements — these cannot be assigned goto targets).
+        def _collect_fmt_labels(stmts):
+            result = set()
+            for s in stmts:
+                if isinstance(s, dict):
+                    if s.get("__type__") == "Format" and s.get("label", 0):
+                        result.add(s.get("label"))
+                    for key in ("body", "then_body", "else_body"):
+                        for child in s.get(key, []):
+                            if isinstance(child, dict):
+                                result.update(_collect_fmt_labels([child]))
+                    for eif in s.get("else_if_blocks", []):
+                        if isinstance(eif, dict):
+                            result.update(_collect_fmt_labels(eif.get("body", [])))
+                    for case in s.get("cases", []):
+                        if isinstance(case, dict):
+                            result.update(_collect_fmt_labels(case.get("body", [])))
+            return result
+        return all_labels - _collect_fmt_labels(body)
 
     def _emit_goto(self, stmt: dict):
         label = stmt.get("target_label", 0)
         if stmt.get("is_assigned"):
             var = stmt.get("label_variable", "").lower()
             all_lbls = sorted(self._all_func_labels) if hasattr(self, '_all_func_labels') else []
+            # Exclude DO loop terminal labels — jumping to them from after the
+            # loop body would cross for-loop scope boundaries (goto crosses init).
+            do_labels = getattr(self, '_all_do_loop_labels', self._do_loop_labels)
+            all_lbls = [l for l in all_lbls if l not in do_labels]
             if var and all_lbls:
                 self._emit(f"switch (_f2c_assign_{var}) {{")
                 self.indent_level += 1
@@ -9924,8 +10154,14 @@ class CppGenerator:
                 self._emit("}")
             else:
                 self._emit(f"// assigned GOTO (target: {var})")
-        else:
-            self._emit(f"goto label_{label};")
+        elif label:
+            # If the goto target is a DO loop terminal label, emit 'continue'
+            # (skips to next iteration) instead of 'goto label_X' which would
+            # cross for-loop scope boundaries.
+            if label in self._do_loop_labels:
+                self._emit("continue;")
+            else:
+                self._emit(f"goto label_{label};")
 
     def _emit_return(self, stmt: dict):
         alt = stmt.get("alternate_index", 0)
@@ -9995,7 +10231,7 @@ class CppGenerator:
             # Unit specifiers can be variable names — lowercase
             if s.lstrip('-').isdigit() or s == "*":
                 return s
-            return s.lower()
+            return _safe_ident(s.lower())
 
         if io_type == "WRITE":
             unit_raw = stmt.get("unit")
@@ -10974,13 +11210,21 @@ class CppGenerator:
                 continue
             # Skip: variable name matches a known function/subroutine defined in this file
             # BUT for EXTERNAL names, record the declared type for ABI type-mismatch handling
+            # ALSO skip if this is DIMENSION-only (no explicit type) — the function/subroutine
+            # name takes precedence.  For explicit type declarations (e.g. DOUBLE PRECISION DKL),
+            # the local variable declaration takes precedence over the external function name.
             if vname.upper() in self._known_subroutines:
                 if vname in self._external_names:
+                    # External function: record type but skip variable declaration
                     self._local_var_types[vname] = c_type
+                    continue
+                elif var_type and var_type not in ("", "COMMON", "PARAMETER", "SAVE", "IMPLICIT", "EXTERNAL", "DIMENSION"):
+                    # Explicit type declaration: local variable takes precedence
+                    pass  # fall through to emit the declaration
                 else:
                     # Save the declared type in case an EXTERNAL declaration follows later
                     self._known_func_declared_types[vname] = c_type
-                continue
+                    continue
             dims = vi.get("dimension", [])
             # DIMENSION-only declaration (no explicit type): record dimensions and
             # fall through to emit with implicit type (e.g., i-n → INTEGER, rest → REAL).
@@ -11585,6 +11829,17 @@ class CppGenerator:
         # For user-defined functions, add hidden shape parameters for assumed-shape args
         shape_args_extra = []
         if not FORTRAN_INTRINSIC_TO_C.get(name.upper()):
+            # Emit extern forward declaration for cross-file user-defined functions
+            # (not defined in the current file, not declared local).
+            _file_local_upper_fc = getattr(self, '_file_local_subs', set())
+            if name.upper() not in _file_local_upper_fc and name.lower() not in self._contained_lambda_names:
+                if not hasattr(self, '_extern_func_decls'):
+                    self._extern_func_decls = set()
+                if name_lower not in self._extern_func_decls:
+                    self._extern_func_decls.add(name_lower)
+                    n_args_fc = len(stmt.get("args", []))
+                    void_params = ", ".join(["void*"] * n_args_fc) if n_args_fc else "void"
+                    self._emit(f"extern f2c_integer {c_func}({void_params});")
             shape_args_extra = self._get_shape_args_for_call(name, stmt.get("args", []), [])
             if shape_args_extra:
                 if args:
@@ -12102,7 +12357,7 @@ class CppGenerator:
             av_type = f"f2c::arr<{ptype}>"
         else:
             av_type = f"f2c::arr<{ptype}, {n_dim}>"
-        decl = f"{av_type} {_safe_ident(pname_low)}(static_cast<{ptype}*>(_p_{pname}), {dim_arg})"
+        decl = f"{av_type} {_safe_ident(pname_low)}(static_cast<{ptype}*>(_p_{pname}), std::array<int, {n_dim}>{dim_arg})"
         return decl, av_type
 
     def _expr_str(self, node) -> str:

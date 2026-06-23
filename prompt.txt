@@ -1,0 +1,1 @@
+nastran debug for target {key}, Fortan fallback is not allowed. after each fix, run full regression test for tests/. git commit after fix&regression PASS. RDTRL is in wrttrl.f, ANDF is in mapfns.f.

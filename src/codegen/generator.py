@@ -10049,7 +10049,7 @@ class CppGenerator:
         # from inside the loop body that target this DO loop terminal.
         # These gotos should continue the loop, not exit it.
         if label:
-            self._emit(f"label_{label}_cont:")
+            self._emit(f"label_{label}_cont: ;")
         self._emit("}")
         if label:
             # External label (after closing brace) for forward gotos from

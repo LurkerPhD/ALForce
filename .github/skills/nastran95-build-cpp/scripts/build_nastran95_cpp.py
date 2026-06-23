@@ -729,8 +729,8 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
         _n_slow = sum(1 for f in failures if f.get('result') == 'SLOW')
         _n_crash = sum(1 for f in failures if f.get('result') == 'CRASHED')
         _n_bench = sum(1 for f in failures if f.get('result') == 'BENCHMARK_FAIL')
-        _n_other = _n_time + _n_slow + _n_crash
-        _proc = _n_success + _n_build + _n_other + _n_bench
+        _n_bench += _n_time + _n_slow + _n_crash
+        _proc = _n_success + _n_build + _n_bench
         _p = lambda x: f"{x / _proc * 100:.0f}%" if _proc else "0%"
         _c = _C
         print(f"  [{_c['green']}{_n_success}({_p(_n_success)}){_c['reset']}/"

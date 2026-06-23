@@ -381,7 +381,7 @@ def main():
         pad = _term_w - len(plain)
         if pad < 1:
             pad = 1
-        print("\r" + visible + " " * pad, flush=True)
+        print(visible + " " * pad, end="", flush=True)
 
     build_time = time.time() - t1
     print(f"{ts()} {green('OK Build')} ({build_time:.1f}s)")

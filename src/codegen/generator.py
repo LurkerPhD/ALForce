@@ -7308,7 +7308,7 @@ class CppGenerator:
         if label and stmt_type != "DoLoop":
             if label not in self._used_labels:
                 self._used_labels.add(label)
-                self._emit(f"label_{label}:")
+                self._emit(f"label_{label}: ;")
 
         if stmt_type == "Assignment":
             self._emit_assignment(stmt)
@@ -10044,7 +10044,7 @@ class CppGenerator:
             # outside the loop that target this label (avoid "crosses init").
             if label not in self._used_labels:
                 self._used_labels.add(label)
-                self._emit(f"label_{label}:")
+                self._emit(f"label_{label}: ;")
 
         # For named loops, close the outer scope and add exit label
         if construct_name:

@@ -133,9 +133,41 @@ def normalize_line(line: str) -> str:
     return ' '.join(normalized)
 
 def compare(fort: str, cpp: str) -> tuple[bool, list[str], list[str]]:
-    fl = [normalize_line(l) for l in fort.splitlines() if l.strip()]
-    cl = [normalize_line(l) for l in cpp.splitlines() if l.strip()]
+    """Compare Fortran and C++ outputs. Tokenizes each output, normalizes
+    tokens individually, then compares the full token lists. This is
+    wrapping-agnostic — differences in list-directed line wrapping (which
+    Fortran compilers may handle differently) don't cause false DIFFs."""
+    fl = _normalize_full(fort)
+    cl = _normalize_full(cpp)
     return fl == cl, fl, cl
+
+def _normalize_full(text: str) -> list[str]:
+    """Normalize entire output into a flat list of tokens, ignoring line breaks."""
+    result = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        tokens = line.split()
+        for tok in tokens:
+            cm = re.match(r'^\(([^,]+),([^)]+)\)$', tok)
+            if cm:
+                try:
+                    rv = float(cm.group(1).replace('D','E').replace('d','e'))
+                    iv = float(cm.group(2).replace('D','E').replace('d','e'))
+                    result.append(f"({rv:.15g},{iv:.15g})")
+                    continue
+                except ValueError:
+                    pass
+            if re.match(r'^[+\-]?(\d+\.?\d*|\d*\.?\d+)([EDed][+\-]?\d+)?\.*$', tok):
+                try:
+                    val = float(tok.replace('D','E').replace('d','e'))
+                    result.append(f"{val:.15g}")
+                except ValueError:
+                    result.append(tok)
+            else:
+                result.append(tok)
+    return result
 
 def _test_dir() -> str:
     script_dir = os.path.dirname(os.path.abspath(__file__))

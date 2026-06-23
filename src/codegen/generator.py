@@ -13082,6 +13082,14 @@ class CppGenerator:
                     else:
                         arg_strs.append(self._expr_str(a))
             elif name.upper() == "LOC":
+                # LOC on a raw pointer variable (Cray pointee): return the pointer value
+                # directly (reinterpret_cast), not the address of the pointer variable.
+                if len(args) == 1:
+                    _a0 = args[0]
+                    if isinstance(_a0, dict) and _a0.get("__type__") == "Identifier":
+                        _aname0 = _a0.get("name", "").lower()
+                        if _aname0 in self._pointee_map and _aname0 not in self._current_param_names:
+                            return f"reinterpret_cast<f2c_ptr_int>({_safe_ident(_aname0)})"
                 # LOC on arr/arr_view: use .data() to get data pointer, not struct address
                 # LOC on raw C-style fstring array (e.g. f2c::fstring<32> buf[5]):
                 # use the variable name directly (decays to pointer) — .data() not available

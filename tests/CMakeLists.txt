@@ -28,6 +28,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED True)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
+# DeepF2C's void* ABI fundamentally relies on type-punning.
+# Strict aliasing breaks this pattern - disable it at all optimization levels.
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-strict-aliasing")
+
 include(cmake/deepf2c_test.cmake)
 deepf2c_setup()
 

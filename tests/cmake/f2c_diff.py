@@ -98,6 +98,10 @@ def run_exe(path: str, timeout: int = 60) -> tuple[bool, str]:
         # Accept stdout even if process exited with signal/error,
         # as some programs produce valid output before crashing.
         out = p.stdout.decode('utf-8', errors='replace')
+        if p.stderr:
+            err = p.stderr.decode('utf-8', errors='replace')
+            if err:
+                out += "\n" + err
         return True, out
     except subprocess.TimeoutExpired:
         return False, "TIMEOUT"

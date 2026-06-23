@@ -3571,7 +3571,7 @@ class FortranParser:
             # Consume the expression after )
             if self.match(TokenKind.DELIMITER, ","):
                 self.advance()
-            if self.peek().kind == TokenKind.IDENTIFIER:
+            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                 expr = Identifier(name=self.advance().value)
                 return ComputedGoto(labels=labels, expression=expr)
             elif self.peek().kind == TokenKind.INTEGER_LIT:
@@ -3579,7 +3579,7 @@ class FortranParser:
                 return ComputedGoto(labels=labels, expression=expr)
 
         # Assigned GOTO: GOTO var
-        if self.peek().kind == TokenKind.IDENTIFIER:
+        if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
             var = self.advance().value
             return Goto(target_label=0, is_assigned=True, label_variable=var)
 

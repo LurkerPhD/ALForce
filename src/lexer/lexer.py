@@ -461,10 +461,22 @@ class FortranLexer:
                     kw_part = upper[:split_pos]
                     id_part = word[split_pos:]
                     self.tokens.append(Token(TokenKind.KEYWORD, kw_part, line, col, self.source_file))
-                    # When DO is split from a number (e.g. DO150 → DO + 150),
-                    # the suffix is a label number, not an identifier.
+                    # When DO is split from a number (e.g. DO150I → DO + 150I),
+                    # the suffix has a label number followed by the loop variable.
+                    # Extract only the digit prefix as the label; reprocess the
+                    # remaining identifier part so it gets properly re-lexed.
                     if id_part and id_part[0].isdigit():
-                        self.tokens.append(Token(TokenKind.INTEGER_LIT, id_part, line, col + split_pos, self.source_file))
+                        # Find where digits end
+                        k = 0
+                        while k < len(id_part) and id_part[k].isdigit():
+                            k += 1
+                        label_part = id_part[:k]
+                        rest_part = id_part[k:]
+                        self.tokens.append(Token(TokenKind.INTEGER_LIT, label_part, line, col + split_pos, self.source_file))
+                        # Reposition i so the rest gets re-lexed as identifier
+                        if rest_part:
+                            i = j - len(rest_part)
+                            continue
                     else:
                         self.tokens.append(Token(TokenKind.IDENTIFIER, id_part, line, col + split_pos, self.source_file))
                     i = j

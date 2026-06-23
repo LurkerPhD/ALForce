@@ -5845,6 +5845,28 @@ class CppGenerator:
         # Collect implicit (undeclared) names
         _sf_names, _sf_params = self._collect_stmt_func_info(body)
         _sf_all_names = _sf_names | _sf_params
+
+        # Pre-scan declarations to build type map for statement functions
+        # (declarations are skipped for names in _sf_names, so their types
+        # are not in _local_var_types when _emit_assignment processes them)
+        self._sf_type_map = {}
+        for _s in body:
+            if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                _vt = _s.get("var_type", "")
+                _k = _s.get("kind", 0)
+                if _k:
+                    _kind_map = {"INTEGER": {1: "INTEGER*1", 2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
+                                 "REAL": {4: "REAL*4", 16: "REAL*16", 8: "REAL*8"},
+                                 "COMPLEX": {4: "COMPLEX*8", 32: "COMPLEX*32", 8: "COMPLEX*16"}}
+                    _mapped = _kind_map.get(_vt, {}).get(_k)
+                    if _mapped:
+                        _vt = _mapped
+                _ct = self._c_type(_vt) if _vt else ""
+                if _ct:
+                    for _vi in _s.get("variables", []):
+                        if isinstance(_vi, dict):
+                            _vn = _vi.get("name", "").lower()
+                            self._sf_type_map[_vn] = _ct
         implicit = set()
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
@@ -6973,6 +6995,28 @@ class CppGenerator:
 
         # Collect statement function names to skip their variable declarations
         _sf_names, _sf_params = self._collect_stmt_func_info(body)
+
+        # Pre-scan declarations to build type map for statement functions
+        # (declarations are skipped for names collected above, so their types
+        # are not in _local_var_types when _emit_assignment processes them)
+        self._sf_type_map = {}
+        for _s in body:
+            if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                _vt = _s.get("var_type", "")
+                _k = _s.get("kind", 0)
+                if _k:
+                    _kind_map = {"INTEGER": {1: "INTEGER*1", 2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
+                                 "REAL": {4: "REAL*4", 16: "REAL*16", 8: "REAL*8"},
+                                 "COMPLEX": {4: "COMPLEX*8", 32: "COMPLEX*32", 8: "COMPLEX*16"}}
+                    _mapped = _kind_map.get(_vt, {}).get(_k)
+                    if _mapped:
+                        _vt = _mapped
+                _ct = self._c_type(_vt) if _vt else ""
+                if _ct:
+                    for _vi in _s.get("variables", []):
+                        if isinstance(_vi, dict):
+                            _vn = _vi.get("name", "").lower()
+                            self._sf_type_map[_vn] = _ct
 
         # Explicit declarations
         for stmt in body:
@@ -8572,9 +8616,18 @@ class CppGenerator:
                 self._stmt_funcs[sf_name] = (sf_params, value)
                 # Emit a C++ lambda for the statement function
                 val_str = self._expr_str(value)
-                # Determine types via standard Fortran implicit typing (first letter)
+                # Determine types via standard Fortran implicit typing (first letter),
+                # but check if parameter names match declared variables in scope.
                 def _sf_type(n: str) -> str:
                     first = n[0].lower() if n else ''
+                    # Check declared local variables for explicit type
+                    declared_type = self._local_var_types.get(n.lower(), "")
+                    if declared_type:
+                        return declared_type
+                    # Also check _sf_type_map (pre-computed from body declarations)
+                    sf_type = getattr(self, '_sf_type_map', {}).get(n.lower(), "")
+                    if sf_type:
+                        return sf_type
                     return self._c_type("INTEGER") if first in 'ijklmn' else self._c_type("REAL")
                 ret_type = _sf_type(sf_name)
                 param_list = ", ".join(f"{_sf_type(p)} {p}" for p in sf_params)

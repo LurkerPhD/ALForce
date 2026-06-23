@@ -70,9 +70,14 @@ include(../cmake/deepf2c_test.cmake)
 deepf2c_add_convert(test_mod_interop_1 math_mod.f90 main.f90)
 
 # ── 4) CTest — compare Fortran vs C++ output ─────────────────
+set(_int8_flag "")
+if(INT8)
+    set(_int8_flag "--int8")
+endif()
 add_test(NAME "test_mod_interop_1"
     COMMAND ${Python3_EXECUTABLE}
         "${F2C_PROJ_ROOT}/tests/cmake/f2c_diff.py"
-        --name "test_mod_interop_1" --fc "${FC_COMPILER}")
+        --name "test_mod_interop_1" --fc "${FC_COMPILER}"
+        ${_int8_flag})
 set_tests_properties("test_mod_interop_1" PROPERTIES
     TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")

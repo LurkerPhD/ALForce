@@ -177,8 +177,8 @@ def main():
         f"-DCMAKE_Fortran_COMPILER={args.fc}",
         f"-DCMAKE_CXX_COMPILER={args.cc}",
     ]
+    cfg_cmd.append(f"-DINT8={'ON' if args.int8 else 'OFF'}")
     if args.int8:
-        cfg_cmd.append("-DINT8=ON")
         cfg_cmd.append("-DREAL8=ON")
 
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
@@ -423,23 +423,35 @@ def main():
     passed = []
     diffs = []
     
-    if args.run == "fort":
-        # Build succeeded: run Fortran executables and save output
+    if args.run in ("fort", "diff"):
+        # Run Fortran executables and save output to cache
+        test_iter = todo if args.run == "fort" else test_names
         saved = 0
-        for t in todo:
+        for t in test_iter:
+            cache_path = TEST_DIR / f"{t}_{fc_short}{int8_suffix}.txt"
+            if args.run == "diff" and cache_path.exists():
+                continue  # already cached
             exe = BUILD_DIR / "gen" / t / f"f2c_{t}_{fc_short}"
             if exe.is_file():
                 try:
                     r = subprocess.run([str(exe)], capture_output=True, text=True,
+                                      errors="replace",
                                       timeout=10, stdin=subprocess.DEVNULL,
                                       cwd=BUILD_DIR)
-                    (TEST_DIR / f"{t}_{fc_short}{int8_suffix}.txt").write_text(r.stdout + r.stderr, encoding="utf-8")
+                    output = r.stdout
+                    if r.stderr:
+                        output += "\n" + r.stderr
+                    cache_path.write_text(output, encoding="utf-8")
                     saved += 1
-                    print(f"  {green(f'Saved {t}_{fc_short}{int8_suffix}.txt')}")
+                    if args.run == "fort":
+                        print(f"  {green(f'Saved {t}_{fc_short}{int8_suffix}.txt')}")
                 except Exception as e:
                     print(f"  {red(f'FAIL {t}: {e}')}")
         if saved:
-            print(f"  {green(f'{saved} output files saved')}")
+            msg = f"{saved} output files saved" if args.run == "fort" else f"Cached {saved} Fortran output file(s) for future runs"
+            color = green if args.run == "fort" else yellow
+            print(f"  {color(msg)}", end="", flush=True)
+        print()
 
     if args.run == "diff" and test_names:
         print()

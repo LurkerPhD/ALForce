@@ -43,9 +43,14 @@ add_dependencies(all_fortran f2c_gap_mapfns_entry_${FC_COMPILER})
 add_dependencies(all_cpp     f2c_gap_mapfns_entry_cpp)
 
 # ── 4) CTest — compare Fortran vs C++ output ─────────────────
+set(_int8_flag "")
+if(INT8)
+    set(_int8_flag "--int8")
+endif()
 add_test(NAME "gap_mapfns_entry"
     COMMAND ${Python3_EXECUTABLE}
         "${F2C_PROJ_ROOT}/tests/cmake/f2c_diff.py"
-        --name "gap_mapfns_entry" --fc "${FC_COMPILER}")
+        --name "gap_mapfns_entry" --fc "${FC_COMPILER}"
+        ${_int8_flag})
 set_tests_properties("gap_mapfns_entry" PROPERTIES
     TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")

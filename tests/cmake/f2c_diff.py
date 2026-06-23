@@ -141,13 +141,15 @@ def main():
     p = argparse.ArgumentParser(description="DeepF2C diff runner")
     p.add_argument("--name", required=True, help="Test name")
     p.add_argument("--fc", default="gfortran", help="Fortran compiler short name")
+    p.add_argument("--int8", action="store_true", help="INTEGER is 8 bytes (Fortran -i8)")
     args = p.parse_args()
 
     fort_exe = resolve_fort_exe(args.name, args.fc)
     cpp_exe  = resolve_cpp_exe(args.name)
+    int8_suffix = "_i8" if args.int8 else "_i4"
 
     # Get Fortran output: from executable (if built) or cached .txt
-    cache_path = os.path.join(_test_dir(), f"{args.name}_{args.fc}.txt")
+    cache_path = os.path.join(_test_dir(), f"{args.name}_{args.fc}{int8_suffix}.txt")
     if os.path.isfile(cache_path):
         # Prefer cached output (avoids SIGILL issues with ifort executables
         # that crash on this CPU before producing output)

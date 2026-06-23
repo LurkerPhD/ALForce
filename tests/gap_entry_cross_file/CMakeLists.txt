@@ -44,10 +44,15 @@ add_dependencies(all_fortran f2c_gap_entry_cross_file_${FC_COMPILER})
 add_dependencies(all_cpp     f2c_gap_entry_cross_file_cpp)
 
 # ── 4) CTest ─────────────────────────────────────────────────
+set(_int8_flag "")
+if(INT8)
+    set(_int8_flag "--int8")
+endif()
 add_test(NAME "gap_entry_cross_file"
     COMMAND ${Python3_EXECUTABLE}
         "${F2C_PROJ_ROOT}/tests/cmake/f2c_diff.py"
-        --name "gap_entry_cross_file" --fc "${FC_COMPILER}")
+        --name "gap_entry_cross_file" --fc "${FC_COMPILER}"
+        ${_int8_flag})
 set_tests_properties("gap_entry_cross_file" PROPERTIES
     ENVIRONMENT "CTEST_NAME=gap_entry_cross_file;F2C_BINARY_DIR=${CMAKE_BINARY_DIR}"
 )

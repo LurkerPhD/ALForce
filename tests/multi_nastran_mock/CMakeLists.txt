@@ -87,10 +87,15 @@ include(../cmake/deepf2c_test.cmake)
 deepf2c_add_convert(multi_nastran_mock ${FORT_SRCS})
 
 # ── 4) CTest — compare Fortran vs C++ output ─────────────────
+set(_int8_flag "")
+if(INT8)
+    set(_int8_flag "--int8")
+endif()
 add_test(NAME "multi_nastran_mock"
     COMMAND ${Python3_EXECUTABLE}
         "${F2C_PROJ_ROOT}/tests/cmake/f2c_diff.py"
-        --name "multi_nastran_mock" --fc "${FC_COMPILER}")
+        --name "multi_nastran_mock" --fc "${FC_COMPILER}"
+        ${_int8_flag})
 set_tests_properties("multi_nastran_mock" PROPERTIES
     TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
 

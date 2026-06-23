@@ -40,9 +40,14 @@ include(../cmake/deepf2c_test.cmake)
 deepf2c_add_convert(calling_conversion_check main.f func.f)
 
 # ── 4) CTest — compare Fortran vs C++ output ─────────────────
+set(_int8_flag "")
+if(INT8)
+    set(_int8_flag "--int8")
+endif()
 add_test(NAME "calling_conversion_check"
     COMMAND ${Python3_EXECUTABLE}
         "${F2C_PROJ_ROOT}/tests/cmake/f2c_diff.py"
-        --name "calling_conversion_check" --fc "${FC_COMPILER}")
+        --name "calling_conversion_check" --fc "${FC_COMPILER}"
+        ${_int8_flag})
 set_tests_properties("calling_conversion_check" PROPERTIES
     TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")

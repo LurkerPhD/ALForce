@@ -621,6 +621,15 @@ class FortranLexer:
                     next_c = text[i + 1]
                     if next_c.isalpha() and next_c.upper() not in "ED":
                         break
+                    # E/D after dot: if not followed by opt sign + digit, it's
+                    # the start of a dotted operator (e.g. 1.EQ.0 → .EQ.), not
+                    # a float exponent (e.g. 1.E5).
+                    if next_c.upper() in "ED":
+                        k = i + 2
+                        if k < len(text) and text[k] in "+-":
+                            k += 1
+                        if k >= len(text) or not text[k].isdigit():
+                            break
                 has_dot = True
             i += 1
 

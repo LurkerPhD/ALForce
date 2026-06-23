@@ -4669,7 +4669,20 @@ class CppGenerator:
                     continue
                 # Skip names that are known subroutines/functions in the file
                 # (they are function references, not local variables)
+                # BUT if the variable appears in the implicit set (used as
+                # assignment target or in expressions), declare it anyway,
+                # unless it's a known function call target in this scope.
                 if vlow.upper() in self._known_subroutines:
+                    _call_names = getattr(self, '_current_func_call_names', set())
+                    if vlow in _call_names:
+                        continue  # used as a function call — not a local variable
+                    ctype = self._get_implicit_type(prog, vname)
+                    safe_vlow = _safe_ident(vlow)
+                    self._emit(f"{ctype} {safe_vlow} = {{0}};")
+                    self._emitted_vars.add(vlow)
+                    declared.add(vlow)
+                    self._pending_merge_decls.pop(vlow, None)
+                    first_use_locs.pop(vname, None)
                     continue
                 ctype = self._get_implicit_type(prog, vname)
                 # Check for DATA initializer
@@ -5939,7 +5952,20 @@ class CppGenerator:
                 continue
             # Skip names that are known subroutines/functions in the file
             # (they are function references, not local variables)
+            # BUT if the variable appears in the implicit set (used as
+            # assignment target or in expressions), declare it anyway,
+            # unless it's a known function call target in this scope.
             if vlow.upper() in self._known_subroutines:
+                _call_names = getattr(self, '_current_func_call_names', set())
+                if vlow in _call_names:
+                    continue  # used as a function call — not a local variable
+                ctype = self._get_implicit_type(sub, vname)
+                safe_vlow = _safe_ident(vlow)
+                self._emit(f"{ctype} {safe_vlow} = {{0}};")
+                self._emitted_vars.add(vlow)
+                declared.add(vlow)
+                self._pending_merge_decls.pop(vlow, None)
+                first_use_locs.pop(vname, None)
                 continue
             ctype = self._get_implicit_type(sub, vname)
             safe_vlow = _safe_ident(vlow)
@@ -7054,7 +7080,16 @@ class CppGenerator:
             # (they are function references, not local variables)
             # But DO declare function entry names that are used as local
             # variables (assignment targets) in the main function body.
+            # Also declare any known-subroutine name used as a variable,
+            # unless it's a known function call target in this scope.
             if vlow.upper() in self._known_subroutines and vlow not in _func_entry_names:
+                _call_names = getattr(self, '_current_func_call_names', set())
+                if vlow in _call_names:
+                    continue  # used as a function call — not a local variable
+                ctype = self._get_implicit_type(func, vname)
+                self._emit(f"{ctype} {_safe_ident(vlow)} = {{0}};")
+                self._emitted_vars.add(vlow)
+                first_use_locs.pop(vname, None)
                 continue
             ctype = self._get_implicit_type(func, vname)
             self._emit(f"{ctype} {_safe_ident(vlow)} = {{0}};")
@@ -11266,6 +11301,7 @@ class CppGenerator:
             # Skip already-emitted variables (e.g. REAL a,b + DIMENSION a(3))
             if vname in self._emitted_vars:
                 continue
+            dims = vi.get("dimension", [])
             # Skip: variable name matches a known function/subroutine defined in this file
             # BUT for EXTERNAL names, record the declared type for ABI type-mismatch handling
             # ALSO skip if this is DIMENSION-only (no explicit type) — the function/subroutine
@@ -11279,11 +11315,14 @@ class CppGenerator:
                 elif var_type and var_type not in ("", "COMMON", "PARAMETER", "SAVE", "IMPLICIT", "EXTERNAL", "DIMENSION"):
                     # Explicit type declaration: local variable takes precedence
                     pass  # fall through to emit the declaration
+                elif dims:
+                    # Variable has dimension info: it's a local array declaration,
+                    # not a function reference. Emit the declaration regardless.
+                    pass  # fall through to emit the declaration
                 else:
                     # Save the declared type in case an EXTERNAL declaration follows later
                     self._known_func_declared_types[vname] = c_type
                     continue
-            dims = vi.get("dimension", [])
             # DIMENSION-only declaration (no explicit type): record dimensions and
             # fall through to emit with implicit type (e.g., i-n → INTEGER, rest → REAL).
             if not var_type and dims:

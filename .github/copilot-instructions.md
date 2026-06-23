@@ -1,61 +1,170 @@
 # Copilot Instructions for DeepF2C
 
-> 完整的 Agent 指令见 [`AGENTS.md`](../AGENTS.md)。
-> 通用行为准则见 [`CLAUDE.md`](../CLAUDE.md)（Think Before Coding / Simplicity First / Surgical Changes）。
+> Full agent reference: [`AGENTS.md`](../AGENTS.md) — Build commands, architecture, TDD workflow, SKIP criteria, pitfalls.
+> Behavioral guidelines: [`CLAUDE.md`](../CLAUDE.md) — Think Before Coding, Simplicity First, Surgical Changes.
 
-## Project Overview
+## Quick Reference
 
-DeepF2C is a Fortran-to-C++ transpiler targeting **ABI-level compatibility**. Mixed F77/F90/extended-syntax Fortran files are incrementally converted to C++ such that all three calling patterns work:
-- Converted C++ → C++
-- Converted C++ → unconverted Fortran
-- Unconverted Fortran → converted C++
+```bash
+# Test runner (primary workflow) — prefer pypy3, fall back to python3
+pypy3 run.py <name>              # Single test in diff mode
+pypy3 run.py --filter common     # Filter by name pattern
+pypy3 run.py --run fort <name>   # Build Fortran, run, save output (refreshes cache)
+pypy3 run.py --run f2c  <name>   # Fortran → C++ conversion only
+pypy3 run.py --run diff <name>   # Compare C++ vs cached Fortran
+pypy3 run.py --int8              # 8-byte integer & real flags
+pypy3 run.py --fc gfortran       # Use gfortran instead of ifort
+pypy3 run.py -j4 -k              # Parallel build, continue on failure
+pypy3 run.py --clean             # Wipe build dir before building
+pypy3 run.py                     # Full regression (all tests)
 
-**Reference compiler**: ifort (2021.4.0). gfortran is secondary.
+# Pipeline (standalone conversion)
+pypy3 run_pipeline.py path/to/source.f
+pypy3 run_pipeline.py src/ --to-step parse  # Stop at parse step
 
-**Requirements**: Python 3.8+, g++ 8+, ifort (2021.4.0), CMake 3.14+. Prefer `pypy3` over `python3` when running scripts (faster); fall back to `python3` if `pypy3` is unavailable.
+# Utilities
+pypy3 upd_todo.py                # Generate todo.md from build logs
+```
 
-> **PyPy3 compatibility**: `pypy3` on this system is Python 3.9, which does NOT support PEP 604 union syntax (`str | None` → use `Optional[str]`) or PEP 701 nested f-string quotes (`f"{"x" if c else "y"}"` → extract to temp variable first). PEP 585 generics (`list[str]`, `dict[str, int]`) work fine.
+## ⚠️ PyPy3 = Python 3.9
 
-## Intermediate JSON Format
+`pypy3` does NOT support:
+- PEP 604 union syntax: `str | None` → use `Optional[str]`
+- PEP 701 nested f-string quotes: `f"{"x" if c else "y"}"` → extract to temp variable first
 
-Pipeline steps communicate through JSON files. AST is serialized via `ast_to_dict()` using `__type__` discriminator keys. When reading intermediate JSON, always check for `__type__` before inspecting fields. `NodeType` enum values serialize as their `.value` (integer).
+PEP 585 generics (`list[str]`, `dict[str, int]`) work fine.
+
+## ⚠️ Critical Rules
+
+| Rule | Detail |
+|------|--------|
+| **Never modify `run_blacklist.json`** | Managed exclusively by the project owner. Report limitations instead. |
+| **All tests must PASS before commit** | Run `pypy3 run.py --int8` — no FAIL, no new DIFF. |
+| **`--int8` by default** | Matches reference ifort configuration. |
+| **Pre-commit triad** | Full regression + `todo.md` update + spec doc `docs/spec/NN-desc.md` |
+
+## Common Friction Patterns
+
+| Issue | Prevention |
+|-------|-----------|
+| **Stale Fortran cache** → false DIFF | `pypy3 run.py --run fort <name>` to refresh cache |
+| **Forgetting `todo.md`** | Run `pypy3 upd_todo.py` immediately after each PASS |
+| **Skipping full regression** | Always `pypy3 run.py --int8` — single test is not enough |
+| **C++ keyword collision** (`short`, `class`, `delete`) | `_safe_ident()` handles this — ensure it's called |
+| **`f2c_complex` narrowing** | `f2c_complex` always uses `f2c_r4` (float) components; use `static_cast<f2c_r4>` in intrinsics |
+| **0-based indexing** | Generated code uses `operator()` (1-based), never `operator[]` |
+| **Missing intrinsic mapping** | Add to `FORTRAN_INTRINSIC_TO_C` table in `ast_nodes.py` |
+| **Cross-file COMMON offset mismatch** | Sort members by offset within block; use `_f2c_comdata_init` guard |
+| **Assigned GOTO crosses for-loop init** | Labels inside inline-DO-loop bodies are excluded from assigned-GOTO targets |
+| **FORMAT label not found** | FORMAT statements inside nested scopes need recursive collection |
+
+## Architecture
+
+### 7-Step Pipeline
+
+| Step | File | Purpose |
+|------|------|---------|
+| S1 discover | `steps/step1_discover.py` | Input paths → `manifest.json` |
+| S2 preprocess | `steps/step2_preproc.py` | INCLUDE expansion, encoding |
+| S3 parse | `steps/step3_parse.py` | Lex + parse → `parse.json` (AST) |
+| S4 analyze | `steps/step4_analyze.py` | Symbol tables, COMMON blocks, call graph |
+| S5 transform | `steps/step5_transform.py` | Pass-through (placeholder) |
+| S6 generate | `steps/step6_generate.py` | AST → `.cpp` / `.h` files |
+| S7 package | `steps/step7_package.py` | Copy to `f2c_output/` |
+
+Steps communicate via JSON. AST uses `__type__` discriminator keys; always check `__type__` before inspecting fields. `NodeType` enum values serialize as `.value` (integer).
+
+### Key Source Files
+
+- **`deepf2c/ast_nodes.py`** — `@dataclass` AST node definitions, `FORTRAN_INTRINSIC_TO_C` mapping table
+- **`deepf2c/lexer/lexer.py`** — Dual-mode tokenizer (fixed/free format)
+- **`deepf2c/parser/parser.py`** — Recursive-descent parser, Pratt expression parser
+- **`deepf2c/semantic/analyzer.py`** — Cross-file symbol table, COMMON block merging, EQUIVALENCE analysis
+- **`deepf2c/codegen/generator.py`** — Main workhorse (~15K lines). `void*` parameter ABI, `extern "C"` blocks
+- **`deepf2c/runtime/`** — Header-only C++ runtime (17 headers). All `.cpp` files `#include "runtime/common.h"`
+- **`tests/cmake/deepf2c_test.cmake`** — CMake module with `deepf2c_setup()`, `deepf2c_add_single()`, `deepf2c_add_convert()`
+
+### Test System
+
+- `tests/CMakeLists.txt` auto-discovers `.f`/`.f90` files
+- **3 CMake targets per test**: Fortran executable, f2c conversion, C++ executable
+- **Diff**: CTest calls `f2c_diff.py` to compare Fortran vs C++ stdout
+- **Gap tests** (`tests/gap_*.f`): Known parse failures documenting unsupported Fortran syntax. They show as FAIL — do NOT fix them; they serve as TODO items.
+- **Fortran cache**: `tests/{name}_{fc}.txt` caches Fortran stdout. Rebuild with `--run fort`.
+- **Blacklist**: `run_blacklist.json` keys: `gfortran`, `ifort`, `convert`, `build`, `diff`. **Never modify.**
+
+### NASTRAN-95 Build
+
+```bash
+# Build C++ binary with one converted file
+pypy3 .github/skills/nastran95-build-cpp/scripts/build_nastran95_cpp.py -t <stem> --fallback-after-test
+
+# Run full benchmark
+pypy3 .github/skills/nastran95-benchmark/scripts/benchmark.py --build-dir build_nastran/nastran_cpp
+```
+
+## Code Generation Conventions
+
+### Generated C++ Style
+- Functions in `extern "C" { ... }` for ABI compatibility
+- All parameters as `void*`, cast internally via `static_cast`
+- Variables use `f2c_*` typedefs (`f2c_real`, `f2c_integer`, `f2c_logical`)
+- I/O via comma-operator chaining: `f2c::write(6), a, b, c;`
+- C++ keywords escaped via `_safe_ident()` (Fortran `and` → C++ `and_`)
+- Column-major arrays using `operator()` (1-based), never `operator[]` or raw pointer arithmetic
+- `CHARACTER*N` → `f2c_string<N>`, `CHARACTER*1` → `char`
+- Alternate return via RAX register convention (return `int`)
+- Complex operations go into runtime helper classes; generated code stays lean
+
+### Arrays
+- **First-class citizens**: Use `f2c::arr<T>` or `f2c::arr_view<T>`, never raw pointers
+- **1-based indexing**: `a(i, j)` not `a[i][j]`
+- **COMMON blocks**: Each file independently computes variable offsets within the shared `char[]` buffer
+
+### COMMON Block Handling
+- `F2C_COMMON(block, var1, var2, ...)` macro binds variables to the shared buffer
+- `common_blocks.h` / `common_blocks.cpp` define the actual `char[]` storage
+- CHARACTER vars in COMMON use `reinterpret_cast<f2c::fstring<N>*>`
+- Block size = maximum across all file declarations
+
+## TDD Workflow Summary
+
+1. Pick a test case to fix (non-blacklisted)
+2. Try ifort first; if it fails, try `--fc gfortran`; if both fail → mark SKIP
+3. Fix in runtime headers (`deepf2c/runtime/`) or generator (`deepf2c/codegen/generator.py`)
+4. Test: `pypy3 run.py <name> --int8`
+5. After each PASS: add spec doc `docs/spec/NN-my-fix.md`, update `todo.md`
+6. Full regression: `pypy3 run.py --int8`
+7. Commit with `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>`
+
+## SKIP Criteria
+
+Skip (do not fix) a test when:
+- **Interactive I/O** — `READ *,`, `READ(5,*)` etc.
+- **Non-deterministic output** — time, date, random numbers
+- **Fundamental ABI differences** — C++ integer max ≠ Fortran integer max
+- **Compiler limitation** — Neither gfortran nor ifort can compile
 
 ## Compiler-Specific Notes
 
 - **ifort vs gfortran**:
-  - RECL units: ifort uses 4-byte words for unformatted RECL; gfortran uses bytes. Generator checks `fortran_compiler != "gfortran"` to multiply RECL by 4.
-  - Function name suffix: gfortran appends `_`, ifort does not. `name_suffix`: `"_"` for gfortran, `""` for ifort.
-  - PAUSE: ifort blocks on stdin even when stdin is `/dev/null`; gfortran continues on EOF.
-  - Some gfortran extensions (`wall_time`, `date`, `time`) unavailable in ifort — blacklisted.
-- **Test sources**: ASCII-only output (Chinese chars cause ifort errors). DEC STRUCTURE/RECORD `.f90` files need `-fixed`.
-- **Format detection**: `pipeline_utils.py` — `.f90`/`.f95`/`.f03`/`.f08` → free-format; all others → fixed-format.
-- **C++ standard**: Generated C++ compiles with `-std=c++17`.
+  - RECL: ifort uses 4-byte words for unformatted RECL; gfortran uses bytes
+  - Function name suffix: gfortran `_`, ifort `""`
+  - PAUSE: ifort blocks even on `/dev/null`; gfortran continues on EOF
+  - gfortran extensions `wall_time`, `date`, `time` unavailable in ifort
+- **Test sources**: ASCII-only output. DEC STRUCTURE/RECORD `.f90` files need `-fixed`.
+- **Format detection**: `.f90`/`.f95`/`.f03`/`.f08` → free-format; all others → fixed-format.
+- **C++ standard**: Generated code compiles with `-std=c++17`.
 
-## Copilot Task Runner (Meta-Tooling)
+## NASTRAN-95 Skills
 
-`loop.py` iterates through `todo.md` pending items and calls `copilot -p` for each. Supports `--wait N`, `--max-iter N`, `--no-todo`. Not to be confused with `run.py`.
+Built-in GitHub Copilot skills (in `.github/skills/`):
 
-## ⚠️ Critical Rule: Never Modify `run_blacklist.json`
-
-The file `run_blacklist.json` is **managed exclusively by the project owner**. Do NOT add, remove, or change any entry in it under any circumstances. If a test cannot be fixed due to a compiler limitation or external factor, report it to the project owner instead.
-
-## Pre-Commit Checklist
-
-Before every commit:
-1. Run full regression: `pypy3 run.py --int8`
-2. Update `todo.md` (toggle `[ ]` → `[x]`, update stats)
-3. Add spec doc `docs/spec/NN-my-fix.md` if fixing a test
-4. Commit with `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>`
-
-If `pypy3` is unavailable, use `python3` instead.
-
-## Common Friction Patterns (Historical)
-
-| Issue | Prevention |
-|-------|-----------|
-| False DIFF from stale Fortran cache | Suspect DIFF? Run `--run fort <name>` first to refresh |
-| Forgetting `todo.md` update | Update immediately after each PASS |
-| Skipping full regression before commit | Always `run.py --int8` — single-test is not enough |
-| C++ keyword collision (`short`, `long`, `class`, `delete`) | Check against C++ keywords during codegen |
-| `f2c_complex` narrowing under `--int8` (real8 mode) | Use `static_cast<f2c_r4>` explicitly |
-| 0-based indexing in generated code | Always use `operator()` (1-based), never `operator[]` |
+| Skill | Purpose |
+|-------|---------|
+| `nastran-debug` | Automated C++ conversion debugging for NASTRAN files |
+| `nastran95-build-cpp` | Incremental C++ conversion + build + benchmark |
+| `nastran95-build-fort` | Fortran reference build |
+| `nastran95-benchmark` | Verification benchmark runner |
+| `extract-f2c-gap` | Create minimal gap tests from failing files |
+| `collect-fail-targets` | Parse build summary and collect failures |

@@ -104,7 +104,7 @@ def main():
     p.add_argument("--fc", "--fortran-compiler", dest="fc", default="ifort")
     p.add_argument("--cc", "--cpp-compiler", dest="cc", default="g++")
     p.add_argument("--mode", "-m", choices=["debug", "release", "d", "r"],
-                   default="debug", help="Build type: debug/release (default: debug)")
+                   default="release", help="Build type: debug/release (default: release)")
     p.add_argument("--run", choices=["fort", "f2c", "cpp", "diff"], default="diff")
     p.add_argument("-k", "--keep-going", action="store_true",
                    help="Continue building remaining targets after a failure")

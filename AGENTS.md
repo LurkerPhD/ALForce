@@ -41,6 +41,20 @@ Always run `pypy3 run.py --real8 --int8 --clean` to verify changes. Especially b
 
 Use `--int8 --real8` by default as this matches the reference ifort configuration. ifort support is priority.
 
+## ⚠️ Must-Validate Rule: All Tests Must PASS Before Any deepf2c Change
+
+Any modification to files under `deepf2c/` (lexer, parser, analyzer, codegen, runtime headers) **must pass full regression before commit**:
+
+```bash
+python3 run.py -i8 -r8 --clean
+```
+
+**Requirements**:
+- `build_test/test_run.log`: **all tests PASS** (0 FAIL, 0 DIFF)
+- `build_test/cmake_build.log`: **no compile errors**
+
+Violating this rule allows gap cases to accumulate as technical debt.
+
 ## Architecture
 
 ### 7-Step Pipeline

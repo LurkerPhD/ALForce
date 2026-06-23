@@ -10331,7 +10331,7 @@ class CppGenerator:
     def _emit_stop(self, stmt: dict):
         msg = stmt.get("message", "")
         if msg:
-            self._emit(f'fprintf(stderr, "{msg}\\n");')
+            self._emit(f'printf("{msg}\\n");')
         self._emit("exit(0);")
 
     def _internal_target_expr(self, node) -> str:

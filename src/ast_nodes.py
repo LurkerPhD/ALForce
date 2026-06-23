@@ -586,6 +586,8 @@ FORTRAN_INTRINSIC_TO_C = {
     "DCOS":   "std::cos",
     "TAN":    "std::tan",
     "DTAN":   "std::tan",
+    "ACOS":   "std::acos",
+    "ASIN":   "std::asin",
     "EXP":    "std::exp",
     "DEXP":   "std::exp",
     "LOG":    "std::log",

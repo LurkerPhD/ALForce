@@ -123,15 +123,15 @@ Extract a standalone Fortran test that reproduces the issue:
 - File: `tests/gap_<description>.f`
 - Must compile and run correctly with `gfortran` and `ifort`
 - Add reference output: `tests/gap_<description>_gfortran.txt` and `tests/gap_<description>_ifort.txt`
-- Run: `pypy3 run.py gap_<description> --int8 --real8` — should show FAIL (gap tests are known failures)
+- Run: `pypy3 run.py gap_<description> --int8` — should show FAIL (gap tests are known failures)
 
 **Phase 5 — Fix and verify**
 
 - If deepf2c runtime fix: modify `src/runtime/*.h`, rebuild, re-test
 - If deepf2c generator fix: modify `src/codegen/generator.py` or `src/steps/step6_generate.py`
 - If deepf2c parser fix: modify `src/parser/parser.py` or `src/lexer/lexer.py`
-- Verify: `pypy3 run.py gap_<description> --int8 --real8`
-- Full regression: `pypy3 run.py --real8 --int8 --clean`
+- Verify: `pypy3 run.py gap_<description> --int8`
+- Full regression: `pypy3 run.py --int8`
 
 ### Output Files
 

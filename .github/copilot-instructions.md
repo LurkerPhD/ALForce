@@ -42,8 +42,8 @@ The file `run_blacklist.json` is **managed exclusively by the project owner**. D
 ## Pre-Commit Checklist
 
 Before every commit:
-1. Run full regression: `pypy3 run.py --real8 --int8 --clean`
-2. Update `PROGRESS.md` (toggle `[ ]` → `[x]`, update stats)
+1. Run full regression: `pypy3 run.py --int8`
+2. Update `todo.md` (toggle `[ ]` → `[x]`, update stats)
 3. Add spec doc `docs/spec/NN-my-fix.md` if fixing a test
 4. Commit with `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>`
 
@@ -54,8 +54,8 @@ If `pypy3` is unavailable, use `python3` instead.
 | Issue | Prevention |
 |-------|-----------|
 | False DIFF from stale Fortran cache | Suspect DIFF? Run `--run fort <name>` first to refresh |
-| Forgetting `PROGRESS.md` update | Update immediately after each PASS |
-| Skipping full regression before commit | Always `run.py --real8 --int8 --clean` — single-test is not enough |
+| Forgetting `todo.md` update | Update immediately after each PASS |
+| Skipping full regression before commit | Always `run.py --int8` — single-test is not enough |
 | C++ keyword collision (`short`, `long`, `class`, `delete`) | Check against C++ keywords during codegen |
-| `f2c_complex` narrowing under `--real8` | Use `static_cast<f2c_r4>` explicitly |
+| `f2c_complex` narrowing under `--int8` (real8 mode) | Use `static_cast<f2c_r4>` explicitly |
 | 0-based indexing in generated code | Always use `operator()` (1-based), never `operator[]` |

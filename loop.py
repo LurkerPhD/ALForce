@@ -38,9 +38,9 @@ COPILOT_ENV = {
 }
 
 
-def gen_prompt(first_todo):
+def gen_prompt(first_todo, int8: bool = True) -> str:
     prompt_json = json.loads((Path("prompt.json")).read_text())
-    return "\n".join(prompt_json["tests"]).format(first_todo=first_todo)
+    return "\n".join(prompt_json["tests"]).format(first_todo=first_todo) + "基于-i8版本" if int8 else "基于-i4版本"
 
 
 def ts() -> str:
@@ -123,6 +123,7 @@ def main():
     ap = argparse.ArgumentParser(description="DeepF2C 迭代修复循环")
     ap.add_argument("--wait", type=int, default=DEFAULT_WAIT,
                     help="copilot 结束后等待秒数 (默认: 10)")
+    ap.add_argument("--int8", action="store_true", help="使用 -i8 版本")
     args = ap.parse_args()
 
     all_pass = False
@@ -143,7 +144,7 @@ def main():
         print(f"[{ts()}] 剩余需求数量:{len(todos)}，当前处理: {test_name}")
 
         # 调用 copilot（实时输出到终端）
-        cmd = ["copilot", "-p", gen_prompt(test_name), "--allow-all-tools", "--resume"]
+        cmd = ["copilot", "-p", gen_prompt(test_name, int8=args.int8), "--allow-all-tools", "--resume"]
         print(f"[{ts()}] 调用 {' '.join(cmd)}")
         run_command(cmd)
 

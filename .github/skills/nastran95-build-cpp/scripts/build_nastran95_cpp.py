@@ -722,7 +722,21 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
                 continue
 
         _total = len(success_src_subdir)
-        print(f"  [{i+1}/{_total}] {subdir}/{stem}  ", flush=True)
+        # Show running totals
+        _n_success = len(successes)
+        _n_build = sum(1 for f in failures if f.get('result') == 'BUILD_FAIL')
+        _n_time = sum(1 for f in failures if f.get('result') == 'TIMEOUT')
+        _n_slow = sum(1 for f in failures if f.get('result') == 'SLOW')
+        _n_crash = sum(1 for f in failures if f.get('result') == 'CRASHED')
+        _n_bench = sum(1 for f in failures if f.get('result') == 'BENCHMARK_FAIL')
+        _n_other = _n_time + _n_slow + _n_crash
+        _proc = _n_success + _n_build + _n_other + _n_bench
+        _p = lambda x: f"{x / _proc * 100:.0f}%" if _proc else "0%"
+        _c = _C
+        print(f"  [{_c['green']}{_n_success}({_p(_n_success)}){_c['reset']}/"
+              f"{_c['red']}{_n_build}({_p(_n_build)}){_c['reset']}/"
+              f"{_c['yellow']}{_n_bench}({_p(_n_bench)}){_c['reset']}/"
+              f"{_proc}] {subdir}/{stem}  ", flush=True)
         info = _per_file_test_stem(
             stem, subdir, build_dir, f2c_temp, converted, jobs)
         ts = time.strftime('%Y-%m-%d %H:%M:%S')
@@ -740,21 +754,7 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
             if not keep_going:
                 break
         _append_result(build_dir, info)
-        # Show running totals
-        _n_success = len(successes)
-        _n_build = sum(1 for f in failures if f.get('result') == 'BUILD_FAIL')
-        _n_time = sum(1 for f in failures if f.get('result') == 'TIMEOUT')
-        _n_slow = sum(1 for f in failures if f.get('result') == 'SLOW')
-        _n_crash = sum(1 for f in failures if f.get('result') == 'CRASHED')
-        _n_bench = sum(1 for f in failures if f.get('result') == 'BENCHMARK_FAIL')
-        _n_other = _n_time + _n_slow + _n_crash
-        _proc = _n_success + _n_build + _n_other + _n_bench
-        _p = lambda x: f"{x / _proc * 100:.0f}%" if _proc else "0%"
-        _c = _C
-        print(f"  [{_c['green']}{_n_success}({_p(_n_success)}){_c['reset']}/"
-              f"{_c['red']}{_n_build}({_p(_n_build)}){_c['reset']}/"
-              f"{_c['yellow']}{_n_bench}({_p(_n_bench)}){_c['reset']}/"
-              f"{_proc}]")
+
     return converted, failures, successes
 
 

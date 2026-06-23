@@ -6838,6 +6838,17 @@ class CppGenerator:
 
         # Collect all explicitly declared variable names
         declared_func = set()
+        # Reset EXTERNAL names for this function scope and re-scan from body
+        # (prevents EXTERNAL declarations from sibling units, e.g. Program, from
+        # leaking into this function's declaration processing).
+        self._external_names = set()
+        for _s in body:
+            if isinstance(_s, dict) and _s.get("__type__") == "Declaration" and _s.get("var_type") == "EXTERNAL":
+                for _vi in _s.get("variables", []):
+                    if isinstance(_vi, dict):
+                        _vn = _vi.get("name", "").lower()
+                        if _vn:
+                            self._external_names.add(_vn)
         if self._static_arr_inits:
             self._emit("// One-time init for SAVE arrays")
             self._emit("{ static bool _f2c_init = false; if (!_f2c_init) {")
@@ -7006,6 +7017,17 @@ class CppGenerator:
         assign_vars: set[str] = set()
         self._collect_assign_stmt_vars(main_body, assign_vars)
 
+        # Collect entry names from this function's entries to prevent them
+        # from being filtered by the _known_subroutines check below (entry
+        # names like LSHIFT are both subroutine entry points AND local
+        # integer variables used as assignment targets).
+        _func_entry_names = set()
+        if func.get("entries"):
+            for _e in func.get("entries", []):
+                _en = _e.get("name", "").lower()
+                if _en:
+                    _func_entry_names.add(_en)
+
         # Emit implicit variable declarations upfront to avoid C++ "crosses initialization"
         # errors when gotos jump past inline declarations
         self._emit("// Local variables")
@@ -7017,7 +7039,9 @@ class CppGenerator:
                 continue
             # Skip names that are known subroutines/functions in the file
             # (they are function references, not local variables)
-            if vlow.upper() in self._known_subroutines:
+            # But DO declare function entry names that are used as local
+            # variables (assignment targets) in the main function body.
+            if vlow.upper() in self._known_subroutines and vlow not in _func_entry_names:
                 continue
             ctype = self._get_implicit_type(func, vname)
             self._emit(f"{ctype} {_safe_ident(vlow)} = {{0}};")

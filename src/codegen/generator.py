@@ -4674,11 +4674,16 @@ class CppGenerator:
                     self._emit(f"f2c_integer {_v} = {{0}};")
                     self._emitted_vars.add(_v)
                     self._do_vars.discard(_v)
+                    # Also pop from pending_merge_decls to prevent merge-decl
+                    self._pending_merge_decls.pop(_v, None)
             # Emit all implicit declarations upfront to avoid C++ "crosses initialization"
             # errors when gotos jump past inline declarations
             for vname in sorted(implicit):
                 vlow = vname.lower()
                 if vlow in self._do_vars or vlow in equiv_names or vlow in common_names:
+                    continue
+                # Skip vars already declared by labeled-do-vars pre-declaration
+                if vlow in self._emitted_vars:
                     continue
                 if vlow in self._emitted_vars or vlow in declared:
                     continue

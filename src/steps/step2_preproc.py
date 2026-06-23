@@ -121,8 +121,8 @@ def _join_fixed_format(lines: List[str]) -> List[str]:
         # end (possibly trailing whitespace), not inside string literals.
         # When $ is present, skip the fixed-format 72-char truncation because
         # VMS systems didn't have the punch-card column limit.
-        had_dollar = stripped.rstrip().endswith('$')
-        stripped = stripped.rstrip().rstrip('$')
+        had_dollar = stripped.rstrip('\n\r').endswith('$')
+        stripped = stripped.rstrip('\n\r').rstrip('$')
         # Fixed-format: cols 73+ are ignored (unless $ was present)
         if not had_dollar and len(stripped) > 72:
             stripped = stripped[:72]

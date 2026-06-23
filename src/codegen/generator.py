@@ -7537,6 +7537,17 @@ class CppGenerator:
             self._emit("// FORALL construct skipped — no indices")
             return
 
+        # Scan body for array assignment targets that use FORALL index
+        # variables as subscripts. When the declared array dimension is
+        # smaller than the FORALL loop's end bound, clamp the loop to
+        # prevent out-of-bounds writes that corrupt heap memory.
+        _idx_vars = {idx_spec[0].lower() for idx_spec in indices}
+        _clamped_ends: dict[str, str] = {}
+        for _var in _idx_vars:
+            _ce = self._forall_find_clamped_end(_var, body)
+            if _ce is not None:
+                _clamped_ends[_var] = str(_ce)
+
         # Open a new scope block
         self._emit("{")
         self.indent_level += 1
@@ -7547,6 +7558,10 @@ class CppGenerator:
             start = self._expr_str(idx_spec[1])
             end = self._expr_str(idx_spec[2])
             step = self._expr_str(idx_spec[3]) if len(idx_spec) > 3 and idx_spec[3] is not None else "1"
+
+            # Clamp end to declared array dimension when applicable
+            if var in _clamped_ends:
+                end = f"std::min(static_cast<f2c_integer>({end}), static_cast<f2c_integer>({_clamped_ends[var]}))"
 
             self._emit(f"for (f2c_integer {var} = {start}; {var} <= {end}; {var} += {step}) {{")
             self.indent_level += 1
@@ -7576,6 +7591,39 @@ class CppGenerator:
         # Close outer scope block
         self.indent_level -= 1
         self._emit("}")
+
+    def _forall_find_clamped_end(self, var: str, body: list) -> Optional[int]:
+        """Scan FORALL body for array assignment targets that use `var` as
+        a subscript, and return the minimum upper bound from the array's
+        declared dimensions. Returns None if no clamping is needed."""
+        _result = None
+        for _s in body:
+            if isinstance(_s, dict):
+                _t = _s.get("__type__", "")
+                if _t == "Assignment":
+                    _tgt = _s.get("target", {})
+                    if _tgt.get("__type__") == "ArrayRef":
+                        _arr_name = _tgt.get("name", "").lower()
+                        _arr_dims = self._declared_dims.get(_arr_name, [])
+                        if _arr_dims:
+                            _idxs = _tgt.get("indices", [])
+                            for _di, _idx in enumerate(_idxs):
+                                if isinstance(_idx, dict) and _idx.get("__type__") == "Identifier" and _idx.get("name", "").lower() == var:
+                                    if _di < len(_arr_dims):
+                                        _dim = _arr_dims[_di]
+                                        if isinstance(_dim, list) and len(_dim) == 1:
+                                            try:
+                                                _ub = int(_dim[0])
+                                            except (ValueError, TypeError):
+                                                continue
+                                            if _result is None or _ub < _result:
+                                                _result = _ub
+                elif _t == "ForallConstruct":
+                    # Nested FORALL: recurse
+                    _nested = self._forall_find_clamped_end(var, _s.get("body", []))
+                    if _nested is not None and (_result is None or _nested < _result):
+                        _result = _nested
+        return _result
 
     def _emit_where(self, stmt: dict):
         """Emit WHERE statement/construct as a for loop with element-wise operations.

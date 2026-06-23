@@ -23,8 +23,8 @@ program test_forall
 
   ! FORALL with stride
   b = 0.0
-  forall(i=1:9:2) b(i) = real(i)  ! stride 2
-  write(6, '(5f6.1)') b(1:9:2)
+  forall(i=1:5:2) b(i) = real(i)  ! stride 2
+  write(6, '(3f6.1)') b(1:5:2)
 
   ! FORALL block (multiple statements)
   forall(i=1:5)

@@ -70,6 +70,7 @@
         "compexOP",
         "openFile",
         "point_chage",
+        "multi_nastran_mock",
         "read_i",
         "read_fmt_real",
         "read_fmt_slash",

@@ -4544,7 +4544,7 @@ class CppGenerator:
         implicit = set()
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
-                self._collect_stmt_names(stmt, implicit, declared | _sf_all_names)
+                self._collect_stmt_names(stmt, implicit, declared | _sf_names)
         # Explicitly-declared variables used as DO loop indices must retain their
         # value after the loop ends (Fortran semantics). Remove from _do_vars so
         # the variable declaration is emitted outside the for-loop, making it
@@ -4585,7 +4585,7 @@ class CppGenerator:
         else:
             self._do_vars -= _plain_assign_targets
         # First-use locations: {name: (needs_init, stmt_index)}
-        first_use_locs = self._collect_first_uses(body, declared | _sf_all_names)
+        first_use_locs = self._collect_first_uses(body, declared | _sf_names)
         # Vars whose first use is an assignment → merge declaration with value
         self._pending_merge_decls: dict[str, str] = {}
         for vname, (needs_init, _idx) in first_use_locs.items():
@@ -5119,7 +5119,7 @@ class CppGenerator:
             implicit_skip.add(result_name)
         # Pre-scan for statement function definitions to exclude their names
         _sf_names, _sf_params = self._collect_stmt_func_info(body)
-        implicit_skip |= _sf_names | _sf_params
+        implicit_skip |= _sf_names
         implicit = set()
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
@@ -5781,7 +5781,7 @@ class CppGenerator:
         implicit = set()
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
-                self._collect_stmt_names(stmt, implicit, declared | param_names | _sf_all_names)
+                self._collect_stmt_names(stmt, implicit, declared | param_names | _sf_names)
         # Explicitly-declared DO loop variables need declarations outside the
         # for-loop (Fortran semantics: loop variable accessible after loop ends).
         self._do_vars -= declared | param_names
@@ -5818,7 +5818,7 @@ class CppGenerator:
         else:
             self._do_vars -= _plain_assign_targets
         # First-use locations
-        first_use_locs = self._collect_first_uses(body, declared | param_names | _sf_all_names)
+        first_use_locs = self._collect_first_uses(body, declared | param_names | _sf_names)
         # Vars whose first use is an assignment → merge declaration with value
         self._pending_merge_decls: dict[str, str] = {}
         for vname, (needs_init, _idx) in first_use_locs.items():
@@ -6975,7 +6975,7 @@ class CppGenerator:
         _func_module_vars = getattr(self, '_module_var_names', set())
         # Skip: already declared, COMMON block references, function name → maps to _result_val
         _func_skip_set = (declared_func | common_names | param_names
-                          | set(v.lower() for v in _func_module_vars) | _sf_names | _sf_params)
+                          | set(v.lower() for v in _func_module_vars) | _sf_names)
         if self.current_result_name:
             _func_skip_set = _func_skip_set | {self.current_result_name}
         # Always skip the function name itself (it maps to _result_val)

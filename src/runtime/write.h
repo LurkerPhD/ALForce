@@ -958,6 +958,9 @@ inline void write_default_fp(FILE* fp, T val) {
     } else if constexpr (std::is_same_v<T, f2c_i4>) {
         // INTEGER*4: 12-char field (gfortran I12 / standard F2C_FMT_INTEGER)
         fprintf(fp, " %12d", (int32_t)val);
+    } else if constexpr (std::is_same_v<T, f2c_i8>) {
+        // INTEGER*8: 21-char field (%21ld, matching list-directed format)
+        fprintf(fp, " %21ld", (long)(int64_t)val);
     } else if constexpr (std::is_integral_v<T>) {
         // Integer literal fallback: cast to match F2C_FMT_INTEGER
 #ifdef F2C_INTEGER_IS_I8
@@ -966,9 +969,6 @@ inline void write_default_fp(FILE* fp, T val) {
         if constexpr (sizeof(T) >= 8) {
             fprintf(fp, " %21ld", (long)(int64_t)val);
         } else {
-            fprintf(fp, F2C_FMT_INTEGER, (int)val);
-        }
-#endif
             fprintf(fp, F2C_FMT_INTEGER, (int)val);
         }
 #endif
@@ -1059,6 +1059,9 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
         fprintf(fp, "%s", s.c_str());
     } else if constexpr (std::is_same_v<T, bool>) {
         fprintf(fp, "%c", val ? 'T' : 'F');
+    } else if constexpr (std::is_same_v<T, f2c_i8>) {
+        // INTEGER*8: 21-char field
+        fprintf(fp, " %21ld", (long)(int64_t)val);
     } else if constexpr (std::is_integral_v<T>) {
 #ifdef F2C_INTEGER_IS_I8
         fprintf(fp, F2C_FMT_INTEGER, (int64_t)val);

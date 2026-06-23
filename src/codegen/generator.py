@@ -3178,6 +3178,11 @@ class CppGenerator:
             safe_name = _safe_ident(vname)
             safe_base = _safe_ident(base_name)
             c_type = explicit_types.get(vname, explicit_types.get(base_name, self._get_implicit_type(scope_unit, vname)))
+            # For Cray pointer variables in EQUIVALENCE, use f2c_i8 (always 8 bytes in ifort)
+            # to match the pointer size, not the base variable's type which may differ.
+            _pm = getattr(self, '_pointee_map', {})
+            if vname in _pm.values() and c_type not in ("f2c_i8", "f2c_ptr_int"):
+                c_type = "f2c_i8"
             base_dims = self._get_var_dim(base_name) or var_dims.get(base_name, [])
             alias_dims = self._get_var_dim(vname) or var_dims.get(vname, [])
 
@@ -3418,8 +3423,8 @@ class CppGenerator:
                 # Local scalar alias: scalar reference
                 if not base_dims and base_name not in common_names:
                     # Base is a non-COMMON scalar — use reinterpret_cast for type aliasing.
-                    # This handles EQUIVALENCE between different types (e.g. BYTE and CHARACTER*1),
-                    # where the base variable might be a data_var<T> which has no operator[].
+                    # This handles EQUIVALENCE between different types (e.g. BYTE and CHARACTER*1,
+                    # or INTEGER*8 and INTEGER, where the base and alias have different sizes).
                     char_len = var_char_len.get(vname, 0)
                     if c_type == "char" and char_len > 0:
                         alias_type = f"f2c::fstring<{char_len}>"
@@ -3434,7 +3439,18 @@ class CppGenerator:
                         sub_strs.append(f"({idx} - {lb})")
                     subscript = "][".join(sub_strs) if sub_strs else ""
                     if subscript:
-                        self._emit(f"{c_type}& {safe_name} = {safe_base}[{subscript}];")
+                        # Check type compatibility: if alias type differs from base
+                        # element type, use reinterpret_cast to get the right-sized reference.
+                        _base_type = self._local_var_types.get(base_name, "")
+                        _needs_cast = False
+                        if "arr<" in _base_type or "arr_view<" in _base_type or "common_arr<" in _base_type:
+                            _base_elem = _base_type.split('<', 1)[1].split(',')[0].split('>')[0].strip()
+                            if _base_elem and _base_elem != c_type:
+                                _needs_cast = True
+                        if _needs_cast:
+                            self._emit(f"{c_type}& {safe_name} = *reinterpret_cast<{c_type}*>(&{safe_base}[{subscript}]);")
+                        else:
+                            self._emit(f"{c_type}& {safe_name} = {safe_base}[{subscript}];")
                     else:
                         self._emit(f"{c_type}& {safe_name} = {safe_base};")
             # Track in _emitted_vars to prevent duplicate declarations

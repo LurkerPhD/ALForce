@@ -9809,7 +9809,6 @@ class CppGenerator:
             all_arg_strs = []
             alt_idx = 0
             arg_idx = 0
-            last_real_arg = None  # Track the last actually-provided arg for padding
             for p in callee_params:
                 if p.get("type") == "alt_return":
                     alt_idx += 1
@@ -9817,7 +9816,6 @@ class CppGenerator:
                 else:
                     if arg_idx < len(arg_strs):
                         all_arg_strs.append(arg_strs[arg_idx])
-                        last_real_arg = arg_strs[arg_idx]
                         arg_idx += 1
                     else:
                         # Check if this missing arg corresponds to an optional parameter
@@ -9825,15 +9823,15 @@ class CppGenerator:
                             # Optional param not passed: use nullptr for ABI compat
                             all_arg_strs.append("nullptr")
                         else:
-                            # Pad missing args: mimic ifort ABI behavior where the
-                            # stack/register slot for the first missing arg reuses
-                            # the preceding argument's address, and subsequent missing
-                            # args cause a crash (nullptr dereference).
-                            if last_real_arg is not None:
-                                all_arg_strs.append(last_real_arg)
-                                last_real_arg = None  # Only reuse once
+                            # Pad missing args with zero-initialized temporaries.
+                            # C++ cannot reproduce ifort's SIGSEGV behavior here
+                            # (ifort runtime prints crash trace to stdout), so
+                            # we provide valid zero pointers to keep output flowing.
+                            _ptype = p.get("type", "REAL").upper()
+                            if _ptype in ("INTEGER",):
+                                all_arg_strs.append(f"f2c_arg(f2c_integer(0))")
                             else:
-                                all_arg_strs.append("nullptr")
+                                all_arg_strs.append(f"f2c_arg(f2c_real(0))")
             # Append any remaining args (shouldn't happen, but safety)
             all_arg_strs.extend(arg_strs[arg_idx:])
             # Alt returns are communicated via RAX, not as args — nothing to append

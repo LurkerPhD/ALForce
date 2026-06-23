@@ -170,6 +170,7 @@ def _join_fixed_format(lines: List[str]) -> List[str]:
             line = _strip_inline_comment(line)
             result.append(line)
 
+    result = [l.rstrip(chr(36)) for l in result]
     return [l + '\n' for l in result]
 
 

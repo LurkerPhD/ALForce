@@ -3527,6 +3527,15 @@ class CppGenerator:
         # Also build a dim_map from all declarations (including DIMENSION stmts)
         dim_map: dict[str, list] = {}
         type_map: dict[str, tuple] = {}
+        # Collect Cray pointer names (POINTER(p, ...)) — need f2c_ptr_int size in COMMON
+        cray_ptr_names: set[str] = set()
+        for unit in units:
+            for stmt in unit.get("body", []):
+                if isinstance(stmt, dict) and stmt.get("__type__") == "PointerStmt":
+                    for pair in stmt.get("pairs", []):
+                        if isinstance(pair, dict) and pair.get("pointer"):
+                            cray_ptr_names.add(pair["pointer"].lower())
+        self._cray_ptr_names = cray_ptr_names
         for unit in units:
             for stmt in unit.get("body", []):
                 if not isinstance(stmt, dict): continue
@@ -3739,6 +3748,10 @@ class CppGenerator:
                     resolved.append(rd)
                     elem_cnt *= rd
                 elem_sz = self._fortran_type_size(vt_name, kind, char_len)
+                # Cray pointer vars in COMMON need f2c_ptr_int size (8 bytes on x86_64)
+                if vn in getattr(self, '_cray_ptr_names', set()):
+                    elem_sz = max(elem_sz, 8)
+                    kind = 8  # Signal _emit_common_refs to use f2c_ptr_int
                 if vn in common_names:
                     var_to_block[vn] = bname
                     var_offsets[vn] = offset
@@ -3815,6 +3828,10 @@ class CppGenerator:
                     self._local_var_types[safe_name] = type_str
                 else:
                     c_type = self._c_type(vt_name)
+                    # Cray pointer vars in COMMON need f2c_ptr_int type
+                    # (8 bytes on x86_64, even when f2c_integer is 4 bytes in i4)
+                    if c_type == "f2c_integer" and kind >= 8:
+                        c_type = "f2c_ptr_int"
                     self._emit(f"f2c::common_ref<{c_type}> {safe_name};")
 
             # Emit binding

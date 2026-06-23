@@ -49,7 +49,8 @@ class Token:
 
 FORTRAN_KEYWORDS = {
     # Program units
-    "PROGRAM", "SUBROUTINE", "FUNCTION", "BLOCK", "DATA", "END",
+    "PROGRAM", "SUBROUTINE",
+    "PROCEDURE", "FUNCTION", "BLOCK", "DATA", "END",
     "MODULE", "USE", "CONTAINS", "INTERFACE", "RECURSIVE",
     # Types
     "INTEGER", "REAL", "DOUBLE", "PRECISION", "COMPLEX", "LOGICAL",

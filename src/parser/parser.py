@@ -1261,7 +1261,7 @@ class FortranParser:
             # MODULE PROCEDURE name
             if (self.match(TokenKind.KEYWORD, "MODULE") and
                 self.pos + 1 < len(self.tokens) and
-                self.tokens[self.pos + 1].kind == TokenKind.IDENTIFIER and
+                self.tokens[self.pos + 1].kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and
                 self.tokens[self.pos + 1].value.upper() == "PROCEDURE"):
                 self.advance()  # MODULE
                 self.advance()  # PROCEDURE

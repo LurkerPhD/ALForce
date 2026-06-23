@@ -963,7 +963,14 @@ inline void write_default_fp(FILE* fp, T val) {
 #ifdef F2C_INTEGER_IS_I8
         fprintf(fp, F2C_FMT_INTEGER, (int64_t)val);
 #else
-        fprintf(fp, F2C_FMT_INTEGER, (int)val);
+        if constexpr (sizeof(T) >= 8) {
+            fprintf(fp, " %21ld", (long)(int64_t)val);
+        } else {
+            fprintf(fp, F2C_FMT_INTEGER, (int)val);
+        }
+#endif
+            fprintf(fp, F2C_FMT_INTEGER, (int)val);
+        }
 #endif
     } else if constexpr (std::is_floating_point_v<T>) {
         // Float/double literal fallback
@@ -1056,7 +1063,11 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
 #ifdef F2C_INTEGER_IS_I8
         fprintf(fp, F2C_FMT_INTEGER, (int64_t)val);
 #else
-        fprintf(fp, F2C_FMT_INTEGER, (int)val);
+        if constexpr (sizeof(T) >= 8) {
+            fprintf(fp, " %21ld", (long)(int64_t)val);
+        } else {
+            fprintf(fp, F2C_FMT_INTEGER, (int)val);
+        }
 #endif
     } else if constexpr (std::is_floating_point_v<T>) {
         fprintf(fp, F2C_FMT_DOUBLE, (double)val);

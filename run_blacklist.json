@@ -71,6 +71,8 @@
         "openFile",
         "point_chage",
         "multi_nastran_mock",
+        "arg_mismatch_fewer",
+        "arg_mismatch_type",
         "read_i",
         "read_fmt_real",
         "read_fmt_slash",

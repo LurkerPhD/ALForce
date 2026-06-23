@@ -63,6 +63,16 @@ CXXFLAGS = ' '.join([
 # Runtime include paths for generated C++
 RUNTIME_DIR = PROJECT_ROOT / 'src'
 
+# ── ANSI colors ────────────────────────────────────────────────
+_C = {
+    'green': '\033[32m',
+    'red': '\033[31m',
+    'yellow': '\033[33m',
+    'cyan': '\033[36m',
+    'bold': '\033[1m',
+    'reset': '\033[0m',
+}
+
 
 # ═══════════════════════════════════════════════════════════════
 # Phase 1 — Scan
@@ -611,7 +621,7 @@ def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
         dst_cpp.unlink(missing_ok=True)
         if dst_h.exists():
             dst_h.unlink()
-        print("BUILD FAILED")
+        print(f"{_C['red']}BUILD FAILED{_C['reset']}")
         return {
             'stem': stem, 'subdir': subdir,
             'passed': False, 'status': 'BUILD_FAIL',
@@ -622,7 +632,7 @@ def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
         }
 
     build_hash = _file_sha256(nastran_exe) if nastran_exe.exists() else ''
-    print("BUILD OK")
+    print(f"{_C['green']}BUILD OK{_C['reset']}")
 
     # ── Benchmark ──
     print("    benchmark ...", end=' ', flush=True)
@@ -641,16 +651,16 @@ def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
             first = fail_details.split(';')[0].strip()
             if first.startswith('TIMEOUT'):
                 status = 'TIMEOUT'
-                print(f"TIMEOUT ({bench_time})")
+                print(f"{_C['yellow']}TIMEOUT{_C['reset']} ({bench_time})")
             elif first.startswith('SLOW'):
                 status = 'SLOW'
-                print(f"TOO SLOW ({bench_time})")
+                print(f"{_C['yellow']}TOO SLOW{_C['reset']} ({bench_time})")
             elif first.startswith('CRASHED'):
                 status = 'CRASHED'
-                print(f"CRASHED ({bench_time})")
+                print(f"{_C['red']}CRASHED{_C['reset']} ({bench_time})")
             else:
                 status = 'BENCHMARK_FAIL'
-                print(f"BENCHMARK FAILED ({bench_time})")
+                print(f"{_C['yellow']}BENCHMARK FAILED{_C['reset']} ({bench_time})")
             return {
                 'stem': stem, 'subdir': subdir,
                 'passed': False, 'status': status,
@@ -660,7 +670,7 @@ def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
                 'benchmark_time': bench_time, 'fail_details': fail_details,
             }
         else:
-            print(f"BENCHMARK FAILED ({bench_time})")
+            print(f"{_C['yellow']}BENCHMARK FAILED{_C['reset']} ({bench_time})")
             return {
                 'stem': stem, 'subdir': subdir,
                 'passed': False, 'status': 'BENCHMARK_FAIL',
@@ -670,7 +680,7 @@ def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
                 'benchmark_time': bench_time, 'fail_details': '',
             }
 
-    print(f"PASS ({bench_time})")
+    print(f"{_C['green']}PASS{_C['reset']} ({bench_time})")
     return {
         'stem': stem, 'subdir': subdir,
         'passed': True, 'status': 'PASS',
@@ -712,8 +722,7 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
                 continue
 
         _total = len(success_src_subdir)
-        _pct = f"{(i+1)/_total*100:.0f}%"
-        print(f"  [{i+1}/{_total} ({_pct})] {subdir}/{stem}  ", flush=True)
+        print(f"  [{i+1}/{_total}] {subdir}/{stem}  ", flush=True)
         info = _per_file_test_stem(
             stem, subdir, build_dir, f2c_temp, converted, jobs)
         ts = time.strftime('%Y-%m-%d %H:%M:%S')
@@ -731,6 +740,21 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
             if not keep_going:
                 break
         _append_result(build_dir, info)
+        # Show running totals
+        _n_success = len(successes)
+        _n_build = sum(1 for f in failures if f.get('result') == 'BUILD_FAIL')
+        _n_time = sum(1 for f in failures if f.get('result') == 'TIMEOUT')
+        _n_slow = sum(1 for f in failures if f.get('result') == 'SLOW')
+        _n_crash = sum(1 for f in failures if f.get('result') == 'CRASHED')
+        _n_bench = sum(1 for f in failures if f.get('result') == 'BENCHMARK_FAIL')
+        _n_other = _n_time + _n_slow + _n_crash
+        _proc = _n_success + _n_build + _n_other + _n_bench
+        _p = lambda x: f"{x / _proc * 100:.0f}%" if _proc else "0%"
+        _c = _C
+        print(f"  [{_c['green']}{_n_success}({_p(_n_success)}){_c['reset']}/"
+              f"{_c['red']}{_n_build}({_p(_n_build)}){_c['reset']}/"
+              f"{_c['yellow']}{_n_bench}({_p(_n_bench)}){_c['reset']}/"
+              f"{_proc}]")
     return converted, failures, successes
 
 
@@ -1050,11 +1074,12 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
         n_slow  = sum(1 for f in all_failures if f.get('result') == 'SLOW')
         n_crash = sum(1 for f in all_failures if f.get('result') == 'CRASHED')
         n_bench = sum(1 for f in all_failures if f.get('result') == 'BENCHMARK_FAIL')
-        print(f"    ├─ BUILD_FAIL:      {n_build}")
+        _c = _C
+        print(f"    ├─ {_c['red']}BUILD_FAIL:{_c['reset']}      {n_build}")
         print(f"    ├─ TIMEOUT (>60s):  {n_time}")
         print(f"    ├─ SLOW (>30s):     {n_slow}")
         print(f"    ├─ CRASHED:         {n_crash}")
-        print(f"    └─ BENCHMARK_FAIL:  {n_bench}")
+        print(f"    └─ {_c['yellow']}BENCHMARK_FAIL:{_c['reset']}  {n_bench}")
     print(f"  Executables:          {build_dir / 'bin'}/")
     print(f"  Failure logs:         {log_dir}/")
     print()

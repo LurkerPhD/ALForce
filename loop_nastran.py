@@ -81,7 +81,25 @@ def main() -> None:
     if args.target:
         parsed_targets: list[tuple[str, str]] = []
         for t in args.target:
-            if '/' in t:
+            # If it's a JSON file in {f: [...]} format, load targets from it
+            t_path = Path(t)
+            if t_path.exists() and t_path.suffix in ('.json',):
+                try:
+                    data = json.loads(t_path.read_text())
+                    for item in data.get('f', []):
+                        # item is like "mis/adri.f" → strip .f
+                        item = item.replace('.f', '', 1)
+                        if '/' in item:
+                            sub, stem = item.split('/', 1)
+                            parsed_targets.append((sub, stem))
+                        else:
+                            for s, st in targets:
+                                if st == item:
+                                    parsed_targets.append((s, st))
+                except (json.JSONDecodeError, KeyError) as e:
+                    print(f"Error parsing JSON file {t}: {e}", file=sys.stderr)
+                    sys.exit(1)
+            elif '/' in t:
                 sub, stem = t.split('/', 1)
                 parsed_targets.append((sub, stem))
             else:

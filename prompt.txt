@@ -1,1 +1,1 @@
-nastran debug for target {key}, Fortan fallback is not allowed. after each fix, run full regression test for tests/. git commit after fix&regression PASS. RDTRL is in wrttrl.f, ANDF is in mapfns.f.
+使用 nastran-debug skill 处理 {key}, 不允许用fortran版fallback来处理。先提炼最小案例，该案例在当前deepf2c下应该失败，然后修复deepf2c，修复的目的是使得这个最小案例PASS，并再次测试 {key} ，直到  {key} 的cpp版nastran通过PASS。每次cpp从FAIL修复成PASS之后，如果有对deepf2c的改动，跑一次全量的小案例回归测试(python3 run.py -i8 -r8 --clean)，然后做提交。如果遇到未解析的符号，扫描全nastran是不是在其他.f文件中(可能是其他文件里的entry，例如RDTRL在wrttrl.f中，ANDF在mapfns.f中)，从deepf2c端解决符号未解析的问题。

@@ -39,7 +39,7 @@ COPILOT_ENV = {
 
 
 def gen_prompt(first_todo):
-    return f"处理问题: {first_todo}，处理完后先做全量回归测试，用gen_progress.py更新todo.md，（注意：全量测试的时候指定一个单独的build目录，该目录名称为 build_test_%timestamp% 防止冲突，提交前删除该目录。）然后提交，提交信息用英文写。"
+    return f"处理问题: {first_todo}，修复deepf2c使其PASS，修复的时候注意先观察git历史，理解原代码这么写的原因，不要破坏已有功能。处理完后先做全量回归测试，用gen_progress.py更新todo.md，（注意：全量测试的时候指定一个单独的build目录，该目录名称为 build_test_%timestamp% 防止冲突，提交前删除该目录。）然后提交，提交信息用英文写。"
 
 
 def ts() -> str:

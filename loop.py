@@ -123,7 +123,7 @@ def main():
     ap = argparse.ArgumentParser(description="DeepF2C 迭代修复循环")
     ap.add_argument("--wait", type=int, default=DEFAULT_WAIT,
                     help="copilot 结束后等待秒数 (默认: 10)")
-    ap.add_argument("--int8", action="store_true", help="使用 -i8 版本")
+    ap.add_argument("-i8", "--int8", action="store_true", help="使用 -i8 版本")
     args = ap.parse_args()
 
     all_pass = False

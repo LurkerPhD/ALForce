@@ -433,7 +433,7 @@ def main():
                     r = subprocess.run([str(exe)], capture_output=True, text=True,
                                       timeout=10, stdin=subprocess.DEVNULL,
                                       cwd=BUILD_DIR)
-                    (TEST_DIR / f"{t}_{fc_short}{int8_suffix}.txt").write_text(r.stdout)
+                    (TEST_DIR / f"{t}_{fc_short}{int8_suffix}.txt").write_text(r.stdout + r.stderr, encoding="utf-8")
                     saved += 1
                     print(f"  {green(f'Saved {t}_{fc_short}{int8_suffix}.txt')}")
                 except Exception as e:

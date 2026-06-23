@@ -11079,6 +11079,11 @@ class CppGenerator:
         # emit a plain for-loop that modifies the outer variable directly
         if body_str == do_var:
             step_val = self._expr_str(step) if step else "1"
+            # Check if the loop variable is a COMMON-block variable (common_ref).
+            # common_ref<T> doesn't support static_cast<common_ref<T>>(int)
+            # in ido_ref's for_each, so emit a direct for-loop instead.
+            if do_var in getattr(self, '_common_var_names', set()):
+                return f"f2c::ido_ref({start}, {end}, {step_val}, *({do_var}._ptr))"
             return f"f2c::ido_ref({start}, {end}, {step_val}, {do_var})"
 
         # Build capture: [&] for refs, but outer_vars by value to avoid dangling

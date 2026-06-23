@@ -110,10 +110,22 @@ def _join_fixed_format(lines: List[str]) -> List[str]:
       stripped (to avoid treating ! inside a string as an inline comment).
     """
     PAD = ' ' * 6
-    # Step 1: truncate to 72 columns and normalize
+    # Step 1: truncate to 72 columns and normalize.
+    # Handle VMS $ terminator (statement separator in fixed-format):
+    # strip $ before truncation so tokens aren't split by the 72-col rule.
     processed = []
     for line in lines:
         stripped = line.rstrip('\n\r')
+        # Strip VMS $ terminator at end of line (acts as statement separator
+        # in VMS fixed-format Fortran). Only strip $ when it appears at the
+        # end (possibly trailing whitespace), not inside string literals.
+        # When $ is present, skip the fixed-format 72-char truncation because
+        # VMS systems didn't have the punch-card column limit.
+        had_dollar = stripped.rstrip().endswith('$')
+        stripped = stripped.rstrip().rstrip('$')
+        # Fixed-format: cols 73+ are ignored (unless $ was present)
+        if not had_dollar and len(stripped) > 72:
+            stripped = stripped[:72]
         # fixed-format: cols 73+ are ignored
         if len(stripped) > 72:
             stripped = stripped[:72]

@@ -145,8 +145,10 @@ def main() -> None:
         # Invoke nastran-debug skill via copilot -p
         prompt = (PROJECT_ROOT / 'prompt.txt').read_text().strip().format(key=key)
         env = {**os.environ, **COPILOT_ENV}
+        cmd = ["copilot", "--allow-all-tools", "--resume", "-p", prompt]
+        print(f"  Running: {' '.join(cmd)}")
         proc = subprocess.run(
-            ["copilot", "-p", prompt, "--allow-all-tools", "--resume"],
+            cmd,
             env=env,
             cwd=PROJECT_ROOT)
 

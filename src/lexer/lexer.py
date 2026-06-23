@@ -13,7 +13,7 @@ Tokens produced:
 import re
 from enum import Enum, auto
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 
 class TokenKind(Enum):
@@ -394,11 +394,9 @@ class FortranLexer:
 
             # Numbers (integer, real, double)
             if c.isdigit() or (c == "." and i + 1 < len(text) and text[i + 1].isdigit()):
-                tok = self._lex_number(text, i, line, col)
+                tok, end_pos = self._lex_number(text, i, line, col)
                 self.tokens.append(tok)
-                # Find where we ended
-                val = tok.value
-                i += len(val)
+                i = end_pos
                 continue
 
             # Identifiers and keywords
@@ -604,63 +602,89 @@ class FortranLexer:
                     return kw_len
         return 0
 
-    def _lex_number(self, text: str, start: int, line: int, col: int) -> Token:
-        """Lex a numeric literal (integer, real, double precision)."""
+    def _lex_number(self, text: str, start: int, line: int, col: int) -> tuple[Token, int]:
+        """Lex a numeric literal (integer, real, double precision).
+        Returns (token, end_pos) where end_pos is the index after the last consumed char.
+        Whitespace within numeric literals is skipped (valid Fortran, e.g. "0. 0D0")."""
         i = start
         has_dot = False
         has_exp = False
         has_d = False
 
-        while i < len(text) and (text[i].isdigit() or text[i] == "."):
+        def _skip_ws(pos):
+            while pos < len(text) and text[pos] in ' \t':
+                pos += 1
+            return pos
+
+        while i < len(text):
+            if text[i].isspace():
+                saved = i
+                i = _skip_ws(i)
+                if i >= len(text):
+                    break
+                nc = text[i]
+                if nc.isdigit() or nc == '.' or nc in '+-':
+                    continue  # whitespace was just a space between parts of the number
+                i = saved
+                break
+            if text[i].isdigit():
+                i += 1
+                continue
             if text[i] == ".":
                 if has_dot:
                     break
-                # If dot is followed by an alpha that isn't E/D, don't consume it;
-                # let the dotted operator logic (e.g. .NEQV., .EQ.) handle it.
-                if i + 1 < len(text):
-                    next_c = text[i + 1]
+                nxt = _skip_ws(i + 1)
+                if nxt < len(text):
+                    next_c = text[nxt]
                     if next_c.isalpha() and next_c.upper() not in "ED":
                         break
-                    # E/D after dot: if not followed by opt sign + digit, it's
-                    # the start of a dotted operator (e.g. 1.EQ.0 → .EQ.), not
-                    # a float exponent (e.g. 1.E5).
                     if next_c.upper() in "ED":
-                        k = i + 2
+                        k = nxt + 1
                         if k < len(text) and text[k] in "+-":
                             k += 1
                         if k >= len(text) or not text[k].isdigit():
                             break
                 has_dot = True
-            i += 1
+                i += 1
+                continue
+            break
 
-        # Check for exponent: E+/- or D+/-
-        if i < len(text) and text[i].upper() in "ED":
-            if text[i].upper() == "D":
-                has_d = True
+        end_pos = i
+        exp_pos = i
+        while exp_pos < len(text) and text[exp_pos] in ' \t':
+            exp_pos += 1
+        if exp_pos < len(text) and text[exp_pos].upper() in "ED":
+            i = exp_pos
             j = i + 1
             if j < len(text) and text[j] in "+-":
                 j += 1
             if j < len(text) and text[j].isdigit():
+                if text[i].upper() == "D":
+                    has_d = True
                 has_exp = True
                 i = j
                 while i < len(text) and text[i].isdigit():
                     i += 1
+                end_pos = i
 
-        # Check for kind suffix: _4, _8, etc.
-        if i < len(text) and text[i] == "_":
+        kind_pos = end_pos
+        while kind_pos < len(text) and text[kind_pos] in ' \t':
+            kind_pos += 1
+        if kind_pos < len(text) and text[kind_pos] == "_":
+            i = kind_pos
             j = i + 1
             while j < len(text) and (text[j].isdigit() or text[j].isalpha()):
                 j += 1
-            i = j
+            end_pos = j
 
-        val = text[start:i]
+        val = ''.join(c for c in text[start:end_pos] if not c.isspace())
 
         if has_d:
-            return Token(TokenKind.DOUBLE_LIT, val, line, col, self.source_file)
+            return Token(TokenKind.DOUBLE_LIT, val, line, col, self.source_file), end_pos
         elif has_dot or has_exp:
-            return Token(TokenKind.REAL_LIT, val, line, col, self.source_file)
+            return Token(TokenKind.REAL_LIT, val, line, col, self.source_file), end_pos
         else:
-            return Token(TokenKind.INTEGER_LIT, val, line, col, self.source_file)
+            return Token(TokenKind.INTEGER_LIT, val, line, col, self.source_file), end_pos
 
 # ── Convenience function ───────────────────────────────────────────
 

@@ -863,7 +863,12 @@ inline void write_default_fp(FILE* fp, T val) {
 #ifdef F2C_REAL_IS_DOUBLE
         std::string s = fortran_list_real<15>((double)val);
         fprintf(fp, "%s", s.c_str());
+#elif defined(F2C_COMPILER_IFORT)
+        // ifort REAL*4 (float): use 7-digit ifort-compatible format
+        std::string s = fortran_list_real_r4((double)val);
+        fprintf(fp, "%s", s.c_str());
 #else
+        // gfortran REAL*4 (float): use 9-digit gfortran-compatible format
         std::string s = fortran_list_real<9>((double)val);
         fprintf(fp, "%s", s.c_str());
 #endif
@@ -904,20 +909,23 @@ inline void write_default_fp(FILE* fp, T val) {
     } else if constexpr (std::is_same_v<T, f2c_complex>) {
         // Fortran format: leading space, then (re,im) with no inner spaces
         // Format each component using fortran_list_real (f2c_complex always has float components)
+#ifdef F2C_COMPILER_IFORT
+        std::string rs = fortran_list_real_r4((double)val.r);
+        std::string is = fortran_list_real_r4((double)val.i);
+#else
         constexpr int cp = 9;  // always single-precision (9 significant digits)
-        {
-            std::string rs = fortran_list_real<cp>((double)val.r);
-            std::string is = fortran_list_real<cp>((double)val.i);
-            // Strip leading spaces
-            size_t rs_start = rs.find_first_not_of(' ');
-            size_t is_start = is.find_first_not_of(' ');
-            if (rs_start != std::string::npos) rs = rs.substr(rs_start);
-            if (is_start != std::string::npos) is = is.substr(is_start);
-            // Strip trailing spaces
-            while (!rs.empty() && rs.back() == ' ') rs.pop_back();
-            while (!is.empty() && is.back() == ' ') is.pop_back();
-            fprintf(fp, " (%s,%s)", rs.c_str(), is.c_str());
-        }
+        std::string rs = fortran_list_real<cp>((double)val.r);
+        std::string is = fortran_list_real<cp>((double)val.i);
+#endif
+        // Strip leading spaces
+        size_t rs_start = rs.find_first_not_of(' ');
+        size_t is_start = is.find_first_not_of(' ');
+        if (rs_start != std::string::npos) rs = rs.substr(rs_start);
+        if (is_start != std::string::npos) is = is.substr(is_start);
+        // Strip trailing spaces
+        while (!rs.empty() && rs.back() == ' ') rs.pop_back();
+        while (!is.empty() && is.back() == ' ') is.pop_back();
+        fprintf(fp, " (%s,%s)", rs.c_str(), is.c_str());
     } else if constexpr (std::is_same_v<T, f2c_dcomplex>) {
         {
             std::string rs = fortran_list_real<15>((double)val.r);
@@ -999,19 +1007,21 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
     } else if constexpr (std::is_same_v<T, char>) {
         fprintf(fp, "%c", val);
     } else if constexpr (std::is_same_v<T, f2c_complex>) {
-        {
-            // f2c_complex always has float components (single precision)
-            constexpr int cp = 9;  // always single-precision (9 significant digits)
-            std::string rs = fortran_list_real<cp>((double)val.r);
-            std::string is = fortran_list_real<cp>((double)val.i);
-            size_t rs_start = rs.find_first_not_of(' ');
-            size_t is_start = is.find_first_not_of(' ');
-            if (rs_start != std::string::npos) rs = rs.substr(rs_start);
-            if (is_start != std::string::npos) is = is.substr(is_start);
-            while (!rs.empty() && rs.back() == ' ') rs.pop_back();
-            while (!is.empty() && is.back() == ' ') is.pop_back();
-            fprintf(fp, "(%s,%s)", rs.c_str(), is.c_str());
-        }
+#ifdef F2C_COMPILER_IFORT
+        std::string rs = fortran_list_real_r4((double)val.r);
+        std::string is = fortran_list_real_r4((double)val.i);
+#else
+        constexpr int cp = 9;
+        std::string rs = fortran_list_real<cp>((double)val.r);
+        std::string is = fortran_list_real<cp>((double)val.i);
+#endif
+        size_t rs_start = rs.find_first_not_of(' ');
+        size_t is_start = is.find_first_not_of(' ');
+        if (rs_start != std::string::npos) rs = rs.substr(rs_start);
+        if (is_start != std::string::npos) is = is.substr(is_start);
+        while (!rs.empty() && rs.back() == ' ') rs.pop_back();
+        while (!is.empty() && is.back() == ' ') is.pop_back();
+        fprintf(fp, "(%s,%s)", rs.c_str(), is.c_str());
     } else if constexpr (std::is_same_v<T, f2c_dcomplex>) {
         {
             std::string rs = fortran_list_real<15>((double)val.r);
@@ -1616,9 +1626,14 @@ struct write_builder {
                       std::is_same_v<std::decay_t<T>, f2c_c32>) {
             std::string rs, is;
             if constexpr (std::is_same_v<std::decay_t<T>, f2c_complex>) {
+#ifdef F2C_COMPILER_IFORT
+                rs = fortran_list_real_r4((double)val.r);
+                is = fortran_list_real_r4((double)val.i);
+#else
                 constexpr int cp = 9;
                 rs = fortran_list_real<cp>((double)val.r);
                 is = fortran_list_real<cp>((double)val.i);
+#endif
             } else if constexpr (std::is_same_v<std::decay_t<T>, f2c_dcomplex>) {
                 rs = fortran_list_real<15>((double)val.r);
                 is = fortran_list_real<15>((double)val.i);

@@ -67,6 +67,9 @@
     "convert": [],
     "build": [],
     "diff": [
+        "compexOP",
+        "openFile",
+        "point_chage",
         "read_i",
         "read_fmt_real",
         "read_fmt_slash",

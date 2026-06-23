@@ -40,7 +40,7 @@ COPILOT_ENV = {
 
 def gen_prompt(first_todo, int8: bool = True) -> str:
     prompt_json = json.loads((Path("prompt.json")).read_text())
-    return "\n".join(prompt_json["tests"]).format(first_todo=first_todo) + "基于-i8版本" if int8 else "基于-i4版本"
+    return "\n".join(prompt_json["tests"]).format(first_todo=first_todo) + "\n本次修正全部基于" + "-i8版本" if int8 else "-i4版本"
 
 
 def ts() -> str:

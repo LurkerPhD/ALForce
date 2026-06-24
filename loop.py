@@ -3,7 +3,7 @@
 DeepF2C 迭代修复循环
 
 每次迭代:
-  1. 运行回归测试: pypy3 run.py --real8 --int8 -j8  (优先 pypy3，回退 python3)
+  1. 运行回归测试: pypy3 run.py --real8 -j8  (优先 pypy3，回退 python3)
   2. 如果回归测试全部通过（退出码 0）→ 跳出循环，成功结束
   3. 如果存在失败案例（退出码非 0）→ 调用 copilot -p 修复
   4. 等待后回到步骤 1
@@ -38,9 +38,9 @@ COPILOT_ENV = {
 }
 
 
-def gen_prompt(first_todo, int8: bool = True) -> str:
+def gen_prompt(first_todo) -> str:
     prompt_json = json.loads((Path("prompt.json")).read_text())
-    return "\n".join(prompt_json["tests"]).format(first_todo=first_todo) + "\n本次修正全部基于" + ("-i8版本" if int8 else "-i4版本") + "，所有修复不能影响" + ("-i8版本" if not int8 else "-i4版本")
+    return "\n".join(prompt_json["tests"]).format(first_todo=first_todo)
 
 
 def ts() -> str:
@@ -123,7 +123,6 @@ def main():
     ap = argparse.ArgumentParser(description="DeepF2C 迭代修复循环")
     ap.add_argument("--wait", type=int, default=DEFAULT_WAIT,
                     help="copilot 结束后等待秒数 (默认: 10)")
-    ap.add_argument("-i8", "--int8", action="store_true", help="使用 -i8 版本")
     args = ap.parse_args()
 
     all_pass = False
@@ -144,7 +143,7 @@ def main():
         print(f"[{ts()}] 剩余需求数量:{len(todos)}，当前处理: {test_name}")
 
         # 调用 copilot（实时输出到终端）
-        cmd = ["copilot", "-p", gen_prompt(test_name, int8=args.int8), "--allow-all-tools", "--resume"]
+        cmd = ["copilot", "-p", gen_prompt(test_name), "--allow-all-tools", "--resume"]
         print(f"[{ts()}] 调用 {' '.join(cmd)}")
         run_command(cmd)
 

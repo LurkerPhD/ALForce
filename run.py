@@ -152,7 +152,7 @@ def main():
     build_env = intel_env()
 
     print(f"{ts()} {bold('DeepF2C Test Runner')}")
-    print(f"{ts()} Tests: {len(selected)}  |  FC: {args.fc}  CC: {args.cc}  Mode: {args.run}")
+    print(f"{ts()} Tests: {len(selected)}  |  FC: {args.fc}  CC: {args.cc}  Mode: {args.run} |  Build type: {args.mode}  |  INT8: {'ON' if args.int8 else 'OFF'}")
 
     # ── CMake configure ────────────────────────────────────────
     cache = BUILD_DIR / "CMakeCache.txt"

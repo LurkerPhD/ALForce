@@ -3406,6 +3406,9 @@ class CppGenerator:
                     _base_elem = _base_type.split('<', 1)[1].split(',')[0].split('>')[0].strip()
                     if _base_elem and _base_elem != c_type:
                         _needs_cast = True
+                    # f2c_logical is a struct, always needs reinterpret_cast
+                    if c_type == "f2c_logical" or _base_elem == "f2c_logical":
+                        _needs_cast = True
                 if _needs_cast:
                     if _ptr_off != 0:
                         self._emit(f"{c_type}* {safe_name} = reinterpret_cast<{c_type}*>({_base_expr} + {_ptr_off});")
@@ -3446,6 +3449,10 @@ class CppGenerator:
                         if "arr<" in _base_type or "arr_view<" in _base_type or "common_arr<" in _base_type:
                             _base_elem = _base_type.split('<', 1)[1].split(',')[0].split('>')[0].strip()
                             if _base_elem and _base_elem != c_type:
+                                _needs_cast = True
+                            # f2c_logical is a struct (not directly assignable from
+                            # integer types), so always use reinterpret_cast.
+                            if c_type == "f2c_logical" or _base_elem == "f2c_logical":
                                 _needs_cast = True
                         if _needs_cast:
                             self._emit(f"{c_type}& {safe_name} = *reinterpret_cast<{c_type}*>(&{safe_base}[{subscript}]);")

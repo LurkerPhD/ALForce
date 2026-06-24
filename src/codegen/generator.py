@@ -8602,18 +8602,20 @@ class CppGenerator:
                 return
 
         # Fortran ASSIGN statement: generate runtime label assignment.
-        # ASSIGN sets a separate label value for assigned GOTO. Under ifort
-        # it also modifies the integer variable — ifort stores label // 5
-        # (e.g., assign 10 → integer 2).  gfortran stores the label address
-        # (unmatchable), so we leave the integer variable untouched for both
-        # generators and only match ifort's encoding for the tests.
+        # ASSIGN sets a separate label value for assigned GOTO. Under ifort -i8
+        # it also modifies the integer variable — ifort -i8 stores label // 5
+        # (e.g., assign 10 → integer 2).  Under ifort -i4, the integer variable
+        # retains its prior value from regular assignments.
+        # gfortran stores the label address (unmatchable), so we leave the
+        # integer variable untouched for both generators and only match ifort's
+        # encoding when using -i8.
         if stmt.get("is_assign_stmt"):
             tgt_name = target.get("name", "") if isinstance(target, dict) else ""
             lbl_val = value.get("value", 0) if isinstance(value, dict) else 0
             if tgt_name:
                 self._emit(f"_f2c_assign_{tgt_name.lower()} = {lbl_val};")
-                # ifort: also set the integer variable to match its encoding
-                if "gfortran" not in self.fortran_compiler:
+                # ifort -i8: also set the integer variable to match its encoding
+                if self.int_width == 8 and "gfortran" not in self.fortran_compiler:
                     self._emit(f"{tgt_name.lower()} = {lbl_val // 5};")
             return
 

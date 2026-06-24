@@ -13415,9 +13415,53 @@ class CppGenerator:
                     # in another converted file or in native Fortran).
                     if not hasattr(self, '_extern_func_decls'):
                         self._extern_func_decls = set()
-                    if abi not in self._extern_func_decls:
+                    if not hasattr(self, '_extern_func_decls_known'):
+                        self._extern_func_decls_known = set()
+                    # Skip forward declaration if already declared via header.
+                    # Cross-file functions from other files have headers included.
+                    if abi in self._extern_func_decls:
+                        pass  # Already emitted
+                    elif abi in self._extern_func_decls_known:
+                        pass  # Already known from header
+                    else:
+                        # Check if this function has a header from another file
+                        _sf_fdf = self._func_def_file.get(name.lower())
+                        _has_external_header = (_sf_fdf is not None and
+                                                 _sf_fdf != self._current_file_id)
+                        # Also check _known_subroutines (registered from cross-file analysis)
+                        _sf_upper = name.upper()
+                        _is_known_func = (_sf_upper in getattr(self, '_known_subroutines', set()) or
+                                          _sf_upper in self._global_subroutines)
+                        if _has_external_header or _is_known_func:
+                            self._extern_func_decls_known.add(abi)
+                        else:
+                            self._extern_func_decls.add(abi)
+                            ret_type = self._func_ret_types.get(name.lower(), "")
+                            if not ret_type:
+                                first = name[0].lower() if name else 'x'
+                                if first in 'ijklmn':
+                                    ret_type = "f2c_integer"
+                                elif name.lower() in getattr(self, '_external_names', set()):
+                                    declared_type = self._local_var_types.get(name.lower(), "")
+                                    ret_type = declared_type if declared_type else "f2c_real"
+                                else:
+                                    ret_type = "f2c_real"
+                            void_n = len(all_call_args)
+                            void_params = ", ".join(["void*"] * void_n) if void_n else "void"
+                            self._emit(f"{ret_type} {abi}({void_params});")
                         self._extern_func_decls.add(abi)
-                        ret_type = self._func_ret_types.get(name.lower(), "f2c_integer")
+                        ret_type = self._func_ret_types.get(name.lower(), "")
+                        if not ret_type:
+                            # Use Fortran implicit typing (first letter) for unknown functions
+                            first = name[0].lower() if name else 'x'
+                            if first in 'ijklmn':
+                                ret_type = "f2c_integer"
+                            elif name.lower() in getattr(self, '_external_names', set()):
+                                # EXTERNAL function with no explicit type: check local type declaration
+                                declared_type = self._local_var_types.get(name.lower(), "")
+                                ret_type = declared_type if declared_type else "f2c_real"
+                            else:
+                                ret_type = "f2c_real"
                         void_n = len(all_call_args)
                         void_params = ", ".join(["void*"] * void_n) if void_n else "void"
                         self._emit(f"{ret_type} {abi}({void_params});")

@@ -9612,6 +9612,9 @@ class CppGenerator:
                 elif isinstance(a, dict) and a.get("__type__") == "UnaryOp":
                     # Unary op like -7: wrap in f2c_arg for void* ABI
                     call_arg_strs.append(f"f2c_arg({self._expr_str(a)})")
+                elif isinstance(a, dict) and a.get("__type__") == "BinaryOp":
+                    # Binary op like NSPL/3: wrap in f2c_arg for void* ABI
+                    call_arg_strs.append(f"f2c_arg({self._expr_str(a)})")
                 elif isinstance(a, dict):
                     call_arg_strs.append(self._expr_str(a))
                 else:

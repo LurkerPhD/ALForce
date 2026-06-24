@@ -63,6 +63,25 @@ struct data_var {
     bool operator>=(const T& v) const { return val >= v; }
 };
 
+// ── Logical operators for data_var<f2c_logical> ──────────────────
+// f2c_logical's friend operators take f2c_logical by value. When
+// data_var<f2c_logical> is used with || or &&, the implicit conversion
+// via operator T&() followed by explicit operator bool() creates
+// ambiguity with built-in operator||(bool, bool). These overloads
+// resolve by taking data_var directly and converting via const T&.
+
+template<typename T>
+inline f2c_logical operator||(const data_var<T>& a, const data_var<T>& b) {
+    const T& av = a; const T& bv = b;
+    return av || bv;
+}
+
+template<typename T>
+inline f2c_logical operator&&(const data_var<T>& a, const data_var<T>& b) {
+    const T& av = a; const T& bv = b;
+    return av && bv;
+}
+
 // ── Array DATA initialization ──────────────────────────────────
 
 template<typename T, std::size_t N>

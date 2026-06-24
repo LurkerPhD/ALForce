@@ -329,6 +329,14 @@ struct common_ref {
     operator const T&() const { return *_ptr; }
     T& operator=(const T& v)  { *_ptr = v; return *_ptr; }
 
+    // common_ref-to-common_ref assignment copies the VALUE, not the pointer.
+    // Without this, the implicit copy-assignment operator copies _ptr (pointer
+    // aliasing), breaking COMMON blocks that have separate common_ref instances.
+    common_ref& operator=(const common_ref& other) {
+        *_ptr = *other._ptr;
+        return *this;
+    }
+
     // Allow use in boolean contexts (if, while, etc.) for integer/logical types
     explicit operator bool() const { return static_cast<bool>(*_ptr); }
 

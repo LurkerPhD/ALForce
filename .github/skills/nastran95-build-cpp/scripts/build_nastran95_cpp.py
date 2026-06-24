@@ -10,6 +10,11 @@ NASTRAN-95 Incremental C++ Conversion & Build Script
 4. Logs fallback reasons to build_test/f2c_log/
 
 Usage:
+    pypy3 scripts/build_nastran95_cpp.py                    # Full run (debug)
+    pypy3 scripts/build_nastran95_cpp.py --mode release     # Release build
+    pypy3 scripts/build_nastran95_cpp.py --mode debug       # Debug build (default)
+
+Usage:
     pypy3 scripts/build_nastran95_cpp.py                    # Full run
     pypy3 scripts/build_nastran95_cpp.py --clean            # Fresh start
     pypy3 scripts/build_nastran95_cpp.py --jobs 8           # Parallel build
@@ -46,19 +51,26 @@ RUN_PIPELINE = PROJECT_ROOT / 'run_pipeline.py'
 
 DEFAULT_BUILD_DIR = PROJECT_ROOT / 'build_nastran' / 'nastran_cpp'
 
-# ── Compiler flags ─────────────────────────────────────────────
-FFLAGS = ' '.join([
-    '-g -w', '-fno-range-check', '-fno-automatic', '-fcray-pointer',
-    '-fallow-argument-mismatch', '-fallow-invalid-boz',
-])
-CXXFLAGS = ' '.join([
-    '-std=c++17', '-O0', '-g',
-    # Flags are set by the generated .cpp itself.
-    # ABI settings below match the NASTRAN Fortran build (gfortran, default sizes):
-    #   integer = 4 bytes, real = 4 bytes, compiler = gfortran
-    # (No -DF2C_INTEGER_IS_I8, -DF2C_REAL_IS_DOUBLE, etc.)
-    '',
-])
+# ── Compiler flags (computed per-mode) ─────────────────────────
+def _get_flags(mode: str) -> tuple[str, str]:
+    # Return (fflags, cxxflags) for the given build mode.
+    if mode == "release":
+        fflags = ' '.join([
+            '-O2 -w', '-fno-range-check', '-fno-automatic', '-fcray-pointer',
+            '-fallow-argument-mismatch', '-fallow-invalid-boz',
+        ])
+        cxxflags = ' '.join([
+            '-std=c++17', '-O2',
+        ])
+    else:  # debug
+        fflags = ' '.join([
+            '-g -w', '-fno-range-check', '-fno-automatic', '-fcray-pointer',
+            '-fallow-argument-mismatch', '-fallow-invalid-boz',
+        ])
+        cxxflags = ' '.join([
+            '-std=c++17', '-O0', '-g',
+        ])
+    return fflags, cxxflags
 
 # Runtime include paths for generated C++
 RUNTIME_DIR = PROJECT_ROOT / 'src'
@@ -209,13 +221,13 @@ def setup_build_dir(build_dir: Path) -> None:
 # Phase 3 — Makefile generation (mixed .f / .cpp)
 # ═══════════════════════════════════════════════════════════════
 
-def _gen_root_makefile(build_dir: Path) -> str:
+def _gen_root_makefile(build_dir: Path, cxxflags: str) -> str:
     """Root Makefile: build libfcom.so from common_blocks.cpp."""
     bin_dir = build_dir / 'bin'
     return f"""# Root Makefile — COMMON block shared library
 DELETE = rm -f
 CXX = g++
-CXXFLAGS += {CXXFLAGS} -I$(RUNTIME_DIR) -fPIC
+CXXFLAGS += {cxxflags} -I$(RUNTIME_DIR) -fPIC
 RUNTIME_DIR = {RUNTIME_DIR}
 BUILD_DIR = {build_dir}
 BIN_DIR = {bin_dir}
@@ -240,7 +252,7 @@ clean:
 """
 
 
-def _gen_mis_makefile(build_mis: Path, converted: set[str]) -> str:
+def _gen_mis_makefile(build_mis: Path, converted: set[str], fflags: str, cxxflags: str) -> str:
     """Makefile for MIS library with explicit .f/.cpp lists."""
     all_stems = sorted({p.stem for p in build_mis.glob('*.f')})
     f_list  = [f'{s}.f' for s in all_stems if s not in converted]
@@ -266,8 +278,8 @@ def _gen_mis_makefile(build_mis: Path, converted: set[str]) -> str:
 DELETE = rm -f
 FC = gfortran
 CXX = g++
-FFLAGS += {FFLAGS}
-CXXFLAGS += {CXXFLAGS} -I$(RUNTIME_DIR) -I$(BUILD_DIR) -I$(BUILD_DIR)/f2c_temp -lstdc++
+FFLAGS += {fflags}
+CXXFLAGS += {cxxflags} -I$(RUNTIME_DIR) -I$(BUILD_DIR) -I$(BUILD_DIR)/f2c_temp -lstdc++
 AR = ar
 MOD = cr
 RUNTIME_DIR = {RUNTIME_DIR}
@@ -293,7 +305,7 @@ clean:
 """
 
 
-def _gen_bd_makefile(build_bd: Path, converted: set[str]) -> str:
+def _gen_bd_makefile(build_bd: Path, converted: set[str], fflags: str, cxxflags: str) -> str:
     """Makefile for Block Data objects — explicit source paths."""
     all_stems = sorted({p.stem for p in build_bd.glob('*.f')})
     f_list  = [f'{s}.f' for s in all_stems if s not in converted]
@@ -323,8 +335,8 @@ def _gen_bd_makefile(build_bd: Path, converted: set[str]) -> str:
 DELETE = rm -f
 FC = gfortran
 CXX = g++
-FFLAGS += {FFLAGS}
-CXXFLAGS += {CXXFLAGS} -I$(RUNTIME_DIR) -I$(BUILD_DIR) -I$(BUILD_DIR)/f2c_temp
+FFLAGS += {fflags}
+CXXFLAGS += {cxxflags} -I$(RUNTIME_DIR) -I$(BUILD_DIR) -I$(BUILD_DIR)/f2c_temp
 RUNTIME_DIR = {RUNTIME_DIR}
 BUILD_DIR = {build_bd.parent}
 
@@ -344,7 +356,7 @@ clean:
 
 
 def _gen_mds_makefile(build_mds: Path, build_bd: Path, build_mis: Path,
-                      converted: set[str]) -> str:
+                      converted: set[str], fflags: str, cxxflags: str) -> str:
     """Makefile for MDS executables — mixed Fortran / C++."""
     all_stems = sorted({p.stem for p in build_mds.glob('*.f')})
     f_list  = [f'{s}.f' for s in all_stems if s not in converted]
@@ -414,8 +426,8 @@ def _gen_mds_makefile(build_mds: Path, build_bd: Path, build_mis: Path,
 DELETE = rm -f
 FC = gfortran
 CXX = g++
-FFLAGS += {FFLAGS}
-CXXFLAGS += {CXXFLAGS} -I$(RUNTIME_DIR) -I$(BUILD_DIR) -I$(BUILD_DIR)/f2c_temp
+FFLAGS += {fflags}
+CXXFLAGS += {cxxflags} -I$(RUNTIME_DIR) -I$(BUILD_DIR) -I$(BUILD_DIR)/f2c_temp
 RUNTIME_DIR = {RUNTIME_DIR}
 BUILD_DIR = {build_mds.parent}
 NASTTRAN_OBJS = {' '.join(nastran_objs)}
@@ -451,27 +463,27 @@ clean:
 """
 
 
-def regenerate_makefiles(build_dir: Path, converted: set[str]) -> None:
+def regenerate_makefiles(build_dir: Path, converted: set[str], fflags: str, cxxflags: str) -> None:
     """Write Makefiles for root, mis/, bd/, mds/ with current converted set."""
     build_mis = build_dir / 'mis'
     build_bd  = build_dir / 'bd'
     build_mds = build_dir / 'mds'
 
     (build_dir / 'Makefile').write_text(
-        _gen_root_makefile(build_dir))
+        _gen_root_makefile(build_dir, cxxflags))
     (build_mis / 'Makefile').write_text(
-        _gen_mis_makefile(build_mis, converted))
+        _gen_mis_makefile(build_mis, converted, fflags, cxxflags))
     (build_bd / 'Makefile').write_text(
-        _gen_bd_makefile(build_bd, converted))
+        _gen_bd_makefile(build_bd, converted, fflags, cxxflags))
     (build_mds / 'Makefile').write_text(
-        _gen_mds_makefile(build_mds, build_bd, build_mis, converted))
+        _gen_mds_makefile(build_mds, build_bd, build_mis, converted, fflags, cxxflags))
 
 
 # ═══════════════════════════════════════════════════════════════
 # Phase 3 — Build
 # ═══════════════════════════════════════════════════════════════
 
-def build_all(build_dir: Path, jobs: int) -> tuple[bool, str]:
+def build_all(build_dir: Path, jobs: int, fflags: str = '', cxxflags: str = '') -> tuple[bool, str]:
     """Build root (libfcom.so) + MIS library + BD objects + MDS executables.
 
     Returns (success, full_build_output).  No output is printed to screen."""
@@ -605,7 +617,8 @@ def _clean_objects(build_dir: Path) -> None:
 
 
 def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
-                        converted: set[str], jobs: int) -> dict:
+                        converted: set[str], jobs: int,
+                        fflags: str, cxxflags: str) -> dict:
     """Test a single file as .cpp: copy from f2c_temp → build, compile, benchmark.
 
     Returns a dict:
@@ -622,7 +635,7 @@ def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
         shutil.copy2(str(src_h), str(dst_h))
 
     test_set = converted | {stem}
-    regenerate_makefiles(build_dir, test_set)
+    regenerate_makefiles(build_dir, test_set, fflags, cxxflags)
     print(f"    building with {stem}.cpp ...", end=' ', flush=True)
 
     log_dir = build_dir / 'f2c_log'
@@ -634,7 +647,7 @@ def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
     nastran_exe = build_dir / 'bin' / 'nastran'
 
     # ── Build ──
-    ok, build_output = build_all(build_dir, jobs)
+    ok, build_output = build_all(build_dir, jobs, fflags, cxxflags)
     build_log.write_text(build_output)
 
     if not ok:
@@ -714,7 +727,8 @@ def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
 def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path,
                      converted: set[str], f2c_temp: Path, jobs: int,
                      keep_going: bool = False, resume_from: str = '',
-                     fallback_after_test: bool = False) \
+                     fallback_after_test: bool = False,
+                     fflags: str = '', cxxflags: str = '') \
                      -> tuple[set[str], list[dict]]:
     """Test each successfully-converted file one at a time.
 
@@ -758,7 +772,8 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
               f"{_c['yellow']}{_n_bench}({_p(_n_bench)}){_c['reset']}/"
               f"{_proc}] {subdir}/{stem}  ", flush=True)
         info = _per_file_test_stem(
-            stem, subdir, build_dir, f2c_temp, converted, jobs)
+            stem, subdir, build_dir, f2c_temp, converted, jobs,
+            fflags, cxxflags)
         ts = time.strftime('%Y-%m-%d %H:%M:%S')
         if info['passed']:
             if not fallback_after_test:
@@ -912,11 +927,13 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
           dry_run: bool = False, resume: bool = False,
           f2c: bool = False, keep_going: bool = False,
           targets: 'list[str]' = None,
-          fallback_after_test: bool = False) -> None:
+          fallback_after_test: bool = False,
+          mode: str = 'debug') -> None:
     """Orchestrate the full pipeline."""
     build_dir = build_dir.resolve()
     f2c_temp = build_dir / 'f2c_temp'
     log_dir = build_dir / 'f2c_log'
+    fflags, cxxflags = _get_flags(mode)
 
     # ── Clean ──
     if clean and build_dir.exists():
@@ -1096,7 +1113,7 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
     # Write initial converted.txt + Makefiles
     (build_dir / 'converted.txt').write_text(
         '\n'.join(sorted(converted)) + '\n')
-    regenerate_makefiles(build_dir, converted)
+    regenerate_makefiles(build_dir, converted, fflags, cxxflags)
     print(f"  Current .cpp count: {len(converted)}")
     print(f"  Candidates to test:  {len(success_src_subdir)}")
 
@@ -1112,7 +1129,8 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
         final_converted, new_failures, new_successes = incremental_test(
             success_src_subdir, build_dir, converted, f2c_temp, jobs,
             keep_going=keep_going, resume_from=resume_from,
-            fallback_after_test=fallback_after_test)
+            fallback_after_test=fallback_after_test,
+            fflags=fflags, cxxflags=cxxflags)
 
         all_failures = prev_failures + new_failures
     else:
@@ -1185,13 +1203,18 @@ def main() -> None:
     parser.add_argument('--fallback-after-test', action='store_true',
                         help='Even if build+benchmark pass, revert the file to Fortran '
                              '(useful for testing conversion without committing to it).')
+    parser.add_argument('--mode', '-m', choices=['debug', 'release'],
+                        default='debug',
+                        help='Build mode: debug (-O0 -g) or release (-O2)'
+                             ' (default: debug)')
     args = parser.parse_args()
 
     build(Path(args.build_dir), args.jobs,
           clean=args.clean, dry_run=args.dry_run, resume=args.resume,
           f2c=args.f2c, keep_going=args.keep_going,
           targets=args.target or None,
-          fallback_after_test=args.fallback_after_test)
+          fallback_after_test=args.fallback_after_test,
+          mode=args.mode)
 
 
 if __name__ == '__main__':

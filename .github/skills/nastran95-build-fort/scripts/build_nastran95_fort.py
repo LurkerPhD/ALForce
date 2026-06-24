@@ -11,10 +11,12 @@ build directory to avoid fighting with GNU Make's VPATH limitations.
 For MDS and BD, we use explicit source paths in compilation rules.
 
 Usage:
-    python tools/build.py                    # Build in default build/ directory
-    python tools/build.py --build-dir /path  # Custom build directory
-    python tools/build.py --clean            # Clean build artifacts
-    python tools/build.py --jobs 4           # Parallel build
+    python tools/build.py                        # Build in default build/ directory (debug)
+    python tools/build.py --build-dir /path      # Custom build directory
+    python tools/build.py --clean                # Clean build artifacts
+    python tools/build.py --jobs 4               # Parallel build
+    python tools/build.py --mode release         # Release build
+    python tools/build.py --mode debug           # Debug build
 """
 
 import sys
@@ -32,17 +34,19 @@ SOURCE_MIS   = NASTRAN_ROOT / 'source' / 'mis'
 SOURCE_MDS   = NASTRAN_ROOT / 'source' / 'mds'
 SOURCE_BD    = NASTRAN_ROOT / 'source' / 'bd'
 
-FFLAGS = ' '.join([
-    '-g -w',
-    '-fno-range-check',
-    '-fno-automatic',
-    '-fcray-pointer',
-    '-fallow-argument-mismatch',
-    '-fallow-invalid-boz',
-])
+def _get_fflags(mode: str) -> str:
+    # Return Fortran flags for the given build mode.
+    base = ' '.join([
+        '-fno-range-check', '-fno-automatic', '-fcray-pointer',
+        '-fallow-argument-mismatch', '-fallow-invalid-boz',
+    ])
+    if mode == 'release':
+        return f'-O2 -w {base}'
+    else:  # debug
+        return f'-g -w {base}'
 
 
-def build_mis_library(build_mis, jobs):
+def build_mis_library(build_mis, jobs, fflags):
     """
     Build libnastran.a out-of-source by symlinking source files
     into the build directory and running make there.
@@ -60,7 +64,7 @@ def build_mis_library(build_mis, jobs):
     content = f"""# MIS Library Makefile - Out-of-Source Build
 DELETE = rm -f
 FC = gfortran
-FFLAGS += {FFLAGS}
+FFLAGS += {fflags}
 AR = ar
 MOD = cr
 
@@ -99,7 +103,7 @@ clean:
     print(f"[BUILD] libnastran.a built successfully ({build_mis / 'libnastran.a'})")
 
 
-def build_bd_objects(build_bd, jobs):
+def build_bd_objects(build_bd, jobs, fflags):
     """
     Compile Block Data files from source/bd/ into build/bd/.
     """
@@ -120,7 +124,7 @@ def build_bd_objects(build_bd, jobs):
     makefile = build_bd / 'Makefile'
     content = f"""DELETE = rm -f
 FC = gfortran
-FFLAGS += {FFLAGS}
+FFLAGS += {fflags}
 
 OBJS = {' '.join(obj_list)}
 
@@ -149,7 +153,7 @@ clean:
     print(f"[BUILD] Block Data objects compiled ({build_bd}/)")
 
 
-def build_executables(build_mds, build_bd, build_mis, jobs):
+def build_executables(build_mds, build_bd, build_mis, jobs, fflags):
     """
     Build NASTRAN executables out-of-source.
     MDS source files are symlinked, BD objects are referenced from build_bd/.
@@ -200,7 +204,7 @@ def build_executables(build_mds, build_bd, build_mis, jobs):
     makefile = build_mds / 'Makefile'
     content = f"""DELETE = rm -f
 FC = gfortran
-FFLAGS += {FFLAGS}
+FFLAGS += {fflags}
 
 NASTTRAN_OBJS = {' '.join(nastran_objs)}
 BD_OBJS = {' '.join(bd_objs)}
@@ -302,13 +306,14 @@ def _update_build_tag(build_dir, clean_first):
     return True
 
 
-def build(build_dir, jobs, clean_first=False):
+def build(build_dir, jobs, clean_first=False, mode='debug'):
     """Perform the out-of-source build."""
     build_dir = Path(build_dir).resolve()
     build_mis = build_dir / 'mis'
     build_mds = build_dir / 'mds'
     build_bd  = build_dir / 'bd'
     build_bin = build_dir / 'bin'
+    fflags = _get_fflags(mode)
 
     # Clean if requested
     if clean_first and build_dir.exists():
@@ -320,13 +325,13 @@ def build(build_dir, jobs, clean_first=False):
         d.mkdir(parents=True, exist_ok=True)
 
     # Step 1: Build MIS library
-    build_mis_library(build_mis, jobs)
+    build_mis_library(build_mis, jobs, fflags)
 
     # Step 2: Compile BD objects
-    build_bd_objects(build_bd, jobs)
+    build_bd_objects(build_bd, jobs, fflags)
 
     # Step 3: Build executables
-    build_executables(build_mds, build_bd, build_mis, jobs)
+    build_executables(build_mds, build_bd, build_mis, jobs, fflags)
 
     # Copy executables to build/bin/ and project executables/
     project_bin = PROJECT_ROOT / 'build_nastran' / 'nastran_fort' / 'bin'
@@ -354,10 +359,14 @@ def main():
                         help=f'Number of parallel jobs (default: {cpu_count()})')
     parser.add_argument('--clean', '-c', action='store_true',
                         help='Clean build directory before building')
+    parser.add_argument('--mode', '-m', choices=['debug', 'release'],
+                        default='debug',
+                        help='Build mode: debug (-O0 -g) or release (-O2)'
+                             ' (default: debug)')
     args = parser.parse_args()
 
     build_dir = Path(args.build_dir) if args.build_dir else PROJECT_ROOT / 'build_nastran' / 'nastran_fort'
-    build(build_dir, args.jobs, clean_first=args.clean)
+    build(build_dir, args.jobs, clean_first=args.clean, mode=args.mode)
 
 
 if __name__ == '__main__':

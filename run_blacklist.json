@@ -73,6 +73,7 @@
         "multi_nastran_mock",
         "arg_mismatch_fewer",
         "arg_mismatch_type",
+        "multi_fallback_subdir",
         "read_i",
         "read_fmt_real",
         "read_fmt_slash",

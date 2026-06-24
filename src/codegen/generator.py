@@ -156,6 +156,7 @@ class CppGenerator:
         self._do_vars: set = set()  # do-loop variables (declared inline in for-init)
         self._hoisted_do_vars: set = set()  # do-loop variables already hoisted to function scope
         self._do_loop_labels: set = set()  # labels of enclosing DO loops (for goto→continue conversion)
+        self._do_non_continue_labels: set = set()  # subset of _do_loop_labels whose terminal is NOT CONTINUE
         self._current_do_label: int = 0  # label of the innermost (current) DO loop
         self._all_do_loop_labels: set = set()  # ALL DO loop terminal labels (persists across function scope)
         self._used_labels: set = set()  # labels already emitted in current function scope
@@ -7557,16 +7558,28 @@ class CppGenerator:
         self._emit(f"f2c_integer {tmp_var} = {expr_str};")
         if neg_lbl:
             if neg_lbl in self._do_loop_labels and neg_lbl == self._current_do_label:
-                self._emit(f"if ({tmp_var} < 0) continue;")
+                if neg_lbl in self._do_non_continue_labels:
+                    self._emit(f"if ({tmp_var} < 0) goto label_{neg_lbl};")
+                else:
+                    self._emit(f"if ({tmp_var} < 0) continue;")
             elif neg_lbl in self._do_loop_labels:
-                self._emit(f"if ({tmp_var} < 0) goto label_{neg_lbl}_cont;")
+                if neg_lbl in self._do_non_continue_labels:
+                    self._emit(f"if ({tmp_var} < 0) goto label_{neg_lbl};")
+                else:
+                    self._emit(f"if ({tmp_var} < 0) goto label_{neg_lbl}_cont;")
             else:
                 self._emit(f"if ({tmp_var} < 0) goto label_{neg_lbl};")
         if zero_lbl:
             if zero_lbl in self._do_loop_labels and zero_lbl == self._current_do_label:
-                self._emit(f"if ({tmp_var} == 0) continue;")
+                if zero_lbl in self._do_non_continue_labels:
+                    self._emit(f"if ({tmp_var} == 0) goto label_{zero_lbl};")
+                else:
+                    self._emit(f"if ({tmp_var} == 0) continue;")
             elif zero_lbl in self._do_loop_labels:
-                self._emit(f"if ({tmp_var} == 0) goto label_{zero_lbl}_cont;")
+                if zero_lbl in self._do_non_continue_labels:
+                    self._emit(f"if ({tmp_var} == 0) goto label_{zero_lbl};")
+                else:
+                    self._emit(f"if ({tmp_var} == 0) goto label_{zero_lbl}_cont;")
             else:
                 self._emit(f"if ({tmp_var} == 0) goto label_{zero_lbl};")
         if pos_lbl:
@@ -10197,6 +10210,30 @@ class CppGenerator:
         # Track label so gotos targeting the loop terminal emit 'continue' not 'goto label_X'
         if label:
             self._do_loop_labels.add(label)
+
+        # Detect whether the terminal statement is a CONTINUE or not.
+        # For non-CONTINUE terminals (e.g. "10 j = j + 1"), a goto must
+        # execute the terminal, not skip it with 'continue'.
+        # For shared-label DO loops (e.g. do 20 ... do 20 ... 20 continue),
+        # the label matches a nested DoLoop — recurse into its body.
+        terminal_is_continue = False
+        if label:
+            for s in stmt.get("body", []):
+                if isinstance(s, dict) and s.get("label") == label:
+                    nt = s.get("node_type", 0)
+                    if nt == 19:  # NodeType.CONTINUE
+                        terminal_is_continue = True
+                    elif nt == 10:  # NodeType.DoLoop — shared label with nested DO
+                        # The terminal statement is inside the nested DO's body
+                        for inner_s in s.get("body", []):
+                            if isinstance(inner_s, dict) and inner_s.get("label") == label:
+                                if inner_s.get("node_type") == 19:
+                                    terminal_is_continue = True
+                                break
+                    break
+        if label and not terminal_is_continue:
+            self._do_non_continue_labels.add(label)
+
         saved_do_label = self._current_do_label
         if label:
             self._current_do_label = label
@@ -10238,10 +10275,13 @@ class CppGenerator:
         self.indent_level += 1
         for s in stmt.get("body", []):
             # Suppress label emission in body if it matches the loop label
-            # (avoids duplicate labels in patterns like "do 10 ... 10 continue")
+            # (avoids duplicate labels in patterns like "do 10 ... 10 continue").
+            # However, for non-CONTINUE terminals, we MUST keep the label so that
+            # "goto 10" can jump to the terminal statement and execute it.
             if label and isinstance(s, dict) and s.get("label") == label:
-                s = dict(s)  # shallow copy
-                s["label"] = 0  # suppress the label
+                if terminal_is_continue:
+                    s = dict(s)  # shallow copy
+                    s["label"] = 0  # suppress the label
             self._emit_statement(s)
         self.indent_level -= 1
 
@@ -10257,7 +10297,14 @@ class CppGenerator:
         if label:
             # External label (after closing brace) for forward gotos from
             # outside the loop that target this label (avoid "crosses init").
-            if label not in self._used_labels:
+            # For non-CONTINUE terminals, the label is already placed on the
+            # terminal statement inside the for-loop body — no external label.
+            if not terminal_is_continue:
+                if label not in self._used_labels:
+                    self._used_labels.add(label)
+                    # label is already inside the body; mark used to avoid
+                    # duplicate errors from _emit_label elsewhere
+            elif label not in self._used_labels:
                 self._used_labels.add(label)
                 self._emit(f"label_{label}: ;")
 
@@ -10269,6 +10316,7 @@ class CppGenerator:
 
         if label:
             self._do_loop_labels.discard(label)
+            self._do_non_continue_labels.discard(label)
             self._all_do_loop_labels.add(label)
             self._current_do_label = saved_do_label
 
@@ -10439,15 +10487,23 @@ class CppGenerator:
             else:
                 self._emit(f"// assigned GOTO (target: {var})")
         elif label:
-            # If the goto target is the current (innermost) DO loop terminal
-            # label, emit 'continue' (skips to next iteration).
+            # If the goto target is a DO loop terminal label,
+            # emit the appropriate jump depending on whether the
+            # terminal is CONTINUE (no-op) or a real statement.
             if label in self._do_loop_labels and label == self._current_do_label:
-                self._emit("continue;")
+                if label in self._do_non_continue_labels:
+                    self._emit(f"goto label_{label};")
+                else:
+                    self._emit("continue;")
             elif label in self._do_loop_labels:
-                # Target is an outer loop's terminal label. Use the internal
-                # continuation label placed before the outer loop's closing brace
-                # to ensure the goto continues the outer loop, not exits it.
-                self._emit(f"goto label_{label}_cont;")
+                # Target is an outer loop's terminal label.
+                if label in self._do_non_continue_labels:
+                    # Non-CONTINUE terminal: jump to it (execute it, loop continues)
+                    self._emit(f"goto label_{label};")
+                else:
+                    # CONTINUE terminal: jump to internal continuation label
+                    # placed before the outer loop's closing brace
+                    self._emit(f"goto label_{label}_cont;")
             else:
                 self._emit(f"goto label_{label};")
 

@@ -15,8 +15,9 @@ Usage:
   python run.py --fc ifort                # use ifort
   python run.py -j4                       # parallel build
   python run.py --filter common           # filter by name
-  python run.py --clean                   # wipe build dir
-  python run.py --int8 --real8            # 8-byte flags
+  python run.py                           # default: clean build dir
+  python run.py --no-clean               # skip cleaning build dir
+  python run.py --int8                   # 8-byte integer & real flags
 """
 
 import sys, subprocess, argparse, time, os, json, re
@@ -98,9 +99,8 @@ def main():
     p.add_argument("names", nargs="*", help="Test names (default: all)")
     p.add_argument("-j", "--jobs", type=int, default=0, help="Parallel jobs")
     p.add_argument("--filter", default="", help="Filter by name substring")
-    p.add_argument("--clean", action="store_true", help="Wipe build dir")
-    p.add_argument("-i8", "--int8", action="store_true", help="INTEGER is 8 bytes")
-    p.add_argument("-r8", "--real8", action="store_true", help="REAL is 8 bytes")
+    p.add_argument("--no-clean", action="store_true", help="Skip cleaning build dir")
+    p.add_argument("-i8", "--int8", action="store_true", help="INTEGER & REAL are 8 bytes")
     p.add_argument("--fc", "--fortran-compiler", dest="fc", default="ifort")
     p.add_argument("--cc", "--cpp-compiler", dest="cc", default="g++")
     p.add_argument("--mode", "-m", choices=["debug", "release", "d", "r"],
@@ -115,6 +115,7 @@ def main():
     args = p.parse_args()
 
     fc_short = compiler_short(args.fc)
+    int8_suffix = "_i8" if args.int8 else "_i4"
     blacklist = load_blacklist()
     bl = blacklist.get(fc_short, set())
 
@@ -137,14 +138,14 @@ def main():
     if args.refresh_cache:
         removed = 0
         for t in active:
-            txt = TEST_DIR / f"{t}_{fc_short}.txt"
+            txt = TEST_DIR / f"{t}_{fc_short}{int8_suffix}.txt"
             if txt.exists():
                 txt.unlink()
                 removed += 1
         if removed:
             print(f"{ts()} {yellow(f'Removed {removed} cached .txt file(s)')}")
 
-    if args.clean and BUILD_DIR.exists():
+    if not args.no_clean and BUILD_DIR.exists():
         import shutil
         shutil.rmtree(BUILD_DIR)
 
@@ -176,8 +177,9 @@ def main():
         f"-DCMAKE_Fortran_COMPILER={args.fc}",
         f"-DCMAKE_CXX_COMPILER={args.cc}",
     ]
-    if args.int8:  cfg_cmd.append("-DINT8=ON")
-    if args.real8: cfg_cmd.append("-DREAL8=ON")
+    cfg_cmd.append(f"-DINT8={'ON' if args.int8 else 'OFF'}")
+    if args.int8:
+        cfg_cmd.append("-DREAL8=ON")
 
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -226,7 +228,7 @@ def main():
         cached_tests = set()
         build_fort = []
         for t in todo:
-            txt = TEST_DIR / f"{t}_{fc_short}.txt"
+            txt = TEST_DIR / f"{t}_{fc_short}{int8_suffix}.txt"
             if txt.is_file():
                 cached_tests.add(t)
             else:
@@ -421,23 +423,35 @@ def main():
     passed = []
     diffs = []
     
-    if args.run == "fort":
-        # Build succeeded: run Fortran executables and save output
+    if args.run in ("fort", "diff"):
+        # Run Fortran executables and save output to cache
+        test_iter = todo if args.run == "fort" else test_names
         saved = 0
-        for t in todo:
+        for t in test_iter:
+            cache_path = TEST_DIR / f"{t}_{fc_short}{int8_suffix}.txt"
+            if args.run == "diff" and cache_path.exists():
+                continue  # already cached
             exe = BUILD_DIR / "gen" / t / f"f2c_{t}_{fc_short}"
             if exe.is_file():
                 try:
                     r = subprocess.run([str(exe)], capture_output=True, text=True,
+                                      errors="replace",
                                       timeout=10, stdin=subprocess.DEVNULL,
                                       cwd=BUILD_DIR)
-                    (TEST_DIR / f"{t}_{fc_short}.txt").write_text(r.stdout)
+                    output = r.stdout
+                    if r.stderr:
+                        output += "\n" + r.stderr
+                    cache_path.write_text(output, encoding="utf-8")
                     saved += 1
-                    print(f"  {green(f'Saved {t}_{fc_short}.txt')}")
+                    if args.run == "fort":
+                        print(f"  {green(f'Saved {t}_{fc_short}{int8_suffix}.txt')}")
                 except Exception as e:
                     print(f"  {red(f'FAIL {t}: {e}')}")
         if saved:
-            print(f"  {green(f'{saved} output files saved')}")
+            msg = f"{saved} output files saved" if args.run == "fort" else f"Cached {saved} Fortran output file(s) for future runs"
+            color = green if args.run == "fort" else yellow
+            print(f"  {color(msg)}", end="", flush=True)
+        print()
 
     if args.run == "diff" and test_names:
         print()

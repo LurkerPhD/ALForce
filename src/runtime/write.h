@@ -863,7 +863,12 @@ inline void write_default_fp(FILE* fp, T val) {
 #ifdef F2C_REAL_IS_DOUBLE
         std::string s = fortran_list_real<15>((double)val);
         fprintf(fp, "%s", s.c_str());
+#elif defined(F2C_COMPILER_IFORT)
+        // ifort REAL*4 (float): use 7-digit ifort-compatible format
+        std::string s = fortran_list_real_r4((double)val);
+        fprintf(fp, "%s", s.c_str());
 #else
+        // gfortran REAL*4 (float): use 9-digit gfortran-compatible format
         std::string s = fortran_list_real<9>((double)val);
         fprintf(fp, "%s", s.c_str());
 #endif
@@ -904,20 +909,23 @@ inline void write_default_fp(FILE* fp, T val) {
     } else if constexpr (std::is_same_v<T, f2c_complex>) {
         // Fortran format: leading space, then (re,im) with no inner spaces
         // Format each component using fortran_list_real (f2c_complex always has float components)
+#ifdef F2C_COMPILER_IFORT
+        std::string rs = fortran_list_real_r4((double)val.r);
+        std::string is = fortran_list_real_r4((double)val.i);
+#else
         constexpr int cp = 9;  // always single-precision (9 significant digits)
-        {
-            std::string rs = fortran_list_real<cp>((double)val.r);
-            std::string is = fortran_list_real<cp>((double)val.i);
-            // Strip leading spaces
-            size_t rs_start = rs.find_first_not_of(' ');
-            size_t is_start = is.find_first_not_of(' ');
-            if (rs_start != std::string::npos) rs = rs.substr(rs_start);
-            if (is_start != std::string::npos) is = is.substr(is_start);
-            // Strip trailing spaces
-            while (!rs.empty() && rs.back() == ' ') rs.pop_back();
-            while (!is.empty() && is.back() == ' ') is.pop_back();
-            fprintf(fp, " (%s,%s)", rs.c_str(), is.c_str());
-        }
+        std::string rs = fortran_list_real<cp>((double)val.r);
+        std::string is = fortran_list_real<cp>((double)val.i);
+#endif
+        // Strip leading spaces
+        size_t rs_start = rs.find_first_not_of(' ');
+        size_t is_start = is.find_first_not_of(' ');
+        if (rs_start != std::string::npos) rs = rs.substr(rs_start);
+        if (is_start != std::string::npos) is = is.substr(is_start);
+        // Strip trailing spaces
+        while (!rs.empty() && rs.back() == ' ') rs.pop_back();
+        while (!is.empty() && is.back() == ' ') is.pop_back();
+        fprintf(fp, " (%s,%s)", rs.c_str(), is.c_str());
     } else if constexpr (std::is_same_v<T, f2c_dcomplex>) {
         {
             std::string rs = fortran_list_real<15>((double)val.r);
@@ -950,12 +958,19 @@ inline void write_default_fp(FILE* fp, T val) {
     } else if constexpr (std::is_same_v<T, f2c_i4>) {
         // INTEGER*4: 12-char field (gfortran I12 / standard F2C_FMT_INTEGER)
         fprintf(fp, " %12d", (int32_t)val);
+    } else if constexpr (std::is_same_v<T, f2c_i8>) {
+        // INTEGER*8: 21-char field (%21ld, matching list-directed format)
+        fprintf(fp, " %21ld", (long)(int64_t)val);
     } else if constexpr (std::is_integral_v<T>) {
         // Integer literal fallback: cast to match F2C_FMT_INTEGER
 #ifdef F2C_INTEGER_IS_I8
         fprintf(fp, F2C_FMT_INTEGER, (int64_t)val);
 #else
-        fprintf(fp, F2C_FMT_INTEGER, (int)val);
+        if constexpr (sizeof(T) >= 8) {
+            fprintf(fp, " %21ld", (long)(int64_t)val);
+        } else {
+            fprintf(fp, F2C_FMT_INTEGER, (int)val);
+        }
 #endif
     } else if constexpr (std::is_floating_point_v<T>) {
         // Float/double literal fallback
@@ -999,19 +1014,21 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
     } else if constexpr (std::is_same_v<T, char>) {
         fprintf(fp, "%c", val);
     } else if constexpr (std::is_same_v<T, f2c_complex>) {
-        {
-            // f2c_complex always has float components (single precision)
-            constexpr int cp = 9;  // always single-precision (9 significant digits)
-            std::string rs = fortran_list_real<cp>((double)val.r);
-            std::string is = fortran_list_real<cp>((double)val.i);
-            size_t rs_start = rs.find_first_not_of(' ');
-            size_t is_start = is.find_first_not_of(' ');
-            if (rs_start != std::string::npos) rs = rs.substr(rs_start);
-            if (is_start != std::string::npos) is = is.substr(is_start);
-            while (!rs.empty() && rs.back() == ' ') rs.pop_back();
-            while (!is.empty() && is.back() == ' ') is.pop_back();
-            fprintf(fp, "(%s,%s)", rs.c_str(), is.c_str());
-        }
+#ifdef F2C_COMPILER_IFORT
+        std::string rs = fortran_list_real_r4((double)val.r);
+        std::string is = fortran_list_real_r4((double)val.i);
+#else
+        constexpr int cp = 9;
+        std::string rs = fortran_list_real<cp>((double)val.r);
+        std::string is = fortran_list_real<cp>((double)val.i);
+#endif
+        size_t rs_start = rs.find_first_not_of(' ');
+        size_t is_start = is.find_first_not_of(' ');
+        if (rs_start != std::string::npos) rs = rs.substr(rs_start);
+        if (is_start != std::string::npos) is = is.substr(is_start);
+        while (!rs.empty() && rs.back() == ' ') rs.pop_back();
+        while (!is.empty() && is.back() == ' ') is.pop_back();
+        fprintf(fp, "(%s,%s)", rs.c_str(), is.c_str());
     } else if constexpr (std::is_same_v<T, f2c_dcomplex>) {
         {
             std::string rs = fortran_list_real<15>((double)val.r);
@@ -1042,11 +1059,18 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
         fprintf(fp, "%s", s.c_str());
     } else if constexpr (std::is_same_v<T, bool>) {
         fprintf(fp, "%c", val ? 'T' : 'F');
+    } else if constexpr (std::is_same_v<T, f2c_i8>) {
+        // INTEGER*8: 21-char field
+        fprintf(fp, " %21ld", (long)(int64_t)val);
     } else if constexpr (std::is_integral_v<T>) {
 #ifdef F2C_INTEGER_IS_I8
         fprintf(fp, F2C_FMT_INTEGER, (int64_t)val);
 #else
-        fprintf(fp, F2C_FMT_INTEGER, (int)val);
+        if constexpr (sizeof(T) >= 8) {
+            fprintf(fp, " %21ld", (long)(int64_t)val);
+        } else {
+            fprintf(fp, F2C_FMT_INTEGER, (int)val);
+        }
 #endif
     } else if constexpr (std::is_floating_point_v<T>) {
         fprintf(fp, F2C_FMT_DOUBLE, (double)val);
@@ -1616,9 +1640,14 @@ struct write_builder {
                       std::is_same_v<std::decay_t<T>, f2c_c32>) {
             std::string rs, is;
             if constexpr (std::is_same_v<std::decay_t<T>, f2c_complex>) {
+#ifdef F2C_COMPILER_IFORT
+                rs = fortran_list_real_r4((double)val.r);
+                is = fortran_list_real_r4((double)val.i);
+#else
                 constexpr int cp = 9;
                 rs = fortran_list_real<cp>((double)val.r);
                 is = fortran_list_real<cp>((double)val.i);
+#endif
             } else if constexpr (std::is_same_v<std::decay_t<T>, f2c_dcomplex>) {
                 rs = fortran_list_real<15>((double)val.r);
                 is = fortran_list_real<15>((double)val.i);
@@ -1673,11 +1702,17 @@ struct write_builder {
             else if constexpr (std::is_same<est_type, f2c_real>::value)
 #ifdef F2C_REAL_IS_DOUBLE
                 est = 24;  // match ifort -r8 field width
+#elif defined(F2C_COMPILER_IFORT)
+                est = 15;  // ifort i4: 15-char field in list-directed
 #else
                 est = 17;  // right-justified in 17-char field
 #endif
             else if constexpr (std::is_same<est_type, f2c_r4>::value)
+#ifdef F2C_COMPILER_IFORT
+                est = 15;  // ifort i4: 15-char field
+#else
                 est = 17;  // REAL*4: 17-char field
+#endif
             else if constexpr (std::is_same<est_type, f2c_double>::value)
                 est = 24;
 #ifdef F2C_INTEGER_IS_I8
@@ -1782,11 +1817,17 @@ struct write_builder {
         else if constexpr (std::is_same<std::decay_t<T>, f2c_real>::value)
 #ifdef F2C_REAL_IS_DOUBLE
             col_pos += 24;  // match ifort -r8 field width
+#elif defined(F2C_COMPILER_IFORT)
+            col_pos += 15;  // ifort i4: 15-char field
 #else
             col_pos += 17;
 #endif
         else if constexpr (std::is_same<std::decay_t<T>, f2c_r4>::value)
+#ifdef F2C_COMPILER_IFORT
+            col_pos += 15;  // ifort i4: 15-char field
+#else
             col_pos += 17;  // REAL*4: 17-char field
+#endif
         else if constexpr (std::is_same<std::decay_t<T>, f2c_double>::value)
             col_pos += 24;
         else {
@@ -2288,27 +2329,20 @@ struct sprintf_builder {
                 // This is what ifort does; do NOT narrow to a smaller type.
                 // Directly append to _buf (with width w) since the raw bytes may
                 // contain NUL chars that would truncate strlen(part).
-                if (w < (int)sizeof(T)) {
+                {
                     char raw[sizeof(T)];
                     std::memcpy(raw, &val, sizeof(T));
                     size_t cpy = std::min((size_t)w, sizeof(T));
                     if (cpy > sizeof(_buf) - _pos - 1) cpy = sizeof(_buf) - _pos - 1;
                     std::memcpy(_buf + _pos, raw, cpy);
                     _pos += cpy;
+                    if (w > (int)sizeof(T)) {
+                        size_t pad = std::min((size_t)(w - (int)sizeof(T)), sizeof(_buf) - _pos - 1);
+                        std::memset(_buf + _pos, ' ', pad);
+                        _pos += pad;
+                    }
                     _buf[_pos] = '\0';
                     return *this;
-                } else {
-                    char raw[sizeof(T)];
-                    std::memcpy(raw, &val, sizeof(T));
-                    size_t cpy = std::min((size_t)w, sizeof(T));
-                    if (cpy > sizeof(part) - 1) cpy = sizeof(part) - 1;
-                    std::memcpy(part, raw, cpy);
-                    if (w > (int)sizeof(T)) {
-                        size_t pad = std::min((size_t)(w - (int)sizeof(T)), sizeof(part) - cpy - 1);
-                        std::memset(part + cpy, ' ', pad);
-                        cpy += pad;
-                    }
-                    part[cpy] = '\0';
                 }
             } else {
                 snprintf(part, sizeof(part), spec, val);

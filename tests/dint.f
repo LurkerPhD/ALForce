@@ -1,7 +1,7 @@
         program dint_example
             implicit none
-            real :: x
-            real :: y
+            real*8 :: x
+            real*8 :: y
             integer(kind=8) :: i1, i2, i3, i4
             
             x = 3.7

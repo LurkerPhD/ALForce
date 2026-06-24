@@ -19,8 +19,8 @@ pypy3 run.py --run f2c  <name> # Fortran → C++ conversion only
 pypy3 run.py --run cpp  <name> # Convert → build → run C++
 pypy3 run.py --run diff <name> # Compare C++ vs cached Fortran
 pypy3 run.py -j4               # Parallel build
-pypy3 run.py --clean           # Full rebuild
-pypy3 run.py --int8 --real8    # 8-byte integer/real flags
+pypy3 run.py --no-clean       # Skip clean (default: clean)
+pypy3 run.py --int8            # 8-byte integer & real flags
 pypy3 run.py -k                # Continue on failure
 pypy3 run.py --fc ifort        # Use ifort (default)
 pypy3 run.py --fc gfortran     # Use gfortran
@@ -35,18 +35,18 @@ pypy3 test_parse.py
 
 Generated C++ code must closely mirror the original Fortran structure — no large boilerplate blocks, no unnecessary wrapper classes or abstraction layers. Complex semantics go into runtime headers; the generated code stays lean and idiomatic.
 
-Always run `pypy3 run.py --real8 --int8 --clean` to verify changes. Especially before git commit. Success is determined by:
+Always run `pypy3 run.py --int8` to verify changes. Especially before git commit. Success is determined by:
 - No errors in `build_test/cmake_build.log`
 - All tests PASS in `build_test/test_run.log` (summary line: no FAIL, ideally no DIFF)
 
-Use `--int8 --real8` by default as this matches the reference ifort configuration. ifort support is priority.
+Use `--int8` by default as this matches the reference ifort configuration. ifort support is priority.
 
 ## ⚠️ Must-Validate Rule: All Tests Must PASS Before Any deepf2c Change
 
 Any modification to files under `deepf2c/` (lexer, parser, analyzer, codegen, runtime headers) **must pass full regression before commit**:
 
 ```bash
-python3 run.py -i8 -r8 --clean
+python3 run.py --int8
 ```
 
 **Requirements**:
@@ -98,10 +98,10 @@ Steps are incremental. Use `--force` to rerun completed steps.
 1. Pick a non-blacklisted test case to fix
 2. Try ifort first; if it fails, try `--fc gfortran`; if both fail → mark SKIP
 3. Modify `deepf2c/runtime/` headers or pipeline scripts
-4. Test: `pypy3 run.py <name> --int8 --real8` — **never run full suite**
+4. Test: `pypy3 run.py <name> --int8` — **never run full suite**
 5. After each PASS, add spec doc `docs/spec/NN-my-fix.md`
-6. Update `PROGRESS.md`: toggle `[ ]` → `[x]`, update stats table. **Do not change structure.**
-7. Run full regression test: `pypy3 run.py --real8 --int8 --clean` — **all tests must PASS before commit**
+6. Update `todo.md`: toggle `[ ]` → `[x]`, update stats table. **Do not change structure.**
+7. Run full regression test: `pypy3 run.py --int8` — **all tests must PASS before commit**
 8. After each fix: `git add -A && git commit -m "..."` with `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com`
 
 ### SKIP Criteria
@@ -130,7 +130,7 @@ If you think a test should be blacklisted, report the issue to the project owner
 | **`f2c_logical` size** | ABI mismatch under `--int8` | `f2c_logical` is affected by `F2C_INTEGER_IS_I8` — use `f2c_logical_t` for ABI-sensitive code |
 | **Template deduction (1-param)** | `operator>(arr1d<T>, T)` fails with mismatched types | Use 2-param `template<T, S>` to avoid deduction ambiguity |
 | **COMMON block order** | Wrong member binding at runtime | Sort members by offset within the block; use `_f2c_comdata_init` guard |
-| **`f2c_complex` narrowing** | Compiler warning under `--real8` | `f2c_complex` always uses `f2c_r4` components; add `static_cast<f2c_r4>` in intrinsics |
+| **`f2c_complex` narrowing** | Compiler warning under `REAL8` | `f2c_complex` always uses `f2c_r4` components; add `static_cast<f2c_r4>` in intrinsics |
 | **0-based indexing** | Generated code inconsistent with Fortran | Always use `operator()` (1-based), never `operator[]` or raw pointer arithmetic |
 | **Missing intrinsic mapping** | Intrinsic not recognized | Add to `FORTRAN_INTRINSIC_TO_C` table in `ast_nodes.py` |
 | **PyPy3 syntax** | `SyntaxError` at runtime | No `str | None` (PEP 604), no nested f-string quotes (PEP 701) |
@@ -146,7 +146,7 @@ Pipeline steps communicate through JSON files. AST is serialized via `ast_to_dic
 
 ### Type System
 
-All Fortran types map to `f2c_*` typedefs in `runtime/common.h` (e.g., `f2c_integer`, `f2c_real`, `f2c_logical`). Compile-time configurable via `-DF2C_INTEGER_IS_I8` and `-DF2C_REAL_IS_DOUBLE`. `f2c_complex` always uses `f2c_r4` (float) components even with `--real8` — explicit `static_cast<f2c_r4>` needed in intrinsics to avoid narrowing warnings.
+All Fortran types map to `f2c_*` typedefs in `runtime/common.h` (e.g., `f2c_integer`, `f2c_real`, `f2c_logical`). Compile-time configurable via `-DF2C_INTEGER_IS_I8` and `-DF2C_REAL_IS_DOUBLE`. `f2c_complex` always uses `f2c_r4` (float) components even with `REAL8` — explicit `static_cast<f2c_r4>` needed in intrinsics to avoid narrowing warnings.
 
 ### Naming Conventions
 

@@ -3178,6 +3178,11 @@ class CppGenerator:
             safe_name = _safe_ident(vname)
             safe_base = _safe_ident(base_name)
             c_type = explicit_types.get(vname, explicit_types.get(base_name, self._get_implicit_type(scope_unit, vname)))
+            # For Cray pointer variables in EQUIVALENCE, use f2c_i8 (always 8 bytes in ifort)
+            # to match the pointer size, not the base variable's type which may differ.
+            _pm = getattr(self, '_pointee_map', {})
+            if vname in _pm.values() and c_type not in ("f2c_i8", "f2c_ptr_int"):
+                c_type = "f2c_i8"
             base_dims = self._get_var_dim(base_name) or var_dims.get(base_name, [])
             alias_dims = self._get_var_dim(vname) or var_dims.get(vname, [])
 
@@ -3401,6 +3406,9 @@ class CppGenerator:
                     _base_elem = _base_type.split('<', 1)[1].split(',')[0].split('>')[0].strip()
                     if _base_elem and _base_elem != c_type:
                         _needs_cast = True
+                    # f2c_logical is a struct, always needs reinterpret_cast
+                    if c_type == "f2c_logical" or _base_elem == "f2c_logical":
+                        _needs_cast = True
                 if _needs_cast:
                     if _ptr_off != 0:
                         self._emit(f"{c_type}* {safe_name} = reinterpret_cast<{c_type}*>({_base_expr} + {_ptr_off});")
@@ -3418,8 +3426,8 @@ class CppGenerator:
                 # Local scalar alias: scalar reference
                 if not base_dims and base_name not in common_names:
                     # Base is a non-COMMON scalar — use reinterpret_cast for type aliasing.
-                    # This handles EQUIVALENCE between different types (e.g. BYTE and CHARACTER*1),
-                    # where the base variable might be a data_var<T> which has no operator[].
+                    # This handles EQUIVALENCE between different types (e.g. BYTE and CHARACTER*1,
+                    # or INTEGER*8 and INTEGER, where the base and alias have different sizes).
                     char_len = var_char_len.get(vname, 0)
                     if c_type == "char" and char_len > 0:
                         alias_type = f"f2c::fstring<{char_len}>"
@@ -3434,7 +3442,22 @@ class CppGenerator:
                         sub_strs.append(f"({idx} - {lb})")
                     subscript = "][".join(sub_strs) if sub_strs else ""
                     if subscript:
-                        self._emit(f"{c_type}& {safe_name} = {safe_base}[{subscript}];")
+                        # Check type compatibility: if alias type differs from base
+                        # element type, use reinterpret_cast to get the right-sized reference.
+                        _base_type = self._local_var_types.get(base_name, "")
+                        _needs_cast = False
+                        if "arr<" in _base_type or "arr_view<" in _base_type or "common_arr<" in _base_type:
+                            _base_elem = _base_type.split('<', 1)[1].split(',')[0].split('>')[0].strip()
+                            if _base_elem and _base_elem != c_type:
+                                _needs_cast = True
+                            # f2c_logical is a struct (not directly assignable from
+                            # integer types), so always use reinterpret_cast.
+                            if c_type == "f2c_logical" or _base_elem == "f2c_logical":
+                                _needs_cast = True
+                        if _needs_cast:
+                            self._emit(f"{c_type}& {safe_name} = *reinterpret_cast<{c_type}*>(&{safe_base}[{subscript}]);")
+                        else:
+                            self._emit(f"{c_type}& {safe_name} = {safe_base}[{subscript}];")
                     else:
                         self._emit(f"{c_type}& {safe_name} = {safe_base};")
             # Track in _emitted_vars to prevent duplicate declarations
@@ -3527,6 +3550,15 @@ class CppGenerator:
         # Also build a dim_map from all declarations (including DIMENSION stmts)
         dim_map: dict[str, list] = {}
         type_map: dict[str, tuple] = {}
+        # Collect Cray pointer names (POINTER(p, ...)) — need f2c_ptr_int size in COMMON
+        cray_ptr_names: set[str] = set()
+        for unit in units:
+            for stmt in unit.get("body", []):
+                if isinstance(stmt, dict) and stmt.get("__type__") == "PointerStmt":
+                    for pair in stmt.get("pairs", []):
+                        if isinstance(pair, dict) and pair.get("pointer"):
+                            cray_ptr_names.add(pair["pointer"].lower())
+        self._cray_ptr_names = cray_ptr_names
         for unit in units:
             for stmt in unit.get("body", []):
                 if not isinstance(stmt, dict): continue
@@ -3739,6 +3771,10 @@ class CppGenerator:
                     resolved.append(rd)
                     elem_cnt *= rd
                 elem_sz = self._fortran_type_size(vt_name, kind, char_len)
+                # Cray pointer vars in COMMON need f2c_ptr_int size (8 bytes on x86_64)
+                if vn in getattr(self, '_cray_ptr_names', set()):
+                    elem_sz = max(elem_sz, 8)
+                    kind = 8  # Signal _emit_common_refs to use f2c_ptr_int
                 if vn in common_names:
                     var_to_block[vn] = bname
                     var_offsets[vn] = offset
@@ -3815,6 +3851,10 @@ class CppGenerator:
                     self._local_var_types[safe_name] = type_str
                 else:
                     c_type = self._c_type(vt_name)
+                    # Cray pointer vars in COMMON need f2c_ptr_int type
+                    # (8 bytes on x86_64, even when f2c_integer is 4 bytes in i4)
+                    if c_type == "f2c_integer" and kind >= 8:
+                        c_type = "f2c_ptr_int"
                     self._emit(f"f2c::common_ref<{c_type}> {safe_name};")
 
             # Emit binding
@@ -5812,6 +5852,28 @@ class CppGenerator:
         # Collect implicit (undeclared) names
         _sf_names, _sf_params = self._collect_stmt_func_info(body)
         _sf_all_names = _sf_names | _sf_params
+
+        # Pre-scan declarations to build type map for statement functions
+        # (declarations are skipped for names in _sf_names, so their types
+        # are not in _local_var_types when _emit_assignment processes them)
+        self._sf_type_map = {}
+        for _s in body:
+            if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                _vt = _s.get("var_type", "")
+                _k = _s.get("kind", 0)
+                if _k:
+                    _kind_map = {"INTEGER": {1: "INTEGER*1", 2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
+                                 "REAL": {4: "REAL*4", 16: "REAL*16", 8: "REAL*8"},
+                                 "COMPLEX": {4: "COMPLEX*8", 32: "COMPLEX*32", 8: "COMPLEX*16"}}
+                    _mapped = _kind_map.get(_vt, {}).get(_k)
+                    if _mapped:
+                        _vt = _mapped
+                _ct = self._c_type(_vt) if _vt else ""
+                if _ct:
+                    for _vi in _s.get("variables", []):
+                        if isinstance(_vi, dict):
+                            _vn = _vi.get("name", "").lower()
+                            self._sf_type_map[_vn] = _ct
         implicit = set()
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
@@ -6076,6 +6138,13 @@ class CppGenerator:
                 if not has_complex and stmt.get("values"):
                     continue
             self._emit_statement(stmt)
+
+        # Emit implicit return if last statement is not Return
+        if body and body[-1].get("__type__") != "Return":
+            if alt_returns > 0:
+                self._emit("return _f2c_alt_ret;")
+            else:
+                self._emit("return;")
 
         # Emit entry labels and their bodies after the main body
         if _entry_dispatch_info:
@@ -6934,6 +7003,28 @@ class CppGenerator:
         # Collect statement function names to skip their variable declarations
         _sf_names, _sf_params = self._collect_stmt_func_info(body)
 
+        # Pre-scan declarations to build type map for statement functions
+        # (declarations are skipped for names collected above, so their types
+        # are not in _local_var_types when _emit_assignment processes them)
+        self._sf_type_map = {}
+        for _s in body:
+            if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                _vt = _s.get("var_type", "")
+                _k = _s.get("kind", 0)
+                if _k:
+                    _kind_map = {"INTEGER": {1: "INTEGER*1", 2: "INTEGER*2", 4: "INTEGER*4", 8: "INTEGER*8"},
+                                 "REAL": {4: "REAL*4", 16: "REAL*16", 8: "REAL*8"},
+                                 "COMPLEX": {4: "COMPLEX*8", 32: "COMPLEX*32", 8: "COMPLEX*16"}}
+                    _mapped = _kind_map.get(_vt, {}).get(_k)
+                    if _mapped:
+                        _vt = _mapped
+                _ct = self._c_type(_vt) if _vt else ""
+                if _ct:
+                    for _vi in _s.get("variables", []):
+                        if isinstance(_vi, dict):
+                            _vn = _vi.get("name", "").lower()
+                            self._sf_type_map[_vn] = _ct
+
         # Explicit declarations
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
@@ -7497,6 +7588,17 @@ class CppGenerator:
             self._emit("// FORALL construct skipped — no indices")
             return
 
+        # Scan body for array assignment targets that use FORALL index
+        # variables as subscripts. When the declared array dimension is
+        # smaller than the FORALL loop's end bound, clamp the loop to
+        # prevent out-of-bounds writes that corrupt heap memory.
+        _idx_vars = {idx_spec[0].lower() for idx_spec in indices}
+        _clamped_ends: dict[str, str] = {}
+        for _var in _idx_vars:
+            _ce = self._forall_find_clamped_end(_var, body)
+            if _ce is not None:
+                _clamped_ends[_var] = str(_ce)
+
         # Open a new scope block
         self._emit("{")
         self.indent_level += 1
@@ -7507,6 +7609,10 @@ class CppGenerator:
             start = self._expr_str(idx_spec[1])
             end = self._expr_str(idx_spec[2])
             step = self._expr_str(idx_spec[3]) if len(idx_spec) > 3 and idx_spec[3] is not None else "1"
+
+            # Clamp end to declared array dimension when applicable
+            if var in _clamped_ends:
+                end = f"std::min(static_cast<f2c_integer>({end}), static_cast<f2c_integer>({_clamped_ends[var]}))"
 
             self._emit(f"for (f2c_integer {var} = {start}; {var} <= {end}; {var} += {step}) {{")
             self.indent_level += 1
@@ -7536,6 +7642,39 @@ class CppGenerator:
         # Close outer scope block
         self.indent_level -= 1
         self._emit("}")
+
+    def _forall_find_clamped_end(self, var: str, body: list) -> Optional[int]:
+        """Scan FORALL body for array assignment targets that use `var` as
+        a subscript, and return the minimum upper bound from the array's
+        declared dimensions. Returns None if no clamping is needed."""
+        _result = None
+        for _s in body:
+            if isinstance(_s, dict):
+                _t = _s.get("__type__", "")
+                if _t == "Assignment":
+                    _tgt = _s.get("target", {})
+                    if _tgt.get("__type__") == "ArrayRef":
+                        _arr_name = _tgt.get("name", "").lower()
+                        _arr_dims = self._declared_dims.get(_arr_name, [])
+                        if _arr_dims:
+                            _idxs = _tgt.get("indices", [])
+                            for _di, _idx in enumerate(_idxs):
+                                if isinstance(_idx, dict) and _idx.get("__type__") == "Identifier" and _idx.get("name", "").lower() == var:
+                                    if _di < len(_arr_dims):
+                                        _dim = _arr_dims[_di]
+                                        if isinstance(_dim, list) and len(_dim) == 1:
+                                            try:
+                                                _ub = int(_dim[0])
+                                            except (ValueError, TypeError):
+                                                continue
+                                            if _result is None or _ub < _result:
+                                                _result = _ub
+                elif _t == "ForallConstruct":
+                    # Nested FORALL: recurse
+                    _nested = self._forall_find_clamped_end(var, _s.get("body", []))
+                    if _nested is not None and (_result is None or _nested < _result):
+                        _result = _nested
+        return _result
 
     def _emit_where(self, stmt: dict):
         """Emit WHERE statement/construct as a for loop with element-wise operations.
@@ -8462,19 +8601,15 @@ class CppGenerator:
                     self._emit("}")
                 return
 
-        # Fortran ASSIGN statement: generate runtime label assignment
-        # ASSIGN sets a separate "label value" for assigned GOTO, but in ifort
-        # it also modifies the integer variable's value.  The ifort encoding
-        # stores label/5 (e.g., assign 10 → integer 2).  gfortran does NOT
-        # touch the integer value, leaving any previous assignment in place.
+        # Fortran ASSIGN statement: generate runtime label assignment.
+        # ASSIGN stores the label number for assigned GOTO.
+        # The integer variable's value is NOT modified by ASSIGN — it retains
+        # whatever value it had from prior regular assignments.
         if stmt.get("is_assign_stmt"):
             tgt_name = target.get("name", "") if isinstance(target, dict) else ""
             lbl_val = value.get("value", 0) if isinstance(value, dict) else 0
             if tgt_name:
                 self._emit(f"_f2c_assign_{tgt_name.lower()} = {lbl_val};")
-                # ifort: also set the integer variable to match its encoding
-                if "gfortran" not in self.fortran_compiler:
-                    self._emit(f"{tgt_name.lower()} = {lbl_val // 5};")
             return
 
         # Detect statement function definition: target is ArrayRef with all-Identifier indices
@@ -8488,9 +8623,18 @@ class CppGenerator:
                 self._stmt_funcs[sf_name] = (sf_params, value)
                 # Emit a C++ lambda for the statement function
                 val_str = self._expr_str(value)
-                # Determine types via standard Fortran implicit typing (first letter)
+                # Determine types via standard Fortran implicit typing (first letter),
+                # but check if parameter names match declared variables in scope.
                 def _sf_type(n: str) -> str:
                     first = n[0].lower() if n else ''
+                    # Check declared local variables for explicit type
+                    declared_type = self._local_var_types.get(n.lower(), "")
+                    if declared_type:
+                        return declared_type
+                    # Also check _sf_type_map (pre-computed from body declarations)
+                    sf_type = getattr(self, '_sf_type_map', {}).get(n.lower(), "")
+                    if sf_type:
+                        return sf_type
                     return self._c_type("INTEGER") if first in 'ijklmn' else self._c_type("REAL")
                 ret_type = _sf_type(sf_name)
                 param_list = ", ".join(f"{_sf_type(p)} {p}" for p in sf_params)
@@ -9475,6 +9619,9 @@ class CppGenerator:
                 elif isinstance(a, dict) and a.get("__type__") == "UnaryOp":
                     # Unary op like -7: wrap in f2c_arg for void* ABI
                     call_arg_strs.append(f"f2c_arg({self._expr_str(a)})")
+                elif isinstance(a, dict) and a.get("__type__") == "BinaryOp":
+                    # Binary op like NSPL/3: wrap in f2c_arg for void* ABI
+                    call_arg_strs.append(f"f2c_arg({self._expr_str(a)})")
                 elif isinstance(a, dict):
                     call_arg_strs.append(self._expr_str(a))
                 else:
@@ -9809,7 +9956,6 @@ class CppGenerator:
             all_arg_strs = []
             alt_idx = 0
             arg_idx = 0
-            last_real_arg = None  # Track the last actually-provided arg for padding
             for p in callee_params:
                 if p.get("type") == "alt_return":
                     alt_idx += 1
@@ -9817,7 +9963,6 @@ class CppGenerator:
                 else:
                     if arg_idx < len(arg_strs):
                         all_arg_strs.append(arg_strs[arg_idx])
-                        last_real_arg = arg_strs[arg_idx]
                         arg_idx += 1
                     else:
                         # Check if this missing arg corresponds to an optional parameter
@@ -9825,15 +9970,15 @@ class CppGenerator:
                             # Optional param not passed: use nullptr for ABI compat
                             all_arg_strs.append("nullptr")
                         else:
-                            # Pad missing args: mimic ifort ABI behavior where the
-                            # stack/register slot for the first missing arg reuses
-                            # the preceding argument's address, and subsequent missing
-                            # args cause a crash (nullptr dereference).
-                            if last_real_arg is not None:
-                                all_arg_strs.append(last_real_arg)
-                                last_real_arg = None  # Only reuse once
+                            # Pad missing args with zero-initialized temporaries.
+                            # C++ cannot reproduce ifort's SIGSEGV behavior here
+                            # (ifort runtime prints crash trace to stdout), so
+                            # we provide valid zero pointers to keep output flowing.
+                            _ptype = p.get("type", "REAL").upper()
+                            if _ptype in ("INTEGER",):
+                                all_arg_strs.append(f"f2c_arg(f2c_integer(0))")
                             else:
-                                all_arg_strs.append("nullptr")
+                                all_arg_strs.append(f"f2c_arg(f2c_real(0))")
             # Append any remaining args (shouldn't happen, but safety)
             all_arg_strs.extend(arg_strs[arg_idx:])
             # Alt returns are communicated via RAX, not as args — nothing to append
@@ -10333,7 +10478,7 @@ class CppGenerator:
     def _emit_stop(self, stmt: dict):
         msg = stmt.get("message", "")
         if msg:
-            self._emit(f'fprintf(stderr, "{msg}\\n");')
+            self._emit(f'printf("{msg}\\n");')
         self._emit("exit(0);")
 
     def _internal_target_expr(self, node) -> str:
@@ -13044,6 +13189,14 @@ class CppGenerator:
                     else:
                         arg_strs.append(self._expr_str(a))
             elif name.upper() == "LOC":
+                # LOC on a raw pointer variable (Cray pointee): return the pointer value
+                # directly (reinterpret_cast), not the address of the pointer variable.
+                if len(args) == 1:
+                    _a0 = args[0]
+                    if isinstance(_a0, dict) and _a0.get("__type__") == "Identifier":
+                        _aname0 = _a0.get("name", "").lower()
+                        if _aname0 in self._pointee_map and _aname0 not in self._current_param_names:
+                            return f"reinterpret_cast<f2c_ptr_int>({_safe_ident(_aname0)})"
                 # LOC on arr/arr_view: use .data() to get data pointer, not struct address
                 # LOC on raw C-style fstring array (e.g. f2c::fstring<32> buf[5]):
                 # use the variable name directly (decays to pointer) — .data() not available
@@ -13262,9 +13415,53 @@ class CppGenerator:
                     # in another converted file or in native Fortran).
                     if not hasattr(self, '_extern_func_decls'):
                         self._extern_func_decls = set()
-                    if abi not in self._extern_func_decls:
+                    if not hasattr(self, '_extern_func_decls_known'):
+                        self._extern_func_decls_known = set()
+                    # Skip forward declaration if already declared via header.
+                    # Cross-file functions from other files have headers included.
+                    if abi in self._extern_func_decls:
+                        pass  # Already emitted
+                    elif abi in self._extern_func_decls_known:
+                        pass  # Already known from header
+                    else:
+                        # Check if this function has a header from another file
+                        _sf_fdf = self._func_def_file.get(name.lower())
+                        _has_external_header = (_sf_fdf is not None and
+                                                 _sf_fdf != self._current_file_id)
+                        # Also check _known_subroutines (registered from cross-file analysis)
+                        _sf_upper = name.upper()
+                        _is_known_func = (_sf_upper in getattr(self, '_known_subroutines', set()) or
+                                          _sf_upper in self._global_subroutines)
+                        if _has_external_header or _is_known_func:
+                            self._extern_func_decls_known.add(abi)
+                        else:
+                            self._extern_func_decls.add(abi)
+                            ret_type = self._func_ret_types.get(name.lower(), "")
+                            if not ret_type:
+                                first = name[0].lower() if name else 'x'
+                                if first in 'ijklmn':
+                                    ret_type = "f2c_integer"
+                                elif name.lower() in getattr(self, '_external_names', set()):
+                                    declared_type = self._local_var_types.get(name.lower(), "")
+                                    ret_type = declared_type if declared_type else "f2c_real"
+                                else:
+                                    ret_type = "f2c_real"
+                            void_n = len(all_call_args)
+                            void_params = ", ".join(["void*"] * void_n) if void_n else "void"
+                            self._emit(f"{ret_type} {abi}({void_params});")
                         self._extern_func_decls.add(abi)
-                        ret_type = self._func_ret_types.get(name.lower(), "f2c_integer")
+                        ret_type = self._func_ret_types.get(name.lower(), "")
+                        if not ret_type:
+                            # Use Fortran implicit typing (first letter) for unknown functions
+                            first = name[0].lower() if name else 'x'
+                            if first in 'ijklmn':
+                                ret_type = "f2c_integer"
+                            elif name.lower() in getattr(self, '_external_names', set()):
+                                # EXTERNAL function with no explicit type: check local type declaration
+                                declared_type = self._local_var_types.get(name.lower(), "")
+                                ret_type = declared_type if declared_type else "f2c_real"
+                            else:
+                                ret_type = "f2c_real"
                         void_n = len(all_call_args)
                         void_params = ", ".join(["void*"] * void_n) if void_n else "void"
                         self._emit(f"{ret_type} {abi}({void_params});")

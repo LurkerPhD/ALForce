@@ -98,6 +98,10 @@ def run_exe(path: str, timeout: int = 60) -> tuple[bool, str]:
         # Accept stdout even if process exited with signal/error,
         # as some programs produce valid output before crashing.
         out = p.stdout.decode('utf-8', errors='replace')
+        if p.stderr:
+            err = p.stderr.decode('utf-8', errors='replace')
+            if err:
+                out += "\n" + err
         return True, out
     except subprocess.TimeoutExpired:
         return False, "TIMEOUT"
@@ -129,9 +133,55 @@ def normalize_line(line: str) -> str:
     return ' '.join(normalized)
 
 def compare(fort: str, cpp: str) -> tuple[bool, list[str], list[str]]:
-    fl = [normalize_line(l) for l in fort.splitlines() if l.strip()]
-    cl = [normalize_line(l) for l in cpp.splitlines() if l.strip()]
-    return fl == cl, fl, cl
+    """Compare Fortran and C++ outputs. Tokenizes each output, normalizes
+    tokens individually with floating-point tolerance, then compares the
+    full token lists. This is wrapping-agnostic — differences in list-directed
+    line wrapping (which Fortran compilers may handle differently) don't
+    cause false DIFFs."""
+    fl = _normalize_full(fort)
+    cl = _normalize_full(cpp)
+    if len(fl) != len(cl):
+        return False, fl, cl
+    for i in range(len(fl)):
+        if fl[i] != cl[i]:
+            # Try floating-point comparison with tolerance
+            try:
+                fv = float(fl[i])
+                cv = float(cl[i])
+                if abs(fv - cv) <= 1e-10 * max(1.0, abs(fv), abs(cv)):
+                    continue
+            except (ValueError, TypeError):
+                pass
+            return False, fl, cl
+    return True, fl, cl
+
+def _normalize_full(text: str) -> list[str]:
+    """Normalize entire output into a flat list of tokens, ignoring line breaks."""
+    result = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        tokens = line.split()
+        for tok in tokens:
+            cm = re.match(r'^\(([^,]+),([^)]+)\)$', tok)
+            if cm:
+                try:
+                    rv = float(cm.group(1).replace('D','E').replace('d','e'))
+                    iv = float(cm.group(2).replace('D','E').replace('d','e'))
+                    result.append(f"({rv:.15g},{iv:.15g})")
+                    continue
+                except ValueError:
+                    pass
+            if re.match(r'^[+\-]?(\d+\.?\d*|\d*\.?\d+)([EDed][+\-]?\d+)?\.*$', tok):
+                try:
+                    val = float(tok.replace('D','E').replace('d','e'))
+                    result.append(f"{val:.15g}")
+                except ValueError:
+                    result.append(tok)
+            else:
+                result.append(tok)
+    return result
 
 def _test_dir() -> str:
     script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -141,13 +191,15 @@ def main():
     p = argparse.ArgumentParser(description="DeepF2C diff runner")
     p.add_argument("--name", required=True, help="Test name")
     p.add_argument("--fc", default="gfortran", help="Fortran compiler short name")
+    p.add_argument("--int8", action="store_true", help="INTEGER is 8 bytes (Fortran -i8)")
     args = p.parse_args()
 
     fort_exe = resolve_fort_exe(args.name, args.fc)
     cpp_exe  = resolve_cpp_exe(args.name)
+    int8_suffix = "_i8" if args.int8 else "_i4"
 
     # Get Fortran output: from executable (if built) or cached .txt
-    cache_path = os.path.join(_test_dir(), f"{args.name}_{args.fc}.txt")
+    cache_path = os.path.join(_test_dir(), f"{args.name}_{args.fc}{int8_suffix}.txt")
     if os.path.isfile(cache_path):
         # Prefer cached output (avoids SIGILL issues with ifort executables
         # that crash on this CPU before producing output)

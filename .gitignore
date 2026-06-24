@@ -65,8 +65,10 @@ my_math.mod
 benchmarks/output
 
 # tests cache txt
-tests/*_ifort.txt
-tests/*_gfortran.txt
+tests/*_ifort_i8.txt
+tests/*_ifort_i4.txt
+tests/*_gfortran_i8.txt
+tests/*_gfortran_i4.txt
 
 # benchmarks
 benchmarks/

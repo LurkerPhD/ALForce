@@ -96,9 +96,14 @@ add_dependencies(all_fortran f2c_gap_head_array_${FC_COMPILER})
 add_dependencies(all_cpp     f2c_gap_head_array_cpp)
 
 # ── 4) CTest — compare Fortran vs C++ output ─────────────────
+set(_int8_flag "")
+if(INT8)
+    set(_int8_flag "--int8")
+endif()
 add_test(NAME "gap_head_array"
     COMMAND ${Python3_EXECUTABLE}
         "${F2C_PROJ_ROOT}/tests/cmake/f2c_diff.py"
-        --name "gap_head_array" --fc "${FC_COMPILER}")
+        --name "gap_head_array" --fc "${FC_COMPILER}"
+        ${_int8_flag})
 set_tests_properties("gap_head_array" PROPERTIES
     TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")

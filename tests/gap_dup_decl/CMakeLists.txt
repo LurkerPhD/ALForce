@@ -52,10 +52,15 @@ add_dependencies(all_fortran f2c_gap_dup_decl_${FC_COMPILER})
 add_dependencies(all_cpp     f2c_gap_dup_decl_cpp)
 
 # ── 4) CTest — compare Fortran vs C++ output ─────────────────
+set(_int8_flag "")
+if(INT8)
+    set(_int8_flag "--int8")
+endif()
 add_test(NAME "gap_dup_decl"
     COMMAND ${Python3_EXECUTABLE}
         "${F2C_PROJ_ROOT}/tests/cmake/f2c_diff.py"
-        --name "gap_dup_decl" --fc "${FC_COMPILER}")
+        --name "gap_dup_decl" --fc "${FC_COMPILER}"
+        ${_int8_flag})
 set_tests_properties("gap_dup_decl" PROPERTIES
     ENVIRONMENT "CTEST_NAME=gap_dup_decl;F2C_BINARY_DIR=${CMAKE_BINARY_DIR}"
 )

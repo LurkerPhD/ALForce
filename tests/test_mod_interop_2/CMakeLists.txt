@@ -89,9 +89,14 @@ add_dependencies(all_fortran  f2c_test_mod_interop_2_${FC_COMPILER})
 add_dependencies(all_cpp      f2c_test_mod_interop_2_cpp)
 
 # ── 4) CTest — compare Fortran vs C++ output ─────────────────
+set(_int8_flag "")
+if(INT8)
+    set(_int8_flag "--int8")
+endif()
 add_test(NAME "test_mod_interop_2"
     COMMAND ${Python3_EXECUTABLE}
         "${F2C_PROJ_ROOT}/tests/cmake/f2c_diff.py"
-        --name "test_mod_interop_2" --fc "${FC_COMPILER}")
+        --name "test_mod_interop_2" --fc "${FC_COMPILER}"
+        ${_int8_flag})
 set_tests_properties("test_mod_interop_2" PROPERTIES
     TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")

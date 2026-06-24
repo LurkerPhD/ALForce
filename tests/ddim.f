@@ -1,7 +1,7 @@
         PROGRAM dim_example
             IMPLICIT NONE
-            REAL :: a, b
-            REAL :: result
+            REAL*8 :: a, b
+            REAL*8 :: result
 
             ! 输入实数
             a = 5.7

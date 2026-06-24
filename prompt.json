@@ -12,7 +12,7 @@
         "1. 提炼最小案例，该案例在当前deepf2c下应该失败",
         "2. 修复deepf2c，修复的目的是使得这个最小案例PASS",
         "3. 再次测试 {key} ，循环2-3，直到  {key} 的cpp版nastran通过PASS",
-        "4. 每次cpp从FAIL修复成PASS之后，如果有对deepf2c的改动，跑一次全量的小案例回归测试(python3 run.py -i8 -r8 --clean)，如果产生新的回归，则修复",
+        "4. 每次cpp从FAIL修复成PASS之后，如果有对deepf2c的改动，跑一次全量的小案例回归测试(python3 run.py)，如果产生新的回归，则修复",
         "5. 做git提交。"
     ]
 }

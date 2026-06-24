@@ -211,10 +211,15 @@ function(deepf2c_add_single NAME FORT_SRC)
     add_dependencies(all_cpp f2c_${NAME}_cpp)
 
     # ── 4. CTest (compares Fortran vs C++ output) ──────────────
+    set(_int8_flag "")
+    if(INT8)
+        set(_int8_flag "--int8")
+    endif()
     add_test(NAME "${NAME}"
         COMMAND ${Python3_EXECUTABLE}
             "${F2C_PROJ_ROOT}/tests/cmake/f2c_diff.py"
-            --name "${NAME}" --fc "${FC_COMPILER}")
+            --name "${NAME}" --fc "${FC_COMPILER}"
+            ${_int8_flag})
     set_tests_properties("${NAME}" PROPERTIES
         TIMEOUT 120
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")

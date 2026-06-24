@@ -65,8 +65,8 @@ See [`AGENTS.md`](AGENTS.md) for the complete project reference.
 ### Quick Reference
 
 ```bash
-pypy3 run.py --real8 --int8 --clean   # Full regression (run before EVERY commit)
-pypy3 run.py <name> --int8 --real8    # Single test
+pypy3 run.py --int8                 # Full regression (run before EVERY commit)
+pypy3 run.py <name> --int8            # Single test
 pypy3 run.py --run fort <name>        # Refresh Fortran cache (fixes false DIFFs)
 pypy3 run.py --fc gfortran <name>     # Use gfortran instead of ifort
 pypy3 run_pipeline.py path/to/source.f
@@ -78,8 +78,8 @@ pypy3 run_pipeline.py path/to/source.f
 |------|--------|
 | **Never touch `run_blacklist.json`** | Managed exclusively by the project owner. |
 | **PyPy3 = Python 3.9** | No `str \| None` (PEP 604), no nested f-string quotes (PEP 701). PEP 585 generics (`list[str]`) are fine. |
-| **Always `--int8 --real8`** | Matches reference ifort configuration. |
-| **Pre-commit triad** | Full regression + `PROGRESS.md` update + spec doc `docs/spec/NN-desc.md`. |
+| **Always `--int8`** | Matches reference ifort configuration. |
+| **Pre-commit triad** | Full regression + `todo.md` update + spec doc `docs/spec/NN-desc.md`. |
 | **Commit message** | English, with `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>` |
 
 ### Common Pitfalls

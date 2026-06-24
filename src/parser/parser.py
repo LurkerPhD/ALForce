@@ -44,7 +44,8 @@ class FortranParser:
         """Recursively evaluate a PARAMETER value expression to an integer.
 
         Handles Literal, Identifier (looked up in _param_values), BinaryOp (+, -, *, /),
-        and UnaryOp (-). Returns None if the expression cannot be resolved.
+        UnaryOp (-), and select intrinsic function calls (kind(), selected_int_kind()).
+        Returns None if the expression cannot be resolved.
         """
         if isinstance(expr, Literal) and expr.lit_type == "INTEGER":
             try:
@@ -70,6 +71,62 @@ class FortranParser:
                     if right != 0:
                         return left // right
             return None
+        if isinstance(expr, FunctionCall):
+            name = expr.name.upper()
+            args = expr.args
+            if name == "KIND":
+                # kind(1.0) → 4, kind(1.0d0) → 8, kind(1) → 4, kind('a') → 1
+                if args:
+                    a0 = args[0]
+                    if isinstance(a0, Literal):
+                        lt = a0.lit_type.upper()
+                        if lt == "DOUBLE":
+                            return 8  # double precision
+                        elif lt == "REAL":
+                            return 4  # single precision
+                        elif lt == "INTEGER":
+                            return 4  # default integer kind
+                        elif lt == "CHARACTER":
+                            return 1  # default character kind
+                    elif isinstance(a0, Identifier):
+                        pass
+                return None
+            elif name == "SELECTED_INT_KIND":
+                # selected_int_kind(P): returns 4 for P <= 9, 8 for P <= 18
+                if args:
+                    a0 = args[0]
+                    P = None
+                    if isinstance(a0, Literal):
+                        try:
+                            P = int(a0.value)
+                        except (ValueError, TypeError):
+                            pass
+                    elif isinstance(a0, Identifier):
+                        P = self._param_values.get(a0.name.lower())
+                    if P is not None:
+                        if P <= 9:
+                            return 4
+                        elif P <= 18:
+                            return 8
+                return None
+            elif name == "SELECTED_REAL_KIND":
+                # selected_real_kind(P): returns 4 for P <= 6, 8 for P <= 15
+                if args:
+                    a0 = args[0]
+                    P = None
+                    if isinstance(a0, Literal):
+                        try:
+                            P = int(a0.value)
+                        except (ValueError, TypeError):
+                            pass
+                    elif isinstance(a0, Identifier):
+                        P = self._param_values.get(a0.name.lower())
+                    if P is not None:
+                        if P <= 6:
+                            return 4
+                        elif P <= 15:
+                            return 8
+                return None
         return None
 
     def peek(self) -> Token:
@@ -1667,6 +1724,11 @@ class FortranParser:
                     self.advance()  # =
                 if self.peek().kind == TokenKind.INTEGER_LIT:
                     kind = int(self.advance().value)
+                elif self.peek().kind == TokenKind.IDENTIFIER:
+                    ident = self.advance().value
+                    if ident.lower() in self._param_values:
+                        kind = self._param_values[ident.lower()]
+                    # else: leave kind=0 (unresolved)
             # Skip to ')'
             while not self.match(TokenKind.DELIMITER, ")"):
                 if self.peek().kind in (TokenKind.EOF, TokenKind.EOL):
@@ -1703,6 +1765,8 @@ class FortranParser:
                 elif attr_upper == "TARGET":
                     captured_attrs.append(attr_upper)
                 elif attr_upper == "SAVE":
+                    captured_attrs.append(attr_upper)
+                elif attr_upper == "PARAMETER":
                     captured_attrs.append(attr_upper)
                 elif attr_upper in ("INTENT",):
                     captured_attrs.append(attr_upper)
@@ -1757,6 +1821,14 @@ class FortranParser:
 
         # Parse variable list
         self._parse_variable_list(decl)
+
+        # Store PARAMETER values for later KIND resolution
+        if "PARAMETER" in captured_attrs:
+            for _vi in decl.variables:
+                if _vi.initial_value is not None and isinstance(_vi.initial_value, (Literal, UnaryOp, BinaryOp, FunctionCall)):
+                    _resolved = self._eval_param_expr(_vi.initial_value)
+                    if _resolved is not None:
+                        self._param_values[_vi.name.lower()] = _resolved
 
         return decl
 
@@ -4414,6 +4486,12 @@ class FortranParser:
             clean = parts[0].replace("D", "E").replace("d", "e")
             if len(parts) > 1:
                 clean = clean + "_" + parts[1]
+                # REAL*8 kind suffix: promote lit_type to DOUBLE so generator
+                # emits the literal without the single-precision 'f' suffix.
+                ks = parts[1].lower()
+                # Known double-precision kind suffixes
+                if ks in ("dp", "r8", "d", "q", "dk", "rd", "dble"):
+                    lit_type = "DOUBLE"
             return Literal(value=clean, lit_type=lit_type)
         else:
             return Literal(value=tok.value, lit_type=lit_type)

@@ -4191,8 +4191,10 @@ class FortranParser:
         elif tok.kind == TokenKind.OPERATOR and tok.value in ("-", "+"):
             self.advance()
             # In Fortran, ** binds tighter than unary -/+:  -1.3**2 = -(1.3**2)
-            # Parse the operand with the SAME min_prec so ** binds inside it
-            operand = self.parse_expression(min_prec=min_prec)
+            # But unary -/+ binds tighter than * and +:  -A*B+C = ((-A)*B)+C
+            # Use min_prec = prec("**") so only ** binds inside the operand
+            unary_min_prec = max(min_prec, self._get_prec("**"))
+            operand = self.parse_expression(min_prec=unary_min_prec)
             if operand is None:
                 return None
             left = UnaryOp(op=tok.value, operand=operand)

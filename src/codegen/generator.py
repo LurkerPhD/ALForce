@@ -3370,8 +3370,18 @@ class CppGenerator:
                         self._declared_dims[vname] = alias_dims
                 else:
                     if not base_dims:
-                        # COMMON base is a scalar — simple reference
-                        self._emit(f"{c_type}& {safe_name} = {safe_base};")
+                        # COMMON base is a scalar
+                        # Check for type mismatch (e.g., REAL base, INTEGER alias)
+                        base_fort_type = (self._common_var_types_info.get(base_name, (None, 0, 0))[0]
+                                          if hasattr(self, '_common_var_types_info') else None)
+                        types_match = True
+                        if base_fort_type is not None:
+                            base_c_type = self._c_type(base_fort_type)
+                            types_match = (base_c_type == c_type)
+                        if types_match:
+                            self._emit(f"{c_type}& {safe_name} = {safe_base};")
+                        else:
+                            self._emit(f"{c_type}& {safe_name} = *reinterpret_cast<{c_type}*>(&{safe_base});")
                     else:
                         # COMMON-based: scalar reference to a COMMON array element
                         # Use flat column-major offset computation

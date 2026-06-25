@@ -9,12 +9,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <cctype>
+#include <cerrno>
 #include <unordered_map>
 #include <string>
 #ifdef _WIN32
 #include <io.h>
 #else
 #include <unistd.h>
+#include <sys/stat.h>
 #endif
 
 namespace f2c {
@@ -218,9 +220,49 @@ public:
     FILE* get_fp(int unit) {
         auto it = units_.find(unit);
         if (it != units_.end() && it->second.is_open) {
+            // Special handling: Fortran may have redirected standard units
+            // via OPEN(UNIT=N, FILE=...). Check periodically.
+            if (unit == 6 && it->second.fp == stdout) {
+                _sync_fortran_stdout();
+                // Re-check after sync
+                it = units_.find(unit);
+                if (it != units_.end() && it->second.is_open)
+                    return it->second.fp;
+            }
             return it->second.fp;
         }
         return nullptr;
+    }
+
+    // ── Sync C stdout with Fortran's unit 6 ──
+    // NASTRAN does OPEN(UNIT=6, FILE='basename.out'), redirecting
+    // Fortran writes. C++ stdout still points to the pipe.
+    // This function finds the Fortran-opened file and creates a
+    // new FILE* for it that the C++ unit manager can use.
+    void _sync_fortran_stdout() {
+        #ifndef _WIN32
+        // After Fortran OPEN(6, FILE='xxx.out'), the Fortran runtime
+        // opens a new file descriptor > 2 for the output file.
+        // We scan fds 3-255 for regular files and create a duplicate
+        // FILE* for the first one found.
+        for (int fd = 3; fd < 256; fd++) {
+            struct stat st;
+            if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+                // Found a regular file fd opened by Fortran runtime.
+                // Duplicate it and create a FILE* for our unit manager.
+                int new_fd = dup(fd);
+                if (new_fd >= 0) {
+                    FILE* fp = fdopen(new_fd, "a");
+                    if (fp) {
+                        units_[6] = UnitInfo{fp, "fortran_unit_6",
+                                             "SEQUENTIAL", "FORMATTED", "OLD"};
+                        units_[6].is_open = true;
+                        return;
+                    }
+                }
+            }
+        }
+        #endif
     }
 
     // ── REWIND ──

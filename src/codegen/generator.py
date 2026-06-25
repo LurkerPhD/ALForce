@@ -3307,10 +3307,11 @@ class CppGenerator:
                         alias_ofs = f"({alias_indices[0]} - 1)" if alias_indices else "0"
                         sub = f"({indices[0]} - {lb}) - {alias_ofs}" if indices else "0"
                         self._local_var_types[vname] = f"{c_type}*"
+                        sub_op = f"({sub}) + 1"
                         if types_match:
-                            self._emit(f"{c_type}* {safe_name} = &{safe_base}[{sub}];")
+                            self._emit(f"{c_type}* {safe_name} = &{safe_base}({sub_op});")
                         else:
-                            self._emit(f"{c_type}* {safe_name} = reinterpret_cast<{c_type}*>(&{safe_base}[{sub}]);")
+                            self._emit(f"{c_type}* {safe_name} = reinterpret_cast<{c_type}*>(&{safe_base}({sub_op}));")
                     else:
                         # Multi-dimensional Fortran indices → flat column-major offset
                         # flat = sum_{k} (idx[k]-lb[k]) * prod_{j<k} dim[j]
@@ -3339,9 +3340,9 @@ class CppGenerator:
                             flat_idx = f"({flat_idx}) - ({' + '.join(alias_offset_parts)})"
                         self._local_var_types[vname] = f"{c_type}*"
                         if types_match:
-                            self._emit(f"{c_type}* {safe_name} = &{safe_base}[{flat_idx}];")
+                            self._emit(f"{c_type}* {safe_name} = {safe_base}.data() + ({flat_idx});")
                         else:
-                            self._emit(f"{c_type}* {safe_name} = reinterpret_cast<{c_type}*>(&{safe_base}[{flat_idx}]);")
+                            self._emit(f"{c_type}* {safe_name} = reinterpret_cast<{c_type}*>({safe_base}.data() + ({flat_idx}));")
                     if vname not in self._declared_dims:
                         self._declared_dims[vname] = alias_dims
                 else:
@@ -3360,7 +3361,25 @@ class CppGenerator:
                                 alias_ofs = f"({alias_indices[i]} - 1)" if i < len(alias_indices) else "0"
                                 sub_strs.append(f"({idx} - {lb}) - {alias_ofs}")
                             subscript = "][".join(sub_strs)
-                            self._emit(f"{c_type}& {safe_name} = {safe_base}[{subscript}];")
+                            # Use 1-based operator() with reinterpret_cast for type-mismatched EQUIVALENCE
+                            _be_type = self._local_var_types.get(base_name, "")
+                            _needs_cast = False
+                            if "arr<" in _be_type:
+                                _be_elem = _be_type.split('<', 1)[1].split(',')[0].split('>')[0].strip()
+                                if _be_elem and _be_elem != c_type:
+                                    _needs_cast = True
+                            if _needs_cast:
+                                _ibe = self._local_var_types.get(base_name, "")
+                                if _ibe.endswith('*'):
+                                    self._emit(f"{c_type}& {safe_name} = *reinterpret_cast<{c_type}*>({safe_base});")
+                                else:
+                                    self._emit(f"{c_type}& {safe_name} = *reinterpret_cast<{c_type}*>(&{safe_base}({indices[0]}));")
+                            else:
+                                _ibe = self._local_var_types.get(base_name, "")
+                                if _ibe.endswith('*'):
+                                    self._emit(f"{c_type}& {safe_name} = *{safe_base};")
+                                else:
+                                    self._emit(f"{c_type}& {safe_name} = {safe_base}({indices[0]});")
                         else:
                             # Multi-dimensional → flat offset for scalar alias
                             offset_parts = []
@@ -3385,7 +3404,16 @@ class CppGenerator:
                                 alias_offset_parts.append(term)
                             if alias_offset_parts:
                                 flat_idx = f"({flat_idx}) - ({' + '.join(alias_offset_parts)})"
-                            self._emit(f"{c_type}& {safe_name} = {safe_base}[{flat_idx}];")
+                            _be_type = self._local_var_types.get(base_name, "")
+                            _needs_cast = False
+                            if "arr<" in _be_type:
+                                _be_elem = _be_type.split('<', 1)[1].split(',')[0].split('>')[0].strip()
+                                if _be_elem and _be_elem != c_type:
+                                    _needs_cast = True
+                            if _needs_cast:
+                                self._emit(f"{c_type}& {safe_name} = *reinterpret_cast<{c_type}*>(&{safe_base}(({flat_idx}) + 1));")
+                            else:
+                                self._emit(f"{c_type}& {safe_name} = {safe_base}(({flat_idx}) + 1);")
             elif alias_dims and base_dims:
                 # Local-to-local array alias: emit as pointer to base array
                 # Both have same element type; the alias name becomes a pointer
@@ -3458,9 +3486,19 @@ class CppGenerator:
                             if c_type == "f2c_logical" or _base_elem == "f2c_logical":
                                 _needs_cast = True
                         if _needs_cast:
-                            self._emit(f"{c_type}& {safe_name} = *reinterpret_cast<{c_type}*>(&{safe_base}[{subscript}]);")
+                            sub_op = ", ".join(f"{idx}" for idx in indices)
+                            _ibe = self._local_var_types.get(base_name, "")
+                            if _ibe.endswith('*'):
+                                self._emit(f"{c_type}& {safe_name} = *reinterpret_cast<{c_type}*>({safe_base});")
+                            else:
+                                self._emit(f"{c_type}& {safe_name} = *reinterpret_cast<{c_type}*>(&{safe_base}({sub_op}));")
                         else:
-                            self._emit(f"{c_type}& {safe_name} = {safe_base}[{subscript}];")
+                            sub_op = ", ".join(f"{idx}" for idx in indices)
+                            _ibe = self._local_var_types.get(base_name, "")
+                            if _ibe.endswith('*'):
+                                self._emit(f"{c_type}& {safe_name} = *{safe_base};")
+                            else:
+                                self._emit(f"{c_type}& {safe_name} = {safe_base}({sub_op});")
                     else:
                         self._emit(f"{c_type}& {safe_name} = {safe_base};")
             # Track in _emitted_vars to prevent duplicate declarations
@@ -7535,8 +7573,6 @@ class CppGenerator:
             self._emit_return(stmt)
         elif stmt_type == "Stop":
             self._emit_stop(stmt)
-        elif stmt.get("node_type") == 19:  # NodeType.CONTINUE (no-op)
-            self._emit(";")
         elif stmt.get("node_type") == 20:  # NodeType.CYCLE
             loop_name = stmt.get("loop_name", "")
             if loop_name:
@@ -10328,8 +10364,11 @@ class CppGenerator:
             # "goto 10" can jump to the terminal statement and execute it.
             if label and isinstance(s, dict) and s.get("label") == label:
                 if terminal_is_continue:
-                    s = dict(s)  # shallow copy
-                    s["label"] = 0  # suppress the label
+                    nt = s.get("node_type", 0)
+                    if nt == 19:  # NodeType.CONTINUE — redundant ';', skip
+                        continue
+                    elif nt == 10:  # NodeType.DoLoop — shared label, recurse
+                        pass  # let it emit normally
             self._emit_statement(s)
         self.indent_level -= 1
 
@@ -10348,14 +10387,15 @@ class CppGenerator:
             # outside the loop that target this label (avoid "crosses init").
             # For non-CONTINUE terminals, the label is already placed on the
             # terminal statement inside the for-loop body — no external label.
+            # For CONTINUE terminals with all-gotos-inside converted to 'continue',
+            # the external label is also skipped (no jump from outside).
             if not terminal_is_continue:
                 if label not in self._used_labels:
                     self._used_labels.add(label)
                     # label is already inside the body; mark used to avoid
                     # duplicate errors from _emit_label elsewhere
-            elif label not in self._used_labels and label in self._goto_target_labels:
-                self._used_labels.add(label)
-                self._emit(f"label_{label}: ;")
+            elif label in self._goto_target_labels:
+                pass  # CONTINUE: external label not needed (gotos → 'continue' or 'label_N_cont')
 
         # For named loops, close the outer scope and add exit label
         if construct_name:
@@ -10563,6 +10603,32 @@ class CppGenerator:
                     if isinstance(case, dict):
                         targets.update(self._collect_goto_targets(case.get("body", [])))
         return targets
+
+    def _collect_do_continue_labels(self, body: list) -> set:
+        """Collect labels of DO loops whose terminal is CONTINUE.
+        Gotos targeting these labels are converted to 'continue;' in C++,
+        so no label_N: label is needed."""
+        labels = set()
+        for s in body:
+            if not isinstance(s, dict):
+                continue
+            t = s.get("__type__", "")
+            if t == "DoLoop":
+                label = s.get("label", 0)
+                if label:
+                    for bs in s.get("body", []):
+                        if isinstance(bs, dict) and bs.get("label") == label:
+                            if bs.get("node_type") == 19:  # NodeType.CONTINUE
+                                labels.add(label)
+                            break
+                labels.update(self._collect_do_continue_labels(s.get("body", [])))
+            elif t in ("IfBlock",):
+                labels.update(self._collect_do_continue_labels(s.get("then_body", [])))
+                labels.update(self._collect_do_continue_labels(s.get("else_body", [])))
+                for eif in s.get("else_if_blocks", []):
+                    if isinstance(eif, dict):
+                        labels.update(self._collect_do_continue_labels(eif.get("body", [])))
+        return labels
 
     def _has_assigned_goto(self, body: list) -> bool:
         """Check if any GOTO statement in the body has is_assigned=True."""

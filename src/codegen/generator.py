@@ -10732,7 +10732,21 @@ class CppGenerator:
                 self._emit(f"switch (_f2c_assign_{var}) {{")
                 self.indent_level += 1
                 for lbl in all_lbls:
-                    self._emit(f"case {lbl}: goto label_{lbl};")
+                    if lbl in self._do_loop_labels:
+                        # DO loop terminal label — use same logic as
+                        # regular GOTO (below) for correct code gen.
+                        if lbl == self._current_do_label:
+                            if lbl in self._do_non_continue_labels:
+                                self._emit(f"case {lbl}: goto label_{lbl};")
+                            else:
+                                self._emit(f"case {lbl}: continue;")
+                        else:
+                            if lbl in self._do_non_continue_labels:
+                                self._emit(f"case {lbl}: goto label_{lbl};")
+                            else:
+                                self._emit(f"case {lbl}: goto label_{lbl}_cont;")
+                    else:
+                        self._emit(f"case {lbl}: goto label_{lbl};")
                 self._emit("default: break;")
                 self.indent_level -= 1
                 self._emit("}")

@@ -1779,7 +1779,29 @@ class CppGenerator:
                     # Use f2c_integer return type (default for external functions)
                     # unless a return type is known
                     _ret = self._func_ret_types.get(_fn.lower(), "f2c_integer")
-                    self._emit(f"extern {_ret} {_abi_fn}(void*, void*);")
+                    # Look up actual parameter count from parse results
+                    _params = []
+                    for _fi in parse_result.get("files", []):
+                        for _u in _fi.get("units", []):
+                            # Check top-level unit
+                            if _u.get("name", "").upper() == _fn_upper:
+                                _params = _u.get("params", [])
+                                break
+                            # Check entries
+                            for _e in _u.get("entries", []):
+                                if _e.get("name", "").upper() == _fn_upper:
+                                    _params = _e.get("params", [])
+                                    break
+                            if _params:
+                                break
+                        if _params:
+                            break
+                    if _params:
+                        _n = len([p for p in _params if p.get("type") != "alt_return"])
+                        _void_params = ", ".join(["void*"] * _n) if _n else "void"
+                    else:
+                        _void_params = "void*, void*"
+                    self._emit(f"extern {_ret} {_abi_fn}({_void_params});")
 
             if any(unit.get("__type__") in ("Subroutine", "Function") for unit in units):
                 self._emit()
@@ -3632,6 +3654,14 @@ class CppGenerator:
                             vi_vt = v.get("var_type", "") or vt
                             type_map[vn] = (vi_vt, vi_ch, kind or v.get("kind", 0))
         
+        # Collect IMPLICIT rules from all units (they override default I-N→INTEGER)
+        implicit_rules = {}
+        for unit in units:
+            for stmt in unit.get("body", []):
+                if isinstance(stmt, dict) and stmt.get("var_type") == "IMPLICIT":
+                    ir = stmt.get("implicit_rules", None)
+                    if ir:
+                        implicit_rules.update(ir)
         for unit in units:
             for stmt in unit.get("body", []):
                 if not isinstance(stmt, dict): continue
@@ -3648,7 +3678,10 @@ class CppGenerator:
                         vt_name, char_len, kind = type_map[vn]
                     else:
                         first = vn[0] if vn else 'x'
-                        vt_name = "INTEGER" if first in 'ijklmn' else "REAL"
+                        if first in implicit_rules:
+                            vt_name = implicit_rules[first]
+                        else:
+                            vt_name = "INTEGER" if first in 'ijklmn' else "REAL"
                         char_len = 0; kind = 0
                     if char_len <= 0: char_len = vi.get("char_len", 0)
                     # Use dimension from declaration (not from COMMON which has none)
@@ -3771,6 +3804,14 @@ class CppGenerator:
                 except (ValueError, TypeError): return 1
             return 1
         
+        # Collect IMPLICIT rules from the function body (override default I-N→INTEGER)
+        implicit_rules = {}
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("var_type") == "IMPLICIT":
+                ir = stmt.get("implicit_rules", None)
+                if ir:
+                    implicit_rules.update(ir)
+
         # Compute per-function offset for each COMMON variable
         var_to_block: dict[str, str] = {}
         var_offsets: dict[str, int] = {}
@@ -3802,7 +3843,10 @@ class CppGenerator:
                         vt_name = "INTEGER"
                     else:
                         first = vn[0] if vn else 'x'
-                        vt_name = "INTEGER" if first in 'ijklmn' else "REAL"
+                        if first in implicit_rules:
+                            vt_name = implicit_rules[first]
+                        else:
+                            vt_name = "INTEGER" if first in 'ijklmn' else "REAL"
                     char_len = 0; kind = 0
                 if char_len <= 0: char_len = vi.get("char_len", 0)
                 dd = dim_map.get(vn, vi.get("dimension", []))

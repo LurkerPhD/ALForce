@@ -26,7 +26,7 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 TEST_DIR = PROJECT_ROOT / "tests"
-BUILD_DIR = PROJECT_ROOT / "build_test"
+BUILD_DIR = PROJECT_ROOT / "build_test"  # default, overridable via --build-dir
 BLACKLIST_PATH = PROJECT_ROOT / "run_blacklist.json"
 FORTRAN_EXTS = {".f", ".for", ".f77", ".f90", ".f95", ".f03", ".f08",
                 ".F", ".FOR", ".F77", ".F90", ".F95", ".F03", ".F08"}
@@ -99,6 +99,8 @@ def main():
     p.add_argument("names", nargs="*", help="Test names (default: all)")
     p.add_argument("-j", "--jobs", type=int, default=0, help="Parallel jobs")
     p.add_argument("--filter", default="", help="Filter by name substring")
+    p.add_argument("--build-dir", "--bd", dest="build_dir", default=None,
+                   help="Build directory (default: build_test)")
     p.add_argument("--no-clean", action="store_true", help="Skip cleaning build dir")
     p.add_argument("-i8", "--int8", action="store_true", help="INTEGER & REAL are 8 bytes")
     p.add_argument("--fc", "--fortran-compiler", dest="fc", default="ifort")
@@ -113,6 +115,12 @@ def main():
     p.add_argument("-rc", "--refresh-cache", action="store_true",
                    help="Delete cached Fortran .txt files before build")
     args = p.parse_args()
+
+    if args.build_dir:
+        global BUILD_DIR
+        BUILD_DIR = Path(args.build_dir)
+        if not BUILD_DIR.is_absolute():
+            BUILD_DIR = PROJECT_ROOT / BUILD_DIR
 
     fc_short = compiler_short(args.fc)
     int8_suffix = "_i8" if args.int8 else "_i4"
@@ -207,6 +215,21 @@ def main():
     import glob
     for f in glob.glob(str(BUILD_DIR / "gen" / "*" / "build.log")):
         os.remove(f)
+    # Remove empty gen dirs left behind by failed convert targets.
+    # Some contain only an empty modules/ subdir — strip those too.
+    def _is_dir_empty(path: Path) -> bool:
+        for child in path.iterdir():
+            if child.is_dir():
+                if not _is_dir_empty(child):
+                    return False
+            else:
+                return False
+        return True
+    for d in sorted(glob.glob(str(BUILD_DIR / "gen" / "*"))):
+        p = Path(d)
+        if p.is_dir() and _is_dir_empty(p):
+            import shutil
+            shutil.rmtree(p)
 
     # ── Determine targets ──────────────────────────────────────
     if args.run == "fort":

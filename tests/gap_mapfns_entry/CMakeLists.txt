@@ -7,7 +7,7 @@
 
 include(../cmake/deepf2c_test.cmake)
 
-set(FORT_SRCS gap_mapfns_entry.f mapfns_lib.f)
+set(FORT_SRCS gap_mapfns_entry.f mapfns_lib.f gp4sp.f)
 
 # ── 1) Fortran executable ────────────────────────────────────
 set(GEN_DIR "${CMAKE_BINARY_DIR}/gen/gap_mapfns_entry")
@@ -17,7 +17,7 @@ set_target_properties(f2c_gap_mapfns_entry_${FC_COMPILER} PROPERTIES
 )
 
 # ── 2) Convert target (pipeline) ─────────────────────────────
-deepf2c_add_convert(gap_mapfns_entry gap_mapfns_entry.f mapfns_lib.f)
+deepf2c_add_convert(gap_mapfns_entry ${FORT_SRCS})
 
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)
@@ -25,6 +25,7 @@ get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)
 # ── 3) C++ executable (both files converted) ────────────────
 set(GENERATED_CPP
     "${GEN_DIR}/gap_mapfns_entry.cpp"
+    "${GEN_DIR}/gp4sp.cpp"
     "${GEN_DIR}/mapfns_lib.cpp")
 set_source_files_properties(${GENERATED_CPP} PROPERTIES GENERATED TRUE)
 

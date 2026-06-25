@@ -3,3 +3,4 @@
 # standalone C++ functions, making them unreachable from external callers.
 gap_mapfns_entry.f
 mapfns_lib.f
+gp4sp.f

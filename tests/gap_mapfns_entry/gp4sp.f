@@ -1,0 +1,6 @@
+      SUBROUTINE GP4SP (IBUF1,IBUF2,IBUF3)
+      EXTERNAL        COMPLF
+      INTEGER         COMPLF 
+      MSKXX = COMPLF(I)
+      RETURN
+      END

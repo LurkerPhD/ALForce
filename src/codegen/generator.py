@@ -4242,8 +4242,7 @@ class CppGenerator:
         self._scan_pointer_decls(body)
 
         body = prog.get("body", [])
-        self._format_labels = {s.get("label", 0): s.get("format_string", "") for s in body
-                       if isinstance(s, dict) and s.get("__type__") == "Format" and s.get("label", 0)}
+        self._format_labels = self._collect_format_labels(body)
         # Collect PARAMETER constant values for dimension bound resolution
         self._param_values = self._collect_param_values(body)
 
@@ -5215,8 +5214,7 @@ class CppGenerator:
         # Local variable declarations
         self._emit("// Local variables")
         body = sub.get("body", [])
-        self._format_labels = {s.get("label", 0): s.get("format_string", "") for s in body
-                       if isinstance(s, dict) and s.get("__type__") == "Format" and s.get("label", 0)}
+        self._format_labels = self._collect_format_labels(body)
         self._param_values = self._collect_param_values(body)
         save_names = set()
         declared = set()
@@ -5855,8 +5853,7 @@ class CppGenerator:
         # Local variable declarations (skip those already handled as params)
         self._emit("// Local variables")
         body = sub.get("body", [])
-        self._format_labels = {s.get("label", 0): s.get("format_string", "") for s in body
-                       if isinstance(s, dict) and s.get("__type__") == "Format" and s.get("label", 0)}
+        self._format_labels = self._collect_format_labels(body)
         # Collect SAVE'd variable names, declared names, and build DATA map
         save_names = set()
         # Module-level variables are already declared at file scope — don't redeclare locally
@@ -14291,6 +14288,43 @@ class CppGenerator:
         if inner and not has_fmt and '/' not in inner and ',' not in inner:
             return f"'{inner}'"
         return result
+
+    def _collect_format_labels(self, body: list) -> dict[int, str]:
+        """Recursively collect FORMAT labels from body and nested scopes (DoLoop, IfBlock, etc.)."""
+        fmt_labels = {}
+        for s in body:
+            if isinstance(s, dict) and s.get("__type__") == "Format" and s.get("label", 0):
+                fmt_labels[s["label"]] = s.get("format_string", "")
+            # Recurse into nested scopes that contain Format statements
+            if isinstance(s, dict):
+                st = s.get("__type__", "")
+                if st == "DoLoop":
+                    sub = s.get("body", [])
+                    if sub:
+                        fmt_labels.update(self._collect_format_labels(sub))
+                elif st == "IfBlock":
+                    for sub in [s.get("then_body", []), s.get("else_body", [])]:
+                        if sub:
+                            fmt_labels.update(self._collect_format_labels(sub))
+                    for ei in s.get("else_if_blocks", []):
+                        if isinstance(ei, dict):
+                            ei_body = ei.get("body", [])
+                            if ei_body:
+                                fmt_labels.update(self._collect_format_labels(ei_body))
+                elif st == "SelectCase":
+                    for case in s.get("cases", []):
+                        if isinstance(case, (list, tuple)) and len(case) >= 2:
+                            case_body = case[1] if isinstance(case[1], list) else []
+                            if case_body:
+                                fmt_labels.update(self._collect_format_labels(case_body))
+                    default_body = s.get("default_body", [])
+                    if default_body:
+                        fmt_labels.update(self._collect_format_labels(default_body))
+                elif st in ("WhereConstruct", "ForallConstruct"):
+                    for sub in [s.get("body", []), s.get("elsewhere_body", [])]:
+                        if sub:
+                            fmt_labels.update(self._collect_format_labels(sub))
+        return fmt_labels
 
     @staticmethod
     def _hollerith_to_int_str(h_str: str, int_size: int = 8) -> str:

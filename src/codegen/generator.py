@@ -10216,10 +10216,16 @@ class CppGenerator:
         # execute the terminal, not skip it with 'continue'.
         # For shared-label DO loops (e.g. do 20 ... do 20 ... 20 continue),
         # the label matches a nested DoLoop — recurse into its body.
+        # terminal_label_found tracks whether this DoLoop's label matches
+        # any body statement. If not, the label is a statement label (e.g.
+        # "100 do 200 i = 1, 10") — emit it before the for loop so gotos
+        # from outside can jump to the loop start.
         terminal_is_continue = False
+        terminal_label_found = False
         if label:
             for s in stmt.get("body", []):
                 if isinstance(s, dict) and s.get("label") == label:
+                    terminal_label_found = True
                     nt = s.get("node_type", 0)
                     if nt == 19:  # NodeType.CONTINUE
                         terminal_is_continue = True
@@ -10254,6 +10260,15 @@ class CppGenerator:
             self._emit(f"// construct {construct_name}")
             self._emit("{")
             self.indent_level += 1
+
+        # If this DoLoop's label is a statement label (not a terminal label
+        # matching any body statement), emit it before the for loop so that
+        # gotos from outside the loop can jump to the loop start.
+        # Example: "100 do 200 i = 1, 10" where 100 is the statement label
+        # and 200 is the terminal label on a body statement.
+        if label and not terminal_label_found and label not in self._used_labels:
+            self._used_labels.add(label)
+            self._emit(f"label_{label}: ;")
 
         if stmt.get("is_do_while"):
             cond = self._expr_str(stmt.get("while_condition", {}))

@@ -235,6 +235,7 @@ class Goto(ASTNode):
     target_label: int = 0
     is_assigned: bool = False
     label_variable: str = ""
+    allowed_labels: list = field(default_factory=list)
 
     def __post_init__(self):
         self.node_type = NodeType.GOTO

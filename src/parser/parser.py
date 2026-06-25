@@ -3650,10 +3650,21 @@ class FortranParser:
                 expr = self.parse_literal()
                 return ComputedGoto(labels=labels, expression=expr)
 
-        # Assigned GOTO: GOTO var
+        # Assigned GOTO: GOTO var [, (l1, l2, ...)]
         if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
             var = self.advance().value
-            return Goto(target_label=0, is_assigned=True, label_variable=var)
+            allowed_labels = []
+            if self.match(TokenKind.DELIMITER, ","):
+                self.advance()
+                if self.match(TokenKind.DELIMITER, "("):
+                    self.advance()
+                    while self.peek().kind == TokenKind.INTEGER_LIT:
+                        allowed_labels.append(int(self.advance().value))
+                        if not self.match(TokenKind.DELIMITER, ","):
+                            break
+                        self.advance()
+                    self.expect(TokenKind.DELIMITER, ")")
+            return Goto(target_label=0, is_assigned=True, label_variable=var, allowed_labels=allowed_labels)
 
         # Regular GOTO: GOTO label
         if self.peek().kind == TokenKind.INTEGER_LIT:

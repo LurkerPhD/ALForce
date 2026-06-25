@@ -10660,15 +10660,21 @@ class CppGenerator:
         label = stmt.get("target_label", 0)
         if stmt.get("is_assigned"):
             var = stmt.get("label_variable", "").lower()
-            all_lbls = sorted(self._all_func_labels) if hasattr(self, '_all_func_labels') else []
-            # Exclude DO loop terminal labels — jumping to them from after the
-            # loop body would cross for-loop scope boundaries (goto crosses init).
-            do_labels = getattr(self, '_all_do_loop_labels', self._do_loop_labels)
-            all_lbls = [l for l in all_lbls if l not in do_labels]
-            # Also exclude labels inside DO loop bodies — assigned GOTO cannot
-            # jump into for-loop scope without crossing initialization.
-            do_body_lbls = getattr(self, '_do_body_labels', set())
-            all_lbls = [l for l in all_lbls if l not in do_body_lbls]
+            allowed = stmt.get("allowed_labels", [])
+            if allowed:
+                # If the assigned GOTO has an explicit label list, only those
+                # labels are valid targets (Fortran standard).
+                all_lbls = sorted(set(allowed))
+            else:
+                all_lbls = sorted(self._all_func_labels) if hasattr(self, '_all_func_labels') else []
+                # Exclude DO loop terminal labels — jumping to them from after the
+                # loop body would cross for-loop scope boundaries (goto crosses init).
+                do_labels = getattr(self, '_all_do_loop_labels', self._do_loop_labels)
+                all_lbls = [l for l in all_lbls if l not in do_labels]
+                # Also exclude labels inside DO loop bodies — assigned GOTO cannot
+                # jump into for-loop scope without crossing initialization.
+                do_body_lbls = getattr(self, '_do_body_labels', set())
+                all_lbls = [l for l in all_lbls if l not in do_body_lbls]
             if var and all_lbls:
                 self._emit(f"switch (_f2c_assign_{var}) {{")
                 self.indent_level += 1

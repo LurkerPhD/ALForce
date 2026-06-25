@@ -4759,7 +4759,7 @@ class CppGenerator:
                 if data_vals:
                     if isinstance(data_vals[0], int) and ctype == self._c_type("REAL"):
                         ctype = self._c_type("INTEGER")
-                    self._emit(f"static f2c::data_var<{ctype}> {safe_vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
+                    self._emit(f"static {ctype} {safe_vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
                 else:
                     self._emit(f"{ctype} {safe_vlow} = {{0}};")
                 self._emitted_vars.add(vlow)
@@ -5374,7 +5374,7 @@ class CppGenerator:
                         if data_vals:
                             if isinstance(data_vals[0], int) and ctype == self._c_type("REAL"):
                                 ctype = self._c_type("INTEGER")
-                            self._emit(f"static f2c::data_var<{ctype}> {safe_vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
+                            self._emit(f"static {ctype} {safe_vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
                         else:
                             self._emit(f"{ctype} {safe_vlow} = {{0}};")
                         del first_use_locs[vname]
@@ -5394,11 +5394,9 @@ class CppGenerator:
                 if data_vals:
                     if isinstance(data_vals[0], int) and ctype == self._c_type("REAL"):
                         ctype = self._c_type("INTEGER")
-                    self._emit(f"static f2c::data_var<{ctype}> {safe_vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
+                    self._emit(f"static {ctype} {safe_vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
                 else:
                     self._emit(f"{ctype} {safe_vlow} = {{0}};")
-
-        # For functions, emit return statement
         if stype == "Function":
             ret_type = sub.get("return_type", "REAL")
             is_char_return = ret_type.upper().startswith("CHARACTER")
@@ -6090,7 +6088,7 @@ class CppGenerator:
             if data_vals:
                 if isinstance(data_vals[0], int) and ctype == self._c_type("REAL"):
                     ctype = self._c_type("INTEGER")
-                self._emit(f"static f2c::data_var<{ctype}> {safe_vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
+                self._emit(f"static {ctype} {safe_vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
             else:
                 self._emit(f"{ctype} {safe_vlow} = {{0}};")
             self._emitted_vars.add(vlow)
@@ -6399,7 +6397,7 @@ class CppGenerator:
                     if data_vals:
                         if isinstance(data_vals[0], int) and ctype == self._c_type("REAL"):
                             ctype = self._c_type("INTEGER")
-                        self._emit(f"static f2c::data_var<{ctype}> {safe_vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
+                        self._emit(f"static {ctype} {safe_vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
                     else:
                         self._emit(f"{ctype} {safe_vlow} = {{0}};")
                     self._emitted_vars.add(vlow)
@@ -9053,7 +9051,7 @@ class CppGenerator:
                                         if _end < 0:
                                             _end = raw_type.find('>')
                                         vtype = raw_type[_start+1:_end].strip() if _start >= 0 and _end > _start else "f2c_real"
-                                        vtype = vtype.replace('static ', '').replace('f2c::data_var<', '').replace('>', '')
+                                        vtype = vtype.replace('static ', '')
                                         arr_ptr = f"{fnm}.data()"
                                 else:
                                     vtype = raw_type
@@ -9179,20 +9177,7 @@ class CppGenerator:
                                         if _end < 0:
                                             _end = raw_type.find('>')
                                         vtype = raw_type[_start+1:_end].strip() if _start >= 0 and _end > _start else "f2c_real"
-                                        vtype = vtype.replace('static ', '').replace('f2c::data_var<', '').replace('>', '')
-                                        arr_ptr = f"{fnm}.data()"
-                                else:
-                                    vtype = raw_type
-                                    arr_ptr = fnm
-                                dims = self._get_var_dim(vn)
-                                if len(dims) == 2:
-                                    d1 = self._array_dim_size(dims[0], fnm)
-                                    d2 = self._array_dim_size(dims[1], fnm)
-                                    self._emit(f"f2c::arr<{vtype}, 2> _aw_{vn}_{_aw_batch}({arr_ptr}, {{{d1}, {d2}}});")
-                                elif len(dims) == 1:
-                                    d1 = self._array_dim_size(dims[0], fnm)
-                                    self._emit(f"f2c::arr<{vtype}> _aw_{vn}_{_aw_batch}({arr_ptr}, {{{d1}}});")
-                                else:
+                                        vtype = vtype.replace('static ', '')
                                     sz = self._compute_total_size(dims)
                                     self._emit(f"f2c::arr<{vtype}> _aw_{vn}_{_aw_batch}({arr_ptr}, {{{sz}}});")
                             wrap_val_str = val_str
@@ -11780,7 +11765,6 @@ class CppGenerator:
             init_vals = data_map.get(vname.lower(), [])
             init_str = ""
             is_static = (vname.lower() in save_names)
-            data_wrapper = ""  # f2c::data_var<T> for DATA statements
             if inline_init is not None and inline_init != "None":
                 # Inline initialization from declaration
                 is_static = True
@@ -11837,7 +11821,6 @@ class CppGenerator:
                         init_str = " = " + ", ".join(str(v) for v in init_vals[:1])
                 else:
                     is_static = True
-                    data_wrapper = "f2c::data_var"
                     first_val = init_vals[0]
                     # If implicit type is REAL but DATA value is integer, prefer INTEGER
                     if isinstance(first_val, int) and c_type == self._c_type("REAL"):
@@ -11869,10 +11852,7 @@ class CppGenerator:
                 init_str = " = {0}"
             static_kw = "static " if is_static else ""
             constexpr_kw = "constexpr " if False else ""
-            if data_wrapper:
-                type_str = f"{static_kw}{constexpr_kw}{data_wrapper}<{c_type}>"
-            else:
-                type_str = f"{static_kw}{constexpr_kw}{c_type}"
+            type_str = f"{static_kw}{constexpr_kw}{c_type}"
             self._emitted_vars.add(vname)
             # Track variable type for call-site type mismatch detection
             # Skip for arr types (already set by the arr declaration path)
@@ -14050,7 +14030,7 @@ class CppGenerator:
                             if _end < 0:
                                 _end = raw_type.find('>')
                             vtype = raw_type[_start+1:_end].strip() if _start >= 0 and _end > _start else "f2c_real"
-                            vtype = vtype.replace('static ', '').replace('f2c::data_var<', '').replace('>', '')
+                            vtype = vtype.replace('static ', '')
                             arr_ptr = f"{fnm}.data()"
                         else:
                             vtype = raw_type

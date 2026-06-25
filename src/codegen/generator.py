@@ -2421,7 +2421,7 @@ class CppGenerator:
             data_map = getattr(self, '_file_data_map', {})
             for stmt in body:
                 if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
-                    self._emit_declaration(stmt, data_map=data_map)
+                    self._emit_declaration(stmt, data_map=data_map, unit=unit)
                 elif isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
                     # DATA values already merged into declarations via data_map;
                     # skip standalone assignments at file scope (invalid C++).
@@ -4742,7 +4742,7 @@ class CppGenerator:
         # First, merge dimension info across declarations (e.g. REAL a,b + DIMENSION b(3))
         merged_decls = self._merge_declarations(body)
         for stmt in merged_decls:
-            self._emit_declaration(stmt, skip_names=common_names | equiv_names | equiv_skip_base | self._do_vars | _sf_names, data_map=data_map)
+            self._emit_declaration(stmt, skip_names=common_names | equiv_names | equiv_skip_base | self._do_vars | _sf_names, data_map=data_map, unit=prog)
 
         # Emit COMMON variable local references into the extern C buffer
         self._emit_common_refs(common_names, body)
@@ -5332,7 +5332,7 @@ class CppGenerator:
         sub_skip = param_names | common_names | equiv_names | self._do_vars | parent_vars | _sf_names
         for stmt in merged_decls:
             self._emit_declaration(stmt, skip_names=sub_skip, data_map=data_map,
-                                   save_names=save_names)
+                                   save_names=save_names, unit=sub)
         self._emit_common_refs(common_names, body)
         # Emit DATA assignments for COMMON variables (from file-level data_map)
         _common_char_vars = set()
@@ -6057,7 +6057,7 @@ class CppGenerator:
         sub_skip = param_names | common_names | equiv_names | self._do_vars | _sf_names | _entry_save_names
         for stmt in merged_decls:
             self._emit_declaration(stmt, skip_names=sub_skip, data_map=data_map,
-                                   save_names=save_names)
+                                   save_names=save_names, unit=sub)
  
         # Emit reference aliases for file-scope shared SAVE'd variables (used by entries)
         if _entry_save_names:
@@ -6460,7 +6460,7 @@ class CppGenerator:
             if parent_decls:
                 self._emit("// Local variables (shared from parent)")
                 for decl in parent_decls:
-                    self._emit_declaration(decl)
+                    self._emit_declaration(decl, unit=parent)
 
             # Implicit variable declarations from entry body
             if entry_body:
@@ -6699,7 +6699,7 @@ class CppGenerator:
         if parent_decls:
             self._emit("// Local variables (shared from parent)")
             for decl in parent_decls:
-                self._emit_declaration(decl, skip_names=param_names | parent_common_names)
+                self._emit_declaration(decl, skip_names=param_names | parent_common_names, unit=parent)
         # Look up this entry's position from the pre-computed map
         _entry_start = _entry_positions.get(entry.get("name", "").lower(), -1) if _entry_positions else -1
         # Scan entry body + shared body for implicit variables (not in explicit decls or params)
@@ -7160,7 +7160,7 @@ class CppGenerator:
                     skip_decl = skip_decl | {name.lower()}
                 if body_entries:
                     skip_decl = skip_decl | _entry_save_names
-                self._emit_declaration(stmt, skip_names=skip_decl)
+                self._emit_declaration(stmt, skip_names=skip_decl, unit=func)
 
         # Emit reference aliases for file-scope shared SAVE'd variables (used by entries)
         if _entry_save_names:
@@ -11691,9 +11691,10 @@ class CppGenerator:
         self._emit()
 
     def _emit_declaration(self, stmt: dict, skip_names: set = None, data_map: dict = None,
-                          save_names: set = None):
+                          save_names: set = None, unit: dict = None):
         """Emit C++ variable declarations, skipping parameter names. Merges DATA initializers.
-        save_names: set of variable names that need 'static' storage (Fortran SAVE)."""
+        save_names: set of variable names that need 'static' storage (Fortran SAVE).
+        unit: the program unit dict for resolving IMPLICIT typing rules."""
         var_type = stmt.get("var_type", "")
         # COMMON: variables are already emitted at file scope — skip
         if var_type == "COMMON":
@@ -11835,8 +11836,13 @@ class CppGenerator:
                 if not vi_type:
                     vi_type = var_type if var_type not in ("COMMON", "SAVE") else ""
                 if not vi_type:
-                    first = vname[0].lower() if vname else ''
-                    vi_type = "INTEGER" if first in 'ijklmn' else "REAL"
+                    if unit is not None:
+                        vi_type = self._get_implicit_type(unit, vname)
+                        # Convert C type back to Fortran type
+                        vi_type = "INTEGER" if "int" in vi_type.lower() else "REAL"
+                    else:
+                        first = vname[0].lower() if vname else ''
+                        vi_type = "INTEGER" if first in 'ijklmn' else "REAL"
                 if vi_type == "CHARACTER":
                     # Compute character length for pointee string type
                     vi_char_len = vi.get("char_len", 0) or char_len
@@ -11861,16 +11867,25 @@ class CppGenerator:
                 continue
             # For COMMON, determine per-variable type using Fortran implicit rules
             if var_type == "COMMON":
-                first = vname[0].lower() if vname else ''
-                c_type = self._c_type("INTEGER") if first in 'ijklmn' else self._c_type("REAL")
+                if unit is not None:
+                    c_type = self._get_implicit_type(unit, vname)
+                else:
+                    first = vname[0].lower() if vname else ''
+                    c_type = self._c_type("INTEGER") if first in 'ijklmn' else self._c_type("REAL")
             elif var_type == "SAVE":
                 # SAVE with no explicit type: use Fortran implicit rules
-                first = vname[0].lower() if vname else ''
-                c_type = self._c_type("INTEGER") if first in 'ijklmn' else self._c_type("REAL")
+                if unit is not None:
+                    c_type = self._get_implicit_type(unit, vname)
+                else:
+                    first = vname[0].lower() if vname else ''
+                    c_type = self._c_type("INTEGER") if first in 'ijklmn' else self._c_type("REAL")
             elif not var_type:
                 # DIMENSION-only (no explicit type): use Fortran implicit rules
-                first = vname[0].lower() if vname else ''
-                c_type = self._c_type("INTEGER") if first in 'ijklmn' else self._c_type("REAL")
+                if unit is not None:
+                    c_type = self._get_implicit_type(unit, vname)
+                else:
+                    first = vname[0].lower() if vname else ''
+                    c_type = self._c_type("INTEGER") if first in 'ijklmn' else self._c_type("REAL")
             # Per-variable character length takes priority
             vi_char_len = vi.get("char_len", 0) or char_len
             # Get inline initializer (e.g. INTEGER var / 321 /)

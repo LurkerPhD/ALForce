@@ -161,6 +161,7 @@ class CppGenerator:
         self._all_do_loop_labels: set = set()  # ALL DO loop terminal labels (persists across function scope)
         self._used_labels: set = set()  # labels already emitted in current function scope
         self._emitted_cont_labels: set = set()  # _cont labels already emitted in current function scope
+        self._goto_target_labels: set = set()  # labels referenced by GOTO/IF/IO (only these need C++ labels)
         self._pointee_map: dict[str, str] = {}  # pointee_name → pointer_name (cray pointer)
         self._pointee_dims: dict[str, list] = {}  # pointee_name → dimension list
         self._common_var_names: set = set()  # names in COMMON blocks (current scope)
@@ -4127,6 +4128,7 @@ class CppGenerator:
         self.current_function = "main"
         self._used_labels = set()
         self._emitted_cont_labels = set()
+        self._goto_target_labels = set()
         self._char_vars = set()  # Track character variables for IO spacing
         self._ptr_vars = set()   # Track void* pointer variables (array params, optional params, etc.)
         self._tmp_counter = 0
@@ -4162,6 +4164,9 @@ class CppGenerator:
         # Collect all labels for assigned GOTO handling (exclude endif_labels)
         self._all_func_labels = self._collect_assign_target_labels(body)
         self._do_body_labels = self._collect_do_body_labels(body)
+        self._goto_target_labels = self._collect_goto_targets(body)
+        if self._has_assigned_goto(body):
+            self._goto_target_labels.update(self._all_func_labels)
         # Track ASSIGN-set label values for assigned GOTO
         self._assign_labels: dict[str, int] = {}
 
@@ -4901,6 +4906,12 @@ class CppGenerator:
         saved_format_labels = getattr(self, '_format_labels', {})
         saved_is_function = getattr(self, '_is_function', False)
         saved_current_function = getattr(self, 'current_function', '')
+        saved_used_labels = self._used_labels.copy()
+        saved_emitted_cont_labels = self._emitted_cont_labels.copy()
+        saved_do_loop_labels = self._do_loop_labels.copy()
+        saved_do_non_continue = self._do_non_continue_labels.copy()
+        saved_current_do_label = self._current_do_label
+        saved_goto_target_labels = self._goto_target_labels.copy()
 
         name = sub.get("name", "unknown")
         sym_name = self._mangle_name(name)
@@ -4921,7 +4932,16 @@ class CppGenerator:
         self._format_labels = {}
         self._optional_params = set()
         self._optional_param_ptrs = {}
+        self._used_labels = set()
+        self._emitted_cont_labels = set()
+        self._do_loop_labels = set()
+        self._do_non_continue_labels = set()
+        self._current_do_label = 0
+        self._goto_target_labels = set()
         self._scan_pointer_decls(sub.get("body", []))
+        # Collect GOTO targets for lambda body
+        _lambda_body = sub.get("body", [])
+        self._goto_target_labels = self._collect_goto_targets(_lambda_body)
 
         params = sub.get("params", [])
         param_names: set = set()
@@ -5405,6 +5425,12 @@ class CppGenerator:
         self._format_labels = saved_format_labels
         self._is_function = saved_is_function
         self.current_function = saved_current_function
+        self._used_labels = saved_used_labels
+        self._emitted_cont_labels = saved_emitted_cont_labels
+        self._do_loop_labels = saved_do_loop_labels
+        self._do_non_continue_labels = saved_do_non_continue
+        self._current_do_label = saved_current_do_label
+        self._goto_target_labels = saved_goto_target_labels
 
     def _emit_subroutine(self, sub: dict, parent_host_vars: list = None, contained_subs: list = None,
                          _entry_dispatch_info: list = None,
@@ -5429,6 +5455,7 @@ class CppGenerator:
         self._pointee_dims = {}
         self._used_labels = set()
         self._emitted_cont_labels = set()
+        self._goto_target_labels = set()
         self._optional_params = set()
         self._optional_param_ptrs = {}
         self._pointer_vars = set()
@@ -5436,6 +5463,9 @@ class CppGenerator:
         self._scan_pointer_decls(sub.get("body", []))
         self._all_func_labels = self._collect_assign_target_labels(sub.get("body", []))
         self._do_body_labels = self._collect_do_body_labels(sub.get("body", []))
+        self._goto_target_labels = self._collect_goto_targets(sub.get("body", []))
+        if self._has_assigned_goto(sub.get("body", [])):
+            self._goto_target_labels.update(self._all_func_labels)
         params = sub.get("params", [])
         alt_returns = sub.get("alternate_returns", 0)
 
@@ -6327,6 +6357,7 @@ class CppGenerator:
             self._emitted_vars = set()
             self._used_labels = set()
             self._emitted_cont_labels = set()
+            self._goto_target_labels = self._collect_goto_targets(entry_body)
 
             self._emit(f"// Entry: {ename}")
             self._emit(f"void {sym_name}() {{")
@@ -6396,6 +6427,7 @@ class CppGenerator:
         self._emitted_vars = set()
         self._used_labels = set()
         self._emitted_cont_labels = set()
+        self._goto_target_labels = set()
         ealt_returns = entry.get("alternate_returns", 0)
 
         # ── Track parameter names ──
@@ -6624,6 +6656,10 @@ class CppGenerator:
         if parent_common_names:
             self._emit_common_refs(parent_common_names, parent_body)
 
+        # Collect GOTO targets from entry body + shared trailing body
+        _all_entry_body = list(_entry_body) + list(_scan_shared)
+        self._goto_target_labels = self._collect_goto_targets(_all_entry_body)
+
         # ── Emit entry body ──
         entry_body = entry.get("body", [])
         for stmt in entry_body:
@@ -6683,10 +6719,14 @@ class CppGenerator:
         self._pointee_dims = {}
         self._used_labels = set()
         self._emitted_cont_labels = set()
+        self._goto_target_labels = set()
         self._current_func_call_names = self._collect_func_call_names(func.get("body", []))
         self._scan_pointer_decls(func.get("body", []))
         self._all_func_labels = self._collect_assign_target_labels(func.get("body", []))
         self._do_body_labels = self._collect_do_body_labels(func.get("body", []))
+        self._goto_target_labels = self._collect_goto_targets(func.get("body", []))
+        if self._has_assigned_goto(func.get("body", [])):
+            self._goto_target_labels.update(self._all_func_labels)
         ret_type = func.get("return_type", "")
         if not ret_type:
             ret_type = _scan_function_body_return_type(func, name)
@@ -7377,6 +7417,7 @@ class CppGenerator:
             self._emitted_vars = set()
             self._used_labels = set()
             self._emitted_cont_labels = set()
+            self._goto_target_labels = self._collect_goto_targets(entry_body)
             self._emit(f"// ENTRY: {ename}")
             self._emit(f"extern \"C\" {_entry_c_ret} {sym_name}({param_str}) {{")
             self.indent_level += 1
@@ -7473,7 +7514,7 @@ class CppGenerator:
         # before increment/check) rather than re-initializing the loop.
         stmt_type = stmt.get("__type__", "")
         label = stmt.get("label", 0)
-        if label and stmt_type != "DoLoop":
+        if label and stmt_type != "DoLoop" and label in self._goto_target_labels:
             if label not in self._used_labels:
                 self._used_labels.add(label)
                 self._emit(f"label_{label}: ;")
@@ -10200,7 +10241,7 @@ class CppGenerator:
         self._emit("}")
         # Emit endif_label if present (target for GOTO jumping past the if-block)
         endif_label = stmt.get("endif_label", 0)
-        if endif_label:
+        if endif_label and endif_label in self._goto_target_labels:
             if endif_label not in self._used_labels:
                 self._used_labels.add(endif_label)
                 self._emit(f"label_{endif_label}:")
@@ -10273,7 +10314,7 @@ class CppGenerator:
         # gotos from outside the loop can jump to the loop start.
         # Example: "100 do 200 i = 1, 10" where 100 is the statement label
         # and 200 is the terminal label on a body statement.
-        if label and not terminal_label_found and label not in self._used_labels:
+        if label and not terminal_label_found and label not in self._used_labels and label in self._goto_target_labels:
             self._used_labels.add(label)
             self._emit(f"label_{label}: ;")
 
@@ -10327,7 +10368,7 @@ class CppGenerator:
                     self._used_labels.add(label)
                     # label is already inside the body; mark used to avoid
                     # duplicate errors from _emit_label elsewhere
-            elif label not in self._used_labels:
+            elif label not in self._used_labels and label in self._goto_target_labels:
                 self._used_labels.add(label)
                 self._emit(f"label_{label}: ;")
 
@@ -10485,6 +10526,83 @@ class CppGenerator:
                     if isinstance(eif, dict):
                         result.update(self._collect_do_body_labels(eif.get("body", [])))
         return result
+
+    def _collect_goto_targets(self, body: list) -> set:
+        """Recursively collect labels that are referenced by GOTO/computed-GOTO/
+        arithmetic-IF/IO-err/IO-end statements. Only these labels need C++ labels
+        (label_N:); all others can be safely omitted from generated code."""
+        targets = set()
+        for s in body:
+            if not isinstance(s, dict):
+                continue
+            t = s.get("__type__", "")
+
+            if t == "Goto":
+                lbl = s.get("target_label", 0)
+                if lbl:
+                    targets.add(lbl)
+            elif t == "ComputedGoto":
+                for lbl in s.get("labels", []):
+                    targets.add(lbl)
+            elif t == "ArithmeticIf":
+                for key in ("neg_label", "zero_label", "pos_label"):
+                    lbl = s.get(key, 0)
+                    if lbl:
+                        targets.add(lbl)
+            elif t == "IoStatement" or "io_type" in s:
+                for key in ("err_label", "end_label"):
+                    lbl = s.get(key, 0)
+                    if lbl:
+                        targets.add(lbl)
+            elif t == "Call":
+                # Alternate return labels (call foo(*10, *20))
+                for lbl in s.get("alternate_return_labels", []):
+                    if lbl:
+                        targets.add(lbl)
+            elif t == "IfBlock":
+                lbl = s.get("endif_label", 0)
+                if lbl:
+                    targets.add(lbl)
+
+            # Recurse into compound statement bodies
+            if t == "IfBlock":
+                targets.update(self._collect_goto_targets(s.get("then_body", [])))
+                targets.update(self._collect_goto_targets(s.get("else_body", [])))
+                for eif in s.get("else_if_blocks", []):
+                    if isinstance(eif, dict):
+                        targets.update(self._collect_goto_targets(eif.get("body", [])))
+            elif t in ("DoLoop", "DoWhileLoop", "ForallConstruct"):
+                targets.update(self._collect_goto_targets(s.get("body", [])))
+            elif t == "SelectCase":
+                for case in s.get("cases", []):
+                    if isinstance(case, dict):
+                        targets.update(self._collect_goto_targets(case.get("body", [])))
+        return targets
+
+    def _has_assigned_goto(self, body: list) -> bool:
+        """Check if any GOTO statement in the body has is_assigned=True."""
+        for s in body:
+            if not isinstance(s, dict):
+                continue
+            t = s.get("__type__", "")
+            if t == "Goto" and s.get("is_assigned"):
+                return True
+            if t == "IfBlock":
+                if self._has_assigned_goto(s.get("then_body", [])):
+                    return True
+                if self._has_assigned_goto(s.get("else_body", [])):
+                    return True
+                for eif in s.get("else_if_blocks", []):
+                    if isinstance(eif, dict) and self._has_assigned_goto(eif.get("body", [])):
+                        return True
+            elif t in ("DoLoop", "DoWhileLoop", "ForallConstruct"):
+                if self._has_assigned_goto(s.get("body", [])):
+                    return True
+            elif t == "SelectCase":
+                for case in s.get("cases", []):
+                    if isinstance(case, dict) and self._has_assigned_goto(case.get("body", [])):
+                        return True
+        return False
 
     def _emit_goto(self, stmt: dict):
         label = stmt.get("target_label", 0)

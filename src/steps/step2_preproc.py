@@ -155,13 +155,21 @@ def _join_fixed_format(lines: List[str]) -> List[str]:
         if is_comment:
             continue
 
+        # Fixed-format: each physical line contributes columns 7-72
+        # (66 chars). Lines shorter than 72 cols are padded with spaces
+        # before concatenation — this is essential for continued character
+        # literals in FORMAT statements and Hollerith constants, where the
+        # trailing spaces between end-of-line and column 72 must be preserved.
+        if len(line) < 72:
+            line = line + ' ' * (72 - len(line))
+
         cont_char = line[5]
         if cont_char not in (' ', '0', '\t') and result:
             # Continuation: check if previous logical line is inside a string
             # literal. If so, do NOT strip inline comments from the
             # continuation fragment — ! is part of the string, not a comment.
             inside_string = _is_inside_string(result[-1])
-            stmt = line[6:] if len(line) > 6 else ''
+            stmt = line[6:]
             if not inside_string:
                 stmt = _strip_inline_comment(stmt)
             result[-1] = result[-1] + stmt

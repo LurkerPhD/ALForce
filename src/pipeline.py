@@ -45,7 +45,7 @@ _STEP_SCRIPTS = {
 
 
 def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
-             config_path: str = None, output_dir: str = "f2c_output", force: bool = False,
+             config_path: str = None, output_dir: str = ".f2c_output", force: bool = False,
              int8: bool = False, real8: bool = False,
              fc: str = "gfortran", include_dirs: list = None,
              quiet: bool = False, inplace: bool = False):
@@ -112,11 +112,11 @@ def cmd_clean(work_dir: str, quiet: bool = False):
         shutil.rmtree(wd)
         if not quiet:
             print(f"Cleaned {work_dir}/")
-    out = Path("f2c_output")
+    out = Path(".f2c_output")
     if out.exists():
         shutil.rmtree(out)
         if not quiet:
-            print(f"Cleaned f2c_output/")
+            print(f"Cleaned .f2c_output/")
 
 
 def main():
@@ -144,8 +144,8 @@ Examples:
     parser.add_argument("--project", default=None, help="Scan project directory recursively")
     parser.add_argument("--manifest", default=None, help="Manifest JSON file (with --project)")
     parser.add_argument("--single", default=None, help="Single file: treat file's parent dir as project root")
-    parser.add_argument("--work-dir", "-w", default=".f2c_work", help="Working directory for intermediates")
-    parser.add_argument("--output-dir", "-o", default="f2c_output", help="Output directory for generated C++")
+    parser.add_argument("--work-dir", "-w", default=None, help="Working directory for intermediates (default: <output-dir>/.f2c_work)")
+    parser.add_argument("--output-dir", "-o", default=".f2c_output", help="Output directory for generated C++")
     parser.add_argument("--from-step", default=None, choices=[s[0] for s in STEPS],
                        help="Start from this step")
     parser.add_argument("--to-step", default=None, choices=[s[0] for s in STEPS],
@@ -242,6 +242,10 @@ Examples:
     else:
         start_idx = STEP_INDEX.get(args.from_step, 0)
         end_idx = STEP_INDEX.get(args.to_step, len(STEPS) - 1)
+
+    # If work-dir not explicitly set, place it under output-dir
+    if args.work_dir is None:
+        args.work_dir = os.path.join(args.output_dir, ".f2c_work")
 
     # Create work dir
     os.makedirs(args.work_dir, exist_ok=True)

@@ -57,18 +57,12 @@ def text_sha256(text: str) -> str:
 # ── Logging ────────────────────────────────────────────────────────
 
 def setup_logging(work_dir: str, step_name: str):
-    """Configure logging for a pipeline step."""
-    log_dir = Path(work_dir) / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
+    """Configure logging for a pipeline step (stderr only)."""
     logging.basicConfig(
-        filename=str(log_dir / f"{step_name}.log"),
-        level=logging.INFO,
+        level=logging.WARNING,
         format="%(asctime)s [%(levelname)s] %(message)s",
+        stream=sys.stderr,
     )
-    # Also log to stderr
-    console = logging.StreamHandler(sys.stderr)
-    console.setLevel(logging.WARNING)
-    logging.getLogger().addHandler(console)
 
 
 # ── Step Completion ────────────────────────────────────────────────

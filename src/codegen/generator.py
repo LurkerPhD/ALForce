@@ -1097,6 +1097,7 @@ class CppGenerator:
             # Initialize from the global set so cross-file subroutines & return types are known.
             self._known_subroutines = set(self._global_subroutines)
             self._func_ret_types = dict(self._global_func_ret_types)
+            self._stmt_funcs = {}  # statement functions are file-local in Fortran
             units = file_info.get("units", [])
             self._file_units = units  # Store for _get_shape_args_for_call
             file_local_subs = set()  # subs defined in THIS file

@@ -125,7 +125,7 @@ def main():
     parser = argparse.ArgumentParser(
         description="Step: Generate fallback headers for unparseable files")
     parser.add_argument("--work-dir", default=".f2c_work", help="Working directory")
-    parser.add_argument("--output-dir", default="f2c_output", help="Output directory")
+    parser.add_argument("--output-dir", default=".f2c_output", help="Output directory")
     parser.add_argument("--force", action="store_true", help="Force re-run")
     args = parser.parse_args()
 

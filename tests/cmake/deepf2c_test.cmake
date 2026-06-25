@@ -67,8 +67,10 @@ macro(deepf2c_setup)
     if(IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include")
         set(F2C_FORT_FLAGS "${F2C_FORT_FLAGS} -I${CMAKE_CURRENT_SOURCE_DIR}/include")
     endif()
-    set(F2C_FORT_FLAGS "${F2C_FORT_FLAGS} ${FORT_MOD_PREFIX}${F2C_MODULES_DIR}")
     set(F2C_FORT_FLAGS "${F2C_FORT_FLAGS} -I${F2C_MODULES_DIR}")
+    # Note: no -J in global flags — CMake Ninja generator handles -J via
+    # Fortran_MODULE_DIRECTORY target property. The -I above lets targets
+    # find .mod files from other compilation units.
     # Also set the standard CMake variable for use by add_executable with Fortran sources
     set(CMAKE_Fortran_FLAGS "${F2C_FORT_FLAGS}" CACHE STRING "Fortran compiler flags" FORCE)
 

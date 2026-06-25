@@ -2213,7 +2213,7 @@ struct write_builder {
         // sequential write to existing file truncates remaining old content)
         if (fp != stdout && fp != stderr && unit_num > 0) {
             long _pos = ftell(fp);
-            if (_pos > 0) ftruncate(fileno(fp), _pos);
+            if (_pos > 0) int _tmp = ftruncate(fileno(fp), _pos);
         }
     }
 };

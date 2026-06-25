@@ -34,6 +34,7 @@ set(GEN_DIR "${CMAKE_BINARY_DIR}/gen/multi_common_so")
 add_executable(f2c_multi_common_so_${FC_COMPILER} ${FORT_SRCS})
 set_target_properties(f2c_multi_common_so_${FC_COMPILER} PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
+    Fortran_MODULE_DIRECTORY "${CMAKE_BINARY_DIR}/modules"
 )
 add_dependencies(all_fortran f2c_multi_common_so_${FC_COMPILER})
 
@@ -44,6 +45,10 @@ foreach(S ${CPP_SRCS})
     get_filename_component(S_BASE "${S}" NAME_WE)
     list(APPEND GENERATED_CPP "${GEN_DIR}/${S_BASE}.cpp")
 endforeach()
+# Check for COMMON blocks → common_blocks.cpp
+if(EXISTS "${GEN_DIR}/common_blocks.cpp")
+    list(APPEND GENERATED_CPP "${GEN_DIR}/common_blocks.cpp")
+endif()
 set_source_files_properties(${GENERATED_CPP} PROPERTIES GENERATED TRUE)
 
 # Check if main is converted → use CXX linker

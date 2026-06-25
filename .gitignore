@@ -28,7 +28,7 @@ Thumbs.db
 .f2c_test_work/
 
 # ── Project: generated output ──
-f2c_output/
+.f2c_output/
 f2c_test_output/
 
 # ── Project: temp files ──

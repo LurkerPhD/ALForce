@@ -80,7 +80,7 @@ def _generate_module_stub(unit: dict) -> str:
 def main():
     parser = argparse.ArgumentParser(description="Step 6: Generate C++ code")
     parser.add_argument("--work-dir", default=".f2c_work", help="Working directory")
-    parser.add_argument("--output-dir", default="f2c_output", help="Output directory")
+    parser.add_argument("--output-dir", default=".f2c_output", help="Output directory")
     parser.add_argument("--inplace", action="store_true", help="Generate .cpp/.h next to original .f source")
     parser.add_argument("--force", action="store_true", help="Force re-run")
     parser.add_argument("--int8", action="store_true", help="INTEGER is 8 bytes (Fortran -i8)")

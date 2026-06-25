@@ -10397,9 +10397,9 @@ class CppGenerator:
             cond = self._expr_str(stmt.get("while_condition", {}))
             self._emit(f"while ({cond}) {{")
         elif var:
-            if var in self._do_vars:
+            if var in self._do_vars and var not in self._common_var_names:
                 self._emit(f"for (f2c_integer {var} = {start}; {var} {comp_op} {end}; {var} += {step}) {{")
-            elif var not in self._emitted_vars and var not in self._local_var_types:
+            elif var not in self._emitted_vars and var not in self._local_var_types and var not in self._common_var_names:
                 # DO variable not tracked in _do_vars (may have been removed
                 # by -= declared logic for implicit I-N range variables).
                 # Declare inline to avoid "not declared in this scope" errors.

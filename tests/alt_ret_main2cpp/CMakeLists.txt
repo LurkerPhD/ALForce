@@ -119,6 +119,7 @@ add_test(NAME "alt_ret_main2cpp"
     COMMAND ${Python3_EXECUTABLE}
         "${F2C_PROJ_ROOT}/tests/cmake/f2c_diff.py"
         --name "alt_ret_main2cpp" --fc "${FC_COMPILER}"
+        --build-dir "${CMAKE_BINARY_DIR}"
         ${_int8_flag})
 set_tests_properties("alt_ret_main2cpp" PROPERTIES
     TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")

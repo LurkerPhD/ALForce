@@ -70,6 +70,7 @@ add_test(NAME "gap_cross_file_var"
     COMMAND ${Python3_EXECUTABLE}
         "${F2C_PROJ_ROOT}/tests/cmake/f2c_diff.py"
         --name "gap_cross_file_var" --fc "${FC_COMPILER}"
+        --build-dir "${CMAKE_BINARY_DIR}"
         ${_int8_flag})
 set_tests_properties("gap_cross_file_var" PROPERTIES
     ENVIRONMENT "CTEST_NAME=gap_cross_file_var;F2C_BINARY_DIR=${CMAKE_BINARY_DIR}"

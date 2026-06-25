@@ -104,6 +104,7 @@ add_test(NAME "multi_common"
     COMMAND ${Python3_EXECUTABLE}
         "${F2C_PROJ_ROOT}/tests/cmake/f2c_diff.py"
         --name "multi_common" --fc "${FC_COMPILER}"
+        --build-dir "${CMAKE_BINARY_DIR}"
         ${_int8_flag})
 set_tests_properties("multi_common" PROPERTIES
     TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")

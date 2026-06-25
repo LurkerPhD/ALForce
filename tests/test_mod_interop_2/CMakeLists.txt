@@ -97,6 +97,7 @@ add_test(NAME "test_mod_interop_2"
     COMMAND ${Python3_EXECUTABLE}
         "${F2C_PROJ_ROOT}/tests/cmake/f2c_diff.py"
         --name "test_mod_interop_2" --fc "${FC_COMPILER}"
+        --build-dir "${CMAKE_BINARY_DIR}"
         ${_int8_flag})
 set_tests_properties("test_mod_interop_2" PROPERTIES
     TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")

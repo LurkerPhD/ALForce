@@ -60,6 +60,7 @@ add_test(NAME "gap_dup_decl"
     COMMAND ${Python3_EXECUTABLE}
         "${F2C_PROJ_ROOT}/tests/cmake/f2c_diff.py"
         --name "gap_dup_decl" --fc "${FC_COMPILER}"
+        --build-dir "${CMAKE_BINARY_DIR}"
         ${_int8_flag})
 set_tests_properties("gap_dup_decl" PROPERTIES
     ENVIRONMENT "CTEST_NAME=gap_dup_decl;F2C_BINARY_DIR=${CMAKE_BINARY_DIR}"

@@ -73,6 +73,8 @@ Steps execute sequentially, each producing JSON intermediates:
 
 Steps are incremental. Use `--force` to rerun completed steps.
 
+> **Optimization pipeline**: See [`ROADMAP.md`](ROADMAP.md) for the `-O1`/`-O2` transformation roadmap. `-O1` adds 11 safe modernization passes on top of S1-S4 JSON artifacts (no CFG construction).
+
 ### Key Source Files
 
 - **`deepf2c/ast_nodes.py`** — `@dataclass` AST node definitions with `NodeType` enum. Contains type/intrinsic mapping tables.

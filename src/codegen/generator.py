@@ -2115,6 +2115,7 @@ class CppGenerator:
                 n = tgt.get("name", "")
                 if n and n.lower() not in declared:
                     names.add(n)
+            self._collect_expr_names(tgt, names, declared)
             val = stmt.get("value", {})
             self._collect_expr_names(val, names, declared)
         elif t == "PointerAssignment":
@@ -2123,6 +2124,7 @@ class CppGenerator:
                 n = tgt.get("name", "")
                 if n and n.lower() not in declared:
                     names.add(n)
+            self._collect_expr_names(tgt, names, declared)
             val = stmt.get("value", {})
             self._collect_expr_names(val, names, declared)
         elif t == "NullifyStmt":

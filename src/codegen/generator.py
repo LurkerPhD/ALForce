@@ -10339,7 +10339,7 @@ class CppGenerator:
         # Emit internal continuation label (before closing brace) for gotos
         # from inside the loop body that target this DO loop terminal.
         # These gotos should continue the loop, not exit it.
-        if label and label not in self._emitted_cont_labels:
+        if label and label not in self._emitted_cont_labels and label in self._goto_target_labels and terminal_is_continue:
             self._emitted_cont_labels.add(label)
             self._emit(f"label_{label}_cont: ;")
         self._emit("}")

@@ -160,6 +160,7 @@ class CppGenerator:
         self._current_do_label: int = 0  # label of the innermost (current) DO loop
         self._all_do_loop_labels: set = set()  # ALL DO loop terminal labels (persists across function scope)
         self._used_labels: set = set()  # labels already emitted in current function scope
+        self._emitted_cont_labels: set = set()  # _cont labels already emitted in current function scope
         self._pointee_map: dict[str, str] = {}  # pointee_name → pointer_name (cray pointer)
         self._pointee_dims: dict[str, list] = {}  # pointee_name → dimension list
         self._common_var_names: set = set()  # names in COMMON blocks (current scope)
@@ -4125,6 +4126,7 @@ class CppGenerator:
         name = prog.get("name", "main")
         self.current_function = "main"
         self._used_labels = set()
+        self._emitted_cont_labels = set()
         self._char_vars = set()  # Track character variables for IO spacing
         self._ptr_vars = set()   # Track void* pointer variables (array params, optional params, etc.)
         self._tmp_counter = 0
@@ -5426,6 +5428,7 @@ class CppGenerator:
         self._pointee_map = {}
         self._pointee_dims = {}
         self._used_labels = set()
+        self._emitted_cont_labels = set()
         self._optional_params = set()
         self._optional_param_ptrs = {}
         self._pointer_vars = set()
@@ -6323,6 +6326,7 @@ class CppGenerator:
             self._tmp_counter = 0
             self._emitted_vars = set()
             self._used_labels = set()
+            self._emitted_cont_labels = set()
 
             self._emit(f"// Entry: {ename}")
             self._emit(f"void {sym_name}() {{")
@@ -6391,6 +6395,7 @@ class CppGenerator:
         self._tmp_counter = 0
         self._emitted_vars = set()
         self._used_labels = set()
+        self._emitted_cont_labels = set()
         ealt_returns = entry.get("alternate_returns", 0)
 
         # ── Track parameter names ──
@@ -6677,6 +6682,7 @@ class CppGenerator:
         self._pointee_map = {}
         self._pointee_dims = {}
         self._used_labels = set()
+        self._emitted_cont_labels = set()
         self._current_func_call_names = self._collect_func_call_names(func.get("body", []))
         self._scan_pointer_decls(func.get("body", []))
         self._all_func_labels = self._collect_assign_target_labels(func.get("body", []))
@@ -7370,6 +7376,7 @@ class CppGenerator:
             self._tmp_counter = 0
             self._emitted_vars = set()
             self._used_labels = set()
+            self._emitted_cont_labels = set()
             self._emit(f"// ENTRY: {ename}")
             self._emit(f"extern \"C\" {_entry_c_ret} {sym_name}({param_str}) {{")
             self.indent_level += 1
@@ -10306,7 +10313,8 @@ class CppGenerator:
         # Emit internal continuation label (before closing brace) for gotos
         # from inside the loop body that target this DO loop terminal.
         # These gotos should continue the loop, not exit it.
-        if label:
+        if label and label not in self._emitted_cont_labels:
+            self._emitted_cont_labels.add(label)
             self._emit(f"label_{label}_cont: ;")
         self._emit("}")
         if label:

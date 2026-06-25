@@ -1147,6 +1147,7 @@ struct write_builder {
     std::string specs[32];
     std::string spec_prefixes[32];       // literal text before each %
     int nspec = 0;
+    bool _fmt_no_data = false;           // format parsed in destructor (no data items)
     std::string trailing;                // literal text after last spec
     bool trailing_emitted = false;       // trailing has been output during a wrap
     bool ever_wrapped = false;           // true if any format wrap-around occurred
@@ -1421,6 +1422,17 @@ struct write_builder {
             }
         }
 
+        // Wrapper types: unwrap before any prefix/spec dispatch to avoid
+        // duplicating prefix output on the recursive call.
+        if constexpr (is_data_var<std::decay_t<T>>::value) {
+            write_one_fmt(static_cast<const typename std::decay_t<T>::value_type&>(val));
+            return;
+        }
+        else if constexpr (is_common_ref<std::decay_t<T>>::value) {
+            write_one_fmt(static_cast<const typename std::decay_t<T>::value_type&>(val));
+            return;
+        }
+
         if (item_index < nspec) {
             if (!skip_prefix) {
                 if (item_index == 0 && !spec_prefixes[0].empty())
@@ -1431,16 +1443,6 @@ struct write_builder {
                 skip_prefix = false;
             }
             auto fmt_spec = specs[item_index];
-
-            // Wrapper types: unwrap before any format-specific dispatch
-            if constexpr (is_data_var<std::decay_t<T>>::value) {
-                write_one_fmt(static_cast<const typename std::decay_t<T>::value_type&>(val));
-                return;
-            }
-            else if constexpr (is_common_ref<std::decay_t<T>>::value) {
-                write_one_fmt(static_cast<const typename std::decay_t<T>::value_type&>(val));
-                return;
-            }
 
             // Custom Fortran G format marker
             if (fmt_spec.size() >= 2 && static_cast<unsigned char>(fmt_spec[0]) == 0x01 && fmt_spec[1] == 'G') {
@@ -1551,8 +1553,21 @@ struct write_builder {
             }
             else if constexpr (std::is_same_v<std::decay_t<T>, f2c_real> ||
                                std::is_same_v<std::decay_t<T>, f2c_double> ||
-                               std::is_same_v<std::decay_t<T>, f2c_r4>)
-                _write_fortran_real(fp, fmt_spec.c_str(), (double)val);
+                               std::is_same_v<std::decay_t<T>, f2c_r4>) {
+                // Check for %s format (Hollerith byte output with A format)
+                // REAL variables can contain character data via Hollerith
+                bool _is_char_fmt = fmt_spec.size() >= 2 &&
+                    fmt_spec.front() == '%' && fmt_spec.back() == 's';
+                if (_is_char_fmt) {
+                    char _hbuf[64]; int _hblen = (int)sizeof(std::decay_t<T>);
+                    std::memcpy(_hbuf, &val, _hblen);
+                    // Write raw bytes, strip trailing nulls
+                    while (_hblen > 0 && _hbuf[_hblen-1] == '\0') _hblen--;
+                    if (_hblen > 0) fwrite(_hbuf, 1, _hblen, fp);
+                } else {
+                    _write_fortran_real(fp, fmt_spec.c_str(), (double)val);
+                }
+            }
             else if constexpr (std::is_same_v<std::decay_t<T>, char>) {
                 // Single char: format with %c, not %s (ptr)
                 // Check for %s, %1s, %8s etc — any %[width]s format
@@ -2174,12 +2189,35 @@ struct write_builder {
                 while (!pf_full.empty() && (pf_full.back() == '\n' || pf_full.back() == '\r'))
                     pf_full.pop_back();
                 fmt_parsed = true;
-                // Strip group boundary markers since no data-driven specs will
-                // consume them and they'd leak into output.
+                _fmt_no_data = true;
+                // Strip group boundary markers AND printf format specifiers
+                // (e.g. %3d, %8.4f) since no data-driven specs will consume
+                // them and they'd leak into output as literal text.
                 {
                     std::string clean;
-                    for (char c : pf_full) {
-                        if (c != '\x02' && c != '\x03' && c != '\x04' && c != '\x06' && c != '\x07') clean += c;
+                    for (size_t _i = 0; _i < pf_full.size(); ) {
+                        char c = pf_full[_i];
+                        if (c == '\x02' || c == '\x03' || c == '\x04' || c == '\x06' || c == '\x07') {
+                            _i++;
+                        } else if (c == '%') {
+                            // Skip the entire printf format specifier: %[flags][width][.precision]spec
+                            _i++;  // skip %
+                            while (_i < pf_full.size() && (pf_full[_i] == '-' || pf_full[_i] == '+' ||
+                                   pf_full[_i] == ' ' || pf_full[_i] == '#' || pf_full[_i] == '0'))
+                                _i++;
+                            while (_i < pf_full.size() && pf_full[_i] >= '0' && pf_full[_i] <= '9')
+                                _i++;
+                            if (_i < pf_full.size() && pf_full[_i] == '.') {
+                                _i++;
+                                while (_i < pf_full.size() && pf_full[_i] >= '0' && pf_full[_i] <= '9')
+                                    _i++;
+                            }
+                            if (_i < pf_full.size() && std::isalpha((unsigned char)pf_full[_i]))
+                                _i++;  // skip conversion specifier
+                        } else {
+                            clean += c;
+                            _i++;
+                        }
                     }
                     trailing = clean;
                 }
@@ -2188,7 +2226,13 @@ struct write_builder {
             // On the original record, trailing is output when all specs consumed.
             // On wrapped records, iter_trailing is output for each completed
             // group iteration when the full trailing is not yet reachable.
-            if (fmt_parsed && !trailing.empty() && item_index >= nspec) {
+            if (_fmt_no_data) {
+                // No data items were provided: output the entire cleaned format
+                // (literal text only, no % specifiers) as trailing text.
+                // The trailing text already includes record-boundary newlines
+                // from the format (e.g. // at the start), so no extra \n needed.
+                if (!trailing.empty()) fprintf(fp, "%s", trailing.c_str());
+            } else if (fmt_parsed && !trailing.empty() && item_index >= nspec) {
                 fprintf(fp, "%s", trailing.c_str());
             } else if (ever_wrapped && group_size > 0 && !iter_trailing.empty()) {
                 int consumed = item_index - data_spec_start;

@@ -242,23 +242,37 @@ public:
     void _sync_fortran_stdout() {
         #ifndef _WIN32
         // After Fortran OPEN(6, FILE='xxx.out'), the Fortran runtime
-        // opens a new file descriptor > 2 for the output file.
-        // We scan fds 3-255 for regular files and create a duplicate
-        // FILE* for the first one found.
+        // opens fd 6 for the output file (standard unit-to-fd mapping).
+        // Check fd 6 first — it's the most specific match.
+        struct stat st6;
+        if (fstat(6, &st6) == 0 && S_ISREG(st6.st_mode)) {
+            // Use the existing fd directly to avoid FILE* duplication
+            // conflicts with the gfortran runtime's stdio buffer.
+            FILE* fp = fdopen(6, "a");
+            if (fp) {
+                // Disable buffering to avoid conflicts with Fortran's
+                // separate stdio buffer on the same file descriptor.
+                setbuf(fp, NULL);
+                units_[6] = UnitInfo{fp, "fortran_unit_6",
+                                     "SEQUENTIAL", "FORMATTED", "OLD"};
+                units_[6].is_open = true;
+                return;
+            }
+        }
+        // Fallback: scan fds 3-255 for any regular file opened by the
+        // Fortran runtime.
         for (int fd = 3; fd < 256; fd++) {
+            if (fd == 6) continue;  // already checked above
             struct stat st;
             if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
-                // Found a regular file fd opened by Fortran runtime.
-                // Duplicate it and create a FILE* for our unit manager.
-                int new_fd = dup(fd);
-                if (new_fd >= 0) {
-                    FILE* fp = fdopen(new_fd, "a");
-                    if (fp) {
-                        units_[6] = UnitInfo{fp, "fortran_unit_6",
-                                             "SEQUENTIAL", "FORMATTED", "OLD"};
-                        units_[6].is_open = true;
-                        return;
-                    }
+                // Use the existing fd directly.
+                FILE* fp = fdopen(fd, "a");
+                if (fp) {
+                    setbuf(fp, NULL);
+                    units_[6] = UnitInfo{fp, "fortran_unit_6",
+                                         "SEQUENTIAL", "FORMATTED", "OLD"};
+                    units_[6].is_open = true;
+                    return;
                 }
             }
         }

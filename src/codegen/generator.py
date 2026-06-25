@@ -6671,13 +6671,10 @@ class CppGenerator:
         _scan_start = _entry_start if _entry_start >= 0 else len(parent_body)
         _scan_shared = parent_body[_scan_start + len(_entry_body):]
         for _s in list(_entry_body) + list(_scan_shared):
-            if isinstance(_s, dict) and _s.get("__type__") == "Assignment":
-                _tgt = _s.get("target", {})
-                if isinstance(_tgt, dict) and _tgt.get("__type__") == "Identifier":
-                    _vn = _tgt.get("name", "").lower()
-                    if _vn and _vn not in _excluded:
-                        _implicit_vars.add(_vn)
-                        _excluded.add(_vn)
+            self._collect_stmt_names(_s, _implicit_vars, _excluded)
+        # Collect_stmt_names preserves original-case names; normalize to lowercase
+        # for compatibility with statement emission (which uses lowered identifiers).
+        _implicit_vars = {_vn.lower() for _vn in _implicit_vars}
         if _implicit_vars:
             self._emit("// Implicit variables from parent")
             for _vn in sorted(_implicit_vars):

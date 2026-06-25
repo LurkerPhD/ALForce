@@ -526,6 +526,12 @@ inline f2c_double pow(f2c_double x, f2c_double y) {
 inline f2c_double pow(f2c_double x, f2c_integer m) {
     return pow_int(x, m);
 }
+
+// Mixed precision: double ** float — disambiguates overload resolution
+// when arg1 is f2c_double (REAL*8) and arg2 is f2c_real (default REAL).
+inline f2c_double pow(f2c_double x, f2c_real y) {
+    return std::pow(x, static_cast<f2c_double>(y));
+}
 #endif
 
 inline f2c_real pow(int x, f2c_real y) {

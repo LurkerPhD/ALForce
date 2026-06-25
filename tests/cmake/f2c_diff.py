@@ -10,6 +10,9 @@ Side-by-side diff is printed to stdout.
 """
 import argparse, subprocess, sys, re, os
 
+_DEFAULT_BUILD_DIR = os.path.normpath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..", "build_test"))
+
 # ── Intel oneAPI environment setup (required for ifort-linked executables) ──
 _INTEL_ENV = None
 
@@ -43,8 +46,11 @@ def resolve_fort_exe(name: str, fc: str) -> str:
     return os.path.join(_build_dir(), "gen", name, f"f2c_{name}_{fc}")
 
 def _build_dir() -> str:
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    return os.path.normpath(os.path.join(script_dir, "..", "..", "build_test"))
+    global _ARGS_BUILD_DIR
+    try:
+        return _ARGS_BUILD_DIR
+    except NameError:
+        return _DEFAULT_BUILD_DIR
 
 def _gen_dir(name: str) -> str:
     return os.path.join(_build_dir(), "gen", name)
@@ -191,8 +197,12 @@ def main():
     p = argparse.ArgumentParser(description="DeepF2C diff runner")
     p.add_argument("--name", required=True, help="Test name")
     p.add_argument("--fc", default="gfortran", help="Fortran compiler short name")
+    p.add_argument("--build-dir", default=_DEFAULT_BUILD_DIR,
+                   help="Build directory (default: %(default)s)")
     p.add_argument("--int8", action="store_true", help="INTEGER is 8 bytes (Fortran -i8)")
     args = p.parse_args()
+    global _ARGS_BUILD_DIR
+    _ARGS_BUILD_DIR = args.build_dir
 
     fort_exe = resolve_fort_exe(args.name, args.fc)
     cpp_exe  = resolve_cpp_exe(args.name)

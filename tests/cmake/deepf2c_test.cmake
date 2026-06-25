@@ -221,6 +221,7 @@ function(deepf2c_add_single NAME FORT_SRC)
         COMMAND ${Python3_EXECUTABLE}
             "${F2C_PROJ_ROOT}/tests/cmake/f2c_diff.py"
             --name "${NAME}" --fc "${FC_COMPILER}"
+            --build-dir "${CMAKE_BINARY_DIR}"
             ${_int8_flag})
     set_tests_properties("${NAME}" PROPERTIES
         TIMEOUT 120

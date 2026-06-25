@@ -206,6 +206,7 @@ inline f2c_complex operator/(f2c_complex a, f2c_real s) { return {a.r / static_c
 inline f2c_complex operator+(f2c_real s, f2c_complex a) { return {static_cast<f2c_r4>(s) + a.r, a.i}; }
 inline f2c_complex operator-(f2c_real s, f2c_complex a) { return {static_cast<f2c_r4>(s) - a.r, -a.i}; }
 inline f2c_complex operator*(f2c_real s, f2c_complex a) { return {static_cast<f2c_r4>(s) * a.r, static_cast<f2c_r4>(s) * a.i}; }
+inline f2c_complex operator/(f2c_real s, f2c_complex a) { return {static_cast<f2c_r4>(s) / a.r, static_cast<f2c_r4>(s) / a.i}; }
 // f2c_complex with integer scalars
 inline f2c_complex operator+(f2c_complex a, int s) { return {a.r + static_cast<f2c_r4>(s), a.i}; }
 inline f2c_complex operator-(f2c_complex a, int s) { return {a.r - static_cast<f2c_r4>(s), a.i}; }
@@ -245,6 +246,7 @@ inline f2c_complex operator/(f2c_complex a, f2c_double s) { return {a.r / static
 inline f2c_complex operator+(f2c_double s, f2c_complex a) { return {static_cast<f2c_r4>(s + a.r), static_cast<f2c_r4>(a.i)}; }
 inline f2c_complex operator-(f2c_double s, f2c_complex a) { return {static_cast<f2c_r4>(s - a.r), static_cast<f2c_r4>(-a.i)}; }
 inline f2c_complex operator*(f2c_double s, f2c_complex a) { return {static_cast<f2c_r4>(s * a.r), static_cast<f2c_r4>(s * a.i)}; }
+inline f2c_complex operator/(f2c_double s, f2c_complex a) { return {static_cast<f2c_r4>(s / a.r), static_cast<f2c_r4>(s / a.i)}; }
 #endif
 
 // f2c_dcomplex conversion from f2c_complex (defined after f2c_complex is complete)
@@ -273,6 +275,7 @@ inline f2c_dcomplex operator/(f2c_dcomplex a, f2c_double s) { return {a.r / s, a
 inline f2c_dcomplex operator+(f2c_double s, f2c_dcomplex a) { return {s + a.r, a.i}; }
 inline f2c_dcomplex operator-(f2c_double s, f2c_dcomplex a) { return {s - a.r, -a.i}; }
 inline f2c_dcomplex operator*(f2c_double s, f2c_dcomplex a) { return {s * a.r, s * a.i}; }
+inline f2c_dcomplex operator/(f2c_double s, f2c_dcomplex a) { return {s / a.r, s / a.i}; }
 inline f2c_dcomplex operator+(f2c_dcomplex a, int s) { return {a.r + static_cast<f2c_double>(s), a.i}; }
 inline f2c_dcomplex operator-(f2c_dcomplex a, int s) { return {a.r - static_cast<f2c_double>(s), a.i}; }
 inline f2c_dcomplex operator*(f2c_dcomplex a, int s) { return {a.r * static_cast<f2c_double>(s), a.i * static_cast<f2c_double>(s)}; }

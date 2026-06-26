@@ -25,17 +25,10 @@ DEFAULT_MAX_ITER = 100
 # Python 解释器：优先 pypy3，回退到当前解释器
 PYTHON_RUNNER = shutil.which("pypy3") or sys.executable
 # copilot 环境变量
-COPILOT_ENV = {
-    key: val for key, val in {
-        "COPILOT_PROVIDER_TYPE": "anthropic",
-        "COPILOT_PROVIDER_BASE_URL": "https://api.deepseek.com/anthropic",
-        "COPILOT_PROVIDER_API_KEY": "sk-3616ac9fb60c4d05b01a87f164cd43be",
-        "COPILOT_MODEL": "deepseek-v4-flash",
-        "COPILOT_PROVIDER_MAX_PROMPT_TOKENS": "840000",
-        "COPILOT_PROVIDER_MAX_OUTPUT_TOKENS": "128000",
-        "COPILOT_OFFLINE": "true",
-    }.items()
-}
+# ── Copilot environment (loaded from prompt.json) ──────────
+_here = Path(__file__).resolve().parent
+_PJ = json.loads((_here / 'prompt.json').read_text())
+COPILOT_ENV = dict(_PJ.get('copilot_env', {}))
 
 
 def gen_prompt(first_todo) -> str:

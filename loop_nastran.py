@@ -30,15 +30,8 @@ SUMMARY_DIR = BUILD_DIR / 'f2c_log'
 LOOP_STATE_FILE = BUILD_DIR / 'loop_state.json'
 
 # copilot environment (matches loop.py)
-COPILOT_ENV = {
-    "COPILOT_PROVIDER_TYPE": "anthropic",
-    "COPILOT_PROVIDER_BASE_URL": "https://api.deepseek.com/anthropic",
-    "COPILOT_PROVIDER_API_KEY": "sk-3616ac9fb60c4d05b01a87f164cd43be",
-    "COPILOT_MODEL": "deepseek-v4-flash",
-    "COPILOT_PROVIDER_MAX_PROMPT_TOKENS": "840000",
-    "COPILOT_PROVIDER_MAX_OUTPUT_TOKENS": "128000",
-    "COPILOT_OFFLINE": "true",
-}
+# ── Copilot environment (loaded from prompt.json) ──────────
+COPILOT_ENV = dict(json.loads((PROJECT_ROOT / 'prompt.json').read_text()).get('copilot_env', {}))
 
 
 def scan_targets() -> list[tuple[str, str]]:

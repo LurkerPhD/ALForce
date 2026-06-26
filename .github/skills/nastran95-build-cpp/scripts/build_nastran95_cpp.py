@@ -20,6 +20,7 @@ Usage:
     pypy3 scripts/build_nastran95_cpp.py --jobs 8           # Parallel build
     pypy3 scripts/build_nastran95_cpp.py --resume           # Resume from last progress
     pypy3 scripts/build_nastran95_cpp.py --dry-run          # Show what would happen
+    pypy3 scripts/build_nastran95_cpp.py --copilot          # Auto-fix failures via copilot
 
 Workflow:
   Phase 1  — scan → .f files set
@@ -34,6 +35,7 @@ import argparse
 import json
 import hashlib
 import time
+import os
 from pathlib import Path
 from os import cpu_count
 
@@ -43,6 +45,14 @@ NASTRAN_ROOT = PROJECT_ROOT / "benchmarks" / "NASTRAN-95"
 SOURCE_MIS   = NASTRAN_ROOT / 'source' / 'mis'
 SOURCE_MDS   = NASTRAN_ROOT / 'source' / 'mds'
 SOURCE_BD    = NASTRAN_ROOT / 'source' / 'bd'
+
+# ── Copilot environment (loaded from prompt.json) ──────────
+def _load_copilot_env() -> dict:
+    """Load copilot environment variables from prompt.json (copilot_env node)."""
+    pj = json.loads((PROJECT_ROOT / 'prompt.json').read_text())
+    return dict(pj.get('copilot_env', {}))
+
+COPILOT_ENV = _load_copilot_env()
 
 BENCHMARK_SCRIPT = (
     PROJECT_ROOT / '.github' / 'skills' / 'nastran95-benchmark'
@@ -608,6 +618,28 @@ def run_benchmark(build_dir: Path) -> tuple[bool, str, str]:
 # Phase 3 — Incremental test (one file at a time)
 # ═══════════════════════════════════════════════════════════════
 
+def _run_copilot(stem: str, subdir: str, status: str, build_dir: Path) -> int:
+    """Invoke copilot to diagnose and fix a build/benchmark failure.
+
+    Reads the prompt from prompt.json (``nastran`` node), formats it with
+    ``{key}`` (e.g. "mis/adri"), and runs ``copilot --allow-all-tools --resume -p``
+    with the same environment as loop.py / loop_nastran.py.
+
+    Returns the copilot subprocess return code (0 = fix applied, non-zero = gave up).
+    """
+    prompt_json = json.loads((PROJECT_ROOT / 'prompt.json').read_text())
+    key = f"{subdir}/{stem}"
+    prompt = '\n'.join(prompt_json['nastran']).format(key=key)
+    env = {**os.environ, **COPILOT_ENV}
+    cmd = ["copilot", "--allow-all-tools", "--resume", "-p", prompt]
+    print(f"    [{_C['cyan']}copilot{_C['reset']}] Invoking nastran-debug skill for {key} ...")
+    print(f"      {' '.join(cmd)}")
+    proc = subprocess.run(cmd, env=env, cwd=PROJECT_ROOT)
+    result = 'PASS' if proc.returncode == 0 else 'FAIL'
+    print(f"    [{_C['cyan']}copilot{_C['reset']}] Result: {result}")
+    return proc.returncode
+
+
 def _clean_objects(build_dir: Path) -> None:
     """Delete all .o files from root, mis/, bd/, mds/ to force clean rebuild."""
     for sub in ('', 'mis', 'bd', 'mds'):
@@ -618,13 +650,19 @@ def _clean_objects(build_dir: Path) -> None:
 
 def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
                         converted: set[str], jobs: int,
-                        fflags: str, cxxflags: str) -> dict:
+                        fflags: str, cxxflags: str,
+                        copilot: bool = False) -> dict:
     """Test a single file as .cpp: copy from f2c_temp → build, compile, benchmark.
+
+    When *copilot* is True, any build or benchmark failure triggers copilot
+    (nastran-debug skill) to attempt an automatic fix.  After copilot returns,
+    the build + benchmark cycle is retried.  This repeats until success or
+    copilot exits with non-zero (gave up).
 
     Returns a dict:
       passed, status, reason, build_log_path, test_log_path,
       build_time, build_hash, benchmark_time, fail_details
-    On failure the .cpp/.h are removed so the .f symlink is used instead.
+    On failure (and copilot=False) the .cpp/.h are removed so the .f symlink is used.
     """
     src_cpp = f2c_temp / subdir / f'{stem}.cpp'
     src_h   = f2c_temp / subdir / f'{stem}.h'
@@ -636,50 +674,79 @@ def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
 
     test_set = converted | {stem}
     regenerate_makefiles(build_dir, test_set, fflags, cxxflags)
-    print(f"    building with {stem}.cpp ...", end=' ', flush=True)
 
     log_dir = build_dir / 'f2c_log'
     log_dir.mkdir(parents=True, exist_ok=True)
     build_log = log_dir / f'{stem}.log'
     test_log  = log_dir / f'{stem}_test.log'
 
-    now = time.strftime('%Y-%m-%d %H:%M:%S')
-    nastran_exe = build_dir / 'bin' / 'nastran'
+    # ── Retry loop (only for copilot mode) ──
+    max_attempts = 20 if copilot else 1
+    for attempt in range(1, max_attempts + 1):
+        now = time.strftime('%Y-%m-%d %H:%M:%S')
+        nastran_exe = build_dir / 'bin' / 'nastran'
 
-    # ── Build ──
-    ok, build_output = build_all(build_dir, jobs, fflags, cxxflags)
-    build_log.write_text(build_output)
+        print(f"    building with {stem}.cpp (attempt {attempt}) ...", end=' ', flush=True)
 
-    if not ok:
-        dst_cpp.unlink(missing_ok=True)
-        if dst_h.exists():
-            dst_h.unlink()
-        print(f"{_C['red']}BUILD FAILED{_C['reset']}")
-        return {
-            'stem': stem, 'subdir': subdir,
-            'passed': False, 'status': 'BUILD_FAIL',
-            'reason': str(build_log),
-            'build_log_path': str(build_log), 'test_log_path': '',
-            'build_time': now, 'build_hash': '',
-            'benchmark_time': '', 'fail_details': '',
-        }
+        # ── Build ──
+        ok, build_output = build_all(build_dir, jobs, fflags, cxxflags)
+        build_log.write_text(build_output)
 
-    build_hash = _file_sha256(nastran_exe) if nastran_exe.exists() else ''
-    print(f"{_C['green']}BUILD OK{_C['reset']}")
+        if not ok:
+            print(f"{_C['red']}BUILD FAILED{_C['reset']}")
+            if copilot and attempt < max_attempts:
+                rc = _run_copilot(stem, subdir, 'BUILD_FAIL', build_dir)
+                if rc != 0:
+                    print(f"    copilot gave up — removing {stem}.cpp")
+                    dst_cpp.unlink(missing_ok=True)
+                    if dst_h.exists():
+                        dst_h.unlink()
+                    return {
+                        'stem': stem, 'subdir': subdir,
+                        'passed': False, 'status': 'BUILD_FAIL',
+                        'reason': 'copilot could not fix build',
+                        'build_log_path': str(build_log), 'test_log_path': '',
+                        'build_time': now, 'build_hash': '',
+                        'benchmark_time': '', 'fail_details': '',
+                    }
+                # copilot may have modified the .cpp; re-enter loop
+                continue
+            # No copilot — remove .cpp and report failure
+            dst_cpp.unlink(missing_ok=True)
+            if dst_h.exists():
+                dst_h.unlink()
+            return {
+                'stem': stem, 'subdir': subdir,
+                'passed': False, 'status': 'BUILD_FAIL',
+                'reason': str(build_log),
+                'build_log_path': str(build_log), 'test_log_path': '',
+                'build_time': now, 'build_hash': '',
+                'benchmark_time': '', 'fail_details': '',
+            }
 
-    # ── Benchmark ──
-    print("    benchmark ...", end=' ', flush=True)
-    bench_start = time.monotonic()
-    passed, test_output, fail_details = run_benchmark(build_dir)
-    bench_elapsed = time.monotonic() - bench_start
-    bench_time = f"{bench_elapsed:.1f}s"
-    test_log.write_text(test_output)
+        build_hash = _file_sha256(nastran_exe) if nastran_exe.exists() else ''
+        print(f"{_C['green']}BUILD OK{_C['reset']}")
 
-    if not passed:
-        dst_cpp.unlink(missing_ok=True)
-        if dst_h.exists():
-            dst_h.unlink()
+        # ── Benchmark ──
+        print("    benchmark ...", end=' ', flush=True)
+        bench_start = time.monotonic()
+        passed, test_output, fail_details = run_benchmark(build_dir)
+        bench_elapsed = time.monotonic() - bench_start
+        bench_time = f"{bench_elapsed:.1f}s"
+        test_log.write_text(test_output)
 
+        if passed:
+            print(f"{_C['green']}PASS{_C['reset']} ({bench_time})")
+            return {
+                'stem': stem, 'subdir': subdir,
+                'passed': True, 'status': 'PASS',
+                'reason': '',
+                'build_log_path': '', 'test_log_path': '',
+                'build_time': now, 'build_hash': build_hash,
+                'benchmark_time': bench_time, 'fail_details': '',
+            }
+
+        # ── Benchmark failed ──
         if fail_details:
             first = fail_details.split(';')[0].strip()
             if first.startswith('TIMEOUT'):
@@ -694,33 +761,44 @@ def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
             else:
                 status = 'BENCHMARK_FAIL'
                 print(f"{_C['yellow']}BENCHMARK FAILED{_C['reset']} ({bench_time})")
-            return {
-                'stem': stem, 'subdir': subdir,
-                'passed': False, 'status': status,
-                'reason': fail_details,
-                'build_log_path': '', 'test_log_path': str(test_log),
-                'build_time': now, 'build_hash': build_hash,
-                'benchmark_time': bench_time, 'fail_details': fail_details,
-            }
         else:
+            status = 'BENCHMARK_FAIL'
             print(f"{_C['yellow']}BENCHMARK FAILED{_C['reset']} ({bench_time})")
-            return {
-                'stem': stem, 'subdir': subdir,
-                'passed': False, 'status': 'BENCHMARK_FAIL',
-                'reason': '',
-                'build_log_path': '', 'test_log_path': str(test_log),
-                'build_time': now, 'build_hash': build_hash,
-                'benchmark_time': bench_time, 'fail_details': '',
-            }
+            fail_details = ''
 
-    print(f"{_C['green']}PASS{_C['reset']} ({bench_time})")
+        # ── Copilot retry ──
+        if copilot and attempt < max_attempts:
+            rc = _run_copilot(stem, subdir, status, build_dir)
+            if rc == 0:
+                print(f"    retrying {stem}.cpp after copilot fix ...")
+                continue
+            else:
+                print(f"    copilot gave up — removing {stem}.cpp")
+
+        # No more retries — remove .cpp/.h and report failure
+        dst_cpp.unlink(missing_ok=True)
+        if dst_h.exists():
+            dst_h.unlink()
+        return {
+            'stem': stem, 'subdir': subdir,
+            'passed': False, 'status': status,
+            'reason': fail_details,
+            'build_log_path': '', 'test_log_path': str(test_log),
+            'build_time': now, 'build_hash': build_hash,
+            'benchmark_time': bench_time, 'fail_details': fail_details,
+        }
+
+    # Exhausted max_attempts without success
+    dst_cpp.unlink(missing_ok=True)
+    if dst_h.exists():
+        dst_h.unlink()
     return {
         'stem': stem, 'subdir': subdir,
-        'passed': True, 'status': 'PASS',
-        'reason': '',
+        'passed': False, 'status': 'MAX_RETRIES',
+        'reason': f'Exceeded {max_attempts} copilot retries',
         'build_log_path': '', 'test_log_path': '',
-        'build_time': now, 'build_hash': build_hash,
-        'benchmark_time': bench_time, 'fail_details': '',
+        'build_time': now, 'build_hash': '',
+        'benchmark_time': '', 'fail_details': '',
     }
 
 
@@ -728,6 +806,7 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
                      converted: set[str], f2c_temp: Path, jobs: int,
                      keep_going: bool = False, resume_from: str = '',
                      fallback_after_test: bool = False,
+                     copilot: bool = False,
                      fflags: str = '', cxxflags: str = '') \
                      -> tuple[set[str], list[dict]]:
     """Test each successfully-converted file one at a time.
@@ -737,6 +816,7 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
     - Keep .cpp if both pass; delete .cpp (revert to .f) if either fails
     - If keep_going=False (default): stop on first failure
     - If keep_going=True: log failure and continue to next file
+    - If copilot=True: invoke nastran-debug skill on failure, retry
     - Returns (final_converted_set, failure_log_entries).
     """
     failures: list[dict] = []
@@ -773,7 +853,7 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
               f"{_proc}] {subdir}/{stem}  ", flush=True)
         info = _per_file_test_stem(
             stem, subdir, build_dir, f2c_temp, converted, jobs,
-            fflags, cxxflags)
+            fflags, cxxflags, copilot=copilot)
         ts = time.strftime('%Y-%m-%d %H:%M:%S')
         if info['passed']:
             if not fallback_after_test:
@@ -926,6 +1006,7 @@ def _append_summary_totals(build_dir: Path, n_pass: int, n_fail: int) -> None:
 def build(build_dir: Path, jobs: int, clean: bool = False,
           dry_run: bool = False, resume: bool = False,
           f2c: bool = False, keep_going: bool = False,
+          copilot: bool = False,
           targets: 'list[str]' = None,
           fallback_after_test: bool = False,
           mode: str = 'debug') -> None:
@@ -1130,6 +1211,7 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
             success_src_subdir, build_dir, converted, f2c_temp, jobs,
             keep_going=keep_going, resume_from=resume_from,
             fallback_after_test=fallback_after_test,
+            copilot=copilot,
             fflags=fflags, cxxflags=cxxflags)
 
         all_failures = prev_failures + new_failures
@@ -1192,6 +1274,10 @@ def main() -> None:
     parser.add_argument('-k', '--keep-going', action='store_true',
                         help='Continue testing remaining files after a failure'
                              ' (default: stop at first failure)')
+    parser.add_argument('--copilot', action='store_true',
+                        help='On build/benchmark failure, invoke copilot '
+                             '(nastran-debug skill) to analyze and fix. '
+                             'Retries until success or copilot gives up.')
     parser.add_argument('--dry-run', '-n', action='store_true',
                         help='Show what would happen without doing it')
     parser.add_argument('--f2c', action='store_true',
@@ -1212,6 +1298,7 @@ def main() -> None:
     build(Path(args.build_dir), args.jobs,
           clean=args.clean, dry_run=args.dry_run, resume=args.resume,
           f2c=args.f2c, keep_going=args.keep_going,
+          copilot=args.copilot,
           targets=args.target or None,
           fallback_after_test=args.fallback_after_test,
           mode=args.mode)

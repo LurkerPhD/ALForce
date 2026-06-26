@@ -259,23 +259,6 @@ public:
                 return;
             }
         }
-        // Fallback: scan fds 3-255 for any regular file opened by the
-        // Fortran runtime.
-        for (int fd = 3; fd < 256; fd++) {
-            if (fd == 6) continue;  // already checked above
-            struct stat st;
-            if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
-                // Use the existing fd directly.
-                FILE* fp = fdopen(fd, "a");
-                if (fp) {
-                    setbuf(fp, NULL);
-                    units_[6] = UnitInfo{fp, "fortran_unit_6",
-                                         "SEQUENTIAL", "FORMATTED", "OLD"};
-                    units_[6].is_open = true;
-                    return;
-                }
-            }
-        }
         #endif
     }
 

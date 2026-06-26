@@ -1527,11 +1527,19 @@ struct write_builder {
                 bool _is_char_fmt = fmt_spec.size() >= 2 && 
                     fmt_spec.front() == '%' && fmt_spec.back() == 's';
                 if (_is_char_fmt) {
-                    char _hbuf[64]; int _hblen = (int)sizeof(std::decay_t<T>);
+                    // Parse A-format width from fmt_spec (e.g., "%4s" → 4)
+                    int _aw = 0;
+                    for (size_t _i = 1; _i + 1 < fmt_spec.size(); _i++) {
+                        if (fmt_spec[_i] >= '0' && fmt_spec[_i] <= '9')
+                            _aw = _aw * 10 + (fmt_spec[_i] - '0');
+                    }
+                    if (_aw <= 0) _aw = (int)sizeof(std::decay_t<T>);
+                    // Fortran A format: write first _aw bytes of internal representation
+                    char _hbuf[64]; int _hblen = std::min(_aw, (int)sizeof(std::decay_t<T>));
                     std::memcpy(_hbuf, &val, _hblen);
-                    // Write raw bytes (space-padded from read), strip trailing nulls
-                    while (_hblen > 0 && _hbuf[_hblen-1] == '\0') _hblen--;
-                    if (_hblen > 0) fwrite(_hbuf, 1, _hblen, fp);
+                    fwrite(_hbuf, 1, _hblen, fp);
+                    // Pad with spaces if format width exceeds storage size
+                    for (int _i = _hblen; _i < _aw; _i++) fputc(' ', fp);
                 } else {
                     _write_fortran_int(fp, fmt_spec.c_str(), val);
                 }
@@ -1559,11 +1567,19 @@ struct write_builder {
                 bool _is_char_fmt = fmt_spec.size() >= 2 &&
                     fmt_spec.front() == '%' && fmt_spec.back() == 's';
                 if (_is_char_fmt) {
-                    char _hbuf[64]; int _hblen = (int)sizeof(std::decay_t<T>);
+                    // Parse A-format width from fmt_spec (e.g., "%4s" → 4)
+                    int _aw = 0;
+                    for (size_t _i = 1; _i + 1 < fmt_spec.size(); _i++) {
+                        if (fmt_spec[_i] >= '0' && fmt_spec[_i] <= '9')
+                            _aw = _aw * 10 + (fmt_spec[_i] - '0');
+                    }
+                    if (_aw <= 0) _aw = (int)sizeof(std::decay_t<T>);
+                    // Fortran A format: write first _aw bytes of internal representation
+                    char _hbuf[64]; int _hblen = std::min(_aw, (int)sizeof(std::decay_t<T>));
                     std::memcpy(_hbuf, &val, _hblen);
-                    // Write raw bytes, strip trailing nulls
-                    while (_hblen > 0 && _hbuf[_hblen-1] == '\0') _hblen--;
-                    if (_hblen > 0) fwrite(_hbuf, 1, _hblen, fp);
+                    fwrite(_hbuf, 1, _hblen, fp);
+                    // Pad with spaces if format width exceeds storage size
+                    for (int _i = _hblen; _i < _aw; _i++) fputc(' ', fp);
                 } else {
                     _write_fortran_real(fp, fmt_spec.c_str(), (double)val);
                 }

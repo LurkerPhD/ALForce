@@ -9855,7 +9855,7 @@ class CppGenerator:
                     _atype = self._local_var_types.get(aname, "")
                     if "arr<" in _atype or "arr_view<" in _atype:
                         call_arg_strs.append(f"{_safe_ident(aname)}.data()")
-                    elif _atype.endswith("*"):
+                    elif _atype.endswith("*") or aname in getattr(self, '_ptr_vars', set()):
                         # Already a pointer: pass directly (not &var)
                         call_arg_strs.append(_safe_ident(aname))
                     else:
@@ -10023,7 +10023,7 @@ class CppGenerator:
                                 arg_strs.append(f"{addr_name}.data()")
                             else:
                                 _atype = self._local_var_types.get(arg_name, "")
-                                if _atype.endswith("*"):
+                                if _atype.endswith("*") or arg_name in getattr(self, '_ptr_vars', set()):
                                     arg_strs.append(_safe_ident(arg_name))
                                 else:
                                     arg_strs.append(f"&{addr_name}")
@@ -10036,7 +10036,7 @@ class CppGenerator:
                             arg_strs.append(f"{addr_name}.data()")
                         else:
                             _atype = self._local_var_types.get(arg_name, "")
-                            if _atype.endswith("*"):
+                            if _atype.endswith("*") or arg_name in getattr(self, '_ptr_vars', set()):
                                 arg_strs.append(_safe_ident(arg_name))
                             else:
                                 arg_strs.append(f"&{addr_name}")

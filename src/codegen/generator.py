@@ -1977,7 +1977,7 @@ class CppGenerator:
                     elif isinstance(arg0, dict) and arg0.get("__type__") == "Identifier":
                         # Look up the type from Fortran type info
                         aname = arg0.get("name", "").lower()
-                        sym_type = self._fortran_types.get(aname, "").upper()
+                        sym_type = getattr(self, '_fortran_types', {}).get(aname, "").upper()
                         if "REAL" in sym_type:
                             return self.real_width
                         elif "DOUBLE" in sym_type:
@@ -3205,7 +3205,7 @@ class CppGenerator:
             base_name, indices, alias_indices = equiv_map[vname]
             safe_name = _safe_ident(vname)
             safe_base = _safe_ident(base_name)
-            c_type = explicit_types.get(vname, explicit_types.get(base_name, self._get_implicit_type(scope_unit, vname)))
+            c_type = explicit_types.get(vname, self._get_implicit_type(scope_unit, vname))
             # For Cray pointer variables in EQUIVALENCE, use f2c_i8 (always 8 bytes in ifort)
             # to match the pointer size, not the base variable's type which may differ.
             _pm = getattr(self, '_pointee_map', {})
@@ -4231,6 +4231,8 @@ class CppGenerator:
         self._param_dims = {}
         self._param_dims = {}
         self._local_var_types = {}
+        if hasattr(self, '_external_var_types'):
+            self._local_var_types.update(self._external_var_types)
         self._pointee_map = {}
         self._pointee_dims = {}
         self._pointer_vars = set()
@@ -4954,8 +4956,9 @@ class CppGenerator:
                     for vi in stmt.get("variables", []):
                         if isinstance(vi, dict):
                             vname = vi.get("name", "").lower()
-                            if vname and vname.upper() in self._known_subroutines:
-                                self._known_func_declared_types[vname] = c_type
+                            if vname:
+                                if vname.upper() in self._known_subroutines:
+                                    self._known_func_declared_types[vname] = c_type
                                 if vname in self._external_names:
                                     self._local_var_types[vname] = c_type
         stmt_index = 0
@@ -5018,6 +5021,8 @@ class CppGenerator:
         self._tmp_counter = 0
         self._emitted_vars = set()
         self._local_var_types = {}
+        if hasattr(self, '_external_var_types'):
+            self._local_var_types.update(self._external_var_types)
         self._do_vars = set()
         self._hoisted_do_vars = set()
         self._pointee_map = {}
@@ -5540,6 +5545,23 @@ class CppGenerator:
         self._tmp_counter = 0
         self._emitted_vars = set()
         self._local_var_types = {}
+        # Restore EXTERNAL variable types (persist across scope resets)
+        if hasattr(self, '_external_var_types'):
+            self._local_var_types.update(self._external_var_types)
+        # Build _unit_var_types from the body's Fortran type declarations
+        # (captures types for EXTERNAL functions like INTEGER ORF)
+        self._unit_var_types = {}
+        _body = sub.get("body", [])
+        for _s in _body:
+            if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                _vt = _s.get("var_type", "").upper()
+                if _vt in ("INTEGER", "REAL", "DOUBLE", "LOGICAL", "CHARACTER"):
+                    _ct = self._c_type(_s.get("var_type", ""))
+                    for _vi in _s.get("variables", []):
+                        if isinstance(_vi, dict):
+                            _vn = _vi.get("name", "").lower()
+                            if _vn and _vn not in self._unit_var_types:
+                                self._unit_var_types[_vn] = _ct
         self._do_vars = set()
         self._hoisted_do_vars = set()
         self._pointee_map = {}
@@ -6802,6 +6824,8 @@ class CppGenerator:
         self._tmp_counter = 0
         self._emitted_vars = set()
         self._local_var_types = {}
+        if hasattr(self, '_external_var_types'):
+            self._local_var_types.update(self._external_var_types)
         self._pointee_map = {}
         self._pointee_dims = {}
         self._used_labels = set()
@@ -12646,6 +12670,55 @@ class CppGenerator:
         # Symbolic lb: keep general (expr + 1 - lb)
         return f"({idx_expr} + 1 - {lb})"
 
+    def _infer_fortran_var_type(self, aname: str) -> str:
+        """Infer C++ scalar type from Fortran variable name using available type info.
+
+        Checks _common_var_types_info, _local_var_types, _fortran_types,
+        and _unit_var_types (types from Fortran declarations in the current unit)
+        before falling back to IMPLICIT rules.
+        """
+        # Check COMMON variable type info (original Fortran type)
+        cvinfo = getattr(self, '_common_var_types_info', {})
+        if aname in cvinfo:
+            _vt_name = cvinfo[aname][0].upper()
+            if "INTEGER" in _vt_name or "LOGICAL" in _vt_name:
+                return "f2c_integer"
+            if "REAL" in _vt_name or "DOUBLE" in _vt_name:
+                return "f2c_real"
+        # Check _local_var_types for array container types or direct type
+        lvt = self._local_var_types.get(aname, "")
+        if lvt:
+            et = self._arr_element_type(lvt)
+            if et != lvt:
+                return et
+            if "f2c_integer" in lvt or "int" in lvt.lower():
+                return "f2c_integer"
+            if "f2c_real" in lvt or "float" in lvt or "double" in lvt:
+                return "f2c_real"
+        # Check _unit_var_types (Fortran type declarations from the current unit)
+        _uvt = getattr(self, '_unit_var_types', {})
+        if aname in _uvt:
+            return _uvt[aname]
+        # Check _fortran_types (may not be initialized — use getattr)
+        _ftypes = getattr(self, '_fortran_types', {})
+        if aname in _ftypes:
+            _ft = _ftypes[aname].upper()
+            if "INTEGER" in _ft or "LOGICAL" in _ft:
+                return "f2c_integer"
+            if "REAL" in _ft or "DOUBLE" in _ft:
+                return "f2c_real"
+        # Check _external_var_types (EXTERNAL names with explicit type declarations)
+        _evt = getattr(self, '_external_var_types', {})
+        if aname in _evt:
+            _ev = _evt[aname]
+            if "f2c_integer" in _ev or "int" in _ev.lower():
+                return "f2c_integer"
+            if "f2c_real" in _ev or "float" in _ev or "double" in _ev:
+                return "f2c_real"
+            return _ev
+        # Fallback to IMPLICIT rules
+        return "f2c_real" if self._is_real_var_name(aname) else "f2c_integer"
+
     def _fmt_str(self, fmt: str) -> str:
         """Convert a Fortran format string to C++ format string.
         Strips outer quotes and unescapes Fortran doubled quotes ('' → ').
@@ -12752,20 +12825,32 @@ class CppGenerator:
             # then emit a temp copy and pass its address.
             aname = arg_node.get("name", "").lower()
             vtype = self._local_var_types.get(aname, "")
+            if vtype:
+                # Strip array container to get element type (e.g. f2c::arr<f2c_integer> → f2c_integer)
+                vtype = self._arr_element_type(vtype)
             if not vtype:
-                first = aname[0].lower() if aname else ''
-                vtype = "f2c_integer" if first in 'ijklmn' else "f2c_real"
+                # Fallback: check COMMON variable type info or IMPLICIT rules.
+                dims = self._get_var_dim(aname)
+                if dims:
+                    vtype = self._infer_fortran_var_type(aname)
+                else:
+                    first = aname[0].lower() if aname else ''
+                    vtype = "f2c_integer" if first in 'ijklmn' else "f2c_real"
             expr_str = self._expr_str(arg_node)
             return f"{vtype} {tmp_name}; {tmp_name} = {expr_str};", f"&{tmp_name}"
         if isinstance(arg_node, dict) and arg_node.get("__type__") == "FunctionCall":
             # Function call used as argument (e.g., CALL SUB(FOO(X))).
+            # The parser may produce FunctionCall for array refs (e.g. TWO(I2)).
             # Determine return type from the function's known return type or
-            # implicit typing.
+            # from the array variable's declared type if it's a disguised array ref.
             aname = arg_node.get("name", "").lower()
             # Check known function return types from analysis
             func_ret = self._global_func_ret_types.get(aname, "")
             if func_ret:
                 vtype = func_ret
+            elif self._get_var_dim(aname):
+                # Disguised array reference (parser couldn't distinguish)
+                vtype = self._infer_fortran_var_type(aname)
             else:
                 first = aname[0].lower() if aname else ''
                 vtype = "f2c_integer" if first in 'ijklmn' else "f2c_real"
@@ -13453,8 +13538,8 @@ class CppGenerator:
                     elif "string" in ftype or "char" in ftype:
                         return "1"
                     # Try the analyze symbol table
-                    if aname in self._fortran_types:
-                        ftype2 = self._fortran_types[aname].upper()
+                    if aname in getattr(self, '_fortran_types', {}):
+                        ftype2 = getattr(self, '_fortran_types', {})[aname].upper()
                         if "REAL" in ftype2:
                             return str(self.real_width)
                         elif "DOUBLE" in ftype2:
@@ -13844,33 +13929,10 @@ class CppGenerator:
                             self._extern_func_decls.add(abi)
                             ret_type = self._func_ret_types.get(name.lower(), "")
                             if not ret_type:
-                                first = name[0].lower() if name else 'x'
-                                if first in 'ijklmn':
-                                    ret_type = "f2c_integer"
-                                elif name.lower() in getattr(self, '_external_names', set()):
-                                    declared_type = self._local_var_types.get(name.lower(), "")
-                                    ret_type = declared_type if declared_type else "f2c_real"
-                                else:
-                                    ret_type = "f2c_real"
+                                ret_type = self._infer_fortran_var_type(name.lower())
                             void_n = len(all_call_args)
                             void_params = ", ".join(["void*"] * void_n) if void_n else "void"
                             self._emit(f"{ret_type} {abi}({void_params});")
-                        self._extern_func_decls.add(abi)
-                        ret_type = self._func_ret_types.get(name.lower(), "")
-                        if not ret_type:
-                            # Use Fortran implicit typing (first letter) for unknown functions
-                            first = name[0].lower() if name else 'x'
-                            if first in 'ijklmn':
-                                ret_type = "f2c_integer"
-                            elif name.lower() in getattr(self, '_external_names', set()):
-                                # EXTERNAL function with no explicit type: check local type declaration
-                                declared_type = self._local_var_types.get(name.lower(), "")
-                                ret_type = declared_type if declared_type else "f2c_real"
-                            else:
-                                ret_type = "f2c_real"
-                        void_n = len(all_call_args)
-                        void_params = ", ".join(["void*"] * void_n) if void_n else "void"
-                        self._emit(f"{ret_type} {abi}({void_params});")
                     # Check for EXTERNAL type mismatch: if this function was declared
                     # with an explicit type in scope (e.g. integer real_func) that differs
                     # from the actual return type, cast the function pointer to simulate

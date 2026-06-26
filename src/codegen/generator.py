@@ -7815,7 +7815,18 @@ class CppGenerator:
             else:
                 self._emit(f"if ({tmp_var} == {zero_val}) goto label_{zero_lbl};")
         if pos_lbl:
-            self._emit(f"goto label_{pos_lbl};")
+            if pos_lbl in self._do_loop_labels and pos_lbl == self._current_do_label:
+                if pos_lbl in self._do_non_continue_labels:
+                    self._emit(f"goto label_{pos_lbl};")
+                else:
+                    self._emit("continue;")
+            elif pos_lbl in self._do_loop_labels:
+                if pos_lbl in self._do_non_continue_labels:
+                    self._emit(f"goto label_{pos_lbl};")
+                else:
+                    self._emit(f"goto label_{pos_lbl}_cont;")
+            else:
+                self._emit(f"goto label_{pos_lbl};")
         self.indent_level -= 1
         self._emit("}")
 

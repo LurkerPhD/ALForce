@@ -14356,6 +14356,12 @@ class CppGenerator:
             inner = result
         has_fmt = bool(re.search(r'\d+[ifedalgx]|[ifedalg]\d+', inner, re.IGNORECASE))
         if inner and not has_fmt and '/' not in inner and ',' not in inner:
+            # If inner is purely a number (from Hollerith like 1H1 → 1),
+            # it's not a valid Fortran format on its own. The runtime
+            # write.h already handles nH format specifiers correctly,
+            # so return the original format with parens intact.
+            if inner.lstrip('-').isdigit():
+                return result  # preserve original (1H1) form
             return f"'{inner}'"
         return result
 

@@ -46,7 +46,7 @@ def _get_fflags(mode: str) -> str:
         return f'-g -w {base}'
 
 
-def build_mis_library(build_mis, jobs, fflags):
+def build_mis_library(build_mis, jobs, fflags, log_dir):
     """
     Build libnastran.a out-of-source by symlinking source files
     into the build directory and running make there.
@@ -89,11 +89,14 @@ clean:
     with open(makefile, 'w') as f:
         f.write(content)
 
-    print("[BUILD] Building libnastran.a (MIS library)...")
+    log_file = log_dir / 'build.log'
+    print(f"[BUILD] Building libnastran.a (MIS library)... (log: {log_file})")
     result = subprocess.run(
-        ['make', '-j', str(jobs)], cwd=build_mis,
+        ['make', 'VERBOSE=1', '-j', str(jobs)], cwd=build_mis,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
     )
+    with open(log_file, 'w') as f:
+        f.write(f"=== MIS library (libnastran.a) ===\n{result.stdout}")
     if result.returncode != 0:
         lines = result.stdout.strip().split('\n')
         for line in lines[-30:]:
@@ -103,7 +106,7 @@ clean:
     print(f"[BUILD] libnastran.a built successfully ({build_mis / 'libnastran.a'})")
 
 
-def build_bd_objects(build_bd, jobs, fflags):
+def build_bd_objects(build_bd, jobs, fflags, log_dir):
     """
     Compile Block Data files from source/bd/ into build/bd/.
     """
@@ -140,10 +143,15 @@ clean:
     with open(makefile, 'w') as f:
         f.write(content)
 
+    log_file = log_dir / 'build.log'
+    print(f"    log: {log_file}")
+
     result = subprocess.run(
-        ['make', '-j', str(jobs)], cwd=build_bd,
+        ['make', 'VERBOSE=1', '-j', str(jobs)], cwd=build_bd,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
     )
+    with open(log_file, 'a') as f:
+        f.write(f"\n=== Block Data objects ===\n{result.stdout}")
     if result.returncode != 0:
         lines = result.stdout.strip().split('\n')
         for line in lines[-20:]:
@@ -153,7 +161,7 @@ clean:
     print(f"[BUILD] Block Data objects compiled ({build_bd}/)")
 
 
-def build_executables(build_mds, build_bd, build_mis, jobs, fflags):
+def build_executables(build_mds, build_bd, build_mis, jobs, fflags, log_dir):
     """
     Build NASTRAN executables out-of-source.
     MDS source files are symlinked, BD objects are referenced from build_bd/.
@@ -238,11 +246,14 @@ clean:
     with open(makefile, 'w') as f:
         f.write(content)
 
-    print("[BUILD] Building NASTRAN executables...")
+    log_file = log_dir / 'build.log'
+    print(f"[BUILD] Building NASTRAN executables... (log: {log_file})")
     result = subprocess.run(
-        ['make', '-j', str(jobs), 'all'], cwd=build_mds,
+        ['make', 'VERBOSE=1', '-j', str(jobs), 'all'], cwd=build_mds,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
     )
+    with open(log_file, 'a') as f:
+        f.write(f"\n=== MDS executables ===\n{result.stdout}")
     if result.returncode != 0:
         lines = result.stdout.strip().split('\n')
         for line in lines[-30:]:
@@ -314,6 +325,7 @@ def build(build_dir, jobs, clean_first=False, mode='debug'):
     build_bd  = build_dir / 'bd'
     build_bin = build_dir / 'bin'
     fflags = _get_fflags(mode)
+    log_dir = build_dir / 'f2c_log'
 
     # Clean if requested
     if clean_first and build_dir.exists():
@@ -323,15 +335,16 @@ def build(build_dir, jobs, clean_first=False, mode='debug'):
     # Create directories
     for d in [build_mis, build_mds, build_bd, build_bin]:
         d.mkdir(parents=True, exist_ok=True)
+    log_dir.mkdir(parents=True, exist_ok=True)
 
     # Step 1: Build MIS library
-    build_mis_library(build_mis, jobs, fflags)
+    build_mis_library(build_mis, jobs, fflags, log_dir)
 
     # Step 2: Compile BD objects
-    build_bd_objects(build_bd, jobs, fflags)
+    build_bd_objects(build_bd, jobs, fflags, log_dir)
 
     # Step 3: Build executables
-    build_executables(build_mds, build_bd, build_mis, jobs, fflags)
+    build_executables(build_mds, build_bd, build_mis, jobs, fflags, log_dir)
 
     # Copy executables to build/bin/ and project executables/
     project_bin = PROJECT_ROOT / 'build_nastran' / 'nastran_fort' / 'bin'

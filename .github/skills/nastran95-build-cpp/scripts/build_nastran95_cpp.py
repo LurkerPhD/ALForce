@@ -548,11 +548,15 @@ def build_all(build_dir: Path, jobs: int, fflags: str = '', cxxflags: str = '') 
     for exe in ('nastran', 'chkfil', 'ff', 'nastplot'):
         src = build_mds / exe
         if src.exists():
-            shutil.copy2(str(src), str(build_bin / exe))
+            tmp = build_bin / f'{exe}.tmp'
+            shutil.copy2(str(src), str(tmp))
+            os.replace(str(tmp), str(build_bin / exe))
     # Install libfcom.so so nastran can find it at runtime
     libfcom_src = build_dir / 'libfcom.so'
     if libfcom_src.exists():
-        shutil.copy2(str(libfcom_src), str(build_bin / 'libfcom.so'))
+        tmp = build_bin / 'libfcom.so.tmp'
+        shutil.copy2(str(libfcom_src), str(tmp))
+        os.replace(str(tmp), str(build_bin / 'libfcom.so'))
     return True, '\n\n'.join(parts)
 
 
@@ -580,9 +584,21 @@ def run_benchmark(build_dir: Path) -> tuple[bool, str, str]:
             cmd, capture_output=True, text=True, timeout=60,
             cwd=PROJECT_ROOT)
         output = proc.stdout + '\n' + proc.stderr
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        # Kill the hung process tree so orphan nastran processes don't
+        # hold build_bin/nastran busy (ETXTBUSY) on the next build
+        if exc.stdout:
+            output = exc.stdout
+        else:
+            output = ''
+        try:
+            proc.kill()
+            proc.wait(timeout=5)
+        except Exception:
+            pass
         return (False,
-                '[BUILD_TIMEOUT] Benchmark suite exceeded 60s total\n',
+                '[BUILD_TIMEOUT] Benchmark suite exceeded 60s total\n'
+                f'{output}',
                 'TIMEOUT: benchmark suite total time exceeded 60s')
     passed = False
     failure_details = ''
@@ -1260,10 +1276,14 @@ def _append_result(build_dir: Path, info: dict) -> None:
         lines.append(f"  Build hash:     {build_hash[:16]}")
     if bench_time:
         lines.append(f"  Benchmark:      {bench_time}")
-    if status == 'BUILD_FAIL' and build_log:
-        lines.append(f"  Build log:      {build_log}")
-    if status != 'PASS' and status != 'BUILD_FAIL' and test_log:
-        lines.append(f"  Test log:       {test_log}")
+    # Show relative log paths for non-PASS targets
+    if status != 'PASS':
+        if status == 'BUILD_FAIL' and build_log:
+            rel = os.path.relpath(build_log, build_dir)
+            lines.append(f"  Build log:      {rel}")
+        elif test_log:
+            rel = os.path.relpath(test_log, build_dir)
+            lines.append(f"  Test log:       {rel}")
     if reason:
         lines.append(f"  Reason:         {reason}")
     lines.append("")

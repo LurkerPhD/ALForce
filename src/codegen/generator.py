@@ -3475,6 +3475,11 @@ class CppGenerator:
                     # f2c_logical is a struct, always needs reinterpret_cast
                     if c_type == "f2c_logical" or _base_elem == "f2c_logical":
                         _needs_cast = True
+                elif _base_type.endswith('*'):
+                    # Base is a pointer type (e.g., f2c_real*); compare element types
+                    _base_elem = _base_type[:-1].strip()
+                    if _base_elem and _base_elem != c_type:
+                        _needs_cast = True
                 if _needs_cast:
                     if _ptr_off != 0:
                         self._emit(f"{c_type}* {safe_name} = reinterpret_cast<{c_type}*>({_base_expr} + {_ptr_off});")

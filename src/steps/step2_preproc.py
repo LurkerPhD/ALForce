@@ -91,6 +91,37 @@ def _is_inside_string(text: str) -> bool:
     return in_string
 
 
+def _is_inside_hollerith(text: str, tail_padding: int = 0) -> bool:
+    """Check if text ends with an unterminated Hollerith constant (nH...).
+
+    A Hollerith constant is ``nH`` followed by exactly ``n`` characters.
+    Returns True if the text ends with a Hollerith prefix whose content
+    has not yet been fully consumed — i.e., fewer than ``n`` characters
+    follow the ``H``.
+
+    *tail_padding*: number of trailing characters in *text* that are
+    column-72 filler (spaces).  These are excluded from the Hollerith
+    content when checking completeness, because ifort / gfortran do not
+    treat column-filler spaces as part of a Hollerith constant.
+    """
+    import re
+    effective_len = len(text) - tail_padding
+    i = 0
+    while i < effective_len:
+        m = re.search(r'(\d+)[Hh]', text[i:effective_len])
+        if not m:
+            return False
+        h_pos = i + m.end() - 1
+        count = int(m.group(1))
+        content_start = h_pos + 1
+        content_end = content_start + count
+        if effective_len < content_end:
+            # Unterminated — we are still inside this Hollerith constant
+            return True
+        i = content_end
+    return False
+
+
 def _join_fixed_format(lines: List[str]) -> List[str]:
     """Join fixed-format Fortran continuation lines.
 
@@ -174,11 +205,13 @@ def _join_fixed_format(lines: List[str]) -> List[str]:
         cont_char = line[5]
         if cont_char not in (' ', '0', '\t') and result:
             # Continuation: check if previous logical line is inside a string
-            # literal. If so, do NOT strip inline comments from the
-            # continuation fragment — ! is part of the string, not a comment.
+            # literal or a Hollerith constant.  In either case, do NOT strip
+            # inline comments (!), and strip column-72 filler (ifort does not
+            # preserve trailing filler spaces inside character contexts).
             inside_string = _is_inside_string(result[-1])
+            inside_hollerith = _is_inside_hollerith(result[-1], prev_pad)
             stmt = line[6:]
-            if not inside_string:
+            if not inside_string and not inside_hollerith:
                 stmt = _strip_inline_comment(stmt)
             else:
                 # Strip column-72 filler from the PREVIOUS physical line

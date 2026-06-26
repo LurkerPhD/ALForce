@@ -7667,6 +7667,73 @@ class CppGenerator:
         elif stmt_type == "ArithmeticIf":
             self._emit_arithmetic_if(stmt)
 
+    def _is_real_expr(self, node) -> bool:
+        """Check if an expression AST node evaluates to a real/float type."""
+        if node is None:
+            return False
+        if isinstance(node, (int, float)):
+            return isinstance(node, float)
+        if isinstance(node, str):
+            return False
+        if not isinstance(node, dict):
+            return False
+
+        ntype = node.get("__type__", "")
+
+        if ntype == "Literal":
+            lit_type = node.get("lit_type", "INTEGER")
+            return lit_type in ("REAL", "DOUBLE")
+
+        elif ntype == "BinaryOp":
+            op = node.get("op", "")
+            # Arithmetic ops: if either operand is real, result is real
+            if op in ("+", "-", "*", "/", "**"):
+                return self._is_real_expr(node.get("left")) or self._is_real_expr(node.get("right"))
+            # Relational/logical ops: result is integer/logical, not real
+            return False
+
+        elif ntype == "UnaryOp":
+            op = node.get("op", "")
+            if op in ("+", "-"):
+                return self._is_real_expr(node.get("operand"))
+            return False
+
+        elif ntype in ("Identifier", "ArrayRef"):
+            name = node.get("name", "").lower()
+            return self._is_real_var_name(name)
+
+        elif ntype == "FunctionCall":
+            name = node.get("name", "").lower()
+            # Check if this is actually an array reference disguised as FunctionCall
+            # (e.g. DIMENSION XDATA(2) → XDATA(1) parsed as FunctionCall, not ArrayRef)
+            arr_dims = self._get_var_dim(name)
+            if arr_dims:
+                return self._is_real_var_name(name)
+            # Conservative: assume math intrinsics may return real
+            args = node.get("args", [])
+            if args and self._is_real_expr(args[0]):
+                return True
+            return False
+
+        return False
+
+    def _is_real_var_name(self, name: str) -> bool:
+        """Check if a variable name maps to a real type via declarations or IMPLICIT rules."""
+        if not name:
+            return False
+        name_low = name.lower()
+        # Check explicit type declarations
+        if name_low in self._local_var_types:
+            ctype = self._local_var_types[name_low].lower()
+            if "real" in ctype or "float" in ctype or "double" in ctype:
+                return True
+            if "integer" in ctype or "int" in ctype:
+                return False
+            # Unrecognized type — fall through to IMPLICIT
+        # Fortran default IMPLICIT: I-N → integer, others → real
+        first = name_low[0] if name_low else ''
+        return not (first and first in 'ijklmn')
+
     def _emit_arithmetic_if(self, stmt: dict):
         """Emit arithmetic IF: IF (expr) label1, label2, label3
 
@@ -7675,7 +7742,7 @@ class CppGenerator:
           expr == 0 → goto label2
           expr > 0  → goto label3
         """
-        expr = stmt.get("expression", {})
+        expr_node = stmt.get("expression", {})
         neg_lbl = stmt.get("neg_label", 0)
         zero_lbl = stmt.get("zero_label", 0)
         pos_lbl = stmt.get("pos_label", 0)
@@ -7683,38 +7750,41 @@ class CppGenerator:
         if not (neg_lbl or zero_lbl or pos_lbl):
             return
 
-        expr_str = self._expr_str(expr) if isinstance(expr, dict) else str(expr)
+        expr_str = self._expr_str(expr_node) if isinstance(expr_node, dict) else str(expr_node)
+        is_real = self._is_real_expr(expr_node)
         tmp_var = "_f2c_artmp"
+        tmp_type = "f2c_real" if is_real else "f2c_integer"
+        zero_val = "0.0f" if is_real else "0"
 
         self._emit("{")
         self.indent_level += 1
-        self._emit(f"f2c_integer {tmp_var} = {expr_str};")
+        self._emit(f"{tmp_type} {tmp_var} = {expr_str};")
         if neg_lbl:
             if neg_lbl in self._do_loop_labels and neg_lbl == self._current_do_label:
                 if neg_lbl in self._do_non_continue_labels:
-                    self._emit(f"if ({tmp_var} < 0) goto label_{neg_lbl};")
+                    self._emit(f"if ({tmp_var} < {zero_val}) goto label_{neg_lbl};")
                 else:
-                    self._emit(f"if ({tmp_var} < 0) continue;")
+                    self._emit(f"if ({tmp_var} < {zero_val}) continue;")
             elif neg_lbl in self._do_loop_labels:
                 if neg_lbl in self._do_non_continue_labels:
-                    self._emit(f"if ({tmp_var} < 0) goto label_{neg_lbl};")
+                    self._emit(f"if ({tmp_var} < {zero_val}) goto label_{neg_lbl};")
                 else:
-                    self._emit(f"if ({tmp_var} < 0) goto label_{neg_lbl}_cont;")
+                    self._emit(f"if ({tmp_var} < {zero_val}) goto label_{neg_lbl}_cont;")
             else:
-                self._emit(f"if ({tmp_var} < 0) goto label_{neg_lbl};")
+                self._emit(f"if ({tmp_var} < {zero_val}) goto label_{neg_lbl};")
         if zero_lbl:
             if zero_lbl in self._do_loop_labels and zero_lbl == self._current_do_label:
                 if zero_lbl in self._do_non_continue_labels:
-                    self._emit(f"if ({tmp_var} == 0) goto label_{zero_lbl};")
+                    self._emit(f"if ({tmp_var} == {zero_val}) goto label_{zero_lbl};")
                 else:
-                    self._emit(f"if ({tmp_var} == 0) continue;")
+                    self._emit(f"if ({tmp_var} == {zero_val}) continue;")
             elif zero_lbl in self._do_loop_labels:
                 if zero_lbl in self._do_non_continue_labels:
-                    self._emit(f"if ({tmp_var} == 0) goto label_{zero_lbl};")
+                    self._emit(f"if ({tmp_var} == {zero_val}) goto label_{zero_lbl};")
                 else:
-                    self._emit(f"if ({tmp_var} == 0) goto label_{zero_lbl}_cont;")
+                    self._emit(f"if ({tmp_var} == {zero_val}) goto label_{zero_lbl}_cont;")
             else:
-                self._emit(f"if ({tmp_var} == 0) goto label_{zero_lbl};")
+                self._emit(f"if ({tmp_var} == {zero_val}) goto label_{zero_lbl};")
         if pos_lbl:
             self._emit(f"goto label_{pos_lbl};")
         self.indent_level -= 1

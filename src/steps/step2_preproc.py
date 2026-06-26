@@ -137,6 +137,7 @@ def _join_fixed_format(lines: List[str]) -> List[str]:
 
     # Step 3: join continuations
     result = []
+    prev_pad = 0  # padding added to the PREVIOUS physical line (72 - orig_len)
     for line in processed:
         # Check for comment line: C/c/* in column 1 — they must be detected
         # BEFORE padding, since padding pushes the comment char out of col 1.
@@ -155,13 +156,20 @@ def _join_fixed_format(lines: List[str]) -> List[str]:
         if is_comment:
             continue
 
+        # Save original length before column-72 padding so we can compute
+        # how much filler was added (72 - orig_len).  This matters for
+        # string-literal continuations: ifort does NOT preserve trailing
+        # column-filler spaces inside continued character literals, so we
+        # must strip them when joining inside a string.
+        orig_len = len(line)
+
         # Fixed-format: each physical line contributes columns 7-72
         # (66 chars). Lines shorter than 72 cols are padded with spaces
-        # before concatenation — this is essential for continued character
-        # literals in FORMAT statements and Hollerith constants, where the
-        # trailing spaces between end-of-line and column 72 must be preserved.
+        # before concatenation — this is essential for token splitting
+        # across continuation lines (e.g., DIMENSION + NUMS → DIMENSION NUMS).
         if len(line) < 72:
             line = line + ' ' * (72 - len(line))
+        cur_pad = 72 - orig_len
 
         cont_char = line[5]
         if cont_char not in (' ', '0', '\t') and result:
@@ -172,11 +180,22 @@ def _join_fixed_format(lines: List[str]) -> List[str]:
             stmt = line[6:]
             if not inside_string:
                 stmt = _strip_inline_comment(stmt)
+            else:
+                # Strip column-72 filler from the PREVIOUS physical line
+                # (already appended to result[-1]) — ifort does not pad.
+                if prev_pad > 0:
+                    result[-1] = result[-1][:-prev_pad]
+                # Also strip filler from the CURRENT continuation fragment.
+                if cur_pad > 0:
+                    stmt = stmt[:-cur_pad]
             result[-1] = result[-1] + stmt
         else:
             # New logical line: strip inline comment to keep code clean
             line = _strip_inline_comment(line)
             result.append(line)
+            prev_pad = 0  # reset for new logical line
+
+        prev_pad = cur_pad
 
     result = [l.rstrip(chr(36)) for l in result]
     return [l + '\n' for l in result]

@@ -640,12 +640,84 @@ def _run_copilot(stem: str, subdir: str, status: str, build_dir: Path) -> int:
     return proc.returncode
 
 
+def _reconvert_all(all_stems: set[str], f2c_temp: Path, build_dir: Path) -> bool:
+    """Re-run the deepf2c pipeline on ALL currently-converted files (copilot may
+    have changed the transpiler or runtime).  Copies regenerated .cpp/.h into
+    the build dir for EVERY stem in *all_stems*, so that previous successes
+    also benefit from the latest deepf2c.
+
+    Returns True if the pipeline succeeded for all files, False if any failed.
+    """
+    if not all_stems:
+        print(f"    {_C['yellow']}[reconvert]{_C['reset']} Nothing to reconvert")
+        return True
+
+    # Build stem→subdir map from source directories
+    _stem_sub: dict[str, str] = {}
+    for d, name in ((SOURCE_MIS, 'mis'), (SOURCE_MDS, 'mds'), (SOURCE_BD, 'bd')):
+        for f in d.glob('*.f'):
+            _stem_sub[f.stem] = name
+
+    stems_list = sorted(all_stems)
+    src_files: list[Path] = []
+    for s in stems_list:
+        for base in (SOURCE_MIS, SOURCE_MDS, SOURCE_BD):
+            p = base / f'{s}.f'
+            if p.exists():
+                src_files.append(p)
+                break
+
+    if not src_files:
+        print(f"    {_C['yellow']}[reconvert]{_C['reset']} No .f sources found — skipping")
+        return True
+
+    print(f"    {_C['cyan']}[reconvert]{_C['reset']} Re-running pipeline on {len(src_files)} files ...")
+    cmd = [
+        sys.executable, str(RUN_PIPELINE),
+        '--to-step', 'generate',
+        '--fc', 'gfortran',
+        '--output-dir', str(f2c_temp),
+        '--include-dir', str(SOURCE_MIS),
+        '--include-dir', str(SOURCE_MDS),
+        '--include-dir', str(SOURCE_BD),
+        '--force',
+    ] + [str(s) for s in src_files]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600, cwd=PROJECT_ROOT)
+    ok = proc.returncode == 0
+
+    # Copy all regenerated .cpp/.h into build dir
+    for s in stems_list:
+        sub = _stem_sub.get(s, 'mis')
+        for ext in ('.cpp', '.h'):
+            # Try flat f2c_temp first (pipeline may not organize)
+            src = f2c_temp / f'{s}{ext}'
+            if not src.exists():
+                src = f2c_temp / sub / f'{s}{ext}'
+            if src.exists():
+                shutil.copy2(str(src), str(build_dir / sub / f'{s}{ext}'))
+
+    if not ok:
+        print(f"    {_C['red']}[reconvert]{_C['reset']} Pipeline failed")
+        print(f"      {proc.stderr[:300]}")
+    else:
+        print(f"    {_C['green']}[reconvert]{_C['reset']} OK — {len(src_files)} files updated")
+    return ok
+
+
 def _clean_objects(build_dir: Path) -> None:
     """Delete all .o files from root, mis/, bd/, mds/ to force clean rebuild."""
     for sub in ('', 'mis', 'bd', 'mds'):
         d = build_dir / sub
         for o in d.glob('*.o'):
             o.unlink(missing_ok=True)
+
+
+def _clean_cpp_h(build_dir: Path, stem_to_subdir: dict[str, str]) -> None:
+    """Remove all .cpp/.h files from the build subdirs (fallback to .f symlinks)."""
+    for sub in ('mis', 'mds', 'bd'):
+        d = build_dir / sub
+        for f in list(d.glob('*.cpp')) + list(d.glob('*.h')):
+            f.unlink(missing_ok=True)
 
 
 def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
@@ -689,11 +761,13 @@ def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
         print(f"    building with {stem}.cpp (attempt {attempt}) ...", end=' ', flush=True)
 
         # ── Build ──
+        _build_start = time.monotonic()
         ok, build_output = build_all(build_dir, jobs, fflags, cxxflags)
+        _build_elapsed = time.monotonic() - _build_start
         build_log.write_text(build_output)
 
         if not ok:
-            print(f"{_C['red']}BUILD FAILED{_C['reset']}")
+            print(f"{_C['red']}BUILD FAILED{_C['reset']} ({_build_elapsed:.1f}s)")
             if copilot and attempt < max_attempts:
                 rc = _run_copilot(stem, subdir, 'BUILD_FAIL', build_dir)
                 if rc != 0:
@@ -709,7 +783,10 @@ def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
                         'build_time': now, 'build_hash': '',
                         'benchmark_time': '', 'fail_details': '',
                     }
-                # copilot may have modified the .cpp; re-enter loop
+                # Re-convert all converted files (copilot may have changed deepf2c)
+                _reconvert_all(converted | {stem}, f2c_temp, build_dir)
+                # Re-write Makefiles in case files were just converted
+                regenerate_makefiles(build_dir, test_set, fflags, cxxflags)
                 continue
             # No copilot — remove .cpp and report failure
             dst_cpp.unlink(missing_ok=True)
@@ -725,7 +802,8 @@ def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
             }
 
         build_hash = _file_sha256(nastran_exe) if nastran_exe.exists() else ''
-        print(f"{_C['green']}BUILD OK{_C['reset']}")
+        _n_cpp = len(converted) + (0 if stem in converted else 1)
+        print(f"{_C['green']}BUILD OK{_C['reset']}  ({_build_elapsed:.1f}s, cpp={_n_cpp})")
 
         # ── Benchmark ──
         print("    benchmark ...", end=' ', flush=True)
@@ -770,6 +848,9 @@ def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
         if copilot and attempt < max_attempts:
             rc = _run_copilot(stem, subdir, status, build_dir)
             if rc == 0:
+                _reconvert_all(converted | {stem}, f2c_temp, build_dir)
+                test_set = converted | {stem}
+                regenerate_makefiles(build_dir, test_set, fflags, cxxflags)
                 print(f"    retrying {stem}.cpp after copilot fix ...")
                 continue
             else:
@@ -802,75 +883,275 @@ def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
     }
 
 
+def _build_and_benchmark(pass_wip_stems: set[str], stem_to_subdir: dict[str, str],
+                        f2c_temp: Path, build_dir: Path,
+                        fflags: str, cxxflags: str, jobs: int) -> tuple[bool, str, str]:
+    """Build all PASS+WIP as .cpp (rest as .f), run benchmark.
+
+    - Copies .cpp/.h for every stem in *pass_wip_stems* from f2c_temp → build dir.
+    - Removes .cpp/.h for stems NOT in pass_wip_stems (revert to .f symlink).
+    - Regenerates Makefiles, builds, runs benchmark.
+    - Returns (build_ok, build_output, benchmark_fail_details).
+    If build_ok is True, build_output contains the benchmark output.
+    """
+    # ── Copy .cpp/.h for PASS+WIP, remove for others ──
+    for sub in ('mis', 'mds', 'bd'):
+        d = build_dir / sub
+        d.mkdir(parents=True, exist_ok=True)
+        for cpp in list(d.glob('*.cpp')):
+            cpp.unlink(missing_ok=True)
+        for h in list(d.glob('*.h')):
+            h.unlink(missing_ok=True)
+
+    for s in pass_wip_stems:
+        sub = stem_to_subdir.get(s, 'mis')
+        for ext in ('.cpp', '.h'):
+            src = f2c_temp / s if (f2c_temp / s).with_suffix(ext).exists() else f2c_temp / sub / f'{s}{ext}'
+            # Also check flat f2c_temp
+            alt = f2c_temp / f'{s}{ext}'
+            if alt.exists():
+                src = alt
+            if src.exists():
+                shutil.copy2(str(src), str(build_dir / sub / f'{s}{ext}'))
+
+    regenerate_makefiles(build_dir, pass_wip_stems, fflags, cxxflags)
+
+    # ── Build ──
+    log_dir = build_dir / 'f2c_log'
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    ok, build_output = build_all(build_dir, jobs, fflags, cxxflags)
+    if not ok:
+        return False, build_output, ''
+
+    # ── Benchmark ──
+    passed, bench_output, fail_details = run_benchmark(build_dir)
+    build_output += '\n' + bench_output
+    if not passed:
+        return True, build_output, fail_details
+
+    return True, build_output, ''
+
+
+def _copilot_modified_deepf2c(project_root: Path, prev_files: set[str]) -> bool:
+    """Check whether copilot modified any deepf2c source files (.py in src/)."""
+    src_dir = project_root / 'src'
+    for py in src_dir.rglob('*.py'):
+        try:
+            if str(py) not in prev_files:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _snapshot_py_files(project_root: Path) -> set[str]:
+    """Return set of paths of all .py files under src/ for comparison."""
+    src_dir = project_root / 'src'
+    return {str(p) for p in src_dir.rglob('*.py') if p.is_file()}
+
+
 def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path,
-                     converted: set[str], f2c_temp: Path, jobs: int,
-                     keep_going: bool = False, resume_from: str = '',
-                     fallback_after_test: bool = False,
+                     f2c_temp: Path, jobs: int,
+                     keep_going: bool = False,
                      copilot: bool = False,
                      fflags: str = '', cxxflags: str = '') \
                      -> tuple[set[str], list[dict]]:
-    """Test each successfully-converted file one at a time.
+    """State-machine incremental test.
 
-    - Copy .cpp from f2c_temp/ → build/ subdir
-    - Build with .cpp → benchmark
-    - Keep .cpp if both pass; delete .cpp (revert to .f) if either fails
-    - If keep_going=False (default): stop on first failure
-    - If keep_going=True: log failure and continue to next file
-    - If copilot=True: invoke nastran-debug skill on failure, retry
-    - Returns (final_converted_set, failure_log_entries).
+    State per stem: TODO → WIP → PASS.
+
+    1. All convertible stems start as TODO.
+    2. Pick first TODO (or WIP), mark WIP if needed.
+    3. Build with PASS+WIP as .cpp, TODO as .f, run benchmark.
+    4. If PASS → mark PASS, save state, advance to next.
+    5. If FAIL + copilot → invoke copilot → if deepf2c changed, reconvert
+       ALL PASS+WIP stems, retry same WIP.
+    6. If copilot gave up → leave as WIP, advance to next (keep_going) or stop.
     """
-    failures: list[dict] = []
-    successes: list[dict] = []
-    started = (resume_from == '')
+    from collections import OrderedDict
 
-    for i, (src, subdir) in enumerate(success_src_subdir):
-        stem = src.stem
-        if stem in converted:
-            continue  # already done
+    # ── Initialize state ──
+    stem_to_subdir: dict[str, str] = {}
+    for src, sub in success_src_subdir:
+        stem_to_subdir[src.stem] = sub
 
-        # Resume support
-        if not started:
-            if stem == resume_from:
-                started = True
-            else:
-                continue
+    # Load existing state
+    state_path = build_dir / STATE_FILE
+    if state_path.exists():
+        saved = json.loads(state_path.read_text())
+        stem_status: dict[str, str] = saved.get('stem_status', {})
+        failures: list[dict] = saved.get('failures', [])
+    else:
+        stem_status = {}
+        failures = []
 
-        _total = len(success_src_subdir)
-        # Show running totals
-        _n_success = len(successes)
-        _n_build = sum(1 for f in failures if f.get('result') == 'BUILD_FAIL')
-        _n_time = sum(1 for f in failures if f.get('result') == 'TIMEOUT')
-        _n_slow = sum(1 for f in failures if f.get('result') == 'SLOW')
-        _n_crash = sum(1 for f in failures if f.get('result') == 'CRASHED')
-        _n_bench = sum(1 for f in failures if f.get('result') == 'BENCHMARK_FAIL')
-        _n_bench += _n_time + _n_slow + _n_crash
-        _proc = _n_success + _n_build + _n_bench
-        _p = lambda x: f"{x / _proc * 100:.0f}%" if _proc else "0%"
-        _c = _C
-        print(f"  [{_c['green']}{_n_success}({_p(_n_success)}){_c['reset']}/"
-              f"{_c['red']}{_n_build}({_p(_n_build)}){_c['reset']}/"
-              f"{_c['yellow']}{_n_bench}({_p(_n_bench)}){_c['reset']}/"
-              f"{_proc}] {subdir}/{stem}  ", flush=True)
-        info = _per_file_test_stem(
-            stem, subdir, build_dir, f2c_temp, converted, jobs,
-            fflags, cxxflags, copilot=copilot)
-        ts = time.strftime('%Y-%m-%d %H:%M:%S')
-        if info['passed']:
-            if not fallback_after_test:
-                converted.add(stem)
-            successes.append({'stem': stem, 'subdir': subdir, 'result': 'PASS', 'timestamp': ts})
-        else:
-            failures.append({
-                'stem': stem, 'subdir': subdir,
-                'source': str(src), 'reason': info['reason'],
-                'result': info['status'], 'timestamp': ts,
-            })
-            _save_state(build_dir, converted, failures)
-            if not keep_going:
+    # New stems that haven't been triaged yet → TODO
+    for src, sub in success_src_subdir:
+        s = src.stem
+        if s not in stem_status:
+            stem_status[s] = 'TODO'
+
+    def _save():
+        state = {
+            'stem_status': stem_status,
+            'failures': failures,
+            'updated': time.strftime('%Y-%m-%d %H:%M:%S'),
+            'converted': sorted(k for k, v in stem_status.items() if v == 'PASS'),
+        }
+        state_path.write_text(json.dumps(state, indent=2))
+
+    log_dir = build_dir / 'f2c_log'
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    MAX_COPILOT_ATTEMPTS = 20
+
+    # ── Main retry loop ──
+    # Each iteration picks the first TODO (→WIP) or WIP, builds+benchmarks.
+    # PASS → marks PASS; no copilot FAIL → marks FAIL; copilot FAIL → calls
+    # copilot, stem stays WIP, loop naturally picks it again.
+    copilot_attempts: dict[str, int] = {}
+    while True:
+        # Find first TODO or WIP
+        next_stem = ''
+        for s in sorted(stem_status.keys()):
+            st = stem_status[s]
+            if st in ('TODO', 'WIP'):
+                next_stem = s
                 break
-        _append_result(build_dir, info)
+        if not next_stem:
+            print(f"  All tasks complete — {len([v for v in stem_status.values() if v=='PASS'])} PASS")
+            break
 
-    return converted, failures, successes
+        subdir = stem_to_subdir.get(next_stem, 'mis')
+        key = f"{subdir}/{next_stem}"
+
+        # Mark WIP if TODO
+        if stem_status[next_stem] == 'TODO':
+            stem_status[next_stem] = 'WIP'
+            copilot_attempts[next_stem] = 0
+            _save()
+            print(f"  {_C['cyan']}[WIP]{_C['reset']} {key}")
+
+        # Compute PASS+WIP set
+        pass_wip = {s for s, st in stem_status.items() if st in ('PASS', 'WIP')}
+
+        # Show progress
+        n_pass = sum(1 for st in stem_status.values() if st == 'PASS')
+        n_wip = sum(1 for st in stem_status.values() if st == 'WIP')
+        n_todo = sum(1 for st in stem_status.values() if st == 'TODO')
+        n_fail = len(failures)
+        total = len(stem_status)
+        c = _C
+        print(f"  [{c['green']}P:{n_pass}{c['reset']}/{c['cyan']}W:{n_wip}{c['reset']}/"
+              f"{c['yellow']}T:{n_todo}{c['reset']}/{c['red']}F:{n_fail}{c['reset']}"
+              f" total={total}] {key}", flush=True)
+
+        # ── Build + benchmark ──
+        now = time.strftime('%Y-%m-%d %H:%M:%S')
+        print(f"    building ({len(pass_wip)} cpp, {len(stem_status) - len(pass_wip)} f files) ...", end=' ', flush=True)
+        build_start = time.monotonic()
+        build_ok, build_output, fail_details = _build_and_benchmark(
+            pass_wip, stem_to_subdir, f2c_temp, build_dir, fflags, cxxflags, jobs)
+        build_elapsed = time.monotonic() - build_start
+
+        build_log = log_dir / f'{next_stem}.log'
+        build_log.write_text(build_output)
+
+        if not build_ok:
+            print(f"{_C['red']}BUILD FAILED{_C['reset']} ({build_elapsed:.1f}s)")
+        elif fail_details:
+            first = fail_details.split(';')[0].strip()
+            if first.startswith('TIMEOUT'):
+                print(f"{_C['yellow']}TIMEOUT{_C['reset']}")
+            elif first.startswith('SLOW'):
+                print(f"{_C['yellow']}TOO SLOW{_C['reset']}")
+            elif first.startswith('CRASHED'):
+                print(f"{_C['red']}CRASHED{_C['reset']}")
+            else:
+                print(f"{_C['yellow']}BENCHMARK FAILED{_C['reset']}")
+        else:
+            print(f"{_C['green']}PASS{_C['reset']}")
+            stem_status[next_stem] = 'PASS'
+            _save()
+            _append_result(build_dir, {
+                'stem': next_stem, 'subdir': subdir,
+                'passed': True, 'status': 'PASS',
+                'reason': '', 'build_time': now,
+                'build_hash': '', 'benchmark_time': '',
+                'fail_details': '',
+            })
+            continue  # loop picks next TODO/WIP
+
+        # ── FAIL ──
+        if not copilot:
+            print(f"    {_C['red']}FAIL{_C['reset']} — fallback to .f")
+            stem_status[next_stem] = 'FAIL'
+            _clean_cpp_h(build_dir, stem_to_subdir)
+            failures.append({
+                'stem': next_stem, 'subdir': subdir,
+                'source': str(subdir),
+                'reason': fail_details or 'BUILD_FAIL',
+                'result': fail_details.split(';')[0].strip() if fail_details else 'BUILD_FAIL',
+                'timestamp': now,
+            })
+            _save()
+            _append_result(build_dir, {
+                'stem': next_stem, 'subdir': subdir,
+                'passed': False,
+                'status': fail_details.split(';')[0].strip() if fail_details else 'BUILD_FAIL',
+                'reason': fail_details or 'BUILD_FAIL',
+                'build_time': now, 'build_hash': '',
+                'benchmark_time': '', 'fail_details': fail_details,
+            })
+            if not keep_going:
+                return {s for s, st in stem_status.items() if st == 'PASS'}, failures
+            continue  # stem is FAIL, loop picks next TODO/WIP
+
+        # ── Copilot mode ──
+        n_attempts = copilot_attempts.get(next_stem, 0)
+        if n_attempts >= MAX_COPILOT_ATTEMPTS:
+            print(f"    copilot exhausted {MAX_COPILOT_ATTEMPTS} attempts — giving up")
+            failures.append({
+                'stem': next_stem, 'subdir': subdir,
+                'source': str(subdir),
+                'reason': f'copilot exhausted {MAX_COPILOT_ATTEMPTS} attempts',
+                'result': 'MAX_RETRIES', 'timestamp': now,
+            })
+            _save()
+            if not keep_going:
+                return {s for s, st in stem_status.items() if st == 'PASS'}, failures
+            continue  # loop picks next TODO/WIP (this one stays WIP but skipped by max attempts)
+
+        copilot_attempts[next_stem] = n_attempts + 1
+        status_msg = fail_details.split(';')[0].strip() if fail_details else 'BUILD_FAIL'
+        py_before = _snapshot_py_files(PROJECT_ROOT)
+        rc = _run_copilot(next_stem, subdir, status_msg, build_dir)
+        if rc != 0:
+            print(f"    copilot gave up — {key} stays WIP")
+            failures.append({
+                'stem': next_stem, 'subdir': subdir,
+                'source': str(subdir),
+                'reason': 'copilot could not fix',
+                'result': status_msg, 'timestamp': now,
+            })
+            _save()
+            if not keep_going:
+                return {s for s, st in stem_status.items() if st == 'PASS'}, failures
+            continue  # stem stays WIP, loop will pick it again unless keep_going stopped us
+
+        # copilot returned 0 — check if deepf2c .py changed
+        py_after = _snapshot_py_files(PROJECT_ROOT)
+        if py_after != py_before:
+            # Re-convert all PASS+WIP, regenerate Makefiles
+            pass_wip2 = {s for s, st in stem_status.items() if st in ('PASS', 'WIP')}
+            print(f"    deepf2c changed — re-converting ALL {len(pass_wip2)} PASS+WIP files ...")
+            _reconvert_all(pass_wip2, f2c_temp, build_dir)
+            regenerate_makefiles(build_dir, pass_wip2, fflags, cxxflags)
+        # loop picks this WIP again (still first in sorted order)
+
+    pass_set = {s for s, st in stem_status.items() if st == 'PASS'}
+    return pass_set, failures
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -1164,68 +1445,30 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
     print("=" * 60)
     setup_build_dir(build_dir)
 
-    # Load or initialize state
-    if resume:
-        converted, prev_failures = _load_state(build_dir)
-        print(f"  Resuming: {len(converted)} already converted, "
-              f"{len(prev_failures)} previously reverted")
-        resume_from = ''
-    else:
-        converted: set[str] = set()
-        prev_failures: list[dict] = []
-        resume_from = ''
-
-    # Restore .cpp files for already-converted items (critical for --resume).
-    # For each converted stem, copy .cpp/.h from f2c_temp into build subdir.
-    for stem in list(converted):
-        if stem not in stem_to_subdir:
-            continue
-        sub = stem_to_subdir[stem]
-        src_cpp = f2c_temp / sub / f'{stem}.cpp'
-        dst_cpp = build_dir / sub / f'{stem}.cpp'
-        if src_cpp.exists() and not dst_cpp.exists():
-            shutil.copy2(str(src_cpp), str(dst_cpp))
-            src_h = f2c_temp / sub / f'{stem}.h'
-            if src_h.exists():
-                dst_h = build_dir / sub / f'{stem}.h'
-                if not dst_h.exists():
-                    shutil.copy2(str(src_h), str(dst_h))
-
-    # Write initial converted.txt + Makefiles
-    (build_dir / 'converted.txt').write_text(
-        '\n'.join(sorted(converted)) + '\n')
-    regenerate_makefiles(build_dir, converted, fflags, cxxflags)
-    print(f"  Current .cpp count: {len(converted)}")
-    print(f"  Candidates to test:  {len(success_src_subdir)}")
-
     # ── Incremental test ──
     _init_summary(build_dir)
-    new_successes = []
     if success_src_subdir:
         print()
-        print(f"  Testing {len(success_src_subdir)} files one by one ...")
-        print(f"  (each: build + benchmark; failures logged to {log_dir}/)")
+        print(f"  Testing {len(success_src_subdir)} files incrementally ...")
+        print(f"  State machine: TODO → WIP → PASS (PASS+WIP use .cpp, TODO uses .f)")
+        print(f"  (build + benchmark; failures logged to {log_dir}/)")
         print()
 
-        final_converted, new_failures, new_successes = incremental_test(
-            success_src_subdir, build_dir, converted, f2c_temp, jobs,
-            keep_going=keep_going, resume_from=resume_from,
-            fallback_after_test=fallback_after_test,
+        final_pass_set, all_failures = incremental_test(
+            success_src_subdir, build_dir, f2c_temp, jobs,
+            keep_going=keep_going,
             copilot=copilot,
             fflags=fflags, cxxflags=cxxflags)
-
-        all_failures = prev_failures + new_failures
     else:
-        final_converted = converted
-        all_failures = prev_failures
+        final_pass_set = set()
+        all_failures = []
 
     # ── Save final state ──
-    _save_state(build_dir, final_converted, all_failures)
     (build_dir / 'converted.txt').write_text(
-        '\n'.join(sorted(final_converted)) + '\n')
+        '\n'.join(sorted(final_pass_set)) + '\n')
 
     # ── Append totals to summary ──
-    n_pass = len(new_successes)
+    n_pass = len(final_pass_set)
     n_fail = len(all_failures)
     _append_summary_totals(build_dir, n_pass, n_fail)
 
@@ -1240,7 +1483,7 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
     print(f"  Total .f sources:     {len(sources)}")
     print(f"  Pipeline converted:   {len(success_src_subdir)} .cpp generated")
     print(f"  Pipeline fallback:    {len(fallback_srcs)} parse errors")
-    print(f"  C++ in final build:   {len(final_converted)} files")
+    print(f"  C++ in final build:   {len(final_pass_set)} files")
     print(f"  Reverted to Fortran:  {len(all_failures)} files")
     if all_failures:
         n_build = sum(1 for f in all_failures if f.get('result') == 'BUILD_FAIL')

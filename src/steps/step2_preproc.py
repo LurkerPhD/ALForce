@@ -221,6 +221,7 @@ def _join_fixed_format(lines: List[str]) -> List[str]:
                 # Also strip filler from the CURRENT continuation fragment.
                 if cur_pad > 0:
                     stmt = stmt[:-cur_pad]
+                    cur_pad = 0  # Stripped above — don't propagate to next iteration
             result[-1] = result[-1] + stmt
         else:
             # New logical line: strip inline comment to keep code clean

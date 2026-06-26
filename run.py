@@ -379,7 +379,7 @@ def main():
                     _report_fail(m.group(1), "Fortran")
     p.wait()
     # 清掉最后的 "Building xxx" 行
-    print()
+    print('\r')
 
     # 扫描产物：未报告的 target 按产物存在判定
     for t in targets:
@@ -401,7 +401,7 @@ def main():
         cnt = f"[{green(n_ok)}/{red(n_fail)}/{n_total}]"
         bar = _pbar(pct)
         status = green('OK BUILD') if ok else f"{red('FAIL')} {lp}"
-        visible = f"{ts()} {cnt} {bar} {pct}% {status} {name}"
+        visible = f"\r{ts()} {cnt} {bar} {pct}% {status} {name}"
         plain = re.sub(r'\033\[[0-9;]*m', '', visible)
         pad = _term_w - len(plain)
         if pad < 1:

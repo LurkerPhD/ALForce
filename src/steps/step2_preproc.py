@@ -122,8 +122,12 @@ def _is_inside_hollerith(text: str, tail_padding: int = 0) -> bool:
     return False
 
 
-def _join_fixed_format(lines: List[str]) -> List[str]:
+def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
     """Join fixed-format Fortran continuation lines.
+
+    *fc*: Fortran compiler name.  gfortran preserves column-72 trailing spaces
+    inside continued string literals (standard F77 behaviour); ifort strips
+    them.
 
     Returns logical lines with 6-column padding preserved so the
     fixed-format lexer can still apply column rules.
@@ -214,14 +218,15 @@ def _join_fixed_format(lines: List[str]) -> List[str]:
             if not inside_string and not inside_hollerith:
                 stmt = _strip_inline_comment(stmt)
             else:
-                # Strip column-72 filler from the PREVIOUS physical line
-                # (already appended to result[-1]) — ifort does not pad.
-                if prev_pad > 0:
-                    result[-1] = result[-1][:-prev_pad]
-                # Also strip filler from the CURRENT continuation fragment.
-                if cur_pad > 0:
-                    stmt = stmt[:-cur_pad]
-                    cur_pad = 0  # Stripped above — don't propagate to next iteration
+                # Column-72 filler handling:
+                # - gfortran: preserve filler (standard F77 column padding)
+                # - ifort: strip filler (does not pad short lines)
+                if fc != "gfortran":
+                    if prev_pad > 0:
+                        result[-1] = result[-1][:-prev_pad]
+                    if cur_pad > 0:
+                        stmt = stmt[:-cur_pad]
+                        cur_pad = 0
             result[-1] = result[-1] + stmt
         else:
             # New logical line: strip inline comment to keep code clean
@@ -344,8 +349,14 @@ def _inline_includes(text: str, filepath: str, include_dirs: List[str]) -> Tuple
     return "\n".join(new_lines), resolved
 
 
-def preprocess_file(filepath: str, include_dirs: Optional[List[str]] = None) -> dict:
-    """Preprocess a single Fortran file."""
+def preprocess_file(filepath: str, include_dirs: Optional[List[str]] = None,
+                     fc: str = "gfortran") -> dict:
+    """Preprocess a single Fortran file.
+    
+    *fc*: Fortran compiler name.  Controls column-72 padding in fixed-format
+    string continuation: gfortran preserves trailing spaces (standard F77),
+    ifort does not.
+    """
     if include_dirs is None:
         include_dirs = []
 
@@ -359,7 +370,7 @@ def preprocess_file(filepath: str, include_dirs: Optional[List[str]] = None) -> 
     # 2. For fixed-format files, join continuation lines into logical lines
     #    (so string literals spanning multiple continuation lines are complete)
     if _is_fixed_format(filepath):
-        joined = _join_fixed_format(lines)
+        joined = _join_fixed_format(lines, fc=fc)
         text = "".join(joined)
 
     # 3. Resolve INCLUDE directives (inline included files)
@@ -406,6 +417,8 @@ def main():
     parser.add_argument("--work-dir", default=".f2c_work", help="Working directory")
     parser.add_argument("--include-dir", action="append", default=[],
                         help="Additional directory to search for INCLUDE files (may be repeated)")
+    parser.add_argument("--fc", default="gfortran",
+                        help="Fortran compiler (gfortran: keep column-72 padding; ifort: strip)")
     parser.add_argument("--force", action="store_true", help="Force re-run")
     args = parser.parse_args()
 
@@ -426,7 +439,7 @@ def main():
             print(f"WARNING: File not found: {filepath}", file=sys.stderr)
             continue
 
-        result = preprocess_file(filepath, include_dirs=args.include_dir)
+        result = preprocess_file(filepath, include_dirs=args.include_dir, fc=args.fc)
         result["id"] = finfo["id"]
         result["source_path"] = filepath
         preproc["files"].append(result)

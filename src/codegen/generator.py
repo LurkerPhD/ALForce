@@ -143,6 +143,9 @@ class CppGenerator:
         self._equiv_write_sizes: dict[str, int] = {}  # equiv base -> original element count (before group expansion)
         self._equiv_expanded_sizes: dict[str, int] = {}  # var -> expanded element count for EQUIVALENCE groups
         self._format_labels: dict[int, str] = {}
+        # Format strings with embedded continuation breaks (fixed-format padding).
+        # Maps label → list of STRING_LIT values that were split across lines.
+        self._format_lits: dict[int, list[str]] = {}
         self._emitted_vars: set = set()  # track variable names already emitted to avoid duplicates
         self._char_star_params: dict[str, set] = {}  # sub_name → set of param indices that are CHARACTER*(*)
         self._char_star_array_params: set = set()  # param names that are CHARACTER*(*) arrays
@@ -2273,6 +2276,8 @@ class CppGenerator:
         if self.fortran_compiler == 'ifort':
             self._emit('#define F2C_COMPILER_IFORT')
             self._emit('#define F2C_ABI_IFORT')
+        else:
+            self._emit('#define F2C_FC_GFORTRAN')
         self._emit('#include "runtime/common.h"')
         self._emit('#include "runtime/abi_mangle.h"')
         # Include common_blocks.h if COMMON blocks exist (emitted during generate())
@@ -5035,6 +5040,7 @@ class CppGenerator:
         self._pointee_dims = {}
         self._char_star_array_params = set()
         self._format_labels = {}
+        self._format_lits = {}
         self._optional_params = set()
         self._optional_param_ptrs = {}
         self._used_labels = set()
@@ -12759,11 +12765,57 @@ class CppGenerator:
         # Fallback to IMPLICIT rules
         return "f2c_real" if self._is_real_var_name(aname) else "f2c_integer"
 
-    def _fmt_str(self, fmt: str) -> str:
+    def _fmt_str(self, fmt: str, label: int = 0) -> str:
         """Convert a Fortran format string to C++ format string.
         Strips outer quotes and unescapes Fortran doubled quotes ('' → ').
+
+        When the format has embedded fixed-format continuation breaks
+        (``_string_lits`` in the Format dict), splits the format string
+        at those boundaries and inserts a F2C_FMT_PAD preprocessor macro
+        so that gfortran builds include column-72 padding while ifort
+        builds do not.
         """
         s = fmt
+        # Check for fixed-format padding split
+        str_lits = self._format_lits.get(label)
+        if str_lits and len(str_lits) >= 2:
+            return self._fmt_str_split(s, str_lits)
+        # Standard: strip quotes and escape
+        return self._fmt_str_single(s)
+
+    def _fmt_str_single(self, s: str) -> str:
+        """Process a format string: strip outer quotes, unescape, escape for C++."""
+        if len(s) >= 2 and s[0] in ("'", '"') and s[-1] == s[0]:
+            s = s[1:-1]
+        s = s.replace("''", "'").replace('""', '"')
+        s = s.replace("\\", "\\\\").replace('"', '\\"')
+        return s
+
+    def _fmt_str_split(self, fmt_full: str, str_lits: list[str]) -> str:
+        """Build a preprocessor-split format string.
+
+        Replaces the single space between adjacent STRING_LIT tokens with
+        ``F2C_FMT_PAD``, a preprocessor macro that expands to 3 spaces for
+        gfortran (72-column fixed-form padding) and empty for ifort.
+        """
+        # The format_string (fmt_full) has adjacent string tokens joined by a
+        # single space.  We split at each join point and insert F2C_FMT_PAD.
+        # Strategy: find each str_lits[i] in fmt_full, then find the space
+        # (from parts.append(" ")) that follows it, and replace with the macro.
+        result = fmt_full
+        # Walk the tokens in reverse to avoid offset issues.
+        for lit in reversed(list(str_lits)):
+            # Find the single-space join after this string literal.
+            # The format string has the literal followed by " " before the next.
+            # Example: "...LOSS DIFFUSION..." → "...LOSS" F2C_FMT_PAD "..." 
+            idx = result.rfind(lit)
+            if idx >= 0:
+                idx2 = idx + len(lit)
+                # The parts.append(" ") inserted exactly ONE space.
+                # Replace it with the macro.
+                if idx2 < len(result) and result[idx2] == ' ':
+                    result = result[:idx2] + '" F2C_FMT_PAD "' + result[idx2 + 1:]
+        return self._fmt_str_single(result)
         # Strip exactly one pair of outer quotes (not all leading/trailing quotes)
         if len(s) >= 2 and s[0] in ("'", '"') and s[-1] == s[0]:
             s = s[1:-1]
@@ -14473,6 +14525,10 @@ class CppGenerator:
         for s in body:
             if isinstance(s, dict) and s.get("__type__") == "Format" and s.get("label", 0):
                 fmt_labels[s["label"]] = s.get("format_string", "")
+                # Store string token list for fixed-format padding (gfortran vs ifort)
+                slits = s.get("_string_lits")
+                if slits and isinstance(slits, list) and len(slits) >= 2:
+                    self._format_lits[s["label"]] = slits
             # Recurse into nested scopes that contain Format statements
             if isinstance(s, dict):
                 st = s.get("__type__", "")

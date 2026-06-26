@@ -60,6 +60,8 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
     if step_name == "preproc" and include_dirs:
         for d in include_dirs:
             cmd.extend(["--include-dir", d])
+    if step_name == "preproc":
+        cmd.extend(["--fc", fc])
     if step_name == "generate":
         cmd.extend(["--output-dir", output_dir])
         cmd.extend(["--fc", fc])

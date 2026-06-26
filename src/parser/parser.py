@@ -4141,13 +4141,17 @@ class FortranParser:
         # instead of being joined into 'abc''def' (which would be
         # interpreted as an escaped quote by the format converter).
         parts = []
+        str_lits = [str(t.value) for t in tokens if t.kind == TokenKind.STRING_LIT]
         for i, tok in enumerate(tokens):
             parts.append(str(tok.value))
             if (tok.kind == TokenKind.STRING_LIT
                     and i + 1 < len(tokens)
                     and tokens[i + 1].kind == TokenKind.STRING_LIT):
                 parts.append(" ")
-        return Format(format_string="".join(parts))
+        fmt = Format(format_string="".join(parts))
+        if len(str_lits) >= 2:
+            fmt._string_lits = str_lits
+        return fmt
 
     # ── Expressions ────────────────────────────────────────────
 

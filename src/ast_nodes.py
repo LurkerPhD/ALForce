@@ -329,6 +329,9 @@ class Format(ASTNode):
     label: int = 0
     format_string: str = ""
     items: list = field(default_factory=list)
+    # Fixed-format padding: list of STRING_LIT token values (before joining).
+    # Used by code generator to insert column-72 spaces for gfortran builds.
+    _string_lits: Optional[list[str]] = None
 
     def __post_init__(self):
         self.node_type = NodeType.FORMAT

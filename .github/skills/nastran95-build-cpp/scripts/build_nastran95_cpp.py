@@ -971,6 +971,8 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
                      f2c_temp: Path, jobs: int,
                      keep_going: bool = False,
                      copilot: bool = False,
+                     no_fallback: bool = False,
+                     resume: bool = False,
                      fflags: str = '', cxxflags: str = '') \
                      -> tuple[set[str], list[dict]]:
     """State-machine incremental test.
@@ -992,9 +994,9 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
     for src, sub in success_src_subdir:
         stem_to_subdir[src.stem] = sub
 
-    # Load existing state
+    # Load existing state only when --resume
     state_path = build_dir / STATE_FILE
-    if state_path.exists():
+    if resume and state_path.exists():
         saved = json.loads(state_path.read_text())
         stem_status: dict[str, str] = saved.get('stem_status', {})
         failures: list[dict] = saved.get('failures', [])
@@ -1003,6 +1005,7 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
         failures = []
 
     # New stems that haven't been triaged yet → TODO
+    # (when not --resume, this means ALL stems start as TODO)
     for src, sub in success_src_subdir:
         s = src.stem
         if s not in stem_status:
@@ -1101,6 +1104,26 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
 
         # ── FAIL ──
         if not copilot:
+            if no_fallback:
+                print(f"    {_C['red']}FAIL{_C['reset']} — stopping (--no-fallback)")
+                stem_status[next_stem] = 'FAIL'
+                failures.append({
+                    'stem': next_stem, 'subdir': subdir,
+                    'source': str(subdir),
+                    'reason': fail_details or 'BUILD_FAIL',
+                    'result': fail_details.split(';')[0].strip() if fail_details else 'BUILD_FAIL',
+                    'timestamp': now,
+                })
+                _save()
+                _append_result(build_dir, {
+                    'stem': next_stem, 'subdir': subdir,
+                    'passed': False,
+                    'status': fail_details.split(';')[0].strip() if fail_details else 'BUILD_FAIL',
+                    'reason': fail_details or 'BUILD_FAIL',
+                    'build_time': now, 'build_hash': '',
+                    'benchmark_time': '', 'fail_details': fail_details,
+                })
+                return {s for s, st in stem_status.items() if st == 'PASS'}, failures
             print(f"    {_C['red']}FAIL{_C['reset']} — fallback to .f")
             stem_status[next_stem] = 'FAIL'
             _clean_cpp_h(build_dir, stem_to_subdir)
@@ -1307,7 +1330,7 @@ def _append_summary_totals(build_dir: Path, n_pass: int, n_fail: int) -> None:
 def build(build_dir: Path, jobs: int, clean: bool = False,
           dry_run: bool = False, resume: bool = False,
           f2c: bool = False, keep_going: bool = False,
-          copilot: bool = False,
+          copilot: bool = False, no_fallback: bool = False,
           targets: 'list[str]' = None,
           fallback_after_test: bool = False,
           mode: str = 'debug') -> None:
@@ -1431,8 +1454,7 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
 
     # ── Target filter ──
     if targets:
-        # Parse each target: "mis/adr" → ("mis", "adr") or just "adr" → (None, "adr")
-        parsed: 'list' = []  # list of (subdir or None, stem)
+        parsed: 'list' = []
         for t in targets:
             if '/' in t:
                 sub, stem = t.split('/', 1)
@@ -1445,7 +1467,6 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
                 if src.stem == p_stem and (p_sub is None or sub == p_sub):
                     filtered.append((src, sub))
                     break
-        # Warn about targets that have no .cpp (pipeline failed)
         matched_stems = {s.stem for s, _ in filtered}
         for p_sub, p_stem in parsed:
             if p_stem not in matched_stems:
@@ -1478,6 +1499,8 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
             success_src_subdir, build_dir, f2c_temp, jobs,
             keep_going=keep_going,
             copilot=copilot,
+            no_fallback=no_fallback,
+            resume=resume,
             fflags=fflags, cxxflags=cxxflags)
     else:
         final_pass_set = set()
@@ -1506,11 +1529,11 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
     print(f"  C++ in final build:   {len(final_pass_set)} files")
     print(f"  Reverted to Fortran:  {len(all_failures)} files")
     if all_failures:
-        n_build = sum(1 for f in all_failures if f.get('result') == 'BUILD_FAIL')
-        n_time  = sum(1 for f in all_failures if f.get('result') == 'TIMEOUT')
-        n_slow  = sum(1 for f in all_failures if f.get('result') == 'SLOW')
-        n_crash = sum(1 for f in all_failures if f.get('result') == 'CRASHED')
-        n_bench = sum(1 for f in all_failures if f.get('result') == 'BENCHMARK_FAIL')
+        n_build = sum(1 for f in all_failures if str(f.get('result', '')).startswith('BUILD_FAIL'))
+        n_time  = sum(1 for f in all_failures if str(f.get('result', '')).startswith('TIMEOUT'))
+        n_slow  = sum(1 for f in all_failures if str(f.get('result', '')).startswith('SLOW'))
+        n_crash = sum(1 for f in all_failures if str(f.get('result', '')).startswith('CRASHED'))
+        n_bench = sum(1 for f in all_failures if str(f.get('result', '')).startswith('BENCHMARK') or str(f.get('result', '')).startswith('FAIL'))
         _c = _C
         print(f"    ├─ {_c['red']}BUILD_FAIL:{_c['reset']}      {n_build}")
         print(f"    ├─ TIMEOUT (>60s):  {n_time}")
@@ -1541,6 +1564,9 @@ def main() -> None:
                         help='On build/benchmark failure, invoke copilot '
                              '(nastran-debug skill) to analyze and fix. '
                              'Retries until success or copilot gives up.')
+    parser.add_argument('--no-fallback', action='store_true',
+                        help='On failure, keep .cpp/.h and stop immediately '
+                             '(do NOT fall back to Fortran). Conflicts with -k/--keep-going.')
     parser.add_argument('--dry-run', '-n', action='store_true',
                         help='Show what would happen without doing it')
     parser.add_argument('--f2c', action='store_true',
@@ -1558,10 +1584,13 @@ def main() -> None:
                              ' (default: debug)')
     args = parser.parse_args()
 
+    if args.no_fallback and args.keep_going:
+        parser.error("--no-fallback conflicts with -k/--keep-going")
+
     build(Path(args.build_dir), args.jobs,
           clean=args.clean, dry_run=args.dry_run, resume=args.resume,
           f2c=args.f2c, keep_going=args.keep_going,
-          copilot=args.copilot,
+          copilot=args.copilot, no_fallback=args.no_fallback,
           targets=args.target or None,
           fallback_after_test=args.fallback_after_test,
           mode=args.mode)

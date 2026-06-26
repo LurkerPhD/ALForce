@@ -4265,6 +4265,7 @@ class CppGenerator:
         # Collect all labels for assigned GOTO handling (exclude endif_labels)
         self._all_func_labels = self._collect_assign_target_labels(body)
         self._do_body_labels = self._collect_do_body_labels(body)
+        self._all_do_loop_labels = self._collect_do_terminal_labels(body)
         self._goto_target_labels = self._collect_goto_targets(body)
         if self._has_assigned_goto(body):
             self._goto_target_labels.update(self._all_func_labels)
@@ -5581,6 +5582,7 @@ class CppGenerator:
         self._scan_pointer_decls(sub.get("body", []))
         self._all_func_labels = self._collect_assign_target_labels(sub.get("body", []))
         self._do_body_labels = self._collect_do_body_labels(sub.get("body", []))
+        self._all_do_loop_labels = self._collect_do_terminal_labels(sub.get("body", []))
         self._goto_target_labels = self._collect_goto_targets(sub.get("body", []))
         if self._has_assigned_goto(sub.get("body", [])):
             self._goto_target_labels.update(self._all_func_labels)
@@ -6840,6 +6842,7 @@ class CppGenerator:
         self._scan_pointer_decls(func.get("body", []))
         self._all_func_labels = self._collect_assign_target_labels(func.get("body", []))
         self._do_body_labels = self._collect_do_body_labels(func.get("body", []))
+        self._all_do_loop_labels = self._collect_do_terminal_labels(func.get("body", []))
         self._goto_target_labels = self._collect_goto_targets(func.get("body", []))
         if self._has_assigned_goto(func.get("body", [])):
             self._goto_target_labels.update(self._all_func_labels)
@@ -10712,6 +10715,27 @@ class CppGenerator:
                     if isinstance(eif, dict):
                         result.update(self._collect_do_body_labels(eif.get("body", [])))
         return result
+
+    def _collect_do_terminal_labels(self, body: list) -> set:
+        """Pre-collect DO loop terminal labels from the AST body recursively.
+        Used for assigned GOTO filtering when the GOTO appears before the
+        DO loop in the source (pre-populated before emission starts)."""
+        terminals = set()
+        for s in body:
+            if not isinstance(s, dict):
+                continue
+            if s.get("__type__") == "DoLoop":
+                lbl = s.get("label", 0)
+                if lbl:
+                    terminals.add(lbl)
+                terminals.update(self._collect_do_terminal_labels(s.get("body", [])))
+            elif s.get("__type__") in ("IfBlock", "SelectCase", "DoWhileLoop", "ForallConstruct"):
+                for key in ("then_body", "else_body", "body"):
+                    terminals.update(self._collect_do_terminal_labels(s.get(key, [])))
+                for eif in s.get("else_if_blocks", []):
+                    if isinstance(eif, dict):
+                        terminals.update(self._collect_do_terminal_labels(eif.get("body", [])))
+        return terminals
 
     def _collect_goto_targets(self, body: list) -> set:
         """Recursively collect labels that are referenced by GOTO/computed-GOTO/

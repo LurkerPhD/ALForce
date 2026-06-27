@@ -3469,6 +3469,11 @@ class CppGenerator:
             elif alias_dims and base_dims:
                 # Local-to-local array alias: emit as pointer to base array
                 # Both have same element type; the alias name becomes a pointer
+                # For CHARACTER*N equivalence aliases where _c_type("CHARACTER")
+                # returns "char", use the proper f2c::fstring<N> type.
+                _cl = var_char_len.get(vname, 0)
+                if c_type == "char" and _cl > 0:
+                    c_type = f"f2c::fstring<{_cl}>"
                 self._local_var_types[vname] = f"{c_type}*"
                 # Compute pointer offset: base[bindices[0]-1] = alias[aindices[0]-1]
                 #   -> alias ptr = base ptr + (bindices[0] - aindices[0])
@@ -5327,6 +5332,9 @@ class CppGenerator:
                         if vals:
                             data_map[tgt_low] = vals
 
+        # Save for ENTRY functions to use when emitting parent declarations
+        self._current_data_map = data_map
+
         # Include parent_vars so host-associated variables are not re-declared
         # Include the function name so it redirects to _result_val, not merged as local
         implicit_skip = declared | param_names | parent_vars
@@ -6005,6 +6013,7 @@ class CppGenerator:
                                     vals.append(v)
                         if vals:
                             data_map[tgt_low] = vals
+        self._current_data_map = data_map
         # Collect COMMON and EQUIVALENCE info (needed before _pending_merge_decls)
         common_names = set()
         for stmt in body:
@@ -6518,8 +6527,9 @@ class CppGenerator:
                             parent_decls.append(stmt)
             if parent_decls:
                 self._emit("// Local variables (shared from parent)")
+                _entry_data_map = getattr(self, '_current_data_map', {})
                 for decl in parent_decls:
-                    self._emit_declaration(decl, unit=parent)
+                    self._emit_declaration(decl, data_map=_entry_data_map, unit=parent)
 
             # Implicit variable declarations from entry body
             if entry_body:

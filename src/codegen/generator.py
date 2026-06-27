@@ -7096,6 +7096,18 @@ class CppGenerator:
         for stmt in _entry_body:
             self._emit_statement(stmt)
 
+        # Emit the "tail" zone: code between _entry_start+len(entry_body)
+        # and _shared_start when the backward-GOTO logic retroceded
+        # _shared_start.  Prevents label_235 etc. from being omitted.
+        _initial_shared_start = _entry_start + len(_entry_body)
+        if _entry_start >= 0 and _shared_start < _initial_shared_start:
+            for _s in parent_body[_initial_shared_start:]:
+                if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                    continue
+                if isinstance(_s, dict) and _s.get("__type__") == "Subroutine":
+                    continue
+                self._emit_statement(_s)
+
         # Emit the shared trailing body (from entry position onward)
         _entry_has_return = _entry_body and any(
             isinstance(s, dict) and s.get("__type__") == "Return" for s in _entry_body

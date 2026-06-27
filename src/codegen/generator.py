@@ -6495,7 +6495,7 @@ class CppGenerator:
             for stmt in parent_body:
                 if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                     vt = stmt.get("var_type", "")
-                    if vt in ("COMMON", "PARAMETER", ""):
+                    if vt in ("COMMON", "PARAMETER"):
                         continue
                     for vi in stmt.get("variables", []):
                         vn = vi.get("name", "").lower()
@@ -6742,7 +6742,7 @@ class CppGenerator:
         for stmt in parent_body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                 vt = stmt.get("var_type", "")
-                if vt in ("COMMON", "PARAMETER", ""):
+                if vt in ("COMMON", "PARAMETER"):
                     continue
                 for vi in stmt.get("variables", []):
                     vn = vi.get("name", "").lower()

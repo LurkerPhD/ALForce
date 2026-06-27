@@ -6529,6 +6529,14 @@ class CppGenerator:
                         self._emit(f"{ctype} {safe_vlow} = {{0}};")
                     self._emitted_vars.add(vlow)
 
+            # Declare ASSIGN label tracking variables from entry body
+            _entry_assign_vars: set = set()
+            self._collect_assign_stmt_vars(entry_body, _entry_assign_vars)
+            for av in sorted(_entry_assign_vars):
+                if f"_f2c_assign_{av}" not in self._emitted_vars:
+                    self._emit(f"f2c_integer _f2c_assign_{av} = {{0}};")
+                    self._emitted_vars.add(f"_f2c_assign_{av}")
+
             # Emit entry body
             for stmt in entry_body:
                 self._emit_statement(stmt)
@@ -6768,6 +6776,15 @@ class CppGenerator:
             for _vn in sorted(_implicit_vars):
                 _vt = self._get_implicit_type(parent, _vn)
                 self._emit(f"{_vt} {_safe_ident(_vn)} = {{0}};")
+        # Declare ASSIGN label tracking variables from entry body + shared body
+        _entry_assign_vars: set = set()
+        _all_entry_body_assign = list(_entry_body) + list(_scan_shared)
+        self._collect_assign_stmt_vars(_all_entry_body_assign, _entry_assign_vars)
+        if _entry_assign_vars:
+            for av in sorted(_entry_assign_vars):
+                if f"_f2c_assign_{av}" not in self._emitted_vars:
+                    self._emit(f"f2c_integer _f2c_assign_{av} = {{0}};")
+                    self._emitted_vars.add(f"_f2c_assign_{av}")
         # Emit reference aliases for shared SAVE'd variables
         if parent_save_names:
             parent_name = parent.get("name", "unknown")

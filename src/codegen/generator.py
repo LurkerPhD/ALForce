@@ -6366,19 +6366,32 @@ class CppGenerator:
         """Compute position of each entry's body in the parent body.
         
         Returns {entry_name_lower: start_index} using non-overlapping matching
-        from the end of the parent body.    
+        from the beginning of the parent body. Entries are processed in forward
+        order, with each entry's body searched starting from after all
+        previously-matched entry ranges.
+        
+        The initial search starts after the re-inserted entry body copies
+        (which are placed at the Subroutine node positions and duplicate the
+        original trailing statements in the parent body).
         """
         parent_body = unit.get("body", [])
         entries = unit.get("entries", [])
         positions: dict = {}
         used_ranges: list = []
-        # Process entries in reverse order (last entry is closest to end of body)
-        for _e in reversed(entries):
+        # Skip the re-inserted entry body copies: for each entry body,
+        # the first match is the re-inserted copy, use the second occurrence.
+        _total_reinserted = sum(len(_e.get("body", [])) for _e in entries if _e.get("body"))
+        _next_search_start = _total_reinserted
+        for _e in entries:
             _eb = _e.get("body", [])
             if not _eb:
                 continue
-            # Match from the end, skipping already-used ranges
-            for _si in range(len(parent_body) - len(_eb), -1, -1):
+            _match_count = 0
+            for _si in range(_next_search_start, len(parent_body) - len(_eb) + 1):
+                _range = (_si, _si + len(_eb))
+                _overlaps = any(max(_range[0], _r[0]) < min(_range[1], _r[1]) for _r in used_ranges)
+                if _overlaps:
+                    continue
                 _match = True
                 for _ei, _es in enumerate(_eb):
                     _ps = parent_body[_si + _ei]
@@ -6397,13 +6410,15 @@ class CppGenerator:
                             break
                 if not _match:
                     continue
-                # Check overlap with existing positions
-                _range = (_si, _si + len(_eb))
-                _overlaps = any(max(_range[0], _r[0]) < min(_range[1], _r[1]) for _r in used_ranges)
-                if not _overlaps:
-                    positions[_e.get("name", "").lower()] = _si
-                    used_ranges.append(_range)
-                    break
+                _match_count += 1
+                if _match_count < 2:
+                    # Skip first match (re-inserted copy)
+                    _next_search_start = _si + len(_eb)
+                    continue
+                positions[_e.get("name", "").lower()] = _si
+                used_ranges.append(_range)
+                _next_search_start = _si + len(_eb)
+                break
         return positions
 
     def _emit_subroutine_entry(self, entry: dict, parent: dict, entry_shift: int = 0,
@@ -6614,16 +6629,18 @@ class CppGenerator:
                     mapped = _kind_map.get(vt, {}).get(kind)
                     if mapped:
                         vt = mapped
-                if vt not in ("COMMON", "PARAMETER", ""):
+                if vt not in ("COMMON", "PARAMETER"):
                     for vi in stmt.get("variables", []):
                         if isinstance(vi, dict):
                             vn = vi.get("name", "").lower()
                             if vn:
-                                parent_decl_types[vn] = vt
+                                vi_dims = vi.get("dimension", [])
+                                is_dims_only = not vt and vi_dims
+                                if vt or is_dims_only:
+                                    parent_decl_types[vn] = vt if vt else "REAL"
                                 vi_ch = vi.get("char_len", 0) or char_len
                                 if vi_ch:
                                     parent_decl_lengths[vn] = vi_ch
-                                vi_dims = vi.get("dimension", [])
                                 if vi_dims:
                                     parent_decl_dims[vn] = vi_dims
         for p in eparams:
@@ -6796,11 +6813,7 @@ class CppGenerator:
         # Collect_stmt_names preserves original-case names; normalize to lowercase
         # for compatibility with statement emission (which uses lowered identifiers).
         _implicit_vars = {_vn.lower() for _vn in _implicit_vars}
-        if _implicit_vars:
-            self._emit("// Implicit variables from parent")
-            for _vn in sorted(_implicit_vars):
-                _vt = self._get_implicit_type(parent, _vn)
-                self._emit(f"{_vt} {_safe_ident(_vn)} = {{0}};")
+        # (Implicit variables are emitted after backward-GOTO adjustment below)
         # Declare ASSIGN label tracking variables from entry body + shared body
         _entry_assign_vars: set = set()
         _all_entry_body_assign = list(_entry_body) + list(_scan_shared)
@@ -6823,30 +6836,108 @@ class CppGenerator:
         # Collect GOTO targets from entry body + shared trailing body
         _all_entry_body = list(_entry_body) + list(_scan_shared)
         self._goto_target_labels = self._collect_goto_targets(_all_entry_body)
+        _all_func_labels = self._collect_assign_target_labels(_all_entry_body)
+        if self._has_assigned_goto(_all_entry_body):
+            self._goto_target_labels.update(_all_func_labels)
+        # Compute shared body start with backward-GOTO handling:
+        # if code after the entry jumps back to a label before the entry
+        # position, extend the shared body to include that label.
+        if _entry_start >= 0:
+            _shared_start = _entry_start + len(_entry_body)
+            _changed = True
+            while _changed:
+                _changed = False
+                for _si in range(_shared_start, len(parent_body)):
+                    _s = parent_body[_si]
+                    _tgt_labels = set()
+                    if _s.get("__type__") == "Goto":
+                        _tgt = _s.get("target_label", 0)
+                        if _tgt:
+                            _tgt_labels.add(_tgt)
+                    elif _s.get("__type__") == "ArithmeticIf":
+                        for _lbl_key in ("neg_label", "zero_label", "pos_label"):
+                            _lbl = _s.get(_lbl_key, 0)
+                            if _lbl:
+                                _tgt_labels.add(_lbl)
+                    for _tgt in _tgt_labels:
+                        for _li in range(_shared_start):
+                            _ls = parent_body[_li]
+                            if _ls.get("label", 0) == _tgt:
+                                _shared_start = _li
+                                _changed = True
+                                break
+                        if _changed:
+                            break
+        else:
+            _shared_start = len(parent_body)
+        # Recompute _scan_shared and label targets after backward-GOTO adjustment
+        _new_scan_shared = parent_body[_shared_start:] if _shared_start < len(parent_body) else []
+        _scan_shared = _new_scan_shared
+        # Recompute implicit variables from the adjusted shared body
+        _new_implicit_vars: set = set()
+        _new_excluded = set(param_names)
+        _new_excluded.update(parent_save_names)
+        _new_excluded.update(parent_common_names)
+        for _d in parent_decls:
+            for _vi in _d.get("variables", []):
+                if isinstance(_vi, dict):
+                    _new_excluded.add(_vi.get("name", "").lower())
+        # Also exclude already-emitted variables
+        _new_excluded.update(self._emitted_vars)
+        for _s in list(_entry_body) + list(_scan_shared):
+            self._collect_stmt_names(_s, _new_implicit_vars, _new_excluded)
+        _new_implicit_vars = {_vn.lower() for _vn in _new_implicit_vars}
+        if _new_implicit_vars:
+            self._emit("// Implicit variables from parent")
+            for _vn in sorted(_new_implicit_vars):
+                _vt = self._get_implicit_type(parent, _vn)
+                self._emit(f"{_vt} {_safe_ident(_vn)} = {{0}};")
+        _all_entry_body = list(_entry_body) + list(_scan_shared)
+        self._goto_target_labels = self._collect_goto_targets(_all_entry_body)
+        _all_func_labels = self._collect_assign_target_labels(_all_entry_body)
+        if self._has_assigned_goto(_all_entry_body):
+            self._goto_target_labels.update(_all_func_labels)
+        # Also ensure assigned-GOTO labels are always targets
+        for _s in _all_entry_body:
+            if isinstance(_s, dict) and _s.get("__type__") == "Goto" and _s.get("is_assigned"):
+                for _albl in _s.get("allowed_labels", []):
+                    self._goto_target_labels.add(_albl)
+        # Ensure external subroutines get forward declarations
+        for _s in _all_entry_body:
+            if isinstance(_s, dict) and _s.get("__type__") == "Call":
+                _cname_up = _s.get("name", "").upper()
+                if _cname_up and _cname_up in self._known_subroutines:
+                    self._known_subroutines.discard(_cname_up)
+        if hasattr(self, '_extern_sub_decls'):
+            for _s in _all_entry_body:
+                if isinstance(_s, dict) and _s.get("__type__") == "Call":
+                    _cname = _s.get("name", "")
+                    if _cname:
+                        _sym_name = self._abi_name(_cname)
+                        if _sym_name in self._extern_sub_decls:
+                            self._extern_sub_decls.discard(_sym_name)
 
         # ── Emit entry body ──
-        entry_body = entry.get("body", [])
-        for stmt in entry_body:
+        for stmt in _entry_body:
             self._emit_statement(stmt)
 
-        # Also emit the shared trailing body (after the current entry) for entries
-        # that reference labels defined in the shared section.
-        # Skip if the entry body already returns (no fall-through possible).
-        _entry_has_return = entry_body and any(
-            isinstance(s, dict) and s.get("__type__") == "Return" for s in entry_body
+        # Emit the shared trailing body (from entry position onward)
+        _entry_has_return = _entry_body and any(
+            isinstance(s, dict) and s.get("__type__") == "Return" for s in _entry_body
         )
-        if not _entry_has_return and _entry_start >= 0:
-            _shared_start = _entry_start + len(entry_body)
-            if _shared_start < len(parent_body):
-                self._emit("// Shared body from parent")
-                for _s in parent_body[_shared_start:]:
-                    # Skip Declaration statements already emitted
-                    if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
-                        continue
-                    self._emit_statement(_s)
+        if not _entry_has_return and _shared_start < len(parent_body):
+            self._emit("// Shared body from parent")
+            for _s in parent_body[_shared_start:]:
+                # Skip Declaration statements already emitted
+                if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                    continue
+                # Skip Subroutine nodes (other ENTRY definitions)
+                if isinstance(_s, dict) and _s.get("__type__") == "Subroutine":
+                    continue
+                self._emit_statement(_s)
 
         # ── Emit return if last statement is not a Return ──
-        if entry_body and entry_body[-1].get("__type__") != "Return":
+        if _entry_body and _entry_body[-1].get("__type__") != "Return":
             if ealt_returns > 0:
                 self._emit("return _f2c_alt_ret;")
             else:

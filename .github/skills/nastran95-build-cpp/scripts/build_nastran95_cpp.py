@@ -602,32 +602,91 @@ def run_benchmark(build_dir: Path) -> tuple[bool, str, str]:
                 'TIMEOUT: benchmark suite total time exceeded 60s')
     passed = False
     failure_details = ''
-    if 'RESULTS SUMMARY' in output:
-        # Parse all failure lines (TIMEOUT, SLOW, CRASHED, FAIL) from results
-        section = output.split('RESULTS SUMMARY')[1]
-        # Collect all non-PASS lines
-        fail_lines = []
-        for line in section.splitlines():
-            stripped = line.strip()
-            if (stripped.startswith('TIMEOUT') or stripped.startswith('SLOW')
-                    or stripped.startswith('CRASHED') or stripped.startswith('FAIL')):
-                fail_lines.append(stripped)
-        if fail_lines:
-            failure_details = '; '.join(fail_lines)
-        # Parse FAIL: count from RESULTS SUMMARY section
-        for line in section.splitlines():
-            if line.strip().startswith('FAIL:'):
-                parts = line.strip().split()
-                if len(parts) >= 2:
-                    try:
-                        fail_count = int(parts[1])
-                        passed = (fail_count == 0)
-                    except ValueError:
-                        passed = False
-                break
-    else:
+    # Collect failure lines from anywhere in the output (CRASHED, TIMEOUT,
+    # SLOW, FAIL lines appear in the per-test output and in the summary).
+    fail_lines = []
+    for line in output.splitlines():
+        stripped = line.strip()
+        if (stripped.startswith('TIMEOUT') or stripped.startswith('SLOW')
+                or stripped.startswith('CRASHED') or stripped.startswith('FAIL')):
+            fail_lines.append(stripped)
+    if fail_lines:
+        failure_details = '; '.join(fail_lines)
+    # Parse FAIL count from the summary lines (e.g. "  FAIL:       129")
+    for line in output.splitlines():
+        stripped = line.strip()
+        if stripped.startswith('FAIL:') or stripped.startswith('FAIL '):
+            # "FAIL: 129" or "FAIL 129"
+            parts = stripped.split()
+            # parts[0] is "FAIL:" or "FAIL", try parts[1] as count
+            for part in parts[1:]:
+                try:
+                    fail_count = int(part)
+                    passed = (fail_count == 0)
+                    break
+                except ValueError:
+                    continue
+            break
+    # If no FAIL: line found, fall back to exit code
+    if not fail_lines and not any('FAIL:' in l or 'FAIL ' in l for l in output.splitlines()):
         passed = (proc.returncode == 0)
+    # Ensure failure_details is non-empty when benchmark failed
+    if not passed and not failure_details:
+        failure_details = 'BENCHMARK_FAIL (unknown reason)'
     return passed, output, failure_details
+
+
+def _parse_benchmark_counts(output: str) -> dict:
+    """Parse benchmark output into categorized counts.
+
+    Returns dict with keys: total, p, diff, timeout, crash.
+    p = passed test cases, diff = output mismatch, timeout = TIMEOUT+SLOW,
+    crash = CRASHED.
+    """
+    result = {'total': 0, 'p': 0, 'diff': 0, 'timeout': 0, 'crash': 0}
+
+    # Parse summary: "PASS: N", "FAIL: N", "TOTAL: N" etc.
+    summary_counts: dict[str, int] = {}
+    for line in output.splitlines():
+        stripped = line.strip()
+        for key in ('PASS:', 'FAIL:', 'TOTAL:'):
+            if stripped.startswith(key):
+                try:
+                    summary_counts[key.rstrip(':')] = int(stripped.split()[1])
+                except (IndexError, ValueError):
+                    pass
+                break
+
+    total = summary_counts.get('TOTAL', 0)
+    result['total'] = total
+
+    # Categorize per-test result lines from the benchmark output.
+    # Lines look like:
+    #   "CRASHED(exit=-8) (0.4s)"       → crash
+    #   "TIMEOUT (0.4s)"               → timeout
+    #   "SLOW (0.4s > 30s)"            → timeout
+    #   "FAIL (0.4s)"                  → diff
+    for line in output.splitlines():
+        stripped = line.strip()
+        if stripped.startswith('TIMEOUT'):
+            result['timeout'] += 1
+        elif stripped.startswith('SLOW'):
+            result['timeout'] += 1
+        elif stripped.startswith('CRASHED'):
+            result['crash'] += 1
+        elif stripped.startswith('FAIL (') or stripped.startswith('FAIL\t') or stripped == 'FAIL':
+            result['diff'] += 1
+
+    # If no per-test lines parsed but total>0, derive from summary
+    if result['p'] == 0 and result['diff'] == 0 and result['timeout'] == 0 and result['crash'] == 0:
+        n_fail = summary_counts.get('FAIL', 0)
+        result['p'] = total - n_fail
+        # Cannot split fail into diff/timeout/crash — put all in diff
+        result['diff'] = n_fail
+    else:
+        result['p'] = total - result['diff'] - result['timeout'] - result['crash']
+
+    return result
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -901,14 +960,15 @@ def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
 
 def _build_and_benchmark(pass_wip_stems: set[str], stem_to_subdir: dict[str, str],
                         f2c_temp: Path, build_dir: Path,
-                        fflags: str, cxxflags: str, jobs: int) -> tuple[bool, str, str]:
+                        fflags: str, cxxflags: str, jobs: int) -> tuple[bool, str, str, float]:
     """Build all PASS+WIP as .cpp (rest as .f), run benchmark.
 
     - Copies .cpp/.h for every stem in *pass_wip_stems* from f2c_temp → build dir.
     - Removes .cpp/.h for stems NOT in pass_wip_stems (revert to .f symlink).
     - Regenerates Makefiles, builds, runs benchmark.
-    - Returns (build_ok, build_output, benchmark_fail_details).
+    - Returns (build_ok, build_output, benchmark_fail_details, bench_elapsed).
     If build_ok is True, build_output contains the benchmark output.
+    bench_elapsed is 0.0 when build failed.
     """
     # ── Copy .cpp/.h for PASS+WIP, remove for others ──
     for sub in ('mis', 'mds', 'bd'):
@@ -938,15 +998,17 @@ def _build_and_benchmark(pass_wip_stems: set[str], stem_to_subdir: dict[str, str
 
     ok, build_output = build_all(build_dir, jobs, fflags, cxxflags)
     if not ok:
-        return False, build_output, ''
+        return False, build_output, '', 0.0
 
     # ── Benchmark ──
+    bench_start = time.monotonic()
     passed, bench_output, fail_details = run_benchmark(build_dir)
+    bench_elapsed = time.monotonic() - bench_start
     build_output += '\n' + bench_output
     if not passed:
-        return True, build_output, fail_details
+        return True, build_output, fail_details, bench_elapsed
 
-    return True, build_output, ''
+    return True, build_output, '', bench_elapsed
 
 
 def _copilot_modified_deepf2c(project_root: Path, prev_files: set[str]) -> bool:
@@ -1055,22 +1117,17 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
         # Compute PASS+WIP set
         pass_wip = {s for s, st in stem_status.items() if st in ('PASS', 'WIP')}
 
-        # Show progress
+        # Show current pass/fail totals (for status line later)
         n_pass = sum(1 for st in stem_status.values() if st == 'PASS')
         n_wip = sum(1 for st in stem_status.values() if st == 'WIP')
-        n_todo = sum(1 for st in stem_status.values() if st == 'TODO')
         n_fail = len(failures)
         total = len(stem_status)
-        c = _C
-        print(f"  [{c['green']}P:{n_pass}{c['reset']}/{c['cyan']}W:{n_wip}{c['reset']}/"
-              f"{c['yellow']}T:{n_todo}{c['reset']}/{c['red']}F:{n_fail}{c['reset']}"
-              f" total={total}] {key}", flush=True)
 
         # ── Build + benchmark ──
         now = time.strftime('%Y-%m-%d %H:%M:%S')
-        print(f"    building ({len(pass_wip)} cpp, {len(stem_status) - len(pass_wip)} f files) ...", end=' ', flush=True)
+        print(f"  building ({len(pass_wip)} cpp, {len(stem_status) - len(pass_wip)} f files) ...", end=' ', flush=True)
         build_start = time.monotonic()
-        build_ok, build_output, fail_details = _build_and_benchmark(
+        build_ok, build_output, fail_details, _bench_elapsed = _build_and_benchmark(
             pass_wip, stem_to_subdir, f2c_temp, build_dir, fflags, cxxflags, jobs)
         build_elapsed = time.monotonic() - build_start
 
@@ -1078,19 +1135,35 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
         build_log.write_text(build_output)
 
         if not build_ok:
-            print(f"{_C['red']}BUILD FAILED{_C['reset']} ({build_elapsed:.1f}s)")
+            print(f"{_C['red']}FAIL time: {build_elapsed:.1f}s{_C['reset']}")
+            # Status line
+            n_fail_next = n_fail + 1
+            print(f"  [{_C['red']}BUILD FAIL({n_fail_next}/{total}){_C['reset']}] {key}", flush=True)
         elif fail_details:
+            # Benchmark failed – parse breakdown from benchmark output
+            bc = _parse_benchmark_counts(build_output)
+            c2 = _C
+            print(f"{c2['green']}PASS time: {build_elapsed:.1f}s{c2['reset']}")
+            print(f"  benchmark {c2['green']}PASS({bc['p']}){c2['reset']}/"
+                  f"{c2['yellow']}DIFF({bc['diff']}){c2['reset']}/"
+                  f"{c2['cyan']}TIMEOUT({bc['timeout']}){c2['reset']}/"
+                  f"{c2['red']}CRASH({bc['crash']}){c2['reset']} time: {_bench_elapsed:.1f}s")
+
             first = fail_details.split(';')[0].strip()
-            if first.startswith('TIMEOUT'):
-                print(f"{_C['yellow']}TIMEOUT{_C['reset']}")
-            elif first.startswith('SLOW'):
-                print(f"{_C['yellow']}TOO SLOW{_C['reset']}")
-            elif first.startswith('CRASHED'):
-                print(f"{_C['red']}CRASHED{_C['reset']}")
-            else:
-                print(f"{_C['yellow']}BENCHMARK FAILED{_C['reset']}")
+            n_fail_next = n_fail + 1
+            print(f"  [{_C['red']}BENCHMARK FAIL({n_fail_next}/{total}){_C['reset']}] {key}", flush=True)
         else:
-            print(f"{_C['green']}PASS{_C['reset']}")
+            print(f"{_C['green']}PASS time: {build_elapsed:.1f}s{_C['reset']}")
+            # Benchmark succeeded – also print breakdown
+            bc = _parse_benchmark_counts(build_output)
+            c2 = _C
+            if bc['total'] > 0:
+                print(f"  benchmark {c2['green']}PASS({bc['p']}){c2['reset']}/"
+                      f"{c2['yellow']}DIFF({bc['diff']}){c2['reset']}/"
+                      f"{c2['cyan']}TIMEOUT({bc['timeout']}){c2['reset']}/"
+                      f"{c2['red']}CRASH({bc['crash']}){c2['reset']} time: {_bench_elapsed:.1f}s")
+            n_pass_next = n_pass + 1
+            print(f"  [{_C['green']}PASS({n_pass_next}/{total}){_C['reset']}] {key}", flush=True)
             stem_status[next_stem] = 'PASS'
             _save()
             _append_result(build_dir, {
@@ -1102,7 +1175,7 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
             })
             continue  # loop picks next TODO/WIP
 
-        # ── FAIL ──
+        # ── FAIL (build or benchmark) ──
         if not copilot:
             if no_fallback:
                 print(f"    {_C['red']}FAIL{_C['reset']} — stopping (--no-fallback)")
@@ -1124,7 +1197,6 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
                     'benchmark_time': '', 'fail_details': fail_details,
                 })
                 return {s for s, st in stem_status.items() if st == 'PASS'}, failures
-            print(f"    {_C['red']}FAIL{_C['reset']} — fallback to .f")
             stem_status[next_stem] = 'FAIL'
             _clean_cpp_h(build_dir, stem_to_subdir)
             failures.append({
@@ -1347,8 +1419,8 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
 
     build_dir.mkdir(parents=True, exist_ok=True)
 
-    # Always start with a clean f2c_log directory
-    if log_dir.exists():
+    # Start with a clean f2c_log directory unless resuming
+    if not resume and log_dir.exists():
         shutil.rmtree(log_dir)
 
     # ── Phase 1: Scan ──

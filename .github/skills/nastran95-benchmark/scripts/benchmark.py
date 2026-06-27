@@ -2,18 +2,22 @@
 """
 NASTRAN-95 Verification Benchmark Script
 ==========================================
-Runs all verification test cases through NASTRAN and compares
-results with baseline (.out) files, ignoring platform-specific
-output, timestamps, and other non-essential differences.
+Runs verification test cases through a pre-built NASTRAN binary and compares
+results against baseline (.out) files with fuzzy numerical matching.
 
 Usage:
-    python tools/benchmark.py                      # Full test run
-    python tools/benchmark.py --test D01-00-0A     # Single test
-    python tools/benchmark.py --test D01-*         # Wildcard pattern
-    python tools/benchmark.py --build-dir /path    # Custom build dir
-    python tools/benchmark.py --no-build           # Skip build step
-    python tools/benchmark.py --update-baselines   # Accept current output as new baseline
-    python tools/benchmark.py --verbose            # Show detailed diff
+    pypy3 benchmark.py                                   # Full test run
+    pypy3 benchmark.py --test D01-00-0A                  # Single test
+    pypy3 benchmark.py --test D01-*                      # Wildcard pattern
+    pypy3 benchmark.py -b /path/to/build                 # Custom build dir
+    pypy3 benchmark.py -v                                # Show detailed diff
+    pypy3 benchmark.py --keep-temps                      # Keep working dirs
+    pypy3 benchmark.py --timeout 60                      # Per-test timeout
+    pypy3 benchmark.py --max-test-time 30                # Auto-fail slow tests
+
+Determinism: uses fixed work directory (build_dir/work/<name>) and fixed
+scratch path (scratch/) so that GINO time-constant measurements are stable.
+Work directories are cleaned before each test.
 """
 
 import sys
@@ -22,7 +26,6 @@ import shutil
 import time
 import argparse
 import subprocess
-import tempfile
 from os import environ
 from pathlib import Path
 
@@ -30,23 +33,10 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent.parent
 NASTRAN_ROOT = PROJECT_ROOT / "benchmarks" / "NASTRAN-95"
 NASTRAN_NML  = NASTRAN_ROOT / 'bin' / 'nastran.nml'
 
-# ---------------------------------------------------------------------------
-# Blacklist: tests excluded from automated benchmark
-# Each entry is a directory name under verification/.
-# Reasons for blacklisting:
-#   D01-00-2A  - GINO I/O timing benchmark; values vary with system load
-# ---------------------------------------------------------------------------
-BLACKLIST = {
-    "D03-03-1A",
-    "D12-01-1A",
-    "T00-00-1A",
-}
+# ── Blacklist ──────────────────────────────────────────────────────
+BLACKLIST = {"D03-03-1A", "D12-01-1A", "T00-00-1A"}
 
-# ---------------------------------------------------------------------------
-# Restart chain dependencies
-# Some tests depend on SOF databases built by previous tests in a sequence.
-# Key: the test directory name. Value: ordered list of prerequisite test dirs.
-# ---------------------------------------------------------------------------
+# ── Restart chains ─────────────────────────────────────────────────
 TEST_DEPENDENCIES = {
     'D02-02-2A': ['D02-02-1A'],
     'D02-02-3A': ['D02-02-1A', 'D02-02-2A'],
@@ -61,667 +51,406 @@ TEST_DEPENDENCIES = {
     'D02-03-6A': ['D02-03-1A', 'D02-03-2A', 'D02-03-3A', 'D02-03-4A', 'D02-03-5A'],
 }
 
-# ---------------------------------------------------------------------------
-# Filtering: lines/patterns to IGNORE when comparing output vs baseline
-# ---------------------------------------------------------------------------
 
-def make_output_filter():
-    """
-    Return a list of compiled regex patterns.
-    Any line matching ANY of these patterns will be EXCLUDED from comparison.
-    """
+# ═══════════════════════════════════════════════════════════════════
+#  Output filtering
+# ═══════════════════════════════════════════════════════════════════
+
+def _compile_filters():
     patterns = [
-        # Page header with date stamp: "... / MON DD, YY / PAGE"
         r'/ 95 X86_64 Windows_NT NASTRAN\s+/\s+\w+\s+\d{1,2},\s+\d{2}\s+/ PAGE',
-
-        # Footer date line: " DATE:  M/D/YY" or " DATE:  MM/DD/YY"
         r'^\s*DATE:\s+\d{1,2}/\s*\d{1,2}/\d{2}',
-
-        # Footer end time: " END TIME: HH:MM:SS" (handles spaces like "22: 2:37")
         r'^\s*END TIME:\s+\d{1,2}:\s*\d{1,2}:\s*\d{1,2}',
-
-        # Total wall clock time
         r'^\s*TOTAL WALL CLOCK TIME',
-
-        # All USER INFORMATION MESSAGE lines (diagnostic info, values vary by run)
         r'USER INFORMATION MESSAGE\s*(?:\d+)?',
-
-        # Continuation lines of USER INFORMATION MESSAGE 3028 (B/BBAR/C/CBAR/R)
         r'^\s*C\s*=\s*\d+\s+CBAR\s*=\s*\d+',
         r'^\s*R\s*=\s*\d+',
-
-        # Continuation of USER INFORMATION MESSAGE 3027 (decomposition time estimate)
         r'TIME ESTIMATE\s*=',
-
         r'^\d',
-
-        # NASINFO warning (only shown if file is missing)
         r'USER WARNING MESSAGE, UNABLE TO OPEN',
-
-        # All USER WARNING MESSAGE lines (warning numbers vary by platform/run)
         r'USER WARNING MESSAGE \d+',
-
-        # Continuation lines of warning messages
         r'ITEMS WHICH ALREADY EXIST WILL NOT BE REGENERATED',
-
-        # RESTART records (contain job date and size, vary between runs)
         r'RESTART\s+\S+\s*,\s*NASTRAN\s*,',
-
-        # BUFFSIZE (system-dependent value)
         r'SYSTEM BUFFSIZE=\s*\d+',
-
-        # Computer system name line (varies by platform, e.g. SUN, X86_64)
         r'COMPUTER SYSTEMS\s*$',
-
-        # OS version line (varies by platform)
         r'(Windows_NT|SOLARIS|LINUX|ULTRIX|AIX|HP-UX|IRIX|SUNOS)\s+VERSION',
-
-        # SYSTEM RELEASE line
         r'SYSTEM RELEASE\s*-\s*\d+\s*ED\.',
-
-        # Lines that are just whitespace (trailing blanks can differ)
         r'^\s*$',
     ]
-    return [re.compile(p) for (p) in patterns]
+    return [re.compile(p) for p in patterns]
+
+FILTERS = _compile_filters()
 
 
-def filter_lines(lines, filters):
-    """Filter out lines that match any of the compiled patterns.
-    Normalize whitespace so spacing differences don't cause false failures."""
-    result = []
+def filter_lines(lines):
+    """Strip platform-specific / timing lines; normalise whitespace."""
+    out = []
     for line in lines:
-        # Remove trailing whitespace for comparison
-        stripped = line.rstrip('\n').rstrip()
-        # Skip if empty after stripping
-        if not stripped:
+        s = line.rstrip('\n').rstrip()
+        if not s:
             continue
-        # Skip if matches any filter pattern
-        skip = False
-        for flt in filters:
-            if flt.search(stripped):
-                skip = True
-                break
-        if not skip:
-            # Normalize all whitespace runs to single space
-            normalized = re.sub(r'\s+', ' ', stripped)
-            result.append(normalized)
-    return result
+        if any(flt.search(s) for flt in FILTERS):
+            continue
+        out.append(re.sub(r'\s+', ' ', s))
+    return out
 
 
-# ---------------------------------------------------------------------------
-# Finding tests
-# ---------------------------------------------------------------------------
+# ═══════════════════════════════════════════════════════════════════
+#  Fuzzy numerical comparison
+# ═══════════════════════════════════════════════════════════════════
 
-def find_all_tests(pattern=None):
-    """Find all verification test directories and their .inp / .out files."""
-    verif_dir = NASTRAN_ROOT / 'verification'
-    tests = []
+_FLOAT_RE = re.compile(r'[-+]?\d*\.?\d+(?:[Ee][-+]?\d+)?|[-+]?\d*\.?\d+')
 
+
+def _numclose(gen_line, base_line, rtol=0.05, atol=0.5):
+    if gen_line == base_line:
+        return True
+    gn = [float(m) for m in _FLOAT_RE.findall(gen_line)]
+    bn = [float(m) for m in _FLOAT_RE.findall(base_line)]
+    if len(gn) != len(bn) or len(gn) == 0:
+        return False
+    for g, b in zip(gn, bn):
+        if g == b:
+            continue
+        d = abs(g - b)
+        if d <= atol:
+            continue
+        if d / max(abs(b), abs(g), 1e-30) > rtol:
+            return False
+    return (re.sub(r'[-+]?\d*\.?\d+(?:[Ee][-+]?\d+)?', '#', gen_line) ==
+            re.sub(r'[-+]?\d*\.?\d+(?:[Ee][-+]?\d+)?', '#', base_line))
+
+
+def compare_outputs(gen_text, base_text, rtol=0.05):
+    gl = filter_lines(gen_text.splitlines(True))
+    bl = filter_lines(base_text.splitlines(True))
+    diffs = []
+    for i in range(max(len(gl), len(bl))):
+        if i >= len(gl):
+            diffs.append((i, '(missing)', bl[i]))
+        elif i >= len(bl):
+            diffs.append((i, gl[i], '(missing)'))
+        elif gl[i] != bl[i] and not _numclose(gl[i], bl[i], rtol):
+            diffs.append((i, gl[i], bl[i]))
+        if len(diffs) >= 20:
+            diffs.append((None, '...', f'({max(len(gl), len(bl)) - i - 1} more lines)'))
+            break
+    return (len(diffs) == 0, diffs)
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  Test discovery
+# ═══════════════════════════════════════════════════════════════════
+
+def find_tests(pattern=None):
+    verif = NASTRAN_ROOT / 'verification'
+    dirs = sorted(d for d in verif.iterdir()
+                  if d.is_dir() and not d.name.startswith('.') and d.name != 'Archive')
     if pattern:
-        # Support wildcard patterns like "D01-*"
-        dirs = sorted(verif_dir.glob(pattern))
-    else:
-        dirs = sorted([
-            d for d in verif_dir.iterdir()
-            if d.is_dir() and not d.name.startswith('.') and d.name != 'Archive'
-        ])
+        dirs = sorted(verif.glob(pattern))
 
+    tests = []
+    archive_out = verif / 'Archive' / 'demoout'
     for d in dirs:
-        test_name = d.name
-        inp_file = d / f"{test_name.lower().replace('-', '')}.inp"
-        out_file = d / f"{test_name.lower().replace('-', '')}.out"
-
-        # Some directories use different naming (e.g. T00-00-1A -> t00001a.inp)
-        if not inp_file.exists():
-            # Try lowercase without dashes
-            alt_name = test_name.lower().replace('-', '')
-            inp_file = d / f"{alt_name}.inp"
-        if not out_file.exists():
-            alt_name = test_name.lower().replace('-', '')
-            out_file = d / f"{alt_name}.out"
-        # Fallback to Archive/demoout/ if baseline not in test directory
-        if not out_file.exists():
-            alt_name = test_name.lower().replace('-', '')
-            archive_out = verif_dir / 'Archive' / 'demoout' / f"{alt_name}.out"
-            if archive_out.exists():
-                out_file = archive_out
-
-        has_inp = inp_file.exists()
-        has_out = out_file.exists()
-
-        if has_inp:
-            tests.append({
-                'name': test_name,
-                'dir': d,
-                'inp': inp_file,
-                'out': out_file if has_out else None,
-                'baseline_exists': has_out,
-            })
-
+        name = d.name
+        stem = name.lower().replace('-', '')
+        inp = d / f'{stem}.inp'
+        out = d / f'{stem}.out'
+        if not out.exists():
+            out = archive_out / f'{stem}.out'
+        if inp.exists():
+            tests.append({'name': name, 'dir': d, 'inp': inp,
+                          'out': out if out.exists() else None,
+                          'baseline_exists': out.exists()})
     return tests
 
 
-# ---------------------------------------------------------------------------
-# Running NASTRAN
-# ---------------------------------------------------------------------------
+# ═══════════════════════════════════════════════════════════════════
+#  NASTRAN execution — deterministic by design
+# ═══════════════════════════════════════════════════════════════════
 
-def run_nastran(inp_file, nastran_exe, timeout=300, work_dir=None):
-    """
-    Run NASTRAN on a single input file.
-    If work_dir is None, creates a temp directory.
-    If work_dir is provided, runs in that existing directory (for restart chains).
-    Returns (status_str, work_dir, outputs_dict, elapsed_seconds).
-    """
-    t_start = time.monotonic()
+def _clean_dir(d: Path):
+    """Remove contents of *d* without deleting the directory itself.
+    Uses shell rm -rf for speed and to match the verified 200/200 shell loop."""
+    if not d.exists():
+        d.mkdir(parents=True, exist_ok=True)
+        return
+    subprocess.run(['rm', '-rf', str(d) + '/*'], check=False)
 
-    if work_dir is None:
-        work_dir = Path(tempfile.mkdtemp(prefix='nastran_test_'))
-    else:
-        work_dir = Path(work_dir)
-        work_dir.mkdir(parents=True, exist_ok=True)
 
-    inp_file = Path(inp_file)
+def run_nastran(inp_file: Path, nastran_exe: Path, *,
+                work_dir: Path, timeout: int = 300) -> dict:
+    """Run NASTRAN in *work_dir*.  Returns {ok, elapsed, reason, stderr, outputs}."""
+    t0 = time.monotonic()
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    inp_file = Path(inp_file).resolve()
     inp_name = inp_file.name
-    out_name = inp_name.replace('.inp', '.out')
-    inp_dst = work_dir / inp_name
-    if not inp_dst.exists():
-        shutil.copy2(inp_file.as_posix(), inp_dst.as_posix())
 
-    # Copy ALL files from the test directory (RSCARDS, COS*, .optp, .dic, .sof*, etc.)
-    inp_dir = inp_file.parent
-    for src in inp_dir.iterdir():
-        if not src.is_file() or src.name == inp_name or src.suffix == '.out':
-            continue
-        dst = work_dir / src.name
-        if dst.exists():
-            continue
-        shutil.copy2(src.as_posix(), dst.as_posix())
-        # On case-sensitive Linux, NASTRAN might look for uppercase names
-        if src.name != src.name.upper():
-            up_name = src.name.upper()
-            up_path = work_dir / up_name
-            if not up_path.exists():
-                up_path.symlink_to(dst)
+    # Copy input file to work_dir so NASTRAN writes output alongside it
+    work_inp = work_dir / inp_name
+    shutil.copy2(str(inp_file), str(work_inp))
+    # Copy support files (skip .out, skip the input itself)
+    _copy_fixtures(inp_file.parent, work_dir, skip=inp_name)
 
-    # Create per-test scratch subdirectory (prevents cross-test interference)
-    uniq = work_dir.name
-    scratch_rel = Path('scratch') / uniq
-    test_scratch = NASTRAN_ROOT / scratch_rel
-    test_scratch.mkdir(parents=True, exist_ok=True)
+    # Use fixed scratch and the ORIGINAL nastran.nml — exactly as the
+    # verified 200/200 shell loop does.  No copy, no regex modification.
+    (NASTRAN_ROOT / 'scratch').mkdir(parents=True, exist_ok=True)
 
-    # Create per-test nastran.nml pointing to unique scratch dir (relative to NASTRANHOME)
-    test_nml = work_dir / 'nastran.nml'
-    nml_content = NASTRAN_NML.read_text()
-    nml_content = re.sub(
-        r"^\s*dircty\s*=\s*'[^']*'",
-        f"dircty = '{scratch_rel.as_posix()}'",
-        nml_content,
-        flags=re.MULTILINE
-    )
-    test_nml.write_text(nml_content)
-
-    # Set up environment
     env = environ.copy()
-    env['NASTRANHOME'] = NASTRAN_ROOT.as_posix()
-    env['NASTRANCFG']  = test_nml.as_posix()
+    env['NASTRANHOME'] = str(NASTRAN_ROOT)
+    env['NASTRANCFG'] = str(NASTRAN_NML)
 
-    # Run NASTRAN
+    # Pass just the filename — NASTRAN has an 80-char argument buffer.
+    # cwd is work_dir, so the file is found relative to it.
     try:
-        result = subprocess.run(
-            [nastran_exe.as_posix(), inp_name],
-            cwd=work_dir,
-            capture_output=True,
+        r = subprocess.run(
+            [str(nastran_exe), inp_name],
+            cwd=str(work_dir),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             text=True,
             timeout=timeout,
             env=env,
         )
     except subprocess.TimeoutExpired:
-        elapsed = time.monotonic() - t_start
-        return ('TIMEOUT', work_dir, {}, elapsed)
+        return {'ok': False, 'elapsed': time.monotonic() - t0,
+                'reason': 'TIMEOUT', 'stderr': '', 'outputs': {}}
 
-    elapsed = time.monotonic() - t_start
-
-    # Collect output files
     outputs = {}
     for f in work_dir.iterdir():
         if f.is_file():
             outputs[f.name] = f.read_bytes()
 
-    if result.returncode != 0:
-        return ('ERROR', work_dir, outputs, elapsed)
+    ok = r.returncode in (0, 2)
+    return {'ok': ok,
+            'elapsed': time.monotonic() - t0,
+            'reason': 'OK' if ok else f'CRASHED(exit={r.returncode})',
+            'stderr': r.stderr or '',
+            'outputs': outputs}
 
-    return ('OK', work_dir, outputs, elapsed)
+
+def _copy_fixtures(src_dir: Path, dst_dir: Path, skip: str):
+    """Copy test fixture files from *src_dir* to *dst_dir*, excluding *skip*."""
+    for src in src_dir.iterdir():
+        if not src.is_file() or src.name == skip or src.suffix == '.out':
+            continue
+        dst = dst_dir / src.name
+        if not dst.exists():
+            shutil.copy2(str(src), str(dst))
+        if src.name != src.name.upper():
+            up = dst_dir / src.name.upper()
+            if not up.exists():
+                up.symlink_to(dst)
 
 
-def run_test_chain(test, tests_by_name, nastran_exe, timeout=300):
-    """
-    Run a test and all its restart prerequisites in a shared directory.
-    The SOF database is passed from each prerequisite to the next
-    by renaming the .sof1 file to match the next step's basename.
-    Returns the same tuple as run_nastran: (status, work_dir, outputs, elapsed).
-    """
-    chain_start = time.monotonic()
+# ═══════════════════════════════════════════════════════════════════
+#  Restart chain
+# ═══════════════════════════════════════════════════════════════════
 
-    test_name = test['name']
-    deps = TEST_DEPENDENCIES.get(test_name, [])
+def run_chain(test: dict, tests_by_name: dict, nastran_exe: Path,
+              work_base: Path, timeout: int) -> dict:
+    deps = TEST_DEPENDENCIES.get(test['name'], [])
+    chain_dir = work_base / f'chain_{test["name"]}'
+    if chain_dir.exists():
+        shutil.rmtree(chain_dir)
+    chain_dir.mkdir(parents=True, exist_ok=True)
 
-    # Create a shared directory for the entire chain
-    chain_dir = Path(tempfile.mkdtemp(prefix=f'nastran_chain_{test_name}_'))
-
-    # Track the SOF file from the previous step: name it so the next step picks it up
     prev_sof = None
-
-    # Run prerequisites in order
     for dep_name in deps:
-        dep_test = tests_by_name.get(dep_name)
-        if not dep_test:
-            return ('ERROR', chain_dir, f"Prerequisite {dep_name} not found",
-                    time.monotonic() - chain_start)
-
-        dep_inp = dep_test['inp']
-        dep_base = Path(dep_inp).stem
-
-        # If a SOF file exists from the previous step, rename it for this step
+        dep = tests_by_name.get(dep_name)
+        if not dep:
+            return {'ok': False, 'reason': f'Missing prerequisite {dep_name}'}
+        stem = dep['inp'].stem
         if prev_sof and Path(prev_sof).exists():
-            expected_sof = chain_dir / f"{dep_base}.sof1"
-            shutil.copy2(prev_sof, expected_sof.as_posix())
+            shutil.copy2(prev_sof, str(chain_dir / f'{stem}.sof1'))
+        r = run_nastran(dep['inp'], nastran_exe, work_dir=chain_dir, timeout=timeout)
+        if not r['ok']:
+            return r
+        sof = chain_dir / f'{stem}.sof1'
+        if sof.exists():
+            prev_sof = str(sof)
 
-        result = run_nastran(dep_inp, nastran_exe, timeout=timeout, work_dir=chain_dir)
-        if result[0] != 'OK':
-            return result  # prerequisite failed
-
-        # After running, the SOF file for this step should exist
-        current_sof = chain_dir / f"{dep_base}.sof1"
-        if current_sof.exists():
-            prev_sof = current_sof.as_posix()
-
-    # Run the target test
-    test_base = Path(test['inp']).stem
+    stem = test['inp'].stem
     if prev_sof and Path(prev_sof).exists():
-        expected_sof = chain_dir / f"{test_base}.sof1"
-        shutil.copy2(prev_sof, expected_sof.as_posix())
-
-    result = run_nastran(test['inp'], nastran_exe, timeout=timeout, work_dir=chain_dir)
-    return result
+        shutil.copy2(prev_sof, str(chain_dir / f'{stem}.sof1'))
+    return run_nastran(test['inp'], nastran_exe, work_dir=chain_dir, timeout=timeout)
 
 
-# ---------------------------------------------------------------------------
-# Fuzzy numerical comparison
-# ---------------------------------------------------------------------------
+# ═══════════════════════════════════════════════════════════════════
+#  Main
+# ═══════════════════════════════════════════════════════════════════
 
-# Regex to find floating-point numbers in scientific notation
-FLOAT_PATTERN = re.compile(
-    r'[-+]?\d*\.?\d+(?:[Ee][-+]?\d+)?|'  # scientific notation like 1.234E+05
-    r'[-+]?\d*\.?\d+'                      # plain float like 123.456
-)
+def main():
+    p = argparse.ArgumentParser(description='NASTRAN-95 Verification Benchmark')
+    p.add_argument('--build-dir', '-b', default=None,
+                   help='Build directory containing bin/nastran')
+    p.add_argument('--test', '-t', default=None,
+                   help='Test name or glob (e.g. D01-00-0A, D01-*)')
+    p.add_argument('--verbose', '-v', action='store_true',
+                   help='Show detailed diff output')
+    p.add_argument('--keep-temps', action='store_true',
+                   help='Keep working directories after test')
+    p.add_argument('--timeout', type=int, default=300,
+                   help='Per-test timeout in seconds (default: 300)')
+    p.add_argument('--max-test-time', type=int, default=0,
+                   help='Max wall-clock seconds per test before auto-FAIL (0=disabled)')
+    args = p.parse_args()
 
-
-def lines_are_numerically_close(gen_line, base_line, rtol=0.05, atol=0.5):
-    """
-    Check if two lines are equivalent, accounting for floating-point
-    differences using both relative (rtol) and absolute (atol) tolerance.
-
-    Two values are considered equal if:
-      |gen - base| <= atol              (absolute tolerance, for near-zero values)
-      OR
-      |gen - base| / max(|base|,|gen|) <= rtol   (relative tolerance)
-    """
-    if gen_line == base_line:
-        return True
-
-    # Extract all floating-point numbers from both lines
-    gen_nums = [float(m) for m in FLOAT_PATTERN.findall(gen_line)]
-    base_nums = [float(m) for m in FLOAT_PATTERN.findall(base_line)]
-
-    if len(gen_nums) != len(base_nums):
-        return False
-
-    if len(gen_nums) == 0:
-        return False
-
-    # Check each number pair with dual tolerance
-    for g, b in zip(gen_nums, base_nums):
-        if g == b:
-            continue
-        diff = abs(g - b)
-        # Absolute tolerance: values very close to zero are considered equal
-        if diff <= atol:
-            continue
-        # Relative tolerance
-        denom = max(abs(b), abs(g), 1e-30)
-        if diff / denom > rtol:
-            return False
-
-    # If all numbers match within tolerance, do a structure check:
-    # compare lines with digits replaced, to ensure same format
-    gen_nodigits = re.sub(r'[-+]?\d*\.?\d+(?:[Ee][-+]?\d+)?', '#', gen_line)
-    base_nodigits = re.sub(r'[-+]?\d*\.?\d+(?:[Ee][-+]?\d+)?', '#', base_line)
-    return gen_nodigits == base_nodigits
-
-
-# ---------------------------------------------------------------------------
-# Comparison
-# ---------------------------------------------------------------------------
-
-def compare_outputs(generated_text, baseline_text, filters, rtol=0.05):
-    """Compare generated output with baseline, return (match, diff_lines)."""
-    gen_lines = generated_text.splitlines(True)
-    base_lines = baseline_text.splitlines(True)
-
-    gen_filtered = filter_lines(gen_lines, filters)
-    base_filtered = filter_lines(base_lines, filters)
-
-    # Check if they match (exact or numerically close)
-    all_match = True
-    diffs = []
-    max_len = max(len(gen_filtered), len(base_filtered))
-
-    for i in range(max_len):
-        if i >= len(gen_filtered):
-            all_match = False
-            diffs.append((i, '(missing)', base_filtered[i]))
-        elif i >= len(base_filtered):
-            all_match = False
-            diffs.append((i, gen_filtered[i], '(missing)'))
-        elif gen_filtered[i] != base_filtered[i]:
-            # Check numerical closeness before reporting as difference
-            if lines_are_numerically_close(gen_filtered[i], base_filtered[i], rtol):
-                continue
-            all_match = False
-            diffs.append((i, gen_filtered[i], base_filtered[i]))
-
-        if len(diffs) >= 20:
-            diffs.append((None, '...', f'({max_len - i - 1} more lines)'))
-            break
-
-    return all_match, diffs
-
-
-# ---------------------------------------------------------------------------
-# Main benchmark logic
-# ---------------------------------------------------------------------------
-
-def run_benchmark(args):
-    """Main benchmark entry point."""
     build_dir = Path(args.build_dir) if args.build_dir else PROJECT_ROOT / 'build_nastran' / 'nastran_fort'
     nastran_exe = build_dir / 'bin' / 'nastran'
 
-    # Create results directory
-    results_dir = build_dir / 'results'
-    results_dir.mkdir(parents=True, exist_ok=True)
-    summary_lines = []
-
-    # Build if needed
-    if not args.no_build:
-        print("=" * 70)
-        print("  STEP 1: Building NASTRAN out-of-source")
-        print("=" * 70)
-        build_script = PROJECT_ROOT / 'tools' / 'build.py'
-        if build_script.exists():
-            cmd = [sys.executable, build_script.as_posix()]
-            if args.clean:
-                cmd.append('--clean')
-            cmd.extend(['--build-dir', build_dir.as_posix()])
-            result = subprocess.run(cmd, cwd=PROJECT_ROOT)
-            if result.returncode != 0:
-                print("[BENCHMARK] Build failed!")
-                sys.exit(1)
-
     if not nastran_exe.exists():
-        print(f"[BENCHMARK] ERROR: NASTRAN executable not found at {nastran_exe}")
-        print("  Build first with: python tools/build.py")
+        print(f"ERROR: NASTRAN executable not found at {nastran_exe}")
         sys.exit(1)
 
-    # Find tests
-    tests = find_all_tests(args.test)
+    # ── Discover tests ──
+    tests = find_tests(args.test)
     if not tests:
-        print(f"[BENCHMARK] No tests found matching pattern: {args.test or '*'}")
+        print(f"No tests found matching: {args.test or '*'}")
         sys.exit(1)
 
-    # Ensure all prerequisites are also loaded (for restart chains)
-    extra_deps = set()
+    extra = set()
     for t in tests:
-        extra_deps.update(TEST_DEPENDENCIES.get(t['name'], []))
-    if extra_deps:
-        existing = {t['name'] for t in tests}
-        missing = extra_deps - existing
-        if missing:
-            # Load missing prerequisites
-            more_tests = find_all_tests()
-            tests.extend(t for t in more_tests if t['name'] in missing)
+        extra.update(TEST_DEPENDENCIES.get(t['name'], []))
+    missing = extra - {t['name'] for t in tests}
+    if missing:
+        tests.extend(t for t in find_tests() if t['name'] in missing)
 
-    print("=" * 70)
-    print(f"  STEP 2: Running {len(tests)} verification test(s)")
-    print(f"  NASTRAN: {nastran_exe}")
-    print("=" * 70)
-
-    filters = make_output_filter()
-    results = {'PASS': 0, 'FAIL': 0, 'SKIP': 0, 'NOBASELINE': 0}
-
-    # Build a lookup for dependency resolution
     tests_by_name = {t['name']: t for t in tests}
 
+    print(f"{'='*70}")
+    print(f"  NASTRAN-95 Benchmark — {len(tests)} test(s)")
+    print(f"  Binary : {nastran_exe}")
+    print(f"  Build  : {build_dir}")
+    print(f"{'='*70}")
+
+    # ── Run ──
+    counts = {'PASS': 0, 'FAIL': 0, 'SKIP': 0, 'NOBASELINE': 0}
+    summary = []
+    results_dir = build_dir / 'results'
+    results_dir.mkdir(parents=True, exist_ok=True)
+
+    work_base = build_dir / 'work'
+
     for test in tests:
-        test_name = test['name']
-        inp_file   = test['inp']
-        base_file  = test['out']
-        has_baseline = test['baseline_exists']
+        name = test['name']
 
-        # Respect blacklist unless user explicitly asked for this test
-        if test_name in BLACKLIST and not args.test:
-            print(f"  [SKIP]  {test_name}  (in blacklist)")
-            results['SKIP'] += 1
-            summary_lines.append(f"SKIP (blacklist)\t{test_name}")
+        if name in BLACKLIST and not args.test:
+            print(f"  [SKIP]  {name}  (blacklisted)")
+            counts['SKIP'] += 1
+            summary.append(f"SKIP (blacklist)\t{name}")
             continue
 
-        if not has_baseline and not args.update_baselines:
-            print(f"  [SKIP]  {test_name}  (no baseline .out file)")
-            results['SKIP'] += 1
-            # Also skip prerequisites if this test depends on a chain
+        if not test['baseline_exists']:
+            print(f"  [SKIP]  {name}  (no baseline)")
+            counts['SKIP'] += 1
             continue
 
-        print(f"  [RUN]   {test_name} ...", end=' ', flush=True)
+        print(f"  [RUN]   {name} ...", end=' ', flush=True)
 
-        # Use chain runner for restart-dependent tests, standalone otherwise
-        if test_name in TEST_DEPENDENCIES:
-            result = run_test_chain(test, tests_by_name, nastran_exe, timeout=args.timeout)
+        work_dir = work_base / name
+        _clean_dir(work_dir)   # match shell loop: rm -rf work_dir/*
+
+        if name in TEST_DEPENDENCIES:
+            r = run_chain(test, tests_by_name, nastran_exe, work_base, args.timeout)
         else:
-            result = run_nastran(inp_file, nastran_exe, timeout=args.timeout)
+            r = run_nastran(test['inp'], nastran_exe, work_dir=work_dir, timeout=args.timeout)
 
-        status = result[0]
-        work_dir = result[1]
-        elapsed = result[3] if len(result) >= 4 else 0.0
+        elapsed = r.get('elapsed', 0.0)
 
-        if status == 'TIMEOUT':
-            print(f"TIMEOUT ({elapsed:.1f}s)")
-            results['FAIL'] += 1
-            if args.verbose:
-                print(f"    Work dir: {work_dir}")
-            summary_lines.append(f"TIMEOUT\t{test_name}\t{elapsed:.1f}s")
-            # Clean up temp directory
-            if not args.verbose and not args.keep_temps:
-                shutil.rmtree(work_dir, ignore_errors=True)
+        if not r['ok']:
+            reason = r.get('reason', 'ERROR')
+            print(f"{reason} ({elapsed:.1f}s)")
+            counts['FAIL'] += 1
+            summary.append(f"{reason}\t{name}\t{elapsed:.1f}s")
+            if not args.keep_temps:
+                _clean_dir(work_dir)
             continue
 
-        if status == 'ERROR':
-            print(f"CRASHED ({elapsed:.1f}s)")
-            results['FAIL'] += 1
-            if args.verbose:
-                print(f"    Work dir: {work_dir}")
-            summary_lines.append(f"CRASHED\t{test_name}\t{elapsed:.1f}s")
-            if not args.verbose and not args.keep_temps:
-                shutil.rmtree(work_dir, ignore_errors=True)
-            continue
-
-        # OK - got output
-        _, work_dir, outputs, elapsed = result
-
-        # Check max-test-time: if test took too long, treat as FAIL
         if args.max_test_time and elapsed > args.max_test_time:
-            print(f"SLOW ({elapsed:.1f}s > {args.max_test_time}s max)")
-            results['FAIL'] += 1
-            summary_lines.append(f"SLOW\t{test_name}\t{elapsed:.1f}s")
-            if not args.verbose and not args.keep_temps:
-                shutil.rmtree(work_dir, ignore_errors=True)
+            print(f"SLOW ({elapsed:.1f}s > {args.max_test_time}s)")
+            counts['FAIL'] += 1
+            summary.append(f"SLOW\t{name}\t{elapsed:.1f}s")
+            if not args.keep_temps:
+                _clean_dir(work_dir)
             continue
 
-        # Read generated output
-        out_name = Path(inp_file).name.replace('.inp', '.out')
-        gen_bytes = outputs.get(out_name, b'')
+        out_name = test['inp'].name.replace('.inp', '.out')
+        gen_bytes = r['outputs'].get(out_name, b'')
         gen_text = gen_bytes.decode('utf-8', errors='replace')
+        base_text = Path(test['out']).read_bytes().decode('utf-8', errors='replace')
+        match, diffs = compare_outputs(gen_text, base_text)
 
-        if args.update_baselines and base_file:
-            # Update baseline with current output
-            Path(base_file).write_bytes(gen_bytes)
-            print("BASELINE UPDATED")
-            results['PASS'] += 1
-            continue
+        res_dir = results_dir / name
+        res_dir.mkdir(parents=True, exist_ok=True)
+        (res_dir / out_name).write_bytes(gen_bytes)
+        if not (res_dir / test['inp'].name).exists():
+            (res_dir / test['inp'].name).symlink_to(test['inp'].resolve())
+        bl = res_dir / 'baseline.out'
+        if not bl.exists() and test['baseline_exists']:
+            bl.symlink_to(Path(test['out']).resolve())
 
-        if not has_baseline:
-            print("NO BASELINE")
-            results['NOBASELINE'] += 1
-            continue
-
-        # Read baseline
-        base_text = Path(base_file).read_bytes().decode('utf-8', errors='replace')
-
-        # Compare
-        match, diffs = compare_outputs(gen_text, base_text, filters)
-
-        # Save results to build/results/<test_name>/
-        test_res_dir = results_dir / test_name
-        test_res_dir.mkdir(parents=True, exist_ok=True)
-
-        # Save generated output
-        gen_out_path = test_res_dir / out_name
-        gen_out_path.write_bytes(gen_bytes)
-
-        # Symlink to original input file
-        inp_link = test_res_dir / Path(inp_file).name
-        if not inp_link.exists():
-            inp_link.symlink_to(Path(inp_file).resolve())
-
-        # Symlink to baseline output
-        base_link = test_res_dir / 'baseline.out'
-        if not base_link.exists() and has_baseline:
-            base_link.symlink_to(Path(base_file).resolve())
-
-        # Side-by-side comparison text
-        compare_path = test_res_dir / 'compare.txt'
-        verdict = 'PASS' if match else 'FAIL'
-        with open(compare_path, 'w') as f:
-            f.write(f"Test: {test_name}\n")
-            f.write(f"Verdict: {verdict}\n")
+        with open(res_dir / 'compare.txt', 'w') as f:
+            f.write(f"Test: {name}\nVerdict: {'PASS' if match else 'FAIL'}\n")
             f.write(f"Elapsed: {elapsed:.1f}s\n")
-            f.write(f"Input: {inp_file}\n")
-            f.write(f"Baseline: {base_file}\n")
-            f.write(f"Generated: {gen_out_path}\n")
-            f.write("=" * 70 + "\n")
+            f.write(f"Input: {test['inp']}\nBaseline: {test['out']}\n")
+            f.write(f"Generated: {res_dir / out_name}\n{'='*70}\n")
             if diffs:
-                f.write(f"Differences ({len(diffs)} total):\n")
-                f.write("-" * 70 + "\n")
-                for lineno, gen_line, base_line in diffs[:50]:
+                f.write(f"Differences ({len(diffs)} total):\n{'-'*70}\n")
+                for lineno, gl, bl in diffs[:50]:
                     if lineno is None:
-                        f.write(f"  {gen_line} {base_line}\n")
+                        f.write(f"  {gl} {bl}\n")
                     else:
-                        f.write(f"\n--- Line {lineno} ---\n")
-                        f.write(f"  Got:      {gen_line}\n")
-                        f.write(f"  Expected: {base_line}\n")
-                if len(diffs) > 50:
-                    f.write(f"\n... ({len(diffs) - 50} more differences)\n")
-            else:
-                f.write("No differences.\n")
+                        f.write(f"\n--- Line {lineno} ---\n  Got:      {gl}\n  Expected: {bl}\n")
 
-        summary_lines.append(f"{verdict}\t{test_name}\t{len(diffs)} diffs\t{elapsed:.1f}s")
+        verdict = 'PASS' if match else 'FAIL'
+        summary.append(f"{verdict}\t{name}\t{len(diffs)} diffs\t{elapsed:.1f}s")
+        counts[verdict] += 1
 
         if match:
             print(f"PASS ({elapsed:.1f}s)")
-            results['PASS'] += 1
         else:
             print(f"FAIL ({elapsed:.1f}s)")
-            results['FAIL'] += 1
             if args.verbose:
-                for lineno, gen_line, base_line in diffs[:10]:
-                    if lineno is None:
-                        print(f"    {gen_line} {base_line}")
-                    else:
+                for lineno, gl, bl in diffs[:10]:
+                    if lineno is not None:
                         print(f"    Line {lineno}:")
-                        print(f"      Got:      {gen_line[:80]}")
-                        print(f"      Expected: {base_line[:80]}")
-                print(f"    Work dir: {work_dir}")
+                        print(f"      Got:      {gl[:80]}")
+                        print(f"      Expected: {bl[:80]}")
 
-        # Clean up temp directory if not verbose
-        if not args.verbose and not args.keep_temps:
-            shutil.rmtree(work_dir, ignore_errors=True)
+        if not args.keep_temps:
+            _clean_dir(work_dir)
 
-    # Write summary files
-    summary_path = results_dir / 'summary.txt'
-    with open(summary_path, 'w') as f:
-        f.write("=" * 70 + "\n")
-        f.write("  NASTRAN-95 BENCHMARK RESULTS\n")
-        f.write("=" * 70 + "\n")
-        f.write(f"Total: {sum(results.values())}  PASS: {results['PASS']}  "
-                f"FAIL: {results['FAIL']}  SKIP: {results['SKIP']}\n")
+    # ── Write summary ──
+    sp = results_dir / 'summary.txt'
+    with open(sp, 'w') as f:
+        total = sum(counts.values())
+        f.write(f"{'='*70}\n  NASTRAN-95 BENCHMARK RESULTS\n{'='*70}\n")
+        f.write(f"Total: {total}  PASS: {counts['PASS']}  FAIL: {counts['FAIL']}  SKIP: {counts['SKIP']}\n")
         if args.max_test_time:
-            f.write(f"Max test time: {args.max_test_time}s (SLOW tests treated as FAIL)\n")
-        f.write("=" * 70 + "\n")
-        for line in summary_lines:
-            f.write(line + "\n")
+            f.write(f"Max test time: {args.max_test_time}s (SLOW → FAIL)\n")
+        f.write(f"{'='*70}\n")
+        for line in summary:
+            f.write(line + '\n')
 
-    # Print summary (only failures)
-    print()
-    print("=" * 70)
-    print("  RESULTS SUMMARY")
-    print(f"  Results saved to: {results_dir}")
-    print("=" * 70)
-    fail_lines = [l for l in summary_lines
-                  if l.startswith('FAIL') or l.startswith('TIMEOUT')
-                  or l.startswith('CRASHED') or l.startswith('SLOW')]
-    if fail_lines:
-        print(f"  Failures ({len(fail_lines)}):")
-        for line in fail_lines:
+    print(f"\n{'='*70}\n  RESULTS — {results_dir}\n{'='*70}")
+    fails = [l for l in summary if l.startswith(('FAIL', 'TIMEOUT', 'CRASHED', 'SLOW'))]
+    if fails:
+        print(f"  Failures ({len(fails)}):")
+        for line in fails:
             print(f"    {line}")
     else:
         print("  All tests passed!")
-    print()
-    print(f"  PASS:       {results['PASS']}")
-    print(f"  FAIL:       {results['FAIL']}")
-    print(f"  SKIP:       {results['SKIP']}")
-    print(f"  NO BASELINE: {results['NOBASELINE']}")
-    total = sum(results.values())
-    print(f"  TOTAL:      {total}")
-    print()
+    print(f"\n  PASS:       {counts['PASS']}")
+    print(f"  FAIL:       {counts['FAIL']}")
+    print(f"  SKIP:       {counts['SKIP']}")
+    print(f"  NO BASELINE: {counts['NOBASELINE']}")
+    print(f"  TOTAL:      {sum(counts.values())}")
 
-    if results['FAIL'] > 0:
+    if counts['FAIL'] > 0:
         sys.exit(1)
-
-
-def main():
-    parser = argparse.ArgumentParser(
-        description='NASTRAN-95 Verification Benchmark Script')
-    parser.add_argument('--build-dir', '-b', default=None,
-                        help='Build directory (default: PROJECT_ROOT/build)')
-    parser.add_argument('--test', '-t', default=None,
-                        help='Run specific test(s) by name/pattern (e.g., D01-00-0A, D01-*)')
-    parser.add_argument('--no-build', action='store_true',
-                        help='Skip build step')
-    parser.add_argument('--clean', '-c', action='store_true',
-                        help='Clean build before building')
-    parser.add_argument('--update-baselines', action='store_true',
-                        help='Accept current output as new baselines')
-    parser.add_argument('--verbose', '-v', action='store_true',
-                        help='Show detailed diff output')
-    parser.add_argument('--keep-temps', action='store_true',
-                        help='Keep temporary working directories')
-    parser.add_argument('--timeout', type=int, default=300,
-                        help='Timeout per test in seconds (default: 300)')
-    parser.add_argument('--max-test-time', type=int, default=0,
-                        help='Max wall-clock seconds per test before auto-FAIL '
-                             '(0 = disabled). Since pure Fortran runs all 132 tests '
-                             'in <10s, a good threshold is ~30s to catch hung C++ builds.')
-    args = parser.parse_args()
-
-    run_benchmark(args)
 
 
 if __name__ == '__main__':

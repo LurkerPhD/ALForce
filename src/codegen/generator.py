@@ -2330,6 +2330,7 @@ class CppGenerator:
             # These entries cannot be split into separate functions and need
             # a flag-based dispatch approach.
             _entry_dispatch_info = []
+            _pre_shift = 0
             for _entry in unit.get("entries", []):
                 _body_pos = _entry.get("body_pos", -1)
                 if _body_pos < 0:
@@ -2337,16 +2338,26 @@ class CppGenerator:
                 _has_params = bool(_entry.get("params", []) and 
                     any(p.get("type") != "alt_return" for p in _entry.get("params", [])))
                 if _has_params:
+                    _pre_shift += 1
                     continue
-                # Entry body in current parent body starts at body_pos
+                # Entry body in current parent body starts at body_pos.
+                # Use _pre_shift to account for previous entries' body removal,
+                # mirroring the same logic in _emit_subroutine_entry.
                 _parent_body = unit.get("body", [])
-                _e_body = _parent_body[_body_pos:]
+                _e_slice_start = _body_pos - _pre_shift
+                if _e_slice_start < 0:
+                    _e_slice_start = 0
+                _e_body = _parent_body[_e_slice_start:]
                 _ref_labels = set()
                 for _s in _e_body:
                     if isinstance(_s, dict) and _s.get("__type__") == "Goto":
                         _tgt = _s.get("target_label", 0)
                         if _tgt:
                             _ref_labels.add(_tgt)
+                        # Assigned GOTO also references labels via allowed_labels
+                        if _s.get("is_assigned"):
+                            for _albl in _s.get("allowed_labels", []):
+                                _ref_labels.add(_albl)
                 _entry_labels = set()
                 for _s in _e_body:
                     _lbl = _s.get("label", 0) if isinstance(_s, dict) else 0
@@ -2355,6 +2366,7 @@ class CppGenerator:
                 _external_refs = _ref_labels - _entry_labels
                 if _external_refs:
                     _entry_dispatch_info.append((_entry.get("name", "").lower(), _external_refs))
+                _pre_shift += 1
             # Emit file-scope static flags for entries needing dispatch
             for _ename, _ in _entry_dispatch_info:
                 self._emit(f"static bool _f2c_entry_flag_{name.lower()}_{_ename} = false;")
@@ -6483,6 +6495,9 @@ class CppGenerator:
             self._used_labels = set()
             self._emitted_cont_labels = set()
             self._goto_target_labels = self._collect_goto_targets(entry_body)
+            self._all_func_labels = self._collect_assign_target_labels(entry_body)
+            if self._has_assigned_goto(entry_body):
+                self._goto_target_labels.update(self._all_func_labels)
 
             self._emit(f"// Entry: {ename}")
             self._emit(f"void {sym_name}() {{")

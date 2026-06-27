@@ -1036,7 +1036,7 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
                      no_fallback: bool = False,
                      resume: bool = False,
                      fflags: str = '', cxxflags: str = '') \
-                     -> tuple[set[str], list[dict]]:
+                     -> tuple[set[str], dict]:
     """State-machine incremental test.
 
     State per stem: TODO → WIP → PASS.
@@ -1061,10 +1061,8 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
     if resume and state_path.exists():
         saved = json.loads(state_path.read_text())
         stem_status: dict[str, str] = saved.get('stem_status', {})
-        failures: list[dict] = saved.get('failures', [])
     else:
         stem_status = {}
-        failures = []
 
     # New stems that haven't been triaged yet → TODO
     # (when not --resume, this means ALL stems start as TODO)
@@ -1076,9 +1074,7 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
     def _save():
         state = {
             'stem_status': stem_status,
-            'failures': failures,
             'updated': time.strftime('%Y-%m-%d %H:%M:%S'),
-            'converted': sorted(k for k, v in stem_status.items() if v == 'PASS'),
         }
         state_path.write_text(json.dumps(state, indent=2))
 
@@ -1112,6 +1108,7 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
             stem_status[next_stem] = 'WIP'
             copilot_attempts[next_stem] = 0
             _save()
+            print("--------------------------------------------")
             print(f"  {_C['cyan']}[WIP]{_C['reset']} {key}")
 
         # Compute PASS+WIP set
@@ -1120,8 +1117,6 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
         # Show current pass/fail totals (for status line later)
         n_pass = sum(1 for st in stem_status.values() if st == 'PASS')
         n_wip = sum(1 for st in stem_status.values() if st == 'WIP')
-        n_fail = len(failures)
-        total = len(stem_status)
 
         # ── Build + benchmark ──
         now = time.strftime('%Y-%m-%d %H:%M:%S')
@@ -1134,104 +1129,140 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
         build_log = log_dir / f'{next_stem}.log'
         build_log.write_text(build_output)
 
-        if not build_ok:
-            print(f"{_C['red']}FAIL time: {build_elapsed:.1f}s{_C['reset']}")
-            # Status line
-            n_fail_next = n_fail + 1
-            print(f"  [{_C['red']}BUILD FAIL({n_fail_next}/{total}){_C['reset']}] {key}", flush=True)
-        elif fail_details:
-            # Benchmark failed – parse breakdown from benchmark output
-            bc = _parse_benchmark_counts(build_output)
-            c2 = _C
-            print(f"{c2['green']}PASS time: {build_elapsed:.1f}s{c2['reset']}")
-            print(f"  benchmark {c2['green']}PASS({bc['p']}){c2['reset']}/"
-                  f"{c2['yellow']}DIFF({bc['diff']}){c2['reset']}/"
-                  f"{c2['cyan']}TIMEOUT({bc['timeout']}){c2['reset']}/"
-                  f"{c2['red']}CRASH({bc['crash']}){c2['reset']} time: {_bench_elapsed:.1f}s")
+        # Compute failure breakdown for status line
+        n_build_fail = sum(1 for v in stem_status.values() if v == 'BUILD_FAIL')
+        FAIL_TYPES = ('BUILD_FAIL', 'TIMEOUT', 'SLOW', 'CRASHED', 'BENCHMARK_FAIL')
+        n_fail = sum(1 for v in stem_status.values() if v in FAIL_TYPES)
+        n_bench_fail = n_fail - n_build_fail
+        c = _C
+        total = n_pass + n_build_fail + n_bench_fail + 1  # +1 for current stem
 
-            first = fail_details.split(';')[0].strip()
-            n_fail_next = n_fail + 1
-            print(f"  [{_C['red']}BENCHMARK FAIL({n_fail_next}/{total}){_C['reset']}] {key}", flush=True)
+        if not build_ok:
+            n_bfail_next = n_build_fail + 1
+            print(f"{c['red']}FAIL time: {build_elapsed:.1f}s{c['reset']}")
+            pc_pass  = n_pass * 100.0 / total
+            pc_bfail = n_bfail_next * 100.0 / total
+            pc_benf  = n_bench_fail * 100.0 / total
+            print(f"  [{c['green']}{n_pass}({pc_pass:.1f}%){c['reset']} | "
+                  f"{c['red']}{n_bfail_next}({pc_bfail:.1f}%){c['reset']} | "
+                  f"{c['yellow']}{n_bench_fail}({pc_benf:.1f}%){c['reset']}]"
+                  f" {key}", flush=True)
+        elif fail_details:
+            n_benf_next = n_bench_fail + 1
+            # Benchmark failed – parse breakdown from benchmark output
+            print(f"{c['green']}PASS time: {build_elapsed:.1f}s{c['reset']}")
+            bc = _parse_benchmark_counts(build_output)
+            if bc['crash'] > 0:
+                print(f"  benchmark {c['red']}CRASH({bc['crash']}){c['reset']} time: {_bench_elapsed:.1f}s")
+            elif bc['diff'] > 0:
+                print(f"  benchmark {c['yellow']}DIFF({bc['diff']}){c['reset']} time: {_bench_elapsed:.1f}s")
+            elif bc['timeout'] > 0:
+                print(f"  benchmark {c['cyan']}TIMEOUT({bc['timeout']}){c['reset']} time: {_bench_elapsed:.1f}s")
+            else:
+                print(f"  benchmark {c['green']}PASS({bc['p']}){c['reset']} time: {_bench_elapsed:.1f}s")
+            pc_pass  = n_pass * 100.0 / total
+            pc_bfail = n_build_fail * 100.0 / total
+            pc_benf  = n_benf_next * 100.0 / total
+            print(f"  [{c['green']}{n_pass}({pc_pass:.1f}%){c['reset']} | "
+                  f"{c['red']}{n_build_fail}({pc_bfail:.1f}%){c['reset']} | "
+                  f"{c['yellow']}{n_benf_next}({pc_benf:.1f}%){c['reset']}]"
+                  f" {key}", flush=True)
         else:
-            print(f"{_C['green']}PASS time: {build_elapsed:.1f}s{_C['reset']}")
+            print(f"{c['green']}PASS time: {build_elapsed:.1f}s{c['reset']}")
             # Benchmark succeeded – also print breakdown
             bc = _parse_benchmark_counts(build_output)
-            c2 = _C
             if bc['total'] > 0:
-                print(f"  benchmark {c2['green']}PASS({bc['p']}){c2['reset']}/"
-                      f"{c2['yellow']}DIFF({bc['diff']}){c2['reset']}/"
-                      f"{c2['cyan']}TIMEOUT({bc['timeout']}){c2['reset']}/"
-                      f"{c2['red']}CRASH({bc['crash']}){c2['reset']} time: {_bench_elapsed:.1f}s")
+                if bc['crash'] > 0:
+                    print(f"  benchmark {c['red']}CRASH({bc['crash']}){c['reset']} time: {_bench_elapsed:.1f}s")
+                elif bc['diff'] > 0:
+                    print(f"  benchmark {c['yellow']}DIFF({bc['diff']}){c['reset']} time: {_bench_elapsed:.1f}s")
+                elif bc['timeout'] > 0:
+                    print(f"  benchmark {c['cyan']}TIMEOUT({bc['timeout']}){c['reset']} time: {_bench_elapsed:.1f}s")
+                else:
+                    print(f"  benchmark {c['green']}PASS({bc['p']}){c['reset']} time: {_bench_elapsed:.1f}s")
             n_pass_next = n_pass + 1
-            print(f"  [{_C['green']}PASS({n_pass_next}/{total}){_C['reset']}] {key}", flush=True)
+            pc_pass  = n_pass_next * 100.0 / total
+            pc_bfail = n_build_fail * 100.0 / total
+            pc_benf  = n_bench_fail * 100.0 / total
+            print(f"  [{c['green']}{n_pass_next}({pc_pass:.1f}%){c['reset']} | "
+                  f"{c['red']}{n_build_fail}({pc_bfail:.1f}%){c['reset']} | "
+                  f"{c['yellow']}{n_bench_fail}({pc_benf:.1f}%){c['reset']}]"
+                  f" {key}", flush=True)
             stem_status[next_stem] = 'PASS'
             _save()
+            # Compute binary hash
+            nastran_exe = build_dir / 'bin' / 'nastran'
+            _build_hash = _file_sha256(nastran_exe) if nastran_exe.exists() else ''
             _append_result(build_dir, {
                 'stem': next_stem, 'subdir': subdir,
                 'passed': True, 'status': 'PASS',
                 'reason': '', 'build_time': now,
-                'build_hash': '', 'benchmark_time': '',
+                'build_hash': _build_hash,
+                'benchmark_time': f"{_bench_elapsed:.1f}s",
+                'cxx_count': len(pass_wip),
                 'fail_details': '',
             })
             continue  # loop picks next TODO/WIP
+
+        # Determine failure type
+        if not build_ok:
+            _fail_type = 'BUILD_FAIL'
+        elif fail_details:
+            _first = fail_details.split(';')[0].strip()
+            if _first.startswith('TIMEOUT'):
+                _fail_type = 'TIMEOUT'
+            elif _first.startswith('SLOW'):
+                _fail_type = 'SLOW'
+            elif _first.startswith('CRASHED'):
+                _fail_type = 'CRASHED'
+            else:
+                _fail_type = 'BENCHMARK_FAIL'
+        else:
+            _fail_type = 'BENCHMARK_FAIL'
 
         # ── FAIL (build or benchmark) ──
         if not copilot:
             if no_fallback:
                 print(f"    {_C['red']}FAIL{_C['reset']} — stopping (--no-fallback)")
-                stem_status[next_stem] = 'FAIL'
-                failures.append({
-                    'stem': next_stem, 'subdir': subdir,
-                    'source': str(subdir),
-                    'reason': fail_details or 'BUILD_FAIL',
-                    'result': fail_details.split(';')[0].strip() if fail_details else 'BUILD_FAIL',
-                    'timestamp': now,
-                })
+                stem_status[next_stem] = _fail_type
                 _save()
                 _append_result(build_dir, {
                     'stem': next_stem, 'subdir': subdir,
-                    'passed': False,
-                    'status': fail_details.split(';')[0].strip() if fail_details else 'BUILD_FAIL',
-                    'reason': fail_details or 'BUILD_FAIL',
+                    'passed': False, 'status': _fail_type,
+                    'reason': fail_details or _fail_type,
                     'build_time': now, 'build_hash': '',
-                    'benchmark_time': '', 'fail_details': fail_details,
+                    'benchmark_time': f"{_bench_elapsed:.1f}s" if fail_details else '',
+                    'cxx_count': len(pass_wip),
+                    'fail_details': fail_details,
                 })
-                return {s for s, st in stem_status.items() if st == 'PASS'}, failures
-            stem_status[next_stem] = 'FAIL'
+                pass_set = {s for s, st in stem_status.items() if st == 'PASS'}
+                return pass_set, stem_status
+            stem_status[next_stem] = _fail_type
             _clean_cpp_h(build_dir, stem_to_subdir)
-            failures.append({
-                'stem': next_stem, 'subdir': subdir,
-                'source': str(subdir),
-                'reason': fail_details or 'BUILD_FAIL',
-                'result': fail_details.split(';')[0].strip() if fail_details else 'BUILD_FAIL',
-                'timestamp': now,
-            })
             _save()
             _append_result(build_dir, {
                 'stem': next_stem, 'subdir': subdir,
-                'passed': False,
-                'status': fail_details.split(';')[0].strip() if fail_details else 'BUILD_FAIL',
-                'reason': fail_details or 'BUILD_FAIL',
+                'passed': False, 'status': _fail_type,
+                'reason': fail_details or _fail_type,
                 'build_time': now, 'build_hash': '',
-                'benchmark_time': '', 'fail_details': fail_details,
+                'benchmark_time': f"{_bench_elapsed:.1f}s" if fail_details else '',
+                'cxx_count': len(pass_wip),
+                'fail_details': fail_details,
             })
             if not keep_going:
-                return {s for s, st in stem_status.items() if st == 'PASS'}, failures
+                pass_set = {s for s, st in stem_status.items() if st == 'PASS'}
+                return pass_set, stem_status
             continue  # stem is FAIL, loop picks next TODO/WIP
 
         # ── Copilot mode ──
         n_attempts = copilot_attempts.get(next_stem, 0)
         if n_attempts >= MAX_COPILOT_ATTEMPTS:
             print(f"    copilot exhausted {MAX_COPILOT_ATTEMPTS} attempts — giving up")
-            failures.append({
-                'stem': next_stem, 'subdir': subdir,
-                'source': str(subdir),
-                'reason': f'copilot exhausted {MAX_COPILOT_ATTEMPTS} attempts',
-                'result': 'MAX_RETRIES', 'timestamp': now,
-            })
+            stem_status[next_stem] = _fail_type
             _save()
             if not keep_going:
-                return {s for s, st in stem_status.items() if st == 'PASS'}, failures
+                pass_set = {s for s, st in stem_status.items() if st == 'PASS'}
+                return pass_set, stem_status
             continue  # loop picks next TODO/WIP (this one stays WIP but skipped by max attempts)
 
         copilot_attempts[next_stem] = n_attempts + 1
@@ -1240,15 +1271,11 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
         rc = _run_copilot(next_stem, subdir, status_msg, build_dir)
         if rc != 0:
             print(f"    copilot gave up — {key} stays WIP")
-            failures.append({
-                'stem': next_stem, 'subdir': subdir,
-                'source': str(subdir),
-                'reason': 'copilot could not fix',
-                'result': status_msg, 'timestamp': now,
-            })
+            stem_status[next_stem] = _fail_type
             _save()
             if not keep_going:
-                return {s for s, st in stem_status.items() if st == 'PASS'}, failures
+                pass_set = {s for s, st in stem_status.items() if st == 'PASS'}
+                return pass_set, stem_status
             continue  # stem stays WIP, loop will pick it again unless keep_going stopped us
 
         # copilot returned 0 — check if deepf2c .py changed
@@ -1262,7 +1289,7 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
         # loop picks this WIP again (still first in sorted order)
 
     pass_set = {s for s, st in stem_status.items() if st == 'PASS'}
-    return pass_set, failures
+    return pass_set, stem_status
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -1318,33 +1345,16 @@ def _update_build_tag(build_dir: Path, clean_first: bool):
     return True
 
 
-def _save_state(build_dir: Path, converted: set[str],
-                failures: list[dict]) -> None:
-    """Write current progress to state file."""
-    state = {
-        'converted': sorted(converted),
-        'failures': failures,
-        'updated': time.strftime('%Y-%m-%d %H:%M:%S'),
-    }
-    (build_dir / STATE_FILE).write_text(json.dumps(state, indent=2))
-
-
-def _load_state(build_dir: Path) -> tuple[set[str], list[dict]]:
-    """Load progress from state file. Returns (converted_set, failures_list)."""
-    sf = build_dir / STATE_FILE
-    if not sf.exists():
-        return set(), []
-    state = json.loads(sf.read_text())
-    return set(state.get('converted', [])), state.get('failures', [])
-
-
 # ═══════════════════════════════════════════════════════════════
 # Logging
 # ═══════════════════════════════════════════════════════════════
 
-def _init_summary(build_dir: Path) -> None:
-    """Write summary.txt header (overwrites any previous file)."""
-    (build_dir / 'summary.txt').write_text(
+def _init_summary(build_dir: Path, resume: bool = False) -> None:
+    """Write summary.txt header (skips if resuming and file exists)."""
+    summary_path = build_dir / 'summary.txt'
+    if resume and summary_path.exists():
+        return
+    summary_path.write_text(
         "# NASTRAN C++ Conversion — Target Summary\n"
         f"# Started: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
         "# ───────────────────────────────────────────────\n")
@@ -1359,6 +1369,7 @@ def _append_result(build_dir: Path, info: dict) -> None:
     build_time = info.get('build_time', '')
     build_hash = info.get('build_hash', '') or '-'
     bench_time = info.get('benchmark_time', '')
+    cxx_count = info.get('cxx_count', 0)
     build_log = info.get('build_log_path', '')
     test_log = info.get('test_log_path', '')
     reason = info.get('reason', '') or info.get('fail_details', '')
@@ -1369,17 +1380,21 @@ def _append_result(build_dir: Path, info: dict) -> None:
         lines.append(f"  Build time:     {build_time}")
     if build_hash and build_hash != '-':
         lines.append(f"  Build hash:     {build_hash[:16]}")
+    if cxx_count:
+        lines.append(f"  C++ files:      {cxx_count}")
     if bench_time:
         lines.append(f"  Benchmark:      {bench_time}")
-    # Show relative log paths for non-PASS targets
+    # Show log path for non-PASS targets (as the "Reason" field)
     if status != 'PASS':
-        if status == 'BUILD_FAIL' and build_log:
+        if build_log:
             rel = os.path.relpath(build_log, build_dir)
-            lines.append(f"  Build log:      {rel}")
+            lines.append(f"  Reason:         {rel}")
         elif test_log:
             rel = os.path.relpath(test_log, build_dir)
-            lines.append(f"  Test log:       {rel}")
-    if reason:
+            lines.append(f"  Reason:         {rel}")
+        elif reason:
+            lines.append(f"  Reason:         {reason}")
+    elif reason:
         lines.append(f"  Reason:         {reason}")
     lines.append("")
 
@@ -1453,6 +1468,10 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
     if f2c or f2c_auto:
         if f2c_auto and not f2c:
             print("[CONVERT] Auto-enabled (--clean or missing f2c_temp/)")
+        # --f2c: clean f2c_temp first so pipeline runs fresh
+        if f2c and f2c_temp.exists():
+            print("[CONVERT] --f2c: removing old f2c_temp/ ...")
+            shutil.rmtree(f2c_temp)
         done_sentinel = f2c_temp / '_pipeline_done'
         if not done_sentinel.exists() or clean:
             pipeline_log = run_pipeline(sources, f2c_temp, jobs)
@@ -1482,6 +1501,10 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
                 f.write(f"#   {stem}\n")
         print(f"  Failed list: {failed_log}")
 
+    # --f2c: only run pipeline, then exit
+    if f2c:
+        print("[CONVERT] --f2c specified, exiting after pipeline.")
+        return
 
     # Categorize: look in f2c_temp/{mis,mds,bd}/ + cross-check pipeline log
     success_src_subdir: list[tuple[Path, str]] = []
@@ -1559,7 +1582,7 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
     setup_build_dir(build_dir)
 
     # ── Incremental test ──
-    _init_summary(build_dir)
+    _init_summary(build_dir, resume)
     if success_src_subdir:
         print()
         print(f"  Testing {len(success_src_subdir)} files incrementally ...")
@@ -1567,7 +1590,7 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
         print(f"  (build + benchmark; failures logged to {log_dir}/)")
         print()
 
-        final_pass_set, all_failures = incremental_test(
+        final_pass_set, _final_stem_status = incremental_test(
             success_src_subdir, build_dir, f2c_temp, jobs,
             keep_going=keep_going,
             copilot=copilot,
@@ -1576,7 +1599,7 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
             fflags=fflags, cxxflags=cxxflags)
     else:
         final_pass_set = set()
-        all_failures = []
+        _final_stem_status = {}
 
     # ── Save final state ──
     (build_dir / 'converted.txt').write_text(
@@ -1584,7 +1607,8 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
 
     # ── Append totals to summary ──
     n_pass = len(final_pass_set)
-    n_fail = len(all_failures)
+    FAIL_TYPES = ('BUILD_FAIL', 'TIMEOUT', 'SLOW', 'CRASHED', 'BENCHMARK_FAIL')
+    n_fail = sum(1 for v in _final_stem_status.values() if v in FAIL_TYPES)
     _append_summary_totals(build_dir, n_pass, n_fail)
 
     # ── Build tag (hash of nastran binary) ──
@@ -1599,13 +1623,14 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
     print(f"  Pipeline converted:   {len(success_src_subdir)} .cpp generated")
     print(f"  Pipeline fallback:    {len(fallback_srcs)} parse errors")
     print(f"  C++ in final build:   {len(final_pass_set)} files")
-    print(f"  Reverted to Fortran:  {len(all_failures)} files")
-    if all_failures:
-        n_build = sum(1 for f in all_failures if str(f.get('result', '')).startswith('BUILD_FAIL'))
-        n_time  = sum(1 for f in all_failures if str(f.get('result', '')).startswith('TIMEOUT'))
-        n_slow  = sum(1 for f in all_failures if str(f.get('result', '')).startswith('SLOW'))
-        n_crash = sum(1 for f in all_failures if str(f.get('result', '')).startswith('CRASHED'))
-        n_bench = sum(1 for f in all_failures if str(f.get('result', '')).startswith('BENCHMARK') or str(f.get('result', '')).startswith('FAIL'))
+    print(f"  Reverted to Fortran:  {n_fail} files")
+    if _final_stem_status:
+        sv = _final_stem_status.values()
+        n_build = sum(1 for v in sv if v == 'BUILD_FAIL')
+        n_time  = sum(1 for v in sv if v == 'TIMEOUT')
+        n_slow  = sum(1 for v in sv if v == 'SLOW')
+        n_crash = sum(1 for v in sv if v == 'CRASHED')
+        n_bench = sum(1 for v in sv if v == 'BENCHMARK_FAIL')
         _c = _C
         print(f"    ├─ {_c['red']}BUILD_FAIL:{_c['reset']}      {n_build}")
         print(f"    ├─ TIMEOUT (>60s):  {n_time}")

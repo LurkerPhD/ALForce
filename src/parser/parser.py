@@ -647,13 +647,18 @@ class FortranParser:
                     # Entry WITH params: extract body statements.
                     # The extracted statements remain in the parent body so
                     # fall-through from the main entry point works correctly.
+                    # FORMAT and FORMAT-labeled statements are included in the
+                    # entry body (they are I/O format specs, not branch targets).
+                    # body_pos records the original body index (before Subroutine
+                    # node removal) for codegen's shared-body computation.
+                    stmt.body_pos = i
                     entry_body = []
                     i += 1
                     while i < len(body):
                         next_stmt = body[i]
                         if isinstance(next_stmt, Subroutine) and next_stmt.name and next_stmt.source_file == "":
                             break
-                        if hasattr(next_stmt, 'label') and next_stmt.label:
+                        if hasattr(next_stmt, 'label') and next_stmt.label and not isinstance(next_stmt, Format):
                             break
                         entry_body.append(next_stmt)
                         i += 1

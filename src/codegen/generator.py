@@ -6364,61 +6364,22 @@ class CppGenerator:
 
     def _compute_entry_positions(self, unit: dict) -> dict:
         """Compute position of each entry's body in the parent body.
-        
-        Returns {entry_name_lower: start_index} using non-overlapping matching
-        from the beginning of the parent body. Entries are processed in forward
-        order, with each entry's body searched starting from after all
-        previously-matched entry ranges.
-        
-        The initial search starts after the re-inserted entry body copies
-        (which are placed at the Subroutine node positions and duplicate the
-        original trailing statements in the parent body).
+
+        Returns {entry_name_lower: start_index}. Uses body_pos stored by the
+        parser, adjusted for the removal of Subroutine nodes (one per earlier
+        entry).
         """
-        parent_body = unit.get("body", [])
         entries = unit.get("entries", [])
         positions: dict = {}
-        used_ranges: list = []
-        # Skip the re-inserted entry body copies: for each entry body,
-        # the first match is the re-inserted copy, use the second occurrence.
-        _total_reinserted = sum(len(_e.get("body", [])) for _e in entries if _e.get("body"))
-        _next_search_start = _total_reinserted
+        _num_earlier = 0
         for _e in entries:
-            _eb = _e.get("body", [])
-            if not _eb:
-                continue
-            _match_count = 0
-            for _si in range(_next_search_start, len(parent_body) - len(_eb) + 1):
-                _range = (_si, _si + len(_eb))
-                _overlaps = any(max(_range[0], _r[0]) < min(_range[1], _r[1]) for _r in used_ranges)
-                if _overlaps:
-                    continue
-                _match = True
-                for _ei, _es in enumerate(_eb):
-                    _ps = parent_body[_si + _ei]
-                    if _ps.get("__type__") != _es.get("__type__"):
-                        _match = False
-                        break
-                    if _es.get("__type__") == "Assignment":
-                        _pt = _ps.get("target", {})
-                        _et = _es.get("target", {})
-                        if _pt.get("name", "").lower() != _et.get("name", "").lower():
-                            _match = False
-                            break
-                    elif _es.get("__type__") == "Goto":
-                        if _ps.get("target_label", 0) != _es.get("target_label", 0):
-                            _match = False
-                            break
-                if not _match:
-                    continue
-                _match_count += 1
-                if _match_count < 2:
-                    # Skip first match (re-inserted copy)
-                    _next_search_start = _si + len(_eb)
-                    continue
-                positions[_e.get("name", "").lower()] = _si
-                used_ranges.append(_range)
-                _next_search_start = _si + len(_eb)
-                break
+            _bp = _e.get("body_pos", -1)
+            if _bp >= 0:
+                # Each earlier entry removed its Subroutine node, shifting items
+                # by -1.  The entry body in new_body starts at body_pos minus
+                # the number of Subroutine nodes removed before it.
+                positions[_e.get("name", "").lower()] = _bp - _num_earlier
+            _num_earlier += 1
         return positions
 
     def _emit_subroutine_entry(self, entry: dict, parent: dict, entry_shift: int = 0,
@@ -6438,7 +6399,9 @@ class CppGenerator:
         sym_name = self._abi_name(ename)
         eparams = entry.get("params", [])
         has_params = bool(eparams and any(p.get("type") != "alt_return" for p in eparams))
-        body_pos = entry.get("body_pos", -1)
+        # Prefer the adjusted position from _entry_positions, then raw body_pos
+        body_pos = (_entry_positions.get(ename.lower(), -1) if _entry_positions 
+                    else entry.get("body_pos", -1))
 
         if not has_params:
             # Check if this entry has body statements in the parent body
@@ -6529,7 +6492,15 @@ class CppGenerator:
             self.current_function = ename.lower()
             self._is_function = False
 
-            # Local variable declarations from parent
+            # Collect COMMON variable names from parent body (needed before emission)
+            parent_common_names: set = set()
+            for _s in parent_body:
+                if isinstance(_s, dict) and _s.get("var_type") == "COMMON":
+                    for _vi in _s.get("variables", []):
+                        if isinstance(_vi, dict):
+                            parent_common_names.add(_vi.get("name", "").lower())
+            
+            # Local variable declarations from parent (skip COMMON — emitted as refs below)
             parent_decls = []
             for stmt in parent_body:
                 if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
@@ -6538,25 +6509,29 @@ class CppGenerator:
                         continue
                     for vi in stmt.get("variables", []):
                         vn = vi.get("name", "").lower()
-                        if vn:
+                        if vn and vn not in parent_common_names:
                             parent_decls.append(stmt)
             if parent_decls:
                 self._emit("// Local variables (shared from parent)")
                 _entry_data_map = getattr(self, '_current_data_map', {})
                 for decl in parent_decls:
-                    self._emit_declaration(decl, data_map=_entry_data_map, unit=parent)
-
+                    self._emit_declaration(decl, data_map=_entry_data_map, unit=parent,
+                                           skip_names=parent_common_names)
+            
+            # COMMON variable references (shared from parent)
+            if parent_common_names:
+                self._emit_common_refs(parent_common_names, parent_body)
+            
             # Implicit variable declarations from entry body
             if entry_body:
                 entry_implicit = set()
                 for stmt in entry_body:
                     self._collect_stmt_names(stmt, entry_implicit, set())
-                # Skip variables that are already declared or are module-level
                 _sub_module_vars = getattr(self, '_module_var_names', set())
                 data_map = getattr(self, '_file_data_map', {})
                 for vname in sorted(entry_implicit):
                     vlow = vname.lower()
-                    if vlow in self._emitted_vars or vlow in _sub_module_vars:
+                    if vlow in self._emitted_vars or vlow in _sub_module_vars or vlow in parent_common_names:
                         continue
                     ctype = self._get_implicit_type(parent, vname)
                     data_vals = data_map.get(vlow, [])

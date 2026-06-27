@@ -6664,6 +6664,15 @@ class CppGenerator:
             if self._has_assigned_goto(entry_body):
                 self._goto_target_labels.update(self._all_func_labels)
 
+            # Populate _char_vars from parent CHARACTER declarations (shared locals)
+            for _s in parent_body:
+                if isinstance(_s, dict) and _s.get("__type__") == "Declaration" and _s.get("var_type") == "CHARACTER":
+                    for _vi in _s.get("variables", []):
+                        if isinstance(_vi, dict):
+                            _vn = _vi.get("name", "").lower()
+                            if _vn:
+                                self._char_vars.add(_vn)
+
             self._emit(f"// Entry: {ename}")
             self._emit(f"void {sym_name}() {{")
             self.indent_level += 1
@@ -6764,6 +6773,16 @@ class CppGenerator:
         self._used_labels = set()
         self._emitted_cont_labels = set()
         self._goto_target_labels = set()
+
+        # Populate _char_vars from parent CHARACTER declarations (shared locals)
+        for _s in parent.get("body", []):
+            if isinstance(_s, dict) and _s.get("__type__") == "Declaration" and _s.get("var_type") == "CHARACTER":
+                for _vi in _s.get("variables", []):
+                    if isinstance(_vi, dict):
+                        _vn = _vi.get("name", "").lower()
+                        if _vn:
+                            self._char_vars.add(_vn)
+
         ealt_returns = entry.get("alternate_returns", 0)
 
         # ── Track parameter names ──
@@ -6823,6 +6842,10 @@ class CppGenerator:
                     pdims = parent_decl_dims.get(pname_low, [])
                     if pch and parent_type.upper().startswith("CHARACTER"):
                         ptype = f"f2c::fstring<{pch}>"
+                        self._char_vars.add(pname_low)
+                    elif parent_type.upper().startswith("CHARACTER"):
+                        # CHARACTER*(*) or bare CHARACTER (no explicit length)
+                        self._char_vars.add(pname_low)
                     elif pdims:
                         # Array parameter: emit as f2c::arr<T> view from void*
                         base_type = self._c_type(parent_type)

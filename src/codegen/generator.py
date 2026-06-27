@@ -2301,6 +2301,140 @@ class CppGenerator:
         self._emit('extern "C" {')
         self._emit()
 
+    def _emit_entry_shared_locals(self, unit: dict, save_names: set = None, param_names: set = None):
+        """Emit file-scope statics for non-COMMON locals shared across ENTRY points.
+        Returns (shared_names, shared_decls) where shared_decls is {name: (decl_str, shared_var_name)}."""
+        if save_names is None:
+            save_names = set()
+        if param_names is None:
+            param_names = set()
+        shared_names = set()
+        shared_decls = {}
+        func_name = unit.get("name", "unknown").lower()
+        body = unit.get("body", [])
+        common_names = set()
+        
+        # First collect COMMON variable names
+        for s in body:
+            if isinstance(s, dict) and s.get("var_type") == "COMMON":
+                for vi in s.get("variables", []):
+                    if isinstance(vi, dict):
+                        common_names.add(vi.get("name", "").lower())
+        
+        # Also collect EQUIVALENCE variable names to avoid double-promoting storage
+        equiv_names = set()
+        for s in body:
+            if isinstance(s, dict) and s.get("__type__") == "Declaration" and s.get("var_type") == "EQUIVALENCE":
+                for vi in s.get("variables", []):
+                    if isinstance(vi, dict):
+                        equiv_names.add(vi.get("name", "").lower())
+        # Also check for EQUIVALENCE in body statements
+        for s in body:
+            if isinstance(s, dict) and s.get("__type__") == "Equivalence":
+                for grp in s.get("groups", []):
+                    if isinstance(grp, list):
+                        for vi in grp:
+                            if isinstance(vi, dict):
+                                equiv_names.add(vi.get("name", "").lower())
+        
+        # Collect DATA variable names to avoid promoting DATA-initialized vars
+        # (DATA initializers are applied in local scope and not portable to file scope)
+        data_var_names = set()
+        for s in body:
+            if isinstance(s, dict) and s.get("__type__") == "DataStmt":
+                for tgt in s.get("targets", []):
+                    if isinstance(tgt, dict):
+                        data_var_names.add(tgt.get("name", "").lower())
+                # Also check groups format (alternative AST representation)
+                for grp in s.get("groups", []):
+                    if isinstance(grp, dict):
+                        for v in grp.get("variables", []):
+                            if isinstance(v, dict):
+                                data_var_names.add(v.get("name", "").lower())
+        
+        # Collect non-COMMON, non-SAVE, non-PARAMETER, non-EQUIVALENCE, non-DATA local declarations
+        emitted_vi = set()
+        for s in body:
+            if isinstance(s, dict) and s.get("__type__") == "Declaration":
+                vt = s.get("var_type", "")
+                if vt in ("COMMON", "PARAMETER", "EXTERNAL", "EQUIVALENCE"):
+                    continue
+                if vt == "SAVE":
+                    continue
+                char_len = s.get("length", 0)
+                for vi in s.get("variables", []):
+                    vname_vi = vi.get("name", "").lower()
+                    if not vname_vi or vname_vi in common_names or vname_vi in equiv_names or vname_vi in save_names or vname_vi in param_names or vname_vi in data_var_names:
+                        continue
+                    if vname_vi in emitted_vi:
+                        continue
+                    emitted_vi.add(vname_vi)
+                    # Determine C type
+                    vi_type = vi.get("var_type", "") or vt
+                    if not vi_type or vi_type in ("", "DIMENSION"):
+                        # Use implicit typing
+                        first = vname_vi[0] if vname_vi else 'x'
+                        vi_type = "INTEGER" if first in 'ijklmn' else "REAL"
+                    if vi_type == "CHARACTER":
+                        vi_char_len = vi.get("char_len", 0) or char_len
+                        if vi_char_len <= 0:
+                            vi_char_len = 1
+                        c_type = f"f2c::fstring<{vi_char_len}>"
+                    else:
+                        c_type = self._c_type(vi_type)
+                    dims = vi.get("dimension", [])
+                    safe_name = _safe_ident(vname_vi)
+                    shared_name = f"_f2c_shared_{func_name}_{safe_name}"
+                    shared_names.add(vname_vi)
+                    
+                    if dims:
+                        dim_strs = []
+                        for d in dims:
+                            if isinstance(d, list) and len(d) >= 2:
+                                try:
+                                    dim_strs.append(str(int(d[1])))
+                                except (ValueError, TypeError):
+                                    dim_strs.append(str(d[1]))
+                            elif isinstance(d, list) and len(d) >= 1:
+                                try:
+                                    dim_strs.append(str(int(d[0])))
+                                except (ValueError, TypeError):
+                                    dim_strs.append(str(d[0]))
+                            else:
+                                try:
+                                    dim_strs.append(str(int(d)))
+                                except (ValueError, TypeError):
+                                    dim_strs.append(str(d))
+                        dim_args = ", ".join(dim_strs)
+                        n_dims = len(dim_strs)
+                        if n_dims == 1:
+                            decl = f"static f2c::arr<{c_type}> {shared_name}({dim_args});"
+                        elif n_dims == 2:
+                            decl = f"static f2c::arr<{c_type}, 2> {shared_name}({dim_args});"
+                        elif n_dims == 3:
+                            decl = f"static f2c::arr<{c_type}, 3> {shared_name}({dim_args});"
+                        else:
+                            total = "*".join(dim_strs)
+                            decl = f"static f2c::arr<{c_type}> {shared_name}({total});"
+                    else:
+                        # f2c::fstring<N> cannot use {0} initialization; use default init
+                        if "f2c::fstring" in c_type:
+                            decl = f"static {c_type} {shared_name} = {{}};"
+                        else:
+                            decl = f"static {c_type} {shared_name} = {{0}};"
+                    
+                    shared_decls[vname_vi] = (decl, shared_name)
+        
+        # Emit declarations
+        if shared_names:
+            self._emit(f"// Shared local variables for {func_name} entries")
+            for vn in sorted(shared_names):
+                decl, _ = shared_decls[vn]
+                self._emit(decl)
+            self._emit()
+        
+        return shared_names, shared_decls
+    
     def _emit_unit(self, unit: dict):
         """Emit a program unit (PROGRAM, SUBROUTINE, FUNCTION)."""
         unit_type = unit.get("__type__", "")
@@ -2337,6 +2471,12 @@ class CppGenerator:
                     for _vn in sorted(_fse_save_names):
                         self._emit(f"static {_fse_save_types[_vn]} _f2c_save_{name.lower()}_{_vn} = {{0}};")
                     self._emit()
+            # Emit file-scope statics for all non-COMMON locals shared across ENTRY points
+            _fse_shared_names, _fse_shared_decls = set(), {}
+            if _has_entries:
+                _param_names = {p.get("name", "").lower() for p in unit.get("params", []) if p.get("name")}
+                _fse_shared_names, _fse_shared_decls = self._emit_entry_shared_locals(unit, save_names=_fse_save_names,
+                                                                                       param_names=_param_names)
             # Pre-scan entries to detect those whose body references labels
             # defined before the entry point (external label references).
             # These entries cannot be split into separate functions and need
@@ -2387,7 +2527,9 @@ class CppGenerator:
             self._emit_subroutine(unit, contained_subs=unit.get("contains", []),
                                   _entry_dispatch_info=_entry_dispatch_info,
                                   _body_entry_save_names=_fse_save_names,
-                                  _body_entry_save_types=_fse_save_types)
+                                  _body_entry_save_types=_fse_save_types,
+                                  _body_entry_shared_locals=_fse_shared_names,
+                                  _body_entry_shared_decls=_fse_shared_decls)
             # Emit entry ABI wrappers after subroutine body
             _entry_shift = 0
             if unit.get("entries"):
@@ -2395,7 +2537,9 @@ class CppGenerator:
                 _entry_pos_map = self._compute_entry_positions(unit)
                 self._emit()
                 for entry in unit.get("entries", []):
-                    self._emit_subroutine_entry(entry, unit, _entry_shift, _entry_positions=_entry_pos_map)
+                    self._emit_subroutine_entry(entry, unit, _entry_shift, _entry_positions=_entry_pos_map,
+                                                _body_entry_shared_locals=_fse_shared_names,
+                                                _body_entry_shared_decls=_fse_shared_decls)
                     # Each entry (Subroutine node) was removed from the parent body,
                     # shifting all subsequent entries' body_pos by 1.
                     if entry.get("body", None) is not None:
@@ -2426,8 +2570,16 @@ class CppGenerator:
                     for _vn in sorted(_fse_save_names):
                         self._emit(f"static {_fse_save_types[_vn]} _f2c_save_{name.lower()}_{_vn} = {{0}};")
                     self._emit()
+            # Emit file-scope statics for all non-COMMON locals shared across ENTRY points
+            _fse_shared_names, _fse_shared_decls = set(), {}
+            if _has_body_entries:
+                _param_names = {p.get("name", "").lower() for p in unit.get("params", []) if p.get("name")}
+                _fse_shared_names, _fse_shared_decls = self._emit_entry_shared_locals(unit, save_names=_fse_save_names,
+                                                                                       param_names=_param_names)
             self._emit_function(unit, contained_subs=unit.get("contains", []),
-                                _body_entry_save_names=_fse_save_names, _body_entry_save_types=_fse_save_types)
+                                _body_entry_save_names=_fse_save_names, _body_entry_save_types=_fse_save_types,
+                                _body_entry_shared_locals=_fse_shared_names,
+                                _body_entry_shared_decls=_fse_shared_decls)
             # Emit entry ABI wrappers after function body
             _entry_shift = 0
             if unit.get("entries"):
@@ -2435,7 +2587,9 @@ class CppGenerator:
                 _entry_pos_map = self._compute_entry_positions(unit)
                 self._emit()
                 for entry in unit.get("entries", []):
-                    self._emit_subroutine_entry(entry, unit, _entry_shift, _entry_positions=_entry_pos_map)
+                    self._emit_subroutine_entry(entry, unit, _entry_shift, _entry_positions=_entry_pos_map,
+                                                _body_entry_shared_locals=_fse_shared_names,
+                                                _body_entry_shared_decls=_fse_shared_decls)
                     # Each entry (Subroutine node) was removed from the parent body,
                     # shifting all subsequent entries' body_pos by 1.
                     if entry.get("body", None) is not None:
@@ -5575,7 +5729,8 @@ class CppGenerator:
 
     def _emit_subroutine(self, sub: dict, parent_host_vars: list = None, contained_subs: list = None,
                          _entry_dispatch_info: list = None,
-                         _body_entry_save_names: set = None, _body_entry_save_types: dict = None):
+                         _body_entry_save_names: set = None, _body_entry_save_types: dict = None,
+                         _body_entry_shared_locals: set = None, _body_entry_shared_decls: dict = None):
         """Emit a C++ void function for a SUBROUTINE — void* interface."""
         if parent_host_vars is None:
             parent_host_vars = []
@@ -6131,8 +6286,12 @@ class CppGenerator:
         if _entry_save_names:
             save_names = save_names - _entry_save_names
 
+        # Use passed file-scope shared locals (emitted by _emit_unit before this function)
+        _entry_shared_locals = _body_entry_shared_locals if _body_entry_shared_locals is not None else set()
+        _entry_shared_decls = _body_entry_shared_decls if _body_entry_shared_decls is not None else {}
+
         merged_decls = self._merge_declarations(body)
-        sub_skip = param_names | common_names | equiv_names | self._do_vars | _sf_names | _entry_save_names
+        sub_skip = param_names | common_names | equiv_names | self._do_vars | _sf_names | _entry_save_names | _entry_shared_locals
         for stmt in merged_decls:
             self._emit_declaration(stmt, skip_names=sub_skip, data_map=data_map,
                                    save_names=save_names, unit=sub)
@@ -6141,6 +6300,10 @@ class CppGenerator:
         if _entry_save_names:
             for vn in sorted(_entry_save_names):
                 self._emit(f"auto& {vn} = _f2c_save_{name.lower()}_{vn};")
+        # Emit reference aliases for file-scope shared local variables (used by entries)
+        if _entry_shared_locals:
+            for vn in sorted(_entry_shared_locals):
+                self._emit(f"auto& {vn} = _f2c_shared_{name.lower()}_{vn};")
 
         # Emit COMMON variable local references into the extern C buffer
         self._emit_common_refs(common_names, body)
@@ -6396,7 +6559,9 @@ class CppGenerator:
         return positions
 
     def _emit_subroutine_entry(self, entry: dict, parent: dict, entry_shift: int = 0,
-                                _entry_positions: dict = None):
+                                _entry_positions: dict = None,
+                                _body_entry_shared_locals: set = None,
+                                _body_entry_shared_decls: dict = None):
         """Emit an ABI wrapper for an ENTRY point into a subroutine/function.
 
         The entry uses the entry's own params (with alt return support)
@@ -6505,6 +6670,10 @@ class CppGenerator:
             self.current_function = ename.lower()
             self._is_function = False
 
+            # Use file-scope shared locals (emitted by _emit_unit before this function)
+            _entry_shared_locals = _body_entry_shared_locals if _body_entry_shared_locals is not None else set()
+            _entry_shared_decls = _body_entry_shared_decls if _body_entry_shared_decls is not None else {}
+
             # Collect COMMON variable names from parent body (needed before emission)
             parent_common_names: set = set()
             for _s in parent_body:
@@ -6522,18 +6691,24 @@ class CppGenerator:
                         continue
                     for vi in stmt.get("variables", []):
                         vn = vi.get("name", "").lower()
-                        if vn and vn not in parent_common_names:
+                        if vn and vn not in parent_common_names and vn not in _entry_shared_locals:
                             parent_decls.append(stmt)
             if parent_decls:
                 self._emit("// Local variables (shared from parent)")
                 _entry_data_map = getattr(self, '_current_data_map', {})
                 for decl in parent_decls:
                     self._emit_declaration(decl, data_map=_entry_data_map, unit=parent,
-                                           skip_names=parent_common_names)
+                                           skip_names=parent_common_names | _entry_shared_locals)
             
             # COMMON variable references (shared from parent)
             if parent_common_names:
                 self._emit_common_refs(parent_common_names, parent_body)
+            
+            # Emit reference aliases for file-scope shared local variables (used by entries)
+            if _entry_shared_locals:
+                parent_name = parent.get("name", "unknown")
+                for vn in sorted(_entry_shared_locals):
+                    self._emit(f"auto& {vn} = _f2c_shared_{parent_name.lower()}_{vn};")
             
             # Implicit variable declarations from entry body
             if entry_body:
@@ -6544,7 +6719,7 @@ class CppGenerator:
                 data_map = getattr(self, '_file_data_map', {})
                 for vname in sorted(entry_implicit):
                     vlow = vname.lower()
-                    if vlow in self._emitted_vars or vlow in _sub_module_vars or vlow in parent_common_names:
+                    if vlow in self._emitted_vars or vlow in _sub_module_vars or vlow in parent_common_names or vlow in _entry_shared_locals:
                         continue
                     ctype = self._get_implicit_type(parent, vname)
                     data_vals = data_map.get(vlow, [])
@@ -6756,6 +6931,9 @@ class CppGenerator:
         parent_decls = []
         parent_common_names: set = set()
         parent_save_names = set()  # SAVE'd variable names shared with parent
+        # Use file-scope shared locals (emitted by _emit_unit before this function)
+        _entry_shared_locals = _body_entry_shared_locals if _body_entry_shared_locals is not None else set()
+        _entry_shared_decls = _body_entry_shared_decls if _body_entry_shared_decls is not None else {}
         # Detect SAVE variables in parent body (these are hoisted to file-scope statics)
         for _s in parent_body:
             if isinstance(_s, dict) and _s.get("__type__") == "Declaration" and \
@@ -6776,12 +6954,12 @@ class CppGenerator:
                     continue
                 for vi in stmt.get("variables", []):
                     vn = vi.get("name", "").lower()
-                    if vn and vn not in parent_save_names and vn not in parent_common_names:
+                    if vn and vn not in parent_save_names and vn not in parent_common_names and vn not in _entry_shared_locals:
                         parent_decls.append(stmt)
         if parent_decls:
             self._emit("// Local variables (shared from parent)")
             for decl in parent_decls:
-                self._emit_declaration(decl, skip_names=param_names | parent_common_names, unit=parent)
+                self._emit_declaration(decl, skip_names=param_names | parent_common_names | _entry_shared_locals, unit=parent)
         # Look up this entry's position from the pre-computed map
         _entry_start = _entry_positions.get(entry.get("name", "").lower(), -1) if _entry_positions else -1
         # Scan entry body + shared body for implicit variables (not in explicit decls or params)
@@ -6790,6 +6968,7 @@ class CppGenerator:
         _excluded = set(param_names)
         _excluded.update(parent_save_names)
         _excluded.update(parent_common_names)
+        _excluded.update(_entry_shared_locals)
         for _d in parent_decls:
             for _vi in _d.get("variables", []):
                 if isinstance(_vi, dict):
@@ -6816,6 +6995,13 @@ class CppGenerator:
             parent_name = parent.get("name", "unknown")
             for vn in sorted(parent_save_names):
                 self._emit(f"auto& {vn} = _f2c_save_{parent_name.lower()}_{vn};")
+        # Emit reference aliases for file-scope shared local variables (used by entries)
+        if _entry_shared_locals:
+            parent_name = parent.get("name", "unknown")
+            for vn in sorted(_entry_shared_locals):
+                if vn in param_names:
+                    continue
+                self._emit(f"auto& {vn} = _f2c_shared_{parent_name.lower()}_{vn};")
 
         # ── COMMON variable references (shared from parent) ──
         if parent_common_names:
@@ -6866,6 +7052,7 @@ class CppGenerator:
         _new_excluded = set(param_names)
         _new_excluded.update(parent_save_names)
         _new_excluded.update(parent_common_names)
+        _new_excluded.update(_entry_shared_locals)
         for _d in parent_decls:
             for _vi in _d.get("variables", []):
                 if isinstance(_vi, dict):
@@ -6937,7 +7124,8 @@ class CppGenerator:
         self.current_function = ""
 
     def _emit_function(self, func: dict, parent_host_vars: list = None, contained_subs: list = None,
-                       _body_entry_save_names: set = None, _body_entry_save_types: dict = None):
+                       _body_entry_save_names: set = None, _body_entry_save_types: dict = None,
+                       _body_entry_shared_locals: set = None, _body_entry_shared_decls: dict = None):
         """Emit ABI-compatible C++ for a Fortran FUNCTION.
         
         Two conventions:
@@ -7241,6 +7429,9 @@ class CppGenerator:
         # Use passed file-scope save vars (emitted by _emit_unit before this function)
         _entry_save_names = _body_entry_save_names if _body_entry_save_names is not None else set()
         _entry_save_types = _body_entry_save_types if _body_entry_save_types is not None else {}
+        # Use passed file-scope shared locals (emitted by _emit_unit before this function)
+        _entry_shared_locals = _body_entry_shared_locals if _body_entry_shared_locals is not None else set()
+        _entry_shared_decls = _body_entry_shared_decls if _body_entry_shared_decls is not None else {}
 
         # Collect COMMON variable names to skip local declarations
         common_names = set()
@@ -7327,13 +7518,17 @@ class CppGenerator:
                 if is_char_star_return:
                     skip_decl = skip_decl | {name.lower()}
                 if body_entries:
-                    skip_decl = skip_decl | _entry_save_names
+                    skip_decl = skip_decl | _entry_save_names | _entry_shared_locals
                 self._emit_declaration(stmt, skip_names=skip_decl, unit=func)
 
         # Emit reference aliases for file-scope shared SAVE'd variables (used by entries)
         if _entry_save_names:
             for vn in sorted(_entry_save_names):
                 self._emit(f"auto& {vn} = _f2c_save_{name.lower()}_{vn};")
+        # Emit reference aliases for file-scope shared local variables (used by entries)
+        if _entry_shared_locals:
+            for vn in sorted(_entry_shared_locals):
+                self._emit(f"auto& {vn} = _f2c_shared_{name.lower()}_{vn};")
 
         # Emit COMMON variable local references into the extern C buffer
         self._emit_common_refs(common_names, body)
@@ -7564,12 +7759,14 @@ class CppGenerator:
 
         # Emit entry wrapper functions for body-contained ENTRY points
         if body_entries:
-            self._emit_function_body_entries(func, body_entries, body, _entry_save_names, _entry_save_types)
+            self._emit_function_body_entries(func, body_entries, body, _entry_save_names, _entry_save_types,
+                                              _entry_shared_locals, _entry_shared_decls)
 
         self.current_function = ""
         self.current_result_name = ""
 
-    def _emit_function_body_entries(self, func, body_entries, full_body, entry_save_names, entry_save_types):
+    def _emit_function_body_entries(self, func, body_entries, full_body, entry_save_names, entry_save_types,
+                                     entry_shared_locals=None, entry_shared_decls=None):
         """Emit wrapper functions for ENTRY Subroutine nodes inside a Function body.
 
         Each entry shares SAVE'd variables with the parent function via file-scope statics.
@@ -7694,17 +7891,37 @@ class CppGenerator:
             # Declare _result_val
             self._emit(f"{_entry_c_ret} _result_val = {{}};")
 
+            # Ensure shared locals is a set
+            if entry_shared_locals is None:
+                entry_shared_locals = set()
+
             # Add reference aliases for shared SAVE'd variables
             for vn in sorted(entry_save_names):
                 self._emit(f"auto& {vn} = _f2c_save_{name.lower()}_{vn};")
+            # Add reference aliases for file-scope shared local variables
+            # (exclude names that are this entry's own parameters — they are cast from void*)
+            _param_names_entry = {p.get("name", "").lower() for p in eparams}
+            for vn in sorted(entry_shared_locals):
+                if vn not in _param_names_entry:
+                    self._emit(f"auto& {vn} = _f2c_shared_{name.lower()}_{vn};")
+                    # Register the type in _local_var_types so temp variable generation works
+                    if vn in self._local_var_types:
+                        pass  # Already known
+                    elif entry_shared_decls and vn in entry_shared_decls:
+                        _decl_str, _shared_name = entry_shared_decls[vn]
+                        # Parse type from "static {type} {name} = ..." or "static {type} {name}(...);"
+                        import re as _re_ty
+                        _m_ty = _re_ty.search(r'static\s+(.+?)\s+' + _re_ty.escape(_shared_name), _decl_str)
+                        if _m_ty:
+                            self._local_var_types[vn] = _m_ty.group(1)
 
             # Collect implicit variables from entry body
             _implicit = set()
             _param_names_entry = {p.get("name", "").lower() for p in eparams}
             _sf_entry_names, _sf_entry_params = self._collect_stmt_func_info(entry_body)
             # Skip the entry name itself (it maps to _result_val, not a local variable)
-            # as well as save names, params, and statement function names
-            _skip = _param_names_entry | entry_save_names | _sf_entry_names | _sf_entry_params | {ename.lower()}
+            # as well as save names, shared locals, params, and statement function names
+            _skip = _param_names_entry | entry_save_names | entry_shared_locals | _sf_entry_names | _sf_entry_params | {ename.lower()}
             for _s in entry_body:
                 if isinstance(_s, dict) and _s.get("__type__") not in ("Declaration", "DataStmt", "Subroutine"):
                     self._collect_stmt_names(_s, _implicit, _skip)

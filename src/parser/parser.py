@@ -332,8 +332,33 @@ class FortranParser:
                     self._parse_remaining_into_body(prog.body)
                     units.append(prog)
             elif keyword == "END":
-                self.advance()  # skip END at top level (implied program end)
-                break
+                # Check if END is used as a variable name (assignment: END = expr)
+                saved_pos = self.pos
+                self.advance()  # consume END
+                # Skip EOLs between END and =
+                look = self.pos
+                while look < len(self.tokens) and self.tokens[look].kind == TokenKind.EOL:
+                    look += 1
+                is_assignment = (look < len(self.tokens)
+                                 and self.tokens[look].kind == TokenKind.OPERATOR
+                                 and self.tokens[look].value == "=")
+                self.pos = saved_pos
+                if is_assignment:
+                    # Parse assignment as an implied-program statement
+                    stmt = self.parse_statement()
+                    if stmt is not None:
+                        if stmt_label:
+                            stmt.label = stmt_label
+                        prog = Program(name="implied_program", source_file=self.source_file)
+                        prog.body.append(stmt)
+                        self._parse_remaining_into_body(prog.body)
+                        units.append(prog)
+                    else:
+                        self.advance()
+                else:
+                    self.advance()  # skip END at top level (implied program end)
+                    break
+                continue
             elif keyword == "CALL":
                 stmt = self.parse_statement()
                 prog = Program(name="implied_program", source_file=self.source_file)
@@ -360,18 +385,34 @@ class FortranParser:
 
             # Check for END
             if self.match(TokenKind.KEYWORD, "END"):
-                self.advance()
-                # Skip END PROGRAM / END SUBROUTINE etc.
-                if self.peek().kind == TokenKind.KEYWORD:
+                # Peek ahead: if END is followed by =, it's a variable assignment
+                # (e.g., "END = 3") not an END statement. Fortran allows keywords
+                # as variable names.
+                saved_pos = self.pos
+                self.advance()  # consume END
+                # Skip EOLs that might be between END and =
+                while self.peek().kind == TokenKind.EOL:
                     self.advance()
-                # Skip optional program name
-                if self.peek().kind == TokenKind.IDENTIFIER:
-                    self.advance()
-                self.skip_to_eol()
-                # After END, skip any stray identifier/whitespace at unit boundary
-                while self.peek().kind == TokenKind.IDENTIFIER:
-                    self.advance()
-                break
+                is_assignment = (self.peek().kind == TokenKind.OPERATOR
+                                 and self.peek().value == "=")
+                self.pos = saved_pos  # restore
+
+                if is_assignment:
+                    # END = ... is an assignment — fall through to parse_statement below
+                    pass
+                else:
+                    self.advance()  # consume END
+                    # Skip END PROGRAM / END SUBROUTINE etc.
+                    if self.peek().kind == TokenKind.KEYWORD:
+                        self.advance()
+                    # Skip optional program name
+                    if self.peek().kind == TokenKind.IDENTIFIER:
+                        self.advance()
+                    self.skip_to_eol()
+                    # After END, skip any stray identifier/whitespace at unit boundary
+                    while self.peek().kind == TokenKind.IDENTIFIER:
+                        self.advance()
+                    break
 
             # Check for CONTAINS — stop body parsing; subroutine/function parser handles it
             if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "CONTAINS":

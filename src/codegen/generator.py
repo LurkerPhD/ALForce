@@ -13466,36 +13466,27 @@ class CppGenerator:
             return f"{vtype} {tmp_name}; {tmp_name} = {expr_str};", f"&{tmp_name}"
         if isinstance(arg_node, dict) and arg_node.get("__type__") == "ArrayRef":
             # Array reference used as argument (e.g., CALL SUB(A(3))).
-            # Determine element type from the array variable's declared type,
-            # then emit a temp copy and pass its address.
-            aname = arg_node.get("name", "").lower()
-            vtype = self._local_var_types.get(aname, "")
-            if vtype:
-                # Strip array container to get element type (e.g. f2c::arr<f2c_integer> → f2c_integer)
-                vtype = self._arr_element_type(vtype)
-            if not vtype:
-                # Fallback: check COMMON variable type info or IMPLICIT rules.
-                dims = self._get_var_dim(aname)
-                if dims:
-                    vtype = self._infer_fortran_var_type(aname)
-                else:
-                    first = aname[0].lower() if aname else ''
-                    vtype = "f2c_integer" if first in 'ijklmn' else "f2c_real"
+            # Pass the address of the array element directly — the element has
+            # a stable address for all declared arrays (locals, COMMON, statics).
+            # Do NOT create a temp copy, which would lose reference semantics.
             expr_str = self._expr_str(arg_node)
-            return f"{vtype} {tmp_name}; {tmp_name} = {expr_str};", f"&{tmp_name}"
+            return "", f"&{expr_str}"
         if isinstance(arg_node, dict) and arg_node.get("__type__") == "FunctionCall":
             # Function call used as argument (e.g., CALL SUB(FOO(X))).
             # The parser may produce FunctionCall for array refs (e.g. TWO(I2)).
-            # Determine return type from the function's known return type or
-            # from the array variable's declared type if it's a disguised array ref.
             aname = arg_node.get("name", "").lower()
-            # Check known function return types from analysis
+            arr_dims = self._get_var_dim(aname)
+            if arr_dims:
+                # Disguised array reference (parser couldn't distinguish).
+                # Pass the address of the array element directly — the element has
+                # a stable address for all declared arrays (locals, COMMON, statics).
+                # Do NOT create a temp copy, which would lose reference semantics.
+                expr_str = self._expr_str(arg_node)
+                return "", f"&{expr_str}"
+            # Real function call: create temp for the result value
             func_ret = self._global_func_ret_types.get(aname, "")
             if func_ret:
                 vtype = func_ret
-            elif self._get_var_dim(aname):
-                # Disguised array reference (parser couldn't distinguish)
-                vtype = self._infer_fortran_var_type(aname)
             else:
                 first = aname[0].lower() if aname else ''
                 vtype = "f2c_integer" if first in 'ijklmn' else "f2c_real"

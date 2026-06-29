@@ -9889,21 +9889,32 @@ class CppGenerator:
         if tgt_key and tgt_key in self._pointee_map.values():
             for pointee_name, ptr_name in self._pointee_map.items():
                 if ptr_name == tgt_key:
-                    pointee_type = self._local_var_types.get(pointee_name, "f2c_integer")
+                    ptype = self._local_var_types.get(pointee_name, "f2c_integer")
+                    pointee_type = self._arr_element_type(ptype) if "arr<" in ptype else ptype
                     if tgt_key in self._common_var_names:
                         # COMMON variables are references (e.g., f2c_real&),
                         # extract pointer bits via reinterpret_cast
-                        self._emit(f"{_safe_ident(pointee_name)} = reinterpret_cast<{pointee_type}*>(*reinterpret_cast<f2c_ptr_int*>(&{_safe_ident(tgt_key)}));")
+                        rhs = f"reinterpret_cast<{pointee_type}*>(*reinterpret_cast<f2c_ptr_int*>(&{_safe_ident(tgt_key)}))"
                     else:
-                        self._emit(f"{_safe_ident(pointee_name)} = ({pointee_type}*){_safe_ident(tgt_key)};")
+                        rhs = f"({pointee_type}*){_safe_ident(tgt_key)}"
+                    if "arr<" in ptype:
+                        # Use _bind (dims not known at assignment time, set from declaration)
+                        self._emit(f"{_safe_ident(pointee_name)}._bind({rhs});")
+                    else:
+                        self._emit(f"{_safe_ident(pointee_name)} = {rhs};")
         # Also check: if target is an EQUIVALENCE base whose alias is a Cray ptr
         if (tgt_key and hasattr(self, '_equiv_cray_ptr_reverse')
                 and tgt_key in self._equiv_cray_ptr_reverse):
             for alias_name in self._equiv_cray_ptr_reverse[tgt_key]:
                 for pointee_name, ptr_name in self._pointee_map.items():
                     if ptr_name == alias_name:
-                        pointee_type = self._local_var_types.get(pointee_name, "f2c_integer")
-                        self._emit(f"{_safe_ident(pointee_name)} = reinterpret_cast<{pointee_type}*>({_safe_ident(alias_name)});")
+                        ptype = self._local_var_types.get(pointee_name, "f2c_integer")
+                        pointee_type = self._arr_element_type(ptype) if "arr<" in ptype else ptype
+                        rhs = f"reinterpret_cast<{pointee_type}*>({_safe_ident(alias_name)})"
+                        if "arr<" in ptype:
+                            self._emit(f"{_safe_ident(pointee_name)}._bind({rhs});")
+                        else:
+                            self._emit(f"{_safe_ident(pointee_name)} = {rhs};")
 
     def _emit_pointer_assignment(self, stmt: dict):
         """Emit => pointer assignment. Handle both scalar and array POINTERs."""
@@ -12949,20 +12960,95 @@ class CppGenerator:
             # Determine the pointee's C type from previously registered info
             pointee_type = self._local_var_types.get(pointee_name, "f2c_integer")
 
-            # Emit the pointee as a pointer variable (it doesn't own storage)
+            # Emit the pointee declaration
             if pointee_name not in self._emitted_vars:
-                self._emit(f"{pointee_type}* {_safe_ident(pointee_name)} = nullptr;")
+                if dims:
+                    # Array pointee with dimensions: use f2c::arr in view mode.
+                    # Rank = number of dimensions (e.g., [["*"]] → 1D, [[12], [1]] → 2D)
+                    rank = len(dims)
+                    if rank == 1:
+                        arr_type = f"f2c::arr<{pointee_type}>"
+                    else:
+                        arr_type = f"f2c::arr<{pointee_type}, {rank}>"
+                    self._local_var_types[pointee_name] = arr_type
+                    # Build dimension expression for construction: extract explicit sizes
+                    dim_exprs = []
+                    all_explicit = True
+                    for d in dims:
+                        if isinstance(d, list) and len(d) >= 1:
+                            val = d[0]
+                            if isinstance(val, int):
+                                dim_exprs.append(str(val))
+                            elif isinstance(val, str) and val.lstrip('-').isdigit():
+                                dim_exprs.append(val)
+                            else:
+                                # Assumed-size or symbolic: use default constructor + _bind
+                                all_explicit = False
+                                break
+                        else:
+                            all_explicit = False
+                            break
+                    if all_explicit and dim_exprs:
+                        # Use non-owning constructor: arr(ptr, {dim1, dim2, ...})
+                        # The actual binding is done below after declaration
+                        self._emit(f"{arr_type} {_safe_ident(pointee_name)};")
+                    else:
+                        # Unknown dims (assumed-size * or symbolic): default construct, bind later
+                        self._emit(f"{arr_type} {_safe_ident(pointee_name)};")
+                else:
+                    # Scalar pointee: use raw pointer as before
+                    self._emit(f"{pointee_type}* {_safe_ident(pointee_name)} = nullptr;")
                 self._emitted_vars.add(pointee_name)
+
+            # Compute pointer value expression (common or local pointer)
+            if ptr_name in self._common_var_names:
+                ptr_val = f"*reinterpret_cast<f2c_ptr_int*>(&{_safe_ident(ptr_name)})"
+            else:
+                ptr_val = _safe_ident(ptr_name)
+
+            # Build dimension expressions for construction
+            dim_exprs = []
+            all_explicit = True
+            if dims:
+                for d in dims:
+                    if isinstance(d, list) and len(d) >= 1:
+                        val = d[0]
+                        if isinstance(val, int):
+                            dim_exprs.append(str(val))
+                        elif isinstance(val, str) and val.lstrip('-').isdigit():
+                            dim_exprs.append(val)
+                        else:
+                            all_explicit = False
+                            break
+                    else:
+                        all_explicit = False
+                        break
 
             # If the pointer is a COMMON variable, initialize pointee from it
             # (COMMON vars are references, not regular variables, so no assignment
             #  statement exists to trigger the pointee auto-update in _emit_assignment)
             if ptr_name in self._common_var_names:
-                self._emit(f"{_safe_ident(pointee_name)} = reinterpret_cast<{pointee_type}*>(*reinterpret_cast<f2c_ptr_int*>(&{_safe_ident(ptr_name)}));")
+                arr_type = self._local_var_types.get(pointee_name, "")
+                if "arr<" in arr_type:
+                    ptr_cast = f"reinterpret_cast<{pointee_type}*>({ptr_val})"
+                    if all_explicit and dim_exprs:
+                        self._emit(f"{_safe_ident(pointee_name)} = {arr_type}({ptr_cast}, {{{', '.join(dim_exprs)}}});")
+                    else:
+                        self._emit(f"{_safe_ident(pointee_name)}._bind({ptr_cast});")
+                else:
+                    self._emit(f"{_safe_ident(pointee_name)} = reinterpret_cast<{pointee_type}*>({ptr_val});")
             # If the pointer is already declared (e.g. subroutine parameter or
             # EQUIVALENCE alias), initialize pointee from the pointer's value.
             elif ptr_name in self._local_var_types and (ptr_previously_emitted or ptr_name not in self._emitted_vars):
-                self._emit(f"{_safe_ident(pointee_name)} = reinterpret_cast<{pointee_type}*>({_safe_ident(ptr_name)});")
+                arr_type = self._local_var_types.get(pointee_name, "")
+                if "arr<" in arr_type:
+                    ptr_cast = f"reinterpret_cast<{pointee_type}*>({_safe_ident(ptr_name)})"
+                    if all_explicit and dim_exprs:
+                        self._emit(f"{_safe_ident(pointee_name)} = {arr_type}({ptr_cast}, {{{', '.join(dim_exprs)}}});")
+                    else:
+                        self._emit(f"{_safe_ident(pointee_name)}._bind({ptr_cast});")
+                else:
+                    self._emit(f"{_safe_ident(pointee_name)} = reinterpret_cast<{pointee_type}*>({_safe_ident(ptr_name)});")
 
             # Record pointee dimensions for expression flattening
             if dims:
@@ -13612,16 +13698,25 @@ class CppGenerator:
 
     @staticmethod
     def _arr_element_type(vtype: str) -> str:
-        """Extract scalar element type from f2c::arr<T,N> or f2c::arr<T> type string."""
-        if not vtype.startswith("f2c::arr<") and not vtype.startswith("f2c::arr<"):
+        """Extract scalar element type from f2c::arr<T,N> or f2c::arr<T> type string.
+        Handles nested template types like f2c::arr<f2c::fstring<N>> correctly."""
+        if not vtype.startswith("f2c::arr<"):
             return vtype
-        inner = vtype.split("<", 1)[1]
-        comma = inner.find(",")
-        gt = inner.find(">")
-        end = comma if comma > 0 else gt
-        if end < 0:
-            end = gt
-        return inner[:end].strip()
+        inner = vtype[len("f2c::arr<"):]
+        depth = 1
+        for i, ch in enumerate(inner):
+            if ch == '<':
+                depth += 1
+            elif ch == '>':
+                depth -= 1
+                if depth == 0:
+                    result = inner[:i].strip()
+                    # Strip dimension count for multi-D arrays: f2c::arr<T,N> → T
+                    comma = result.find(",")
+                    if comma > 0:
+                        result = result[:comma].strip()
+                    return result
+        return inner  # fallback
 
     def _arr_view_param_decl(self, pname: str, ptype: str, param_dims: dict) -> Optional[Tuple[str, str]]:
         """Generate arr_view declaration for array parameter.
@@ -14218,13 +14313,17 @@ class CppGenerator:
                     else:
                         arg_strs.append(self._expr_str(a))
             elif name.upper() == "LOC":
-                # LOC on a raw pointer variable (Cray pointee): return the pointer value
-                # directly (reinterpret_cast), not the address of the pointer variable.
+                # LOC on a Cray pointee variable: return the address of the data it points to.
                 if len(args) == 1:
                     _a0 = args[0]
                     if isinstance(_a0, dict) and _a0.get("__type__") == "Identifier":
                         _aname0 = _a0.get("name", "").lower()
                         if _aname0 in self._pointee_map and _aname0 not in self._current_param_names:
+                            _ptype = self._local_var_types.get(_aname0, "")
+                            if "arr<" in _ptype:
+                                # f2c::arr pointee: use .data() to get view pointer
+                                return f"reinterpret_cast<f2c_ptr_int>({_safe_ident(_aname0)}.data())"
+                            # Raw pointer pointee: cast the pointer value directly
                             return f"reinterpret_cast<f2c_ptr_int>({_safe_ident(_aname0)})"
                 # LOC on arr/arr_view: use .data() to get data pointer, not struct address
                 # LOC on raw C-style fstring array (e.g. f2c::fstring<32> buf[5]):

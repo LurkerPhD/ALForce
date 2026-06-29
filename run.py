@@ -368,7 +368,12 @@ def main():
             if "/gen/" in fp or fp.startswith("gen/"):
                 m = re.search(r"(?:^|/)gen/(\w+)/", fp)
                 if m:
-                    _report_fail(m.group(1), "C++")
+                    name = m.group(1)
+                    # Determine if target inside gen/ is C++ or Fortran
+                    if fp.endswith("_cpp") or re.search(r"f2c_\w+_cpp(?:\b|/)", fp):
+                        _report_fail(name, "C++")
+                    else:
+                        _report_fail(name, "Fortran")
             elif re.search(r"f2c_(\w+)_cpp\.dir", fp):
                 m = re.search(r"f2c_(\w+)_cpp", fp)
                 if m:

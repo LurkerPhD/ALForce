@@ -162,10 +162,15 @@ struct arr {
         else { for (int i = 0; i < static_cast<int>(_data.size()); i++) _data.data()[i] = val; }
     }
 
-    // Initializer list (copies into existing storage, does not resize)
+    // Initializer list (resizes owning 1D arrays when sizes differ;
+    //                   copies into multi-dim/view arrays without resize)
     void operator=(std::initializer_list<T> il) {
+        int isz = static_cast<int>(il.size());
+        if (!_is_view() && N == 1 && static_cast<int>(_data.size()) != isz) {
+            resize(isz);
+        }
         int cap = capacity();
-        int n = static_cast<int>(il.size()) < cap ? static_cast<int>(il.size()) : cap;
+        int n = isz < cap ? isz : cap;
         T* dest = _is_view() ? _view_ptr : _data.data();
         std::copy(il.begin(), il.begin() + n, dest);
     }

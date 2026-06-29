@@ -1774,9 +1774,13 @@ class CppGenerator:
                             _star_indices = self._char_star_params.get(_callee_lower, set())
                             if (_p_idx - 1) in _star_indices:
                                 _hidden_len_fwd.append(f"f2c_len _f2c_len_{_pname}")
+                    # For cross-file forward declarations, use only the
+                    # definition's param count.  Don't pad with extra params
+                    # from call sites — the actual definition doesn't have them
+                    # and the header declaration (already included) doesn't
+                    # either.  Extra call arguments are silently ignored in
+                    # Fortran and must not cause a conflicting declaration.
                     _actual = len(_params) - _alt_cnt
-                    if _callee_lower in call_arg_counts:
-                        _actual = max(_actual, call_arg_counts[_callee_lower])
                     while _p_idx + _alt_cnt < _actual:
                         _p_idx += 1
                         _p_strs.append(f"void* _p_extra_{_p_idx}")
@@ -10658,6 +10662,11 @@ class CppGenerator:
                             break
                     if callee_params:
                         break
+        # Determine if this is a cross-file call (callee defined in another file).
+        # For cross-file calls, we must not pass more args than the definition has,
+        # because the definition's header declaration is already included.
+        _is_cross_file = (name_lower in getattr(self, '_func_def_file', {}) and
+                          self._func_def_file.get(name_lower) != self._current_file_id)
         if callee_params:
             all_arg_strs = []
             alt_idx = 0
@@ -10685,16 +10694,20 @@ class CppGenerator:
                                 all_arg_strs.append(f"f2c_arg(f2c_integer(0))")
                             else:
                                 all_arg_strs.append(f"f2c_arg(f2c_real(0))")
-            # Append any remaining args (shouldn't happen, but safety)
-            all_arg_strs.extend(arg_strs[arg_idx:])
-            # Alt returns are communicated via RAX, not as args — nothing to append
+            # For cross-file calls, the definition doesn't have extra
+            # params, so don't extend with remaining args.  For same-file
+            # calls, the definition was padded to match call_arg_counts,
+            # so remaining args are needed.
+            if not _is_cross_file:
+                all_arg_strs.extend(arg_strs[arg_idx:])
         else:
             # Fallback: regular args only (alt-return uses RAX)
             all_arg_strs = arg_strs[:]
 
-        # Pad with nullptr if function signature has extra params (from calls with more args)
+        # Pad with nullptr if function signature has extra params (from calls with more args).
+        # Only for same-file calls — cross-file definitions don't have the extra params.
         sub_name = name.lower()
-        if callee_params and sub_name in getattr(self, '_call_arg_counts', {}):
+        if not _is_cross_file and callee_params and sub_name in getattr(self, '_call_arg_counts', {}):
             max_call_args = self._call_arg_counts[sub_name]
             declared_non_alt = len([p for p in callee_params if p.get("type") != "alt_return"])
             if max_call_args > declared_non_alt:

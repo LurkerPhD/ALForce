@@ -10212,6 +10212,33 @@ class CppGenerator:
             if args:
                 self._emit(f"f2c::time({self._expr_str(args[0])});")
             return
+        if name_upper == "DATE_AND_TIME" and name_upper not in self._known_subroutines:
+            self._known_subroutines.add(name_upper)
+            args = stmt.get("args", [])
+            # Each argument is a void*-compatible address expression.
+            # Build the same argument wrappers as the generic external-sub handler.
+            call_arg_strs = []
+            for a in args:
+                if isinstance(a, dict) and a.get("__type__") == "Identifier":
+                    aname = a["name"].lower()
+                    _atype = self._local_var_types.get(aname, "")
+                    if "arr<" in _atype or "arr_view<" in _atype:
+                        call_arg_strs.append(f"{_safe_ident(aname)}.data()")
+                    elif _atype.endswith("*") or aname in getattr(self, '_ptr_vars', set()):
+                        call_arg_strs.append(_safe_ident(aname))
+                    elif "common_ref<" in _atype:
+                        call_arg_strs.append(self._addr_of_var(aname))
+                    else:
+                        call_arg_strs.append(f"&{_safe_ident(aname)}")
+                elif isinstance(a, dict) and a.get("__type__") == "ArrayRef":
+                    call_arg_strs.append(f"&{self._expr_str(a)}")
+                elif isinstance(a, dict) and a.get("__type__") == "FunctionCall":
+                    # e.g. real_clock(1) is parsed as FunctionCall not ArrayRef
+                    call_arg_strs.append(f"&{self._expr_str(a)}")
+                else:
+                    call_arg_strs.append(self._expr_str(a))
+            self._emit(f"f2c::date_and_time({', '.join(call_arg_strs)});")
+            return
         if name_upper == "RANDOM_NUMBER" and name_upper not in self._known_subroutines:
             args = stmt.get("args", [])
             if args:

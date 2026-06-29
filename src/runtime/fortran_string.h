@@ -948,4 +948,46 @@ inline void time(fstring<N>& t) {
     t = buf;
 }
 
+// DATE_AND_TIME — Fortran 90/95 intrinsic subroutine
+// CALL DATE_AND_TIME(DATE, TIME, ZONE, VALUES)
+// All arguments are optional (void* = nullptr allowed).
+// DATE: CHARACTER*8, returns CCYYMMDD
+// TIME: CHARACTER*10, returns hhmmss.sss (milliseconds = 000)
+// ZONE: CHARACTER*5, returns +/-hhmm
+// VALUES: INTEGER(8), returns [year, month, day, tz_min, hour, min, sec, msec]
+inline void date_and_time(void* date_val, void* time_val, void* zone_val, void* values) {
+    std::time_t now = std::time(nullptr);
+    std::tm* tm = std::localtime(&now);
+    if (date_val) {
+        char buf[9] = {};
+        std::strftime(buf, sizeof(buf), "%Y%m%d", tm);
+        std::memcpy(date_val, buf, 8);
+    }
+    if (time_val) {
+        char buf[11] = {};
+        std::strftime(buf, sizeof(buf), "%H%M%S", tm);
+        std::memcpy(time_val, buf, 8);
+        std::memcpy(static_cast<char*>(time_val) + 8, ".000", 4);
+    }
+    if (zone_val) {
+        int tz_sec = static_cast<int>(tm->tm_gmtoff);
+        int tz_min = tz_sec / 60;
+        int abs_min = std::abs(tz_min);
+        char buf[6] = {};
+        std::snprintf(buf, sizeof(buf), "%+03d%02d", tz_min / 60, abs_min % 60);
+        std::memcpy(zone_val, buf, 5);
+    }
+    if (values) {
+        auto* v = static_cast<f2c_integer*>(values);
+        v[0] = static_cast<f2c_integer>(tm->tm_year + 1900);
+        v[1] = static_cast<f2c_integer>(tm->tm_mon + 1);
+        v[2] = static_cast<f2c_integer>(tm->tm_mday);
+        v[3] = static_cast<f2c_integer>(tm->tm_gmtoff / 60);
+        v[4] = static_cast<f2c_integer>(tm->tm_hour);
+        v[5] = static_cast<f2c_integer>(tm->tm_min);
+        v[6] = static_cast<f2c_integer>(tm->tm_sec);
+        v[7] = 0;
+    }
+}
+
 } // namespace f2c

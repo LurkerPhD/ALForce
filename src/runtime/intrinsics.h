@@ -14,6 +14,8 @@
 #include <random>
 #include <algorithm>
 #include <complex>
+#include <sys/times.h>
+#include <unistd.h>
 
 namespace f2c {
 
@@ -632,6 +634,16 @@ inline void random_number(f2c_real& r) {
     static thread_local std::mt19937_64 _rng_64{std::random_device{}()};
     static thread_local std::uniform_real_distribution<f2c_real> _dist{0.0, 1.0};
     r = _dist(_rng_64);
+}
+
+// ETIME — gfortran extension, returns user+system CPU time
+// CALL ETIME(ARRAY, TOTIM) — ARRAY(1) = user, ARRAY(2) = system, TOTIM = total
+inline void etime(f2c_real* array, f2c_real* totim) {
+    struct tms cpu;
+    times(&cpu);
+    array[0] = static_cast<f2c_real>(cpu.tms_utime) / static_cast<f2c_real>(sysconf(_SC_CLK_TCK));
+    array[1] = static_cast<f2c_real>(cpu.tms_stime) / static_cast<f2c_real>(sysconf(_SC_CLK_TCK));
+    *totim = array[0] + array[1];
 }
 
 } // namespace f2c

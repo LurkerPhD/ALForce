@@ -10202,6 +10202,26 @@ class CppGenerator:
             if args:
                 self._emit(f"f2c::cpu_time({self._expr_str(args[0])});")
             return
+        if name_upper == "ETIME" and name_upper not in self._known_subroutines:
+            args = stmt.get("args", [])
+            if len(args) >= 2:
+                arg_strs = []
+                for a in args:
+                    if isinstance(a, dict) and a.get("__type__") == "Identifier":
+                        aname = a["name"].lower()
+                        _atype = self._local_var_types.get(aname, "")
+                        if "arr<" in _atype or "arr_view<" in _atype:
+                            arg_strs.append(f"{_safe_ident(aname)}.data()")
+                        elif _atype.endswith("*") or aname in getattr(self, '_ptr_vars', set()):
+                            arg_strs.append(_safe_ident(aname))
+                        elif "common_ref<" in _atype:
+                            arg_strs.append(self._addr_of_var(aname))
+                        else:
+                            arg_strs.append(f"&{_safe_ident(aname)}")
+                    else:
+                        arg_strs.append(self._expr_str(a))
+                self._emit(f"f2c::etime({', '.join(arg_strs)});")
+            return
         if name_upper == "DATE" and name_upper not in self._known_subroutines:
             args = stmt.get("args", [])
             if args:

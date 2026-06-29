@@ -1070,6 +1070,24 @@ class CppGenerator:
                         if _sname:
                             self._global_module_proc_map[_sname] = _mod_name
 
+        # Store parse_result on instance for access from _emit_call et al.
+        self._parse_result = parse_result
+
+        # Phase 0.8: Global pre-scan — collect CHARACTER*(*) parameter info across ALL files
+        # so that calls in one file can correctly emit hidden f2c_len arguments for
+        # subroutines/functions defined in other files.
+        for _file_info in parse_result.get("files", []):
+            for _unit in _file_info.get("units", []):
+                if _unit.get("__type__") in ("Subroutine", "Function"):
+                    self._prescan_char_star_params(_unit)
+                for _sub in _unit.get("contains", []):
+                    if _sub.get("__type__") in ("Subroutine", "Function"):
+                        self._prescan_char_star_params(_sub)
+                if _unit.get("__type__") == "Module":
+                    for _sub in _unit.get("contains", []):
+                        if _sub.get("__type__") in ("Subroutine", "Function"):
+                            self._prescan_char_star_params(_sub)
+
         # Pre-initialize accumulated COMMON block sizes (merged across ALL files).
         self._accumulated_common_sizes: dict[str, int] = {}
 
@@ -1743,6 +1761,7 @@ class CppGenerator:
                     _p_strs = []
                     _alt_cnt = 0
                     _p_idx = 0
+                    _hidden_len_fwd = []
                     for _p in _params:
                         if _p.get("type") == "alt_return":
                             _alt_cnt += 1
@@ -1751,13 +1770,17 @@ class CppGenerator:
                             _p_idx += 1
                             _pname = _p.get("name", "x")
                             _p_strs.append(f"void* _p_{_pname}")
+                            # Add hidden f2c_len for CHARACTER*(*) params
+                            _star_indices = self._char_star_params.get(_callee_lower, set())
+                            if (_p_idx - 1) in _star_indices:
+                                _hidden_len_fwd.append(f"f2c_len _f2c_len_{_pname}")
                     _actual = len(_params) - _alt_cnt
                     if _callee_lower in call_arg_counts:
                         _actual = max(_actual, call_arg_counts[_callee_lower])
                     while _p_idx + _alt_cnt < _actual:
                         _p_idx += 1
                         _p_strs.append(f"void* _p_extra_{_p_idx}")
-                    _fwd_p = ", ".join(_p_strs)
+                    _fwd_p = ", ".join(_p_strs + _hidden_len_fwd)
                     _fwd_ret = "f2c_integer" if _alt_cnt > 0 else "void"
                     self._emit(f"{_fwd_ret} {self._abi_name(_callee_lower)}({_fwd_p});")
 
@@ -9366,7 +9389,7 @@ class CppGenerator:
             if tgt_ctype and "integer" in tgt_ctype.lower():
                 h_str = str(value.get("value", "0"))
                 int_size = self._hollerith_int_size(tgt_ctype)
-                val_str = CppGenerator._hollerith_to_int_str(h_str, int_size)
+                val_str = CppGenerator._hollerith_to_f2c_call(h_str, int_size, tgt_ctype)
 
         # CHARACTER literal to integer target: pack chars into little-endian integer
         if (isinstance(value, dict) and value.get("lit_type") == "CHARACTER"
@@ -9398,7 +9421,8 @@ class CppGenerator:
                     inner = raw[1:-1]
                     inner = inner.replace('""', '"')
                 if inner:
-                    val_str = f'f2c::hollerith_to_real("{inner}", {len(inner)})'
+                    escaped = inner.replace('\\', '\\\\').replace('"', '\\"')
+                    val_str = f'f2c::hollerith<f2c_real>("{escaped}")'
 
         # Handle ArrayConstructor: name = {val1, val2, ...}
         if isinstance(value, dict) and value.get("__type__") == "ArrayConstructor":
@@ -10321,10 +10345,22 @@ class CppGenerator:
                     if arg_name in self._char_star_array_params:
                         arg_strs.append(f"_f2c_base_{arg_name}")
                         hidden_len_args.append(f"_f2c_len_{arg_name}")
-                    # Check if this is a local C array of f2c::fstring<N>
+                    # Check if this is a local C array (CHARACTER or non-CHARACTER)
                     elif self._get_var_dim(arg_name):
-                        arg_strs.append(f"{safe_name}[0].data()")
-                        hidden_len_args.append(f"{safe_name}[0].capacity()")
+                        _arg_type = self._local_var_types.get(arg_name, "")
+                        if "f2c::fstring" in _arg_type:
+                            # CHARACTER array: pass first element's data + element capacity
+                            arg_strs.append(f"{safe_name}[0].data()")
+                            hidden_len_args.append(f"{safe_name}[0].capacity()")
+                        elif _arg_type.startswith("f2c::arr<"):
+                            # Non-CHARACTER array: pass raw data pointer + element byte size
+                            # for ABI compatibility with CHARACTER*(*) dummy
+                            arg_strs.append(f"{safe_name}.data()")
+                            hidden_len_args.append(f"sizeof({_safe_ident(arg_name)}[0])")
+                        else:
+                            # Fallback for other array types: pass data pointer + sizeof element
+                            arg_strs.append(f"{safe_name}.data()")
+                            hidden_len_args.append(f"sizeof({_safe_ident(arg_name)}[0])")
                     else:
                         len_expr = f"{safe_name}.capacity()"
                         hidden_len_args.append(len_expr)
@@ -10595,6 +10631,24 @@ class CppGenerator:
 
         # Build final arg list in proper order using subroutine params
         callee_params = getattr(self, '_subroutine_params', {}).get(name.lower(), [])
+        # Fallback: look up params from parse result for cross-file subroutines
+        if not callee_params and name_upper in self._known_subroutines:
+            _pr = getattr(self, '_parse_result', None)
+            if _pr:
+                for _fi in _pr.get("files", []):
+                    for _u in _fi.get("units", []):
+                        if _u.get("name", "").upper() == name_upper and _u.get("__type__") == "Subroutine":
+                            callee_params = _u.get("params", [])
+                            break
+                        # Check entries
+                        for _e in _u.get("entries", []):
+                            if _e.get("name", "").upper() == name_upper:
+                                callee_params = _e.get("params", [])
+                                break
+                        if callee_params:
+                            break
+                    if callee_params:
+                        break
         if callee_params:
             all_arg_strs = []
             alt_idx = 0
@@ -12287,7 +12341,7 @@ class CppGenerator:
                 elif isinstance(value, dict) and value.get("lit_type") == "HOLLERITH":
                     h_str = str(value.get("value", "0"))
                     int_size = self._hollerith_int_size(c_type)
-                    int_str = CppGenerator._hollerith_to_int_str(h_str, int_size)
+                    int_str = CppGenerator._hollerith_to_f2c_call(h_str, int_size, c_type)
                     self._emit(f"constexpr {c_type} {_safe_ident(vlow)} = {int_str};")
                     self._local_var_types[vlow] = c_type
                 else:
@@ -12510,13 +12564,13 @@ class CppGenerator:
                         for v in init_vals:
                             if isinstance(v, tuple) and v[0] == "HOLLERITH":
                                 int_size = self._hollerith_int_size(c_type)
-                                val_strs.append(self._hollerith_to_int_str(v[1], int_size))
+                                val_strs.append(CppGenerator._hollerith_to_f2c_call(v[1], int_size, c_type))
                             else:
                                 val_strs.append(self._data_value_to_cpp(v, c_type))
                         init_str = " = {" + ", ".join(val_strs) + "}"
                     elif isinstance(first_val, tuple) and first_val[0] == "HOLLERITH":
                         int_size = self._hollerith_int_size(c_type)
-                        init_str = " = " + self._hollerith_to_int_str(first_val[1], int_size)
+                        init_str = " = " + CppGenerator._hollerith_to_f2c_call(first_val[1], int_size, c_type)
                     else:
                         init_str = " = " + self._data_value_to_cpp(first_val, c_type)
             elif var_type == "COMMON":
@@ -13728,11 +13782,12 @@ class CppGenerator:
                     return ctype + "{" + re_str + ", " + im_str + "}"
                 return str(val)
             elif lit_type == "HOLLERITH":
-                # Hollerith constant: interpret bytes as bit pattern in f2c_real
+                # Hollerith constant: interpret bytes as bit pattern via constexpr template
                 h_str = str(val)
                 chars = self._hollerith_to_chars(h_str)
-                count = len(chars)
-                return f'f2c::hollerith_to_real("{chars}", {count})'
+                # Escape special C++ string literal characters
+                escaped = chars.replace('\\', '\\\\').replace('"', '\\"')
+                return f'f2c::hollerith<f2c_real>("{escaped}")'
             elif lit_type == "INTEGER":
                 sval = str(val)
                 # Strip Fortran kind suffix (_i4, _i8, etc.)
@@ -14343,8 +14398,16 @@ class CppGenerator:
                                 call_args.append(f"_f2c_base_{aname}")
                                 hidden_len_args.append(f"_f2c_len_{aname}")
                             elif self._get_var_dim(aname):
-                                call_args.append(f"{safe_name}[0].data()")
-                                hidden_len_args.append(f"{safe_name}[0].capacity()")
+                                _arg_type = self._local_var_types.get(aname, "")
+                                if "f2c::fstring" in _arg_type:
+                                    call_args.append(f"{safe_name}[0].data()")
+                                    hidden_len_args.append(f"{safe_name}[0].capacity()")
+                                elif _arg_type.startswith("f2c::arr<"):
+                                    call_args.append(f"{safe_name}.data()")
+                                    hidden_len_args.append(f"sizeof({safe_name}[0])")
+                                else:
+                                    call_args.append(f"{safe_name}.data()")
+                                    hidden_len_args.append(f"sizeof({safe_name}[0])")
                             else:
                                 hidden_len_args.append(f"{safe_name}.capacity()")
                                 call_args.append(f"&{safe_name}")
@@ -14499,8 +14562,16 @@ class CppGenerator:
                             call_args.append(f"_f2c_base_{aname}")
                             hidden_len_args.append(f"_f2c_len_{aname}")
                         elif self._get_var_dim(aname):
-                            call_args.append(f"{safe_name}[0].data()")
-                            hidden_len_args.append(f"{safe_name}[0].capacity()")
+                            _arg_type = self._local_var_types.get(aname, "")
+                            if "f2c::fstring" in _arg_type:
+                                call_args.append(f"{safe_name}[0].data()")
+                                hidden_len_args.append(f"{safe_name}[0].capacity()")
+                            elif _arg_type.startswith("f2c::arr<"):
+                                call_args.append(f"{safe_name}.data()")
+                                hidden_len_args.append(f"sizeof({safe_name}[0])")
+                            else:
+                                call_args.append(f"{safe_name}.data()")
+                                hidden_len_args.append(f"sizeof({safe_name}[0])")
                         else:
                             hidden_len_args.append(f"{safe_name}.capacity()")
                             call_args.append(f"&{safe_name}")
@@ -14629,7 +14700,7 @@ class CppGenerator:
                         right = '"' + chars + '"'
                     elif other_type and "integer" in other_type.lower():
                         int_size = self._hollerith_int_size(other_type)
-                        right = CppGenerator._hollerith_to_int_str(str(right_node.get("value", "0")), int_size)
+                        right = CppGenerator._hollerith_to_f2c_call(str(right_node.get("value", "0")), int_size, other_type)
                     # else: keep hollerith_to_real (default from _expr_str)
                 # Check right side: if left is HOLLERITH, determine type from right
                 if isinstance(left_node, dict) and left_node.get("__type__") == "Literal" and left_node.get("lit_type") == "HOLLERITH":
@@ -14640,7 +14711,7 @@ class CppGenerator:
                         left = '"' + chars + '"'
                     elif other_type and "integer" in other_type.lower():
                         int_size = self._hollerith_int_size(other_type)
-                        left = CppGenerator._hollerith_to_int_str(str(left_node.get("value", "0")), int_size)
+                        left = CppGenerator._hollerith_to_f2c_call(str(left_node.get("value", "0")), int_size, other_type)
                     # else: keep hollerith_to_real (default from _expr_str)
                 # CHARACTER literal compared with real target: wrap with hollerith_to_real
                 if isinstance(right_node, dict) and right_node.get("__type__") == "Literal" and right_node.get("lit_type") == "CHARACTER":
@@ -14656,7 +14727,8 @@ class CppGenerator:
                             inner = raw[1:-1]
                             inner = inner.replace('""', '"')
                         if inner:
-                            right = f'f2c::hollerith_to_real("{inner}", {len(inner)})'
+                            escaped = inner.replace('\\', '\\\\').replace('"', '\\"')
+                            right = f'f2c::hollerith<f2c_real>("{escaped}")'
                 if isinstance(left_node, dict) and left_node.get("__type__") == "Literal" and left_node.get("lit_type") == "CHARACTER":
                     other_name = _get_node_name(right_node)
                     other_type = self._local_var_types.get(other_name, "") if other_name else ""
@@ -14670,7 +14742,8 @@ class CppGenerator:
                             inner = raw[1:-1]
                             inner = inner.replace('""', '"')
                         if inner:
-                            left = f'f2c::hollerith_to_real("{inner}", {len(inner)})'
+                            escaped = inner.replace('\\', '\\\\').replace('"', '\\"')
+                            left = f'f2c::hollerith<f2c_real>("{escaped}")'
                 # When comparing a .to_string() result (from TRIM intrinsic) against
                 # a single CHARACTER literal, promote the char literal to a C++ string
                 # literal.  std::string != char does not compile.
@@ -14984,6 +15057,37 @@ class CppGenerator:
         return chars.ljust(count, ' ')
 
     @staticmethod
+    def _unwrap_array_type(ctype: str) -> str:
+        """Strip f2c::arr<...> wrapper to get the element type, e.g.
+        'f2c::arr<f2c_integer>' -> 'f2c_integer'."""
+        import re
+        m = re.match(r'f2c::arr<(.+)>$', ctype)
+        if m:
+            return m.group(1).split(',')[0].strip()
+        return ctype
+
+    @staticmethod
+    def _hollerith_to_f2c_call(h_str: str, int_size: int, c_type: str = "f2c_integer") -> str:
+        """Convert Hollerith string like '4HGVRF' to f2c::hollerith<{c_type}>("...") call.
+        Pads the characters to int_size bytes with spaces so the compile-time
+        constexpr template produces the same bit pattern as Fortran.
+        Unwraps f2c::arr<...> wrapper automatically.
+        Escapes special characters for C++ string literals."""
+        c_type = CppGenerator._unwrap_array_type(c_type)
+        import re
+        m = re.match(r'(\d+)H(.*)', h_str, re.IGNORECASE)
+        if not m:
+            h_str = h_str.strip()
+            return f'f2c::hollerith<{c_type}>("{h_str}")'
+        count = int(m.group(1))
+        chars = m.group(2)[:count]
+        # Pad with spaces on the right to int_size bytes (Fortran convention)
+        chars = chars[:int_size].ljust(int_size, ' ')
+        # Escape special characters for C++ string literal
+        chars = chars.replace('\\', '\\\\').replace('"', '\\"')
+        return f'f2c::hollerith<{c_type}>("{chars}")'
+
+    @staticmethod
     def _hollerith_int_size_static(c_type: str) -> int:
         """Determine integer byte size from C++ type name for Hollerith packing."""
         ct = c_type.lower()
@@ -15073,7 +15177,7 @@ class CppGenerator:
             # If target is integer type, emit integer literal sized to the target type
             if 'char' not in ctype.lower() and 'fstring' not in ctype.lower():
                 int_size = self._hollerith_int_size(ctype)
-                return CppGenerator._hollerith_to_int_str(h_str, int_size)
+                return CppGenerator._hollerith_to_f2c_call(h_str, int_size, ctype)
             else:
                 # String type: emit as C string literal
                 return '"' + chars + '"'

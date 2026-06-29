@@ -22,11 +22,12 @@ deepf2c_add_convert(gap_mapfns_entry ${FORT_SRCS})
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)
 
-# ── 3) C++ executable (both files converted) ────────────────
+# ── 3) C++ executable (all files converted) ────────────────
 set(GENERATED_CPP
     "${GEN_DIR}/gap_mapfns_entry.cpp"
     "${GEN_DIR}/gp4sp.cpp"
-    "${GEN_DIR}/mapfns_lib.cpp")
+    "${GEN_DIR}/mapfns_lib.cpp"
+    "${GEN_DIR}/common_blocks.cpp")
 set_source_files_properties(${GENERATED_CPP} PROPERTIES GENERATED TRUE)
 
 add_executable(f2c_gap_mapfns_entry_cpp ${GENERATED_CPP})

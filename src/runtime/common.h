@@ -20,6 +20,7 @@
 #include <limits>
 #include <cstring>
 #include <cstdarg>
+#include <type_traits>
 #include <vector>
 #include <algorithm>
 
@@ -390,6 +391,30 @@ constexpr f2c_integer ishft(f2c_integer i, f2c_integer shift) {
         return static_cast<f2c_integer>(static_cast<UT>(i) >> -shift);
     }
     return i;
+}
+
+// ── Hollerith constant helper ──────────────────────────────
+// Packs characters from a string literal into the target type,
+// preserving the bit pattern (as Fortran does).
+//   - For integral types: little-endian byte packing via bit shifts (constexpr-capable)
+//   - For floating-point types: direct memcpy of the bytes into the value
+// Usage: f2c::hollerith<f2c_integer>("UNPA")
+//        f2c::hollerith<f2c_real>("EDGT")
+template<typename T, int N, std::enable_if_t<std::is_integral_v<T>, int> = 0>
+constexpr T hollerith(const char (&s)[N]) {
+    T val = 0;
+    for (int i = 0; i < N - 1 && i < static_cast<int>(sizeof(T)); ++i) {
+        val |= static_cast<T>(static_cast<unsigned char>(s[i])) << (i * 8);
+    }
+    return val;
+}
+
+template<typename T, int N, std::enable_if_t<std::is_floating_point_v<T>, int> = 0>
+inline T hollerith(const char (&s)[N]) {
+    T val = T{0};
+    size_t n = (N - 1 < sizeof(T)) ? N - 1 : sizeof(T);
+    std::memcpy(&val, s, n);
+    return val;
 }
 
 // ── COMMON block binding helper ─────────────────────────────

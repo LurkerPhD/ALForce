@@ -11038,7 +11038,18 @@ class CppGenerator:
             self._emit(f"switch ({expr_str}) {{")
             self.indent_level += 1
             for idx, lbl in enumerate(labels):
-                self._emit(f"case {idx + 1}: goto label_{lbl};")
+                if lbl in self._do_loop_labels and lbl == self._current_do_label:
+                    if lbl in self._do_non_continue_labels:
+                        self._emit(f"case {idx + 1}: goto label_{lbl};")
+                    else:
+                        self._emit(f"case {idx + 1}: continue;")
+                elif lbl in self._do_loop_labels:
+                    if lbl in self._do_non_continue_labels:
+                        self._emit(f"case {idx + 1}: goto label_{lbl};")
+                    else:
+                        self._emit(f"case {idx + 1}: goto label_{lbl}_cont;")
+                else:
+                    self._emit(f"case {idx + 1}: goto label_{lbl};")
             self.indent_level -= 1
             self._emit("}")
 

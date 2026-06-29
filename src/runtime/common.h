@@ -355,6 +355,28 @@ inline T pow_int(common_ref<T> x, f2c_integer m) {
     return f2c::pow_int(static_cast<T>(x), m);
 }
 
+// common_ref<f2c_logical> overloads for logical operators.
+// Without these, `a || b` where both are common_ref<f2c_logical> is ambiguous
+// between built-in operator||(bool, bool) and f2c_logical::operator||(f2c_logical, f2c_logical).
+inline f2c_logical operator||(common_ref<f2c_logical> a, common_ref<f2c_logical> b) {
+    return static_cast<f2c_logical>(a) || static_cast<f2c_logical>(b);
+}
+inline f2c_logical operator&&(common_ref<f2c_logical> a, common_ref<f2c_logical> b) {
+    return static_cast<f2c_logical>(a) && static_cast<f2c_logical>(b);
+}
+inline f2c_logical operator||(bool a, common_ref<f2c_logical> b) {
+    return f2c_logical(a) || static_cast<f2c_logical>(b);
+}
+inline f2c_logical operator&&(bool a, common_ref<f2c_logical> b) {
+    return f2c_logical(a) && static_cast<f2c_logical>(b);
+}
+inline f2c_logical operator||(common_ref<f2c_logical> a, bool b) {
+    return static_cast<f2c_logical>(a) || f2c_logical(b);
+}
+inline f2c_logical operator&&(common_ref<f2c_logical> a, bool b) {
+    return static_cast<f2c_logical>(a) && f2c_logical(b);
+}
+
 // Fortran bitwise intrinsics: AND, OR, XOR, NOT, IAND, IOR, IEOR
 // AND/IAND, OR/IOR, XOR/IEOR are respectively identical (Fortran generic vs specific).
 // IAND/IOR/IEOR just forward to AND/OR/XOR.

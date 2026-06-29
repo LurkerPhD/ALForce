@@ -10267,7 +10267,10 @@ class CppGenerator:
                 self.indent_level += 1
                 self._emit(f"f2c_integer {alt_ret_var} = {sym_name}({', '.join(call_arg_strs)});")
                 for i, lbl in enumerate(alt_labels_list):
-                    self._emit(f"if ({alt_ret_var} == {i + 1}) goto label_{lbl};")
+                    if lbl in self._do_loop_labels and lbl not in self._do_non_continue_labels:
+                        self._emit(f"if ({alt_ret_var} == {i + 1}) goto label_{lbl}_cont;")
+                    else:
+                        self._emit(f"if ({alt_ret_var} == {i + 1}) goto label_{lbl};")
                 self.indent_level -= 1
                 self._emit("}")
             else:
@@ -10704,7 +10707,10 @@ class CppGenerator:
                 self._emit(f"{_safe_ident(pn)} = reinterpret_cast<{pt}*>(*reinterpret_cast<f2c_ptr_int*>(&{_safe_ident(pv)}));")
         for alt_var, alt_labels_list in alt_labels:
             for i, lbl in enumerate(alt_labels_list):
-                self._emit(f"if ({alt_var} == {i + 1}) goto label_{lbl};")
+                if lbl in self._do_loop_labels and lbl not in self._do_non_continue_labels:
+                    self._emit(f"if ({alt_var} == {i + 1}) goto label_{lbl}_cont;")
+                else:
+                    self._emit(f"if ({alt_var} == {i + 1}) goto label_{lbl};")
         if pre_lines or alt_labels:
             self.indent_level -= 1
             self._emit("}")

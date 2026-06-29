@@ -376,6 +376,18 @@ inline f2c_logical operator||(common_ref<f2c_logical> a, bool b) {
 inline f2c_logical operator&&(common_ref<f2c_logical> a, bool b) {
     return static_cast<f2c_logical>(a) && f2c_logical(b);
 }
+inline f2c_logical operator&&(common_ref<f2c_logical> a, f2c_logical b) {
+    return static_cast<f2c_logical>(a) && b;
+}
+inline f2c_logical operator||(common_ref<f2c_logical> a, f2c_logical b) {
+    return static_cast<f2c_logical>(a) || b;
+}
+inline f2c_logical operator&&(f2c_logical a, common_ref<f2c_logical> b) {
+    return a && static_cast<f2c_logical>(b);
+}
+inline f2c_logical operator||(f2c_logical a, common_ref<f2c_logical> b) {
+    return a || static_cast<f2c_logical>(b);
+}
 
 // Fortran bitwise intrinsics: AND, OR, XOR, NOT, IAND, IOR, IEOR
 // AND/IAND, OR/IOR, XOR/IEOR are respectively identical (Fortran generic vs specific).

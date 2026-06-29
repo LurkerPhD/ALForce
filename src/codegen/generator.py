@@ -13723,8 +13723,8 @@ class CppGenerator:
         Only generates arr_view when all dimension sizes are numeric constants,
         since symbolic dims (e.g. n, m) may not be in scope at declaration point.
         Assumed-size (*) or deferred-shape (:) dimensions are replaced with 0
-        ONLY for 1D arrays (stride is unused in flat operator()).
-        Multi-D arrays with any assumed dim fall back to raw pointer.
+        (stride is computed from the first dimension only; last-* dim is unused
+        in column-major operator() formulas).
         Character types are excluded — character array params need raw pointer
         for fstring::write_substr() and other character-specific operations.
         """
@@ -13745,7 +13745,8 @@ class CppGenerator:
                     is_assumed = True
                 if is_assumed:
                     _has_assumed = True
-                    # Use 0 placeholder only for 1D arrays
+                    # Use 0 for assumed-size dim — operator() formula doesn't
+                    # need the last dimension's size (stride comes from d1).
                     dim_strs.append("0")
                     continue
                 sz = self._array_dim_size(d, pname)
@@ -13759,9 +13760,13 @@ class CppGenerator:
                 return None
         if not dim_strs:
             return None
-        # Multi-D arrays with assumed dims: fall back to raw pointer
+        # Multi-D arrays with assumed dims: only use f2c::arr view if the
+        # first dimension has a known constant size (needed for column-major
+        # stride in operator()). If the first dim itself is assumed (':', '*'),
+        # fall back to raw pointer since _dims[0]=0 would zero out the stride.
         if _has_assumed and len(dim_strs) > 1:
-            return None
+            if dim_strs[0] == "0":
+                return None
         n_dim = len(dim_strs)
         dim_arg = "{" + ", ".join(dim_strs) + "}"
         if n_dim == 1:

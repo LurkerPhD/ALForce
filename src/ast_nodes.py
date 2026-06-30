@@ -649,6 +649,7 @@ FORTRAN_INTRINSIC_TO_C = {
     "LNBLNK": "f2c::lnblnk",
     "DACOS":  "std::acos",
     "DASIN":  "std::asin",
+    "DATAN":  "std::atan",
     "DATAN2": "std::atan2",
     "CEILING": "f2c::ceiling",
     "FLOOR":   "f2c::floor",

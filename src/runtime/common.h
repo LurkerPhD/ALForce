@@ -451,16 +451,21 @@ inline T hollerith(const char (&s)[N]) {
     return val;
 }
 
-// ── COMMON block binding helper ─────────────────────────────
-// Sequentially binds each variable to the COMMON buffer at
-// increasing offsets.  Used by the F2C_COMMON macro.
-inline void common_bind_vars(char* /*base*/, int& /*offset*/) {}
+// ── COMMON block binder with comma-operator chaining ────────
+// Usage:  F2C_COMMON(com), num, val;
+// The macro creates a common_binder; each , var invokes var._bind().
+struct common_binder {
+    char* _base;
+    int _offset;
 
-template<typename T, typename... Rest>
-inline void common_bind_vars(char* base, int& offset, T& var, Rest&... rest) {
-    var._bind(base, offset);
-    common_bind_vars(base, offset, rest...);
-}
+    explicit common_binder(char* base) : _base(base), _offset(0) {}
+
+    template<typename T>
+    common_binder& operator,(T& var) {
+        var._bind(_base, _offset);
+        return *this;
+    }
+};
 
 } // namespace f2c
 
@@ -483,17 +488,11 @@ inline void* f2c_arg(T&& val) {
 
 
 // ── Convenience macro for binding COMMON block variables ─────
-// Usage:  F2C_COMMON(com, num, val)
-// Expands to:
-//   do {
-//       int _f2c_ofs_ = 0;
-//       f2c::common_bind_vars(com_, _f2c_ofs_, num, val);
-//   } while(false)
-#define F2C_COMMON(block, ...) \
-    do { \
-        int _f2c_ofs_ = 0; \
-        f2c::common_bind_vars(block##_, _f2c_ofs_, __VA_ARGS__); \
-    } while(false)
+// Usage:  F2C_COMMON(com), num, val;
+// The macro returns a parenthesized temporary common_binder;
+// each , var binds the variable via operator, chaining.
+// Parentheses prevent C++ declaration parsing (most vexing parse).
+#define F2C_COMMON(block) (f2c::common_binder(block##_))
 
 // ── List-directed output format macros (override with -D at compile time) ──
 // Match gfortran defaults: INTEGER→I12, REAL→F13.8, DOUBLE→1PE24.15E2

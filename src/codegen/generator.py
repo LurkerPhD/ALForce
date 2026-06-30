@@ -4370,7 +4370,7 @@ class CppGenerator:
             if nonstr_vars and not str_vars and can_use_macro:
                 # Pure non-string block: use F2C_COMMON macro (lowercase for ABI)
                 var_list = ", ".join(_safe_ident(vn) for vn in nonstr_vars)
-                self._emit(f"F2C_COMMON({bname.lower()}, {var_list});");
+                self._emit(f"F2C_COMMON({bname.lower()}), {var_list};");
             elif nonstr_vars:
                 # Mixed string/non-string: emit explicit binding block
                 self._emit("{")

@@ -9,7 +9,7 @@
         "COPILOT_OFFLINE": "true"
     },
     "tests": [
-        "处理问题: {first_todo}，流程为：",
+        "处理问题: {first_todo}，流程为（严格按照该顺序执行）：",
         "1. 修复deepf2c使其PASS，修复的时候注意先观察git历史，理解原代码这么写的原因，不要破坏已有功能",
         "2. 做全量回归测试，跑全量的小案例回归测试 python3 run.py 和 python3 run.py -i8(i4和i8模式) 所有tests案例必须都PASS(0 FAIL 0 DIFF)，记住，修改之前所有案例（除了SKIP的）都是能通过的，不允许出现任何回归，任何FAIL或DIFF都必须修复，确保deepf2c的功能没有被破坏",
         "3. 用python3 upd_todo.py 更新todo.md",
@@ -17,11 +17,11 @@
         "5. 然后提交，提交信息用英文写"
     ],
     "nastran": [
-        "使用 nastran-debug skill 处理 {key}, 不允许用fortran版fallback来处理。流程为：",
+        "使用 nastran-debug skill 处理 {key}, 不允许用fortran版fallback来处理。流程为（严格按照该顺序执行）：",
         "1. 提炼最小案例，该案例在当前deepf2c下应该失败",
         "2. 确认当前deepf2c下这个最小案例是FAIL或DIFF，而fortran版本可以正常构建运行，对这个算例进行单独提交",
         "3. 修复deepf2c，修复的目的是使得这个最小案例PASS",
-        "4. 再次测试 {key} ，循环2-3，直到  {key} 的cpp版nastran通过PASS",
+        "4. 再次测试 {key} ，如果成功则到下一步；如果依然失败，说明最小案例并没抓住所有问题，修复不完全，这时循环1-3，直到  {key} 的cpp版nastran通过PASS",
         "5. 每次cpp从FAIL修复成PASS之后，如果有对deepf2c的改动，跑全量的小案例回归测试 python3 run.py 和 python3 run.py -i8(i4和i8模式) 所有tests案例必须都PASS(0 FAIL 0 DIFF)，记住，修改之前所有案例（除了SKIP的）都是能通过的，不允许出现任何回归，任何FAIL或DIFF都必须修复，确保deepf2c的功能没有被破坏",
         "6. 做git提交。"
     ]

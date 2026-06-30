@@ -6902,6 +6902,7 @@ class CppGenerator:
                         safe_vlow = _safe_ident(pname_low)
                         param_strs.append(f"void* _p_{pname}")
                         self._param_void_ptrs[pname_low] = f"_p_{pname}"
+                        self._local_var_types[pname_low] = ptype
                         _n_dim = len(pdims) if len(pdims) >= 1 else 1
                         cast_lines.append(f"{ptype} {safe_vlow}(static_cast<{base_type}*>(_p_{pname}), std::array<int, {_n_dim}>{{")
                         # Resolve dimension values

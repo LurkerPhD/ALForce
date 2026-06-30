@@ -474,7 +474,14 @@ clean:
 
 
 def regenerate_makefiles(build_dir: Path, converted: set[str], fflags: str, cxxflags: str) -> None:
-    """Write Makefiles for root, mis/, bd/, mds/ with current converted set."""
+    """Write Makefiles for root, mis/, bd/, mds/ with current converted set.
+
+    *converted* may contain relative-path keys (``"mis/sdr1a"``) or bare stems
+    (``"sdr1a"``).  The Makefiles compare against bare stems, so the prefix is
+    stripped automatically.
+    """
+    # Normalize: strip subdir/ prefix — Makefiles compare against bare stems.
+    bare_stems = {s.split('/')[-1] for s in converted}
     build_mis = build_dir / 'mis'
     build_bd  = build_dir / 'bd'
     build_mds = build_dir / 'mds'
@@ -482,19 +489,25 @@ def regenerate_makefiles(build_dir: Path, converted: set[str], fflags: str, cxxf
     (build_dir / 'Makefile').write_text(
         _gen_root_makefile(build_dir, cxxflags))
     (build_mis / 'Makefile').write_text(
-        _gen_mis_makefile(build_mis, converted, fflags, cxxflags))
+        _gen_mis_makefile(build_mis, bare_stems, fflags, cxxflags))
     (build_bd / 'Makefile').write_text(
-        _gen_bd_makefile(build_bd, converted, fflags, cxxflags))
+        _gen_bd_makefile(build_bd, bare_stems, fflags, cxxflags))
     (build_mds / 'Makefile').write_text(
-        _gen_mds_makefile(build_mds, build_bd, build_mis, converted, fflags, cxxflags))
+        _gen_mds_makefile(build_mds, build_bd, build_mis, bare_stems, fflags, cxxflags))
 
 
 # ═══════════════════════════════════════════════════════════════
 # Phase 3 — Build
 # ═══════════════════════════════════════════════════════════════
 
-def build_all(build_dir: Path, jobs: int, fflags: str = '', cxxflags: str = '') -> tuple[bool, str]:
+def build_all(build_dir: Path, jobs: int, fflags: str = '', cxxflags: str = '',
+              incremental: bool = False) -> tuple[bool, str]:
     """Build root (libfcom.so) + MIS library + BD objects + MDS executables.
+
+    When *incremental* is True, only .o files for the current WIP stems are
+    removed (the caller must do this before calling).  All other .o files
+    are preserved so that make can skip them, dramatically speeding up
+    per-file testing.
 
     Returns (success, full_build_output).  No output is printed to screen."""
     build_mis = build_dir / 'mis'
@@ -502,8 +515,10 @@ def build_all(build_dir: Path, jobs: int, fflags: str = '', cxxflags: str = '') 
     build_mds = build_dir / 'mds'
     build_bin = build_dir / 'bin'
 
-    # Always clean old objects so every build starts from scratch
-    _clean_objects(build_dir)
+    # Full build: clean all objects for a fresh start.
+    # Incremental: only the caller's WIP .o files were removed; make reuses the rest.
+    if not incremental:
+        _clean_objects(build_dir)
 
     parts: list[str] = []
 
@@ -717,9 +732,10 @@ def _run_copilot(stem: str, subdir: str, status: str, build_dir: Path) -> int:
 
 def _reconvert_all(all_stems: set[str], f2c_temp: Path, build_dir: Path) -> bool:
     """Re-run the deepf2c pipeline on ALL currently-converted files (copilot may
-    have changed the transpiler or runtime).  Copies regenerated .cpp/.h into
-    the build dir for EVERY stem in *all_stems*, so that previous successes
-    also benefit from the latest deepf2c.
+    have changed the transpiler or runtime).  *all_stems* contains relative-path
+    keys (e.g. ``\"mis/a42a8\"``).  Copies regenerated .cpp/.h into the build dir
+    for EVERY stem in *all_stems*, so that previous successes also benefit from
+    the latest deepf2c.
 
     Returns True if the pipeline succeeded for all files, False if any failed.
     """
@@ -727,7 +743,7 @@ def _reconvert_all(all_stems: set[str], f2c_temp: Path, build_dir: Path) -> bool
         print(f"    {_C['yellow']}[reconvert]{_C['reset']} Nothing to reconvert")
         return True
 
-    # Build stem→subdir map from source directories
+    # Build stem→subdir map from source directories (fallback)
     _stem_sub: dict[str, str] = {}
     for d, name in ((SOURCE_MIS, 'mis'), (SOURCE_MDS, 'mds'), (SOURCE_BD, 'bd')):
         for f in d.glob('*.f'):
@@ -736,8 +752,15 @@ def _reconvert_all(all_stems: set[str], f2c_temp: Path, build_dir: Path) -> bool
     stems_list = sorted(all_stems)
     src_files: list[Path] = []
     for s in stems_list:
+        # s is a relative-path key like "mis/a42a8"
+        if '/' in s:
+            subdir, stem = s.split('/', 1)
+        else:
+            # bare stem fallback
+            stem = s
+            subdir = _stem_sub.get(stem, 'mis')
         for base in (SOURCE_MIS, SOURCE_MDS, SOURCE_BD):
-            p = base / f'{s}.f'
+            p = base / f'{stem}.f'
             if p.exists():
                 src_files.append(p)
                 break
@@ -762,14 +785,18 @@ def _reconvert_all(all_stems: set[str], f2c_temp: Path, build_dir: Path) -> bool
 
     # Copy all regenerated .cpp/.h into build dir
     for s in stems_list:
-        sub = _stem_sub.get(s, 'mis')
+        if '/' in s:
+            subdir, stem = s.split('/', 1)
+        else:
+            stem = s
+            subdir = _stem_sub.get(stem, 'mis')
         for ext in ('.cpp', '.h'):
             # Try flat f2c_temp first (pipeline may not organize)
-            src = f2c_temp / f'{s}{ext}'
+            src = f2c_temp / f'{stem}{ext}'
             if not src.exists():
-                src = f2c_temp / sub / f'{s}{ext}'
+                src = f2c_temp / subdir / f'{stem}{ext}'
             if src.exists():
-                shutil.copy2(str(src), str(build_dir / sub / f'{s}{ext}'))
+                shutil.copy2(str(src), str(build_dir / subdir / f'{stem}{ext}'))
 
     if not ok:
         print(f"    {_C['red']}[reconvert]{_C['reset']} Pipeline failed")
@@ -787,7 +814,7 @@ def _clean_objects(build_dir: Path) -> None:
             o.unlink(missing_ok=True)
 
 
-def _clean_cpp_h(build_dir: Path, stem_to_subdir: dict[str, str]) -> None:
+def _clean_cpp_h(build_dir: Path) -> None:
     """Remove all .cpp/.h files from the build subdirs (fallback to .f symlinks)."""
     for sub in ('mis', 'mds', 'bd'):
         d = build_dir / sub
@@ -823,9 +850,9 @@ def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
     regenerate_makefiles(build_dir, test_set, fflags, cxxflags)
 
     log_dir = build_dir / 'f2c_log'
-    log_dir.mkdir(parents=True, exist_ok=True)
-    build_log = log_dir / f'{stem}.log'
-    test_log  = log_dir / f'{stem}_test.log'
+    (log_dir / subdir).mkdir(parents=True, exist_ok=True)
+    build_log = log_dir / subdir / f'{stem}.log'
+    test_log  = log_dir / subdir / f'{stem}_test.log'
 
     # ── Retry loop (only for copilot mode) ──
     max_attempts = 20 if copilot else 1
@@ -958,14 +985,20 @@ def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
     }
 
 
-def _build_and_benchmark(pass_wip_stems: set[str], stem_to_subdir: dict[str, str],
+def _build_and_benchmark(pass_wip_stems: set[str],
                         f2c_temp: Path, build_dir: Path,
-                        fflags: str, cxxflags: str, jobs: int) -> tuple[bool, str, str, float]:
+                        fflags: str, cxxflags: str, jobs: int,
+                        incremental: bool = False) -> tuple[bool, str, str, float]:
     """Build all PASS+WIP as .cpp (rest as .f), run benchmark.
+
+    *pass_wip_stems* contains relative-path keys (e.g. ``"mis/a42a8"``).
+    See :func:`incremental_test` for details.
 
     - Copies .cpp/.h for every stem in *pass_wip_stems* from f2c_temp → build dir.
     - Removes .cpp/.h for stems NOT in pass_wip_stems (revert to .f symlink).
     - Regenerates Makefiles, builds, runs benchmark.
+    - When *incremental* is True, only deletes .o files for WIP stems before
+      building (make reuses the rest), speeding up per-file testing.
     - Returns (build_ok, build_output, benchmark_fail_details, bench_elapsed).
     If build_ok is True, build_output contains the benchmark output.
     bench_elapsed is 0.0 when build failed.
@@ -980,15 +1013,22 @@ def _build_and_benchmark(pass_wip_stems: set[str], stem_to_subdir: dict[str, str
             h.unlink(missing_ok=True)
 
     for s in pass_wip_stems:
-        sub = stem_to_subdir.get(s, 'mis')
+        subdir, stem = s.split('/', 1)
         for ext in ('.cpp', '.h'):
-            src = f2c_temp / s if (f2c_temp / s).with_suffix(ext).exists() else f2c_temp / sub / f'{s}{ext}'
+            src = (f2c_temp / s).with_suffix(ext) if (f2c_temp / s).with_suffix(ext).exists() else f2c_temp / subdir / f'{stem}{ext}'
             # Also check flat f2c_temp
-            alt = f2c_temp / f'{s}{ext}'
+            alt = f2c_temp / f'{stem}{ext}'
             if alt.exists():
                 src = alt
             if src.exists():
-                shutil.copy2(str(src), str(build_dir / sub / f'{s}{ext}'))
+                shutil.copy2(str(src), str(build_dir / subdir / f'{stem}{ext}'))
+
+    # ── Incremental: remove only the .o files for WIP stems ──
+    if incremental:
+        for s in pass_wip_stems:
+            subdir, stem = s.split('/', 1)
+            o = build_dir / subdir / f'{stem}.o'
+            o.unlink(missing_ok=True)
 
     regenerate_makefiles(build_dir, pass_wip_stems, fflags, cxxflags)
 
@@ -996,7 +1036,7 @@ def _build_and_benchmark(pass_wip_stems: set[str], stem_to_subdir: dict[str, str
     log_dir = build_dir / 'f2c_log'
     log_dir.mkdir(parents=True, exist_ok=True)
 
-    ok, build_output = build_all(build_dir, jobs, fflags, cxxflags)
+    ok, build_output = build_all(build_dir, jobs, fflags, cxxflags, incremental=incremental)
     if not ok:
         return False, build_output, '', 0.0
 
@@ -1035,6 +1075,8 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
                      copilot: bool = False,
                      no_fallback: bool = False,
                      resume: bool = False,
+                     incremental: bool = False,
+                     retry: bool = False,
                      fflags: str = '', cxxflags: str = '') \
                      -> tuple[set[str], dict]:
     """State-machine incremental test.
@@ -1052,24 +1094,33 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
     from collections import OrderedDict
 
     # ── Initialize state ──
-    stem_to_subdir: dict[str, str] = {}
+    # Keys are relative paths: "subdir/stem" (e.g. "mis/a42a8")
+    # Preserve insertion order — user can reorder f2c_state.json to control the sequence.
+    relpath_keys: list[str] = []
     for src, sub in success_src_subdir:
-        stem_to_subdir[src.stem] = sub
+        relpath_keys.append(f"{sub}/{src.stem}")
 
     # Load existing state only when --resume
     state_path = build_dir / STATE_FILE
     if resume and state_path.exists():
         saved = json.loads(state_path.read_text())
         stem_status: dict[str, str] = saved.get('stem_status', {})
+
+        # --retry: reset WIP, BUILD_FAIL (and other non-PASS states) to TODO
+        # so they will be retried.  PASS stays as-is.
+        if retry:
+            RETRY_RESET = ('WIP', 'BUILD_FAIL') #, 'TIMEOUT', 'SLOW', 'CRASHED', 'BENCHMARK_FAIL'
+            for k in list(stem_status.keys()):
+                if stem_status[k] in RETRY_RESET:
+                    stem_status[k] = 'TODO'
     else:
         stem_status = {}
 
     # New stems that haven't been triaged yet → TODO
     # (when not --resume, this means ALL stems start as TODO)
-    for src, sub in success_src_subdir:
-        s = src.stem
-        if s not in stem_status:
-            stem_status[s] = 'TODO'
+    for rk in relpath_keys:
+        if rk not in stem_status:
+            stem_status[rk] = 'TODO'
 
     def _save():
         state = {
@@ -1089,29 +1140,30 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
     # copilot, stem stays WIP, loop naturally picks it again.
     copilot_attempts: dict[str, int] = {}
     while True:
-        # Find first TODO or WIP
-        next_stem = ''
-        for s in sorted(stem_status.keys()):
+        # Find first TODO or WIP.
+        # Iterate in dict insertion order (preserved from f2c_state.json)
+        # so the user can control the sequence by editing the JSON.
+        next_key = ''
+        for s in stem_status:
             st = stem_status[s]
             if st in ('TODO', 'WIP'):
-                next_stem = s
+                next_key = s
                 break
-        if not next_stem:
+        if not next_key:
             print(f"  All tasks complete — {len([v for v in stem_status.values() if v=='PASS'])} PASS")
             break
 
-        subdir = stem_to_subdir.get(next_stem, 'mis')
-        key = f"{subdir}/{next_stem}"
+        subdir, next_stem = next_key.split('/', 1)
 
         # Mark WIP if TODO
-        if stem_status[next_stem] == 'TODO':
-            stem_status[next_stem] = 'WIP'
-            copilot_attempts[next_stem] = 0
+        if stem_status[next_key] == 'TODO':
+            stem_status[next_key] = 'WIP'
+            copilot_attempts[next_key] = 0
             _save()
             print("--------------------------------------------")
-            print(f"  {_C['cyan']}[WIP]{_C['reset']} {key}")
+            print(f"  {_C['cyan']}[WIP]{_C['reset']} {next_key}")
 
-        # Compute PASS+WIP set
+        # Compute PASS+WIP set (keys are relative paths)
         pass_wip = {s for s, st in stem_status.items() if st in ('PASS', 'WIP')}
 
         # Show current pass/fail totals (for status line later)
@@ -1123,10 +1175,13 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
         print(f"  building ({len(pass_wip)} cpp, {len(stem_status) - len(pass_wip)} f files) ...", end=' ', flush=True)
         build_start = time.monotonic()
         build_ok, build_output, fail_details, _bench_elapsed = _build_and_benchmark(
-            pass_wip, stem_to_subdir, f2c_temp, build_dir, fflags, cxxflags, jobs)
+            pass_wip, f2c_temp, build_dir, fflags, cxxflags, jobs,
+            incremental=incremental)
         build_elapsed = time.monotonic() - build_start
 
-        build_log = log_dir / f'{next_stem}.log'
+        sub_log_dir = log_dir / subdir
+        sub_log_dir.mkdir(parents=True, exist_ok=True)
+        build_log = sub_log_dir / f'{next_stem}.log'
         build_log.write_text(build_output)
 
         # Compute failure breakdown for status line
@@ -1146,7 +1201,7 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
             print(f"  [{c['green']}{n_pass}({pc_pass:.1f}%){c['reset']} | "
                   f"{c['red']}{n_bfail_next}({pc_bfail:.1f}%){c['reset']} | "
                   f"{c['yellow']}{n_bench_fail}({pc_benf:.1f}%){c['reset']}]"
-                  f" {key}", flush=True)
+                  f" {next_key}", flush=True)
         elif fail_details:
             n_benf_next = n_bench_fail + 1
             # Benchmark failed – parse breakdown from benchmark output
@@ -1166,7 +1221,7 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
             print(f"  [{c['green']}{n_pass}({pc_pass:.1f}%){c['reset']} | "
                   f"{c['red']}{n_build_fail}({pc_bfail:.1f}%){c['reset']} | "
                   f"{c['yellow']}{n_benf_next}({pc_benf:.1f}%){c['reset']}]"
-                  f" {key}", flush=True)
+                  f" {next_key}", flush=True)
         else:
             print(f"{c['green']}PASS time: {build_elapsed:.1f}s{c['reset']}")
             # Benchmark succeeded – also print breakdown
@@ -1187,8 +1242,8 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
             print(f"  [{c['green']}{n_pass_next}({pc_pass:.1f}%){c['reset']} | "
                   f"{c['red']}{n_build_fail}({pc_bfail:.1f}%){c['reset']} | "
                   f"{c['yellow']}{n_bench_fail}({pc_benf:.1f}%){c['reset']}]"
-                  f" {key}", flush=True)
-            stem_status[next_stem] = 'PASS'
+                  f" {next_key}", flush=True)
+            stem_status[next_key] = 'PASS'
             _save()
             # Compute binary hash
             nastran_exe = build_dir / 'bin' / 'nastran'
@@ -1224,7 +1279,7 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
         if not copilot:
             if no_fallback:
                 print(f"    {_C['red']}FAIL{_C['reset']} — stopping (--no-fallback)")
-                stem_status[next_stem] = _fail_type
+                stem_status[next_key] = _fail_type
                 _save()
                 _append_result(build_dir, {
                     'stem': next_stem, 'subdir': subdir,
@@ -1237,8 +1292,8 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
                 })
                 pass_set = {s for s, st in stem_status.items() if st == 'PASS'}
                 return pass_set, stem_status
-            stem_status[next_stem] = _fail_type
-            _clean_cpp_h(build_dir, stem_to_subdir)
+            stem_status[next_key] = _fail_type
+            _clean_cpp_h(build_dir)
             _save()
             _append_result(build_dir, {
                 'stem': next_stem, 'subdir': subdir,
@@ -1255,23 +1310,23 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
             continue  # stem is FAIL, loop picks next TODO/WIP
 
         # ── Copilot mode ──
-        n_attempts = copilot_attempts.get(next_stem, 0)
+        n_attempts = copilot_attempts.get(next_key, 0)
         if n_attempts >= MAX_COPILOT_ATTEMPTS:
             print(f"    copilot exhausted {MAX_COPILOT_ATTEMPTS} attempts — giving up")
-            stem_status[next_stem] = _fail_type
+            stem_status[next_key] = _fail_type
             _save()
             if not keep_going:
                 pass_set = {s for s, st in stem_status.items() if st == 'PASS'}
                 return pass_set, stem_status
             continue  # loop picks next TODO/WIP (this one stays WIP but skipped by max attempts)
 
-        copilot_attempts[next_stem] = n_attempts + 1
+        copilot_attempts[next_key] = n_attempts + 1
         status_msg = fail_details.split(';')[0].strip() if fail_details else 'BUILD_FAIL'
         py_before = _snapshot_py_files(PROJECT_ROOT)
         rc = _run_copilot(next_stem, subdir, status_msg, build_dir)
         if rc != 0:
-            print(f"    copilot gave up — {key} stays WIP")
-            stem_status[next_stem] = _fail_type
+            print(f"    copilot gave up — {next_key} stays WIP")
+            stem_status[next_key] = _fail_type
             _save()
             if not keep_going:
                 pass_set = {s for s, st in stem_status.items() if st == 'PASS'}
@@ -1420,6 +1475,8 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
           copilot: bool = False, no_fallback: bool = False,
           targets: 'list[str]' = None,
           fallback_after_test: bool = False,
+          incremental: bool = False,
+          retry: bool = False,
           mode: str = 'debug') -> None:
     """Orchestrate the full pipeline."""
     build_dir = build_dir.resolve()
@@ -1596,6 +1653,8 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
             copilot=copilot,
             no_fallback=no_fallback,
             resume=resume,
+            incremental=incremental,
+            retry=retry,
             fflags=fflags, cxxflags=cxxflags)
     else:
         final_pass_set = set()
@@ -1679,10 +1738,22 @@ def main() -> None:
                         default='debug',
                         help='Build mode: debug (-O0 -g) or release (-O2)'
                              ' (default: debug)')
+    parser.add_argument('--incremental', '-i', action='store_true',
+                        help='Incremental build: during per-file testing, only '
+                             'recompile the WIP .cpp (delete its .o, rebuild, '
+                             'relink).  Other .o files are preserved so make '
+                             'can skip them.  Much faster for large test sets '
+                             'but may mask ABI conflicts between .cpp objects.')
+    parser.add_argument('--retry', action='store_true',
+                        help='Like --resume, but also resets WIP, BUILD_FAIL, '
+                             'and other non-PASS states back to TODO so they '
+                             'will be retried.  Implies --resume.')
     args = parser.parse_args()
 
     if args.no_fallback and args.keep_going:
         parser.error("--no-fallback conflicts with -k/--keep-going")
+    if args.retry:
+        args.resume = True
 
     build(Path(args.build_dir), args.jobs,
           clean=args.clean, dry_run=args.dry_run, resume=args.resume,
@@ -1690,6 +1761,8 @@ def main() -> None:
           copilot=args.copilot, no_fallback=args.no_fallback,
           targets=args.target or None,
           fallback_after_test=args.fallback_after_test,
+          incremental=args.incremental,
+          retry=args.retry,
           mode=args.mode)
 
 

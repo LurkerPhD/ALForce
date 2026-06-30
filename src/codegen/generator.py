@@ -3714,6 +3714,19 @@ class CppGenerator:
                     # Base is a non-COMMON scalar — use reinterpret_cast for type aliasing.
                     # This handles EQUIVALENCE between different types (e.g. BYTE and CHARACTER*1,
                     # or INTEGER*8 and INTEGER, where the base and alias have different sizes).
+                    # If the base variable hasn't been declared yet, emit a declaration for it.
+                    if safe_base not in self._emitted_vars and base_name not in self._emitted_vars:
+                        _btype = self._get_implicit_type(scope_unit, base_name)
+                        # Check for DATA initializer
+                        _bdata = getattr(self, '_current_data_map', {}).get(base_name, [])
+                        if not _bdata:
+                            _bdata = getattr(self, '_file_data_map', {}).get(base_name, [])
+                        if _bdata:
+                            _bdval = self._data_value_to_cpp(_bdata[0], _btype)
+                            self._emit(f"static {_btype} {safe_base} = {_bdval};")
+                        else:
+                            self._emit(f"static {_btype} {safe_base} = {{0}};")
+                        self._emitted_vars.add(base_name)
                     char_len = var_char_len.get(vname, 0)
                     if c_type == "char" and char_len > 0:
                         alias_type = f"f2c::fstring<{char_len}>"
@@ -5107,6 +5120,27 @@ class CppGenerator:
                     self._emitted_vars.add(f"_f2c_assign_{av}")
             self._emit()  # blank line after declarations
 
+        # Emit declarations for EQUIVALENCE base variables with DATA
+        # that are not otherwise declared (e.g., DATA on the base of a
+        # local-to-local EQUIVALENCE where the base is never directly used).
+        _equiv_bases_with_data = set()
+        for _aname, (_bname, _, _) in list(equiv_map.items()):
+            if _bname not in common_names and _bname not in self._emitted_vars:
+                _bdata = data_map.get(_bname, [])
+                if not _bdata:
+                    # Also check file-level data_map
+                    _fdata = getattr(self, '_file_data_map', {})
+                    _bdata = _fdata.get(_bname, [])
+                if _bdata:
+                    _ctype = self._get_implicit_type(prog, _bname)
+                    _safe_bname = _safe_ident(_bname)
+                    self._emit(f"static {_ctype} {_safe_bname} = {self._data_value_to_cpp(_bdata[0], _ctype)};")
+                    self._emitted_vars.add(_bname)
+                    declared.add(_bname)
+                    _equiv_bases_with_data.add(_bname)
+        if _equiv_bases_with_data:
+            self._emit()
+
         # Emit EQUIVALENCE alias references (after all variables are declared)
         self._emit_equivalence_refs(equiv_map, prog, common_names)
 
@@ -6470,6 +6504,27 @@ class CppGenerator:
                 self._emit(f"f2c_integer _f2c_assign_{av} = {{0}};")
                 self._emitted_vars.add(f"_f2c_assign_{av}")
         self._emit()  # blank line after declarations
+
+        # Emit declarations for EQUIVALENCE base variables with DATA
+        # that are not otherwise declared (e.g., DATA on the base of a
+        # local-to-local EQUIVALENCE where the base is never directly used).
+        _equiv_bases_with_data = set()
+        for _aname, (_bname, _, _) in list(equiv_map.items()):
+            if _bname not in common_names and _bname not in self._emitted_vars:
+                _bdata = data_map.get(_bname, [])
+                if not _bdata:
+                    # Also check file-level data_map for EQUIVALENCE base DATA
+                    _fdata = getattr(self, '_file_data_map', {})
+                    _bdata = _fdata.get(_bname, [])
+                if _bdata:
+                    _ctype = self._get_implicit_type(sub, _bname)
+                    _safe_bname = _safe_ident(_bname)
+                    self._emit(f"static {_ctype} {_safe_bname} = {self._data_value_to_cpp(_bdata[0], _ctype)};")
+                    self._emitted_vars.add(_bname)
+                    declared.add(_bname)
+                    _equiv_bases_with_data.add(_bname)
+        if _equiv_bases_with_data:
+            self._emit()
 
         # Emit EQUIVALENCE alias references (after all variables are declared)
         self._emit_equivalence_refs(equiv_map, sub, common_names)

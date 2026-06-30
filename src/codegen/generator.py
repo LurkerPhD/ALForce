@@ -6341,10 +6341,12 @@ class CppGenerator:
         if _entry_save_names:
             for vn in sorted(_entry_save_names):
                 self._emit(f"auto& {vn} = _f2c_save_{name.lower()}_{vn};")
+                self._emitted_vars.add(vn)
         # Emit reference aliases for file-scope shared local variables (used by entries)
         if _entry_shared_locals:
             for vn in sorted(_entry_shared_locals):
                 self._emit(f"auto& {vn} = _f2c_shared_{name.lower()}_{vn};")
+                self._emitted_vars.add(vn)
 
         # Emit COMMON variable local references into the extern C buffer
         self._emit_common_refs(common_names, body)
@@ -6759,6 +6761,7 @@ class CppGenerator:
                 parent_name = parent.get("name", "unknown")
                 for vn in sorted(_entry_shared_locals):
                     self._emit(f"auto& {vn} = _f2c_shared_{parent_name.lower()}_{vn};")
+                    self._emitted_vars.add(vn)
             
             # Implicit variable declarations from entry body
             if entry_body:
@@ -7059,6 +7062,7 @@ class CppGenerator:
             parent_name = parent.get("name", "unknown")
             for vn in sorted(parent_save_names):
                 self._emit(f"auto& {vn} = _f2c_save_{parent_name.lower()}_{vn};")
+                self._emitted_vars.add(vn)
         # Emit reference aliases for file-scope shared local variables (used by entries)
         if _entry_shared_locals:
             parent_name = parent.get("name", "unknown")
@@ -7066,6 +7070,7 @@ class CppGenerator:
                 if vn in param_names:
                     continue
                 self._emit(f"auto& {vn} = _f2c_shared_{parent_name.lower()}_{vn};")
+                self._emitted_vars.add(vn)
 
         # ── COMMON variable references (shared from parent) ──
         if parent_common_names:
@@ -7601,10 +7606,12 @@ class CppGenerator:
         if _entry_save_names:
             for vn in sorted(_entry_save_names):
                 self._emit(f"auto& {vn} = _f2c_save_{name.lower()}_{vn};")
+                self._emitted_vars.add(vn)
         # Emit reference aliases for file-scope shared local variables (used by entries)
         if _entry_shared_locals:
             for vn in sorted(_entry_shared_locals):
                 self._emit(f"auto& {vn} = _f2c_shared_{name.lower()}_{vn};")
+                self._emitted_vars.add(vn)
 
         # Emit COMMON variable local references into the extern C buffer
         self._emit_common_refs(common_names, body)
@@ -7974,12 +7981,14 @@ class CppGenerator:
             # Add reference aliases for shared SAVE'd variables
             for vn in sorted(entry_save_names):
                 self._emit(f"auto& {vn} = _f2c_save_{name.lower()}_{vn};")
+                self._emitted_vars.add(vn)
             # Add reference aliases for file-scope shared local variables
             # (exclude names that are this entry's own parameters — they are cast from void*)
             _param_names_entry = {p.get("name", "").lower() for p in eparams}
             for vn in sorted(entry_shared_locals):
                 if vn not in _param_names_entry:
                     self._emit(f"auto& {vn} = _f2c_shared_{name.lower()}_{vn};")
+                    self._emitted_vars.add(vn)
                     # Register the type in _local_var_types so temp variable generation works
                     if vn in self._local_var_types:
                         pass  # Already known

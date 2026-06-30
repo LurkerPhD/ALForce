@@ -24,13 +24,6 @@ pypy3 run.py --int8            # 8-byte integer & real flags
 pypy3 run.py -k                # Continue on failure
 pypy3 run.py --fc ifort        # Use ifort (default)
 pypy3 run.py --fc gfortran     # Use gfortran
-
-# Pipeline (standalone conversion)
-pypy3 run_pipeline.py path/to/source.f
-pypy3 run_pipeline.py src/ --to-step parse  # Stop at parse step
-
-# Parser-only smoke test
-pypy3 test_parse.py
 ```
 
 Generated C++ code must closely mirror the original Fortran structure — no large boilerplate blocks, no unnecessary wrapper classes or abstraction layers. Complex semantics go into runtime headers; the generated code stays lean and idiomatic.
@@ -48,6 +41,8 @@ Any modification to files under `deepf2c/` (lexer, parser, analyzer, codegen, ru
 ```bash
 python3 run.py --int8
 ```
+
+> **Important**: Do NOT pass `-j` to the full regression command. The test runner manages parallelism internally via CMake/CTest's job server; an external `-j` flag interferes with it and can cause flaky results.
 
 **Requirements**:
 - `build_test/test_run.log`: **all tests PASS** (0 FAIL, 0 DIFF)
@@ -215,7 +210,11 @@ build_test/
 
 ### Fortran Output Caching
 
-`tests/{name}_{FC}.txt` caches Fortran stdout. If it exists, `run.py diff` skips the Fortran build and `f2c_diff.py` reads it directly. Rebuild with `--run fort`.
+`tests/{name}_{FC}_i{mode}.txt` caches Fortran stdout
+(e.g. `tests/a42a8_ifort_i4.txt`, `tests/a42a8_ifort_i8.txt`,
+`tests/a42a8_gfortran_i4.txt`).  `{mode}` = `4` (i4) or `8` (i8).
+If it exists, `run.py diff` skips the Fortran build and `f2c_diff.py`
+reads it directly.  Rebuild with `--run fort`.
 
 ### Compiler-Specific Notes
 

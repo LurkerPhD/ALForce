@@ -16,7 +16,7 @@ pypy3 run.py --int8              # 8-byte integer & real flags
 pypy3 run.py --fc gfortran       # Use gfortran instead of ifort
 pypy3 run.py -j4 -k              # Parallel build, continue on failure
 pypy3 run.py --clean             # Wipe build dir before building
-pypy3 run.py                     # Full regression (all tests)
+pypy3 run.py                     # Full regression (all tests) — do NOT pass -j
 
 # Pipeline (standalone conversion)
 pypy3 run_pipeline.py path/to/source.f
@@ -41,6 +41,7 @@ PEP 585 generics (`list[str]`, `dict[str, int]`) work fine.
 | **Never modify `run_blacklist.json`** | Managed exclusively by the project owner. Report limitations instead. |
 | **All tests must PASS before commit** | Run `pypy3 run.py --int8` — no FAIL, no new DIFF. |
 | **`--int8` by default** | Matches reference ifort configuration. |
+| **Full regression: no `-j`** | `python3 run.py` must NOT use `-j` — the test runner manages parallelism internally via CMake/CTest. Passing `-j` interferes with its job server and can cause flaky results. |
 | **Pre-commit triad** | Full regression + `todo.md` update + spec doc `docs/spec/NN-desc.md` |
 
 ## Common Friction Patterns
@@ -90,7 +91,10 @@ Steps communicate via JSON. AST uses `__type__` discriminator keys; always check
 - **3 CMake targets per test**: Fortran executable, f2c conversion, C++ executable
 - **Diff**: CTest calls `f2c_diff.py` to compare Fortran vs C++ stdout
 - **Gap tests** (`tests/gap_*.f`): Known parse failures documenting unsupported Fortran syntax. They show as FAIL — do NOT fix them; they serve as TODO items.
-- **Fortran cache**: `tests/{name}_{fc}.txt` caches Fortran stdout. Rebuild with `--run fort`.
+- **Fortran cache**: `tests/{name}_{fc}_i{mode}.txt` caches Fortran stdout
+  (e.g. `tests/a42a8_ifort_i4.txt`, `tests/a42a8_ifort_i8.txt`,
+  `tests/a42a8_gfortran_i4.txt`).  `{mode}` = `4` (i4) or `8` (i8).
+  Rebuild with `--run fort`.
 - **Blacklist**: `run_blacklist.json` keys: `gfortran`, `ifort`, `convert`, `build`, `diff`. **Never modify.**
 
 ### NASTRAN-95 Build

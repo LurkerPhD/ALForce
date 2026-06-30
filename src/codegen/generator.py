@@ -3870,9 +3870,6 @@ class CppGenerator:
         # Collect COMMON declarations from this file's units
         block_sizes: dict[str, int] = {}   # bname -> max size seen
         param_map: dict[str, str] = {}
-        # Also build a dim_map from all declarations (including DIMENSION stmts)
-        dim_map: dict[str, list] = {}
-        type_map: dict[str, tuple] = {}
         # Collect Cray pointer names (POINTER(p, ...)) — need f2c_ptr_int size in COMMON
         cray_ptr_names: set[str] = set()
         for unit in units:
@@ -3882,36 +3879,6 @@ class CppGenerator:
                         if isinstance(pair, dict) and pair.get("pointer"):
                             cray_ptr_names.add(pair["pointer"].lower())
         self._cray_ptr_names = cray_ptr_names
-        for unit in units:
-            for stmt in unit.get("body", []):
-                if not isinstance(stmt, dict): continue
-                vt = stmt.get("var_type", "")
-                if vt == "PARAMETER":
-                    for vi in stmt.get("variables", []):
-                        if isinstance(vi, dict):
-                            pn = vi.get("name", "").lower()
-                            pv = vi.get("initial_value")
-                            # Skip character/string PARAMETERs — they can't be used as
-                            # dimension bounds and can't be evaluated as integers.
-                            if isinstance(pv, dict) and pv.get("lit_type") in ("CHARACTER", "STRING"):
-                                continue
-                            result = CppGenerator._eval_param_expr(pv, param_map)
-                            if pn not in param_map:
-                                param_map[pn] = str(result)
-                if vt == "COMMON": continue
-                # Collect dimension and type info from non-COMMON declarations
-                char_len = stmt.get("length", 0)
-                kind = stmt.get("kind", 0)
-                for v in stmt.get("variables", []):
-                    if isinstance(v, dict):
-                        vn = v.get("name", "").lower()
-                        if not vn: continue
-                        dd = v.get("dimension", [])
-                        if dd: dim_map[vn] = dd
-                        if vt not in ("PARAMETER", "SAVE", ""):
-                            vi_ch = v.get("char_len", 0) or char_len
-                            vi_vt = v.get("var_type", "") or vt
-                            type_map[vn] = (vi_vt, vi_ch, kind or v.get("kind", 0))
         
         # Collect IMPLICIT rules from all units (they override default I-N→INTEGER)
         implicit_rules = {}
@@ -3921,7 +3888,54 @@ class CppGenerator:
                     ir = stmt.get("implicit_rules", None)
                     if ir:
                         implicit_rules.update(ir)
+        
+        # Collect PARAMETER values from all units (program-wide constants)
         for unit in units:
+            for stmt in unit.get("body", []):
+                if not isinstance(stmt, dict): continue
+                if stmt.get("var_type") == "PARAMETER":
+                    for vi in stmt.get("variables", []):
+                        if isinstance(vi, dict):
+                            pn = vi.get("name", "").lower()
+                            pv = vi.get("initial_value")
+                            if isinstance(pv, dict) and pv.get("lit_type") in ("CHARACTER", "STRING"):
+                                continue
+                            result = CppGenerator._eval_param_expr(pv, param_map)
+                            if pn not in param_map:
+                                param_map[pn] = str(result)
+        for unit in units:
+            # Build LOCAL dim_map and type_map for this unit only, so that
+            # DIMENSION/type declarations from unrelated functions do NOT
+            # inflate the COMMON block size (GitHub issue #...).
+            unit_dim_map: dict[str, list] = {}
+            unit_type_map: dict[str, tuple] = {}
+            for stmt in unit.get("body", []):
+                if not isinstance(stmt, dict): continue
+                vt = stmt.get("var_type", "")
+                if vt == "COMMON": continue
+                if vt == "PARAMETER":
+                    for vi in stmt.get("variables", []):
+                        if isinstance(vi, dict):
+                            pn = vi.get("name", "").lower()
+                            pv = vi.get("initial_value")
+                            if isinstance(pv, dict) and pv.get("lit_type") in ("CHARACTER", "STRING"):
+                                continue
+                            result = CppGenerator._eval_param_expr(pv, param_map)
+                            if pn not in param_map:
+                                param_map[pn] = str(result)
+                    continue
+                char_len = stmt.get("length", 0)
+                kind = stmt.get("kind", 0)
+                for v in stmt.get("variables", []):
+                    if isinstance(v, dict):
+                        vn = v.get("name", "").lower()
+                        if not vn: continue
+                        dd = v.get("dimension", [])
+                        if dd: unit_dim_map[vn] = dd
+                        if vt not in ("SAVE", ""):
+                            vi_ch = v.get("char_len", 0) or char_len
+                            vi_vt = v.get("var_type", "") or vt
+                            unit_type_map[vn] = (vi_vt, vi_ch, kind or v.get("kind", 0))
             for stmt in unit.get("body", []):
                 if not isinstance(stmt, dict): continue
                 vt = stmt.get("var_type", "")
@@ -3932,9 +3946,9 @@ class CppGenerator:
                     if not isinstance(vi, dict): continue
                     vn = vi.get("name", "").lower()
                     if not vn: continue
-                    # Look up type and dimension from pre-built maps
-                    if vn in type_map:
-                        vt_name, char_len, kind = type_map[vn]
+                    # Look up type and dimension from UNIT-LOCAL maps
+                    if vn in unit_type_map:
+                        vt_name, char_len, kind = unit_type_map[vn]
                     else:
                         first = vn[0] if vn else 'x'
                         if first in implicit_rules:
@@ -3943,8 +3957,8 @@ class CppGenerator:
                             vt_name = "INTEGER" if first in 'ijklmn' else "REAL"
                         char_len = 0; kind = 0
                     if char_len <= 0: char_len = vi.get("char_len", 0)
-                    # Use dimension from declaration (not from COMMON which has none)
-                    dd = dim_map.get(vn, vi.get("dimension", []))
+                    # Use dimension from unit-local declaration
+                    dd = unit_dim_map.get(vn, vi.get("dimension", []))
                     elem_cnt = 1
                     for d in dd:
                         if isinstance(d, list) and len(d) >= 2:

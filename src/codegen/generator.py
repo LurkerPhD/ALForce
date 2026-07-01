@@ -3119,6 +3119,7 @@ class CppGenerator:
         for pairs that have character substring references.
         """
         self._equiv_substr_info = {}
+        self._equiv_raw_groups = []  # [[(name, indices), ...], ...]
         equiv_map: dict[str, list] = {}
         for stmt in body:
             if not isinstance(stmt, dict):
@@ -3128,6 +3129,13 @@ class CppGenerator:
             for group in stmt.get("groups", []):
                 if not group or len(group) < 2:
                     continue
+                # Save raw group for later DATA merging
+                raw_group = []
+                for var in group:
+                    vname = var.get("name", "").lower()
+                    indices = [int(v) if isinstance(v, (int, float)) else 1 for v in var.get("indices", [1])]
+                    raw_group.append((vname, indices))
+                self._equiv_raw_groups.append(raw_group)
                 # Find which variable in this group is a COMMON array element
                 array_var = None
                 array_indices = None
@@ -3290,6 +3298,114 @@ class CppGenerator:
                             if isinstance(vi, dict) and vi.get("name", "").lower() == bname:
                                 vi["dimension"] = [[group_span]]
                                 break
+
+    def _merge_equiv_data_values(self, data_map: dict, common_names: set):
+        """Merge DATA values across EQUIVALENCE groups into expanded base arrays.
+
+        When multiple variables (A, B) are EQUIVALENCE'd through a common bridge
+        variable (C), e.g. A(1) ≡ C(1) and B(1) ≡ C(N), the generator expands A
+        to accommodate C's full span but only initializes A's DATA values.  The
+        DATA for B (which falls within the expanded region) is left uninitialized.
+
+        This method detects such patterns in self._equiv_raw_groups and merges
+        DATA values from all overlapping variables into the expanded base.
+        """
+        expanded = getattr(self, '_equiv_expanded_sizes', {})
+        if not expanded:
+            return
+        raw_groups = getattr(self, '_equiv_raw_groups', [])
+        if not raw_groups:
+            return
+
+        # Build a map: variable name -> set of EQUIVALENCE group indices it belongs to
+        var_to_groups: dict[str, set] = {}
+        for gi, group in enumerate(raw_groups):
+            for vname, _ in group:
+                var_to_groups.setdefault(vname, set()).add(gi)
+
+        # Find bridge variables: variables that appear in 2+ groups
+        bridge_vars = {v for v, gs in var_to_groups.items() if len(gs) >= 2}
+
+        # For each expanded base variable, trace through bridges to find
+        # other variables whose DATA should be merged into it.
+        for base_name, span in expanded.items():
+            if base_name in common_names:
+                continue
+            if base_name not in data_map:
+                continue
+            base_data = list(data_map[base_name])
+
+            # Find which groups this base belongs to
+            base_groups = var_to_groups.get(base_name, set())
+            # Find bridge variables that share a group with this base
+            for bridge in bridge_vars:
+                bridge_groups = var_to_groups.get(bridge, set())
+                shared = base_groups & bridge_groups
+                if not shared:
+                    continue
+                # Compute base offset within the bridge
+                # For pair (base(index_b), bridge(index_br)): base[i] = bridge[i + br - b]
+                # So base's first element is at bridge[(b-1) + br - b] = bridge[br-1]
+                # Offsets are: base starts at (bridge_idx - base_idx) in the bridge storage
+                base_offset_in_bridge = 0
+                for gi in shared:
+                    bridge_idx = None
+                    base_idx = None
+                    for vname, vindices in raw_groups[gi]:
+                        if vname == bridge and vindices:
+                            bridge_idx = int(vindices[0])
+                        elif vname == base_name and vindices:
+                            base_idx = int(vindices[0])
+                    if bridge_idx is not None and base_idx is not None:
+                        base_offset_in_bridge = bridge_idx - base_idx
+                        break
+
+                # Find other variables that share a group with the same bridge
+                for gi in bridge_groups - shared:
+                    for vname, vindices in raw_groups[gi]:
+                        if vname == base_name or vname == bridge:
+                            continue
+                        # Also check common_names — skip COMMON variables as storage
+                        if vname in common_names:
+                            continue
+                        if vname not in data_map:
+                            continue
+                        # Compute this var's offset within the bridge
+                        # For pair (var(index_v), bridge(index_br)): var[i] = bridge[i + br - v]
+                        # So var's first element is at bridge[br - v] relative to bridge base
+                        var_offset_in_bridge = 0
+                        br_idx2 = None
+                        v_idx2 = None
+                        for vn2, vi2 in raw_groups[gi]:
+                            if vn2 == bridge and vi2:
+                                br_idx2 = int(vi2[0])
+                            elif vn2 == vname and vi2:
+                                v_idx2 = int(vi2[0])
+                        if br_idx2 is not None and v_idx2 is not None:
+                            var_offset_in_bridge = br_idx2 - v_idx2
+                        # Offset relative to base
+                        rel_offset = var_offset_in_bridge - base_offset_in_bridge
+                        if rel_offset < 0:
+                            # This var starts before the base — skip (base not the storage)
+                            continue
+                        # Merge DATA values at the computed offset
+                        var_data = data_map.get(vname, [])
+                        if not var_data:
+                            continue
+                        # Extend base_data if needed
+                        needed_len = rel_offset + len(var_data)
+                        while len(base_data) < needed_len:
+                            base_data.append(0)
+                        # Place values, but don't overwrite existing (base's own DATA wins)
+                        for j, val in enumerate(var_data):
+                            idx = rel_offset + j
+                            if idx < len(base_data):
+                                if base_data[idx] == 0 or idx >= len(data_map.get(base_name, [])):
+                                    base_data[idx] = val
+                            else:
+                                base_data.append(val)
+            if base_data != list(data_map[base_name]):
+                data_map[base_name] = base_data
 
     def _emit_equivalence_refs(self, equiv_map: dict, scope_unit: dict, common_names: set):
         """Emit C++ reference declarations for EQUIVALENCE aliases."""
@@ -4955,6 +5071,8 @@ class CppGenerator:
         self._expand_equiv_storage(equiv_map, body, common_names)
         # Rebuild equiv_names set after potential swaps
         equiv_names = set(equiv_map.keys())
+        # Merge DATA values across EQUIVALENCE groups into expanded base arrays
+        self._merge_equiv_data_values(data_map, common_names)
 
         # Pre-scan for statement function definitions to exclude their names
         # from implicit variable declaration.
@@ -5624,6 +5742,8 @@ class CppGenerator:
         # Expand EQUIVALENCE storage dimensions before merge_declarations
         self._expand_equiv_storage(equiv_map, body, common_names)
         equiv_names = set(equiv_map.keys())
+        # Merge DATA values across EQUIVALENCE groups into expanded base arrays
+        self._merge_equiv_data_values(data_map, common_names)
 
         first_use_locs = self._collect_first_uses(body, implicit_skip)
         self._pending_merge_decls = {}
@@ -6285,6 +6405,8 @@ class CppGenerator:
         # Expand EQUIVALENCE storage dimensions before merge_declarations
         self._expand_equiv_storage(equiv_map, body, common_names)
         equiv_names = set(equiv_map.keys())
+        # Merge DATA values across EQUIVALENCE groups into expanded base arrays
+        self._merge_equiv_data_values(data_map, common_names)
 
         # Collect implicit (undeclared) names
         _sf_names, _sf_params = self._collect_stmt_func_info(body)

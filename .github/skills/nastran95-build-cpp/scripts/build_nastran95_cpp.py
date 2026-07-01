@@ -512,8 +512,8 @@ def regenerate_makefiles(build_dir: Path, converted: set[str], fflags: str, cxxf
     (``"sdr1a"``).  The Makefiles compare against bare stems, so the prefix is
     stripped automatically.
     """
-    # Normalize: strip subdir/ prefix — Makefiles compare against bare stems.
-    bare_stems = {s.split('/')[-1] for s in converted}
+    # Normalize: strip subdir/ prefix and .f extension — Makefiles compare against bare stems.
+    bare_stems = {Path(s.split('/')[-1]).stem for s in converted}
     build_mis = build_dir / 'mis'
     build_bd  = build_dir / 'bd'
     build_mds = build_dir / 'mds'
@@ -773,9 +773,9 @@ def _run_copilot(stem: str, subdir: str, status: str, build_dir: Path) -> int:
 def _reconvert_all(all_stems: set[str], f2c_temp: Path, build_dir: Path) -> bool:
     """Re-run the deepf2c pipeline on ALL currently-converted files (copilot may
     have changed the transpiler or runtime).  *all_stems* contains relative-path
-    keys (e.g. ``\"mis/a42a8\"``).  Copies regenerated .cpp/.h into the build dir
-    for EVERY stem in *all_stems*, so that previous successes also benefit from
-    the latest deepf2c.
+    keys with full filenames (e.g. ``\"mis/a42a8.f\"``).  Copies regenerated
+    .cpp/.h into the build dir for EVERY stem in *all_stems*, so that previous
+    successes also benefit from the latest deepf2c.
 
     Returns True if the pipeline succeeded for all files, False if any failed.
     """
@@ -783,24 +783,14 @@ def _reconvert_all(all_stems: set[str], f2c_temp: Path, build_dir: Path) -> bool
         print(f"    {_C['yellow']}[reconvert]{_C['reset']} Nothing to reconvert")
         return True
 
-    # Build stem→subdir map from source directories (fallback)
-    _stem_sub: dict[str, str] = {}
-    for d, name in ((SOURCE_MIS, 'mis'), (SOURCE_MDS, 'mds'), (SOURCE_BD, 'bd')):
-        for f in d.glob('*.f'):
-            _stem_sub[f.stem] = name
-
     stems_list = sorted(all_stems)
     src_files: list[Path] = []
     for s in stems_list:
-        # s is a relative-path key like "mis/a42a8"
-        if '/' in s:
-            subdir, stem = s.split('/', 1)
-        else:
-            # bare stem fallback
-            stem = s
-            subdir = _stem_sub.get(stem, 'mis')
+        # s is a relative-path key like "mis/a42a8.f"
+        subdir, fname = s.split('/', 1)
+        stem = Path(fname).stem
         for base in (SOURCE_MIS, SOURCE_MDS, SOURCE_BD):
-            p = base / f'{stem}.f'
+            p = base / fname
             if p.exists():
                 src_files.append(p)
                 break
@@ -825,11 +815,8 @@ def _reconvert_all(all_stems: set[str], f2c_temp: Path, build_dir: Path) -> bool
 
     # Copy all regenerated .cpp/.h into build dir
     for s in stems_list:
-        if '/' in s:
-            subdir, stem = s.split('/', 1)
-        else:
-            stem = s
-            subdir = _stem_sub.get(stem, 'mis')
+        subdir, fname = s.split('/', 1)
+        stem = Path(fname).stem
         for ext in ('.cpp', '.h'):
             # Try flat f2c_temp first (pipeline may not organize)
             src = f2c_temp / f'{stem}{ext}'
@@ -1052,10 +1039,14 @@ def _build_and_benchmark(pass_wip_stems: set[str],
         for h in list(d.glob('*.h')):
             h.unlink(missing_ok=True)
 
+    from pathlib import Path as _P
     for s in pass_wip_stems:
-        subdir, stem = s.split('/', 1)
+        subdir, fname = s.split('/', 1)
+        stem = _P(fname).stem
         for ext in ('.cpp', '.h'):
-            src = (f2c_temp / s).with_suffix(ext) if (f2c_temp / s).with_suffix(ext).exists() else f2c_temp / subdir / f'{stem}{ext}'
+            src = (f2c_temp / subdir / fname).with_suffix(ext)
+            if not src.exists():
+                src = f2c_temp / subdir / f'{stem}{ext}'
             # Also check flat f2c_temp
             alt = f2c_temp / f'{stem}{ext}'
             if alt.exists():
@@ -1066,7 +1057,8 @@ def _build_and_benchmark(pass_wip_stems: set[str],
     # ── Incremental: remove only the .o files for WIP stems ──
     if incremental:
         for s in pass_wip_stems:
-            subdir, stem = s.split('/', 1)
+            subdir, fname = s.split('/', 1)
+            stem = _P(fname).stem
             o = build_dir / subdir / f'{stem}.o'
             o.unlink(missing_ok=True)
 
@@ -1134,11 +1126,11 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
     from collections import OrderedDict
 
     # ── Initialize state ──
-    # Keys are relative paths: "subdir/stem" (e.g. "mis/a42a8")
+    # Keys are relative paths: "subdir/filename" (e.g. "mis/a42a8.f")
     # Preserve insertion order — user can reorder f2c_state.json to control the sequence.
     relpath_keys: list[str] = []
     for src, sub in success_src_subdir:
-        relpath_keys.append(f"{sub}/{src.stem}")
+        relpath_keys.append(f"{sub}/{src.name}")
 
     # Load existing state only when --resume
     state_path = build_dir / STATE_FILE
@@ -1193,7 +1185,8 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
             print(f"  All tasks complete — {len([v for v in stem_status.values() if v=='PASS'])} PASS")
             break
 
-        subdir, next_stem = next_key.split('/', 1)
+        subdir, fname = next_key.split('/', 1)
+        next_stem = Path(fname).stem
 
         # Mark WIP if TODO
         if stem_status[next_key] == 'TODO':
@@ -1203,7 +1196,7 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
             print("--------------------------------------------")
             print(f"  {_C['cyan']}[WIP]{_C['reset']} {next_key}")
 
-        # Compute PASS+WIP set (keys are relative paths)
+        # Compute PASS+WIP set (keys are relative paths with full filenames)
         pass_wip = {s for s, st in stem_status.items() if st in ('PASS', 'WIP')}
 
         # Show current pass/fail totals (for status line later)

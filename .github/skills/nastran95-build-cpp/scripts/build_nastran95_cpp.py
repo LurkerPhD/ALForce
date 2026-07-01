@@ -234,20 +234,21 @@ def setup_build_dir(build_dir: Path) -> None:
 def _gen_root_makefile(build_dir: Path, cxxflags: str) -> str:
     """Root Makefile: build libfcom.so from common_blocks.cpp."""
     bin_dir = build_dir / 'bin'
+    pch = _pch_rule_make(build_dir)
     return f"""# Root Makefile — COMMON block shared library
 DELETE = rm -f
 CXX = g++
-CXXFLAGS += {cxxflags} -I$(RUNTIME_DIR) -fPIC
+CXXFLAGS += {cxxflags} -I$(BUILD_DIR) -I$(RUNTIME_DIR) -I$(RUNTIME_DIR)/runtime -fPIC
 RUNTIME_DIR = {RUNTIME_DIR}
 BUILD_DIR = {build_dir}
 BIN_DIR = {bin_dir}
 
-.SUFFIXES:
+{pch}.SUFFIXES:
 .PHONY: all clean
 
 all: $(BIN_DIR)/libfcom.so
 
-common_blocks.o: common_blocks.cpp
+common_blocks.o: common_blocks.cpp $(PCH)
 \t$(CXX) $(CXXFLAGS) -c -o $@ $<
 
 $(BIN_DIR)/libfcom.so: common_blocks.o | $(BIN_DIR)
@@ -259,6 +260,26 @@ $(BIN_DIR):
 clean:
 \t-$(DELETE) common_blocks.o
 \t-$(DELETE) $(BIN_DIR)/libfcom.so
+"""
+
+
+def _pch_rule_make(build_dir: Path) -> str:
+    """Return Makefile rules for precompiled header (PCH).
+
+    GCC automatically uses ``common.h.gch`` when ``#include \"runtime/common.h\"``
+    finds ``$(BUILD_DIR)/runtime/common.h`` before the source tree copy.
+    """
+    rt_dir = RUNTIME_DIR
+    return f"""# ── Precompiled header (Eigen/Dense is large) ──
+PCH = $(BUILD_DIR)/runtime/common.h.gch
+
+$(BUILD_DIR)/runtime/common.h: {rt_dir}/runtime/common.h
+\t@mkdir -p $(@D)
+\tcp $< $@
+
+$(PCH): $(BUILD_DIR)/runtime/common.h
+\t$(CXX) $(CXXFLAGS) -x c++-header -c $(BUILD_DIR)/runtime/common.h -o $@
+
 """
 
 
@@ -280,16 +301,18 @@ def _gen_mis_makefile(build_mis: Path, converted: set[str], fflags: str, cxxflag
     ) if f_list else '# (no Fortran sources)'
 
     rules_cpp = '\n'.join(
-        f'{o}: {c}\n\t$(CXX) $(CXXFLAGS) -c -o $@ $<'
+        f'{o}: {c} $(PCH)\n\t$(CXX) $(CXXFLAGS) -c -o $@ $<'
         for c, o in zip(cpp_list, cpp_objs)
     ) if cpp_list else '# (no C++ sources)'
+
+    pch_rule = _pch_rule_make(build_mis.parent)
 
     return f"""# MIS Library Makefile — mixed Fortran / C++
 DELETE = rm -f
 FC = gfortran
 CXX = g++
 FFLAGS += {fflags}
-CXXFLAGS += {cxxflags} -I$(RUNTIME_DIR) -I$(BUILD_DIR) -I$(BUILD_DIR)/f2c_temp -lstdc++
+CXXFLAGS += {cxxflags} -I$(BUILD_DIR) -I$(RUNTIME_DIR) -I$(RUNTIME_DIR)/runtime -I$(BUILD_DIR)/f2c_temp -lstdc++
 AR = ar
 MOD = cr
 RUNTIME_DIR = {RUNTIME_DIR}
@@ -297,7 +320,7 @@ BUILD_DIR = {build_mis.parent}
 
 ALL_OBJS = {' '.join(all_objs)}
 
-default: libnastran.a
+{pch_rule}default: libnastran.a
 all: libnastran.a
 
 libnastran.a: $(ALL_OBJS)
@@ -328,7 +351,7 @@ def _gen_bd_makefile(build_bd: Path, converted: set[str], fflags: str, cxxflags:
     ) if any(s not in converted for s in all_stems) else '# (no Fortran sources)'
 
     rules_cpp = '\n'.join(
-        f'{s}.o: {s}.cpp\n\t$(CXX) $(CXXFLAGS) -c -o $@ $<'
+        f'{s}.o: {s}.cpp $(PCH)\n\t$(CXX) $(CXXFLAGS) -c -o $@ $<'
         for s in all_stems
         if s in converted and (build_bd / f'{s}.cpp').exists()
     ) if any(s in converted and (build_bd / f'{s}.cpp').exists()
@@ -336,30 +359,33 @@ def _gen_bd_makefile(build_bd: Path, converted: set[str], fflags: str, cxxflags:
 
     all_objs = []
     for s in all_stems:
-        if s in converted and (build_bd / f'{s}.cpp').exists():
-            all_objs.append(f'{s}.o')
-        else:
-            all_objs.append(f'{s}.o')
+        all_objs.append(f'{s}.o')
 
-    return f"""# BD Objects Makefile — mixed Fortran / C++
+    pch_rule = _pch_rule_make(build_bd.parent)
+
+    return f"""# BD Archive Makefile — mixed Fortran / C++
 DELETE = rm -f
 FC = gfortran
 CXX = g++
 FFLAGS += {fflags}
-CXXFLAGS += {cxxflags} -I$(RUNTIME_DIR) -I$(BUILD_DIR) -I$(BUILD_DIR)/f2c_temp
+CXXFLAGS += {cxxflags} -I$(BUILD_DIR) -I$(RUNTIME_DIR) -I$(RUNTIME_DIR)/runtime -I$(BUILD_DIR)/f2c_temp
+AR = ar
+MOD = cr
 RUNTIME_DIR = {RUNTIME_DIR}
 BUILD_DIR = {build_bd.parent}
 
 ALL_OBJS = {' '.join(sorted(set(all_objs)))}
 
-default: all
+{pch_rule}default: all
 all: $(ALL_OBJS)
 
 {rules_f}
 
 {rules_cpp}
 
-.PHONY: clean
+.PHONY: clean distclean
+distclean: clean
+\t-$(DELETE) libbd.a
 clean:
 \t-$(DELETE) *.o
 """
@@ -395,7 +421,7 @@ def _gen_mds_makefile(build_mds: Path, build_bd: Path, build_mis: Path,
     ) if any(s not in converted for s in all_stems) else '# (no Fortran sources)'
 
     rules_cpp = '\n'.join(
-        f'{s}.o: {s}.cpp\n\t$(CXX) $(CXXFLAGS) -c -o $@ $<'
+        f'{s}.o: {s}.cpp $(PCH)\n\t$(CXX) $(CXXFLAGS) -c -o $@ $<'
         for s in all_stems
         if s in converted and (build_mds / f'{s}.cpp').exists()
     ) if any(s in converted and (build_mds / f'{s}.cpp').exists()
@@ -427,6 +453,8 @@ def _gen_mds_makefile(build_mds: Path, build_bd: Path, build_mis: Path,
     all_bd_objs = ' '.join(bd_objs + bd_cpp_objs)
     lib_path = (build_mis / 'libnastran.a').as_posix()
 
+    pch_rule = _pch_rule_make(build_mds.parent)
+
     # If any C++ objects are linked in, add -lstdc++ for the final link
     has_cxx = bool(converted)
     ldflags = '-lstdc++' if has_cxx else ''
@@ -437,7 +465,7 @@ DELETE = rm -f
 FC = gfortran
 CXX = g++
 FFLAGS += {fflags}
-CXXFLAGS += {cxxflags} -I$(RUNTIME_DIR) -I$(BUILD_DIR) -I$(BUILD_DIR)/f2c_temp
+CXXFLAGS += {cxxflags} -I$(BUILD_DIR) -I$(RUNTIME_DIR) -I$(RUNTIME_DIR)/runtime -I$(BUILD_DIR)/f2c_temp
 RUNTIME_DIR = {RUNTIME_DIR}
 BUILD_DIR = {build_mds.parent}
 NASTTRAN_OBJS = {' '.join(nastran_objs)}
@@ -446,7 +474,7 @@ LIBNASTRAN = {lib_path}
 LDFLAGS = {ldflags}
 FCOMLIB = {fcomlib}
 
-default: nastran
+{pch_rule}default: nastran
 all: nastran chkfil ff nastplot
 
 nastran: nastran.f90 $(NASTTRAN_OBJS) $(BD_OBJS) text77.o
@@ -485,6 +513,14 @@ def regenerate_makefiles(build_dir: Path, converted: set[str], fflags: str, cxxf
     build_mis = build_dir / 'mis'
     build_bd  = build_dir / 'bd'
     build_mds = build_dir / 'mds'
+
+    # Ensure $(BUILD_DIR)/runtime/common.h exists (for precompiled header)
+    rt_src = RUNTIME_DIR / 'runtime' / 'common.h'
+    rt_dst = build_dir / 'runtime' / 'common.h'
+    rt_dst.parent.mkdir(parents=True, exist_ok=True)
+    if rt_src.exists() and (not rt_dst.exists() or
+                            rt_src.stat().st_mtime > rt_dst.stat().st_mtime):
+        shutil.copy2(str(rt_src), str(rt_dst))
 
     (build_dir / 'Makefile').write_text(
         _gen_root_makefile(build_dir, cxxflags))

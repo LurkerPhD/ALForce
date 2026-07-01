@@ -6961,7 +6961,11 @@ class CppGenerator:
                         if isinstance(_vi, dict):
                             parent_common_names.add(_vi.get("name", "").lower())
             
-            # Local variable declarations from parent (skip COMMON — emitted as refs below)
+            # Collect EQUIVALENCE info from parent (needed to exclude equiv vars from decls)
+            _entry_equiv_map = self._collect_equivalence_info(parent_body, parent_common_names)
+            _entry_equiv_names = set(_entry_equiv_map.keys()) if _entry_equiv_map else set()
+            
+            # Local variable declarations from parent (skip COMMON, EQUIVALENCE — emitted as refs below)
             parent_decls = []
             for stmt in parent_body:
                 if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
@@ -6970,18 +6974,24 @@ class CppGenerator:
                         continue
                     for vi in stmt.get("variables", []):
                         vn = vi.get("name", "").lower()
-                        if vn and vn not in parent_common_names and vn not in _entry_shared_locals:
+                        if vn and vn not in parent_common_names and vn not in _entry_shared_locals and vn not in _entry_equiv_names:
                             parent_decls.append(stmt)
             if parent_decls:
                 self._emit("// Local variables (shared from parent)")
                 _entry_data_map = getattr(self, '_current_data_map', {})
                 for decl in parent_decls:
                     self._emit_declaration(decl, data_map=_entry_data_map, unit=parent,
-                                           skip_names=parent_common_names | _entry_shared_locals)
+                                           skip_names=parent_common_names | _entry_shared_locals | _entry_equiv_names)
             
             # COMMON variable references (shared from parent)
             if parent_common_names:
                 self._emit_common_refs(parent_common_names, parent_body)
+            
+            # EQUIVALENCE alias references (shared from parent)
+            if _entry_equiv_map:
+                self._emit_equivalence_refs(_entry_equiv_map, parent, parent_common_names)
+                for _ev in _entry_equiv_names:
+                    self._emitted_vars.add(_ev)
             
             # Emit reference aliases for file-scope shared local variables (used by entries)
             if _entry_shared_locals:
@@ -7242,6 +7252,9 @@ class CppGenerator:
                 for _vi in _s.get("variables", []):
                     if isinstance(_vi, dict):
                         parent_common_names.add(_vi.get("name", "").lower())
+        # Collect EQUIVALENCE info from parent (needed to exclude equiv vars from decls)
+        _entry_equiv_map = self._collect_equivalence_info(parent_body, parent_common_names)
+        _entry_equiv_names = set(_entry_equiv_map.keys()) if _entry_equiv_map else set()
         for stmt in parent_body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                 vt = stmt.get("var_type", "")
@@ -7249,12 +7262,12 @@ class CppGenerator:
                     continue
                 for vi in stmt.get("variables", []):
                     vn = vi.get("name", "").lower()
-                    if vn and vn not in parent_save_names and vn not in parent_common_names and vn not in _entry_shared_locals:
+                    if vn and vn not in parent_save_names and vn not in parent_common_names and vn not in _entry_shared_locals and vn not in _entry_equiv_names:
                         parent_decls.append(stmt)
         if parent_decls:
             self._emit("// Local variables (shared from parent)")
             for decl in parent_decls:
-                self._emit_declaration(decl, skip_names=param_names | parent_common_names | _entry_shared_locals, unit=parent)
+                self._emit_declaration(decl, skip_names=param_names | parent_common_names | _entry_shared_locals | _entry_equiv_names, unit=parent)
         # Look up this entry's position from the pre-computed map
         _entry_start = _entry_positions.get(entry.get("name", "").lower(), -1) if _entry_positions else -1
         # Scan entry body + shared body for implicit variables (not in explicit decls or params)
@@ -7303,6 +7316,12 @@ class CppGenerator:
         # ── COMMON variable references (shared from parent) ──
         if parent_common_names:
             self._emit_common_refs(parent_common_names, parent_body)
+
+        # EQUIVALENCE alias references (shared from parent)
+        if _entry_equiv_map:
+            self._emit_equivalence_refs(_entry_equiv_map, parent, parent_common_names)
+            for _ev in _entry_equiv_names:
+                self._emitted_vars.add(_ev)
 
         # Collect GOTO targets from entry body + shared trailing body
         _all_entry_body = list(_entry_body) + list(_scan_shared)

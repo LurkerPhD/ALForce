@@ -13714,9 +13714,12 @@ class CppGenerator:
             # directly (not the common_ref object address).
             if "common_ref<" in vtype:
                 return ("", self._addr_of_var(aname))
+            # Pass address directly (no temp copy needed).
+            # Scalar variables / parameters / pointees are always lvalues;
+            # passing &temp breaks LOC()-based address computation and
+            # prevents the callee from modifying the actual variable.
             expr_str = self._expr_str(arg_node)
-            # Separate decl from init to avoid C++ 'goto crosses initialization'
-            return f"{vtype} {tmp_name}; {tmp_name} = {expr_str};", f"&{tmp_name}"
+            return ("", f"&({expr_str})")
         if isinstance(arg_node, dict) and arg_node.get("__type__") == "Literal":
             lit_type = arg_node.get("lit_type", "INTEGER")
             lit_val = self._expr_str(arg_node)

@@ -973,7 +973,7 @@ inline void date_and_time(void* date_val, void* time_val, void* zone_val, void* 
         int tz_sec = static_cast<int>(tm->tm_gmtoff);
         int tz_min = tz_sec / 60;
         int abs_min = std::abs(tz_min);
-        char buf[6] = {};
+        char buf[11] = {};
         std::snprintf(buf, sizeof(buf), "%+03d%02d", tz_min / 60, abs_min % 60);
         std::memcpy(zone_val, buf, 5);
     }

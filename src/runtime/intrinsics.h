@@ -552,12 +552,23 @@ inline f2c_complex pow(f2c_complex x, f2c_real y) {
     return {static_cast<f2c_r4>(r_y * std::cos(theta_y)), static_cast<f2c_r4>(r_y * std::sin(theta_y))};
 }
 
+// Complex base with integer exponent — disambiguates ISO C++ overload
+// resolution when the second argument is f2c_integer (e.g. CN**JK in Fortran).
+inline f2c_complex pow(f2c_complex x, f2c_integer m) {
+    return pow(x, static_cast<f2c_real>(m));
+}
+
 inline f2c_dcomplex pow(f2c_dcomplex x, f2c_double y) {
     f2c_double r = std::sqrt(x.r * x.r + x.i * x.i);
     f2c_double theta = std::atan2(x.i, x.r);
     f2c_double r_y = std::pow(r, y);
     f2c_double theta_y = theta * y;
     return {r_y * std::cos(theta_y), r_y * std::sin(theta_y)};
+}
+
+// Double-complex base with integer exponent.
+inline f2c_dcomplex pow(f2c_dcomplex x, f2c_integer m) {
+    return pow(x, static_cast<f2c_double>(m));
 }
 
 // ── LOC(x) — address of variable (Cray pointer / LOC() intrinsic) ──

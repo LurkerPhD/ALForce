@@ -3699,6 +3699,10 @@ class FortranParser:
         # Assigned GOTO: GOTO var [, (l1, l2, ...)]
         if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
             var = self.advance().value
+            # Fixed-format Fortran: spaces in identifiers are ignored
+            # (e.g., GO BACK == GOBACK). Concatenate consecutive tokens.
+            while self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                var += self.advance().value
             allowed_labels = []
             if self.match(TokenKind.DELIMITER, ","):
                 self.advance()
@@ -3763,8 +3767,13 @@ class FortranParser:
         if self.peek().value.upper() == "TO":
             self.advance()
         var_name = ""
-        if self.peek().kind == TokenKind.IDENTIFIER:
+        # Accept both IDENTIFIER and KEYWORD tokens (fixed-format Fortran
+        # ignores spaces in identifiers, e.g. GO BACK == GOBACK).
+        if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
             var_name = self.advance().value
+            # Concatenate consecutive keyword/identifier tokens
+            while self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                var_name += self.advance().value
         self.skip_to_eol()
         target = Identifier(name=var_name)
         value = Literal(value=label_num, lit_type="INTEGER")

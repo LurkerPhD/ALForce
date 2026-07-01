@@ -234,7 +234,7 @@ def setup_build_dir(build_dir: Path) -> None:
 def _gen_root_makefile(build_dir: Path, cxxflags: str) -> str:
     """Root Makefile: build libfcom.so from common_blocks.cpp."""
     bin_dir = build_dir / 'bin'
-    pch = _pch_rule_make(build_dir)
+    pch = _pch_rule_make(build_dir, default_goal='all')
     return f"""# Root Makefile — COMMON block shared library
 DELETE = rm -f
 CXX = g++
@@ -263,14 +263,18 @@ clean:
 """
 
 
-def _pch_rule_make(build_dir: Path) -> str:
+def _pch_rule_make(build_dir: Path, default_goal: str = 'all') -> str:
     """Return Makefile rules for precompiled header (PCH).
 
     GCC automatically uses ``common.h.gch`` when ``#include \"runtime/common.h\"``
     finds ``$(BUILD_DIR)/runtime/common.h`` before the source tree copy.
+
+    ``default_goal`` sets ``.DEFAULT_GOAL`` so that ``make`` (without an explicit
+    target) picks the intended default even though the PCH rules appear first.
     """
     rt_dir = RUNTIME_DIR
     return f"""# ── Precompiled header (Eigen/Dense is large) ──
+.DEFAULT_GOAL := {default_goal}
 PCH = $(BUILD_DIR)/runtime/common.h.gch
 
 $(BUILD_DIR)/runtime/common.h: {rt_dir}/runtime/common.h
@@ -278,7 +282,7 @@ $(BUILD_DIR)/runtime/common.h: {rt_dir}/runtime/common.h
 \tcp $< $@
 
 $(PCH): $(BUILD_DIR)/runtime/common.h
-\t$(CXX) $(CXXFLAGS) -x c++-header -c $(BUILD_DIR)/runtime/common.h -o $@
+\t$(CXX) $(CXXFLAGS) -x c++-header -c $(RUNTIME_DIR)/runtime/common.h -o $@
 
 """
 
@@ -305,7 +309,7 @@ def _gen_mis_makefile(build_mis: Path, converted: set[str], fflags: str, cxxflag
         for c, o in zip(cpp_list, cpp_objs)
     ) if cpp_list else '# (no C++ sources)'
 
-    pch_rule = _pch_rule_make(build_mis.parent)
+    pch_rule = _pch_rule_make(build_mis.parent, default_goal='default')
 
     return f"""# MIS Library Makefile — mixed Fortran / C++
 DELETE = rm -f
@@ -361,7 +365,7 @@ def _gen_bd_makefile(build_bd: Path, converted: set[str], fflags: str, cxxflags:
     for s in all_stems:
         all_objs.append(f'{s}.o')
 
-    pch_rule = _pch_rule_make(build_bd.parent)
+    pch_rule = _pch_rule_make(build_bd.parent, default_goal='default')
 
     return f"""# BD Archive Makefile — mixed Fortran / C++
 DELETE = rm -f
@@ -453,7 +457,7 @@ def _gen_mds_makefile(build_mds: Path, build_bd: Path, build_mis: Path,
     all_bd_objs = ' '.join(bd_objs + bd_cpp_objs)
     lib_path = (build_mis / 'libnastran.a').as_posix()
 
-    pch_rule = _pch_rule_make(build_mds.parent)
+    pch_rule = _pch_rule_make(build_mds.parent, default_goal='default')
 
     # If any C++ objects are linked in, add -lstdc++ for the final link
     has_cxx = bool(converted)

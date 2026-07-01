@@ -1,0 +1,3 @@
+# Files to convert from Fortran to C++
+# set.f is converted to C++, main.f stays as Fortran
+set.f

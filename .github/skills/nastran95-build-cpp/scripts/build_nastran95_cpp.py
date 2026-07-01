@@ -234,7 +234,7 @@ def setup_build_dir(build_dir: Path) -> None:
 def _gen_root_makefile(build_dir: Path, cxxflags: str) -> str:
     """Root Makefile: build libfcom.so from common_blocks.cpp."""
     bin_dir = build_dir / 'bin'
-    pch = _pch_rule_make(build_dir, default_goal='all')
+    pch = _pch_rule_make(build_dir)
     return f"""# Root Makefile — COMMON block shared library
 DELETE = rm -f
 CXX = g++
@@ -263,18 +263,14 @@ clean:
 """
 
 
-def _pch_rule_make(build_dir: Path, default_goal: str = 'all') -> str:
+def _pch_rule_make(build_dir: Path) -> str:
     """Return Makefile rules for precompiled header (PCH).
 
     GCC automatically uses ``common.h.gch`` when ``#include \"runtime/common.h\"``
     finds ``$(BUILD_DIR)/runtime/common.h`` before the source tree copy.
-
-    ``default_goal`` sets ``.DEFAULT_GOAL`` so that ``make`` (without an explicit
-    target) picks the intended default even though the PCH rules appear first.
     """
     rt_dir = RUNTIME_DIR
     return f"""# ── Precompiled header (Eigen/Dense is large) ──
-.DEFAULT_GOAL := {default_goal}
 PCH = $(BUILD_DIR)/runtime/common.h.gch
 
 $(BUILD_DIR)/runtime/common.h: {rt_dir}/runtime/common.h
@@ -309,7 +305,7 @@ def _gen_mis_makefile(build_mis: Path, converted: set[str], fflags: str, cxxflag
         for c, o in zip(cpp_list, cpp_objs)
     ) if cpp_list else '# (no C++ sources)'
 
-    pch_rule = _pch_rule_make(build_mis.parent, default_goal='default')
+    pch_rule = _pch_rule_make(build_mis.parent)
 
     return f"""# MIS Library Makefile — mixed Fortran / C++
 DELETE = rm -f
@@ -365,7 +361,7 @@ def _gen_bd_makefile(build_bd: Path, converted: set[str], fflags: str, cxxflags:
     for s in all_stems:
         all_objs.append(f'{s}.o')
 
-    pch_rule = _pch_rule_make(build_bd.parent, default_goal='default')
+    pch_rule = _pch_rule_make(build_bd.parent)
 
     return f"""# BD Archive Makefile — mixed Fortran / C++
 DELETE = rm -f
@@ -457,7 +453,7 @@ def _gen_mds_makefile(build_mds: Path, build_bd: Path, build_mis: Path,
     all_bd_objs = ' '.join(bd_objs + bd_cpp_objs)
     lib_path = (build_mis / 'libnastran.a').as_posix()
 
-    pch_rule = _pch_rule_make(build_mds.parent, default_goal='default')
+    pch_rule = _pch_rule_make(build_mds.parent)
 
     # If any C++ objects are linked in, add -lstdc++ for the final link
     has_cxx = bool(converted)
@@ -1376,6 +1372,11 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
         # copilot returned 0 — check if deepf2c .py changed
         py_after = _snapshot_py_files(PROJECT_ROOT)
         if py_after != py_before:
+            # Wipe f2c_temp so the next pipeline run starts fresh;
+            # stale .cpp/.h from previous deepf2c could cause subtle bugs.
+            import shutil
+            if f2c_temp.exists():
+                shutil.rmtree(f2c_temp)
             # Re-convert all PASS+WIP, regenerate Makefiles
             pass_wip2 = {s for s, st in stem_status.items() if st in ('PASS', 'WIP')}
             print(f"    deepf2c changed — re-converting ALL {len(pass_wip2)} PASS+WIP files ...")
@@ -1524,10 +1525,15 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
     log_dir = build_dir / 'f2c_log'
     fflags, cxxflags = _get_flags(mode)
 
-    # ── Clean ──
+    # ── Clean (after reading state, so --clean --resume works) ──
     if clean and build_dir.exists():
+        state_path = build_dir / STATE_FILE
+        saved_state = state_path.read_text() if state_path.exists() else None
         print("[CLEAN] Removing build directory ...")
         shutil.rmtree(build_dir)
+        if saved_state is not None:
+            build_dir.mkdir(parents=True, exist_ok=True)
+            state_path.write_text(saved_state)
 
     build_dir.mkdir(parents=True, exist_ok=True)
 

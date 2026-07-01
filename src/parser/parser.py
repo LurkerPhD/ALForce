@@ -2007,7 +2007,7 @@ class FortranParser:
                         vi.initial_value = val_node
                     elif self.peek().kind == TokenKind.HOLLERITH:
                         h_val = self.advance().value
-                        vi.initial_value = Literal(value=h_val, lit_type="CHARACTER")
+                        vi.initial_value = Literal(value=h_val, lit_type="HOLLERITH")
                     elif self.peek().kind == TokenKind.IDENTIFIER:
                         name_val = self.advance().value
                         vi.initial_value = name_val

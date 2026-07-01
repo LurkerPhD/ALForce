@@ -12851,9 +12851,13 @@ class CppGenerator:
                     if isinstance(raw, str) and raw.startswith("'"):
                         init_str = " = " + self._fort_string_to_cpp(raw)
                     elif isinstance(raw, str) and raw[0].isdigit() and 'H' in raw.upper():
-                        # Hollerith constant: 4HPOOL → extract text after H
-                        h_text = raw[raw.upper().index('H') + 1:]
-                        init_str = ' = "' + h_text + '"'
+                        # Hollerith constant: 4HPOOL → encode as integer bit pattern
+                        if 'char' not in c_type.lower() and 'fstring' not in c_type.lower():
+                            int_size = self._hollerith_int_size(c_type)
+                            init_str = " = " + CppGenerator._hollerith_to_f2c_call(raw, int_size, c_type)
+                        else:
+                            h_text = raw[raw.upper().index('H') + 1:]
+                            init_str = ' = "' + h_text + '"'
                     else:
                         init_str = " = " + self._expr_str(inline_init)
                 else:

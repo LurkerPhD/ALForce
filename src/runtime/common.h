@@ -437,8 +437,14 @@ constexpr f2c_integer ishft(f2c_integer i, f2c_integer shift) {
 template<typename T, int N, std::enable_if_t<std::is_integral_v<T>, int> = 0>
 constexpr T hollerith(const char (&s)[N]) {
     T val = 0;
-    for (int i = 0; i < N - 1 && i < static_cast<int>(sizeof(T)); ++i) {
+    int i = 0;
+    // Pack provided characters into lower bytes
+    for (; i < N - 1 && i < static_cast<int>(sizeof(T)); ++i) {
         val |= static_cast<T>(static_cast<unsigned char>(s[i])) << (i * 8);
+    }
+    // Pad remaining bytes with spaces (0x20) to match Fortran convention
+    for (; i < static_cast<int>(sizeof(T)); ++i) {
+        val |= static_cast<T>(0x20) << (i * 8);
     }
     return val;
 }

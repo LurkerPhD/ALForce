@@ -4611,6 +4611,20 @@ class CppGenerator:
         self._local_var_types = {}
         if hasattr(self, '_external_var_types'):
             self._local_var_types.update(self._external_var_types)
+        # Build _unit_var_types from the body's Fortran type declarations
+        # (captures types for EXTERNAL functions like INTEGER ORF/COMPLF)
+        self._unit_var_types = {}
+        _prog_body = prog.get("body", [])
+        for _s in _prog_body:
+            if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                _vt = _s.get("var_type", "").upper()
+                if _vt in ("INTEGER", "REAL", "DOUBLE", "LOGICAL", "CHARACTER"):
+                    _ct = self._c_type(_s.get("var_type", ""))
+                    for _vi in _s.get("variables", []):
+                        if isinstance(_vi, dict):
+                            _vn = _vi.get("name", "").lower()
+                            if _vn and _vn not in self._unit_var_types:
+                                self._unit_var_types[_vn] = _ct
         self._pointee_map = {}
         self._pointee_dims = {}
         self._pointer_vars = set()
@@ -7421,6 +7435,20 @@ class CppGenerator:
         self._local_var_types = {}
         if hasattr(self, '_external_var_types'):
             self._local_var_types.update(self._external_var_types)
+        # Build _unit_var_types from the body's Fortran type declarations
+        # (captures types for EXTERNAL functions like INTEGER ORF/COMPLF)
+        self._unit_var_types = {}
+        _func_body = func.get("body", [])
+        for _s in _func_body:
+            if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                _vt = _s.get("var_type", "").upper()
+                if _vt in ("INTEGER", "REAL", "DOUBLE", "LOGICAL", "CHARACTER"):
+                    _ct = self._c_type(_s.get("var_type", ""))
+                    for _vi in _s.get("variables", []):
+                        if isinstance(_vi, dict):
+                            _vn = _vi.get("name", "").lower()
+                            if _vn and _vn not in self._unit_var_types:
+                                self._unit_var_types[_vn] = _ct
         self._pointee_map = {}
         self._pointee_dims = {}
         self._used_labels = set()
@@ -13747,6 +13775,16 @@ class CppGenerator:
                 return "", f"&{expr_str}"
             # Real function call: create temp for the result value
             func_ret = self._global_func_ret_types.get(aname, "")
+            if not func_ret:
+                # Not a globally-defined function. Check locally-declared variable
+                # type (e.g. EXTERNAL INTEGER COMPLF stores "f2c_integer" in
+                # _unit_var_types from FORTRAN type declarations).
+                _uvt = getattr(self, '_unit_var_types', {})
+                func_ret = _uvt.get(aname, "")
+            if not func_ret:
+                # Also check _local_var_types (used in _emit_program for EXTERNAL
+                # declarations with explicit types).
+                func_ret = self._local_var_types.get(aname, "")
             if func_ret:
                 vtype = func_ret
             else:

@@ -4300,6 +4300,17 @@ class CppGenerator:
                         self._emit(f"f2c::fstring<{char_len}>& {vn} = *reinterpret_cast<f2c::fstring<{char_len}>*>({sym} + {offset});")
                 elif elem_count > 1 or resolved:
                     c_type = self._c_type(vt_name)
+                    # Respect explicit kind specifiers (INTEGER*2 → f2c_i2, etc.)
+                    if kind:
+                        _kind_type = {
+                            ("INTEGER", 1): "f2c_i1", ("INTEGER", 2): "f2c_i2",
+                            ("INTEGER", 4): "f2c_i4", ("INTEGER", 8): "f2c_i8",
+                            ("REAL", 4): "f2c_r4", ("REAL", 8): "f2c_r8",
+                            ("REAL", 16): "f2c_r16",
+                            ("LOGICAL", 1): "f2c_l1", ("LOGICAL", 2): "f2c_l2",
+                            ("LOGICAL", 4): "f2c_logical", ("LOGICAL", 8): "f2c_l8",
+                        }
+                        c_type = _kind_type.get((vt_name, kind), c_type)
                     # Collect lower bound setters for emission after binding
                     _orig_dims = self._declared_dims.get(vn, [])
                     if len(resolved) == 2:
@@ -4326,6 +4337,17 @@ class CppGenerator:
                     self._local_var_types[safe_name] = type_str
                 else:
                     c_type = self._c_type(vt_name)
+                    # Respect explicit kind specifiers (INTEGER*2 → f2c_i2, etc.)
+                    if kind:
+                        _kind_type = {
+                            ("INTEGER", 1): "f2c_i1", ("INTEGER", 2): "f2c_i2",
+                            ("INTEGER", 4): "f2c_i4", ("INTEGER", 8): "f2c_i8",
+                            ("REAL", 4): "f2c_r4", ("REAL", 8): "f2c_r8",
+                            ("REAL", 16): "f2c_r16",
+                            ("LOGICAL", 1): "f2c_l1", ("LOGICAL", 2): "f2c_l2",
+                            ("LOGICAL", 4): "f2c_logical", ("LOGICAL", 8): "f2c_l8",
+                        }
+                        c_type = _kind_type.get((vt_name, kind), c_type)
                     # Cray pointer vars in COMMON need f2c_ptr_int type
                     # (8 bytes on x86_64, even when f2c_integer is 4 bytes in i4)
                     if c_type == "f2c_integer" and kind >= 8:

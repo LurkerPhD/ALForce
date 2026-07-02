@@ -65,7 +65,7 @@ build_nastran/nastran_cpp/
 ├── cpp_exe/                  # C++ executables
 ├── fort_exe/                 # Fortran reference executables
 ├── gen/<name>/{name}.cpp,.h  # Generated C++ from pipeline
-├── f2c_temp/                 # Temporary working files
+├── cpp_candidates/                 # Temporary working files
 │   ├── mis/<name>.cpp         # Converted .cpp (pending verification)
 │   ├── mds/<name>.cpp
 │   └── bd/<name>.cpp

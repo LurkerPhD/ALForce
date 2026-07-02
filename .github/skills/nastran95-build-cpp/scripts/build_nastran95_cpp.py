@@ -169,7 +169,7 @@ def _parse_pipeline_failures(pipeline_log: Path) -> set[str]:
 def _source_map(sources: list[Path]) -> dict[str, str]:
     """Build {stem: subdir_name} from source paths.
     
-    Used to organize pipeline output into f2c_temp/{mis,mds,bd}/.
+    Used to organize pipeline output into cpp_candidates/{mis,mds,bd}/.
     """
     m: dict[str, str] = {}
     for src in sources:
@@ -177,18 +177,18 @@ def _source_map(sources: list[Path]) -> dict[str, str]:
     return m
 
 
-def organize_pipeline_output(f2c_temp: Path, source_map: dict[str, str]) -> None:
-    """Move flat pipeline output into f2c_temp/{mis,mds,bd}/ subdirs."""
+def organize_pipeline_output(cpp_candidates: Path, source_map: dict[str, str]) -> None:
+    """Move flat pipeline output into cpp_candidates/{mis,mds,bd}/ subdirs."""
     for subname in ('mis', 'mds', 'bd'):
-        (f2c_temp / subname).mkdir(parents=True, exist_ok=True)
+        (cpp_candidates / subname).mkdir(parents=True, exist_ok=True)
     # Also copy common_blocks to root (shared)
-    for f in list(f2c_temp.iterdir()):
-        if f.suffix not in ('.cpp', '.h') or f.parent != f2c_temp:
+    for f in list(cpp_candidates.iterdir()):
+        if f.suffix not in ('.cpp', '.h') or f.parent != cpp_candidates:
             continue
         stem = f.stem
         if stem in source_map:
             sub = source_map[stem]
-            dst = f2c_temp / sub / f.name
+            dst = cpp_candidates / sub / f.name
             if not dst.exists():
                 shutil.move(str(f), str(dst))
         # common_blocks stays at root level
@@ -203,7 +203,7 @@ def setup_build_dir(build_dir: Path) -> None:
     
     Symlinks everything from each source directory (.f, .com, .inc, etc.)
     matching build_nastran95_fort.py.  No .cpp/.h copies — those are added
-    one by one during incremental testing from f2c_temp/.
+    one by one during incremental testing from cpp_candidates/.
     """
     source_root_map = {
         'mis': SOURCE_MIS,
@@ -220,9 +220,9 @@ def setup_build_dir(build_dir: Path) -> None:
     (build_dir / 'bin').mkdir(parents=True, exist_ok=True)
 
     # Always copy common_blocks.h/cpp to build root (needed for all builds)
-    f2c_temp = build_dir / 'f2c_temp'
+    cpp_candidates = build_dir / 'cpp_candidates'
     for shared_name in ('common_blocks.h', 'common_blocks.cpp'):
-        src = f2c_temp / shared_name
+        src = cpp_candidates / shared_name
         if src.exists():
             shutil.copy2(str(src), str(build_dir / shared_name))
 
@@ -316,7 +316,7 @@ DELETE = rm -f
 FC = gfortran
 CXX = g++
 FFLAGS += {fflags}
-CXXFLAGS += {cxxflags} -I$(BUILD_DIR) -I$(RUNTIME_DIR) -I$(RUNTIME_DIR)/runtime -I$(BUILD_DIR)/f2c_temp -lstdc++
+CXXFLAGS += {cxxflags} -I$(BUILD_DIR) -I$(RUNTIME_DIR) -I$(RUNTIME_DIR)/runtime -I$(BUILD_DIR)/cpp_candidates -lstdc++
 AR = ar
 MOD = cr
 RUNTIME_DIR = {RUNTIME_DIR}
@@ -372,7 +372,7 @@ DELETE = rm -f
 FC = gfortran
 CXX = g++
 FFLAGS += {fflags}
-CXXFLAGS += {cxxflags} -I$(BUILD_DIR) -I$(RUNTIME_DIR) -I$(RUNTIME_DIR)/runtime -I$(BUILD_DIR)/f2c_temp
+CXXFLAGS += {cxxflags} -I$(BUILD_DIR) -I$(RUNTIME_DIR) -I$(RUNTIME_DIR)/runtime -I$(BUILD_DIR)/cpp_candidates
 AR = ar
 MOD = cr
 RUNTIME_DIR = {RUNTIME_DIR}
@@ -469,7 +469,7 @@ DELETE = rm -f
 FC = gfortran
 CXX = g++
 FFLAGS += {fflags}
-CXXFLAGS += {cxxflags} -I$(BUILD_DIR) -I$(RUNTIME_DIR) -I$(RUNTIME_DIR)/runtime -I$(BUILD_DIR)/f2c_temp
+CXXFLAGS += {cxxflags} -I$(BUILD_DIR) -I$(RUNTIME_DIR) -I$(RUNTIME_DIR)/runtime -I$(BUILD_DIR)/cpp_candidates
 RUNTIME_DIR = {RUNTIME_DIR}
 BUILD_DIR = {build_mds.parent}
 NASTTRAN_OBJS = {' '.join(nastran_objs)}
@@ -770,7 +770,7 @@ def _run_copilot(stem: str, subdir: str, status: str, build_dir: Path) -> int:
     return proc.returncode
 
 
-def _reconvert_all(all_stems: set[str], f2c_temp: Path, build_dir: Path) -> bool:
+def _reconvert_all(all_stems: set[str], cpp_candidates: Path, build_dir: Path) -> bool:
     """Re-run the deepf2c pipeline on ALL currently-converted files (copilot may
     have changed the transpiler or runtime).  *all_stems* contains relative-path
     keys with full filenames (e.g. ``\"mis/a42a8.f\"``).  Copies regenerated
@@ -804,7 +804,7 @@ def _reconvert_all(all_stems: set[str], f2c_temp: Path, build_dir: Path) -> bool
         sys.executable, str(RUN_PIPELINE),
         '--to-step', 'generate',
         '--fc', 'gfortran',
-        '--output-dir', str(f2c_temp),
+        '--output-dir', str(cpp_candidates),
         '--include-dir', str(SOURCE_MIS),
         '--include-dir', str(SOURCE_MDS),
         '--include-dir', str(SOURCE_BD),
@@ -818,10 +818,10 @@ def _reconvert_all(all_stems: set[str], f2c_temp: Path, build_dir: Path) -> bool
         subdir, fname = s.split('/', 1)
         stem = Path(fname).stem
         for ext in ('.cpp', '.h'):
-            # Try flat f2c_temp first (pipeline may not organize)
-            src = f2c_temp / f'{stem}{ext}'
+            # Try flat cpp_candidates first (pipeline may not organize)
+            src = cpp_candidates / f'{stem}{ext}'
             if not src.exists():
-                src = f2c_temp / subdir / f'{stem}{ext}'
+                src = cpp_candidates / subdir / f'{stem}{ext}'
             if src.exists():
                 shutil.copy2(str(src), str(build_dir / subdir / f'{stem}{ext}'))
 
@@ -849,11 +849,11 @@ def _clean_cpp_h(build_dir: Path) -> None:
             f.unlink(missing_ok=True)
 
 
-def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
+def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, cpp_candidates: Path,
                         converted: set[str], jobs: int,
                         fflags: str, cxxflags: str,
                         copilot: bool = False) -> dict:
-    """Test a single file as .cpp: copy from f2c_temp → build, compile, benchmark.
+    """Test a single file as .cpp: copy from cpp_candidates → build, compile, benchmark.
 
     When *copilot* is True, any build or benchmark failure triggers copilot
     (nastran-debug skill) to attempt an automatic fix.  After copilot returns,
@@ -865,8 +865,8 @@ def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
       build_time, build_hash, benchmark_time, fail_details
     On failure (and copilot=False) the .cpp/.h are removed so the .f symlink is used.
     """
-    src_cpp = f2c_temp / subdir / f'{stem}.cpp'
-    src_h   = f2c_temp / subdir / f'{stem}.h'
+    src_cpp = cpp_candidates / subdir / f'{stem}.cpp'
+    src_h   = cpp_candidates / subdir / f'{stem}.h'
     dst_cpp = build_dir / subdir / f'{stem}.cpp'
     dst_h   = build_dir / subdir / f'{stem}.h'
     shutil.copy2(str(src_cpp), str(dst_cpp))
@@ -913,7 +913,7 @@ def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
                         'benchmark_time': '', 'fail_details': '',
                     }
                 # Re-convert all converted files (copilot may have changed deepf2c)
-                _reconvert_all(converted | {stem}, f2c_temp, build_dir)
+                _reconvert_all(converted | {stem}, cpp_candidates, build_dir)
                 # Re-write Makefiles in case files were just converted
                 regenerate_makefiles(build_dir, test_set, fflags, cxxflags)
                 continue
@@ -977,7 +977,7 @@ def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
         if copilot and attempt < max_attempts:
             rc = _run_copilot(stem, subdir, status, build_dir)
             if rc == 0:
-                _reconvert_all(converted | {stem}, f2c_temp, build_dir)
+                _reconvert_all(converted | {stem}, cpp_candidates, build_dir)
                 test_set = converted | {stem}
                 regenerate_makefiles(build_dir, test_set, fflags, cxxflags)
                 print(f"    retrying {stem}.cpp after copilot fix ...")
@@ -1013,7 +1013,7 @@ def _per_file_test_stem(stem: str, subdir: str, build_dir: Path, f2c_temp: Path,
 
 
 def _build_and_benchmark(pass_wip_stems: set[str],
-                        f2c_temp: Path, build_dir: Path,
+                        cpp_candidates: Path, build_dir: Path,
                         fflags: str, cxxflags: str, jobs: int,
                         incremental: bool = False) -> tuple[bool, str, str, float]:
     """Build all PASS+WIP as .cpp (rest as .f), run benchmark.
@@ -1021,7 +1021,7 @@ def _build_and_benchmark(pass_wip_stems: set[str],
     *pass_wip_stems* contains relative-path keys (e.g. ``"mis/a42a8"``).
     See :func:`incremental_test` for details.
 
-    - Copies .cpp/.h for every stem in *pass_wip_stems* from f2c_temp → build dir.
+    - Copies .cpp/.h for every stem in *pass_wip_stems* from cpp_candidates → build dir.
     - Removes .cpp/.h for stems NOT in pass_wip_stems (revert to .f symlink).
     - Regenerates Makefiles, builds, runs benchmark.
     - When *incremental* is True, only deletes .o files for WIP stems before
@@ -1044,11 +1044,11 @@ def _build_and_benchmark(pass_wip_stems: set[str],
         subdir, fname = s.split('/', 1)
         stem = _P(fname).stem
         for ext in ('.cpp', '.h'):
-            src = (f2c_temp / subdir / fname).with_suffix(ext)
+            src = (cpp_candidates / subdir / fname).with_suffix(ext)
             if not src.exists():
-                src = f2c_temp / subdir / f'{stem}{ext}'
-            # Also check flat f2c_temp
-            alt = f2c_temp / f'{stem}{ext}'
+                src = cpp_candidates / subdir / f'{stem}{ext}'
+            # Also check flat cpp_candidates
+            alt = cpp_candidates / f'{stem}{ext}'
             if alt.exists():
                 src = alt
             if src.exists():
@@ -1102,7 +1102,7 @@ def _snapshot_py_files(project_root: Path) -> set[str]:
 
 
 def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path,
-                     f2c_temp: Path, jobs: int,
+                     cpp_candidates: Path, jobs: int,
                      keep_going: bool = False,
                      copilot: bool = False,
                      no_fallback: bool = False,
@@ -1208,7 +1208,7 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
         print(f"  building ({len(pass_wip)} cpp, {len(stem_status) - len(pass_wip)} f files) ...", end=' ', flush=True)
         build_start = time.monotonic()
         build_ok, build_output, fail_details, _bench_elapsed = _build_and_benchmark(
-            pass_wip, f2c_temp, build_dir, fflags, cxxflags, jobs,
+            pass_wip, cpp_candidates, build_dir, fflags, cxxflags, jobs,
             incremental=incremental)
         build_elapsed = time.monotonic() - build_start
 
@@ -1369,15 +1369,15 @@ def incremental_test(success_src_subdir: list[tuple[Path, str]], build_dir: Path
         # copilot returned 0 — check if deepf2c .py changed
         py_after = _snapshot_py_files(PROJECT_ROOT)
         if py_after != py_before:
-            # Wipe f2c_temp so the next pipeline run starts fresh;
+            # Wipe cpp_candidates so the next pipeline run starts fresh;
             # stale .cpp/.h from previous deepf2c could cause subtle bugs.
             import shutil
-            if f2c_temp.exists():
-                shutil.rmtree(f2c_temp)
+            if cpp_candidates.exists():
+                shutil.rmtree(cpp_candidates)
             # Re-convert all PASS+WIP, regenerate Makefiles
             pass_wip2 = {s for s, st in stem_status.items() if st in ('PASS', 'WIP')}
             print(f"    deepf2c changed — re-converting ALL {len(pass_wip2)} PASS+WIP files ...")
-            _reconvert_all(pass_wip2, f2c_temp, build_dir)
+            _reconvert_all(pass_wip2, cpp_candidates, build_dir)
             regenerate_makefiles(build_dir, pass_wip2, fflags, cxxflags)
         # loop picks this WIP again (still first in sorted order)
 
@@ -1518,7 +1518,7 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
           mode: str = 'debug') -> None:
     """Orchestrate the full pipeline."""
     build_dir = build_dir.resolve()
-    f2c_temp = build_dir / 'f2c_temp'
+    cpp_candidates = build_dir / 'cpp_candidates'
     log_dir = build_dir / 'f2c_log'
     fflags, cxxflags = _get_flags(mode)
 
@@ -1561,26 +1561,26 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
     print("  Phase 2: Converting .f → .cpp (deepf2c pipeline)")
     print("=" * 60)
 
-    # Auto-enable f2c when clean or f2c_temp missing/empty
-    has_cpp = bool(f2c_temp.exists() and list(f2c_temp.rglob("*.cpp")))
+    # Auto-enable f2c when clean or cpp_candidates missing/empty
+    has_cpp = bool(cpp_candidates.exists() and list(cpp_candidates.rglob("*.cpp")))
     f2c_auto = clean or not has_cpp
     pipeline_log = None
     if f2c or f2c_auto:
         if f2c_auto and not f2c:
-            print("[CONVERT] Auto-enabled (--clean or missing f2c_temp/)")
-        # --f2c: clean f2c_temp first so pipeline runs fresh
-        if f2c and f2c_temp.exists():
-            print("[CONVERT] --f2c: removing old f2c_temp/ ...")
-            shutil.rmtree(f2c_temp)
-        done_sentinel = f2c_temp / '_pipeline_done'
+            print("[CONVERT] Auto-enabled (--clean or missing cpp_candidates/)")
+        # --f2c: clean cpp_candidates first so pipeline runs fresh
+        if f2c and cpp_candidates.exists():
+            print("[CONVERT] --f2c: removing old cpp_candidates/ ...")
+            shutil.rmtree(cpp_candidates)
+        done_sentinel = cpp_candidates / '_pipeline_done'
         if not done_sentinel.exists() or clean:
-            pipeline_log = run_pipeline(sources, f2c_temp, jobs)
-            organize_pipeline_output(f2c_temp, stem_to_subdir)
+            pipeline_log = run_pipeline(sources, cpp_candidates, jobs)
+            organize_pipeline_output(cpp_candidates, stem_to_subdir)
             done_sentinel.touch()
         else:
             print("[CONVERT] Pipeline already done — skipping (use --clean to re-run)")
     else:
-        print("[CONVERT] Skipped (use --f2c to re-run). Using existing f2c_temp/ ...")
+        print("[CONVERT] Skipped (use --f2c to re-run). Using existing cpp_candidates/ ...")
 
     # Parse pipeline failures from log (more reliable than .cpp existence check)
     pipeline_failed: set[str] = set()
@@ -1606,7 +1606,7 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
         print("[CONVERT] --f2c specified, exiting after pipeline.")
         return
 
-    # Categorize: look in f2c_temp/{mis,mds,bd}/ + cross-check pipeline log
+    # Categorize: look in cpp_candidates/{mis,mds,bd}/ + cross-check pipeline log
     success_src_subdir: list[tuple[Path, str]] = []
     fallback_srcs: list[Path] = []
     for src in sources:
@@ -1615,7 +1615,7 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
         if src.stem in pipeline_failed:
             fallback_srcs.append(src)
             continue
-        cpp = f2c_temp / sub / (src.stem + '.cpp')
+        cpp = cpp_candidates / sub / (src.stem + '.cpp')
         if cpp.exists():
             success_src_subdir.append((src, sub))
         else:
@@ -1691,7 +1691,7 @@ def build(build_dir: Path, jobs: int, clean: bool = False,
         print()
 
         final_pass_set, _final_stem_status = incremental_test(
-            success_src_subdir, build_dir, f2c_temp, jobs,
+            success_src_subdir, build_dir, cpp_candidates, jobs,
             keep_going=keep_going,
             copilot=copilot,
             no_fallback=no_fallback,
@@ -1770,7 +1770,7 @@ def main() -> None:
                         help='Show what would happen without doing it')
     parser.add_argument('--f2c', action='store_true',
                         help='Run deepf2c pipeline to regenerate .cpp/.h '
-                             '(default: skip, use existing f2c_temp/)')
+                             '(default: skip, use existing cpp_candidates/)')
     parser.add_argument('--target', '-t', action='append', default=[],
                         help='Specific stem (e.g. "adr") or subdir/stem (e.g. "mis/adr") '
                              'to test.  May be repeated.  Skips all non-target files.')

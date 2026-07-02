@@ -8,7 +8,16 @@ DeepF2C is a Fortran-to-C++ transpiler targeting ABI-level binary compatibility.
 
 > **Python runner**: Prefer `pypy3` (faster). If `pypy3` is not available, replace with `python3`.
 >
-> **PyPy3 compatibility note**: `pypy3` on this system is Python 3.9, which does NOT support PEP 604 union syntax (`str | None` → use `Optional[str]`) or PEP 701 nested f-string quotes (`f"{"x" if cond else "y"}"` → extract to temp variable first). PEP 585 generics (`list[str]`, `dict[str, int]`) work fine.
+> **PyPy3 = Python 3.9** — two syntax restrictions, one fix:
+>
+> | Issue | Fix |
+> |-------|-----|
+> | PEP 604 union (`str \| None`) unsupported | Add `from __future__ import annotations` at top of every `.py` file — makes all annotations lazy strings, PEP 604 syntax then works on 3.9 |
+> | PEP 701 nested f-string quotes (`f"{"x" if c else "y"}"`) unsupported | Extract expression to temp variable first |
+>
+> PEP 585 generics (`list[str]`, `dict[str, int]`) work fine.
+>
+> **Rule: every new `.py` file MUST start with `from __future__ import annotations` immediately after the docstring.**
 
 ```bash
 # Test runner (primary workflow)

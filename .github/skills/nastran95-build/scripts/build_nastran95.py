@@ -1,0 +1,946 @@
+#!/usr/bin/env python3
+"""
+NASTRAN-95 Unified Build Script
+================================
+Builds NASTRAN-95 completely out-of-source. Two modes:
+
+  * Pure Fortran  (no --f2c-state)  → matches build_nastran95_fort.py exactly
+  * Mixed F/C++   (--f2c-state)     → matches build_nastran95_cpp.py build phase
+
+This skill does ONLY compilation — no pipeline, no benchmark, no state management.
+
+Usage:
+    pypy3 build_nastran95.py                                    # Pure Fortran
+    pypy3 build_nastran95.py --f2c-state path/to/f2c_state.json # Mixed F/C++
+    pypy3 build_nastran95.py --f2c-state state.json --incremental
+    pypy3 build_nastran95.py --clean
+    pypy3 build_nastran95.py --mode release
+"""
+
+from __future__ import annotations
+
+import sys
+import shutil
+import subprocess
+import argparse
+import json
+import hashlib
+import time
+import os
+from pathlib import Path
+from os import cpu_count
+
+# ── Paths ──────────────────────────────────────────────────────
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent.parent
+NASTRAN_ROOT = PROJECT_ROOT / "benchmarks" / "NASTRAN-95"
+SOURCE_MIS   = NASTRAN_ROOT / 'source' / 'mis'
+SOURCE_MDS   = NASTRAN_ROOT / 'source' / 'mds'
+SOURCE_BD    = NASTRAN_ROOT / 'source' / 'bd'
+RUNTIME_DIR  = PROJECT_ROOT / 'src'
+
+DEFAULT_BUILD_DIR = PROJECT_ROOT / 'build_nastran' / 'nastran_cpp'
+
+# ── ANSI colors ────────────────────────────────────────────────
+_C = {
+    'green': '\033[32m',
+    'red': '\033[31m',
+    'yellow': '\033[33m',
+    'cyan': '\033[36m',
+    'bold': '\033[1m',
+    'reset': '\033[0m',
+}
+
+# ── Timestamp / elapsed tracking ──────────────────────────────
+_START_TS = time.monotonic()
+
+
+def _now() -> str:
+    """Return wall-clock timestamp: ``[HH:MM:SS]``."""
+    return time.strftime('[%H:%M:%S]')
+
+
+def _elapsed() -> str:
+    """Return elapsed since script start: ``+XX.Xs``."""
+    return f"+{time.monotonic() - _START_TS:.1f}s"
+
+
+def _ts() -> str:
+    """Return combined timestamp + elapsed: ``[HH:MM:SS +XX.Xs]``."""
+    return f"{_now()} {_elapsed()}"
+
+
+# ═══════════════════════════════════════════════════════════════
+# Compiler flags
+# ═══════════════════════════════════════════════════════════════
+
+def _get_flags(mode: str) -> tuple[str, str]:
+    """Return (fflags, cxxflags) for the given build mode."""
+    if mode == "release":
+        fflags = ' '.join([
+            '-O2 -w', '-fno-range-check', '-fno-automatic', '-fcray-pointer',
+            '-fallow-argument-mismatch', '-fallow-invalid-boz',
+        ])
+        cxxflags = ' '.join([
+            '-std=c++17', '-O2',
+        ])
+    else:  # debug
+        fflags = ' '.join([
+            '-g -w', '-fno-range-check', '-fno-automatic', '-fcray-pointer',
+            '-fallow-argument-mismatch', '-fallow-invalid-boz',
+        ])
+        cxxflags = ' '.join([
+            '-std=c++17', '-O0', '-g',
+        ])
+    return fflags, cxxflags
+
+
+# ═══════════════════════════════════════════════════════════════
+# Utility
+# ═══════════════════════════════════════════════════════════════
+
+def _file_sha256(path: Path) -> str:
+    """Compute SHA-256 hash of a file, returning hex digest."""
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+BUILD_TAG_FILENAME = ".build_tag"
+
+
+def _write_build_tag(build_dir: Path, nastran_exe: Path, clean_first: bool) -> bool:
+    """Write .build_tag recording binary hash + build time.
+
+    Returns True if tag was written/updated, False if unchanged.
+    """
+    tag_file = build_dir / BUILD_TAG_FILENAME
+    if not nastran_exe.exists():
+        print(f"{_ts()} [WARNING] nastran binary not found — skipping build tag")
+        return False
+
+    current_hash = _file_sha256(nastran_exe)
+
+    if not clean_first and tag_file.exists():
+        prev_hash = ""
+        for line in tag_file.read_text().splitlines():
+            if line.startswith("BINARY_HASH="):
+                prev_hash = line.split("=", 1)[1]
+                break
+        if current_hash == prev_hash:
+            return False
+
+    timestamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+    tag_file.write_text(f"BINARY_HASH={current_hash}\nBUILD_TIME={timestamp}\n")
+    print(f"{_ts()} Build tag updated: {timestamp} (hash={current_hash[:12]}...)")
+    return True
+
+
+def _symlink_or_copy(src: Path, dst: Path) -> None:
+    """Symlink *src* → *dst*, falling back to copy if symlink fails."""
+    if dst.is_symlink() or dst.exists():
+        dst.unlink()
+    try:
+        dst.symlink_to(src.resolve())
+    except OSError:
+        shutil.copy2(str(src), str(dst))
+
+
+# ═══════════════════════════════════════════════════════════════
+# Mixed-mode helpers (from build_nastran95_cpp.py)
+# ═══════════════════════════════════════════════════════════════
+
+def _pch_rule_make(build_dir: Path, default_goal: str = 'all') -> str:
+    """Return Makefile rules for precompiled header (PCH)."""
+    rt_dir = RUNTIME_DIR
+    return f"""# ── Precompiled header (Eigen/Dense is large) ──
+.DEFAULT_GOAL := {default_goal}
+PCH = $(BUILD_DIR)/runtime/common.h.gch
+
+$(BUILD_DIR)/runtime/common.h: {rt_dir}/runtime/common.h
+\t@mkdir -p $(@D)
+\tcp $< $@
+
+$(PCH): $(BUILD_DIR)/runtime/common.h
+\t$(CXX) $(CXXFLAGS) -x c++-header -c $(RUNTIME_DIR)/runtime/common.h -o $@
+
+"""
+
+
+def _gen_root_makefile(build_dir: Path, cxxflags: str) -> str:
+    """Root Makefile: build libfcom.so from common_blocks.cpp."""
+    bin_dir = build_dir / 'bin'
+    pch = _pch_rule_make(build_dir, default_goal='all')
+    return f"""# Root Makefile — COMMON block shared library
+DELETE = rm -f
+CXX = g++
+CXXFLAGS += {cxxflags} -I$(BUILD_DIR) -I$(RUNTIME_DIR) -I$(RUNTIME_DIR)/runtime -fPIC
+RUNTIME_DIR = {RUNTIME_DIR}
+BUILD_DIR = {build_dir}
+BIN_DIR = {bin_dir}
+
+{pch}.SUFFIXES:
+.PHONY: all clean
+
+all: $(BIN_DIR)/libfcom.so
+
+common_blocks.o: common_blocks.cpp $(PCH)
+\t$(CXX) $(CXXFLAGS) -c -o $@ $<
+
+$(BIN_DIR)/libfcom.so: common_blocks.o | $(BIN_DIR)
+\t$(CXX) -shared -o $@ $<
+
+$(BIN_DIR):
+\t@mkdir -p $(BIN_DIR)
+
+clean:
+\t-$(DELETE) common_blocks.o
+\t-$(DELETE) $(BIN_DIR)/libfcom.so
+"""
+
+
+_FORTRAN_EXTS = {'.f', '.f90', '.f95', '.f03', '.f08', '.for', '.f77'}
+
+
+def _is_fortran_src(p: Path) -> bool:
+    return p.suffix in _FORTRAN_EXTS
+
+
+def _all_stems_in_dir(d: Path) -> set[str]:
+    """Return all Fortran source stems in a directory (.f, .f90, etc.)."""
+    stems: set[str] = set()
+    for pat in ('*.f', '*.f90', '*.f95', '*.f03', '*.f08', '*.for', '*.f77'):
+        stems.update(p.stem for p in d.glob(pat))
+    return stems
+
+
+def _gen_mis_makefile(build_mis: Path, converted: set[str], fflags: str, cxxflags: str) -> str:
+    """Makefile for MIS library with explicit .f/.cpp lists."""
+    all_stems = sorted(_all_stems_in_dir(build_mis))
+    f_list  = [f'{s}.f' for s in all_stems if s not in converted]
+    cpp_list = [f'{s}.cpp' for s in all_stems
+                if s in converted and (build_mis / f'{s}.cpp').exists()]
+    f_objs  = [f'{s}.o' for s in all_stems if s not in converted]
+    cpp_objs = [f'{s}.o' for s in all_stems
+                if s in converted and (build_mis / f'{s}.cpp').exists()]
+
+    all_objs = f_objs + cpp_objs
+
+    rules_f = '\n'.join(
+        f'{o}: {f}\n\t$(FC) $(FFLAGS) -c -o $@ $<'
+        for f, o in zip(f_list, f_objs)
+    ) if f_list else '# (no Fortran sources)'
+
+    rules_cpp = '\n'.join(
+        f'{o}: {c} $(PCH)\n\t$(CXX) $(CXXFLAGS) -c -o $@ $<'
+        for c, o in zip(cpp_list, cpp_objs)
+    ) if cpp_list else '# (no C++ sources)'
+
+    pch_rule = _pch_rule_make(build_mis.parent, default_goal='default')
+
+    return f"""# MIS Library Makefile — mixed Fortran / C++
+DELETE = rm -f
+FC = gfortran
+CXX = g++
+FFLAGS += {fflags}
+CXXFLAGS += {cxxflags} -I$(BUILD_DIR) -I$(RUNTIME_DIR) -I$(RUNTIME_DIR)/runtime -I$(BUILD_DIR)/cpp_candidates -lstdc++
+AR = ar
+MOD = cr
+RUNTIME_DIR = {RUNTIME_DIR}
+BUILD_DIR = {build_mis.parent}
+
+ALL_OBJS = {' '.join(all_objs)}
+
+{pch_rule}default: libnastran.a
+all: libnastran.a
+
+libnastran.a: $(ALL_OBJS)
+\t$(AR) $(MOD) -o $@ $(ALL_OBJS)
+
+{rules_f}
+
+{rules_cpp}
+
+.PHONY: clean distclean
+distclean: clean
+\t-$(DELETE) libnastran.a
+clean:
+\t-$(DELETE) *.o
+"""
+
+
+def _gen_bd_makefile(build_bd: Path, converted: set[str], fflags: str, cxxflags: str) -> str:
+    """Makefile for Block Data objects — explicit source paths."""
+    all_stems = sorted(_all_stems_in_dir(build_bd))
+    f_list  = [f'{s}.f' for s in all_stems if s not in converted]
+    cpp_list = [f'{s}.cpp' for s in all_stems
+                if s in converted and (build_bd / f'{s}.cpp').exists()]
+
+    rules_f = '\n'.join(
+        f'{s}.o: {s}.f\n\t$(FC) $(FFLAGS) -c -o $@ $<'
+        for s in all_stems if s not in converted
+    ) if any(s not in converted for s in all_stems) else '# (no Fortran sources)'
+
+    rules_cpp = '\n'.join(
+        f'{s}.o: {s}.cpp $(PCH)\n\t$(CXX) $(CXXFLAGS) -c -o $@ $<'
+        for s in all_stems
+        if s in converted and (build_bd / f'{s}.cpp').exists()
+    ) if any(s in converted and (build_bd / f'{s}.cpp').exists()
+            for s in all_stems) else '# (no C++ sources)'
+
+    all_objs = [f'{s}.o' for s in all_stems]
+
+    pch_rule = _pch_rule_make(build_bd.parent, default_goal='default')
+
+    return f"""# BD Archive Makefile — mixed Fortran / C++
+DELETE = rm -f
+FC = gfortran
+CXX = g++
+FFLAGS += {fflags}
+CXXFLAGS += {cxxflags} -I$(BUILD_DIR) -I$(RUNTIME_DIR) -I$(RUNTIME_DIR)/runtime -I$(BUILD_DIR)/cpp_candidates
+AR = ar
+MOD = cr
+RUNTIME_DIR = {RUNTIME_DIR}
+BUILD_DIR = {build_bd.parent}
+
+ALL_OBJS = {' '.join(sorted(set(all_objs)))}
+
+{pch_rule}default: all
+all: $(ALL_OBJS)
+
+{rules_f}
+
+{rules_cpp}
+
+.PHONY: clean distclean
+distclean: clean
+\t-$(DELETE) libbd.a
+clean:
+\t-$(DELETE) *.o
+"""
+
+
+def _gen_mds_makefile(build_mds: Path, build_bd: Path, build_mis: Path,
+                      converted: set[str], fflags: str, cxxflags: str) -> str:
+    """Makefile for MDS executables — mixed Fortran / C++."""
+    all_stems = sorted(_all_stems_in_dir(build_mds))
+    f_list  = [f'{s}.f' for s in all_stems if s not in converted]
+    cpp_list = [f'{s}.cpp' for s in all_stems
+                if s in converted and (build_mds / f'{s}.cpp').exists()]
+
+    all_objs_local = [f'{s}.o' for s in all_stems]
+
+    bd_objs = sorted(
+        f'../bd/{p.stem}.o' for p in build_bd.iterdir()
+        if _is_fortran_src(p)
+        and (p.stem not in converted or not (build_bd / f'{p.stem}.cpp').exists())
+    )
+    bd_cpp_objs = sorted(
+        f'../bd/{p.stem}.o' for p in build_bd.iterdir()
+        if _is_fortran_src(p)
+        and p.stem in converted and (build_bd / f'{p.stem}.cpp').exists()
+    )
+
+    rules_f = '\n'.join(
+        f'{s}.o: {s}.f\n\t$(FC) $(FFLAGS) -c -o $@ $<'
+        for s in all_stems if s not in converted
+    ) if any(s not in converted for s in all_stems) else '# (no Fortran sources)'
+
+    rules_cpp = '\n'.join(
+        f'{s}.o: {s}.cpp $(PCH)\n\t$(CXX) $(CXXFLAGS) -c -o $@ $<'
+        for s in all_stems
+        if s in converted and (build_mds / f'{s}.cpp').exists()
+    ) if any(s in converted and (build_mds / f'{s}.cpp').exists()
+            for s in all_stems) else '# (no C++ sources)'
+
+    nastran_objs = [
+        'bldpk.o', 'bldpki.o', 'bldpkn.o', 'bpack.o', 'bunpak.o', 'bunpk.o',
+        'btstrp.o', 'corwds.o', 'dbmalb.o', 'dbmdia.o', 'dbmdmp.o', 'dbmfdp.o',
+        'dbmint.o', 'dbmio.o', 'dbmlbk.o', 'dbmnam.o', 'dbmmov.o', 'dbmrel.o',
+        'dbmrlb.o', 'dbmstf.o', 'dbmmgr.o', 'defcor.o', 'dsblpk.o', 'dsbpnk.o',
+        'dsbrc1.o', 'dscpos.o', 'dsclos.o', 'dsopen.o', 'dsefwr.o', 'dsinqr.o',
+        'dsfwr1.o', 'dsgefl.o', 'dsgncl.o', 'dsgnop.o', 'dsgnrd.o', 'dsgnwr.o',
+        'dshxdd.o', 'dshxdp.o', 'dsiodd.o', 'dsipk1.o', 'dsmsg.o', 'dsmsg1.o',
+        'dsocff.o', 'dsopff.o', 'dsprcl.o', 'dsread.o', 'dswrit.o', 'dsrdmb.o',
+        'dsrdnb.o', 'dsrdpb.o', 'dsrlse.o', 'dssdcb.o', 'dssend.o', 'dssize.o',
+        'dsskfb.o', 'dsskff.o', 'dsskrc.o', 'dsspos.o', 'dsupkc.o', 'dswrnb.o',
+        'dswrt1.o', 'dsxfsz.o', 'dummy.o', 'emgsoc.o', 'endget.o', 'endgtb.o',
+        'endput.o', 'eof.o', 'errtrc.o', 'exfort.o', 'forwrt.o', 'getstb.o',
+        'getstr.o', 'geturn.o', 'gnfiat.o', 'intpk.o', 'intpki.o', 'k2b.o',
+        'khrbcd.o', 'khrfn1.o', 'khrfn4.o', 'nasopn.o', 'numtyp.o', 'putstr.o',
+        'rectyp.o', 'rdblk.o', 'rfopen.o', 'sgino.o', 'skpfil.o', 'sofio.o',
+        'umffd.o', 'wrtblk.o', 'wrtfmt.o', 'zblpki.o', 'zntpki.o',
+        'bckrec.o', 'fwdrec.o', 'close.o', 'open.o', 'qopen.o', 'rewind.o',
+        'filpos.o', 'savpos.o', 'pack.o', 'unpack.o', 'read.o', 'write.o',
+        'klock.o', 'tdate.o', 'cputim.o', 'nastim.o', 'waltim.o',
+    ]
+
+    all_bd_objs = ' '.join(bd_objs + bd_cpp_objs)
+    lib_path = (build_mis / 'libnastran.a').as_posix()
+
+    pch_rule = _pch_rule_make(build_mds.parent, default_goal='default')
+
+    has_cxx = bool(converted)
+    ldflags = '-lstdc++' if has_cxx else ''
+    fcomlib = '-L$(BUILD_DIR)/bin -lfcom -Wl,-rpath,$(BUILD_DIR)/bin'
+
+    return f"""# MDS Executables Makefile — mixed Fortran / C++
+DELETE = rm -f
+FC = gfortran
+CXX = g++
+FFLAGS += {fflags}
+CXXFLAGS += {cxxflags} -I$(BUILD_DIR) -I$(RUNTIME_DIR) -I$(RUNTIME_DIR)/runtime -I$(BUILD_DIR)/cpp_candidates
+RUNTIME_DIR = {RUNTIME_DIR}
+BUILD_DIR = {build_mds.parent}
+BIN_DIR = $(BUILD_DIR)/bin
+NASTTRAN_OBJS = {' '.join(nastran_objs)}
+BD_OBJS = {all_bd_objs}
+LIBNASTRAN = {lib_path}
+LDFLAGS = {ldflags}
+FCOMLIB = {fcomlib}
+
+{pch_rule}default: $(BIN_DIR)/nastran
+all: $(BIN_DIR)/nastran $(BIN_DIR)/chkfil $(BIN_DIR)/ff $(BIN_DIR)/nastplot
+
+$(BIN_DIR)/nastran: nastran.f90 $(NASTTRAN_OBJS) $(BD_OBJS) text77.o | $(BIN_DIR)
+\t$(FC) $(FFLAGS) -o $@ $< $(NASTTRAN_OBJS) $(BD_OBJS) text77.o $(LIBNASTRAN) $(FCOMLIB) $(LDFLAGS)
+
+$(BIN_DIR)/chkfil: chkfil.f | $(BIN_DIR)
+\t$(FC) $(FFLAGS) -o $@ $<
+
+$(BIN_DIR)/ff: ff.f dbmstf.o dummy.o k2b.o khrbcd.o khrfn1.o errtrc.o cputim.o waltim.o | $(BIN_DIR)
+\t$(FC) $(FFLAGS) -o $@ $< dbmstf.o dummy.o k2b.o khrbcd.o khrfn1.o errtrc.o cputim.o waltim.o $(LIBNASTRAN) $(FCOMLIB) $(LDFLAGS)
+
+$(BIN_DIR)/nastplot: nastplot.f | $(BIN_DIR)
+\t$(FC) $(FFLAGS) -o $@ $<
+
+$(BIN_DIR):
+\t@mkdir -p $(BIN_DIR)
+
+{rules_f}
+
+{rules_cpp}
+
+.PHONY: clean distclean
+distclean: clean
+\t-$(DELETE) $(BIN_DIR)/nastran $(BIN_DIR)/chkfil $(BIN_DIR)/ff $(BIN_DIR)/nastplot
+clean:
+\t-$(DELETE) *.o
+"""
+
+
+def _regenerate_makefiles(build_dir: Path, converted: set[str], fflags: str, cxxflags: str) -> None:
+    """Write Makefiles for root, mis/, bd/, mds/ with current converted set.
+
+    *converted* may contain relative-path keys (``"mis/sdr1a"``) or bare stems
+    (``"sdr1a"``).  The Makefiles compare against bare stems, so the prefix is
+    stripped automatically.
+    """
+    bare_stems = {Path(s.split('/')[-1]).stem for s in converted}
+    build_mis = build_dir / 'mis'
+    build_bd  = build_dir / 'bd'
+    build_mds = build_dir / 'mds'
+
+    # Ensure $(BUILD_DIR)/runtime/common.h exists (for precompiled header)
+    rt_src = RUNTIME_DIR / 'runtime' / 'common.h'
+    rt_dst = build_dir / 'runtime' / 'common.h'
+    rt_dst.parent.mkdir(parents=True, exist_ok=True)
+    if rt_src.exists() and (not rt_dst.exists() or
+                            rt_src.stat().st_mtime > rt_dst.stat().st_mtime):
+        shutil.copy2(str(rt_src), str(rt_dst))
+
+    (build_dir / 'Makefile').write_text(
+        _gen_root_makefile(build_dir, cxxflags))
+    (build_mis / 'Makefile').write_text(
+        _gen_mis_makefile(build_mis, bare_stems, fflags, cxxflags))
+    (build_bd / 'Makefile').write_text(
+        _gen_bd_makefile(build_bd, bare_stems, fflags, cxxflags))
+    (build_mds / 'Makefile').write_text(
+        _gen_mds_makefile(build_mds, build_bd, build_mis, bare_stems, fflags, cxxflags))
+
+
+def _setup_build_dir(build_dir: Path) -> None:
+    """Create build/{mis,mds,bd}/ with symlinks to ALL source files.
+
+    Symlinks everything from each source directory (.f, .com, .inc, etc.)
+    matching build_nastran95_fort.py.  No .cpp/.h copies — those are added
+    one by one during incremental testing from cpp_candidates/.
+    """
+    source_root_map = {
+        'mis': SOURCE_MIS,
+        'mds': SOURCE_MDS,
+        'bd':  SOURCE_BD,
+    }
+    for subname, src_dir in source_root_map.items():
+        d = build_dir / subname
+        d.mkdir(parents=True, exist_ok=True)
+        for item in src_dir.iterdir():
+            dst = d / item.name
+            if not dst.exists():
+                _symlink_or_copy(item, dst)
+    (build_dir / 'bin').mkdir(parents=True, exist_ok=True)
+
+    # Always copy common_blocks.h/cpp to build root (needed for all builds)
+    cpp_candidates = build_dir / 'cpp_candidates'
+    for shared_name in ('common_blocks.h', 'common_blocks.cpp'):
+        src = cpp_candidates / shared_name
+        if src.exists():
+            shutil.copy2(str(src), str(build_dir / shared_name))
+
+
+def _clean_objects(build_dir: Path) -> None:
+    """Delete all .o files from root, mis/, bd/, mds/ to force clean rebuild."""
+    for sub in ('', 'mis', 'bd', 'mds'):
+        d = build_dir / sub
+        for o in d.glob('*.o'):
+            o.unlink(missing_ok=True)
+
+
+def _build_all_mixed(build_dir: Path, jobs: int, fflags: str = '', cxxflags: str = '',
+                     incremental: bool = False) -> tuple[bool, str]:
+    """Build root (libfcom.so) + MIS library + BD objects + MDS executables.
+
+    When *incremental* is True, only .o files for the current WIP stems are
+    removed (the caller must do this before calling).  All other .o files
+    are preserved so that make can skip them, dramatically speeding up
+    per-file testing.
+
+    Returns (success, full_build_output).
+    """
+    build_mis = build_dir / 'mis'
+    build_bd  = build_dir / 'bd'
+    build_mds = build_dir / 'mds'
+    build_bin = build_dir / 'bin'
+
+    if not incremental:
+        _clean_objects(build_dir)
+
+    parts: list[str] = []
+
+    # ── Root: libfcom.so (COMMON block shared library) ──
+    result = subprocess.run(
+        ['make', '-j', str(jobs), 'VERBOSE=1'],
+        cwd=build_dir, capture_output=True, text=True)
+    err = result.stdout + result.stderr
+    parts.append(f"=== Root build (libfcom.so) ===\n{err}")
+    if result.returncode != 0:
+        return False, '\n\n'.join(parts)
+
+    # ── MIS library ──
+    result = subprocess.run(
+        ['make', '-j', str(jobs), 'VERBOSE=1'],
+        cwd=build_mis, capture_output=True, text=True)
+    err = result.stdout + result.stderr
+    parts.append(f"=== MIS build ===\n{err}")
+    if result.returncode != 0:
+        return False, '\n\n'.join(parts)
+
+    # ── BD objects ──
+    result = subprocess.run(
+        ['make', '-j', str(jobs), 'VERBOSE=1'],
+        cwd=build_bd, capture_output=True, text=True)
+    err = result.stdout + result.stderr
+    parts.append(f"=== BD build ===\n{err}")
+    if result.returncode != 0:
+        return False, '\n\n'.join(parts)
+
+    # ── MDS executables ──
+    result = subprocess.run(
+        ['make', '-j', str(jobs), 'VERBOSE=1', 'all'],
+        cwd=build_mds, capture_output=True, text=True)
+    err = result.stdout + result.stderr
+    parts.append(f"=== MDS build ===\n{err}")
+    if result.returncode != 0:
+        return False, '\n\n'.join(parts)
+
+    # ── Install shared library to bin/ ──
+    build_bin.mkdir(parents=True, exist_ok=True)
+    libfcom_src = build_dir / 'libfcom.so'
+    if libfcom_src.exists():
+        tmp = build_bin / 'libfcom.so.tmp'
+        shutil.copy2(str(libfcom_src), str(tmp))
+        os.replace(str(tmp), str(build_bin / 'libfcom.so'))
+    return True, '\n\n'.join(parts)
+
+
+# ═══════════════════════════════════════════════════════════════
+# Pure-Fortran-mode helpers (from build_nastran95_fort.py)
+# ═══════════════════════════════════════════════════════════════
+
+def _build_mis_fort(build_mis: Path, jobs: int, fflags: str) -> tuple[bool, str]:
+    """Build libnastran.a out-of-source (pure Fortran, like build_nastran95_fort.py)."""
+    build_mis.mkdir(parents=True, exist_ok=True)
+
+    for src in SOURCE_MIS.iterdir():
+        dst = build_mis / src.name
+        if not dst.exists():
+            _symlink_or_copy(src, dst)
+
+    makefile = build_mis / 'Makefile'
+    content = f"""# MIS Library Makefile - Out-of-Source Build
+DELETE = rm -f
+FC = gfortran
+FFLAGS += {fflags}
+AR = ar
+MOD = cr
+
+SRCF = $(wildcard *.f)
+OBJS = $(patsubst %.f,%.o,$(SRCF))
+
+default: libnastran.a
+all: libnastran.a
+
+libnastran.a: $(OBJS)
+\t$(AR) $(MOD) -o $@ $(OBJS)
+
+%.o: %.f
+\t$(FC) $(FFLAGS) -c -o $@ $<
+
+.PHONY: clean distclean
+distclean: clean
+\t-$(DELETE) libnastran.a
+clean:
+\t-$(DELETE) *.o
+"""
+    makefile.write_text(content)
+
+    result = subprocess.run(
+        ['make', 'VERBOSE=1', '-j', str(jobs)], cwd=build_mis,
+        capture_output=True, text=True)
+    out = result.stdout + result.stderr
+    if result.returncode != 0:
+        return False, out
+    return True, out
+
+
+def _build_bd_fort(build_bd: Path, jobs: int, fflags: str) -> tuple[bool, str]:
+    """Compile Block Data files from source/bd/ (pure Fortran).
+    Matches build_nastran95_fort.py: uses explicit absolute source paths in rules.
+    """
+    build_bd.mkdir(parents=True, exist_ok=True)
+    bd_files = sorted(f.name for f in SOURCE_BD.iterdir() if _is_fortran_src(f))
+
+    obj_list = []
+    rules = []
+    for bd_file in bd_files:
+        obj = bd_file.replace('.f', '.o')
+        obj_list.append(obj)
+        src = (SOURCE_BD / bd_file).as_posix()
+        rules.append(f"{obj}: {src}\n\t$(FC) $(FFLAGS) -c -o $@ $<")
+
+    makefile = build_bd / 'Makefile'
+    content = f"""DELETE = rm -f
+FC = gfortran
+FFLAGS += {fflags}
+
+OBJS = {' '.join(obj_list)}
+
+default: all
+all: $(OBJS)
+
+{chr(10).join(rules)}
+
+.PHONY: clean
+clean:
+\t-$(DELETE) *.o
+"""
+    makefile.write_text(content)
+
+    result = subprocess.run(
+        ['make', 'VERBOSE=1', '-j', str(jobs)], cwd=build_bd,
+        capture_output=True, text=True)
+    out = result.stdout + result.stderr
+    if result.returncode != 0:
+        return False, out
+    return True, out
+
+
+def _build_mds_fort(build_mds: Path, build_bd: Path, build_mis: Path,
+                    jobs: int, fflags: str) -> tuple[bool, str]:
+    """Build NASTRAN executables out-of-source (pure Fortran).
+    Matches build_nastran95_fort.py.
+    """
+    build_mds.mkdir(parents=True, exist_ok=True)
+
+    for src in SOURCE_MDS.iterdir():
+        dst = build_mds / src.name
+        if not dst.exists():
+            _symlink_or_copy(src, dst)
+
+    libnastran_path = (build_mis / 'libnastran.a').as_posix()
+    bd_dir = build_bd
+
+    nastran_objs = [
+        'bldpk.o', 'bldpki.o', 'bldpkn.o', 'bpack.o', 'bunpak.o', 'bunpk.o',
+        'btstrp.o', 'corwds.o', 'dbmalb.o', 'dbmdia.o', 'dbmdmp.o', 'dbmfdp.o',
+        'dbmint.o', 'dbmio.o', 'dbmlbk.o', 'dbmnam.o', 'dbmmov.o', 'dbmrel.o',
+        'dbmrlb.o', 'dbmstf.o', 'dbmmgr.o', 'defcor.o', 'dsblpk.o', 'dsbpnk.o',
+        'dsbrc1.o', 'dscpos.o', 'dsclos.o', 'dsopen.o', 'dsefwr.o', 'dsinqr.o',
+        'dsfwr1.o', 'dsgefl.o', 'dsgncl.o', 'dsgnop.o', 'dsgnrd.o', 'dsgnwr.o',
+        'dshxdd.o', 'dshxdp.o', 'dsiodd.o', 'dsipk1.o', 'dsmsg.o', 'dsmsg1.o',
+        'dsocff.o', 'dsopff.o', 'dsprcl.o', 'dsread.o', 'dswrit.o', 'dsrdmb.o',
+        'dsrdnb.o', 'dsrdpb.o', 'dsrlse.o', 'dssdcb.o', 'dssend.o', 'dssize.o',
+        'dsskfb.o', 'dsskff.o', 'dsskrc.o', 'dsspos.o', 'dsupkc.o', 'dswrnb.o',
+        'dswrt1.o', 'dsxfsz.o', 'dummy.o', 'emgsoc.o', 'endget.o', 'endgtb.o',
+        'endput.o', 'eof.o', 'errtrc.o', 'exfort.o', 'forwrt.o', 'getstb.o',
+        'getstr.o', 'geturn.o', 'gnfiat.o', 'intpk.o', 'intpki.o', 'k2b.o',
+        'khrbcd.o', 'khrfn1.o', 'khrfn4.o', 'nasopn.o', 'numtyp.o', 'putstr.o',
+        'rectyp.o', 'rdblk.o', 'rfopen.o', 'sgino.o', 'skpfil.o', 'sofio.o',
+        'umffd.o', 'wrtblk.o', 'wrtfmt.o', 'zblpki.o', 'zntpki.o',
+        'bckrec.o', 'fwdrec.o', 'close.o', 'open.o', 'qopen.o', 'rewind.o',
+        'filpos.o', 'savpos.o', 'pack.o', 'unpack.o', 'read.o', 'write.o',
+        'klock.o', 'tdate.o', 'cputim.o', 'nastim.o', 'waltim.o',
+    ]
+
+    bd_objs = sorted(
+        (bd_dir / (f.stem + '.o')).as_posix()
+        for f in SOURCE_BD.iterdir() if _is_fortran_src(f)
+    )
+
+    ff_objs = ['dbmstf.o', 'dummy.o', 'k2b.o', 'khrbcd.o', 'khrfn1.o',
+               'errtrc.o', 'cputim.o', 'waltim.o']
+
+    all_nastran_objs = ' '.join(nastran_objs + bd_objs + ['text77.o'])
+
+    bin_dir = (build_mds.parent / 'bin').as_posix()
+
+    makefile = build_mds / 'Makefile'
+    content = f"""DELETE = rm -f
+FC = gfortran
+FFLAGS += {fflags}
+
+NASTTRAN_OBJS = {' '.join(nastran_objs)}
+BD_OBJS = {' '.join(bd_objs)}
+FF_OBJS = {' '.join(ff_objs)}
+LIBNASTRAN = {libnastran_path}
+BIN_DIR = {bin_dir}
+
+default: $(BIN_DIR)/nastran
+all: $(BIN_DIR)/nastran $(BIN_DIR)/chkfil $(BIN_DIR)/ff $(BIN_DIR)/nastplot
+
+$(BIN_DIR)/nastran: nastran.f90 $(NASTTRAN_OBJS) $(BD_OBJS) text77.o | $(BIN_DIR)
+\t$(FC) $(FFLAGS) -o $@ $< $(NASTTRAN_OBJS) $(BD_OBJS) text77.o $(LIBNASTRAN)
+
+$(BIN_DIR)/chkfil: chkfil.f | $(BIN_DIR)
+\t$(FC) $(FFLAGS) -o $@ $<
+
+$(BIN_DIR)/ff: ff.f $(FF_OBJS) | $(BIN_DIR)
+\t$(FC) $(FFLAGS) -o $@ $< $(FF_OBJS) $(LIBNASTRAN)
+
+$(BIN_DIR)/nastplot: nastplot.f | $(BIN_DIR)
+\t$(FC) $(FFLAGS) -o $@ $<
+
+$(BIN_DIR):
+\t@mkdir -p $(BIN_DIR)
+
+%.o: %.f
+\t$(FC) $(FFLAGS) -c -o $@ $<
+
+.PHONY: clean distclean
+distclean: clean
+\t-$(DELETE) $(BIN_DIR)/nastran $(BIN_DIR)/chkfil $(BIN_DIR)/ff $(BIN_DIR)/nastplot
+clean:
+\t-$(DELETE) *.o
+"""
+    makefile.write_text(content)
+
+    result = subprocess.run(
+        ['make', 'VERBOSE=1', '-j', str(jobs), 'all'], cwd=build_mds,
+        capture_output=True, text=True)
+    out = result.stdout + result.stderr
+    if result.returncode != 0:
+        return False, out
+    return True, out
+
+
+# ═══════════════════════════════════════════════════════════════
+# Build orchestrators
+# ═══════════════════════════════════════════════════════════════
+
+def _clean_cpp_h(build_dir: Path) -> None:
+    """Remove all .cpp/.h files from the build subdirs (fallback to .f symlinks)."""
+    for sub in ('mis', 'mds', 'bd'):
+        d = build_dir / sub
+        for f in list(d.glob('*.cpp')) + list(d.glob('*.h')):
+            f.unlink(missing_ok=True)
+
+
+def _build_fort(build_dir: Path, jobs: int, fflags: str, clean: bool) -> bool:
+    """Pure Fortran build — matches build_nastran95_fort.py exactly."""
+    build_mis = build_dir / 'mis'
+    build_bd  = build_dir / 'bd'
+    build_mds = build_dir / 'mds'
+
+    if clean:
+        for d in (build_mis, build_bd, build_mds):
+            if d.exists():
+                shutil.rmtree(d)
+
+    build_dir.mkdir(parents=True, exist_ok=True)
+
+    # Stage 1: MIS library
+    print(f"{_ts()} Building libnastran.a (MIS library)...")
+    ok, out = _build_mis_fort(build_mis, jobs, fflags)
+    if not ok:
+        for line in out.strip().split('\n')[-30:]:
+            print(f"  {line}")
+        print(f"{_ts()} [ERROR] MIS library build failed!", file=sys.stderr)
+        return False
+    print(f"{_ts()} libnastran.a built successfully ({build_mis / 'libnastran.a'})")
+
+    # Stage 2: BD objects
+    bd_files = [f for f in SOURCE_BD.iterdir() if _is_fortran_src(f)]
+    print(f"{_ts()} Compiling {len(bd_files)} Block Data files...")
+    ok, out = _build_bd_fort(build_bd, jobs, fflags)
+    if not ok:
+        for line in out.strip().split('\n')[-20:]:
+            print(f"  {line}")
+        print(f"{_ts()} [ERROR] Block Data compilation failed!", file=sys.stderr)
+        return False
+    print(f"{_ts()} Block Data objects compiled ({build_bd}/)")
+
+    # Stage 3: MDS executables
+    print(f"{_ts()} Building NASTRAN executables...")
+    ok, out = _build_mds_fort(build_mds, build_bd, build_mis, jobs, fflags)
+    if not ok:
+        for line in out.strip().split('\n')[-30:]:
+            print(f"  {line}")
+        print(f"{_ts()} [ERROR] MDS executables build failed!", file=sys.stderr)
+        return False
+    print(f"{_ts()} NASTRAN executables built successfully")
+
+    # Build tag
+    nastran_exe = build_dir / 'bin' / 'nastran'
+    _write_build_tag(build_dir, nastran_exe, clean)
+    return True
+
+
+def _build_mixed(build_dir: Path, f2c_state: dict, jobs: int,
+                 fflags: str, cxxflags: str,
+                 clean: bool, incremental: bool) -> tuple[bool, str]:
+    """Mixed Fortran/C++ build — matches build_nastran95_cpp.py's _build_and_benchmark.
+
+    Reads stem_status from the state dict.  PASS+WIP → .cpp, everything else → .f.
+    Returns (success, build_output).
+    """
+    stem_status = f2c_state.get('stem_status', {})
+
+    # PASS+WIP set (keys like "mis/a42a8.f")
+    pass_wip = {s for s, st in stem_status.items() if st in ('PASS', 'WIP')}
+
+    if clean and build_dir.exists():
+        shutil.rmtree(build_dir)
+
+    build_dir.mkdir(parents=True, exist_ok=True)
+    _setup_build_dir(build_dir)
+
+    cpp_candidates = build_dir / 'cpp_candidates'
+
+    # ── Copy .cpp/.h for PASS+WIP, remove for others ──
+    for sub in ('mis', 'mds', 'bd'):
+        d = build_dir / sub
+        d.mkdir(parents=True, exist_ok=True)
+        for cpp in list(d.glob('*.cpp')):
+            cpp.unlink(missing_ok=True)
+        for h in list(d.glob('*.h')):
+            h.unlink(missing_ok=True)
+
+    for s in pass_wip:
+        subdir, fname = s.split('/', 1)
+        stem = Path(fname).stem
+        for ext in ('.cpp', '.h'):
+            src = (cpp_candidates / subdir / fname).with_suffix(ext)
+            if not src.exists():
+                src = cpp_candidates / subdir / f'{stem}{ext}'
+            alt = cpp_candidates / f'{stem}{ext}'
+            if alt.exists():
+                src = alt
+            if src.exists():
+                dst = build_dir / subdir / f'{stem}{ext}'
+                _symlink_or_copy(src, dst)
+
+    # ── Incremental: remove only the .o files for files being built as .cpp ──
+    if incremental:
+        for s in pass_wip:
+            subdir, fname = s.split('/', 1)
+            stem = Path(fname).stem
+            o = build_dir / subdir / f'{stem}.o'
+            o.unlink(missing_ok=True)
+    else:
+        _clean_objects(build_dir)
+
+    _regenerate_makefiles(build_dir, pass_wip, fflags, cxxflags)
+
+    # ── Build ──
+    n_cpp = len(pass_wip)
+    n_total = len(stem_status) if stem_status else 0
+    print(f"{_ts()} Mixed mode: {n_cpp} cpp, {n_total - n_cpp} fortran files ...")
+
+    ok, build_output = _build_all_mixed(build_dir, jobs, fflags, cxxflags,
+                                        incremental=incremental)
+    if not ok:
+        return False, build_output
+
+    # ── Build tag ──
+    nastran_exe = build_dir / 'bin' / 'nastran'
+    _write_build_tag(build_dir, nastran_exe, clean)
+    return True, build_output
+
+
+# ═══════════════════════════════════════════════════════════════
+# Main
+# ═══════════════════════════════════════════════════════════════
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description='NASTRAN-95 Unified Build (pure Fortran or mixed Fortran/C++)')
+    parser.add_argument('--build-dir', '-b',
+                        default=str(DEFAULT_BUILD_DIR),
+                        help=f'Build directory (default: {DEFAULT_BUILD_DIR})')
+    parser.add_argument('--jobs', '-j', type=int, default=cpu_count(),
+                        help=f'Parallel jobs (default: {cpu_count()})')
+    parser.add_argument('--clean', '-r', action='store_true',
+                        help='Clean build directory before building')
+    parser.add_argument('--mode', '-m', choices=['debug', 'release'],
+                        default='debug',
+                        help='Build mode: debug (-O0 -g) or release (-O2)')
+    parser.add_argument('--f2c-state', metavar='PATH',
+                        help='Path to f2c_state.json for mixed Fortran/C++ build')
+    parser.add_argument('--incremental', '-i', action='store_true',
+                        help='Only recompile WIP .o files (requires --f2c-state)')
+    args = parser.parse_args()
+
+    if args.incremental and not args.f2c_state:
+        parser.error("--incremental requires --f2c-state")
+
+    fflags, cxxflags = _get_flags(args.mode)
+    build_dir = Path(args.build_dir).resolve()
+
+    if args.f2c_state:
+        # ── Mixed Fortran/C++ mode ──
+        state_path = Path(args.f2c_state).resolve()
+        if not state_path.exists():
+            print(f"{_ts()} [ERROR] f2c_state file not found: {state_path}", file=sys.stderr)
+            sys.exit(1)
+        f2c_state = json.loads(state_path.read_text())
+        print(f"{_ts()} Mixed mode — state: {state_path}")
+        ok, output = _build_mixed(build_dir, f2c_state, args.jobs,
+                                  fflags, cxxflags, args.clean, args.incremental)
+        if not ok:
+            print(f"{_ts()} [BUILD FAILED]", file=sys.stderr)
+            for line in output.split('\n')[-40:]:
+                print(f"  {line}")
+            sys.exit(1)
+        print(f"{_C['green']}{_ts()} BUILD SUCCESS{_C['reset']} — {build_dir / 'bin' / 'nastran'}")
+    else:
+        # ── Pure Fortran mode ──
+        print(f"{_ts()} Pure Fortran mode")
+        ok = _build_fort(build_dir, args.jobs, fflags, args.clean)
+        if not ok:
+            sys.exit(1)
+        print(f"{_C['green']}{_ts()} BUILD SUCCESS{_C['reset']} — {build_dir / 'bin' / 'nastran'}")
+
+
+if __name__ == '__main__':
+    main()

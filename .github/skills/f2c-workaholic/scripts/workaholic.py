@@ -50,13 +50,25 @@ _C = {
 }
 
 _START_TS = time.monotonic()
-def _ts() -> str:
-    return f"[{time.strftime('%H:%M:%S')} +{time.monotonic() - _START_TS:.1f}s]"
+_STEP_TS = time.monotonic()
+
+def _ts(step_override: float | None = None) -> str:
+    now = time.monotonic()
+    step = step_override if step_override is not None else (now - _STEP_TS)
+    total = now - _START_TS
+    return f"[{time.strftime('%H:%M:%S')} +{step:.1f}({total:.1f})]"
 
 
 def _reset_ts() -> None:
-    global _START_TS
-    _START_TS = time.monotonic()
+    global _START_TS, _STEP_TS
+    now = time.monotonic()
+    _START_TS = now
+    _STEP_TS = now
+
+
+def _reset_step_ts() -> None:
+    global _STEP_TS
+    _STEP_TS = time.monotonic()
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -277,6 +289,27 @@ def _reconvert_all(all_stems: set[str], cpp_candidates: Path, build_dir: Path,
     return ok
 
 
+def _parse_bench_counts(output: str) -> dict:
+    """Parse benchmark output into {p, diff, timeout, crash} counts."""
+    result = {'p': 0, 'diff': 0, 'timeout': 0, 'crash': 0}
+    for line in output.splitlines():
+        s = line.strip()
+        if s.startswith('TIMEOUT'):
+            result['timeout'] += 1
+        elif s.startswith('SLOW'):
+            result['timeout'] += 1
+        elif s.startswith('CRASHED'):
+            result['crash'] += 1
+        elif s.startswith('DIFF ') or s.startswith('DIFF\t') or s == 'DIFF':
+            result['diff'] += 1
+        elif s.startswith('PASS:'):
+            try:
+                result['p'] = int(s.split()[1])
+            except (IndexError, ValueError):
+                pass
+    return result
+
+
 def _build_and_benchmark(stem_status: dict[str, str], cfg: dict,
                          build_dir: Path, cpp_candidates: Path,
                          fflags: str, cxxflags: str, jobs: int,
@@ -288,7 +321,9 @@ def _build_and_benchmark(stem_status: dict[str, str], cfg: dict,
     state = {'stem_status': stem_status}
 
     ok, build_output = build_nastran95._build_mixed(
-        build_dir, state, jobs, fflags, cxxflags, clean=False, incremental=incremental)
+        build_dir, state, jobs, fflags, cxxflags,
+        clean=False, incremental=incremental,
+        cpp_candidates_dir=cpp_candidates)
     if not ok:
         return False, build_output, '', 0.0
 
@@ -301,8 +336,11 @@ def _build_and_benchmark(stem_status: dict[str, str], cfg: dict,
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, cwd=PROJECT_ROOT)
         bench_output = proc.stdout + '\n' + proc.stderr
     except subprocess.TimeoutExpired as exc:
-        bench_output = getattr(exc, 'stdout', '') or ''
-        return (False, build_output + '\n' + bench_output,
+        raw = getattr(exc, 'stdout', b'')
+        if isinstance(raw, bytes):
+            raw = raw.decode('utf-8', errors='replace')
+        bench_output = raw or ''
+        return (True, build_output + '\n' + bench_output,
                 'TIMEOUT: benchmark suite total time exceeded 60s', 0.0)
 
     bench_elapsed = time.monotonic() - bench_start
@@ -310,7 +348,7 @@ def _build_and_benchmark(stem_status: dict[str, str], cfg: dict,
 
     passed = False
     fail_lines = [l.strip() for l in bench_output.splitlines()
-                  if l.strip().startswith(('TIMEOUT', 'SLOW', 'CRASHED', 'FAIL'))]
+                  if l.strip().startswith(('TIMEOUT', 'SLOW', 'CRASHED', 'DIFF'))]
     fail_details = '; '.join(fail_lines) if fail_lines else ''
 
     for line in bench_output.splitlines():
@@ -324,7 +362,7 @@ def _build_and_benchmark(stem_status: dict[str, str], cfg: dict,
     if not fail_lines:
         passed = (proc.returncode == 0)
     if not passed and not fail_details:
-        fail_details = 'BENCHMARK_FAIL (unknown)'
+        fail_details = 'DIFF (unknown)'
     return True, build_output, fail_details, bench_elapsed
 
 
@@ -337,11 +375,36 @@ RETRY_RESET_STATES = (
     # 'TIMEOUT',
     # 'SLOW',
     # 'CRASHED',
-    # 'BENCHMARK_FAIL',
+    # 'DIFF',
 )
 
 
+# ── Status colors ──────────────────────────────────────────────
+_STATUS_COLOR = {
+    'PASS': _C['green'],
+    'WIP': _C['cyan'],
+    'TODO': '',
+    'BUILD_FAIL': _C['red'],
+    'DIFF': _C['yellow'],
+    'TIMEOUT': _C['yellow'],
+    'SLOW': _C['yellow'],
+    'CRASHED': _C['red'],
+    'F2C_FAIL': _C['red'],
+    'baseline': _C['cyan'],
+}
+FAIL_TYPES = tuple(k for k in _STATUS_COLOR if k not in ('PASS', 'WIP', 'TODO'))
+
+
+def _color_status(s: str) -> str:
+    c = _STATUS_COLOR.get(s, '')
+    r = _C['reset']
+    return f"{c}{s}{r}" if c else s
+
+
 # ── Strategies ────────────────────────────────────────────────
+# clean     — delete curr each iteration, full rebuild (slowest)
+# overwrite — keep curr, delete only WIP .o, no latest (default)
+# baseline  — copy curr→latest on PASS, keep .o in curr
 
 def _strategy_next_key(stem_status: dict[str, str]) -> str:
     """Default strategy: pick first TODO (→WIP) or WIP."""
@@ -357,8 +420,15 @@ def _strategy_next_key(stem_status: dict[str, str]) -> str:
 def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                  resume: bool = False, retry: bool = False,
                  keep_going: bool = False, copilot: bool = False,
-                 no_fallback: bool = False, incremental: bool = False) -> None:
-    """1-by-1 incremental replacement loop."""
+                 no_fallback: bool = False, incremental: bool = False,
+                 strategy: str = 'baseline') -> None:
+    """1-by-1 incremental replacement loop.
+
+    Strategies:
+      clean     — delete curr each time, full rebuild (slowest, safest)
+      overwrite — keep curr, delete only WIP .o, no latest
+      baseline  — copy curr→latest on PASS, keep .o, advance WIP only
+    """
     _reset_ts()
     target_dir = cfg['target_dir']
     cpp_candidates = target_dir / 'cpp_candidates'
@@ -396,76 +466,183 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
     MAX_COPILOT_ATTEMPTS = 20
     copilot_attempts: dict[str, int] = {}
 
-    print(f"{_ts()} Siege mode — {len(stem_status)} stems, strategy=next")
-    print(f"{_ts()} curr={build_curr}, latest={build_latest}")
+    # Per-strategy defaults
+    incr = strategy in ('overwrite', 'baseline')  # incremental unless clean
+    use_latest = (strategy == 'baseline')
+
+    print(f"{_ts()} Siege mode — {len(stem_status)} stems, strategy={strategy}")
+    print(f"{_ts()} curr={build_curr}" + (f", latest={build_latest}" if use_latest else ""))
 
     # ── Main loop ──
+    _first_run = True
     while True:
         next_key = _strategy_next_key(stem_status)
         if not next_key:
-            n_pass = sum(1 for v in stem_status.values() if v == 'PASS')
-            print(f"{_ts()} All tasks complete — {n_pass} PASS")
             break
 
         subdir, fname = next_key.split('/', 1)
         next_stem = Path(fname).stem
+        old_status = stem_status[next_key]
 
-        if stem_status[next_key] == 'TODO':
+        # If this is a TODO and no WIP exists yet — build pure Fortran baseline.
+        # Mark WIP only AFTER benchmark passes.
+        has_wip = any(v == 'WIP' for v in stem_status.values())
+        if old_status == 'TODO' and not has_wip:
+            pass  # build with TODO (no .cpp), mark WIP after PASS
+        elif old_status == 'TODO':
             stem_status[next_key] = 'WIP'
             copilot_attempts[next_key] = 0
             _save()
-            print(f"  {'─' * 40}")
-            print(f"  {_C['cyan']}[WIP]{_C['reset']} {next_key}")
 
         pass_wip = {s for s, st in stem_status.items() if st in ('PASS', 'WIP')}
         n_pass = sum(1 for st in stem_status.values() if st == 'PASS')
+        n_cpp = len(pass_wip)
+        n_f = len(stem_status) - n_cpp
 
-        # Setup build dir from latest if available, else fresh
-        if incremental and build_latest.exists() and not build_curr.exists():
+        # Status line — show [baseline] when no WIP/PASS (pure Fortran run)
+        has_pass = any(v == 'PASS' for v in stem_status.values())
+        display_status = 'baseline' if (not has_wip and not has_pass) else stem_status[next_key]
+        print(f"  {'─' * 56}")
+        print(f"  [{_color_status(display_status)}] {next_key} ({n_cpp} cpp, {n_f} f)")
+
+        # Setup build dir per strategy
+        if strategy == 'clean':
+            if build_curr.exists():
+                shutil.rmtree(build_curr)
+        elif use_latest and build_latest.exists() and not build_curr.exists():
             print(f"    copying {build_latest.name} → {build_curr.name} ...")
             shutil.copytree(str(build_latest), str(build_curr), symlinks=True)
 
         build_curr.mkdir(parents=True, exist_ok=True)
-        build_nastran95._setup_build_dir(build_curr)
+        build_nastran95._setup_build_dir(build_curr, cpp_candidates_dir=cpp_candidates)
 
-        # Build + benchmark
-        print(f"    building ({len(pass_wip)} cpp, {len(stem_status) - len(pass_wip)} f) ...",
-              end=' ', flush=True)
-        b_start = time.monotonic()
-        build_ok, build_output, fail_details, bench_elapsed = _build_and_benchmark(
-            stem_status, cfg, build_curr, cpp_candidates,
-            fflags, cxxflags, jobs, incremental=incremental)
-        b_elapsed = time.monotonic() - b_start
+        # Build + benchmark — use pure Fortran for baseline (0 cpp)
+        use_fort = (n_cpp == 0)
+        if use_fort:
+            _reset_step_ts()
+            b_start = time.monotonic()
+            ok = build_nastran95._build_fort(build_curr, jobs, fflags, clean=False)
+            build_output = 'pure Fortran build'
+            build_ok = ok
+            bench_elapsed = 0.0
+            fail_details = ''
+            if not ok:
+                build_ok = False
+            else:
+                # Benchmark
+                cmd = [
+                    sys.executable, str(BENCHMARK_SCRIPT),
+                    '--build-dir', str(build_curr), '--timeout', '10', '--max-test-time', '30',
+                ]
+                bench_start = time.monotonic()
+                try:
+                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, cwd=PROJECT_ROOT)
+                    bench_output = proc.stdout + '\n' + proc.stderr
+                except subprocess.TimeoutExpired as exc:
+                    raw = getattr(exc, 'stdout', b'')
+                    if isinstance(raw, bytes):
+                        raw = raw.decode('utf-8', errors='replace')
+                    bench_output = raw or ''
+                    build_ok = False
+                    fail_details = 'TIMEOUT: benchmark suite total time exceeded 60s'
+                else:
+                    bench_elapsed = time.monotonic() - bench_start
+                    build_output = bench_output
+                    passed = False
+                    fail_lines = [l.strip() for l in bench_output.splitlines()
+                                  if l.strip().startswith(('TIMEOUT', 'SLOW', 'CRASHED', 'DIFF'))]
+                    fail_details = '; '.join(fail_lines) if fail_lines else ''
+                    for line in bench_output.splitlines():
+                        s = line.strip()
+                        if s.startswith('FAIL:') or s.startswith('FAIL '):
+                            try:
+                                passed = int(s.split()[1]) == 0
+                            except (IndexError, ValueError):
+                                pass
+                            break
+                    if not fail_lines:
+                        passed = (proc.returncode == 0)
+                    if not passed and not fail_details:
+                        fail_details = 'DIFF (unknown)'
+                    build_ok = passed
+            b_elapsed = time.monotonic() - b_start
+        else:
+            _reset_step_ts()
+            b_start = time.monotonic()
+            build_ok, build_output, fail_details, bench_elapsed = _build_and_benchmark(
+                stem_status, cfg, build_curr, cpp_candidates,
+                fflags, cxxflags, jobs, incremental=incr)
+            b_elapsed = time.monotonic() - b_start
 
         sub_log_dir = log_dir / subdir
         sub_log_dir.mkdir(parents=True, exist_ok=True)
-        (sub_log_dir / f'{next_stem}.log').write_text(build_output)
+        # Baseline run (no WIP/PASS): write top-level baseline.log
+        if n_cpp == 0:
+            log_path = log_dir / 'baseline.log'
+        else:
+            log_path = sub_log_dir / f'{next_stem}.log'
+        log_path.write_text(build_output)
 
-        FAIL_TYPES = ('BUILD_FAIL', 'TIMEOUT', 'SLOW', 'CRASHED', 'BENCHMARK_FAIL', 'F2C_FAIL')
-        n_fail = sum(1 for v in stem_status.values() if v in FAIL_TYPES)
-        n_bfail = sum(1 for v in stem_status.values() if v == 'BUILD_FAIL')
+        # Parse benchmark counts from output
+        bc = _parse_bench_counts(build_output)
+        if 'TIMEOUT' in fail_details:
+            bench_tag = f"TIMEOUT({bc['timeout']})" if bc['timeout'] else 'TIMEOUT'
+        else:
+            bench_tag = f"PASS({bc['p']})" if build_ok and not fail_details else \
+                         f"CRASH({bc['crash']})" if bc['crash'] else \
+                         f"DIFF({bc['diff']})" if bc['diff'] else \
+                         f"TIMEOUT({bc['timeout']})" if bc['timeout'] else "?"
 
         if not build_ok:
-            print(f"{_C['red']}BUILD FAIL{_C['reset']} ({b_elapsed:.1f}s)")
             status = 'BUILD_FAIL'
+            print(f"    {_ts()} build {_color_status(status)}  log: {log_path}")
         elif fail_details:
             first = fail_details.split(';')[0].strip()
-            status = first.split()[0] if first else 'BENCHMARK_FAIL'
-            print(f"{_C['yellow']}{status}{_C['reset']} ({b_elapsed:.1f}s, bench={bench_elapsed:.1f}s)")
+            status = first.split()[0].rstrip(':') if first else 'DIFF'
+            print(f"    {_ts()} build OK")
+            _reset_step_ts()
+            print(f"    {_ts()} benchmark {bench_tag}  diff: {build_curr / 'results'}/")
         else:
-            print(f"{_C['green']}PASS{_C['reset']} ({b_elapsed:.1f}s, bench={bench_elapsed:.1f}s)")
             status = 'PASS'
+            print(f"    {_ts()} build OK")
+            _reset_step_ts()
+            print(f"    {_ts()} benchmark {bench_tag}")
+
+        # ── Statistics line ──
+        # Recompute after this iteration's result
+        _n_pass = n_pass + (1 if status == 'PASS' else 0)
+        _n_bf = sum(1 for v in stem_status.values() if v == 'BUILD_FAIL') + (1 if status == 'BUILD_FAIL' else 0)
+        _n_be = sum(1 for v in stem_status.values()
+                    if v in ('DIFF', 'TIMEOUT', 'SLOW', 'CRASHED'))
+        if status in ('DIFF', 'TIMEOUT', 'SLOW', 'CRASHED'):
+            _n_be += 1
+        total = _n_pass + _n_bf + _n_be
+        # Use the next stem's key for the stats display
+        pp = _n_pass * 100.0 / total if total else 0
+        bp = _n_bf * 100.0 / total if total else 0
+        ep = _n_be * 100.0 / total if total else 0
+        print(f"    [{_C['green']}{_n_pass}({pp:.1f}%){_C['reset']} | "
+              f"{_C['red']}{_n_bf}({bp:.1f}%){_C['reset']} | "
+              f"{_C['yellow']}{_n_be}({ep:.1f}%){_C['reset']}] {next_key}")
 
         # ── PASS ──
         if status == 'PASS':
-            stem_status[next_key] = 'PASS'
+            if old_status == 'TODO' and not has_wip:
+                # First baseline run: mark this TODO → WIP for next iteration
+                stem_status[next_key] = 'WIP'
+            else:
+                stem_status[next_key] = 'PASS'
+                # Mark next TODO as WIP (if any)
+                for k in stem_status:
+                    if stem_status[k] == 'TODO':
+                        stem_status[k] = 'WIP'
+                        break
             _save()
-            # Promote curr → latest
-            if build_latest.exists():
-                shutil.rmtree(build_latest)
-            build_curr.rename(build_latest)
-            print(f"    {_C['green']}promoted{_C['reset']} curr → latest "
-                  f"({n_pass + 1} PASS / {len(stem_status)} total)")
+            if use_latest:
+                if build_latest.exists():
+                    shutil.rmtree(build_latest)
+                shutil.copytree(str(build_curr), str(build_latest), symlinks=True)
+                print(f"    copied curr → latest")
             continue
 
         # ── FAIL ──
@@ -490,9 +667,9 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                         _reconvert_all(pass_wip2, cpp_candidates, build_curr, cfg)
                         f2, c2 = build_nastran95._get_flags(mode)
                         build_nastran95._regenerate_makefiles(build_curr, pass_wip2, f2, c2)
-                    continue  # retry same WIP
+                    continue
 
-            print(f"    copilot gave up — {next_key} stays {status}")
+            print(f"    copilot gave up — {next_key} stays {_color_status(status)}")
 
         if not keep_going:
             break
@@ -500,7 +677,8 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
     # ── Final summary ──
     n_pass = sum(1 for v in stem_status.values() if v == 'PASS')
     n_fail = sum(1 for v in stem_status.values() if v in FAIL_TYPES)
-    print(f"\n{_ts()} Siege complete: {n_pass} PASS, {n_fail} FAIL, {len(stem_status)} total")
+    print(f"\n{_ts()} Siege complete: {_color_status('PASS')} {n_pass}, "
+          f"{n_fail} FAIL, {len(stem_status)} total")
     if build_latest.exists():
         print(f"{_ts()} Latest: {build_latest}")
 
@@ -541,6 +719,11 @@ def main() -> None:
                         help='[siege] Keep .cpp on failure (don\'t revert)')
     parser.add_argument('--incremental', '-i', action='store_true',
                         help='[siege] Incremental build (preserve .o files)')
+    parser.add_argument('--strategy', choices=['clean', 'overwrite', 'baseline'],
+                        default='overwrite',
+                        help='[siege] Build strategy: clean (delete curr, full rebuild), '
+                             'overwrite (keep curr, delete WIP .o only, no latest), '
+                             'baseline (copy curr→latest on PASS, keep .o)')
 
     # shared
     parser.add_argument('--jobs', '-j', type=int, default=cpu_count(),
@@ -569,7 +752,8 @@ def main() -> None:
                          keep_going=args.keep_going,
                          copilot=args.copilot,
                          no_fallback=args.no_fallback,
-                         incremental=args.incremental)
+                         incremental=args.incremental,
+                         strategy=args.strategy)
 
 
 if __name__ == '__main__':

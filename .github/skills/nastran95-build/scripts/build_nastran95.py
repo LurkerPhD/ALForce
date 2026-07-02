@@ -152,18 +152,20 @@ def _symlink_or_copy(src: Path, dst: Path) -> None:
 # ═══════════════════════════════════════════════════════════════
 
 def _pch_rule_make(build_dir: Path, default_goal: str = 'all') -> str:
-    """Return Makefile rules for precompiled header (PCH)."""
-    rt_dir = RUNTIME_DIR
-    return f"""# ── Precompiled header (Eigen/Dense is large) ──
+    """Return Makefile rules for precompiled header (PCH).
+
+    The PCH covers ``runtime/common.h`` and all its transitive includes
+    (array.h, array_v2.h, Eigen/Dense, write.h, io.h, etc.).  A symlink
+    tree at ``$(BUILD_DIR)/pch/runtime → src/runtime`` is created by
+    ``_setup_build_dir``; ``-I$(BUILD_DIR)/pch`` is the first include
+    path so that GCC finds the header (and its .gch) there first.
+    """
+    return f"""# ── Precompiled header (covers runtime/common.h + Eigen + all runtime) ──
 .DEFAULT_GOAL := {default_goal}
-PCH = $(BUILD_DIR)/runtime/common.h.gch
+PCH = $(BUILD_DIR)/pch/runtime/common.h.gch
 
-$(BUILD_DIR)/runtime/common.h: {rt_dir}/runtime/common.h
-\t@mkdir -p $(@D)
-\tcp $< $@
-
-$(PCH): $(BUILD_DIR)/runtime/common.h
-\t$(CXX) $(CXXFLAGS) -x c++-header -c $(RUNTIME_DIR)/runtime/common.h -o $@
+$(PCH): $(BUILD_DIR)/pch/runtime/common.h
+\t$(CXX) $(CXXFLAGS) -x c++-header -c $< -o $@
 
 """
 
@@ -175,7 +177,7 @@ def _gen_root_makefile(build_dir: Path, cxxflags: str) -> str:
     return f"""# Root Makefile — COMMON block shared library
 DELETE = rm -f
 CXX = g++
-CXXFLAGS += {cxxflags} -I$(BUILD_DIR) -I$(RUNTIME_DIR) -I$(RUNTIME_DIR)/runtime -fPIC
+CXXFLAGS += {cxxflags} -I$(BUILD_DIR)/pch -I$(BUILD_DIR) -I$(RUNTIME_DIR) -I$(RUNTIME_DIR)/runtime -fPIC
 RUNTIME_DIR = {RUNTIME_DIR}
 BUILD_DIR = {build_dir}
 BIN_DIR = {bin_dir}
@@ -244,7 +246,7 @@ DELETE = rm -f
 FC = gfortran
 CXX = g++
 FFLAGS += {fflags}
-CXXFLAGS += {cxxflags} -I$(BUILD_DIR) -I$(RUNTIME_DIR) -I$(RUNTIME_DIR)/runtime -I$(BUILD_DIR)/cpp_candidates -lstdc++
+CXXFLAGS += {cxxflags} -I$(BUILD_DIR)/pch -I$(BUILD_DIR) -I$(RUNTIME_DIR) -I$(RUNTIME_DIR)/runtime -I$(BUILD_DIR)/cpp_candidates -lstdc++
 AR = ar
 MOD = cr
 RUNTIME_DIR = {RUNTIME_DIR}
@@ -298,7 +300,7 @@ DELETE = rm -f
 FC = gfortran
 CXX = g++
 FFLAGS += {fflags}
-CXXFLAGS += {cxxflags} -I$(BUILD_DIR) -I$(RUNTIME_DIR) -I$(RUNTIME_DIR)/runtime -I$(BUILD_DIR)/cpp_candidates
+CXXFLAGS += {cxxflags} -I$(BUILD_DIR)/pch -I$(BUILD_DIR) -I$(RUNTIME_DIR) -I$(RUNTIME_DIR)/runtime -I$(BUILD_DIR)/cpp_candidates
 AR = ar
 MOD = cr
 RUNTIME_DIR = {RUNTIME_DIR}
@@ -390,7 +392,7 @@ DELETE = rm -f
 FC = gfortran
 CXX = g++
 FFLAGS += {fflags}
-CXXFLAGS += {cxxflags} -I$(BUILD_DIR) -I$(RUNTIME_DIR) -I$(RUNTIME_DIR)/runtime -I$(BUILD_DIR)/cpp_candidates
+CXXFLAGS += {cxxflags} -I$(BUILD_DIR)/pch -I$(BUILD_DIR) -I$(RUNTIME_DIR) -I$(RUNTIME_DIR)/runtime -I$(BUILD_DIR)/cpp_candidates
 RUNTIME_DIR = {RUNTIME_DIR}
 BUILD_DIR = {build_mds.parent}
 BIN_DIR = $(BUILD_DIR)/bin
@@ -403,7 +405,7 @@ FCOMLIB = {fcomlib}
 {pch_rule}default: $(BIN_DIR)/nastran
 all: $(BIN_DIR)/nastran $(BIN_DIR)/chkfil $(BIN_DIR)/ff $(BIN_DIR)/nastplot
 
-$(BIN_DIR)/nastran: nastran.f90 $(NASTTRAN_OBJS) $(BD_OBJS) text77.o | $(BIN_DIR)
+$(BIN_DIR)/nastran: nastran.f90 $(NASTTRAN_OBJS) $(BD_OBJS) text77.o $(LIBNASTRAN) | $(BIN_DIR)
 \t$(FC) $(FFLAGS) -o $@ $< $(NASTTRAN_OBJS) $(BD_OBJS) text77.o $(LIBNASTRAN) $(FCOMLIB) $(LDFLAGS)
 
 $(BIN_DIR)/chkfil: chkfil.f | $(BIN_DIR)
@@ -442,14 +444,6 @@ def _regenerate_makefiles(build_dir: Path, converted: set[str], fflags: str, cxx
     build_bd  = build_dir / 'bd'
     build_mds = build_dir / 'mds'
 
-    # Ensure $(BUILD_DIR)/runtime/common.h exists (for precompiled header)
-    rt_src = RUNTIME_DIR / 'runtime' / 'common.h'
-    rt_dst = build_dir / 'runtime' / 'common.h'
-    rt_dst.parent.mkdir(parents=True, exist_ok=True)
-    if rt_src.exists() and (not rt_dst.exists() or
-                            rt_src.stat().st_mtime > rt_dst.stat().st_mtime):
-        shutil.copy2(str(rt_src), str(rt_dst))
-
     (build_dir / 'Makefile').write_text(
         _gen_root_makefile(build_dir, cxxflags))
     (build_mis / 'Makefile').write_text(
@@ -460,12 +454,11 @@ def _regenerate_makefiles(build_dir: Path, converted: set[str], fflags: str, cxx
         _gen_mds_makefile(build_mds, build_bd, build_mis, bare_stems, fflags, cxxflags))
 
 
-def _setup_build_dir(build_dir: Path) -> None:
+def _setup_build_dir(build_dir: Path, cpp_candidates_dir: Path | None = None) -> None:
     """Create build/{mis,mds,bd}/ with symlinks to ALL source files.
 
-    Symlinks everything from each source directory (.f, .com, .inc, etc.)
-    matching build_nastran95_fort.py.  No .cpp/.h copies — those are added
-    one by one during incremental testing from cpp_candidates/.
+    If *cpp_candidates_dir* is not given, defaults to ``build_dir / 'cpp_candidates'``.
+    Also sets up ``build_dir/pch/runtime → src/runtime`` for precompiled headers.
     """
     source_root_map = {
         'mis': SOURCE_MIS,
@@ -479,14 +472,50 @@ def _setup_build_dir(build_dir: Path) -> None:
             dst = d / item.name
             if not dst.exists():
                 _symlink_or_copy(item, dst)
+        # Remove stale libnastran.a (may be a symlink to empty source file)
+        stale_lib = d / 'libnastran.a'
+        if stale_lib.is_symlink() or stale_lib.exists():
+            stale_lib.unlink()
     (build_dir / 'bin').mkdir(parents=True, exist_ok=True)
 
-    # Always copy common_blocks.h/cpp to build root (needed for all builds)
-    cpp_candidates = build_dir / 'cpp_candidates'
+    # ── Precompiled header directory: pch/runtime → src/runtime ──
+    _setup_pch_dir(build_dir)
+
+    cpp_candidates = cpp_candidates_dir or (build_dir / 'cpp_candidates')
+    # Symlink cpp_candidates into build dir so -I$(BUILD_DIR)/cpp_candidates works
+    link = build_dir / 'cpp_candidates'
+    if cpp_candidates.resolve() != link.resolve() and cpp_candidates.exists():
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        _symlink_or_copy(cpp_candidates, link)
     for shared_name in ('common_blocks.h', 'common_blocks.cpp'):
         src = cpp_candidates / shared_name
         if src.exists():
             shutil.copy2(str(src), str(build_dir / shared_name))
+
+
+def _setup_pch_dir(build_dir: Path) -> None:
+    """Create ``build_dir/pch/runtime → src/runtime`` symlink for PCH.
+
+    If symlink creation fails (e.g. filesystem doesn't support symlinks),
+    falls back to copying the entire runtime tree.
+    """
+    pch_dir = build_dir / 'pch'
+    pch_dir.mkdir(parents=True, exist_ok=True)
+    pch_runtime = pch_dir / 'runtime'
+    src_runtime = (RUNTIME_DIR / 'runtime').resolve()
+
+    # Remove stale link or directory
+    if pch_runtime.is_symlink():
+        pch_runtime.unlink()
+    elif pch_runtime.exists():
+        shutil.rmtree(str(pch_runtime))
+
+    try:
+        pch_runtime.symlink_to(src_runtime, target_is_directory=True)
+    except OSError:
+        # Fallback: copy the runtime tree (slower but always works)
+        shutil.copytree(str(src_runtime), str(pch_runtime), symlinks=True)
 
 
 def _clean_objects(build_dir: Path) -> None:
@@ -576,6 +605,15 @@ def _build_mis_fort(build_mis: Path, jobs: int, fflags: str) -> tuple[bool, str]
         dst = build_mis / src.name
         if not dst.exists():
             _symlink_or_copy(src, dst)
+
+    # Remove any stale libnastran.a (may be a symlink to an empty source file)
+    lib_path = build_mis / 'libnastran.a'
+    if lib_path.is_symlink() or lib_path.exists():
+        lib_path.unlink()
+    # Remove stale .o files to force clean Fortran rebuild (stale C++ .o from
+    # a previous mixed build would have wrong symbols for Fortran linking)
+    for o in build_mis.glob('*.o'):
+        o.unlink(missing_ok=True)
 
     makefile = build_mis / 'Makefile'
     content = f"""# MIS Library Makefile - Out-of-Source Build
@@ -719,7 +757,7 @@ BIN_DIR = {bin_dir}
 default: $(BIN_DIR)/nastran
 all: $(BIN_DIR)/nastran $(BIN_DIR)/chkfil $(BIN_DIR)/ff $(BIN_DIR)/nastplot
 
-$(BIN_DIR)/nastran: nastran.f90 $(NASTTRAN_OBJS) $(BD_OBJS) text77.o | $(BIN_DIR)
+$(BIN_DIR)/nastran: nastran.f90 $(NASTTRAN_OBJS) $(BD_OBJS) text77.o $(LIBNASTRAN) | $(BIN_DIR)
 \t$(FC) $(FFLAGS) -o $@ $< $(NASTTRAN_OBJS) $(BD_OBJS) text77.o $(LIBNASTRAN)
 
 $(BIN_DIR)/chkfil: chkfil.f | $(BIN_DIR)
@@ -810,18 +848,30 @@ def _build_fort(build_dir: Path, jobs: int, fflags: str, clean: bool) -> bool:
         return False
     print(f"{_ts()} NASTRAN executables built successfully")
 
+    # Install to bin/ for benchmark compatibility
+    bin_dir = build_dir / 'bin'
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    for exe in ('nastran', 'chkfil', 'ff', 'nastplot'):
+        src = build_mds / exe
+        if src.exists():
+            tmp = bin_dir / f'{exe}.tmp'
+            shutil.copy2(str(src), str(tmp))
+            os.replace(str(tmp), str(bin_dir / exe))
+
     # Build tag
-    nastran_exe = build_dir / 'bin' / 'nastran'
+    nastran_exe = bin_dir / 'nastran'
     _write_build_tag(build_dir, nastran_exe, clean)
     return True
 
 
 def _build_mixed(build_dir: Path, f2c_state: dict, jobs: int,
                  fflags: str, cxxflags: str,
-                 clean: bool, incremental: bool) -> tuple[bool, str]:
+                 clean: bool, incremental: bool,
+                 cpp_candidates_dir: Path | None = None) -> tuple[bool, str]:
     """Mixed Fortran/C++ build — matches build_nastran95_cpp.py's _build_and_benchmark.
 
     Reads stem_status from the state dict.  PASS+WIP → .cpp, everything else → .f.
+    *cpp_candidates_dir* defaults to ``build_dir / 'cpp_candidates'``.
     Returns (success, build_output).
     """
     stem_status = f2c_state.get('stem_status', {})
@@ -833,9 +883,9 @@ def _build_mixed(build_dir: Path, f2c_state: dict, jobs: int,
         shutil.rmtree(build_dir)
 
     build_dir.mkdir(parents=True, exist_ok=True)
-    _setup_build_dir(build_dir)
+    _setup_build_dir(build_dir, cpp_candidates_dir=cpp_candidates_dir)
 
-    cpp_candidates = build_dir / 'cpp_candidates'
+    cpp_candidates = cpp_candidates_dir or (build_dir / 'cpp_candidates')
 
     # ── Copy .cpp/.h for PASS+WIP, remove for others ──
     for sub in ('mis', 'mds', 'bd'):
@@ -860,9 +910,10 @@ def _build_mixed(build_dir: Path, f2c_state: dict, jobs: int,
                 dst = build_dir / subdir / f'{stem}{ext}'
                 _symlink_or_copy(src, dst)
 
-    # ── Incremental: remove only the .o files for files being built as .cpp ──
+    # ── Incremental: remove only WIP .o files ──
     if incremental:
-        for s in pass_wip:
+        wip_stems = {s for s, st in stem_status.items() if st == 'WIP'}
+        for s in wip_stems:
             subdir, fname = s.split('/', 1)
             stem = Path(fname).stem
             o = build_dir / subdir / f'{stem}.o'

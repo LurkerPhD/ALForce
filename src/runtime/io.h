@@ -847,7 +847,21 @@ struct read_builder {
                             // When w > 0: copy w bytes (explicit width), capped at sizeof(T)
                             // When w == 0: copy up to sizeof(T) bytes (no width specified)
                             int _cpy_sz = w > 0 ? std::min(w, (int)sizeof(T)) : (int)sizeof(T);
-                            int _rec_avail = std::max(0, (int)strlen(_record_buf) - _record_offset);
+                            // For A format, strlen is unreliable when the record
+                            // contains binary data with NUL bytes (Hollerith A4/A8
+                            // data).  For internal files (unit_num <= 0), the record
+                            // length is always exactly w (the character variable
+                            // capacity).  For external files, use strlen (variable-
+                            // length records), with a fallback for all-NUL data.
+                            int _rec_avail;
+                            if (is_a_format && w > 0 && unit_num <= 0) {
+                                _rec_avail = w;
+                            } else {
+                                _rec_avail = std::max(0, (int)strlen(_record_buf) - _record_offset);
+                                if (is_a_format && _rec_avail <= 0 && w > 0) {
+                                    _rec_avail = w;
+                                }
+                            }
                             _cpy_sz = std::min(_cpy_sz, _rec_avail);
                             if (_cpy_sz > 0)
                                 std::memcpy(&val, _record_buf + _record_offset, _cpy_sz);
@@ -896,11 +910,20 @@ struct read_builder {
                         // the value, then pad remaining bytes with spaces.
                         // Do NOT narrow to float - match ifort behavior exactly.
                         int _cpy_sz = w > 0 ? std::min(w, (int)sizeof(T)) : (int)sizeof(T);
-                        int _rec_avail = std::max(0, (int)strlen(_record_buf) - _record_offset);
-                        // For A format, strlen may be truncated by NUL bytes
-                        // in the binary data.  Assume the field width is available.
-                        if (_rec_avail <= 0 && w > 0) {
+                        // For A format, strlen is unreliable when the record
+                        // contains binary data with NUL bytes (Hollerith A4/A8
+                        // data).  For internal files (unit_num <= 0), the record
+                        // length is always exactly w (the character variable
+                        // capacity).  For external files, use strlen (variable-
+                        // length records), with a fallback for all-NUL data.
+                        int _rec_avail;
+                        if (is_a_format && w > 0 && unit_num <= 0) {
                             _rec_avail = w;
+                        } else {
+                            _rec_avail = std::max(0, (int)strlen(_record_buf) - _record_offset);
+                            if (is_a_format && _rec_avail <= 0 && w > 0) {
+                                _rec_avail = w;
+                            }
                         }
                         _cpy_sz = std::min(_cpy_sz, _rec_avail);
                         if (_cpy_sz > 0)

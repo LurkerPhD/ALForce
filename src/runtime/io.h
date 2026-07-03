@@ -863,8 +863,15 @@ struct read_builder {
                                 }
                             }
                             _cpy_sz = std::min(_cpy_sz, _rec_avail);
+                            // When w > sizeof(T), Fortran A format right-justifies:
+                            // take the rightmost sizeof(T) bytes from the field.
+                            // Only apply when the full field width is available.
+                            int _a_src_off = _record_offset;
+                            if (w > (int)sizeof(T) && _rec_avail >= w) {
+                                _a_src_off += w - (int)sizeof(T);
+                            }
                             if (_cpy_sz > 0)
-                                std::memcpy(&val, _record_buf + _record_offset, _cpy_sz);
+                                std::memcpy(&val, _record_buf + _a_src_off, _cpy_sz);
                             if (_cpy_sz < (int)sizeof(T))
                                 std::memset((char*)&val + _cpy_sz, ' ', sizeof(T) - _cpy_sz);
                             n = 1;
@@ -926,8 +933,15 @@ struct read_builder {
                             }
                         }
                         _cpy_sz = std::min(_cpy_sz, _rec_avail);
+                        // When w > sizeof(T), Fortran A format right-justifies:
+                        // take the rightmost sizeof(T) bytes from the field.
+                        // Only apply when the full field width is available.
+                        int _a_src_off = _record_offset;
+                        if (w > (int)sizeof(T) && _rec_avail >= w) {
+                            _a_src_off += w - (int)sizeof(T);
+                        }
                         if (_cpy_sz > 0)
-                            std::memcpy(&val, _record_buf + _record_offset, _cpy_sz);
+                            std::memcpy(&val, _record_buf + _a_src_off, _cpy_sz);
                         if (_cpy_sz < (int)sizeof(T))
                             std::memset((char*)&val + _cpy_sz, ' ', sizeof(T) - _cpy_sz);
                         n = 1;

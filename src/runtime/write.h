@@ -1607,7 +1607,9 @@ struct write_builder {
                         // If w > len: right-justified with leading spaces.
                         size_t _blen = _len;
                         // Strip trailing spaces for content-length calculation
-                        while (_blen > 0 && (val.data()[_blen-1] == ' ' || val.data()[_blen-1] == '\0')) _blen--;
+                        // Do NOT strip NUL bytes (0x00) — they are valid binary
+                        // data from A-format (A4/A8) writes of numeric values.
+                        while (_blen > 0 && val.data()[_blen-1] == ' ') _blen--;
                         if (_spec_w <= (int)_blen) {
                             // Take rightmost _spec_w characters
                             fwrite(val.data() + _blen - _spec_w, 1, _spec_w, fp);

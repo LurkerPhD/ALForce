@@ -1,5 +1,6 @@
 {
   "comment": "NASTRAN-95 Fortran-to-C++ project config",
+  "jobs": 20,
   "source_dirs": [
     "benchmarks/NASTRAN-95/source/mis",
     "benchmarks/NASTRAN-95/source/mds",

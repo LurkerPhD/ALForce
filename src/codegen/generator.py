@@ -7792,6 +7792,72 @@ class CppGenerator:
         self._expand_equiv_storage(equiv_map, body, common_names)
         equiv_names = set(equiv_map.keys())
 
+        # Build data_map from DataStmt for local variable DATA initialization
+        data_map = {}  # varname -> [values from DATA statements]
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
+                targets = stmt.get("targets", [])
+                values = stmt.get("values", [])
+                values = self._expand_data_repeat_counts(values, getattr(self, '_param_values', {}))
+                # Skip complex targets (ImpliedDo, ArrayRef) — handled by _emit_data
+                has_complex = False
+                for t in targets:
+                    tt = t.get("__type__", "") if isinstance(t, dict) else type(t).__name__
+                    if tt in ("ImpliedDo", "ArrayRef", "SubstringRef"):
+                        has_complex = True
+                        break
+                if has_complex:
+                    continue
+                if len(targets) == 1 and len(values) > 1:
+                    tgt = targets[0]
+                    if isinstance(tgt, dict):
+                        tgt_name = tgt.get("name", "")
+                        if tgt_name:
+                            vals = []
+                            for v in values:
+                                if isinstance(v, dict):
+                                    raw, lit_type = self._resolve_data_node(v)
+                                    if lit_type == "HOLLERITH":
+                                        vals.append(("HOLLERITH", raw))
+                                    elif isinstance(raw, str) and raw.startswith("'"):
+                                        vals.append(self._fort_string_to_cpp(raw))
+                                    else:
+                                        vals.append(raw)
+                                else:
+                                    vals.append(v)
+                            if vals:
+                                data_map[tgt_name.lower()] = vals
+                else:
+                    func_dim_map = self._get_body_dim_map(body)
+                    val_idx = 0
+                    for i, tgt in enumerate(targets):
+                        if not isinstance(tgt, dict):
+                            continue
+                        tgt_name = tgt.get("name", "")
+                        if not tgt_name:
+                            continue
+                        tgt_low = tgt_name.lower()
+                        n_needed = func_dim_map.get(tgt_low, 1)
+                        vals = []
+                        for _ in range(n_needed):
+                            if val_idx < len(values):
+                                v = values[val_idx]
+                                val_idx += 1
+                                if isinstance(v, dict):
+                                    raw, lit_type = self._resolve_data_node(v)
+                                    if lit_type == "HOLLERITH":
+                                        vals.append(("HOLLERITH", raw))
+                                    elif isinstance(raw, str) and raw.startswith("'"):
+                                        vals.append(self._fort_string_to_cpp(raw))
+                                    else:
+                                        vals.append(raw)
+                                else:
+                                    vals.append(v)
+                        if vals:
+                            data_map[tgt_low] = vals
+        self._current_data_map = data_map
+        self._merge_equiv_data_values(data_map, common_names)
+
         # Collect all explicitly declared variable names
         declared_func = set()
         # Reset EXTERNAL names for this function scope and re-scan from body
@@ -7805,21 +7871,6 @@ class CppGenerator:
                         _vn = _vi.get("name", "").lower()
                         if _vn:
                             self._external_names.add(_vn)
-        if self._static_arr_inits:
-            self._emit("// One-time init for SAVE arrays")
-            self._emit("{ static bool _f2c_init = false; if (!_f2c_init) {")
-            self.indent_level += 1
-            for _s in self._static_arr_inits:
-                # For one-element init on arr types, zero the full buffer
-                if _s.endswith(" = {0};"):
-                    _vname = _s.split(" = ")[0]
-                    self._emit(f"{_vname}._data.setZero();")
-                else:
-                    self._emit(_s)
-            self._emit("_f2c_init = true;")
-            self.indent_level -= 1
-            self._emit("} }")
-            self._emit()
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                 for vi in stmt.get("variables", []):
@@ -7861,7 +7912,24 @@ class CppGenerator:
                     skip_decl = skip_decl | {name.lower()}
                 if body_entries:
                     skip_decl = skip_decl | _entry_save_names | _entry_shared_locals
-                self._emit_declaration(stmt, skip_names=skip_decl, unit=func)
+                self._emit_declaration(stmt, skip_names=skip_decl, data_map=data_map, unit=func)
+
+        # Emit one-time initialization for SAVE'd arrays with DATA values
+        if self._static_arr_inits:
+            self._emit("// One-time init for SAVE arrays")
+            self._emit("{ static bool _f2c_init = false; if (!_f2c_init) {")
+            self.indent_level += 1
+            for _s in self._static_arr_inits:
+                # For one-element init on arr types, zero the full buffer
+                if _s.endswith(" = {0};"):
+                    _vname = _s.split(" = ")[0]
+                    self._emit(f"{_vname}._data.setZero();")
+                else:
+                    self._emit(_s)
+            self._emit("_f2c_init = true;")
+            self.indent_level -= 1
+            self._emit("} }")
+            self._emit()
 
         # Emit reference aliases for file-scope shared SAVE'd variables (used by entries)
         if _entry_save_names:
@@ -8037,7 +8105,13 @@ class CppGenerator:
                 first_use_locs.pop(vname, None)
                 continue
             ctype = self._get_implicit_type(func, vname)
-            self._emit(f"{ctype} {_safe_ident(vlow)} = {{0}};")
+            data_vals = data_map.get(vlow, [])
+            if data_vals:
+                if isinstance(data_vals[0], int) and ctype == self._c_type("REAL"):
+                    ctype = self._c_type("INTEGER")
+                self._emit(f"static {ctype} {_safe_ident(vlow)} = {self._data_value_to_cpp(data_vals[0], ctype)};")
+            else:
+                self._emit(f"{ctype} {_safe_ident(vlow)} = {{0}};")
             self._emitted_vars.add(vlow)
             first_use_locs.pop(vname, None)
         # Declare ASSIGN label tracking variables

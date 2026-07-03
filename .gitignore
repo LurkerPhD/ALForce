@@ -60,6 +60,7 @@ build_test*/
 build_nastran*/
 
 *.bak
+*.gch
 my_math.mod
 
 benchmarks/output

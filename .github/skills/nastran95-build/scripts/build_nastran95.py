@@ -52,6 +52,7 @@ _C = {
 
 # ── Timestamp / elapsed tracking ──────────────────────────────
 _START_TS = time.monotonic()
+_STEP_TS = time.monotonic()
 
 
 def _now() -> str:
@@ -64,9 +65,22 @@ def _elapsed() -> str:
     return f"+{time.monotonic() - _START_TS:.1f}s"
 
 
+def _step_elapsed() -> str:
+    """Return elapsed since last step-reset."""
+    return f"+{time.monotonic() - _STEP_TS:.1f}s"
+
+
 def _ts() -> str:
-    """Return combined timestamp + elapsed: ``[HH:MM:SS +XX.Xs]``."""
-    return f"{_now()} {_elapsed()}"
+    """Return timestamp + step: ``[HH:MM:SS] +STEPs``."""
+    now = time.monotonic()
+    step = now - _STEP_TS
+    return f"{_now()} +{step:.1f}s"
+
+
+def reset_step_ts() -> None:
+    """Reset the step timer (call at start of each WIP iteration)."""
+    global _STEP_TS
+    _STEP_TS = time.monotonic()
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -77,15 +91,15 @@ def _get_flags(mode: str) -> tuple[str, str]:
     """Return (fflags, cxxflags) for the given build mode."""
     if mode == "release":
         fflags = ' '.join([
-            '-O2 -w', '-fno-range-check', '-fno-automatic', '-fcray-pointer',
+            '-O2 -g -w', '-fno-range-check', '-fno-automatic', '-fcray-pointer',
             '-fallow-argument-mismatch', '-fallow-invalid-boz',
         ])
         cxxflags = ' '.join([
-            '-std=c++17', '-O2',
+            '-std=c++17', '-O2', '-g',
         ])
     else:  # debug
         fflags = ' '.join([
-            '-g -w', '-fno-range-check', '-fno-automatic', '-fcray-pointer',
+            '-O0 -g -w', '-fno-range-check', '-fno-automatic', '-fcray-pointer',
             '-fallow-argument-mismatch', '-fallow-invalid-boz',
         ])
         cxxflags = ' '.join([
@@ -171,9 +185,23 @@ $(PCH): $(BUILD_DIR)/pch/runtime/common.h
 
 
 def _gen_root_makefile(build_dir: Path, cxxflags: str) -> str:
-    """Root Makefile: build libfcom.so from common_blocks.cpp."""
+    """Root Makefile: build libfcom.so from common_blocks.cpp (if available)."""
     bin_dir = build_dir / 'bin'
     pch = _pch_rule_make(build_dir, default_goal='all')
+
+    has_cb = (build_dir / 'common_blocks.cpp').exists()
+    if not has_cb:
+        # No pipeline output yet — empty Makefile
+        return f"""# Root Makefile — no-op (no pipeline output yet)
+BUILD_DIR = {build_dir}
+BIN_DIR = {bin_dir}
+
+all:
+\t@true
+
+.PHONY: all
+"""
+
     return f"""# Root Makefile — COMMON block shared library
 DELETE = rm -f
 CXX = g++
@@ -492,6 +520,7 @@ def _setup_build_dir(build_dir: Path, cpp_candidates_dir: Path | None = None) ->
         src = cpp_candidates / shared_name
         if src.exists():
             shutil.copy2(str(src), str(build_dir / shared_name))
+
 
 
 def _setup_pch_dir(build_dir: Path) -> None:

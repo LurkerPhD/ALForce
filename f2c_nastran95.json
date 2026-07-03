@@ -1,0 +1,18 @@
+{
+  "comment": "NASTRAN-95 Fortran-to-C++ project config",
+  "source_dirs": [
+    "benchmarks/NASTRAN-95/source/mis",
+    "benchmarks/NASTRAN-95/source/mds",
+    "benchmarks/NASTRAN-95/source/bd"
+  ],
+  "include_dirs": [
+    "benchmarks/NASTRAN-95/source/mis",
+    "benchmarks/NASTRAN-95/source/mds",
+    "benchmarks/NASTRAN-95/source/bd"
+  ],
+  "fc": "gfortran",
+  "target_dir": "build_nastran",
+  "pipeline_args": [
+    "--fc", "gfortran"
+  ]
+}

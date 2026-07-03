@@ -3260,15 +3260,22 @@ class CppGenerator:
             if not base_dims:
                 continue
             base_size = self._compute_total_size(base_dims)
-            # Compute 0-based pointer offset
-            _bi_str = str(bindices[0]) if bindices else ""
-            _ai_str = str(aindices[0]) if aindices else ""
-            _bi_ok = _bi_str.lstrip('-').isdigit()
-            _ai_ok = _ai_str.lstrip('-').isdigit()
-            if _bi_ok and _ai_ok:
-                _ptr_off = int(_bi_str) - int(_ai_str)
+            # Compute 0-based pointer offset with multi-dimensional support.
+            # For column-major: flat_idx_0based = (i-1) + (j-1)*dim1
+            if bindices and aindices and len(bindices) >= 2 and len(base_dims) >= 1:
+                base_dim0 = int(base_dims[0][0]) if isinstance(base_dims[0], list) else int(base_dims[0])
+                bi_flat = (int(bindices[0]) - 1) + (int(bindices[1]) - 1) * base_dim0
+                ai_flat = (int(aindices[0]) - 1) + (int(aindices[1]) - 1) * base_dim0
+                _ptr_off = bi_flat - ai_flat
             else:
-                _ptr_off = 0
+                _bi_str = str(bindices[0]) if bindices else ""
+                _ai_str = str(aindices[0]) if aindices else ""
+                _bi_ok = _bi_str.lstrip('-').isdigit()
+                _ai_ok = _ai_str.lstrip('-').isdigit()
+                if _bi_ok and _ai_ok:
+                    _ptr_off = int(_bi_str) - int(_ai_str)
+                else:
+                    _ptr_off = 0
             if _ptr_off < 0:
                 # Swap: alias becomes base (storage), base becomes alias
                 new_base_name = aname
@@ -3279,9 +3286,16 @@ class CppGenerator:
                     equiv_map[new_alias_name.lower()] = (new_base_name, new_bindices, new_aindices)
                 if aname.lower() in equiv_map:
                     del equiv_map[aname.lower()]
-                _bi2 = int(new_bindices[0])
-                _ai2 = int(new_aindices[0])
-                _ptr_off = _bi2 - _ai2
+                # Compute flat offset for swapped case (multi-dim support)
+                if len(new_bindices) >= 2 and len(base_dims) >= 1:
+                    bdim1_sw = int(base_dims[0][0]) if isinstance(base_dims[0], list) else int(base_dims[0])
+                    _bi2 = (int(new_bindices[0]) - 1) + (int(new_bindices[1]) - 1) * bdim1_sw
+                    _ai2 = (int(new_aindices[0]) - 1) + (int(new_aindices[1]) - 1) * bdim1_sw
+                    _ptr_off = _bi2 - _ai2
+                else:
+                    _bi2 = int(new_bindices[0])
+                    _ai2 = int(new_aindices[0])
+                    _ptr_off = _bi2 - _ai2
                 alias_size, base_size = base_size, alias_size
                 alias_dims, base_dims = base_dims, alias_dims
                 bname = new_base_name
@@ -3317,6 +3331,22 @@ class CppGenerator:
         if not raw_groups:
             return
 
+        # Helper: get first dimension size for a variable (stride for column-major)
+        def _get_stride(vname: str, default_span: int) -> int:
+            dims = self._get_var_dim(vname)
+            if dims and isinstance(dims[0], list) and len(dims[0]) > 0:
+                try:
+                    return int(dims[0][0])
+                except (ValueError, TypeError, IndexError):
+                    pass
+            return default_span
+
+        # Helper: compute flat 1-based index from multi-dimensional indices
+        def _flat_index(indices: list, stride: int) -> int:
+            if len(indices) >= 2:
+                return (int(indices[0]) - 1) + (int(indices[1]) - 1) * stride + 1
+            return int(indices[0])
+
         # Build a map: variable name -> set of EQUIVALENCE group indices it belongs to
         var_to_groups: dict[str, set] = {}
         for gi, group in enumerate(raw_groups):
@@ -3347,13 +3377,15 @@ class CppGenerator:
                 # For pair (base(index_b), bridge(index_br)): base[i] = bridge[i + br - b]
                 # So base's first element is at bridge[(b-1) + br - b] = bridge[br-1]
                 # Offsets are: base starts at (bridge_idx - base_idx) in the bridge storage
+                # For multi-dimensional indices, compute flat column-major 1-based index.
                 base_offset_in_bridge = 0
                 for gi in shared:
                     bridge_idx = None
                     base_idx = None
                     for vname, vindices in raw_groups[gi]:
                         if vname == bridge and vindices:
-                            bridge_idx = int(vindices[0])
+                            b_stride = _get_stride(bridge, span)
+                            bridge_idx = _flat_index(vindices, b_stride)
                         elif vname == base_name and vindices:
                             base_idx = int(vindices[0])
                     if bridge_idx is not None and base_idx is not None:
@@ -3378,7 +3410,8 @@ class CppGenerator:
                         v_idx2 = None
                         for vn2, vi2 in raw_groups[gi]:
                             if vn2 == bridge and vi2:
-                                br_idx2 = int(vi2[0])
+                                b_stride2 = _get_stride(bridge, span)
+                                br_idx2 = _flat_index(vi2, b_stride2)
                             elif vn2 == vname and vi2:
                                 v_idx2 = int(vi2[0])
                         if br_idx2 is not None and v_idx2 is not None:

@@ -97,7 +97,7 @@ def _target_label(t: str, fc_short: str) -> tuple[str, str]:
 def main():
     p = argparse.ArgumentParser(description="DeepF2C Test Runner")
     p.add_argument("names", nargs="*", help="Test names (default: all)")
-    p.add_argument("-j", "--jobs", type=int, default=20, help="Parallel jobs (default: 20)")
+    p.add_argument("-j", "--jobs", type=int, default=16, help="Parallel jobs (default: 20)")
     p.add_argument("--filter", default="", help="Filter by name substring")
     p.add_argument("--build-dir", "--bd", dest="build_dir", default=None,
                    help="Build directory (default: build_test)")

@@ -52,7 +52,6 @@ _C = {
 
 # ── Timestamp / elapsed tracking ──────────────────────────────
 _START_TS = time.monotonic()
-_STEP_TS = time.monotonic()
 
 
 def _now() -> str:
@@ -65,22 +64,9 @@ def _elapsed() -> str:
     return f"+{time.monotonic() - _START_TS:.1f}s"
 
 
-def _step_elapsed() -> str:
-    """Return elapsed since last step-reset."""
-    return f"+{time.monotonic() - _STEP_TS:.1f}s"
-
-
 def _ts() -> str:
-    """Return timestamp + step: ``[HH:MM:SS] +STEPs``."""
-    now = time.monotonic()
-    step = now - _STEP_TS
-    return f"{_now()} +{step:.1f}s"
-
-
-def reset_step_ts() -> None:
-    """Reset the step timer (call at start of each WIP iteration)."""
-    global _STEP_TS
-    _STEP_TS = time.monotonic()
+    """Return combined timestamp + elapsed: ``[HH:MM:SS +XX.Xs]``."""
+    return f"{_now()} {_elapsed()}"
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -91,15 +77,15 @@ def _get_flags(mode: str) -> tuple[str, str]:
     """Return (fflags, cxxflags) for the given build mode."""
     if mode == "release":
         fflags = ' '.join([
-            '-O2 -g -w', '-fno-range-check', '-fno-automatic', '-fcray-pointer',
+            '-O2 -w', '-fno-range-check', '-fno-automatic', '-fcray-pointer',
             '-fallow-argument-mismatch', '-fallow-invalid-boz',
         ])
         cxxflags = ' '.join([
-            '-std=c++17', '-O2', '-g',
+            '-std=c++17', '-O2',
         ])
     else:  # debug
         fflags = ' '.join([
-            '-O0 -g -w', '-fno-range-check', '-fno-automatic', '-fcray-pointer',
+            '-g -w', '-fno-range-check', '-fno-automatic', '-fcray-pointer',
             '-fallow-argument-mismatch', '-fallow-invalid-boz',
         ])
         cxxflags = ' '.join([

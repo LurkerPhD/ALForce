@@ -53,17 +53,17 @@ _START_TS = time.monotonic()
 _STEP_TS = time.monotonic()
 
 def _ts(step_override: float | None = None) -> str:
-    """Return timestamp + step(total): ``[HH:MM:SS] +STEPs(TOTAL)``."""
     now = time.monotonic()
     step = step_override if step_override is not None else (now - _STEP_TS)
     total = now - _START_TS
-    return f"[{time.strftime('%H:%M:%S')}] +{step:.1f}s({total:.1f})"
+    return f"[{time.strftime('%H:%M:%S')} +{step:.1f}({total:.1f})]"
 
 
 def _reset_ts() -> None:
-    """Reset step timer only -- total timer keeps module-import base (consistent with build_nastran95)."""
-    global _STEP_TS
-    _STEP_TS = time.monotonic()
+    global _START_TS, _STEP_TS
+    now = time.monotonic()
+    _START_TS = now
+    _STEP_TS = now
 
 
 def _reset_step_ts() -> None:
@@ -401,27 +401,6 @@ def _color_status(s: str) -> str:
     return f"{c}{s}{r}" if c else s
 
 
-def _color_bench_tag(tag: str) -> str:
-    """Color a benchmark tag like PASS(129), CRASH(8), DIFF(2), TIMEOUT(1)."""
-    r = _C['reset']
-    if tag.startswith('PASS'):
-        return f"{_C['green']}{tag}{r}"
-    elif tag.startswith('CRASH'):
-        return f"{_C['red']}{tag}{r}"
-    else:
-        return f"{_C['yellow']}{tag}{r}"
-
-
-def _bench_color(tag: str) -> str:
-    """Return color code matching a benchmark tag type."""
-    if tag.startswith('PASS'):
-        return _C['green']
-    elif tag.startswith('CRASH'):
-        return _C['red']
-    else:
-        return _C['yellow']
-
-
 # ── Strategies ────────────────────────────────────────────────
 # clean     — delete curr each iteration, full rebuild (slowest)
 # overwrite — keep curr, delete only WIP .o, no latest (default)
@@ -456,7 +435,7 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
     state_path = target_dir / STATE_FILE
     build_curr = target_dir / 'curr'
     build_latest = target_dir / 'latest'
-    log_dir = target_dir / 'f2c_log'
+    log_dir = build_curr / 'f2c_log'
     fflags, cxxflags = build_nastran95._get_flags(mode)
 
     # Load state
@@ -494,140 +473,9 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
     print(f"{_ts()} Siege mode — {len(stem_status)} stems, strategy={strategy}")
     print(f"{_ts()} curr={build_curr}" + (f", latest={build_latest}" if use_latest else ""))
 
-    # ── Auto-generate cpp_candidates if missing (full f2c pipeline) ──
-    if not cpp_candidates.exists():
-        print(f"{_ts()} cpp_candidates/ not found — running full f2c pipeline ...")
-        all_srcs = convert_project.scan_sources(cfg['source_dirs'])
-        stem_map = convert_project.build_stem_map(all_srcs, cfg['source_dirs'])
-        pipeline_log = convert_project.run_pipeline(all_srcs, cpp_candidates, cfg, timeout=1800)
-        convert_project.organize_pipeline_output(cpp_candidates, stem_map)
-
     # ── Main loop ──
     _first_run = True
     while True:
-        has_wip = any(v == 'WIP' for v in stem_status.values())
-
-        # ── Baseline iteration ──────────────────────────────────
-        # No WIP → build+benchmark current state first, then advance TODO → WIP.
-        if not has_wip:
-            pass_wip = {s for s, st in stem_status.items() if st in ('PASS', 'WIP')}
-            n_cpp = len(pass_wip)
-            n_f = len(stem_status) - n_cpp
-
-            print(f"  {'─' * 56}")
-            print(f"  [{_color_status('baseline')}] Baseline verification ({n_cpp} cpp, {n_f} f)")
-
-            # Setup build dir
-            if strategy == 'clean':
-                if build_curr.exists():
-                    shutil.rmtree(build_curr)
-            elif use_latest and build_latest.exists() and not build_curr.exists():
-                print(f"    copying {build_latest.name} → {build_curr.name} ...")
-                shutil.copytree(str(build_latest), str(build_curr), symlinks=True)
-
-            build_curr.mkdir(parents=True, exist_ok=True)
-            build_nastran95._setup_build_dir(build_curr, cpp_candidates_dir=cpp_candidates)
-            # Ensure log dir exists (may have been wiped by clean strategy)
-            log_dir.mkdir(parents=True, exist_ok=True)
-
-            use_fort = (n_cpp == 0)
-            if use_fort:
-                _reset_step_ts()
-                build_nastran95.reset_step_ts()
-                b_start = time.monotonic()
-                ok = build_nastran95._build_fort(build_curr, jobs, fflags, clean=False)
-                build_output = 'pure Fortran build'
-                build_ok = ok
-                bench_elapsed = 0.0
-                fail_details = ''
-                if not ok:
-                    build_ok = False
-                else:
-                    cmd = [
-                        sys.executable, str(BENCHMARK_SCRIPT),
-                        '--build-dir', str(build_curr), '--timeout', '10', '--max-test-time', '30',
-                    ]
-                    bench_start = time.monotonic()
-                    try:
-                        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, cwd=PROJECT_ROOT)
-                        bench_output = proc.stdout + '\n' + proc.stderr
-                    except subprocess.TimeoutExpired as exc:
-                        raw = getattr(exc, 'stdout', b'')
-                        if isinstance(raw, bytes):
-                            raw = raw.decode('utf-8', errors='replace')
-                        bench_output = raw or ''
-                        build_ok = False
-                        fail_details = 'TIMEOUT: benchmark suite total time exceeded 60s'
-                    else:
-                        bench_elapsed = time.monotonic() - bench_start
-                        build_output = bench_output
-                        passed = False
-                        fail_lines = [l.strip() for l in bench_output.splitlines()
-                                      if l.strip().startswith(('TIMEOUT', 'SLOW', 'CRASHED', 'DIFF'))]
-                        fail_details = '; '.join(fail_lines) if fail_lines else ''
-                        for line in bench_output.splitlines():
-                            s = line.strip()
-                            if s.startswith('FAIL:') or s.startswith('FAIL '):
-                                try:
-                                    passed = int(s.split()[1]) == 0
-                                except (IndexError, ValueError):
-                                    pass
-                                break
-                        if not fail_lines:
-                            passed = (proc.returncode == 0)
-                        if not passed and not fail_details:
-                            fail_details = 'DIFF (unknown)'
-                        build_ok = passed
-                b_elapsed = time.monotonic() - b_start
-            else:
-                _reset_step_ts()
-                build_nastran95.reset_step_ts()
-                b_start = time.monotonic()
-                build_ok, build_output, fail_details, bench_elapsed = _build_and_benchmark(
-                    stem_status, cfg, build_curr, cpp_candidates,
-                    fflags, cxxflags, jobs, incremental=incr)
-                b_elapsed = time.monotonic() - b_start
-
-            # Log — baseline.log
-            log_path = log_dir / 'baseline.log'
-            log_path.write_text(build_output)
-
-            # Parse & print
-            bc = _parse_bench_counts(build_output)
-            if 'TIMEOUT' in fail_details:
-                bench_tag = f"TIMEOUT({bc['timeout']})" if bc['timeout'] else 'TIMEOUT'
-            else:
-                bench_tag = f"PASS({bc['p']})" if build_ok and not fail_details else \
-                             f"CRASH({bc['crash']})" if bc['crash'] else \
-                             f"DIFF({bc['diff']})" if bc['diff'] else \
-                             f"TIMEOUT({bc['timeout']})" if bc['timeout'] else "?"
-
-            if not build_ok:
-                print(f"{_ts()} build {_color_status('BUILD_FAIL')}  log: {log_path}")
-                break
-            elif fail_details:
-                first = fail_details.split(';')[0].strip()
-                status_tag = first.split()[0].rstrip(':') if first else 'DIFF'
-                build_time = b_elapsed - bench_elapsed
-                print(f"{_ts(build_time)} {_C['green']}build OK{_C['reset']}  log: {log_path}")
-                bc = _bench_color(bench_tag)
-                print(f"{_ts(bench_elapsed)} {bc}benchmark{_C['reset']} {_color_bench_tag(bench_tag)}  diff: {build_curr / 'results'}/")
-                break
-            else:
-                build_time = b_elapsed - bench_elapsed
-                bc = _bench_color(bench_tag)
-                print(f"{_ts(build_time)} {_C['green']}build OK{_C['reset']}  log: {log_path}")
-                print(f"{_ts(bench_elapsed)} {bc}benchmark{_C['reset']} {_color_bench_tag(bench_tag)}")
-
-                # Baseline PASS → advance first TODO to WIP
-                for k in stem_status:
-                    if stem_status[k] == 'TODO':
-                        stem_status[k] = 'WIP'
-                        _save()
-                        break
-                continue
-
-        # ── Normal WIP iteration ───────────────────────────────
         next_key = _strategy_next_key(stem_status)
         if not next_key:
             break
@@ -636,7 +484,12 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
         next_stem = Path(fname).stem
         old_status = stem_status[next_key]
 
-        if old_status == 'TODO':
+        # If this is a TODO and no WIP exists yet — build pure Fortran baseline.
+        # Mark WIP only AFTER benchmark passes.
+        has_wip = any(v == 'WIP' for v in stem_status.values())
+        if old_status == 'TODO' and not has_wip:
+            pass  # build with TODO (no .cpp), mark WIP after PASS
+        elif old_status == 'TODO':
             stem_status[next_key] = 'WIP'
             copilot_attempts[next_key] = 0
             _save()
@@ -646,8 +499,11 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
         n_cpp = len(pass_wip)
         n_f = len(stem_status) - n_cpp
 
+        # Status line — show [baseline] when no WIP/PASS (pure Fortran run)
+        has_pass = any(v == 'PASS' for v in stem_status.values())
+        display_status = 'baseline' if (not has_wip and not has_pass) else stem_status[next_key]
         print(f"  {'─' * 56}")
-        print(f"  [{_color_status(stem_status[next_key])}] {next_key} ({n_cpp} cpp, {n_f} f)")
+        print(f"  [{_color_status(display_status)}] {next_key} ({n_cpp} cpp, {n_f} f)")
 
         # Setup build dir per strategy
         if strategy == 'clean':
@@ -664,7 +520,6 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
         use_fort = (n_cpp == 0)
         if use_fort:
             _reset_step_ts()
-            build_nastran95.reset_step_ts()
             b_start = time.monotonic()
             ok = build_nastran95._build_fort(build_curr, jobs, fflags, clean=False)
             build_output = 'pure Fortran build'
@@ -713,7 +568,6 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
             b_elapsed = time.monotonic() - b_start
         else:
             _reset_step_ts()
-            build_nastran95.reset_step_ts()
             b_start = time.monotonic()
             build_ok, build_output, fail_details, bench_elapsed = _build_and_benchmark(
                 stem_status, cfg, build_curr, cpp_candidates,
@@ -741,20 +595,18 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
 
         if not build_ok:
             status = 'BUILD_FAIL'
-            print(f"{_ts()} build {_color_status(status)}  log: {log_path}")
+            print(f"    {_ts()} build {_color_status(status)}  log: {log_path}")
         elif fail_details:
             first = fail_details.split(';')[0].strip()
             status = first.split()[0].rstrip(':') if first else 'DIFF'
-            build_time = b_elapsed - bench_elapsed
-            bc = _bench_color(bench_tag)
-            print(f"{_ts(build_time)} {_C['green']}build OK{_C['reset']}  log: {log_path}")
-            print(f"{_ts(bench_elapsed)} {bc}benchmark{_C['reset']} {_color_bench_tag(bench_tag)}  diff: {build_curr / 'results'}/")
+            print(f"    {_ts()} build OK")
+            _reset_step_ts()
+            print(f"    {_ts()} benchmark {bench_tag}  diff: {build_curr / 'results'}/")
         else:
             status = 'PASS'
-            build_time = b_elapsed - bench_elapsed
-            bc = _bench_color(bench_tag)
-            print(f"{_ts(build_time)} {_C['green']}build OK{_C['reset']}  log: {log_path}")
-            print(f"{_ts(bench_elapsed)} {bc}benchmark{_C['reset']} {_color_bench_tag(bench_tag)}")
+            print(f"    {_ts()} build OK")
+            _reset_step_ts()
+            print(f"    {_ts()} benchmark {bench_tag}")
 
         # ── Statistics line ──
         # Recompute after this iteration's result
@@ -771,13 +623,17 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
         ep = _n_be * 100.0 / total if total else 0
         print(f"    [{_C['green']}{_n_pass}({pp:.1f}%){_C['reset']} | "
               f"{_C['red']}{_n_bf}({bp:.1f}%){_C['reset']} | "
-              f"{_C['yellow']}{_n_be}({ep:.1f}%){_C['reset']}]")
+              f"{_C['yellow']}{_n_be}({ep:.1f}%){_C['reset']}] {next_key}")
 
         # ── PASS ──
         if status == 'PASS':
-            stem_status[next_key] = 'PASS'
-            # Mark next TODO as WIP (if any)
-            for k in stem_status:
+            if old_status == 'TODO' and not has_wip:
+                # First baseline run: mark this TODO → WIP for next iteration
+                stem_status[next_key] = 'WIP'
+            else:
+                stem_status[next_key] = 'PASS'
+                # Mark next TODO as WIP (if any)
+                for k in stem_status:
                     if stem_status[k] == 'TODO':
                         stem_status[k] = 'WIP'
                         break
@@ -792,9 +648,6 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
         # ── FAIL ──
         stem_status[next_key] = status
         build_nastran95._clean_cpp_h(build_curr)
-        # Remove stale .o so next build recompiles from .f (fallback)
-        stale_o = build_curr / subdir / f'{next_stem}.o'
-        stale_o.unlink(missing_ok=True)
         _save()
 
         # Copilot retry
@@ -814,6 +667,9 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                         _reconvert_all(pass_wip2, cpp_candidates, build_curr, cfg)
                         f2, c2 = build_nastran95._get_flags(mode)
                         build_nastran95._regenerate_makefiles(build_curr, pass_wip2, f2, c2)
+                    # Copilot fixed it — keep as WIP for re-verification
+                    stem_status[next_key] = 'WIP'
+                    _save()
                     continue
 
             print(f"    copilot gave up — {next_key} stays {_color_status(status)}")

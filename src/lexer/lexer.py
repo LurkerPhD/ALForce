@@ -149,23 +149,44 @@ class FortranLexer:
                 self.line += 1
                 continue
 
-            # Handle inline comments: ! (but NOT inside strings)
+            # Handle inline comments: ! (but NOT inside strings or Hollerith constants)
             comment_pos = -1
             in_string = False
             sq = ""
-            for ci, ch in enumerate(line):
+            ci = 0
+            while ci < len(line):
+                ch = line[ci]
                 if in_string:
                     if ch == sq:
                         if ci + 1 < len(line) and line[ci + 1] == sq:
                             # doubled quote → skip
+                            ci += 2
                             continue
                         in_string = False
+                    ci += 1
                 elif ch in "'\"":
                     in_string = True
                     sq = ch
+                    ci += 1
                 elif ch == "!":
                     comment_pos = ci
                     break
+                elif ch.isdigit():
+                    # Check for Hollerith constant: <digits>H<chars>
+                    digit_start = ci
+                    while ci < len(line) and line[ci].isdigit():
+                        ci += 1
+                    if ci < len(line) and line[ci].upper() == "H":
+                        count_str = line[digit_start:ci]
+                        count = int(count_str) if count_str.isdigit() else 0
+                        ci += 1  # skip 'H'
+                        # Skip the Hollerith content without looking for !
+                        end = ci + count
+                        while ci < end and ci < len(line):
+                            ci += 1
+                    # else: not a Hollerith, continue scanning
+                else:
+                    ci += 1
             if comment_pos >= 0:
                 line = line[:comment_pos]
 

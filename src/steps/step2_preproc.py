@@ -49,19 +49,45 @@ def _is_fixed_format(filepath: str) -> bool:
 def _strip_inline_comment(line: str) -> str:
     """Remove Fortran inline comment (!) content from a line.
 
-    Only removes comments outside string literals.
+    Only removes comments outside string literals and Hollerith constants.
     """
     in_string = False
     sq = ''
-    for ci, ch in enumerate(line):
+    ci = 0
+    while ci < len(line):
+        ch = line[ci]
         if in_string:
             if ch == sq:
                 in_string = False
+            ci += 1
         elif ch in "'\"":
             in_string = True
             sq = ch
+            ci += 1
         elif ch == '!':
             return line[:ci]
+        elif ch.isdigit():
+            # Check for Hollerith constant: <digits>H<chars>
+            # Parse the digit sequence to find how many chars follow
+            digit_start = ci
+            while ci < len(line) and line[ci].isdigit():
+                ci += 1
+            if ci < len(line) and line[ci] in 'Hh':
+                # It's a valid Hollerith constant marker
+                count_str = line[digit_start:ci]
+                try:
+                    count = int(count_str)
+                except ValueError:
+                    count = 0
+                ci += 1  # skip the 'H'
+                # Skip the Hollerith content (count characters)
+                # without looking for ! inside them
+                end = ci + count
+                while ci < end and ci < len(line):
+                    ci += 1
+            # else: not a Hollerith, continue normally
+        else:
+            ci += 1
     return line
 
 

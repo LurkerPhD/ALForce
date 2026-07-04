@@ -22,6 +22,7 @@ import argparse
 import json
 import hashlib
 import os
+import signal
 import time
 from pathlib import Path
 from os import cpu_count
@@ -339,13 +340,20 @@ def _build_and_benchmark(stem_status: dict[str, str], cfg: dict,
         '--build-dir', str(build_dir), '--timeout', '10', '--max-test-time', '30',
     ]
     bench_start = time.monotonic()
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, cwd=PROJECT_ROOT, start_new_session=True)
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, cwd=PROJECT_ROOT)
-        bench_output = proc.stdout + '\n' + proc.stderr
-    except subprocess.TimeoutExpired as exc:
-        raw = getattr(exc, 'stdout', b'')
-        if isinstance(raw, bytes):
-            raw = raw.decode('utf-8', errors='replace')
+        stdout, stderr = proc.communicate(timeout=60)
+        bench_output = (stdout or '') + '\n' + (stderr or '')
+    except subprocess.TimeoutExpired:
+        # Kill entire process group to prevent orphaned nastran processes
+        try:
+            pgid = os.getpgid(proc.pid)
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, OSError):
+            proc.kill()
+        stdout, stderr = proc.communicate()
+        raw = (stdout or '') + '\n' + (stderr or '')
         bench_output = raw or ''
         return (True, build_output + '\n' + bench_output,
                 'TIMEOUT: benchmark suite total time exceeded 60s', 0.0)
@@ -517,14 +525,21 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                     sys.executable, str(BENCHMARK_SCRIPT),
                     '--build-dir', str(build_curr), '--timeout', '10', '--max-test-time', '30',
                 ]
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        text=True, cwd=PROJECT_ROOT, start_new_session=True)
                 try:
-                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, cwd=PROJECT_ROOT)
-                    bench_output = proc.stdout + '\n' + proc.stderr
-                except subprocess.TimeoutExpired as exc:
-                    bench_output = ''
-                else:
-                    (log_dir / 'baseline.log').write_text(bench_output)
-                    ok = (proc.returncode == 0)
+                    stdout, stderr = proc.communicate(timeout=60)
+                    bench_output = (stdout or '') + '\n' + (stderr or '')
+                except subprocess.TimeoutExpired:
+                    try:
+                        pgid = os.getpgid(proc.pid)
+                        os.killpg(pgid, signal.SIGKILL)
+                    except (ProcessLookupError, OSError):
+                        proc.kill()
+                    stdout, stderr = proc.communicate()
+                    bench_output = (stdout or '') + '\n' + (stderr or '')
+                (log_dir / 'baseline.log').write_text(bench_output)
+                ok = (proc.returncode == 0)
         else:
             # Mixed: build with current PASS set
             pass_stems = {s for s, st in stem_status.items() if st == 'PASS'}

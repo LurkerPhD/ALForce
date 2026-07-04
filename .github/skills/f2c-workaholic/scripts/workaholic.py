@@ -240,7 +240,7 @@ def _run_copilot(stem: str, subdir: str, status: str, build_dir: Path) -> int:
     prompt = '\n'.join(prompt_json['nastran']).format(key=key, first_todo=first_todo)
     env = {**os.environ, **copilot_env}
     print(f"prompt: {prompt}")
-    cmd = ["copilot", "--allow-all-tools", "--resume", "f2c", "-p", prompt]
+    cmd = ["copilot", "-p", prompt, "--allow-all-tools", "--continue"]
     print(f"    [{_C['cyan']}copilot{_C['reset']}] Invoking nastran-debug for {key} ...")
     proc = subprocess.run(cmd, env=env, cwd=PROJECT_ROOT)
     result = 'PASS' if proc.returncode == 0 else 'FAIL'

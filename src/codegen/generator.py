@@ -132,6 +132,7 @@ class CppGenerator:
         self._tmp_counter: int = 0
         self._pending_merge_decls: dict = {}  # name→ctype for merged decl+assignment
         self._static_arr_inits: list = []  # init stmts for SAVE'd arrays (one-time guard)
+        self._pending_extern_decls: set = set()  # extern func/sub forward decls
         self._known_subroutines: set = set()  # track defined subroutine/function names
         self._elemental_funcs: set = set()  # track ELEMENTAL function names
         self._optional_params: Set[str] = set()  # param names OPTIONAL in current scope
@@ -4718,6 +4719,59 @@ class CppGenerator:
                     if dims:
                         self._pointee_dims[pointee_name] = dims
 
+    def _flush_pending_extern(self) -> None:
+        """Emit pending extern function/sub forward decls and clear."""
+        if self._pending_extern_decls:
+            for d in sorted(self._pending_extern_decls):
+                self._emit(d)
+            self._pending_extern_decls.clear()
+
+    def _pre_collect_extern_calls(self, body: list) -> None:
+        """Pre-scan body recursively for external function calls and emit forward decls.
+        Called at function scope before any nested scopes are entered.
+        """
+        for stmt in body:
+            if isinstance(stmt, dict):
+                stype = stmt.get("__type__", "")
+                name = stmt.get("name", "")
+                if stype in ("Call", "FunctionCall") and name:
+                    self._add_extern_forward_decl(stmt)
+                # Recurse into child statements
+                for key in stmt:
+                    if key in ("true_body", "false_body", "then_body", "else_body",
+                               "body", "cases", "args", "io_list", "targets",
+                               "values", "initial_value", "expr", "items", "value",
+                               "var_name", "start", "end", "step", "condition",
+                               "left", "right", "operand", "iter_var"):
+                        child = stmt.get(key, []) if isinstance(stmt.get(key), (list, dict)) else []
+                        if isinstance(child, list):
+                            self._pre_collect_extern_calls(child)
+                        elif isinstance(child, dict) and child.get("__type__"):
+                            self._pre_collect_extern_calls([child])
+
+    def _add_extern_forward_decl(self, stmt: dict) -> None:
+        """Add forward declaration for an external function call."""
+        name = stmt.get("name", "")
+        if not name:
+            return
+        name_upper = name.upper()
+        name_lower = name.lower()
+        if name_upper in self._known_subroutines or name_lower in self._known_subroutines:
+            return
+        if self.current_function and name_lower in self._external_func_params.get(self.current_function, {}):
+            return
+        c_func = self._abi_name(name)
+        args = stmt.get("args", [])
+        n_void = len(args)
+        void_params = ", ".join(["void*"] * n_void) if n_void else "void"
+        alt_labels = stmt.get("alternate_return_labels", [])
+        has_alt = bool(alt_labels)
+        if stmt.get("__type__") == "FunctionCall":
+            ret_type = self._func_ret_types.get(name_lower, "f2c_integer")
+        else:
+            ret_type = "f2c_integer" if has_alt else "void"
+        self._pending_extern_decls.add(f"{ret_type} {c_func}({void_params});")
+
     def _emit_program(self, prog: dict):
         """Emit main() function with PROGRAM body."""
         name = prog.get("name", "main")
@@ -5524,6 +5578,8 @@ class CppGenerator:
             self.indent_level -= 1
             self._emit("} }")
             self._emit()
+        self._pre_collect_extern_calls(body)
+        self._flush_pending_extern()
         # Emit body statements (declarations already emitted upfront)
         # Pre-process EXTERNAL declarations to populate _external_names and _local_var_types
         # (Declaration statements are skipped in the main loop below)
@@ -6835,6 +6891,8 @@ class CppGenerator:
                 self._emit("}")
                 self._emit()
 
+        self._pre_collect_extern_calls(body)
+        self._flush_pending_extern()
         # Emit body statements (declarations already emitted upfront)
         # Entry dispatch: if any entry needs to jump past parent body statements
         if _entry_dispatch_info:
@@ -7521,6 +7579,8 @@ class CppGenerator:
                         if _sym_name in self._extern_sub_decls:
                             self._extern_sub_decls.discard(_sym_name)
 
+        self._pre_collect_extern_calls(_entry_body)
+        self._flush_pending_extern()
         # ── Emit entry body ──
         for stmt in _entry_body:
             self._emit_statement(stmt)
@@ -8245,6 +8305,8 @@ class CppGenerator:
                 self._emit("}")
                 self._emit()
 
+        self._pre_collect_extern_calls(main_body)
+        self._flush_pending_extern()
         # Emit body statements (declarations already emitted upfront)
         for stmt in main_body:
             if isinstance(stmt, dict) and stmt.get("__type__") in ("Declaration", "Format", "Subroutine"):
@@ -13663,7 +13725,7 @@ class CppGenerator:
                     self._extern_func_decls.add(name_lower)
                     n_args_fc = len(stmt.get("args", []))
                     void_params = ", ".join(["void*"] * n_args_fc) if n_args_fc else "void"
-                    self._emit(f"extern f2c_integer {c_func}({void_params});")
+                    self._pending_extern_decls.add(f"extern f2c_integer {c_func}({void_params});")
             shape_args_extra = self._get_shape_args_for_call(name, stmt.get("args", []), [])
             if shape_args_extra:
                 if args:
@@ -15115,9 +15177,6 @@ class CppGenerator:
                             ret_type = self._func_ret_types.get(name.lower(), "")
                             if not ret_type:
                                 ret_type = self._infer_fortran_var_type(name.lower())
-                            void_n = len(all_call_args)
-                            void_params = ", ".join(["void*"] * void_n) if void_n else "void"
-                            self._emit(f"{ret_type} {abi}({void_params});")
                     # Check for EXTERNAL type mismatch: if this function was declared
                     # with an explicit type in scope (e.g. integer real_func) that differs
                     # from the actual return type, cast the function pointer to simulate
@@ -15290,7 +15349,6 @@ class CppGenerator:
                     _ret_type = self._func_ret_types.get(name.lower(), "f2c_integer")
                     _void_n = len(all_call_args)
                     _void_params = ", ".join(["void*"] * _void_n) if _void_n else "void"
-                    self._emit(f"{_ret_type} {c_func}({_void_params});")
                 return f"{c_func}({', '.join(all_call_args)})"
             return f"{c_func}({', '.join(arg_strs)})"
         elif ntype == "SubstringRef":

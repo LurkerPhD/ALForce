@@ -1907,6 +1907,12 @@ class CppGenerator:
         if getattr(self, '_common_block_info', None):
             shared["common_blocks.h"] = self._generate_common_blocks_h()
             shared["common_blocks.cpp"] = self._generate_common_blocks_cpp()
+            # Generate strong COMMON block definitions for non-BD blocks
+            # (compiled with -fcommon and linked directly to override Fortran COMMON sizes)
+            bd_blocks = self._scan_bd_initialized_commons(parse_result)
+            strong = self._generate_common_blocks_cpp(bd_blocks=bd_blocks, strong=True)
+            if strong:
+                shared["common_blocks_strong.cpp"] = strong
 
         return {
             "files": files_output,
@@ -4756,9 +4762,16 @@ class CppGenerator:
             return
         name_upper = name.upper()
         name_lower = name.lower()
-        # Skip if this name is already a declared variable (COMMON, local, etc.)
-        if name_lower in self._local_var_types or name_lower in self._unit_var_types:
+        # Skip known Fortran intrinsics (they are resolved by runtime headers,
+        # not forward-declared as extern functions)
+        if name_upper in FORTRAN_INTRINSIC_TO_C:
             return
+        # Skip if this name is already a declared variable (COMMON, local, etc.)
+        # EXTERNAL names are exempt — they need forward declarations even if a
+        # Fortran type declaration (e.g. INTEGER CFRUNC) adds them to var_types.
+        if name_lower not in self._external_names:
+            if name_lower in self._local_var_types or name_lower in self._unit_var_types:
+                return
         if self._get_var_dim(name_lower):
             return
         if name_upper in self._known_subroutines or name_lower in self._known_subroutines:
@@ -4909,6 +4922,39 @@ class CppGenerator:
                     # Multi-target DATA: use per-group boundaries from
                     # target_groups/value_groups to correctly assign values.
                     # Each group corresponds to one /.../ pair.
+                    # Use dim_map to determine how many values each target consumes
+                    # (scalar=1, array=total elements).
+                    dim_map = {}
+                    for _s in body:
+                        if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                            _s_dims = _s.get("dimension", [])
+                            for _vi in _s.get("variables", []):
+                                if not isinstance(_vi, dict):
+                                    continue
+                                _vn = _vi.get("name", "").lower()
+                                if not _vn or _vn in dim_map:
+                                    continue
+                                _vd = _vi.get("dimension", [])
+                                if not _vd:
+                                    _vd = _s_dims
+                                if not _vd:
+                                    dim_map[_vn] = 1
+                                else:
+                                    _total = 1
+                                    for _d in _vd:
+                                        if isinstance(_d, list) and len(_d) == 1:
+                                            try:
+                                                _total *= int(_d[0])
+                                            except (ValueError, TypeError):
+                                                _total *= 1
+                                        elif isinstance(_d, list) and len(_d) >= 2:
+                                            try:
+                                                _total *= max(0, int(_d[1]) - int(_d[0]) + 1)
+                                            except (ValueError, TypeError):
+                                                _total *= 1
+                                        elif isinstance(_d, int):
+                                            _total *= _d
+                                    dim_map[_vn] = _total
                     val_idx = 0
                     tgt_idx = 0
                     tgs = stmt.get("target_groups", [])
@@ -4917,8 +4963,9 @@ class CppGenerator:
                         # Use explicit group boundaries
                         for gi in range(len(tgs)):
                             n_tgts = tgs[gi]
-                            n_vals = vgs[gi]
-                            for ti in range(n_tgts):
+                            # Non-last targets in this group: consume dim_map values
+                            group_consumed = 0
+                            for ti in range(n_tgts - 1):
                                 if tgt_idx >= len(targets):
                                     break
                                 tgt = targets[tgt_idx]
@@ -4929,14 +4976,8 @@ class CppGenerator:
                                 if not tgt_name:
                                     continue
                                 tgt_low = tgt_name.lower()
-                                # First n-1 targets get 1 value each
-                                if ti < n_tgts - 1:
-                                    n_needed = 1
-                                else:
-                                    # Last target gets all remaining group values
-                                    n_needed = n_vals - (n_tgts - 1)
-                                if n_needed <= 0:
-                                    n_needed = 1
+                                n_needed = dim_map.get(tgt_low, 1)
+                                group_consumed += n_needed
                                 vals = []
                                 for _ in range(n_needed):
                                     if val_idx < len(values):
@@ -4954,6 +4995,35 @@ class CppGenerator:
                                             vals.append(v)
                                 if vals:
                                     data_map[tgt_low] = vals
+                            # Last target in this group: consume all remaining values
+                            if tgt_idx < len(targets):
+                                tgt = targets[tgt_idx]
+                                tgt_idx += 1
+                                if isinstance(tgt, dict):
+                                    tgt_name = tgt.get("name", "")
+                                    if tgt_name:
+                                        tgt_low = tgt_name.lower()
+                                        n_vals = vgs[gi]
+                                        n_needed = n_vals - group_consumed
+                                        if n_needed <= 0:
+                                            n_needed = 1
+                                        vals = []
+                                        for _ in range(n_needed):
+                                            if val_idx < len(values):
+                                                v = values[val_idx]
+                                                val_idx += 1
+                                                if isinstance(v, dict):
+                                                    raw, lit_type = self._resolve_data_node(v)
+                                                    if lit_type == "HOLLERITH":
+                                                        vals.append(("HOLLERITH", raw))
+                                                    elif isinstance(raw, str) and raw.startswith("'"):
+                                                        vals.append(self._fort_string_to_cpp(raw))
+                                                    else:
+                                                        vals.append(raw)
+                                                else:
+                                                    vals.append(v)
+                                        if vals:
+                                            data_map[tgt_low] = vals
                     else:
                         # Fallback: 1 value per target (no group info)
                         for i, tgt in enumerate(targets):
@@ -9219,15 +9289,48 @@ class CppGenerator:
                 if tgt_name:
                     self._emit(f"{tgt_name}[{i}] = {self._expr_str(val)};")
         else:
-            # One-to-one or single assignment
-            for i, tgt in enumerate(targets):
-                if i < len(values):
-                    self._emit(f"{self._expr_str(tgt)} = {self._expr_str(values[i])};")
-            # If remaining values, assign to last target as array elements
-            last_tgt = self._expr_str(targets[-1]) if targets else ""
-            for j in range(len(targets), len(values)):
-                if last_tgt:
-                    self._emit(f"{last_tgt}[{j - len(targets) + 1}] = {self._expr_str(values[j])};")
+            # Multi-target DATA: distribute values according to array sizes.
+            # Build a dim_map from the current context's declarations.
+            dim_map = {}
+            for name, dims in self._declared_dims.items():
+                total = 1
+                for d in dims:
+                    if isinstance(d, list) and len(d) >= 2:
+                        try:
+                            total *= max(0, int(d[1]) - int(d[0]) + 1)
+                        except (ValueError, TypeError):
+                            total *= 1
+                    elif isinstance(d, list) and len(d) == 1:
+                        try:
+                            total *= int(d[0])
+                        except (ValueError, TypeError):
+                            total *= 1
+                    elif isinstance(d, (int, str)):
+                        try:
+                            total *= int(d)
+                        except (ValueError, TypeError):
+                            total *= 1
+                dim_map[name] = total
+            val_idx = 0
+            for tgt in targets:
+                if val_idx >= len(values):
+                    break
+                tgt_expr = self._expr_str(tgt)
+                if not isinstance(tgt, dict):
+                    continue
+                tgt_name = tgt.get("name", "")
+                if not tgt_name:
+                    continue
+                tgt_low = tgt_name.lower()
+                n_needed = dim_map.get(tgt_low, 1)
+                if n_needed <= 1:
+                    self._emit(f"{tgt_expr} = {self._expr_str(values[val_idx])};")
+                    val_idx += 1
+                else:
+                    for ei in range(n_needed):
+                        if val_idx < len(values):
+                            self._emit(f"{tgt_expr}[{ei}] = {self._expr_str(values[val_idx])};")
+                            val_idx += 1
 
     def _emit_array_constructor_implied_do(self, vals: list, tgt_str: str, tgt_key: str):
         """Emit for-loop expansion for ArrayConstructor with ImpliedDo values."""
@@ -16112,6 +16215,30 @@ class CppGenerator:
                             'total_size': size,
                         }
 
+    def _scan_bd_initialized_commons(self, parse_result: dict) -> set:
+        """Scan all units for BLOCK DATA subprograms and return the set of
+        COMMON block names that are initialized (have DATA statements)."""
+        bd_blocks: set[str] = set()
+        for fi in parse_result.get("files", []):
+            for unit in fi.get("units", []):
+                if unit.get("__type__") != "BlockData":
+                    continue
+                body = unit.get("body", [])
+                # Look for DATA statements in the BlockData body
+                has_data = any(
+                    isinstance(s, dict) and s.get("__type__") == "DataStmt"
+                    for s in body
+                )
+                if not has_data:
+                    continue
+                # Collect COMMON block names from this BlockData
+                for stmt in body:
+                    if isinstance(stmt, dict) and stmt.get("var_type") == "COMMON":
+                        bname = stmt.get("common_name", "").lower()
+                        if bname:
+                            bd_blocks.add(bname)
+        return bd_blocks
+
     # ── Shared file generators ─────────────────────────────────
 
     def _generate_header(self, file_info: dict, analyze_result: dict,
@@ -16623,13 +16750,26 @@ class CppGenerator:
             lines.append("")
         return "\n".join(lines)
 
-    def _generate_common_blocks_cpp(self, extern_only: bool = False) -> str:
+    def _generate_common_blocks_cpp(self, extern_only: bool = False,
+                                     bd_blocks: set = None,
+                                     strong: bool = False) -> str:
         """Generate common_blocks.cpp with COMMON block buffer definitions.
         
-        Defines the extern \"C\" char arrays that back each COMMON block.
-        Zero-initialized by default; DATA initializers are emitted in
-        the translation unit that owns them.
+        When strong=False (default): emits __attribute__((weak)) for ALL blocks
+        (original behavior). BD-initialized blocks coexist with Fortran BLOCK DATA
+        because the weak symbol is overridden by the BD file's .data symbol.
+        
+        When strong=True: emits strong B (BSS) symbols for NON-BD blocks only.
+        These strong symbols override both the weak definition in common_blocks.cpp
+        AND Fortran COMMON (C) symbols, ensuring the correct full COMMON size.
+        
+        Args:
+            extern_only: If True, emit only extern declarations (no definition).
+            bd_blocks: Set of COMMON block names that have BLOCK DATA initializers.
+            strong: If True, emit strong definitions for non-BD blocks only.
         """
+        if bd_blocks is None:
+            bd_blocks = set()
         lines = [
             "// Generated by deepf2c — COMMON block definitions",
             '#include "common_blocks.h"',
@@ -16639,11 +16779,28 @@ class CppGenerator:
         for bname, binfo in self._common_block_info.items():
             sym = binfo.get('sym', f'{bname}_')
             total = binfo.get('total_size', 0)
+            if not total:
+                continue
+            is_bd = bname in bd_blocks
+            if strong:
+                # Strong file: only emit non-BD blocks (BD blocks stay weak)
+                if is_bd:
+                    continue
+            # Skip if extern_only
             lines.append(f"    // COMMON /{bname}/ ({total} bytes)")
             if not extern_only:
-                lines.append(f"    char __attribute__((weak)) {sym}[{total}] = {{0}};")
+                if strong:
+                    # Strong B symbol — overrides both weak and Fortran COMMON (C)
+                    lines.append(f"    char {sym}[{total}];")
+                else:
+                    # Weak definition — overridden by BD data and strong anchors
+                    lines.append(f"    char __attribute__((weak)) {sym}[{total}] = {{0}};")
         lines.append("} // extern \"C\"")
         lines.append("")
+        # Count actual definitions (not just comments/externs)
+        def_line_count = sum(1 for l in lines if l.strip() and not l.strip().startswith("//") and not l.strip().startswith("#") and not l.strip() == 'extern "C" {' and not l.strip() == "} // extern \"C\"" and not l.strip() == "")
+        if def_line_count < 1:
+            return ""
         return "\n".join(lines)
 
     def _generate_abi_config_h(self) -> str:

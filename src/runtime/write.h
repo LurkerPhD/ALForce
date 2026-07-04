@@ -1602,22 +1602,14 @@ struct write_builder {
                 {
                     size_t _len = val.capacity();
                     if (_spec_w > 0) {
-                        // Fortran Aw: output in field of width w.
-                        // If w < len: rightmost w characters.
-                        // If w > len: right-justified with leading spaces.
-                        size_t _blen = _len;
-                        // Strip trailing spaces for content-length calculation
-                        // Do NOT strip NUL bytes (0x00) — they are valid binary
-                        // data from A-format (A4/A8) writes of numeric values.
-                        while (_blen > 0 && val.data()[_blen-1] == ' ') _blen--;
-                        if (_spec_w <= (int)_blen) {
-                            // Take rightmost _spec_w characters
-                            fwrite(val.data() + _blen - _spec_w, 1, _spec_w, fp);
-                        } else {
-                            // Right-justify with leading spaces
-                            int _pad = _spec_w - (int)_blen;
-                            for (int _i = 0; _i < _pad; _i++) fputc(' ', fp);
-                            fwrite(val.data(), 1, _blen, fp);
+                        // Fortran Aw for CHARACTER: output left-justified with the
+                        // declared field width. If w < len: take leftmost w characters.
+                        // If w > len: pad with trailing spaces to width w.
+                        int _to_write = _spec_w < (int)_len ? _spec_w : (int)_len;
+                        fwrite(val.data(), 1, _to_write, fp);
+                        if (_spec_w > (int)_len) {
+                            for (int _i = 0; _i < _spec_w - (int)_len; _i++)
+                                fputc(' ', fp);
                         }
                     } else {
                         // Fortran A (no width): output full length including trailing
@@ -2383,8 +2375,30 @@ struct sprintf_builder {
             else
                 snprintf(part, sizeof(part), spec, val);
         } else if constexpr (is_fstring<std::decay_t<T>>::value) {
-            // fstring<N>: use .data() for variadic snprintf
-            // (implicit operator const char*() does NOT trigger in variadic context)
+            // Fortran A format (%Ns) for fstring: left-justified raw byte copy.
+            // snprintf %s right-justifies and stops at NUL, which is wrong for
+            // Fortran A format (left-justified, width-based, preserves NUL bytes
+            // embedded in the character array).
+            std::string s = spec;
+            if (s.size() >= 2 && s.front() == '%' && s.back() == 's') {
+                int w = 0;
+                for (size_t i = 1; i + 1 < s.size(); i++) {
+                    if (s[i] >= '0' && s[i] <= '9') w = w * 10 + (s[i] - '0');
+                }
+                if (w <= 0) w = (int)val.capacity();
+                size_t cpy = std::min((size_t)w, val.capacity());
+                if (cpy > sizeof(_buf) - _pos - 1) cpy = sizeof(_buf) - _pos - 1;
+                std::memcpy(_buf + _pos, val.data(), cpy);
+                _pos += (int)cpy;
+                if (w > (int)val.capacity()) {
+                    size_t pad = std::min((size_t)(w - val.capacity()), sizeof(_buf) - _pos - 1);
+                    std::memset(_buf + _pos, ' ', pad);
+                    _pos += (int)pad;
+                }
+                _buf[_pos] = '\0';
+                return *this;
+            }
+            // Non-A format for fstring: fall through to snprintf
             snprintf(part, sizeof(part), spec, val.data());
         } else if constexpr (std::is_arithmetic_v<std::decay_t<T>>) {
             // A format (%Ns) for non-string types: reinterpret bytes as chars

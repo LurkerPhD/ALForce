@@ -5679,8 +5679,6 @@ class CppGenerator:
 
         self._pre_collect_extern_calls(body)
         self._flush_pending_extern()
-        # Build computed GOTO refresh map (e.g. ICOM → ICNEXT)
-        self._build_computed_goto_refresh(body)
         # Emit body statements (declarations already emitted upfront)
         # (Declaration statements are skipped in the main loop below)
         for stmt in body:
@@ -7010,8 +7008,6 @@ class CppGenerator:
 
         self._pre_collect_extern_calls(body)
         self._flush_pending_extern()
-        # Build computed GOTO refresh map (e.g. ICOM → ICNEXT)
-        self._build_computed_goto_refresh(body)
         # Emit body statements (declarations already emitted upfront)
         # Entry dispatch: if any entry needs to jump past parent body statements
         if _entry_dispatch_info:
@@ -7700,8 +7696,6 @@ class CppGenerator:
 
         self._pre_collect_extern_calls(_entry_body)
         self._flush_pending_extern()
-        # Build computed GOTO refresh map
-        self._build_computed_goto_refresh(_entry_body)
         # ── Emit entry body ──
         for stmt in _entry_body:
             self._emit_statement(stmt)
@@ -8428,8 +8422,6 @@ class CppGenerator:
 
         self._pre_collect_extern_calls(main_body)
         self._flush_pending_extern()
-        # Build computed GOTO refresh map
-        self._build_computed_goto_refresh(main_body)
         # Emit body statements (declarations already emitted upfront)
         for stmt in main_body:
             if isinstance(stmt, dict) and stmt.get("__type__") in ("Declaration", "Format", "Subroutine"):
@@ -11765,54 +11757,12 @@ class CppGenerator:
             self._all_do_loop_labels.add(label)
             self._current_do_label = saved_do_label
 
-    def _build_computed_goto_refresh(self, body: list):
-        """Scan body to build a map of computed GOTO index variables that need
-        refreshing.  When Fortran has:
-            ICOM = ICNEXT   (label 400)
-            ...
-            GO TO (...), ICOM   (label 810, ICOM stale)
-        we want to emit 'icom = icnext;' before the computed GOTO switch.
-        """
-        refresh: dict[str, str] = {}
-        for stmt in body:
-            if not isinstance(stmt, dict):
-                continue
-            t = stmt.get("__type__", "")
-            if t == "Assignment":
-                target = stmt.get("target", {})
-                value = stmt.get("value", {})
-                if isinstance(target, dict) and target.get("__type__") == "Identifier":
-                    lhs = target.get("name", "").lower()
-                    if isinstance(value, dict) and value.get("__type__") == "Identifier":
-                        rhs = value.get("name", "").lower()
-                        # Record: lhs shadows rhs
-                        refresh[lhs] = rhs
-            elif t == "IfBlock":
-                self._build_computed_goto_refresh(stmt.get("then_body", []))
-                self._build_computed_goto_refresh(stmt.get("else_body", []))
-            elif t == "DoLoop":
-                self._build_computed_goto_refresh(stmt.get("body", []))
-        self._computed_goto_refresh = refresh
-
     def _emit_computed_goto(self, stmt: dict):
         """Emit computed GOTO as a switch statement."""
         labels = stmt.get("labels", [])
         expr = stmt.get("expression", {})
         expr_str = self._expr_str(expr) if isinstance(expr, dict) else str(expr)
         if labels and expr_str:
-            # If the expression variable has a "refresh" source (set from another
-            # variable earlier in the function), emit the refresh assignment first.
-            # This handles the Fortran pattern where a computed GOTO index variable
-            # (e.g. ICOM) was set from another variable (e.g. ICNEXT) at a distant
-            # label but hasn't been updated since, making it stale.
-            refresh = ''
-            if isinstance(expr, dict) and expr.get('__type__') == 'Identifier':
-                vname = expr.get('name', '').lower()
-                br = getattr(self, '_computed_goto_refresh', {}).get(vname, '')
-                if br:
-                    refresh = f'{vname} = {br};'
-            if refresh:
-                self._emit(refresh)
             self._emit(f"switch ({expr_str}) {{")
             self.indent_level += 1
             for idx, lbl in enumerate(labels):

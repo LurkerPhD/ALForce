@@ -408,10 +408,8 @@ def _gen_mds_makefile(build_mds: Path, build_bd: Path, build_mis: Path,
     cb_fix_path = build_mds.parent / 'fix_common_sizes.c'
     if has_cxx and cb_fix_path.exists():
         cb_fix_obj = '$(BUILD_DIR)/fix_common_sizes.o'
-        cb_fix_rule = f"""
-fix_common_sizes.o: fix_common_sizes.c
-\tgcc -c -o $@ $<
-"""
+        cb_fix_rule = '\n$(BUILD_DIR)/fix_common_sizes.o: $(BUILD_DIR)/fix_common_sizes.c\n' + \
+            '\tgcc -fcommon -c -o $@ $<\n'
 
     return f"""# MDS Executables Makefile — mixed Fortran / C++
 DELETE = rm -f

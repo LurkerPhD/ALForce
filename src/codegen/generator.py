@@ -5401,7 +5401,15 @@ class CppGenerator:
                         continue  # used as a function call — not a local variable
                     ctype = self._get_implicit_type(prog, vname)
                     safe_vlow = _safe_ident(vlow)
-                    self._emit(f"{ctype} {safe_vlow} = {{0}};")
+                    # Check DATA initializer — the name may be both a variable with
+                    # DATA values (common in NASTRAN) AND a subroutine in another file.
+                    data_vals = data_map.get(vlow, [])
+                    if data_vals:
+                        if isinstance(data_vals[0], int) and ctype == self._c_type("REAL"):
+                            ctype = self._c_type("INTEGER")
+                        self._emit(f"static {ctype} {safe_vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
+                    else:
+                        self._emit(f"{ctype} {safe_vlow} = {{0}};")
                     self._emitted_vars.add(vlow)
                     declared.add(vlow)
                     self._pending_merge_decls.pop(vlow, None)
@@ -5805,6 +5813,8 @@ class CppGenerator:
         save_names = set()
         declared = set()
         data_map = {}
+        if name.lower() == 'asdmap':
+            print(f"DEBUG: Entering _emit_subroutine_body for asdmap")
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                 for vi in stmt.get("variables", []):
@@ -6029,6 +6039,8 @@ class CppGenerator:
                         vlow = vname.lower()
                         data_vals = data_map.get(vlow, [])
                         safe_vlow = _safe_ident(vlow)
+                        if vlow in ('case', 'step'):
+                            print(f"DEBUG: {vlow}: data_vals={data_vals}, ctype={ctype}, stmt_index={stmt_index}")
                         if data_vals:
                             if isinstance(data_vals[0], int) and ctype == self._c_type("REAL"):
                                 ctype = self._c_type("INTEGER")
@@ -6739,7 +6751,15 @@ class CppGenerator:
                     continue  # used as a function call — not a local variable
                 ctype = self._get_implicit_type(sub, vname)
                 safe_vlow = _safe_ident(vlow)
-                self._emit(f"{ctype} {safe_vlow} = {{0}};")
+                # Check DATA initializer — the name may be both a variable with
+                # DATA values (common in NASTRAN) AND a subroutine in another file.
+                data_vals = data_map.get(vlow, [])
+                if data_vals:
+                    if isinstance(data_vals[0], int) and ctype == self._c_type("REAL"):
+                        ctype = self._c_type("INTEGER")
+                    self._emit(f"static {ctype} {safe_vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
+                else:
+                    self._emit(f"{ctype} {safe_vlow} = {{0}};")
                 self._emitted_vars.add(vlow)
                 declared.add(vlow)
                 self._pending_merge_decls.pop(vlow, None)
@@ -8166,7 +8186,15 @@ class CppGenerator:
                 if vlow in _call_names:
                     continue  # used as a function call — not a local variable
                 ctype = self._get_implicit_type(func, vname)
-                self._emit(f"{ctype} {_safe_ident(vlow)} = {{0}};")
+                # Check DATA initializer — the name may be both a variable with
+                # DATA values (common in NASTRAN) AND a subroutine in another file.
+                data_vals = data_map.get(vlow, [])
+                if data_vals:
+                    if isinstance(data_vals[0], int) and ctype == self._c_type("REAL"):
+                        ctype = self._c_type("INTEGER")
+                    self._emit(f"static {ctype} {_safe_ident(vlow)} = {self._data_value_to_cpp(data_vals[0], ctype)};")
+                else:
+                    self._emit(f"{ctype} {_safe_ident(vlow)} = {{0}};")
                 self._emitted_vars.add(vlow)
                 first_use_locs.pop(vname, None)
                 continue

@@ -4756,6 +4756,11 @@ class CppGenerator:
             return
         name_upper = name.upper()
         name_lower = name.lower()
+        # Skip if this name is already a declared variable (COMMON, local, etc.)
+        if name_lower in self._local_var_types or name_lower in self._unit_var_types:
+            return
+        if self._get_var_dim(name_lower):
+            return
         if name_upper in self._known_subroutines or name_lower in self._known_subroutines:
             return
         if self.current_function and name_lower in self._external_func_params.get(self.current_function, {}):
@@ -5449,7 +5454,7 @@ class CppGenerator:
                 # BUT if the variable appears in the implicit set (used as
                 # assignment target or in expressions), declare it anyway,
                 # unless it's a known function call target in this scope.
-                if vlow.upper() in self._known_subroutines:
+                if vlow.upper() in self._known_subroutines or vlow in self._external_names:
                     _call_names = getattr(self, '_current_func_call_names', set())
                     if vlow in _call_names:
                         continue  # used as a function call — not a local variable
@@ -5578,10 +5583,22 @@ class CppGenerator:
             self.indent_level -= 1
             self._emit("} }")
             self._emit()
+
+        # Pre-process EXTERNAL declarations to populate _external_names
+        # BEFORE variable emission below, so names declared INTEGER ANDF
+        # that are ALSO EXTERNAL don't emit a local variable.
+        for _s in body:
+            if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                if _s.get("var_type") == "EXTERNAL":
+                    for _vi in _s.get("variables", []):
+                        if isinstance(_vi, dict):
+                            _vn = _vi.get("name", "").lower()
+                            if _vn:
+                                self._external_names.add(_vn)
+
         self._pre_collect_extern_calls(body)
         self._flush_pending_extern()
         # Emit body statements (declarations already emitted upfront)
-        # Pre-process EXTERNAL declarations to populate _external_names and _local_var_types
         # (Declaration statements are skipped in the main loop below)
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
@@ -13526,6 +13543,9 @@ class CppGenerator:
                 self._local_var_types[vname] = f"{c_type}*"
                 continue
             else:
+                # Skip if this is an EXTERNAL function name (not a local variable)
+                if vname.lower() in self._external_names:
+                    continue
                 self._emit(f"{type_str} {_safe_ident(vname)}{init_str};")
 
     def _emit_pointer_stmt(self, stmt: dict):

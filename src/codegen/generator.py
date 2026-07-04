@@ -4847,6 +4847,15 @@ class CppGenerator:
         self.indent_level += 1
         self._emit("f2c::init_command_args(argc, argv);")
 
+        # Pre-scan for EXTERNAL declarations BEFORE variable emission
+        # so names declared INTEGER ANDF + EXTERNAL ANDF don't emit local vars
+        for _s in body:
+            if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                if _s.get("var_type") == "EXTERNAL":
+                    for _vi in _s.get("variables", []):
+                        if isinstance(_vi, dict):
+                            self._external_names.add(_vi.get("name", "").lower())
+
         # Scan for implicit variables and emit inside main()
         declared = set()
         # Module-level variables are already declared at file scope — don't redeclare locally
@@ -6523,6 +6532,15 @@ class CppGenerator:
         self._emit("// Local variables")
         body = sub.get("body", [])
         self._format_labels = self._collect_format_labels(body)
+
+        # Pre-process EXTERNAL declarations BEFORE variable emission
+        for _s in body:
+            if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                if _s.get("var_type") == "EXTERNAL":
+                    for _vi in _s.get("variables", []):
+                        if isinstance(_vi, dict):
+                            self._external_names.add(_vi.get("name", "").lower())
+
         # Collect SAVE'd variable names, declared names, and build DATA map
         save_names = set()
         # Module-level variables are already declared at file scope — don't redeclare locally
@@ -6907,6 +6925,14 @@ class CppGenerator:
                 self.indent_level -= 1
                 self._emit("}")
                 self._emit()
+
+        # Pre-process EXTERNAL declarations to populate _external_names
+        for _s in body:
+            if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                if _s.get("var_type") == "EXTERNAL":
+                    for _vi in _s.get("variables", []):
+                        if isinstance(_vi, dict):
+                            self._external_names.add(_vi.get("name", "").lower())
 
         self._pre_collect_extern_calls(body)
         self._flush_pending_extern()
@@ -13020,6 +13046,10 @@ class CppGenerator:
             if vname in self._emitted_vars:
                 continue
             dims = vi.get("dimension", [])
+            # Skip: variable name matches EXTERNAL function — no local variable needed
+            if vname in self._external_names:
+                self._local_var_types[vname] = c_type if var_type not in ("", "IMPLICIT") else "f2c_integer"
+                continue
             # Skip: variable name matches a known function/subroutine defined in this file
             # BUT for EXTERNAL names, record the declared type for ABI type-mismatch handling
             # ALSO skip if this is DIMENSION-only (no explicit type) — the function/subroutine

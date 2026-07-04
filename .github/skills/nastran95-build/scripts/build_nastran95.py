@@ -516,6 +516,18 @@ def _setup_build_dir(build_dir: Path, cpp_candidates_dir: Path | None = None) ->
         if link.is_symlink() or link.exists():
             link.unlink()
         _symlink_or_copy(cpp_candidates, link)
+    # Symlink .cpp files from cpp_candidates/{mis,bd,mds} into build/{mis,bd,mds}
+    # so the Makefile rules (e.g. "asdmap.o: asdmap.cpp") can find them.
+    for subname in ('mis', 'bd', 'mds'):
+        src_cpp_dir = cpp_candidates / subname
+        dst_dir = build_dir / subname
+        if not src_cpp_dir.exists():
+            continue
+        for cpp_item in src_cpp_dir.iterdir():
+            if cpp_item.suffix == '.cpp':
+                dst_cpp = dst_dir / cpp_item.name
+                if not dst_cpp.exists():
+                    _symlink_or_copy(cpp_item, dst_cpp)
     for shared_name in ('common_blocks.h', 'common_blocks.cpp'):
         src = cpp_candidates / shared_name
         if src.exists():
@@ -1009,8 +1021,15 @@ def main() -> None:
             sys.exit(1)
         f2c_state = json.loads(state_path.read_text())
         print(f"{_ts()} Mixed mode — state: {state_path}")
+        # Determine cpp_candidates path: same dir as f2c_state, or parent's cpp_candidates/
+        cb_cpp = state_path.parent / 'cpp_candidates'
+        if not cb_cpp.exists():
+            cb_cpp = build_dir.parent / 'cpp_candidates'
+        if not cb_cpp.exists():
+            cb_cpp = None
         ok, output = _build_mixed(build_dir, f2c_state, args.jobs,
-                                  fflags, cxxflags, args.clean, args.incremental)
+                                  fflags, cxxflags, args.clean, args.incremental,
+                                  cpp_candidates_dir=cb_cpp)
         if not ok:
             print(f"{_ts()} [BUILD FAILED]", file=sys.stderr)
             for line in output.split('\n')[-40:]:

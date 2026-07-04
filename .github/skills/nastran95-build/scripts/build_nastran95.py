@@ -77,7 +77,7 @@ def _get_flags(mode: str) -> tuple[str, str]:
     """Return (fflags, cxxflags) for the given build mode."""
     if mode == "release":
         fflags = ' '.join([
-            '-O2 -w', '-fno-range-check', '-fno-automatic', '-fcray-pointer',
+            '-g -w', '-fno-range-check', '-fno-automatic', '-fcray-pointer',
             '-fallow-argument-mismatch', '-fallow-invalid-boz',
         ])
         cxxflags = ' '.join([

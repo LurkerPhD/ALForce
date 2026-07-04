@@ -188,17 +188,6 @@ all:
 .PHONY: all
 """
 
-    has_cb_strong = (build_dir / 'common_blocks_strong.cpp').exists()
-    cb_strong_rule = ''
-    cb_strong_obj = ''
-    # Only set path for direct prerequisite use (not for root Makefile targets)
-    if has_cb_strong:
-        cb_strong_obj = 'common_blocks_strong.o'
-        cb_strong_rule = f"""
-common_blocks_strong.o: common_blocks_strong.cpp $(PCH)
-\t$(CXX) $(CXXFLAGS) -c -o $@ $<
-"""
-
     return f"""# Root Makefile — COMMON block shared library
 DELETE = rm -f
 CXX = g++
@@ -210,20 +199,18 @@ BIN_DIR = {bin_dir}
 {pch}.SUFFIXES:
 .PHONY: all clean
 
-all: {cb_strong_obj} $(BIN_DIR)/libfcom.so
+all: $(BIN_DIR)/libfcom.so
 
 common_blocks.o: common_blocks.cpp $(PCH)
 \t$(CXX) $(CXXFLAGS) -c -o $@ $<
 
 $(BIN_DIR)/libfcom.so: common_blocks.o | $(BIN_DIR)
 \t$(CXX) -shared -o $@ $<
-{cb_strong_rule}
 $(BIN_DIR):
 \t@mkdir -p $(BIN_DIR)
 
 clean:
 \t-$(DELETE) common_blocks.o
-\t-$(DELETE) {cb_strong_obj}
 \t-$(DELETE) $(BIN_DIR)/libfcom.so
 """
 
@@ -412,14 +399,19 @@ def _gen_mds_makefile(build_mds: Path, build_bd: Path, build_mis: Path,
     has_cxx = bool(converted)
     ldflags = '-lstdc++' if has_cxx else ''
     fcomlib = '-L$(BUILD_DIR)/bin -lfcom -Wl,-rpath,$(BUILD_DIR)/bin'
-    # When C++ files are present, link common_blocks_strong.o directly (not just
-    # through libfcom.so) so that full COMMON block sizes (e.g. asdbd_[5032])
-    # are provided as strong B symbols, overriding smaller Fortran COMMON (C) symbols.
-    cb_strong_obj = ''
-    if has_cxx:
-        cb_strong_path = build_mds.parent / 'common_blocks_strong.o'
-        if cb_strong_path.exists():
-            cb_strong_obj = '$(BUILD_DIR)/common_blocks_strong.o'
+    # When C++ files are present, check if a fix_common_sizes.c file exists.
+    # This is compiled with gcc (C, not C++) to produce C (COMMON) symbols
+    # that merge cleanly with Fortran COMMON (C) symbols, overriding with
+    # the correct size when a converted file declared a larger COMMON.
+    cb_fix_obj = ''
+    cb_fix_rule = ''
+    cb_fix_path = build_mds.parent / 'fix_common_sizes.c'
+    if has_cxx and cb_fix_path.exists():
+        cb_fix_obj = '$(BUILD_DIR)/fix_common_sizes.o'
+        cb_fix_rule = f"""
+fix_common_sizes.o: fix_common_sizes.c
+\tgcc -c -o $@ $<
+"""
 
     return f"""# MDS Executables Makefile — mixed Fortran / C++
 DELETE = rm -f
@@ -435,13 +427,13 @@ BD_OBJS = {all_bd_objs}
 LIBNASTRAN = {lib_path}
 LDFLAGS = {ldflags}
 FCOMLIB = {fcomlib}
-CB_STRONG_OBJ = {cb_strong_obj}
+CB_FIX_OBJ = {cb_fix_obj}
 
 {pch_rule}default: $(BIN_DIR)/nastran
 all: $(BIN_DIR)/nastran $(BIN_DIR)/chkfil $(BIN_DIR)/ff $(BIN_DIR)/nastplot
 
-$(BIN_DIR)/nastran: nastran.f90 $(NASTTRAN_OBJS) $(BD_OBJS) text77.o $(LIBNASTRAN) $(CB_STRONG_OBJ) | $(BIN_DIR)
-\t$(FC) $(FFLAGS) -o $@ $< $(NASTTRAN_OBJS) $(BD_OBJS) text77.o $(CB_STRONG_OBJ) $(LIBNASTRAN) $(FCOMLIB) $(LDFLAGS)
+$(BIN_DIR)/nastran: nastran.f90 $(NASTTRAN_OBJS) $(BD_OBJS) text77.o $(LIBNASTRAN) $(CB_FIX_OBJ) | $(BIN_DIR)
+\t$(FC) $(FFLAGS) -o $@ $< $(NASTTRAN_OBJS) $(BD_OBJS) text77.o $(CB_FIX_OBJ) $(LIBNASTRAN) $(FCOMLIB) $(LDFLAGS)
 
 $(BIN_DIR)/chkfil: chkfil.f | $(BIN_DIR)
 \t$(FC) $(FFLAGS) -o $@ $<
@@ -458,6 +450,7 @@ $(BIN_DIR):
 {rules_f}
 
 {rules_cpp}
+{cb_fix_rule}
 
 .PHONY: clean distclean
 distclean: clean

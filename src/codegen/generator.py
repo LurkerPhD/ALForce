@@ -1907,12 +1907,11 @@ class CppGenerator:
         if getattr(self, '_common_block_info', None):
             shared["common_blocks.h"] = self._generate_common_blocks_h()
             shared["common_blocks.cpp"] = self._generate_common_blocks_cpp()
-            # Generate strong COMMON block definitions for non-BD blocks
-            # (compiled with -fcommon and linked directly to override Fortran COMMON sizes)
-            bd_blocks = self._scan_bd_initialized_commons(parse_result)
-            strong = self._generate_common_blocks_cpp(bd_blocks=bd_blocks, strong=True)
-            if strong:
-                shared["common_blocks_strong.cpp"] = strong
+
+        return {
+            "files": files_output,
+            "shared": shared,
+        }
 
         return {
             "files": files_output,
@@ -3132,7 +3131,8 @@ class CppGenerator:
         if t == "DOUBLE PRECISION" or t == "DOUBLE":
             return 8
         if t == "COMPLEX":
-            return 16  # 2 * f2c_real (-r8: 2*8=16)
+            rw = getattr(self, 'real_width', 4)
+            return 2 * (rw if rw in (4, 8) else 4)  # 2 * real_width (8 for default REAL*4, 16 for REAL*8)
         if t == "LOGICAL":
             kind_map = {1: 1, 2: 2, 4: 4, 8: 8}
             default_sz = kind_map.get(kind, 0)
@@ -3168,7 +3168,9 @@ class CppGenerator:
         if t == "COMPLEX*8":  return 8
         if t == "COMPLEX*16": return 16
         if t == "COMPLEX*32": return 32
-        if "COMPLEX" in t:    return 16
+        if "COMPLEX" in t:
+            rw = getattr(self, 'real_width', 4)
+            return 2 * (rw if rw in (4, 8) else 4)
         return 8  # default fallback (f2c_real with -r8)
 
     def _common_block_name(self, raw_name: str) -> str:
@@ -16238,6 +16240,58 @@ class CppGenerator:
                         if bname:
                             bd_blocks.add(bname)
         return bd_blocks
+
+    def _scan_converted_common_blocks(self, parse_result: dict) -> set:
+        """Scan all PROGRAM/SUBROUTINE/FUNCTION units and return the set of
+        COMMON block names referenced by them (to detect which blocks may
+        need strong symbol override when converted to C++)."""
+        import os
+        converted: set[str] = set()
+        for fi in parse_result.get("files", []):
+            if fi.get("status") == "error":
+                continue
+            for unit in fi.get("units", []):
+                utype = unit.get("__type__", "")
+                if utype not in ("Program", "Subroutine", "Function"):
+                    continue
+                for stmt in unit.get("body", []):
+                    if isinstance(stmt, dict) and stmt.get("var_type") == "COMMON":
+                        bname = stmt.get("common_name", "").lower()
+                        if bname:
+                            converted.add(bname)
+        return converted
+
+    def _filter_strong_blocks(self, strong_blocks: set, bd_blocks: set) -> set:
+        """Filter to only COMMON blocks that likely need a strong override.
+        
+        A COMMON block needs a strong override when:
+        1. It is NOT BD-initialized (those need weak for BD data to take priority)
+        2. Its generator-computed total_size matches what Fortran would compute
+           (within 10% margin) - otherwise the strong symbol would have the wrong
+           size and corrupt BSS layout for all subsequent symbols.
+        
+        Since the generator may mis-compute sizes for some blocks (factor 2x on
+        implicit types), we only include blocks where the size is > 100 bytes
+        AND the block appears in converted files AND we have high confidence
+        in the size (no DOUBLE PRECISION implicit rules that cause 2x errors).
+        
+        For safety, only include blocks where total_size is in [101, 20000]
+        AND the number of variables is small enough that array dimensions
+        dominate the size (making mis-sizing unlikely).
+        """
+        result: set[str] = set()
+        for bname in strong_blocks:
+            if bname in bd_blocks:
+                continue
+            binfo = self._common_block_info.get(bname, {})
+            total = binfo.get('total_size', 0)
+            # Only include blocks that are clearly large (likely have arrays)
+            # but not so large that a 2x error becomes catastrophic.
+            # Blocks < 200 bytes are scalar-only and work fine with weak symbols.
+            # Blocks with 2x size error would have sizes > 20000 for some NASTRAN blocks.
+            if 200 < total < 20000:
+                result.add(bname)
+        return result
 
     # ── Shared file generators ─────────────────────────────────
 

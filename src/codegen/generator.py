@@ -2904,6 +2904,74 @@ class CppGenerator:
             return self._c_type("INTEGER")
         return self._c_type("REAL")
 
+    def _distribute_data_values(self, targets: list, values: list, stmt: dict) -> dict:
+        """Distribute flat DATA values to targets using per-group boundaries.
+
+        The parser stores target_groups/value_groups lists that map /.../ groups
+        to their targets and values.  Each group's last target gets all remaining
+        values in that group (for array initialization).
+        """
+        data_map = {}
+        val_idx = 0
+        tgt_idx = 0
+        tgs = stmt.get("target_groups", [])
+        vgs = stmt.get("value_groups", [])
+        if tgs and vgs and len(tgs) == len(vgs):
+            for gi in range(len(tgs)):
+                n_tgts = tgs[gi]
+                n_vals = vgs[gi]
+                for ti in range(n_tgts):
+                    if tgt_idx >= len(targets):
+                        break
+                    tgt = targets[tgt_idx]
+                    tgt_idx += 1
+                    if not isinstance(tgt, dict):
+                        continue
+                    tgt_name = tgt.get("name", "")
+                    if not tgt_name:
+                        continue
+                    tgt_low = tgt_name.lower()
+                    n_needed = n_vals - (n_tgts - 1) if ti == n_tgts - 1 else 1
+                    if n_needed <= 0:
+                        n_needed = 1
+                    vals = []
+                    for _ in range(n_needed):
+                        if val_idx < len(values):
+                            v = values[val_idx]
+                            val_idx += 1
+                            if isinstance(v, dict):
+                                raw, lit_type = self._resolve_data_node(v)
+                                if lit_type == "HOLLERITH":
+                                    vals.append(("HOLLERITH", raw))
+                                elif isinstance(raw, str) and raw.startswith("'"):
+                                    vals.append(self._fort_string_to_cpp(raw))
+                                else:
+                                    vals.append(raw)
+                            else:
+                                vals.append(v)
+                    if vals:
+                        data_map[tgt_low] = vals
+        else:
+            # Fallback: 1 value per target
+            for i, tgt in enumerate(targets):
+                if not isinstance(tgt, dict) or val_idx >= len(values):
+                    continue
+                if not tgt.get("name"):
+                    continue
+                v = values[val_idx]
+                val_idx += 1
+                if isinstance(v, dict):
+                    raw, lit_type = self._resolve_data_node(v)
+                    if lit_type == "HOLLERITH":
+                        data_map[tgt["name"].lower()] = [("HOLLERITH", raw)]
+                    elif isinstance(raw, str) and raw.startswith("'"):
+                        data_map[tgt["name"].lower()] = [self._fort_string_to_cpp(raw)]
+                    else:
+                        data_map[tgt["name"].lower()] = [raw]
+                else:
+                    data_map[tgt["name"].lower()] = [v]
+        return data_map
+
     def _build_data_map(self, units: list) -> dict:
         """Scan all units' body for DataStmt and build {varname: [values]} map.
         Only handles simple Identifier targets (no ArrayRef, no ImpliedDo)."""
@@ -4770,35 +4838,76 @@ class CppGenerator:
                             if vals:
                                 data_map[tgt_name.lower()] = vals
                 else:
-                    # Build dimension map from body declarations
-                    prog_dim_map = self._get_body_dim_map(body)
+                    # Multi-target DATA: use per-group boundaries from
+                    # target_groups/value_groups to correctly assign values.
+                    # Each group corresponds to one /.../ pair.
                     val_idx = 0
-                    for i, tgt in enumerate(targets):
-                        if not isinstance(tgt, dict):
-                            continue
-                        tgt_name = tgt.get("name", "")
-                        if not tgt_name:
-                            continue
-                        tgt_low = tgt_name.lower()
-                        # Determine how many values this target consumes
-                        n_needed = prog_dim_map.get(tgt_low, 1)
-                        vals = []
-                        for _ in range(n_needed):
+                    tgt_idx = 0
+                    tgs = stmt.get("target_groups", [])
+                    vgs = stmt.get("value_groups", [])
+                    if tgs and vgs and len(tgs) == len(vgs):
+                        # Use explicit group boundaries
+                        for gi in range(len(tgs)):
+                            n_tgts = tgs[gi]
+                            n_vals = vgs[gi]
+                            for ti in range(n_tgts):
+                                if tgt_idx >= len(targets):
+                                    break
+                                tgt = targets[tgt_idx]
+                                tgt_idx += 1
+                                if not isinstance(tgt, dict):
+                                    continue
+                                tgt_name = tgt.get("name", "")
+                                if not tgt_name:
+                                    continue
+                                tgt_low = tgt_name.lower()
+                                # First n-1 targets get 1 value each
+                                if ti < n_tgts - 1:
+                                    n_needed = 1
+                                else:
+                                    # Last target gets all remaining group values
+                                    n_needed = n_vals - (n_tgts - 1)
+                                if n_needed <= 0:
+                                    n_needed = 1
+                                vals = []
+                                for _ in range(n_needed):
+                                    if val_idx < len(values):
+                                        v = values[val_idx]
+                                        val_idx += 1
+                                        if isinstance(v, dict):
+                                            raw, lit_type = self._resolve_data_node(v)
+                                            if lit_type == "HOLLERITH":
+                                                vals.append(("HOLLERITH", raw))
+                                            elif isinstance(raw, str) and raw.startswith("'"):
+                                                vals.append(self._fort_string_to_cpp(raw))
+                                            else:
+                                                vals.append(raw)
+                                        else:
+                                            vals.append(v)
+                                if vals:
+                                    data_map[tgt_low] = vals
+                    else:
+                        # Fallback: 1 value per target (no group info)
+                        for i, tgt in enumerate(targets):
+                            if not isinstance(tgt, dict):
+                                continue
+                            tgt_name = tgt.get("name", "")
+                            if not tgt_name:
+                                continue
+                            tgt_low = tgt_name.lower()
                             if val_idx < len(values):
                                 v = values[val_idx]
                                 val_idx += 1
                                 if isinstance(v, dict):
                                     raw, lit_type = self._resolve_data_node(v)
                                     if lit_type == "HOLLERITH":
-                                        vals.append(("HOLLERITH", raw))
+                                        data_map[tgt_low] = [("HOLLERITH", raw)]
                                     elif isinstance(raw, str) and raw.startswith("'"):
-                                        vals.append(self._fort_string_to_cpp(raw))
+                                        data_map[tgt_low] = [self._fort_string_to_cpp(raw)]
                                     else:
-                                        vals.append(raw)
+                                        data_map[tgt_low] = [raw]
                                 else:
-                                    vals.append(v)
-                        if vals:
-                            data_map[tgt_low] = vals
+                                    data_map[tgt_low] = [v]
         # Collect COMMON variable names to skip local declarations
         common_names = set()
         for stmt in body:
@@ -5745,35 +5854,9 @@ class CppGenerator:
                             if vals:
                                 data_map[tgt_name.lower()] = vals
                 else:
-                    # Build dimension map from body declarations
-                    sub_dim_map = self._get_body_dim_map(body)
-                    val_idx = 0
-                    for i, tgt in enumerate(targets):
-                        if not isinstance(tgt, dict):
-                            continue
-                        tgt_name = tgt.get("name", "")
-                        if not tgt_name:
-                            continue
-                        tgt_low = tgt_name.lower()
-                        # Determine how many values this target consumes
-                        n_needed = sub_dim_map.get(tgt_low, 1)
-                        vals = []
-                        for _ in range(n_needed):
-                            if val_idx < len(values):
-                                v = values[val_idx]
-                                val_idx += 1
-                                if isinstance(v, dict):
-                                    raw, lit_type = self._resolve_data_node(v)
-                                    if lit_type == "HOLLERITH":
-                                        vals.append(("HOLLERITH", raw))
-                                    elif isinstance(raw, str) and raw.startswith("'"):
-                                        vals.append(self._fort_string_to_cpp(raw))
-                                    else:
-                                        vals.append(raw)
-                                else:
-                                    vals.append(v)
-                        if vals:
-                            data_map[tgt_low] = vals
+                    sub_data = self._distribute_data_values(targets, values, stmt)
+                    for k, v in sub_data.items():
+                        data_map[k] = v
 
         # Save for ENTRY functions to use when emitting parent declarations
         self._current_data_map = data_map
@@ -6430,35 +6513,9 @@ class CppGenerator:
                             if vals:
                                 data_map[tgt_name.lower()] = vals
                 else:
-                    # Build dimension map from body declarations
-                    entry_dim_map = self._get_body_dim_map(body)
-                    val_idx = 0
-                    for i, tgt in enumerate(targets):
-                        if not isinstance(tgt, dict):
-                            continue
-                        tgt_name = tgt.get("name", "")
-                        if not tgt_name:
-                            continue
-                        tgt_low = tgt_name.lower()
-                        # Determine how many values this target consumes
-                        n_needed = entry_dim_map.get(tgt_low, 1)
-                        vals = []
-                        for _ in range(n_needed):
-                            if val_idx < len(values):
-                                v = values[val_idx]
-                                val_idx += 1
-                                if isinstance(v, dict):
-                                    raw, lit_type = self._resolve_data_node(v)
-                                    if lit_type == "HOLLERITH":
-                                        vals.append(("HOLLERITH", raw))
-                                    elif isinstance(raw, str) and raw.startswith("'"):
-                                        vals.append(self._fort_string_to_cpp(raw))
-                                    else:
-                                        vals.append(raw)
-                                else:
-                                    vals.append(v)
-                        if vals:
-                            data_map[tgt_low] = vals
+                    entry_data = self._distribute_data_values(targets, values, stmt)
+                    for k, v in entry_data.items():
+                        data_map[k] = v
         self._current_data_map = data_map
         # Collect COMMON and EQUIVALENCE info (needed before _pending_merge_decls)
         common_names = set()
@@ -7861,33 +7918,9 @@ class CppGenerator:
                             if vals:
                                 data_map[tgt_name.lower()] = vals
                 else:
-                    func_dim_map = self._get_body_dim_map(body)
-                    val_idx = 0
-                    for i, tgt in enumerate(targets):
-                        if not isinstance(tgt, dict):
-                            continue
-                        tgt_name = tgt.get("name", "")
-                        if not tgt_name:
-                            continue
-                        tgt_low = tgt_name.lower()
-                        n_needed = func_dim_map.get(tgt_low, 1)
-                        vals = []
-                        for _ in range(n_needed):
-                            if val_idx < len(values):
-                                v = values[val_idx]
-                                val_idx += 1
-                                if isinstance(v, dict):
-                                    raw, lit_type = self._resolve_data_node(v)
-                                    if lit_type == "HOLLERITH":
-                                        vals.append(("HOLLERITH", raw))
-                                    elif isinstance(raw, str) and raw.startswith("'"):
-                                        vals.append(self._fort_string_to_cpp(raw))
-                                    else:
-                                        vals.append(raw)
-                                else:
-                                    vals.append(v)
-                        if vals:
-                            data_map[tgt_low] = vals
+                    func_data = self._distribute_data_values(targets, values, stmt)
+                    for k, v in func_data.items():
+                        data_map[k] = v
         self._current_data_map = data_map
         self._merge_equiv_data_values(data_map, common_names)
 

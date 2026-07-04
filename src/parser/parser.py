@@ -2595,14 +2595,18 @@ class FortranParser:
                     break
             if targets:
                 ds.targets.extend(targets)
+                ds.target_groups.append(len(targets))
             # Parse value list: /val1, val2, .../
             if (self.match(TokenKind.DELIMITER, "/") or
                 self.match(TokenKind.OPERATOR, "/")):
                 self.advance()
+                _vstart = len(ds.values)
                 while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
                     if (self.match(TokenKind.DELIMITER, "/") or
                         self.match(TokenKind.OPERATOR, "/")):
                         self.advance()
+                        _vcount = len(ds.values) - _vstart
+                        ds.value_groups.append(_vcount)
                         break
                     if self.match(TokenKind.DELIMITER, ","):
                         self.advance()

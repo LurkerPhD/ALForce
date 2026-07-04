@@ -343,6 +343,9 @@ class DataStmt(ASTNode):
     targets: list = field(default_factory=list)  # variable/array names
     values: list = field(default_factory=list)    # initialization values
     implied_do: Any = None  # (var, start, end, step) or None
+    groups: list = field(default_factory=list)  # (n_targets, n_values) per /.../ group
+    target_groups: list = field(default_factory=list)  # targets per group (backward compat)
+    value_groups: list = field(default_factory=list)   # values per group
 
     def __post_init__(self):
         self.node_type = NodeType.DATA

@@ -14,6 +14,7 @@
   "fc": "gfortran",
   "target_dir": "build_nastran",
   "pipeline_args": [
-    "--fc", "gfortran"
+    "--fc", "gfortran",
+    "--fno-automatic"
   ]
 }

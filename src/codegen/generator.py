@@ -5409,7 +5409,8 @@ class CppGenerator:
                             ctype = self._c_type("INTEGER")
                         self._emit(f"static {ctype} {safe_vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
                     else:
-                        self._emit(f"{ctype} {safe_vlow} = {{0}};")
+                        _skw = "static " if self.config.get("saveall", False) else ""
+                    self._emit(f"{_skw}{ctype} {safe_vlow} = {{0}};")
                     self._emitted_vars.add(vlow)
                     declared.add(vlow)
                     self._pending_merge_decls.pop(vlow, None)
@@ -5813,8 +5814,6 @@ class CppGenerator:
         save_names = set()
         declared = set()
         data_map = {}
-        if name.lower() == 'asdmap':
-            print(f"DEBUG: Entering _emit_subroutine_body for asdmap")
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                 for vi in stmt.get("variables", []):
@@ -5964,7 +5963,8 @@ class CppGenerator:
                 if bl in implicit and bl not in declared and bl not in param_names and bl not in common_names:
                     if bl not in self._emitted_vars:
                         ctype = self._get_implicit_type(sub, bname)
-                        self._emit(f"{ctype} {_safe_ident(bl)} = {{0}};")
+                        _skw = "static " if self.config.get("saveall", False) else ""
+                        self._emit(f"{_skw}{ctype} {_safe_ident(bl)} = {{0}};")
                         self._emitted_vars.add(bl)
                         # Remove from implicit to prevent inline re-declaration
                         implicit.discard(bl)
@@ -6039,14 +6039,13 @@ class CppGenerator:
                         vlow = vname.lower()
                         data_vals = data_map.get(vlow, [])
                         safe_vlow = _safe_ident(vlow)
-                        if vlow in ('case', 'step'):
-                            print(f"DEBUG: {vlow}: data_vals={data_vals}, ctype={ctype}, stmt_index={stmt_index}")
                         if data_vals:
                             if isinstance(data_vals[0], int) and ctype == self._c_type("REAL"):
                                 ctype = self._c_type("INTEGER")
                             self._emit(f"static {ctype} {safe_vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
                         else:
-                            self._emit(f"{ctype} {safe_vlow} = {{0}};")
+                            _skw = "static " if self.config.get("saveall", False) else ""
+                            self._emit(f"{_skw}{ctype} {safe_vlow} = {{0}};")
                         del first_use_locs[vname]
             self._emit_statement(stmt)
             stmt_index += 1
@@ -6066,7 +6065,8 @@ class CppGenerator:
                         ctype = self._c_type("INTEGER")
                     self._emit(f"static {ctype} {safe_vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
                 else:
-                    self._emit(f"{ctype} {safe_vlow} = {{0}};")
+                    _skw = "static " if self.config.get("saveall", False) else ""
+                    self._emit(f"{_skw}{ctype} {safe_vlow} = {{0}};")
         if stype == "Function":
             ret_type = sub.get("return_type", "REAL")
             is_char_return = ret_type.upper().startswith("CHARACTER")
@@ -6759,7 +6759,8 @@ class CppGenerator:
                         ctype = self._c_type("INTEGER")
                     self._emit(f"static {ctype} {safe_vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
                 else:
-                    self._emit(f"{ctype} {safe_vlow} = {{0}};")
+                    _skw = "static " if self.config.get("saveall", False) else ""
+                    self._emit(f"{_skw}{ctype} {safe_vlow} = {{0}};")
                 self._emitted_vars.add(vlow)
                 declared.add(vlow)
                 self._pending_merge_decls.pop(vlow, None)
@@ -6773,7 +6774,8 @@ class CppGenerator:
                     ctype = self._c_type("INTEGER")
                 self._emit(f"static {ctype} {safe_vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
             else:
-                self._emit(f"{ctype} {safe_vlow} = {{0}};")
+                _skw = "static " if self.config.get("saveall", False) else ""
+                self._emit(f"{_skw}{ctype} {safe_vlow} = {{0}};")
             self._emitted_vars.add(vlow)
             declared.add(vlow)
             # Clear from pending_merge_decls so first assignment doesn't re-declare
@@ -7129,7 +7131,8 @@ class CppGenerator:
                             ctype = self._c_type("INTEGER")
                         self._emit(f"static {ctype} {safe_vlow} = {self._data_value_to_cpp(data_vals[0], ctype)};")
                     else:
-                        self._emit(f"{ctype} {safe_vlow} = {{0}};")
+                        _skw = "static " if self.config.get("saveall", False) else ""
+                        self._emit(f"{_skw}{ctype} {safe_vlow} = {{0}};")
                     self._emitted_vars.add(vlow)
 
             # Declare ASSIGN label tracking variables from entry body
@@ -8194,7 +8197,8 @@ class CppGenerator:
                         ctype = self._c_type("INTEGER")
                     self._emit(f"static {ctype} {_safe_ident(vlow)} = {self._data_value_to_cpp(data_vals[0], ctype)};")
                 else:
-                    self._emit(f"{ctype} {_safe_ident(vlow)} = {{0}};")
+                    _skw = "static " if self.config.get("saveall", False) else ""
+                    self._emit(f"{_skw}{ctype} {_safe_ident(vlow)} = {{0}};")
                 self._emitted_vars.add(vlow)
                 first_use_locs.pop(vname, None)
                 continue
@@ -8205,7 +8209,8 @@ class CppGenerator:
                     ctype = self._c_type("INTEGER")
                 self._emit(f"static {ctype} {_safe_ident(vlow)} = {self._data_value_to_cpp(data_vals[0], ctype)};")
             else:
-                self._emit(f"{ctype} {_safe_ident(vlow)} = {{0}};")
+                _skw = "static " if self.config.get("saveall", False) else ""
+                self._emit(f"{_skw}{ctype} {_safe_ident(vlow)} = {{0}};")
             self._emitted_vars.add(vlow)
             first_use_locs.pop(vname, None)
         # Declare ASSIGN label tracking variables
@@ -11356,7 +11361,8 @@ class CppGenerator:
         for vlow in sorted(branch_names):
             if vlow in self._pending_merge_decls:
                 ctype = self._pending_merge_decls.pop(vlow)
-                self._emit(f"{ctype} {_safe_ident(vlow)} = {{0}};")
+                _skw = "static " if self.config.get("saveall", False) else ""
+                self._emit(f"{_skw}{ctype} {_safe_ident(vlow)} = {{0}};")
                 self._emitted_vars.add(vlow)
 
         cond = self._expr_str(stmt.get("condition", {}))
@@ -13029,7 +13035,7 @@ class CppGenerator:
             # Get DATA initializer values for this variable
             init_vals = data_map.get(vname.lower(), [])
             init_str = ""
-            is_static = (vname.lower() in save_names)
+            is_static = (vname.lower() in save_names) or self.config.get("saveall", False)
             if inline_init is not None and inline_init != "None":
                 # Inline initialization from declaration
                 is_static = True

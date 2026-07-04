@@ -85,6 +85,8 @@ def main():
     parser.add_argument("--force", action="store_true", help="Force re-run")
     parser.add_argument("--int8", action="store_true", help="INTEGER is 8 bytes (Fortran -i8)")
     parser.add_argument("--real8", action="store_true", help="REAL is 8 bytes (Fortran -r8)")
+    parser.add_argument("--fno-automatic", action="store_true",
+                        help="All local variables are implicitly SAVE'd (Fortran -fno-automatic)")
     parser.add_argument("--fc", default="gfortran", help="Fortran compiler name (gfortran, ifort, etc.)")
     args = parser.parse_args()
 
@@ -112,6 +114,7 @@ def main():
         "real_width": 8 if args.real8 else 4,
         "name_suffix": "_",  # Both gfortran and ifort use _ suffix for COMMON blocks
         "fortran_compiler": args.fc,
+        "saveall": args.fno_automatic,
     })
     try:
         result = gen.generate(parse_result, analyze_result)

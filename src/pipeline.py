@@ -47,6 +47,7 @@ _STEP_SCRIPTS = {
 def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
              config_path: str = None, output_dir: str = ".f2c_output", force: bool = False,
              int8: bool = False, real8: bool = False,
+             fno_automatic: bool = False,
              fc: str = "gfortran", include_dirs: list = None,
              quiet: bool = False, inplace: bool = False):
     """Run a single pipeline step."""
@@ -69,6 +70,8 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
             cmd.append("--int8")
         if real8:
             cmd.append("--real8")
+        if fno_automatic:
+            cmd.append("--fno-automatic")
         if inplace:
             cmd.append("--inplace")
     if step_name == "fallback":
@@ -161,6 +164,8 @@ Examples:
     parser.add_argument("--int8", action="store_true", help="Assume INTEGER is 8 bytes (Fortran -i8)")
     parser.add_argument("--real8", action="store_true", help="Assume REAL is 8 bytes (Fortran -r8)")
     parser.add_argument("--fc", default="gfortran", help="Fortran compiler name (gfortran, ifort, etc.)")
+    parser.add_argument("--fno-automatic", action="store_true",
+                        help="All local variables are implicitly SAVE'd (Fortran -fno-automatic)")
     parser.add_argument("--inplace", action="store_true",
                         help="Generate .cpp/.h next to original .f source files")
     parser.add_argument("--include-dir", action="append", default=[],
@@ -283,6 +288,7 @@ Examples:
                 force=args.force,
                 int8=args.int8,
                 real8=args.real8,
+                fno_automatic=args.fno_automatic,
                 fc=args.fc,
                 include_dirs=args.include_dir,
                 quiet=args.quiet,

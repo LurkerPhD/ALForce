@@ -81,7 +81,7 @@ def _get_flags(mode: str) -> tuple[str, str]:
             '-fallow-argument-mismatch', '-fallow-invalid-boz',
         ])
         cxxflags = ' '.join([
-            '-std=c++17', '-O2',
+            '-std=c++17', '-O2', '-fcf-protection=none',
         ])
     else:  # debug
         fflags = ' '.join([
@@ -89,7 +89,7 @@ def _get_flags(mode: str) -> tuple[str, str]:
             '-fallow-argument-mismatch', '-fallow-invalid-boz',
         ])
         cxxflags = ' '.join([
-            '-std=c++17', '-O0', '-g',
+            '-std=c++17', '-O0', '-g', '-fcf-protection=none',
         ])
     return fflags, cxxflags
 

@@ -16527,7 +16527,7 @@ class CppGenerator:
             total = binfo.get('total_size', 0)
             lines.append(f"    // COMMON /{bname}/ ({total} bytes)")
             if not extern_only:
-                lines.append(f"    char {sym}[{total}] = {{0}};")
+                lines.append(f"    char __attribute__((weak)) {sym}[{total}] = {{0}};")
         lines.append("} // extern \"C\"")
         lines.append("")
         return "\n".join(lines)

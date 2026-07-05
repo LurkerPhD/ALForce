@@ -56,6 +56,42 @@ For multi-step tasks, state a brief plan:
 3. [Step] → verify: [check]
 ```
 
+## 5. Fix the Root Cause, Not Symptoms
+
+**Never fix generated C++ directly. DeepF2C is the only correct fix point.**
+
+- Generated `.cpp` files may be modified **only for quick hypothesis validation** — never as the final solution.
+- The permanent fix **must always** be in `src/` (lexer, parser, analyzer, codegen, or runtime headers).
+- Reason: generated code is ephemeral; regenerating from the same source must reproduce the fix.
+
+## 6. Evidence-Based Reasoning Only
+
+**Do not speculate. Every claim must be backed by a test.**
+
+- Before stating a root cause, run a test that reproduces it.
+- Before claiming a fix works, run the test that confirms it.
+- "I think" is not acceptable — show output, logs, or test results.
+- If you cannot test, say so explicitly and explain why.
+
+## 7. No Hardcoded Special Cases
+
+**Generic logic only. Never branch on specific variable names, block names, or file paths.**
+
+- No `if x == 'zzzzzz'` or similar checks against specific Fortran identifiers.
+- No `if filename == 'foo.f'` — the transpiler must work for any input.
+- If a pattern seems to need a special case, generalize the logic instead.
+- Exception: compiler/platform ABI differences (gfortran vs ifort) are legitimate — they reflect real external constraints.
+
+## 8. Never Relax the Author's Design Constraints
+
+**The author's intent and test criteria are inviolable.**
+
+- Do not relax timeout thresholds (`--timeout`, `--max-test-time`, benchmark timeouts).
+- Do not weaken PASS criteria (e.g., accepting TIMEOUT or DIFF as "good enough").
+- Do not change benchmark or test infrastructure parameters without explicit authorization.
+- NASTRAN benchmark must always show `PASS: 129, FAIL: 0` — no exceptions.
+- If a constraint seems overly strict, ask the author rather than assuming it can be relaxed.
+
 ---
 
 ## Project: DeepF2C
@@ -70,6 +106,8 @@ pypy3 run.py <name> --int8            # Single test
 pypy3 run.py --run fort <name>        # Refresh Fortran cache (fixes false DIFFs)
 pypy3 run.py --fc gfortran <name>     # Use gfortran instead of ifort
 pypy3 run_pipeline.py path/to/source.f
+pypy3 run_pipeline.py src/ --to-step parse  # Stop at parse step
+pypy3 upd_todo.py                    # Generate todo.md from build logs
 ```
 
 ### Critical Rules
@@ -81,6 +119,17 @@ pypy3 run_pipeline.py path/to/source.f
 | **Always `--int8`** | Matches reference ifort configuration. |
 | **Pre-commit triad** | Full regression + `todo.md` update + spec doc `docs/spec/NN-desc.md`. |
 | **Commit message** | English, with `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>` |
+
+### Common Pitfalls
+
+| Pitfall | Symptom | Fix |
+|---------|---------|-----|
+| Stale Fortran cache | False DIFF on a previously passing test | `pypy3 run.py --run fort <name>` to refresh |
+| `f2c_logical` size | ABI mismatch under `--int8` | `f2c_logical` is affected by `F2C_INTEGER_IS_I8` |
+| Template deduction (1-param) | `operator>(arr1d<T>, T)` fails with mismatched types | Use 2-param `template<T, S>` |
+| COMMON block order | Wrong member binding | Sort by offset; use `_f2c_comdata_init` guard |
+| `operator[]` vs `operator()` | Generated code uses 0-based indexing | Use `operator()` (1-based, Fortran convention) |
+| Missing intrinsic mapping | Intrinsic not in `FORTRAN_INTRINSIC_TO_C` table | Add to `ast_nodes.py` mapping |
 
 ### Common Pitfalls
 

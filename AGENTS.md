@@ -45,7 +45,7 @@ Use `--int8` by default as this matches the reference ifort configuration. ifort
 
 ## ⚠️ Must-Validate Rule: All Tests Must PASS Before Any deepf2c Change
 
-Any modification to files under `deepf2c/` (lexer, parser, analyzer, codegen, runtime headers) **must pass full regression before commit**:
+Any modification to files under `src/` (lexer, parser, analyzer, codegen, runtime headers) **must pass full regression before commit**:
 
 ```bash
 python3 run.py --int8
@@ -67,13 +67,15 @@ Steps execute sequentially, each producing JSON intermediates:
 
 | Step | Script | Purpose |
 |------|--------|---------|
-| S1 discover | `steps/step1_discover.py` | Input paths → `manifest.json` |
-| S2 preprocess | `steps/step2_preproc.py` | INCLUDE expansion, encoding |
-| S3 parse | `steps/step3_parse.py` | Lex + parse → `parse.json` (AST) |
-| S4 analyze | `steps/step4_analyze.py` | Symbol tables, COMMON blocks, call graph |
-| S5 transform | `steps/step5_transform.py` | Pass-through (placeholder) |
-| S6 generate | `steps/step6_generate.py` | AST → `.cpp` / `.h` files |
-| S7 package | `steps/step7_package.py` | Copy to `f2c_output/` |
+| S1 discover | `src/steps/step1_discover.py` | Input paths → `manifest.json` |
+| S2 preprocess | `src/steps/step2_preproc.py` | INCLUDE expansion, encoding |
+| S3 parse | `src/steps/step3_parse.py` | Lex + parse → `parse.json` (AST) |
+| S4 analyze | `src/steps/step4_analyze.py` | Symbol tables, COMMON blocks, call graph |
+| S5 transform | `src/steps/step5_transform.py` | Pass-through (placeholder) |
+| S6 generate | `src/steps/step6_generate.py` | AST → `.cpp` / `.h` files |
+| S7 package | `src/steps/step7_package.py` | Copy to `f2c_output/` |
+| — fallback | `src/steps/step_fallback.py` | Regex-based fallback for parse-error files |
+| — survey | `src/steps/step_survey.py` | Source survey & feature detection |
 
 Steps are incremental. Use `--force` to rerun completed steps.
 
@@ -81,21 +83,28 @@ Steps are incremental. Use `--force` to rerun completed steps.
 
 ### Key Source Files
 
-- **`deepf2c/ast_nodes.py`** — `@dataclass` AST node definitions with `NodeType` enum. Contains type/intrinsic mapping tables.
-- **`deepf2c/lexer/lexer.py`** — Dual-mode tokenizer (`.f`/`.for`/`.f77` → fixed-format, `.f90`/`.f95`/`.f03`/`.f08` → free-format).
-- **`deepf2c/parser/parser.py`** — Recursive-descent parser using Pratt parser for expressions.
-- **`deepf2c/semantic/analyzer.py`** — Cross-file symbol table, COMMON block merging, EQUIVALENCE analysis, type inference.
-- **`deepf2c/codegen/generator.py`** — Main workhorse (~12K lines). Uses `void*` parameter strategy for ABI compatibility. Functions in `extern "C"` blocks.
-- **`deepf2c/runtime/`** — Header-only C++ runtime library (17 headers, including `eigen3/` subdirectory). All `.cpp` files `#include "runtime/common.h"`.
-- **`deepf2c/abi/`** — ABI module (placeholder, currently empty).
-- **`deepf2c/transformer/`** — AST-to-AST transformation module (placeholder for future S5 use; currently S5 is a pass-through).
+- **`src/ast_nodes.py`** — `@dataclass` AST node definitions with `NodeType` enum. Contains type/intrinsic mapping tables.
+- **`src/pipeline.py`** — Pipeline orchestration (coordinates 7 steps).
+- **`src/pipeline_utils.py`** — Shared pipeline utilities.
+- **`src/lexer/lexer.py`** — Dual-mode tokenizer (`.f`/`.for`/`.f77` → fixed-format, `.f90`/`.f95`/`.f03`/`.f08` → free-format).
+- **`src/parser/parser.py`** — Recursive-descent parser using Pratt parser for expressions.
+- **`src/semantic/analyzer.py`** — Cross-file symbol table, COMMON block merging, EQUIVALENCE analysis, type inference.
+- **`src/codegen/generator.py`** — Main workhorse (~12K lines). Uses `void*` parameter strategy for ABI compatibility. Functions in `extern "C"` blocks.
+- **`src/runtime/`** — Header-only C++ runtime library (17 custom headers + eigen3/ subdirectory). All `.cpp` files `#include "runtime/common.h"`.
+- **`src/abi/`** — ABI module (placeholder, currently empty).
+- **`src/transformer/`** — AST-to-AST transformation module (placeholder for future S5 use; currently S5 is a pass-through).
+- **`src/steps/step_fallback.py`** — Regex-based fallback converter for files the parser cannot handle.
+- **`src/steps/step_survey.py`** — Source feature survey (detects FORMAT, ENTRY, COMMON usage, etc.).
 
 ### Test System
 
 - **`tests/CMakeLists.txt`** — Top-level CMake, auto-discovers `.f`/`.f90` files
 - **`tests/cmake/deepf2c_test.cmake`** — CMake module: `deepf2c_setup()`, `deepf2c_add_single()`, `deepf2c_add_convert()`
 - **`tests/cmake/f2c_diff.py`** — CTest diff script for comparing Fortran vs C++ output
+- **`tests/cmake/f2c_compare.py`** — Numeric comparison utilities for diff
 - **Multi-file tests**: subdirectories under `tests/` with their own `CMakeLists.txt` and optional `f2c_convert.txt`
+- **Test count**: ~781 single-file tests + ~40 multi-file test directories
+- **Multi-file test dirs**: `multi_common/`, `multi_common_2/`, `multi_common_3/`, `multi_common_all/`, `multi_common_so/`, `multi_fallback/`, `multi_fallback_subdir/`, `multi_int2_common/`, `multi_nastran_mock/`, `multi_survey/`, plus `alt_ret_allcpp/`, `alt_ret_main2cpp/`, `alt_ret_sub2cpp/`, `calling_conversion_check/`, `ext_func_temp_type/`, `include/`, `include_common/`, etc.
 
 ## Key Conventions
 
@@ -103,7 +112,7 @@ Steps are incremental. Use `--force` to rerun completed steps.
 
 1. Pick a non-blacklisted test case to fix
 2. Try ifort first; if it fails, try `--fc gfortran`; if both fail → mark SKIP
-3. Modify `deepf2c/runtime/` headers or pipeline scripts
+3. Modify `src/runtime/` headers or pipeline scripts
 4. Test: `pypy3 run.py <name> --int8` — **never run full suite**
 5. After each PASS, add spec doc `docs/spec/NN-my-fix.md`
 6. Update `todo.md`: toggle `[ ]` → `[x]`, update stats table. **Do not change structure.**
@@ -139,8 +148,11 @@ If you think a test should be blacklisted, report the issue to the project owner
 | **`f2c_complex` narrowing** | Compiler warning under `REAL8` | `f2c_complex` always uses `f2c_r4` components; add `static_cast<f2c_r4>` in intrinsics |
 | **0-based indexing** | Generated code inconsistent with Fortran | Always use `operator()` (1-based), never `operator[]` or raw pointer arithmetic |
 | **Missing intrinsic mapping** | Intrinsic not recognized | Add to `FORTRAN_INTRINSIC_TO_C` table in `ast_nodes.py` |
-| **PyPy3 syntax** | `SyntaxError` at runtime | No `str | None` (PEP 604), no nested f-string quotes (PEP 701) |
+| **PyPy3 syntax** | `SyntaxError` at runtime | No `str \| None` (PEP 604), no nested f-string quotes (PEP 701) |
 | **C++ keyword collision** | Compile error: `short`, `long`, `class`, `delete`, `errno` | `_safe_ident()` handles this — ensure it's called |
+| **Cross-file COMMON offset mismatch** | Wrong member binding in multi-file builds | Sort members by offset within block; use `_f2c_comdata_init` guard |
+| **Assigned GOTO crosses for-loop init** | Compile error or runtime crash | Labels inside inline-DO-loop bodies are excluded from assigned-GOTO targets |
+| **FORMAT label not found** | Missing format at runtime | FORMAT statements inside nested scopes need recursive collection |
 
 ### Blacklist (`run_blacklist.json`)
 
@@ -159,7 +171,7 @@ All Fortran types map to `f2c_*` typedefs in `runtime/common.h` (e.g., `f2c_inte
 - **Test names**: `lowercase_with_underscores` matching filename stem
 - **Pipeline steps**: `step<N>_<name>.py` following the 7-step order
 - **AST nodes**: `CamelCase` class names, `NodeType` enum in `UPPER_SNAKE_CASE`
-- **Runtime headers**: `lowercase_with_underscores.h` in `deepf2c/runtime/`
+- **Runtime headers**: `lowercase_with_underscores.h` in `src/runtime/`
 - **CMake targets**: `f2c_<test_name>_${FC}` for Fortran, `f2c_<test_name>_cpp` for C++
 
 ### Bilingual Convention
@@ -217,6 +229,20 @@ build_test/
 └── test_run.log          # Summary log
 ```
 
+### Build Artifacts (build_test/)
+
+```
+build_test/
+├── fort_exe/<name>       # Fortran executables
+├── cpp_exe/<name>        # C++ executables
+├── gen/<name>/           # Generated .cpp/.h (with .f symlinks)
+├── modules/              # Fortran .mod files
+├── cmake_config.log      # cmake -S output
+├── cmake_build.log       # cmake --build output (VERBOSE=1)
+├── ctest_output.log      # ctest results
+└── test_run.log          # Summary log
+```
+
 ### Fortran Output Caching
 
 `tests/{name}_{FC}_i{mode}.txt` caches Fortran stdout
@@ -231,3 +257,24 @@ reads it directly.  Rebuild with `--run fort`.
 - `_` suffix on function names: gfortran uses `name_`, ifort does not
 - RECL: ifort uses 4-byte words, gfortran uses bytes
 - ifort blacklist tests use `wall_time`, `date`, `time` intrinsics unavailable in ifort
+- gfortran extensions `wall_time`, `date`, `time` unavailable in ifort
+
+### NASTRAN-95 Build
+
+```bash
+# Build C++ binary with one converted file
+pypy3 .github/skills/nastran95-build-cpp/scripts/build_nastran95_cpp.py -t <stem> --fallback-after-test
+
+# Run full benchmark
+pypy3 .github/skills/nastran95-benchmark/scripts/benchmark.py --build-dir build_nastran/nastran_cpp
+```
+
+### Gap Tests (Known Parse Failures)
+
+Test files prefixed with `gap_` in `tests/` are **intentional failures** — they document Fortran syntax patterns that DeepF2C cannot yet parse. Each gap test:
+- Compiles and runs correctly with ifort, producing expected output
+- Fails when processed by DeepF2C pipeline (parse error)
+- Has a corresponding `tests/{name}_ifort.txt` cache file for Fortran reference output
+- Traces back to a real NASTRAN source file
+
+These gap tests show up as FAIL in the regression suite. Do NOT fix them — they serve as TODO items for future DeepF2C development. The `extract-f2c-gap` skill can create new gap tests from other failing files.

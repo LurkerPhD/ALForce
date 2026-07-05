@@ -77,12 +77,12 @@ Steps communicate via JSON. AST uses `__type__` discriminator keys; always check
 
 ### Key Source Files
 
-- **`deepf2c/ast_nodes.py`** — `@dataclass` AST node definitions, `FORTRAN_INTRINSIC_TO_C` mapping table
-- **`deepf2c/lexer/lexer.py`** — Dual-mode tokenizer (fixed/free format)
-- **`deepf2c/parser/parser.py`** — Recursive-descent parser, Pratt expression parser
-- **`deepf2c/semantic/analyzer.py`** — Cross-file symbol table, COMMON block merging, EQUIVALENCE analysis
-- **`deepf2c/codegen/generator.py`** — Main workhorse (~15K lines). `void*` parameter ABI, `extern "C"` blocks
-- **`deepf2c/runtime/`** — Header-only C++ runtime (17 headers). All `.cpp` files `#include "runtime/common.h"`
+- **`src/ast_nodes.py`** — `@dataclass` AST node definitions, `FORTRAN_INTRINSIC_TO_C` mapping table
+- **`src/lexer/lexer.py`** — Dual-mode tokenizer (fixed/free format)
+- **`src/parser/parser.py`** — Recursive-descent parser, Pratt expression parser
+- **`src/semantic/analyzer.py`** — Cross-file symbol table, COMMON block merging, EQUIVALENCE analysis
+- **`src/codegen/generator.py`** — Main workhorse (~15K lines). `void*` parameter ABI, `extern "C"` blocks
+- **`src/runtime/`** — Header-only C++ runtime (17 headers). All `.cpp` files `#include "runtime/common.h"`
 - **`tests/cmake/deepf2c_test.cmake`** — CMake module with `deepf2c_setup()`, `deepf2c_add_single()`, `deepf2c_add_convert()`
 
 ### Test System
@@ -135,7 +135,7 @@ pypy3 .github/skills/nastran95-benchmark/scripts/benchmark.py --build-dir build_
 
 1. Pick a test case to fix (non-blacklisted)
 2. Try ifort first; if it fails, try `--fc gfortran`; if both fail → mark SKIP
-3. Fix in runtime headers (`deepf2c/runtime/`) or generator (`deepf2c/codegen/generator.py`)
+3. Fix in runtime headers (`src/runtime/`) or generator (`src/codegen/generator.py`)
 4. Test: `pypy3 run.py <name> --int8`
 5. After each PASS: add spec doc `docs/spec/NN-my-fix.md`, update `todo.md`
 6. Full regression: `pypy3 run.py --int8`
@@ -170,5 +170,7 @@ Built-in GitHub Copilot skills (in `.github/skills/`):
 | `nastran95-build-cpp` | Incremental C++ conversion + build + benchmark |
 | `nastran95-build-fort` | Fortran reference build |
 | `nastran95-benchmark` | Verification benchmark runner |
+| `nastran95-build` | Pure compilation (no pipeline, no benchmark) |
+| `f2c-workaholic` | Multi-action pipeline: scan + convert + siege incremental replacement |
 | `extract-f2c-gap` | Create minimal gap tests from failing files |
 | `collect-fail-targets` | Parse build summary and collect failures |

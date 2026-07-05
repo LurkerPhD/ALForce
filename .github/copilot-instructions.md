@@ -169,6 +169,8 @@ The basic conversion is complete. All new development comes from converting **ex
 
 > **Critical rule**: A gap test whose Fortran fails to compile or runtime-crashes is worthless. Always verify with `pypy3 run.py --run fort <test_name>` before committing.
 
+> **Critical rule**: Never modify external project files (NASTRAN-95, MYSTRAN, etc.). The Fortran source is the reference baseline — our job is to faithfully migrate its functionality to C++ without altering the original.
+
 **Step 3 — Commit gap test:** `git add tests/<name>.f tests/<name>_<fc>_i<mode>.txt`
 
 **Step 4 — Fix DeepF2C:** Modify `src/` → single test `pypy3 run.py <name> --int8` → full regression `python3 run.py` + `python3 run.py --int8` (0 FAIL, 0 DIFF)

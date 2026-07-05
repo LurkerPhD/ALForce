@@ -521,8 +521,8 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
 
         build_nastran95._setup_build_dir(build_curr, cpp_candidates_dir=cpp_candidates)
         if n_pass == 0:
-            # Pure Fortran
-            ok = build_nastran95._build_fort(build_curr, jobs, fflags, clean=False)
+            # Pure Fortran — clean build to avoid stale artifacts
+            ok = build_nastran95._build_fort(build_curr, jobs, fflags, clean=True)
             if ok:
                 cmd = [
                     sys.executable, str(BENCHMARK_SCRIPT),

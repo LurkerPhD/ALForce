@@ -70,10 +70,21 @@ For multi-step tasks, state a brief plan:
 
 - Before stating a root cause, run a test that reproduces it.
 - Before claiming a fix works, run the test that confirms it.
+- **After every code modification, verify it compiles and runs correctly before moving to the next task.** Never batch multiple changes without intermediate verification.
 - "I think" is not acceptable — show output, logs, or test results.
 - If you cannot test, say so explicitly and explain why.
 
-## 7. No Hardcoded Special Cases
+## 7. Never Change Compiler/Platform Flags Speculatively
+
+**Compiler flags are a design constraint, not a knob to tweak.**
+
+- Fortran compiler flags (`-O2`, `-g`, `-i8`, `-r8`, `-fno-automatic`, etc.) affect numerical output, page ordering, and ABI compatibility.
+- Changing them without verifying the impact on ALL benchmark tests is forbidden.
+- If a flag change seems necessary, first verify that the current flags work by running the full benchmark suite, then change and re-verify.
+- Document the flag change with its justification and verification results.
+- This rule applies equally to C++ compiler flags and linker flags.
+
+## 8. No Hardcoded Special Cases
 
 **Generic logic only. Never branch on specific variable names, block names, or file paths.**
 
@@ -118,6 +129,7 @@ pypy3 upd_todo.py                    # Generate todo.md from build logs
 | **PyPy3 = Python 3.9** | No `str \| None` (PEP 604), no nested f-string quotes (PEP 701). PEP 585 generics (`list[str]`) are fine. |
 | **Always `--int8`** | Matches reference ifort configuration. |
 | **Gap tests must compile and run with Fortran** | Fortran 版本必须编译通过且运行时无报错（除非测试本身就是检查报错）。验证：`pypy3 run.py --run fort <name>` |
+| **Never modify external project files** | NASTRAN-95 等外部工程的 Fortran 源码是基准，绝不能修改。我们的工作是把它的功能原封不动迁移到 C++ |
 | **Pre-commit triad** | Full regression + `todo.md` update + spec doc `docs/spec/NN-desc.md`. |
 | **Commit message** | English, with `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>` |
 

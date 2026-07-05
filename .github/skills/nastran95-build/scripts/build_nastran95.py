@@ -77,7 +77,7 @@ def _get_flags(mode: str) -> tuple[str, str]:
     """Return (fflags, cxxflags) for the given build mode."""
     if mode == "release":
         fflags = ' '.join([
-            '-g -w', '-fno-range-check', '-fno-automatic', '-fcray-pointer',
+            '-O2 -g -w', '-fno-range-check', '-fno-automatic', '-fcray-pointer',
             '-fallow-argument-mismatch', '-fallow-invalid-boz',
         ])
         cxxflags = ' '.join([
@@ -684,6 +684,8 @@ distclean: clean
 clean:
 \t-$(DELETE) *.o
 """
+    if makefile.is_symlink() or makefile.exists():
+        makefile.unlink()
     makefile.write_text(content)
 
     result = subprocess.run(
@@ -726,6 +728,8 @@ all: $(OBJS)
 clean:
 \t-$(DELETE) *.o
 """
+    if makefile.is_symlink() or makefile.exists():
+        makefile.unlink()
     makefile.write_text(content)
 
     result = subprocess.run(
@@ -824,6 +828,8 @@ distclean: clean
 clean:
 \t-$(DELETE) *.o
 """
+    if makefile.is_symlink() or makefile.exists():
+        makefile.unlink()
     makefile.write_text(content)
 
     result = subprocess.run(
@@ -840,11 +846,25 @@ clean:
 # ═══════════════════════════════════════════════════════════════
 
 def _clean_cpp_h(build_dir: Path) -> None:
-    """Remove all .cpp/.h files from the build subdirs (fallback to .f symlinks)."""
+    """Remove all .cpp/.h/.o files from the build subdirs (fallback to .f symlinks).
+
+    Stale .o files from C++ compilation must be cleaned too — otherwise ``ar``
+    picks them up when rebuilding ``libnastran.a``, and the C++ version stays
+    linked even after the file fell back to Fortran.
+    """
     for sub in ('mis', 'mds', 'bd'):
         d = build_dir / sub
         for f in list(d.glob('*.cpp')) + list(d.glob('*.h')):
             f.unlink(missing_ok=True)
+        # Also remove .o files whose .cpp was just deleted (stale C++ objects)
+        for f in list(d.glob('*.o')):
+            stem = f.stem
+            cpp_src = d / f'{stem}.cpp'
+            f_src = d / f'{stem}.f'
+            if not cpp_src.exists() and f_src.is_symlink():
+                # This .o came from C++ compilation but the .cpp is gone —
+                # it must be rebuilt from Fortran. Remove stale .o.
+                f.unlink(missing_ok=True)
 
 
 def _build_fort(build_dir: Path, jobs: int, fflags: str, clean: bool) -> bool:

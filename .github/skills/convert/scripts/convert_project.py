@@ -213,13 +213,18 @@ def organize_pipeline_output(cpp_candidates: Path, stem_to_subdir: dict[str, str
 
 
 def parse_pipeline_failures(pipeline_log: Path) -> set[str]:
-    """Parse pipeline log for [FAIL] markers."""
+    """Parse pipeline log for [FAIL] and [SKIP] markers (no .cpp produced)."""
     failed: set[str] = set()
     if not pipeline_log.exists():
         return failed
     for line in pipeline_log.read_text().splitlines():
         line = line.strip()
         if line.startswith('[FAIL]'):
+            parts = line.split()
+            if len(parts) >= 2:
+                failed.add(Path(parts[1]).stem)
+        elif line.startswith('[SKIP]') and 'no .cpp produced' in line:
+            # [SKIP] mis/bound.cpp — generator error, no .cpp produced
             parts = line.split()
             if len(parts) >= 2:
                 failed.add(Path(parts[1]).stem)

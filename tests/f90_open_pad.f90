@@ -4,7 +4,7 @@ program test_pad
   integer ierr
 
   ! 使用 PAD='YES' 打开文件，短行会被空格填充
-  open(unit=10, file='../input_file_sample/input.txt', status='old', action='read', pad='yes')
+  open(unit=10, file='input.txt', status='old', action='read', pad='yes')
   print *, 'Reading with PAD=YES:'
   do
       read(10, '(A)', iostat=ierr) line

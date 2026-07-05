@@ -155,6 +155,8 @@ Create a standalone test file under `tests/` that reproduces the bug. Criteria:
 
 > **Critical rule**: A gap test whose Fortran fails to compile or runtime-crashes is a **waste**. It documents nothing about DeepF2C's shortcomings. Always verify with `pypy3 run.py --run fort <test_name>` before committing.
 
+> **Critical rule**: Never modify external project files (NASTRAN-95, MYSTRAN, etc.). The Fortran source is the reference baseline — our job is to faithfully migrate its functionality to C++ without altering the original.
+
 **Step 3 — Commit the gap test case**
 
 ```bash

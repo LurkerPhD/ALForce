@@ -4,6 +4,20 @@
 
 DeepF2C is a Fortran-to-C++ transpiler targeting ABI-level binary compatibility. It converts F77/F90 Fortran source files into C++ such that the generated code can call and be called by unconverted Fortran at the assembly level, without recompilation on the other side.
 
+### Development Model
+
+The basic conversion functionality is **complete** (781+ small test cases PASS). All subsequent development is driven by **incremental conversion of external projects** (NASTRAN-95, and in the future MYSTRAN, etc.).
+
+**The cycle:**
+
+1. An external project's Fortran sources are bulk-converted to `.cpp` files.
+2. An incremental replacement script (workaholic siege mode) iterates through the `.cpp` files, substituting one `.cpp` for the corresponding `.f`, then builds, links, runs the benchmark, and compares output — saving state in `f2c_state.json`.
+3. When a `.cpp` causes build/run/diff failure, that's a **bug report** for DeepF2C.
+4. Each bug is isolated into a minimal test case, DeepF2C is fixed, and the new `.cpp` files are regenerated.
+5. Regeneration may expose new bugs in previously-converted files — the cycle continues.
+
+The state is tracked by `f2c_state.json` (one entry per file: `TODO`/`WIP`/`PASS`/`F2C_FAIL`/`BUILD_FAIL`/`DIFF`/etc.).
+
 ## Build, Test, and Debug Commands
 
 > **Python runner**: Prefer `pypy3` (faster). If `pypy3` is not available, replace with `python3`.
@@ -108,16 +122,87 @@ Steps are incremental. Use `--force` to rerun completed steps.
 
 ## Key Conventions
 
-### TDD Workflow
+## Development Workflow (Incremental Conversion)
 
-1. Pick a non-blacklisted test case to fix
-2. Try ifort first; if it fails, try `--fc gfortran`; if both fail → mark SKIP
-3. Modify `src/runtime/` headers or pipeline scripts
-4. Test: `pypy3 run.py <name> --int8` — **never run full suite**
-5. After each PASS, add spec doc `docs/spec/NN-my-fix.md`
-6. Update `todo.md`: toggle `[ ]` → `[x]`, update stats table. **Do not change structure.**
-7. Run full regression test: `pypy3 run.py --int8` — **all tests must PASS before commit**
-8. After each fix: `git add -A && git commit -m "..."` with `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com`
+This workflow applies when fixing a bug found during incremental conversion of an external project (NASTRAN-95, MYSTRAN, etc.).
+
+### Step-by-Step
+
+```
+1. Investigate  →  2. Isolate     →  3. Commit gap   →  4. Fix deepf2c   →  5. Commit fix   →  6. Regenerate & verify
+   (no deepf2c      mini test         test case         make it PASS       full regression    rebuild all cpp,
+    changes yet)    under tests/                                              i8+i4             retry conversion
+```
+
+**Step 1 — Investigate (no deepf2c changes yet)**
+
+Use any means to identify the root cause:
+- Compare C++ output vs Fortran output at runtime
+- Leverage the incremental conversion process to narrow the problem to the smallest possible set of files
+- Use GDB to debug the C++ binary
+- Use `perf` for timeout/crash diagnosis
+- Inspect generated assembly
+
+**Do NOT modify DeepF2C source at this stage.** The goal is to understand *what* is wrong, not to fix it yet.
+
+**Step 2 — Isolate into a minimal test case**
+
+Create a standalone test file under `tests/` that reproduces the bug. Criteria:
+- ✅ The Fortran version must **build, run, produce correct output, and exit without errors** — it's a valid Fortran program
+- ✅ The C++ version (via deepf2c) must **fail** (compile error, runtime crash, or output mismatch)
+- ✅ The test should be as minimal as possible — strip unrelated code
+- ❌ If the Fortran version itself fails to compile or **crashes at runtime** — **invalid test case, must be deleted**
+
+> **Critical rule**: A gap test whose Fortran fails to compile or runtime-crashes is a **waste**. It documents nothing about DeepF2C's shortcomings. Always verify with `pypy3 run.py --run fort <test_name>` before committing.
+
+**Step 3 — Commit the gap test case**
+
+```bash
+git add tests/<minimal_test>.f tests/<minimal_test>_<fc>_i<mode>.txt
+git commit -m "gap: <description of the unsupported pattern>"
+```
+
+**Step 4 — Fix DeepF2C**
+
+Modify `src/` (lexer, parser, analyzer, codegen, or runtime headers) to make the new test case PASS:
+
+```bash
+pypy3 run.py <test_name> --int8          # Single test — quick check
+```
+
+After it passes, run **full regression** in both modes:
+
+```bash
+python3 run.py                            # i4 mode — all tests must PASS
+python3 run.py --int8                     # i8 mode — all tests must PASS
+```
+
+**No FAIL, no new DIFF.** Any regression must be fixed before proceeding.
+
+**Step 5 — Commit the fix**
+
+```bash
+git add -A && git commit -m "fix: <description of the fix>"
+```
+
+With `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>`
+
+**Step 6 — Regenerate all C++ and re-test the target project**
+
+Delete the old `cpp_candidates/` directory and regenerate ALL `.cpp` files with the updated DeepF2C:
+
+```bash
+rm -rf build_nastran/cpp_candidates/
+pypy3 run_pipeline.py benchmarks/NASTRAN-95/source --to-step generate --fc gfortran --fno-automatic --output-dir build_nastran/cpp_candidates
+```
+
+Then re-run the incremental conversion on the target project. If the same file still fails, return to Step 1. If a **different** file now fails (regression from the fix), treat it as a new bug and restart the cycle.
+
+> **Important**: Regenerating all C++ is critical because a fix may break previously-working `.cpp` files. The problem is never limited to the current target file.
+
+### TDD Workflow (Small Test Cases)
+
+For standalone tests (not part of an incremental conversion project):
 
 ### SKIP Criteria
 

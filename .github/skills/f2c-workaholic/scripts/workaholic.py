@@ -132,6 +132,7 @@ def action_f2c(cfg: dict, reset: bool = False,
     state_path = target_dir / STATE_FILE
     existing = None
     if not reset and state_path.exists():
+        print(f"{_ts()} Reading {state_path}")
         existing = json.loads(state_path.read_text())
         n_pass = sum(1 for v in existing.get('stem_status', {}).values() if v == 'PASS')
         n_wip  = sum(1 for v in existing.get('stem_status', {}).values() if v == 'WIP')
@@ -174,6 +175,7 @@ def action_f2c(cfg: dict, reset: bool = False,
     # Parse & mark failures
     pipeline_failed = convert_project.parse_pipeline_failures(pipeline_log)
     if pipeline_failed and state_path.exists():
+        print(f"{_ts()} Reading {state_path}")
         state = json.loads(state_path.read_text())
         modified = False
         for stem in pipeline_failed:
@@ -459,7 +461,8 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
         action_f2c(cfg, reset=(not resume), force=False, timeout=1800, explicit=False)
 
     # Load state
-    if resume and state_path.exists():
+    if state_path.exists():
+        print(f"{_ts()} Reading {state_path}")
         stem_status = json.loads(state_path.read_text()).get('stem_status', {})
         if retry:
             for k in list(stem_status.keys()):

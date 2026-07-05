@@ -117,6 +117,7 @@ pypy3 upd_todo.py                    # Generate todo.md from build logs
 | **Never touch `run_blacklist.json`** | Managed exclusively by the project owner. |
 | **PyPy3 = Python 3.9** | No `str \| None` (PEP 604), no nested f-string quotes (PEP 701). PEP 585 generics (`list[str]`) are fine. |
 | **Always `--int8`** | Matches reference ifort configuration. |
+| **Gap tests must compile and run with Fortran** | Fortran 版本必须编译通过且运行时无报错（除非测试本身就是检查报错）。验证：`pypy3 run.py --run fort <name>` |
 | **Pre-commit triad** | Full regression + `todo.md` update + spec doc `docs/spec/NN-desc.md`. |
 | **Commit message** | English, with `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>` |
 

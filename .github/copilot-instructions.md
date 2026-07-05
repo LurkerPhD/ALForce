@@ -141,6 +141,44 @@ pypy3 .github/skills/nastran95-benchmark/scripts/benchmark.py --build-dir build_
 6. Full regression: `pypy3 run.py --int8`
 7. Commit with `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>`
 
+## Incremental Conversion Workflow
+
+The basic conversion is complete. All new development comes from converting **external projects** (NASTRAN-95, future MYSTRAN, etc.).
+
+### The Cycle
+
+1. Bulk-convert all Fortran sources to `.cpp` files
+2. Incrementally replace one `.f` → `.cpp` at a time (siege mode in `workaholic.py`)
+3. Build, link, run benchmark, compare output — state tracked in `f2c_state.json`
+4. When a `.cpp` fails → that's a bug in DeepF2C
+
+### Fixing a Bug (6 Steps)
+
+```
+1. Investigate  →  2. Isolate     →  3. Commit gap   →  4. Fix deepf2c   →  5. Commit fix   →  6. Regenerate
+   (no src/         mini test         test case         make it PASS       full regression    rebuild all cpp,
+    changes)        under tests/                          i8+i4              + commit           retry conversion
+```
+
+**Step 1 — Investigate (no changes):** Compare C++ vs Fortran output, use GDB, perf, assembly inspection. Narrow the problem via incremental replacement.
+
+**Step 2 — Isolate:** Create a minimal Fortran test under `tests/` that:
+- ✅ Builds, runs, produces correct output, **and exits without runtime error** with gfortran/ifort
+- ✅ Fails (compile/run/diff) when processed by DeepF2C
+- ❌ If the Fortran version fails to compile or **crashes at runtime** — **invalid test case, must be deleted**
+
+> **Critical rule**: A gap test whose Fortran fails to compile or runtime-crashes is worthless. Always verify with `pypy3 run.py --run fort <test_name>` before committing.
+
+**Step 3 — Commit gap test:** `git add tests/<name>.f tests/<name>_<fc>_i<mode>.txt`
+
+**Step 4 — Fix DeepF2C:** Modify `src/` → single test `pypy3 run.py <name> --int8` → full regression `python3 run.py` + `python3 run.py --int8` (0 FAIL, 0 DIFF)
+
+**Step 5 — Commit fix:** `git add -A && git commit -m "fix: ..."` with `Co-authored-by: Copilot <...>`
+
+**Step 6 — Regenerate all C++:** Delete `cpp_candidates/`, re-run pipeline, re-attempt conversion. Regeneration may expose bugs in previously-working files — treat each as a new cycle.
+
+> **Critical**: Regenerating all C++ is mandatory. A fix can break previously-working `.cpp` files. The problem is never limited to the current target file.
+
 ## SKIP Criteria
 
 Skip (do not fix) a test when:

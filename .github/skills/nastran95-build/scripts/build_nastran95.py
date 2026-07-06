@@ -437,16 +437,13 @@ FCOMLIB = {fcomlib}
 CB_FIX_OBJ = {cb_fix_obj}
 
 {pch_rule}default: $(BIN_DIR)/nastran
-all: $(BIN_DIR)/nastran $(BIN_DIR)/chkfil $(BIN_DIR)/ff $(BIN_DIR)/nastplot
+all: $(BIN_DIR)/nastran $(BIN_DIR)/chkfil $(BIN_DIR)/nastplot
 
 $(BIN_DIR)/nastran: nastran.f90 $(NASTTRAN_OBJS) $(BD_OBJS) text77.o $(LIBNASTRAN) $(CB_FIX_OBJ) | $(BIN_DIR)
 \t$(FC) $(FFLAGS) -o $@ $< $(NASTTRAN_OBJS) $(BD_OBJS) text77.o $(CB_FIX_OBJ) $(LIBNASTRAN) $(FCOMLIB) $(LDFLAGS)
 
 $(BIN_DIR)/chkfil: chkfil.f | $(BIN_DIR)
 \t$(FC) $(FFLAGS) -o $@ $<
-
-$(BIN_DIR)/ff: ff.f dbmstf.o dummy.o k2b.o khrbcd.o khrfn1.o errtrc.o cputim.o waltim.o | $(BIN_DIR)
-\t$(FC) $(FFLAGS) -o $@ $< dbmstf.o dummy.o k2b.o khrbcd.o khrfn1.o errtrc.o cputim.o waltim.o $(LIBNASTRAN) $(FCOMLIB) $(LDFLAGS)
 
 $(BIN_DIR)/nastplot: nastplot.f | $(BIN_DIR)
 \t$(FC) $(FFLAGS) -o $@ $<
@@ -461,7 +458,7 @@ $(BIN_DIR):
 
 .PHONY: clean distclean
 distclean: clean
-\t-$(DELETE) $(BIN_DIR)/nastran $(BIN_DIR)/chkfil $(BIN_DIR)/ff $(BIN_DIR)/nastplot
+\t-$(DELETE) $(BIN_DIR)/nastran $(BIN_DIR)/chkfil $(BIN_DIR)/nastplot
 clean:
 \t-$(DELETE) *.o
 """
@@ -817,7 +814,7 @@ LIBNASTRAN = {libnastran_path}
 BIN_DIR = {bin_dir}
 
 default: $(BIN_DIR)/nastran
-all: $(BIN_DIR)/nastran $(BIN_DIR)/chkfil $(BIN_DIR)/ff $(BIN_DIR)/nastplot
+all: $(BIN_DIR)/nastran $(BIN_DIR)/chkfil $(BIN_DIR)/nastplot
 
 $(BIN_DIR)/nastran: nastran.f90 $(NASTTRAN_OBJS) $(BD_OBJS) text77.o $(LIBNASTRAN) | $(BIN_DIR)
 \t$(FC) $(FFLAGS) -o $@ $< $(NASTTRAN_OBJS) $(BD_OBJS) text77.o $(LIBNASTRAN)
@@ -839,7 +836,7 @@ $(BIN_DIR):
 
 .PHONY: clean distclean
 distclean: clean
-\t-$(DELETE) $(BIN_DIR)/nastran $(BIN_DIR)/chkfil $(BIN_DIR)/ff $(BIN_DIR)/nastplot
+\t-$(DELETE) $(BIN_DIR)/nastran $(BIN_DIR)/chkfil $(BIN_DIR)/nastplot
 clean:
 \t-$(DELETE) *.o
 """

@@ -370,10 +370,10 @@ def _build_and_benchmark(stem_status: dict[str, str], cfg: dict,
 RETRY_RESET_STATES = (
     'WIP',
     'BUILD_FAIL',
-    # 'TIMEOUT',
-    # 'SLOW',
-    # 'CRASHED',
-    # 'DIFF',
+    'TIMEOUT',
+    'SLOW',
+    'CRASHED',
+    'DIFF',
 )
 
 
@@ -538,8 +538,7 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
             ok, build_output, fail_details, _ = _build_and_benchmark(
                 stem_status, cfg, build_curr, cpp_candidates,
                 fflags, cxxflags, jobs, incremental=incr)
-            if ok and not fail_details:
-                (log_dir / 'baseline.log').write_text(build_output)
+            (log_dir / 'baseline.log').write_text(build_output)
 
         if not ok:
             print(f"{_ts()} {_C['red']}Baseline build or benchmark FAILED — aborting{_C['reset']}")
@@ -625,22 +624,14 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
             print(f"    {_ts()} build {_color_status(status)}  log: {log_path}")
         elif fail_details:
             first = fail_details.split(';')[0].strip()
-            raw_status = first.split()[0].rstrip(':') if first else 'DIFF'
-            # Normalize to known status types (strip trailing text like "(exit=-11)")
-            for known in ('DIFF', 'TIMEOUT', 'SLOW', 'CRASHED'):
-                if raw_status.startswith(known):
-                    status = known
-                    break
-            else:
-                status = 'DIFF'
-            c = _STATUS_COLOR.get(status, _C['yellow'])
-            print(f"    {_ts(step_override=build_time)} {_C['green']}build OK{_C['reset']}")
-            print(f"    {_ts(step_override=bench_elapsed)} benchmark {c}{bench_tag}{_C['reset']}  diff: {build_curr / 'results'}/")
+            status = first.split()[0].rstrip(':') if first else 'DIFF'
+            print(f"    {_ts(step_override=build_time)} build OK")
+            print(f"    {_ts(step_override=bench_elapsed)} benchmark {bench_tag}  diff: {build_curr / 'results'}/")
             _reset_step_ts()
         else:
             status = 'PASS'
-            print(f"    {_ts(step_override=build_time)} {_C['green']}build OK{_C['reset']}")
-            print(f"    {_ts(step_override=bench_elapsed)} benchmark {_C['green']}{bench_tag}{_C['reset']}")
+            print(f"    {_ts(step_override=build_time)} build OK")
+            print(f"    {_ts(step_override=bench_elapsed)} benchmark {bench_tag}")
             _reset_step_ts()
 
         # Statistics line

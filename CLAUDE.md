@@ -71,6 +71,7 @@ For multi-step tasks, state a brief plan:
 - Before stating a root cause, run a test that reproduces it.
 - Before claiming a fix works, run the test that confirms it.
 - **After every code modification, verify it compiles and runs correctly before moving to the next task.** Never batch multiple changes without intermediate verification.
+- **A symptom disappearing is NOT proof of a fix.** Changing compiler flags, adding sleeps, or other incidental changes can mask the symptom without addressing the root cause. Always verify that the fix actually resolves the underlying problem, not just its observable effects.
 - "I think" is not acceptable — show output, logs, or test results.
 - If you cannot test, say so explicitly and explain why.
 

@@ -625,14 +625,22 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
             print(f"    {_ts()} build {_color_status(status)}  log: {log_path}")
         elif fail_details:
             first = fail_details.split(';')[0].strip()
-            status = first.split()[0].rstrip(':') if first else 'DIFF'
-            print(f"    {_ts(step_override=build_time)} build OK")
-            print(f"    {_ts(step_override=bench_elapsed)} benchmark {bench_tag}  diff: {build_curr / 'results'}/")
+            raw_status = first.split()[0].rstrip(':') if first else 'DIFF'
+            # Normalize to known status types (strip trailing text like "(exit=-11)")
+            for known in ('DIFF', 'TIMEOUT', 'SLOW', 'CRASHED'):
+                if raw_status.startswith(known):
+                    status = known
+                    break
+            else:
+                status = 'DIFF'
+            c = _STATUS_COLOR.get(status, _C['yellow'])
+            print(f"    {_ts(step_override=build_time)} {_C['green']}build OK{_C['reset']}")
+            print(f"    {_ts(step_override=bench_elapsed)} benchmark {c}{bench_tag}{_C['reset']}  diff: {build_curr / 'results'}/")
             _reset_step_ts()
         else:
             status = 'PASS'
-            print(f"    {_ts(step_override=build_time)} build OK")
-            print(f"    {_ts(step_override=bench_elapsed)} benchmark {bench_tag}")
+            print(f"    {_ts(step_override=build_time)} {_C['green']}build OK{_C['reset']}")
+            print(f"    {_ts(step_override=bench_elapsed)} benchmark {_C['green']}{bench_tag}{_C['reset']}")
             _reset_step_ts()
 
         # Statistics line

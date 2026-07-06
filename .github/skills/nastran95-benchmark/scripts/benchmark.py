@@ -200,23 +200,36 @@ def run_nastran(inp_file: Path, nastran_exe: Path, *,
     env = environ.copy()
     env['NASTRANHOME'] = str(NASTRAN_ROOT)
     env['NASTRANCFG'] = str(NASTRAN_NML)
+    # Disable gfortran backtrace — it forks addr2line which inherits
+    # the stderr pipe and causes communicate() to hang on pipe EOF.
+    env['GFORTRAN_ERROR_BACKTRACE'] = '0'
 
     # Pass just the filename — NASTRAN has an 80-char argument buffer.
     # cwd is work_dir, so the file is found relative to it.
+    #
+    # ⚠️  stderr is written to a temp FILE, not a PIPE.
+    # If stderr were a PIPE and gfortran spawned a child (e.g. backtrace
+    # via addr2line), the child would inherit the write end of the pipe
+    # and keep it open after the parent exits.  subprocess.run's internal
+    # communicate() would then hang forever waiting for EOF on the pipe.
+    # Using a regular file avoids the inheritance problem entirely.
+    stderr_file = work_dir / '.nastran_stderr'
     try:
-        r = subprocess.run(
-            [str(nastran_exe), inp_name],
-            cwd=str(work_dir),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=timeout,
-            env=env,
-        )
+        with open(stderr_file, 'w') as stderr_fh:
+            r = subprocess.run(
+                [str(nastran_exe), inp_name],
+                cwd=str(work_dir),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr_fh,
+                timeout=timeout,
+                env=env,
+            )
+        stderr_text = stderr_file.read_text()
     except subprocess.TimeoutExpired:
+        stderr_text = stderr_file.read_text() if stderr_file.exists() else ''
         return {'ok': False, 'elapsed': time.monotonic() - t0,
-                'reason': 'TIMEOUT', 'stderr': '', 'outputs': {}}
+                'reason': 'TIMEOUT', 'stderr': stderr_text, 'outputs': {}}
 
     outputs = {}
     for f in work_dir.iterdir():
@@ -227,7 +240,7 @@ def run_nastran(inp_file: Path, nastran_exe: Path, *,
     return {'ok': ok,
             'elapsed': time.monotonic() - t0,
             'reason': 'OK' if ok else f'CRASHED(exit={r.returncode})',
-            'stderr': r.stderr or '',
+            'stderr': stderr_text,
             'outputs': outputs}
 
 

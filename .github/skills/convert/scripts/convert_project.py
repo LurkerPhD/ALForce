@@ -370,7 +370,6 @@ def main() -> None:
 
     # ── Mark pipeline-failed as F2C_FAIL in state ──
     if not args.no_state and pipeline_failed and state_path.exists():
-        state = json.loads(state_path.read_text())
         modified = False
         for stem in pipeline_failed:
             for key in list(state.get('stem_status', {}).keys()):

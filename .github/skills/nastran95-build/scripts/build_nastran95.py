@@ -52,21 +52,27 @@ _C = {
 
 # ── Timestamp / elapsed tracking ──────────────────────────────
 _START_TS = time.monotonic()
+_STEP_TS = time.monotonic()
 
 
-def _now() -> str:
-    """Return wall-clock timestamp: ``[HH:MM:SS]``."""
-    return time.strftime('[%H:%M:%S]')
+def _ts(step_override: float | None = None) -> str:
+    """Return combined timestamp + elapsed: ``[HH:MM:SS +step(total)]``."""
+    now = time.monotonic()
+    step = step_override if step_override is not None else (now - _STEP_TS)
+    total = now - _START_TS
+    return f"[{time.strftime('%H:%M:%S')} +{step:.1f}({total:.1f})]"
 
 
-def _elapsed() -> str:
-    """Return elapsed since script start: ``+XX.Xs``."""
-    return f"+{time.monotonic() - _START_TS:.1f}s"
+def _reset_ts() -> None:
+    global _START_TS, _STEP_TS
+    now = time.monotonic()
+    _START_TS = now
+    _STEP_TS = now
 
 
-def _ts() -> str:
-    """Return combined timestamp + elapsed: ``[HH:MM:SS +XX.Xs]``."""
-    return f"{_now()} {_elapsed()}"
+def _reset_step_ts() -> None:
+    global _STEP_TS
+    _STEP_TS = time.monotonic()
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -79,6 +85,9 @@ def _get_flags(mode: str) -> tuple[str, str]:
         fflags = ' '.join([
             '-O2 -g -w', '-fno-range-check', '-fno-automatic', '-fcray-pointer',
             '-fallow-argument-mismatch', '-fallow-invalid-boz',
+            '-fno-tree-copy-prop', '-fno-tree-dominator-opts',
+            '-fno-tree-dse', '-fno-tree-fre',
+            '-fno-code-hoisting', '-fno-tree-pre',
         ])
         cxxflags = ' '.join([
             '-std=c++17', '-O2', '-fcf-protection=none',
@@ -133,7 +142,7 @@ def _write_build_tag(build_dir: Path, nastran_exe: Path, clean_first: bool) -> b
 
     timestamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
     tag_file.write_text(f"BINARY_HASH={current_hash}\nBUILD_TIME={timestamp}\n")
-    print(f"{_ts()} Build tag updated: {timestamp} (hash={current_hash[:12]}...)")
+    print(f"    {_ts()} Build tag updated: {timestamp} (hash={current_hash[:12]}...)")
     return True
 
 
@@ -215,7 +224,7 @@ clean:
 """
 
 
-_FORTRAN_EXTS = {'.f', '.f90', '.f95', '.f03', '.f08', '.for', '.f77'}
+_FORTRAN_EXTS = {'.f', '.f90', '.f95', '.f03', '.f08', '.for', '.f77', '.com', '.COM'}
 
 
 def _is_fortran_src(p: Path) -> bool:
@@ -495,6 +504,8 @@ def _setup_build_dir(build_dir: Path, cpp_candidates_dir: Path | None = None) ->
         d = build_dir / subname
         d.mkdir(parents=True, exist_ok=True)
         for item in src_dir.iterdir():
+            if not _is_fortran_src(item):
+                continue
             dst = d / item.name
             if not dst.exists():
                 _symlink_or_copy(item, dst)
@@ -645,6 +656,8 @@ def _build_mis_fort(build_mis: Path, jobs: int, fflags: str) -> tuple[bool, str]
     build_mis.mkdir(parents=True, exist_ok=True)
 
     for src in SOURCE_MIS.iterdir():
+        if not _is_fortran_src(src):
+            continue
         dst = build_mis / src.name
         if not dst.exists():
             _symlink_or_copy(src, dst)
@@ -749,6 +762,8 @@ def _build_mds_fort(build_mds: Path, build_bd: Path, build_mis: Path,
     build_mds.mkdir(parents=True, exist_ok=True)
 
     for src in SOURCE_MDS.iterdir():
+        if not _is_fortran_src(src):
+            continue
         dst = build_mds / src.name
         if not dst.exists():
             _symlink_or_copy(src, dst)
@@ -867,11 +882,13 @@ def _clean_cpp_h(build_dir: Path) -> None:
                 f.unlink(missing_ok=True)
 
 
-def _build_fort(build_dir: Path, jobs: int, fflags: str, clean: bool) -> bool:
-    """Pure Fortran build — matches build_nastran95_fort.py exactly."""
+def _build_fort(build_dir: Path, jobs: int, fflags: str, clean: bool) -> tuple[bool, str]:
+    """Pure Fortran build — matches build_nastran95_fort.py exactly.
+    Returns (success, build_output)."""
     build_mis = build_dir / 'mis'
     build_bd  = build_dir / 'bd'
     build_mds = build_dir / 'mds'
+    all_out: list[str] = []
 
     if clean:
         for d in (build_mis, build_bd, build_mds):
@@ -881,35 +898,49 @@ def _build_fort(build_dir: Path, jobs: int, fflags: str, clean: bool) -> bool:
     build_dir.mkdir(parents=True, exist_ok=True)
 
     # Stage 1: MIS library
-    print(f"{_ts()} Building libnastran.a (MIS library)...")
+    msg = f"    {_ts()} Building libnastran.a (MIS library)..."
+    print(msg); all_out.append(msg)
     ok, out = _build_mis_fort(build_mis, jobs, fflags)
+    all_out.append(out)
     if not ok:
         for line in out.strip().split('\n')[-30:]:
             print(f"  {line}")
-        print(f"{_ts()} [ERROR] MIS library build failed!", file=sys.stderr)
-        return False
-    print(f"{_ts()} libnastran.a built successfully ({build_mis / 'libnastran.a'})")
+        msg = f"    {_ts()} [ERROR] MIS library build failed!"
+        print(msg, file=sys.stderr)
+        all_out.append(msg)
+        return False, '\n'.join(all_out)
+    msg = f"    {_ts()} libnastran.a built successfully ({build_mis / 'libnastran.a'})"
+    print(msg); all_out.append(msg)
 
     # Stage 2: BD objects
-    bd_files = [f for f in SOURCE_BD.iterdir() if _is_fortran_src(f)]
-    print(f"{_ts()} Compiling {len(bd_files)} Block Data files...")
+    msg = f"    {_ts()} Compiling {len([f for f in SOURCE_BD.iterdir() if _is_fortran_src(f)])} Block Data files..."
+    print(msg); all_out.append(msg)
     ok, out = _build_bd_fort(build_bd, jobs, fflags)
+    all_out.append(out)
     if not ok:
         for line in out.strip().split('\n')[-20:]:
             print(f"  {line}")
-        print(f"{_ts()} [ERROR] Block Data compilation failed!", file=sys.stderr)
-        return False
-    print(f"{_ts()} Block Data objects compiled ({build_bd}/)")
+        msg = f"    {_ts()} [ERROR] Block Data compilation failed!"
+        print(msg, file=sys.stderr)
+        all_out.append(msg)
+        return False, '\n'.join(all_out)
+    msg = f"    {_ts()} Block Data objects compiled ({build_bd}/)"
+    print(msg); all_out.append(msg)
 
     # Stage 3: MDS executables
-    print(f"{_ts()} Building NASTRAN executables...")
+    msg = f"    {_ts()} Building NASTRAN executables..."
+    print(msg); all_out.append(msg)
     ok, out = _build_mds_fort(build_mds, build_bd, build_mis, jobs, fflags)
+    all_out.append(out)
     if not ok:
         for line in out.strip().split('\n')[-30:]:
             print(f"  {line}")
-        print(f"{_ts()} [ERROR] MDS executables build failed!", file=sys.stderr)
-        return False
-    print(f"{_ts()} NASTRAN executables built successfully")
+        msg = f"    {_ts()} [ERROR] MDS executables build failed!"
+        print(msg, file=sys.stderr)
+        all_out.append(msg)
+        return False, '\n'.join(all_out)
+    msg = f"    {_ts()} NASTRAN executables built successfully"
+    print(msg); all_out.append(msg)
 
     # Install to bin/ for benchmark compatibility
     bin_dir = build_dir / 'bin'
@@ -924,7 +955,9 @@ def _build_fort(build_dir: Path, jobs: int, fflags: str, clean: bool) -> bool:
     # Build tag
     nastran_exe = bin_dir / 'nastran'
     _write_build_tag(build_dir, nastran_exe, clean)
-    return True
+    msg = f"    {_ts()} Build complete — {nastran_exe}"
+    print(msg); all_out.append(msg)
+    return True, '\n'.join(all_out)
 
 
 def _build_mixed(build_dir: Path, f2c_state: dict, jobs: int,
@@ -989,7 +1022,7 @@ def _build_mixed(build_dir: Path, f2c_state: dict, jobs: int,
     # ── Build ──
     n_cpp = len(pass_wip)
     n_total = len(stem_status) if stem_status else 0
-    print(f"{_ts()} Mixed mode: {n_cpp} cpp, {n_total - n_cpp} fortran files ...")
+    print(f"    {_ts()} Mixed mode: {n_cpp} cpp, {n_total - n_cpp} fortran files ...")
 
     ok, build_output = _build_all_mixed(build_dir, jobs, fflags, cxxflags,
                                         incremental=incremental)
@@ -1057,8 +1090,10 @@ def main() -> None:
     else:
         # ── Pure Fortran mode ──
         print(f"{_ts()} Pure Fortran mode")
-        ok = _build_fort(build_dir, args.jobs, fflags, args.clean)
+        ok, build_output = _build_fort(build_dir, args.jobs, fflags, args.clean)
         if not ok:
+            for line in build_output.split('\n')[-40:]:
+                print(f"  {line}")
             sys.exit(1)
         print(f"{_C['green']}{_ts()} BUILD SUCCESS{_C['reset']} — {build_dir / 'bin' / 'nastran'}")
 

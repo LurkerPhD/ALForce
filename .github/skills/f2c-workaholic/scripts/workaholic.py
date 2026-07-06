@@ -8,9 +8,10 @@ Accepts a project JSON config. Two actions:
   siege — 1-by-1 incremental replacement: build → benchmark → update state
 
 Usage:
-    pypy3 workaholic.py -c cfg.json -a f2c --reset
-    pypy3 workaholic.py -c cfg.json -a siege --resume
+    pypy3 workaholic.py -c cfg.json -a f2c
+    pypy3 workaholic.py -c cfg.json -a siege --reset
     pypy3 workaholic.py -c cfg.json -a f2c siege --reset
+    pypy3 workaholic.py -c cfg.json --fresh -a f2c siege   # wipe target first
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ for d in (_BUILD_DIR, _CONVERT_DIR):
     if str(d) not in sys.path:
         sys.path.insert(0, str(d))
 import build_nastran95
+from build_nastran95 import _ts, _reset_ts, _reset_step_ts
 import convert_project
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent.parent
@@ -49,27 +51,6 @@ _C = {
     'green': '\033[32m', 'red': '\033[31m', 'yellow': '\033[33m',
     'cyan': '\033[36m', 'bold': '\033[1m', 'reset': '\033[0m',
 }
-
-_START_TS = time.monotonic()
-_STEP_TS = time.monotonic()
-
-def _ts(step_override: float | None = None) -> str:
-    now = time.monotonic()
-    step = step_override if step_override is not None else (now - _STEP_TS)
-    total = now - _START_TS
-    return f"[{time.strftime('%H:%M:%S')} +{step:.1f}({total:.1f})]"
-
-
-def _reset_ts() -> None:
-    global _START_TS, _STEP_TS
-    now = time.monotonic()
-    _START_TS = now
-    _STEP_TS = now
-
-
-def _reset_step_ts() -> None:
-    global _STEP_TS
-    _STEP_TS = time.monotonic()
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -436,15 +417,16 @@ def _strategy_next_key(stem_status: dict[str, str]) -> str:
 
 def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                  resume: bool = False, retry: bool = False,
+                 reset: bool = False,
                  keep_going: bool = False, copilot: bool = False,
-                 no_fallback: bool = False, incremental: bool = False,
-                 strategy: str = 'baseline') -> None:
+                 incremental: bool = False,
+                 strategy: str = 'rotate') -> None:
     """1-by-1 incremental replacement loop.
 
     Strategies:
       clean     — delete curr each time, full rebuild (slowest, safest)
       overwrite — keep curr, delete only WIP .o, no latest
-      baseline  — copy curr→latest on PASS, keep .o, advance WIP only
+      rotate    — copy curr→latest on PASS, keep .o, advance WIP only
     """
     _reset_ts()
     target_dir = cfg['target_dir']
@@ -464,7 +446,11 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
     if state_path.exists():
         print(f"{_ts()} Reading {state_path}")
         stem_status = json.loads(state_path.read_text()).get('stem_status', {})
-        if retry:
+        if reset:
+            for k in list(stem_status.keys()):
+                stem_status[k] = 'TODO'
+            print(f"{_ts()} --reset: all {len(stem_status)} stems → TODO")
+        if retry and not reset:
             for k in list(stem_status.keys()):
                 if stem_status[k] in RETRY_RESET_STATES:
                     stem_status[k] = 'TODO'
@@ -489,9 +475,12 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
     MAX_COPILOT_ATTEMPTS = 20
     copilot_attempts: dict[str, int] = {}
 
+    # -k=keep_going: fallback to Fortran on failure; default: keep .cpp
+    no_fallback = not keep_going
+
     # Per-strategy defaults
-    incr = strategy in ('overwrite', 'baseline')  # incremental unless clean
-    use_latest = (strategy == 'baseline')
+    incr = strategy in ('overwrite', 'rotate')  # incremental unless clean
+    use_latest = (strategy == 'rotate')
 
     print(f"{_ts()} Siege mode — {len(stem_status)} stems, strategy={strategy}")
     print(f"{_ts()} curr={build_curr}" + (f", latest={build_latest}" if use_latest else ""))
@@ -522,7 +511,7 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
         build_nastran95._setup_build_dir(build_curr, cpp_candidates_dir=cpp_candidates)
         if n_pass == 0:
             # Pure Fortran — clean build to avoid stale artifacts
-            ok = build_nastran95._build_fort(build_curr, jobs, fflags, clean=True)
+            ok, fort_build_output = build_nastran95._build_fort(build_curr, jobs, fflags, clean=True)
             if ok:
                 cmd = [
                     sys.executable, str(BENCHMARK_SCRIPT),
@@ -541,7 +530,7 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                         proc.kill()
                     stdout, stderr = proc.communicate()
                     bench_output = (stdout or '') + '\n' + (stderr or '')
-                (log_dir / 'baseline.log').write_text(bench_output)
+                (log_dir / 'baseline.log').write_text(fort_build_output + '\n' + bench_output)
                 ok = (proc.returncode == 0)
         else:
             # Mixed: build with current PASS set
@@ -566,6 +555,8 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
             _save()
         # If there ARE PASS stems, main loop will find no WIP/TODO and exit
         if use_latest:
+            if build_latest.exists():
+                shutil.rmtree(build_latest)
             shutil.copytree(str(build_curr), str(build_latest), symlinks=True)
             print(f"    copied curr → latest")
         # Fall through to main loop
@@ -612,6 +603,7 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
             stem_status, cfg, build_curr, cpp_candidates,
             fflags, cxxflags, jobs, incremental=incr)
         b_elapsed = time.monotonic() - b_start
+        build_time = b_elapsed - bench_elapsed
 
         sub_log_dir = log_dir / subdir
         sub_log_dir.mkdir(parents=True, exist_ok=True)
@@ -634,14 +626,14 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
         elif fail_details:
             first = fail_details.split(';')[0].strip()
             status = first.split()[0].rstrip(':') if first else 'DIFF'
-            print(f"    {_ts()} build OK")
+            print(f"    {_ts(step_override=build_time)} build OK")
+            print(f"    {_ts(step_override=bench_elapsed)} benchmark {bench_tag}  diff: {build_curr / 'results'}/")
             _reset_step_ts()
-            print(f"    {_ts()} benchmark {bench_tag}  diff: {build_curr / 'results'}/")
         else:
             status = 'PASS'
-            print(f"    {_ts()} build OK")
+            print(f"    {_ts(step_override=build_time)} build OK")
+            print(f"    {_ts(step_override=bench_elapsed)} benchmark {bench_tag}")
             _reset_step_ts()
-            print(f"    {_ts()} benchmark {bench_tag}")
 
         # Statistics line
         _n_pass = n_pass + (1 if status == 'PASS' else 0)
@@ -737,33 +729,31 @@ def main() -> None:
                         help='Pipeline actions (can combine: -a f2c siege)')
 
     # f2c flags
-    parser.add_argument('--reset', action='store_true',
-                        help='[f2c] Reset all stems to TODO (fresh f2c_state.json)')
-    parser.add_argument('--force', '-f', action='store_true',
-                        help='[f2c] Force re-run pipeline')
     parser.add_argument('--target', '-t', action='append', default=[],
                         help='[f2c] Specific subdir/stem to convert (repeatable)')
     parser.add_argument('--timeout', type=int, default=1800,
                         help='[f2c] Pipeline timeout in seconds')
 
-    # siege flags
-    parser.add_argument('--resume', '-r', action='store_true',
+    # shared state flags (siege starting state)
+    parser.add_argument('--fresh', action='store_true',
+                        help='Wipe target directory clean before starting')
+    parser.add_argument('--reset', action='store_true',
+                        help='[siege] Reset ALL stems to TODO before starting')
+    parser.add_argument('--resume', action='store_true',
                         help='[siege] Resume from saved state')
     parser.add_argument('--retry', action='store_true',
-                        help='[siege] Resume + reset non-PASS to TODO. Implies --resume.')
+                        help='[siege] Reset non-PASS to TODO then resume. Implies --resume.')
     parser.add_argument('-k', '--keep-going', action='store_true',
                         help='[siege] Continue after failures')
     parser.add_argument('--copilot', action='store_true',
                         help='[siege] Auto-fix failures via copilot')
-    parser.add_argument('--no-fallback', action='store_true',
-                        help='[siege] Keep .cpp on failure (don\'t revert)')
     parser.add_argument('--incremental', '-i', action='store_true',
                         help='[siege] Incremental build (preserve .o files)')
-    parser.add_argument('--strategy', choices=['clean', 'overwrite', 'baseline'],
+    parser.add_argument('-s', '--strategy', choices=['clean', 'overwrite', 'rotate'],
                         default='overwrite',
                         help='[siege] Build strategy: clean (delete curr, full rebuild), '
                              'overwrite (keep curr, delete WIP .o only, no latest), '
-                             'baseline (copy curr→latest on PASS, keep .o)')
+                             'rotate (copy curr→latest on PASS, keep .o)')
 
     # shared
     parser.add_argument('--jobs', '-j', type=int, default=cpu_count(),
@@ -781,12 +771,21 @@ def main() -> None:
 
     print(f"{_ts()} Config: {Path(args.config).name}")
     print(f"{_ts()} Target: {target_dir}")
+
+    _reset_ts()
+
+    if args.fresh:
+        if target_dir.exists():
+            print(f"{_ts()} {_C['red']}--fresh:{_C['reset']} wiping {target_dir} ...")
+            shutil.rmtree(target_dir)
+            print(f"{_ts()} {_C['green']}--fresh:{_C['reset']} target directory removed")
+
     print(f"{_ts()} Actions: {', '.join(args.action)}")
 
     for act in args.action:
         if act == 'f2c':
-            action_f2c(cfg, reset=args.reset,
-                       force=args.force,
+            action_f2c(cfg, reset=False,
+                       force=False,
                        targets=args.target or None,
                        timeout=args.timeout,
                        explicit=True)
@@ -795,9 +794,9 @@ def main() -> None:
                 args.resume = True
             action_siege(cfg, jobs=args.jobs, mode=args.mode,
                          resume=args.resume, retry=args.retry,
+                         reset=args.reset,
                          keep_going=args.keep_going,
                          copilot=args.copilot,
-                         no_fallback=args.no_fallback,
                          incremental=args.incremental,
                          strategy=args.strategy)
 

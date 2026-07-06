@@ -641,7 +641,7 @@ struct read_builder {
         if (is_unformatted) {
             _unformatted_read_marker();
             _seek_to_record();
-            fread(&val, sizeof(T), 1, fp);
+            auto _ = fread(&val, sizeof(T), 1, fp);
         } else if (fmt) {
             // Formatted read: parse format once, then use record-based approach
             // (one fgets line = one Fortran formatted record)
@@ -1099,7 +1099,7 @@ struct read_builder {
                     }
                     // Read and verify end marker
                     int32_t _end_marker = 0;
-                    fread(&_end_marker, sizeof(int32_t), 1, fp);
+                    auto _ = fread(&_end_marker, sizeof(int32_t), 1, fp);
                     // _end_marker should equal _unformatted_rec_data_size; ignore mismatch silently
                 }
                 // Record position for boundary tracking

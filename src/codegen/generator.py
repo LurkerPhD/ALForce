@@ -1851,6 +1851,11 @@ class CppGenerator:
                     _uname = unit.get("name", "unknown")
                     print(f"[WARN] Generator failed on unit '{_uname}' in {source_path}: {_e}", file=sys.stderr)
                     file_has_errors = True
+                    # Restore _declared_dims even on error to prevent state leakage
+                    # to subsequent files (e.g. DIMENSION Y(3) from a failed unit
+                    # leaking into the next file's scalar variable y).
+                    self._declared_dims.clear()
+                    self._declared_dims.update(saved_dims)
                     # Skip this unit entirely by jumping past its body emissions.
                     # The file will be treated as fallback (no valid .cpp output).
                     self.output_lines = []

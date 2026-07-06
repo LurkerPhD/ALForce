@@ -2242,6 +2242,27 @@ struct write_builder {
                 // The trailing text already includes record-boundary newlines
                 // from the format (e.g. // at the start), so no extra \n needed.
                 if (!trailing.empty()) fprintf(fp, "%s", trailing.c_str());
+            } else if (fmt_parsed && item_index < nspec) {
+                // Fewer values than format specifiers.
+                // If we are on the LAST remaining spec (no wrap-around,
+                // standalone trailing spec like I6 with its prefix " )="),
+                // output that spec's prefix since Fortran always outputs
+                // string literals that precede an unfilled data descriptor.
+                // Skip for non-last specs (inside a group iteration whose
+                // completion is partial) and for wrapped records.
+                if (!ever_wrapped && item_index == nspec - 1) {
+                    if (!spec_prefixes[item_index].empty())
+                        fprintf(fp, "%s", spec_prefixes[item_index].c_str());
+                }
+                // Output trailing text only if the group iteration is
+                // complete (consumed items = group_size when applicable,
+                // or all remaining specs are filled for non-group formats).
+                bool incomplete_iter = ever_wrapped && (
+                    (group_size > 0 && (item_index - data_spec_start) % group_size != 0) ||
+                    (group_size == 0 && item_index < nspec)
+                );
+                if (!trailing.empty() && !trailing_emitted && !incomplete_iter)
+                    fprintf(fp, "%s", trailing.c_str());
             } else if (fmt_parsed && !trailing.empty() && item_index >= nspec) {
                 fprintf(fp, "%s", trailing.c_str());
             } else if (ever_wrapped && group_size > 0 && !iter_trailing.empty()) {

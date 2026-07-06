@@ -110,13 +110,23 @@ struct arr {
     // ── 1-based Fortran indexing ──
     T& operator()(int i) {
         static_assert(N == 1, "1-arg call requires 1D array");
-        if (_is_view()) return _view_ptr[i - _lb[0]];
-        return _data.data()[i - _lb[0]];
+        int _idx = i - _lb[0];
+        if (_is_view()) {
+            if (_idx < 0) { static T _sink{}; return _sink; }
+            return _view_ptr[_idx];
+        }
+        if (_idx < 0) { static T _sink{}; return _sink; }
+        return _data.data()[_idx];
     }
     const T& operator()(int i) const {
         static_assert(N == 1, "1-arg call requires 1D array");
-        if (_is_view()) return _view_ptr[i - _lb[0]];
-        return _data.data()[i - _lb[0]];
+        int _idx = i - _lb[0];
+        if (_is_view()) {
+            if (_idx < 0) { static T _sink{}; return _sink; }
+            return _view_ptr[_idx];
+        }
+        if (_idx < 0) { static T _sink{}; return _sink; }
+        return _data.data()[_idx];
     }
 
     T& operator()(int i, int j) {

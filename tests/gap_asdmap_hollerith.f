@@ -58,5 +58,5 @@ C     Match DMAP(1,1) against COMND (same as asdmap.f's loop 100)
    50 CONTINUE
    40 CONTINUE
   901 FORMAT(' MATCH: I=',I3,' CODE=',I3,' (expected CODE=2)')
-  902 FORMAT(' COMND(1,',I3,')=',I12,' COMND(2,',I3,')=',I6)
+  902 FORMAT(' COMND(1,',I3,')=',I20,' COMND(2,',I3,')=',I20)
       END

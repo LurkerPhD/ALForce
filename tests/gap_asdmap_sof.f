@@ -56,6 +56,7 @@ C     Default length
   300 CONTINUE
 
 C     Check results
+      NNAME(1) = 4HHUB
       WRITE(OUTT, *) 'NSOF=', NSOF
       WRITE(OUTT, *) 'ISOF=', ISOF
       WRITE(OUTT, *) 'STAT=', STAT

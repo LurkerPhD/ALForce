@@ -35,6 +35,10 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-strict-aliasing")
 include(cmake/deepf2c_test.cmake)
 deepf2c_setup()
 
+# Copy input file samples to build directory so tests that
+# open 'input.txt' (e.g. f90_open_pad) find them at runtime
+file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/input_file_sample/" DESTINATION "${CMAKE_BINARY_DIR}")
+
 enable_testing()
 
 # ═════════════════════════════════════════════════════════════════════════

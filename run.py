@@ -282,6 +282,8 @@ def main():
     batch_cmd = ["ninja", "-k", "0"]
     if args.jobs > 1:
         batch_cmd.extend(["-j", str(args.jobs)])
+    if args.verbose:
+        batch_cmd.append("-v")
     batch_cmd.extend(targets)
 
     log_build(f"{ts()} ninja command: " + " ".join(batch_cmd))
@@ -341,10 +343,10 @@ def main():
 
     t1 = time.time()
     p = subprocess.Popen(batch_cmd, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, cwd=BUILD_DIR, text=True, bufsize=1,
+                         stderr=subprocess.STDOUT, cwd=BUILD_DIR,
                          env=ninja_env)
-    for line in p.stdout:
-        line = line.rstrip()
+    for raw_line in p.stdout:
+        line = raw_line.decode('utf-8', errors='replace').rstrip()
         log_build(line)
 
         # Linking Fortran executable gen/<name>/f2c_<name>_<fc> → done

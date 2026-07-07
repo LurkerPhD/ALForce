@@ -1,0 +1,13 @@
+      PROGRAM MAIN
+      CALL GAP_NSKIP
+      END
+      SUBROUTINE GAP_NSKIP
+      DATA NSKIP/42/
+      CALL OTHERSUB(0, -NSKIP, 0)
+      RETURN
+      END
+      SUBROUTINE OTHERSUB(A, B, C)
+      INTEGER A, B, C
+      WRITE(6,*) A, B, C
+      RETURN
+      END

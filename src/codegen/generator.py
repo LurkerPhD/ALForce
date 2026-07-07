@@ -4779,9 +4779,14 @@ class CppGenerator:
         # Skip if this name is already a declared variable (COMMON, local, etc.)
         # EXTERNAL names are exempt — they need forward declarations even if a
         # Fortran type declaration (e.g. INTEGER CFRUNC) adds them to var_types.
+        # Also: bare-type names in _current_func_call_names (e.g. INTEGER CORWDS
+        # used as CORWDS(I,J)) were skipped by _emit_variable_declarations, but
+        # they are recorded in _local_var_types.  They still need forward decls.
+        _call_names = getattr(self, '_current_func_call_names', set())
         if name_lower not in self._external_names:
             if name_lower in self._local_var_types or name_lower in self._unit_var_types:
-                return
+                if name_lower not in _call_names:
+                    return
         if self._get_var_dim(name_lower):
             return
         if name_upper in self._known_subroutines or name_lower in self._known_subroutines:
@@ -13161,6 +13166,15 @@ class CppGenerator:
             dims = vi.get("dimension", [])
             # Skip: variable name matches EXTERNAL function — no local variable needed
             if vname in self._external_names:
+                self._local_var_types[vname] = c_type if var_type not in ("", "IMPLICIT") else "f2c_integer"
+                continue
+            # Skip: bare-type variable name used as FunctionCall target in this
+            # scope (e.g. INTEGER CORWDS used as CORWDS(I,J) — this declares
+            # the return type of an external function, not a local variable).
+            # Only applies when there is NO dimension — dimensioned arrays like
+            # IDATA(24) used as IDATA(I) are array refs, not function calls.
+            _func_call_names = getattr(self, '_current_func_call_names', set())
+            if vname in _func_call_names and not dims:
                 self._local_var_types[vname] = c_type if var_type not in ("", "IMPLICIT") else "f2c_integer"
                 continue
             # Skip: variable name matches a known function/subroutine defined in this file

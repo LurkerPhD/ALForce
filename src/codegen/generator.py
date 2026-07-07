@@ -2241,6 +2241,8 @@ class CppGenerator:
         elif t == "FunctionCall":
             for a in node.get("args", []):
                 self._collect_expr_names(a, names, declared)
+        elif t == "UnaryOp":
+            self._collect_expr_names(node.get("operand"), names, declared)
         elif t == "ImpliedDo":
             # Collect the loop variable name
             do_var = node.get("var", "")

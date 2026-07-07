@@ -4119,6 +4119,7 @@ class CppGenerator:
                     ir = stmt.get("implicit_rules", None)
                     if ir:
                         implicit_rules.update(ir)
+        self._implicit_rules = implicit_rules
         
         # Collect PARAMETER values from all units (program-wide constants)
         for unit in units:
@@ -14042,7 +14043,14 @@ class CppGenerator:
             if "f2c_real" in _ev or "float" in _ev or "double" in _ev:
                 return "f2c_real"
             return _ev
-        # Fallback to IMPLICIT rules
+        # Fallback: check unit-level IMPLICIT rules before default
+        _ir = getattr(self, '_implicit_rules', {})
+        if aname:
+            _first = aname[0].lower()
+            _ir_type = _ir.get(_first, "")
+            if _ir_type:
+                return self._c_type(_ir_type)
+        # Default Fortran implicit rules: I-N → integer, rest → real
         return "f2c_real" if self._is_real_var_name(aname) else "f2c_integer"
 
     def _fmt_str(self, fmt: str, label: int = 0) -> str:
@@ -14233,7 +14241,13 @@ class CppGenerator:
                 vtype = func_ret
             else:
                 first = aname[0].lower() if aname else ''
-                vtype = "f2c_integer" if first in 'ijklmn' else "f2c_real"
+                # Check unit-level IMPLICIT rules before default fallback
+                _ir = getattr(self, '_implicit_rules', {})
+                _ir_type = _ir.get(first, "")
+                if _ir_type:
+                    vtype = self._c_type(_ir_type)
+                else:
+                    vtype = "f2c_integer" if first in 'ijklmn' else "f2c_real"
             expr_str = self._expr_str(arg_node)
             return f"{vtype} {tmp_name}; {tmp_name} = {expr_str};", f"&{tmp_name}"
 
@@ -14409,8 +14423,10 @@ class CppGenerator:
         """
         # Use ABI entry point for direct void* calling
         abi_name = self._abi_name(name) if name.lower() in self._module_proc_map else (name.lower() + "_")
-        # Determine return type
-        func_type = self._func_ret_types.get(name.lower(), "f2c_real")
+        # Determine return type (respect IMPLICIT rules via _infer_fortran_var_type)
+        func_type = self._func_ret_types.get(name.lower(), "")
+        if not func_type:
+            func_type = self._infer_fortran_var_type(name.lower())
         self._tmp_counter += 1
         li = self._tmp_counter
         tmp_result = f"_f2c_el_{li}"

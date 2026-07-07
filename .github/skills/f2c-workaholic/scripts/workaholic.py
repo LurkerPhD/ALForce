@@ -496,97 +496,105 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
     print(f"{_ts()} Siege mode — {len(stem_status)} stems, strategy={strategy}")
     print(f"{_ts()} curr={build_curr}" + (f", latest={build_latest}" if use_latest else ""))
 
-    # ── Pre-loop: baseline ──
-    # Triggered when there are no WIP stems.  Builds the project in its current
-    # state (pure Fortran if no PASS, mixed if PASS exist), runs benchmark, and
-    # reports the current PASS/FAIL counts.
-    has_wip = any(v == 'WIP' for v in stem_status.values())
-    if not has_wip:
-        n_pass = sum(1 for v in stem_status.values() if v == 'PASS')
-        n_f2c_fail = sum(1 for v in stem_status.values() if v == 'F2C_FAIL')
-        n_bf = sum(1 for v in stem_status.values() if v == 'BUILD_FAIL')
-        n_be = sum(1 for v in stem_status.values()
-                   if v in ('DIFF', 'TIMEOUT', 'SLOW', 'CRASHED'))
-        n_total = len(stem_status)
-        pp = n_pass * 100.0 / n_total if n_total else 0
-        bp = n_bf * 100.0 / n_total if n_total else 0
-        ep = n_be * 100.0 / n_total if n_total else 0
+    # Snapshot src/ mtimes for change detection across iterations
+    _src_mtimes = _snapshot_src_mtimes()
 
-        print(f"  {'─' * 56}")
-        print(f"  [{_color_status('baseline')}]")
-        print(f"    [{_C['green']}{n_pass}({pp:.1f}%){_C['reset']} | "
-              f"{_C['red']}{n_bf}({bp:.1f}%){_C['reset']} | "
-              f"{_C['yellow']}{n_be}({ep:.1f}%){_C['reset']}] {n_total} stems")
-        _reset_step_ts()
+    # ── Main loop ──
+    while True:
+        n_pass = sum(1 for st in stem_status.values() if st == 'PASS')
+        has_wip = any(v == 'WIP' for v in stem_status.values())
+        is_baseline = not has_wip
 
-        # Always start baseline from scratch
-        if build_curr.exists():
-            shutil.rmtree(build_curr)
+        if is_baseline:
+            # ═══════════════════════════════════════════════════════════
+            # Baseline iteration — full clean build from scratch
+            # ═══════════════════════════════════════════════════════════
+            n_f2c_fail = sum(1 for v in stem_status.values() if v == 'F2C_FAIL')
+            n_bf = sum(1 for v in stem_status.values() if v == 'BUILD_FAIL')
+            n_be = sum(1 for v in stem_status.values()
+                       if v in ('DIFF', 'TIMEOUT', 'SLOW', 'CRASHED'))
+            n_total = len(stem_status)
+            pp = n_pass * 100.0 / n_total if n_total else 0
+            bp = n_bf * 100.0 / n_total if n_total else 0
+            ep = n_be * 100.0 / n_total if n_total else 0
 
-        build_nastran95._setup_build_dir(build_curr, cpp_candidates_dir=cpp_candidates)
-        if n_pass == 0:
-            # Pure Fortran — clean build to avoid stale artifacts
-            ok, fort_build_output = build_nastran95._build_fort(build_curr, jobs, fflags, clean=True)
-            if ok:
-                cmd = [
-                    sys.executable, str(BENCHMARK_SCRIPT),
-                    '--build-dir', str(build_curr), '--timeout', '10', '--max-test-time', '30',
-                ]
-                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                        text=True, cwd=PROJECT_ROOT, start_new_session=True)
-                try:
-                    stdout, stderr = proc.communicate(timeout=60)
-                    bench_output = (stdout or '') + '\n' + (stderr or '')
-                except subprocess.TimeoutExpired:
+            print(f"  {'─' * 56}")
+            print(f"  [{_color_status('baseline')}]")
+            print(f"    [{_C['green']}{n_pass}({pp:.1f}%){_C['reset']} | "
+                  f"{_C['red']}{n_bf}({bp:.1f}%){_C['reset']} | "
+                  f"{_C['yellow']}{n_be}({ep:.1f}%){_C['reset']}] {n_total} stems")
+            _reset_step_ts()
+
+            # Clean: delete ALL .o files for a from-scratch build
+            for sub in ('mis', 'mds', 'bd'):
+                d = build_curr / sub
+                for f in d.glob('*.o'):
+                    f.unlink(missing_ok=True)
+
+            build_curr.mkdir(parents=True, exist_ok=True)
+            build_nastran95._setup_build_dir(build_curr, cpp_candidates_dir=cpp_candidates)
+
+            # Build + benchmark
+            b_start = time.monotonic()
+            if n_pass == 0:
+                # Pure Fortran baseline
+                ok, fort_build_output = build_nastran95._build_fort(build_curr, jobs, fflags, clean=True)
+                if ok:
+                    proc = subprocess.Popen(
+                        [sys.executable, str(BENCHMARK_SCRIPT), '--build-dir', str(build_curr),
+                         '--timeout', '10', '--max-test-time', '30'],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        text=True, cwd=PROJECT_ROOT, start_new_session=True)
                     try:
-                        pgid = os.getpgid(proc.pid)
-                        os.killpg(pgid, signal.SIGKILL)
-                    except (ProcessLookupError, OSError):
-                        proc.kill()
-                    stdout, stderr = proc.communicate()
-                    bench_output = (stdout or '') + '\n' + (stderr or '')
-                _write_log(log_dir / 'baseline.log', fort_build_output + '\n' + bench_output)
-                ok = (proc.returncode == 0)
-        else:
-            # Mixed: build with current PASS set
-            pass_stems = {s for s, st in stem_status.items() if st == 'PASS'}
-            ok, build_output, fail_details, _ = _build_and_benchmark(
-                stem_status, cfg, build_curr, cpp_candidates,
-                fflags, cxxflags, jobs, incremental=incr)
+                        stdout, stderr = proc.communicate(timeout=60)
+                        bench_output = (stdout or '') + '\n' + (stderr or '')
+                    except subprocess.TimeoutExpired:
+                        try:
+                            pgid = os.getpgid(proc.pid)
+                            os.killpg(pgid, signal.SIGKILL)
+                        except (ProcessLookupError, OSError):
+                            proc.kill()
+                        stdout, stderr = proc.communicate()
+                        bench_output = (stdout or '') + '\n' + (stderr or '')
+                    build_output = fort_build_output + '\n' + bench_output
+                    ok = (proc.returncode == 0)
+                else:
+                    build_output = fort_build_output
+            else:
+                # Mixed baseline
+                ok, build_output, fail_details, bench_elapsed = _build_and_benchmark(
+                    stem_status, cfg, build_curr, cpp_candidates,
+                    fflags, cxxflags, jobs, incremental=False)
+            b_elapsed = time.monotonic() - b_start
             _write_log(log_dir / 'baseline.log', build_output)
 
-        if not ok:
-            print(f"{_ts()} {_C['red']}Baseline build or benchmark FAILED — aborting{_C['reset']}")
-            sys.exit(1)
+            # Parse benchmark
+            bc = _parse_bench_counts(build_output)
+            if not ok:
+                baseline_status = 'BUILD_FAIL'
+            elif bc['crash'] > 0:
+                baseline_status = 'CRASHED'
+            elif bc['timeout'] > 0:
+                baseline_status = 'TIMEOUT'
+            elif bc['diff'] > 0:
+                baseline_status = 'FAIL'
+            else:
+                baseline_status = 'PASS'
 
-        # Determine baseline status from benchmark output
-        if n_pass == 0:
-            baseline_status = 'PASS'
-            for line in bench_output.splitlines():
-                s = line.strip()
-                if s.startswith('CRASHED'):
-                    baseline_status = 'CRASHED'
-                    break
-                elif s.startswith(('TIMEOUT', 'SLOW')):
-                    if baseline_status != 'CRASHED':
-                        baseline_status = 'TIMEOUT'
-                elif s.startswith('FAIL '):
-                    if baseline_status == 'PASS':
-                        baseline_status = 'FAIL'
-        else:
-            baseline_status = 'PASS'
-            if fail_details:
-                first_fail = fail_details.split(';')[0].strip()
-                if first_fail.startswith('CRASHED'):
-                    baseline_status = 'CRASHED'
-                elif first_fail.startswith(('TIMEOUT', 'SLOW')):
-                    baseline_status = 'TIMEOUT'
-                elif first_fail.startswith('FAIL '):
-                    baseline_status = 'FAIL'
+            tag = baseline_status.lower()
+            cnt = bc.get(tag if tag in ('crash', 'timeout', 'diff') else 'p', bc['p'])
+            bench_tag = f"{_color_status(baseline_status)}({cnt})" if cnt else _color_status(baseline_status)
+            print(f"    {_ts(step_override=b_elapsed)} {_STATUS_COLOR.get(baseline_status, '')}baseline {_color_status(baseline_status)}")
+            if baseline_status != 'BUILD_FAIL':
+                print(f"    {_ts()} benchmark {bench_tag}")
+            print(f"    {_ts()} log: {log_dir / 'baseline.log'}")
 
-        print(f"    {_ts()} {_STATUS_COLOR.get(baseline_status, '')}baseline {_color_status(baseline_status)}")
-        # If no PASS yet, mark first TODO as WIP so main loop has work
-        if n_pass == 0:
+            # Baseline failure → abort immediately (even with -k)
+            if baseline_status != 'PASS':
+                print(f"{_ts()} {_C['red']}Baseline {_color_status(baseline_status)} — aborting{_C['reset']}")
+                sys.exit(1)
+
+            # Baseline PASS — mark first TODO as WIP so next iteration has work
             for k in stem_status:
                 if stem_status[k] == 'TODO':
                     stem_status[k] = 'WIP'
@@ -594,19 +602,16 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                     (build_curr / sd / f'{Path(fn).stem}.o').unlink(missing_ok=True)
                     break
             _save()
-        # If there ARE PASS stems, main loop will find no WIP/TODO and exit
-        if use_latest:
-            if build_latest.exists():
-                shutil.rmtree(build_latest)
-            shutil.copytree(str(build_curr), str(build_latest), symlinks=True)
-            print(f"    copied curr → latest")
-        # Fall through to main loop
+            if use_latest:
+                if build_latest.exists():
+                    shutil.rmtree(build_latest)
+                shutil.copytree(str(build_curr), str(build_latest), symlinks=True)
+                print(f"    copied curr → latest")
+            continue
 
-    # Snapshot src/ mtimes for change detection across iterations
-    _src_mtimes = _snapshot_src_mtimes()
-
-    # ── Main loop ──
-    while True:
+        # ═══════════════════════════════════════════════════════════
+        # Normal iteration — single WIP stem
+        # ═══════════════════════════════════════════════════════════
         next_key = _strategy_next_key(stem_status)
         if not next_key:
             break
@@ -621,7 +626,6 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
             _save()
 
         pass_wip = {s for s, st in stem_status.items() if st in ('PASS', 'WIP')}
-        n_pass = sum(1 for st in stem_status.values() if st == 'PASS')
         n_cpp = len(pass_wip)
         n_f = len(stem_status) - n_cpp
 
@@ -692,7 +696,6 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
             cnt = bc['timeout']
         elif fail_details:
             first = fail_details.split(';')[0].strip()
-            # Normalize: "CRASHED(exit=-11)" → "CRASHED", "FAIL ..." → "FAIL"
             raw = first.split()[0].rstrip(':')
             if raw.startswith('CRASHED'):
                 tag_name = 'CRASHED'

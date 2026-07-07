@@ -377,7 +377,7 @@ def main():
             reason = r.get('reason', 'ERROR')
             print(f"{reason} ({elapsed:.1f}s)")
             counts['FAIL'] += 1
-            summary.append(f"{reason}\t{name}\t{elapsed:.1f}s")
+            summary.append(f"{reason}    {name}    {elapsed:.1f}s")
             if not args.keep_temps:
                 _clean_dir(work_dir)
             continue
@@ -385,7 +385,7 @@ def main():
         if args.max_test_time and elapsed > args.max_test_time:
             print(f"SLOW ({elapsed:.1f}s > {args.max_test_time}s)")
             counts['FAIL'] += 1
-            summary.append(f"SLOW\t{name}\t{elapsed:.1f}s")
+            summary.append(f"SLOW    {name}    {elapsed:.1f}s")
             if not args.keep_temps:
                 _clean_dir(work_dir)
             continue
@@ -419,7 +419,7 @@ def main():
                         f.write(f"\n--- Line {lineno} ---\n  Got:      {gl}\n  Expected: {bl}\n")
 
         verdict = 'PASS' if match else 'FAIL'
-        summary.append(f"{verdict}\t{name}\t{len(diffs)} diffs\t{elapsed:.1f}s")
+        summary.append(f"{verdict}    {name}    {len(diffs)} diffs    {elapsed:.1f}s")
         counts[verdict] += 1
 
         if match:

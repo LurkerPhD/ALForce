@@ -6701,9 +6701,35 @@ class CppGenerator:
                             if vals:
                                 data_map[tgt_name.lower()] = vals
                 else:
-                    entry_data = self._distribute_data_values(targets, values, stmt)
-                    for k, v in entry_data.items():
-                        data_map[k] = v
+                    # Use dimension-aware distribution: a target with DIMENSION(2)
+                    # gets 2 values, not 1.  Same logic as _build_data_map.
+                    dim_map = self._get_body_dim_map(body)
+                    val_idx = 0
+                    for tgt in targets:
+                        if not isinstance(tgt, dict):
+                            continue
+                        tgt_name = tgt.get("name", "")
+                        if not tgt_name:
+                            continue
+                        tgt_low = tgt_name.lower()
+                        n_needed = dim_map.get(tgt_low, 1)
+                        vals = []
+                        for _ in range(n_needed):
+                            if val_idx < len(values):
+                                v = values[val_idx]
+                                val_idx += 1
+                                if isinstance(v, dict):
+                                    raw, lit_type = self._resolve_data_node(v)
+                                    if lit_type == "HOLLERITH":
+                                        vals.append(("HOLLERITH", raw))
+                                    elif isinstance(raw, str) and raw.startswith("'"):
+                                        vals.append(self._fort_string_to_cpp(raw))
+                                    else:
+                                        vals.append(raw)
+                                else:
+                                    vals.append(v)
+                        if vals:
+                            data_map[tgt_low] = vals
         self._current_data_map = data_map
         # Collect COMMON and EQUIVALENCE info (needed before _pending_merge_decls)
         common_names = set()

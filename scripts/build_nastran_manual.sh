@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # =============================================================================
-# build_nastran_fort.sh -- NASTRAN-95 Fortran manual build
+# build_nastran_manual.sh -- NASTRAN-95 Fortran manual build
 # =============================================================================
 # Every gfortran command is written explicitly -- no loops, no functions,
 # no Makefiles, no Python.
 #
 # Usage:
-#   ./scripts/build_nastran_fort.sh                 # debug build
-#   ./scripts/build_nastran_fort.sh -r              # release build (-O2)
-#   ./scripts/build_nastran_fort.sh -c              # clean before build
-#   ./scripts/build_nastran_fort.sh -b /path/to/dir # custom build dir
+#   ./scripts/build_nastran_manual.sh                 # debug build
+#   ./scripts/build_nastran_manual.sh -r              # release build (-O2)
+#   ./scripts/build_nastran_manual.sh -c              # clean before build
+#   ./scripts/build_nastran_manual.sh -b /path/to/dir # custom build dir
 #
 # Output: <build_dir>/bin/nastran
 # =============================================================================
@@ -1957,7 +1957,7 @@ $FC $FFLAGS \
     "${MDS_LINK_OBJS[@]}" \
     "$BUILD_BD"/*.o \
     "$BUILD_MIS/libnastran.a" \
-    -Wl,--no-warn-mismatch
+    -Wl,-w
 
 echo "  chkfil"
 $FC $FFLAGS -o "$BUILD_BIN/chkfil" "$SOURCE_MDS/chkfil.f"

@@ -143,26 +143,40 @@ def compare_outputs(gen_text, base_text, rtol=0.05):
 # ═══════════════════════════════════════════════════════════════════
 
 def find_tests(pattern=None):
-    verif = NASTRAN_ROOT / 'verification'
-    dirs = sorted(d for d in verif.iterdir()
-                  if d.is_dir() and not d.name.startswith('.') and d.name != 'Archive')
+    """Discover tests from Archive/inp (inputs) and Archive/demoout (baselines).
+
+    Returns a list of dicts: {name, dir, inp, out, baseline_exists}.
+    ``name`` is the canonical test name (e.g. D01-00-0A).
+    """
+    inp_dir = NASTRAN_ROOT / 'verification' / 'Archive' / 'inp'
+    out_dir = NASTRAN_ROOT / 'verification' / 'Archive' / 'demoout'
+
     if pattern:
-        dirs = sorted(verif.glob(pattern))
+        inps = sorted(inp_dir.glob(pattern.lower() + '.inp'))
+    else:
+        inps = sorted(inp_dir.glob('*.inp'))
 
     tests = []
-    archive_out = verif / 'Archive' / 'demoout'
-    for d in dirs:
-        name = d.name
-        stem = name.lower().replace('-', '')
-        inp = d / f'{stem}.inp'
-        out = d / f'{stem}.out'
-        if not out.exists():
-            out = archive_out / f'{stem}.out'
-        if inp.exists():
-            tests.append({'name': name, 'dir': d, 'inp': inp,
-                          'out': out if out.exists() else None,
-                          'baseline_exists': out.exists()})
+    for inp in inps:
+        stem = inp.stem                     # e.g. "d01000a"
+        name = _stem_to_name(stem)          # e.g. "D01-00-0A"
+        out = out_dir / f'{stem}.out'
+        tests.append({
+            'name': name,
+            'dir': inp.parent,              # Archive/inp
+            'inp': inp,
+            'out': out if out.exists() else None,
+            'baseline_exists': out.exists(),
+        })
     return tests
+
+
+def _stem_to_name(stem: str) -> str:
+    """Convert lowercase stem like 'd01000a' to canonical 'D01-00-0A'."""
+    s = stem.upper()
+    if len(s) >= 6:
+        s = s[0] + s[1:3] + '-' + s[3:5] + '-' + s[5:]
+    return s
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -353,7 +367,7 @@ def main():
         if name in BLACKLIST and not args.test:
             print(f"  [SKIP]  {name}  (blacklisted)")
             counts['SKIP'] += 1
-            summary.append(f"SKIP (blacklist)\t{name}")
+            summary.append(f"SKIP (blacklist)    {name}")
             continue
 
         if not test['baseline_exists']:

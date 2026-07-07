@@ -524,12 +524,9 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                   f"{_C['red']}{n_bf}({bp:.1f}%){_C['reset']} | "
                   f"{_C['yellow']}{n_be}({ep:.1f}%){_C['reset']}] {n_total} stems")
             _reset_step_ts()
-
-            # Clean: delete ALL .o files for a from-scratch build
-            for sub in ('mis', 'mds', 'bd'):
-                d = build_curr / sub
-                for f in d.glob('*.o'):
-                    f.unlink(missing_ok=True)
+            print(f"    {_C['yellow']}baseline build → purging {build_curr}{_C['reset']}")
+            if build_curr.exists():
+                shutil.rmtree(build_curr)
 
             build_curr.mkdir(parents=True, exist_ok=True)
             build_nastran95._setup_build_dir(build_curr, cpp_candidates_dir=cpp_candidates)
@@ -591,7 +588,7 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
 
             # Baseline failure → abort immediately (even with -k)
             if baseline_status != 'PASS':
-                print(f"{_ts()} {_C['red']}Baseline {_color_status(baseline_status)} — aborting{_C['reset']}")
+                print(f"    {_ts()} {_C['red']}Baseline {_color_status(baseline_status)} — aborting{_C['reset']}")
                 sys.exit(1)
 
             # Baseline PASS — mark first TODO as WIP so next iteration has work

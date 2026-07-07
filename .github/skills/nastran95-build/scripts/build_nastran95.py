@@ -93,7 +93,7 @@ def _get_flags(mode: str) -> tuple[str, str]:
         ])
     else:  # debug
         fflags = ' '.join([
-            '-g -w', '-fno-range-check', '-fno-automatic', '-fcray-pointer',
+            '-O0', '-g', '-w', '-fno-range-check', '-fno-automatic', '-fcray-pointer',
             '-fallow-argument-mismatch', '-fallow-invalid-boz',
         ])
         cxxflags = ' '.join([

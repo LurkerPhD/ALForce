@@ -371,7 +371,7 @@ def main():
         print(f"[{ts()}] 剩余需求数量:{len(todos)}，当前处理: {test_name}")
 
         # 调用 copilot（实时输出到终端）
-        cmd = ["copilot", "-p", gen_prompt(test_name), "--allow-all-tools", "--resume", "f2c"]
+        cmd = ["copilot", "-p", gen_prompt(test_name), "--allow-all-tools", "--continue"]
         print(f"[{ts()}] 调用 {' '.join(cmd)}")
         run_command(cmd)
 

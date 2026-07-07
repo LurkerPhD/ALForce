@@ -1,0 +1,2 @@
+# Only main.f is converted to C++; lib.f stays native Fortran
+main.f

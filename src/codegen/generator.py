@@ -178,6 +178,7 @@ class CppGenerator:
         self._target_vars: set = set()  # Fortran 90 TARGET variable names in current scope
         self._parameter_vars: set = set()  # Fortran PARAMETER variable names in current scope
         self._non_constexpr_params: set = set()  # PARAMETER names emitted without constexpr
+        self._pending_implied_bodies: list[list] = []  # trailing label bodies from implied_program
         self._current_module: str = ""  # module name when emitting module-contained subprograms
         self._module_proc_map: dict[str, str] = {}  # procname.lower() → module_name.lower()
         self._namelist_groups: dict[str, list] = {}  # nml_group.lower() → [var_names]
@@ -1836,6 +1837,20 @@ class CppGenerator:
 
             if any(unit.get("__type__") in ("Subroutine", "Function") for unit in units):
                 self._emit()
+            # Pre-scan for implied_program bodies (trailing labels referenced
+            # by goto/alt-return in main).  These must be emitted inside main's
+            # function scope, so collect them before _emit_program is called.
+            # Only merge into the main program when there IS a main program to
+            # absorb them — standalone implied_programs are emitted normally.
+            self._pending_implied_bodies = []
+            _has_main = any(_u.get("__type__") == "Program" and _u.get("name") != "implied_program"
+                           for _u in units)
+            if _has_main:
+                for _u in units:
+                    if _u.get("__type__") == "Program" and _u.get("name") == "implied_program":
+                        _ib = _u.get("body", [])
+                        if _ib:
+                            self._pending_implied_bodies.append(_ib)
 
             # Process units to emit declarations + body.
             # Save/restore _declared_dims per-unit to prevent dimension leakage
@@ -2480,11 +2495,10 @@ class CppGenerator:
         unit_type = unit.get("__type__", "")
         name = unit.get("name", "")
 
-        # Skip implied_program units that are empty placeholders from dangling comments
+        # Skip implied_program units whose bodies were pre-collected and
+        # emitted inside the main program function by _emit_program.
         if unit_type == "Program" and name == "implied_program":
-            body = unit.get("body", [])
-            # Only skip if body has no meaningful statements
-            if not body:
+            if self._pending_implied_bodies:
                 return
 
         if unit_type == "Program":
@@ -5727,6 +5741,19 @@ class CppGenerator:
                     continue
             self._emit_statement(stmt)
             stmt_index += 1
+        # Emit trailing implied_program bodies (labels referenced by alt-return/goto).
+        # These must be inside the same function scope for C++ goto to work.
+        if self._pending_implied_bodies:
+            for _ibody in self._pending_implied_bodies:
+                for _istmt in _ibody:
+                    self._emit_statement(_istmt)
+            self._pending_implied_bodies.clear()
+        # Emit missing alt-return label targets as no-ops (CONTINUE behavior).
+        # The parser may not produce label statements for implied_program labels.
+        for _lbl in sorted(getattr(self, '_goto_target_labels', set())):
+            if _lbl not in getattr(self, '_used_labels', set()):
+                self._emit(f"label_{_lbl}: ;")
+                self._used_labels.add(_lbl)
         self._emit("return 0;")
         self.indent_level -= 1
         self._emit("}")
@@ -10888,6 +10915,11 @@ class CppGenerator:
             args = stmt.get("args", [])
             if len(args) >= 2:
                 self._emit(f"f2c::getarg({self._expr_str(args[0])}, {self._expr_str(args[1])});")
+            return
+        if name_upper == "EXIT" and name_upper not in self._known_subroutines:
+            args = stmt.get("args", [])
+            arg_strs = [self._expr_str(a) for a in args]
+            self._emit(f"std::exit({', '.join(arg_strs)});")
             return
         if name_upper == "CPU_TIME" and name_upper not in self._known_subroutines:
             args = stmt.get("args", [])

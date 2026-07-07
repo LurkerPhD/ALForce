@@ -674,6 +674,7 @@ FORTRAN_INTRINSIC_TO_C = {
     "MINVAL":      "f2c::minval",
     "MAXLOC":      "f2c::maxloc",
     "MINLOC":      "f2c::minloc",
+    "EXIT":        "std::exit",
     "SIZE":        "f2c::size",
     "DOT_PRODUCT": "f2c::dot_product",
     "MATMUL":      "f2c::matmul",

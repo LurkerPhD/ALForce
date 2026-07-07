@@ -75,6 +75,17 @@ For multi-step tasks, state a brief plan:
 - "I think" is not acceptable — show output, logs, or test results.
 - If you cannot test, say so explicitly and explain why.
 
+## 6.5. Never Manually Edit `f2c_state.json`
+
+**`f2c_state.json` is the system state — do NOT touch it.** Only `workaholic.py` (the siege process) may update this file.
+
+Manual edits cause:
+- Stale/Missing states → siege skips files or processes wrong ones
+- Incorrect PASS markers → build failures from untested C++ files  
+- Lost progress → previous successful conversions need re-validation
+
+If `f2c_state.json` becomes corrupted, the only valid fix is to delete it and let workaholic.py regenerate from scratch with `--init`.
+
 ## 7. Never Change Compiler/Platform Flags Speculatively
 
 **Compiler flags are a design constraint, not a knob to tweak.**
@@ -104,6 +115,27 @@ For multi-step tasks, state a brief plan:
 - NASTRAN benchmark must always show `PASS: 129, FAIL: 0` — no exceptions.
 - If a constraint seems overly strict, ask the author rather than assuming it can be relaxed.
 
+## 9. TDD-Driven: No Change Without a Failing Test Case
+
+**All deepf2c modifications must originate from actual runtime errors encountered in real use. Every fix starts with a minimal, committed test case.**
+
+Before modifying ANY file under `src/`:
+
+1. **Find the failure in actual use** — a build error, runtime crash, or DIFF from a real project (e.g., NASTRAN-95 incremental conversion).
+2. **Isolate a minimal test case** under `tests/` that meets ALL of:
+   - ✅ Fortran version builds and runs correctly with gfortran/ifort, exits without error
+   - ✅ Uses stdout/screen output to demonstrate whether the functionality is correct
+   - ✅ Current deepf2c fails on conversion, build, run, or DIFF for this case
+   - ✅ The test can be a single `.f` file or a multi-file directory, as needed
+3. **Commit the failing test case alone** — `git add tests/<name>.* && git commit -m "gap: <description>"`
+4. **Only then modify `src/`** — changes must be limited to making the newly-added test PASS. Never directly modify the external project files (NASTRAN-95, etc.) that triggered the discovery.
+5. **Full regression** — `python3 run.py --int8` and `python3 run.py` must show 0 FAIL, 0 new DIFF.
+6. **Commit the fix separately** from the test case.
+
+**deepf2c development and external project engineering are decoupled.** The transpiler improves through isolated, reproducible test cases — not by patching generated code or tweaking external project sources.
+
+**Rationale:** This ensures every fix is general, verifiable, and prevents regressions. Without a committed test, a "fix" is just speculation.
+
 ---
 
 ## Project: DeepF2C
@@ -131,8 +163,10 @@ pypy3 upd_todo.py                    # Generate todo.md from build logs
 | **Always `--int8`** | Matches reference ifort configuration. |
 | **Gap tests must compile and run with Fortran** | Fortran 版本必须编译通过且运行时无报错（除非测试本身就是检查报错）。验证：`pypy3 run.py --run fort <name>` |
 | **Never modify external project files** | NASTRAN-95 等外部工程的 Fortran 源码是基准，绝不能修改。我们的工作是把它的功能原封不动迁移到 C++ |
+| **Never touch `f2c_state.json`** | 系统状态文件，只能由 `workaholic.py` (siege) 更新。手动修改会破坏增量转换流程。 |
 | **Pre-commit triad** | Full regression + `todo.md` update + spec doc `docs/spec/NN-desc.md`. |
 | **Commit message** | English, with `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>` |
+| **Pollution verification** | 只用 `scripts/build_nastran_manual.sh` 做零污染构建验证，禁止自己写 g++ 命令或手动换 .o 文件。见 AGENTS.md 的 Pollution Verification 章节。 |
 
 ### Common Pitfalls
 

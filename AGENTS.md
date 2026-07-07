@@ -356,6 +356,46 @@ pypy3 .github/skills/nastran95-build-cpp/scripts/build_nastran95_cpp.py -t <stem
 pypy3 .github/skills/nastran95-benchmark/scripts/benchmark.py --build-dir build_nastran/nastran_cpp
 ```
 
+### Pollution Verification with Manual Build
+
+When siege reports a FAIL/BUILD_FAIL/DIFF for any file, the curr
+directory may contain stale artifacts from previous experiments. Use the
+explicit manual build script to reproduce the exact build configuration
+in a fresh directory:
+
+```bash
+# 1. Copy the script to a temp location for editing
+cp scripts/build_nastran_manual.sh /tmp/my_test.sh
+
+# 2. Edit /tmp/my_test.sh: freely toggle any subset of gfortran lines
+#    to g++ commands.  Change any number of lines — one, many, or all.
+#     Before:  $FC $FFLAGS -c -o "$BUILD_MIS/foo.o" "$SOURCE_MIS/foo.f"
+#     After:   g++ -std=c++17 -O2 -fcf-protection=none \
+#                -I$PROJECT_ROOT/src -I$PROJECT_ROOT/src/runtime \
+#                -I$PROJECT_ROOT/build_nastran/cpp_candidates \
+#                -c -o "$BUILD_MIS/foo.o" \
+#                $PROJECT_ROOT/build_nastran/cpp_candidates/mis/foo.cpp
+
+# 3. Build + benchmark
+bash /tmp/my_test.sh -r -c -b /tmp/nastran_cpp_test
+pypy3 .github/skills/nastran95-benchmark/scripts/benchmark.py --build-dir /tmp/nastran_cpp_test
+
+# 4. Build a different combination (e.g. pure Fortran) for comparison
+bash scripts/build_nastran_manual.sh -r -c -b /tmp/nastran_fort
+pypy3 .github/skills/nastran95-benchmark/scripts/benchmark.py --build-dir /tmp/nastran_fort
+```
+
+Key points:
+- **Any subset** (1 file, 10 files, all files) can be toggled to C++.
+- Each `-b` flag uses a fresh directory → zero cross-contamination.
+- No Makefile caching, no stale PCH — every compile command is explicit.
+- Compare results across different mixes to isolate which file(s)
+  actually cause a regression vs. being victims of stale artifacts.
+
+> **Rule**: This script is the ONLY tool for build verification. Do NOT
+> write ad-hoc g++ commands, manually swap .o files, or use other
+> temporary scripts — they introduce subtle pollution and waste time.
+
 ### Gap Tests (Known Parse Failures)
 
 Test files prefixed with `gap_` in `tests/` are **intentional failures** — they document Fortran syntax patterns that DeepF2C cannot yet parse. Each gap test:

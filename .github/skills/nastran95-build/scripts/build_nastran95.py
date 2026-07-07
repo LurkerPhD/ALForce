@@ -26,7 +26,6 @@ import argparse
 import json
 import hashlib
 import time
-import os
 from pathlib import Path
 from os import cpu_count
 
@@ -440,7 +439,7 @@ CB_FIX_OBJ = {cb_fix_obj}
 all: $(BIN_DIR)/nastran $(BIN_DIR)/chkfil $(BIN_DIR)/nastplot
 
 $(BIN_DIR)/nastran: nastran.f90 $(NASTTRAN_OBJS) $(BD_OBJS) text77.o $(LIBNASTRAN) $(CB_FIX_OBJ) | $(BIN_DIR)
-\t$(FC) $(FFLAGS) -o $@ $< $(NASTTRAN_OBJS) $(BD_OBJS) text77.o $(CB_FIX_OBJ) $(LIBNASTRAN) $(FCOMLIB) $(LDFLAGS)
+\t$(FC) $(FFLAGS) -o $@ $< $(NASTTRAN_OBJS) $(BD_OBJS) text77.o $(CB_FIX_OBJ) $(LIBNASTRAN) $(FCOMLIB) $(LDFLAGS) -Wl,--no-warn-mismatch
 
 $(BIN_DIR)/chkfil: chkfil.f | $(BIN_DIR)
 \t$(FC) $(FFLAGS) -o $@ $<
@@ -591,7 +590,6 @@ def _build_all_mixed(build_dir: Path, jobs: int, fflags: str = '', cxxflags: str
     build_mis = build_dir / 'mis'
     build_bd  = build_dir / 'bd'
     build_mds = build_dir / 'mds'
-    build_bin = build_dir / 'bin'
 
     if not incremental:
         _clean_objects(build_dir)
@@ -634,13 +632,6 @@ def _build_all_mixed(build_dir: Path, jobs: int, fflags: str = '', cxxflags: str
     if result.returncode != 0:
         return False, '\n\n'.join(parts)
 
-    # ── Install shared library to bin/ ──
-    build_bin.mkdir(parents=True, exist_ok=True)
-    libfcom_src = build_dir / 'libfcom.so'
-    if libfcom_src.exists():
-        tmp = build_bin / 'libfcom.so.tmp'
-        shutil.copy2(str(libfcom_src), str(tmp))
-        os.replace(str(tmp), str(build_bin / 'libfcom.so'))
     return True, '\n\n'.join(parts)
 
 
@@ -817,13 +808,13 @@ default: $(BIN_DIR)/nastran
 all: $(BIN_DIR)/nastran $(BIN_DIR)/chkfil $(BIN_DIR)/nastplot
 
 $(BIN_DIR)/nastran: nastran.f90 $(NASTTRAN_OBJS) $(BD_OBJS) text77.o $(LIBNASTRAN) | $(BIN_DIR)
-\t$(FC) $(FFLAGS) -o $@ $< $(NASTTRAN_OBJS) $(BD_OBJS) text77.o $(LIBNASTRAN)
+\t$(FC) $(FFLAGS) -o $@ $< $(NASTTRAN_OBJS) $(BD_OBJS) text77.o $(LIBNASTRAN) -Wl,--no-warn-mismatch
 
 $(BIN_DIR)/chkfil: chkfil.f | $(BIN_DIR)
 \t$(FC) $(FFLAGS) -o $@ $<
 
 $(BIN_DIR)/ff: ff.f $(FF_OBJS) | $(BIN_DIR)
-\t$(FC) $(FFLAGS) -o $@ $< $(FF_OBJS) $(LIBNASTRAN)
+\t$(FC) $(FFLAGS) -o $@ $< $(FF_OBJS) $(LIBNASTRAN) -Wl,--no-warn-mismatch
 
 $(BIN_DIR)/nastplot: nastplot.f | $(BIN_DIR)
 \t$(FC) $(FFLAGS) -o $@ $<
@@ -856,28 +847,6 @@ clean:
 # ═══════════════════════════════════════════════════════════════
 # Build orchestrators
 # ═══════════════════════════════════════════════════════════════
-
-def _clean_cpp_h(build_dir: Path) -> None:
-    """Remove all .cpp/.h/.o files from the build subdirs (fallback to .f symlinks).
-
-    Stale .o files from C++ compilation must be cleaned too — otherwise ``ar``
-    picks them up when rebuilding ``libnastran.a``, and the C++ version stays
-    linked even after the file fell back to Fortran.
-    """
-    for sub in ('mis', 'mds', 'bd'):
-        d = build_dir / sub
-        for f in list(d.glob('*.cpp')) + list(d.glob('*.h')):
-            f.unlink(missing_ok=True)
-        # Also remove .o files whose .cpp was just deleted (stale C++ objects)
-        for f in list(d.glob('*.o')):
-            stem = f.stem
-            cpp_src = d / f'{stem}.cpp'
-            f_src = d / f'{stem}.f'
-            if not cpp_src.exists() and f_src.is_symlink():
-                # This .o came from C++ compilation but the .cpp is gone —
-                # it must be rebuilt from Fortran. Remove stale .o.
-                f.unlink(missing_ok=True)
-
 
 def _build_fort(build_dir: Path, jobs: int, fflags: str, clean: bool) -> tuple[bool, str]:
     """Pure Fortran build — matches build_nastran95_fort.py exactly.
@@ -939,17 +908,8 @@ def _build_fort(build_dir: Path, jobs: int, fflags: str, clean: bool) -> tuple[b
     msg = f"    {_ts()} NASTRAN executables built successfully"
     print(msg); all_out.append(msg)
 
-    # Install to bin/ for benchmark compatibility
-    bin_dir = build_dir / 'bin'
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    for exe in ('nastran', 'chkfil', 'ff', 'nastplot'):
-        src = build_mds / exe
-        if src.exists():
-            tmp = bin_dir / f'{exe}.tmp'
-            shutil.copy2(str(src), str(tmp))
-            os.replace(str(tmp), str(bin_dir / exe))
-
     # Build tag
+    bin_dir = build_dir / 'bin'
     nastran_exe = bin_dir / 'nastran'
     _write_build_tag(build_dir, nastran_exe, clean)
     msg = f"    {_ts()} Build complete — {nastran_exe}"

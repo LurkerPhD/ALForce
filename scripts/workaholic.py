@@ -36,7 +36,9 @@ def _write_log(path: Path, content: str) -> None:
     path.write_text(f"# Log created: {ts}\n{content}")
 
 # ── Import skill modules ──────────────────────────────────────
-_SKILLS = Path(__file__).resolve().parent.parent.parent
+_SCRIPT_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = _SCRIPT_DIR.parent
+_SKILLS = PROJECT_ROOT / '.github' / 'skills'
 _BUILD_DIR   = _SKILLS / 'nastran95-build' / 'scripts'
 _CONVERT_DIR = _SKILLS / 'convert' / 'scripts'
 for d in (_BUILD_DIR, _CONVERT_DIR):
@@ -45,8 +47,8 @@ for d in (_BUILD_DIR, _CONVERT_DIR):
 import build_nastran95
 from build_nastran95 import _ts, _reset_ts, _reset_step_ts
 import convert_project
+from agent_runner import run_agent
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent.parent
 RUN_PIPELINE = PROJECT_ROOT / 'run_pipeline.py'
 BENCHMARK_SCRIPT = (
     PROJECT_ROOT / '.github' / 'skills' / 'nastran95-benchmark'
@@ -223,22 +225,6 @@ def _symlink_or_copy(src: Path, dst: Path) -> None:
         dst.symlink_to(src.resolve())
     except OSError:
         shutil.copy2(str(src), str(dst))
-
-
-def _run_copilot(stem: str, subdir: str, status: str, build_dir: Path) -> int:
-    prompt_json = json.loads((PROJECT_ROOT / 'prompt.json').read_text())
-    copilot_env = dict(prompt_json.get('copilot_env', {}))
-    key = f"{subdir}/{stem}"
-    first_todo = f"{key} 任务失败： {status}"
-    prompt = '\n'.join(prompt_json['nastran']).format(key=key, first_todo=first_todo)
-    env = {**os.environ, **copilot_env}
-    print(f"prompt: {prompt}")
-    cmd = ["copilot", "-p", prompt, "--allow-all-tools", "--continue"]
-    print(f"    [{_C['cyan']}copilot{_C['reset']}] Invoking nastran-debug for {key} ...")
-    proc = subprocess.run(cmd, env=env, cwd=PROJECT_ROOT)
-    result = 'PASS' if proc.returncode == 0 else 'FAIL'
-    print(f"    [{_C['cyan']}copilot{_C['reset']}] Result: {result}")
-    return proc.returncode
 
 
 def _reconvert_all(all_stems: set[str], cpp_candidates: Path, build_dir: Path,
@@ -429,7 +415,8 @@ def _strategy_next_key(stem_status: dict[str, str]) -> str:
 def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                  resume: bool = False, retry: bool = False,
                  reset: bool = False,
-                 keep_going: bool = False, copilot: bool = False,
+                 keep_going: bool = False, fix: bool = False,
+                 agent: str = "copilot",
                  incremental: bool = False,
                  strategy: str = 'rotate') -> None:
     """1-by-1 incremental replacement loop.
@@ -483,8 +470,8 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
         state_path.write_text(json.dumps(state, indent=2))
 
     log_dir.mkdir(parents=True, exist_ok=True)
-    MAX_COPILOT_ATTEMPTS = 20
-    copilot_attempts: dict[str, int] = {}
+    MAX_FIX_ATTEMPTS = 20
+    fix_attempts: dict[str, int] = {}
 
     # -k=keep_going: fallback to Fortran on failure; default: keep .cpp
     no_fallback = not keep_going
@@ -619,7 +606,7 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
 
         if old_status == 'TODO':
             stem_status[next_key] = 'WIP'
-            copilot_attempts[next_key] = 0
+            fix_attempts[next_key] = 0
             _save()
 
         pass_wip = {s for s, st in stem_status.items() if st in ('PASS', 'WIP')}
@@ -765,12 +752,22 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
         _save()
 
         # Copilot retry
-        if copilot:
-            n_attempts = copilot_attempts.get(next_key, 0)
-            if n_attempts < MAX_COPILOT_ATTEMPTS:
-                copilot_attempts[next_key] = n_attempts + 1
+        if fix:
+            n_attempts = fix_attempts.get(next_key, 0)
+            if n_attempts < MAX_FIX_ATTEMPTS:
+                fix_attempts[next_key] = n_attempts + 1
                 py_before = _snapshot_py_files()
-                rc = _run_copilot(next_stem, subdir, status, build_curr)
+                key = f"{subdir}/{next_stem}"
+                prompt_json = json.loads((PROJECT_ROOT / 'prompt.json').read_text())
+                copilot_env = dict(prompt_json.get('copilot_env', {}))
+                first_todo = f"{key} 任务失败： {status}"
+                prompt = '\n'.join(prompt_json['nastran']).format(key=key, first_todo=first_todo)
+                print(f"prompt: {prompt}")
+                env = copilot_env if agent == "copilot" else None
+                print(f"    [{_C['cyan']}{agent}{_C['reset']}] Invoking nastran-debug for {key} ...")
+                rc = run_agent(prompt, agent=agent, env=env, cwd=PROJECT_ROOT)
+                result = 'PASS' if rc == 0 else 'FAIL'
+                print(f"    [{_C['cyan']}{agent}{_C['reset']}] Result: {result}")
                 if rc == 0:
                     py_after = _snapshot_py_files()
                     if py_after != py_before:
@@ -781,15 +778,15 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                         _reconvert_all(pass_wip2, cpp_candidates, build_curr, cfg)
                         f2, c2 = build_nastran95._get_flags(mode)
                         build_nastran95._regenerate_makefiles(build_curr, pass_wip2, f2, c2)
-                # Regardless of copilot outcome: keep as WIP, delete .o,
+                # Regardless of fix outcome: keep as WIP, delete .o,
                 # let next loop iteration verify the result.  Do NOT advance
                 # the WIP pointer — stay on this stem until it passes or
-                # copilot gives up.
+                # auto-fix gives up.
                 stem_status[next_key] = 'WIP'
                 (build_curr / subdir / f'{next_stem}.o').unlink(missing_ok=True)
                 _save()
             else:
-                print(f"    copilot gave up after {MAX_COPILOT_ATTEMPTS} attempts — "
+                print(f"    auto-fix gave up after {MAX_FIX_ATTEMPTS} attempts — "
                       f"{next_key} stays {_color_status(status)}")
                 # Advance to next TODO on give-up
                 for k in stem_status:
@@ -800,7 +797,7 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                         _save()
                         break
         else:
-            # Advance to next TODO even on failure (non-copilot mode)
+            # Advance to next TODO even on failure (non-fix mode)
             for k in stem_status:
                 if stem_status[k] == 'TODO':
                     stem_status[k] = 'WIP'
@@ -828,7 +825,7 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description='f2c-workaholic — Multi-Action Fortran→C++ Pipeline')
+        description='f2c-siege — 1-by-1 Incremental Replacement Engine')
     parser.add_argument('--config', '-c', required=True,
                         help='Path to project JSON config (e.g. f2c_nastran95.json)')
     parser.add_argument('--action', '-a', choices=['f2c', 'siege'], nargs='+',
@@ -852,8 +849,11 @@ def main() -> None:
                         help='[siege] Reset non-PASS to TODO then resume. Implies --resume.')
     parser.add_argument('-k', '--keep-going', action='store_true',
                         help='[siege] Continue after failures')
-    parser.add_argument('--copilot', action='store_true',
-                        help='[siege] Auto-fix failures via copilot')
+    parser.add_argument('--fix', action='store_true',
+                        help='[siege] Auto-fix failures on FAIL/DIFF/TIMEOUT')
+    parser.add_argument('--agent', default='copilot',
+                        choices=('copilot', 'codex'),
+                        help='[siege] Agent backend (default: copilot)')
     parser.add_argument('--incremental', '-i', action='store_true',
                         help='[siege] Incremental build (preserve .o files)')
     parser.add_argument('-s', '--strategy', choices=['clean', 'overwrite', 'rotate'],
@@ -903,7 +903,8 @@ def main() -> None:
                          resume=args.resume, retry=args.retry,
                          reset=args.reset,
                          keep_going=args.keep_going,
-                         copilot=args.copilot,
+                         fix=args.fix,
+                         agent=args.agent,
                          incremental=args.incremental,
                          strategy=args.strategy)
 

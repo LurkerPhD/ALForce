@@ -1,0 +1,97 @@
+---
+name: f2c-siege
+description: 'Outer loop: 1-by-1 incremental Fortran→C++ replacement on a real project. Calls deepf2c externally via convert, builds mixed Fortran/C++, runs benchmark, promotes on PASS. Trigger words: f2c-siege, siege, incremental replacement, outer loop, workaholic.'
+argument-hint: '--config PATH [--resume] [--fix AGENT] [--incremental] [--keep-going] — Siege: 1-by-1 incremental replacement'
+user-invocable: true
+---
+
+# f2c-siege — Outer Loop: Incremental Replacement
+
+> One-by-one incremental Fortran→C++ replacement on a real project
+> (e.g. NASTRAN-95). Each stem is converted, built, and benchmarked
+> before advancing. The siege is driven by `workaholic.py`.
+
+## When to Use
+
+- You have a real Fortran project that has been through `convert` (initial bulk f2c)
+- You want to incrementally replace Fortran files with C++ translations
+- Each replacement is verified by the full benchmark suite before accepting
+
+## Prerequisites
+
+The target project must have been through initial conversion via `convert`:
+
+```bash
+pypy3 .github/skills/convert/scripts/convert_project.py \
+    --project <target>/f2c_nastran95.json --init
+```
+
+## Config JSON (`f2c_nastran95.json`)
+
+```json
+{
+    "target_dir": "/path/to/build_nastran",
+    "source_dirs": ["path/to/source/mis", ...],
+    "include_dirs": [...],
+    "fc": "gfortran",
+    "pipeline_args": []
+}
+```
+
+## Usage
+
+```bash
+# Start or resume siege
+pypy3 scripts/workaholic.py -c f2c_nastran95.json -a siege --resume --incremental
+
+# With auto-fix
+pypy3 scripts/workaholic.py -c f2c_nastran95.json -a siege --resume --fix -k
+```
+
+| Flag | Description |
+|------|-------------|
+| `-c`, `--config PATH` | Project JSON config (required) |
+| `-r`, `--resume` | Resume from saved `f2c_state.json` |
+| `--retry` | Resume + reset non-PASS stems to TODO |
+| `-i`, `--incremental` | Preserve `.o` files for unchanged stems |
+| `--fix` | Auto-fix failures via agent (`copilot` or `codex`) |
+| `--agent` | Agent backend: `copilot` or `codex` (default: `copilot`) |
+| `-k`, `--keep-going` | Continue after build/benchmark failures |
+| `-j`, `--jobs N` | Parallel build jobs |
+| `-m`, `--mode` | Build mode: `debug` or `release` |
+
+## Siege Layout
+
+```
+target_dir/
+├── f2c_state.json
+├── curr/                 # Current build
+├── latest/               # Last known-good (curr renamed on PASS)
+├── cpp_candidates/
+└── f2c_log/
+```
+
+## Strategy
+
+Default: first `TODO`→`WIP`, build+bench, →`PASS` or `XXX_FAIL`, advance.
+Extensible via `_strategy_next_key()`.
+
+## Bridge to Inner Loop
+
+When siege encounters a stem that deepf2c cannot convert correctly
+(BUILD_FAIL, DIFF, TIMEOUT), do NOT patch `src/` directly. Instead:
+
+1. Use `extract-f2c-gap` to isolate a minimal test case under `tests/`
+2. Commit the failing test case
+3. The inner loop (`deepf2c-tdd`) will fix it
+4. Re-run siege after the fix lands
+
+## Related Skills
+
+| Skill | Purpose |
+|-------|---------|
+| [`convert`](../convert/SKILL.md) | Initial bulk f2c conversion (prerequisite) |
+| [`deepf2c-tdd`](../deepf2c-tdd/SKILL.md) | Inner loop: fix deepf2c via TDD |
+| [`extract-f2c-gap`](../extract-f2c-gap/SKILL.md) | Bridge: reduce failures to minimal test cases |
+| [`nastran95-build`](../nastran95-build/SKILL.md) | Build NASTRAN from f2c_state.json |
+| [`nastran95-benchmark`](../nastran95-benchmark/SKILL.md) | Benchmark verification |

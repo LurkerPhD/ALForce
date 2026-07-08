@@ -124,3 +124,5 @@ C deepf2c:   FAIL (<failure_mode>: <error_message>)
 - `nastran95-benchmark` — Full NASTRAN-95 benchmark suite
 - `nastran95-build` — Build NASTRAN-95 from source
 - `nastran95-debug` — Debug Fortran 77 compilation errors
+- `deepf2c-tdd` — Inner loop TDD: fix deepf2c once the gap is isolated
+- `f2c-siege` — Outer loop: incremental replacement on real projects

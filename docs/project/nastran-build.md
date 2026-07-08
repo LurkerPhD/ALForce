@@ -15,7 +15,7 @@ Outputs `bin/nastran` — all Fortran, zero C++ contamination.
 ### Mixed Fortran/C++ (Siege)
 
 ```bash
-pypy3 .github/skills/f2c-workaholic/scripts/workaholic.py -c f2c_nastran95.json -a siege
+pypy3 scripts/workaholic.py -c f2c_nastran95.json -a siege
 ```
 
 Incrementally replaces `.f` with `.cpp` files, one at a time.

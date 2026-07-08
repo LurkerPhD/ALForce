@@ -1,7 +1,7 @@
 # Incremental Conversion (Siege) Workflow
 
 > Parent: [`../architecture.md`](../architecture.md)
-> Script: `.github/skills/f2c-workaholic/scripts/workaholic.py`
+> Script: `scripts/workaholic.py`
 
 ## Overview
 

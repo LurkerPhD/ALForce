@@ -18,6 +18,7 @@ import subprocess, sys, time, argparse, os, shutil, json, re
 from typing import Optional
 from datetime import datetime
 from pathlib import Path
+from agent_runner import run_agent
 
 FINISHED_FLAG = "finished.txt"
 DEFAULT_WAIT = 1
@@ -252,27 +253,6 @@ def gen_prompt(first_todo) -> str:
 def ts() -> str:
     return datetime.now().strftime("%H:%M:%S")
 
-
-def run_command(command):
-    # 创建子进程
-    process = subprocess.Popen(
-        command,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,  # 合并错误输出
-        text=True,  # 以文本模式处理
-        bufsize=1,  # 行缓冲
-        universal_newlines=True
-    )
-    
-    # 逐行读取并实时打印
-    for line in process.stdout:
-        print(line, end='')  # 实时打印
-        sys.stdout.flush()   # 强制刷新缓冲区
-    
-    # 等待进程结束
-    return process.wait()
-
-
 def find_first_todo(todo_path: str = "todo.md") -> Optional[list]:
     """Return unchecked checkbox items (multi-line supported) from todo.md.
     Each item is a (line_index, text) tuple where line_index is the first
@@ -329,6 +309,9 @@ def main():
     ap = argparse.ArgumentParser(description="DeepF2C 迭代修复循环")
     ap.add_argument("--wait", type=int, default=DEFAULT_WAIT,
                     help="copilot 结束后等待秒数 (默认: 10)")
+    ap.add_argument("--agent", default="copilot",
+                    choices=("copilot", "codex"),
+                    help='后端 agent: copilot 或 codex (默认: copilot)')
     ap.add_argument("--update", action="store_true",
                     help="每次迭代后自动更新 todo.md")
     ap.add_argument("--update-only", action="store_true",
@@ -370,10 +353,11 @@ def main():
         test_line_idx, test_name = todos[0]
         print(f"[{ts()}] 剩余需求数量:{len(todos)}，当前处理: {test_name}")
 
-        # 调用 copilot（实时输出到终端）
-        cmd = ["copilot", "-p", gen_prompt(test_name), "--allow-all-tools", "--continue"]
-        print(f"[{ts()}] 调用 {' '.join(cmd)}")
-        run_command(cmd)
+        # 调用 agent（实时输出到终端）
+        prompt = gen_prompt(test_name)
+        print(f"[{ts()}] 调用 agent: {args.agent}")
+        run_agent(prompt, agent=args.agent,
+                  env=COPILOT_ENV if args.agent == "copilot" else None)
 
         # 更新 todo.md：案例类需验证通过才打勾，非案例类直接打勾
         def _check_todo(line_idx: int, full_text: str) -> None:
@@ -427,4 +411,3 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         print(f"\n[{ts()}] ⚠ 用户中断")
         sys.exit(0)
-

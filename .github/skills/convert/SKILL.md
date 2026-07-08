@@ -65,5 +65,5 @@ pypy3 convert/scripts/convert_project.py \
 
 | Skill | Purpose |
 |-------|---------|
-| [`f2c-workaholic`](../f2c-workaholic/SKILL.md) | State machine loop |
+| [`f2c-siege`](../f2c-siege/SKILL.md) | 1-by-1 incremental replacement |
 | [`nastran95-build`](../nastran95-build/SKILL.md) | Compile from state |

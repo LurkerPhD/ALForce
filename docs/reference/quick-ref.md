@@ -28,7 +28,7 @@ pypy3 run_pipeline.py src/ --to-step parse
 ```bash
 ./scripts/build_nastran_fort.sh -r -b /path/to/build
 pypy3 .github/skills/nastran95-benchmark/scripts/benchmark.py --build-dir <dir>
-pypy3 .github/skills/f2c-workaholic/scripts/workaholic.py -c f2c_nastran95.json -a siege
+pypy3 scripts/workaholic.py -c f2c_nastran95.json -a siege
 ```
 
 ## Utilities

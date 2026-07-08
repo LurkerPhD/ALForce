@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""
+通用 Agent 接口 — 支持 copilot 和 codex 两种后端。
+
+提供统一的非交互式调用方式，实时输出流。loop.py 等脚本通过此模块
+调用后端 AI agent，不再直接拼命令。
+
+用法:
+  from agent_runner import run_agent
+  rc = run_agent("your prompt", agent="copilot")
+  rc = run_agent("your prompt", agent="codex")
+"""
+
+import subprocess
+import sys
+from typing import Optional
+
+
+def _stream_process(process: subprocess.Popen) -> int:
+    """逐行读取子进程输出并实时打印，返回退出码。"""
+    assert process.stdout is not None
+    for line in process.stdout:
+        print(line, end='')
+        sys.stdout.flush()
+    return process.wait()
+
+
+def _run_copilot(prompt: str, env: Optional[dict] = None,
+                 cwd: Optional[str] = None,
+                 continue_session: bool = True) -> int:
+    """调用 copilot -p 非交互模式。"""
+    cmd = ["copilot", "-p", prompt, "--allow-all-tools"]
+    if continue_session:
+        cmd.append("--continue")
+    proc_env = None
+    if env:
+        base = dict(__import__('os').environ)
+        base.update(env)
+        proc_env = base
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        universal_newlines=True,
+        env=proc_env,
+        cwd=cwd,
+    )
+    return _stream_process(proc)
+
+
+def _run_codex(prompt: str, env: Optional[dict] = None,
+               cwd: Optional[str] = None,
+               continue_session: bool = True,
+               sandbox: str = "workspace-write") -> int:
+    """调用 codex exec 非交互模式。
+
+    Args:
+        prompt: 提示文本
+        env: 额外环境变量（与当前环境合并）
+        cwd: 工作目录
+        continue_session: 是否接续最近一次 session（默认 True）。
+                          True  → codex exec resume --last <prompt>
+                          False → codex exec <prompt>
+        sandbox: sandbox 策略，默认 workspace-write。
+                 自动化场景可选 "read-only" 或 "danger-full-access"。
+    """
+    if continue_session:
+        cmd = ["codex", "exec", "resume", "--last", prompt]
+    else:
+        cmd = ["codex", "exec", prompt, "--sandbox", sandbox]
+    proc_env = None
+    if env:
+        base = dict(__import__('os').environ)
+        base.update(env)
+        proc_env = base
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        universal_newlines=True,
+        env=proc_env,
+        cwd=cwd,
+    )
+    return _stream_process(proc)
+
+
+def run_agent(prompt: str, *, agent: str = "copilot",
+              env: Optional[dict] = None,
+              cwd: Optional[str] = None,
+              **kwargs) -> int:
+    """运行 agent 执行指定提示。
+
+    Args:
+        prompt: 发送给 agent 的提示文本。
+        agent: 后端名称 — "copilot" 或 "codex"。
+        env: 额外环境变量（与当前进程环境合并）。
+        cwd: 工作目录（None = 当前目录）。
+        **kwargs: 传递给后端特定函数的额外参数
+                  （如 codex 的 sandbox 参数）。
+
+    Returns:
+        子进程退出码。
+
+    Raises:
+        ValueError: 未知的 agent 名称。
+    """
+    if agent == "copilot":
+        return _run_copilot(prompt, env=env, cwd=cwd, **kwargs)
+    elif agent == "codex":
+        return _run_codex(prompt, env=env, cwd=cwd, **kwargs)
+    else:
+        raise ValueError(
+            f"Unknown agent: {agent!r}. Expected 'copilot' or 'codex'."
+        )
+
+
+if __name__ == "__main__":
+    # 命令行直接调用: python3 agent_runner.py <prompt> [--agent copilot|codex]
+    import argparse
+    ap = argparse.ArgumentParser(description="通用 Agent 接口")
+    ap.add_argument("prompt", help="发送给 agent 的提示文本")
+    ap.add_argument("--agent", default="copilot",
+                    choices=("copilot", "codex"),
+                    help="后端 agent (默认: copilot)")
+    ap.add_argument("--sandbox", default="workspace-write",
+                    help="codex sandbox 策略 (默认: workspace-write)")
+    args = ap.parse_args()
+    sys.exit(run_agent(args.prompt, agent=args.agent,
+                       sandbox=args.sandbox))

@@ -82,7 +82,7 @@ def _get_flags(mode: str) -> tuple[str, str]:
     """Return (fflags, cxxflags) for the given build mode."""
     if mode == "release":
         fflags = ' '.join([
-            '-O2 -g -w', '-fno-range-check', '-fno-automatic', '-fcray-pointer',
+            '-O2', '-w', '-fno-range-check', '-fno-automatic', '-fcray-pointer',
             '-fallow-argument-mismatch', '-fallow-invalid-boz',
             '-fno-tree-copy-prop', '-fno-tree-dominator-opts',
             '-fno-tree-dse', '-fno-tree-fre',
@@ -93,11 +93,11 @@ def _get_flags(mode: str) -> tuple[str, str]:
         ])
     else:  # debug
         fflags = ' '.join([
-            '-O0', '-g', '-w', '-fno-range-check', '-fno-automatic', '-fcray-pointer',
+            '-O0', '-w', '-fno-range-check', '-fno-automatic', '-fcray-pointer',
             '-fallow-argument-mismatch', '-fallow-invalid-boz',
         ])
         cxxflags = ' '.join([
-            '-std=c++17', '-O0', '-g', '-fcf-protection=none',
+            '-std=c++17', '-O0', '-fcf-protection=none',
         ])
     return fflags, cxxflags
 

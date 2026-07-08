@@ -76,7 +76,7 @@ For multi-step tasks, state a brief plan:
 - "I think" is not acceptable — show output, logs, or test results.
 - If you cannot test, say so explicitly and explain why.
 
-## 6.5. Never Manually Edit `f2c_state.json`
+### Never Manually Edit `f2c_state.json`
 
 **`f2c_state.json` is the system state — do NOT touch it.** Only `workaholic.py` (the siege process) may update this file.
 
@@ -85,7 +85,7 @@ Manual edits cause:
 - Incorrect PASS markers → build failures from untested C++ files  
 - Lost progress → previous successful conversions need re-validation
 
-If `f2c_state.json` becomes corrupted, the only valid fix is to delete it and let workaholic.py regenerate from scratch with `--init`.
+If `f2c_state.json` becomes corrupted, the only valid fix is to delete it and let workaholic.py regenerate from scratch with `--reset`.
 
 ## 7. Never Change Compiler/Platform Flags Speculatively
 
@@ -106,7 +106,7 @@ If `f2c_state.json` becomes corrupted, the only valid fix is to delete it and le
 - If a pattern seems to need a special case, generalize the logic instead.
 - Exception: compiler/platform ABI differences (gfortran vs ifort) are legitimate — they reflect real external constraints.
 
-## 8. Never Relax the Author's Design Constraints
+## 9. Never Relax the Author's Design Constraints
 
 **The author's intent and test criteria are inviolable.**
 
@@ -116,7 +116,7 @@ If `f2c_state.json` becomes corrupted, the only valid fix is to delete it and le
 - NASTRAN benchmark must always show `PASS: 129, FAIL: 0` — no exceptions.
 - If a constraint seems overly strict, ask the author rather than assuming it can be relaxed.
 
-## 9. TDD-Driven: No Change Without a Failing Test Case
+## 10. TDD-Driven: No Change Without a Failing Test Case
 
 **All deepf2c modifications must originate from actual runtime errors encountered in real use. Every fix starts with a minimal, committed test case.**
 
@@ -149,8 +149,58 @@ Before modifying ANY file under `src/`:
 | **Bottom** | [`docs/syntax/`](docs/syntax/) | Fortran syntax → C++ mappings (grouped by feature) |
 | **Project** | [`docs/project/`](docs/project/) | NASTRAN-95 build, siege workflow |
 | **Ref** | [`docs/reference/`](docs/reference/) | Quick reference, common pitfalls |
+| **Skills** | `.github/skills/` | Skill breakdown for each workflow layer |
 
 ---
+
+
+## 🔁 Two-Loop Workflow Architecture
+
+DeepF2C development operates at two distinct levels. The outer loop applies deepf2c to a real Fortran
+codebase (NASTRAN-95); the inner loop improves deepf2c itself. They communicate through a strict
+interface: minimal test cases under `tests/`.
+
+```
+┌─────────────────────────────────────────────────────┐
+│  Outer Loop: f2c-siege skill                     │
+│  Target: real project (NASTRAN-95)                   │
+│  Action: 1-by-1 Fortran→C++ replacement + benchmark  │
+│  On failure → extract minimal test case → bridge      │
+└──────────────┬──────────────────────────────────────┘
+               │  isolate minimal test under tests/
+               ▼
+┌─────────────────────────────────────────────────────┐
+│  Inner Loop: deepf2c-tdd skill                        │
+│  Target: deepf2c src/                                │
+│  Action: TDD — commit failing test → fix → regress   │
+└─────────────────────────────────────────────────────┘
+```
+
+### Rules of Engagement
+
+1. **Outer loop failures never directly modify `src/`.** When workaholic.py encounters a BUILD_FAIL,
+   DIFF, or TIMEOUT on a NASTRAN stem, do not patch deepf2c in response. Instead:
+   - Isolate the failing pattern into a minimal `.f` test case under `tests/`
+   - Verify gfortran/ifort builds and runs it correctly
+   - Verify current deepf2c fails on it
+   - Commit the failing test case
+2. **Inner loop only accepts `tests/` additions.** loop.py reads todo.md and drives deepf2c fixes.
+   Each fix targets a committed failing test case. Full regression (`run.py` + `run.py -i8`) must
+   show 0 FAIL before proceeding.
+3. **No shortcut.** Bypassing the bridge (e.g., fixing deepf2c "because NASTRAN needs it") produces
+   untested, non-general fixes that almost always cause regressions.
+
+### Two Prompt Templates in `prompt.json`
+
+The file `prompt.json` encodes this separation:
+
+| Key | Used by | Purpose |
+|-----|---------|---------|
+| `tests` | `loop.py` | Generic deepf2c fix loop — run regression, fix failures, commit |
+| `nastran` | `f2c-siege` via workaholic.py | NASTRAN-specific debug — TTD from failure to minimal test to fix |
+
+The `nastran` template hardcodes the bridge: step 2 is "extract minimal test case,
+confirm deepf2c fails on it, commit the test, then fix."
 
 ## 🛠 Script Reference — DO NOT REIMPLEMENT
 
@@ -172,6 +222,25 @@ Before modifying ANY file under `src/`:
 | `--refresh-cache` | Delete cached Fortran .txt files before rebuild |
 | `--keep-going / -k` | Continue after build failures |
 **Important:** `BLACKLIST` → do **NOT** touch. Ifort is the default FC; output files cached as `tests/<name>_ifort_i4.txt`. The --no-clean run uses cached .txt to skip Fortran re-execution.
+
+
+### `loop.py` — Iterative test-driven repair loop
+
+**Purpose:** Repeatedly run regression tests; on failure, invoke an agent (`copilot` or `codex`) to fix deepf2c.
+**Usage:** `python3 loop.py [--agent copilot|codex] [--wait N] [--update]`
+| Flag | Effect |
+|------|--------|
+| `--agent` | Agent backend: `copilot` or `codex` (default: `copilot`) |
+| `--wait N` | Seconds to wait between iterations (default: 1) |
+| `--update` | Regenerate `todo.md` before each iteration |
+| `--update-only` | Regenerate `todo.md` from build logs and exit |
+**Flow:** Run `python3 run.py` → parse logs → generate `todo.md` → pick first unchecked item → call agent to fix → repeat until all pass.
+
+### `agent_runner.py` — Unified agent interface
+
+**Purpose:** Abstract over `copilot -p` and `codex exec` for non-interactive agent calls. Used internally by `loop.py` and `workaholic.py`.
+**Usage (as library):** `from agent_runner import run_agent; run_agent(prompt, agent="codex")`
+**Also callable directly:** `python3 agent_runner.py "prompt" --agent codex`
 
 ### `src/pipeline.py` — deepf2c transpiler pipeline
 
@@ -234,11 +303,11 @@ Before modifying ANY file under `src/`:
 - **Restart chains** → `TEST_DEPENDENCIES` dict for tests needing prior `.sof1` files.
 - Baseline `.out` files live in `verification/<name>/<stem>.out`.
 
-### `workaholic.py` — f2c Siege Engine
+### `workaholic.py` — Incremental Replacement Engine
 
-**Path:** `.github/skills/f2c-workaholic/scripts/workaholic.py`  
-**Purpose:** Two actions — `f2c` (initial conversion) and `siege` (1-by-1 incremental replacement with build+benchmark).  
-**Usage:** `python3 workaholic.py -c cfg.json [-a f2c siege] [flags]`
+**Path:** `scripts/workaholic.py`  
+**Purpose:** A project-level automation tool, parallel to deepf2c. Calls deepf2c externally to incrementally replace Fortran sources in a target project with their C++ translations, one file at a time. Each replacement is verified via build + benchmark before advancing. Primary action: `siege` (1-by-1 incremental replacement). The initial bulk `f2c` conversion is handled by the `convert` skill.  
+**Usage:** `python3 scripts/workaholic.py -c cfg.json [--resume] [--fix] [flags]`
 | Flag | Effect |
 |------|--------|
 | `--config / -c JSON` | Project config (required) |
@@ -248,7 +317,8 @@ Before modifying ANY file under `src/`:
 | `--retry` | Reset non-PASS to TODO → resume. Implies `--resume`. |
 | `--fresh` | Wipe target dir clean |
 | `--keep-going / -k` | Continue after failures |
-| `--copilot` | Auto-fix failures via copilot |
+| `--fix` | Auto-fix failures on FAIL/DIFF/TIMEOUT via agent |
+| `--agent` | Agent backend: `copilot` or `codex` (default: `copilot`) |
 | `--incremental / -i` | Preserve `.o` files |
 | `--strategy clean\|overwrite\|rotate` | Build strategy (default: overwrite) |
 | `--jobs / -j N` | Parallel jobs |

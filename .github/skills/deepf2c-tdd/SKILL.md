@@ -7,6 +7,10 @@ user-invocable: true
 
 # deepf2c-tdd — Inner Loop: Iterative TDD Repair
 
+> **🔧 This is the only skill authorized to modify `src/`.** Every change must
+> be driven by a committed failing test case in `tests/`. No speculative fixes,
+> no "while we're here" refactors.
+
 > Improve deepf2c by fixing one failing test case at a time. Each iteration: run
 > regression → pick first failure → invoke agent → verify → advance.
 
@@ -18,35 +22,33 @@ user-invocable: true
 
 ## Workflow
 
-```
-run.py regression ──→ all pass? ──→ done 🎉
-       │ no
-       ▼
-pick first FAIL/DIFF from tests/
-       │
-       ▼
-agent (copilot/codex) fixes src/
-       │
-       ▼
-full regression (run.py + run.py -i8)
-       │
-       ▼
-commit fix ──→ back to top
-```
-
-## Usage
+Standard procedure, exactly two commands:
 
 ```bash
-# Manual iteration (one fix at a time)
-python3 run.py --filter <test_name>   # reproduce the failure
-# fix src/ manually or via agent
-python3 run.py                        # full regression
-GIT_COMMIT="fix: ..." git add src/ && git commit -m "$GIT_COMMIT"
+# 1. Confirm the new gap test fails (optional but recommended)
+python3 run.py --filter <test_name>
 
-# Automated loop (driven by todo.md)
-python3 loop.py --agent copilot
-python3 loop.py --agent codex
-python3 loop.py --agent copilot --update   # regenerate todo.md each iteration
+# 2. Let loop.py drive the full TDD cycle
+python3 loop.py --update --agent copilot
+```
+
+`loop.py --update` handles the rest internally:
+
+1. Run full regression → parse logs → generate `todo.md`
+2. Pick first FAIL/DIFF from `todo.md`
+3. Call agent to fix `src/`
+4. Full regression (`run.py` + `run.py -i8`) — must show 0 FAIL, 0 DIFF
+5. Commit fix
+6. Repeat until all tests PASS
+
+The `--update` flag ensures `todo.md` is regenerated from the latest build logs
+at the start of each iteration. The `--agent` flag selects the backend.
+
+If the agent fails to fix a test case after one iteration (the test still
+appears in `todo.md`), `loop.py` will pick it up again on the next pass.
+Manual inspection may be needed for complex cases.
+
+## Tools
 ```
 
 | Tool | Role |
@@ -66,12 +68,27 @@ agent on each iteration. Currently:
 3. Update `todo.md`
 4. Commit with English message
 
-## Bridge to Outer Loop
+## Bridge to Outer Loop (Three-Skill Handoff)
 
-**deepf2c-tdd only accepts input from `tests/`.** When a failure surfaces in
-the outer loop (siege on NASTRAN-95), it must first be reduced to a minimal
-test case by `extract-f2c-gap` and committed under `tests/`. Only then does
-this skill engage.
+**deepf2c-tdd only modifies `src/` and only accepts input from `tests/`.**
+
+This skill is the **third** step in a three-skill pipeline:
+
+```
+f2c-siege  →  extract-f2c-gap  →  deepf2c-tdd  →  f2c-siege (verify)
+encounters     isolates test      fixes src/       rebuilds + benchmarks
+   FAIL          commits it        regresses        promotes on PASS
+```
+
+**Entry criteria:** a failing test case must already be committed under `tests/`
+before this skill engages. The test was produced by `extract-f2c-gap` from an
+outer-loop failure. Do not accept problems directly from siege.
+
+**Exit criteria:** full regression (`run.py` + `run.py -i8`) shows 0 FAIL 0 DIFF,
+and the fix is committed. Then return control to `f2c-siege` for verification.
+
+**Scope:** if a fix requires changes outside `src/` (e.g., documentation),
+those must be committed separately from the src/ fix.
 
 ## Related Skills
 

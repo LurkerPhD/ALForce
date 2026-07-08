@@ -7,6 +7,15 @@ user-invocable: true
 
 # f2c-siege — Outer Loop: Incremental Replacement
 
+> **🚫 Never modify `src/`.** This skill is only authorized to add test cases
+> (single `.f` files or multi-file directories) under `tests/`. Any deepf2c
+> source fix must be delegated to `deepf2c-tdd` via the bridge below.
+>
+> Allowed write operations:
+> - `tests/` — adding isolated test cases
+> - Project config (JSON) — siege setup
+> - `f2c_state.json` — siege state (managed by workaholic.py only)
+
 > One-by-one incremental Fortran→C++ replacement on a real project
 > (e.g. NASTRAN-95). Each stem is converted, built, and benchmarked
 > before advancing. The siege is driven by `workaholic.py`.
@@ -76,15 +85,42 @@ target_dir/
 Default: first `TODO`→`WIP`, build+bench, →`PASS` or `XXX_FAIL`, advance.
 Extensible via `_strategy_next_key()`.
 
-## Bridge to Inner Loop
+## Three-Skill Handoff (Siege → Extract → TDD)
 
-When siege encounters a stem that deepf2c cannot convert correctly
-(BUILD_FAIL, DIFF, TIMEOUT), do NOT patch `src/` directly. Instead:
+When siege encounters a stem that deepf2c cannot convert correctly,
+**do not touch `src/` under any circumstances.** The fix follows a strict
+three-skill pipeline:
 
-1. Use `extract-f2c-gap` to isolate a minimal test case under `tests/`
-2. Commit the failing test case
-3. The inner loop (`deepf2c-tdd`) will fix it
-4. Re-run siege after the fix lands
+```
+f2c-siege                    # encounters FAIL/DIFF
+  │
+  ▼
+extract-f2c-gap              # 1. isolate minimal test case under tests/
+  │                          # 2. commit it (no src/ changes)
+  ▼
+deepf2c-tdd                  # 3. fix src/ driven by the new test case
+  │                          # 4. full regression (run.py + run.py -i8)
+  ▼
+f2c-siege (resume)           # 5. rebuild + benchmark {key}
+                             # 6. PASS → advance; FAIL → revisit
+```
+
+The `prompt.json` `nastran` template encodes this handoff. When `--fix` is
+active and a stem fails, the agent is prompted to:
+
+1. Investigate (no `src/` changes)
+2. Call `extract-f2c-gap` to produce a minimal test case
+3. Commit the test case immediately once it passes the legal criteria
+4. Switch context to `deepf2c-tdd` to fix `src/`
+5. Return to siege verification on the next iteration
+
+**Key rules:**
+- A single `--fix` invocation must never mix test-case creation and `src/`
+  modification in the same commit
+- Any legal test case deepf2c fails on is independently valuable — commit it
+  immediately without worrying whether it fully reproduces the original problem
+- The siege loop will re-verify the original stem on the next iteration
+
 
 ## Related Skills
 

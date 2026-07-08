@@ -7,7 +7,9 @@ user-invocable: true
 
 # Extract F2C Gap — Minimal Test Case Reducer
 
-> Extract failing Fortran → C++ conversion patterns into standalone minimal test cases.
+> Extract failing Fortran → C++ conversion patterns into standalone minimal test cases,
+> then commit them immediately. Any case deepf2c cannot handle is high priority
+> and must be fixed — regardless of whether it fully captures the original problem.
 
 ## When to Use
 
@@ -20,12 +22,40 @@ user-invocable: true
 ## Output
 
 A minimal `.f` file under `tests/` (or `tests/<test_name>/` for multi-file cases) that:
-1. ✅ **Compiles and runs** with `ifort` (exit 0, produces screen output)
-2. ❌ **Fails** when converted by deepf2c and run as C++ (parse error / build error / output diff)
+1. ✅ **Compiles and runs** with gfortran/ifort (exit 0, produces screen output)
+2. ❌ **deepf2c fails on the complete chain**: conversion → C++ compilation → run → output compare
+   Failure at any link counts: pipeline error, g++ reject, runtime crash, or output diff.
 3. Uses `PRINT *` or `WRITE(*,*)` for output (diff-able)
+   Output should include a self-check: compute the result, compare against an
+   expected value, and print a pass/fail signal. Example:
+   ```fortran
+           IF (RESULT .EQ. EXPECTED) THEN
+               PRINT *, 'OK'
+           ELSE
+               PRINT *, 'FAIL: ', RESULT, EXPECTED
+           END IF
+   ```
+   This lets any reader immediately tell from stdout whether the feature works.
 4. Has a `PROGRAM` entry point (standalone executable)
 5. Is as **small as possible** while still reproducing the failure
 6. Has a header comment tracing back to the **real source file**
+
+## What Is a Legal Minimal Test Case
+
+A test case is considered **valid** when it satisfies ALL of:
+
+| # | Criterion | Check |
+|---|-----------|-------|
+| 1 | Fortran compiles and runs | `gfortran tests/<name>.f -o /tmp/t && /tmp/t` exits 0 |
+| 2 | Output visually indicates correctness | stdout includes a self-check: compare computed result against expected value, then print a pass/fail indicator (e.g. `"OK"`/`"FAIL"`) or the actual value alongside the reference. A human reading the output must immediately know whether the feature works. |
+| 3 | deepf2c fails somewhere | `python3 run.py --filter <name>` shows FAIL or DIFF |
+| 4 | Standalone | Has `PROGRAM` entry point (or all needed modules in the directory) |
+| 5 | Committed | `git add tests/<name>.* && git commit -m "gap: <feature>"` |
+
+If the first attempt at a minimal case meets criteria 1-4, **commit immediately**.
+Do not try to verify it against the original siege failure or refine it further.
+A deepf2c-failing test case is independently valuable and blocks TDD until fixed.
+The siege loop will re-verify against the original problem on its next iteration.
 
 ## Procedure
 
@@ -87,27 +117,18 @@ C Original: <specific construct that triggers the gap, e.g. "ENTRY FOO (A, B, C)
 
 ### Step 5 — Verify
 
+The only verification needed is the five criteria above:
+
 ```bash
-# 1. Fortran compilation & execution (must PASS)
-ifort tests/<name>.f -o /tmp/test_<name> && /tmp/test_<name>
+# 1. Fortran compilation & execution
+gfortran tests/<name>.f -o /tmp/t_<name> && /tmp/t_<name>
 
-# 2. deepf2c conversion (must FAIL)
-pypy3 run_pipeline.py tests/<name>.f --to-step generate --force 2>&1 | grep -E 'FAIL|error'
-# OR if pipeline passes:
-#   g++ -c f2c_output/<name>.cpp -I src/runtime 2>&1 | grep error
-# OR if build passes:
-#   pypy3 run.py <name> --int8 --real8 2>&1 | grep -E 'FAIL|DIFF'
+# 2. deepf2c pipeline
+pypy3 run.py --filter <name> 2>&1 | grep -E 'FAIL|DIFF'
 ```
 
-### Step 6 — Document
-
-Add a header comment to the test file:
-```fortran
-C Source: NASTRAN/mis/<original_file>.f (line NNN)
-C Pattern: <feature_name> — <brief description>
-C ifort:     OK
-C deepf2c:   FAIL (<failure_mode>: <error_message>)
-```
+If both pass (Fortran OK, deepf2c FAIL), **commit immediately** and proceed to
+`deepf2c-tdd`. Do not iterate to make the test case more precise.
 
 ### Common Gap Patterns (from NASTRAN)
 
@@ -121,8 +142,9 @@ C deepf2c:   FAIL (<failure_mode>: <error_message>)
 
 ## Related Skills
 
-- `nastran95-benchmark` — Full NASTRAN-95 benchmark suite
-- `nastran95-build` — Build NASTRAN-95 from source
-- `nastran95-debug` — Debug Fortran 77 compilation errors
-- `deepf2c-tdd` — Inner loop TDD: fix deepf2c once the gap is isolated
-- `f2c-siege` — Outer loop: incremental replacement on real projects
+| Skill | Purpose |
+|-------|---------|
+| [`deepf2c-tdd`](../deepf2c-tdd/SKILL.md) | Next step: fix deepf2c to make this test case pass |
+| [`f2c-siege`](../f2c-siege/SKILL.md) | Outer loop: consumes test cases produced here |
+| [`nastran95-benchmark`](../nastran95-benchmark/SKILL.md) | Full NASTRAN-95 benchmark suite |
+| [`nastran95-build`](../nastran95-build/SKILL.md) | Build NASTRAN-95 from source |

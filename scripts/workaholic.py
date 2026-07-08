@@ -203,9 +203,22 @@ def action_f2c(cfg: dict, reset: bool = False,
 # Action: siege — 1-by-1 incremental replacement
 # ═══════════════════════════════════════════════════════════════
 
-def _snapshot_py_files() -> set[str]:
+def _snapshot_src_files() -> set[str]:
+    """Return set of relative paths for ALL files under src/ (py, h, cpp, etc.)."""
     src_dir = PROJECT_ROOT / 'src'
-    return {str(p) for p in src_dir.rglob('*.py') if p.is_file()}
+    if not src_dir.is_dir():
+        return set()
+    return {str(p.relative_to(PROJECT_ROOT))
+            for p in src_dir.rglob('*') if p.is_file()}
+
+
+def _snapshot_test_files() -> set[str]:
+    """Return set of relative paths under tests/ (for change detection)."""
+    tests_dir = PROJECT_ROOT / 'tests'
+    if not tests_dir.is_dir():
+        return set()
+    return {str(p.relative_to(PROJECT_ROOT))
+            for p in tests_dir.rglob('*') if p.is_file()}
 
 
 def _snapshot_src_mtimes() -> dict[str, float]:
@@ -756,7 +769,8 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
             n_attempts = fix_attempts.get(next_key, 0)
             if n_attempts < MAX_FIX_ATTEMPTS:
                 fix_attempts[next_key] = n_attempts + 1
-                py_before = _snapshot_py_files()
+                src_before = _snapshot_src_files()
+                tests_before = _snapshot_test_files()
                 key = f"{subdir}/{next_stem}"
                 prompt_json = json.loads((PROJECT_ROOT / 'prompt.json').read_text())
                 copilot_env = dict(prompt_json.get('copilot_env', {}))
@@ -769,14 +783,45 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                 result = 'PASS' if rc == 0 else 'FAIL'
                 print(f"    [{_C['cyan']}{agent}{_C['reset']}] Result: {result}")
                 if rc == 0:
-                    py_after = _snapshot_py_files()
-                    if py_after != py_before:
-                        if cpp_candidates.exists():
-                            shutil.rmtree(cpp_candidates)
-                        pass_wip2 = {s for s, st in stem_status.items()
-                                     if st in ('PASS', 'WIP')}
-                        _reconvert_all(pass_wip2, cpp_candidates, build_curr, cfg)
-                        f2, c2 = build_nastran95._get_flags(mode)
+                    # Mechanical verification: did the agent actually add a test?
+                    tests_after = _snapshot_test_files()
+                    new_tests = tests_after - tests_before
+                    if not new_tests:
+                        print(f"    [{_C['red']}FAIL{_C['reset']}] No new test under tests/ — fix not complete")
+                        rc = 1
+                    else:
+                        for t in sorted(new_tests):
+                            print(f"    [{_C['green']}OK{_C['reset']}] New test: {t}")
+                        # Verify each new test actually fails on deepf2c
+                        for t in sorted(new_tests):
+                            test_name = Path(t).stem
+                            print(f"    Verifying deepf2c fails on {test_name} ...")
+                            verify = subprocess.run(
+                                [sys.executable or 'python3', 'run.py', '--filter', test_name],
+                                capture_output=True, text=True, cwd=PROJECT_ROOT, timeout=120)
+                            if 'FAIL' in verify.stdout or 'DIFF' in verify.stdout:
+                                print(f"    [{_C['green']}OK{_C['reset']}] deepf2c fails on {test_name}")
+                            elif 'PASS' in verify.stdout or 'Passed' in verify.stdout:
+                                print(f"    [{_C['red']}FAIL{_C['reset']}] deepf2c PASSES on {test_name} — invalid test case")
+                                rc = 1
+                                break
+                            else:
+                                print(f"    [{_C['yellow']}WARN{_C['reset']}] Could not parse deepf2c result for {test_name}")
+                                print(f"    stdout: {verify.stdout[-200:]}")
+                        # Check if src/ was actually modified
+                        if rc == 0:
+                            src_after = _snapshot_src_files()
+                            if src_after != src_before:
+                                if cpp_candidates.exists():
+                                    shutil.rmtree(cpp_candidates)
+                                pass_wip2 = {s for s, st in stem_status.items()
+                                             if st in ('PASS', 'WIP')}
+                                _reconvert_all(pass_wip2, cpp_candidates, build_curr, cfg)
+                                f2, c2 = build_nastran95._get_flags(mode)
+                                build_nastran95._regenerate_makefiles(build_curr, pass_wip2, f2, c2)
+                            else:
+                                print(f"    [{_C['red']}FAIL{_C['reset']}] Test added but src/ not modified — fix incomplete")
+                                rc = 1
                         build_nastran95._regenerate_makefiles(build_curr, pass_wip2, f2, c2)
                 # Regardless of fix outcome: keep as WIP, delete .o,
                 # let next loop iteration verify the result.  Do NOT advance

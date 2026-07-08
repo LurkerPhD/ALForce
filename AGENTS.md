@@ -154,53 +154,60 @@ Before modifying ANY file under `src/`:
 ---
 
 
-## 🔁 Two-Loop Workflow Architecture
+## 🔁 Three-Skill Pipeline: Siege → Extract → TDD
 
-DeepF2C development operates at two distinct levels. The outer loop applies deepf2c to a real Fortran
-codebase (NASTRAN-95); the inner loop improves deepf2c itself. They communicate through a strict
-interface: minimal test cases under `tests/`.
+DeepF2C development is organized as a three-skill pipeline. The outer loop
+(`f2c-siege`) applies deepf2c to a real Fortran codebase; when it hits a
+failure, `extract-f2c-gap` isolates a minimal test case; then `deepf2c-tdd`
+fixes deepf2c itself.
 
 ```
-┌─────────────────────────────────────────────────────┐
-│  Outer Loop: f2c-siege skill                     │
-│  Target: real project (NASTRAN-95)                   │
-│  Action: 1-by-1 Fortran→C++ replacement + benchmark  │
-│  On failure → extract minimal test case → bridge      │
-└──────────────┬──────────────────────────────────────┘
-               │  isolate minimal test under tests/
-               ▼
-┌─────────────────────────────────────────────────────┐
-│  Inner Loop: deepf2c-tdd skill                        │
-│  Target: deepf2c src/                                │
-│  Action: TDD — commit failing test → fix → regress   │
-└─────────────────────────────────────────────────────┘
+┌──────────────────────────┐
+│  f2c-siege               │  outer loop: 1-by-1 replacement
+│  encounters FAIL/DIFF    │  never modifies src/
+└──────────┬───────────────┘
+           │
+           ▼
+┌──────────────────────────┐
+│  extract-f2c-gap         │  bridge: isolate minimal test
+│  commits to tests/       │  no src/ changes
+└──────────┬───────────────┘
+           │
+           ▼
+┌──────────────────────────┐
+│  deepf2c-tdd             │  inner loop: fix src/ via TDD
+│  full regression         │  only modifies src/
+└──────────┬───────────────┘
+           │
+           ▼
+┌──────────────────────────┐
+│  f2c-siege (resume)      │  rebuild + benchmark {key}
+│  PASS → advance          │  FAIL → loop back
+└──────────────────────────┘
 ```
 
 ### Rules of Engagement
 
-1. **Outer loop failures never directly modify `src/`.** When workaholic.py encounters a BUILD_FAIL,
-   DIFF, or TIMEOUT on a NASTRAN stem, do not patch deepf2c in response. Instead:
-   - Isolate the failing pattern into a minimal `.f` test case under `tests/`
-   - Verify gfortran/ifort builds and runs it correctly
-   - Verify current deepf2c fails on it
-   - Commit the failing test case
-2. **Inner loop only accepts `tests/` additions.** loop.py reads todo.md and drives deepf2c fixes.
-   Each fix targets a committed failing test case. Full regression (`run.py` + `run.py -i8`) must
-   show 0 FAIL before proceeding.
-3. **No shortcut.** Bypassing the bridge (e.g., fixing deepf2c "because NASTRAN needs it") produces
-   untested, non-general fixes that almost always cause regressions.
+1. **`f2c-siege` never modifies `src/`.** On failure, delegate to `extract-f2c-gap`.
+2. **`extract-f2c-gap` only writes to `tests/`.** Produces a committed failing test case.
+   Once the test is legal (Fortran passes, deepf2c fails), commit immediately.
+   Do not refine it to better match the original problem — any deepf2c-failing
+   case is independently valuable and will be fixed in the next iteration.
+3. **`deepf2c-tdd` only modifies `src/`.** Driven by a committed test in `tests/`.
+4. **One commit, one layer.** A single commit must not mix test cases and src/ fixes.
+5. **No shortcut.** Bypassing the pipeline produces untested, non-general fixes.
 
 ### Two Prompt Templates in `prompt.json`
 
-The file `prompt.json` encodes this separation:
+The file `prompt.json` encodes the pipeline:
 
 | Key | Used by | Purpose |
 |-----|---------|---------|
-| `tests` | `loop.py` | Generic deepf2c fix loop — run regression, fix failures, commit |
-| `nastran` | `f2c-siege` via workaholic.py | NASTRAN-specific debug — TTD from failure to minimal test to fix |
+| `tests` | `loop.py` / `deepf2c-tdd` | Inner loop TDD: run regression, fix src/, commit |
+| `nastran` | `workaholic.py --fix` / `f2c-siege` | Full pipeline: investigate → extract → delegate to TDD → verify |
 
-The `nastran` template hardcodes the bridge: step 2 is "extract minimal test case,
-confirm deepf2c fails on it, commit the test, then fix."
+The `nastran` template hardcodes the three-skill handoff: investigate → extract
+minimal test → commit → switch to deepf2c-tdd → fix → return to verify.
 
 ## 🛠 Script Reference — DO NOT REIMPLEMENT
 

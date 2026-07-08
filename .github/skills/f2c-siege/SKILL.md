@@ -64,7 +64,7 @@ pypy3 scripts/workaholic.py -c f2c_nastran95.json -a siege --resume --fix -k
 | `--retry` | Resume + reset non-PASS stems to TODO |
 | `-i`, `--incremental` | Preserve `.o` files for unchanged stems |
 | `--fix` | Auto-fix failures via agent (`copilot` or `codex`) |
-| `--agent` | Agent backend: `copilot` or `codex` (default: `copilot`) |
+| `--agent` | Agent backend: `codex` or `copilot` (default: `codex`) |
 | `-k`, `--keep-going` | Continue after build/benchmark failures |
 | `-j`, `--jobs N` | Parallel build jobs |
 | `-m`, `--mode` | Build mode: `debug` or `release` |

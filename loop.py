@@ -309,7 +309,7 @@ def main():
     ap = argparse.ArgumentParser(description="DeepF2C 迭代修复循环")
     ap.add_argument("--wait", type=int, default=DEFAULT_WAIT,
                     help="copilot 结束后等待秒数 (默认: 10)")
-    ap.add_argument("--agent", default="copilot",
+    ap.add_argument("--agent", default="codex",
                     choices=("copilot", "codex"),
                     help='后端 agent: copilot 或 codex (默认: copilot)')
     ap.add_argument("--update", action="store_true",
@@ -393,6 +393,14 @@ def main():
         if "(测试案例 " not in test_name:
             print(f"[{ts()}] 非案例 todo，直接打勾: {test_name}")
             _check_todo(test_line_idx, test_name)
+
+        # 跑回归测试，验证 agent 修复是否通过
+        print(f"[{ts()}] 运行回归测试 ...")
+        rc_test = subprocess.run(
+            [PYTHON_RUNNER, "run.py"],
+            cwd=PROJECT_ROOT).returncode
+        # 重新生成 todo.md，反映当前测试状态
+        update_todo(args.ctest_log, args.build_log, args.build_system, args.output)
 
         print(f"[{ts()}] ⏳ 等待 {args.wait} 秒后开始下一轮 ...")
         time.sleep(args.wait)

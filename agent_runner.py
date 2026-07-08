@@ -88,7 +88,7 @@ def _run_codex(prompt: str, env: Optional[dict] = None,
     return _stream_process(proc)
 
 
-def run_agent(prompt: str, *, agent: str = "copilot",
+def run_agent(prompt: str, *, agent: str = "codex",
               env: Optional[dict] = None,
               cwd: Optional[str] = None,
               **kwargs) -> int:
@@ -123,7 +123,7 @@ if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser(description="通用 Agent 接口")
     ap.add_argument("prompt", help="发送给 agent 的提示文本")
-    ap.add_argument("--agent", default="copilot",
+    ap.add_argument("--agent", default="codex",
                     choices=("copilot", "codex"),
                     help="后端 agent (默认: copilot)")
     ap.add_argument("--sandbox", default="workspace-write",

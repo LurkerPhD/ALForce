@@ -429,7 +429,7 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                  resume: bool = False, retry: bool = False,
                  reset: bool = False,
                  keep_going: bool = False, fix: bool = False,
-                 agent: str = "copilot",
+                 agent: str = "codex",
                  incremental: bool = False,
                  strategy: str = 'rotate') -> None:
     """1-by-1 incremental replacement loop.
@@ -896,9 +896,9 @@ def main() -> None:
                         help='[siege] Continue after failures')
     parser.add_argument('--fix', action='store_true',
                         help='[siege] Auto-fix failures on FAIL/DIFF/TIMEOUT')
-    parser.add_argument('--agent', default='copilot',
+    parser.add_argument('--agent', default='codex',
                         choices=('copilot', 'codex'),
-                        help='[siege] Agent backend (default: copilot)')
+                        help='[siege] Agent backend (default: codex)')
     parser.add_argument('--incremental', '-i', action='store_true',
                         help='[siege] Incremental build (preserve .o files)')
     parser.add_argument('-s', '--strategy', choices=['clean', 'overwrite', 'rotate'],

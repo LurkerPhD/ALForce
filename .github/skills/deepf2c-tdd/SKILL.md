@@ -1,7 +1,7 @@
 ---
 name: deepf2c-tdd
 description: 'Inner loop: iterative TDD cycle for deepf2c itself. Picks failing test cases from tests/, invokes agent (copilot/codex) to fix src/, runs full regression. Trigger words: deepf2c tdd, inner loop, fix deepf2c, loop.py, regression test.'
-argument-hint: '[--agent copilot|codex] [--wait N] — Iterative TDD repair loop for deepf2c'
+argument-hint: '[--agent codex|codex] [--wait N] — Iterative TDD repair loop for deepf2c'
 user-invocable: true
 ---
 
@@ -29,7 +29,7 @@ Standard procedure, exactly two commands:
 python3 run.py --filter <test_name>
 
 # 2. Let loop.py drive the full TDD cycle
-python3 loop.py --update --agent copilot
+python3 loop.py --update --agent codex
 ```
 
 `loop.py --update` handles the rest internally:

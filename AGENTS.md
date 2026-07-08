@@ -237,7 +237,7 @@ minimal test → commit → switch to deepf2c-tdd → fix → return to verify.
 **Usage:** `python3 loop.py [--agent copilot|codex] [--wait N] [--update]`
 | Flag | Effect |
 |------|--------|
-| `--agent` | Agent backend: `copilot` or `codex` (default: `copilot`) |
+| `--agent` | Agent backend: `codex` or `copilot` (default: `codex`) |
 | `--wait N` | Seconds to wait between iterations (default: 1) |
 | `--update` | Regenerate `todo.md` before each iteration |
 | `--update-only` | Regenerate `todo.md` from build logs and exit |
@@ -325,7 +325,7 @@ minimal test → commit → switch to deepf2c-tdd → fix → return to verify.
 | `--fresh` | Wipe target dir clean |
 | `--keep-going / -k` | Continue after failures |
 | `--fix` | Auto-fix failures on FAIL/DIFF/TIMEOUT via agent |
-| `--agent` | Agent backend: `copilot` or `codex` (default: `copilot`) |
+| `--agent` | Agent backend: `codex` or `copilot` (default: `codex`) |
 | `--incremental / -i` | Preserve `.o` files |
 | `--strategy clean\|overwrite\|rotate` | Build strategy (default: overwrite) |
 | `--jobs / -j N` | Parallel jobs |

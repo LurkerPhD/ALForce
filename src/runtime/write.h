@@ -1640,10 +1640,13 @@ struct write_builder {
             fprintf(fp, "\n");
             // Next call will process through normal flow, but we need to
             // output the value immediately. Call recursively with a flag
-            // that suppresses prefix output since we already added \n.
-            // Reset trailing_emitted for the new record
+            // that suppresses prefix output ONLY IF the trailing text
+            // already contained meaningful content (not just \n/whitespace).
+            // Without trailing text, the prefix MUST be output (e.g.,
+            // Hollerith like 8HSEQGP in FORMAT re-used across records).
+            // Reset trailing_emitted for the new record.
             trailing_emitted = false;
-            skip_prefix = true;
+            skip_prefix = !trailing.empty() && trailing.find_first_not_of(" \t\n\r") != std::string::npos;
             write_one_fmt(val);
             skip_prefix = false;
             return;

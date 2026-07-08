@@ -34,7 +34,8 @@ NASTRAN_ROOT = PROJECT_ROOT / "benchmarks" / "NASTRAN-95"
 NASTRAN_NML  = NASTRAN_ROOT / 'bin' / 'nastran.nml'
 
 # ── Blacklist ──────────────────────────────────────────────────────
-BLACKLIST = {"D03-03-1A", "D12-01-1A", "T00-00-1A"}
+# BLACKLIST = {"D03-03-1A", "D12-01-1A", "T00-00-1A"}
+BLACKLIST = {}
 
 # ── Restart chains ─────────────────────────────────────────────────
 TEST_DEPENDENCIES = {

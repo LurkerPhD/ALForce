@@ -1661,6 +1661,15 @@ struct write_builder {
                 skip_prefix = true;
             }
             write_one_fmt(val);
+            // After reversion, output the next spec's prefix (literal text)
+            // that Fortran would emit even without a remaining data value.
+            // e.g. FORMAT '6HNRAD =,I3,9H  NDPTS =' re-used with 1 variable
+            // on the wrapped record outputs "NRAD = N  NDPTS =" not "NRAD = N".
+            // Only the immediate next literal prefix is output — Fortran stops
+            // at the next data descriptor when no variables remain.
+            if (item_index < nspec && !spec_prefixes[item_index].empty())
+                fprintf(fp, "%s", spec_prefixes[item_index].c_str());
+            item_index++;
             skip_prefix = false;
             return;
         } else {

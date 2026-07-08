@@ -204,9 +204,10 @@ def run_nastran(inp_file: Path, nastran_exe: Path, *,
 
     # Use fixed scratch and the ORIGINAL nastran.nml — exactly as the
     # verified 200/200 shell loop does.  No copy, no regex modification.
+    # Use rm -rf (subprocess, atomic) instead of shutil.rmtree (TOCTOU race).
     scratch_dir = NASTRAN_ROOT / 'scratch'
     if scratch_dir.exists():
-        shutil.rmtree(str(scratch_dir))
+        subprocess.run(['rm', '-rf', str(scratch_dir)], check=False)
     scratch_dir.mkdir(parents=True, exist_ok=True)
 
     env = environ.copy()
@@ -261,11 +262,14 @@ def _copy_fixtures(src_dir: Path, dst_dir: Path, skip: str):
     for src in src_dir.iterdir():
         if not src.is_file() or src.name == skip or src.suffix == '.out':
             continue
-        dst = dst_dir / src.name
+        dst = (dst_dir / src.name).resolve()
         if not dst.exists():
             shutil.copy2(str(src), str(dst))
         if src.name != src.name.upper():
-            up = dst_dir / src.name.upper()
+            up = (dst_dir / src.name.upper()).resolve()
+            # Remove stale broken symlink before recreating
+            if up.is_symlink():
+                up.unlink()
             if not up.exists():
                 up.symlink_to(dst)
 

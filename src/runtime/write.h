@@ -1154,6 +1154,7 @@ struct write_builder {
     int data_spec_start = 0;             // first non-prefix data spec for wrap-around
     bool skip_prefix = false;            // suppress prefix output during wrap
     // Group tracking for format reversion with repeat counts
+    std::string _outer_prefix;           // prefix before the reversion group (for reversion stripping)
     int group_break_spec = -1;           // spec index of the LAST reversion group
     int group_break2_spec = -1;          // (unused, reserved)
     bool has_repeat_group = false;       // true if any \x02 (repeat>1 group) was seen
@@ -1366,10 +1367,13 @@ struct write_builder {
                     s++;
                     has_repeat_group = true;
                     group_break_spec = nspec;
-                    // Reset iteration state
-                    iter_trailing.clear();
                     group_size = 0;
                     group_start_spec = nspec;
+                    // Save the outer prefix (text before the group) so we can
+                    // strip it from spec_prefixes[group_break_spec] on reversion.
+                    // The outer prefix must only appear on the first record, not
+                    // on wrapped records.
+                    _outer_prefix = current_prefix;
                     while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
                 } else if (*s == '\x03') {
                     // Group start marker: top-level group with repeat=1.
@@ -1378,15 +1382,14 @@ struct write_builder {
                     s++;
                     group_break_spec = nspec;
                     group_start_spec = nspec;
-                    iter_trailing.clear();
                     group_size = 0;
+                    _outer_prefix = current_prefix;
                     while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x06') current_prefix += *s++;
                 } else if (*s == '\x06') {
                     // Group start marker: nested group with repeat=1.
                     // Never serves as a reversion point.
                     s++;
                     group_start_spec = nspec;
-                    iter_trailing.clear();
                     group_size = 0;
                     while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
                 } else if (*s == '\x07') {
@@ -1394,7 +1397,6 @@ struct write_builder {
                     // Not used as format reversion point (would skip outer items).
                     s++;
                     group_start_spec = nspec;
-                    iter_trailing.clear();
                     group_size = 0;
                     while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
                 } else if (*s == '\x04') {
@@ -1647,6 +1649,17 @@ struct write_builder {
             // Reset trailing_emitted for the new record.
             trailing_emitted = false;
             skip_prefix = !trailing.empty() && trailing.find_first_not_of(" \t\n\r") != std::string::npos;
+            // If reverting to a group start, strip the outer prefix that should
+            // only appear on the first record (e.g., '>' in '>',2(i2,i3,'_')).
+            if (!skip_prefix && !_outer_prefix.empty() &&
+                data_spec_start >= 0 && (size_t)data_spec_start < nspec &&
+                spec_prefixes[data_spec_start].find(_outer_prefix) == 0) {
+                std::string intra = spec_prefixes[data_spec_start].substr(_outer_prefix.length());
+                if (!intra.empty()) {
+                    fprintf(fp, "%s", intra.c_str());
+                }
+                skip_prefix = true;
+            }
             write_one_fmt(val);
             skip_prefix = false;
             return;

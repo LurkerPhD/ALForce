@@ -10571,7 +10571,20 @@ class CppGenerator:
             vt = self._local_var_types.get(tgt_key, "")
             _complex_types = ("f2c_complex", "f2c_dcomplex", "f2c_c32",
                               "f2c::f2c_complex", "f2c::f2c_dcomplex", "f2c::f2c_c32")
-            is_real_target = vt and vt not in _complex_types
+            # Check if the target is a complex type, including array wrappers
+            # like f2c::arr<f2c_complex>, f2c::col_arr2d<f2c_dcomplex>, etc.
+            def _is_complex_type(t: str) -> bool:
+                if not t:
+                    return False
+                if t in _complex_types:
+                    return True
+                # Check if it's an array wrapper of a complex type
+                # e.g. "f2c::arr<f2c_complex>" → element is complex
+                for ct in _complex_types:
+                    if f"<{ct}>" in t or f"<{ct}," in t:
+                        return True
+                return False
+            is_real_target = vt and not _is_complex_type(vt)
             if is_real_target:
                 # Check if value involves complex references NOT wrapped in scalar-returning intrinsics
                 _safe_intrinsics = ('real', 'dble', 'dreal', 'aimag', 'imag', 'dimag', 'abs', 'cabs', 'cdabs')

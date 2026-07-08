@@ -1,0 +1,2 @@
+# Only main.f is converted to C++; setup.f stays Fortran
+main.f

@@ -143,31 +143,25 @@ def compare_outputs(gen_text, base_text, rtol=0.05):
 # ═══════════════════════════════════════════════════════════════════
 
 def find_tests(pattern=None):
-    """Discover tests from Archive/inp (inputs) and Archive/demoout (baselines).
-
-    Returns a list of dicts: {name, dir, inp, out, baseline_exists}.
-    ``name`` is the canonical test name (e.g. D01-00-0A).
-    """
-    inp_dir = NASTRAN_ROOT / 'verification' / 'Archive' / 'inp'
-    out_dir = NASTRAN_ROOT / 'verification' / 'Archive' / 'demoout'
-
+    verif = NASTRAN_ROOT / 'verification'
+    dirs = sorted(d for d in verif.iterdir()
+                  if d.is_dir() and not d.name.startswith('.') and d.name != 'Archive')
     if pattern:
-        inps = sorted(inp_dir.glob(pattern.lower() + '.inp'))
-    else:
-        inps = sorted(inp_dir.glob('*.inp'))
+        dirs = sorted(verif.glob(pattern))
 
     tests = []
-    for inp in inps:
-        stem = inp.stem                     # e.g. "d01000a"
-        name = _stem_to_name(stem)          # e.g. "D01-00-0A"
-        out = out_dir / f'{stem}.out'
-        tests.append({
-            'name': name,
-            'dir': inp.parent,              # Archive/inp
-            'inp': inp,
-            'out': out if out.exists() else None,
-            'baseline_exists': out.exists(),
-        })
+    archive_out = verif / 'Archive' / 'demoout'
+    for d in dirs:
+        name = d.name
+        stem = name.lower().replace('-', '')
+        inp = d / f'{stem}.inp'
+        out = d / f'{stem}.out'
+        if not out.exists():
+            out = archive_out / f'{stem}.out'
+        if inp.exists():
+            tests.append({'name': name, 'dir': d, 'inp': inp,
+                          'out': out if out.exists() else None,
+                          'baseline_exists': out.exists()})
     return tests
 
 
@@ -209,7 +203,10 @@ def run_nastran(inp_file: Path, nastran_exe: Path, *,
 
     # Use fixed scratch and the ORIGINAL nastran.nml — exactly as the
     # verified 200/200 shell loop does.  No copy, no regex modification.
-    (NASTRAN_ROOT / 'scratch').mkdir(parents=True, exist_ok=True)
+    scratch_dir = NASTRAN_ROOT / 'scratch'
+    if scratch_dir.exists():
+        shutil.rmtree(str(scratch_dir))
+    scratch_dir.mkdir(parents=True, exist_ok=True)
 
     env = environ.copy()
     env['NASTRANHOME'] = str(NASTRAN_ROOT)

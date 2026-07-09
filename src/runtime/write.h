@@ -1604,14 +1604,19 @@ struct write_builder {
                 {
                     size_t _len = val.capacity();
                     if (_spec_w > 0) {
-                        // Fortran Aw for CHARACTER: output left-justified with the
-                        // declared field width. If w < len: take leftmost w characters.
-                        // If w > len: pad with trailing spaces to width w.
-                        int _to_write = _spec_w < (int)_len ? _spec_w : (int)_len;
-                        fwrite(val.data(), 1, _to_write, fp);
-                        if (_spec_w > (int)_len) {
-                            for (int _i = 0; _i < _spec_w - (int)_len; _i++)
-                                fputc(' ', fp);
+                        // Fortran Aw for CHARACTER (output): right-justified.
+                        // If w > len: pad with leading spaces, then write len chars.
+                        // If w < len: write the rightmost w characters.
+                        // If w == len: write all characters.
+                        if (_spec_w < (int)_len) {
+                            // Take the rightmost _spec_w characters
+                            fwrite(val.data() + _len - _spec_w, 1, _spec_w, fp);
+                        } else {
+                            if (_spec_w > (int)_len) {
+                                for (int _i = 0; _i < _spec_w - (int)_len; _i++)
+                                    fputc(' ', fp);
+                            }
+                            fwrite(val.data(), 1, _len, fp);
                         }
                     } else {
                         // Fortran A (no width): output full length including trailing
@@ -2421,10 +2426,10 @@ struct sprintf_builder {
             else
                 snprintf(part, sizeof(part), spec, val);
         } else if constexpr (is_fstring<std::decay_t<T>>::value) {
-            // Fortran A format (%Ns) for fstring: left-justified raw byte copy.
+            // Fortran A format (%Ns) for fstring: right-justified raw byte copy.
             // snprintf %s right-justifies and stops at NUL, which is wrong for
-            // Fortran A format (left-justified, width-based, preserves NUL bytes
-            // embedded in the character array).
+            // Fortran A format (width-based, preserves NUL bytes embedded in the
+            // character array).
             std::string s = spec;
             if (s.size() >= 2 && s.front() == '%' && s.back() == 's') {
                 int w = 0;
@@ -2432,14 +2437,21 @@ struct sprintf_builder {
                     if (s[i] >= '0' && s[i] <= '9') w = w * 10 + (s[i] - '0');
                 }
                 if (w <= 0) w = (int)val.capacity();
-                size_t cpy = std::min((size_t)w, val.capacity());
-                if (cpy > sizeof(_buf) - _pos - 1) cpy = sizeof(_buf) - _pos - 1;
-                std::memcpy(_buf + _pos, val.data(), cpy);
-                _pos += (int)cpy;
-                if (w > (int)val.capacity()) {
-                    size_t pad = std::min((size_t)(w - val.capacity()), sizeof(_buf) - _pos - 1);
-                    std::memset(_buf + _pos, ' ', pad);
-                    _pos += (int)pad;
+                if (w < (int)val.capacity()) {
+                    // Take rightmost w characters
+                    size_t cpy = std::min((size_t)w, sizeof(_buf) - _pos - 1);
+                    std::memcpy(_buf + _pos, val.data() + val.capacity() - w, cpy);
+                    _pos += (int)cpy;
+                } else {
+                    // Right-justify: leading spaces + all characters
+                    if (w > (int)val.capacity()) {
+                        size_t pad = std::min((size_t)(w - val.capacity()), sizeof(_buf) - _pos - 1);
+                        std::memset(_buf + _pos, ' ', pad);
+                        _pos += (int)pad;
+                    }
+                    size_t cpy = std::min(val.capacity(), sizeof(_buf) - _pos - 1);
+                    std::memcpy(_buf + _pos, val.data(), cpy);
+                    _pos += (int)cpy;
                 }
                 _buf[_pos] = '\0';
                 return *this;

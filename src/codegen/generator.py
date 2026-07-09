@@ -12635,8 +12635,11 @@ class CppGenerator:
                 # Only match format specifiers like I3, F10.3, E12.5, 3X, A, etc.
                 has_fmt_spec = bool(_fmt_re.search(r'\d*[ifedlg]\d*|\d+x', fmt_cpp, _fmt_re.IGNORECASE))
                 if not has_fmt_spec and '/' not in fmt_cpp and ',' not in fmt_cpp:
-                    # Pure string from Hollerith — print as data, not as format
-                    self._emit(f'f2c::write(6), "{fmt_cpp}";')
+                    # Pure string from Hollerith — emit as formatted write with
+                    # the original Hollerith format (e.g. "3HXuW") so the runtime
+                    # parser correctly handles Hollerith content that resembles
+                    # format edit descriptors (e.g. 'X' in "XuW").
+                    self._emit(f'f2c::write(6, "{fmt}");')
                 else:
                     items_str = _print_items_str(items)
                     if items_str:

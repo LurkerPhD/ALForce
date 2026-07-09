@@ -309,7 +309,7 @@ def main():
     ap = argparse.ArgumentParser(description="DeepF2C 迭代修复循环")
     ap.add_argument("--wait", type=int, default=DEFAULT_WAIT,
                     help="copilot 结束后等待秒数 (默认: 10)")
-    ap.add_argument("--agent", default="codex",
+    ap.add_argument("--agent", default="copilot",
                     choices=("copilot", "codex"),
                     help='后端 agent: copilot 或 codex (默认: copilot)')
     ap.add_argument("--update", action="store_true",

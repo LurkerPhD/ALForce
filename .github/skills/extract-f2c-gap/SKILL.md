@@ -57,7 +57,42 @@ Do not try to verify it against the original siege failure or refine it further.
 A deepf2c-failing test case is independently valuable and blocks TDD until fixed.
 The siege loop will re-verify against the original problem on its next iteration.
 
+## Pure-Fortran Baseline
+
+If `./build_nastran_fort/` exists in the project root, it contains a complete
+pure-Fortran build (gfortran only, no deepf2c involvement). Use it as a
+reference baseline when debugging:
+
+- Check the expected behavior and output of the pure-Fortran version
+- Compare against deepf2c-generated C++ to identify discrepancies
+- The source files under `./build_nastran_fort/` are the same origin as the
+  current siege target — differences help pinpoint conversion issues
+
+```bash
+# Check the baseline binary
+ls ./build_nastran_fort/bin/nastran
+
+# Source files in the baseline share the same origin as the siege target.
+# Comparing Fortran and C++ output reveals conversion correctness.
+```
+
 ## Procedure
+
+### Debugging Tools
+
+You may use any debugging and analysis tools available on the system to
+investigate the failure:
+
+- **gdb** / **lldb** — step through Fortran or C++ execution, inspect
+  variables, backtrace crashes
+- **perf** / **valgrind** — profile or detect memory issues
+- **objdump** / **nm** / **readelf** — inspect binaries, compare symbols
+- **strace** / **ltrace** — trace system calls or library calls
+- **diff** / **xxd** / **hexdump** — binary-level comparison of outputs
+
+These are especially useful when the failure occurs at runtime (crash or
+output mismatch) and the source of the discrepancy is not obvious from
+the source code alone.
 
 ### Step 1 — Accept Input
 

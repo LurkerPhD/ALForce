@@ -47,6 +47,8 @@ for d in (_BUILD_DIR, _CONVERT_DIR):
 import build_nastran95
 from build_nastran95 import _ts, _reset_ts, _reset_step_ts
 import convert_project
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 from agent_runner import run_agent
 
 RUN_PIPELINE = PROJECT_ROOT / 'run_pipeline.py'
@@ -431,8 +433,12 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                  keep_going: bool = False, fix: bool = False,
                  agent: str = "codex",
                  incremental: bool = False,
+                 advance: int = None,
                  strategy: str = 'rotate') -> None:
     """1-by-1 incremental replacement loop.
+
+    advance: number of stems to process (None = unlimited).
+             If a WIP already exists and advance is 0, exit immediately.
 
     Strategies:
       clean     — delete curr each time, full rebuild (slowest, safest)
@@ -500,10 +506,15 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
     _src_mtimes = _snapshot_src_mtimes()
 
     # ── Main loop ──
+    n_processed = 0
     while True:
         n_pass = sum(1 for st in stem_status.values() if st == 'PASS')
         has_wip = any(v == 'WIP' for v in stem_status.values())
         is_baseline = not has_wip
+        # advance=0 and has WIP → exit without baseline
+        if advance == 0 and has_wip:
+            print(f"{_ts()} --advance=0 and WIP exists — exiting")
+            break
 
         if is_baseline:
             # ═══════════════════════════════════════════════════════════
@@ -592,6 +603,10 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                 sys.exit(1)
 
             # Baseline PASS — mark first TODO as WIP so next iteration has work
+            if advance == 0:
+                # advance=0: baseline only, don't advance
+                print(f"{_ts()} --advance=0 — baseline done, exiting")
+                break
             for k in stem_status:
                 if stem_status[k] == 'TODO':
                     stem_status[k] = 'WIP'
@@ -609,6 +624,9 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
         # ═══════════════════════════════════════════════════════════
         # Normal iteration — single WIP stem
         # ═══════════════════════════════════════════════════════════
+        if advance is not None and n_processed >= advance:
+            print(f"{_ts()} --advance={advance} — processed {n_processed} stems, exiting")
+            break
         next_key = _strategy_next_key(stem_status)
         if not next_key:
             break
@@ -738,6 +756,7 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
               f"{_C['red']}{_n_bf}({bp:.1f}%){_C['reset']} | "
               f"{_C['yellow']}{_n_be}({ep:.1f}%){_C['reset']}] {next_key}")
 
+        n_processed += 1
         # ── PASS ──
         if status == 'PASS':
             stem_status[next_key] = 'PASS'
@@ -756,7 +775,9 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                 print(f"    copied curr → latest")
             continue
 
-        # ── FAIL ──
+
+ 
+       # ── FAIL ──
         stem_status[next_key] = status
         # Delete fallback .cpp/.h/.o so make rebuilds this file from .f
         for ext in ('.cpp', '.h'):
@@ -772,10 +793,38 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                 src_before = _snapshot_src_files()
                 tests_before = _snapshot_test_files()
                 key = f"{subdir}/{next_stem}"
+                # ── Collect context for the agent ──
+                fail_summary = fail_details if fail_details else status
+                # Source file path
+                src_file = ""
+                for sd in cfg.get('source_dirs', []):
+                    for ext in ('.f', '.f90', '.F', '.F90'):
+                        p = Path(sd) / f'{next_stem}{ext}'
+                        if p.exists():
+                            src_file = str(p.resolve())
+                            break
+                    if src_file:
+                        break
+                # Build log (last 100 lines)
+                log_lines = build_output.splitlines()
+                build_log = '\n'.join(log_lines[-100:])
+                # Generated C++ if it exists
+                gen_cpp = ""
+                gen_cpp_path = build_curr / subdir / f'{next_stem}.cpp'
+                if gen_cpp_path.exists():
+                    gen_cpp = gen_cpp_path.read_text(errors='replace')[-2000:]
+                gen_hdr = ""
+                gen_hdr_path = build_curr / subdir / f'{next_stem}.h'
+                if gen_hdr_path.exists():
+                    gen_hdr = gen_hdr_path.read_text(errors='replace')[-2000:]
+                # ── Build the prompt ──
                 prompt_json = json.loads((PROJECT_ROOT / 'prompt.json').read_text())
                 copilot_env = dict(prompt_json.get('copilot_env', {}))
                 first_todo = f"{key} 任务失败： {status}"
-                prompt = '\n'.join(prompt_json['nastran']).format(key=key, first_todo=first_todo)
+                prompt = '\n'.join(prompt_json['nastran']).format(
+                    key=key, first_todo=first_todo, fail_summary=fail_summary,
+                    src_file=src_file, stem=next_stem, subdir=subdir,
+                    build_log=build_log, gen_cpp=gen_cpp, gen_hdr=gen_hdr)
                 print(f"prompt: {prompt}")
                 env = copilot_env if agent == "copilot" else None
                 print(f"    [{_C['cyan']}{agent}{_C['reset']}] Invoking nastran-debug for {key} ...")
@@ -896,7 +945,7 @@ def main() -> None:
                         help='[siege] Continue after failures')
     parser.add_argument('--fix', action='store_true',
                         help='[siege] Auto-fix failures on FAIL/DIFF/TIMEOUT')
-    parser.add_argument('--agent', default='codex',
+    parser.add_argument('--agent', default='copilot',
                         choices=('copilot', 'codex'),
                         help='[siege] Agent backend (default: codex)')
     parser.add_argument('--incremental', '-i', action='store_true',
@@ -912,6 +961,8 @@ def main() -> None:
                         help=f'Parallel jobs (default: {cpu_count()})')
     parser.add_argument('--mode', '-m', choices=['debug', 'release'], default='debug',
                         help='Build mode')
+    parser.add_argument('--advance', type=int, default=None,
+                        help='[siege] Number of stems to process (-1 = unlimited)')
     args = parser.parse_args()
 
     cfg = load_config(Path(args.config))
@@ -950,6 +1001,7 @@ def main() -> None:
                          keep_going=args.keep_going,
                          fix=args.fix,
                          agent=args.agent,
+                         advance=args.advance,
                          incremental=args.incremental,
                          strategy=args.strategy)
 

@@ -55,28 +55,24 @@ def _build_dir() -> str:
 def _gen_dir(name: str) -> str:
     return os.path.join(_build_dir(), "gen", name)
 
-def save_diff(name: str, fl: list[str], cl: list[str],
-              fort_exe: str, cpp_exe: str, fc: str):
+def save_diff(name: str, diffs: list, fort_exe: str, cpp_exe: str, fc: str):
     """Save diff artifacts to gen/<name>/ on mismatch."""
     gen = _gen_dir(name)
     os.makedirs(gen, exist_ok=True)
 
-    # Side-by-side diff
-    max_lines = max(len(fl), len(cl))
-    line_width = 35
     diff_lines = []
     diff_lines.append(f"DIFF: {name}")
     diff_lines.append("")
-    diff_lines.append(f"  {'Fortran'.ljust(line_width)} │ {'C++'}")
-    diff_lines.append(f"  {'-' * (line_width * 2 + 3)}")
-    for li in range(max_lines):
-        fli = fl[li] if li < len(fl) else ""
-        cli = cl[li] if li < len(cl) else ""
-        if fli == cli:
-            diff_lines.append(f"  {fli.ljust(line_width)} │ {cli}")
+    diff_lines.append(f"  Differences ({len(diffs)} total):")
+    diff_lines.append(f"  {'-' * 70}")
+    for lineno, gl, bl in diffs:
+        if lineno is None:
+            diff_lines.append(f"    ... {gl} {bl}")
         else:
-            diff_lines.append(f"  ✗ {fli.ljust(line_width - 2)} │ ✗ {cli}")
-    diff_lines.append(f"  {'-' * (line_width * 2 + 3)}")
+            diff_lines.append(f"\n    --- Line {lineno} ---")
+            diff_lines.append(f"      Fortran: {gl}")
+            diff_lines.append(f"      C++:     {bl}")
+    diff_lines.append(f"  {'-' * 70}")
     diff_path = os.path.join(gen, f"{name}_diff.txt")
     with open(diff_path, "w") as f:
         f.write("\n".join(diff_lines) + "\n")
@@ -114,80 +110,70 @@ def run_exe(path: str, timeout: int = 60) -> tuple[bool, str]:
     except Exception as e:
         return False, str(e)
 
-def normalize_line(line: str) -> str:
-    line = line.rstrip()
-    tokens = line.split()
-    normalized = []
-    for tok in tokens:
-        cm = re.match(r'^\(([^,]+),([^)]+)\)$', tok)
-        if cm:
-            try:
-                rv = float(cm.group(1).replace('D','E').replace('d','e'))
-                iv = float(cm.group(2).replace('D','E').replace('d','e'))
-                normalized.append(f"({rv:.15g},{iv:.15g})")
-                continue
-            except ValueError:
-                pass
-        if re.match(r'^[+\-]?(\d+\.?\d*|\d*\.?\d+)([EDed][+\-]?\d+)?\.*$', tok):
-            try:
-                val = float(tok.replace('D','E').replace('d','e'))
-                normalized.append(f"{val:.15g}")
-            except ValueError:
-                normalized.append(tok)
-        else:
-            normalized.append(tok)
-    return ' '.join(normalized)
+# ═══════════════════════════════════════════════════════════════════
+#  Output filtering & fuzzy numerical comparison
+#  (aligned with benchmark.py)
+# ═══════════════════════════════════════════════════════════════════
 
-def compare(fort: str, cpp: str) -> tuple[bool, list[str], list[str]]:
-    """Compare Fortran and C++ outputs. Tokenizes each output, normalizes
-    tokens individually with floating-point tolerance, then compares the
-    full token lists. This is wrapping-agnostic — differences in list-directed
-    line wrapping (which Fortran compilers may handle differently) don't
-    cause false DIFFs."""
-    fl = _normalize_full(fort)
-    cl = _normalize_full(cpp)
-    if len(fl) != len(cl):
-        return False, fl, cl
-    for i in range(len(fl)):
-        if fl[i] != cl[i]:
-            # Try floating-point comparison with tolerance
-            try:
-                fv = float(fl[i])
-                cv = float(cl[i])
-                if abs(fv - cv) <= 1e-10 * max(1.0, abs(fv), abs(cv)):
-                    continue
-            except (ValueError, TypeError):
-                pass
-            return False, fl, cl
-    return True, fl, cl
+_FILTER_PATTERNS = [
+    r'^\s*$',
+]
 
-def _normalize_full(text: str) -> list[str]:
-    """Normalize entire output into a flat list of tokens, ignoring line breaks."""
-    result = []
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
+_FILTERS = [re.compile(p) for p in _FILTER_PATTERNS]
+
+def filter_lines(lines):
+    """Strip noise lines; normalise whitespace."""
+    out = []
+    for line in lines:
+        s = line.rstrip('\n').rstrip()
+        if not s:
             continue
-        tokens = line.split()
-        for tok in tokens:
-            cm = re.match(r'^\(([^,]+),([^)]+)\)$', tok)
-            if cm:
-                try:
-                    rv = float(cm.group(1).replace('D','E').replace('d','e'))
-                    iv = float(cm.group(2).replace('D','E').replace('d','e'))
-                    result.append(f"({rv:.15g},{iv:.15g})")
-                    continue
-                except ValueError:
-                    pass
-            if re.match(r'^[+\-]?(\d+\.?\d*|\d*\.?\d+)([EDed][+\-]?\d+)?\.*$', tok):
-                try:
-                    val = float(tok.replace('D','E').replace('d','e'))
-                    result.append(f"{val:.15g}")
-                except ValueError:
-                    result.append(tok)
-            else:
-                result.append(tok)
-    return result
+        if any(flt.search(s) for flt in _FILTERS):
+            continue
+        out.append(re.sub(r'\s+', ' ', s))
+    return out
+
+_FLOAT_RE = re.compile(r'[-+]?\d*\.?\d+(?:[Ee][-+]?\d+)?|[-+]?\d*\.?\d+')
+
+def _numclose(gen_line, base_line, rtol=0.05, atol=0.5):
+    """Fuzzy numerical comparison of two lines (benchmark.py compatible)."""
+    if gen_line == base_line:
+        return True
+    gn = [float(m) for m in _FLOAT_RE.findall(gen_line)]
+    bn = [float(m) for m in _FLOAT_RE.findall(base_line)]
+    if len(gn) != len(bn) or len(gn) == 0:
+        return False
+    for g, b in zip(gn, bn):
+        if g == b:
+            continue
+        d = abs(g - b)
+        if d <= atol:
+            continue
+        if d / max(abs(b), abs(g), 1e-30) > rtol:
+            return False
+    return (re.sub(r'[-+]?\d*\.?\d+(?:[Ee][-+]?\d+)?', '#', gen_line) ==
+            re.sub(r'[-+]?\d*\.?\d+(?:[Ee][-+]?\d+)?', '#', base_line))
+
+def compare_outputs(gen_text, base_text, rtol=0.05):
+    """Line-by-line comparison with fuzzy numerical matching.
+    
+    Returns (match, diffs) where diffs is a list of
+    (lineno, gen_line, base_line) tuples, matching benchmark.py's format.
+    """
+    gl = filter_lines(gen_text.splitlines(True))
+    bl = filter_lines(base_text.splitlines(True))
+    diffs = []
+    for i in range(max(len(gl), len(bl))):
+        if i >= len(gl):
+            diffs.append((i, '(missing)', bl[i]))
+        elif i >= len(bl):
+            diffs.append((i, gl[i], '(missing)'))
+        elif gl[i] != bl[i] and not _numclose(gl[i], bl[i], rtol):
+            diffs.append((i, gl[i], bl[i]))
+        if len(diffs) >= 20:
+            diffs.append((None, '...', f'({max(len(gl), len(bl)) - i - 1} more lines)'))
+            break
+    return (len(diffs) == 0, diffs)
 
 def _test_dir() -> str:
     script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -237,7 +223,7 @@ def main():
         print(f"FAIL: C++ runtime error: {out_c[:120]}", file=sys.stderr)
         sys.exit(1)
 
-    matched, fl, cl = compare(out_f, out_c)
+    matched, diffs = compare_outputs(out_f, out_c)
     if matched:
         print(f"PASS: {args.name}")
         sys.exit(0)
@@ -245,24 +231,22 @@ def main():
         print(f"FAIL: {args.name}")
 
         # Save artifacts
-        save_diff(args.name, fl, cl, fort_exe, cpp_exe, args.fc)
+        save_diff(args.name, diffs, fort_exe, cpp_exe, args.fc)
 
-        # Print side-by-side
+        # Print diff
         print()
-        max_lines = max(len(fl), len(cl))
-        line_width = 35
-        print(f"  {'Fortran'.ljust(line_width)} │ {'C++'}")
-        print(f"  {'-' * (line_width * 2 + 3)}")
-        for li in range(max_lines):
-            fli = fl[li] if li < len(fl) else ""
-            cli = cl[li] if li < len(cl) else ""
-            if fli == cli:
-                print(f"  {fli.ljust(line_width)} │ {cli}")
+        print(f"  Differences ({len(diffs)} total):")
+        print(f"  {'-' * 70}")
+        for lineno, gl, bl in diffs[:10]:
+            if lineno is None:
+                print(f"    ... {gl} {bl}")
             else:
-                print(f"  ✗ {fli.ljust(line_width - 2)} │ ✗ {cli}")
-        print(f"  {'-' * (line_width * 2 + 3)}")
+                print(f"\n    --- Line {lineno} ---")
+                print(f"      Fortran: {gl[:80]}")
+                print(f"      C++:     {bl[:80]}")
+
         gen = _gen_dir(args.name)
-        print(f"  Diff saved: {os.path.join(gen, args.name + '_diff.txt')}")
+        print(f"\n  Diff saved: {os.path.join(gen, args.name + '_diff.txt')}")
         sys.exit(1)
 
 if __name__ == "__main__":

@@ -99,6 +99,8 @@ def _get_flags(mode: str) -> tuple[str, str]:
         cxxflags = ' '.join([
             '-std=c++17', '-O0', '-fcf-protection=none',
         ])
+    fflags += ' -g'
+    cxxflags += ' -g'
     return fflags, cxxflags
 
 

@@ -1672,9 +1672,13 @@ struct write_builder {
             // on the wrapped record outputs "NRAD = N  NDPTS =" not "NRAD = N".
             // Only the immediate next literal prefix is output — Fortran stops
             // at the next data descriptor when no variables remain.
-            if (item_index < nspec && !spec_prefixes[item_index].empty())
+            // NOTE: The recursive write_one_fmt already advanced item_index
+            // past the spec it used, so only advance further if the prefix
+            // itself consumed a slot (i.e., was non-empty).
+            if (item_index < nspec && !spec_prefixes[item_index].empty()) {
                 fprintf(fp, "%s", spec_prefixes[item_index].c_str());
-            item_index++;
+                item_index++;
+            }
             skip_prefix = false;
             return;
         } else {

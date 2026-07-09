@@ -1666,19 +1666,12 @@ struct write_builder {
                 skip_prefix = true;
             }
             write_one_fmt(val);
-            // After reversion, output the next spec's prefix (literal text)
-            // that Fortran would emit even without a remaining data value.
-            // e.g. FORMAT '6HNRAD =,I3,9H  NDPTS =' re-used with 1 variable
-            // on the wrapped record outputs "NRAD = N  NDPTS =" not "NRAD = N".
-            // Only the immediate next literal prefix is output — Fortran stops
-            // at the next data descriptor when no variables remain.
-            // NOTE: The recursive write_one_fmt already advanced item_index
-            // past the spec it used, so only advance further if the prefix
-            // itself consumed a slot (i.e., was non-empty).
-            if (item_index < nspec && !spec_prefixes[item_index].empty()) {
-                fprintf(fp, "%s", spec_prefixes[item_index].c_str());
-                item_index++;
-            }
+            // After reversion, do NOT output the next spec's prefix or
+            // advance item_index here. The recursive write_one_fmt already
+            // advanced past the spec it used. The remaining prefix will be
+            // handled by the next write_one_fmt if more values follow, or
+            // by the destructor if no more values remain.
+            // Skip any trailing prefix from the spec just written.
             skip_prefix = false;
             return;
         } else {
@@ -2278,24 +2271,26 @@ struct write_builder {
                 if (!trailing.empty()) fprintf(fp, "%s", trailing.c_str());
             } else if (fmt_parsed && item_index < nspec) {
                 // Fewer values than format specifiers.
-                // If we are on the LAST remaining spec (no wrap-around,
-                // standalone trailing spec like I6 with its prefix " )="),
-                // output that spec's prefix since Fortran always outputs
-                // string literals that precede an unfilled data descriptor.
-                // Skip for non-last specs (inside a group iteration whose
-                // completion is partial) and for wrapped records.
-                if (!ever_wrapped && item_index == nspec - 1) {
-                    if (!spec_prefixes[item_index].empty())
-                        fprintf(fp, "%s", spec_prefixes[item_index].c_str());
+                // Output any remaining spec's prefix since Fortran always
+                // outputs string literals that precede an unfilled data
+                // descriptor — regardless of wrap state. The old guard
+                // For wrapped records with remaining unfilled specs, output
+                // the next spec's prefix. For non-wrapped records, only
+                // output when it's the LAST spec (avoids partial group
+                // iteration output for formats like 4('one',i2,:)).
+                if ((ever_wrapped || item_index == nspec - 1) &&
+                    !spec_prefixes[item_index].empty()) {
+                    fprintf(fp, "%s", spec_prefixes[item_index].c_str());
                 }
-                // Output trailing text only if the group iteration is
-                // complete (consumed items = group_size when applicable,
-                // or all remaining specs are filled for non-group formats).
+                // Output trailing text. For wrapped records, always output
+                // even if the iteration is incomplete (the format reversion
+                // already completed a full iteration before wrapping).
                 bool incomplete_iter = ever_wrapped && (
                     (group_size > 0 && (item_index - data_spec_start) % group_size != 0) ||
                     (group_size == 0 && item_index < nspec)
                 );
-                if (!trailing.empty() && !trailing_emitted && !incomplete_iter)
+                if (!trailing.empty() && !trailing_emitted &&
+                    (!incomplete_iter || ever_wrapped))
                     fprintf(fp, "%s", trailing.c_str());
             } else if (fmt_parsed && !trailing.empty() && item_index >= nspec) {
                 fprintf(fp, "%s", trailing.c_str());

@@ -807,9 +807,9 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                             break
                     if src_file:
                         break
-                # Build log (last 100 lines)
+                # Build log (last 10 lines)
                 log_lines = build_output.splitlines()
-                build_log = '\n'.join(log_lines[-100:])
+                build_log = '\n'.join(log_lines[-10:])
                 # Generated C++ if it exists
                 gen_cpp = ""
                 gen_cpp_path = build_curr / subdir / f'{next_stem}.cpp'

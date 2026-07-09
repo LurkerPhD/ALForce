@@ -210,7 +210,11 @@ def _clean_dir(d: Path):
     if not d.exists():
         d.mkdir(parents=True, exist_ok=True)
         return
-    subprocess.run(['rm', '-rf', str(d) + '/*'], check=False)
+    for child in d.iterdir():
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
 
 
 def run_nastran(inp_file: Path, nastran_exe: Path, *,
@@ -436,7 +440,7 @@ def main():
     # ── Run ──
     counts = {'PASS': 0, 'FAIL': 0, 'SKIP': 0, 'NOBASELINE': 0}
     summary = []
-    results_dir.mkdir(parents=True, exist_ok=True)
+    _clean_dir(results_dir)
 
     for test in tests:
         name = test['name']

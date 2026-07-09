@@ -23,7 +23,7 @@
     "失败摘要: {fail_summary}",
     "源文件: {src_file}",
     "",
-    "构建/benchmark 日志（最后 100 行）:",
+    "构建/benchmark 日志（最后 10 行）:",
     "```",
     "{build_log}",
     "```",

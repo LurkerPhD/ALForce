@@ -329,9 +329,10 @@ def _build_and_benchmark(stem_status: dict[str, str], cfg: dict,
     if not ok:
         return False, build_output, '', 0.0
 
+    nastran_exe = build_dir / 'bin' / 'nastran'
     cmd = [
         sys.executable, str(BENCHMARK_SCRIPT),
-        '--build-dir', str(build_dir), '--timeout', '10', '--max-test-time', '30',
+        '-x', str(nastran_exe), '--timeout', '10', '--max-test-time', '30',
     ]
     bench_start = time.monotonic()
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -548,8 +549,9 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                 # Pure Fortran baseline
                 ok, fort_build_output = build_nastran95._build_fort(build_curr, jobs, fflags, clean=True)
                 if ok:
+                    nastran_exe = build_curr / 'bin' / 'nastran'
                     proc = subprocess.Popen(
-                        [sys.executable, str(BENCHMARK_SCRIPT), '--build-dir', str(build_curr),
+                        [sys.executable, str(BENCHMARK_SCRIPT), '-x', str(nastran_exe),
                          '--timeout', '10', '--max-test-time', '30'],
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                         text=True, cwd=PROJECT_ROOT, start_new_session=True)

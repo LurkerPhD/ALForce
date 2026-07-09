@@ -30,7 +30,7 @@ pypy3 .github/skills/nastran95-build/scripts/build_nastran95.py --f2c-state f2c_
 ## Benchmark
 
 ```bash
-pypy3 .github/skills/nastran95-benchmark/scripts/benchmark.py --build-dir <dir>
+pypy3 .github/skills/nastran95-benchmark/scripts/benchmark.py -x <nastran_binary>
 ```
 
 - 132 test cases (T and D series)

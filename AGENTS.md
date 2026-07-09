@@ -292,10 +292,10 @@ minimal test → commit → switch to deepf2c-tdd → fix → return to verify.
 
 **Path:** `.github/skills/nastran95-benchmark/scripts/benchmark.py`  
 **Purpose:** Run NASTRAN test cases, compare output vs baseline with fuzzy numerical matching.  
-**Usage:** `python3 benchmark.py [-b BUILD_DIR] [-t TEST] [--timeout N] [--max-test-time N]`
+**Usage:** `python3 benchmark.py -x NASTRAN_EXE [-t TEST] [--timeout N] [--max-test-time N]`
 | Flag | Effect |
 |------|--------|
-| `--build-dir / -b DIR` | Build containing `bin/nastran` (default: `build_nastran/nastran_fort`) |
+| `-x / --nastran-exe PATH` | Path to the NASTRAN binary (required) |
 | `--test / -t PAT` | Test name or glob |
 | `--timeout N` | Per-test timeout (default: 300) |
 | `--max-test-time N` | Auto-fail after N wall-clock seconds |

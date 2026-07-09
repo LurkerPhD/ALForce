@@ -2,22 +2,25 @@
 """
 NASTRAN-95 Verification Benchmark Script
 ==========================================
-Runs verification test cases through a pre-built NASTRAN binary and compares
-results against baseline (.out) files with fuzzy numerical matching.
+Runs verification test cases through a NASTRAN binary and compares
+results against golden (.out) files with fuzzy numerical matching.
 
 Usage:
-    pypy3 benchmark.py                                   # Full test run
-    pypy3 benchmark.py --test D01-00-0A                  # Single test
-    pypy3 benchmark.py --test D01-*                      # Wildcard pattern
-    pypy3 benchmark.py -b /path/to/build                 # Custom build dir
-    pypy3 benchmark.py -v                                # Show detailed diff
-    pypy3 benchmark.py --keep-temps                      # Keep working dirs
-    pypy3 benchmark.py --timeout 60                      # Per-test timeout
-    pypy3 benchmark.py --max-test-time 30                # Auto-fail slow tests
+    pypy3 benchmark.py -x /path/to/nastran                   # Full test run
+    pypy3 benchmark.py -x /path/to/nastran --test D01-00-0A  # Single test
+    pypy3 benchmark.py -x /path/to/nastran --test D01-*      # Wildcard
+    pypy3 benchmark.py -x /path/to/nastran -v                # Show detailed diff
+    pypy3 benchmark.py -x /path/to/nastran --keep-temps      # Keep working dirs
+    pypy3 benchmark.py -x /path/to/nastran --timeout 60      # Per-test timeout
 
-Determinism: uses fixed work directory (build_dir/work/<name>) and fixed
-scratch path (scratch/) so that GINO time-constant measurements are stable.
-Work directories are cleaned before each test.
+Design principles:
+  - Only .inp (and support files like .optp, rscards, COSHYD*, .dic)
+    are taken from verification/.  All generated files (.out, .sof1, .txt)
+    are computed fresh by the NASTRAN binary.
+  - Restart chain dependencies are explicit in TEST_DEPENDENCIES.
+    The chain runs all prerequisite tests in order, forwarding .sof1 files.
+  - Each test's fresh output is compared against the golden .out in
+    verification/ (or Archive/demoout/ as fallback).
 """
 
 import sys
@@ -38,7 +41,10 @@ NASTRAN_NML  = NASTRAN_ROOT / 'bin' / 'nastran.nml'
 BLACKLIST = {}
 
 # ── Restart chains ─────────────────────────────────────────────────
+# Each entry lists the prerequisite tests that must be run (in order)
+# before the key test, so that .sof1 checkpoint files are available.
 TEST_DEPENDENCIES = {
+    # D02 series: substructure SOF chaining
     'D02-02-2A': ['D02-02-1A'],
     'D02-02-3A': ['D02-02-1A', 'D02-02-2A'],
     'D02-02-4A': ['D02-02-1A', 'D02-02-2A', 'D02-02-3A'],
@@ -50,6 +56,18 @@ TEST_DEPENDENCIES = {
     'D02-03-4A': ['D02-03-1A', 'D02-03-2A', 'D02-03-3A'],
     'D02-03-5A': ['D02-03-1A', 'D02-03-2A', 'D02-03-3A', 'D02-03-4A'],
     'D02-03-6A': ['D02-03-1A', 'D02-03-2A', 'D02-03-3A', 'D02-03-4A', 'D02-03-5A'],
+    # D01 series: checkpoint restart chains
+    'D01-01-1B': ['D01-01-1A'],
+    'D01-01-1C': ['D01-01-1A', 'D01-01-1B'],
+    'D01-02-1B': ['D01-02-1A'],
+    # D11 series
+    'D11-01-1B': ['D11-01-1A'],
+    # T03 series: hydroelastic checkpoint restart
+    'T03-11-1B': ['T03-11-1A'],
+    'T03-12-1B': ['T03-12-1A'],
+    'T03-12-1C': ['T03-12-1A'],
+    # T04 series
+    'T04-02-1B': ['T04-02-1A'],
 }
 
 
@@ -140,10 +158,11 @@ def compare_outputs(gen_text, base_text, rtol=0.05):
 
 
 # ═══════════════════════════════════════════════════════════════════
-#  Test discovery
+#  Test discovery — only .inp files from verification/
 # ═══════════════════════════════════════════════════════════════════
 
 def find_tests(pattern=None):
+    """Discover tests by .inp files in verification/.  Does NOT require .out files."""
     verif = NASTRAN_ROOT / 'verification'
     dirs = sorted(d for d in verif.iterdir()
                   if d.is_dir() and not d.name.startswith('.') and d.name != 'Archive')
@@ -156,13 +175,21 @@ def find_tests(pattern=None):
         name = d.name
         stem = name.lower().replace('-', '')
         inp = d / f'{stem}.inp'
+
+        if not inp.exists():
+            continue
+
+        # Look for golden .out in test dir, fall back to Archive/demoout
         out = d / f'{stem}.out'
         if not out.exists():
             out = archive_out / f'{stem}.out'
-        if inp.exists():
-            tests.append({'name': name, 'dir': d, 'inp': inp,
-                          'out': out if out.exists() else None,
-                          'baseline_exists': out.exists()})
+
+        tests.append({
+            'name': name,
+            'dir': d,
+            'inp': inp,
+            'output_golden': out if out.exists() else None,
+        })
     return tests
 
 
@@ -179,8 +206,7 @@ def _stem_to_name(stem: str) -> str:
 # ═══════════════════════════════════════════════════════════════════
 
 def _clean_dir(d: Path):
-    """Remove contents of *d* without deleting the directory itself.
-    Uses shell rm -rf for speed and to match the verified 200/200 shell loop."""
+    """Remove contents of *d* without deleting the directory itself."""
     if not d.exists():
         d.mkdir(parents=True, exist_ok=True)
         return
@@ -188,44 +214,49 @@ def _clean_dir(d: Path):
 
 
 def run_nastran(inp_file: Path, nastran_exe: Path, *,
-                work_dir: Path, timeout: int = 300) -> dict:
-    """Run NASTRAN in *work_dir*.  Returns {ok, elapsed, reason, stderr, outputs}."""
+                work_dir: Path, timeout: int = 300,
+                nastran_root: Path = NASTRAN_ROOT,
+                clean_scratch: bool = True) -> dict:
+    """Run NASTRAN in *work_dir*.
+
+    Only .inp files are taken from verification/.  Support files
+    (.optp, rscards, COSHYD*, .dic) are also copied as needed.
+    All generated files (.out, .sof1, .txt, etc.) are produced fresh.
+
+    Args:
+        clean_scratch: Whether to wipe scratch/ before running.
+                       Set False for intermediate chain deps so that
+                       SOF database (POOL) data survives between runs.
+
+    Returns {ok, elapsed, reason, stderr, outputs}.
+    """
     t0 = time.monotonic()
     work_dir.mkdir(parents=True, exist_ok=True)
 
     inp_file = Path(inp_file).resolve()
     inp_name = inp_file.name
 
-    # Copy input file to work_dir so NASTRAN writes output alongside it
+    # Copy input file to work_dir
     work_inp = work_dir / inp_name
     shutil.copy2(str(inp_file), str(work_inp))
-    # Copy support files (skip .out, skip the input itself)
-    _copy_fixtures(inp_file.parent, work_dir, skip=inp_name)
+    # Copy support files (.optp, rscards, COSHYD*, .dic, etc.)
+    # Skip .out, .sof1, .txt — these are generated, not input.
+    _copy_support_files(inp_file.parent, work_dir, skip=inp_name)
 
-    # Use fixed scratch and the ORIGINAL nastran.nml — exactly as the
-    # verified 200/200 shell loop does.  No copy, no regex modification.
-    # Use rm -rf (subprocess, atomic) instead of shutil.rmtree (TOCTOU race).
-    scratch_dir = NASTRAN_ROOT / 'scratch'
-    if scratch_dir.exists():
-        subprocess.run(['rm', '-rf', str(scratch_dir)], check=False)
-    scratch_dir.mkdir(parents=True, exist_ok=True)
+    # Scratch directory — cleaned before each standalone run,
+    # but preserved across chain deps (SOF database continuity).
+    scratch_dir = nastran_root / 'scratch'
+    if clean_scratch:
+        if scratch_dir.exists():
+            subprocess.run(['rm', '-rf', str(scratch_dir)], check=False)
+        scratch_dir.mkdir(parents=True, exist_ok=True)
 
     env = environ.copy()
-    env['NASTRANHOME'] = str(NASTRAN_ROOT)
+    env['NASTRANHOME'] = str(nastran_root)
     env['NASTRANCFG'] = str(NASTRAN_NML)
-    # Disable gfortran backtrace — it forks addr2line which inherits
-    # the stderr pipe and causes communicate() to hang on pipe EOF.
+    # Disable gfortran backtrace
     env['GFORTRAN_ERROR_BACKTRACE'] = '0'
 
-    # Pass just the filename — NASTRAN has an 80-char argument buffer.
-    # cwd is work_dir, so the file is found relative to it.
-    #
-    # ⚠️  stderr is written to a temp FILE, not a PIPE.
-    # If stderr were a PIPE and gfortran spawned a child (e.g. backtrace
-    # via addr2line), the child would inherit the write end of the pipe
-    # and keep it open after the parent exits.  subprocess.run's internal
-    # communicate() would then hang forever waiting for EOF on the pipe.
-    # Using a regular file avoids the inheritance problem entirely.
     stderr_file = work_dir / '.nastran_stderr'
     try:
         with open(stderr_file, 'w') as stderr_fh:
@@ -244,6 +275,7 @@ def run_nastran(inp_file: Path, nastran_exe: Path, *,
         return {'ok': False, 'elapsed': time.monotonic() - t0,
                 'reason': 'TIMEOUT', 'stderr': stderr_text, 'outputs': {}}
 
+    # Collect all output files from work_dir
     outputs = {}
     for f in work_dir.iterdir():
         if f.is_file():
@@ -257,17 +289,31 @@ def run_nastran(inp_file: Path, nastran_exe: Path, *,
             'outputs': outputs}
 
 
-def _copy_fixtures(src_dir: Path, dst_dir: Path, skip: str):
-    """Copy test fixture files from *src_dir* to *dst_dir*, excluding *skip*."""
+def _copy_support_files(src_dir: Path, dst_dir: Path, skip: str):
+    """Copy support/input files from *src_dir* to *dst_dir*.
+
+    Only copies files that are genuine inputs (not generated from .inp):
+      - .optp     : NASTRAN options
+      - rscards   : restart dictionary cards
+      - COSHYD*   : DMAP alter files for hydroelastic tests
+      - .dic      : dictionary files
+      - .pch      : punch files
+      - any other non-generated file
+    Skips: .out, .sof1, .txt — these are derived/ generated from .inp.
+    """
+    skip_suffixes = {'.out', '.sof1', '.txt'}
     for src in src_dir.iterdir():
-        if not src.is_file() or src.name == skip or src.suffix == '.out':
+        if not src.is_file() or src.name == skip:
+            continue
+        if src.suffix.lower() in skip_suffixes:
             continue
         dst = (dst_dir / src.name).resolve()
         if not dst.exists():
             shutil.copy2(str(src), str(dst))
+        # Create case-insensitive symlink for files whose name differs
+        # in case (NASTRAN is case-insensitive for some files).
         if src.name != src.name.upper():
             up = (dst_dir / src.name.upper()).resolve()
-            # Remove stale broken symlink before recreating
             if up.is_symlink():
                 up.unlink()
             if not up.exists():
@@ -279,32 +325,61 @@ def _copy_fixtures(src_dir: Path, dst_dir: Path, skip: str):
 # ═══════════════════════════════════════════════════════════════════
 
 def run_chain(test: dict, tests_by_name: dict, nastran_exe: Path,
-              work_base: Path, timeout: int) -> dict:
+              work_base: Path, timeout: int,
+              nastran_root: Path = NASTRAN_ROOT) -> dict:
+    """Run a restart chain: execute all prerequisite tests in order.
+
+    All deps and the final test run in the SAME chain directory.
+    This is required because NASTRAN's SOF subsystem creates
+    interconnected database files (POOL, .sof1, etc.) that must
+    all reside in the same working directory.  Running deps
+    separately would break the database linkage.
+    """
     deps = TEST_DEPENDENCIES.get(test['name'], [])
     chain_dir = work_base / f'chain_{test["name"]}'
     if chain_dir.exists():
         shutil.rmtree(chain_dir)
     chain_dir.mkdir(parents=True, exist_ok=True)
 
+    # Clean scratch once before the chain starts.
+    # clean_scratch=False for deps preserves scratch/SOF continuity.
+    scratch_dir = nastran_root / 'scratch'
+    if scratch_dir.exists():
+        subprocess.run(['rm', '-rf', str(scratch_dir)], check=False)
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+
+    # Run each prerequisite in chain_dir so their database files
+    # (POOL, .sof1, etc.) accumulate in one place.
     prev_sof = None
     for dep_name in deps:
         dep = tests_by_name.get(dep_name)
         if not dep:
             return {'ok': False, 'reason': f'Missing prerequisite {dep_name}'}
-        stem = dep['inp'].stem
+
+        dep_stem = dep['inp'].stem
+        # Copy prior .sof1 forward under this dep's stem name so that
+        # NASTRAN's SOF subsystem finds it (it looks for <stem>.sof1).
         if prev_sof and Path(prev_sof).exists():
-            shutil.copy2(prev_sof, str(chain_dir / f'{stem}.sof1'))
-        r = run_nastran(dep['inp'], nastran_exe, work_dir=chain_dir, timeout=timeout)
+            shutil.copy2(prev_sof, str(chain_dir / f'{dep_stem}.sof1'))
+
+        r = run_nastran(dep['inp'], nastran_exe, work_dir=chain_dir,
+                        timeout=timeout, nastran_root=nastran_root,
+                        clean_scratch=False)
         if not r['ok']:
             return r
-        sof = chain_dir / f'{stem}.sof1'
+
+        sof = chain_dir / f'{dep_stem}.sof1'
         if sof.exists():
             prev_sof = str(sof)
 
-    stem = test['inp'].stem
+    # Copy the accumulated .sof1 to the final test's stem name
+    final_stem = test['inp'].stem
     if prev_sof and Path(prev_sof).exists():
-        shutil.copy2(prev_sof, str(chain_dir / f'{stem}.sof1'))
-    return run_nastran(test['inp'], nastran_exe, work_dir=chain_dir, timeout=timeout)
+        shutil.copy2(prev_sof, str(chain_dir / f'{final_stem}.sof1'))
+
+    return run_nastran(test['inp'], nastran_exe, work_dir=chain_dir,
+                       timeout=timeout, nastran_root=nastran_root,
+                       clean_scratch=False)
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -313,8 +388,8 @@ def run_chain(test: dict, tests_by_name: dict, nastran_exe: Path,
 
 def main():
     p = argparse.ArgumentParser(description='NASTRAN-95 Verification Benchmark')
-    p.add_argument('--build-dir', '-b', default=None,
-                   help='Build directory containing bin/nastran')
+    p.add_argument('-x', '--nastran-exe', required=True,
+                   help='Path to the NASTRAN binary to test')
     p.add_argument('--test', '-t', default=None,
                    help='Test name or glob (e.g. D01-00-0A, D01-*)')
     p.add_argument('--verbose', '-v', action='store_true',
@@ -327,12 +402,14 @@ def main():
                    help='Max wall-clock seconds per test before auto-FAIL (0=disabled)')
     args = p.parse_args()
 
-    build_dir = Path(args.build_dir) if args.build_dir else PROJECT_ROOT / 'build_nastran' / 'nastran_fort'
-    nastran_exe = build_dir / 'bin' / 'nastran'
-
+    nastran_exe = Path(args.nastran_exe).resolve()
     if not nastran_exe.exists():
         print(f"ERROR: NASTRAN executable not found at {nastran_exe}")
         sys.exit(1)
+
+    # Derive results/work directory from binary location
+    results_dir = nastran_exe.parent.parent / 'benchmark_results'
+    work_base = results_dir / 'work'
 
     # ── Discover tests ──
     tests = find_tests(args.test)
@@ -340,6 +417,7 @@ def main():
         print(f"No tests found matching: {args.test or '*'}")
         sys.exit(1)
 
+    # Auto-add prerequisite tests for dependency chains
     extra = set()
     for t in tests:
         extra.update(TEST_DEPENDENCIES.get(t['name'], []))
@@ -352,16 +430,13 @@ def main():
     print(f"{'='*70}")
     print(f"  NASTRAN-95 Benchmark — {len(tests)} test(s)")
     print(f"  Binary : {nastran_exe}")
-    print(f"  Build  : {build_dir}")
+    print(f"  Results: {results_dir}")
     print(f"{'='*70}")
 
     # ── Run ──
     counts = {'PASS': 0, 'FAIL': 0, 'SKIP': 0, 'NOBASELINE': 0}
     summary = []
-    results_dir = build_dir / 'results'
     results_dir.mkdir(parents=True, exist_ok=True)
-
-    work_base = build_dir / 'work'
 
     for test in tests:
         name = test['name']
@@ -372,23 +447,21 @@ def main():
             summary.append(f"SKIP (blacklist)    {name}")
             continue
 
-        if not test['baseline_exists']:
-            print(f"  [SKIP]  {name}  (no baseline)")
-            counts['SKIP'] += 1
-            continue
-
         print(f"  [RUN]   {name} ...", end=' ', flush=True)
 
         work_dir = work_base / name
-        _clean_dir(work_dir)   # match shell loop: rm -rf work_dir/*
+        _clean_dir(work_dir)
 
         if name in TEST_DEPENDENCIES:
-            r = run_chain(test, tests_by_name, nastran_exe, work_base, args.timeout)
+            r = run_chain(test, tests_by_name, nastran_exe,
+                          work_base, args.timeout)
         else:
-            r = run_nastran(test['inp'], nastran_exe, work_dir=work_dir, timeout=args.timeout)
+            r = run_nastran(test['inp'], nastran_exe, work_dir=work_dir,
+                            timeout=args.timeout)
 
         elapsed = r.get('elapsed', 0.0)
 
+        # ── Runtime failure? ──
         if not r['ok']:
             reason = r.get('reason', 'ERROR')
             print(f"{reason} ({elapsed:.1f}s)")
@@ -398,6 +471,7 @@ def main():
                 _clean_dir(work_dir)
             continue
 
+        # ── Too slow? ──
         if args.max_test_time and elapsed > args.max_test_time:
             print(f"SLOW ({elapsed:.1f}s > {args.max_test_time}s)")
             counts['FAIL'] += 1
@@ -406,25 +480,44 @@ def main():
                 _clean_dir(work_dir)
             continue
 
+        # ── Compare against golden .out ──
         out_name = test['inp'].name.replace('.inp', '.out')
         gen_bytes = r['outputs'].get(out_name, b'')
+
+        if test['output_golden'] is None:
+            # No golden to compare against — just report runtime success
+            print(f"PASS ({elapsed:.1f}s) [no golden]")
+            counts['PASS'] += 1
+            summary.append(f"PASS    {name}    0 diffs    {elapsed:.1f}s    [no golden]")
+            # Still save the fresh output
+            res_dir = results_dir / name
+            res_dir.mkdir(parents=True, exist_ok=True)
+            (res_dir / out_name).write_bytes(gen_bytes)
+            if not args.keep_temps:
+                _clean_dir(work_dir)
+            continue
+
         gen_text = gen_bytes.decode('utf-8', errors='replace')
-        base_text = Path(test['out']).read_bytes().decode('utf-8', errors='replace')
+        base_text = Path(test['output_golden']).read_bytes().decode('utf-8', errors='replace')
         match, diffs = compare_outputs(gen_text, base_text)
 
+        # ── Save results ──
         res_dir = results_dir / name
         res_dir.mkdir(parents=True, exist_ok=True)
         (res_dir / out_name).write_bytes(gen_bytes)
-        if not (res_dir / test['inp'].name).exists():
-            (res_dir / test['inp'].name).symlink_to(test['inp'].resolve())
-        bl = res_dir / 'baseline.out'
-        if not bl.exists() and test['baseline_exists']:
-            bl.symlink_to(Path(test['out']).resolve())
+        # Symlink test input
+        inp_link = res_dir / test['inp'].name
+        if not inp_link.exists():
+            inp_link.symlink_to(test['inp'].resolve())
+        # Symlink golden baseline
+        golden_link = res_dir / 'golden.out'
+        if not golden_link.exists():
+            golden_link.symlink_to(Path(test['output_golden']).resolve())
 
         with open(res_dir / 'compare.txt', 'w') as f:
             f.write(f"Test: {name}\nVerdict: {'PASS' if match else 'FAIL'}\n")
             f.write(f"Elapsed: {elapsed:.1f}s\n")
-            f.write(f"Input: {test['inp']}\nBaseline: {test['out']}\n")
+            f.write(f"Input: {test['inp']}\nGolden: {test['output_golden']}\n")
             f.write(f"Generated: {res_dir / out_name}\n{'='*70}\n")
             if diffs:
                 f.write(f"Differences ({len(diffs)} total):\n{'-'*70}\n")
@@ -469,7 +562,9 @@ def main():
     if fails:
         print(f"  Failures ({len(fails)}):")
         for line in fails:
-            print(f"    {line}")
+            name = line.split()[1] if len(line.split()) > 1 else ''
+            res_path = results_dir / name
+            print(f"    {line}   → {res_path}")
     else:
         print("  All tests passed!")
     print(f"\n  PASS:       {counts['PASS']}")

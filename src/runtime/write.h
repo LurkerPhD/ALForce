@@ -2275,23 +2275,33 @@ struct write_builder {
                 // Output any remaining spec's prefix since Fortran always
                 // outputs string literals that precede an unfilled data
                 // descriptor — regardless of wrap state. The old guard
-                // For wrapped records with remaining unfilled specs, output
-                // the next spec's prefix. For non-wrapped records, only
-                // output when it's the LAST spec (avoids partial group
-                // iteration output for formats like 4('one',i2,:)).
-                if ((ever_wrapped || item_index == nspec - 1) &&
-                    !spec_prefixes[item_index].empty()) {
-                    fprintf(fp, "%s", spec_prefixes[item_index].c_str());
+                // When there are remaining (unfilled) format specifiers, output
+                // the next spec's prefix. For non-grouped formats (group_size==0),
+                // always output the prefix for any remaining spec (matches
+                // Fortran reversion where all remaining prefixes are emitted).
+                // For grouped formats, only emit the prefix at iteration
+                // boundaries (consumed % group_size == 0), since partial
+                // group iterations should not emit the next spec's prefix.
+                // Additionally, skip the prefix if it matches iter_trailing
+                // (literal text that will be output separately), to avoid
+                // duplicating it in the destructor.
+                bool _at_group_boundary = (group_size == 0) ||
+                    ((item_index - data_spec_start) % group_size == 0);
+                if (_at_group_boundary && !spec_prefixes[item_index].empty()) {
+                    bool _is_iter_literal = !iter_trailing.empty() &&
+                        spec_prefixes[item_index] == iter_trailing &&
+                        group_size > 0;
+                    if (!_is_iter_literal)
+                        fprintf(fp, "%s", spec_prefixes[item_index].c_str());
                 }
-                // Output trailing text. For wrapped records, always output
-                // even if the iteration is incomplete (the format reversion
-                // already completed a full iteration before wrapping).
+                // Output trailing text only if the group iteration is
+                // complete (consumed items = group_size when applicable,
+                // or all remaining specs are filled for non-group formats).
                 bool incomplete_iter = ever_wrapped && (
                     (group_size > 0 && (item_index - data_spec_start) % group_size != 0) ||
                     (group_size == 0 && item_index < nspec)
                 );
-                if (!trailing.empty() && !trailing_emitted &&
-                    (!incomplete_iter || ever_wrapped))
+                if (!trailing.empty() && !trailing_emitted && !incomplete_iter)
                     fprintf(fp, "%s", trailing.c_str());
             } else if (fmt_parsed && !trailing.empty() && item_index >= nspec) {
                 fprintf(fp, "%s", trailing.c_str());

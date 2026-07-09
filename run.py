@@ -227,7 +227,7 @@ def main():
         return True
     for d in sorted(glob.glob(str(BUILD_DIR / "gen" / "*"))):
         p = Path(d)
-        if p.is_dir() and _is_dir_empty(p):
+        if p.is_dir() and p.exists() and _is_dir_empty(p):
             import shutil
             shutil.rmtree(p)
 

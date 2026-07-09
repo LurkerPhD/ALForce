@@ -1769,7 +1769,7 @@ struct write_builder {
                 est = 24;
 #ifdef F2C_INTEGER_IS_I8
             else if constexpr (std::is_same<est_type, f2c_integer>::value)
-                est = 22;  // " %21ld" = 22 chars
+                est = 21;  // " %20lld" = 21 chars total
 #endif
 #ifndef F2C_INTEGER_IS_I8
             else if constexpr (std::is_same<est_type, f2c_integer>::value)
@@ -1838,12 +1838,13 @@ struct write_builder {
             }
             prev_char = false;
         } else if constexpr (std::is_same_v<std::decay_t<T>, f2c_integer>) {
-            // List-directed integer: match ifort output width
-            // (22 chars for 8-byte, same as formatted via F2C_FMT_INTEGER " %21ld").
+            // List-directed integer: match ifort output field width.
+            // ifort uses 12-char fields for i4 (1 separator + 11-digit value),
+            // 21-char fields for i8 (1 separator + 20-digit value).
 #ifdef F2C_INTEGER_IS_I8
-            fprintf(fp, " %21ld", (int64_t)val);
+            fprintf(fp, " %20lld", (int64_t)val);
 #else
-            fprintf(fp, " %12d", (int)val);
+            fprintf(fp, " %11d", (int)val);
 #endif
             prev_char = false;
         } else {
@@ -1858,9 +1859,9 @@ struct write_builder {
         using col_type = typename detail::unwrap_common_ref<std::decay_t<T>>::type;
         if constexpr (std::is_same<col_type, f2c_integer>::value) {
 #ifdef F2C_INTEGER_IS_I8
-            col_pos += 22;  // " %21ld" = 22 chars
+            col_pos += 21;  // " %20lld" = 21 chars total
 #else
-            col_pos += 13;  // " %12d" = 13 chars
+            col_pos += 12;  // " %11d" = 12 chars total
 #endif
         } else if constexpr (std::is_same<col_type, f2c_logical>::value)
             col_pos += 2;

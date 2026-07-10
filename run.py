@@ -18,6 +18,7 @@ Usage:
   python run.py                           # default: clean build dir
   python run.py --no-clean               # skip cleaning build dir
   python run.py --int8                   # 8-byte integer & real flags
+  python run.py --dry-run               # print target counts, skip build
 """
 
 import sys, subprocess, argparse, time, os, json, re
@@ -114,6 +115,8 @@ def main():
                    help="Show full compiler commands in build output")
     p.add_argument("-rc", "--refresh-cache", action="store_true",
                    help="Delete cached Fortran .txt files before build")
+    p.add_argument("--dry-run", action="store_true",
+                   help="Print target counts and exit without building")
     args = p.parse_args()
 
     if args.build_dir:
@@ -265,6 +268,17 @@ def main():
 
     # ── Compute blacklisted targets ────────────────────────────
     other_skip = (set(active) - set(todo)) if args.run != "fort" else set()
+
+    if args.dry_run:
+        n_build = len(targets)
+        n_total = len(selected)
+        n_skip_total = n_total - n_build
+        print(f"  Mode:      {args.run}")
+        print(f"  Tests:     {n_total}")
+        print(f"  Build:     {n_build}")
+        print(f"  Skip:      {n_skip_total}")
+        print(f"  Targets:   {len(selected)} active, {len(skipped)} blacklisted")
+        sys.exit(0)
 
     # ── Report skipped (with sequence numbers) ─────────────────
     all_skipped = list(skipped) + list(other_skip)

@@ -457,6 +457,11 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
     log_dir = target_dir / 'f2c_log'
     fflags, cxxflags = build_nastran95._get_flags(mode)
 
+    # Clean build log directory at start of every siege run
+    if log_dir.exists():
+        shutil.rmtree(log_dir)
+        print(f"{_ts()} Cleaned {log_dir}")
+
     # Must have pipeline output before siege — auto-run f2c if missing
     if not cpp_candidates.exists() or not list(cpp_candidates.rglob('*.cpp')):
         print(f"{_ts()} cpp_candidates not found — auto-running f2c pipeline ...")

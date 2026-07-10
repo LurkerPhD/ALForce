@@ -5888,6 +5888,11 @@ class CppGenerator:
 
         extra_idx = 0
         hidden_len_params = []
+        deferred_arr_decls = []
+        # Pre-populate param_names with ALL param names before the loop.
+        for p in params:
+            if p.get("type") != "alt_return":
+                param_names.add(p.get("name", "x").lower())
         for p in params:
             if p.get("type") == "alt_return":
                 alt_count += 1
@@ -5895,7 +5900,6 @@ class CppGenerator:
             else:
                 pname = p.get("name", "x")
                 pname_low = pname.lower()
-                param_names.add(pname_low)
                 p_idx += 1
                 is_char = (param_types.get(pname_low) == "CHARACTER" or
                           pname_low in param_char_usage)
@@ -5942,16 +5946,23 @@ class CppGenerator:
                     self._optional_param_ptrs[pname_low] = safe_vlow
                 elif is_array_param:
                     # Array parameter: use arr_view instead of raw pointer
-                    av_result = self._arr_view_param_decl(pname, ptype, param_dims) if param_dims else None
+                    av_result = self._arr_view_param_decl(pname, ptype, param_dims, param_names) if param_dims else None
                     if av_result:
-                        decl_line, av_type = av_result
-                        cast_lines.append(f"{decl_line};")
-                        self._local_var_types[pname_low] = av_type
+                        deferred_arr_decls.append((av_result, pname_low))
                     else:
                         cast_lines.append(f"{ptype}* {safe_vlow} = static_cast<{ptype}*>(_p_{pname});")
                         self._ptr_vars.add(pname_low)
                 else:
                     cast_lines.append(f"{ptype}& {safe_vlow} = *static_cast<{ptype}*>(_p_{pname});")
+
+        # Emit deferred array views now that all scalar refs are declared.
+        for (decl_info, av_pname) in deferred_arr_decls:
+            decl_line, av_type = decl_info
+            cast_lines.append(f"{decl_line};")
+            self._local_var_types[av_pname] = av_type
+            if not hasattr(self, '_arr_view_param_names'):
+                self._arr_view_param_names = set()
+            self._arr_view_param_names.add(av_pname)
 
         while p_idx + alt_count + extra_idx < actual_param_count:
             extra_idx += 1
@@ -6451,6 +6462,14 @@ class CppGenerator:
         alt_count = 0
         p_idx = 0
         extra_idx = 0
+        deferred_arr_decls = []  # (decl_info, pname_low) for array views with symbolic dims
+        # Pre-populate param_names with ALL parameter names before the loop,
+        # so that _arr_view_param_decl can resolve symbolic dimensions even
+        # when the dimension variable (e.g. m) appears after the array param (e.g. a).
+        for p in params:
+            if p.get("type") != "alt_return":
+                pname = p.get("name", "x")
+                param_names.add(pname.lower())
         for p in params:
             if p.get("type") == "alt_return":
                 alt_count += 1
@@ -6458,7 +6477,6 @@ class CppGenerator:
             else:
                 pname = p.get("name", "x")
                 pname_low = pname.lower()
-                param_names.add(pname_low)
                 p_idx += 1
                 # Use explicit type from declaration if available
                 # Detect CHARACTER type: explicit decl, substring usage, or by body decl
@@ -6562,17 +6580,25 @@ class CppGenerator:
                         self._optional_params.add(pname_low)
                         self._optional_param_ptrs[pname_low] = safe_vlow
                     elif is_array_param:
-                        # Array parameter: use arr_view instead of raw pointer
-                        av_result = self._arr_view_param_decl(pname, ptype, param_dims) if param_dims else None
+                        # Array parameter: defer to after scalar refs so that
+                        # symbolic dimensions (parameter names like m, n) are
+                        # in scope as reference variables.
+                        av_result = self._arr_view_param_decl(pname, ptype, param_dims, param_names) if param_dims else None
                         if av_result:
-                            decl_line, av_type = av_result
-                            cast_lines.append(f"{decl_line};")
-                            self._local_var_types[pname_low] = av_type
+                            deferred_arr_decls.append((av_result, pname_low))
                         else:
                             cast_lines.append(f"{ptype}* {safe_vlow} = static_cast<{ptype}*>(_p_{pname});")
                             self._ptr_vars.add(pname_low)
                     else:
                         cast_lines.append(f"{ptype}& {safe_vlow} = *static_cast<{ptype}*>(_p_{pname});")
+        # Emit deferred array views now that all scalar refs are declared.
+        for (decl_info, av_pname) in deferred_arr_decls:
+            decl_line, av_type = decl_info
+            cast_lines.append(f"{decl_line};")
+            self._local_var_types[av_pname] = av_type
+            if not hasattr(self, '_arr_view_param_names'):
+                self._arr_view_param_names = set()
+            self._arr_view_param_names.add(av_pname)
         # Add extra params if calls pass more args than declared
         while p_idx + alt_count + extra_idx < actual_param_count:
             extra_idx += 1
@@ -8048,6 +8074,7 @@ class CppGenerator:
 
         # Cast lines for ABI entry
         cast_lines = []
+        deferred_arr_decls = []
         if is_char_star_return:
             cast_lines.append(f"    char* _ret = static_cast<char*>(_result);")
         elif is_char_return:
@@ -8073,16 +8100,23 @@ class CppGenerator:
             # Check if this parameter is an array
             if pname_low in param_dims:
                 # Array parameter: use arr_view instead of raw pointer
-                av_result = self._arr_view_param_decl(pname, ptype, param_dims)
+                av_result = self._arr_view_param_decl(pname, ptype, param_dims, param_names)
                 if av_result:
-                    decl_line, av_type = av_result
-                    cast_lines.append(f"    {decl_line};")
-                    self._local_var_types[pname_low] = av_type
+                    deferred_arr_decls.append((av_result, pname_low))
                 else:
                     cast_lines.append(f"    {ptype}* {pname_low} = static_cast<{ptype}*>(_p_{pname});")
                     self._ptr_vars.add(pname_low)
             else:
                 cast_lines.append(f"    {ptype}& {pname_low} = *static_cast<{ptype}*>(_p_{pname});")
+
+        # Emit deferred array views now that all scalar refs are declared.
+        for (decl_info, av_pname) in deferred_arr_decls:
+            decl_line, av_type = decl_info
+            cast_lines.append(f"    {decl_line};")
+            self._local_var_types[av_pname] = av_type
+            if not hasattr(self, '_arr_view_param_names'):
+                self._arr_view_param_names = set()
+            self._arr_view_param_names.add(av_pname)
 
         # Add parent host variable cast lines
         cast_lines.extend(host_cast_lines)
@@ -10319,14 +10353,15 @@ class CppGenerator:
                 total = total_expr
                 _tgt_type = self._local_var_types.get(tgt_key, "")
                 _is_arr_target = "arr<" in _tgt_type and "arr_view" not in _tgt_type
+                _is_arr_view_target = tgt_key in getattr(self, '_arr_view_param_names', set())
                 # Check if value is also an array variable → array copy
                 val_name = value.get("name", "") if isinstance(value, dict) else ""
                 val_dims = self._get_var_dim(val_name.lower()) if val_name else []
                 _val_type = self._local_var_types.get(val_name.lower(), "") if val_name else ""
                 _is_arr_val = "arr<" in _val_type and "arr_view" not in _val_type
                 if val_dims:
-                    if _is_arr_target and _is_arr_val:
-                        # arr-to-arr copy: use operator=
+                    if _is_arr_target and _is_arr_val and not _is_arr_view_target:
+                        # arr-to-arr copy (owning → owning): use operator=
                         self._emit(f"{tgt_str} = {val_str};")
                         return
                     # Non-arr array copy: use std::copy
@@ -14581,12 +14616,14 @@ class CppGenerator:
                     return result
         return inner  # fallback
 
-    def _arr_view_param_decl(self, pname: str, ptype: str, param_dims: dict) -> Optional[Tuple[str, str]]:
+    def _arr_view_param_decl(self, pname: str, ptype: str, param_dims: dict,
+                              param_names: set = None) -> Optional[Tuple[str, str]]:
         """Generate arr_view declaration for array parameter.
         
         Returns (decl_line, arrview_type_str) or None if dimensions are not usable.
-        Only generates arr_view when all dimension sizes are numeric constants,
-        since symbolic dims (e.g. n, m) may not be in scope at declaration point.
+        Accepts both numeric constants and symbolic dimension names (e.g. m, n)
+        that refer to other parameters — the caller must ensure those symbols
+        are in scope before emitting the declaration.
         Assumed-size (*) or deferred-shape (:) dimensions are replaced with 0
         (stride is computed from the first dimension only; last-* dim is unused
         in column-major operator() formulas).
@@ -14615,8 +14652,8 @@ class CppGenerator:
                     dim_strs.append("0")
                     continue
                 sz = self._array_dim_size(d, pname)
-                if sz.lstrip('-').isdigit():
-                    dim_strs.append(sz)
+                if sz.lstrip('-').isdigit() or (param_names is not None and sz.lower() in param_names):
+                    dim_strs.append(sz.lower())
                 else:
                     return None
             elif isinstance(d, int):
@@ -14625,11 +14662,16 @@ class CppGenerator:
                 return None
         if not dim_strs:
             return None
+        n_dim = len(dim_strs)
+        # f2c::arr only supports operator() up to 3D (1D, 2D, 3D).
+        # Higher-dimensional arrays need raw pointer access.
+        if n_dim > 3:
+            return None
         # Multi-D arrays with assumed dims: only use f2c::arr view if the
         # first dimension has a known constant size (needed for column-major
         # stride in operator()). If the first dim itself is assumed (':', '*'),
         # fall back to raw pointer since _dims[0]=0 would zero out the stride.
-        if _has_assumed and len(dim_strs) > 1:
+        if _has_assumed and n_dim > 1:
             if dim_strs[0] == "0":
                 return None
         n_dim = len(dim_strs)

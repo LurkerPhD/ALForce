@@ -182,8 +182,10 @@ inline std::string fortran_list_real(double val) {
     if (use_e) {
         // E format: use snprintf %e (handles subnormal values correctly)
         // where pow(10.0, large_negative) loses precision).
+        // Use SigDigits digits after decimal to match ifort (e.g. double
+        // gets 15 digits after decimal = 16 significant figures).
         char fmt_buf[80];
-        std::snprintf(fmt_buf, sizeof(fmt_buf), "%.*e", SigDigits - 1, val);
+        std::snprintf(fmt_buf, sizeof(fmt_buf), "%.*e", SigDigits, val);
         std::string e_str(fmt_buf);  // e.g. "6.0770074438473325e-322"
 
         // Split mantissa and exponent at 'e'
@@ -1740,6 +1742,8 @@ struct write_builder {
             int est = 21;  // default: f2c_integer with -i8
             if constexpr (std::is_same<est_type, f2c_logical>::value) {
                 est = 2;
+            } else if constexpr (std::is_same<est_type, f2c_i8>::value) {
+                est = 22;  // " %21ld" = 22 chars total
             } else if constexpr (std::is_same<est_type, f2c_i2>::value) {
                 est = 7;
             } else if constexpr (std::is_same<est_type, char>::value)
@@ -1857,7 +1861,9 @@ struct write_builder {
         // Handle wrapper types (common_ref, data_var) by unwrapping
         // and updating col_pos based on the underlying type.
         using col_type = typename detail::unwrap_common_ref<std::decay_t<T>>::type;
-        if constexpr (std::is_same<col_type, f2c_integer>::value) {
+        if constexpr (std::is_same<std::decay_t<T>, f2c_i8>::value)
+            col_pos += 22;  // " %21ld" = 22 chars total
+        else if constexpr (std::is_same<col_type, f2c_integer>::value) {
 #ifdef F2C_INTEGER_IS_I8
             col_pos += 21;  // " %20lld" = 21 chars total
 #else

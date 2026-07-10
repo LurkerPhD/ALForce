@@ -26,8 +26,14 @@ import argparse
 import json
 import hashlib
 import time
+import re
 from pathlib import Path
 from os import cpu_count
+
+_LD_WARN_PATTERNS = [
+    re.compile(r'/usr/bin/ld: warning: size of symbol'),
+    re.compile(r'/usr/bin/ld: warning: NOTE: size discrepancies'),
+]
 
 # ── Paths ──────────────────────────────────────────────────────
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent.parent
@@ -74,6 +80,24 @@ def _reset_step_ts() -> None:
     _STEP_TS = time.monotonic()
 
 
+def _filter_build_output(text: str) -> str:
+    """Strip known-spurious linker warnings from build output."""
+    lines = text.split('\n')
+    filtered = []
+    skip_next = False
+    for line in lines:
+        if skip_next:
+            if 'NOTE: size discrepancies' in line:
+                skip_next = False
+                continue
+            skip_next = False
+        if 'ld: warning: size of symbol' in line:
+            skip_next = True
+            continue
+        filtered.append(line)
+    return '\n'.join(filtered)
+
+
 # ═══════════════════════════════════════════════════════════════
 # Compiler flags
 # ═══════════════════════════════════════════════════════════════
@@ -82,7 +106,7 @@ def _get_flags(mode: str) -> tuple[str, str]:
     """Return (fflags, cxxflags) for the given build mode."""
     if mode == "release":
         fflags = ' '.join([
-            '-O2', '-w', '-fno-range-check', '-fno-automatic', '-fcray-pointer',
+            '-O2', '-w', '-fno-range-check', '-fno-automatic', '-fcray-pointer', '-finit-local-zero',
             '-fallow-argument-mismatch', '-fallow-invalid-boz',
             '-fno-tree-copy-prop', '-fno-tree-dominator-opts',
             '-fno-tree-dse', '-fno-tree-fre',
@@ -93,8 +117,11 @@ def _get_flags(mode: str) -> tuple[str, str]:
         ])
     else:  # debug
         fflags = ' '.join([
-            '-O0', '-w', '-fno-range-check', '-fno-automatic', '-fcray-pointer',
+            '-O0', '-w', '-fno-range-check', '-fno-automatic', '-fcray-pointer', '-finit-local-zero',
             '-fallow-argument-mismatch', '-fallow-invalid-boz',
+            '-fno-tree-copy-prop', '-fno-tree-dominator-opts',
+            '-fno-tree-dse', '-fno-tree-fre',
+            '-fno-code-hoisting', '-fno-tree-pre',
         ])
         cxxflags = ' '.join([
             '-std=c++17', '-O0', '-fcf-protection=none',
@@ -580,15 +607,6 @@ def _clean_objects(build_dir: Path) -> None:
 
 def _build_all_mixed(build_dir: Path, jobs: int, fflags: str = '', cxxflags: str = '',
                      incremental: bool = False) -> tuple[bool, str]:
-    """Build root (libfcom.so) + MIS library + BD objects + MDS executables.
-
-    When *incremental* is True, only .o files for the current WIP stems are
-    removed (the caller must do this before calling).  All other .o files
-    are preserved so that make can skip them, dramatically speeding up
-    per-file testing.
-
-    Returns (success, full_build_output).
-    """
     build_mis = build_dir / 'mis'
     build_bd  = build_dir / 'bd'
     build_mds = build_dir / 'mds'
@@ -598,12 +616,12 @@ def _build_all_mixed(build_dir: Path, jobs: int, fflags: str = '', cxxflags: str
 
     parts: list[str] = []
 
-    # ── Root: libfcom.so (COMMON block shared library) ──
+    # ── Root: libfcom.so ──
     result = subprocess.run(
         ['make', '-j', str(jobs), 'VERBOSE=1'],
         cwd=build_dir, capture_output=True, text=True)
-    err = result.stdout + result.stderr
-    parts.append(f"=== Root build (libfcom.so) ===\n{err}")
+    out = _filter_build_output(result.stdout + result.stderr)
+    parts.append(f"=== Root build (libfcom.so) ===\n{out}")
     if result.returncode != 0:
         return False, '\n\n'.join(parts)
 
@@ -611,8 +629,8 @@ def _build_all_mixed(build_dir: Path, jobs: int, fflags: str = '', cxxflags: str
     result = subprocess.run(
         ['make', '-j', str(jobs), 'VERBOSE=1'],
         cwd=build_mis, capture_output=True, text=True)
-    err = result.stdout + result.stderr
-    parts.append(f"=== MIS build ===\n{err}")
+    out = _filter_build_output(result.stdout + result.stderr)
+    parts.append(f"=== MIS build ===\n{out}")
     if result.returncode != 0:
         return False, '\n\n'.join(parts)
 
@@ -620,8 +638,8 @@ def _build_all_mixed(build_dir: Path, jobs: int, fflags: str = '', cxxflags: str
     result = subprocess.run(
         ['make', '-j', str(jobs), 'VERBOSE=1'],
         cwd=build_bd, capture_output=True, text=True)
-    err = result.stdout + result.stderr
-    parts.append(f"=== BD build ===\n{err}")
+    out = _filter_build_output(result.stdout + result.stderr)
+    parts.append(f"=== BD build ===\n{out}")
     if result.returncode != 0:
         return False, '\n\n'.join(parts)
 
@@ -629,8 +647,8 @@ def _build_all_mixed(build_dir: Path, jobs: int, fflags: str = '', cxxflags: str
     result = subprocess.run(
         ['make', '-j', str(jobs), 'VERBOSE=1', 'all'],
         cwd=build_mds, capture_output=True, text=True)
-    err = result.stdout + result.stderr
-    parts.append(f"=== MDS build ===\n{err}")
+    out = _filter_build_output(result.stdout + result.stderr)
+    parts.append(f"=== MDS build ===\n{out}")
     if result.returncode != 0:
         return False, '\n\n'.join(parts)
 
@@ -694,7 +712,7 @@ clean:
     result = subprocess.run(
         ['make', 'VERBOSE=1', '-j', str(jobs)], cwd=build_mis,
         capture_output=True, text=True)
-    out = result.stdout + result.stderr
+    out = _filter_build_output(result.stdout + result.stderr)
     if result.returncode != 0:
         return False, out
     return True, out
@@ -738,7 +756,7 @@ clean:
     result = subprocess.run(
         ['make', 'VERBOSE=1', '-j', str(jobs)], cwd=build_bd,
         capture_output=True, text=True)
-    out = result.stdout + result.stderr
+    out = _filter_build_output(result.stdout + result.stderr)
     if result.returncode != 0:
         return False, out
     return True, out
@@ -840,7 +858,7 @@ clean:
     result = subprocess.run(
         ['make', 'VERBOSE=1', '-j', str(jobs), 'all'], cwd=build_mds,
         capture_output=True, text=True)
-    out = result.stdout + result.stderr
+    out = _filter_build_output(result.stdout + result.stderr)
     if result.returncode != 0:
         return False, out
     return True, out
@@ -1015,6 +1033,8 @@ def main() -> None:
                         help='Path to f2c_state.json for mixed Fortran/C++ build')
     parser.add_argument('--incremental', '-i', action='store_true',
                         help='Only recompile WIP .o files (requires --f2c-state)')
+    parser.add_argument('--verbose', '-v', action='store_true',
+                        help='Print build output to screen')
     args = parser.parse_args()
 
     if args.incremental and not args.f2c_state:
@@ -1040,19 +1060,19 @@ def main() -> None:
         ok, output = _build_mixed(build_dir, f2c_state, args.jobs,
                                   fflags, cxxflags, args.clean, args.incremental,
                                   cpp_candidates_dir=cb_cpp)
+        if args.verbose:
+            print(output)
         if not ok:
             print(f"{_ts()} [BUILD FAILED]", file=sys.stderr)
-            for line in output.split('\n')[-40:]:
-                print(f"  {line}")
             sys.exit(1)
         print(f"{_C['green']}{_ts()} BUILD SUCCESS{_C['reset']} — {build_dir / 'bin' / 'nastran'}")
     else:
         # ── Pure Fortran mode ──
         print(f"{_ts()} Pure Fortran mode")
         ok, build_output = _build_fort(build_dir, args.jobs, fflags, args.clean)
+        if args.verbose:
+            print(build_output)
         if not ok:
-            for line in build_output.split('\n')[-40:]:
-                print(f"  {line}")
             sys.exit(1)
         print(f"{_C['green']}{_ts()} BUILD SUCCESS{_C['reset']} — {build_dir / 'bin' / 'nastran'}")
 

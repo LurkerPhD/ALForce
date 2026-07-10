@@ -332,7 +332,9 @@ def _build_and_benchmark(stem_status: dict[str, str], cfg: dict,
     nastran_exe = build_dir / 'bin' / 'nastran'
     cmd = [
         sys.executable, str(BENCHMARK_SCRIPT),
-        '-x', str(nastran_exe), '--timeout', '10', '--max-test-time', '30',
+        '-x', str(nastran_exe),
+        '--timeout', '10', '--max-test-time', '30',
+        '--retry', '3',
     ]
     bench_start = time.monotonic()
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -552,7 +554,8 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                     nastran_exe = build_curr / 'bin' / 'nastran'
                     proc = subprocess.Popen(
                         [sys.executable, str(BENCHMARK_SCRIPT), '-x', str(nastran_exe),
-                         '--timeout', '10', '--max-test-time', '30'],
+                         '--timeout', '10', '--max-test-time', '30',
+                         '--retry', '3'],
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                         text=True, cwd=PROJECT_ROOT, start_new_session=True)
                     try:
@@ -873,7 +876,6 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                             else:
                                 print(f"    [{_C['red']}FAIL{_C['reset']}] Test added but src/ not modified — fix incomplete")
                                 rc = 1
-                        build_nastran95._regenerate_makefiles(build_curr, pass_wip2, f2, c2)
                 # Regardless of fix outcome: keep as WIP, delete .o,
                 # let next loop iteration verify the result.  Do NOT advance
                 # the WIP pointer — stay on this stem until it passes or

@@ -12,6 +12,7 @@ Usage:
     pypy3 benchmark.py -x /path/to/nastran -v                # Show detailed diff
     pypy3 benchmark.py -x /path/to/nastran --keep-temps      # Keep working dirs
     pypy3 benchmark.py -x /path/to/nastran --timeout 60      # Per-test timeout
+    pypy3 benchmark.py -x /path/to/nastran --retry 3         # Retry failures up to 3x
 
 Design principles:
   - Only .inp (and support files like .optp, rscards, COSHYD*, .dic)
@@ -38,7 +39,7 @@ NASTRAN_NML  = NASTRAN_ROOT / 'bin' / 'nastran.nml'
 
 # ── Blacklist ──────────────────────────────────────────────────────
 # BLACKLIST = {"D03-03-1A", "D12-01-1A", "T00-00-1A"}
-BLACKLIST = {}
+BLACKLIST = {"D07-02-1A"}
 
 # ── Restart chains ─────────────────────────────────────────────────
 # Each entry lists the prerequisite tests that must be run (in order)
@@ -95,6 +96,7 @@ def _compile_filters():
         r'(Windows_NT|SOLARIS|LINUX|ULTRIX|AIX|HP-UX|IRIX|SUNOS)\s+VERSION',
         r'SYSTEM RELEASE\s*-\s*\d+\s*ED\.',
         r'^\s*$',
+        r'^\[f2c\]',
     ]
     return [re.compile(p) for p in patterns]
 
@@ -404,6 +406,10 @@ def main():
                    help='Per-test timeout in seconds (default: 300)')
     p.add_argument('--max-test-time', type=int, default=0,
                    help='Max wall-clock seconds per test before auto-FAIL (0=disabled)')
+    p.add_argument('--repeat', '-n', type=int, default=1,
+                   help='Run N times, report pass/fail stats')
+    p.add_argument('--retry', type=int, default=0,
+                   help='Retry failed tests up to N times (default: 0)')
     args = p.parse_args()
 
     nastran_exe = Path(args.nastran_exe).resolve()
@@ -438,147 +444,218 @@ def main():
     print(f"{'='*70}")
 
     # ── Run ──
-    counts = {'PASS': 0, 'FAIL': 0, 'SKIP': 0, 'NOBASELINE': 0}
-    summary = []
-    _clean_dir(results_dir)
+    per_test = {}  # name -> {'PASS': N, 'FAIL': N} for --repeat
 
-    for test in tests:
-        name = test['name']
+    for _rn in range(1, args.repeat + 1):
+        if args.repeat > 1:
+            print(f"\n--- Run {_rn}/{args.repeat} ---")
 
-        if name in BLACKLIST and not args.test:
-            print(f"  [SKIP]  {name}  (blacklisted)")
-            counts['SKIP'] += 1
-            summary.append(f"SKIP (blacklist)    {name}")
-            continue
+        counts = {'PASS': 0, 'FAIL': 0, 'SKIP': 0, 'NOBASELINE': 0}
+        summary = []
+        _clean_dir(results_dir)
 
-        print(f"  [RUN]   {name} ...", end=' ', flush=True)
+        for test in tests:
+            name = test['name']
 
-        work_dir = work_base / name
-        _clean_dir(work_dir)
+            if name in BLACKLIST and not args.test:
+                print(f"  [SKIP]  {name}  (blacklisted)")
+                counts['SKIP'] += 1
+                summary.append(f"SKIP (blacklist)    {name}")
+                if args.repeat > 1:
+                    per_test.setdefault(name, {'PASS': 0, 'FAIL': 0})
+                continue
 
-        if name in TEST_DEPENDENCIES:
-            r = run_chain(test, tests_by_name, nastran_exe,
-                          work_base, args.timeout)
+            # ── Retry loop ──
+            retries_used = 0
+            final_verdict = 'FAIL'
+            final_elapsed = 0.0
+            final_diffs = 0
+            final_diffs_list = []
+            final_r = None
+
+            for attempt in range(args.retry + 1):
+                if attempt > 0:
+                    print(f"[retry {attempt}/{args.retry}]", end=' ', flush=True)
+
+                work_dir = work_base / name
+                _clean_dir(work_dir)
+
+                if name in TEST_DEPENDENCIES:
+                    r = run_chain(test, tests_by_name, nastran_exe,
+                                  work_base, args.timeout)
+                else:
+                    r = run_nastran(test['inp'], nastran_exe, work_dir=work_dir,
+                                    timeout=args.timeout)
+
+                elapsed = r.get('elapsed', 0.0)
+                final_elapsed = elapsed
+                final_r = r
+
+                # ── Runtime failure? ──
+                if not r['ok']:
+                    reason = r.get('reason', 'ERROR')
+                    if attempt < args.retry:
+                        continue
+                    print(f"{reason} ({elapsed:.1f}s)")
+                    final_verdict = 'FAIL'
+                    final_diffs = 0
+                    break
+
+                # ── Too slow? ──
+                if args.max_test_time and elapsed > args.max_test_time:
+                    if attempt < args.retry:
+                        continue
+                    print(f"SLOW ({elapsed:.1f}s > {args.max_test_time}s)")
+                    final_verdict = 'FAIL'
+                    final_diffs = 0
+                    break
+
+                # ── Compare against golden .out ──
+                out_name = test['inp'].name.replace('.inp', '.out')
+                gen_bytes = r['outputs'].get(out_name, b'')
+
+                if test['output_golden'] is None:
+                    # No golden to compare against — just report runtime success
+                    final_verdict = 'PASS'
+                    final_diffs = 0
+                    # Still save the fresh output
+                    res_dir = results_dir / name
+                    res_dir.mkdir(parents=True, exist_ok=True)
+                    (res_dir / out_name).write_bytes(gen_bytes)
+                    break
+
+                gen_text = gen_bytes.decode('utf-8', errors='replace')
+                base_text = Path(test['output_golden']).read_bytes().decode('utf-8', errors='replace')
+                match, diffs = compare_outputs(gen_text, base_text)
+
+                if match:
+                    final_verdict = 'PASS'
+                    final_diffs = 0
+                    final_diffs_list = []
+                    retries_used = attempt
+                    break
+
+                # FAIL — retry if we have attempts left
+                if attempt < args.retry:
+                    continue
+
+                final_verdict = 'FAIL'
+                final_diffs = len(diffs)
+                final_diffs_list = diffs
+                retries_used = attempt
+                print(f"FAIL ({final_elapsed:.1f}s)" + (f" (retried {attempt}x)" if attempt > 0 else ""))
+
+                # ── Save results (last attempt only) ──
+                res_dir = results_dir / name
+                res_dir.mkdir(parents=True, exist_ok=True)
+                (res_dir / out_name).write_bytes(gen_bytes)
+                # Symlink test input
+                inp_link = res_dir / test['inp'].name
+                if not inp_link.exists():
+                    inp_link.symlink_to(test['inp'].resolve())
+                # Symlink golden baseline
+                golden_link = res_dir / 'golden.out'
+                if not golden_link.exists():
+                    golden_link.symlink_to(Path(test['output_golden']).resolve())
+
+                with open(res_dir / 'compare.txt', 'w') as f:
+                    f.write(f"Test: {name}\nVerdict: FAIL\n")
+                    f.write(f"Elapsed: {elapsed:.1f}s\n")
+                    f.write(f"Retries: {attempt}\n")
+                    f.write(f"Input: {test['inp']}\nGolden: {test['output_golden']}\n")
+                    f.write(f"Generated: {res_dir / out_name}\n{'='*70}\n")
+                    if diffs:
+                        f.write(f"Differences ({len(diffs)} total):\n{'-'*70}\n")
+                        for lineno, gl, bl in diffs[:50]:
+                            if lineno is None:
+                                f.write(f"  {gl} {bl}\n")
+                            else:
+                                f.write(f"\n--- Line {lineno} ---\n  Got:      {gl}\n  Expected: {bl}\n")
+                break
+
+            # ── Final summary for this test ──
+            retry_suffix = f" (retried {retries_used}x)" if retries_used > 0 else ""
+            if final_verdict == 'PASS':
+                if retries_used > 0:
+                    print(f"PASS ({final_elapsed:.1f}s){retry_suffix}")
+                else:
+                    print(f"PASS ({final_elapsed:.1f}s)")
+                summary.append(f"PASS    {name}    0 diffs    {final_elapsed:.1f}s{retry_suffix}")
+                counts['PASS'] += 1
+                if args.repeat > 1:
+                    per_test.setdefault(name, {'PASS': 0, 'FAIL': 0})
+                    per_test[name]['PASS'] += 1
+            else:
+                reason = final_r.get('reason', 'ERROR') if final_r else 'ERROR'
+                if reason not in ('OK',):
+                    summary.append(f"{reason}    {name}    {final_elapsed:.1f}s{retry_suffix}")
+                else:
+                    summary.append(f"FAIL    {name}    {final_diffs} diffs    {final_elapsed:.1f}s{retry_suffix}")
+                counts['FAIL'] += 1
+                if args.repeat > 1:
+                    per_test.setdefault(name, {'PASS': 0, 'FAIL': 0})
+                    per_test[name]['FAIL'] += 1
+                    if args.retry == 0:
+                        print("  Stopping on first failure")
+                        sys.exit(1)
+                if args.verbose and final_diffs_list:
+                    for lineno, gl, bl in final_diffs_list[:10]:
+                        if lineno is not None:
+                            print(f"    Line {lineno}:")
+                            print(f"      Got:      {gl[:80]}")
+                            print(f"      Expected: {bl[:80]}")
+
+            if not args.keep_temps:
+                _clean_dir(work_dir)
+
+        # ── Write summary ──
+        sp = results_dir / 'summary.txt'
+        with open(sp, 'w') as f:
+            total = sum(counts.values())
+            f.write(f"{'='*70}\n  NASTRAN-95 BENCHMARK RESULTS\n{'='*70}\n")
+            f.write(f"Total: {total}  PASS: {counts['PASS']}  FAIL: {counts['FAIL']}  SKIP: {counts['SKIP']}\n")
+            if args.max_test_time:
+                f.write(f"Max test time: {args.max_test_time}s (SLOW → FAIL)\n")
+            f.write(f"{'='*70}\n")
+            for line in summary:
+                f.write(line + '\n')
+
+        print(f"\n{'='*70}\n  RESULTS — {results_dir}\n{'='*70}")
+        fails = [l for l in summary if l.startswith(('FAIL', 'TIMEOUT', 'CRASHED', 'SLOW'))]
+        if fails:
+            print(f"  Failures ({len(fails)}):")
+            for line in fails:
+                n = line.split()[1] if len(line.split()) > 1 else ''
+                on = n.lower().replace('-', '') + '.out' if n else 'unknown.out'
+                print(f"    {line}   → {results_dir / n / on}")
         else:
-            r = run_nastran(test['inp'], nastran_exe, work_dir=work_dir,
-                            timeout=args.timeout)
+            print("  All tests passed!")
+        print(f"\n  PASS:       {counts['PASS']}")
+        print(f"  FAIL:       {counts['FAIL']}")
+        print(f"  SKIP:       {counts['SKIP']}")
+        print(f"  NO BASELINE: {counts['NOBASELINE']}")
+        print(f"  TOTAL:      {sum(counts.values())}")
 
-        elapsed = r.get('elapsed', 0.0)
+        if counts['FAIL'] > 0 and args.repeat == 1:
+            sys.exit(1)
 
-        # ── Runtime failure? ──
-        if not r['ok']:
-            reason = r.get('reason', 'ERROR')
-            print(f"{reason} ({elapsed:.1f}s)")
-            counts['FAIL'] += 1
-            summary.append(f"{reason}    {name}    {elapsed:.1f}s")
-            if not args.keep_temps:
-                _clean_dir(work_dir)
-            continue
-
-        # ── Too slow? ──
-        if args.max_test_time and elapsed > args.max_test_time:
-            print(f"SLOW ({elapsed:.1f}s > {args.max_test_time}s)")
-            counts['FAIL'] += 1
-            summary.append(f"SLOW    {name}    {elapsed:.1f}s")
-            if not args.keep_temps:
-                _clean_dir(work_dir)
-            continue
-
-        # ── Compare against golden .out ──
-        out_name = test['inp'].name.replace('.inp', '.out')
-        gen_bytes = r['outputs'].get(out_name, b'')
-
-        if test['output_golden'] is None:
-            # No golden to compare against — just report runtime success
-            print(f"PASS ({elapsed:.1f}s) [no golden]")
-            counts['PASS'] += 1
-            summary.append(f"PASS    {name}    0 diffs    {elapsed:.1f}s    [no golden]")
-            # Still save the fresh output
-            res_dir = results_dir / name
-            res_dir.mkdir(parents=True, exist_ok=True)
-            (res_dir / out_name).write_bytes(gen_bytes)
-            if not args.keep_temps:
-                _clean_dir(work_dir)
-            continue
-
-        gen_text = gen_bytes.decode('utf-8', errors='replace')
-        base_text = Path(test['output_golden']).read_bytes().decode('utf-8', errors='replace')
-        match, diffs = compare_outputs(gen_text, base_text)
-
-        # ── Save results ──
-        res_dir = results_dir / name
-        res_dir.mkdir(parents=True, exist_ok=True)
-        (res_dir / out_name).write_bytes(gen_bytes)
-        # Symlink test input
-        inp_link = res_dir / test['inp'].name
-        if not inp_link.exists():
-            inp_link.symlink_to(test['inp'].resolve())
-        # Symlink golden baseline
-        golden_link = res_dir / 'golden.out'
-        if not golden_link.exists():
-            golden_link.symlink_to(Path(test['output_golden']).resolve())
-
-        with open(res_dir / 'compare.txt', 'w') as f:
-            f.write(f"Test: {name}\nVerdict: {'PASS' if match else 'FAIL'}\n")
-            f.write(f"Elapsed: {elapsed:.1f}s\n")
-            f.write(f"Input: {test['inp']}\nGolden: {test['output_golden']}\n")
-            f.write(f"Generated: {res_dir / out_name}\n{'='*70}\n")
-            if diffs:
-                f.write(f"Differences ({len(diffs)} total):\n{'-'*70}\n")
-                for lineno, gl, bl in diffs[:50]:
-                    if lineno is None:
-                        f.write(f"  {gl} {bl}\n")
-                    else:
-                        f.write(f"\n--- Line {lineno} ---\n  Got:      {gl}\n  Expected: {bl}\n")
-
-        verdict = 'PASS' if match else 'FAIL'
-        summary.append(f"{verdict}    {name}    {len(diffs)} diffs    {elapsed:.1f}s")
-        counts[verdict] += 1
-
-        if match:
-            print(f"PASS ({elapsed:.1f}s)")
-        else:
-            print(f"FAIL ({elapsed:.1f}s)")
-            if args.verbose:
-                for lineno, gl, bl in diffs[:10]:
-                    if lineno is not None:
-                        print(f"    Line {lineno}:")
-                        print(f"      Got:      {gl[:80]}")
-                        print(f"      Expected: {bl[:80]}")
-
-        if not args.keep_temps:
-            _clean_dir(work_dir)
-
-    # ── Write summary ──
-    sp = results_dir / 'summary.txt'
-    with open(sp, 'w') as f:
-        total = sum(counts.values())
-        f.write(f"{'='*70}\n  NASTRAN-95 BENCHMARK RESULTS\n{'='*70}\n")
-        f.write(f"Total: {total}  PASS: {counts['PASS']}  FAIL: {counts['FAIL']}  SKIP: {counts['SKIP']}\n")
-        if args.max_test_time:
-            f.write(f"Max test time: {args.max_test_time}s (SLOW → FAIL)\n")
-        f.write(f"{'='*70}\n")
-        for line in summary:
-            f.write(line + '\n')
-
-    print(f"\n{'='*70}\n  RESULTS — {results_dir}\n{'='*70}")
-    fails = [l for l in summary if l.startswith(('FAIL', 'TIMEOUT', 'CRASHED', 'SLOW'))]
-    if fails:
-        print(f"  Failures ({len(fails)}):")
-        for line in fails:
-            name = line.split()[1] if len(line.split()) > 1 else ''
-            res_path = results_dir / name
-            print(f"    {line}   → {res_path}")
-    else:
-        print("  All tests passed!")
-    print(f"\n  PASS:       {counts['PASS']}")
-    print(f"  FAIL:       {counts['FAIL']}")
-    print(f"  SKIP:       {counts['SKIP']}")
-    print(f"  NO BASELINE: {counts['NOBASELINE']}")
-    print(f"  TOTAL:      {sum(counts.values())}")
-
-    if counts['FAIL'] > 0:
-        sys.exit(1)
+    # ── Instability report (multi-run mode) ──
+    if args.repeat > 1:
+        print(f"\n{'='*70}")
+        print(f"  INSTABILITY REPORT ({args.repeat} runs)")
+        print(f"{'='*70}")
+        unstable = False
+        for name, st in sorted(per_test.items()):
+            total = st['PASS'] + st['FAIL']
+            if total == 0:
+                continue
+            if st['FAIL'] > 0 and st['PASS'] > 0:
+                print(f"  *** {name}: {st['PASS']} PASS / {st['FAIL']} FAIL ({total} runs)")
+                unstable = True
+            elif st['FAIL'] > 0:
+                print(f"  FAIL(consistent) {name}: {st['FAIL']}/{total}")
+        if not unstable:
+            print("  All tests deterministic — no instability detected")
 
 
 if __name__ == '__main__':

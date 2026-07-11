@@ -3984,6 +3984,33 @@ class FortranParser:
 
         return io
 
+    def _io_expr_to_dict(self, expr) -> dict:
+        """Convert an AST expression node to a JSON-compatible dict for IoStatement storage."""
+        if isinstance(expr, Identifier):
+            return {"__type__": "Identifier", "name": expr.name}
+        elif isinstance(expr, ArrayRef):
+            idx_dicts = []
+            for idx in expr.indices:
+                if isinstance(idx, (Identifier, ArrayRef, Literal, BinaryOp, UnaryOp, FunctionCall)):
+                    idx_dicts.append(self._io_expr_to_dict(idx))
+                else:
+                    idx_dicts.append(idx)
+            return {"__type__": "ArrayRef", "name": expr.name, "indices": idx_dicts}
+        elif isinstance(expr, Literal):
+            return {"__type__": "Literal", "value": expr.value, "lit_type": expr.lit_type,
+                    "raw": getattr(expr, "raw", "")}
+        elif isinstance(expr, BinaryOp):
+            return {"__type__": "BinaryOp", "op": expr.op,
+                    "left": self._io_expr_to_dict(expr.left),
+                    "right": self._io_expr_to_dict(expr.right)}
+        elif isinstance(expr, UnaryOp):
+            return {"__type__": "UnaryOp", "op": expr.op,
+                    "operand": self._io_expr_to_dict(expr.operand)}
+        elif isinstance(expr, FunctionCall):
+            return {"__type__": "FunctionCall", "name": expr.name,
+                    "args": [self._io_expr_to_dict(a) if isinstance(a, (Identifier, ArrayRef, Literal, BinaryOp, UnaryOp, FunctionCall)) else a for a in expr.args]}
+        return str(expr)
+
     def _parse_io_specifier_value(self, io: IoStatement, spec: str):
         """Parse the value of an I/O specifier (OPEN, CLOSE, REWIND, etc.)."""
         if self.peek().kind == TokenKind.STRING_LIT:
@@ -3991,7 +4018,15 @@ class FortranParser:
         elif self.peek().kind == TokenKind.INTEGER_LIT:
             val = int(self.advance().value)
         elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-            val = self.advance().value.lower()
+            saved_pos = self.pos
+            name_token = self.advance()
+            val = name_token.value.lower()
+            # Check if identifier is followed by '(' → array subscript or function call.
+            # If so, parse as a full expression to preserve the subscript.
+            if self.peek().kind == TokenKind.DELIMITER and self.peek().value == "(":
+                self.pos = saved_pos
+                expr = self.parse_expression()
+                val = self._io_expr_to_dict(expr)
         elif self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
             val = "*"
             self.advance()

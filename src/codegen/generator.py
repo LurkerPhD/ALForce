@@ -6242,6 +6242,9 @@ class CppGenerator:
                 self._emitted_vars.add(_v)
                 if _v in self._do_vars:
                     self._do_vars.discard(_v)
+                declared.add(_v)
+                self._pending_merge_decls.pop(_v, None)
+                first_use_locs.pop(_v, None)
         # Body with inline implicit declarations
         stmt_index = 0
         for stmt in body:
@@ -7019,6 +7022,9 @@ class CppGenerator:
                 self._emitted_vars.add(_v)
                 if _v in self._do_vars:
                     self._do_vars.discard(_v)
+                declared.add(_v)
+                self._pending_merge_decls.pop(_v, None)
+                first_use_locs.pop(_v, None)
 
         # Emit implicit variable declarations upfront to avoid C++ "crosses initialization"
         # errors when gotos jump past inline declarations
@@ -8500,6 +8506,8 @@ class CppGenerator:
                 self._emitted_vars.add(_v)
                 if _v in self._do_vars:
                     self._do_vars.discard(_v)
+                first_use_locs.pop(_v, None)
+                self._pending_merge_decls.pop(_v, None)
 
         # Emit implicit variable declarations upfront to avoid C++ "crosses initialization"
         # errors when gotos jump past inline declarations

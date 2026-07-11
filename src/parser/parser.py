@@ -1460,6 +1460,10 @@ class FortranParser:
 
     def parse_statement(self) -> Optional[ASTNode]:
         """Parse a single statement."""
+        # Drain any pending declarations from multi-block COMMON
+        if hasattr(self, '_pending_decls') and self._pending_decls:
+            return self._pending_decls.pop(0)
+
         tok = self.peek()
 
         if tok.kind == TokenKind.EOF:
@@ -1519,7 +1523,7 @@ class FortranParser:
         elif value == "DIMENSION":
             return self.parse_dimension()
         elif value == "COMMON":
-            return self.parse_common()
+            return self.parse_common()  # returns list; callers must handle
         elif value == "ENTRY":
             return self.parse_entry()
         elif value == "NAMELIST":
@@ -2044,6 +2048,189 @@ class FortranParser:
             else:
                 break
 
+    def _parse_common_variable_list(self, decl: Declaration):
+        """Parse COMMON variable list, stopping at /blockname/ delimiters.
+
+        Like _parse_variable_list, but before consuming a '/' as an inline
+        DATA initializer, checks whether it begins a /blockname/ pattern
+        (keyword or identifier followed by '/').  If so, returns immediately
+        so the caller (parse_common) can start the next COMMON block.
+        """
+        def _is_blockname_at(pos):
+            """Check if tokens at pos start a /name/ COMMON block delimiter."""
+            return (pos + 2 < len(self.tokens)
+                    and self.tokens[pos].kind == TokenKind.OPERATOR and self.tokens[pos].value == "/"
+                    and self.tokens[pos + 1].kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
+                    and self.tokens[pos + 2].kind == TokenKind.OPERATOR and self.tokens[pos + 2].value == "/")
+
+        while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
+            if self.match(TokenKind.KEYWORD, "CALL"):
+                break
+            if self.match(TokenKind.DELIMITER, ","):
+                self.advance()
+                continue
+
+            tok = self.peek()
+            # Stop at initialization operators (=, =>)
+            if tok.kind == TokenKind.OPERATOR and tok.value in ("=", ">"):
+                break
+            # Skip :: (F90 double-colon separator)
+            if tok.kind == TokenKind.DELIMITER and tok.value == ":":
+                self.advance()
+                if self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":":
+                    self.advance()
+                continue
+            if tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                name_tok = self.advance()
+                name = name_tok.value.lower() if name_tok.kind == TokenKind.KEYWORD else name_tok.value
+                # Fortran ignores spaces within identifiers: merge consecutive
+                # IDENTIFIER/KEYWORD/INTEGER_LIT tokens into a single name.
+                while self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD, TokenKind.INTEGER_LIT):
+                    _next = self.advance()
+                    _part = _next.value.lower() if _next.kind == TokenKind.KEYWORD else _next.value
+                    name += _part
+                dims = []
+                # Helper to read a dimension bound expression until a delimiter
+                def _read_dim_expr():
+                    """Read tokens of a dimension bound expression until a delimiter
+                    (',' ')' ':') is encountered. Returns int for integer values,
+                    str for compound expressions like 'sz-2'."""
+                    parts = []
+                    while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
+                        tok = self.peek()
+                        if tok.kind == TokenKind.DELIMITER and tok.value in (",", ")", ":"):
+                            break
+                        parts.append(self.advance().value)
+                    if not parts:
+                        return None
+                    combined = "".join(parts)
+                    try:
+                        return int(combined)
+                    except ValueError:
+                        return combined
+                # Check for array dimensions: name(dim1, dim2, ...)
+                if self.match(TokenKind.DELIMITER, "("):
+                    self.advance()
+                    while not self.match(TokenKind.DELIMITER, ")"):
+                        if self.match(TokenKind.DELIMITER, ","):
+                            self.advance()
+                            continue
+                        if self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":":
+                            # assumed-shape dimension (no explicit lower bound)
+                            self.advance()
+                            dims.append([":"])
+                        else:
+                            bound = _read_dim_expr()
+                            if bound is None:
+                                break
+                            if self.match(TokenKind.DELIMITER, ":"):
+                                self.advance()
+                                upper = _read_dim_expr()
+                                dims.append([bound, upper if upper is not None else ":"])
+                            else:
+                                dims.append([bound])
+                    if self.match(TokenKind.DELIMITER, ")"):
+                        self.advance()
+
+                # Check for *length on individual variable: var*len
+                var_len = decl.length
+                if self.match(TokenKind.OPERATOR, "*"):
+                    self.advance()
+                    if self.peek().kind == TokenKind.INTEGER_LIT:
+                        var_len = int(self.advance().value)
+                    elif (self.peek().kind == TokenKind.DELIMITER and
+                          self.peek().value == "("):
+                        # CHARACTER*(*) assumed-length or CHARACTER*(var) variable-length
+                        # e.g., character str2*(*), character strings*(size)(dim)
+                        self.advance()  # consume (
+                        if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
+                            self.advance()  # consume * — assumed-length
+                            var_len = -1  # sentinel for assumed-length
+                        elif self.peek().kind == TokenKind.IDENTIFIER:
+                            ident = self.advance().value  # consume the variable name
+                            # Try to resolve from PARAMETER values
+                            if ident.lower() in self._param_values:
+                                var_len = self._param_values[ident.lower()]
+                            else:
+                                var_len = -1  # assumed-length
+                        if self.match(TokenKind.DELIMITER, ")"):
+                            self.advance()  # consume )
+
+                # Check for array dimensions after *len: name*len(dim1, dim2, ...)
+                if self.match(TokenKind.DELIMITER, "("):
+                    self.advance()
+                    while not self.match(TokenKind.DELIMITER, ")"):
+                        if self.match(TokenKind.DELIMITER, ","):
+                            self.advance()
+                            continue
+                        if self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":":
+                            self.advance()
+                            dims.append([":"])
+                        else:
+                            bound = _read_dim_expr()
+                            if bound is None:
+                                break
+                            if self.match(TokenKind.DELIMITER, ":"):
+                                self.advance()
+                                upper = _read_dim_expr()
+                                dims.append([bound, upper if upper is not None else ":"])
+                            else:
+                                dims.append([bound])
+                    if self.match(TokenKind.DELIMITER, ")"):
+                        self.advance()
+                vi = VariableInfo(name=name, dimension=dims, char_len=var_len)
+                # Before treating '/' as inline DATA init, check if it's a
+                # COMMON block delimiter like /SYSTEM/.
+                if _is_blockname_at(self.pos):
+                    decl.variables.append(vi)
+                    return  # let parse_common() start the next block
+                # Check for inline DATA initializer: name / value /
+                if (self.match(TokenKind.DELIMITER, "/") or
+                    self.match(TokenKind.OPERATOR, "/")):
+                    self.advance()
+                    # ... but also re-check for /blockname/ that the initial
+                    # '/' match may have consumed.  This happens when a
+                    # COMMON like /BLANK/ a,b has the blockname /BLANK/
+                    # parsed as a variable name followed by inline DATA init.
+                    # After consuming the / after a variable, peek ahead to
+                    # see if it's a /blockname/ pattern.
+                    if _is_blockname_at(self.pos):
+                        # Oops — this wasn't inline DATA, it was a block delimiter.
+                        # Discard the initial_value and return.
+                        vi.initial_value = None
+                        decl.variables.append(vi)
+                        return
+                    # Parse the initializer value
+                    if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
+                                             TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT):
+                        val_node = self.parse_literal()
+                        vi.initial_value = val_node
+                    elif self.peek().kind == TokenKind.HOLLERITH:
+                        h_val = self.advance().value
+                        vi.initial_value = Literal(value=h_val, lit_type="HOLLERITH")
+                    elif self.peek().kind == TokenKind.IDENTIFIER:
+                        name_val = self.advance().value
+                        vi.initial_value = name_val
+                    # Expect closing /
+                    if (self.match(TokenKind.DELIMITER, "/") or
+                        self.match(TokenKind.OPERATOR, "/")):
+                        self.advance()
+                    else:
+                        # No closing '/'. This means the '/' was NOT inline DATA.
+                        # Restore initial_value — the value we consumed was the
+                        # start of a variable name in the next block.
+                        vi.initial_value = None
+                # Check for F90 inline initializer: name = value
+                # (e.g., TYPE(config) :: cfg2 = config(mode=2, ...))
+                if self.match(TokenKind.OPERATOR, "="):
+                    self.advance()  # consume =
+                    val_node = self.parse_expression()
+                    if val_node is not None:
+                        vi.initial_value = val_node
+                decl.variables.append(vi)
+            else:
+                break
+
     def parse_dimension(self) -> Declaration:
         """Parse DIMENSION statement."""
         self.advance()  # DIMENSION
@@ -2068,20 +2255,47 @@ class FortranParser:
         return "".join(name_parts)
 
     def parse_common(self) -> ASTNode:
-        """Parse COMMON statement."""
-        self.advance()  # COMMON
-        common_name = ""
-        if self.match(TokenKind.OPERATOR, "/"):
-            common_name = self._read_slash_name()
-        elif self.match(TokenKind.OPERATOR, "//"):
-            # Blank COMMON: common // name
-            self.advance()
-            common_name = ""  # blank COMMON
+        """Parse COMMON statement (possibly multi-block).
 
-        decl = Declaration(var_type="COMMON")
-        decl.common_name = common_name
-        self._parse_variable_list(decl)
-        return decl
+        Handles multi-block COMMON:
+          COMMON /BLANK/ a,b /SYSTEM/ c,d   → 2 Declaration nodes
+
+        Returns the first Declaration.  Additional blocks are stored
+        in self._pending_decls (list) for parse_statement to drain.
+        """
+        self.advance()  # COMMON
+        first_decl = None
+        while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
+            common_name = None
+            is_blank = False
+            if self.match(TokenKind.OPERATOR, "/"):
+                common_name = self._read_slash_name()
+            elif self.match(TokenKind.OPERATOR, "//"):
+                # Blank COMMON: common // name
+                self.advance()
+                common_name = ""  # blank COMMON
+                is_blank = True
+            else:
+                # No /blockname/ — this is a blank COMMON without //,
+                # e.g. "COMMON nums(2)" (the block itself is unnamed).
+                common_name = ""
+                is_blank = True
+
+            decl = Declaration(var_type="COMMON")
+            decl.common_name = common_name
+            self._parse_common_variable_list(decl)
+            if first_decl is None:
+                first_decl = decl
+            else:
+                # Add extra blocks to the pending list
+                if not hasattr(self, '_pending_decls'):
+                    self._pending_decls = []
+                self._pending_decls.append(decl)
+
+            if is_blank:
+                # Blank COMMON without //: all variables read, no more blocks.
+                break
+        return first_decl
 
     def parse_namelist(self) -> Declaration:
         """Parse NAMELIST statement: namelist /group_name/ var1, var2, ..."""

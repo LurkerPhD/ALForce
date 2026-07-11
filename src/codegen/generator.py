@@ -1099,6 +1099,7 @@ class CppGenerator:
             self._current_file_id = file_id
 
             self.output_lines = []
+            self.indent_level = 0
             self._emit_header_comment(source_path)
 
             # Parse error — use fallback scanning of source file
@@ -1266,12 +1267,14 @@ class CppGenerator:
 
             hdr_name = self._output_filename(source_path, ".h")
 
-            # Pre-scan: collect headers for cross-file subroutines called from this file
+            # Pre-scan: collect headers for cross-file subroutines called from this file.
+            # Also scan FunctionCall nodes (EXTERNAL may cause parser to emit FunctionCall
+            # instead of IoStatement, e.g. EXTERNAL WRITE + WRITE(OUT,110)...).
             _cf_headers = set()
             _current_file_id = parse_result.get("current_file_id", "")
             for _unit in units:
                 for _s in _unit.get("body", []):
-                    if isinstance(_s, dict) and _s.get("__type__") == "Call":
+                    if isinstance(_s, dict) and _s.get("__type__") in ("Call", "FunctionCall"):
                         _callee = _s.get("name", "").lower()
                         if _callee and _callee.upper() in self._global_subroutines:
                             _fid = self._func_def_file.get(_callee)
@@ -1760,12 +1763,29 @@ class CppGenerator:
                             _vn = _vi.get("name", "").lower()
                             if _vn:
                                 _ext_func_names.add(_vn)
+            # Collect all called function/subroutine names in this file
+            # (both Call and FunctionCall) so we only emit forward decls
+            # for EXTERNAL names that are actually invoked.
+            _called_func_names = set(call_arg_counts.keys())
+            for _unit in units:
+                for _s in _unit.get("body", []):
+                    if isinstance(_s, dict) and _s.get("__type__") == "FunctionCall":
+                        _n = _s.get("name", "").lower()
+                        if _n:
+                            _called_func_names.add(_n)
             for _fn in sorted(_ext_func_names):
                 _fn_upper = _fn.upper()
-                # Skip if already handled by subroutine call forward declarations
-                if _fn in call_arg_counts:
+                # Only emit forward decl if this EXTERNAL name is actually called
+                # in this file (as Call or FunctionCall).
+                if _fn not in _called_func_names and _fn not in call_arg_counts:
                     continue
                 if _fn_upper in self._global_subroutines and _fn_upper not in file_local_subs:
+                    # Skip if header for this function is already included via #include
+                    _fid = self._func_def_file.get(_fn)
+                    if _fid:
+                        _hdr = self._file_id_to_header.get(_fid)
+                        if _hdr and _hdr in _cf_headers:
+                            continue
                     _abi_fn = self._abi_name(_fn)
                     # Use f2c_integer return type (default for external functions)
                     # unless a return type is known
@@ -4770,9 +4790,14 @@ class CppGenerator:
                     return
         if self._get_var_dim(name_lower):
             return
+        # COMMON block variables can appear as FunctionCall targets when the
+        # parser fails to distinguish array access from function calls
+        # (e.g. X(K) where X is in COMMON /Z/ X(1)).  Skip forward decl
+        # since it's a variable, not a function.
+        if name_lower in getattr(self, '_common_var_names', set()):
+            return
         if name_upper in self._known_subroutines or name_lower in self._known_subroutines:
             return
-
         if self.current_function and name_lower in self._external_func_params.get(self.current_function, {}):
             return
         c_func = self._abi_name(name)

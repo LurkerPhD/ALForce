@@ -5435,6 +5435,15 @@ class CppGenerator:
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
                 self._collect_stmt_names(stmt, implicit, declared | _sf_names)
+        # Also collect DATA-only variable names for implicit decl emission.
+        # Skip if already explicitly declared.
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
+                for t in stmt.get("targets", []):
+                    if isinstance(t, dict) and t.get("__type__") == "Identifier":
+                        vn = t.get("name", "").lower()
+                        if vn not in declared and vn not in self._do_vars:
+                            implicit.add(vn)
         # Explicitly-declared variables used as DO loop indices must retain their
         # value after the loop ends (Fortran semantics). Remove from _do_vars so
         # the variable declaration is emitted outside the for-loop, making it
@@ -6095,6 +6104,15 @@ class CppGenerator:
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
                 self._collect_stmt_names(stmt, implicit, implicit_skip)
+        # Also collect DATA-only variable names for implicit decl emission.
+        # Skip if already explicitly declared (in implicit_skip).
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
+                for t in stmt.get("targets", []):
+                    if isinstance(t, dict) and t.get("__type__") == "Identifier":
+                        vn = t.get("name", "").lower()
+                        if vn not in implicit_skip and vn not in self._do_vars:
+                            implicit.add(vn)
         # Explicitly-declared DO loop variables need declarations outside the
         # for-loop (Fortran semantics: loop variable accessible after loop ends).
         self._do_vars -= declared | param_names | parent_vars
@@ -6835,6 +6853,15 @@ class CppGenerator:
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
                 self._collect_stmt_names(stmt, implicit, declared | param_names | _sf_names)
+        # Also collect DATA-only variable names for implicit decl emission.
+        # Skip if already explicitly declared or is a parameter.
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
+                for t in stmt.get("targets", []):
+                    if isinstance(t, dict) and t.get("__type__") == "Identifier":
+                        vn = t.get("name", "").lower()
+                        if vn not in declared and vn not in param_names and vn not in self._do_vars:
+                            implicit.add(vn)
         # Explicitly-declared DO loop variables need declarations outside the
         # for-loop (Fortran semantics: loop variable accessible after loop ends).
         self._do_vars -= declared | param_names
@@ -8392,6 +8419,15 @@ class CppGenerator:
         for stmt in main_body:
             if isinstance(stmt, dict) and stmt.get("__type__") not in ("Declaration", "DataStmt"):
                 self._collect_stmt_names(stmt, implicit, _func_skip_set)
+        # Also collect DATA-only variable names for implicit decl emission.
+        # Skip if already explicitly declared (in _func_skip_set).
+        for stmt in main_body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
+                for t in stmt.get("targets", []):
+                    if isinstance(t, dict) and t.get("__type__") == "Identifier":
+                        vn = t.get("name", "").lower()
+                        if vn not in _func_skip_set:
+                            implicit.add(vn)
         # Explicitly-declared DO loop variables need declarations outside the
         # for-loop (Fortran semantics: loop variable accessible after loop ends).
         self._do_vars -= _func_skip_set

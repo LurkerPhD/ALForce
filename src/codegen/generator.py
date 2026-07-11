@@ -7779,8 +7779,20 @@ class CppGenerator:
         # Compute shared body start with backward-GOTO handling:
         # if code after the entry jumps back to a label before the entry
         # position, extend the shared body to include that label.
+        # Also handle goto targets from the entry body itself.
         if _entry_start >= 0:
             _shared_start = _entry_start + len(_entry_body)
+            # Include entry body's goto targets in the backward scan
+            _entry_goto_labels = set()
+            for _s in _entry_body:
+                if isinstance(_s, dict) and _s.get("__type__") == "Goto":
+                    _tgt = _s.get("target_label", 0)
+                    if _tgt: _entry_goto_labels.add(_tgt)
+            for _tgt in _entry_goto_labels:
+                for _li in range(_shared_start):
+                    _ls = parent_body[_li]
+                    if _ls.get("label", 0) == _tgt:
+                        _shared_start = min(_shared_start, _li)
             _changed = True
             while _changed:
                 _changed = False

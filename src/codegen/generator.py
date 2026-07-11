@@ -11991,6 +11991,12 @@ class CppGenerator:
         # These gotos should continue the loop, not exit it.
         if label and label not in self._emitted_cont_labels and label in self._goto_target_labels and terminal_is_continue:
             self._emitted_cont_labels.add(label)
+            # Emit raw label (without _cont) so goto from anywhere in the
+            # function can target this DO terminal.  Only emit if not already
+            # defined elsewhere (check _used_labels).
+            if label not in self._used_labels:
+                self._used_labels.add(label)
+                self._emit(f"label_{label}: ;")
             self._emit(f"label_{label}_cont: ;")
         self._emit("}")
         if label:

@@ -1265,7 +1265,21 @@ class CppGenerator:
             # lambdas with [&] capture — host variables are automatically accessible.
 
             hdr_name = self._output_filename(source_path, ".h")
-            self._emit_includes(hdr_name)
+
+            # Pre-scan: collect headers for cross-file subroutines called from this file
+            _cf_headers = set()
+            _current_file_id = parse_result.get("current_file_id", "")
+            for _unit in units:
+                for _s in _unit.get("body", []):
+                    if isinstance(_s, dict) and _s.get("__type__") == "Call":
+                        _callee = _s.get("name", "").lower()
+                        if _callee and _callee.upper() in self._global_subroutines:
+                            _fid = self._func_def_file.get(_callee)
+                            if _fid and _fid != _current_file_id:
+                                _hdr = self._file_id_to_header.get(_fid)
+                                if _hdr:
+                                    _cf_headers.add(_hdr)
+            self._emit_includes(hdr_name, _cf_headers)
 
             # Build file-level data_map by scanning all units for DataStmt
             # (used for COMMON variable DATA initialization and also passed to units)
@@ -1731,64 +1745,9 @@ class CppGenerator:
                             e_fwd_params = ", ".join(eparam_strs + e_hidden) if (eparam_strs or e_hidden) else ""
                             self._emit(f"{_e_ret} {self._abi_name(ename)}({e_fwd_params});")
 
-            # Forward declarations for cross-file subroutines called from this file
-            for _callee_lower in call_arg_counts:
-                _callee_upper = _callee_lower.upper()
-                if _callee_upper in self._global_subroutines and _callee_upper not in file_local_subs:
-                    # Look up the subroutine definition to get its params
-                    _params = []
-                    for _fi in parse_result.get("files", []):
-                        # Check top-level units
-                        for _u in _fi.get("units", []):
-                            if _u.get("name", "").upper() == _callee_upper and _u.get("__type__") == "Subroutine":
-                                _params = _u.get("params", [])
-                                break
-                        if _params:
-                            break
-                        # Check entries in all units
-                        for _u in _fi.get("units", []):
-                            for _e in _u.get("entries", []):
-                                if _e.get("name", "").upper() == _callee_upper:
-                                    _params = _e.get("params", [])
-                                    break
-                            if _params:
-                                break
-                        if _params:
-                            break
-                    if not _params:
-                        # No params found — skip forward decl to avoid
-                        # conflicting with header declaration from another file.
-                        continue
-                    # Build forward declaration matching the subroutine's signature
-                    _p_strs = []
-                    _alt_cnt = 0
-                    _p_idx = 0
-                    _hidden_len_fwd = []
-                    for _p in _params:
-                        if _p.get("type") == "alt_return":
-                            _alt_cnt += 1
-                            # Alt-return uses RAX return value
-                        else:
-                            _p_idx += 1
-                            _pname = _p.get("name", "x")
-                            _p_strs.append(f"void* _p_{_pname}")
-                            # Add hidden f2c_len for CHARACTER*(*) params
-                            _star_indices = self._char_star_params.get(_callee_lower, set())
-                            if (_p_idx - 1) in _star_indices:
-                                _hidden_len_fwd.append(f"f2c_len _f2c_len_{_pname}")
-                    # For cross-file forward declarations, use only the
-                    # definition's param count.  Don't pad with extra params
-                    # from call sites — the actual definition doesn't have them
-                    # and the header declaration (already included) doesn't
-                    # either.  Extra call arguments are silently ignored in
-                    # Fortran and must not cause a conflicting declaration.
-                    _actual = len(_params) - _alt_cnt
-                    while _p_idx + _alt_cnt < _actual:
-                        _p_idx += 1
-                        _p_strs.append(f"void* _p_extra_{_p_idx}")
-                    _fwd_p = ", ".join(_p_strs + _hidden_len_fwd)
-                    _fwd_ret = "f2c_integer" if _alt_cnt > 0 else "void"
-                    self._emit(f"{_fwd_ret} {self._abi_name(_callee_lower)}({_fwd_p});")
+            # Cross-file subroutine calls are handled via #include
+            # in the pre-scan before _emit_includes (above).
+            # No forward declarations needed here.  
 
             # Forward declarations for cross-file function names declared EXTERNAL
             # (used as function calls in expressions, e.g. pspa = ORF(...)).
@@ -2327,7 +2286,7 @@ class CppGenerator:
         self._emit(f"// Platform: {self.platform}, Compiler: {self.fortran_compiler}")
         self._emit()
 
-    def _emit_includes(self, hdr_name: str = ""):
+    def _emit_includes(self, hdr_name: str = "", cross_file_headers: set = None):
         if self.int_width == 8:
             self._emit('#define F2C_INTEGER_IS_I8')
             # Use %ld on LP64 (Linux/macOS), %lld on LLP64 (Windows)
@@ -2352,6 +2311,9 @@ class CppGenerator:
             self._emit('#include "common_blocks.h"')
         if hdr_name:
             self._emit(f'#include "{hdr_name}"')
+        if cross_file_headers:
+            for _h in sorted(cross_file_headers):
+                self._emit(f'#include "{_h}"')
         self._emit()
         self._emit('extern "C" {')
         self._emit()
@@ -4810,16 +4772,7 @@ class CppGenerator:
             return
         if name_upper in self._known_subroutines or name_lower in self._known_subroutines:
             return
-        # Skip extern declarations that would conflict with runtime symbols.
-        # The f2c runtime (write.h, io.h) already declares Fortran-compatible
-        # ABI symbols for basic I/O functions (write_, read_, etc.).  Re-declaring
-        # them here causes ODR violations (conflicting types).
-        _runtime_function_names = {
-            "write", "read", "open", "close", "rewind", "backspace", "endfile",
-            "print",
-        }
-        if name_lower in _runtime_function_names:
-            return
+
         if self.current_function and name_lower in self._external_func_params.get(self.current_function, {}):
             return
         c_func = self._abi_name(name)

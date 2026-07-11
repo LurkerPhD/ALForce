@@ -1529,6 +1529,24 @@ class FortranParser:
         elif value == "IMPLICIT":
             return self.parse_implicit()
         elif value == "SAVE":
+            # Look ahead to distinguish:
+            #   SAVE a, b, c        → SAVE statement (attribute)
+            #   SAVE(1, I) = expr   → array assignment (user variable named SAVE)
+            toks = self.tokens
+            if (self.pos + 2 < len(toks) and
+                toks[self.pos + 1].kind == TokenKind.DELIMITER and
+                toks[self.pos + 1].value == "("):
+                depth = 1
+                scan = self.pos + 2
+                while depth > 0 and scan < len(toks):
+                    t = toks[scan]
+                    if t.kind == TokenKind.DELIMITER:
+                        if t.value == "(": depth += 1
+                        elif t.value == ")": depth -= 1
+                    scan += 1
+                # After ), look for =
+                if depth == 0 and scan < len(toks) and toks[scan].kind == TokenKind.OPERATOR and toks[scan].value == "=":
+                    return self.parse_assignment_or_call()
             return self.parse_save()
         elif value == "EXTERNAL":
             return self.parse_external()

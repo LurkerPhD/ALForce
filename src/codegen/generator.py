@@ -6259,6 +6259,10 @@ class CppGenerator:
         stmt_index = 0
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") in ("Declaration", "Format"):
+                _dlbl = stmt.get("label", 0)
+                if _dlbl and _dlbl in self._goto_target_labels and _dlbl not in self._used_labels:
+                    self._used_labels.add(_dlbl)
+                    self._emit(f"label_{_dlbl}: ;")
                 continue
             # DATA: skip simple ones (handled via data_map), emit complex ones
             if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
@@ -7180,6 +7184,13 @@ class CppGenerator:
             self._emit()
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") in ("Declaration", "Format"):
+                # Emit labels on Declaration statements that are GOTO targets,
+                # since _emit_statement skips Declarations and the label would
+                # otherwise be lost (e.g. label_2260 on TYPE = ...).
+                _dlbl = stmt.get("label", 0)
+                if _dlbl and _dlbl in self._goto_target_labels and _dlbl not in self._used_labels:
+                    self._used_labels.add(_dlbl)
+                    self._emit(f"label_{_dlbl}: ;")
                 continue
             # DATA: skip simple ones (handled via data_map), emit complex ones
             if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":

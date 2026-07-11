@@ -223,6 +223,22 @@ def _snapshot_test_files() -> set[str]:
             for p in tests_dir.rglob('*') if p.is_file()}
 
 
+def _cleanup_invalid_tests(new_tests: set[str]) -> None:
+    """Remove invalid test files/dirs created by a failed gap extraction attempt."""
+    tests_dir = PROJECT_ROOT / 'tests'
+    for rel in sorted(new_tests, reverse=True):
+        p = tests_dir / rel
+        try:
+            if p.is_dir() and not p.is_symlink():
+                shutil.rmtree(p)
+                print(f"    cleaned: {rel}/")
+            elif p.exists():
+                p.unlink(missing_ok=True)
+                print(f"    cleaned: {rel}")
+        except OSError as e:
+            print(f"    [{_C['yellow']}WARN{_C['reset']}] Could not remove {rel}: {e}")
+
+
 def _snapshot_src_mtimes() -> dict[str, float]:
     """Return {relpath: mtime} for all files under src/ (tracked for change detection)."""
     src_dir = PROJECT_ROOT / 'src'
@@ -497,7 +513,8 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
         state_path.write_text(json.dumps(state, indent=2))
 
     log_dir.mkdir(parents=True, exist_ok=True)
-    MAX_FIX_ATTEMPTS = 20
+    MAX_FIX_ATTEMPTS = 5
+    MAX_VERIFY_RETRIES = 4  # Phase 2 retries within one fix attempt
     fix_attempts: dict[str, int] = {}
 
     # -k=keep_going: fallback to Fortran on failure; default: keep .cpp
@@ -800,8 +817,8 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
             n_attempts = fix_attempts.get(next_key, 0)
             if n_attempts < MAX_FIX_ATTEMPTS:
                 fix_attempts[next_key] = n_attempts + 1
-                src_before = _snapshot_src_files()
                 tests_before = _snapshot_test_files()
+                src_before = _snapshot_src_files()
                 key = f"{subdir}/{next_stem}"
                 # ── Collect context for the agent ──
                 fail_summary = fail_details if fail_details else status
@@ -818,76 +835,148 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                 # Build log (last 10 lines)
                 log_lines = build_output.splitlines()
                 build_log = '\n'.join(log_lines[-10:])
-                # Generated C++ if it exists
-                gen_cpp = ""
-                gen_cpp_path = build_curr / subdir / f'{next_stem}.cpp'
-                if gen_cpp_path.exists():
-                    gen_cpp = gen_cpp_path.read_text(errors='replace')[-2000:]
-                gen_hdr = ""
-                gen_hdr_path = build_curr / subdir / f'{next_stem}.h'
-                if gen_hdr_path.exists():
-                    gen_hdr = gen_hdr_path.read_text(errors='replace')[-2000:]
-                # ── Build the prompt ──
-                prompt_json = json.loads((PROJECT_ROOT / 'prompt.json').read_text())
-                copilot_env = dict(prompt_json.get('copilot_env', {}))
-                first_todo = f"{key} 任务失败： {status}"
-                prompt = '\n'.join(prompt_json['nastran']).format(
-                    key=key, first_todo=first_todo, fail_summary=fail_summary,
-                    src_file=src_file, stem=next_stem, subdir=subdir,
-                    build_log=build_log, gen_cpp=gen_cpp, gen_hdr=gen_hdr)
-                print(f"prompt: {prompt}")
-                env = copilot_env if agent == "copilot" else None
-                print(f"    [{_C['cyan']}{agent}{_C['reset']}] Invoking nastran-debug for {key} ...")
-                rc = run_agent(prompt, agent=agent, env=env, cwd=PROJECT_ROOT)
-                result = 'PASS' if rc == 0 else 'FAIL'
-                print(f"    [{_C['cyan']}{agent}{_C['reset']}] Result: {result}")
-                if rc == 0:
-                    # Mechanical verification: did the agent actually add a test?
+
+                # ── Phase 1+2 loop: extract + verify (up to MAX_VERIFY_RETRIES) ──
+                all_valid = False
+                new_test_names = set()
+                new_tests = set()
+                for verify_attempt in range(MAX_VERIFY_RETRIES):
+                    if verify_attempt > 0:
+                        print(f"    [{_C['cyan']}fix phase 1 retry{_C['reset']}] Verify attempt {verify_attempt+1}/{MAX_VERIFY_RETRIES} ...")
+
+                    # ── Phase 1: extract-workaholic-gap ──────────────
+                    prompt_json = json.loads((PROJECT_ROOT / 'prompt.json').read_text())
+                    copilot_env = dict(prompt_json.get('copilot_env', {}))
+                    prompt = '\n'.join(prompt_json['extract-gap']).format(
+                        stem=next_stem, subdir=subdir, fail_summary=fail_summary,
+                        src_file=src_file, build_log=build_log)
+                    env = copilot_env if agent == "copilot" else None
+                    print(f"    [{_C['cyan']}fix phase 1/4{_C['reset']}] extract-workaholic-gap for {key} (attempt {verify_attempt+1}/{MAX_VERIFY_RETRIES}) ...")
+                    rc = run_agent(prompt, agent=agent, env=env, cwd=PROJECT_ROOT)
+                    if rc != 0:
+                        print(f"    [{_C['red']}FAIL{_C['reset']}] Agent returned non-zero")
+                        # Clean up any files the agent may have created
+                        tests_after_agent = _snapshot_test_files()
+                        _cleanup_invalid_tests(tests_after_agent - tests_before)
+                        break
+
+                    # ── Phase 2: Verify new test cases ─────────────────
+                    print(f"    [{_C['cyan']}fix phase 2/4{_C['reset']}] Verifying new test cases ...")
                     tests_after = _snapshot_test_files()
                     new_tests = tests_after - tests_before
                     if not new_tests:
-                        print(f"    [{_C['red']}FAIL{_C['reset']}] No new test under tests/ — fix not complete")
-                        rc = 1
+                        print(f"    [{_C['red']}FAIL{_C['reset']}] No new test under tests/")
+                        if verify_attempt < MAX_VERIFY_RETRIES - 1:
+                            continue
+                        _cleanup_invalid_tests(new_tests)
+                        break
+
+                    # Collect test names from new files
+                    new_test_names = set()
+                    for t in new_tests:
+                        p = Path(t)
+                        if p.suffix.lower() in {'.f', '.f90', '.F', '.F90', '.for', '.f77'}:
+                            new_test_names.add(p.stem)
+                        elif p.parent.name.startswith('gap_wh_') and p.parent not in {Path('tests')}:
+                            new_test_names.add(p.parent.name)
+
+                    if not new_test_names:
+                        print(f"    [{_C['yellow']}WARN{_C['reset']}] Could not identify test names from: {new_tests}")
+                        _cleanup_invalid_tests(new_tests)
+                        if verify_attempt < MAX_VERIFY_RETRIES - 1:
+                            continue
+                        break
+
+                    all_valid = True
+                    for tn in sorted(new_test_names):
+                        print(f"    Verifying {tn} ...")
+                        vr = subprocess.run(
+                            [sys.executable, 'run.py', tn, '-rc', '--no-clean'],
+                            capture_output=True, text=True, cwd=PROJECT_ROOT, timeout=180)
+                        vout = (vr.stdout or '') + (vr.stderr or '')
+                        has_cpp_fail = 'FAIL' in vout or 'DIFF' in vout or '***Failed' in vout
+                        if has_cpp_fail:
+                            print(f"    [{_C['green']}OK{_C['reset']}] deepf2c fails on {tn}")
+                        elif 'PASS' in vout and '0 FAIL' in vout:
+                            print(f"    [{_C['red']}FAIL{_C['reset']}] deepf2c PASSES on {tn} — invalid test case")
+                            all_valid = False
+                            break
+                        else:
+                            print(f"    [{_C['yellow']}WARN{_C['reset']}] Unclear result for {tn}:")
+                            print(f"    {vout[-500:]}")
+                            all_valid = False
+                            break
+                        # Verify Fortran built and ran
+                        fort_exe = PROJECT_ROOT / 'build_test' / 'gen' / tn / f'f2c_{tn}_ifort'
+                        if not fort_exe.exists():
+                            fort_exe = PROJECT_ROOT / 'build_test' / 'gen' / tn / f'f2c_{tn}_gfortran'
+                        if not fort_exe.exists():
+                            print(f"    [{_C['red']}FAIL{_C['reset']}] Fortran binary not found for {tn}")
+                            all_valid = False
+                            break
+
+                    if all_valid:
+                        break  # exit retry loop, proceed to Phase 3
+
+                    # ── Cleanup invalid test files before retry ──
+                    _cleanup_invalid_tests(new_tests)
+                    if verify_attempt < MAX_VERIFY_RETRIES - 1:
+                        print(f"    [{_C['yellow']}WARN{_C['reset']}] Verification failed — cleaning up and retrying Phase 1+2")
                     else:
-                        for t in sorted(new_tests):
-                            print(f"    [{_C['green']}OK{_C['reset']}] New test: {t}")
-                        # Verify each new test actually fails on deepf2c
-                        for t in sorted(new_tests):
-                            test_name = Path(t).stem
-                            print(f"    Verifying deepf2c fails on {test_name} ...")
-                            verify = subprocess.run(
-                                [sys.executable or 'python3', 'run.py', '--filter', test_name],
-                                capture_output=True, text=True, cwd=PROJECT_ROOT, timeout=120)
-                            if 'FAIL' in verify.stdout or 'DIFF' in verify.stdout:
-                                print(f"    [{_C['green']}OK{_C['reset']}] deepf2c fails on {test_name}")
-                            elif 'PASS' in verify.stdout or 'Passed' in verify.stdout:
-                                print(f"    [{_C['red']}FAIL{_C['reset']}] deepf2c PASSES on {test_name} — invalid test case")
-                                rc = 1
-                                break
-                            else:
-                                print(f"    [{_C['yellow']}WARN{_C['reset']}] Could not parse deepf2c result for {test_name}")
-                                print(f"    stdout: {verify.stdout[-200:]}")
-                        # Check if src/ was actually modified
-                        if rc == 0:
-                            src_after = _snapshot_src_files()
-                            if src_after != src_before:
-                                if cpp_candidates.exists():
-                                    shutil.rmtree(cpp_candidates)
-                                pass_wip2 = {s for s, st in stem_status.items()
-                                             if st in ('PASS', 'WIP')}
-                                _reconvert_all(pass_wip2, cpp_candidates, build_curr, cfg)
-                                f2, c2 = build_nastran95._get_flags(mode)
-                                build_nastran95._regenerate_makefiles(build_curr, pass_wip2, f2, c2)
-                            else:
-                                print(f"    [{_C['red']}FAIL{_C['reset']}] Test added but src/ not modified — fix incomplete")
-                                rc = 1
-                # Regardless of fix outcome: keep as WIP, delete .o,
-                # let next loop iteration verify the result.  Do NOT advance
-                # the WIP pointer — stay on this stem until it passes or
-                # auto-fix gives up.
+                        print(f"    [{_C['red']}FAIL{_C['reset']}] Verification failed after {MAX_VERIFY_RETRIES} attempts — cleaned up")
+                # ── End of Phase 1+2 retry loop ──
+
+                if not all_valid or not new_test_names:
+                    print(f"    [{_C['red']}FAIL{_C['reset']}] Verification failed after {MAX_VERIFY_RETRIES} attempts — will retry next cycle")
+                    stem_status[next_key] = 'WIP'
+                    (build_curr / subdir / f'{next_stem}.o').unlink(missing_ok=True)
+                    _save()
+                    continue
+
+                # ── Phase 3: Git commit ────────────────────────────
+                print(f"    [{_C['cyan']}fix phase 3/4{_C['reset']}] Committing test cases ...")
+                commit_msg = f"gap: {next_stem} — siege cycle {key}"
+                add_cmd = ['git', 'add'] + sorted(new_tests)
+                subprocess.run(add_cmd, cwd=PROJECT_ROOT, check=False)
+                cr = subprocess.run(['git', 'commit', '-m', commit_msg],
+                                    cwd=PROJECT_ROOT, capture_output=True, text=True)
+                if cr.returncode == 0:
+                    print(f"    [{_C['green']}OK{_C['reset']}] Committed: {commit_msg}")
+                else:
+                    if 'nothing to commit' in (cr.stdout + cr.stderr):
+                        print(f"    [{_C['yellow']}WARN{_C['reset']}] Nothing to commit (already staged?)")
+                    else:
+                        print(f"    [{_C['red']}FAIL{_C['reset']}] Git commit failed: {cr.stderr[-200:]}")
+
+                # ── Phase 4: TDD fix via loop.py ───────────────────
+                print(f"    [{_C['cyan']}fix phase 4/4{_C['reset']}] Running loop.py --update for TDD fix ...")
+                loop_cmd = [sys.executable, str(PROJECT_ROOT / 'loop.py'),
+                           '--agent', agent, '--update', '--wait', '5']
+                lr = subprocess.run(loop_cmd, cwd=PROJECT_ROOT, timeout=3600)
+                if lr.returncode == 0:
+                    print(f"    [{_C['green']}OK{_C['reset']}] loop.py completed — all tests PASS")
+                else:
+                    print(f"    [{_C['yellow']}WARN{_C['reset']}] loop.py exited {lr.returncode} — some tests may still fail")
+
+                # ── Reconvert after src/ changes ──────────────────
+                src_after = _snapshot_src_files()
+                if src_after != src_before:
+                    print(f"    src/ modified — reconverting all PASS+WIP stems ...")
+                    if cpp_candidates.exists():
+                        shutil.rmtree(cpp_candidates)
+                    pass_wip2 = {s for s, st in stem_status.items()
+                                 if st in ('PASS', 'WIP')}
+                    _reconvert_all(pass_wip2, cpp_candidates, build_curr, cfg)
+                    f2, c2 = build_nastran95._get_flags(mode)
+                    build_nastran95._regenerate_makefiles(build_curr, pass_wip2, f2, c2)
+                else:
+                    print(f"    src/ unchanged — skipping reconvert")
+
+                # Stay on this stem for re-verification next cycle
                 stem_status[next_key] = 'WIP'
                 (build_curr / subdir / f'{next_stem}.o').unlink(missing_ok=True)
                 _save()
+                print(f"    [{_C['green']}fix done{_C['reset']}] Stem {next_key} kept as WIP for re-verification")
             else:
                 print(f"    auto-fix gave up after {MAX_FIX_ATTEMPTS} attempts — "
                       f"{next_key} stays {_color_status(status)}")

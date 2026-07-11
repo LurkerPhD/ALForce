@@ -197,17 +197,18 @@ fixes deepf2c itself.
 4. **One commit, one layer.** A single commit must not mix test cases and src/ fixes.
 5. **No shortcut.** Bypassing the pipeline produces untested, non-general fixes.
 
-### Two Prompt Templates in `prompt.json`
+### Prompt Templates in `prompt.json`
 
 The file `prompt.json` encodes the pipeline:
 
 | Key | Used by | Purpose |
 |-----|---------|---------|
+| `extract-gap` | `workaholic.py --fix` (Phase 1) | Agent-only: investigate siege failure, produce minimal test case, commit |
 | `tests` | `loop.py` / `deepf2c-tdd` | Inner loop TDD: run regression, fix src/, commit |
-| `nastran` | `workaholic.py --fix` / `f2c-siege` | Full pipeline: investigate → extract → delegate to TDD → verify |
 
-The `nastran` template hardcodes the three-skill handoff: investigate → extract
-minimal test → commit → switch to deepf2c-tdd → fix → return to verify.
+The `extract-gap` template is used in the first phase of the `--fix` pipeline.
+It is narrowly scoped to gap extraction only — no `src/` changes, no TDD.
+The `nastran` key has been removed (previously used by the old monolithic prompt).
 
 ## 🛠 Script Reference — DO NOT REIMPLEMENT
 

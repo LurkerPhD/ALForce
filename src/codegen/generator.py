@@ -6237,10 +6237,11 @@ class CppGenerator:
             if isinstance(_s, dict):
                 self._collect_labeled_do_vars(_s, _labeled_do_vars)
         for _v in sorted(_labeled_do_vars):
-            if _v in self._do_vars and _v not in self._emitted_vars and _v not in declared and _v not in param_names and _v not in parent_vars:
+            if _v not in self._emitted_vars and _v not in declared and _v not in param_names and _v not in parent_vars:
                 self._emit(f"f2c_integer {_v} = {{0}};")
                 self._emitted_vars.add(_v)
-                self._do_vars.discard(_v)
+                if _v in self._do_vars:
+                    self._do_vars.discard(_v)
         # Body with inline implicit declarations
         stmt_index = 0
         for stmt in body:
@@ -7013,10 +7014,11 @@ class CppGenerator:
             if isinstance(_s, dict):
                 self._collect_labeled_do_vars(_s, _labeled_do_vars)
         for _v in sorted(_labeled_do_vars):
-            if _v in self._do_vars and _v not in self._emitted_vars and _v not in declared and _v not in param_names and _v not in set(h[0].lower() for h in parent_host_vars):
+            if _v not in self._emitted_vars and _v not in declared and _v not in param_names and _v not in set(h[0].lower() for h in parent_host_vars):
                 self._emit(f"f2c_integer {_v} = {{0}};")
                 self._emitted_vars.add(_v)
-                self._do_vars.discard(_v)
+                if _v in self._do_vars:
+                    self._do_vars.discard(_v)
 
         # Emit implicit variable declarations upfront to avoid C++ "crosses initialization"
         # errors when gotos jump past inline declarations
@@ -8484,6 +8486,20 @@ class CppGenerator:
                 _en = _e.get("name", "").lower()
                 if _en:
                     _func_entry_names.add(_en)
+
+        # Pre-declare labeled DO variables at function scope
+        # (they may be referenced after the loop body via goto targets
+        # or regular statements, and need to be accessible there).
+        _func_labeled_do_vars = set()
+        for _s in main_body:
+            if isinstance(_s, dict):
+                self._collect_labeled_do_vars(_s, _func_labeled_do_vars)
+        for _v in sorted(_func_labeled_do_vars):
+            if _v not in self._emitted_vars and _v not in declared_func and _v not in param_names:
+                self._emit(f"f2c_integer {_v} = {{0}};")
+                self._emitted_vars.add(_v)
+                if _v in self._do_vars:
+                    self._do_vars.discard(_v)
 
         # Emit implicit variable declarations upfront to avoid C++ "crosses initialization"
         # errors when gotos jump past inline declarations

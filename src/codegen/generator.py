@@ -4810,6 +4810,16 @@ class CppGenerator:
             return
         if name_upper in self._known_subroutines or name_lower in self._known_subroutines:
             return
+        # Skip extern declarations that would conflict with runtime symbols.
+        # The f2c runtime (write.h, io.h) already declares Fortran-compatible
+        # ABI symbols for basic I/O functions (write_, read_, etc.).  Re-declaring
+        # them here causes ODR violations (conflicting types).
+        _runtime_function_names = {
+            "write", "read", "open", "close", "rewind", "backspace", "endfile",
+            "print",
+        }
+        if name_lower in _runtime_function_names:
+            return
         if self.current_function and name_lower in self._external_func_params.get(self.current_function, {}):
             return
         c_func = self._abi_name(name)

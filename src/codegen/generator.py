@@ -12954,7 +12954,7 @@ class CppGenerator:
         """Expand a READ ImpliedDo into a list of expression strings with
         literal index values substituted. This ensures read values go
         directly into the target variables instead of temp copies."""
-        var = item.get("var", "i")
+        var = item.get("var", "i").lower()
         start = self._expr_str(item.get("start", 1))
         end = self._expr_str(item.get("end", 1))
         body = item.get("body")

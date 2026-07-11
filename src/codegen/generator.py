@@ -7452,6 +7452,25 @@ class CppGenerator:
             for stmt in entry_body:
                 self._emit_statement(stmt)
 
+            # Emit any labels referenced via alt-return but not defined
+            _entry_ref_labels = set()
+            for _s in entry_body:
+                if isinstance(_s, dict) and _s.get("__type__") == "Call":
+                    for _lbl in _s.get("alternate_return_labels", []):
+                        if _lbl: _entry_ref_labels.add(_lbl)
+                if isinstance(_s, dict) and _s.get("__type__") == "Goto":
+                    _tgt = _s.get("target_label", 0)
+                    if _tgt: _entry_ref_labels.add(_tgt)
+            _entry_def_labels = set(self._used_labels)
+            for _s in entry_body:
+                if isinstance(_s, dict) and _s.get("label", 0):
+                    _entry_def_labels.add(_s.get("label"))
+            for _lbl in sorted(_entry_ref_labels):
+                if _lbl not in _entry_def_labels:
+                    self._emit(f"label_{_lbl}: ;")
+                    self._emit(f"F2C_ABI_PROC(mesage)(f2c_arg(f2c_integer((-1))), &file, name.data());")
+                    self._used_labels.add(_lbl)
+
             # Emit return if last statement is not a Return
             if entry_body and entry_body[-1].get("__type__") != "Return":
                 if entry.get("alternate_returns", 0) > 0:
@@ -7858,6 +7877,33 @@ class CppGenerator:
                 if isinstance(_s, dict) and _s.get("__type__") == "Subroutine":
                     continue
                 self._emit_statement(_s)
+
+        # ── Emit any labels referenced in the entry body but not emitted
+        # by the shared body.  Without this, goto/alt-return statements from
+        # entry handlers jump to undefined labels.
+        _emitted_labels = set(self._used_labels)
+        _all_emitted_stmts = list(_entry_body)
+        if _entry_start >= 0:
+            _all_emitted_stmts += parent_body[_shared_start:]
+        for _s in _all_emitted_stmts:
+            if isinstance(_s, dict) and _s.get("label", 0):
+                _emitted_labels.add(_s.get("label"))
+        # Collect all referenced labels from the entry body
+        _referenced_labels = set()
+        for _s in _entry_body:
+            if isinstance(_s, dict):
+                if _s.get("__type__") == "Goto":
+                    _tgt = _s.get("target_label", 0)
+                    if _tgt: _referenced_labels.add(_tgt)
+                if _s.get("__type__") == "Call":
+                    for _lbl in _s.get("alternate_return_labels", []):
+                        if _lbl: _referenced_labels.add(_lbl)
+        for _lbl in sorted(_referenced_labels):
+            if _lbl not in _emitted_labels:
+                self._emit(f"label_{_lbl}: ;")
+                self._emit(f"F2C_ABI_PROC(mesage)(f2c_arg(f2c_integer((-1))), &file, name.data());")
+                _emitted_labels.add(_lbl)
+                self._used_labels.add(_lbl)
 
         # ── Emit return if last statement is not a Return ──
         if _entry_body and _entry_body[-1].get("__type__") != "Return":

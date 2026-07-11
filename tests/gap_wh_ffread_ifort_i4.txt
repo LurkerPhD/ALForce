@@ -1,3 +1,0 @@
- ABCD    
- OK
- FAIL

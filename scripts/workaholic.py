@@ -126,13 +126,13 @@ def action_f2c(cfg: dict, reset: bool = False,
     if not reset and state_path.exists():
         print(f"{_ts()} Reading {state_path}")
         existing = json.loads(state_path.read_text())
-        n_pass = sum(1 for v in existing.get('stem_status', {}).values() if v == 'PASS')
-        n_wip  = sum(1 for v in existing.get('stem_status', {}).values() if v == 'WIP')
+        n_pass = sum(1 for v in existing.get('stem_status', {}).values() if v == STATE_PASS)
+        n_wip  = sum(1 for v in existing.get('stem_status', {}).values() if v == STATE_WIP)
         print(f"{_ts()} Merging with existing state ({n_pass} PASS, {n_wip} WIP)")
 
     state = convert_project.generate_state(all_sources, stem_to_subdir, existing)
-    n_todo = sum(1 for v in state['stem_status'].values() if v == 'TODO')
-    n_pass = sum(1 for v in state['stem_status'].values() if v == 'PASS')
+    n_todo = sum(1 for v in state['stem_status'].values() if v == STATE_TODO)
+    n_pass = sum(1 for v in state['stem_status'].values() if v == STATE_PASS)
     n_other = len(state['stem_status']) - n_todo - n_pass
 
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -172,8 +172,8 @@ def action_f2c(cfg: dict, reset: bool = False,
         modified = False
         for stem in pipeline_failed:
             for key in list(state.get('stem_status', {}).keys()):
-                if Path(key).stem == stem and state['stem_status'][key] not in ('PASS', 'F2C_FAIL'):
-                    state['stem_status'][key] = 'F2C_FAIL'
+                if Path(key).stem == stem and state['stem_status'][key] not in (STATE_PASS, STATE_F2C_FAIL):
+                    state['stem_status'][key] = STATE_F2C_FAIL
                     modified = True
                     break
         if modified:
@@ -346,34 +346,57 @@ def _build_and_benchmark(stem_status: dict[str, str], cfg: dict,
     return True, build_output, fail_details, bench_elapsed
 
 
+# ── Canonical state names ─────────────────────────────────────
+STATE_PASS      = 'PASS'
+STATE_WIP       = 'WIP'
+STATE_TODO      = 'TODO'
+STATE_BUILD     = 'BUILD_FAIL'
+STATE_DIFF      = 'DIFF'       # benchmark numerical mismatch
+STATE_TIMEOUT   = 'TIMEOUT'
+STATE_SLOW      = 'SLOW'
+STATE_CRASHED   = 'CRASHED'
+STATE_F2C_FAIL  = 'F2C_FAIL'
+_RUNTIME_FAILS = (STATE_DIFF, STATE_TIMEOUT, STATE_SLOW, STATE_CRASHED)
+_ALL_FAILS     = (STATE_BUILD, STATE_DIFF, STATE_TIMEOUT, STATE_SLOW, STATE_CRASHED, STATE_F2C_FAIL)
+
 # ── Retry-configurable states ─────────────────────────────────
 # When --retry is used, these states are reset back to TODO.
 # Edit this list to control which failure types get retried.
 RETRY_RESET_STATES = (
-    'WIP',
-    'BUILD_FAIL',
-    # 'TIMEOUT',
-    # 'SLOW',
-    # 'CRASHED',
-    # 'DIFF',
+    STATE_WIP,
+    STATE_BUILD,
+    # STATE_TIMEOUT,
+    # STATE_SLOW,
+    # STATE_CRASHED,
+    # STATE_DIFF,
+)
+
+# ── Fix-trigger states ─────────────────────────────────────────
+# When --fix is active, only these failure types trigger auto-fix.
+# Edit this list to control which failures get the agent loop.
+FIX_TRIGGER_STATES = (
+    STATE_BUILD,
+    STATE_DIFF,
+    # STATE_TIMEOUT,
+    # STATE_SLOW,
+    # STATE_CRASHED,
 )
 
 
 # ── Status colors ──────────────────────────────────────────────
 _STATUS_COLOR = {
-    'PASS': _C['green'],
-    'WIP': _C['cyan'],
-    'TODO': '',
-    'BUILD_FAIL': _C['red'],
-    'DIFF': _C['yellow'],
-    'FAIL': _C['yellow'],
-    'TIMEOUT': _C['yellow'],
-    'SLOW': _C['yellow'],
-    'CRASHED': _C['red'],
-    'F2C_FAIL': _C['red'],
+    STATE_PASS: _C['green'],
+    STATE_WIP: _C['cyan'],
+    STATE_TODO: '',
+    STATE_BUILD: _C['red'],
+    STATE_DIFF: _C['yellow'],
+    STATE_TIMEOUT: _C['yellow'],
+    STATE_SLOW: _C['yellow'],
+    STATE_CRASHED: _C['red'],
+    STATE_F2C_FAIL: _C['red'],
     'baseline': _C['cyan'],
 }
-FAIL_TYPES = tuple(k for k in _STATUS_COLOR if k not in ('PASS', 'WIP', 'TODO'))
+FAIL_TYPES = tuple(k for k in _STATUS_COLOR if k not in (STATE_PASS, STATE_WIP, STATE_TODO))
 
 
 def _color_status(s: str) -> str:
@@ -391,9 +414,9 @@ def _strategy_next_key(stem_status: dict[str, str]) -> str:
     """Default strategy: pick first TODO (→WIP) or WIP."""
     for s in stem_status:
         st = stem_status[s]
-        if st == 'F2C_FAIL':
+        if st == STATE_F2C_FAIL:
             continue
-        if st in ('TODO', 'WIP'):
+        if st in (STATE_TODO, STATE_WIP):
             return s
     return ''
 
@@ -441,13 +464,13 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
         stem_status = json.loads(state_path.read_text()).get('stem_status', {})
         if reset:
             for k in list(stem_status.keys()):
-                stem_status[k] = 'TODO'
+                stem_status[k] = STATE_TODO
             print(f"{_ts()} --reset: all {len(stem_status)} stems → TODO")
         if retry and not reset:
             for k in list(stem_status.keys()):
                 if stem_status[k] in RETRY_RESET_STATES:
-                    stem_status[k] = 'TODO'
-            n_reset = sum(1 for v in stem_status.values() if v == 'TODO')
+                    stem_status[k] = STATE_TODO
+            n_reset = sum(1 for v in stem_status.values() if v == STATE_TODO)
             print(f"{_ts()} --retry: reset {len(RETRY_RESET_STATES)} state types → {n_reset} TODO")
     else:
         stem_status = {}
@@ -458,7 +481,7 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
     for src in all_sources:
         key = f"{stem_to_subdir[src.stem]}/{src.name}"
         if key not in stem_status:
-            stem_status[key] = 'TODO'
+            stem_status[key] = STATE_TODO
 
     def _save():
         state = {'stem_status': stem_status, 'updated': time.strftime('%Y-%m-%d %H:%M:%S')}
@@ -484,12 +507,24 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
 
     # ── Main loop ──
     n_processed = 0
-    _stats_pass = sum(1 for v in stem_status.values() if v == 'PASS')  # pre-existing PASS
-    _stats_bf = 0
-    _stats_be = 0
+    def _fmt_stats() -> str:
+        """Format the stats line: PASS | BUILD_FAIL | runtime_fail."""
+        total = _stats_pass + _stats_bf + _stats_be
+        if not total:
+            return f"[{_C['green']}0(0.0%){_C['reset']} | {_C['red']}0(0.0%){_C['reset']} | {_C['yellow']}0(0.0%){_C['reset']}] 0"
+        pp = _stats_pass * 100.0 / total
+        bp = _stats_bf * 100.0 / total
+        ep = _stats_be * 100.0 / total
+        return (f"[{_C['green']}{_stats_pass}({pp:.1f}%){_C['reset']} | "
+                f"{_C['red']}{_stats_bf}({bp:.1f}%){_C['reset']} | "
+                f"{_C['yellow']}{_stats_be}({ep:.1f}%){_C['reset']}] {total}")
+    _stats_pass = sum(1 for v in stem_status.values() if v == STATE_PASS)
+    _stats_bf   = sum(1 for v in stem_status.values() if v == STATE_BUILD)
+    _stats_be   = sum(1 for v in stem_status.values()
+                      if v in _RUNTIME_FAILS)
     while True:
-        n_pass = sum(1 for st in stem_status.values() if st == 'PASS')
-        has_wip = any(v == 'WIP' for v in stem_status.values())
+        n_pass = sum(1 for st in stem_status.values() if st == STATE_PASS)
+        has_wip = any(v == STATE_WIP for v in stem_status.values())
         is_baseline = not has_wip
         # advance=0 and has WIP → exit without baseline
         if advance == 0 and has_wip:
@@ -500,20 +535,10 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
             # ═══════════════════════════════════════════════════════════
             # Baseline iteration — full clean build from scratch
             # ═══════════════════════════════════════════════════════════
-            n_f2c_fail = sum(1 for v in stem_status.values() if v == 'F2C_FAIL')
-            n_bf = sum(1 for v in stem_status.values() if v == 'BUILD_FAIL')
-            n_be = sum(1 for v in stem_status.values()
-                       if v in ('DIFF', 'TIMEOUT', 'SLOW', 'CRASHED'))
-            n_total = len(stem_status)
-            pp = n_pass * 100.0 / n_total if n_total else 0
-            bp = n_bf * 100.0 / n_total if n_total else 0
-            ep = n_be * 100.0 / n_total if n_total else 0
-
+            n_f2c_fail = sum(1 for v in stem_status.values() if v == STATE_F2C_FAIL)
             print(f"  {'─' * 56}")
             print(f"  [{_color_status('baseline')}]")
-            print(f"    [{_C['green']}{n_pass}({pp:.1f}%){_C['reset']} | "
-                  f"{_C['red']}{n_bf}({bp:.1f}%){_C['reset']} | "
-                  f"{_C['yellow']}{n_be}({ep:.1f}%){_C['reset']}] {n_total} stems")
+            print(f"    {_fmt_stats()} stems")
             _reset_step_ts()
             print(f"    {_C['yellow']}baseline build → purging {build_curr}{_C['reset']}")
             if build_curr.exists():
@@ -561,26 +586,26 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
             # Parse benchmark
             bc = _parse_bench_counts(build_output)
             if not ok:
-                baseline_status = 'BUILD_FAIL'
+                baseline_status = STATE_BUILD
             elif bc['crash'] > 0:
-                baseline_status = 'CRASHED'
+                baseline_status = STATE_CRASHED
             elif bc['timeout'] > 0:
-                baseline_status = 'TIMEOUT'
+                baseline_status = STATE_TIMEOUT
             elif bc['diff'] > 0:
-                baseline_status = 'FAIL'
+                baseline_status = STATE_DIFF
             else:
-                baseline_status = 'PASS'
+                baseline_status = STATE_PASS
 
             tag = baseline_status.lower()
             cnt = bc.get(tag if tag in ('crash', 'timeout', 'diff') else 'p', bc['p'])
             bench_tag = f"{_color_status(baseline_status)}({cnt})" if cnt else _color_status(baseline_status)
             print(f"    {_ts(step_override=b_elapsed)} {_STATUS_COLOR.get(baseline_status, '')}baseline {_color_status(baseline_status)}")
-            if baseline_status != 'BUILD_FAIL':
+            if baseline_status != STATE_BUILD:
                 print(f"    {_ts()} benchmark {bench_tag}")
             print(f"    {_ts()} log: {log_dir / 'baseline.log'}")
 
             # Baseline failure → abort immediately (even with -k)
-            if baseline_status != 'PASS':
+            if baseline_status != STATE_PASS:
                 print(f"    {_ts()} {_C['red']}Baseline {_color_status(baseline_status)} — aborting{_C['reset']}")
                 sys.exit(1)
 
@@ -590,8 +615,8 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                 print(f"{_ts()} --advance=0 — baseline done, exiting")
                 break
             for k in stem_status:
-                if stem_status[k] == 'TODO':
-                    stem_status[k] = 'WIP'
+                if stem_status[k] == STATE_TODO:
+                    stem_status[k] = STATE_WIP
                     sd, fn = k.split('/', 1)
                     (build_curr / sd / f'{Path(fn).stem}.o').unlink(missing_ok=True)
                     break
@@ -617,12 +642,12 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
         next_stem = Path(fname).stem
         old_status = stem_status[next_key]
 
-        if old_status == 'TODO':
-            stem_status[next_key] = 'WIP'
+        if old_status == STATE_TODO:
+            stem_status[next_key] = STATE_WIP
             fix_attempts[next_key] = 0
             _save()
 
-        pass_wip = {s for s, st in stem_status.items() if st in ('PASS', 'WIP')}
+        pass_wip = {s for s, st in stem_status.items() if st in (STATE_PASS, STATE_WIP)}
         n_cpp = len(pass_wip)
         n_f = len(stem_status) - n_cpp
 
@@ -646,7 +671,7 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                 if cpp_candidates.exists():
                     shutil.rmtree(cpp_candidates)
                 action_f2c(cfg, reset=False, force=False, timeout=1800, explicit=False)
-                pass_wip_set = {s for s, st in stem_status.items() if st in ('PASS', 'WIP')}
+                pass_wip_set = {s for s, st in stem_status.items() if st in (STATE_PASS, STATE_WIP)}
                 f2, c2 = build_nastran95._get_flags(mode)
                 build_nastran95._regenerate_makefiles(build_curr, pass_wip_set, f2, c2)
             elif rt_changed:
@@ -669,7 +694,7 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
         build_nastran95._setup_build_dir(build_curr, cpp_candidates_dir=cpp_candidates)
 
         # Fresh WIP: delete stale .o so Make rebuilds from .cpp not old Fortran .o
-        if old_status == 'TODO':
+        if old_status == STATE_TODO:
             (build_curr / subdir / f'{next_stem}.o').unlink(missing_ok=True)
 
         # Build + benchmark
@@ -688,64 +713,58 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
 
         # Parse benchmark counts from output
         bc = _parse_bench_counts(build_output)
-        if 'TIMEOUT' in fail_details:
-            tag_name = 'TIMEOUT'
+        if STATE_TIMEOUT in fail_details:
+            tag_name = STATE_TIMEOUT
             cnt = bc['timeout']
         elif fail_details:
             first = fail_details.split(';')[0].strip()
             raw = first.split()[0].rstrip(':')
-            if raw.startswith('CRASHED'):
-                tag_name = 'CRASHED'
+            if raw.startswith(STATE_CRASHED):
+                tag_name = STATE_CRASHED
             elif raw.startswith('FAIL'):
-                tag_name = 'FAIL'
-            elif raw in ('DIFF', 'TIMEOUT', 'SLOW'):
+                tag_name = STATE_DIFF
+            elif raw in (STATE_DIFF, STATE_TIMEOUT, STATE_SLOW):
                 tag_name = raw
             else:
-                tag_name = 'DIFF'
-            cnt = bc.get(tag_name.lower(), 0) if tag_name != 'FAIL' else bc.get('diff', 0)
+                tag_name = STATE_DIFF
+            cnt = bc.get(tag_name.lower(), 0) if tag_name != STATE_DIFF else bc.get('diff', 0)
         else:
-            tag_name = 'PASS'
+            tag_name = STATE_PASS
             cnt = bc['p']
         bench_tag = f"{_color_status(tag_name)}({cnt})" if cnt else _color_status(tag_name)
 
         if not build_ok:
-            status = 'BUILD_FAIL'
+            status = STATE_BUILD
             print(f"    {_ts()} {_STATUS_COLOR.get(status, '')}build {_color_status(status)}  log: {log_path}")
         elif fail_details:
             first = fail_details.split(';')[0].strip()
-            status = first.split()[0].rstrip(':') if first else 'DIFF'
+            status = first.split()[0].rstrip(':') if first else STATE_DIFF
             print(f"    {_ts(step_override=build_time)} {_C['green']}build OK{_C['reset']}")
             print(f"    {_ts(step_override=bench_elapsed)} {_STATUS_COLOR.get(tag_name, '')}benchmark {bench_tag}  diff: {build_curr / 'results'}/")
             _reset_step_ts()
         else:
-            status = 'PASS'
+            status = STATE_PASS
             print(f"    {_ts(step_override=build_time)} {_C['green']}build OK{_C['reset']}")
             print(f"    {_ts(step_override=bench_elapsed)} {_STATUS_COLOR.get(tag_name, '')}benchmark {bench_tag}")
             _reset_step_ts()
 
         # Statistics line — cumulative counters for THIS siege run
-        if status == 'PASS':
+        if status == STATE_PASS:
             _stats_pass += 1
-        elif status == 'BUILD_FAIL':
+        elif status == STATE_BUILD:
             _stats_bf += 1
-        elif status in ('DIFF', 'FAIL', 'TIMEOUT', 'SLOW', 'CRASHED'):
+        elif status in _RUNTIME_FAILS:
             _stats_be += 1
-        total = _stats_pass + _stats_bf + _stats_be
-        pp = _stats_pass * 100.0 / total if total else 0
-        bp = _stats_bf * 100.0 / total if total else 0
-        ep = _stats_be * 100.0 / total if total else 0
-        print(f"    [{_C['green']}{_stats_pass}({pp:.1f}%){_C['reset']} | "
-              f"{_C['red']}{_stats_bf}({bp:.1f}%){_C['reset']} | "
-              f"{_C['yellow']}{_stats_be}({ep:.1f}%){_C['reset']}] {next_key}")
+        print(f"    {_fmt_stats()} {next_key}")
 
         n_processed += 1
         # ── PASS ──
-        if status == 'PASS':
-            stem_status[next_key] = 'PASS'
+        if status == STATE_PASS:
+            stem_status[next_key] = STATE_PASS
             # Mark next TODO as WIP (if any)
             for k in stem_status:
-                if stem_status[k] == 'TODO':
-                    stem_status[k] = 'WIP'
+                if stem_status[k] == STATE_TODO:
+                    stem_status[k] = STATE_WIP
                     sd, fn = k.split('/', 1)
                     (build_curr / sd / f'{Path(fn).stem}.o').unlink(missing_ok=True)
                     break
@@ -767,8 +786,8 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
         (build_curr / subdir / f'{next_stem}.o').unlink(missing_ok=True)
         _save()
 
-        # Copilot retry
-        if fix:
+        # Copilot retry (only for configured failure types)
+        if fix and status in FIX_TRIGGER_STATES:
             n_attempts = fix_attempts.get(next_key, 0)
             if n_attempts < MAX_FIX_ATTEMPTS:
                 fix_attempts[next_key] = n_attempts + 1
@@ -883,7 +902,7 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
 
                 if not all_valid or not new_test_names:
                     print(f"    [{_C['red']}FAIL{_C['reset']}] Verification failed after {MAX_VERIFY_RETRIES} attempts — will retry next cycle")
-                    stem_status[next_key] = 'WIP'
+                    stem_status[next_key] = STATE_WIP
                     (build_curr / subdir / f'{next_stem}.o').unlink(missing_ok=True)
                     _save()
                     continue
@@ -922,14 +941,14 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                         shutil.rmtree(cpp_candidates)
                     action_f2c(cfg, reset=False, force=False, timeout=1800, explicit=False)
                     pass_wip2 = {s for s, st in stem_status.items()
-                                 if st in ('PASS', 'WIP')}
+                                 if st in (STATE_PASS, STATE_WIP)}
                     f2, c2 = build_nastran95._get_flags(mode)
                     build_nastran95._regenerate_makefiles(build_curr, pass_wip2, f2, c2)
                 else:
                     print(f"    src/ unchanged — skipping reconvert")
 
                 # Stay on this stem for re-verification next cycle
-                stem_status[next_key] = 'WIP'
+                stem_status[next_key] = STATE_WIP
                 (build_curr / subdir / f'{next_stem}.o').unlink(missing_ok=True)
                 _save()
                 print(f"    [{_C['green']}fix done{_C['reset']}] Stem {next_key} kept as WIP for re-verification")
@@ -938,8 +957,8 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                       f"{next_key} stays {_color_status(status)}")
                 # Advance to next TODO on give-up
                 for k in stem_status:
-                    if stem_status[k] == 'TODO':
-                        stem_status[k] = 'WIP'
+                    if stem_status[k] == STATE_TODO:
+                        stem_status[k] = STATE_WIP
                         sd, fn = k.split('/', 1)
                         (build_curr / sd / f'{Path(fn).stem}.o').unlink(missing_ok=True)
                         _save()
@@ -947,8 +966,8 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
         else:
             # Advance to next TODO even on failure (non-fix mode)
             for k in stem_status:
-                if stem_status[k] == 'TODO':
-                    stem_status[k] = 'WIP'
+                if stem_status[k] == STATE_TODO:
+                    stem_status[k] = STATE_WIP
                     sd, fn = k.split('/', 1)
                     (build_curr / sd / f'{Path(fn).stem}.o').unlink(missing_ok=True)
                     _save()
@@ -959,9 +978,9 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
             break
 
     # ── Final summary ──
-    n_pass = sum(1 for v in stem_status.values() if v == 'PASS')
+    n_pass = sum(1 for v in stem_status.values() if v == STATE_PASS)
     n_fail = sum(1 for v in stem_status.values() if v in FAIL_TYPES)
-    print(f"\n{_ts()} Siege complete: {_color_status('PASS')} {n_pass}, "
+    print(f"\n{_ts()} Siege complete: {_color_status(STATE_PASS)} {n_pass}, "
           f"{n_fail} FAIL, {len(stem_status)} total")
     if build_latest.exists():
         print(f"{_ts()} Latest: {build_latest}")

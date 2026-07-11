@@ -44,8 +44,17 @@ _C = {
 _START_TS = time.monotonic()
 
 
-def _ts() -> str:
-    return f"[{time.strftime('%H:%M:%S')} +{time.monotonic() - _START_TS:.1f}s]"
+# Use shared timestamp from build_nastran95 when available (for workaholic.py),
+# fall back to standalone version.
+try:
+    from build_nastran95 import _ts, _reset_ts  # type: ignore[unused-ignore]
+except ImportError:
+    def _ts() -> str:
+        return f"[{time.strftime('%H:%M:%S')} +{time.monotonic() - _START_TS:.1f}s]"
+
+    def _reset_ts() -> None:
+        global _START_TS
+        _START_TS = time.monotonic()
 
 
 # ═══════════════════════════════════════════════════════════════

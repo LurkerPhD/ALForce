@@ -41,6 +41,15 @@ NASTRAN_NML  = NASTRAN_ROOT / 'bin' / 'nastran.nml'
 # BLACKLIST = {"D03-03-1A", "D12-01-1A", "T00-00-1A"}
 BLACKLIST = {"D07-02-1A"}
 
+# ── Canonical state names (aligned with workaholic.py) ─────────────
+BENCH_PASS    = 'PASS'
+BENCH_DIFF    = 'DIFF'      # numerical comparison mismatch
+BENCH_TIMEOUT = 'TIMEOUT'
+BENCH_CRASHED = 'CRASHED'
+BENCH_SLOW    = 'SLOW'
+BENCH_SKIP    = 'SKIP'
+BENCH_NOBASE  = 'NOBASELINE'
+
 # ── Restart chains ─────────────────────────────────────────────────
 # Each entry lists the prerequisite tests that must be run (in order)
 # before the key test, so that .sof1 checkpoint files are available.
@@ -163,8 +172,11 @@ def compare_outputs(gen_text, base_text, rtol=0.05):
 #  Test discovery — only .inp files from verification/
 # ═══════════════════════════════════════════════════════════════════
 
-def find_tests(pattern=None):
-    """Discover tests by .inp files in verification/.  Does NOT require .out files."""
+def find_tests(pattern=None, baseline_dir=None):
+    """Discover tests by .inp files in verification/.  Does NOT require .out files.
+
+    Golden .out files are looked up in *baseline_dir* (default: verification/ itself).
+    """
     verif = NASTRAN_ROOT / 'verification'
     dirs = sorted(d for d in verif.iterdir()
                   if d.is_dir() and not d.name.startswith('.') and d.name != 'Archive')
@@ -173,6 +185,7 @@ def find_tests(pattern=None):
 
     tests = []
     archive_out = verif / 'Archive' / 'demoout'
+    baseline_dir = Path(baseline_dir) if baseline_dir else verif
     for d in dirs:
         name = d.name
         stem = name.lower().replace('-', '')
@@ -181,8 +194,8 @@ def find_tests(pattern=None):
         if not inp.exists():
             continue
 
-        # Look for golden .out in test dir, fall back to Archive/demoout
-        out = d / f'{stem}.out'
+        # Look for golden .out in baseline_dir/<name>/, fall back to verification/ Archive
+        out = baseline_dir / name / f'{stem}.out'
         if not out.exists():
             out = archive_out / f'{stem}.out'
 
@@ -279,7 +292,7 @@ def run_nastran(inp_file: Path, nastran_exe: Path, *,
     except subprocess.TimeoutExpired:
         stderr_text = stderr_file.read_text() if stderr_file.exists() else ''
         return {'ok': False, 'elapsed': time.monotonic() - t0,
-                'reason': 'TIMEOUT', 'stderr': stderr_text, 'outputs': {}}
+                'reason': BENCH_TIMEOUT, 'stderr': stderr_text, 'outputs': {}}
 
     # Collect all output files from work_dir
     outputs = {}
@@ -290,7 +303,7 @@ def run_nastran(inp_file: Path, nastran_exe: Path, *,
     ok = r.returncode in (0, 2)
     return {'ok': ok,
             'elapsed': time.monotonic() - t0,
-            'reason': 'OK' if ok else f'CRASHED(exit={r.returncode})',
+            'reason': 'OK' if ok else BENCH_CRASHED,
             'stderr': stderr_text,
             'outputs': outputs}
 
@@ -410,6 +423,9 @@ def main():
                    help='Run N times, report pass/fail stats')
     p.add_argument('--retry', type=int, default=0,
                    help='Retry failed tests up to N times (default: 0)')
+    p.add_argument('--baseline', '-b', type=str, default=None,
+                   help='Baseline directory with golden .out files '
+                        '(default: benchmarks/NASTRAN-95/benchmark_results)')
     args = p.parse_args()
 
     nastran_exe = Path(args.nastran_exe).resolve()
@@ -421,8 +437,16 @@ def main():
     results_dir = nastran_exe.parent.parent / 'benchmark_results'
     work_base = results_dir / 'work'
 
+    # Resolve baseline directory
+    if args.baseline:
+        baseline_dir = Path(args.baseline).resolve()
+    else:
+        baseline_dir = NASTRAN_ROOT / 'benchmark_results'
+    if not baseline_dir.exists():
+        baseline_dir = NASTRAN_ROOT / 'verification'
+
     # ── Discover tests ──
-    tests = find_tests(args.test)
+    tests = find_tests(args.test, baseline_dir=baseline_dir)
     if not tests:
         print(f"No tests found matching: {args.test or '*'}")
         sys.exit(1)
@@ -433,24 +457,25 @@ def main():
         extra.update(TEST_DEPENDENCIES.get(t['name'], []))
     missing = extra - {t['name'] for t in tests}
     if missing:
-        tests.extend(t for t in find_tests() if t['name'] in missing)
+        tests.extend(t for t in find_tests(baseline_dir=baseline_dir) if t['name'] in missing)
 
     tests_by_name = {t['name']: t for t in tests}
 
     print(f"{'='*70}")
     print(f"  NASTRAN-95 Benchmark — {len(tests)} test(s)")
     print(f"  Binary : {nastran_exe}")
+    print(f"  Baseline: {baseline_dir}")
     print(f"  Results: {results_dir}")
     print(f"{'='*70}")
 
     # ── Run ──
-    per_test = {}  # name -> {'PASS': N, 'FAIL': N} for --repeat
+    per_test = {}  # name -> {BENCH_PASS: N, BENCH_DIFF: N} for --repeat
 
     for _rn in range(1, args.repeat + 1):
         if args.repeat > 1:
             print(f"\n--- Run {_rn}/{args.repeat} ---")
 
-        counts = {'PASS': 0, 'FAIL': 0, 'SKIP': 0, 'NOBASELINE': 0}
+        counts = {BENCH_PASS: 0, BENCH_DIFF: 0, BENCH_SKIP: 0, BENCH_NOBASE: 0}
         summary = []
         _clean_dir(results_dir)
 
@@ -459,24 +484,21 @@ def main():
 
             if name in BLACKLIST and not args.test:
                 print(f"  [SKIP]  {name}  (blacklisted)")
-                counts['SKIP'] += 1
+                counts[BENCH_SKIP] += 1
                 summary.append(f"SKIP (blacklist)    {name}")
                 if args.repeat > 1:
-                    per_test.setdefault(name, {'PASS': 0, 'FAIL': 0})
+                    per_test.setdefault(name, {BENCH_PASS: 0, BENCH_DIFF: 0})
                 continue
 
             # ── Retry loop ──
             retries_used = 0
-            final_verdict = 'FAIL'
+            final_verdict = BENCH_DIFF
             final_elapsed = 0.0
             final_diffs = 0
             final_diffs_list = []
             final_r = None
 
             for attempt in range(args.retry + 1):
-                if attempt > 0:
-                    print(f"[retry {attempt}/{args.retry}]", end=' ', flush=True)
-
                 work_dir = work_base / name
                 _clean_dir(work_dir)
 
@@ -496,8 +518,8 @@ def main():
                     reason = r.get('reason', 'ERROR')
                     if attempt < args.retry:
                         continue
-                    print(f"{reason} ({elapsed:.1f}s)")
-                    final_verdict = 'FAIL'
+                    print(f"{reason} {name} ({elapsed:.1f}s)")
+                    final_verdict = BENCH_DIFF
                     final_diffs = 0
                     break
 
@@ -505,8 +527,8 @@ def main():
                 if args.max_test_time and elapsed > args.max_test_time:
                     if attempt < args.retry:
                         continue
-                    print(f"SLOW ({elapsed:.1f}s > {args.max_test_time}s)")
-                    final_verdict = 'FAIL'
+                    print(f"SLOW {name} ({elapsed:.1f}s > {args.max_test_time}s)")
+                    final_verdict = BENCH_DIFF
                     final_diffs = 0
                     break
 
@@ -516,12 +538,8 @@ def main():
 
                 if test['output_golden'] is None:
                     # No golden to compare against — just report runtime success
-                    final_verdict = 'PASS'
+                    final_verdict = BENCH_PASS
                     final_diffs = 0
-                    # Still save the fresh output
-                    res_dir = results_dir / name
-                    res_dir.mkdir(parents=True, exist_ok=True)
-                    (res_dir / out_name).write_bytes(gen_bytes)
                     break
 
                 gen_text = gen_bytes.decode('utf-8', errors='replace')
@@ -529,7 +547,7 @@ def main():
                 match, diffs = compare_outputs(gen_text, base_text)
 
                 if match:
-                    final_verdict = 'PASS'
+                    final_verdict = BENCH_PASS
                     final_diffs = 0
                     final_diffs_list = []
                     retries_used = attempt
@@ -539,62 +557,61 @@ def main():
                 if attempt < args.retry:
                     continue
 
-                final_verdict = 'FAIL'
+                final_verdict = BENCH_DIFF
                 final_diffs = len(diffs)
                 final_diffs_list = diffs
                 retries_used = attempt
-                print(f"FAIL ({final_elapsed:.1f}s)" + (f" (retried {attempt}x)" if attempt > 0 else ""))
+                print(f"FAIL {name} ({final_elapsed:.1f}s)" + (f" (retried {attempt}x)" if attempt > 0 else ""))
 
-                # ── Save results (last attempt only) ──
-                res_dir = results_dir / name
-                res_dir.mkdir(parents=True, exist_ok=True)
+            # ── Save generated .out for all tests ──
+            res_dir = results_dir / name
+            res_dir.mkdir(parents=True, exist_ok=True)
+            if gen_bytes:
                 (res_dir / out_name).write_bytes(gen_bytes)
-                # Symlink test input
-                inp_link = res_dir / test['inp'].name
-                if not inp_link.exists():
-                    inp_link.symlink_to(test['inp'].resolve())
-                # Symlink golden baseline
+            # Symlink test input
+            inp_link = res_dir / test['inp'].name
+            if not inp_link.exists():
+                inp_link.symlink_to(test['inp'].resolve())
+            # FAIL-only: save diff details
+            if final_verdict != BENCH_PASS and test['output_golden']:
                 golden_link = res_dir / 'golden.out'
                 if not golden_link.exists():
                     golden_link.symlink_to(Path(test['output_golden']).resolve())
-
                 with open(res_dir / 'compare.txt', 'w') as f:
-                    f.write(f"Test: {name}\nVerdict: FAIL\n")
-                    f.write(f"Elapsed: {elapsed:.1f}s\n")
-                    f.write(f"Retries: {attempt}\n")
+                    f.write(f"Test: {name}\nVerdict: {final_verdict}\n")
+                    f.write(f"Elapsed: {final_elapsed:.1f}s\n")
                     f.write(f"Input: {test['inp']}\nGolden: {test['output_golden']}\n")
                     f.write(f"Generated: {res_dir / out_name}\n{'='*70}\n")
-                    if diffs:
-                        f.write(f"Differences ({len(diffs)} total):\n{'-'*70}\n")
-                        for lineno, gl, bl in diffs[:50]:
+                    if final_diffs_list:
+                        f.write(f"Differences ({len(final_diffs_list)} total):\n{'-'*70}\n")
+                        for lineno, gl, bl in final_diffs_list[:50]:
                             if lineno is None:
                                 f.write(f"  {gl} {bl}\n")
                             else:
                                 f.write(f"\n--- Line {lineno} ---\n  Got:      {gl}\n  Expected: {bl}\n")
-                break
 
             # ── Final summary for this test ──
             retry_suffix = f" (retried {retries_used}x)" if retries_used > 0 else ""
-            if final_verdict == 'PASS':
+            if final_verdict == BENCH_PASS:
                 if retries_used > 0:
-                    print(f"PASS ({final_elapsed:.1f}s){retry_suffix}")
+                    print(f"PASS {name} ({final_elapsed:.1f}s){retry_suffix}")
                 else:
-                    print(f"PASS ({final_elapsed:.1f}s)")
-                summary.append(f"PASS    {name}    0 diffs    {final_elapsed:.1f}s{retry_suffix}")
-                counts['PASS'] += 1
+                    print(f"PASS {name} ({final_elapsed:.1f}s)")
+                summary.append(f"{BENCH_PASS}    {name}    0 diffs    {final_elapsed:.1f}s{retry_suffix}")
+                counts[BENCH_PASS] += 1
                 if args.repeat > 1:
-                    per_test.setdefault(name, {'PASS': 0, 'FAIL': 0})
-                    per_test[name]['PASS'] += 1
+                    per_test.setdefault(name, {BENCH_PASS: 0, BENCH_DIFF: 0})
+                    per_test[name][BENCH_PASS] += 1
             else:
                 reason = final_r.get('reason', 'ERROR') if final_r else 'ERROR'
                 if reason not in ('OK',):
                     summary.append(f"{reason}    {name}    {final_elapsed:.1f}s{retry_suffix}")
                 else:
-                    summary.append(f"FAIL    {name}    {final_diffs} diffs    {final_elapsed:.1f}s{retry_suffix}")
-                counts['FAIL'] += 1
+                    summary.append(f"{BENCH_DIFF}    {name}    {final_diffs} diffs    {final_elapsed:.1f}s{retry_suffix}")
+                counts[BENCH_DIFF] += 1
                 if args.repeat > 1:
-                    per_test.setdefault(name, {'PASS': 0, 'FAIL': 0})
-                    per_test[name]['FAIL'] += 1
+                    per_test.setdefault(name, {BENCH_PASS: 0, BENCH_DIFF: 0})
+                    per_test[name][BENCH_DIFF] += 1
                     if args.retry == 0:
                         print("  Stopping on first failure")
                         sys.exit(1)
@@ -613,7 +630,7 @@ def main():
         with open(sp, 'w') as f:
             total = sum(counts.values())
             f.write(f"{'='*70}\n  NASTRAN-95 BENCHMARK RESULTS\n{'='*70}\n")
-            f.write(f"Total: {total}  PASS: {counts['PASS']}  FAIL: {counts['FAIL']}  SKIP: {counts['SKIP']}\n")
+            f.write(f"Total: {total}  PASS: {counts[BENCH_PASS]}  FAIL: {counts[BENCH_DIFF]}  SKIP: {counts[BENCH_SKIP]}\n")
             if args.max_test_time:
                 f.write(f"Max test time: {args.max_test_time}s (SLOW → FAIL)\n")
             f.write(f"{'='*70}\n")
@@ -621,22 +638,25 @@ def main():
                 f.write(line + '\n')
 
         print(f"\n{'='*70}\n  RESULTS — {results_dir}\n{'='*70}")
-        fails = [l for l in summary if l.startswith(('FAIL', 'TIMEOUT', 'CRASHED', 'SLOW'))]
+        fails = [l for l in summary if l.startswith((BENCH_DIFF, BENCH_TIMEOUT, BENCH_CRASHED, BENCH_SLOW))]
         if fails:
             print(f"  Failures ({len(fails)}):")
             for line in fails:
                 n = line.split()[1] if len(line.split()) > 1 else ''
                 on = n.lower().replace('-', '') + '.out' if n else 'unknown.out'
-                print(f"    {line}   → {results_dir / n / on}")
+                rdir = results_dir / n
+                print(f"    {line}")
+                print(f"      .out: {rdir / on}")
+                print(f"      diff: {rdir / 'compare.txt'}")
         else:
             print("  All tests passed!")
-        print(f"\n  PASS:       {counts['PASS']}")
-        print(f"  FAIL:       {counts['FAIL']}")
-        print(f"  SKIP:       {counts['SKIP']}")
-        print(f"  NO BASELINE: {counts['NOBASELINE']}")
+        print(f"\n  {BENCH_PASS}:       {counts[BENCH_PASS]}")
+        print(f"  {BENCH_DIFF}:       {counts[BENCH_DIFF]}")
+        print(f"  {BENCH_SKIP}:       {counts[BENCH_SKIP]}")
+        print(f"  {BENCH_NOBASE}: {counts[BENCH_NOBASE]}")
         print(f"  TOTAL:      {sum(counts.values())}")
 
-        if counts['FAIL'] > 0 and args.repeat == 1:
+        if counts[BENCH_DIFF] > 0 and args.repeat == 1:
             sys.exit(1)
 
     # ── Instability report (multi-run mode) ──
@@ -646,14 +666,14 @@ def main():
         print(f"{'='*70}")
         unstable = False
         for name, st in sorted(per_test.items()):
-            total = st['PASS'] + st['FAIL']
+            total = st[BENCH_PASS] + st[BENCH_DIFF]
             if total == 0:
                 continue
-            if st['FAIL'] > 0 and st['PASS'] > 0:
-                print(f"  *** {name}: {st['PASS']} PASS / {st['FAIL']} FAIL ({total} runs)")
+            if st[BENCH_DIFF] > 0 and st[BENCH_PASS] > 0:
+                print(f"  *** {name}: {st[BENCH_PASS]} PASS / {st[BENCH_DIFF]} FAIL ({total} runs)")
                 unstable = True
-            elif st['FAIL'] > 0:
-                print(f"  FAIL(consistent) {name}: {st['FAIL']}/{total}")
+            elif st[BENCH_DIFF] > 0:
+                print(f"  FAIL(consistent) {name}: {st[BENCH_DIFF]}/{total}")
         if not unstable:
             print("  All tests deterministic — no instability detected")
 

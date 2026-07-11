@@ -641,7 +641,14 @@ struct read_builder {
         if (is_unformatted) {
             _unformatted_read_marker();
             _seek_to_record();
-            auto _ = fread(&val, sizeof(T), 1, fp);
+            if constexpr (is_common_ref<std::decay_t<T>>::value) {
+                using _VT = typename std::decay_t<T>::value_type;
+                _VT _v;
+                auto _ = fread(&_v, sizeof(_VT), 1, fp);
+                val = _v;
+            } else {
+                auto _ = fread(&val, sizeof(T), 1, fp);
+            }
         } else if (fmt) {
             // Formatted read: parse format once, then use record-based approach
             // (one fgets line = one Fortran formatted record)

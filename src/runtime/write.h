@@ -2090,6 +2090,10 @@ struct write_builder {
                     auto _elem = val[_i];
                     fwrite(&_elem, sizeof(_elem), 1, fp);
                 }
+            } else if constexpr (is_common_ref<std::decay_t<T>>::value) {
+                using _VT = typename std::decay_t<T>::value_type;
+                _VT _v = static_cast<_VT>(val);
+                fwrite(&_v, sizeof(_VT), 1, fp);
             } else {
                 fwrite(&val, sizeof(T), 1, fp);
             }

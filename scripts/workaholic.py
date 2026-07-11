@@ -258,54 +258,6 @@ def _symlink_or_copy(src: Path, dst: Path) -> None:
         shutil.copy2(str(src), str(dst))
 
 
-def _reconvert_all(all_stems: set[str], cpp_candidates: Path, build_dir: Path,
-                   cfg: dict) -> bool:
-    """Re-run pipeline on all stems in *all_stems*."""
-    if not all_stems:
-        return True
-    stems_list = sorted(all_stems)
-    include_dirs = [Path(d) for d in cfg.get('include_dirs', [])]
-
-    src_files: list[Path] = []
-    for s in stems_list:
-        subdir, fname = s.split('/', 1)
-        for base in include_dirs:
-            p = base / fname
-            if p.exists():
-                src_files.append(p)
-                break
-
-    if not src_files:
-        return True
-
-    print(f"    {_C['cyan']}[reconvert]{_C['reset']} Pipeline on {len(src_files)} files ...")
-    cmd = [
-        sys.executable, str(RUN_PIPELINE), '--to-step', 'generate',
-        '--fc', cfg['fc'], '--output-dir', str(cpp_candidates), '--force',
-    ]
-    for inc in cfg.get('include_dirs', []):
-        cmd += ['--include-dir', inc]
-    cmd += [str(s) for s in src_files]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600, cwd=PROJECT_ROOT)
-    ok = proc.returncode == 0
-
-    for s in stems_list:
-        subdir, fname = s.split('/', 1)
-        stem = Path(fname).stem
-        for ext in ('.cpp', '.h'):
-            src = cpp_candidates / f'{stem}{ext}'
-            if not src.exists():
-                src = cpp_candidates / subdir / f'{stem}{ext}'
-            if src.exists():
-                _symlink_or_copy(src, build_dir / subdir / f'{stem}{ext}')
-
-    if not ok:
-        print(f"    {_C['red']}[reconvert]{_C['reset']} Pipeline failed")
-    else:
-        print(f"    {_C['green']}[reconvert]{_C['reset']} OK")
-    return ok
-
-
 def _parse_bench_counts(output: str) -> dict:
     """Parse benchmark output into {p, diff, timeout, crash} counts."""
     result = {'p': 0, 'diff': 0, 'timeout': 0, 'crash': 0}
@@ -532,6 +484,9 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
 
     # ── Main loop ──
     n_processed = 0
+    _stats_pass = sum(1 for v in stem_status.values() if v == 'PASS')  # pre-existing PASS
+    _stats_bf = 0
+    _stats_be = 0
     while True:
         n_pass = sum(1 for st in stem_status.values() if st == 'PASS')
         has_wip = any(v == 'WIP' for v in stem_status.values())
@@ -690,8 +645,8 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                 print(f"    {_C['yellow']}deepf2c .py modified → purging cpp_candidates{_C['reset']}")
                 if cpp_candidates.exists():
                     shutil.rmtree(cpp_candidates)
+                action_f2c(cfg, reset=False, force=False, timeout=1800, explicit=False)
                 pass_wip_set = {s for s, st in stem_status.items() if st in ('PASS', 'WIP')}
-                _reconvert_all(pass_wip_set, cpp_candidates, build_curr, cfg)
                 f2, c2 = build_nastran95._get_flags(mode)
                 build_nastran95._regenerate_makefiles(build_curr, pass_wip_set, f2, c2)
             elif rt_changed:
@@ -768,20 +723,20 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
             print(f"    {_ts(step_override=bench_elapsed)} {_STATUS_COLOR.get(tag_name, '')}benchmark {bench_tag}")
             _reset_step_ts()
 
-        # Statistics line
-        _n_pass = n_pass + (1 if status == 'PASS' else 0)
-        _n_bf = sum(1 for v in stem_status.values() if v == 'BUILD_FAIL') + (1 if status == 'BUILD_FAIL' else 0)
-        _n_be = sum(1 for v in stem_status.values()
-                    if v in ('DIFF', 'FAIL', 'TIMEOUT', 'SLOW', 'CRASHED'))
-        if status in ('DIFF', 'FAIL', 'TIMEOUT', 'SLOW', 'CRASHED'):
-            _n_be += 1
-        total = _n_pass + _n_bf + _n_be
-        pp = _n_pass * 100.0 / total if total else 0
-        bp = _n_bf * 100.0 / total if total else 0
-        ep = _n_be * 100.0 / total if total else 0
-        print(f"    [{_C['green']}{_n_pass}({pp:.1f}%){_C['reset']} | "
-              f"{_C['red']}{_n_bf}({bp:.1f}%){_C['reset']} | "
-              f"{_C['yellow']}{_n_be}({ep:.1f}%){_C['reset']}] {next_key}")
+        # Statistics line — cumulative counters for THIS siege run
+        if status == 'PASS':
+            _stats_pass += 1
+        elif status == 'BUILD_FAIL':
+            _stats_bf += 1
+        elif status in ('DIFF', 'FAIL', 'TIMEOUT', 'SLOW', 'CRASHED'):
+            _stats_be += 1
+        total = _stats_pass + _stats_bf + _stats_be
+        pp = _stats_pass * 100.0 / total if total else 0
+        bp = _stats_bf * 100.0 / total if total else 0
+        ep = _stats_be * 100.0 / total if total else 0
+        print(f"    [{_C['green']}{_stats_pass}({pp:.1f}%){_C['reset']} | "
+              f"{_C['red']}{_stats_bf}({bp:.1f}%){_C['reset']} | "
+              f"{_C['yellow']}{_stats_be}({ep:.1f}%){_C['reset']}] {next_key}")
 
         n_processed += 1
         # ── PASS ──
@@ -936,7 +891,8 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                 # ── Phase 3: Git commit ────────────────────────────
                 print(f"    [{_C['cyan']}fix phase 3/4{_C['reset']}] Committing test cases ...")
                 commit_msg = f"gap: {next_stem} — siege cycle {key}"
-                add_cmd = ['git', 'add'] + sorted(new_tests)
+                commit_files = sorted(f for f in new_tests if not f.endswith('.txt'))
+                add_cmd = ['git', 'add'] + commit_files
                 subprocess.run(add_cmd, cwd=PROJECT_ROOT, check=False)
                 cr = subprocess.run(['git', 'commit', '-m', commit_msg],
                                     cwd=PROJECT_ROOT, capture_output=True, text=True)
@@ -964,9 +920,9 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                     print(f"    src/ modified — reconverting all PASS+WIP stems ...")
                     if cpp_candidates.exists():
                         shutil.rmtree(cpp_candidates)
+                    action_f2c(cfg, reset=False, force=False, timeout=1800, explicit=False)
                     pass_wip2 = {s for s, st in stem_status.items()
                                  if st in ('PASS', 'WIP')}
-                    _reconvert_all(pass_wip2, cpp_candidates, build_curr, cfg)
                     f2, c2 = build_nastran95._get_flags(mode)
                     build_nastran95._regenerate_makefiles(build_curr, pass_wip2, f2, c2)
                 else:

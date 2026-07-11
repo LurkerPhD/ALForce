@@ -1763,21 +1763,10 @@ class CppGenerator:
                             _vn = _vi.get("name", "").lower()
                             if _vn:
                                 _ext_func_names.add(_vn)
-            # Collect all called function/subroutine names in this file
-            # (both Call and FunctionCall) so we only emit forward decls
-            # for EXTERNAL names that are actually invoked.
-            _called_func_names = set(call_arg_counts.keys())
-            for _unit in units:
-                for _s in _unit.get("body", []):
-                    if isinstance(_s, dict) and _s.get("__type__") == "FunctionCall":
-                        _n = _s.get("name", "").lower()
-                        if _n:
-                            _called_func_names.add(_n)
             for _fn in sorted(_ext_func_names):
                 _fn_upper = _fn.upper()
-                # Only emit forward decl if this EXTERNAL name is actually called
-                # in this file (as Call or FunctionCall).
-                if _fn not in _called_func_names and _fn not in call_arg_counts:
+                # Skip if already handled by subroutine call forward declarations
+                if _fn in call_arg_counts:
                     continue
                 if _fn_upper in self._global_subroutines and _fn_upper not in file_local_subs:
                     # Skip if header for this function is already included via #include
@@ -4766,6 +4755,27 @@ class CppGenerator:
                         elif isinstance(child, dict) and child.get("__type__"):
                             self._pre_collect_extern_calls([child])
 
+    def _deep_scan_extern_calls(self, stmts: list) -> None:
+        """Deep-scan all Call/FunctionCall nodes and add to pending extern decls.
+
+        This is a belt-and-suspenders safety net to catch any call nodes
+        that _pre_collect_extern_calls might have missed due to unusual
+        AST nesting patterns.
+        """
+        for stmt in stmts:
+            if isinstance(stmt, dict):
+                tt = stmt.get("__type__", "")
+                n = stmt.get("name", "").lower()
+                if tt in ("Call", "FunctionCall") and n:
+                    self._add_extern_forward_decl(stmt)
+                for key, val in stmt.items():
+                    if key in ("__type__", "name", "source_file"):
+                        continue
+                    if isinstance(val, list):
+                        self._deep_scan_extern_calls(val)
+                    elif isinstance(val, dict):
+                        self._deep_scan_extern_calls([val])
+
     def _add_extern_forward_decl(self, stmt: dict) -> None:
         """Add forward declaration for an external function call."""
         name = stmt.get("name", "")
@@ -4773,10 +4783,13 @@ class CppGenerator:
             return
         name_upper = name.upper()
         name_lower = name.lower()
-        # Skip known Fortran intrinsics (they are resolved by runtime headers,
-        # not forward-declared as extern functions)
-        if name_upper in FORTRAN_INTRINSIC_TO_C:
-            return
+        # NOTE: We do NOT skip Fortran intrinsics here.  In Fortran, an
+        # intrinsic name like PACK can be overridden by a user subroutine
+        # (as happens in NASTRAN).  If the name appears as a Call node in
+        # the AST, it needs a forward decl.  Intrinsics that are truly
+        # handled by the runtime (e.g. math functions) are converted to
+        # their C++ equivalents by the expression emitter, not via
+        # _add_extern_forward_decl.
         # Skip if this name is already a declared variable (COMMON, local, etc.)
         # EXTERNAL names are exempt — they need forward declarations even if a
         # Fortran type declaration (e.g. INTEGER CFRUNC) adds them to var_types.
@@ -4788,16 +4801,10 @@ class CppGenerator:
             if name_lower in self._local_var_types or name_lower in self._unit_var_types:
                 if name_lower not in _call_names:
                     return
-        if self._get_var_dim(name_lower):
-            return
-        # COMMON block variables can appear as FunctionCall targets when the
-        # parser fails to distinguish array access from function calls
-        # (e.g. X(K) where X is in COMMON /Z/ X(1)).  Skip forward decl
-        # since it's a variable, not a function.
-        if name_lower in getattr(self, '_common_var_names', set()):
-            return
-        if name_upper in self._known_subroutines or name_lower in self._known_subroutines:
-            return
+        # NOTE: we deliberately do NOT skip names in _known_subroutines here.
+        # Even if a name is a registered subroutine, it still needs a forward
+        # declaration at function scope when called as a FunctionCall/Call.
+        # Removing this check ensures forward decls are always emitted.
         if self.current_function and name_lower in self._external_func_params.get(self.current_function, {}):
             return
         c_func = self._abi_name(name)
@@ -7131,6 +7138,13 @@ class CppGenerator:
                             self._external_names.add(_vi.get("name", "").lower())
 
         self._pre_collect_extern_calls(body)
+        self._deep_scan_extern_calls(body)
+        # Save for ENTRY functions (separate C++ functions that need the
+        # same forward decls but can't see the parent function's scope).
+        if self._pending_extern_decls:
+            if not hasattr(self, '_file_extern_decls') or not self._file_extern_decls:
+                self._file_extern_decls = set()
+            self._file_extern_decls.update(self._pending_extern_decls)
         self._flush_pending_extern()
         # Emit body statements (declarations already emitted upfront)
         # Entry dispatch: if any entry needs to jump past parent body statements
@@ -7446,6 +7460,12 @@ class CppGenerator:
                 if f"_f2c_assign_{av}" not in self._emitted_vars:
                     self._emit(f"f2c_integer _f2c_assign_{av} = {{0}};")
                     self._emitted_vars.add(f"_f2c_assign_{av}")
+
+            # Emit forward decls (functions called in shared trailing body)
+            _fed = getattr(self, '_file_extern_decls', None)
+            if _fed:
+                for _d in sorted(_fed):
+                    self._emit(_d)
 
             # Emit entry body
             for stmt in entry_body:
@@ -7856,8 +7876,6 @@ class CppGenerator:
                         if _sym_name in self._extern_sub_decls:
                             self._extern_sub_decls.discard(_sym_name)
 
-        self._pre_collect_extern_calls(_entry_body)
-        self._flush_pending_extern()
         # ── Emit entry body ──
         for stmt in _entry_body:
             self._emit_statement(stmt)

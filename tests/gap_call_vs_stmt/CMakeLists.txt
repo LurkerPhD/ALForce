@@ -1,0 +1,47 @@
+# gap_call_vs_stmt — EXTERNAL WRITE vs Fortran WRITE statement.
+# main.f is converted to C++, tools.f stays Fortran.
+# deepf2c generates f2c_integer write_(...) forward decl for EXTERNAL WRITE
+# when the return type is unknown (single-file conversion), which conflicts
+# with runtime write.h's void write_().
+
+include(../cmake/deepf2c_test.cmake)
+
+set(FORT_SRCS main.f tools.f)
+
+# ── 1) Fortran executable ────────────────────────────────────
+set(GEN_DIR "${CMAKE_BINARY_DIR}/gen/gap_call_vs_stmt")
+add_executable(f2c_gap_call_vs_stmt_${FC_COMPILER} ${FORT_SRCS})
+set_target_properties(f2c_gap_call_vs_stmt_${FC_COMPILER} PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
+)
+
+# ── 2) Convert target (only main.f → C++; tools.f stays Fortran) ──
+deepf2c_add_convert(gap_call_vs_stmt main.f tools.f)
+
+get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
+get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)
+
+# ── 3) C++ executable (all converted) ─────────────────────────
+set(GENERATED_CPP
+    "${GEN_DIR}/main.cpp"
+    "${GEN_DIR}/tools.cpp")
+set_source_files_properties(${GENERATED_CPP} PROPERTIES GENERATED TRUE)
+
+add_executable(f2c_gap_call_vs_stmt_cpp ${GENERATED_CPP})
+set_target_properties(f2c_gap_call_vs_stmt_cpp PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
+)
+target_include_directories(f2c_gap_call_vs_stmt_cpp PRIVATE
+    "${GEN_DIR}" "${PROJ_ROOT}/src"
+)
+target_link_libraries(f2c_gap_call_vs_stmt_cpp PRIVATE m stdc++)
+
+# Wire into parent aggregate targets
+get_property(_TNAME GLOBAL PROPERTY DEEPF2C_TARGET_NAME)
+if(_TNAME)
+    add_dependencies(${_TNAME} f2c_gap_call_vs_stmt_cpp)
+endif()
+get_property(_FNAME GLOBAL PROPERTY DEEPF2C_FCHECK_NAME)
+if(_FNAME)
+    add_dependencies(${_FNAME} f2c_gap_call_vs_stmt_${FC_COMPILER})
+endif()

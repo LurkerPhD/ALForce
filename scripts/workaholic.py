@@ -755,8 +755,8 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
         _n_pass = n_pass + (1 if status == 'PASS' else 0)
         _n_bf = sum(1 for v in stem_status.values() if v == 'BUILD_FAIL') + (1 if status == 'BUILD_FAIL' else 0)
         _n_be = sum(1 for v in stem_status.values()
-                    if v in ('DIFF', 'TIMEOUT', 'SLOW', 'CRASHED'))
-        if status in ('DIFF', 'TIMEOUT', 'SLOW', 'CRASHED'):
+                    if v in ('DIFF', 'FAIL', 'TIMEOUT', 'SLOW', 'CRASHED'))
+        if status in ('DIFF', 'FAIL', 'TIMEOUT', 'SLOW', 'CRASHED'):
             _n_be += 1
         total = _n_pass + _n_bf + _n_be
         pp = _n_pass * 100.0 / total if total else 0

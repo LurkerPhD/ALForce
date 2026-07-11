@@ -4009,15 +4009,20 @@ class CppGenerator:
                             if c_type == "f2c_logical" or _base_elem == "f2c_logical":
                                 _needs_cast = True
                         if _needs_cast:
+                            # CHARACTER*N alias of a different base type:
+                            # use the correct f2c::fstring<N> type so that
+                            # f2c::read_str() and other fstring methods work.
+                            _cl = var_char_len.get(vname, 0)
+                            _actual_type = f"f2c::fstring<{_cl}>" if (c_type == "char" and _cl > 0) else c_type
+                            self._local_var_types[vname] = _actual_type
                             sub_op = ", ".join(f"{idx}" for idx in indices)
                             _ibe = self._local_var_types.get(base_name, "")
                             if _ibe.endswith('*'):
-                                # Compute flat pointer offset from indices
                                 _ptr_lb = self._dim_lower_bound(0, base_name) if base_dims else 1
                                 _ptr_off = f"({indices[0]} - {_ptr_lb})"
-                                self._emit(f"{c_type}& {safe_name} = *reinterpret_cast<{c_type}*>({safe_base} + ({_ptr_off}));")
+                                self._emit(f"{_actual_type}& {safe_name} = *reinterpret_cast<{_actual_type}*>({safe_base} + ({_ptr_off}));")
                             else:
-                                self._emit(f"{c_type}& {safe_name} = *reinterpret_cast<{c_type}*>(&{safe_base}({sub_op}));")
+                                self._emit(f"{_actual_type}& {safe_name} = *reinterpret_cast<{_actual_type}*>(&{safe_base}({sub_op}));")
                         else:
                             sub_op = ", ".join(f"{idx}" for idx in indices)
                             _ibe = self._local_var_types.get(base_name, "")

@@ -8123,6 +8123,7 @@ class CppGenerator:
             for _vn in sorted(_new_implicit_vars):
                 _vt = self._get_implicit_type(parent, _vn)
                 self._emit(f"{_vt} {_safe_ident(_vn)} = {{0}};")
+                self._emitted_vars.add(_vn.lower())
         _all_entry_body = list(_entry_body) + list(_scan_shared)
         self._goto_target_labels = self._collect_goto_targets(_all_entry_body)
         _all_func_labels = self._collect_assign_target_labels(_all_entry_body)
@@ -8210,6 +8211,32 @@ class CppGenerator:
         )
         if _shared_start < len(parent_body):
             self._emit("// Shared body from parent")
+            # Pre-scan shared body for DO loop variables and declare them at
+            # function scope to avoid goto-crosses-init errors.  When a goto
+            # from inside the shared body's for loop targets a label before
+            # the for loop (which is in the ENTRY body), C++ rejects the
+            # inline declaration in the for statement.  By pre-declaring the
+            # variable, _emit_do uses "for (var = ...)" instead of
+            # "for (f2c_integer var = ...)".
+            _shared_do_vars: set = set()
+            def _collect_do_vars_recursive(ss):
+                for _s in ss:
+                    if isinstance(_s, dict) and _s.get("__type__") == "DoLoop":
+                        _v = _s.get("var_name", "").lower()
+                        if _v and _v not in self._emitted_vars and _v not in self._local_var_types and _v not in self._common_var_names:
+                            _shared_do_vars.add(_v)
+                        _collect_do_vars_recursive(_s.get("body", []))
+                    elif isinstance(_s, dict) and _s.get("__type__") not in ("Declaration", "Subroutine"):
+                        for _k in ("then_body", "else_body", "body"):
+                            _val = _s.get(_k, [])
+                            if isinstance(_val, list):
+                                _collect_do_vars_recursive(_val)
+            _collect_do_vars_recursive(parent_body[_shared_start:])
+            if _shared_do_vars:
+                for _v in sorted(_shared_do_vars):
+                    self._emit(f"f2c_integer {_v} = {{0}};")
+                    self._emitted_vars.add(_v)
+                    self._do_vars.discard(_v)
             for _s in parent_body[_shared_start:]:
                 # Skip Declaration statements already emitted, but still emit
                 # any label on them so that goto targets from the shared body

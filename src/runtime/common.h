@@ -230,6 +230,12 @@ inline f2c_logical operator!=(f2c_dcomplex a, f2c_dcomplex b) { return f2c_logic
 // f2c_complex comparison with scalar (Fortran: imaginary part treated as zero)
 inline f2c_logical operator==(f2c_complex a, f2c_real s) { return f2c_logical(a.r == static_cast<f2c_r4>(s) && a.i == f2c_r4{0} ? -1 : 0); }
 inline f2c_logical operator!=(f2c_complex a, f2c_real s) { return f2c_logical(a.r != static_cast<f2c_r4>(s) || a.i != f2c_r4{0} ? -1 : 0); }
+#ifndef F2C_REAL_IS_DOUBLE
+// double → f2c_real (=float) and double → int are equally valid conversions,
+// making operator==(f2c_complex, double) ambiguous without this overload.
+inline f2c_logical operator==(f2c_complex a, double s) { return f2c_logical(a.r == static_cast<f2c_r4>(s) && a.i == f2c_r4{0} ? -1 : 0); }
+inline f2c_logical operator!=(f2c_complex a, double s) { return f2c_logical(a.r != static_cast<f2c_r4>(s) || a.i != f2c_r4{0} ? -1 : 0); }
+#endif
 inline f2c_logical operator==(f2c_dcomplex a, f2c_double s) { return f2c_logical(a.r == s && a.i == f2c_r8{0} ? -1 : 0); }
 inline f2c_logical operator!=(f2c_dcomplex a, f2c_double s) { return f2c_logical(a.r != s || a.i != f2c_r8{0} ? -1 : 0); }
 inline f2c_logical operator==(f2c_complex a, int s) { return f2c_logical(a.r == static_cast<f2c_r4>(s) && a.i == f2c_r4{0} ? -1 : 0); }

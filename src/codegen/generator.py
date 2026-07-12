@@ -4783,13 +4783,23 @@ class CppGenerator:
             return
         name_upper = name.upper()
         name_lower = name.lower()
-        # NOTE: We do NOT skip Fortran intrinsics here.  In Fortran, an
-        # intrinsic name like PACK can be overridden by a user subroutine
-        # (as happens in NASTRAN).  If the name appears as a Call node in
-        # the AST, it needs a forward decl.  Intrinsics that are truly
-        # handled by the runtime (e.g. math functions) are converted to
-        # their C++ equivalents by the expression emitter, not via
-        # _add_extern_forward_decl.
+        # Skip known Fortran intrinsics that are NOT overridden by a user
+        # subroutine.  NASTRAN has a user-defined PACK subroutine (in
+        # FORTRAN_INTRINSIC_TO_C), so we only skip if not user-defined.
+        if name_upper in FORTRAN_INTRINSIC_TO_C and name_lower not in self._func_def_file:
+            return
+        # Skip if this subroutine/function is defined in the same unit file
+        # (_known_subroutines tracks ALL known subroutines across all files).
+        # The file-scope forward decl already has the correct signature
+        # (including hidden CHARACTER length parameters like f2c_len).
+        # The generic void* forward decl here would be wrong for CHARACTER*(*)
+        # params (ABI mismatch).  This check was originally present but was
+        # briefly removed because pack (cross-file subroutine in the NASTRAN
+        # project) is also in _known_subroutines.  The cross-file header
+        # emission (#include) handles pack correctly for project mode; for
+        # single-file mode pack gets the intrinsic skip check below.
+        if name_upper in self._known_subroutines or name_lower in self._known_subroutines:
+            return
         # Skip if this name is already a declared variable (COMMON, local, etc.)
         # EXTERNAL names are exempt — they need forward declarations even if a
         # Fortran type declaration (e.g. INTEGER CFRUNC) adds them to var_types.

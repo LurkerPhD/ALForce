@@ -719,8 +719,9 @@ class FortranLexer:
 
         end_pos = i
         exp_pos = i
-        while exp_pos < len(text) and text[exp_pos] in ' \t':
-            exp_pos += 1
+        # Fortran does not allow whitespace inside numeric literals.
+        # If there is whitespace between digits and E/D, the E/D starts
+        # a separate token (e.g. CHARACTER*8 E1 → *8 + E1, not 8E1).
         if exp_pos < len(text) and text[exp_pos].upper() in "ED":
             i = exp_pos
             j = i + 1

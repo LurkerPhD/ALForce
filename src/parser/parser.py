@@ -421,10 +421,21 @@ class FortranParser:
             # New program unit keywords terminate the current implied program body
             # so they can be properly handled by the main parse() loop.
             # BLOCK only terminates when followed by DATA (BLOCK DATA program unit).
+            # EXCEPTION: MODULE immediately followed by `(` is an array subscription,
+            # not a MODULE statement (e.g. MODULE(3) = JBEGN uses MODULE as variable).
             if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() in (
-                "SUBROUTINE", "FUNCTION", "PROGRAM", "MODULE",
+                "SUBROUTINE", "FUNCTION", "PROGRAM",
             ):
                 break
+            if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "MODULE":
+                # Check if MODULE is followed by `(` or an identifier name
+                saved_p = self.pos
+                self.advance()
+                after_mod = self.peek() if self.pos < len(self.tokens) else None
+                self.pos = saved_p
+                if after_mod and after_mod.kind == TokenKind.IDENTIFIER:
+                    break  # MODULE name → module statement
+                # MODULE(expr) → array variable, fall through to parse_statement
             if (self.peek().kind == TokenKind.KEYWORD and
                 self.peek().value.upper() == "BLOCK"):
                 # Only break for BLOCK DATA, not for BLOCK used as variable name
@@ -1512,6 +1523,12 @@ class FortranParser:
         self.pos = saved
         if after_keyword and after_keyword.kind == TokenKind.OPERATOR and after_keyword.value == "=":
             return self.parse_assignment_or_call()
+        # Also check for `(` after certain keywords that can be used as variable names.
+        # E.g. MODULE(3) = expr is an array assignment (MODULE is a variable), not a
+        # MODULE statement.  MODULE never takes `(` syntactically as a keyword statement.
+        if after_keyword and after_keyword.kind == TokenKind.DELIMITER and after_keyword.value == "(":
+            if value == "MODULE":
+                return self.parse_assignment_or_call()
 
         # Keyword statements
         if value == "STRUCTURE":

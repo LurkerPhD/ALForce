@@ -657,4 +657,12 @@ inline void etime(f2c_real* array, f2c_real* totim) {
     *totim = array[0] + array[1];
 }
 
+// RAND — Sun/HP Fortran extension, returns uniform random in [0, 1)
+// Takes an integer seed argument; returns REAL.
+inline f2c_real rand(f2c_integer seed) {
+    static thread_local std::mt19937_64 _rng_rand{static_cast<unsigned long long>(seed)};
+    static thread_local std::uniform_real_distribution<f2c_real> _dist_rand{0.0, 1.0};
+    return _dist_rand(_rng_rand);
+}
+
 } // namespace f2c

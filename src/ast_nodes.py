@@ -717,6 +717,8 @@ FORTRAN_INTRINSIC_TO_C = {
     "PRESENT": "present_",
     "SYSTEM":  "f2c::fortran_system",
     "IARGC":   "f2c::iargc",
+    "RAND":    "f2c::rand",
+    "RAN":     "f2c::rand",
 }
 
 # ── Symbol Table ───────────────────────────────────────────────────

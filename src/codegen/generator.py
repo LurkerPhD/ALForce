@@ -2423,26 +2423,34 @@ class CppGenerator:
                     dims = vi.get("dimension", [])
                     safe_name = _safe_ident(vname_vi)
                     shared_name = f"_f2c_shared_{func_name}_{safe_name}"
-                    shared_names.add(vname_vi)
                     
                     if dims:
                         dim_strs = []
+                        _has_symbolic = False
                         for d in dims:
                             if isinstance(d, list) and len(d) >= 2:
                                 try:
                                     dim_strs.append(str(int(d[1])))
                                 except (ValueError, TypeError):
                                     dim_strs.append(str(d[1]))
+                                    _has_symbolic = True
                             elif isinstance(d, list) and len(d) >= 1:
                                 try:
                                     dim_strs.append(str(int(d[0])))
                                 except (ValueError, TypeError):
                                     dim_strs.append(str(d[0]))
+                                    _has_symbolic = True
                             else:
                                 try:
                                     dim_strs.append(str(int(d)))
                                 except (ValueError, TypeError):
                                     dim_strs.append(str(d))
+                                    _has_symbolic = True
+                        if _has_symbolic:
+                            # Symbolic dims reference parameter names that don't
+                            # exist at file scope — skip file-scope promotion.
+                            continue
+                        shared_names.add(vname_vi)
                         dim_args = ", ".join(dim_strs)
                         n_dims = len(dim_strs)
                         if n_dims == 1:
@@ -7492,6 +7500,20 @@ class CppGenerator:
                     vt = stmt.get("var_type", "")
                     if vt in ("COMMON", "PARAMETER"):
                         continue
+                    # Skip declarations with symbolic dims that reference param
+                    # names not present in this entry function.
+                    _skip_decl = False
+                    for vi in stmt.get("variables", []):
+                        _dd = vi.get("dimension", [])
+                        for _d in _dd:
+                            if isinstance(_d, list) and len(_d) >= 1:
+                                _ds = str(_d[0]) if len(_d) == 1 else str(_d[1])
+                                if not _ds.lstrip('-').isdigit() and '.' not in _ds:
+                                    _ds_low = _ds.lower()
+                                    if _ds_low not in param_names:
+                                        _skip_decl = True
+                    if _skip_decl:
+                        continue
                     for vi in stmt.get("variables", []):
                         vn = vi.get("name", "").lower()
                         if vn and vn not in parent_common_names and vn not in _entry_shared_locals and vn not in _entry_equiv_names:
@@ -7698,36 +7720,48 @@ class CppGenerator:
                         self._param_void_ptrs[pname_low] = f"_p_{pname}"
                         self._local_var_types[pname_low] = ptype
                         _n_dim = len(pdims) if len(pdims) >= 1 else 1
-                        cast_lines.append(f"{ptype} {safe_vlow}(static_cast<{base_type}*>(_p_{pname}), std::array<int, {_n_dim}>{{")
+                        _decl_line = f"{ptype} {safe_vlow}(static_cast<{base_type}*>(_p_{pname}), std::array<int, {_n_dim}>{{"
                         # Resolve dimension values
                         _dims_resolved = []
+                        _has_symbolic = False
                         for _d in pdims:
                             if isinstance(_d, (int, float)):
                                 _dims_resolved.append(str(int(_d)))
                             elif isinstance(_d, list) and len(_d) >= 2:
-                                # Range dim like [1, 5] → count = hi - lo + 1
                                 try:
                                     _lo = int(_d[0])
                                     _hi = int(_d[1])
                                     _dims_resolved.append(str(_hi - _lo + 1))
                                 except (ValueError, TypeError):
-                                    # Non-constant bounds: emit runtime expression
                                     _dims_resolved.append(f"({_d[1]} - {_d[0]} + 1)")
+                                    _has_symbolic = True
                             elif isinstance(_d, list) and len(_d) == 1:
-                                # Plain size dim like [2] → 2, or ['nr'] → nr (parameter name)
                                 try:
                                     _dims_resolved.append(str(int(_d[0])))
                                 except (ValueError, TypeError):
-                                    _dims_resolved.append(str(_d[0]))
+                                    # Use lowercase to match parameter cast names
+                                    # (NCOLA → ncola, NROWA → nrowa)
+                                    _dims_resolved.append(str(_d[0]).lower())
+                                    _has_symbolic = True
                             else:
                                 _dims_resolved.append(str(_d))
-                        cast_lines[-1] += ", ".join(_dims_resolved) + "});"
-                        # Also emit lbound setter if lower bound != 1
+                        _decl_line += ", ".join(_dims_resolved) + "});"
+                        _lb_setters = []
                         for _di, _d in enumerate(pdims):
                             if isinstance(_d, list) and len(_d) >= 2:
                                 _dlo = _d[0]
                                 if isinstance(_dlo, int) and _dlo != 1:
-                                    cast_lines.append(f"{safe_vlow}.set_lbound({_di}, {_dlo});")
+                                    _lb_setters.append(f"{safe_vlow}.set_lbound({_di}, {_dlo});")
+                        if _has_symbolic:
+                            # Symbolic dims reference other params (e.g. NROWA, NCOLA).
+                            # Defer to after scalar param casts so the referenced
+                            # params are declared first.
+                            if not hasattr(self, '_deferred_arr_decls'):
+                                self._deferred_arr_decls = []
+                            self._deferred_arr_decls.append((_decl_line, _lb_setters))
+                        else:
+                            cast_lines.append(_decl_line)
+                            cast_lines.extend(_lb_setters)
                         continue  # Skip the generic cast line below
                     else:
                         ptype = self._c_type(parent_type)
@@ -7786,6 +7820,15 @@ class CppGenerator:
             self._emit("// Restore typed references from void*")
             for line in cast_lines:
                 self._emit(line)
+            # Emit deferred array param casts (with symbolic dims that reference
+            # other params) after scalar param casts so referenced vars are declared.
+            _dad = getattr(self, '_deferred_arr_decls', [])
+            if _dad:
+                for _decl_line, _lb_setters in _dad:
+                    self._emit(_decl_line)
+                    for _lb in _lb_setters:
+                        self._emit(_lb)
+                self._deferred_arr_decls = []
             self._emit("")
 
         # ── Local variable declarations from parent ──
@@ -8033,9 +8076,40 @@ class CppGenerator:
                 self._emit_statement(_s)
 
         # Emit the shared trailing body (from entry position onward).
-        # Always emit even if _entry_body has a Return, because the
-        # shared body may contain labels referenced by GOTO statements
-        # in the entry body (e.g. ENTRY KLSHFT → goto 20 → label_20).
+        # If the entry body has a Return and does NOT reference any
+        # labels in the shared body, the shared body is dead code
+        # (e.g. NORM/CROSS entries in mpyl.f).  But when the entry
+        # has GOTO referencing a shared label, the body must be
+        # emitted (e.g. krshft's KLSHFT → goto label_20).
+        def _collect_entry_goto_targets(stmts):
+            """Recursively collect GOTO/alt-return target labels."""
+            _labels = set()
+            for _s in stmts:
+                if isinstance(_s, dict):
+                    tt = _s.get("__type__", "")
+                    if tt == "Goto":
+                        _tgt = _s.get("target_label", 0)
+                        if _tgt: _labels.add(_tgt)
+                    elif tt == "ArithmeticIf":
+                        for _lk in ("neg_label", "zero_label", "pos_label"):
+                            _lbl = _s.get(_lk, 0)
+                            if _lbl: _labels.add(_lbl)
+                    elif tt == "Call":
+                        for _lbl in _s.get("alternate_return_labels", []):
+                            if _lbl: _labels.add(_lbl)
+                    for _sk in ("then_body", "else_body", "body"):
+                        if _sk in _s:
+                            _v = _s[_sk]
+                            if isinstance(_v, list):
+                                _labels.update(_collect_entry_goto_targets(_v))
+                            elif isinstance(_v, dict):
+                                _labels.update(_collect_entry_goto_targets([_v]))
+            return _labels
+        _entry_goto_labels = _collect_entry_goto_targets(_entry_body)
+        _entry_refs_shared = any(
+            any(parent_body[_si].get("label", 0) == _lbl for _si in range(_shared_start, len(parent_body)))
+            for _lbl in _entry_goto_labels
+        )
         if _shared_start < len(parent_body):
             self._emit("// Shared body from parent")
             for _s in parent_body[_shared_start:]:

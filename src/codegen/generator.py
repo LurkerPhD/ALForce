@@ -7987,6 +7987,12 @@ class CppGenerator:
                         if _sym_name in self._extern_sub_decls:
                             self._extern_sub_decls.discard(_sym_name)
 
+        # Emit forward decls (replayed from parent function collection)
+        _fed = getattr(self, '_file_extern_decls', None)
+        if _fed:
+            for _d in sorted(_fed):
+                self._emit(_d)
+
         # ── Emit entry body ──
         for stmt in _entry_body:
             self._emit_statement(stmt)
@@ -8003,11 +8009,11 @@ class CppGenerator:
                     continue
                 self._emit_statement(_s)
 
-        # Emit the shared trailing body (from entry position onward)
-        _entry_has_return = _entry_body and any(
-            isinstance(s, dict) and s.get("__type__") == "Return" for s in _entry_body
-        )
-        if not _entry_has_return and _shared_start < len(parent_body):
+        # Emit the shared trailing body (from entry position onward).
+        # Always emit even if _entry_body has a Return, because the
+        # shared body may contain labels referenced by GOTO statements
+        # in the entry body (e.g. ENTRY KLSHFT → goto 20 → label_20).
+        if _shared_start < len(parent_body):
             self._emit("// Shared body from parent")
             for _s in parent_body[_shared_start:]:
                 # Skip Declaration statements already emitted
@@ -8772,6 +8778,12 @@ class CppGenerator:
                 self._emit()
 
         self._pre_collect_extern_calls(main_body)
+        # Save for ENTRY functions (separate C++ functions that need the
+        # same forward decls but can't see the parent function's scope).
+        if self._pending_extern_decls:
+            if not hasattr(self, '_file_extern_decls') or not self._file_extern_decls:
+                self._file_extern_decls = set()
+            self._file_extern_decls.update(self._pending_extern_decls)
         self._flush_pending_extern()
         # Emit body statements (declarations already emitted upfront)
         for stmt in main_body:

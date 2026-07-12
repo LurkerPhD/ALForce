@@ -7599,9 +7599,10 @@ class CppGenerator:
                         self._emit(f"{_skw}{ctype} {safe_vlow} = {{0}};")
                     self._emitted_vars.add(vlow)
 
-            # Declare ASSIGN label tracking variables from entry body
+            # Declare ASSIGN label tracking variables from parent body + entry body.
+            # ASSIGN statements may be in the parent body before the entry point.
             _entry_assign_vars: set = set()
-            self._collect_assign_stmt_vars(entry_body, _entry_assign_vars)
+            self._collect_assign_stmt_vars(list(parent_body) + list(entry_body), _entry_assign_vars)
             for av in sorted(_entry_assign_vars):
                 if f"_f2c_assign_{av}" not in self._emitted_vars:
                     self._emit(f"f2c_integer _f2c_assign_{av} = {{0}};")
@@ -7967,9 +7968,12 @@ class CppGenerator:
         # for compatibility with statement emission (which uses lowered identifiers).
         _implicit_vars = {_vn.lower() for _vn in _implicit_vars}
         # (Implicit variables are emitted after backward-GOTO adjustment below)
-        # Declare ASSIGN label tracking variables from entry body + shared body
+        # Declare ASSIGN label tracking variables from parent body + entry body
+        # + shared body.  ASSIGN statements may be in the parent body before the
+        # entry point (e.g. ASSIGN 750 TO BPICK), but the assigned-GOTO switch
+        # using _f2c_assign_bpick is in the shared body.
         _entry_assign_vars: set = set()
-        _all_entry_body_assign = list(_entry_body) + list(_scan_shared)
+        _all_entry_body_assign = list(parent_body) + list(_entry_body) + list(_scan_shared)
         self._collect_assign_stmt_vars(_all_entry_body_assign, _entry_assign_vars)
         if _entry_assign_vars:
             for av in sorted(_entry_assign_vars):

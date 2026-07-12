@@ -7577,7 +7577,9 @@ class CppGenerator:
             for _lbl in sorted(_entry_ref_labels):
                 if _lbl not in _entry_def_labels:
                     self._emit(f"label_{_lbl}: ;")
-                    self._emit(f"F2C_ABI_PROC(mesage)(f2c_arg(f2c_integer((-1))), &file, name.data());")
+                    # Use a generic null pointer instead of name.data() which
+                    # may not be declared in all subroutines.
+                    self._emit(f"F2C_ABI_PROC(mesage)(f2c_arg(f2c_integer((-1))), f2c_arg(f2c_integer(0)), nullptr);")
                     self._used_labels.add(_lbl)
 
             # Emit return if last statement is not a Return
@@ -7902,32 +7904,53 @@ class CppGenerator:
         # Also handle goto targets from the entry body itself.
         if _entry_start >= 0:
             _shared_start = _entry_start + len(_entry_body)
-            # Include entry body's goto targets in the backward scan
+            # Include entry body's goto/alt-return targets in the backward scan
             _entry_goto_labels = set()
             for _s in _entry_body:
-                if isinstance(_s, dict) and _s.get("__type__") == "Goto":
-                    _tgt = _s.get("target_label", 0)
-                    if _tgt: _entry_goto_labels.add(_tgt)
+                if isinstance(_s, dict):
+                    if _s.get("__type__") == "Goto":
+                        _tgt = _s.get("target_label", 0)
+                        if _tgt: _entry_goto_labels.add(_tgt)
+                    elif _s.get("__type__") == "Call":
+                        for _lbl in _s.get("alternate_return_labels", []):
+                            if _lbl: _entry_goto_labels.add(_lbl)
             for _tgt in _entry_goto_labels:
                 for _li in range(_shared_start):
                     _ls = parent_body[_li]
                     if _ls.get("label", 0) == _tgt:
                         _shared_start = min(_shared_start, _li)
+            def _collect_goto_targets_deep(node):
+                """Recursively collect all GOTO/alt-return target labels from a
+                statement, including those nested inside IfBlock, DoLoop, etc."""
+                targets = set()
+                if isinstance(node, dict):
+                    nt = node.get("__type__", "")
+                    if nt == "Goto":
+                        tgt = node.get("target_label", 0)
+                        if tgt: targets.add(tgt)
+                    elif nt == "ArithmeticIf":
+                        for _lbl_key in ("neg_label", "zero_label", "pos_label"):
+                            _lbl = node.get(_lbl_key, 0)
+                            if _lbl: targets.add(_lbl)
+                    elif nt == "Call":
+                        for _lbl in node.get("alternate_return_labels", []):
+                            if _lbl: targets.add(_lbl)
+                    # Recurse into child statements
+                    for key in ("then_body", "else_body", "body", "cases", "else_if_blocks"):
+                        if key in node:
+                            val = node[key]
+                            if isinstance(val, list):
+                                for child in val:
+                                    targets.update(_collect_goto_targets_deep(child))
+                            elif isinstance(val, dict):
+                                targets.update(_collect_goto_targets_deep(val))
+                return targets
+
             _changed = True
             while _changed:
                 _changed = False
                 for _si in range(_shared_start, len(parent_body)):
-                    _s = parent_body[_si]
-                    _tgt_labels = set()
-                    if _s.get("__type__") == "Goto":
-                        _tgt = _s.get("target_label", 0)
-                        if _tgt:
-                            _tgt_labels.add(_tgt)
-                    elif _s.get("__type__") == "ArithmeticIf":
-                        for _lbl_key in ("neg_label", "zero_label", "pos_label"):
-                            _lbl = _s.get(_lbl_key, 0)
-                            if _lbl:
-                                _tgt_labels.add(_lbl)
+                    _tgt_labels = _collect_goto_targets_deep(parent_body[_si])
                     for _tgt in _tgt_labels:
                         for _li in range(_shared_start):
                             _ls = parent_body[_li]
@@ -8047,7 +8070,9 @@ class CppGenerator:
         for _lbl in sorted(_referenced_labels):
             if _lbl not in _emitted_labels:
                 self._emit(f"label_{_lbl}: ;")
-                self._emit(f"F2C_ABI_PROC(mesage)(f2c_arg(f2c_integer((-1))), &file, name.data());")
+                # Use generic null pointer instead of name.data() which may
+                # not be declared in all subroutines.
+                self._emit(f"F2C_ABI_PROC(mesage)(f2c_arg(f2c_integer((-1))), f2c_arg(f2c_integer(0)), nullptr);")
                 _emitted_labels.add(_lbl)
                 self._used_labels.add(_lbl)
 

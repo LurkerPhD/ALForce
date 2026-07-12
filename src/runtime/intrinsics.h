@@ -169,6 +169,13 @@ inline f2c_double dble(f2c_real a)                { return static_cast<f2c_doubl
 inline f2c_double dble(f2c_integer a)             { return static_cast<f2c_double>(a); }
 inline f2c_double dble(const f2c_complex& z)      { return z.r; }
 inline f2c_double dble(const f2c_dcomplex& z)     { return z.r; }
+// DBLE on an already-double value is a no-op (valid Fortran).
+// Only provided when f2c_real is NOT double (default mode), otherwise
+// double → f2c_real (=double) and double → f2c_integer are equally
+// viable conversions causing ambiguous overload.
+#ifndef F2C_REAL_IS_DOUBLE
+inline f2c_double dble(f2c_double a)              { return a; }
+#endif
 
 // Separate non-overloaded variants (used by generated code when function name is known)
 inline f2c_double dble_real(f2c_real a)       { return static_cast<f2c_double>(a); }

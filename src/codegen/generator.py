@@ -7516,13 +7516,12 @@ class CppGenerator:
                                 if not _ds.lstrip('-').isdigit() and '.' not in _ds:
                                     _ds_low = _ds.lower()
                                     # Check if this symbolic dim name is known in this entry's scope.
-                                    # It might be an entry param, a COMMON var, an implicit var from the
-                                    # shared body, or already emitted.  If unknown, the declaration
-                                    # can't use it as a constructor argument — emit a stub instead.
+                                    # NOTE: we do NOT check _local_var_types because it inherits types
+                                    # from the parent's void* casts (e.g. n as f2c_integer& from parent
+                                    # param cast).  Only check entry_param_names (the entry's own params)
+                                    # and parent_common_names.
                                     if (_ds_low not in entry_param_names
-                                        and _ds_low not in parent_common_names
-                                        and _ds_low not in self._emitted_vars
-                                        and _ds_low not in self._local_var_types):
+                                        and _ds_low not in parent_common_names):
                                         _skip_decl = True
                                         break
                         if _skip_decl:

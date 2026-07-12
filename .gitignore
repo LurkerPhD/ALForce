@@ -73,8 +73,4 @@ tests/*_gfortran_i4.txt
 
 # benchmarks
 benchmarks/
-<<<<<<< Updated upstream
-
-=======
->>>>>>> Stashed changes
 debug_nastran

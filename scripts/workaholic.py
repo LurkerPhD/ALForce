@@ -298,51 +298,18 @@ def _build_and_benchmark(stem_status: dict[str, str], cfg: dict,
         return False, build_output, '', 0.0
 
     nastran_exe = build_dir / 'bin' / 'nastran'
-    cmd = [
-        sys.executable, str(BENCHMARK_SCRIPT),
-        '-x', str(nastran_exe),
-        '--timeout', '10', '--max-test-time', '30',
-        '--retry', '3',
-    ]
     bench_start = time.monotonic()
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, cwd=PROJECT_ROOT, start_new_session=True)
-    try:
-        stdout, stderr = proc.communicate(timeout=60)
-        bench_output = (stdout or '') + '\n' + (stderr or '')
-    except subprocess.TimeoutExpired:
-        # Kill entire process group to prevent orphaned nastran processes
-        try:
-            pgid = os.getpgid(proc.pid)
-            os.killpg(pgid, signal.SIGKILL)
-        except (ProcessLookupError, OSError):
-            proc.kill()
-        stdout, stderr = proc.communicate()
-        raw = (stdout or '') + '\n' + (stderr or '')
-        bench_output = raw or ''
-        return (True, build_output + '\n' + bench_output,
-                'TIMEOUT: benchmark suite total time exceeded 60s', 0.0)
-
+    bench_output, bench_ok = _run_benchmark_suite(nastran_exe)
     bench_elapsed = time.monotonic() - bench_start
     build_output += '\n' + bench_output
 
-    passed = False
     fail_lines = [l.strip() for l in bench_output.splitlines()
                   if l.strip().startswith(('CRASHED', 'TIMEOUT', 'SLOW', 'FAIL '))]
     fail_details = '; '.join(fail_lines) if fail_lines else ''
 
-    for line in bench_output.splitlines():
-        s = line.strip()
-        if s.startswith('FAIL:') or s.startswith('FAIL '):
-            try:
-                passed = int(s.split()[1]) == 0
-            except (IndexError, ValueError):
-                pass
-            break
     if not fail_lines:
-        passed = (proc.returncode == 0)
-    if not passed and not fail_details:
-        fail_details = 'DIFF (unknown)'
+        if not bench_ok:
+            fail_details = 'DIFF (unknown)'
     return True, build_output, fail_details, bench_elapsed
 
 
@@ -405,6 +372,104 @@ def _color_status(s: str) -> str:
     return f"{c}{s}{r}" if c else s
 
 
+# ── Checkpoint helpers ────────────────────────────────────────
+def _git_diff_dir(dirname: str) -> list[str]:
+    """Return list of files under dirname/ modified (unstaged) since last commit."""
+    r = subprocess.run(['git', 'diff', '--name-only', '--', dirname + '/'],
+                       capture_output=True, text=True, cwd=PROJECT_ROOT)
+    return [l for l in r.stdout.splitlines() if l.strip()]
+
+def _git_restore_dir(dirname: str) -> None:
+    """Discard all unstaged changes under dirname/."""
+    subprocess.run(['git', 'checkout', '--', dirname + '/'],
+                   capture_output=True, text=True, cwd=PROJECT_ROOT)
+
+def _checkpoint(condition: bool, fail_msg: str, rollback_dir: str = '') -> bool:
+    """If condition is False, print fail_msg, rollback if dir given, return False."""
+    if not condition:
+        print(f"    [{_C['red']}CHECKPOINT FAIL{_C['reset']}] {fail_msg}")
+        if rollback_dir:
+            print(f"    [{_C['yellow']}rollback{_C['reset']}] git checkout -- {rollback_dir}/ ...")
+            _git_restore_dir(rollback_dir)
+        return False
+    return True
+
+def _run_agent_wrapper(prompt: str, agent: str, label: str) -> int:
+    """Run agent with prompt; print label. Return agent's exit code."""
+    print(f"    [{_C['cyan']}agent{_C['reset']}] {label} ...")
+    return run_agent(prompt, agent=agent, cwd=PROJECT_ROOT)
+
+def _verify_test_fails(test_name: str) -> bool:
+    """Return True if run.py <test> shows FAIL or DIFF (deepf2c fails)."""
+    vr = subprocess.run([sys.executable, 'run.py', test_name, '-rc', '--no-clean'],
+                        capture_output=True, text=True, cwd=PROJECT_ROOT, timeout=180)
+    vout = (vr.stdout or '') + (vr.stderr or '')
+    return ('FAIL' in vout or 'DIFF' in vout or '***Failed' in vout)
+
+def _verify_test_passes_fortran(test_name: str) -> bool:
+    """Return True if Fortran reference executable exists."""
+    for fc in ('ifort', 'gfortran'):
+        exe = PROJECT_ROOT / 'build_test' / 'gen' / test_name / f'f2c_{test_name}_{fc}'
+        if exe.exists():
+            return True
+    return False
+
+def _run_full_regression() -> tuple[int, str]:
+    """Run python3 run.py full regression. Return (exit_code, output)."""
+    r = subprocess.run([sys.executable, 'run.py'], capture_output=True, text=True,
+                       cwd=PROJECT_ROOT, timeout=600)
+    return (r.returncode, (r.stdout or '') + '\n' + (r.stderr or ''))
+
+def _collect_new_test_files(tests_before: set[str], tests_after: set[str]) -> list[str]:
+    """Return sorted list of new files under tests/ (not .txt files)."""
+    new = tests_after - tests_before
+    return sorted(f for f in new if not f.endswith('.txt'))
+
+def _advance_next_todo(stem_status: dict, build_curr: Path) -> str | None:
+    """Mark first TODO stem as WIP, delete its .o, save. Return key or None."""
+    for k in stem_status:
+        if stem_status[k] == STATE_TODO:
+            stem_status[k] = STATE_WIP
+            sd, fn = k.split('/', 1)
+            (build_curr / sd / f'{Path(fn).stem}.o').unlink(missing_ok=True)
+            return k
+    return None
+
+def _parse_error_tag(fail_details: str, bc: dict) -> tuple[str, int]:
+    """Parse benchmark fail_details into (tag_name, count)."""
+    if STATE_TIMEOUT in fail_details:
+        return STATE_TIMEOUT, bc['timeout']
+    if not fail_details:
+        return STATE_PASS, bc['p']
+    first = fail_details.split(';')[0].strip()
+    raw = first.split()[0].rstrip(':')
+    if raw.startswith(STATE_CRASHED):
+        return STATE_CRASHED, bc.get('crash', 0)
+    if raw.startswith('FAIL'):
+        return STATE_DIFF, bc.get('diff', 0)
+    if raw in (STATE_DIFF, STATE_TIMEOUT, STATE_SLOW):
+        return raw, bc.get(raw.lower(), 0)
+    return STATE_DIFF, bc.get('diff', 0)
+
+def _run_benchmark_suite(nastran_exe: Path, timeout: int = 60) -> tuple[str, bool]:
+    """Run benchmark suite. Returns (output, ok)."""
+    cmd = [sys.executable, str(BENCHMARK_SCRIPT), '-x', str(nastran_exe),
+           '--timeout', '10', '--max-test-time', '30', '--retry', '3']
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, cwd=PROJECT_ROOT, start_new_session=True)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return (stdout or '') + '\n' + (stderr or ''), (proc.returncode == 0)
+    except subprocess.TimeoutExpired:
+        try:
+            pgid = os.getpgid(proc.pid)
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, OSError):
+            proc.kill()
+        stdout, stderr = proc.communicate()
+        return (stdout or '') + '\n' + (stderr or ''), False
+
+
 # ── Strategies ────────────────────────────────────────────────
 # clean     — delete curr each iteration, full rebuild (slowest)
 # overwrite — keep curr, delete only WIP .o, no latest (default)
@@ -459,9 +524,11 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
         action_f2c(cfg, reset=(not resume), force=False, timeout=1800, explicit=False)
 
     # Load state
+    _STATE_ALIAS = {'FAIL': STATE_BUILD}  # legacy normalization
     if state_path.exists():
         print(f"{_ts()} Reading {state_path}")
-        stem_status = json.loads(state_path.read_text()).get('stem_status', {})
+        raw = json.loads(state_path.read_text()).get('stem_status', {})
+        stem_status = {k: _STATE_ALIAS.get(v, v) for k, v in raw.items()}
         if reset:
             for k in list(stem_status.keys()):
                 stem_status[k] = STATE_TODO
@@ -484,8 +551,9 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
             stem_status[key] = STATE_TODO
 
     def _save():
-        state = {'stem_status': stem_status, 'updated': time.strftime('%Y-%m-%d %H:%M:%S')}
-        state_path.write_text(json.dumps(state, indent=2))
+        canonical = {k: _STATE_ALIAS.get(v, v) for k, v in stem_status.items()}
+        state = {'stem_status': canonical, 'updated': time.strftime('%Y-%m-%d %H:%M:%S')}
+        state_path.write_text(json.dumps(state, indent=2) + '\n')
 
     log_dir.mkdir(parents=True, exist_ok=True)
     MAX_FIX_ATTEMPTS = 5
@@ -508,20 +576,24 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
     # ── Main loop ──
     n_processed = 0
     def _fmt_stats() -> str:
-        """Format the stats line: PASS | BUILD_FAIL | runtime_fail."""
-        total = _stats_pass + _stats_bf + _stats_be
+        """Format the stats line: PASS | BUILD_FAIL | runtime_fail | F2C_FAIL."""
+        total = _stats_pass + _stats_bf + _stats_be + _stats_ff
         if not total:
-            return f"[{_C['green']}0(0.0%){_C['reset']} | {_C['red']}0(0.0%){_C['reset']} | {_C['yellow']}0(0.0%){_C['reset']}] 0"
+            return (f"[{_C['green']}0(0.0%){_C['reset']} | {_C['red']}0(0.0%){_C['reset']} | "
+                    f"{_C['yellow']}0(0.0%){_C['reset']} | {_C['red']}0(0.0%){_C['reset']}] 0")
         pp = _stats_pass * 100.0 / total
         bp = _stats_bf * 100.0 / total
         ep = _stats_be * 100.0 / total
+        fp = _stats_ff * 100.0 / total
         return (f"[{_C['green']}{_stats_pass}({pp:.1f}%){_C['reset']} | "
                 f"{_C['red']}{_stats_bf}({bp:.1f}%){_C['reset']} | "
-                f"{_C['yellow']}{_stats_be}({ep:.1f}%){_C['reset']}] {total}")
+                f"{_C['yellow']}{_stats_be}({ep:.1f}%){_C['reset']} | "
+                f"{_C['red']}{_stats_ff}({fp:.1f}%){_C['reset']}] {total}")
     _stats_pass = sum(1 for v in stem_status.values() if v == STATE_PASS)
     _stats_bf   = sum(1 for v in stem_status.values() if v == STATE_BUILD)
     _stats_be   = sum(1 for v in stem_status.values()
                       if v in _RUNTIME_FAILS)
+    _stats_ff   = sum(1 for v in stem_status.values() if v == STATE_F2C_FAIL)
     while True:
         n_pass = sum(1 for st in stem_status.values() if st == STATE_PASS)
         has_wip = any(v == STATE_WIP for v in stem_status.values())
@@ -614,12 +686,7 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                 # advance=0: baseline only, don't advance
                 print(f"{_ts()} --advance=0 — baseline done, exiting")
                 break
-            for k in stem_status:
-                if stem_status[k] == STATE_TODO:
-                    stem_status[k] = STATE_WIP
-                    sd, fn = k.split('/', 1)
-                    (build_curr / sd / f'{Path(fn).stem}.o').unlink(missing_ok=True)
-                    break
+            _advance_next_todo(stem_status, build_curr)
             _save()
             if use_latest:
                 if build_latest.exists():
@@ -713,32 +780,14 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
 
         # Parse benchmark counts from output
         bc = _parse_bench_counts(build_output)
-        if STATE_TIMEOUT in fail_details:
-            tag_name = STATE_TIMEOUT
-            cnt = bc['timeout']
-        elif fail_details:
-            first = fail_details.split(';')[0].strip()
-            raw = first.split()[0].rstrip(':')
-            if raw.startswith(STATE_CRASHED):
-                tag_name = STATE_CRASHED
-            elif raw.startswith('FAIL'):
-                tag_name = STATE_DIFF
-            elif raw in (STATE_DIFF, STATE_TIMEOUT, STATE_SLOW):
-                tag_name = raw
-            else:
-                tag_name = STATE_DIFF
-            cnt = bc.get(tag_name.lower(), 0) if tag_name != STATE_DIFF else bc.get('diff', 0)
-        else:
-            tag_name = STATE_PASS
-            cnt = bc['p']
+        tag_name, cnt = _parse_error_tag(fail_details, bc)
         bench_tag = f"{_color_status(tag_name)}({cnt})" if cnt else _color_status(tag_name)
 
         if not build_ok:
             status = STATE_BUILD
             print(f"    {_ts()} {_STATUS_COLOR.get(status, '')}build {_color_status(status)}  log: {log_path}")
         elif fail_details:
-            first = fail_details.split(';')[0].strip()
-            status = first.split()[0].rstrip(':') if first else STATE_DIFF
+            status = tag_name
             print(f"    {_ts(step_override=build_time)} {_C['green']}build OK{_C['reset']}")
             print(f"    {_ts(step_override=bench_elapsed)} {_STATUS_COLOR.get(tag_name, '')}benchmark {bench_tag}  diff: {build_curr / 'results'}/")
             _reset_step_ts()
@@ -753,6 +802,8 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
             _stats_pass += 1
         elif status == STATE_BUILD:
             _stats_bf += 1
+        elif status == STATE_F2C_FAIL:
+            _stats_ff += 1
         elif status in _RUNTIME_FAILS:
             _stats_be += 1
         print(f"    {_fmt_stats()} {next_key}")
@@ -762,12 +813,7 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
         if status == STATE_PASS:
             stem_status[next_key] = STATE_PASS
             # Mark next TODO as WIP (if any)
-            for k in stem_status:
-                if stem_status[k] == STATE_TODO:
-                    stem_status[k] = STATE_WIP
-                    sd, fn = k.split('/', 1)
-                    (build_curr / sd / f'{Path(fn).stem}.o').unlink(missing_ok=True)
-                    break
+            _advance_next_todo(stem_status, build_curr)
             _save()
             if use_latest:
                 if build_latest.exists():
@@ -826,12 +872,23 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                         src_file=src_file, build_log=build_log)
                     env = copilot_env if agent == "copilot" else None
                     print(f"    [{_C['cyan']}fix phase 1/4{_C['reset']}] extract-workaholic-gap for {key} (attempt {verify_attempt+1}/{MAX_VERIFY_RETRIES}) ...")
-                    rc = run_agent(prompt, agent=agent, env=env, cwd=PROJECT_ROOT)
+                    rc = _run_agent_wrapper(prompt, agent,
+                        f"extract-workaholic-gap for {key}")
                     if rc != 0:
                         print(f"    [{_C['red']}FAIL{_C['reset']}] Agent returned non-zero")
-                        # Clean up any files the agent may have created
                         tests_after_agent = _snapshot_test_files()
                         _cleanup_invalid_tests(tests_after_agent - tests_before)
+                        break
+
+                    # ── Checkpoint A: extract-gap MUST NOT modify src/ ──
+                    src_dirty = _git_diff_dir('src')
+                    if not _checkpoint(not src_dirty,
+                            f'Agent modified src/: {src_dirty}', 'src'):
+                        # Clean test artifacts too
+                        tests_after_agent = _snapshot_test_files()
+                        _cleanup_invalid_tests(tests_after_agent - tests_before)
+                        if verify_attempt < MAX_VERIFY_RETRIES - 1:
+                            continue
                         break
 
                     # ── Phase 2: Verify new test cases ─────────────────
@@ -861,31 +918,16 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                             continue
                         break
 
+                    # ── Checkpoint B: verify tests ─────────────────
                     all_valid = True
                     for tn in sorted(new_test_names):
                         print(f"    Verifying {tn} ...")
-                        vr = subprocess.run(
-                            [sys.executable, 'run.py', tn, '-rc', '--no-clean'],
-                            capture_output=True, text=True, cwd=PROJECT_ROOT, timeout=180)
-                        vout = (vr.stdout or '') + (vr.stderr or '')
-                        has_cpp_fail = 'FAIL' in vout or 'DIFF' in vout or '***Failed' in vout
-                        if has_cpp_fail:
-                            print(f"    [{_C['green']}OK{_C['reset']}] deepf2c fails on {tn}")
-                        elif 'PASS' in vout and '0 FAIL' in vout:
-                            print(f"    [{_C['red']}FAIL{_C['reset']}] deepf2c PASSES on {tn} — invalid test case")
+                        if not _checkpoint(_verify_test_fails(tn),
+                                f'deepf2c PASSES on {tn} — invalid test case'):
                             all_valid = False
                             break
-                        else:
-                            print(f"    [{_C['yellow']}WARN{_C['reset']}] Unclear result for {tn}:")
-                            print(f"    {vout[-500:]}")
-                            all_valid = False
-                            break
-                        # Verify Fortran built and ran
-                        fort_exe = PROJECT_ROOT / 'build_test' / 'gen' / tn / f'f2c_{tn}_ifort'
-                        if not fort_exe.exists():
-                            fort_exe = PROJECT_ROOT / 'build_test' / 'gen' / tn / f'f2c_{tn}_gfortran'
-                        if not fort_exe.exists():
-                            print(f"    [{_C['red']}FAIL{_C['reset']}] Fortran binary not found for {tn}")
+                        if not _checkpoint(_verify_test_passes_fortran(tn),
+                                f'Fortran binary not found for {tn}'):
                             all_valid = False
                             break
 
@@ -907,31 +949,45 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                     _save()
                     continue
 
-                # ── Phase 3: Git commit ────────────────────────────
-                print(f"    [{_C['cyan']}fix phase 3/4{_C['reset']}] Committing test cases ...")
-                commit_msg = f"gap: {next_stem} — siege cycle {key}"
-                commit_files = sorted(f for f in new_tests if not f.endswith('.txt'))
-                add_cmd = ['git', 'add'] + commit_files
-                subprocess.run(add_cmd, cwd=PROJECT_ROOT, check=False)
-                cr = subprocess.run(['git', 'commit', '-m', commit_msg],
-                                    cwd=PROJECT_ROOT, capture_output=True, text=True)
-                if cr.returncode == 0:
-                    print(f"    [{_C['green']}OK{_C['reset']}] Committed: {commit_msg}")
-                else:
-                    if 'nothing to commit' in (cr.stdout + cr.stderr):
-                        print(f"    [{_C['yellow']}WARN{_C['reset']}] Nothing to commit (already staged?)")
+                # ── Phase 3: Script commits gap test (agent never touches git) ──
+                print(f"    [{_C['cyan']}fix phase 3/4{_C['reset']}] Committing gap test ...")
+                test_files = _collect_new_test_files(tests_before, _snapshot_test_files())
+                if test_files:
+                    commit_msg = f"gap: {next_stem} — {fail_summary[:60]}"
+                    subprocess.run(['git', 'add'] + test_files, cwd=PROJECT_ROOT, check=False)
+                    cr = subprocess.run(['git', 'commit', '-m', commit_msg],
+                                        cwd=PROJECT_ROOT, capture_output=True, text=True)
+                    if cr.returncode == 0:
+                        print(f"    [{_C['green']}OK{_C['reset']}] Committed: {commit_msg[:80]}")
                     else:
-                        print(f"    [{_C['red']}FAIL{_C['reset']}] Git commit failed: {cr.stderr[-200:]}")
+                        err = (cr.stdout + cr.stderr)[-200:]
+                        print(f"    [{_C['yellow']}WARN{_C['reset']}] git commit: {err}")
 
                 # ── Phase 4: TDD fix via loop.py ───────────────────
                 print(f"    [{_C['cyan']}fix phase 4/4{_C['reset']}] Running loop.py --update for TDD fix ...")
                 loop_cmd = [sys.executable, str(PROJECT_ROOT / 'loop.py'),
                            '--agent', agent, '--update', '--wait', '5']
                 lr = subprocess.run(loop_cmd, cwd=PROJECT_ROOT, timeout=3600)
-                if lr.returncode == 0:
-                    print(f"    [{_C['green']}OK{_C['reset']}] loop.py completed — all tests PASS")
+
+                # ── Checkpoint C: loop.py MUST NOT modify tests/ ──
+                tests_dirty = _git_diff_dir('tests')
+                if not _checkpoint(not tests_dirty,
+                        f'loop.py modified tests/: {tests_dirty}', 'tests'):
+                    stem_status[next_key] = STATE_WIP
+                    _save()
+                    continue
+
+                # ── Checkpoint D: full regression must PASS ──
+                if lr.returncode != 0:
+                    reg_rc, reg_out = _run_full_regression()
+                    if not _checkpoint(reg_rc == 0,
+                            f'Full regression FAILED (exit={reg_rc}):\n{reg_out[-500:]}',
+                            'src'):
+                        stem_status[next_key] = STATE_WIP
+                        _save()
+                        continue
                 else:
-                    print(f"    [{_C['yellow']}WARN{_C['reset']}] loop.py exited {lr.returncode} — some tests may still fail")
+                    print(f"    [{_C['green']}OK{_C['reset']}] loop.py completed — all tests PASS")
 
                 # ── Reconvert after src/ changes ──────────────────
                 src_after = _snapshot_src_files()
@@ -956,22 +1012,12 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                 print(f"    auto-fix gave up after {MAX_FIX_ATTEMPTS} attempts — "
                       f"{next_key} stays {_color_status(status)}")
                 # Advance to next TODO on give-up
-                for k in stem_status:
-                    if stem_status[k] == STATE_TODO:
-                        stem_status[k] = STATE_WIP
-                        sd, fn = k.split('/', 1)
-                        (build_curr / sd / f'{Path(fn).stem}.o').unlink(missing_ok=True)
-                        _save()
-                        break
+                _advance_next_todo(stem_status, build_curr)
+                _save()
         else:
             # Advance to next TODO even on failure (non-fix mode)
-            for k in stem_status:
-                if stem_status[k] == STATE_TODO:
-                    stem_status[k] = STATE_WIP
-                    sd, fn = k.split('/', 1)
-                    (build_curr / sd / f'{Path(fn).stem}.o').unlink(missing_ok=True)
-                    _save()
-                    break
+            _advance_next_todo(stem_status, build_curr)
+            _save()
 
         if not keep_going:
             # Only one WIP iteration per run, exit after one attempt

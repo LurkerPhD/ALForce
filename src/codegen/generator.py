@@ -3388,7 +3388,7 @@ class CppGenerator:
             base_size = self._compute_total_size(base_dims)
             # Compute 0-based pointer offset with multi-dimensional support.
             # For column-major: flat_idx_0based = (i-1) + (j-1)*dim1
-            if bindices and aindices and len(bindices) >= 2 and len(base_dims) >= 1:
+            if bindices and aindices and len(bindices) >= 2 and len(aindices) >= 2 and len(base_dims) >= 1:
                 base_dim0 = int(base_dims[0][0]) if isinstance(base_dims[0], list) else int(base_dims[0])
                 bi_flat = (int(bindices[0]) - 1) + (int(bindices[1]) - 1) * base_dim0
                 ai_flat = (int(aindices[0]) - 1) + (int(aindices[1]) - 1) * base_dim0
@@ -3413,7 +3413,7 @@ class CppGenerator:
                 if aname.lower() in equiv_map:
                     del equiv_map[aname.lower()]
                 # Compute flat offset for swapped case (multi-dim support)
-                if len(new_bindices) >= 2 and len(base_dims) >= 1:
+                if len(new_bindices) >= 2 and len(new_aindices) >= 2 and len(base_dims) >= 1:
                     bdim1_sw = int(base_dims[0][0]) if isinstance(base_dims[0], list) else int(base_dims[0])
                     _bi2 = (int(new_bindices[0]) - 1) + (int(new_bindices[1]) - 1) * bdim1_sw
                     _ai2 = (int(new_aindices[0]) - 1) + (int(new_aindices[1]) - 1) * bdim1_sw

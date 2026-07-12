@@ -504,6 +504,12 @@ def _regenerate_makefiles(build_dir: Path, converted: set[str], fflags: str, cxx
     build_bd  = build_dir / 'bd'
     build_mds = build_dir / 'mds'
 
+    # Ensure directories exist (may not after --fresh wipe)
+    build_dir.mkdir(parents=True, exist_ok=True)
+    build_mis.mkdir(parents=True, exist_ok=True)
+    build_bd.mkdir(parents=True, exist_ok=True)
+    build_mds.mkdir(parents=True, exist_ok=True)
+
     (build_dir / 'Makefile').write_text(
         _gen_root_makefile(build_dir, cxxflags))
     (build_mis / 'Makefile').write_text(

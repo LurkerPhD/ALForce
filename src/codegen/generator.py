@@ -12836,6 +12836,16 @@ class CppGenerator:
                             sym = FORTRAN_INTRINSIC_TO_C[fn.upper()]
                             args = i.get("args", [])
                             arg_strs = [self._expr_str(a) for a in args]
+                            # DBLE on an already-double argument is a no-op.
+                            # Skip the call since the runtime has no dble(double).
+                            if fn.upper() == "DBLE" and args:
+                                a0 = args[0]
+                                if isinstance(a0, dict) and a0.get("__type__") == "Identifier":
+                                    aname = a0.get("name", "").lower()
+                                    atype = self._local_var_types.get(aname, "")
+                                    if atype == "f2c_double":
+                                        parts.append(arg_strs[0])
+                                        continue
                             # SIZEOF on arr/arr_view: total bytes = element_count * sizeof(element)
                             if fn.upper() == "SIZEOF" and args:
                                 first_arg = args[0]
@@ -15518,6 +15528,17 @@ class CppGenerator:
                             dim_idx = dim - 1
                             if dim_idx < len(shape_params):
                                 return shape_params[dim_idx]
+                # DBLE on an already-double argument is a no-op.  Skip the call
+                # since the runtime only has dble(float) and dble(integer), not
+                # dble(double) — and f2c_real == f2c_double when F2C_REAL_IS_DOUBLE.
+                if name.upper() == "DBLE" and args:
+                    a0 = args[0]
+                    if isinstance(a0, dict) and a0.get("__type__") == "Identifier":
+                        aname = a0.get("name", "").lower()
+                        atype = self._local_var_types.get(aname, "")
+                        # f2c_double is always double regardless of -i8/-r8 flags
+                        if atype == "f2c_double":
+                            return arg_strs[0]
                 return f"{c_func}({', '.join(arg_strs)})"
             # DEC-style comma substring: CHARACTER_VAR(start, end) → CHARACTER_VAR.substr(start, end)
             # Fortran extension: chrx(2,4) is equivalent to chrx(2:4) for CHARACTER variables

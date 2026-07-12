@@ -11920,9 +11920,9 @@ class CppGenerator:
             alt_labels = []
 
         # Build final arg list in proper order using subroutine params
-        callee_params = getattr(self, '_subroutine_params', {}).get(name.lower(), [])
+        callee_params = getattr(self, '_subroutine_params', {}).get(name.lower(), None)
         # Fallback: look up params from parse result for cross-file subroutines
-        if not callee_params and name_upper in self._known_subroutines:
+        if callee_params is None and name_upper in self._known_subroutines:
             _pr = getattr(self, '_parse_result', None)
             if _pr:
                 for _fi in _pr.get("files", []):
@@ -11935,16 +11935,18 @@ class CppGenerator:
                             if _e.get("name", "").upper() == name_upper:
                                 callee_params = _e.get("params", [])
                                 break
-                        if callee_params:
+                        if callee_params is not None:
                             break
-                    if callee_params:
+                    if callee_params is not None:
                         break
+            if callee_params is None:
+                callee_params = []  # Found in known_subroutines but not in parse result
         # Determine if this is a cross-file call (callee defined in another file).
         # For cross-file calls, we must not pass more args than the definition has,
         # because the definition's header declaration is already included.
         _is_cross_file = (name_lower in getattr(self, '_func_def_file', {}) and
                           self._func_def_file.get(name_lower) != self._current_file_id)
-        if callee_params:
+        if callee_params is not None and callee_params:
             all_arg_strs = []
             alt_idx = 0
             arg_idx = 0
@@ -11978,7 +11980,8 @@ class CppGenerator:
             if not _is_cross_file:
                 all_arg_strs.extend(arg_strs[arg_idx:])
         else:
-            # Fallback: regular args only (alt-return uses RAX)
+            # Fallback: callee not in _known_subroutines, no param info found.
+            # Use actual call site args.
             all_arg_strs = arg_strs[:]
 
         # Pad with nullptr if function signature has extra params (from calls with more args).

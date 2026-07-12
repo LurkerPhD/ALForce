@@ -4800,6 +4800,12 @@ class CppGenerator:
         # single-file mode pack gets the intrinsic skip check below.
         if name_upper in self._known_subroutines or name_lower in self._known_subroutines:
             return
+        # Skip if this name has declared dimensions in the current function
+        # scope (it's an array variable, not a function call).  Exception:
+        # names that are ALSO known subroutines (e.g., NWDS is both a COMMON
+        # array and a function) still need forward decls.
+        if self._get_var_dim(name_lower) and name_lower not in self._func_def_file:
+            return
         # Skip if this name is already a declared variable (COMMON, local, etc.)
         # EXTERNAL names are exempt — they need forward declarations even if a
         # Fortran type declaration (e.g. INTEGER CFRUNC) adds them to var_types.

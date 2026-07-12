@@ -8134,11 +8134,14 @@ class CppGenerator:
                 for _albl in _s.get("allowed_labels", []):
                     self._goto_target_labels.add(_albl)
         # Ensure external subroutines get forward declarations
-        for _s in _all_entry_body:
-            if isinstance(_s, dict) and _s.get("__type__") == "Call":
-                _cname_up = _s.get("name", "").upper()
-                if _cname_up and _cname_up in self._known_subroutines:
-                    self._known_subroutines.discard(_cname_up)
+        # NOTE: we do NOT discard from _known_subroutines here because the
+        # cross-file #include mechanism already provides declarations for
+        # functions defined in other files (via _collect_cross_file_refs).
+        # Discarding here causes _emit_call to emit inline forward decls
+        # with "void" return that conflict with the header's declaration
+        # (e.g., f2c_integer return for ENTRY A42K8 from a42a8.f).
+        # The #include path ensures forward declarations are available
+        # without the inline decl conflict.
         if hasattr(self, '_extern_sub_decls'):
             for _s in _all_entry_body:
                 if isinstance(_s, dict) and _s.get("__type__") == "Call":

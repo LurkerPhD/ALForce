@@ -1659,7 +1659,11 @@ class CppGenerator:
                             else:
                                 _e_c_ret = "char"
                     else:
-                        _e_c_ret = "void"
+                        # Subroutine ENTRY points may be called as functions
+                        # (e.g., I = FACSF(UNIVC) in ffread.f).  Use f2c_integer
+                        # as the default return type to support both subroutine
+                        # and function calling conventions.
+                        _e_c_ret = "f2c_integer"
                     has_params = bool(eparams and any(p.get("type") != "alt_return" for p in eparams))
                     if not has_params:
                         self._emit(f"{_e_c_ret} {self._abi_name(ename)}();")
@@ -7393,9 +7397,10 @@ class CppGenerator:
                 parent_name = parent.get("name", "unknown")
                 parent_sym = self._abi_name(parent_name)
                 self._emit(f"// Entry alias: {ename}")
-                self._emit(f"void {sym_name}() {{")
+                self._emit(f"f2c_integer {sym_name}() {{")
                 self.indent_level += 1
                 self._emit(f"{parent_sym}();")
+                self._emit("return 0;")
                 self.indent_level -= 1
                 self._emit("}")
                 self._emit()
@@ -7449,10 +7454,11 @@ class CppGenerator:
                     parent_sym = self._abi_name(parent_name)
                     flag_name = f"_f2c_entry_flag_{parent_name.lower()}_{ename.lower()}"
                     self._emit(f"// Entry dispatch: {ename}")
-                    self._emit(f"void {sym_name}() {{")
+                    self._emit(f"f2c_integer {sym_name}() {{")
                     self.indent_level += 1
                     self._emit(f"{flag_name} = true;")
                     self._emit(f"{parent_sym}();")
+                    self._emit("return 0;")
                     self.indent_level -= 1
                     self._emit("}")
                     self._emit()
@@ -7478,8 +7484,9 @@ class CppGenerator:
                             if _vn:
                                 self._char_vars.add(_vn)
 
+            self._current_subr_entry_int_ret = (parent.get("__type__") != "Function")
             self._emit(f"// Entry: {ename}")
-            self._emit(f"void {sym_name}() {{")
+            self._emit(f"f2c_integer {sym_name}() {{")
             self.indent_level += 1
             self.current_function = ename.lower()
             self._is_function = False
@@ -7644,8 +7651,10 @@ class CppGenerator:
                 if entry.get("alternate_returns", 0) > 0:
                     self._emit("return _f2c_alt_ret;")
                 else:
-                    self._emit("return;")
+                    self._emit("return 0;")
 
+            if hasattr(self, '_current_subr_entry_int_ret'):
+                del self._current_subr_entry_int_ret
             self.indent_level -= 1
             self._emit("}")
             self._emit()
@@ -7833,7 +7842,11 @@ class CppGenerator:
             _final_ret = _entry_explicit if _entry_explicit else _parent_ret_type
             entry_ret_type = self._c_type(_final_ret)
         else:
-            entry_ret_type = "f2c_integer" if ealt_returns > 0 else "void"
+            # Subroutine ENTRY points use f2c_integer return to support
+            # both subroutine calls (discard return) and function calls
+            # (assign return, e.g. I = FACSF(UNIVC) in ffread.f).
+            entry_ret_type = "f2c_integer"
+        self._current_subr_entry_int_ret = (parent_type != "Function")
         self._emit(f"// Entry: {ename}")
         self._emit(f"{entry_ret_type} {sym_name}({param_str}) {{")
         self.indent_level += 1
@@ -8242,8 +8255,10 @@ class CppGenerator:
             if ealt_returns > 0:
                 self._emit("return _f2c_alt_ret;")
             else:
-                self._emit("return;")
+                self._emit("return 0;")
 
+        if hasattr(self, '_current_subr_entry_int_ret'):
+            del self._current_subr_entry_int_ret
         self.indent_level -= 1
         self._emit("}")
         self._emit()
@@ -12718,6 +12733,8 @@ class CppGenerator:
             self._emit("return _result_val;")
         elif alt_count > 0:
             self._emit("return _f2c_alt_ret;")
+        elif getattr(self, '_current_subr_entry_int_ret', False):
+            self._emit("return 0;")
         else:
             self._emit("return;")
 
@@ -17204,7 +17221,11 @@ class CppGenerator:
                             else:
                                 _e_c_ret = "char"
                     else:
-                        _e_c_ret = "void"
+                        # Subroutine ENTRY points may be called as functions
+                        # (e.g., I = FACSF(UNIVC) in ffread.f).  Use f2c_integer
+                        # as the default return type to support both subroutine
+                        # and function calling conventions.
+                        _e_c_ret = "f2c_integer"
                     eparam_strs = []
                     e_alt_count = 0
                     for p in eparams:

@@ -8195,8 +8195,13 @@ class CppGenerator:
         if _shared_start < len(parent_body):
             self._emit("// Shared body from parent")
             for _s in parent_body[_shared_start:]:
-                # Skip Declaration statements already emitted
+                # Skip Declaration statements already emitted, but still emit
+                # any label on them so that goto targets from the shared body
+                # (which are emitted after the skip) resolve correctly.
                 if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                    _decl_label = _s.get("label", 0)
+                    if _decl_label:
+                        self._emit(f"label_{_decl_label}: ;")
                     continue
                 # Skip Subroutine nodes (other ENTRY definitions)
                 if isinstance(_s, dict) and _s.get("__type__") == "Subroutine":

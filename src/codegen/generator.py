@@ -7375,6 +7375,13 @@ class CppGenerator:
         sym_name = self._abi_name(ename)
         eparams = entry.get("params", [])
         has_params = bool(eparams and any(p.get("type") != "alt_return" for p in eparams))
+        # Collect entry param names for scope-checking symbolic dims
+        entry_param_names: set = set()
+        for _p in eparams:
+            if _p.get("type") != "alt_return":
+                _pn = _p.get("name", "").lower()
+                if _pn:
+                    entry_param_names.add(_pn)
         # Prefer the adjusted position from _entry_positions, then raw body_pos
         body_pos = (_entry_positions.get(ename.lower(), -1) if _entry_positions 
                     else entry.get("body_pos", -1))
@@ -7500,8 +7507,6 @@ class CppGenerator:
                     vt = stmt.get("var_type", "")
                     if vt in ("COMMON", "PARAMETER"):
                         continue
-                    # Skip declarations with symbolic dims that reference param
-                    # names not present in this entry function.
                     _skip_decl = False
                     for vi in stmt.get("variables", []):
                         _dd = vi.get("dimension", [])
@@ -7510,9 +7515,39 @@ class CppGenerator:
                                 _ds = str(_d[0]) if len(_d) == 1 else str(_d[1])
                                 if not _ds.lstrip('-').isdigit() and '.' not in _ds:
                                     _ds_low = _ds.lower()
-                                    if _ds_low not in param_names:
+                                    # Check if this symbolic dim name is known in this entry's scope.
+                                    # It might be an entry param, a COMMON var, an implicit var from the
+                                    # shared body, or already emitted.  If unknown, the declaration
+                                    # can't use it as a constructor argument — emit a stub instead.
+                                    if (_ds_low not in entry_param_names
+                                        and _ds_low not in parent_common_names
+                                        and _ds_low not in self._emitted_vars
+                                        and _ds_low not in self._local_var_types):
                                         _skip_decl = True
+                                        break
+                        if _skip_decl:
+                            break
                     if _skip_decl:
+                        # Emit minimal stub (size 1) for declarations whose symbolic
+                        # dims reference names not available in this entry function.
+                        for vi in stmt.get("variables", []):
+                            vn = vi.get("name", "").lower()
+                            if vn and vn not in parent_common_names and vn not in _entry_shared_locals and vn not in _entry_equiv_names:
+                                if vn in self._emitted_vars:
+                                    continue
+                                _vt = vi.get("var_type", "") or stmt.get("var_type", "")
+                                if not _vt:
+                                    first = vn[0] if vn else 'x'
+                                    _vt = "INTEGER" if first in 'ijklmn' else "REAL"
+                                _ct = self._c_type(_vt)
+                                _nd = len(vi.get("dimension", []))
+                                if _nd == 2:
+                                    self._emit(f"static f2c::arr<{_ct}, 2> {_safe_ident(vn)}(1, 1);")
+                                elif _nd == 3:
+                                    self._emit(f"static f2c::arr<{_ct}, 3> {_safe_ident(vn)}(1, 1, 1);")
+                                else:
+                                    self._emit(f"static f2c::arr<{_ct}> {_safe_ident(vn)}(1);")
+                                self._emitted_vars.add(vn)
                         continue
                     for vi in stmt.get("variables", []):
                         vn = vi.get("name", "").lower()
@@ -7860,11 +7895,53 @@ class CppGenerator:
                 vt = stmt.get("var_type", "")
                 if vt in ("COMMON", "PARAMETER"):
                     continue
+                # scope (e.g. DIMENSION A(NCOLA) where NCOLA is a parent param
+                # but not an entry param).  These need stub declarations.
+                # NOTE: _local_var_types is NOT reset between parent function and
+                # entry wrapper, so dim names like ncola may be inherited from the
+                # parent's void* casts even though the entry doesn't have them.
+                _has_unknown_symbolic = False
+                for vi in stmt.get("variables", []):
+                    _dd = vi.get("dimension", [])
+                    for _d in _dd:
+                        if isinstance(_d, list) and len(_d) >= 1:
+                            _ds = str(_d[0])
+                            if not _ds.lstrip('-').isdigit() and '.' not in _ds:
+                                _ds_low = _ds.lower()
+                                if _ds_low in ('true', 'false'):
+                                    continue
+                                if _ds_low not in entry_param_names:
+                                    _has_unknown_symbolic = True
+                    if _has_unknown_symbolic:
+                        break
+                if _has_unknown_symbolic:
+                    for vi in stmt.get("variables", []):
+                        vn = vi.get("name", "").lower()
+                        if vn and vn not in parent_common_names and vn not in _entry_shared_locals and vn not in _entry_equiv_names:
+                            if vn in param_names or vn in self._emitted_vars:
+                                continue
+                            _vt = vi.get("var_type", "") or stmt.get("var_type", "")
+                            if not _vt:
+                                first = vn[0] if vn else 'x'
+                                _vt = "INTEGER" if first in 'ijklmn' else "REAL"
+                            _ct = self._c_type(_vt)
+                            _nd = len(vi.get("dimension", []))
+                            if _nd == 2:
+                                self._emit(f"static f2c::arr<{_ct}, 2> {_safe_ident(vn)}(1, 1);")
+                            elif _nd == 3:
+                                self._emit(f"static f2c::arr<{_ct}, 3> {_safe_ident(vn)}(1, 1, 1);")
+                            else:
+                                self._emit(f"static f2c::arr<{_ct}> {_safe_ident(vn)}(1);")
+                            self._emitted_vars.add(vn)
+                    continue
                 for vi in stmt.get("variables", []):
                     vn = vi.get("name", "").lower()
                     if vn and vn not in parent_save_names and vn not in parent_common_names and vn not in _entry_shared_locals and vn not in _entry_equiv_names:
                         parent_decls.append(stmt)
+        _pre_declared_implicits: set = set()
         if parent_decls:
+            # Pre-declare any symbolic dim names referenced by parent declarations
+            # that are not in the entry's param scope (e.g. ncola, nrowa, ncolb).
             self._emit("// Local variables (shared from parent)")
             for decl in parent_decls:
                 self._emit_declaration(decl, skip_names=param_names | parent_common_names | _entry_shared_locals | _entry_equiv_names, unit=parent)
@@ -7877,6 +7954,8 @@ class CppGenerator:
         _excluded.update(parent_save_names)
         _excluded.update(parent_common_names)
         _excluded.update(_entry_shared_locals)
+        # Exclude pre-declared symbolic dims from implicit vars (they're already emitted)
+        _excluded.update(_pre_declared_implicits)
         for _d in parent_decls:
             for _vi in _d.get("variables", []):
                 if isinstance(_vi, dict):

@@ -58,6 +58,7 @@ def test_stability(candidates: list[str], path_bit: str) -> bool:
             state['stem_status'][k] = 'PASS' if k in candidates else 'TODO'
     with open(F2C_STATE, 'w') as f:
         json.dump(state, f, indent=2)
+        f.write('\n')
 
     tag = '-'.join(c.replace('mis/', '') for c in candidates)[:80]
     print(f"    Candidates ({len(candidates)}): [{tag}]", flush=True)

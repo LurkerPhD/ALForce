@@ -3771,7 +3771,32 @@ class CppGenerator:
                         # Check if base is a different arr_view/common_arr variant -> use auto&
                         base_type = self._local_var_types.get(base_name, "")
                         if base_type and base_type != alias_type:
-                            self._emit(f"auto& {safe_name} = {safe_base};")
+                            # Alias has different dimensionality from base
+                            # (e.g. S(12,12) ≡ KE(144)).  auto& would deduce base's
+                            # type (1D), not the alias type (2D).  Emit a new arr
+                            # wrapping the base's data pointer with alias dims.
+                            _ad = alias_dims
+                            _resolved = []
+                            for _d in _ad:
+                                if isinstance(_d, list) and len(_d) >= 2:
+                                    try:
+                                        _resolved.append(str(int(_d[1]) - int(_d[0]) + 1))
+                                    except (ValueError, TypeError):
+                                        _resolved.append("0")
+                                elif isinstance(_d, list) and len(_d) >= 1:
+                                    try:
+                                        _resolved.append(str(int(_d[0])))
+                                    except (ValueError, TypeError):
+                                        _resolved.append("0")
+                                else:
+                                    try:
+                                        _resolved.append(str(int(_d)))
+                                    except (ValueError, TypeError):
+                                        _resolved.append("0")
+                            _n_dim = len(_resolved)
+                            _arr_type = alias_type
+                            self._emit(f"{_arr_type} {safe_name}({safe_base}.data(), std::array<int, {_n_dim}>{{{', '.join(_resolved)}}});")
+                            self._local_var_types[vname] = _arr_type
                         else:
                             self._emit(f"{alias_type}& {safe_name} = {safe_base};")
                         self._local_var_types[vname] = alias_type

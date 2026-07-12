@@ -7668,6 +7668,12 @@ class CppGenerator:
         self._used_labels = set()
         self._emitted_cont_labels = set()
         self._goto_target_labels = set()
+        # Reset DO loop tracking so that for loops in the shared body
+        # don't inherit parent function's _do_vars.  Otherwise _emit_do
+        # emits inline 'for (f2c_integer var = ...)' declarations that
+        # get crossed by backward goto targets before the for loop.
+        self._do_vars = set()
+        self._hoisted_do_vars = set()
 
         # Populate _char_vars from parent CHARACTER declarations (shared locals)
         for _s in parent.get("body", []):
@@ -8211,13 +8217,16 @@ class CppGenerator:
         )
         if _shared_start < len(parent_body):
             self._emit("// Shared body from parent")
+            # Reset _do_vars so _emit_do uses the else branch
+            # (for (var = ...)) instead of inline decls.  The implicit
+            # variable scan above (line ~8119) calls _collect_stmt_names
+            # which adds DoLoop var_names to self._do_vars, but those
+            # inline f2c_integer declarations get crossed by any backward
+            # goto that targets a label before the for loop.
+            self._do_vars = set()
+            self._hoisted_do_vars = set()
             # Pre-scan shared body for DO loop variables and declare them at
-            # function scope to avoid goto-crosses-init errors.  When a goto
-            # from inside the shared body's for loop targets a label before
-            # the for loop (which is in the ENTRY body), C++ rejects the
-            # inline declaration in the for statement.  By pre-declaring the
-            # variable, _emit_do uses "for (var = ...)" instead of
-            # "for (f2c_integer var = ...)".
+            # function scope to avoid goto-crosses-init errors.
             _shared_do_vars: set = set()
             def _collect_do_vars_recursive(ss):
                 for _s in ss:

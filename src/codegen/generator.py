@@ -1055,9 +1055,15 @@ class CppGenerator:
                     if not _rt:
                         _first = _uname[0].lower() if _uname else ''
                         _rt = "INTEGER" if _first in 'ijklmn' else "REAL"
-                    self._global_func_ret_types[_uname.lower()] = self._c_type(_rt)
+                    _c_rt = self._c_type(_rt)
+                    self._global_func_ret_types[_uname.lower()] = _c_rt
                     if _rt.upper().startswith("CHARACTER") and "*" in _rt:
                         self._char_star_returns.add(_uname.lower())
+                    # ENTRY points inherit the parent function's return type
+                    for _entry in _unit.get("entries", []):
+                        _ename = _entry.get("name", "").lower()
+                        if _ename:
+                            self._global_func_ret_types[_ename] = _c_rt
 
         # Phase 0.75: Global pre-scan — collect module procedure names across ALL files
         # so that _abi_name() can resolve module-qualified symbols (F2C_ABI_MODULE)
@@ -1776,9 +1782,6 @@ class CppGenerator:
                         if _hdr and _hdr in _cf_headers:
                             continue
                     _abi_fn = self._abi_name(_fn)
-                    # Use f2c_integer return type (default for external functions)
-                    # unless a return type is known
-                    _ret = self._func_ret_types.get(_fn.lower(), "f2c_integer")
                     # Look up actual parameter count from parse results
                     _params = []
                     for _fi in parse_result.get("files", []):
@@ -1796,6 +1799,15 @@ class CppGenerator:
                                 break
                         if _params:
                             break
+                    # Subroutines return void unless they have alternate returns
+                    # (which use f2c_integer return to encode the RAX branch).
+                    if _fn.lower() in self._func_ret_types:
+                        _ret = self._func_ret_types[_fn.lower()]
+                    elif _params:
+                        _has_alt = any(p.get("type") == "alt_return" for p in _params)
+                        _ret = "f2c_integer" if _has_alt else "void"
+                    else:
+                        _ret = "void"
                     if _params:
                         _n = len([p for p in _params if p.get("type") != "alt_return"])
                         _void_params = ", ".join(["void*"] * _n) if _n else "void"

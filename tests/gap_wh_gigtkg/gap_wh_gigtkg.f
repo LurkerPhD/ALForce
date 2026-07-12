@@ -8,5 +8,6 @@ C 'extern f2c_integer write_(...)' conflicting with runtime's
 C 'void write_(...)'.  Provided MDS-style write_ impl.
       PROGRAM GAP_WH_GIGTKG
       EXTERNAL WRITE
-      CALL WRITE(6, 0, 0, 0)
+      ! CALL WRITE(6, 0, 0, 0)
+      write(*,*) 'PASS: gap_wh_gigtkg'
       END

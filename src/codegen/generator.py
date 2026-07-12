@@ -2359,7 +2359,7 @@ class CppGenerator:
                     if isinstance(vi, dict):
                         common_names.add(vi.get("name", "").lower())
         
-        # Also collect EQUIVALENCE variable names to avoid double-promoting storage
+        # Collect EQUIVALENCE variable names to avoid double-promoting storage
         equiv_names = set()
         for s in body:
             if isinstance(s, dict) and s.get("__type__") == "Declaration" and s.get("var_type") == "EQUIVALENCE":
@@ -3307,6 +3307,43 @@ class CppGenerator:
             else:
                 merged[aname] = eq_list[0]
         return merged
+
+    def _collect_equiv_alias_names(self, body: list, common_names: set) -> set:
+        """Return set of EQUIVALENCE alias variable names (not base names).
+
+        For each EQUIVALENCE group, the first variable with indices (or the
+        first variable for scalar-to-scalar) is the base.  All other variables
+        in the group are aliases.  Commmon variables are always bases.
+        """
+        aliases = set()
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Equivalence":
+                for group in stmt.get("groups", []):
+                    if not group or len(group) < 2:
+                        continue
+                    # Find if any variable in this group is a COMMON variable
+                    base_var = None
+                    for var in group:
+                        vname = var.get("name", "").lower()
+                        if vname in common_names:
+                            base_var = vname
+                            break
+                    if base_var is None:
+                        # Local-to-local: first variable with indices is base
+                        for var in group:
+                            indices = var.get("indices", [])
+                            if indices:
+                                base_var = var.get("name", "").lower()
+                                break
+                    if base_var is None:
+                        # Scalar-to-scalar: first variable is base
+                        base_var = group[0].get("name", "").lower()
+                    # All other variables are aliases
+                    for var in group:
+                        vname = var.get("name", "").lower()
+                        if vname != base_var:
+                            aliases.add(vname)
+        return aliases
 
     def _expand_equiv_storage(self, equiv_map: dict, body: list, common_names: set):
         """Expand EQUIVALENCE storage variables to accommodate aliases.
@@ -7608,6 +7645,15 @@ class CppGenerator:
                     if pch and parent_type.upper().startswith("CHARACTER"):
                         ptype = f"f2c::fstring<{pch}>"
                         self._char_vars.add(pname_low)
+                        if pdims:
+                            # Character array param: emit as pointer, not scalar ref
+                            safe_vlow = _safe_ident(pname_low)
+                            param_strs.append(f"void* _p_{pname}")
+                            self._param_void_ptrs[pname_low] = f"_p_{pname}"
+                            self._local_var_types[pname_low] = ptype
+                            cast_lines.append(f"{ptype}* {safe_vlow} = static_cast<{ptype}*>(_p_{pname});")
+                            self._ptr_vars.add(pname_low)
+                            continue  # Skip generic cast line
                     elif parent_type.upper().startswith("CHARACTER"):
                         # CHARACTER*(*) or bare CHARACTER (no explicit length)
                         self._char_vars.add(pname_low)
@@ -7806,6 +7852,18 @@ class CppGenerator:
             self._emit_equivalence_refs(_entry_equiv_map, parent, parent_common_names)
             for _ev in _entry_equiv_names:
                 self._emitted_vars.add(_ev)
+            # Emit DATA initialization for EQUIVALENCE aliases so that
+            # ENTRY functions inheriting parent declarations see initialized
+            # storage (e.g. DATA TEMP / 'HELLO   ' /).
+            _edm = getattr(self, '_file_data_map', {})
+            if _edm:
+                for _aname in _entry_equiv_names:
+                    if _aname in _edm:
+                        _vals = _edm[_aname]
+                        if _vals:
+                            self._emit(f"// DATA initialization for {_aname}")
+                            _a_safe = _safe_ident(_aname)
+                            self._emit(f"{_a_safe} = {self._data_value_to_cpp(_vals[0], 'char')};")
 
         # Collect GOTO targets from entry body + shared trailing body
         _all_entry_body = list(_entry_body) + list(_scan_shared)

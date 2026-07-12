@@ -11921,6 +11921,10 @@ class CppGenerator:
 
         # Build final arg list in proper order using subroutine params
         callee_params = getattr(self, '_subroutine_params', {}).get(name.lower(), None)
+        # Track whether params were found with a genuine definition (either in
+        # _subroutine_params or the parse-result fallback), as opposed to the
+        # synthetic "no param info available" sentinel.
+        _found_real_params = callee_params is not None
         # Fallback: look up params from parse result for cross-file subroutines
         if callee_params is None and name_upper in self._known_subroutines:
             _pr = getattr(self, '_parse_result', None)
@@ -11929,15 +11933,17 @@ class CppGenerator:
                     for _u in _fi.get("units", []):
                         if _u.get("name", "").upper() == name_upper and _u.get("__type__") == "Subroutine":
                             callee_params = _u.get("params", [])
+                            _found_real_params = True
                             break
                         # Check entries
                         for _e in _u.get("entries", []):
                             if _e.get("name", "").upper() == name_upper:
                                 callee_params = _e.get("params", [])
+                                _found_real_params = True
                                 break
-                        if callee_params is not None:
+                        if _found_real_params:
                             break
-                    if callee_params is not None:
+                    if _found_real_params:
                         break
             if callee_params is None:
                 callee_params = []  # Found in known_subroutines but not in parse result
@@ -11983,6 +11989,14 @@ class CppGenerator:
             # Fallback: callee not in _known_subroutines, no param info found.
             # Use actual call site args.
             all_arg_strs = arg_strs[:]
+            # Cross-file call with 0 declared params (genuinely found in
+            # _subroutine_params or parse-result fallback) but >0 call-site
+            # args: the definition-side header (generated in a prior cycle)
+            # declares 0 params; match it to avoid C++ "too many arguments"
+            # error.  Fortran allows this via -fallow-argument-mismatch, and
+            # the extra args are simply ignored by the callee.
+            if _is_cross_file and _found_real_params and not callee_params:
+                all_arg_strs = []
 
         # Pad with nullptr if function signature has extra params (from calls with more args).
         # Only for same-file calls — cross-file definitions don't have the extra params.

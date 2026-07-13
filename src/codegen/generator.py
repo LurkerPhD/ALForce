@@ -15667,7 +15667,7 @@ class CppGenerator:
                         pass
                 return str(self.int_width)  # fallback
             if name.upper() == "TRIM" and node.get("args"):
-                return f"{self._expr_str(node.get('args', [])[0])}.to_string()"
+                return f"{self._expr_str(node.get('args', [])[0])}.trim().to_string()"
             if name.upper() == "LEN" and node.get("args"):
                 arg0 = node.get("args")[0]
                 if isinstance(arg0, dict) and arg0.get("__type__") == "Identifier":
@@ -16477,6 +16477,13 @@ class CppGenerator:
                         return _is_fp_expr(n.get("left", {})) or _is_fp_expr(n.get("right", {}))
                     if nt == "FunctionCall":
                         rtype = self._get_func_call_type(n).lower()
+                        # Check if this FunctionCall is actually an array reference
+                        # (parser produces FunctionCall for array access when the
+                        # name was not explicitly declared before use).
+                        # Array elements of CHARACTER type should not trigger FP comparison.
+                        _fc_name = n.get("name", "").lower()
+                        if _fc_name and self._get_var_dim(_fc_name) and _fc_name in getattr(self, '_char_vars', set()):
+                            return False
                         return any(t in rtype for t in ("real", "double", "float", "complex"))
                     return False
                 has_fp = (isinstance(left_node, dict) and _is_fp_expr(left_node)) or \

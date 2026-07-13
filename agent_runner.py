@@ -33,6 +33,7 @@ def _run_copilot(prompt: str, env: Optional[dict] = None,
     cmd = ["copilot", "-p", prompt, "--allow-all-tools"]
     if continue_session:
         cmd.append("--continue")
+    print(f"Running copilot with cmd: {' '.join(cmd)}")
     proc_env = None
     if env:
         base = dict(__import__('os').environ)
@@ -42,6 +43,7 @@ def _run_copilot(prompt: str, env: Optional[dict] = None,
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
         text=True,
         bufsize=1,
         universal_newlines=True,
@@ -54,11 +56,11 @@ def _run_copilot(prompt: str, env: Optional[dict] = None,
 def _run_claude(prompt: str, env: Optional[dict] = None,
                 cwd: Optional[str] = None,
                 continue_session: bool = True) -> int:
-    """调用 claude -p 非交互模式。"""
+    """调用 claude -p 非交互模式（直接输出到终端）。"""
+    cmd = ["claude", "-p", prompt, "--permission-mode", "auto"]
     if continue_session:
-        cmd = ["claude", "-p", prompt, "--continue", "--permission-mode", "auto"]
-    else:
-        cmd = ["claude", "-p", prompt, "--permission-mode", "auto"]
+        cmd.append("--continue")
+    print(f"Running claude with cmd: {' '.join(cmd)}")
     proc_env = None
     if env:
         base = dict(__import__('os').environ)
@@ -97,6 +99,7 @@ def _run_codex(prompt: str, env: Optional[dict] = None,
         cmd = ["codex", "exec", "resume", "--last", prompt]
     else:
         cmd = ["codex", "exec", prompt, "--sandbox", sandbox]
+    print(f"Running codex with cmd: {' '.join(cmd)}")
     proc_env = None
     if env:
         base = dict(__import__('os').environ)
@@ -106,6 +109,7 @@ def _run_codex(prompt: str, env: Optional[dict] = None,
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
         text=True,
         bufsize=1,
         universal_newlines=True,

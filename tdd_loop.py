@@ -361,7 +361,7 @@ def main():
         # 调用 agent（实时输出到终端）
         prompt = gen_prompt(test_name)
         print(f"[{ts()}] 调用 agent: {args.agent}")
-        run_agent(prompt, agent=args.agent,
+        run_agent(prompt, agent=args.agent, continue_session = False,
                   env=COPILOT_ENV if args.agent == "copilot" else None)
 
         # Revert if agent committed

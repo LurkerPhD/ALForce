@@ -8173,6 +8173,14 @@ class CppGenerator:
         # _shared_start.  Prevents label_235 etc. from being omitted.
         _initial_shared_start = _entry_start + len(_entry_body)
         if _entry_start >= 0 and _shared_start < _initial_shared_start:
+            # Reset _do_vars before the tail zone so that DoLoops in this
+            # first copy use 'for (var = ...)' instead of inline decls.
+            # The _shared_start retrocession causes the shared body to be
+            # emitted twice (tail zone + shared body loop).  Gotos from the
+            # second copy target labels inside the first copy's DoLoops,
+            # crossing inline 'for (f2c_integer var = ...)' declarations.
+            self._do_vars = set()
+            self._hoisted_do_vars = set()
             for _s in parent_body[_initial_shared_start:]:
                 if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
                     continue
@@ -14959,6 +14967,9 @@ class CppGenerator:
         known_types = self._func_ret_types
         if name in known_types:
             return known_types[name]
+        # Character-returning intrinsic: TRIM returns a (trimmed) character string
+        if name == "trim":
+            return "CHARACTER"
         # Fall back to implicit typing
         first = name[0] if name else 'i'
         return "f2c_integer" if first in 'ijklmn' else "f2c_real"

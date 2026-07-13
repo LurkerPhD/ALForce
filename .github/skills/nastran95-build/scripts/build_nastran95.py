@@ -553,8 +553,10 @@ def _setup_build_dir(build_dir: Path, cpp_candidates_dir: Path | None = None) ->
     # Symlink cpp_candidates into build dir so -I$(BUILD_DIR)/cpp_candidates works
     link = build_dir / 'cpp_candidates'
     if cpp_candidates.resolve() != link.resolve() and cpp_candidates.exists():
-        if link.is_symlink() or link.exists():
+        if link.is_symlink():
             link.unlink()
+        elif link.exists():
+            shutil.rmtree(link)
         _symlink_or_copy(cpp_candidates, link)
     # Symlink .cpp files from cpp_candidates/{mis,bd,mds} into build/{mis,bd,mds}
     # so the Makefile rules (e.g. "asdmap.o: asdmap.cpp") can find them.

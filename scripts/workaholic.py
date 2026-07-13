@@ -60,6 +60,7 @@ STATE_FILE = 'f2c_state.json'
 
 _C = {
     'green': '\033[32m', 'red': '\033[31m', 'yellow': '\033[33m',
+    'blue': '\033[34m', 'magenta': '\033[35m',
     'cyan': '\033[36m', 'bold': '\033[1m', 'reset': '\033[0m',
 }
 
@@ -343,7 +344,7 @@ RETRY_RESET_STATES = (
 # Edit this list to control which failures get the agent loop.
 FIX_TRIGGER_STATES = (
     STATE_BUILD,
-    STATE_DIFF,
+    # STATE_DIFF,
     # STATE_TIMEOUT,
     # STATE_SLOW,
     # STATE_CRASHED,
@@ -359,8 +360,8 @@ _STATUS_COLOR = {
     STATE_DIFF: _C['yellow'],
     STATE_TIMEOUT: _C['yellow'],
     STATE_SLOW: _C['yellow'],
-    STATE_CRASHED: _C['red'],
-    STATE_F2C_FAIL: _C['red'],
+    STATE_CRASHED: _C['magenta'],
+    STATE_F2C_FAIL: _C['blue'],
     'baseline': _C['cyan'],
 }
 FAIL_TYPES = tuple(k for k in _STATUS_COLOR if k not in (STATE_PASS, STATE_WIP, STATE_TODO))
@@ -476,12 +477,12 @@ def _run_benchmark_suite(nastran_exe: Path, timeout: int = 60) -> tuple[str, boo
 # baseline  — copy curr→latest on PASS, keep .o in curr
 
 def _strategy_next_key(stem_status: dict[str, str]) -> str:
-    """Default strategy: pick first TODO (→WIP) or WIP."""
+    """Default strategy: pick first TODO, WIP, or BUILD_FAIL (for retry)."""
     for s in stem_status:
         st = stem_status[s]
         if st == STATE_F2C_FAIL:
             continue
-        if st in (STATE_TODO, STATE_WIP):
+        if st in (STATE_TODO, STATE_WIP, STATE_BUILD):
             return s
     return ''
 
@@ -588,7 +589,7 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
         return (f"[{_C['green']}{_stats_pass}({pp:.1f}%){_C['reset']} | "
                 f"{_C['red']}{_stats_bf}({bp:.1f}%){_C['reset']} | "
                 f"{_C['yellow']}{_stats_be}({ep:.1f}%){_C['reset']} | "
-                f"{_C['red']}{_stats_ff}({fp:.1f}%){_C['reset']}] {total}")
+                f"{_C['blue']}{_stats_ff}({fp:.1f}%){_C['reset']}] {total}")
     _stats_pass = sum(1 for v in stem_status.values() if v == STATE_PASS)
     _stats_bf   = sum(1 for v in stem_status.values() if v == STATE_BUILD)
     _stats_be   = sum(1 for v in stem_status.values()
@@ -709,7 +710,7 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
         next_stem = Path(fname).stem
         old_status = stem_status[next_key]
 
-        if old_status == STATE_TODO:
+        if old_status in (STATE_TODO, STATE_BUILD):
             stem_status[next_key] = STATE_WIP
             fix_attempts[next_key] = 0
             _save()
@@ -761,7 +762,7 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
         build_nastran95._setup_build_dir(build_curr, cpp_candidates_dir=cpp_candidates)
 
         # Fresh WIP: delete stale .o so Make rebuilds from .cpp not old Fortran .o
-        if old_status == STATE_TODO:
+        if old_status in (STATE_TODO, STATE_BUILD):
             (build_curr / subdir / f'{next_stem}.o').unlink(missing_ok=True)
 
         # Build + benchmark

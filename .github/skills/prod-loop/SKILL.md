@@ -1,0 +1,133 @@
+---
+name: prod-loop
+description: 'Outer loop: 1-by-1 incremental Fortran→C++ replacement on a real project. Production-driven development — calls deepf2c externally via convert, builds mixed Fortran/C++, runs benchmark, promotes on PASS. Trigger words: prod-loop, prod loop, incremental replacement, outer loop, prod_loop.'
+argument-hint: '--config PATH [--resume] [--fix AGENT] [--incremental] [--keep-going] — Prod loop: 1-by-1 incremental replacement'
+user-invocable: true
+---
+
+# prod-loop — Outer Loop: Production-Driven Incremental Replacement
+
+> **🚫 Never modify `src/`.** This skill is only authorized to add test cases
+> (single `.f` files or multi-file directories) under `tests/`. Any deepf2c
+> source fix must be delegated to `deepf2c-tdd` via the bridge below.
+>
+> Allowed write operations:
+> - `tests/` — adding isolated test cases
+> - Project config (JSON) — prod loop setup
+> - `f2c_state.json` — prod loop state (managed by prod_loop.py only)
+
+> One-by-one incremental Fortran→C++ replacement on a real production project
+> (e.g. NASTRAN-95). Each stem is converted, built, and benchmarked
+> before advancing. The prod loop is driven by `prod_loop.py`.
+
+## When to Use
+
+- You have a real Fortran project that has been through `convert` (initial bulk f2c)
+- You want to incrementally replace Fortran files with C++ translations
+- Each replacement is verified by the full benchmark suite before accepting
+
+## Prerequisites
+
+The target project must have been through initial conversion via `convert`:
+
+```bash
+pypy3 .github/skills/convert/scripts/convert_project.py \
+    --project <target>/f2c_nastran95.json --init
+```
+
+## Config JSON (`f2c_nastran95.json`)
+
+```json
+{
+    "target_dir": "/path/to/build_nastran",
+    "source_dirs": ["path/to/source/mis", ...],
+    "include_dirs": [...],
+    "fc": "gfortran",
+    "pipeline_args": []
+}
+```
+
+## Usage
+
+```bash
+# Start or resume prod loop
+pypy3 scripts/prod_loop.py -c f2c_nastran95.json -a prod --resume --incremental
+
+# With auto-fix
+pypy3 scripts/prod_loop.py -c f2c_nastran95.json -a prod --resume --fix -k
+```
+
+| Flag | Description |
+|------|-------------|
+| `-c`, `--config PATH` | Project JSON config (required) |
+| `-r`, `--resume` | Resume from saved `f2c_state.json` |
+| `--retry` | Resume + reset non-PASS stems to TODO |
+| `-i`, `--incremental` | Preserve `.o` files for unchanged stems |
+| `--fix` | Auto-fix failures via agent (`copilot` or `codex`) |
+| `--agent` | Agent backend: `codex` or `copilot` (default: `codex`) |
+| `-k`, `--keep-going` | Continue after build/benchmark failures |
+| `-j`, `--jobs N` | Parallel build jobs |
+| `-m`, `--mode` | Build mode: `debug` or `release` |
+
+## Prod Loop Layout
+
+```
+target_dir/
+├── f2c_state.json
+├── curr/                 # Current build
+├── latest/               # Last known-good (curr renamed on PASS)
+├── cpp_candidates/
+└── f2c_log/
+```
+
+## Strategy
+
+Default: first `TODO`→`WIP`, build+bench, →`PASS` or `XXX_FAIL`, advance.
+Extensible via `_strategy_next_key()`.
+
+## Three-Skill Handoff (Prod → Extract → TDD)
+
+When prod loop encounters a stem that deepf2c cannot convert correctly,
+**do not touch `src/` under any circumstances.** The fix follows a strict
+three-skill pipeline:
+
+```
+prod-loop                    # encounters FAIL/DIFF
+  │
+  ▼
+extract-f2c-gap              # 1. isolate minimal test case under tests/
+  │                          # 2. commit it (no src/ changes)
+  ▼
+deepf2c-tdd                  # 3. fix src/ driven by the new test case
+  │                          # 4. full regression (run.py + run.py -i8)
+  ▼
+prod-loop (resume)           # 5. rebuild + benchmark {key}
+                             # 6. PASS → advance; FAIL → revisit
+```
+
+The `prompt.json` `nastran` template encodes this handoff. When `--fix` is
+active and a stem fails, the agent is prompted to:
+
+1. Investigate (no `src/` changes)
+2. Call `extract-f2c-gap` to produce a minimal test case
+3. Commit the test case immediately once it passes the legal criteria
+4. Switch context to `deepf2c-tdd` to fix `src/`
+5. Return to prod loop verification on the next iteration
+
+**Key rules:**
+- A single `--fix` invocation must never mix test-case creation and `src/`
+  modification in the same commit
+- Any legal test case deepf2c fails on is independently valuable — commit it
+  immediately without worrying whether it fully reproduces the original problem
+- The prod loop will re-verify the original stem on the next iteration
+
+
+## Related Skills
+
+| Skill | Purpose |
+|-------|---------|
+| [`convert`](../convert/SKILL.md) | Initial bulk f2c conversion (prerequisite) |
+| [`deepf2c-tdd`](../deepf2c-tdd/SKILL.md) | Inner loop: fix deepf2c via TDD |
+| [`extract-f2c-gap`](../extract-f2c-gap/SKILL.md) | Bridge: reduce failures to minimal test cases |
+| [`nastran95-build`](../nastran95-build/SKILL.md) | Build NASTRAN from f2c_state.json |
+| [`nastran95-benchmark`](../nastran95-benchmark/SKILL.md) | Benchmark verification |

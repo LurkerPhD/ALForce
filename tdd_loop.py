@@ -9,9 +9,9 @@ DeepF2C 迭代修复循环
   4. 等待后回到步骤 1
 
 用法:
-  python3 loop.py
-  python3 loop.py --wait 10        # copilot 结束后等待秒数
-  python3 loop.py --max-iter 20    # 最大迭代次数
+  python3 tdd_loop.py
+  python3 tdd_loop.py --wait 10        # copilot 结束后等待秒数
+  python3 tdd_loop.py --max-iter 20    # 最大迭代次数
 """
 
 import subprocess, sys, time, argparse, os, shutil, json, re
@@ -171,7 +171,7 @@ def build_todo(results: dict[str, str]) -> str:
     total = len(results)
     lines = []
     lines.append("# DeepF2C 待办列表\n\n")
-    lines.append("> 自动生成: `python3 loop.py --update-only` (优先使用 `pypy3`)\n")
+    lines.append("> 自动生成: `python3 tdd_loop.py --update-only` (优先使用 `pypy3`)\n")
     lines.append("> 来源: `build_test/ctest_output.log` + `build_test/cmake_build.log`\n\n")
     lines.append("**状态标记**: ` - [ ]` 待修复 | `[x]` 已完成\n\n")
     lines.append("## 统计\n\n")
@@ -310,8 +310,8 @@ def main():
     ap.add_argument("--wait", type=int, default=DEFAULT_WAIT,
                     help="copilot 结束后等待秒数 (默认: 10)")
     ap.add_argument("--agent", default="copilot",
-                    choices=("copilot", "codex"),
-                    help='后端 agent: copilot 或 codex (默认: copilot)')
+                    choices=("copilot", "codex", "claude"),
+                    help='后端 agent: copilot、codex 或 claude (默认: copilot)')
     ap.add_argument("--update", action="store_true",
                     help="每次迭代后自动更新 todo.md")
     ap.add_argument("--update-only", action="store_true",
@@ -353,11 +353,25 @@ def main():
         test_line_idx, test_name = todos[0]
         print(f"[{ts()}] 剩余需求数量:{len(todos)}，当前处理: {test_name}")
 
+        # Snapshot HEAD before agent runs (detect if agent commits)
+        head_before = subprocess.run(
+            ['git', 'rev-parse', 'HEAD'], capture_output=True, text=True,
+            cwd=PROJECT_ROOT).stdout.strip()
+
         # 调用 agent（实时输出到终端）
         prompt = gen_prompt(test_name)
         print(f"[{ts()}] 调用 agent: {args.agent}")
         run_agent(prompt, agent=args.agent,
                   env=COPILOT_ENV if args.agent == "copilot" else None)
+
+        # Revert if agent committed
+        head_after = subprocess.run(
+            ['git', 'rev-parse', 'HEAD'], capture_output=True, text=True,
+            cwd=PROJECT_ROOT).stdout.strip()
+        if head_before != head_after:
+            print(f"[{ts()}] Agent committed — reverting (keeping file changes) ...")
+            subprocess.run(['git', 'reset', '--soft', head_before],
+                           cwd=PROJECT_ROOT, capture_output=True)
 
         # 更新 todo.md：案例类需验证通过才打勾，非案例类直接打勾
         def _check_todo(line_idx: int, full_text: str) -> None:
@@ -401,6 +415,30 @@ def main():
             cwd=PROJECT_ROOT).returncode
         # 重新生成 todo.md，反映当前测试状态
         update_todo(args.ctest_log, args.build_log, args.build_system, args.output)
+
+        # 如果修复了测试案例，回归通过后由脚本统一提交
+        if rc_test == 0 and "(测试案例 " in test_name:
+            # Extract test name from todo line, e.g. "gap_wh_com12 (测试案例 BUILD 失败)"
+            test_stem = test_name.split()[0].split("(")[0].strip()
+            # Check both staged and unstaged changes in src/
+            staged = subprocess.run(
+                ['git', 'diff', '--cached', '--name-only', '--', 'src/'],
+                capture_output=True, text=True, cwd=PROJECT_ROOT).stdout.strip()
+            unstaged = subprocess.run(
+                ['git', 'diff', '--name-only', '--', 'src/'],
+                capture_output=True, text=True, cwd=PROJECT_ROOT).stdout.strip()
+            src_changed = bool(staged or unstaged)
+            if src_changed:
+                commit_msg = f"fix: {test_stem}"
+                subprocess.run(['git', 'add', 'src/'], cwd=PROJECT_ROOT, check=False)
+                cr = subprocess.run(['git', 'commit', '-m', commit_msg],
+                                    cwd=PROJECT_ROOT, capture_output=True, text=True)
+                if cr.returncode == 0:
+                    print(f"[{ts()}] ✅ Committed: {commit_msg}")
+                else:
+                    print(f"[{ts()}] ⚠ git commit: {(cr.stdout+cr.stderr)[-200:]}")
+            else:
+                print(f"[{ts()}] ⚠ No src/ changes to commit")
 
         print(f"[{ts()}] ⏳ 等待 {args.wait} 秒后开始下一轮 ...")
         time.sleep(args.wait)

@@ -1,6 +1,6 @@
 ---
 name: deepf2c-tdd
-description: 'Inner loop: iterative TDD cycle for deepf2c itself. Picks failing test cases from tests/, invokes agent (copilot/codex) to fix src/, runs full regression. Trigger words: deepf2c tdd, inner loop, fix deepf2c, loop.py, regression test.'
+description: 'Inner loop: iterative TDD cycle for deepf2c itself. Picks failing test cases from tests/, invokes agent (copilot/codex) to fix src/, runs full regression. Trigger words: deepf2c tdd, inner loop, fix deepf2c, tdd_loop.py, regression test.'
 argument-hint: '[--agent codex|codex] [--wait N] — Iterative TDD repair loop for deepf2c'
 user-invocable: true
 ---
@@ -28,11 +28,11 @@ Standard procedure, exactly two commands:
 # 1. Confirm the new gap test fails (optional but recommended)
 python3 run.py --filter <test_name>
 
-# 2. Let loop.py drive the full TDD cycle
-python3 loop.py --update --agent codex
+# 2. Let tdd_loop.py drive the full TDD cycle
+python3 tdd_loop.py --update --agent codex
 ```
 
-`loop.py --update` handles the rest internally:
+`tdd_loop.py --update` handles the rest internally:
 
 1. Run full regression → parse logs → generate `todo.md`
 2. Pick first FAIL/DIFF from `todo.md`
@@ -45,7 +45,7 @@ The `--update` flag ensures `todo.md` is regenerated from the latest build logs
 at the start of each iteration. The `--agent` flag selects the backend.
 
 If the agent fails to fix a test case after one iteration (the test still
-appears in `todo.md`), `loop.py` will pick it up again on the next pass.
+appears in `todo.md`), `tdd_loop.py` will pick it up again on the next pass.
 Manual inspection may be needed for complex cases.
 
 ## Tools
@@ -53,7 +53,7 @@ Manual inspection may be needed for complex cases.
 
 | Tool | Role |
 |------|------|
-| `loop.py` | Automated TDD loop: run tests, pick failure, call agent, repeat |
+| `tdd_loop.py` | Automated TDD loop: run tests, pick failure, call agent, repeat |
 | `agent_runner.py` | Unified interface for copilot and codex backends |
 | `run.py` | CMake-based regression: build Fortran, convert, build C++, compare |
 | `run_pipeline.py` | Run deepf2c pipeline stages individually |
@@ -75,17 +75,17 @@ agent on each iteration. Currently:
 This skill is the **third** step in a three-skill pipeline:
 
 ```
-f2c-siege  →  extract-f2c-gap  →  deepf2c-tdd  →  f2c-siege (verify)
+prod-loop  →  extract-prod-gap  →  deepf2c-tdd  →  prod-loop (verify)
 encounters     isolates test      fixes src/       rebuilds + benchmarks
    FAIL          commits it        regresses        promotes on PASS
 ```
 
 **Entry criteria:** a failing test case must already be committed under `tests/`
 before this skill engages. The test was produced by `extract-f2c-gap` from an
-outer-loop failure. Do not accept problems directly from siege.
+outer-loop failure. Do not accept problems directly from prod loop.
 
 **Exit criteria:** full regression (`run.py` + `run.py -i8`) shows 0 FAIL 0 DIFF,
-and the fix is committed. Then return control to `f2c-siege` for verification.
+and the fix is committed. Then return control to `prod-loop` for verification.
 
 **Scope:** if a fix requires changes outside `src/` (e.g., documentation),
 those must be committed separately from the src/ fix.
@@ -95,5 +95,5 @@ those must be committed separately from the src/ fix.
 | Skill | Purpose |
 |-------|---------|
 | [`extract-f2c-gap`](../extract-f2c-gap/SKILL.md) | Bridge: reduce outer-loop failures to minimal test cases |
-| [`f2c-siege`](../f2c-siege/SKILL.md) | Outer loop: 1-by-1 incremental replacement for real projects |
+| [`prod-loop`](../prod-loop/SKILL.md) | Outer loop: 1-by-1 incremental replacement for real projects |
 | [`convert`](../convert/SKILL.md) | Bulk f2c conversion pipeline |

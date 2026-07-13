@@ -44,7 +44,7 @@ _C = {
 _START_TS = time.monotonic()
 
 
-# Use shared timestamp from build_nastran95 when available (for workaholic.py),
+# Use shared timestamp from build_nastran95 when available (for prod_loop.py),
 # fall back to standalone version.
 try:
     from build_nastran95 import _ts, _reset_ts  # type: ignore[unused-ignore]

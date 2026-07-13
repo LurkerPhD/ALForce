@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """
-f2c-workaholic — Multi-Action Fortran→C++ Pipeline
+f2c-prod-loop — Multi-Action Fortran→C++ Pipeline
 ====================================================
 Accepts a project JSON config. Two actions:
 
-  f2c   — scan sources, generate f2c_state.json, run deepf2c pipeline
-  siege — 1-by-1 incremental replacement: build → benchmark → update state
+  f2c  — scan sources, generate f2c_state.json, run deepf2c pipeline
+  prod — 1-by-1 incremental replacement: build → benchmark → update state
 
 Usage:
-    pypy3 workaholic.py -c cfg.json -a f2c
-    pypy3 workaholic.py -c cfg.json -a siege --reset
-    pypy3 workaholic.py -c cfg.json -a f2c siege --reset
-    pypy3 workaholic.py -c cfg.json --fresh -a f2c siege   # wipe target first
+    pypy3 prod_loop.py -c cfg.json -a f2c
+    pypy3 prod_loop.py -c cfg.json -a prod --reset
+    pypy3 prod_loop.py -c cfg.json -a f2c prod --reset
+    pypy3 prod_loop.py -c cfg.json --fresh -a f2c prod   # wipe target first
 """
 
 from __future__ import annotations
@@ -203,7 +203,7 @@ def action_f2c(cfg: dict, reset: bool = False,
 
 
 # ═══════════════════════════════════════════════════════════════
-# Action: siege — 1-by-1 incremental replacement
+# Action: prod — 1-by-1 incremental replacement
 # ═══════════════════════════════════════════════════════════════
 
 def _snapshot_src_files() -> set[str]:
@@ -333,10 +333,10 @@ _ALL_FAILS     = (STATE_BUILD, STATE_DIFF, STATE_TIMEOUT, STATE_SLOW, STATE_CRAS
 RETRY_RESET_STATES = (
     STATE_WIP,
     STATE_BUILD,
-    # STATE_TIMEOUT,
-    # STATE_SLOW,
     # STATE_CRASHED,
     # STATE_DIFF,
+    # STATE_SLOW,
+    # STATE_TIMEOUT,
 )
 
 # ── Fix-trigger states ─────────────────────────────────────────
@@ -344,10 +344,10 @@ RETRY_RESET_STATES = (
 # Edit this list to control which failures get the agent loop.
 FIX_TRIGGER_STATES = (
     STATE_BUILD,
-    # STATE_DIFF,
-    # STATE_TIMEOUT,
-    # STATE_SLOW,
     # STATE_CRASHED,
+    # STATE_DIFF,
+    # STATE_SLOW,
+    # STATE_TIMEOUT,
 )
 
 
@@ -373,7 +373,7 @@ def _color_status(s: str) -> str:
     return f"{c}{s}{r}" if c else s
 
 
-# ── Checkpoint helpers ────────────────────────────────────────
+# ── Guard helpers ────────────────────────────────────────────
 def _git_diff_dir(dirname: str) -> list[str]:
     """Return list of files under dirname/ modified (unstaged) since last commit."""
     r = subprocess.run(['git', 'diff', '--name-only', '--', dirname + '/'],
@@ -385,14 +385,15 @@ def _git_restore_dir(dirname: str) -> None:
     subprocess.run(['git', 'checkout', '--', dirname + '/'],
                    capture_output=True, text=True, cwd=PROJECT_ROOT)
 
-def _checkpoint(condition: bool, fail_msg: str, rollback_dir: str = '') -> bool:
+def _verify(condition: bool, fail_msg: str, rollback_dir: str = '') -> bool:
     """If condition is False, print fail_msg, rollback if dir given, return False."""
     if not condition:
-        print(f"    [{_C['red']}CHECKPOINT FAIL{_C['reset']}] {fail_msg}")
+        print(f"    [{_C['red']}VERIFY FAIL{_C['reset']}] {fail_msg}")
         if rollback_dir:
             print(f"    [{_C['yellow']}rollback{_C['reset']}] git checkout -- {rollback_dir}/ ...")
             _git_restore_dir(rollback_dir)
         return False
+    print(f"    [{_C['green']}VERIFY OK{_C['reset']}] {fail_msg}")
     return True
 
 def _run_agent_wrapper(prompt: str, agent: str, label: str) -> int:
@@ -402,24 +403,42 @@ def _run_agent_wrapper(prompt: str, agent: str, label: str) -> int:
 
 def _verify_test_fails(test_name: str) -> bool:
     """Return True if run.py <test> shows FAIL or DIFF (deepf2c fails)."""
+    print(f"    [{_C['cyan']}verify{_C['reset']}] run.py --filter {test_name} ...")
     vr = subprocess.run([sys.executable, 'run.py', test_name, '-rc', '--no-clean'],
                         capture_output=True, text=True, cwd=PROJECT_ROOT, timeout=180)
     vout = (vr.stdout or '') + (vr.stderr or '')
-    return ('FAIL' in vout or 'DIFF' in vout or '***Failed' in vout)
+    # Print run.py output so the user sees the result
+    for line in vout.splitlines():
+        print(f"      | {line}")
+    failed = ('FAIL' in vout or 'DIFF' in vout or '***Failed' in vout)
+    if failed:
+        print(f"    [{_C['red']}VERIFY{_C['reset']}] deepf2c FAILs on {test_name} (expected)")
+    else:
+        print(f"    [{_C['red']}VERIFY FAIL{_C['reset']}] deepf2c PASSES on {test_name} — invalid test case")
+    return failed
 
 def _verify_test_passes_fortran(test_name: str) -> bool:
     """Return True if Fortran reference executable exists."""
+    found = []
     for fc in ('ifort', 'gfortran'):
         exe = PROJECT_ROOT / 'build_test' / 'gen' / test_name / f'f2c_{test_name}_{fc}'
         if exe.exists():
-            return True
+            found.append(fc)
+    if found:
+        print(f"    [{_C['green']}VERIFY PASS{_C['reset']}] Fortran binary found for {test_name} ({', '.join(found)})")
+        return True
+    print(f"    [{_C['red']}VERIFY FAIL{_C['reset']}] Fortran binary NOT found for {test_name}")
     return False
 
 def _run_full_regression() -> tuple[int, str]:
-    """Run python3 run.py full regression. Return (exit_code, output)."""
+    """Run python3 run.py full regression. Print output and return (exit_code, output)."""
+    print(f"    [{_C['cyan']}regression{_C['reset']}] python3 run.py ...")
     r = subprocess.run([sys.executable, 'run.py'], capture_output=True, text=True,
                        cwd=PROJECT_ROOT, timeout=600)
-    return (r.returncode, (r.stdout or '') + '\n' + (r.stderr or ''))
+    out = (r.stdout or '') + '\n' + (r.stderr or '')
+    for line in out.splitlines():
+        print(f"      | {line}")
+    return (r.returncode, out)
 
 def _collect_new_test_files(tests_before: set[str], tests_after: set[str]) -> list[str]:
     """Return sorted list of new files under tests/ (not .txt files)."""
@@ -487,7 +506,7 @@ def _strategy_next_key(stem_status: dict[str, str]) -> str:
     return ''
 
 
-def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
+def action_prod(cfg: dict, jobs: int, mode: str = 'debug',
                  resume: bool = False, retry: bool = False,
                  reset: bool = False,
                  keep_going: bool = False, fix: bool = False,
@@ -514,12 +533,12 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
     log_dir = target_dir / 'f2c_log'
     fflags, cxxflags = build_nastran95._get_flags(mode)
 
-    # Clean build log directory at start of every siege run
+    # Clean build log directory at start of every prod loop run
     if log_dir.exists():
         shutil.rmtree(log_dir)
         print(f"{_ts()} Cleaned {log_dir}")
 
-    # Must have pipeline output before siege — auto-run f2c if missing
+    # Must have pipeline output before prod — auto-run f2c if missing
     if not cpp_candidates.exists() or not list(cpp_candidates.rglob('*.cpp')):
         print(f"{_ts()} cpp_candidates not found — auto-running f2c pipeline ...")
         action_f2c(cfg, reset=(not resume), force=False, timeout=1800, explicit=False)
@@ -568,7 +587,7 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
     incr = strategy in ('overwrite', 'rotate')  # incremental unless clean
     use_latest = (strategy == 'rotate')
 
-    print(f"{_ts()} Siege mode — {len(stem_status)} stems, strategy={strategy}")
+    print(f"{_ts()} Prod loop — {len(stem_status)} stems, strategy={strategy}")
     print(f"{_ts()} curr={build_curr}" + (f", latest={build_latest}" if use_latest else ""))
 
     # Snapshot src/ mtimes for change detection across iterations
@@ -798,7 +817,7 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
             print(f"    {_ts(step_override=bench_elapsed)} {_STATUS_COLOR.get(tag_name, '')}benchmark {bench_tag}")
             _reset_step_ts()
 
-        # Statistics line — cumulative counters for THIS siege run
+        # Statistics line — cumulative counters for THIS prod loop run
         if status == STATE_PASS:
             _stats_pass += 1
         elif status == STATE_BUILD:
@@ -865,27 +884,70 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                     if verify_attempt > 0:
                         print(f"    [{_C['cyan']}fix phase 1 retry{_C['reset']}] Verify attempt {verify_attempt+1}/{MAX_VERIFY_RETRIES} ...")
 
-                    # ── Phase 1: extract-workaholic-gap ──────────────
+                    # ── Phase 1: extract-prod-gap ──────────────
                     prompt_json = json.loads((PROJECT_ROOT / 'prompt.json').read_text())
                     copilot_env = dict(prompt_json.get('copilot_env', {}))
                     prompt = '\n'.join(prompt_json['extract-gap']).format(
                         stem=next_stem, subdir=subdir, fail_summary=fail_summary,
                         src_file=src_file, build_log=build_log)
                     env = copilot_env if agent == "copilot" else None
-                    print(f"    [{_C['cyan']}fix phase 1/4{_C['reset']}] extract-workaholic-gap for {key} (attempt {verify_attempt+1}/{MAX_VERIFY_RETRIES}) ...")
+                    print(f"    [{_C['cyan']}fix phase 1/4{_C['reset']}] extract-prod-gap for {key} (attempt {verify_attempt+1}/{MAX_VERIFY_RETRIES}) ...")
+                    head_before = subprocess.run(
+                        ['git', 'rev-parse', 'HEAD'], capture_output=True, text=True,
+                        cwd=PROJECT_ROOT).stdout.strip()
                     rc = _run_agent_wrapper(prompt, agent,
-                        f"extract-workaholic-gap for {key}")
+                        f"extract-prod-gap for {key}")
+                    head_after = subprocess.run(
+                        ['git', 'rev-parse', 'HEAD'], capture_output=True, text=True,
+                        cwd=PROJECT_ROOT).stdout.strip()
+                    if head_before != head_after:
+                        print(f"    [{_C['red']}VERIFY FAIL{_C['reset']}] Agent committed — reverting ..")
+                        subprocess.run(['git', 'reset', '--hard', head_before],
+                                       cwd=PROJECT_ROOT, capture_output=True)
+                        tests_after_agent = _snapshot_test_files()
+                        _cleanup_invalid_tests(tests_after_agent - tests_before)
+                        if verify_attempt < MAX_VERIFY_RETRIES - 1:
+                            continue
+                        break
                     if rc != 0:
                         print(f"    [{_C['red']}FAIL{_C['reset']}] Agent returned non-zero")
                         tests_after_agent = _snapshot_test_files()
                         _cleanup_invalid_tests(tests_after_agent - tests_before)
                         break
 
-                    # ── Checkpoint A: extract-gap MUST NOT modify src/ ──
+                    # ── Verify A: agent must NOT modify protected paths ──
                     src_dirty = _git_diff_dir('src')
-                    if not _checkpoint(not src_dirty,
+                    if not _verify(not src_dirty,
                             f'Agent modified src/: {src_dirty}', 'src'):
-                        # Clean test artifacts too
+                        tests_after_agent = _snapshot_test_files()
+                        _cleanup_invalid_tests(tests_after_agent - tests_before)
+                        if verify_attempt < MAX_VERIFY_RETRIES - 1:
+                            continue
+                        break
+                    nastran_dirty = _git_diff_dir('benchmarks/NASTRAN-95/source')
+                    if not _verify(not nastran_dirty,
+                            f'Agent modified NASTRAN source: {nastran_dirty}',
+                            'benchmarks/NASTRAN-95/source'):
+                        tests_after_agent = _snapshot_test_files()
+                        _cleanup_invalid_tests(tests_after_agent - tests_before)
+                        if verify_attempt < MAX_VERIFY_RETRIES - 1:
+                            continue
+                        break
+                    build_dirty = _git_diff_dir('build_nastran')
+                    if not _verify(not build_dirty,
+                            f'Agent modified build_nastran/: {build_dirty}'):
+                        tests_after_agent = _snapshot_test_files()
+                        _cleanup_invalid_tests(tests_after_agent - tests_before)
+                        if verify_attempt < MAX_VERIFY_RETRIES - 1:
+                            continue
+                        break
+                    other_dirty = _git_diff_dir('.')
+                    # Only allow tests/ changes
+                    other_allowed = [f for f in other_dirty if f.startswith('tests/')]
+                    other_bad = [f for f in other_dirty if not f.startswith('tests/')]
+                    if not _verify(not other_bad,
+                            f'Agent changed files outside tests/: {other_bad}',
+                            '.'):
                         tests_after_agent = _snapshot_test_files()
                         _cleanup_invalid_tests(tests_after_agent - tests_before)
                         if verify_attempt < MAX_VERIFY_RETRIES - 1:
@@ -919,15 +981,15 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                             continue
                         break
 
-                    # ── Checkpoint B: verify tests ─────────────────
+                    # ── Verify B: test must FAIL on deepf2c ──
                     all_valid = True
                     for tn in sorted(new_test_names):
                         print(f"    Verifying {tn} ...")
-                        if not _checkpoint(_verify_test_fails(tn),
+                        if not _verify(_verify_test_fails(tn),
                                 f'deepf2c PASSES on {tn} — invalid test case'):
                             all_valid = False
                             break
-                        if not _checkpoint(_verify_test_passes_fortran(tn),
+                        if not _verify(_verify_test_passes_fortran(tn),
                                 f'Fortran binary not found for {tn}'):
                             all_valid = False
                             break
@@ -964,31 +1026,31 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
                         err = (cr.stdout + cr.stderr)[-200:]
                         print(f"    [{_C['yellow']}WARN{_C['reset']}] git commit: {err}")
 
-                # ── Phase 4: TDD fix via loop.py ───────────────────
-                print(f"    [{_C['cyan']}fix phase 4/4{_C['reset']}] Running loop.py --update for TDD fix ...")
-                loop_cmd = [sys.executable, str(PROJECT_ROOT / 'loop.py'),
+                # ── Phase 4: TDD fix via tdd_loop.py ───────────────────
+                print(f"    [{_C['cyan']}fix phase 4/4{_C['reset']}] Running tdd_loop.py --update for TDD fix ...")
+                loop_cmd = [sys.executable, str(PROJECT_ROOT / 'tdd_loop.py'),
                            '--agent', agent, '--update', '--wait', '5']
                 lr = subprocess.run(loop_cmd, cwd=PROJECT_ROOT, timeout=3600)
 
-                # ── Checkpoint C: loop.py MUST NOT modify tests/ ──
+                # ── Verify C: tdd_loop.py MUST NOT modify tests/ ──
                 tests_dirty = _git_diff_dir('tests')
-                if not _checkpoint(not tests_dirty,
-                        f'loop.py modified tests/: {tests_dirty}', 'tests'):
+                if not _verify(not tests_dirty,
+                        f'tdd_loop.py modified tests/: {tests_dirty}', 'tests'):
                     stem_status[next_key] = STATE_WIP
                     _save()
                     continue
 
-                # ── Checkpoint D: full regression must PASS ──
+                # ── Verify D: full regression must PASS ──
                 if lr.returncode != 0:
                     reg_rc, reg_out = _run_full_regression()
-                    if not _checkpoint(reg_rc == 0,
+                    if not _verify(reg_rc == 0,
                             f'Full regression FAILED (exit={reg_rc}):\n{reg_out[-500:]}',
                             'src'):
                         stem_status[next_key] = STATE_WIP
                         _save()
                         continue
                 else:
-                    print(f"    [{_C['green']}OK{_C['reset']}] loop.py completed — all tests PASS")
+                    print(f"    [{_C['green']}OK{_C['reset']}] tdd_loop.py completed — all tests PASS")
 
                 # ── Reconvert after src/ changes ──────────────────
                 src_after = _snapshot_src_files()
@@ -1027,7 +1089,7 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
     # ── Final summary ──
     n_pass = sum(1 for v in stem_status.values() if v == STATE_PASS)
     n_fail = sum(1 for v in stem_status.values() if v in FAIL_TYPES)
-    print(f"\n{_ts()} Siege complete: {_color_status(STATE_PASS)} {n_pass}, "
+    print(f"\n{_ts()} Prod loop complete: {_color_status(STATE_PASS)} {n_pass}, "
           f"{n_fail} FAIL, {len(stem_status)} total")
     if build_latest.exists():
         print(f"{_ts()} Latest: {build_latest}")
@@ -1039,12 +1101,12 @@ def action_siege(cfg: dict, jobs: int, mode: str = 'debug',
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description='f2c-siege — 1-by-1 Incremental Replacement Engine')
+        description='prod-loop — 1-by-1 Incremental Replacement Engine')
     parser.add_argument('--config', '-c', required=True,
                         help='Path to project JSON config (e.g. f2c_nastran95.json)')
-    parser.add_argument('--action', '-a', choices=['f2c', 'siege'], nargs='+',
-                        default=['siege'],
-                        help='Pipeline actions (can combine: -a f2c siege)')
+    parser.add_argument('--action', '-a', choices=['f2c', 'prod'], nargs='+',
+                        default=['prod'],
+                        help='Pipeline actions (can combine: -a f2c prod)')
 
     # f2c flags
     parser.add_argument('--target', '-t', action='append', default=[],
@@ -1052,27 +1114,27 @@ def main() -> None:
     parser.add_argument('--timeout', type=int, default=1800,
                         help='[f2c] Pipeline timeout in seconds')
 
-    # shared state flags (siege starting state)
+    # shared state flags (prod loop starting state)
     parser.add_argument('--fresh', action='store_true',
                         help='Wipe target directory clean before starting')
     parser.add_argument('--reset', action='store_true',
-                        help='[siege] Reset ALL stems to TODO before starting')
+                        help='[prod] Reset ALL stems to TODO before starting')
     parser.add_argument('--resume', action='store_true',
-                        help='[siege] Resume from saved state')
+                        help='[prod] Resume from saved state')
     parser.add_argument('--retry', action='store_true',
-                        help='[siege] Reset non-PASS to TODO then resume. Implies --resume.')
+                        help='[prod] Reset non-PASS to TODO then resume. Implies --resume.')
     parser.add_argument('-k', '--keep-going', action='store_true',
-                        help='[siege] Continue after failures')
+                        help='[prod] Continue after failures')
     parser.add_argument('--fix', action='store_true',
-                        help='[siege] Auto-fix failures on FAIL/DIFF/TIMEOUT')
+                        help='[prod] Auto-fix failures on FAIL/DIFF/TIMEOUT')
     parser.add_argument('--agent', default='copilot',
-                        choices=('copilot', 'codex'),
-                        help='[siege] Agent backend (default: codex)')
+                        choices=('copilot', 'codex', 'claude'),
+                        help='[prod] Agent backend (default: copilot)')
     parser.add_argument('--incremental', '-i', action='store_true',
-                        help='[siege] Incremental build (preserve .o files)')
+                        help='[prod] Incremental build (preserve .o files)')
     parser.add_argument('-s', '--strategy', choices=['clean', 'overwrite', 'rotate'],
                         default='overwrite',
-                        help='[siege] Build strategy: clean (delete curr, full rebuild), '
+                        help='[prod] Build strategy: clean (delete curr, full rebuild), '
                              'overwrite (keep curr, delete WIP .o only, no latest), '
                              'rotate (copy curr→latest on PASS, keep .o)')
 
@@ -1082,7 +1144,7 @@ def main() -> None:
     parser.add_argument('--mode', '-m', choices=['debug', 'release'], default='debug',
                         help='Build mode')
     parser.add_argument('--advance', type=int, default=None,
-                        help='[siege] Number of stems to process (-1 = unlimited)')
+                        help='[prod] Number of stems to process (-1 = unlimited)')
     args = parser.parse_args()
 
     cfg = load_config(Path(args.config))
@@ -1112,10 +1174,10 @@ def main() -> None:
                        targets=args.target or None,
                        timeout=args.timeout,
                        explicit=True)
-        elif act == 'siege':
+        elif act == 'prod':
             if args.retry:
                 args.resume = True
-            action_siege(cfg, jobs=args.jobs, mode=args.mode,
+            action_prod(cfg, jobs=args.jobs, mode=args.mode,
                          resume=args.resume, retry=args.retry,
                          reset=args.reset,
                          keep_going=args.keep_going,

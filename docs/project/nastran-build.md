@@ -12,10 +12,10 @@
 
 Outputs `bin/nastran` — all Fortran, zero C++ contamination.
 
-### Mixed Fortran/C++ (Siege)
+### Mixed Fortran/C++ (Prod Loop)
 
 ```bash
-pypy3 scripts/workaholic.py -c f2c_nastran95.json -a siege
+pypy3 scripts/prod_loop.py -c f2c_nastran95.json -a prod
 ```
 
 Incrementally replaces `.f` with `.cpp` files, one at a time.

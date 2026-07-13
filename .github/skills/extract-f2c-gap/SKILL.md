@@ -53,9 +53,9 @@ A test case is considered **valid** when it satisfies ALL of:
 | 5 | Committed | `git add tests/<name>.* && git commit -m "gap: <feature>"` |
 
 If the first attempt at a minimal case meets criteria 1-4, **commit immediately**.
-Do not try to verify it against the original siege failure or refine it further.
+Do not try to verify it against the original prod loop failure or refine it further.
 A deepf2c-failing test case is independently valuable and blocks TDD until fixed.
-The siege loop will re-verify against the original problem on its next iteration.
+The prod loop will re-verify against the original problem on its next iteration.
 
 ## Pure-Fortran Baseline
 
@@ -66,13 +66,13 @@ reference baseline when debugging:
 - Check the expected behavior and output of the pure-Fortran version
 - Compare against deepf2c-generated C++ to identify discrepancies
 - The source files under `./build_nastran_fort/` are the same origin as the
-  current siege target — differences help pinpoint conversion issues
+  current prod loop target — differences help pinpoint conversion issues
 
 ```bash
 # Check the baseline binary
 ls ./build_nastran_fort/bin/nastran
 
-# Source files in the baseline share the same origin as the siege target.
+# Source files in the baseline share the same origin as the prod loop target.
 # Comparing Fortran and C++ output reveals conversion correctness.
 ```
 
@@ -180,6 +180,6 @@ If both pass (Fortran OK, deepf2c FAIL), **commit immediately** and proceed to
 | Skill | Purpose |
 |-------|---------|
 | [`deepf2c-tdd`](../deepf2c-tdd/SKILL.md) | Next step: fix deepf2c to make this test case pass |
-| [`f2c-siege`](../f2c-siege/SKILL.md) | Outer loop: consumes test cases produced here |
+| [`prod-loop`](../prod-loop/SKILL.md) | Outer loop: consumes test cases produced here |
 | [`nastran95-benchmark`](../nastran95-benchmark/SKILL.md) | Full NASTRAN-95 benchmark suite |
 | [`nastran95-build`](../nastran95-build/SKILL.md) | Build NASTRAN-95 from source |

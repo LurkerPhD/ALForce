@@ -19,9 +19,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | Convert Fortran→C++ | `pypy3 run_pipeline.py <path>` |
 | Convert step-controlled | `pypy3 run_pipeline.py <path> --to-step parse` |
 | Build pure Fortran NASTRAN | `./scripts/build_nastran_manual.sh` |
-| Siege (incremental replacement) | `pypy3 scripts/workaholic.py -c <config>.json -a siege --resume` |
+| Prod loop (incremental replacement) | `pypy3 scripts/prod_loop.py -c <config>.json -a prod --resume` |
 | Benchmark NASTRAN | `python3 benchmark.py -x <nastran_exe>` |
-| Auto-TDD loop | `python3 loop.py --update --agent codex` |
+| Auto-TDD loop | `python3 tdd_loop.py --update --agent codex` |
 
 ### Compiler & Build Flags
 
@@ -76,7 +76,7 @@ src/
 └── steps/              S1–S7 + fallback (regex) + survey
 
 scripts/
-├── workaholic.py       Siege engine (1-by-1 incremental replacement)
+├── prod_loop.py        Prod loop engine (1-by-1 incremental replacement, production-driven)
 ├── build_nastran_manual.sh  Pure-Fortran NASTRAN build
 ├── auto_bisect.py      Bisect git history to find when a test broke
 ├── bisect_revert.py    Bisect + revert until a test passes
@@ -116,7 +116,7 @@ tests/                  650+ test cases (.f/.f90 files + multi-file dirs)
 
 ```
 target_dir/
-├── f2c_state.json      System state — NEVER manually edit (only workaholic.py writes this)
+├── f2c_state.json      System state — NEVER manually edit (only prod_loop.py writes this)
 ├── curr/               Current mixed build
 ├── latest/             Last known-good (renamed from curr on PASS)
 ├── cpp_candidates/     deepf2c-generated .cpp/.h files
@@ -125,18 +125,19 @@ target_dir/
 
 ---
 
-## Three-Skill Development Pipeline
+## Three-Skill Development Pipeline (Production-Driven)
 
 ```
-f2c-siege          →  extract-f2c-gap       →  deepf2c-tdd
+prod-loop         →  extract-f2c-gap       →  deepf2c-tdd
 (outer loop:          (bridge: isolate        (inner loop: fix src/
- 1-by-1 replacement,   minimal test case,      TDD via loop.py,
- never modifies src/)  commits to tests/)       full regression)
+ 1-by-1 replacement   minimal test case,      TDD via tdd_loop.py,
+ on real project,      commits to tests/)       full regression)
+ never modifies src/)
 ```
 
-1. **`f2c-siege`** (`workaholic.py`) — incrementally replaces Fortran with C++, verifying each stem via build + benchmark. Never modifies `src/`.
-2. **`extract-f2c-gap`** — when siege encounters a FAIL, isolates the failing pattern into a minimal `tests/gap_*.f` that deepf2c cannot handle. Commits the test case. Never modifies `src/`.
-3. **`deepf2c-tdd`** (`loop.py`) — picks the first failing test from `todo.md`, calls an agent to fix `src/`, runs full regression (`run.py` + `run.py -i8`), commits. Only modifies `src/`.
+1. **`prod-loop`** (`prod_loop.py`) — production-driven incremental replacement: replaces Fortran with C++ one file at a time on a real project (e.g. NASTRAN-95), verifying each stem via build + benchmark. Never modifies `src/`.
+2. **`extract-f2c-gap`** — when prod loop encounters a FAIL, isolates the failing pattern into a minimal `tests/gap_*.f` that deepf2c cannot handle. Commits the test case. Never modifies `src/`.
+3. **`deepf2c-tdd`** (`tdd_loop.py`) — picks the first failing test from `todo.md`, calls an agent to fix `src/`, runs full regression (`run.py` + `run.py -i8`), commits. Only modifies `src/`.
 
 **Each layer has its own skill definition in `.github/skills/`.** The skill files contain the authoritative workflow descriptions.
 
@@ -144,7 +145,7 @@ f2c-siege          →  extract-f2c-gap       →  deepf2c-tdd
 
 ## Critical Rules
 
-- **Never manually edit `f2c_state.json`** — only `workaholic.py` may update it. If corrupted, delete and regenerate with `--reset`.
+- **Never manually edit `f2c_state.json`** — only `prod_loop.py` may update it. If corrupted, delete and regenerate with `--reset`.
 - **Never touch `run_blacklist.json`** — user-controlled exclusively.
 - **Never fix generated `.cpp`** — the fix goes in `src/` (lexer, parser, analyzer, codegen, or runtime headers). Generated code is ephemeral.
 - **No change without a failing test case** — every `src/` modification must be driven by a committed test in `tests/`. Commit the test first, then fix `src/`, then commit the fix separately.
@@ -182,4 +183,4 @@ The `ROADMAP.md` defines an O1 pipeline that performs 11 "safe equivalent transf
 | [`docs/compatibility.md`](docs/compatibility.md) | ABI compatibility, compiler differences |
 | [`docs/syntax/`](docs/syntax/) | Per-feature Fortran→C++ mapping documentation |
 | [`docs/reference/pitfalls.md`](docs/reference/pitfalls.md) | Common pitfalls |
-| [`.github/skills/`](.github/skills/) | Skill definitions: `f2c-siege`, `extract-f2c-gap`, `deepf2c-tdd`, `convert`, `nastran95-build`, `nastran95-benchmark` |
+| [`.github/skills/`](.github/skills/) | Skill definitions: `prod-loop`, `extract-prod-gap`, `deepf2c-tdd`, `convert`, `nastran95-build`, `nastran95-benchmark` |

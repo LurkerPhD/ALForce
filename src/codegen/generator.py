@@ -16450,6 +16450,43 @@ class CppGenerator:
                 left = wrap_map["left"]
                 right = wrap_map["right"]
                 return f"({left} {c_op} {right})"
+            # Floating-point == / != → tolerance-based comparison to match
+            # Fortran semantics. Fortran compilers may evaluate the same
+            # expression differently across contexts (literal vs variable
+            # exponent, etc.), so exact bit-level comparison is unreliable.
+            if c_op in ("==", "!="):
+                def _is_fp_expr(n: dict) -> bool:
+                    """Check if an expression node has floating-point type."""
+                    if not isinstance(n, dict):
+                        return False
+                    nt = n.get("__type__", "")
+                    if nt == "Literal":
+                        return n.get("lit_type", "") in ("REAL", "DOUBLE", "COMPLEX")
+                    if nt == "Identifier":
+                        vn = n.get("name", "").lower()
+                        vt = self._local_var_types.get(vn, "")
+                        if not vt:
+                            return False
+                        tl = vt.lower()
+                        return (tl.startswith("f2c_r") or  # f2c_r4, f2c_r8, f2c_real
+                                "complex" in tl or          # f2c_complex, f2c_dcomplex
+                                tl in ("float", "double"))
+                    if nt == "UnaryOp":
+                        return _is_fp_expr(n.get("operand", {}))
+                    if nt == "BinaryOp":
+                        return _is_fp_expr(n.get("left", {})) or _is_fp_expr(n.get("right", {}))
+                    if nt == "FunctionCall":
+                        rtype = self._get_func_call_type(n).lower()
+                        return any(t in rtype for t in ("real", "double", "float", "complex"))
+                    return False
+                has_fp = (isinstance(left_node, dict) and _is_fp_expr(left_node)) or \
+                         (isinstance(right_node, dict) and _is_fp_expr(right_node))
+                if has_fp:
+                    eps = "1.0e-6f" if self.real_width == 4 else "1.0e-12"
+                    if c_op == "==":
+                        return f"f2c_logical(f2c::abs({left} - {right}) < {eps})"
+                    else:  # "!="
+                        return f"f2c_logical(f2c::abs({left} - {right}) >= {eps})"
             # Wrap in f2c_logical so WRITE prints T/F instead of 0/1.
             _log_ops = {".EQ.", ".NE.", ".LT.", ".LE.", ".GT.", ".GE.",
                          ".EQV.", ".NEQV.", "/=", "==", "<", "<=", ">", ">="}

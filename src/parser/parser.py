@@ -509,7 +509,18 @@ class FortranParser:
             stmt = self.parse_statement()
             if stmt is not None:
                 if label:
-                    stmt.label = label
+                    if isinstance(stmt, DoLoop) and stmt.label:
+                        # Distinct statement label before a DO -- insert a
+                        # labeled CONTINUE so GOTOs have a target before
+                        # the loop, and don't overwrite the DO's label.
+                        # (e.g. "55 DO 56 I = 1, N": 55 is a statement label,
+                        #  56 is the DO's termination label).
+                        if stmt.label != label:
+                            cont = ASTNode(NodeType.CONTINUE)
+                            cont.label = label
+                            body.append(cont)
+                    else:
+                        stmt.label = label
                 if construct_name:
                     if isinstance(stmt, DoLoop):
                         stmt.construct_name = construct_name

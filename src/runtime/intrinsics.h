@@ -559,10 +559,12 @@ inline f2c_complex pow(f2c_complex x, f2c_real y) {
     return {static_cast<f2c_r4>(r_y * std::cos(theta_y)), static_cast<f2c_r4>(r_y * std::sin(theta_y))};
 }
 
-// Complex base with integer exponent — disambiguates ISO C++ overload
-// resolution when the second argument is f2c_integer (e.g. CN**JK in Fortran).
+// Complex base with integer exponent — use binary exponentiation
+// (pow_int) to match Fortran COMPLEX**INTEGER semantics, which does
+// repeated multiplication, not polar-form exp(m * log(x)).
+// The polar form can give numerically different results.
 inline f2c_complex pow(f2c_complex x, f2c_integer m) {
-    return pow(x, static_cast<f2c_real>(m));
+    return pow_int(x, m);
 }
 
 inline f2c_dcomplex pow(f2c_dcomplex x, f2c_double y) {
@@ -573,9 +575,10 @@ inline f2c_dcomplex pow(f2c_dcomplex x, f2c_double y) {
     return {r_y * std::cos(theta_y), r_y * std::sin(theta_y)};
 }
 
-// Double-complex base with integer exponent.
+// Double-complex base with integer exponent — use binary exponentiation
+// to match Fortran COMPLEX**INTEGER semantics.
 inline f2c_dcomplex pow(f2c_dcomplex x, f2c_integer m) {
-    return pow(x, static_cast<f2c_double>(m));
+    return pow_int(x, m);
 }
 
 // ── LOC(x) — address of variable (Cray pointer / LOC() intrinsic) ──

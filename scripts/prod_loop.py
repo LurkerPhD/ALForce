@@ -399,7 +399,7 @@ def _verify(condition: bool, fail_msg: str, rollback_dir: str = '') -> bool:
 def _run_agent_wrapper(prompt: str, agent: str, label: str) -> int:
     """Run agent with prompt; print label. Return agent's exit code."""
     print(f"    [{_C['cyan']}agent{_C['reset']}] {label} ...")
-    return run_agent(prompt, agent=agent, cwd=PROJECT_ROOT)
+    return run_agent(prompt, agent=agent, cwd=PROJECT_ROOT, continue_session=False,)
 
 def _verify_test_fails(test_name: str) -> bool:
     """Return True if run.py <test> shows FAIL or DIFF (deepf2c fails)."""
@@ -1102,7 +1102,7 @@ def action_prod(cfg: dict, jobs: int, mode: str = 'debug',
 def main() -> None:
     parser = argparse.ArgumentParser(
         description='prod-loop — 1-by-1 Incremental Replacement Engine')
-    parser.add_argument('--config', '-c', required=True,
+    parser.add_argument('--config', '-c', default='f2c_nastran95.json',
                         help='Path to project JSON config (e.g. f2c_nastran95.json)')
     parser.add_argument('--action', '-a', choices=['f2c', 'prod'], nargs='+',
                         default=['prod'],

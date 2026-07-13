@@ -224,6 +224,24 @@ def _snapshot_test_files() -> set[str]:
             for p in tests_dir.rglob('*') if p.is_file()}
 
 
+def _snapshot_test_mtimes() -> dict[str, float]:
+    """Return {relpath: mtime} for all test/ files (for modified-file detection)."""
+    tests_dir = PROJECT_ROOT / 'tests'
+    if not tests_dir.is_dir():
+        return {}
+    return {str(p.relative_to(PROJECT_ROOT)): p.stat().st_mtime
+            for p in tests_dir.rglob('*') if p.is_file()}
+
+
+def _detect_changed_tests(before: dict[str, float], after: dict[str, float]) -> set[str]:
+    """Return set of test file paths that are new or modified (by mtime change)."""
+    changed = set()
+    for path, mtime in after.items():
+        if path not in before or before[path] != mtime:
+            changed.add(path)
+    return changed
+
+
 def _cleanup_invalid_tests(new_tests: set[str]) -> None:
     """Remove invalid test files/dirs created by a failed gap extraction attempt."""
     tests_dir = PROJECT_ROOT / 'tests'
@@ -396,10 +414,10 @@ def _verify(condition: bool, fail_msg: str, rollback_dir: str = '') -> bool:
     print(f"    [{_C['green']}VERIFY OK{_C['reset']}] {fail_msg}")
     return True
 
-def _run_agent_wrapper(prompt: str, agent: str, label: str) -> int:
+def _run_agent_wrapper(prompt: str, agent: str, label: str, env: dict = None) -> int:
     """Run agent with prompt; print label. Return agent's exit code."""
     print(f"    [{_C['cyan']}agent{_C['reset']}] {label} ...")
-    return run_agent(prompt, agent=agent, cwd=PROJECT_ROOT, continue_session=False,)
+    return run_agent(prompt, agent=agent, cwd=PROJECT_ROOT, continue_session=False, env=env)
 
 def _verify_test_fails(test_name: str) -> bool:
     """Return True if run.py <test> shows FAIL or DIFF (deepf2c fails)."""
@@ -857,7 +875,8 @@ def action_prod(cfg: dict, jobs: int, mode: str = 'debug',
             n_attempts = fix_attempts.get(next_key, 0)
             if n_attempts < MAX_FIX_ATTEMPTS:
                 fix_attempts[next_key] = n_attempts + 1
-                tests_before = _snapshot_test_files()
+                tests_before = _snapshot_test_files()  # for cleanup
+                tests_before_mtime = _snapshot_test_mtimes()  # for change detection
                 src_before = _snapshot_src_files()
                 key = f"{subdir}/{next_stem}"
                 # ── Collect context for the agent ──
@@ -879,18 +898,15 @@ def action_prod(cfg: dict, jobs: int, mode: str = 'debug',
                 # ── Phase 1+2 loop: extract + verify (up to MAX_VERIFY_RETRIES) ──
                 all_valid = False
                 new_test_names = set()
-                new_tests = set()
                 for verify_attempt in range(MAX_VERIFY_RETRIES):
                     if verify_attempt > 0:
                         print(f"    [{_C['cyan']}fix phase 1 retry{_C['reset']}] Verify attempt {verify_attempt+1}/{MAX_VERIFY_RETRIES} ...")
 
                     # ── Phase 1: extract-prod-gap ──────────────
                     prompt_json = json.loads((PROJECT_ROOT / 'prompt.json').read_text())
-                    copilot_env = dict(prompt_json.get('copilot_env', {}))
                     prompt = '\n'.join(prompt_json['extract-gap']).format(
                         stem=next_stem, subdir=subdir, fail_summary=fail_summary,
                         src_file=src_file, build_log=build_log)
-                    env = copilot_env if agent == "copilot" else None
                     print(f"    [{_C['cyan']}fix phase 1/4{_C['reset']}] extract-prod-gap for {key} (attempt {verify_attempt+1}/{MAX_VERIFY_RETRIES}) ...")
                     head_before = subprocess.run(
                         ['git', 'rev-parse', 'HEAD'], capture_output=True, text=True,
@@ -954,20 +970,19 @@ def action_prod(cfg: dict, jobs: int, mode: str = 'debug',
                             continue
                         break
 
-                    # ── Phase 2: Verify new test cases ─────────────────
-                    print(f"    [{_C['cyan']}fix phase 2/4{_C['reset']}] Verifying new test cases ...")
-                    tests_after = _snapshot_test_files()
-                    new_tests = tests_after - tests_before
-                    if not new_tests:
-                        print(f"    [{_C['red']}FAIL{_C['reset']}] No new test under tests/")
+                    # ── Phase 2: Verify changed test cases (new or modified) ──
+                    print(f"    [{_C['cyan']}fix phase 2/4{_C['reset']}] Verifying changed test cases ...")
+                    tests_after_mtime = _snapshot_test_mtimes()
+                    changed_tests = _detect_changed_tests(tests_before_mtime, tests_after_mtime)
+                    if not changed_tests:
+                        print(f"    [{_C['red']}FAIL{_C['reset']}] No new or modified test under tests/")
                         if verify_attempt < MAX_VERIFY_RETRIES - 1:
                             continue
-                        _cleanup_invalid_tests(new_tests)
                         break
 
-                    # Collect test names from new files
+                    # Collect test names from changed files
                     new_test_names = set()
-                    for t in new_tests:
+                    for t in changed_tests:
                         p = Path(t)
                         if p.suffix.lower() in {'.f', '.f90', '.F', '.F90', '.for', '.f77'}:
                             new_test_names.add(p.stem)
@@ -975,8 +990,7 @@ def action_prod(cfg: dict, jobs: int, mode: str = 'debug',
                             new_test_names.add(p.parent.name)
 
                     if not new_test_names:
-                        print(f"    [{_C['yellow']}WARN{_C['reset']}] Could not identify test names from: {new_tests}")
-                        _cleanup_invalid_tests(new_tests)
+                        print(f"    [{_C['yellow']}WARN{_C['reset']}] Could not identify test names from: {changed_tests}")
                         if verify_attempt < MAX_VERIFY_RETRIES - 1:
                             continue
                         break
@@ -998,7 +1012,7 @@ def action_prod(cfg: dict, jobs: int, mode: str = 'debug',
                         break  # exit retry loop, proceed to Phase 3
 
                     # ── Cleanup invalid test files before retry ──
-                    _cleanup_invalid_tests(new_tests)
+                    _cleanup_invalid_tests(changed_tests)
                     if verify_attempt < MAX_VERIFY_RETRIES - 1:
                         print(f"    [{_C['yellow']}WARN{_C['reset']}] Verification failed — cleaning up and retrying Phase 1+2")
                     else:

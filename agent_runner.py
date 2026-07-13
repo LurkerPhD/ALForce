@@ -12,9 +12,31 @@
   rc = run_agent("your prompt", agent="claude")
 """
 
+import json
 import subprocess
 import sys
+from pathlib import Path
 from typing import Optional
+
+# ── Per-agent environment loaded from .vscode/agent.json ──────────
+_AGENT_CONFIG_PATH = Path(__file__).resolve().parent / '.vscode' / 'agent.json'
+
+
+def _load_agent_env(agent: str) -> Optional[dict]:
+    """Load environment overrides for `agent` from .vscode/agent.json.
+
+    Keys in the config: copilot_env, codex_env, claude_env.
+    Returns None if the config file is missing or the agent key is absent.
+    """
+    if not _AGENT_CONFIG_PATH.is_file():
+        return None
+    try:
+        cfg = json.loads(_AGENT_CONFIG_PATH.read_text(encoding='utf-8'))
+    except json.JSONDecodeError:
+        return None
+    key = f'{agent}_env'
+    env = cfg.get(key)
+    return dict(env) if env else None
 
 
 def _stream_process(process: subprocess.Popen) -> int:
@@ -125,10 +147,13 @@ def run_agent(prompt: str, *, agent: str = "codex",
               **kwargs) -> int:
     """运行 agent 执行指定提示。
 
+    自动从 .vscode/agent.json 加载对应 agent 的环境变量，
+    与调用者传入的 env 合并（调用者 env 优先级更高）。
+
     Args:
         prompt: 发送给 agent 的提示文本。
         agent: 后端名称 — "copilot"、"codex" 或 "claude"。
-        env: 额外环境变量（与当前进程环境合并）。
+        env: 额外环境变量（与当前进程环境 + agent 默认环境合并）。
         cwd: 工作目录（None = 当前目录）。
         **kwargs: 传递给后端特定函数的额外参数
                   （如 codex 的 sandbox 参数）。
@@ -139,12 +164,21 @@ def run_agent(prompt: str, *, agent: str = "codex",
     Raises:
         ValueError: 未知的 agent 名称。
     """
+    # Merge: agent default env < caller override env
+    merged_env = _load_agent_env(agent)
+    if merged_env is None:
+        print(f"[agent_runner] ERROR: {_AGENT_CONFIG_PATH} missing or has no '{agent}_env' key. "
+              f"Please configure it before running agent '{agent}'.", file=sys.stderr)
+        sys.exit(1)
+    if env:
+        merged_env.update(env)
+
     if agent == "copilot":
-        return _run_copilot(prompt, env=env, cwd=cwd, **kwargs)
+        return _run_copilot(prompt, env=merged_env if merged_env else None, cwd=cwd, **kwargs)
     elif agent == "codex":
-        return _run_codex(prompt, env=env, cwd=cwd, **kwargs)
+        return _run_codex(prompt, env=merged_env if merged_env else None, cwd=cwd, **kwargs)
     elif agent == "claude":
-        return _run_claude(prompt, env=env, cwd=cwd, **kwargs)
+        return _run_claude(prompt, env=merged_env if merged_env else None, cwd=cwd, **kwargs)
     else:
         raise ValueError(
             f"Unknown agent: {agent!r}. Expected 'copilot', 'codex', or 'claude'."

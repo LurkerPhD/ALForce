@@ -1,13 +1,4 @@
 {
-  "copilot_env": {
-    "COPILOT_PROVIDER_TYPE": "anthropic",
-    "COPILOT_PROVIDER_BASE_URL": "https://api.deepseek.com/anthropic",
-    "COPILOT_PROVIDER_API_KEY": "sk-3616ac9fb60c4d05b01a87f164cd43be",
-    "COPILOT_MODEL": "deepseek-v4-flash",
-    "COPILOT_PROVIDER_MAX_PROMPT_TOKENS": "840000",
-    "COPILOT_PROVIDER_MAX_OUTPUT_TOKENS": "128000",
-    "COPILOT_OFFLINE": "true"
-  },
   "tests": [
     "处理问题: {first_todo}，流程为（严格按照该顺序执行）：",
     "1. 修复 deepf2c 使其 PASS，修复时先观察 git 历史，理解原代码的意图，不要破坏已有功能",
@@ -46,9 +37,13 @@
     "   - 对于 BUILD_FAIL：将原 Fortran 源文件精简后放入 tests/gap_wh_{{stem}}.f，",
     "     确保 deepf2c 转换后产生相同的编译错误。这是 TDD 修复的基础。",
     "   - 禁止跳过文件创建！必须在 tests/ 下真实创建文件，不能仅输出文字。",
+    "   - 同名案例处理：同一原代码可能生成多个最小案例，如果 tests/gap_wh_{{stem}}.f 已存在，",
+    "     创建 tests/gap_wh_{{stem}}_2.f（依次递增 _2、_3...）。",
+    "     禁止修改已有案例！确保每个 gap 案例独立且可累加。",
     "3. 验证（必须全部通过）：",
     "   - gfortran 编译 + 运行正确（exit 0，stdout 有自检输出）",
     "   - python3 run.py --filter gap_wh_{{stem}} -rc --no-clean 显示 Fortran PASS / C++ FAIL 或 DIFF",
+    "     （用 --filter 确保覆盖所有同名 _2、_3 后缀案例）",
     "   - 如果验证失败（测试 PASS 而非 FAIL），使用 extract-prod-gap skill 中的逐级提取策略重试",
     "",
     "",

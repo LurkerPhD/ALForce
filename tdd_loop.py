@@ -26,10 +26,9 @@ DEFAULT_MAX_ITER = 100
 # Python 解释器：优先 pypy3，回退到当前解释器
 PYTHON_RUNNER = shutil.which("pypy3") or sys.executable
 # copilot 环境变量
-# ── Copilot environment (loaded from prompt.json) ──────────
+# ── Agent environment auto-loaded from .vscode/agent.json by agent_runner ──
 _here = Path(__file__).resolve().parent
 _PJ = json.loads((_here / 'prompt.json').read_text())
-COPILOT_ENV = dict(_PJ.get('copilot_env', {}))
 
 # ── Default paths for todo.md generation ──
 PROJECT_ROOT = _here
@@ -361,8 +360,7 @@ def main():
         # 调用 agent（实时输出到终端）
         prompt = gen_prompt(test_name)
         print(f"[{ts()}] 调用 agent: {args.agent}")
-        run_agent(prompt, agent=args.agent, continue_session = False,
-                  env=COPILOT_ENV if args.agent == "copilot" else None)
+        run_agent(prompt, agent=args.agent, continue_session = False)
 
         # Revert if agent committed
         head_after = subprocess.run(

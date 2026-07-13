@@ -39,7 +39,7 @@
     "   - 阅读 f2c_state.json 确认当前 cycle 状态",
     "   - 阅读 f2c_log/ 下的构建日志了解二进制组装历史",
     "   - 阅读 Fortran 源文件 + 生成的 C++ 代码",
-    "2. 提炼最小测试案例到 tests/ 下：",
+    "2. 提炼最小测试案例到 tests/ 下（BUILD_FAIL 也必须要创建测试案例！）：",
     "   - 单文件案例: tests/gap_wh_{{stem}}.f",
     "   - 多文件案例: tests/gap_wh_{{stem}}/ (含 CMakeLists.txt + f2c_convert.txt)",
     "   - 必须满足合法案例的全部 5 项标准（见 extract-prod-gap skill）",

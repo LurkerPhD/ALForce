@@ -4951,6 +4951,8 @@ class CppGenerator:
                             _vn = _vi.get("name", "").lower()
                             if _vn and _vn not in self._unit_var_types:
                                 self._unit_var_types[_vn] = _ct
+        self._vector_vars = set()
+        self._declared_dims = {}
         self._pointee_map = {}
         self._pointee_dims = {}
         self._pointer_vars = set()
@@ -6468,6 +6470,12 @@ class CppGenerator:
                             _vn = _vi.get("name", "").lower()
                             if _vn and _vn not in self._unit_var_types:
                                 self._unit_var_types[_vn] = _ct
+        # Track pre-existing (module-level) state keys so we can remove
+        # per-subroutine state added during this call, preventing cross-
+        # subroutine leakage (e.g. CONTAM's 'a' leaking into MYSUB).
+        _pre_vector_vars = set(self._vector_vars)
+        _pre_declared_dims = set(self._declared_dims.keys())
+        _pre_param_dims = set(getattr(self, '_param_dims', {}).keys())
         self._do_vars = set()
         self._hoisted_do_vars = set()
         self._pointee_map = {}
@@ -7339,6 +7347,17 @@ class CppGenerator:
         self._emit()
         self.current_function = ""
         self._current_param_names = set()
+        # Remove per-subroutine state added during this call to prevent
+        # cross-subroutine leakage (e.g. CONTAM's 'a' leaking into MYSUB).
+        for _k in list(self._vector_vars):
+            if _k not in _pre_vector_vars:
+                self._vector_vars.discard(_k)
+        for _k in list(self._declared_dims.keys()):
+            if _k not in _pre_declared_dims:
+                del self._declared_dims[_k]
+        for _k in list(getattr(self, '_param_dims', {}).keys()):
+            if _k not in _pre_param_dims:
+                del self._param_dims[_k]
 
     def _compute_entry_positions(self, unit: dict) -> dict:
         """Compute position of each entry's body in the parent body.
@@ -7579,6 +7598,16 @@ class CppGenerator:
             # Emit reference aliases for file-scope shared local variables (used by entries)
             if _entry_shared_locals:
                 parent_name = parent.get("name", "unknown")
+                # Populate _declared_dims for shared arrays so _expr_str produces
+                # proper array access (not function call) for ArrayRef nodes.
+                for _s in parent_body:
+                    if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                        for _vi in _s.get("variables", []):
+                            if isinstance(_vi, dict):
+                                _vn = _vi.get("name", "").lower()
+                                _dd = _vi.get("dimension", [])
+                                if _vn in _entry_shared_locals and _dd:
+                                    self._declared_dims[_vn] = _dd
                 for vn in sorted(_entry_shared_locals):
                     self._emit(f"auto& {vn} = _f2c_shared_{parent_name.lower()}_{vn};")
                     self._emitted_vars.add(vn)
@@ -8008,6 +8037,16 @@ class CppGenerator:
         # Emit reference aliases for file-scope shared local variables (used by entries)
         if _entry_shared_locals:
             parent_name = parent.get("name", "unknown")
+            # Populate _declared_dims for shared arrays so _expr_str produces
+            # proper array access (not function call) for ArrayRef nodes.
+            for _s in parent_body:
+                if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                    for _vi in _s.get("variables", []):
+                        if isinstance(_vi, dict):
+                            _vn = _vi.get("name", "").lower()
+                            _dd = _vi.get("dimension", [])
+                            if _vn in _entry_shared_locals and _dd:
+                                self._declared_dims[_vn] = _dd
             for vn in sorted(_entry_shared_locals):
                 if vn in param_names:
                     continue
@@ -8376,6 +8415,12 @@ class CppGenerator:
                             _vn = _vi.get("name", "").lower()
                             if _vn and _vn not in self._unit_var_types:
                                 self._unit_var_types[_vn] = _ct
+        # Track pre-existing (module-level) state keys so we can remove
+        # per-function state added during this call, preventing cross-
+        # function leakage.
+        _pre_vector_vars = set(self._vector_vars)
+        _pre_declared_dims = set(self._declared_dims.keys())
+        _pre_param_dims = set(getattr(self, '_param_dims', {}).keys())
         self._pointee_map = {}
         self._pointee_dims = {}
         self._used_labels = set()
@@ -9095,6 +9140,17 @@ class CppGenerator:
 
         self.current_function = ""
         self.current_result_name = ""
+        # Remove per-function state added during this call to prevent
+        # cross-function leakage.
+        for _k in list(self._vector_vars):
+            if _k not in _pre_vector_vars:
+                self._vector_vars.discard(_k)
+        for _k in list(self._declared_dims.keys()):
+            if _k not in _pre_declared_dims:
+                del self._declared_dims[_k]
+        for _k in list(getattr(self, '_param_dims', {}).keys()):
+            if _k not in _pre_param_dims:
+                del self._param_dims[_k]
 
     def _emit_function_body_entries(self, func, body_entries, full_body, entry_save_names, entry_save_types,
                                      entry_shared_locals=None, entry_shared_decls=None):

@@ -852,10 +852,13 @@ class CppGenerator:
                 nargs = len(stmt.get("args", []))
                 if callee and (callee not in result or nargs > result[callee]):
                     result[callee] = nargs
-            # Recurse into nested bodies
+            # Recurse into nested bodies — handles body, then_body, else_body, etc.
             for val in stmt.values():
-                if isinstance(val, dict) and "body" in val:
-                    self._count_call_args(val["body"] if isinstance(val["body"], list) else [], result)
+                if isinstance(val, list):
+                    self._count_call_args(val, result)
+                elif isinstance(val, dict) and "body" in val:
+                    body2 = val["body"]
+                    self._count_call_args(body2 if isinstance(body2, list) else [], result)
 
     def _get_parent_declared_vars(self, parent: dict) -> dict:
         """Collect variable declarations from a parent UNIT (name -> (c_type, is_array, char_len))."""
@@ -1664,6 +1667,8 @@ class CppGenerator:
                         # as the default return type to support both subroutine
                         # and function calling conventions.
                         _e_c_ret = "f2c_integer"
+                    # Register the return type so EXTERNAL processing can find it
+                    self._func_ret_types[ename.lower()] = _e_c_ret
                     has_params = bool(eparams and any(p.get("type") != "alt_return" for p in eparams))
                     if not has_params:
                         self._emit(f"{_e_c_ret} {self._abi_name(ename)}();")
@@ -3973,9 +3978,9 @@ class CppGenerator:
                                 if _be_elem and _be_elem != c_type:
                                     _needs_cast = True
                             if _needs_cast:
-                                self._emit(f"{c_type}& {safe_name} = *reinterpret_cast<{c_type}*>(&{safe_base}(({flat_idx}) + 1));")
+                                self._emit(f"{c_type}& {safe_name} = *reinterpret_cast<{c_type}*>({safe_base}.data() + ({flat_idx}));")
                             else:
-                                self._emit(f"{c_type}& {safe_name} = {safe_base}(({flat_idx}) + 1);")
+                                self._emit(f"{c_type}& {safe_name} = {safe_base}.data()[{flat_idx}];")
             elif alias_dims and base_dims:
                 # Local-to-local array alias: emit as pointer to base array
                 # Both have same element type; the alias name becomes a pointer

@@ -933,9 +933,9 @@ def action_prod(cfg: dict, jobs: int, mode: str = 'debug',
                             continue
                         break
                     other_dirty = _git_diff_dir('.')
-                    # Only allow tests/ changes
+                    # Only allow tests/ changes; todo.md is expected artifact
                     other_allowed = [f for f in other_dirty if f.startswith('tests/')]
-                    other_bad = [f for f in other_dirty if not f.startswith('tests/')]
+                    other_bad = [f for f in other_dirty if not f.startswith('tests/') and f != 'todo.md']
                     if not _verify(not other_bad,
                             f'Agent changed files outside tests/: {other_bad}',
                             '.'):

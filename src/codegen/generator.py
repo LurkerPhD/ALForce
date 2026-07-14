@@ -12784,6 +12784,12 @@ class CppGenerator:
                 # If the assigned GOTO has an explicit label list, only those
                 # labels are valid targets (Fortran standard).
                 all_lbls = sorted(set(allowed))
+                # When generating an ENTRY function as a separate C++ function,
+                # some labels from the parent subroutine may not exist in the
+                # entry body (labels defined before the ENTRY point). Filter
+                # to only include labels present in the current function body.
+                if hasattr(self, '_all_func_labels'):
+                    all_lbls = [l for l in all_lbls if l in self._all_func_labels]
             else:
                 all_lbls = sorted(self._all_func_labels) if hasattr(self, '_all_func_labels') else []
                 # Exclude DO loop terminal labels — jumping to them from after the

@@ -161,6 +161,8 @@ The `.cpp` translation compiles with errors. Common causes:
    - When prod_loop calls deepf2c for the failing stem, the pipeline will hit the breakpoint
    - Use `p` (print), `u` (up stack frame), `l` (list source) to inspect variables and AST nodes at the point of code generation
    - The full prod flow ensures all pipeline stages run with the real project context (includes, COMMON blocks, cross-file symbols)
+
+   > ⚠️ **After finding the root cause, do NOT modify `src/` directly.** Instead, work backwards to build a **minimal test case** that reproduces the issue (go to Step 4), commit it, and let `deepf2c-tdd` fix `src/`.
 6. Build a minimal Fortran program containing ONLY that syntax pattern
 7. Verify: Fortran compiles ✓, deepf2c-generated C++ fails to compile ✗
 
@@ -273,6 +275,7 @@ Then hand off to `deepf2c-tdd` to fix `src/`.
 | 4 | Standalone or coherent multi-file | Single `.f` with `PROGRAM`, or directory with CMakeLists.txt |
 | 5 | Provenance comment | Header identifies the original NASTRAN source file and failure mode |
 | 6 | Committed | `git add ... && git commit -m "gap: ..."` |
+| 7 | Root cause annotated | If the root cause is already known, write it as a comment in the `.f` test file to reduce `deepf2c-tdd`'s work |
 
 **If the first attempt at a minimal case meets criteria 1–5, commit immediately.**
 Do not refine it further. A deepf2c-failing case is independently valuable.

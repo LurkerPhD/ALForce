@@ -2820,10 +2820,16 @@ class CppGenerator:
                             if len(targets) == 1 and len(values) > 1:
                                 for j, val in enumerate(values):
                                     if tgt_str:
-                                        self._emit(f"*reinterpret_cast<{c_type}*>({bd_sym} + {offset + j * elem_size}) = {self._expr_str(val)};")
+                                        if vt == "CHARACTER" and elem_size > 1:
+                                            self._emit(f"std::memcpy({bd_sym} + {offset + j * elem_size}, {self._expr_str(val)}, {elem_size});")
+                                        else:
+                                            self._emit(f"*reinterpret_cast<{c_type}*>({bd_sym} + {offset + j * elem_size}) = {self._expr_str(val)};")
                             elif i < len(values):
                                 val_str = self._expr_str(values[i])
-                                self._emit(f"*reinterpret_cast<{c_type}*>({bd_sym} + {offset}) = {val_str};")
+                                if vt == "CHARACTER" and elem_size > 1:
+                                    self._emit(f"std::memcpy({bd_sym} + {offset}, {val_str}, {elem_size});")
+                                else:
+                                    self._emit(f"*reinterpret_cast<{c_type}*>({bd_sym} + {offset}) = {val_str};")
                 self.indent_level -= 1
                 self._emit("}")
                 self._emit()

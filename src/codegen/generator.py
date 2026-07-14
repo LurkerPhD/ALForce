@@ -1841,6 +1841,7 @@ class CppGenerator:
             # across program units (e.g. DIMENSION in a subroutine affecting
             # identically-named variables in the main program).
             saved_dims = dict(self._declared_dims)
+            saved_vector_vars = set(self._vector_vars)
             file_has_errors = False
             for unit in units:
                 self._static_arr_inits = []
@@ -1855,12 +1856,16 @@ class CppGenerator:
                     # leaking into the next file's scalar variable y).
                     self._declared_dims.clear()
                     self._declared_dims.update(saved_dims)
+                    self._vector_vars.clear()
+                    self._vector_vars.update(saved_vector_vars)
                     # Skip this unit entirely by jumping past its body emissions.
                     # The file will be treated as fallback (no valid .cpp output).
                     self.output_lines = []
                     break
                 self._declared_dims.clear()
                 self._declared_dims.update(saved_dims)
+                self._vector_vars.clear()
+                self._vector_vars.update(saved_vector_vars)
 
             if file_has_errors:
                 # Mark file as error so the pipeline treats it as fallback.

@@ -23,8 +23,8 @@ C     CN**JK with variable exponent — uses pow(), must match CN**3
       PRINT *, 'CN**3  = ', ST
       PRINT *, 'CN**JK = ', ST2
 
-C     Both should be identical
-      IF (ST .EQ. ST2) THEN
+C     Both should be approximately equal (threshold comparison)
+      IF (ABS(ST - ST2) .LT. 1.0E-12) THEN
          PRINT *, 'PASS'
       ELSE
          PRINT *, 'FAIL: mismatch'

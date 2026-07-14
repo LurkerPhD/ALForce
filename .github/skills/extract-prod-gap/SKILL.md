@@ -145,8 +145,24 @@ The `.cpp` translation compiles with errors. Common causes:
 2. Read the **generated C++** `<target_dir>/cpp_candidates/<dir>/<stem>.cpp`
 3. Find the **first error** in the build log — this is the line that g++ rejects
 4. Trace that line back to the original Fortran syntax
-5. Build a minimal Fortran program containing ONLY that syntax pattern
-6. Verify: Fortran compiles ✓, deepf2c-generated C++ fails to compile ✗
+5. **Locate the Python codegen that produced the erroneous C++:**
+   - Search `src/codegen/generator.py` (or `src/transformer/`) for the C++ pattern that appears in the error
+   - Common entry points: `_visit_*` methods in `generator.py`, AST node handlers
+   - **Debugging methods** (choose one):
+     - **`print()`** — add `print(f"DEBUG: var={var}")` before the problematic emission line, then run normally and check stdout
+     - **`pdb.set_trace()`** — insert `import pdb; pdb.set_trace()` to drop into an interactive debugger at that point
+   - Run the **full prod flow** on the failing stem, using a separate target directory to avoid overwriting the current state:
+     ```bash
+     # Copy the config and modify target_dir to a temp directory
+     cp f2c_nastran95.json /tmp/debug_cfg.json
+     # Edit /tmp/debug_cfg.json → change "target_dir" to "/tmp/debug_nastran"
+     python3 scripts/prod_loop.py -c /tmp/debug_cfg.json -a prod --resume
+     ```
+   - When prod_loop calls deepf2c for the failing stem, the pipeline will hit the breakpoint
+   - Use `p` (print), `u` (up stack frame), `l` (list source) to inspect variables and AST nodes at the point of code generation
+   - The full prod flow ensures all pipeline stages run with the real project context (includes, COMMON blocks, cross-file symbols)
+6. Build a minimal Fortran program containing ONLY that syntax pattern
+7. Verify: Fortran compiles ✓, deepf2c-generated C++ fails to compile ✗
 
 ### Step 3b — Benchmark DIFF
 

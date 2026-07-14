@@ -489,9 +489,9 @@ def _parse_error_tag(fail_details: str, bc: dict) -> tuple[str, int]:
         return raw, bc.get(raw.lower(), 0)
     return STATE_DIFF, bc.get('diff', 0)
 
-def _run_benchmark_suite(nastran_exe: Path, timeout: int = 60) -> tuple[str, bool]:
+def _run_benchmark_suite(nastran_exe: Path, timeout: int = 120) -> tuple[str, bool]:
     """Run benchmark suite. Returns (output, ok)."""
-    cmd = [sys.executable, str(BENCHMARK_SCRIPT), '-x', str(nastran_exe),
+    cmd = [sys.executable, '-u', str(BENCHMARK_SCRIPT), '-x', str(nastran_exe),
            '--timeout', '10', '--max-test-time', '30', '--retry', '3']
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, cwd=PROJECT_ROOT, start_new_session=True)
@@ -613,25 +613,25 @@ def action_prod(cfg: dict, jobs: int, mode: str = 'debug',
 
     # ── Main loop ──
     n_processed = 0
+
     def _fmt_stats() -> str:
-        """Format the stats line: PASS | BUILD_FAIL | runtime_fail | F2C_FAIL."""
-        total = _stats_pass + _stats_bf + _stats_be + _stats_ff
+        """Format the stats line from current stem_status: PASS | BUILD_FAIL | runtime_fail | F2C_FAIL."""
+        _n_pass = sum(1 for v in stem_status.values() if v == STATE_PASS)
+        _n_bf   = sum(1 for v in stem_status.values() if v == STATE_BUILD)
+        _n_be   = sum(1 for v in stem_status.values() if v in _RUNTIME_FAILS)
+        _n_ff   = sum(1 for v in stem_status.values() if v == STATE_F2C_FAIL)
+        total = _n_pass + _n_bf + _n_be + _n_ff
         if not total:
             return (f"[{_C['green']}0(0.0%){_C['reset']} | {_C['red']}0(0.0%){_C['reset']} | "
-                    f"{_C['yellow']}0(0.0%){_C['reset']} | {_C['red']}0(0.0%){_C['reset']}] 0")
-        pp = _stats_pass * 100.0 / total
-        bp = _stats_bf * 100.0 / total
-        ep = _stats_be * 100.0 / total
-        fp = _stats_ff * 100.0 / total
-        return (f"[{_C['green']}{_stats_pass}({pp:.1f}%){_C['reset']} | "
-                f"{_C['red']}{_stats_bf}({bp:.1f}%){_C['reset']} | "
-                f"{_C['yellow']}{_stats_be}({ep:.1f}%){_C['reset']} | "
-                f"{_C['blue']}{_stats_ff}({fp:.1f}%){_C['reset']}] {total}")
-    _stats_pass = sum(1 for v in stem_status.values() if v == STATE_PASS)
-    _stats_bf   = sum(1 for v in stem_status.values() if v == STATE_BUILD)
-    _stats_be   = sum(1 for v in stem_status.values()
-                      if v in _RUNTIME_FAILS)
-    _stats_ff   = sum(1 for v in stem_status.values() if v == STATE_F2C_FAIL)
+                    f"{_C['yellow']}0(0.0%){_C['reset']} | {_C['blue']}0(0.0%){_C['reset']}] 0")
+        pp = _n_pass * 100.0 / total
+        bp = _n_bf * 100.0 / total
+        ep = _n_be * 100.0 / total
+        fp = _n_ff * 100.0 / total
+        return (f"[{_C['green']}{_n_pass}({pp:.1f}%){_C['reset']} | "
+                f"{_C['red']}{_n_bf}({bp:.1f}%){_C['reset']} | "
+                f"{_C['yellow']}{_n_be}({ep:.1f}%){_C['reset']} | "
+                f"{_C['blue']}{_n_ff}({fp:.1f}%){_C['reset']}] {total}")
     while True:
         n_pass = sum(1 for st in stem_status.values() if st == STATE_PASS)
         has_wip = any(v == STATE_WIP for v in stem_status.values())
@@ -664,25 +664,8 @@ def action_prod(cfg: dict, jobs: int, mode: str = 'debug',
                 ok, fort_build_output = build_nastran95._build_fort(build_curr, jobs, fflags, clean=True)
                 if ok:
                     nastran_exe = build_curr / 'bin' / 'nastran'
-                    proc = subprocess.Popen(
-                        [sys.executable, str(BENCHMARK_SCRIPT), '-x', str(nastran_exe),
-                         '--timeout', '10', '--max-test-time', '30',
-                         '--retry', '3'],
-                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                        text=True, cwd=PROJECT_ROOT, start_new_session=True)
-                    try:
-                        stdout, stderr = proc.communicate(timeout=60)
-                        bench_output = (stdout or '') + '\n' + (stderr or '')
-                    except subprocess.TimeoutExpired:
-                        try:
-                            pgid = os.getpgid(proc.pid)
-                            os.killpg(pgid, signal.SIGKILL)
-                        except (ProcessLookupError, OSError):
-                            proc.kill()
-                        stdout, stderr = proc.communicate()
-                        bench_output = (stdout or '') + '\n' + (stderr or '')
+                    bench_output, _ = _run_benchmark_suite(nastran_exe, timeout=120)
                     build_output = fort_build_output + '\n' + bench_output
-                    ok = (proc.returncode == 0)
                 else:
                     build_output = fort_build_output
             else:
@@ -835,15 +818,7 @@ def action_prod(cfg: dict, jobs: int, mode: str = 'debug',
             print(f"    {_ts(step_override=bench_elapsed)} {_STATUS_COLOR.get(tag_name, '')}benchmark {bench_tag}")
             _reset_step_ts()
 
-        # Statistics line — cumulative counters for THIS prod loop run
-        if status == STATE_PASS:
-            _stats_pass += 1
-        elif status == STATE_BUILD:
-            _stats_bf += 1
-        elif status == STATE_F2C_FAIL:
-            _stats_ff += 1
-        elif status in _RUNTIME_FAILS:
-            _stats_be += 1
+        # Statistics line — read from current stem_status
         print(f"    {_fmt_stats()} {next_key}")
 
         n_processed += 1

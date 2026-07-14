@@ -417,7 +417,13 @@ def main():
         # 如果修复了测试案例，回归通过后由脚本统一提交
         if rc_test == 0 and "(测试案例 " in test_name:
             # Extract test name from todo line, e.g. "gap_wh_com12 (测试案例 BUILD 失败)"
-            test_stem = test_name.split()[0].split("(")[0].strip()
+            # Strip checkbox prefix ("- [ ]" or "[ ]") from test_name
+            cleaned = test_name
+            if cleaned.startswith("- [ ]"):
+                cleaned = cleaned[5:]
+            elif cleaned.startswith("[ ]"):
+                cleaned = cleaned[3:]
+            test_stem = cleaned.split()[0].split("(")[0].strip()
             # Check both staged and unstaged changes in src/
             staged = subprocess.run(
                 ['git', 'diff', '--cached', '--name-only', '--', 'src/'],

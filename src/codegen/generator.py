@@ -2221,6 +2221,8 @@ class CppGenerator:
                 self._collect_stmt_names(s, names, declared)
         elif t == "ArithmeticIf":
             self._collect_expr_names(stmt.get("expression"), names, declared)
+        elif t == "ComputedGoto":
+            self._collect_expr_names(stmt.get("expression"), names, declared)
 
     def _collect_expr_names(self, node, names: set, declared: set):
         """Collect variable names from an expression subtree."""

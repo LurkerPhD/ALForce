@@ -8164,6 +8164,32 @@ class CppGenerator:
             for _d in sorted(_fed):
                 self._emit(_d)
 
+        # Pre-scan shared body for DO loop variables and declare them at
+        # function scope BEFORE the entry body.  Without this, a goto in
+        # the entry body that jumps to a label in the shared body crosses
+        # the DO loop variable's initialization (declared at start of the
+        # shared body), producing a C++ error.
+        _shared_do_vars: set = set()
+        def _collect_shared_do_vars(ss):
+            for _s in ss:
+                if isinstance(_s, dict) and _s.get("__type__") == "DoLoop":
+                    _v = _s.get("var_name", "").lower()
+                    if _v and _v not in self._emitted_vars and _v not in self._local_var_types and _v not in self._common_var_names:
+                        _shared_do_vars.add(_v)
+                    _collect_shared_do_vars(_s.get("body", []))
+                elif isinstance(_s, dict) and _s.get("__type__") not in ("Declaration", "Subroutine"):
+                    for _k in ("then_body", "else_body", "body"):
+                        _val = _s.get(_k, [])
+                        if isinstance(_val, list):
+                            _collect_shared_do_vars(_val)
+        _collect_shared_do_vars(_scan_shared)
+        if _shared_do_vars:
+            self._emit("// DO loop variables from shared body")
+            for _v in sorted(_shared_do_vars):
+                self._emit(f"f2c_integer {_v} = {{0}};")
+                self._emitted_vars.add(_v)
+                self._do_vars.discard(_v)
+
         # ── Emit entry body ──
         for stmt in _entry_body:
             self._emit_statement(stmt)

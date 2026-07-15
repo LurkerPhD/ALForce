@@ -1141,7 +1141,9 @@ struct write_builder {
 #ifdef F2C_COMPILER_IFORT
     static constexpr int line_width = 80;  // ifort default: 80 cols
 #else
-    static constexpr int line_width = 132; // gfortran: large default (effectively unlimited)
+    // gfortran: 4096 matches gfortran's default maximum record length for
+    // list-directed output on sequential files / piped stdout.
+    static constexpr int line_width = 4096;
 #endif
 
     // ── Parsed format state ──

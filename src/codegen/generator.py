@@ -10781,7 +10781,7 @@ class CppGenerator:
         # A plain (re, im) literal defaults to f2c_complex (float components),
         # but when assigned to an f2c_dcomplex target it should be f2c_dcomplex.
         if (isinstance(value, dict) and value.get("lit_type") == "COMPLEX"
-                and tgt_key and self._local_var_types.get(tgt_key) in ("f2c_dcomplex", "f2c::f2c_dcomplex")):
+                and tgt_key and "f2c_dcomplex" in self._local_var_types.get(tgt_key, "")):
             val_str = val_str.replace("f2c_complex{", "f2c_dcomplex{", 1)
 
         # HOLLERITH to integer target: emit integer literal directly (bit-preserving)
@@ -13892,7 +13892,7 @@ class CppGenerator:
                     # A plain (re, im) literal defaults to f2c_complex (float components),
                     # but when assigned to an f2c_dcomplex target it should be f2c_dcomplex.
                     if (isinstance(value, dict) and value.get("lit_type") == "COMPLEX"
-                            and c_type in ("f2c_dcomplex", "f2c::f2c_dcomplex")):
+                            and "f2c_dcomplex" in c_type):
                         expr_str = expr_str.replace("f2c_complex{", "f2c_dcomplex{", 1)
                     # Collect variable references from the expression AST to detect
                     # dependencies on non-constexpr PARAMETERs (e.g., n4 used by n5).
@@ -14476,7 +14476,11 @@ class CppGenerator:
                                     elif init_str.startswith(" = ") and is_static and self.current_function and not _skip_init:
                                         self._static_arr_inits.append(f"{_flat_name} = {init_str[3:]};")
                                     elif init_str.startswith(" = {") and not _skip_init and not is_static:
-                                        self._emit(f"{_flat_name} = {init_str[3:]};")
+                                        # Skip pure zero-init (= {0}) — the arr constructor already
+                                        # zero-initializes, and initializer_list assignment on a 1D
+                                        # arr would resize to 1 element, corrupting the buffer.
+                                        if not init_str.startswith(" = {0}"):
+                                            self._emit(f"{_flat_name} = {init_str[3:]};")
                                     self._local_var_types[_sn1] = f"f2c::arr<{c_type}, {_n_dim}>"
                                     if vname not in self._declared_dims:
                                         self._declared_dims[vname] = list(_orig_md)

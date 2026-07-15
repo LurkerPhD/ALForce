@@ -143,6 +143,7 @@ class CppGenerator:
         self._has_explicit_lb: set = set()  # variables where set_lbound() was emitted
         self._equiv_write_sizes: dict[str, int] = {}  # equiv base -> original element count (before group expansion)
         self._equiv_expanded_sizes: dict[str, int] = {}  # var -> expanded element count for EQUIVALENCE groups
+        self._equiv_orig_dims: dict[str, list] = {}  # var -> original multi-D dims before expansion flattened to 1D
         self._format_labels: dict[int, str] = {}
         # Format strings with embedded continuation breaks (fixed-format padding).
         # Maps label → list of STRING_LIT values that were split across lines.
@@ -3453,6 +3454,11 @@ class CppGenerator:
             group_span = max(base_size, _ptr_off + alias_size)
             if base_size > 0 and group_span > base_size:
                 self._equiv_expanded_sizes[bname.lower()] = group_span
+                # Save original multi-dimensional dimensions before overwriting
+                # (needed by _emit_declaration to emit a 2D wrapper over flat buffer)
+                _orig_base_dims = body_dims.get(bname, [])
+                if len(_orig_base_dims) >= 2:
+                    self._equiv_orig_dims[bname] = list(_orig_base_dims)
                 # Modify body AST declaration directly
                 for stmt in body:
                     if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
@@ -14429,26 +14435,66 @@ class CppGenerator:
                         elif len(dim_strs) == 1:
                             dim_expr = dim_strs[0]
                             _sn1 = _safe_ident(vname)
-                            _static_kw = "static " if (is_static and self.current_function) else ""
-                            _skip_init = (is_static and self.current_function and init_str == " = {0}")
-                            if init_str.startswith(" = {") and not self.current_function:
-                                _vals1 = init_str[3:]
-                                self._emit(f"{_static_kw}static constexpr {c_type} _f2c_tmp_{_sn1}[] = {_vals1};")
-                                self._emit(f"{_static_kw}f2c::arr<{c_type}> {_sn1}(_f2c_tmp_{_sn1}, {{{dim_expr}}});")
-                            else:
-                                self._emit(f"{_static_kw}f2c::arr<{c_type}> {_sn1}({dim_expr});")
-                                # Skip redundant '= {0}' — arr constructor already zero-initializes
-                                if init_str.startswith(" = {0}") and not is_static:
-                                    pass
-                                elif init_str.startswith(" = {") and not _skip_init and not is_static:
-                                    self._emit(f"{_sn1} = {init_str[3:]};")
-                                elif init_str.startswith(" = {") and is_static and self.current_function:
-                                    self._static_arr_inits.append(f"{_sn1} = {init_str[3:]};")
-                                elif init_str.startswith(" = ") and not _skip_init and not is_static:
-                                    self._emit(f"{_sn1} = {init_str[3:]};")
-                                elif init_str.startswith(" = ") and is_static and self.current_function:
-                                    self._static_arr_inits.append(f"{_sn1} = {init_str[3:]};")
-                            self._local_var_types[_sn1] = f"f2c::arr<{c_type}>"
+                            # Check if this variable was originally multi-dimensional but got
+                            # flattened to 1D by EQUIVALENCE expansion.  If so, emit a flat
+                            # buffer + a 2D/3D wrapper over its data pointer.
+                            _is_equiv_md = (hasattr(self, '_equiv_orig_dims')
+                                            and vname in self._equiv_orig_dims
+                                            and not (is_static and self.current_function))
+                            if _is_equiv_md:
+                                _orig_md = self._equiv_orig_dims[vname]
+                                _resolved = []
+                                for _od in _orig_md:
+                                    if isinstance(_od, list) and len(_od) >= 2:
+                                        try:
+                                            _resolved.append(str(int(_od[1]) - int(_od[0]) + 1))
+                                        except (ValueError, TypeError):
+                                            _resolved.append("0")
+                                    elif isinstance(_od, list) and len(_od) >= 1:
+                                        try:
+                                            _resolved.append(str(int(_od[0])))
+                                        except (ValueError, TypeError):
+                                            _resolved.append("0")
+                                    else:
+                                        try:
+                                            _resolved.append(str(int(_od)))
+                                        except (ValueError, TypeError):
+                                            _resolved.append("0")
+                                _n_dim = len(_resolved)
+                                if _n_dim >= 2:
+                                    _flat_name = f"_f2c_equiv_{_sn1}"
+                                    self._emit(f"f2c::arr<{c_type}> {_flat_name}({dim_expr});")
+                                    self._emit(f"f2c::arr<{c_type}, {_n_dim}> {_sn1}({_flat_name}.data(), std::array<int, {_n_dim}>{{{', '.join(_resolved)}}});")
+                                    # Skip init_str (= {0} / = {1,2,3,...}) — the arr constructor
+                                    # already zero-initializes, and initializer_list assignment
+                                    # (e.g. ={0} on a 12-element arr) would resize to 1 element.
+                                    self._local_var_types[_sn1] = f"f2c::arr<{c_type}, {_n_dim}>"
+                                    if vname not in self._declared_dims:
+                                        self._declared_dims[vname] = list(_orig_md)
+                                else:
+                                    # Fall through to normal 1D emission
+                                    _is_equiv_md = False
+                            if not _is_equiv_md:
+                                _static_kw = "static " if (is_static and self.current_function) else ""
+                                _skip_init = (is_static and self.current_function and init_str == " = {0}")
+                                if init_str.startswith(" = {") and not self.current_function:
+                                    _vals1 = init_str[3:]
+                                    self._emit(f"{_static_kw}static constexpr {c_type} _f2c_tmp_{_sn1}[] = {_vals1};")
+                                    self._emit(f"{_static_kw}f2c::arr<{c_type}> {_sn1}(_f2c_tmp_{_sn1}, {{{dim_expr}}});")
+                                else:
+                                    self._emit(f"{_static_kw}f2c::arr<{c_type}> {_sn1}({dim_expr});")
+                                    # Skip redundant '= {0}' — arr constructor already zero-initializes
+                                    if init_str.startswith(" = {0}") and not is_static:
+                                        pass
+                                    elif init_str.startswith(" = {") and not _skip_init and not is_static:
+                                        self._emit(f"{_sn1} = {init_str[3:]};")
+                                    elif init_str.startswith(" = {") and is_static and self.current_function:
+                                        self._static_arr_inits.append(f"{_sn1} = {init_str[3:]};")
+                                    elif init_str.startswith(" = ") and not _skip_init and not is_static:
+                                        self._emit(f"{_sn1} = {init_str[3:]};")
+                                    elif init_str.startswith(" = ") and is_static and self.current_function:
+                                        self._static_arr_inits.append(f"{_sn1} = {init_str[3:]};")
+                                self._local_var_types[_sn1] = f"f2c::arr<{c_type}>"
                         else:
                             self._emit(f"{static_kw}f2c::arr<{c_type}> {_safe_ident(vname)}(1);")
                             self._local_var_types[_safe_ident(vname)] = f"f2c::arr<{c_type}>"

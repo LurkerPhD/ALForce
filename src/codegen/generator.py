@@ -7591,6 +7591,8 @@ class CppGenerator:
                                 else:
                                     self._emit(f"static f2c::arr<{_ct}> {_safe_ident(vn)}(1);")
                                 self._emitted_vars.add(vn)
+                                self._local_var_types[vn] = f"f2c::arr<{_ct}, {_nd}>" if _nd > 1 else f"f2c::arr<{_ct}>"
+                                self._declared_dims[vn] = vi.get("dimension", [])
                         continue
                     for vi in stmt.get("variables", []):
                         vn = vi.get("name", "").lower()
@@ -8004,6 +8006,8 @@ class CppGenerator:
                             else:
                                 self._emit(f"static f2c::arr<{_ct}> {_safe_ident(vn)}(1);")
                             self._emitted_vars.add(vn)
+                            self._local_var_types[vn] = f"f2c::arr<{_ct}, {_nd}>" if _nd > 1 else f"f2c::arr<{_ct}>"
+                            self._declared_dims[vn] = vi.get("dimension", [])
                     continue
                 for vi in stmt.get("variables", []):
                     vn = vi.get("name", "").lower()

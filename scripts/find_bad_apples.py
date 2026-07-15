@@ -16,12 +16,8 @@ import time
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parent.parent
-STATE_PATH = PROJECT / 'build_nastran' / 'f2c_state.json'
-BUILD_DIR = PROJECT / 'build_nastran' / 'curr'
 BUILD_SCRIPT = PROJECT / '.github' / 'skills' / 'nastran95-build' / 'scripts' / 'build_nastran95.py'
 BENCHMARK = PROJECT / '.github' / 'skills' / 'nastran95-benchmark' / 'scripts' / 'benchmark.py'
-TMP = PROJECT / 'build_nastran' / 'tmp_clean.json'
-LOG_BASE = PROJECT / 'build_nastran' / 'bisect_logs'
 
 _log_seq = 0
 _LOG_DIR = None
@@ -123,6 +119,8 @@ def _sync_f2c_state(orig, clean, bad):
 def main():
     import argparse
     parser = argparse.ArgumentParser(description='BFS bisect to find clean PASS stems')
+    parser.add_argument('--build-dir', type=str, default='build_nastran',
+                        help='Build directory name under PROJECT (default: build_nastran)')
     parser.add_argument('--all-cpp', action='store_true',
                         help='Start by testing ALL stems as C++, then bisect on failure')
     parser.add_argument('--batches', type=int, default=4,
@@ -130,7 +128,13 @@ def main():
     parser.add_argument('--resume', metavar='DIR',
                         help='Resume from a previous bisect session directory')
     args = parser.parse_args()
-    global _LOG_DIR, _log_seq
+    global _LOG_DIR, _log_seq, STATE_PATH, BUILD_DIR, TMP, LOG_BASE
+
+    build_root = PROJECT / args.build_dir
+    STATE_PATH = build_root / 'f2c_state.json'
+    BUILD_DIR = build_root / 'curr'
+    TMP = build_root / 'tmp_clean.json'
+    LOG_BASE = build_root / 'bisect_logs'
 
     if args.resume:
         # ── Resume from checkpoint ──

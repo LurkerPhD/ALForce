@@ -866,9 +866,8 @@ def action_prod(cfg: dict, jobs: int, mode: str = 'debug',
                             break
                     if src_file:
                         break
-                # Build log (last 10 lines)
-                log_lines = build_output.splitlines()
-                build_log = '\n'.join(log_lines[-10:])
+                # Build log path (agent reads file directly)
+                build_log = str(log_path)
 
                 # ── Phase 1+2 loop: extract + verify (up to MAX_VERIFY_RETRIES) ──
                 all_valid = False

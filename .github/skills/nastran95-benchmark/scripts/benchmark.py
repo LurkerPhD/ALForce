@@ -28,6 +28,8 @@ import sys
 import re
 import shutil
 import time
+import atexit
+import signal
 import argparse
 import subprocess
 from os import environ
@@ -36,6 +38,38 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent.parent
 NASTRAN_ROOT = PROJECT_ROOT / "benchmarks" / "NASTRAN-95"
 NASTRAN_NML  = NASTRAN_ROOT / 'bin' / 'nastran.nml'
+
+# Per-run temp NASTRANHOME under /tmp/ — no pollution in the project tree.
+_BENCH_RUN_ID = str(int(time.time()))
+_NASTRAN_HOME_TMP = None
+
+def _cleanup_tmp_nastran_home():
+    """Remove the temporary NASTRANHOME on normal exit or Ctrl-C."""
+    global _NASTRAN_HOME_TMP
+    if _NASTRAN_HOME_TMP is not None and _NASTRAN_HOME_TMP.exists():
+        shutil.rmtree(_NASTRAN_HOME_TMP, ignore_errors=True)
+        _NASTRAN_HOME_TMP = None
+
+def _sigint_handler(signum, frame):
+    _cleanup_tmp_nastran_home()
+    sys.exit(1)
+
+signal.signal(signal.SIGINT, _sigint_handler)
+atexit.register(_cleanup_tmp_nastran_home)
+
+def _ensure_tmp_nastran_home(nastran_root):
+    """Create a temporary NASTRANHOME under /tmp/ once per benchmark run."""
+    global _NASTRAN_HOME_TMP
+    if _NASTRAN_HOME_TMP is not None:
+        return _NASTRAN_HOME_TMP
+    tmp_dir = Path(f'/tmp/nastran_home_{_BENCH_RUN_ID}')
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    # Symlink dmap/ for NASINFO (rfdircty='dmap/rf')
+    dmap_link = tmp_dir / 'dmap'
+    if not dmap_link.exists():
+        dmap_link.symlink_to((nastran_root / 'dmap').resolve())
+    _NASTRAN_HOME_TMP = tmp_dir
+    return tmp_dir
 
 # ── Blacklist ──────────────────────────────────────────────────────
 # BLACKLIST = {"D03-03-1A", "D12-01-1A", "T00-00-1A"}
@@ -262,16 +296,27 @@ def run_nastran(inp_file: Path, nastran_exe: Path, *,
     # Skip .out, .sof1, .txt — these are generated, not input.
     _copy_support_files(inp_file.parent, work_dir, skip=inp_name)
 
-    # Scratch directory — cleaned before each standalone run,
-    # but preserved across chain deps (SOF database continuity).
-    scratch_dir = nastran_root / 'scratch'
+    # Use a temporary NASTRANHOME under /tmp/ with a per-run timestamp,
+    # so the project tree is never polluted.  dmap/ is symlinked in for
+    # NASINFO; each test gets its own scratch/ subdirectory via dircty.
+    nastran_home_tmp = _ensure_tmp_nastran_home(nastran_root)
+    scratch_sub = f'{work_dir.name}_{_BENCH_RUN_ID}'
+    scratch_dir = nastran_home_tmp / scratch_sub / 'scratch'
     if clean_scratch:
         if scratch_dir.exists():
             subprocess.run(['rm', '-rf', str(scratch_dir)], check=False)
-        scratch_dir.mkdir(parents=True, exist_ok=True)
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+
+    # Local nastran.nml: dircty points into /tmp/ NASTRANHOME
+    local_nml = work_dir / 'nastran.nml'
+    if not local_nml.exists():
+        nml_text = NASTRAN_NML.read_text()
+        nml_text = nml_text.replace("dircty = 'scratch'",
+                                    f"dircty = '{scratch_sub}/scratch'")
+        local_nml.write_text(nml_text)
 
     env = environ.copy()
-    env['NASTRANHOME'] = str(nastran_root)
+    env['NASTRANHOME'] = str(nastran_home_tmp)
     env['NASTRANCFG'] = str(NASTRAN_NML)
     # Disable gfortran backtrace
     env['GFORTRAN_ERROR_BACKTRACE'] = '0'
@@ -497,6 +542,8 @@ def main():
             final_diffs = 0
             final_diffs_list = []
             final_r = None
+            gen_bytes = b''
+            out_name = test['inp'].name.replace('.inp', '.out')
 
             for attempt in range(args.retry + 1):
                 work_dir = work_base / name

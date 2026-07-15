@@ -8199,6 +8199,7 @@ class CppGenerator:
         _all_entry_body = list(_entry_body) + list(_scan_shared)
         self._goto_target_labels = self._collect_goto_targets(_all_entry_body)
         _all_func_labels = self._collect_assign_target_labels(_all_entry_body)
+        self._all_func_labels = _all_func_labels
         if self._has_assigned_goto(_all_entry_body):
             self._goto_target_labels.update(_all_func_labels)
         # Also ensure assigned-GOTO labels are always targets

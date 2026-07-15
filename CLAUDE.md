@@ -125,21 +125,21 @@ target_dir/
 
 ---
 
-## Three-Skill Development Pipeline (Production-Driven)
+## 🔁 EDD (Error-Driven Development) Pipeline
 
 ```
-prod-loop         →  extract-f2c-gap       →  deepf2c-tdd
-(outer loop:          (bridge: isolate        (inner loop: fix src/
- 1-by-1 replacement   minimal test case,      TDD via tdd_loop.py,
- on real project,      commits to tests/)       full regression)
+Error Production (prod-loop)  →  Gap Extraction (extract-f2c-gap)  →  TDD Fix (deepf2c-tdd)
+(outer loop: 1-by-1             (bridge: isolate minimal test       (inner loop: fix src/ via TDD,
+ replacement on real project,    case, produces tests/gap_*.f)        full regression)
+ verified by build+benchmark,
  never modifies src/)
 ```
 
-1. **`prod-loop`** (`prod_loop.py`) — production-driven incremental replacement: replaces Fortran with C++ one file at a time on a real project (e.g. NASTRAN-95), verifying each stem via build + benchmark. Never modifies `src/`.
-2. **`extract-f2c-gap`** — when prod loop encounters a FAIL, isolates the failing pattern into a minimal `tests/gap_*.f` that deepf2c cannot handle. Commits the test case. Never modifies `src/`.
-3. **`deepf2c-tdd`** (`tdd_loop.py`) — picks the first failing test from `todo.md`, calls an agent to fix `src/`, runs full regression (`run.py` + `run.py -i8`), commits. Only modifies `src/`.
+1. **`prod-loop` (Error Production)** (`prod_loop.py`) — Production-driven incremental replacement: replaces Fortran with C++ one file at a time on a real project (e.g. NASTRAN-95), verifying each stem via build + benchmark. Never modifies `src/`.
+2. **`extract-f2c-gap` (Gap Extraction)** — When prod loop encounters a FAIL, isolates the failing pattern into a minimal `tests/gap_*.f` that deepf2c cannot handle. Commits the test case. Never modifies `src/`.
+3. **`deepf2c-tdd` (TDD Fix)** (`tdd_loop.py`) — Picks the first failing test from `todo.md`, calls an agent to fix `src/`, runs full regression (`run.py` + `run.py -i8`), commits. Only modifies `src/`.
 
-**Each layer has its own skill definition in `.github/skills/`.** The skill files contain the authoritative workflow descriptions.
+**Each layer has its own skill definition in `.github/skills/`.** Skill files contain the authoritative workflow descriptions.
 
 ---
 
@@ -175,7 +175,7 @@ The `ROADMAP.md` defines an O1 pipeline that performs 11 "safe equivalent transf
 
 | File | Content |
 |------|---------|
-| [`AGENTS.md`](AGENTS.md) | **Must-read first.** All behavioral guidelines, build commands, architecture, scripts reference, three-skill pipeline |
+| [`AGENTS.md`](AGENTS.md) | **Must-read first.** All behavioral guidelines, build commands, architecture, scripts reference, EDD three-layer pipeline |
 | [`README.md`](README.md) | Project overview, quick start, feature summary |
 | [`ROADMAP.md`](ROADMAP.md) | O1 optimization pipeline plan |
 | [`docs/architecture.md`](docs/architecture.md) | Pipeline, source tree, AST node reference, test system |
@@ -183,4 +183,4 @@ The `ROADMAP.md` defines an O1 pipeline that performs 11 "safe equivalent transf
 | [`docs/compatibility.md`](docs/compatibility.md) | ABI compatibility, compiler differences |
 | [`docs/syntax/`](docs/syntax/) | Per-feature Fortran→C++ mapping documentation |
 | [`docs/reference/pitfalls.md`](docs/reference/pitfalls.md) | Common pitfalls |
-| [`.github/skills/`](.github/skills/) | Skill definitions: `prod-loop`, `extract-prod-gap`, `deepf2c-tdd`, `convert`, `nastran95-build`, `nastran95-benchmark` |
+| [`.github/skills/`](.github/skills/) | Skill definitions: EDD layers (`prod-loop`, `extract-f2c-gap`, `deepf2c-tdd`), `convert`, `nastran95-build`, `nastran95-benchmark` |

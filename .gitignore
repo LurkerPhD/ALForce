@@ -74,3 +74,6 @@ tests/*_gfortran_i4.txt
 # benchmarks
 benchmarks/
 debug_nastran
+
+f2c_nastran95*
+todo.md

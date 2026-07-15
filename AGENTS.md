@@ -160,62 +160,66 @@ Before modifying ANY file under `src/`:
 | **Bottom** | [`docs/syntax/`](docs/syntax/) | Fortran syntax → C++ mappings (grouped by feature) |
 | **Project** | [`docs/project/`](docs/project/) | NASTRAN-95 build, prod loop workflow |
 | **Ref** | [`docs/reference/`](docs/reference/) | Quick reference, common pitfalls |
-| **Skills** | `.github/skills/` | Skill breakdown for each workflow layer |
+| **Skills** | `.github/skills/` | Skill breakdown for each EDD layer |
 
 ---
 
 
-## 🔁 Three-Skill Pipeline: Prod → Extract → TDD
+## 🔁 Error-Driven Development (EDD): Error Production → Gap Extraction → TDD Fix
 
-DeepF2C development is organized as a three-skill pipeline driven by **real production projects** (e.g. NASTRAN-95).
+DeepF2C development follows an Error-Driven Development (EDD) cycle driven by **real production projects** (e.g. NASTRAN-95).
 The outer loop (`prod-loop`) applies deepf2c to an actual Fortran codebase;
 when it hits a failure, `extract-f2c-gap` isolates a minimal test case; then `deepf2c-tdd`
 fixes deepf2c itself.
 
 ```
-┌──────────────────────────┐
-│  prod-loop               │  outer loop: 1-by-1 replacement on real project
-│  encounters FAIL/DIFF    │  never modifies src/
-└──────────┬───────────────┘
+┌─────────────────────────────────┐
+│  Error Production (prod-loop)   │  outer loop: 1-by-1 replacement on real project
+│  encounters FAIL/DIFF           │  never modifies src/
+└──────────┬──────────────────────┘
            │
            ▼
-┌──────────────────────────┐
-│  extract-f2c-gap         │  bridge: isolate minimal test
-│  commits to tests/       │  no src/ changes
-└──────────┬───────────────┘
+┌─────────────────────────────────┐
+│  Gap Extraction (extract-f2c)   │  bridge: isolate minimal test
+│  writes to tests/               │  no src/ changes
+└──────────┬──────────────────────┘
            │
            ▼
-┌──────────────────────────┐
-│  deepf2c-tdd             │  inner loop: fix src/ via TDD
-│  full regression         │  only modifies src/
-└──────────┬───────────────┘
+┌─────────────────────────────────┐
+│  TDD Fix (deepf2c-tdd)          │  inner loop: fix src/ via TDD
+│  full regression                │  only modifies src/
+└──────────┬──────────────────────┘
            │
            ▼
-┌──────────────────────────┐
-│  prod-loop (resume)      │  rebuild + benchmark {key}
-│  PASS → advance          │  FAIL → loop back
-└──────────────────────────┘
+┌─────────────────────────────────┐
+│  Error Production (resume)      │  rebuild + benchmark
+│  PASS → advance                 │  FAIL → loop back
+└─────────────────────────────────┘
 ```
 
-### Rules of Engagement
+### Rules
 
-1. **`prod-loop` never modifies `src/`.** On failure, delegate to `extract-f2c-gap`.
-2. **`extract-f2c-gap` only writes to `tests/`.** Produces a committed failing test case.
+1. **`prod-loop` (Error Production) never modifies `src/`.** On failure, delegate to `extract-f2c-gap`.
+2. **`extract-f2c-gap` (Gap Extraction) only writes to `tests/`.** Produces a test case that triggers deepf2c failure.
    Once the test is legal (Fortran passes, deepf2c fails), commit immediately.
    Do not refine it to better match the original problem — any deepf2c-failing
    case is independently valuable and will be fixed in the next iteration.
-3. **`deepf2c-tdd` only modifies `src/`.** Driven by a committed test in `tests/`.
+3. **`deepf2c-tdd` (TDD Fix) only modifies `src/`.** Driven by a committed test in `tests/`.
 4. **One commit, one layer.** A single commit must not mix test cases and src/ fixes.
 5. **No shortcut.** Bypassing the pipeline produces untested, non-general fixes.
 
-### Prompt Templates in `prompt.json`
+### Templates in `prompt.json`
 
-The file `prompt.json` encodes the pipeline:
+`prompt.json` encodes the EDD flow:
 
 | Key | Used by | Purpose |
 |-----|---------|---------|
-| `extract-gap` | `prod_loop.py --fix` (Phase 1) | Agent-only: investigate prod failure, produce minimal test case, commit |
+| `extract-gap` | `prod_loop.py --fix` (Phase 1) | Agent-only: investigate prod failure, produce minimal test case, commit |
 | `tests` | `tdd_loop.py` / `deepf2c-tdd` | Inner loop TDD: run regression, fix src/, commit |
+
+The `extract-gap` template is used in the first phase of the `--fix` pipeline.
+It is narrowly scoped to gap extraction only — no `src/` changes, no TDD.
+The `nastran` key has been removed (previously used by the old monolithic prompt).
 
 The `extract-gap` template is used in the first phase of the `--fix` pipeline.
 It is narrowly scoped to gap extraction only — no `src/` changes, no TDD.

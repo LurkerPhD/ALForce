@@ -882,23 +882,8 @@ def action_prod(cfg: dict, jobs: int, mode: str = 'debug',
                         stem=next_stem, subdir=subdir, fail_summary=fail_summary,
                         src_file=src_file, build_log=build_log)
                     print(f"    [{_C['cyan']}fix phase 1/4{_C['reset']}] extract-prod-gap for {key} (attempt {verify_attempt+1}/{MAX_VERIFY_RETRIES}) ...")
-                    head_before = subprocess.run(
-                        ['git', 'rev-parse', 'HEAD'], capture_output=True, text=True,
-                        cwd=PROJECT_ROOT).stdout.strip()
                     rc = _run_agent_wrapper(prompt, agent,
                         f"extract-prod-gap for {key}")
-                    head_after = subprocess.run(
-                        ['git', 'rev-parse', 'HEAD'], capture_output=True, text=True,
-                        cwd=PROJECT_ROOT).stdout.strip()
-                    if head_before != head_after:
-                        print(f"    [{_C['red']}VERIFY FAIL{_C['reset']}] Agent committed — reverting ..")
-                        subprocess.run(['git', 'reset', '--hard', head_before],
-                                       cwd=PROJECT_ROOT, capture_output=True)
-                        tests_after_agent = _snapshot_test_files()
-                        _cleanup_invalid_tests(tests_after_agent - tests_before)
-                        if verify_attempt < MAX_VERIFY_RETRIES - 1:
-                            continue
-                        break
                     if rc != 0:
                         print(f"    [{_C['red']}FAIL{_C['reset']}] Agent returned non-zero")
                         tests_after_agent = _snapshot_test_files()
@@ -983,9 +968,22 @@ def action_prod(cfg: dict, jobs: int, mode: str = 'debug',
                             break
 
                     if all_valid:
-                        break  # exit retry loop, proceed to Phase 3
+                        # ── Verification passed: commit valid test files ──
+                        print(f"    [{_C['cyan']}fix phase 2b/4{_C['reset']}] Committing gap test ...")
+                        test_files = _collect_new_test_files(tests_before, _snapshot_test_files())
+                        if test_files:
+                            commit_msg = f"gap: {next_stem} — {fail_summary[:60]}"
+                            subprocess.run(['git', 'add'] + test_files, cwd=PROJECT_ROOT, check=False)
+                            cr = subprocess.run(['git', 'commit', '-m', commit_msg],
+                                                cwd=PROJECT_ROOT, capture_output=True, text=True)
+                            if cr.returncode == 0:
+                                print(f"    [{_C['green']}OK{_C['reset']}] Committed: {commit_msg[:80]}")
+                            else:
+                                err = (cr.stdout + cr.stderr)[-200:]
+                                print(f"    [{_C['yellow']}WARN{_C['reset']}] git commit: {err}")
+                        break  # exit retry loop, proceed to Phase 4
 
-                    # ── Cleanup invalid test files before retry ──
+                    # ── Verification failed: discard invalid .f files ──
                     _cleanup_invalid_tests(changed_tests)
                     if verify_attempt < MAX_VERIFY_RETRIES - 1:
                         print(f"    [{_C['yellow']}WARN{_C['reset']}] Verification failed — cleaning up and retrying Phase 1+2")
@@ -994,25 +992,11 @@ def action_prod(cfg: dict, jobs: int, mode: str = 'debug',
                 # ── End of Phase 1+2 retry loop ──
 
                 if not all_valid or not new_test_names:
-                    print(f"    [{_C['red']}FAIL{_C['reset']}] Verification failed after {MAX_VERIFY_RETRIES} attempts — will retry next cycle")
+                    print(f"    [{_C['red']}FAIL{_C['reset']}] No valid test case found — will retry next cycle")
                     stem_status[next_key] = STATE_WIP
                     (build_curr / subdir / f'{next_stem}.o').unlink(missing_ok=True)
                     _save()
                     continue
-
-                # ── Phase 3: Script commits gap test (agent never touches git) ──
-                print(f"    [{_C['cyan']}fix phase 3/4{_C['reset']}] Committing gap test ...")
-                test_files = _collect_new_test_files(tests_before, _snapshot_test_files())
-                if test_files:
-                    commit_msg = f"gap: {next_stem} — {fail_summary[:60]}"
-                    subprocess.run(['git', 'add'] + test_files, cwd=PROJECT_ROOT, check=False)
-                    cr = subprocess.run(['git', 'commit', '-m', commit_msg],
-                                        cwd=PROJECT_ROOT, capture_output=True, text=True)
-                    if cr.returncode == 0:
-                        print(f"    [{_C['green']}OK{_C['reset']}] Committed: {commit_msg[:80]}")
-                    else:
-                        err = (cr.stdout + cr.stderr)[-200:]
-                        print(f"    [{_C['yellow']}WARN{_C['reset']}] git commit: {err}")
 
                 # ── Phase 4: TDD fix via tdd_loop.py ───────────────────
                 print(f"    [{_C['cyan']}fix phase 4/4{_C['reset']}] Running tdd_loop.py --update for TDD fix ...")

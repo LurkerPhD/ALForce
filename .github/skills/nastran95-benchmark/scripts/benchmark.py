@@ -468,6 +468,8 @@ def main():
                    help='Run N times, report pass/fail stats')
     p.add_argument('--retry', type=int, default=0,
                    help='Retry failed tests up to N times (default: 0)')
+    p.add_argument('--keep-going', '-k', action='store_true',
+                   help='Continue to next test after a failure instead of skipping to next repeat')
     p.add_argument('--baseline', '-b', type=str, default=None,
                    help='Baseline directory with golden .out files '
                         '(default: benchmarks/NASTRAN-95/benchmark_results)')
@@ -544,6 +546,7 @@ def main():
             final_r = None
             gen_bytes = b''
             out_name = test['inp'].name.replace('.inp', '.out')
+            had_failure = False
 
             for attempt in range(args.retry + 1):
                 work_dir = work_base / name
@@ -659,9 +662,7 @@ def main():
                 if args.repeat > 1:
                     per_test.setdefault(name, {BENCH_PASS: 0, BENCH_DIFF: 0})
                     per_test[name][BENCH_DIFF] += 1
-                    if args.retry == 0:
-                        print("  Stopping on first failure")
-                        sys.exit(1)
+                had_failure = True
                 if args.verbose and final_diffs_list:
                     for lineno, gl, bl in final_diffs_list[:10]:
                         if lineno is not None:
@@ -671,6 +672,11 @@ def main():
 
             if not args.keep_temps:
                 _clean_dir(work_dir)
+
+            # On failure: either continue to next test (-k) or skip to next repeat
+            if had_failure and not args.keep_going:
+                print("  Stopping (use -k to continue to next test)")
+                break
 
         # ── Write summary ──
         sp = results_dir / 'summary.txt'

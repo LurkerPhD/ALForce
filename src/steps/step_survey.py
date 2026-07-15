@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 import argparse
 import json
 from pathlib import Path
-from src.pipeline_utils import read_json, write_json, setup_logging, is_free_format
+from src.pipeline_utils import read_json, write_json, setup_logging, is_free_format, PipelineError
 
 
 # ── Helper: extract params from paren content ────────────────
@@ -410,13 +410,11 @@ def main():
     # Load manifest from discover step
     manifest = read_json(args.work_dir, "manifest.json")
     if not manifest:
-        print("No manifest.json found — no files to survey", file=sys.stderr)
-        sys.exit(1)
+        raise PipelineError("No manifest.json found — no files to survey", step="survey")
 
     files = [f["abs_path"] for f in manifest.get("files", [])]
     if not files:
-        print("No files in manifest", file=sys.stderr)
-        sys.exit(1)
+        raise PipelineError("No files in manifest", step="survey")
 
     survey = build_survey(files)
     write_json(args.work_dir, "survey.json", survey)

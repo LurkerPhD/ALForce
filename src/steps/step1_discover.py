@@ -9,7 +9,8 @@ import argparse
 from pathlib import Path
 from src.pipeline_utils import (
     read_json, write_json, setup_logging,
-    collect_fortran_files, is_free_format, file_sha256
+    collect_fortran_files, is_free_format, file_sha256,
+    ConfigError,
 )
 
 
@@ -37,8 +38,7 @@ def main():
         paths = config["f"]
 
     if not paths:
-        print("ERROR: No input paths specified", file=sys.stderr)
-        sys.exit(1)
+        raise ConfigError("No input paths specified")
 
     # Discover files
     files = collect_fortran_files(paths)

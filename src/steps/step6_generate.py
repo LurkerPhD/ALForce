@@ -134,6 +134,13 @@ def main():
             print(f"[ERROR] Current function/subroutine: {current_unit}", file=sys.stderr)
         raise
 
+    # Flush generator diagnostics (non-fatal warnings collected during codegen)
+    diags = gen.flush_diagnostics()
+    if diags:
+        print(f"[WARN] Generator produced {len(diags)} diagnostic(s):", file=sys.stderr)
+        for d in diags:
+            print(f"       - {d}", file=sys.stderr)
+
     # Write per-file outputs
     outputs = []
     for fout in result["files"]:

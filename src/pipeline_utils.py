@@ -7,6 +7,7 @@ Provides:
 - Logging setup per step
 - Step completion checking (for incremental/resume)
 - Configuration loading
+- PipelineError exception hierarchy for consistent error reporting
 """
 
 import json
@@ -18,14 +19,45 @@ from pathlib import Path
 from typing import Any, Optional
 
 
+# ── Pipeline Error Hierarchy ───────────────────────────────────────
+
+class PipelineError(Exception):
+    """Base exception for all pipeline failures.
+
+    All pipeline steps and the orchestrator MUST raise PipelineError
+    (or a subclass) instead of calling sys.exit(). The orchestrator
+    catches PipelineError at the top level, logs it, and exits with
+    a non-zero code.
+    """
+    def __init__(self, message: str, step: str = "", code: int = 1):
+        super().__init__(message)
+        self.message = message
+        self.step = step
+        self.code = code
+
+
+class StepError(PipelineError):
+    """Raised when a pipeline step fails irrecoverably."""
+    pass
+
+
+class ConfigError(PipelineError):
+    """Raised for invalid configuration or missing inputs."""
+    pass
+
+
+class BuildError(PipelineError):
+    """Raised when an external build/compile command fails."""
+    pass
+
+
 # ── JSON I/O ───────────────────────────────────────────────────────
 
 def read_json(work_dir: str, filename: str) -> dict:
     """Read an intermediate JSON file from the work directory."""
     path = Path(work_dir) / filename
     if not path.exists():
-        print(f"ERROR: Missing intermediate file: {path}", file=sys.stderr)
-        sys.exit(1)
+        raise PipelineError(f"Missing intermediate file: {path}", step="read_json")
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
 

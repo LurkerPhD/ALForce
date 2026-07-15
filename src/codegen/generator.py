@@ -17,6 +17,8 @@ from src.ast_nodes import (
     FunctionCall, VariableInfo, Allocate, Deallocate, NullifyStmt, ArrayConstructor,
     FORTRAN_TO_C_TYPE, FORTRAN_INTRINSIC_TO_C
 )
+from src.codegen.runtime_symbols import RTS
+from src.codegen.intrinsic_handler import create_default_registry
 
 # ── Regex patterns for fallback scanning of unparsed files ──
 _RE_FALLBACK_SUB = re.compile(r'^\s*subroutine\s+(\w+)', re.I | re.M)
@@ -183,6 +185,18 @@ class CppGenerator:
         self._current_module: str = ""  # module name when emitting module-contained subprograms
         self._module_proc_map: dict[str, str] = {}  # procname.lower() → module_name.lower()
         self._namelist_groups: dict[str, list] = {}  # nml_group.lower() → [var_names]
+        self._diagnostics: List[str] = []  # Accumulated warnings/errors during code generation
+        self._intrinsic_registry = create_default_registry()  # Pluggable intrinsic handlers
+
+    def flush_diagnostics(self) -> List[str]:
+        """Return accumulated diagnostics and clear the buffer.
+
+        Call this after generation completes. If diagnostics are non-empty,
+        the caller should log/report them. An empty return means no issues.
+        """
+        diags = self._diagnostics.copy()
+        self._diagnostics.clear()
+        return diags
 
     def _collect_func_call_names(self, body: list) -> set:
         """Collect names used as FunctionCall or Call targets and return them."""
@@ -2759,7 +2773,8 @@ class CppGenerator:
                                 elem_cnt *= (int(hi) - int(lo) + 1)
                             else:
                                 try: elem_cnt *= int(d)
-                                except (ValueError, TypeError): pass
+                                except (ValueError, TypeError):
+                                    self._diagnostics.append(f"BLOCK DATA: cannot statically evaluate dimension '{d}' for '{vn}'")
                         elem_sz = self._fortran_type_size(vt_name, kind, char_len)
                         bd_offsets[vn] = {'offset': offset, 'type': vt_name, 'elem_size': elem_sz}
                         offset += elem_sz * elem_cnt
@@ -4318,7 +4333,7 @@ class CppGenerator:
                             try:
                                 elem_cnt *= (int(hi) - int(lo) + 1)
                             except (ValueError, TypeError):
-                                pass
+                                self._diagnostics.append(f"COMMON '{cname}': cannot statically evaluate dimension range [{lo}:{hi}] for '{vn}'")
                         elif isinstance(d, list) and len(d) == 1:
                             val = d[0]
                             if isinstance(val, str) and val.lower() in param_map:
@@ -4327,10 +4342,11 @@ class CppGenerator:
                                 try:
                                     elem_cnt *= int(val)
                                 except (ValueError, TypeError):
-                                    pass
+                                    self._diagnostics.append(f"COMMON '{cname}': cannot statically evaluate dimension '{val}' for '{vn}'")
                         else:
                             try: elem_cnt *= int(d)
-                            except (ValueError, TypeError): pass
+                            except (ValueError, TypeError):
+                                self._diagnostics.append(f"COMMON '{cname}': cannot statically evaluate dimension '{d}' for '{vn}'")
                     elem_sz = self._fortran_type_size(vt_name, kind, char_len)
                     # Detect Fortran "placeholder array" idiom: an array with
                     # a very small declared dimension (e.g. COMMON /X/ Z(1))
@@ -10620,10 +10636,12 @@ class CppGenerator:
                                             _lo_int = None
                                             if isinstance(lo_val, dict) and lo_val.get("__type__") == "Literal":
                                                 try: _lo_int = int(str(lo_val.get("value", 0)))
-                                                except: pass
+                                                except (ValueError, TypeError):
+                                                    self._diagnostics.append(f"array subscript: cannot convert literal '{lo_val}' to int")
                                             elif isinstance(lo_val, (int, str)):
                                                 try: _lo_int = int(str(lo_val))
-                                                except: pass
+                                                except (ValueError, TypeError):
+                                                    self._diagnostics.append(f"array subscript: cannot convert '{lo_val}' to int")
                                             if _lo_int is not None and _lo_int != lb:
                                                 _starts_at_lb = False
                                         break
@@ -10634,7 +10652,7 @@ class CppGenerator:
                                 if _starts_at_lb and _arr_tot == total:
                                     _is_full_arr = True
                             except (ValueError, TypeError, SyntaxError):
-                                pass
+                                self._diagnostics.append(f"array assignment: cannot compute total size for '{tgt_name}'")
                         if _is_full_arr:
                             self._emit(f"{safe_name} = {{{items}}};")
                         else:
@@ -11301,7 +11319,7 @@ class CppGenerator:
                             if _has_exposed_complex_ref(v):
                                 return True
                     return False
-                if (_has_exposed_complex_ref(value) or 'f2c::cmplx_' in val_str or 'f2c::dconjg' in val_str or 'f2c::conjg' in val_str):
+                if (_has_exposed_complex_ref(value) or RTS.CMPLX_PREFIX in val_str or RTS.dconjg in val_str or RTS.conjg in val_str):
                     val_str = f"({val_str}).r"
         # Handle assignment from a CHARACTER*(*) function call:
         # caller must pass hidden result buffer + length
@@ -14719,37 +14737,26 @@ class CppGenerator:
         if not c_func:
             # User-defined function: use ABI-mangled name
             c_func = self._abi_name(name)
-        # Special case: CONJG with dcomplex argument → use dconjg
-        if name.upper() == "CONJG" and stmt.get("args"):
-            arg0 = stmt["args"][0]
-            if isinstance(arg0, dict):
-                aname = arg0.get("name", "").lower()
-                if self._local_var_types.get(aname) in ("f2c_dcomplex", "f2c::f2c_dcomplex"):
-                    c_func = "f2c::dconjg"
-        # Handle ASSOCIATED intrinsic specially: POINTER args must not be dereferenced
-        if name.upper() == "ASSOCIATED":
-            arg_strs = []
-            for a in stmt.get("args", []):
-                if isinstance(a, dict) and a.get("__type__") == "Identifier":
-                    aname = a.get("name", "").lower()
-                    if aname in self._pointer_vars and not self._get_var_dim(aname):
-                        # Pass pointer value directly, not dereferenced
-                        arg_strs.append(_safe_ident(aname))
-                    else:
-                        arg_strs.append(self._expr_str(a))
-                else:
-                    arg_strs.append(self._expr_str(a))
-            args = ", ".join(arg_strs)
-        else:
-            # Build arg list from call site
-            call_args = [self._expr_str(a) for a in stmt.get("args", [])]
-            # Pad missing args if callee expects more than caller provides
-            if not FORTRAN_INTRINSIC_TO_C.get(name.upper()):
-                callee_params = getattr(self, '_subroutine_params', {}).get(name_lower, [])
-                if callee_params:
-                    n_declared = len([p for p in callee_params if p.get("type") != "alt_return"])
-                    while len(call_args) < n_declared:
-                        call_args.append("nullptr")
+
+        # ── Intrinsic handler registry: generic dispatch ──
+        # Handlers return a complete C++ statement string (with semicolon).
+        handler = self._intrinsic_registry.find(name.upper())
+        if handler and handler.can_handle(self, stmt):
+            call_stmt = handler.emit_call(self, stmt)
+            if call_stmt is not None:
+                self._emit(call_stmt)
+                return
+
+        # Build arg list from call site (default path)
+        call_args = [self._expr_str(a) for a in stmt.get("args", [])]
+        # Pad missing args if callee expects more than caller provides
+        if not FORTRAN_INTRINSIC_TO_C.get(name.upper()):
+            callee_params = getattr(self, '_subroutine_params', {}).get(name_lower, [])
+            if callee_params:
+                n_declared = len([p for p in callee_params if p.get("type") != "alt_return"])
+                while len(call_args) < n_declared:
+                    call_args.append("nullptr")
+        args = ", ".join(call_args)
         # For user-defined functions, add hidden shape parameters for assumed-shape args
         shape_args_extra = []
         if not FORTRAN_INTRINSIC_TO_C.get(name.upper()):
@@ -15897,120 +15904,17 @@ class CppGenerator:
                     aname = arg0.get("name", "").lower()
                     return f"f2c::len_trim({aname})"
                 return f"f2c::len_trim({self._expr_str(arg0)})"
-            if name.upper() == "PRESENT" and node.get("args"):
-                arg0 = node["args"][0]
-                if isinstance(arg0, dict) and arg0.get("__type__") == "Identifier":
-                    aname = arg0.get("name", "").lower()
-                    # Check the void* pointer (_p_<param>) directly, not the typed pointer
-                    return f"present_(_p_{aname})"
-                # Fallback for non-identifier args (unusual but handled)
-                return f"present_(&({self._expr_str(arg0)}))"
-            # Special case: RESHAPE intrinsic — unpack shape array, handle PAD/ORDER
-            if name.upper() == "RESHAPE":
-                args = node.get("args", [])
-                src_str = self._expr_str(args[0])
-                # Extract shape dimensions (Fortran: (/d1, d2/) → d1, d2)
-                shape_args = []
-                pad_value = None
-                order_args = []
-                for a in args[1:]:
-                    if isinstance(a, dict) and a.get("__type__") == "BinaryOp" and a.get("op") == "=":
-                        kw = a.get("left", {}).get("name", "").lower()
-                        val = a.get("right")
-                        if kw == "pad":
-                            if isinstance(val, dict) and val.get("__type__") == "ArrayConstructor":
-                                vals = val.get("values", [])
-                                if vals:
-                                    pad_value = self._expr_str(vals[0])
-                        elif kw == "order":
-                            if isinstance(val, dict) and val.get("__type__") == "ArrayConstructor":
-                                for v in val.get("values", []):
-                                    order_args.append(self._expr_str(v))
-                    else:
-                        shape_args.append(self._expr_str(a))
-                # Build return expression
-                # If shape was serialized as an ArrayConstructor, extract values from args
-                _needs_unpack = (len(shape_args) == 1 and 
-                    isinstance(args[1], dict) and args[1].get("__type__") == "ArrayConstructor")
-                if _needs_unpack:
-                    _flat_shape = [self._expr_str(v) for v in args[1].get("values", [])]
-                elif len(shape_args) == 0:
-                    _flat_shape = []
-                    for a in args[1:]:
-                        if isinstance(a, dict) and a.get("__type__") == "ArrayConstructor":
-                            _flat_shape = [self._expr_str(v) for v in a.get("values", [])]
-                            break
-                else:
-                    _flat_shape = list(shape_args)
-                shape_init = "{" + ", ".join(_flat_shape) + "}" if _flat_shape else "{}"
-                result = f"f2c::reshape({src_str}, {shape_init}"
-                # Handle pad_value
-                if pad_value is not None:
-                    result += f", {pad_value}"
-                # Handle order_args  
-                if order_args:
-                    order_init = "{" + ", ".join(order_args) + "}"
-                    result += f", {order_init}"
-                result += ")"
-                return result
+
+            # ── Intrinsic handler registry: check for special-case overrides ──
+            handler = self._intrinsic_registry.find(name.upper())
+            if handler and handler.can_handle(self, node):
+                result = handler.emit_expr(self, node)
+                if result is not None:
+                    return result
+
             c_func = FORTRAN_INTRINSIC_TO_C.get(name.upper(), "")
             args = node.get("args", [])
-            # Special case: CONJG with dcomplex argument → use dconjg
-            if name.upper() == "CONJG" and args:
-                arg0 = args[0]
-                if isinstance(arg0, dict):
-                    aname = arg0.get("name", "").lower()
-                    if self._local_var_types.get(aname) in ("f2c_dcomplex", "f2c::f2c_dcomplex"):
-                        c_func = "f2c::dconjg"
-            # Special case: CMPLX with --real8 → use cmplx_double
-            if name.upper() == "CMPLX" and self.real_width == 8:
-                c_func = "f2c::cmplx_double"
-            # ASSOCIATED: POINTER args must not be dereferenced
-            if name.upper() == "ASSOCIATED":
-                arg_strs = []
-                for a in args:
-                    if isinstance(a, dict) and a.get("__type__") == "Identifier":
-                        aname = a.get("name", "").lower()
-                        if aname in self._pointer_vars and not self._get_var_dim(aname):
-                            arg_strs.append(_safe_ident(aname))
-                        else:
-                            arg_strs.append(self._expr_str(a))
-                    else:
-                        arg_strs.append(self._expr_str(a))
-            elif name.upper() == "LOC":
-                # LOC on a Cray pointee variable: return the address of the data it points to.
-                if len(args) == 1:
-                    _a0 = args[0]
-                    if isinstance(_a0, dict) and _a0.get("__type__") == "Identifier":
-                        _aname0 = _a0.get("name", "").lower()
-                        if _aname0 in self._pointee_map and _aname0 not in self._current_param_names:
-                            _ptype = self._local_var_types.get(_aname0, "")
-                            if "arr<" in _ptype:
-                                # f2c::arr pointee: use .data() to get view pointer
-                                return f"reinterpret_cast<f2c_ptr_int>({_safe_ident(_aname0)}.data())"
-                            # Raw pointer pointee: cast the pointer value directly
-                            return f"reinterpret_cast<f2c_ptr_int>({_safe_ident(_aname0)})"
-                # LOC on arr/arr_view: use .data() to get data pointer, not struct address
-                # LOC on raw C-style fstring array (e.g. f2c::fstring<32> buf[5]):
-                # use the variable name directly (decays to pointer) — .data() not available
-                arg_strs = []
-                for a in args:
-                    if isinstance(a, dict) and a.get("__type__") == "Identifier":
-                        aname = a.get("name", "").lower()
-                        vtype = self._local_var_types.get(aname, "")
-                        mtype = self._module_var_types.get(aname, ("", False))[0] if hasattr(self, "_module_var_types") else ""
-                        _is_fstring_arr = vtype.startswith("f2c::fstring<") and bool(self._get_var_dim(aname))
-                        if _is_fstring_arr:
-                            # Raw fstring array (e.g. f2c::fstring<32> buf[5]): just use name
-                            arg_strs.append(_safe_ident(aname))
-                        elif "arr<" in vtype or "arr_view<" in vtype or "arr<" in mtype or (self._get_var_dim(aname) and aname not in self._pointee_map and aname not in self._current_param_names and aname not in getattr(self, '_char_star_array_params', set())):
-                            arg_strs.append(f"{_safe_ident(aname)}.data()")
-                        else:
-                            arg_strs.append(self._expr_str(a))
-                    else:
-                        arg_strs.append(self._expr_str(a))
-            else:
-                arg_strs = [self._expr_str(a) for a in args]
+            arg_strs = [self._expr_str(a) for a in args]
             # Known intrinsic: generate inline call (e.g. f2c::sum(a), f2c::maxloc(a))
             if c_func:
                 # SIZEOF on arr/arr_view: total bytes = element_count * sizeof(element)

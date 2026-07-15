@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 import argparse
 from pathlib import Path
-from src.pipeline_utils import read_json, write_json, setup_logging
+from src.pipeline_utils import read_json, write_json, setup_logging, PipelineError
 
 
 # ── Regex for scanning subroutine names ──────────────────────
@@ -135,8 +135,7 @@ def main():
     survey = read_json(args.work_dir, "survey.json")
     parse_result = read_json(args.work_dir, "parse.json")
     if not survey or not parse_result:
-        print("ERROR: survey.json or parse.json not found", file=sys.stderr)
-        sys.exit(1)
+        raise PipelineError("survey.json or parse.json not found", step="fallback")
 
     # Build map: filename → source_path from survey
     file_path_map = {}

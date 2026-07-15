@@ -11,7 +11,7 @@ from pathlib import Path
 from src.pipeline_utils import (
     STEP_ORDER, check_step_done, get_completed_steps, get_next_step,
     load_config, collect_fortran_files, scan_project, load_manifest,
-    is_manifest,
+    is_manifest, PipelineError, StepError, ConfigError,
 )
 
 
@@ -88,7 +88,7 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
     if result.returncode != 0:
         if not quiet:
             print(f"[FAIL] {step_name} exited with code {result.returncode}")
-        sys.exit(result.returncode)
+        raise StepError(f"{step_name} failed with code {result.returncode}", step=step_name, code=result.returncode)
     if not quiet:
         print(f"[DONE] {step_name}")
 
@@ -196,8 +196,7 @@ Examples:
             paths = [os.path.join(args.project, p)
                      for p in manifest.get("f", []) + manifest.get("f90", [])]
         if not paths:
-            print("ERROR: No Fortran files found in project", file=sys.stderr)
-            sys.exit(1)
+            raise ConfigError("No Fortran files found in project")
 
     if args.manifest and not args.project:
         # Standalone manifest (paths relative to manifest's parent dir)
@@ -207,8 +206,7 @@ Examples:
     if args.single and not paths:
         single_path = args.single
         if not os.path.isfile(single_path):
-            print(f"ERROR: Single file not found: {single_path}", file=sys.stderr)
-            sys.exit(1)
+            raise ConfigError(f"Single file not found: {single_path}")
         paths = [os.path.abspath(single_path)]
 
     # Load config if specified (only if no paths from project/manifest)
@@ -237,9 +235,7 @@ Examples:
             paths = [config_path]
 
     if not paths and not args.from_step:
-        print("ERROR: No input paths specified.", file=sys.stderr)
-        print("Usage: deepf2c <paths...>  or  deepf2c --from-step <step>", file=sys.stderr)
-        sys.exit(1)
+        raise ConfigError("No input paths specified. Usage: deepf2c <paths...>  or  deepf2c --from-step <step>")
 
     # Determine step range
     if args.step:
@@ -300,4 +296,8 @@ Examples:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except PipelineError as e:
+        print(f"[ERROR] {e.message}", file=sys.stderr)
+        sys.exit(e.code)

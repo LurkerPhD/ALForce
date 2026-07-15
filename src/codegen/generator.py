@@ -3383,7 +3383,16 @@ class CppGenerator:
         (storage) variable's first dimension must be expanded to avoid buffer
         overflow. Also tracks expanded sizes in _equiv_expanded_sizes for use
         during C++ declaration emission.
+        
+        _equiv_orig_dims must be cleared per-unit at the start to prevent
+        cross-file contamination: two files may define the same variable name
+        with incompatible dimensions (e.g. TAB1(6) vs TAB1(10,9)).
         """
+        # Clear per-unit EQUIVALENCE multi-dim tracking to avoid cross-file
+        # contamination when the same variable name appears in multiple files
+        # with different dimensions.  Must run BEFORE the early-return check
+        # below so that units WITHOUT EQUIVALENCE also clear stale state.
+        self._equiv_orig_dims.clear()
         if not equiv_map:
             return
         # Build body_dims: dimension info from body declarations
@@ -4279,6 +4288,8 @@ class CppGenerator:
                 if vt != "COMMON": continue
                 cname = stmt.get("common_name", "").lower()
                 offset = 0
+                has_placeholder = False
+                largest_elem_sz = 0
                 for vi in stmt.get("variables", []):
                     if not isinstance(vi, dict): continue
                     vn = vi.get("name", "").lower()
@@ -4321,7 +4332,22 @@ class CppGenerator:
                             try: elem_cnt *= int(d)
                             except (ValueError, TypeError): pass
                     elem_sz = self._fortran_type_size(vt_name, kind, char_len)
+                    # Detect Fortran "placeholder array" idiom: an array with
+                    # a very small declared dimension (e.g. COMMON /X/ Z(1))
+                    # that is routinely accessed far beyond its declared bounds.
+                    # Inflate the COMMON block buffer so these accesses land
+                    # within valid memory.
+                    if dd and elem_cnt <= 4 and elem_sz > largest_elem_sz:
+                        has_placeholder = True
+                        largest_elem_sz = elem_sz
                     offset += elem_sz * elem_cnt
+                # For blocks with placeholder arrays, ensure the buffer is
+                # large enough for typical out-of-bounds accesses.
+                # Use a minimum of 1024 elements of the largest placeholder type.
+                if has_placeholder and largest_elem_sz > 0:
+                    min_bytes = largest_elem_sz * 1024
+                    if offset < min_bytes:
+                        offset = min_bytes
                 # Keep max size
                 if cname not in block_sizes or offset > block_sizes[cname]:
                     block_sizes[cname] = offset

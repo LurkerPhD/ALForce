@@ -192,6 +192,7 @@ struct f2c_c32 {
 // f2c_complex arithmetic with scalars (components are always f2c_r4 = float)
 inline f2c_complex operator+(f2c_complex a, f2c_complex b) { return {a.r + b.r, a.i + b.i}; }
 inline f2c_complex operator-(f2c_complex a, f2c_complex b) { return {a.r - b.r, a.i - b.i}; }
+inline f2c_complex operator+(f2c_complex a) { return a; }
 inline f2c_complex operator-(f2c_complex a) { return {-a.r, -a.i}; }
 inline f2c_complex operator*(f2c_complex a, f2c_complex b) { return {a.r*b.r - a.i*b.i, a.r*b.i + a.i*b.r}; }
 inline f2c_complex operator/(f2c_complex a, f2c_complex b) {
@@ -286,6 +287,7 @@ inline f2c_dcomplex& operator/=(f2c_dcomplex& a, f2c_dcomplex b) { f2c_double d 
 // f2c_dcomplex arithmetic with scalars
 inline f2c_dcomplex operator+(f2c_dcomplex a, f2c_dcomplex b) { return {a.r + b.r, a.i + b.i}; }
 inline f2c_dcomplex operator-(f2c_dcomplex a, f2c_dcomplex b) { return {a.r - b.r, a.i - b.i}; }
+inline f2c_dcomplex operator+(f2c_dcomplex a) { return a; }
 inline f2c_dcomplex operator-(f2c_dcomplex a) { return {-a.r, -a.i}; }
 inline f2c_dcomplex operator*(f2c_dcomplex a, f2c_dcomplex b) { return {a.r*b.r - a.i*b.i, a.r*b.i + a.i*b.r}; }
 inline f2c_dcomplex operator/(f2c_dcomplex a, f2c_dcomplex b) {

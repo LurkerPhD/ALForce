@@ -7805,6 +7805,11 @@ class CppGenerator:
                         self._char_vars.add(pname_low)
                     elif pdims:
                         # Array parameter: emit as f2c::arr<T> view from void*
+                        # Also populate _declared_dims so _emit_assignment can
+                        # distinguish array element assignment from statement
+                        # function definition (e.g. DX(J)=DX(L) in an ENTRY with
+                        # shared trailing body).
+                        self._declared_dims[pname_low] = pdims
                         base_type = self._c_type(parent_type)
                         if len(pdims) == 2:
                             ptype = f"f2c::arr<{base_type}, 2>"
@@ -8381,7 +8386,8 @@ class CppGenerator:
                 self._used_labels.add(_lbl)
 
         # ── Emit return if last statement is not a Return ──
-        if _entry_body and _entry_body[-1].get("__type__") != "Return":
+        _last_body = _entry_body if _entry_body else _scan_shared
+        if (not _last_body) or _last_body[-1].get("__type__") != "Return":
             if ealt_returns > 0:
                 self._emit("return _f2c_alt_ret;")
             else:

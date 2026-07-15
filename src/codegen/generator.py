@@ -3407,8 +3407,11 @@ class CppGenerator:
                 continue
             base_dims = body_dims.get(bname)
             if not base_dims:
-                continue
-            base_size = self._compute_total_size(base_dims)
+                # Base is a scalar (no dimensions) — treat as size 1 so that
+                # the alias array can trigger storage expansion below.
+                base_size = 1
+            else:
+                base_size = self._compute_total_size(base_dims)
             # Compute 0-based pointer offset with multi-dimensional support.
             # For column-major: flat_idx_0based = (i-1) + (j-1)*dim1
             if bindices and aindices and len(bindices) >= 2 and len(aindices) >= 2 and len(base_dims) >= 1:

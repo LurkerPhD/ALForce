@@ -103,8 +103,6 @@ def main():
                    help="Continue building remaining targets after a failure")
     p.add_argument("-v", "--verbose", action="store_true",
                    help="Show full compiler commands in build output")
-    p.add_argument("-rc", "--refresh-cache", action="store_true",
-                   help="Delete cached Fortran .txt files before build")
     p.add_argument("--dry-run", action="store_true",
                    help="Print target counts and exit without building")
     args = p.parse_args()
@@ -138,16 +136,6 @@ def main():
 
     active   = [t for t in selected if t not in bl]
     skipped  = [t for t in selected if t in bl]
-
-    if args.refresh_cache:
-        removed = 0
-        for t in active:
-            txt = TEST_DIR / f"{t}_{fc_short}{int8_suffix}.txt"
-            if txt.exists():
-                txt.unlink()
-                removed += 1
-        if removed:
-            print(f"{ts()} {yellow(f'Removed {removed} cached .txt file(s)')}")
 
     if BUILD_DIR.exists():
         import shutil
@@ -231,15 +219,47 @@ def main():
     bl_c = set.union(*(blacklist.get(k, set()) for k in ("convert", "build", "diff"))) | bl
     todo = [t for t in active if t not in bl_c]
 
-    # Check for cached Fortran output .txt — skip Fortran build if exists
+    # Check for cached Fortran output .txt — skip Fortran build if cache
+    # exists and is newer than all source .f/.f90 files for the test.
+    def _find_newest_source(test_name: str) -> float | None:
+        """Return mtime of the newest Fortran source file for a test, or None."""
+        newest = 0.0
+        found = False
+        test_path = TEST_DIR / test_name
+        if test_path.is_dir():
+            for ext in FORTRAN_EXTS:
+                for f in test_path.rglob(f"*{ext}"):
+                    mtime = f.stat().st_mtime
+                    if mtime > newest:
+                        newest = mtime
+                        found = True
+        else:
+            for ext in FORTRAN_EXTS:
+                f = TEST_DIR / f"{test_name}{ext}"
+                if f.is_file():
+                    mtime = f.stat().st_mtime
+                    if mtime > newest:
+                        newest = mtime
+                        found = True
+        return newest if found else None
+
     cached_tests = set()
     build_fort = []
+    stale_removed = 0
     for t in todo:
         txt = TEST_DIR / f"{t}_{fc_short}{int8_suffix}.txt"
         if txt.is_file():
-            cached_tests.add(t)
+            src_mtime = _find_newest_source(t)
+            if src_mtime is not None and txt.stat().st_mtime < src_mtime:
+                txt.unlink()
+                stale_removed += 1
+                build_fort.append(t)
+            else:
+                cached_tests.add(t)
         else:
             build_fort.append(t)
+    if stale_removed:
+        print(f"{ts()} {yellow(f'Stale cache removed: {stale_removed} file(s)')}")
 
     targets = (
         [f"f2c_{t}_{fc_short}" for t in build_fort] +

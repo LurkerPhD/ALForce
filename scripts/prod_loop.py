@@ -422,7 +422,7 @@ def _run_agent_wrapper(prompt: str, agent: str, label: str, env: dict = None) ->
 def _verify_test_fails(test_name: str) -> bool:
     """Return True if run.py <test> shows FAIL or DIFF (deepf2c fails)."""
     print(f"    [{_C['cyan']}verify{_C['reset']}] run.py --filter {test_name} ...")
-    vr = subprocess.run([sys.executable, 'run.py', test_name, '-rc'],
+    vr = subprocess.run([sys.executable, 'run.py', test_name],
                         capture_output=True, text=True, cwd=PROJECT_ROOT, timeout=180)
     vout = (vr.stdout or '') + (vr.stderr or '')
     # Print run.py output so the user sees the result
@@ -436,12 +436,18 @@ def _verify_test_fails(test_name: str) -> bool:
     return failed
 
 def _verify_test_passes_fortran(test_name: str) -> bool:
-    """Return True if Fortran reference executable exists."""
+    """Return True if Fortran reference executable exists.
+
+    Searches all build_test* directories (run.py appends _i4/_i8 + _fc suffix).
+    """
     found = []
-    for fc in ('ifort', 'gfortran'):
-        exe = PROJECT_ROOT / 'build_test' / 'gen' / test_name / f'f2c_{test_name}_{fc}'
-        if exe.exists():
-            found.append(fc)
+    for build_dir in sorted(PROJECT_ROOT.glob('build_test*')):
+        if not build_dir.is_dir():
+            continue
+        for fc in ('ifort', 'gfortran'):
+            exe = build_dir / 'gen' / test_name / f'f2c_{test_name}_{fc}'
+            if exe.exists():
+                found.append(f'{build_dir.name}/{fc}')
     if found:
         print(f"    [{_C['green']}VERIFY PASS{_C['reset']}] Fortran binary found for {test_name} ({', '.join(found)})")
         return True

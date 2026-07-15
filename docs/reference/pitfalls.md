@@ -4,7 +4,7 @@
 
 | Symptom | Fix |
 |---------|-----|
-| **Stale Fortran cache** → false DIFF on previously passing test | `pypy3 run.py --run fort <name>` |
+| **Stale Fortran cache** → false DIFF on previously passing test | `pypy3 run.py <name>` |
 | **Forgetting `todo.md`** | Run `pypy3 upd_todo.py` after each PASS |
 
 ## Type Issues

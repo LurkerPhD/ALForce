@@ -2,7 +2,7 @@
   "tests": [
     "处理问题: {first_todo}，流程为（严格按照该顺序执行）：",
     "1. 修复 deepf2c 使其 PASS，修复时先观察 git 历史，理解原代码的意图，不要破坏已有功能",
-    "2. 做全量回归测试：python3 run.py 和 python3 run.py -i8，所有 tests 案例必须 PASS（0 FAIL 0 DIFF）",
+    "2. 做全量回归测试：python3 run.py -rc 和 python3 run.py -i8 -rc(不允许加别的参数)，所有 tests 案例必须 PASS（0 FAIL 0 DIFF）",
     "   如果出现回归（FAIL 或 DIFF），必须修复，不允许跳过",
     "3. 禁止执行任何 git 操作（add、commit、push 等）。提交由外部脚本在验证通过后统一处理。"
   ],
@@ -39,7 +39,7 @@
     "     禁止修改已有案例！确保每个 gap 案例独立且可累加。",
     "3. 验证（必须全部通过）：",
     "   - gfortran 编译 + 运行正确（exit 0，stdout 有自检输出）",
-    "   - python3 run.py --filter gap_wh_{{stem}} -rc --no-clean 显示 Fortran PASS / C++ FAIL 或 DIFF",
+    "   - python3 run.py --filter gap_wh_{{stem}} -rc 显示 Fortran PASS / C++ FAIL 或 DIFF",
     "     （用 --filter 确保覆盖所有同名 _2、_3 后缀案例）",
     "   - 如果验证失败（测试 PASS 而非 FAIL），使用 extract-prod-gap skill 中的逐级提取策略重试",
     "",

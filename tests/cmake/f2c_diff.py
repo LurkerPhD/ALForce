@@ -198,8 +198,10 @@ def main():
     cache_path = os.path.join(_test_dir(), f"{args.name}_{args.fc}{int8_suffix}.txt")
     if os.path.isfile(cache_path):
         # Prefer cached output (avoids SIGILL issues with ifort executables
-        # that crash on this CPU before producing output)
-        with open(cache_path) as f:
+        # that crash on this CPU before producing output).
+        # Use errors='replace' for cached files that may contain non-UTF-8
+        # bytes (e.g. from binary CHARACTER writes with A format).
+        with open(cache_path, errors='replace') as f:
             out_f = f.read()
     elif os.path.isfile(fort_exe):
         ok_f, out_f = run_exe(fort_exe)

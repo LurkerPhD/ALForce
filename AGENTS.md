@@ -237,14 +237,12 @@ The `nastran` key has been removed (previously used by the old monolithic prompt
 |------|--------|
 | `--fc gfortran` | Fortran compiler (default: `ifort`) |
 | `--build-dir PATH` | Build directory (default: `build_test`) |
-| `--no-clean` | Skip `rm -rf build_test` before starting |
 | `--int8 / -i8` | 8-byte INTEGER & REAL |
-| `--run fort\|f2c\|cpp\|diff` | What to do (default: `diff` = build both + compare) |
 | `--filter STR` | Only tests whose name contains STR |
 | `-j N` | Parallel jobs (default: 16) |
 | `--refresh-cache` | Delete cached Fortran .txt files before rebuild |
 | `--keep-going / -k` | Continue after build failures |
-**Important:** `BLACKLIST` → do **NOT** touch. Ifort is the default FC; output files cached as `tests/<name>_ifort_i4.txt`. The --no-clean run uses cached .txt to skip Fortran re-execution.
+**Important:** `BLACKLIST` → do **NOT** touch. Ifort is the default FC; output files cached as `tests/<name>_ifort_i4.txt`.
 
 
 ### `tdd_loop.py` — Iterative test-driven repair loop

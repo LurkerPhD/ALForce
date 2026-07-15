@@ -5,10 +5,7 @@
 ```bash
 pypy3 run.py <name>              # Single test in diff mode
 pypy3 run.py --filter common     # Filter by name pattern
-pypy3 run.py --run fort <name>   # Build Fortran, run, save output
-pypy3 run.py --run f2c  <name>   # Fortran → C++ conversion only
-pypy3 run.py --run cpp  <name>   # Convert → build → run C++
-pypy3 run.py --run diff <name>   # Compare C++ vs cached Fortran
+pypy3 run.py <name>               # Build Fortran + C++, compare output (diff mode)
 pypy3 run.py --int8              # 8-byte integer & real flags
 pypy3 run.py --fc gfortran       # Use gfortran instead of ifort
 pypy3 run.py -j4 -k              # Parallel build, continue on failure

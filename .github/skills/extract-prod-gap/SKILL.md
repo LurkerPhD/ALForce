@@ -251,7 +251,7 @@ subdirectories. If your new directory isn't picked up, check that it's not in
 gfortran tests/gap_wh_<stem>.f -o /tmp/t && /tmp/t
 
 # 2. deepf2c pipeline — must FAIL
-python3 run.py --filter gap_wh_<stem> --no-clean 2>&1 | grep -E 'FAIL|DIFF'
+python3 run.py --filter gap_wh_<stem> 2>&1 | grep -E 'FAIL|DIFF'
 ```
 
 If both pass (Fortran OK ✓, deepf2c FAIL ✗), **commit immediately**:

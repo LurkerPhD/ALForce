@@ -12,6 +12,8 @@ DeepF2C 迭代修复循环
   python3 tdd_loop.py
   python3 tdd_loop.py --wait 10        # copilot 结束后等待秒数
   python3 tdd_loop.py --max-iter 20    # 最大迭代次数
+  python3 tdd_loop.py --int8           # 8-byte 模式
+  python3 tdd_loop.py --fc gfortran    # 指定 Fortran 编译器
 """
 
 import subprocess, sys, time, argparse, os, shutil, json, re
@@ -323,8 +325,19 @@ def main():
                     help="构建系统格式 (默认: ninja)")
     ap.add_argument("--output", "-o", type=Path, default=DEFAULT_TODO,
                     help="todo.md 输出路径 (默认: todo.md)")
+    ap.add_argument("--int8", "-i8", action="store_true",
+                    help="8-byte INTEGER & REAL 模式 (对应 build_test_i8_*)")
+    ap.add_argument("--fc", default="ifort",
+                    help="Fortran 编译器 (默认: ifort)")
     args = ap.parse_args()
-
+    # ── 根据 --int8/--fc 计算构建目录 ──
+    int8_suffix = "_i8" if args.int8 else "_i4"
+    fc_short = Path(args.fc).stem
+    build_dir = PROJECT_ROOT / f"build_test{int8_suffix}_{fc_short}"
+    ctest_log = build_dir / "ctest_output.log"
+    build_log = build_dir / "cmake_build.log"
+    args.ctest_log = args.ctest_log if args.ctest_log != DEFAULT_CTEST_LOG else ctest_log
+    args.build_log = args.build_log if args.build_log != DEFAULT_BUILD_LOG else build_log
     # ── --update-only: 仅重新生成 todo.md 后退出 ──
     if args.update_only:
         rc = update_todo(args.ctest_log, args.build_log, args.build_system, args.output)
@@ -360,7 +373,7 @@ def main():
         # 调用 agent（实时输出到终端）
         prompt = gen_prompt(test_name)
         print(f"[{ts()}] 调用 agent: {args.agent}")
-        run_agent(prompt, agent=args.agent, continue_session = False)
+        run_agent(prompt, agent=args.agent, continue_session = True)
 
         # Revert if agent committed
         head_after = subprocess.run(
@@ -408,9 +421,12 @@ def main():
 
         # 跑回归测试，验证 agent 修复是否通过
         print(f"[{ts()}] 运行回归测试 ...")
-        rc_test = subprocess.run(
-            [PYTHON_RUNNER, "run.py"],
-            cwd=PROJECT_ROOT).returncode
+        cmd = [PYTHON_RUNNER, "run.py"]
+        if args.int8:
+            cmd.append("--int8")
+        if args.fc != "ifort":
+            cmd.extend(["--fc", args.fc])
+        rc_test = subprocess.run(cmd, cwd=PROJECT_ROOT).returncode
         # 重新生成 todo.md，反映当前测试状态
         update_todo(args.ctest_log, args.build_log, args.build_system, args.output)
 

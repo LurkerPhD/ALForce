@@ -417,12 +417,12 @@ def _verify(condition: bool, fail_msg: str, rollback_dir: str = '') -> bool:
 def _run_agent_wrapper(prompt: str, agent: str, label: str, env: dict = None) -> int:
     """Run agent with prompt; print label. Return agent's exit code."""
     print(f"    [{_C['cyan']}agent{_C['reset']}] {label} ...")
-    return run_agent(prompt, agent=agent, cwd=PROJECT_ROOT, continue_session=False, env=env)
+    return run_agent(prompt, agent=agent, cwd=PROJECT_ROOT, continue_session=True, env=env)
 
 def _verify_test_fails(test_name: str) -> bool:
     """Return True if run.py <test> shows FAIL or DIFF (deepf2c fails)."""
     print(f"    [{_C['cyan']}verify{_C['reset']}] run.py --filter {test_name} ...")
-    vr = subprocess.run([sys.executable, 'run.py', test_name, '-rc', '--no-clean'],
+    vr = subprocess.run([sys.executable, 'run.py', test_name, '-rc'],
                         capture_output=True, text=True, cwd=PROJECT_ROOT, timeout=180)
     vout = (vr.stdout or '') + (vr.stderr or '')
     # Print run.py output so the user sees the result
@@ -514,14 +514,17 @@ def _run_benchmark_suite(nastran_exe: Path, timeout: int = 120) -> tuple[str, bo
 # baseline  — copy curr→latest on PASS, keep .o in curr
 
 def _strategy_next_key(stem_status: dict[str, str]) -> str:
-    """Default strategy: pick first TODO, WIP, or BUILD_FAIL (for retry)."""
+    """Pick next stem: TODO/WIP first, BUILD_FAIL only as fallback."""
+    build_fail_key = ''
     for s in stem_status:
         st = stem_status[s]
         if st == STATE_F2C_FAIL:
             continue
-        if st in (STATE_TODO, STATE_WIP, STATE_BUILD):
+        if st in (STATE_TODO, STATE_WIP):
             return s
-    return ''
+        if st == STATE_BUILD and not build_fail_key:
+            build_fail_key = s
+    return build_fail_key
 
 
 def action_prod(cfg: dict, jobs: int, mode: str = 'debug',
@@ -917,11 +920,10 @@ def action_prod(cfg: dict, jobs: int, mode: str = 'debug',
                             continue
                         break
                     other_dirty = _git_diff_dir('.')
-                    # Only allow tests/ changes; todo.md is expected artifact
-                    other_allowed = [f for f in other_dirty if f.startswith('tests/')]
-                    other_bad = [f for f in other_dirty if not f.startswith('tests/') and f != 'todo.md']
-                    if not _verify(not other_bad,
-                            f'Agent changed files outside tests/: {other_bad}',
+                    # Only block changes to src/ — scripts/ and docs/ are expected
+                    src_bad = [f for f in other_dirty if f.startswith('src/')]
+                    if not _verify(not src_bad,
+                            f'Agent changed files in src/: {src_bad}',
                             '.'):
                         tests_after_agent = _snapshot_test_files()
                         _cleanup_invalid_tests(tests_after_agent - tests_before)

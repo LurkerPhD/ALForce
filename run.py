@@ -1,22 +1,14 @@
 #!/usr/bin/env python3
 """
-DeepF2C Test Runner — thin CMake wrapper
-
-Modes (--run):
-  fort   Build Fortran executables
-  f2c    Run pipeline (Fortran -> C++ conversion)
-  cpp    Build C++ executables (implies convert)
-  diff   Build Fortran + C++ + compare (via ctest)
+DeepF2C Test Runner
 
 Usage:
   python run.py                           # diff mode, all tests
   python run.py <test> ...                # specific tests
-  python run.py --run f2c add_reals       # convert only
   python run.py --fc ifort                # use ifort
   python run.py -j4                       # parallel build
   python run.py --filter common           # filter by name
   python run.py                           # default: clean build dir
-  python run.py --no-clean               # skip cleaning build dir
   python run.py --int8                   # 8-byte integer & real flags
   python run.py --dry-run               # print target counts, skip build
 """
@@ -102,13 +94,11 @@ def main():
     p.add_argument("--filter", default="", help="Filter by name substring")
     p.add_argument("--build-dir", "--bd", dest="build_dir", default=None,
                    help="Build directory (default: build_test)")
-    p.add_argument("--no-clean", action="store_true", help="Skip cleaning build dir")
     p.add_argument("-i8", "--int8", action="store_true", help="INTEGER & REAL are 8 bytes")
     p.add_argument("--fc", "--fortran-compiler", dest="fc", default="ifort")
     p.add_argument("--cc", "--cpp-compiler", dest="cc", default="g++")
     p.add_argument("--mode", "-m", choices=["debug", "release", "d", "r"],
                    default="release", help="Build type: debug/release (default: release)")
-    p.add_argument("--run", choices=["fort", "f2c", "cpp", "diff"], default="diff")
     p.add_argument("-k", "--keep-going", action="store_true",
                    help="Continue building remaining targets after a failure")
     p.add_argument("-v", "--verbose", action="store_true",
@@ -119,14 +109,17 @@ def main():
                    help="Print target counts and exit without building")
     args = p.parse_args()
 
+    int8_suffix = "_i8" if args.int8 else "_i4"
+    fc_short = compiler_short(args.fc)
+    
     if args.build_dir:
         global BUILD_DIR
         BUILD_DIR = Path(args.build_dir)
         if not BUILD_DIR.is_absolute():
             BUILD_DIR = PROJECT_ROOT / BUILD_DIR
-
-    fc_short = compiler_short(args.fc)
-    int8_suffix = "_i8" if args.int8 else "_i4"
+    else:
+        BUILD_DIR = Path(str(BUILD_DIR) + int8_suffix + f"_{fc_short}")
+        
     blacklist = load_blacklist()
     bl = blacklist.get(fc_short, set())
 
@@ -156,14 +149,14 @@ def main():
         if removed:
             print(f"{ts()} {yellow(f'Removed {removed} cached .txt file(s)')}")
 
-    if not args.no_clean and BUILD_DIR.exists():
+    if BUILD_DIR.exists():
         import shutil
         shutil.rmtree(BUILD_DIR)
 
     build_env = intel_env()
 
     print(f"{ts()} {bold('DeepF2C Test Runner')}")
-    print(f"{ts()} Tests: {len(selected)}  |  FC: {args.fc}  CC: {args.cc}  Mode: {args.run} |  Build type: {args.mode}  |  INT8: {'ON' if args.int8 else 'OFF'}")
+    print(f"{ts()} Tests: {len(selected)}  |  FC: {args.fc}  CC: {args.cc}  |  Build type: {args.mode}  |  INT8: {'ON' if args.int8 else 'OFF'}")
 
     # ── CMake configure ────────────────────────────────────────
     cache = BUILD_DIR / "CMakeCache.txt"
@@ -234,46 +227,33 @@ def main():
             import shutil
             shutil.rmtree(p)
 
-    # ── Determine targets ──────────────────────────────────────
-    if args.run == "fort":
-        targets = [f"f2c_{t}_{fc_short}" for t in active]
-        todo = active
-    elif args.run == "f2c":
-        bl_c = blacklist.get("convert", set()) | bl
-        todo = [t for t in active if t not in bl_c]
-        targets = [f"f2c_{t}_convert" for t in todo]
-    elif args.run == "cpp":
-        bl_c = set.union(*(blacklist.get(k, set()) for k in ("convert", "build"))) | bl
-        todo = [t for t in active if t not in bl_c]
-        targets = [f"f2c_{t}_cpp" for t in todo]
-    else:  # diff
-        bl_c = set.union(*(blacklist.get(k, set()) for k in ("convert", "build", "diff"))) | bl
-        todo = [t for t in active if t not in bl_c]
+    # ── Determine targets (always diff mode) ───────────────────
+    bl_c = set.union(*(blacklist.get(k, set()) for k in ("convert", "build", "diff"))) | bl
+    todo = [t for t in active if t not in bl_c]
 
-        # Check for cached Fortran output .txt — skip Fortran build if exists
-        cached_tests = set()
-        build_fort = []
-        for t in todo:
-            txt = TEST_DIR / f"{t}_{fc_short}{int8_suffix}.txt"
-            if txt.is_file():
-                cached_tests.add(t)
-            else:
-                build_fort.append(t)
+    # Check for cached Fortran output .txt — skip Fortran build if exists
+    cached_tests = set()
+    build_fort = []
+    for t in todo:
+        txt = TEST_DIR / f"{t}_{fc_short}{int8_suffix}.txt"
+        if txt.is_file():
+            cached_tests.add(t)
+        else:
+            build_fort.append(t)
 
-        targets = (
-            [f"f2c_{t}_{fc_short}" for t in build_fort] +
-            [f"f2c_{t}_cpp" for t in todo]
-        )
-        print(f"fort cached={len(cached_tests)}, need_build={len(set(todo) - cached_tests)}")
+    targets = (
+        [f"f2c_{t}_{fc_short}" for t in build_fort] +
+        [f"f2c_{t}_cpp" for t in todo]
+    )
+    print(f"fort cached={len(cached_tests)}, need_build={len(set(todo) - cached_tests)}")
 
     # ── Compute blacklisted targets ────────────────────────────
-    other_skip = (set(active) - set(todo)) if args.run != "fort" else set()
+    other_skip = set(active) - set(todo)
 
     if args.dry_run:
         n_build = len(targets)
         n_total = len(selected)
         n_skip_total = n_total - n_build
-        print(f"  Mode:      {args.run}")
         print(f"  Tests:     {n_total}")
         print(f"  Build:     {n_build}")
         print(f"  Skip:      {n_skip_total}")
@@ -450,54 +430,41 @@ def main():
             fail_list.append(t)
 
     # Determine which tests built successfully
-    if args.run == "diff":
-        fort_built = {t.removeprefix("f2c_").removesuffix(f"_{fc_short}") for t in ok_list
-                      if t.endswith(f"_{fc_short}")}
-        fort_built |= cached_tests
-        cpp_built = {t.removeprefix("f2c_").removesuffix("_cpp") for t in ok_list
-                     if t.endswith("_cpp")}
-        test_names = sorted(fort_built & cpp_built)
-    else:
-        test_names = [t for t in todo if f"f2c_{t}_{fc_short}" in ok_list
-                      or f"f2c_{t}_cpp" in ok_list
-                      or f"f2c_{t}_convert" in ok_list]
+    fort_built = {t.removeprefix("f2c_").removesuffix(f"_{fc_short}") for t in ok_list
+                  if t.endswith(f"_{fc_short}")}
+    fort_built |= cached_tests
+    cpp_built = {t.removeprefix("f2c_").removesuffix("_cpp") for t in ok_list
+                 if t.endswith("_cpp")}
+    test_names = sorted(fort_built & cpp_built)
     build_time = time.time() - t0 - cfg_time
 
-    # ── Run executables and save / compare output ──────────────
+    # ── Run Fortran executables and save cached output ─────────
     passed = []
     diffs = []
-    
-    if args.run in ("fort", "diff"):
-        # Run Fortran executables and save output to cache
-        test_iter = todo if args.run == "fort" else test_names
-        saved = 0
-        for t in test_iter:
-            cache_path = TEST_DIR / f"{t}_{fc_short}{int8_suffix}.txt"
-            if args.run == "diff" and cache_path.exists():
-                continue  # already cached
-            exe = BUILD_DIR / "gen" / t / f"f2c_{t}_{fc_short}"
-            if exe.is_file():
-                try:
-                    r = subprocess.run([str(exe)], capture_output=True, text=True,
-                                      errors="replace",
-                                      timeout=10, stdin=subprocess.DEVNULL,
-                                      cwd=BUILD_DIR)
-                    output = r.stdout
-                    if r.stderr:
-                        output += "\n" + r.stderr
-                    cache_path.write_text(output, encoding="utf-8")
-                    saved += 1
-                    if args.run == "fort":
-                        print(f"  {green(f'Saved {t}_{fc_short}{int8_suffix}.txt')}")
-                except Exception as e:
-                    print(f"  {red(f'FAIL {t}: {e}')}")
-        if saved:
-            msg = f"{saved} output files saved" if args.run == "fort" else f"Cached {saved} Fortran output file(s) for future runs"
-            color = green if args.run == "fort" else yellow
-            print(f"  {color(msg)}", end="", flush=True)
+    saved = 0
+    for t in test_names:
+        cache_path = TEST_DIR / f"{t}_{fc_short}{int8_suffix}.txt"
+        if cache_path.exists():
+            continue  # already cached
+        exe = BUILD_DIR / "gen" / t / f"f2c_{t}_{fc_short}"
+        if exe.is_file():
+            try:
+                r = subprocess.run([str(exe)], capture_output=True, text=True,
+                                  errors="replace",
+                                  timeout=10, stdin=subprocess.DEVNULL,
+                                  cwd=BUILD_DIR)
+                output = r.stdout
+                if r.stderr:
+                    output += "\n" + r.stderr
+                cache_path.write_text(output, encoding="utf-8")
+                saved += 1
+            except Exception as e:
+                print(f"  {red(f'FAIL {t}: {e}')}")
+    if saved:
+        print(f"  {yellow(f'Cached {saved} Fortran output file(s) for future runs')}", end="", flush=True)
         print()
 
-    if args.run == "diff" and test_names:
+    if test_names:
         print()
         print(f"{ts()} {bold('Running ctest...')}")
         t2 = time.time()
@@ -558,7 +525,7 @@ def main():
     print(f"{ts()} {'Configure':<20} {cfg_time:>8.1f}s")
     if targets:
         print(f"{ts()} {'Build':<20} {build_time:>8.1f}s")
-    if args.run == "diff" and test_names:
+    if test_names:
         print(f"{ts()} {'CTest':<20} {ctest_time:>8.1f}s")
     print(f"{ts()} {'─' * 28}")
     print(f"{ts()} {green(bold('Total')):<20} {green(bold(f'{total_time:.1f}s')):>8}")
@@ -568,33 +535,23 @@ def main():
     sep_s = "-" * 55
     total_skip = len(skipped) + len(other_skip)
     
-    if args.run == "diff":
-        n_pass = ct_pass if 'ct_pass' in dir() else 0
-        n_diff = ct_diff if 'ct_diff' in dir() else 0
-        n_fail_build = n_total - len(ok_list) if targets else 0
-        n_skip = total_skip
-        n_total_sum = n_pass + n_diff + n_fail_build + n_skip
-        
-        print(f"\n{ts()} {bold(sep_s)}")
-        print(f"{ts()} {bold('Results'.center(52))}")
-        print(f"{ts()} {bold(sep_s)}")
-        hdr = f"{'':<8} {'Total':>8} {'PASS':>8} {'DIFF':>8} {'FAIL':>8} {'Skip':>8}"
-        print(f"{ts()} {hdr}")
-        print(f"{ts()} {'-'*8} {'-'*8} {'-'*8} {'-'*8} {'-'*8} {'-'*8}")
-        print(f"{ts()} {'Test':<8} {n_total_sum:>8} {green(f'{n_pass:>8}')} "
-              f"{red(f'{n_diff:>8}') if n_diff else f'{n_diff:>8}'} "
-              f"{red(f'{n_fail_build:>8}') if n_fail_build else f'{n_fail_build:>8}'} "
-              f"{yellow(f'{n_skip:>8}')}")
-        print(f"{ts()} {bold(sep_s)}")
-    else:
-        print(f"\n{ts()} {bold(sep_s)}")
-        print(f"{ts()} {bold('Results'.center(43))}")
-        print(f"{ts()} {bold(sep_s)}")
-        print(f"{ts()} {'':<5} {'Total':>8} {'OK':>8} {'FAIL':>8} {'Skip':>8}")
-        print(f"{ts()} {'-'*5} {'-'*8} {'-'*8} {'-'*8} {'-'*8}")
-        print(f"{ts()} {'Build':<5} {len(targets):>8} {len(ok_list):>8} "
-              f"{len(fail_list):>8} {total_skip:>8}")
-        print(f"{ts()} {bold(sep_s)}")
+    n_pass = ct_pass if 'ct_pass' in dir() else 0
+    n_diff = ct_diff if 'ct_diff' in dir() else 0
+    n_fail_build = n_total - len(ok_list) if targets else 0
+    n_skip = total_skip
+    n_total_sum = n_pass + n_diff + n_fail_build + n_skip
+    
+    print(f"\n{ts()} {bold(sep_s)}")
+    print(f"{ts()} {bold('Results'.center(52))}")
+    print(f"{ts()} {bold(sep_s)}")
+    hdr = f"{'':<8} {'Total':>8} {'PASS':>8} {'DIFF':>8} {'FAIL':>8} {'Skip':>8}"
+    print(f"{ts()} {hdr}")
+    print(f"{ts()} {'-'*8} {'-'*8} {'-'*8} {'-'*8} {'-'*8} {'-'*8}")
+    print(f"{ts()} {'Test':<8} {n_total_sum:>8} {green(f'{n_pass:>8}')} "
+          f"{red(f'{n_diff:>8}') if n_diff else f'{n_diff:>8}'} "
+          f"{red(f'{n_fail_build:>8}') if n_fail_build else f'{n_fail_build:>8}'} "
+          f"{yellow(f'{n_skip:>8}')}")
+    print(f"{ts()} {bold(sep_s)}")
     
     has_diff = bool(diffs)
     if fail_list or has_diff:

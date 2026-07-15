@@ -27,19 +27,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 - Default Fortran compiler: **ifort** (set via `--fc gfortran` to switch)
 - Default C++ compiler: **g++**
-- Pass `--int8` / `--real8` for 8-byte types
 - Pass `-j4` for parallel build
-- Pass `--no-clean` to preserve build directory between runs
 - Cached Fortran outputs: `tests/<name>_ifort_i4.txt`, `tests/<name>_gfortran_i8.txt`, etc.
-
-### Run Modes (`--run`)
-
-| Mode | Effect |
-|------|--------|
-| `fort` | Build & run Fortran, save output |
-| `f2c` | Convert Fortran → C++ only |
-| `cpp` | Convert → build → run C++ |
-| `diff` | Build both + compare (default) |
 
 ---
 
@@ -183,4 +172,4 @@ The `ROADMAP.md` defines an O1 pipeline that performs 11 "safe equivalent transf
 | [`docs/compatibility.md`](docs/compatibility.md) | ABI compatibility, compiler differences |
 | [`docs/syntax/`](docs/syntax/) | Per-feature Fortran→C++ mapping documentation |
 | [`docs/reference/pitfalls.md`](docs/reference/pitfalls.md) | Common pitfalls |
-| [`.github/skills/`](.github/skills/) | Skill definitions: EDD layers (`prod-loop`, `extract-f2c-gap`, `deepf2c-tdd`), `convert`, `nastran95-build`, `nastran95-benchmark` |
+| [`.github/skills/`](.github/skills/) | Skill definitions: EDD layers (`prod-loop`, `extract-f2c-gap`, `deepf2c-tdd`), `code-review`, `convert`, `nastran95-build`, `nastran95-benchmark` |

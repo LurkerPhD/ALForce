@@ -14439,8 +14439,7 @@ class CppGenerator:
                             # flattened to 1D by EQUIVALENCE expansion.  If so, emit a flat
                             # buffer + a 2D/3D wrapper over its data pointer.
                             _is_equiv_md = (hasattr(self, '_equiv_orig_dims')
-                                            and vname in self._equiv_orig_dims
-                                            and not (is_static and self.current_function))
+                                            and vname in self._equiv_orig_dims)
                             if _is_equiv_md:
                                 _orig_md = self._equiv_orig_dims[vname]
                                 _resolved = []
@@ -14463,11 +14462,18 @@ class CppGenerator:
                                 _n_dim = len(_resolved)
                                 if _n_dim >= 2:
                                     _flat_name = f"_f2c_equiv_{_sn1}"
-                                    self._emit(f"f2c::arr<{c_type}> {_flat_name}({dim_expr});")
+                                    _equiv_flat_kw = "static " if (is_static and self.current_function) else ""
+                                    self._emit(f"{_equiv_flat_kw}f2c::arr<{c_type}> {_flat_name}({dim_expr});")
                                     self._emit(f"f2c::arr<{c_type}, {_n_dim}> {_sn1}({_flat_name}.data(), std::array<int, {_n_dim}>{{{', '.join(_resolved)}}});")
-                                    # Skip init_str (= {0} / = {1,2,3,...}) — the arr constructor
-                                    # already zero-initializes, and initializer_list assignment
-                                    # (e.g. ={0} on a 12-element arr) would resize to 1 element.
+                                    # Skip init_str unless it contains actual DATA values
+                                    # (not just default zero init) for static arrays
+                                    _skip_init = (is_static and self.current_function and init_str == " = {0}")
+                                    if init_str.startswith(" = {") and is_static and self.current_function and not _skip_init:
+                                        self._static_arr_inits.append(f"{_flat_name} = {init_str[3:]};")
+                                    elif init_str.startswith(" = ") and is_static and self.current_function and not _skip_init:
+                                        self._static_arr_inits.append(f"{_flat_name} = {init_str[3:]};")
+                                    elif init_str.startswith(" = {") and not _skip_init and not is_static:
+                                        self._emit(f"{_flat_name} = {init_str[3:]};")
                                     self._local_var_types[_sn1] = f"f2c::arr<{c_type}, {_n_dim}>"
                                     if vname not in self._declared_dims:
                                         self._declared_dims[vname] = list(_orig_md)

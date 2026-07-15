@@ -367,6 +367,16 @@ struct common_ref {
         return *this;
     }
 
+    // Cross-type assignment: common_ref<T> = common_ref<U>
+    // Fortran allows implicit conversion between compatible types (e.g. COMPLEX = REAL
+    // sets the imaginary part to zero). Without this, assignments like
+    // common_ref<f2c_complex> = common_ref<float> fail to compile.
+    template<typename U>
+    common_ref& operator=(const common_ref<U>& other) {
+        *_ptr = static_cast<T>(*other._ptr);
+        return *this;
+    }
+
     // Allow use in boolean contexts (if, while, etc.) for integer/logical types
     explicit operator bool() const { return static_cast<bool>(*_ptr); }
 

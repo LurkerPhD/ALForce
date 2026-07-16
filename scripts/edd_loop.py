@@ -28,6 +28,31 @@ from pathlib import Path
 from os import cpu_count
 
 
+# ── Tee: duplicate stdout/stderr to a log file ────────────────
+class _Tee:
+    """Duplicate writes to both the original stream and a log file."""
+    def __init__(self, stream, log_file):
+        self.stream = stream
+        self.log_file = log_file
+    def write(self, text):
+        self.stream.write(text)
+        self.log_file.write(text)
+        self.log_file.flush()
+    def flush(self):
+        self.stream.flush()
+        self.log_file.flush()
+
+def _install_tee(log_path: Path) -> tuple:
+    """Replace sys.stdout/sys.stderr with Tee that writes to *log_path*.
+    Returns (old_stdout, old_stderr) for restoration."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    lf = log_path.open('w', encoding='utf-8', buffering=1)
+    old_out = sys.stdout
+    old_err = sys.stderr
+    sys.stdout = _Tee(sys.stdout, lf)
+    sys.stderr = _Tee(sys.stderr, lf)
+    return old_out, old_err
+
 # ── Helper: write log with timestamp header ──────────────────
 def _write_log(path: Path, content: str) -> None:
     """Write *content* to *path*, prefixed with a timestamp header."""
@@ -1015,13 +1040,19 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                             continue
                         break
 
-                    # Collect test names from changed files
+                    # Collect test names from changed files.
+                    # Test name always derives from the original Fortran stem
+                    # (e.g. rfopen → gap_wh_rfopen, gap_wh_rfopen_2, ...)
+                    gap_prefix = f'gap_wh_{next_stem}'
                     new_test_names = set()
                     for t in changed_tests:
                         p = Path(t)
+                        # Single-file tests: gap_wh_rfopen.f, gap_wh_rfopen_2.f, ...
                         if p.suffix.lower() in {'.f', '.f90', '.F', '.F90', '.for', '.f77'}:
-                            new_test_names.add(p.stem)
-                        elif p.parent.name.startswith('gap_wh_') and p.parent not in {Path('tests')}:
+                            if p.stem.startswith(gap_prefix):
+                                new_test_names.add(p.stem)
+                        # Multi-file tests: gap_wh_rfopen/, gap_wh_rfopen_2/, ...
+                        elif p.parent.name.startswith(gap_prefix):
                             new_test_names.add(p.parent.name)
 
                     if not new_test_names:
@@ -1218,6 +1249,9 @@ def main() -> None:
 
     print(f"{_ts()} Config: {Path(args.config).name}")
     print(f"{_ts()} Target: {target_dir}")
+
+    # ── Tee all output to target_dir/edd_loop.log ──
+    _install_tee(Path(target_dir) / 'edd_loop.log')
 
     _reset_ts()
 

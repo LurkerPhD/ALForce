@@ -21,6 +21,9 @@ C deepf2c:   FAIL (C++ build error — invalid dict expression in C++)
       FORM(4) = 'I'
       FORM(5) = '4'
       FORM(6) = ')'
+C     Initialize LINE to spaces (matching forwrt.f LINE=BLANK behavior)
+C     to avoid ifort/PRINT column-80 wrapping differences.
+      LINE = ' '
       CALL FMTTEST(FORM, DATA, 4, LINE)
       PRINT *, LINE
       END

@@ -1,0 +1,7 @@
+      PROGRAM DRIVER
+      CHARACTER*5 BUF
+      INTEGER LENR
+      BUF = 'HELLO'
+      CALL CALLER(BUF, LENR)
+      PRINT '(I1)', LENR
+      END

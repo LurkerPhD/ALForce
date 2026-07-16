@@ -1383,7 +1383,7 @@ class CppGenerator:
                                 vt = mapped
                             # Check for OPTIONAL attribute
                             is_optional_decl = "OPTIONAL" in stmt.get("attributes", [])
-                            if vt and vt not in ("", "IMPLICIT"):
+                            if vt and vt not in ("", "IMPLICIT", "EXTERNAL"):
                                 for vi in stmt.get("variables", []):
                                     if isinstance(vi, dict):
                                         vn = vi.get("name", "").lower()
@@ -1524,7 +1524,7 @@ class CppGenerator:
                                     if mapped:
                                         vt = mapped
                                     is_optional_decl = "OPTIONAL" in stmt.get("attributes", [])
-                                    if vt and vt not in ("", "IMPLICIT"):
+                                    if vt and vt not in ("", "IMPLICIT", "EXTERNAL"):
                                         for vi in stmt.get("variables", []):
                                             if isinstance(vi, dict):
                                                 vn = vi.get("name", "").lower()
@@ -1603,7 +1603,7 @@ class CppGenerator:
                                     mapped = _kind_map.get(vt, {}).get(kind)
                                     if mapped:
                                         vt = mapped
-                                    if vt and vt not in ("", "IMPLICIT"):
+                                    if vt and vt not in ("", "IMPLICIT", "EXTERNAL"):
                                         for vi in stmt.get("variables", []):
                                             if isinstance(vi, dict):
                                                 vn = vi.get("name", "").lower()
@@ -6050,7 +6050,7 @@ class CppGenerator:
                             param_dims[vn] = dd
                             self._declared_dims[vn] = dd
                         self._param_dims = param_dims
-                        if vt and vt not in ("", "IMPLICIT"):
+                        if vt and vt not in ("", "IMPLICIT", "EXTERNAL"):
                             param_types[vn] = vt
                         cl = vi.get("char_len", 0) or stmt.get("length", 0)
                         if cl:
@@ -6623,7 +6623,7 @@ class CppGenerator:
                             param_dims[vn] = dd
                             self._declared_dims[vn] = dd
                         self._param_dims = param_dims
-                        if vt and vt not in ("", "IMPLICIT"):
+                        if vt and vt not in ("", "IMPLICIT", "EXTERNAL"):
                             param_types[vn] = vt
                         cl = vi.get("char_len", 0) or stmt.get("length", 0)
                         if cl:
@@ -6738,7 +6738,7 @@ class CppGenerator:
                                     n_args = max(n_args, len(s.get("args", [])))
                                     if s.get("__type__") == "FunctionCall":
                                         is_subroutine_only = False
-                                for _k in ("value", "body", "args", "io_list"):
+                                for _k in ("value", "body", "args", "io_list", "condition", "left", "right", "target"):
                                     _v = s.get(_k)
                                     if isinstance(_v, list):
                                         _scan_func_args(_v)
@@ -8714,7 +8714,7 @@ class CppGenerator:
                             param_dims[vn] = dd
                             self._declared_dims[vn] = dd
                         self._param_dims = param_dims
-                        if vt and vt not in ("", "IMPLICIT"):
+                        if vt and vt not in ("", "IMPLICIT", "EXTERNAL"):
                             param_f_types[vn] = vt
                         cl = vi.get("char_len", 0) or stmt.get("length", 0)
                         if cl:
@@ -17598,7 +17598,7 @@ class CppGenerator:
                                     dd = vi.get("dimension", [])
                                     if vn and dd:
                                         hdr_param_dims[vn] = dd
-                                    if vt and vt not in ("", "IMPLICIT"):
+                                    if vt and vt not in ("", "IMPLICIT", "EXTERNAL"):
                                         hdr_param_types[vn] = vt
                     typed = []
                     tmpl_params = []

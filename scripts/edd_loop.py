@@ -1,17 +1,14 @@
 #!/usr/bin/env python3
 """
-f2c-edd-loop — Multi-Action Fortran→C++ Pipeline
-====================================================
-Accepts a project JSON config. Two actions:
-
-  f2c  — scan sources, generate f2c_state.json, run deepf2c pipeline
-  edd — 1-by-1 incremental replacement: build → benchmark → update state
+f2c-edd-loop — Incremental Fortran→C++ Replacement Engine
+============================================================
 
 Usage:
-    pypy3 edd_loop.py -c cfg.json -a f2c
-    pypy3 edd_loop.py -c cfg.json -a edd --reset
-    pypy3 edd_loop.py -c cfg.json -a f2c edd --reset
-    pypy3 edd_loop.py -c cfg.json --fresh -a f2c edd   # wipe target first
+    pypy3 edd_loop.py -c cfg.json                     # default edd loop
+    pypy3 edd_loop.py -c cfg.json --reset              # all stems → TODO
+    pypy3 edd_loop.py -c cfg.json --fresh              # wipe target first
+    pypy3 edd_loop.py -c cfg.json --fix                # auto-fix failures
+    pypy3 edd_loop.py -c cfg.json --advance 5          # process 5 stems only
 """
 
 from __future__ import annotations
@@ -1224,37 +1221,28 @@ def main() -> None:
         description='edd-loop — 1-by-1 Incremental Replacement Engine')
     parser.add_argument('--config', '-c', default='f2c_nastran95.json',
                         help='Path to project JSON config (e.g. f2c_nastran95.json)')
-    parser.add_argument('--action', '-a', choices=['f2c', 'edd'], nargs='+',
-                        default=['edd'],
-                        help='Pipeline actions (can combine: -a f2c prod)')
 
-    # f2c flags
-    parser.add_argument('--target', '-t', action='append', default=[],
-                        help='[f2c] Specific subdir/stem to convert (repeatable)')
-    parser.add_argument('--timeout', type=int, default=1800,
-                        help='[f2c] Pipeline timeout in seconds')
-
-    # shared state flags (edd loop starting state)
+    # edd loop flags
     parser.add_argument('--fresh', action='store_true',
                         help='Wipe target directory clean before starting')
     parser.add_argument('--reset', action='store_true',
-                        help='[prod] Reset ALL stems to TODO before starting')
+                        help='Reset ALL stems to TODO before starting')
     parser.add_argument('--resume', action='store_true',
-                        help='[prod] Resume from saved state')
+                        help='Resume from saved state')
     parser.add_argument('--retry', action='store_true',
-                        help='[prod] Reset non-PASS to TODO then resume. Implies --resume.')
+                        help='Reset non-PASS to TODO then resume. Implies --resume.')
     parser.add_argument('-k', '--keep-going', action='store_true',
-                        help='[prod] Continue after failures')
+                        help='Continue after failures')
     parser.add_argument('--fix', action='store_true',
-                        help='[prod] Auto-fix failures on FAIL/DIFF/TIMEOUT')
+                        help='Auto-fix failures on FAIL/DIFF/TIMEOUT')
     parser.add_argument('--agent', default='copilot',
                         choices=('copilot', 'codex', 'claude'),
-                        help='[prod] Agent backend (default: copilot)')
+                        help='Agent backend (default: copilot)')
     parser.add_argument('--incremental', '-i', action='store_true',
-                        help='[prod] Incremental build (preserve .o files)')
+                        help='Incremental build (preserve .o files)')
     parser.add_argument('-s', '--strategy', choices=['clean', 'overwrite', 'rotate'],
                         default='overwrite',
-                        help='[prod] Build strategy: clean (delete curr, full rebuild), '
+                        help='Build strategy: clean (delete curr, full rebuild), '
                              'overwrite (keep curr, delete WIP .o only, no latest), '
                              'rotate (copy curr→latest on PASS, keep .o)')
 
@@ -1264,7 +1252,7 @@ def main() -> None:
     parser.add_argument('--mode', '-m', choices=['debug', 'release'], default='debug',
                         help='Build mode')
     parser.add_argument('--advance', type=int, default=None,
-                        help='[prod] Number of stems to process (-1 = unlimited)')
+                        help='Number of stems to process (-1 = unlimited)')
     args = parser.parse_args()
 
     cfg = load_config(Path(args.config))
@@ -1288,27 +1276,20 @@ def main() -> None:
             shutil.rmtree(target_dir)
             print(f"{_ts()} {_C['green']}--fresh:{_C['reset']} target directory removed")
 
-    print(f"{_ts()} Actions: {', '.join(args.action)}")
+    print(f"{_ts()} Actions: edd (f2c auto-triggered)")
 
-    for act in args.action:
-        if act == 'f2c':
-            action_f2c(cfg, reset=False,
-                       force=False,
-                       targets=args.target or None,
-                       timeout=args.timeout,
-                       explicit=True)
-        elif act == 'edd':
-            if args.retry:
-                args.resume = True
-            action_edd(cfg, jobs=args.jobs, mode=args.mode,
-                         resume=args.resume, retry=args.retry,
-                         reset=args.reset,
-                         keep_going=args.keep_going,
-                         fix=args.fix,
-                         agent=args.agent,
-                         advance=args.advance,
-                         incremental=args.incremental,
-                         strategy=args.strategy)
+    if args.retry:
+        args.resume = True
+
+    action_edd(cfg, jobs=args.jobs, mode=args.mode,
+                 resume=args.resume, retry=args.retry,
+                 reset=args.reset,
+                 keep_going=args.keep_going,
+                 fix=args.fix,
+                 agent=args.agent,
+                 advance=args.advance,
+                 incremental=args.incremental,
+                 strategy=args.strategy)
 
 
 if __name__ == '__main__':

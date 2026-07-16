@@ -7890,6 +7890,7 @@ class CppGenerator:
                             param_strs.append(f"void* _p_{pname}")
                             self._param_void_ptrs[pname_low] = f"_p_{pname}"
                             self._local_var_types[pname_low] = ptype
+                            self._declared_dims[pname_low] = pdims  # needed to suppress statement-function detection
                             cast_lines.append(f"{ptype}* {safe_vlow} = static_cast<{ptype}*>(_p_{pname});")
                             self._ptr_vars.add(pname_low)
                             continue  # Skip generic cast line

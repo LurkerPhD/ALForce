@@ -352,7 +352,7 @@ def main():
     iteration = 1
     while True:
         print(f"\n{'='*60}")
-        print(f"[{ts()}] 迭代 {iteration}")
+        print(f"[{ts()}] TDD Loop {iteration}")
         iteration += 1
         print(f"{'='*60}")
 

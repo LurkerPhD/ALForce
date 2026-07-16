@@ -1,0 +1,36 @@
+C gap_wh_sgino.f — Source: benchmarks/NASTRAN-95/source/mds/sgino.f
+C Prod cycle: sgino  Failure: BUILD_FAIL
+C
+C Root cause: _collect_stmt_names doesn't extract variable names
+C from I/O statement unit fields (ENDFILE unit, WRITE(unit,...), etc.).
+C When PTAPE is used as I/O unit only, it's never collected as
+C an implicit variable. In ENTRY wrappers without the variable,
+C this causes:
+C   error: 'ptape' was not declared in this scope
+C
+C Variants covered:
+C   - ENDFILE PTAPE              (ENDFILE unit)
+C   - WRITE(PTAPE, '(A)') ...    (WRITE(unit, ...))
+C
+C Fortran:   OK (compile & run)
+C deepf2c:   FAIL (C++ build error — PTAPE not declared in entry)
+      SUBROUTINE SGINO
+      IMPLICIT INTEGER (A-Z)
+      GO TO 100
+      ENTRY SOPEN
+      PTAPE = 10
+      RETURN
+  100 CONTINUE
+      ENTRY SCLOSE
+      ENDFILE PTAPE
+      RETURN
+      ENTRY SWRITETAPE
+      WRITE(PTAPE, '(A)') 'hello'
+      RETURN
+      END
+
+      PROGRAM MAIN
+      CALL SOPEN
+      CALL SCLOSE
+      CALL SWRITETAPE
+      END

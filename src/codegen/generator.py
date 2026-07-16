@@ -8191,7 +8191,16 @@ class CppGenerator:
                         if _vals:
                             self._emit(f"// DATA initialization for {_aname}")
                             _a_safe = _safe_ident(_aname)
-                            self._emit(f"{_a_safe} = {self._data_value_to_cpp(_vals[0], 'char')};")
+                            _a_type = self._local_var_types.get(_aname, "")
+                            if _a_type.endswith("*"):
+                                # Pointer-type EQUIVALENCE alias (e.g. f2c_integer*):
+                                # emit element-by-element assignment.  Determine the
+                                # element type from the pointer type (strip trailing *).
+                                _elem_type = _a_type[:-1].strip()
+                                for _j, _val in enumerate(_vals):
+                                    self._emit(f"{_a_safe}[{_j}] = {self._data_value_to_cpp(_val, _elem_type)};")
+                            else:
+                                self._emit(f"{_a_safe} = {self._data_value_to_cpp(_vals[0], _a_type if _a_type else 'char')};")
 
         # Collect GOTO targets from entry body + shared trailing body
         _all_entry_body = list(_entry_body) + list(_scan_shared)

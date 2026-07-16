@@ -206,12 +206,12 @@ def action_f2c(cfg: dict, reset: bool = False,
 # Action: prod — 1-by-1 incremental replacement
 # ═══════════════════════════════════════════════════════════════
 
-def _snapshot_src_files() -> set[str]:
-    """Return set of relative paths for ALL files under src/ (py, h, cpp, etc.)."""
+def _snapshot_src_files() -> dict[str, float]:
+    """Return {relpath: mtime} for all files under src/ (detects content changes)."""
     src_dir = PROJECT_ROOT / 'src'
     if not src_dir.is_dir():
-        return set()
-    return {str(p.relative_to(PROJECT_ROOT))
+        return {}
+    return {str(p.relative_to(PROJECT_ROOT)): p.stat().st_mtime
             for p in src_dir.rglob('*') if p.is_file()}
 
 
@@ -1099,6 +1099,20 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                         continue
                 else:
                     print(f"    [{_C['green']}OK{_C['reset']}] tdd_loop.py completed — all tests PASS")
+
+                # ── Commit the src/ fix (separate from gap test) ──
+                src_dirty = _git_diff_dir('src')
+                if src_dirty:
+                    commit_msg = f"fix: {next_key} — {fail_summary[:60]}"
+                    subprocess.run(['git', 'add'] + src_dirty,
+                                   cwd=PROJECT_ROOT, check=False)
+                    cr = subprocess.run(['git', 'commit', '-m', commit_msg],
+                                        cwd=PROJECT_ROOT, capture_output=True, text=True)
+                    if cr.returncode == 0:
+                        print(f"    [{_C['green']}OK{_C['reset']}] Committed fix: {commit_msg[:80]}")
+                    else:
+                        err = (cr.stdout + cr.stderr)[-200:]
+                        print(f"    [{_C['yellow']}WARN{_C['reset']}] git commit src/: {err}")
 
                 # ── Reconvert after src/ changes ──────────────────
                 src_after = _snapshot_src_files()

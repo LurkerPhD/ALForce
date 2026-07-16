@@ -13159,12 +13159,13 @@ class CppGenerator:
                     # Substring without ImpliedDo: use sprintf_sub runtime helper
                     args_list = [self._write_item_expr(i) for i in items]
                     all_args = ", ".join(args_list)
+                    args_suffix = f", {all_args}" if all_args else ""
                     if is_substring:
                         target_node = internal.get("target", {})
                         tgt = self._expr_str(target_node)
                         start = self._expr_str(internal.get("start", 1))
                         end = self._expr_str(internal.get("end", 1))
-                        self._emit(f'f2c::sprintf_sub({tgt}, {start}, {end}, "{fmt_cpp}", {all_args});')
+                        self._emit(f'f2c::sprintf_sub({tgt}, {start}, {end}, "{fmt_cpp}"{args_suffix});')
                     elif is_arrayslice:
                         name = internal.get("name", "").lower()
                         indices = internal.get("indices", [])
@@ -13172,7 +13173,7 @@ class CppGenerator:
                         sub = indices[0] if indices else [1, 1]
                         start = self._expr_str(sub[0] if isinstance(sub, list) else sub)
                         end = self._expr_str(sub[1] if isinstance(sub, list) else sub)
-                        self._emit(f'f2c::sprintf_sub({name}, {start}, {end}, "{fmt_cpp}", {all_args});')
+                        self._emit(f'f2c::sprintf_sub({name}, {start}, {end}, "{fmt_cpp}"{args_suffix});')
                     return
 
                 if is_substring or is_arrayslice:

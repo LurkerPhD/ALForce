@@ -162,13 +162,29 @@ function(deepf2c_add_single NAME FORT_SRC)
     set(_fixed_format
         structure_record.f90
     )
+    # PURE procedures are incompatible with -fno-automatic (SAVE in pure=error)
+    # Override per-file for gfortran: re-enable automatic variables.
+    set(_pure_proc
+        pure_function.f90
+    )
     if(FORT_SRC_NAME IN_LIST _no_preprocess)
         set_source_files_properties("${FORT_SRC_ABS}" PROPERTIES
             Fortran_PREPROCESS OFF)
     endif()
     if(FORT_SRC_NAME IN_LIST _fixed_format)
-        set_source_files_properties("${FORT_SRC_ABS}" PROPERTIES
-            COMPILE_FLAGS "-fixed")
+        if(FC_COMPILER MATCHES "gfortran")
+            set_source_files_properties("${FORT_SRC_ABS}" PROPERTIES
+                COMPILE_FLAGS "-ffixed-form")
+        else()
+            set_source_files_properties("${FORT_SRC_ABS}" PROPERTIES
+                COMPILE_FLAGS "-fixed")
+        endif()
+    endif()
+    if(FORT_SRC_NAME IN_LIST _pure_proc)
+        if(FC_COMPILER MATCHES "gfortran")
+            set_source_files_properties("${FORT_SRC_ABS}" PROPERTIES
+                COMPILE_FLAGS "-fautomatic")
+        endif()
     endif()
     set_target_properties(f2c_${NAME}_${FC_COMPILER} PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"

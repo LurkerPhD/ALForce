@@ -2,6 +2,8 @@
     "gfortran": [
         "addIntSize",
         "arg_mismatch_external",
+        "arg_mismatch_kind",
+        "multi_survey",
         "atan2",
         "cabs",
         "calling_conversion_check",

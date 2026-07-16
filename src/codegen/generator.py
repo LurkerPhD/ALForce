@@ -13204,8 +13204,9 @@ class CppGenerator:
                     elif is_arrayslice:
                         name = internal.get("name", "").lower()
                         indices = internal.get("indices", [])
-                        start = self._expr_str(indices[0])
-                        end = self._expr_str(indices[-1])
+                        sub = indices[0] if indices else [1, 1]
+                        start = self._expr_str(sub[0] if isinstance(sub, list) else sub)
+                        end = self._expr_str(sub[1] if isinstance(sub, list) else sub)
                         self._emit(f'for (f2c_integer _k = {start}, __j = 0; _k <= {end}; _k++, __j++) {{')
                         self._emit(f'    {name}(_k) = {tmp_name}[__j];')
                         self._emit(f'}}')

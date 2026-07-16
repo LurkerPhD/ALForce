@@ -2232,6 +2232,23 @@ class CppGenerator:
             ios = stmt.get("iostat_var", "")
             if ios and ios.lower() not in declared:
                 names.add(ios.lower())
+            # Unit (may be a bare identifier string like 'PTAPE', '*', or an integer literal)
+            unit = stmt.get("unit", "")
+            if isinstance(unit, str) and unit and unit != "*" and not unit.isdigit() and unit.lower() not in declared:
+                names.add(unit.lower())
+            # Internal file (CHARACTER variable for internal READ/WRITE)
+            intfile = stmt.get("internal_file", {})
+            if isinstance(intfile, dict):
+                self._collect_expr_names(intfile, names, declared)
+            # Inquire/open/close file name variable (only if it looks like a
+            # Fortran identifier — string literals like 'input.txt' are excluded)
+            fn = stmt.get("file", "")
+            if isinstance(fn, str) and fn and fn[0].isalpha() and fn.replace('_','').isalnum() and fn.lower() not in declared:
+                names.add(fn.lower())
+            # CHARACTER format expression (fmt_expr)
+            fmt_expr = stmt.get("fmt_expr", None)
+            if fmt_expr is not None:
+                self._collect_expr_names(fmt_expr, names, declared)
         elif t == "DoLoop":
             # The DO loop variable is declared inline in the for-loop init
             var = stmt.get("var_name", "")
@@ -5013,6 +5030,10 @@ class CppGenerator:
         # subroutine.  NASTRAN has a user-defined PACK subroutine (in
         # FORTRAN_INTRINSIC_TO_C), so we only skip if not user-defined.
         if name_upper in FORTRAN_INTRINSIC_TO_C and name_lower not in self._func_def_file:
+            return
+        # Skip runtime-handled intrinsic subroutines — they are handled by
+        # _emit_call before the generic extern mechanism fires.
+        if name_upper in ("IDATE", "ITIME") and name_lower not in self._func_def_file:
             return
         # Skip if this subroutine/function is defined in the same unit file
         # (_known_subroutines tracks ALL known subroutines across all files).
@@ -11809,6 +11830,42 @@ class CppGenerator:
                 else:
                     call_arg_strs.append(self._expr_str(a))
             self._emit(f"f2c::date_and_time({', '.join(call_arg_strs)});")
+            return
+        if name_upper == "IDATE":
+            # CALL IDATE(m) — g77 extension, returns month/day/year as INTEGER(3)
+            self._known_subroutines.add(name_upper)
+            args = stmt.get("args", [])
+            if args:
+                call_arg_strs = []
+                for a in args:
+                    if isinstance(a, dict) and a.get("__type__") == "Identifier":
+                        aname = a["name"].lower()
+                        _atype = self._local_var_types.get(aname, "")
+                        if "arr<" in _atype or "arr_view<" in _atype:
+                            call_arg_strs.append(f"{_safe_ident(aname)}.data()")
+                        else:
+                            call_arg_strs.append(f"&{_safe_ident(aname)}")
+                    else:
+                        call_arg_strs.append(self._expr_str(a))
+                self._emit(f"f2c::idate({', '.join(call_arg_strs)});")
+            return
+        if name_upper == "ITIME":
+            # CALL ITIME(t) — g77 extension, returns hour/minute/second as INTEGER(3)
+            self._known_subroutines.add(name_upper)
+            args = stmt.get("args", [])
+            if args:
+                call_arg_strs = []
+                for a in args:
+                    if isinstance(a, dict) and a.get("__type__") == "Identifier":
+                        aname = a["name"].lower()
+                        _atype = self._local_var_types.get(aname, "")
+                        if "arr<" in _atype or "arr_view<" in _atype:
+                            call_arg_strs.append(f"{_safe_ident(aname)}.data()")
+                        else:
+                            call_arg_strs.append(f"&{_safe_ident(aname)}")
+                    else:
+                        call_arg_strs.append(self._expr_str(a))
+                self._emit(f"f2c::itime({', '.join(call_arg_strs)});")
             return
         if name_upper == "RANDOM_NUMBER" and name_upper not in self._known_subroutines:
             args = stmt.get("args", [])

@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cctype>
+#include <ctime>
 
 namespace f2c {
 
@@ -691,6 +692,11 @@ inline f2c_integer index(const fstring_view& s, const char* sub, bool back = fal
     return index(haystack, sub, back);
 }
 
+// Overload: fstring_view + std::string (e.g. from sub.substr(lo, hi))
+inline f2c_integer index(const fstring_view& s, const std::string& sub, bool back = false) {
+    return index(s, sub.c_str(), back);
+}
+
 // ── SCAN(s, set, back) — find first/last char in set ──
 
 template<size_t N>
@@ -988,6 +994,28 @@ inline void date_and_time(void* date_val, void* time_val, void* zone_val, void* 
         v[6] = static_cast<f2c_integer>(tm->tm_sec);
         v[7] = 0;
     }
+}
+
+// IDATE — g77 extension, returns day/month/year as INTEGER(3)
+// CALL IDATE(m)  →  m = [day, month, year mod 100]
+inline void idate(void* m) {
+    std::time_t now = std::time(nullptr);
+    std::tm* tm = std::localtime(&now);
+    auto* arr = static_cast<f2c_integer*>(m);
+    arr[0] = static_cast<f2c_integer>(tm->tm_mday);       // day (1-31)
+    arr[1] = static_cast<f2c_integer>(tm->tm_mon + 1);   // month (1-12)
+    arr[2] = static_cast<f2c_integer>((tm->tm_year + 1900) % 100); // year (2-digit)
+}
+
+// ITIME — g77 extension, returns hour/minute/second as INTEGER(3)
+// CALL ITIME(t)  →  t = [hour, minute, second]
+inline void itime(void* m) {
+    std::time_t now = std::time(nullptr);
+    std::tm* tm = std::localtime(&now);
+    auto* arr = static_cast<f2c_integer*>(m);
+    arr[0] = static_cast<f2c_integer>(tm->tm_hour);
+    arr[1] = static_cast<f2c_integer>(tm->tm_min);
+    arr[2] = static_cast<f2c_integer>(tm->tm_sec);
 }
 
 } // namespace f2c

@@ -170,7 +170,6 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
       but continuation fragments that join within a string literal are not
       stripped (to avoid treating ! inside a string as an inline comment).
     """
-    PAD = ' ' * 6
     # Step 1: truncate to 72 columns and normalize.
     # Handle VMS $ terminator (statement separator in fixed-format):
     # strip $ before truncation so tokens aren't split by the 72-col rule.
@@ -207,7 +206,10 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
         is_comment = bool(line) and line[0] in 'Cc*!'
 
         if len(line) < 7:
-            line = PAD + line
+            # Short line: pad to at least 7 chars by appending spaces on the right,
+            # NOT prepending on the left, which would shift the column-6 continuation
+            # marker out of position.
+            line = line.ljust(7)
 
         # Check if line is blank (cols 1-72 all spaces) — skip it
         if line.rstrip(' ') == '':

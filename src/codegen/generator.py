@@ -13177,8 +13177,14 @@ class CppGenerator:
 
                 if is_substring or is_arrayslice:
                     # Substring/ArrayRef with ImpliedDo: verbose temp-buffer approach
+                    # Wrap in a scope block so GOTOs crossing this section don't
+                    # trigger "crosses initialization" errors for _f2c_tmp_N and
+                    # _f2c_fmt, and to avoid redeclaration of _f2c_fmt when multiple
+                    # such sections exist under different labels.
                     self._tmp_counter += 1
                     tmp_name = f"_f2c_tmp_{self._tmp_counter}"
+                    self._emit(f'{{')
+                    self.indent_level += 1
                     self._emit(f'char {tmp_name}[256] = {{}};')
                     self._emit(f'std::string _f2c_fmt = f2c::first_printf_spec("{fmt_cpp}");')
                     for idx, item in enumerate(items):
@@ -13210,6 +13216,8 @@ class CppGenerator:
                         self._emit(f'for (f2c_integer _k = {start}, __j = 0; _k <= {end}; _k++, __j++) {{')
                         self._emit(f'    {name}(_k) = {tmp_name}[__j];')
                         self._emit(f'}}')
+                    self.indent_level -= 1
+                    self._emit(f'}}')
                 else:
                     # Simple target: use clean internal_write chain
                     item_parts = []

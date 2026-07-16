@@ -309,14 +309,65 @@ def _cleanup_invalid_tests(new_tests: set[str]) -> None:
             print(f"    [{_C['yellow']}WARN{_C['reset']}] Could not remove {rel}: {e}")
 
 
-def _snapshot_src_mtimes() -> dict[str, float]:
-    """Return {relpath: mtime} for all files under src/ (tracked for change detection)."""
-    src_dir = PROJECT_ROOT / 'src'
-    result: dict[str, float] = {}
-    for p in src_dir.rglob('*'):
-        if p.is_file():
-            result[str(p.relative_to(PROJECT_ROOT))] = p.stat().st_mtime
-    return result
+def _check_and_reconcile_cpp_candidates(
+    cpp_candidates: Path, cfg: dict, build_curr: Path,
+    stem_status: dict[str, str], mode: str
+) -> bool:
+    """Check if cpp_candidates is stale vs src/ .py/.h files.
+
+    Compares newest .py/runtime .h mtime against oldest cpp_candidates artifact.
+    If stale, purges cpp_candidates and re-runs the pipeline.
+    Returns True if reconversion was triggered.
+    """
+    if not cpp_candidates.exists():
+        return False
+
+    done_sentinel = cpp_candidates / '_pipeline_done'
+
+    # Newest .py (excluding runtime/) and newest runtime .h
+    newest_py = 0.0
+    newest_rt_h = 0.0
+    for py in PROJECT_ROOT.glob('src/**/*.py'):
+        m = py.stat().st_mtime
+        if m > newest_py:
+            newest_py = m
+    for h in PROJECT_ROOT.glob('src/runtime/*.h'):
+        m = h.stat().st_mtime
+        if m > newest_rt_h:
+            newest_rt_h = m
+
+    # Oldest artifact in cpp_candidates
+    oldest_cpp = 0.0
+    for cpp in cpp_candidates.rglob('*.cpp'):
+        m = cpp.stat().st_mtime
+        if oldest_cpp == 0.0 or m < oldest_cpp:
+            oldest_cpp = m
+    if oldest_cpp == 0.0 and done_sentinel.exists():
+        oldest_cpp = done_sentinel.stat().st_mtime
+
+    if oldest_cpp == 0.0:
+        return False
+
+    py_stale = newest_py > oldest_cpp
+    rt_stale = newest_rt_h > oldest_cpp
+
+    if py_stale:
+        print(f"    {_C['yellow']}.py newer than cpp_candidates → purging & reconverting{_C['reset']}")
+        shutil.rmtree(cpp_candidates)
+        action_f2c(cfg, reset=False, force=False, timeout=1800, explicit=False)
+        pass_wip_set = {s for s, st in stem_status.items() if st in (STATE_PASS, STATE_WIP)}
+        f2, c2 = build_nastran95._get_flags(mode)
+        build_nastran95._regenerate_makefiles(build_curr, pass_wip_set, f2, c2)
+        return True
+    elif rt_stale:
+        print(f"    {_C['yellow']}runtime .h newer than cpp_candidates → purging all .o{_C['reset']}")
+        for sub in ('mis', 'mds', 'bd'):
+            d = build_curr / sub
+            for f in d.glob('*.o'):
+                f.unlink(missing_ok=True)
+        return True
+    return False
+
 
 
 def _symlink_or_copy(src: Path, dst: Path) -> None:
@@ -698,9 +749,6 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
     print(f"{_ts()} EDD loop — {len(stem_status)} stems, strategy={strategy}")
     print(f"{_ts()} curr={build_curr}" + (f", latest={build_latest}" if use_latest else ""))
 
-    # Snapshot src/ mtimes for change detection across iterations
-    _src_mtimes = _snapshot_src_mtimes()
-
     # ── Main loop ──
     n_processed = 0
 
@@ -743,6 +791,9 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
             print(f"    {_C['yellow']}baseline build → purging {build_curr}{_C['reset']}")
             if build_curr.exists():
                 shutil.rmtree(build_curr)
+
+            # Check cpp_candidates staleness before every build
+            _check_and_reconcile_cpp_candidates(cpp_candidates, cfg, build_curr, stem_status, mode)
 
             build_curr.mkdir(parents=True, exist_ok=True)
             build_nastran95._setup_build_dir(build_curr, cpp_candidates_dir=cpp_candidates)
@@ -833,32 +884,8 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
         print(f"  {'─' * 56}")
         print(f"  [{_color_status(display_status)}] {next_key} ({n_cpp} cpp, {n_f} f)")
 
-        # Detect deepf2c source changes → purge stale artifacts
-        cur_mtimes = _snapshot_src_mtimes()
-        if cur_mtimes != _src_mtimes:
-            py_changed = any(
-                k.endswith('.py') and cur_mtimes.get(k) != _src_mtimes.get(k)
-                for k in set(cur_mtimes) | set(_src_mtimes)
-            )
-            rt_changed = any(
-                ('/runtime/' in k) and cur_mtimes.get(k) != _src_mtimes.get(k)
-                for k in set(cur_mtimes) | set(_src_mtimes)
-            )
-            if py_changed:
-                print(f"    {_C['yellow']}deepf2c .py modified → purging cpp_candidates{_C['reset']}")
-                if cpp_candidates.exists():
-                    shutil.rmtree(cpp_candidates)
-                action_f2c(cfg, reset=False, force=False, timeout=1800, explicit=False)
-                pass_wip_set = {s for s, st in stem_status.items() if st in (STATE_PASS, STATE_WIP)}
-                f2, c2 = build_nastran95._get_flags(mode)
-                build_nastran95._regenerate_makefiles(build_curr, pass_wip_set, f2, c2)
-            elif rt_changed:
-                print(f"    {_C['yellow']}runtime .h modified → purging all .o{_C['reset']}")
-                for sub in ('mis', 'mds', 'bd'):
-                    d = build_curr / sub
-                    for f in d.glob('*.o'):
-                        f.unlink(missing_ok=True)
-            _src_mtimes = cur_mtimes
+        # Check cpp_candidates staleness before every build
+        _check_and_reconcile_cpp_candidates(cpp_candidates, cfg, build_curr, stem_status, mode)
 
         # Setup build dir per strategy
         if strategy == 'clean':

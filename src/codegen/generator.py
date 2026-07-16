@@ -391,6 +391,14 @@ class CppGenerator:
     _callee_assumed_shape_map: dict = {}  # {callee_name_low: [(param_idx, [shape_names]), ...]}
                                           # Set during generation prep.
 
+    # Fortran character intrinsics handled inline by the codegen expression
+    # layer (e.g. TRIM → str.trim().to_string()).  These are NOT external
+    # function calls and must never reach _add_extern_forward_decl.
+    _CHAR_INTRINSICS = frozenset({
+        "TRIM", "ADJUSTL", "ADJUSTR", "LEN_TRIM", "SCAN", "VERIFY",
+        "INDEX", "REPEAT",
+    })
+
     @staticmethod
     def _is_assumed_shape_dim(dim) -> bool:
         """Check if a single dimension represents assumed-shape (:).
@@ -4984,7 +4992,14 @@ class CppGenerator:
                 stype = stmt.get("__type__", "")
                 name = stmt.get("name", "")
                 if stype in ("Call", "FunctionCall") and name:
-                    self._add_extern_forward_decl(stmt, _local_char_vars)
+                    # Skip Fortran intrinsics — they are handled by the codegen
+                    # or runtime and should never get void* forward declarations.
+                    _nu = name.upper()
+                    _nl = name.lower()
+                    if not (_nu in FORTRAN_INTRINSIC_TO_C and _nl not in self._func_def_file) \
+                       and not (_nu in ("IDATE", "ITIME") and _nl not in self._func_def_file) \
+                       and not (_nu in self._CHAR_INTRINSICS and _nl not in self._func_def_file):
+                        self._add_extern_forward_decl(stmt, _local_char_vars)
                 # Recurse into child statements
                 for key in stmt:
                     if key in ("true_body", "false_body", "then_body", "else_body",
@@ -5010,7 +5025,12 @@ class CppGenerator:
                 tt = stmt.get("__type__", "")
                 n = stmt.get("name", "").lower()
                 if tt in ("Call", "FunctionCall") and n:
-                    self._add_extern_forward_decl(stmt)
+                    # Skip Fortran intrinsics — same as _pre_collect_extern_calls.
+                    _nu = n.upper()
+                    if not (_nu in FORTRAN_INTRINSIC_TO_C and n not in self._func_def_file) \
+                       and not (_nu in ("IDATE", "ITIME") and n not in self._func_def_file) \
+                       and not (_nu in self._CHAR_INTRINSICS and n not in self._func_def_file):
+                        self._add_extern_forward_decl(stmt)
                 for key, val in stmt.items():
                     if key in ("__type__", "name", "source_file"):
                         continue
@@ -7830,11 +7850,11 @@ class CppGenerator:
                     self._emit(f"f2c_integer _f2c_assign_{av} = {{0}};")
                     self._emitted_vars.add(f"_f2c_assign_{av}")
 
-            # Emit forward decls (functions called in shared trailing body)
-            _fed = getattr(self, '_file_extern_decls', None)
-            if _fed:
-                for _d in sorted(_fed):
-                    self._emit(_d)
+            # Emit forward decls for functions actually called in the entry body.
+            # Do NOT replay the global _file_extern_decls.
+            self._pre_collect_extern_calls(entry_body)
+            self._deep_scan_extern_calls(entry_body)
+            self._flush_pending_extern()
 
             # Emit entry body
             for stmt in entry_body:
@@ -8401,11 +8421,14 @@ class CppGenerator:
                         if _sym_name in self._extern_sub_decls:
                             self._extern_sub_decls.discard(_sym_name)
 
-        # Emit forward decls (replayed from parent function collection)
-        _fed = getattr(self, '_file_extern_decls', None)
-        if _fed:
-            for _d in sorted(_fed):
-                self._emit(_d)
+        # Emit forward decls for functions actually called in the entry
+        # body + shared trailing body.  Do NOT replay the global
+        # _file_extern_decls (which accumulates externs from ALL functions
+        # in the file) — that would inject spurious declarations like
+        # intrinsic TRIM from other files into this entry function.
+        self._pre_collect_extern_calls(_all_entry_body)
+        self._deep_scan_extern_calls(_all_entry_body)
+        self._flush_pending_extern()
 
         # Pre-scan shared body for DO loop variables and declare them at
         # function scope BEFORE the entry body.  Without this, a goto in

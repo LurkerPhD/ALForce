@@ -234,11 +234,37 @@ def _snapshot_test_mtimes() -> dict[str, float]:
 
 
 def _detect_changed_tests(before: dict[str, float], after: dict[str, float]) -> set[str]:
-    """Return set of test file paths that are new or modified (by mtime change)."""
+    """Return set of test file paths that are new or modified.
+
+    Uses git to detect untracked and modified files under tests/, plus
+    filesystem mtime comparison as a fallback for edge cases.
+    """
     changed = set()
+    tests_prefix = 'tests/'
+
+    # 1) Git: untracked files (never committed)
+    r = subprocess.run(['git', 'ls-files', '--others', '--exclude-standard',
+                        '--', 'tests/'],
+                       capture_output=True, text=True, cwd=PROJECT_ROOT)
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        if line and line.startswith(tests_prefix):
+            changed.add(line)
+
+    # 2) Git: modified tracked files
+    r = subprocess.run(['git', 'ls-files', '--modified', '--', 'tests/'],
+                       capture_output=True, text=True, cwd=PROJECT_ROOT)
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        if line and line.startswith(tests_prefix):
+            changed.add(line)
+
+    # 3) Filesystem: new or mtime-changed files (catches files not in git)
     for path, mtime in after.items():
-        if path not in before or before[path] != mtime:
-            changed.add(path)
+        if path not in before or before.get(path) != mtime:
+            if path.startswith(tests_prefix):
+                changed.add(path)
+
     return changed
 
 
@@ -908,42 +934,54 @@ def action_prod(cfg: dict, jobs: int, mode: str = 'debug',
                         break
 
                     # ── Verify A: agent must NOT modify protected paths ──
+                    # If agent touched protected paths, rollback and check
+                    # whether valid test files were created. If yes, proceed
+                    # to Phase 2 instead of wasting the attempt.
                     src_dirty = _git_diff_dir('src')
                     if not _verify(not src_dirty,
                             f'Agent modified src/: {src_dirty}', 'src'):
                         tests_after_agent = _snapshot_test_files()
-                        _cleanup_invalid_tests(tests_after_agent - tests_before)
-                        if verify_attempt < MAX_VERIFY_RETRIES - 1:
-                            continue
-                        break
+                        new_files = tests_after_agent - tests_before
+                        if not new_files:
+                            _cleanup_invalid_tests(new_files)
+                            if verify_attempt < MAX_VERIFY_RETRIES - 1:
+                                continue
+                            break
+                        # else: test files exist, src/ rolled back → proceed
                     nastran_dirty = _git_diff_dir('benchmarks/NASTRAN-95/source')
                     if not _verify(not nastran_dirty,
                             f'Agent modified NASTRAN source: {nastran_dirty}',
                             'benchmarks/NASTRAN-95/source'):
                         tests_after_agent = _snapshot_test_files()
-                        _cleanup_invalid_tests(tests_after_agent - tests_before)
-                        if verify_attempt < MAX_VERIFY_RETRIES - 1:
-                            continue
-                        break
+                        new_files = tests_after_agent - tests_before
+                        if not new_files:
+                            _cleanup_invalid_tests(new_files)
+                            if verify_attempt < MAX_VERIFY_RETRIES - 1:
+                                continue
+                            break
                     build_dirty = _git_diff_dir('build_nastran')
                     if not _verify(not build_dirty,
                             f'Agent modified build_nastran/: {build_dirty}'):
                         tests_after_agent = _snapshot_test_files()
-                        _cleanup_invalid_tests(tests_after_agent - tests_before)
-                        if verify_attempt < MAX_VERIFY_RETRIES - 1:
-                            continue
-                        break
+                        new_files = tests_after_agent - tests_before
+                        if not new_files:
+                            _cleanup_invalid_tests(new_files)
+                            if verify_attempt < MAX_VERIFY_RETRIES - 1:
+                                continue
+                            break
                     other_dirty = _git_diff_dir('.')
                     # Only block changes to src/ — scripts/ and docs/ are expected
                     src_bad = [f for f in other_dirty if f.startswith('src/')]
                     if not _verify(not src_bad,
                             f'Agent changed files in src/: {src_bad}',
-                            '.'):
+                            'src'):  # rollback src/ only, not entire tree
                         tests_after_agent = _snapshot_test_files()
-                        _cleanup_invalid_tests(tests_after_agent - tests_before)
-                        if verify_attempt < MAX_VERIFY_RETRIES - 1:
-                            continue
-                        break
+                        new_files = tests_after_agent - tests_before
+                        if not new_files:
+                            _cleanup_invalid_tests(new_files)
+                            if verify_attempt < MAX_VERIFY_RETRIES - 1:
+                                continue
+                            break
 
                     # ── Phase 2: Verify changed test cases (new or modified) ──
                     print(f"    [{_C['cyan']}fix phase 2/4{_C['reset']}] Verifying changed test cases ...")

@@ -499,9 +499,31 @@ def _run_full_regression() -> tuple[int, str]:
     return (r.returncode, out)
 
 def _collect_new_test_files(tests_before: set[str], tests_after: set[str]) -> list[str]:
-    """Return sorted list of new files under tests/ (not .txt files)."""
-    new = tests_after - tests_before
-    return sorted(f for f in new if not f.endswith('.txt'))
+    """Return sorted list of new files under tests/ (not .txt files).
+
+    Uses git to detect untracked/modified files (not filesystem snapshot diff),
+    so files already on disk from previous cycles are still detected as "new".
+    """
+    new = set()
+
+    # Git: untracked files
+    r = subprocess.run(['git', 'ls-files', '--others', '--exclude-standard',
+                        '--', 'tests/'],
+                       capture_output=True, text=True, cwd=PROJECT_ROOT)
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        if line.startswith('tests/') and not line.endswith('.txt'):
+            new.add(line)
+
+    # Git: modified tracked files
+    r = subprocess.run(['git', 'ls-files', '--modified', '--', 'tests/'],
+                       capture_output=True, text=True, cwd=PROJECT_ROOT)
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        if line.startswith('tests/') and not line.endswith('.txt'):
+            new.add(line)
+
+    return sorted(new)
 
 def _advance_next_todo(stem_status: dict, build_curr: Path) -> str | None:
     """Mark first TODO stem as WIP, delete its .o, save. Return key or None."""

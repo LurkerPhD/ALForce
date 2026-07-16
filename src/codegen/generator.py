@@ -4903,7 +4903,24 @@ class CppGenerator:
     def _pre_collect_extern_calls(self, body: list) -> None:
         """Pre-scan body recursively for external function calls and emit forward decls.
         Called at function scope before any nested scopes are entered.
+        
+        Also pre-populates _stmt_funcs with statement function definitions found
+        in this body, so that forward decls are skipped for names that are
+        statement functions (they are emitted as C++ lambdas and colliding
+        with a forward declaration causes "redeclared as different kind of
+        entity" errors in C++).
         """
+        # Pre-scan for statement function definitions before processing
+        # FunctionCall nodes — the recursive scan below will encounter
+        # FunctionCall nodes inside Assignments (e.g. R = COMPL(5)) and
+        # must know whether the callee is a statement function.
+        for _s in body:
+            if self._is_stmt_func_def(_s):
+                _tgt = _s.get("target", {})
+                _sn = _tgt.get("name", "").lower()
+                if _sn and _sn not in self._stmt_funcs:
+                    _params = [i.get("name", "").lower() for i in _tgt.get("indices", [])]
+                    self._stmt_funcs[_sn] = (_params, _s.get("value"))
         for stmt in body:
             if isinstance(stmt, dict):
                 stype = stmt.get("__type__", "")
@@ -4990,6 +5007,12 @@ class CppGenerator:
         # declaration at function scope when called as a FunctionCall/Call.
         # Removing this check ensures forward decls are always emitted.
         if self.current_function and name_lower in self._external_func_params.get(self.current_function, {}):
+            return
+        # Skip forward declarations for statement functions — they are
+        # emitted as C++ lambdas, and generating a conflicting forward
+        # declaration (e.g. "f2c_integer compl_(void*)" vs "auto compl_ = ...")
+        # causes a "redeclared as different kind of entity" error.
+        if name_lower in self._stmt_funcs:
             return
         c_func = self._abi_name(name)
         args = stmt.get("args", [])

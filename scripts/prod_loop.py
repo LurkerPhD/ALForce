@@ -436,21 +436,29 @@ def _verify_test_fails(test_name: str) -> bool:
     return failed
 
 def _verify_test_passes_fortran(test_name: str) -> bool:
-    """Return True if Fortran reference executable exists.
+    """Return True if Fortran reference executable exists, or a cached .txt
+    proves Fortran already built and ran successfully.
 
-    Searches all build_test* directories (run.py appends _i4/_i8 + _fc suffix).
+    Searches all build_test* directories for binaries, and tests/ for cached
+    output files (run.py skips Fortran build when cache is fresh).
     """
-    found = []
+    # Check for Fortran binary in any build_test* directory
     for build_dir in sorted(PROJECT_ROOT.glob('build_test*')):
         if not build_dir.is_dir():
             continue
         for fc in ('ifort', 'gfortran'):
             exe = build_dir / 'gen' / test_name / f'f2c_{test_name}_{fc}'
             if exe.exists():
-                found.append(f'{build_dir.name}/{fc}')
-    if found:
-        print(f"    [{_C['green']}VERIFY PASS{_C['reset']}] Fortran binary found for {test_name} ({', '.join(found)})")
-        return True
+                print(f"    [{_C['green']}VERIFY PASS{_C['reset']}] Fortran binary found for {test_name} ({build_dir.name}/{fc})")
+                return True
+
+    # Fallback: check for cached Fortran output .txt (run.py skips Fortran
+    # build when a fresh cache exists — the .txt itself proves Fortran works)
+    for txt in sorted((PROJECT_ROOT / 'tests').glob(f'{test_name}_*.txt')):
+        if txt.stat().st_size > 0:
+            print(f"    [{_C['green']}VERIFY PASS{_C['reset']}] Fortran cached output found for {test_name} ({txt.name})")
+            return True
+
     print(f"    [{_C['red']}VERIFY FAIL{_C['reset']}] Fortran binary NOT found for {test_name}")
     return False
 

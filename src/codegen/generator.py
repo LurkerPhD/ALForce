@@ -4083,12 +4083,25 @@ class CppGenerator:
                             self._emit(f"static {_btype} {safe_base} = {{0}};")
                         self._emitted_vars.add(base_name)
                     char_len = var_char_len.get(vname, 0)
-                    if c_type == "char" and char_len > 0:
-                        alias_type = f"f2c::fstring<{char_len}>"
-                        self._local_var_types[vname] = alias_type
-                        self._emit(f"{alias_type}& {safe_name} = *reinterpret_cast<{alias_type}*>(&{safe_base});")
+                    if alias_dims:
+                        # Alias has array dimensions — emit as pointer so that
+                        # array-style subscripting (e.g. lst[i]) works correctly.
+                        if c_type == "char" and char_len > 0:
+                            alias_type = f"f2c::fstring<{char_len}>"
+                            self._local_var_types[vname] = f"{alias_type}*"
+                            self._emit(f"{alias_type}* {safe_name} = reinterpret_cast<{alias_type}*>(&{safe_base});")
+                        else:
+                            self._local_var_types[vname] = f"{c_type}*"
+                            self._emit(f"{c_type}* {safe_name} = reinterpret_cast<{c_type}*>(&{safe_base});")
+                        if vname not in self._declared_dims:
+                            self._declared_dims[vname] = alias_dims
                     else:
-                        self._emit(f"{c_type}& {safe_name} = *reinterpret_cast<{c_type}*>(&{safe_base});")
+                        if c_type == "char" and char_len > 0:
+                            alias_type = f"f2c::fstring<{char_len}>"
+                            self._local_var_types[vname] = alias_type
+                            self._emit(f"{alias_type}& {safe_name} = *reinterpret_cast<{alias_type}*>(&{safe_base});")
+                        else:
+                            self._emit(f"{c_type}& {safe_name} = *reinterpret_cast<{c_type}*>(&{safe_base});")
                 else:
                     sub_strs = []
                     for i, idx in enumerate(indices):

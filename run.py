@@ -221,7 +221,7 @@ def main():
 
     # Check for cached Fortran output .txt — skip Fortran build if cache
     # exists and is newer than all source .f/.f90 files for the test.
-    def _find_newest_source(test_name: str) -> float | None:
+    def _find_newest_source(test_name: str):
         """Return mtime of the newest Fortran source file for a test, or None."""
         newest = 0.0
         found = False

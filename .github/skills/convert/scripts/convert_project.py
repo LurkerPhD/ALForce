@@ -145,16 +145,26 @@ def generate_state(sources: list[Path], stem_to_subdir: dict[str, str],
     """Generate f2c_state.json contents.
 
     Keys are relative paths: ``"subdir/stem.ext"``.
-    If *existing* is provided (--resume), preserve PASS/WIP; add new stems as TODO.
+    If *existing* is provided (--resume), preserve PASS/WIP and KEY ORDER;
+    add new stems as TODO at the end.
     """
+    stem_status: dict[str, str] = {}
+
+    # Build set of valid keys from current sources
+    valid_keys = {f"{stem_to_subdir[src.stem]}/{src.name}" for src in sources}
+
     if existing and 'stem_status' in existing:
         old_status = existing['stem_status']
-        stem_status: dict[str, str] = {}
+        # Preserve existing keys in their current order (user may have reordered)
+        for key, val in old_status.items():
+            if key in valid_keys:
+                stem_status[key] = val
+        # Append any new sources not yet in the state
         for src in sources:
             key = f"{stem_to_subdir[src.stem]}/{src.name}"
-            stem_status[key] = old_status.get(key, 'TODO')
+            if key not in stem_status:
+                stem_status[key] = 'TODO'
     else:
-        stem_status = {}
         for src in sources:
             key = f"{stem_to_subdir[src.stem]}/{src.name}"
             stem_status[key] = 'TODO'

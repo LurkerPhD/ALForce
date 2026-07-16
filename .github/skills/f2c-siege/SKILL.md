@@ -1,11 +1,11 @@
 ---
-name: prod-loop
-description: 'Outer loop: 1-by-1 incremental Fortran→C++ replacement on a real project. Production-driven development — calls deepf2c externally via convert, builds mixed Fortran/C++, runs benchmark, promotes on PASS. Trigger words: prod-loop, prod loop, incremental replacement, outer loop, prod_loop.'
-argument-hint: '--config PATH [--resume] [--fix AGENT] [--incremental] [--keep-going] — Prod loop: 1-by-1 incremental replacement'
+name: edd-loop
+description: 'Outer loop: 1-by-1 incremental Fortran→C++ replacement on a real project. Production-driven development — calls deepf2c externally via convert, builds mixed Fortran/C++, runs benchmark, promotes on PASS. Trigger words: edd-loop, edd loop, incremental replacement, outer loop, edd_loop.'
+argument-hint: '--config PATH [--resume] [--fix AGENT] [--incremental] [--keep-going] — EDD loop: 1-by-1 incremental replacement'
 user-invocable: true
 ---
 
-# prod-loop — Outer Loop: Production-Driven Incremental Replacement
+# edd-loop — Outer Loop: Production-Driven Incremental Replacement
 
 > **🚫 Never modify `src/`.** This skill is only authorized to add test cases
 > (single `.f` files or multi-file directories) under `tests/`. Any deepf2c
@@ -13,12 +13,12 @@ user-invocable: true
 >
 > Allowed write operations:
 > - `tests/` — adding isolated test cases
-> - Project config (JSON) — prod loop setup
-> - `f2c_state.json` — prod loop state (managed by prod_loop.py only)
+> - Project config (JSON) — edd loop setup
+> - `f2c_state.json` — edd loop state (managed by edd_loop.py only)
 
 > One-by-one incremental Fortran→C++ replacement on a real production project
 > (e.g. NASTRAN-95). Each stem is converted, built, and benchmarked
-> before advancing. The prod loop is driven by `prod_loop.py`.
+> before advancing. The edd loop is driven by `edd_loop.py`.
 
 ## When to Use
 
@@ -50,11 +50,11 @@ pypy3 .github/skills/convert/scripts/convert_project.py \
 ## Usage
 
 ```bash
-# Start or resume prod loop
-pypy3 scripts/prod_loop.py -c f2c_nastran95.json -a prod --resume --incremental
+# Start or resume edd loop
+pypy3 scripts/edd_loop.py -c f2c_nastran95.json -a edd --resume --incremental
 
 # With auto-fix
-pypy3 scripts/prod_loop.py -c f2c_nastran95.json -a prod --resume --fix -k
+pypy3 scripts/edd_loop.py -c f2c_nastran95.json -a edd --resume --fix -k
 ```
 
 | Flag | Description |
@@ -87,12 +87,12 @@ Extensible via `_strategy_next_key()`.
 
 ## Three-Skill Handoff (Prod → Extract → TDD)
 
-When prod loop encounters a stem that deepf2c cannot convert correctly,
+When edd loop encounters a stem that deepf2c cannot convert correctly,
 **do not touch `src/` under any circumstances.** The fix follows a strict
 three-skill pipeline:
 
 ```
-prod-loop                    # encounters FAIL/DIFF
+edd-loop                    # encounters FAIL/DIFF
   │
   ▼
 extract-f2c-gap              # 1. isolate minimal test case under tests/
@@ -101,7 +101,7 @@ extract-f2c-gap              # 1. isolate minimal test case under tests/
 deepf2c-tdd                  # 3. fix src/ driven by the new test case
   │                          # 4. full regression (run.py + run.py -i8)
   ▼
-prod-loop (resume)           # 5. rebuild + benchmark {key}
+edd-loop (resume)           # 5. rebuild + benchmark {key}
                              # 6. PASS → advance; FAIL → revisit
 ```
 

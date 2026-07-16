@@ -65,5 +65,5 @@ pypy3 convert/scripts/convert_project.py \
 
 | Skill | Purpose |
 |-------|---------|
-| [`prod-loop`](../prod-loop/SKILL.md) | 1-by-1 incremental replacement |
+| [`edd-loop`](../edd-loop/SKILL.md) | 1-by-1 incremental replacement |
 | [`nastran95-build`](../nastran95-build/SKILL.md) | Compile from state |

@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """
-f2c-prod-loop — Multi-Action Fortran→C++ Pipeline
+f2c-edd-loop — Multi-Action Fortran→C++ Pipeline
 ====================================================
 Accepts a project JSON config. Two actions:
 
   f2c  — scan sources, generate f2c_state.json, run deepf2c pipeline
-  prod — 1-by-1 incremental replacement: build → benchmark → update state
+  edd — 1-by-1 incremental replacement: build → benchmark → update state
 
 Usage:
-    pypy3 prod_loop.py -c cfg.json -a f2c
-    pypy3 prod_loop.py -c cfg.json -a prod --reset
-    pypy3 prod_loop.py -c cfg.json -a f2c prod --reset
-    pypy3 prod_loop.py -c cfg.json --fresh -a f2c prod   # wipe target first
+    pypy3 edd_loop.py -c cfg.json -a f2c
+    pypy3 edd_loop.py -c cfg.json -a edd --reset
+    pypy3 edd_loop.py -c cfg.json -a f2c edd --reset
+    pypy3 edd_loop.py -c cfg.json --fresh -a f2c edd   # wipe target first
 """
 
 from __future__ import annotations
@@ -589,7 +589,7 @@ def _strategy_next_key(stem_status: dict[str, str]) -> str:
     return build_fail_key
 
 
-def action_prod(cfg: dict, jobs: int, mode: str = 'debug',
+def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                  resume: bool = False, retry: bool = False,
                  reset: bool = False,
                  keep_going: bool = False, fix: bool = False,
@@ -616,7 +616,7 @@ def action_prod(cfg: dict, jobs: int, mode: str = 'debug',
     log_dir = target_dir / 'f2c_log'
     fflags, cxxflags = build_nastran95._get_flags(mode)
 
-    # Clean build log directory at start of every prod loop run
+    # Clean build log directory at start of every edd loop run
     if log_dir.exists():
         shutil.rmtree(log_dir)
         print(f"{_ts()} Cleaned {log_dir}")
@@ -670,7 +670,7 @@ def action_prod(cfg: dict, jobs: int, mode: str = 'debug',
     incr = strategy in ('overwrite', 'rotate')  # incremental unless clean
     use_latest = (strategy == 'rotate')
 
-    print(f"{_ts()} Prod loop — {len(stem_status)} stems, strategy={strategy}")
+    print(f"{_ts()} EDD loop — {len(stem_status)} stems, strategy={strategy}")
     print(f"{_ts()} curr={build_curr}" + (f", latest={build_latest}" if use_latest else ""))
 
     # Snapshot src/ mtimes for change detection across iterations
@@ -941,14 +941,14 @@ def action_prod(cfg: dict, jobs: int, mode: str = 'debug',
                     if verify_attempt > 0:
                         print(f"    [{_C['cyan']}fix phase 1 retry{_C['reset']}] Verify attempt {verify_attempt+1}/{MAX_VERIFY_RETRIES} ...")
 
-                    # ── Phase 1: extract-prod-gap ──────────────
+                    # ── Phase 1: extract-edd-gap ──────────────
                     prompt_json = json.loads((PROJECT_ROOT / 'prompt.json').read_text())
                     prompt = '\n'.join(prompt_json['extract-gap']).format(
                         stem=next_stem, subdir=subdir, fail_summary=fail_summary,
                         src_file=src_file, build_log=build_log)
-                    print(f"    [{_C['cyan']}fix phase 1/4{_C['reset']}] extract-prod-gap for {key} (attempt {verify_attempt+1}/{MAX_VERIFY_RETRIES}) ...")
+                    print(f"    [{_C['cyan']}fix phase 1/4{_C['reset']}] extract-edd-gap for {key} (attempt {verify_attempt+1}/{MAX_VERIFY_RETRIES}) ...")
                     rc = _run_agent_wrapper(prompt, agent,
-                        f"extract-prod-gap for {key}")
+                        f"extract-edd-gap for {key}")
                     if rc != 0:
                         print(f"    [{_C['red']}FAIL{_C['reset']}] Agent returned non-zero")
                         tests_after_agent = _snapshot_test_files()
@@ -1137,7 +1137,7 @@ def action_prod(cfg: dict, jobs: int, mode: str = 'debug',
     # ── Final summary ──
     n_pass = sum(1 for v in stem_status.values() if v == STATE_PASS)
     n_fail = sum(1 for v in stem_status.values() if v in FAIL_TYPES)
-    print(f"\n{_ts()} Prod loop complete: {_color_status(STATE_PASS)} {n_pass}, "
+    print(f"\n{_ts()} EDD loop complete: {_color_status(STATE_PASS)} {n_pass}, "
           f"{n_fail} FAIL, {len(stem_status)} total")
     if build_latest.exists():
         print(f"{_ts()} Latest: {build_latest}")
@@ -1149,11 +1149,11 @@ def action_prod(cfg: dict, jobs: int, mode: str = 'debug',
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description='prod-loop — 1-by-1 Incremental Replacement Engine')
+        description='edd-loop — 1-by-1 Incremental Replacement Engine')
     parser.add_argument('--config', '-c', default='f2c_nastran95.json',
                         help='Path to project JSON config (e.g. f2c_nastran95.json)')
-    parser.add_argument('--action', '-a', choices=['f2c', 'prod'], nargs='+',
-                        default=['prod'],
+    parser.add_argument('--action', '-a', choices=['f2c', 'edd'], nargs='+',
+                        default=['edd'],
                         help='Pipeline actions (can combine: -a f2c prod)')
 
     # f2c flags
@@ -1162,7 +1162,7 @@ def main() -> None:
     parser.add_argument('--timeout', type=int, default=1800,
                         help='[f2c] Pipeline timeout in seconds')
 
-    # shared state flags (prod loop starting state)
+    # shared state flags (edd loop starting state)
     parser.add_argument('--fresh', action='store_true',
                         help='Wipe target directory clean before starting')
     parser.add_argument('--reset', action='store_true',
@@ -1222,10 +1222,10 @@ def main() -> None:
                        targets=args.target or None,
                        timeout=args.timeout,
                        explicit=True)
-        elif act == 'prod':
+        elif act == 'edd':
             if args.retry:
                 args.resume = True
-            action_prod(cfg, jobs=args.jobs, mode=args.mode,
+            action_edd(cfg, jobs=args.jobs, mode=args.mode,
                          resume=args.resume, retry=args.retry,
                          reset=args.reset,
                          keep_going=args.keep_going,

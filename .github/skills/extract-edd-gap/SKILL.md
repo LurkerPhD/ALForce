@@ -1,16 +1,16 @@
 ---
-name: extract-prod-gap
-description: 'Prod-loop gap extraction — Phase 1 of the prod_loop.py --fix pipeline. At the start of every prod loop cycle the benchmark suite is all-PASS. When the current cycle FAILs, identify which .f→.cpp conversion caused it and produce a minimal test case under tests/. This is the ONLY agent-invoked phase; Phases 2–4 are scripted verification/commit/TDD. Trigger words: prod loop gap, prod fail, cycle fail, extract from prod.'
-argument-hint: '[--stem <stem>] [--log <log_dir>] — Extract a failing test case from a prod loop FAIL'
+name: extract-edd-gap
+description: 'EDD-loop gap extraction — Phase 1 of the edd_loop.py --fix pipeline. At the start of every edd loop cycle the benchmark suite is all-PASS. When the current cycle FAILs, identify which .f→.cpp conversion caused it and produce a minimal test case under tests/. This is the ONLY agent-invoked phase; Phases 2–4 are scripted verification/commit/TDD. Trigger words: edd loop gap, prod fail, cycle fail, extract from prod.'
+argument-hint: '[--stem <stem>] [--log <log_dir>] — Extract a failing test case from a edd loop FAIL'
 user-invocable: true
 ---
 
 # Extract Prod Gap — Prod Loop Failure Test Case Reducer
 
-> When a prod loop cycle FAILs, isolate the `.f`→`.cpp` conversion that
+> When a edd loop cycle FAILs, isolate the `.f`→`.cpp` conversion that
 > introduced the failure and produce a minimal standalone test case under `tests/`.
 >
-> The prod loop maintains a hard invariant: **at the start of every cycle, the full
+> The edd loop maintains a hard invariant: **at the start of every cycle, the full
 > benchmark suite is all-PASS**. Whether a prior cycle succeeded (`.cpp` promoted)
 > or failed (`.cpp` discarded, `.f` restored), the system is always in a known-good
 > state before the current cycle begins. Therefore, any FAIL in the current cycle
@@ -18,7 +18,7 @@ user-invocable: true
 
 ## Context
 
-The prod loop (`scripts/prod_loop.py`) replaces Fortran `.f` files with
+The edd loop (`scripts/edd_loop.py`) replaces Fortran `.f` files with
 C++ `.cpp` translations **one by one**. Each cycle:
 
 1. Picks the next TODO stem → deepf2c converts → build → benchmark
@@ -37,25 +37,25 @@ benign in isolation but expose a latent bug when combined with the new conversio
 In such cases, the minimal test case must include **both** files to reproduce the
 cross-`.cpp` coupling.
 
-This skill is invoked as **Phase 1** of `prod_loop.py --fix` via
+This skill is invoked as **Phase 1** of `edd_loop.py --fix` via
 `prompt.json["extract-gap"]`. It is the **only** agent-invoked step in the
 pipeline — all subsequent phases (verification, git commit, TDD fix via
 `tdd_loop.py`) are scripted and do not involve the agent.
 
-The skill's job is to bridge the gap between "prod loop FAIL" and "committed
+The skill's job is to bridge the gap between "edd loop FAIL" and "committed
 test case" so that `deepf2c-tdd` can fix the transpiler. The current NASTRAN
 binary is assembled incrementally across cycles — consult `<target_dir>/f2c_log/`
 for the full build provenance trail (baseline, per-stem build logs, warnings).
 
 ## When to Use
 
-- `prod_loop.py` reports `BUILD_FAIL`, `DIFF`, or `TIMEOUT` for a stem
+- `edd_loop.py` reports `BUILD_FAIL`, `DIFF`, or `TIMEOUT` for a stem
 - A previously PASSing benchmark now FAILs after converting the current stem
 - You need to extract a **minimal reproducer** from a complex project failure
 
 ## Prerequisites
 
-- A running (or recently failed) prod loop with `f2c_state.json`
+- A running (or recently failed) edd loop with `f2c_state.json`
 - Build logs under `<target_dir>/f2c_log/` — each cycle writes a log file
   documenting the build output for that stem. Since the current NASTRAN binary
   is assembled incrementally across cycles (each PASS stem contributes its
@@ -156,9 +156,9 @@ The `.cpp` translation compiles with errors. Common causes:
      # Copy the config and modify target_dir to a temp directory
      cp f2c_nastran95.json /tmp/debug_cfg.json
      # Edit /tmp/debug_cfg.json → change "target_dir" to "/tmp/debug_nastran"
-     python3 scripts/prod_loop.py -c /tmp/debug_cfg.json -a prod --resume
+     python3 scripts/edd_loop.py -c /tmp/debug_cfg.json -a edd --resume
      ```
-   - When prod_loop calls deepf2c for the failing stem, the pipeline will hit the breakpoint
+   - When edd_loop calls deepf2c for the failing stem, the pipeline will hit the breakpoint
    - Use `p` (print), `u` (up stack frame), `l` (list source) to inspect variables and AST nodes at the point of code generation
    - The full prod flow ensures all pipeline stages run with the real project context (includes, COMMON blocks, cross-file symbols)
 
@@ -308,7 +308,7 @@ Do not refine it further. A deepf2c-failing case is independently valuable.
 4. **如果以上均失败，直接将完整的原始 Fortran 源文件复制到 `tests/gap_wh_<stem>.f`**
    → 不要做任何精简，保留完整的原文件内容
    → 即使是完整文件，也是一个有效的测试案例
-5. **如果完整原文件测试也 PASS（与 prod loop 结果矛盾）**，说明 bug 是跨 stem 交互造成的
+5. **如果完整原文件测试也 PASS（与 edd loop 结果矛盾）**，说明 bug 是跨 stem 交互造成的
    → 创建多文件测试案例，包含这个 stem 和所有依赖的其他 stem 源文件
 
 ⚡ **核心原则：ANY test case is better than NO test case。**
@@ -320,8 +320,8 @@ Do not refine it further. A deepf2c-failing case is independently valuable.
 
 | Skill | Purpose |
 |-------|---------|
-| [`extract-f2c-gap`](../extract-f2c-gap/SKILL.md) | General-purpose gap extraction (not prod-loop specific) |
+| [`extract-f2c-gap`](../extract-f2c-gap/SKILL.md) | General-purpose gap extraction (not edd-loop specific) |
 | [`deepf2c-tdd`](../deepf2c-tdd/SKILL.md) | Next step: fix deepf2c to make this test pass |
-| [`prod-loop`](../prod-loop/SKILL.md) | Outer loop that invokes this skill on FAIL |
+| [`edd-loop`](../edd-loop/SKILL.md) | Outer loop that invokes this skill on FAIL |
 | [`nastran95-benchmark`](../nastran95-benchmark/SKILL.md) | The benchmark suite used to detect DIFF |
 | [`nastran95-build`](../nastran95-build/SKILL.md) | Build NASTRAN-95 (pure or mixed) |

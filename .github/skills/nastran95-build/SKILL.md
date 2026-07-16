@@ -99,7 +99,7 @@ build_dir/
 
 | Skill | Purpose |
 |-------|---------|
-| [`prod-loop`](../prod-loop/SKILL.md) | State machine + pipeline + benchmark loop |
+| [`edd-loop`](../edd-loop/SKILL.md) | State machine + pipeline + benchmark loop |
 | [`nastran95-benchmark`](../nastran95-benchmark/SKILL.md) | Verification benchmark runner |
 | [`nastran95-build-fort`](../nastran95-build-fort/SKILL.md) | Original Fortran-only build (kept for comparison) |
 | [`nastran95-build-cpp`](../nastran95-build-cpp/SKILL.md) | Original C++ conversion build (kept for comparison) |

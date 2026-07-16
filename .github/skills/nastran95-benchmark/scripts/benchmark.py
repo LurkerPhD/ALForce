@@ -75,7 +75,7 @@ def _ensure_tmp_nastran_home(nastran_root):
 # BLACKLIST = {"D03-03-1A", "D12-01-1A", "T00-00-1A"}
 BLACKLIST = {"D07-02-1A"}
 
-# ── Canonical state names (aligned with prod_loop.py) ─────────────
+# ── Canonical state names (aligned with edd_loop.py) ─────────────
 BENCH_PASS    = 'PASS'
 BENCH_DIFF    = 'DIFF'      # numerical comparison mismatch
 BENCH_TIMEOUT = 'TIMEOUT'

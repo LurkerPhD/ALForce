@@ -78,25 +78,25 @@ For multi-step tasks, state a brief plan:
 
 ### Never Assume Generated Code Is Stale
 
-**Check timestamps before claiming code is outdated.** The pipeline (`run_pipeline.py`) and prod loop (`prod_loop.py`) regenerate `.cpp`/`.h` files into `cpp_candidates/` whenever `src/` changes. If `cpp_candidates/<stem>.cpp` is **newer** than all files in `src/`, the generated code is current — do NOT suggest re-running the pipeline.
+**Check timestamps before claiming code is outdated.** The pipeline (`run_pipeline.py`) and edd loop (`edd_loop.py`) regenerate `.cpp`/`.h` files into `cpp_candidates/` whenever `src/` changes. If `cpp_candidates/<stem>.cpp` is **newer** than all files in `src/`, the generated code is current — do NOT suggest re-running the pipeline.
 
 | Check | Command |
 |-------|---------|
 | Is generated code stale? | `test cpp_candidates/mis/bound.cpp -nt src/codegen/generator.py && echo current \|\| echo stale` |
 | When was cpp_candidates last built? | `ls -lt build_nastran/cpp_candidates/_pipeline_done` |
 
-If `_pipeline_done` exists and is newer than `src/`, the pipeline output is synced. If `prod_loop.py` triggered a rebuild (you'll see "deepf2c .py modified → purging cpp_candidates" in its output), it already handled the update.
+If `_pipeline_done` exists and is newer than `src/`, the pipeline output is synced. If `edd_loop.py` triggered a rebuild (you'll see "deepf2c .py modified → purging cpp_candidates" in its output), it already handled the update.
 
 **Wrong assumptions waste time.** When investigating a BUILD_FAIL or DIFF, always check timestamps before speculating about version mismatches.
 
-**`f2c_state.json` is the system state — do NOT touch it.** Only `prod_loop.py` (the prod loop process) may update this file.
+**`f2c_state.json` is the system state — do NOT touch it.** Only `edd_loop.py` (the edd loop process) may update this file.
 
 Manual edits cause:
-- Stale/Missing states → prod loop skips files or processes wrong ones
+- Stale/Missing states → edd loop skips files or processes wrong ones
 - Incorrect PASS markers → build failures from untested C++ files  
 - Lost progress → previous successful conversions need re-validation
 
-If `f2c_state.json` becomes corrupted, the only valid fix is to delete it and let prod_loop.py regenerate from scratch with `--reset`.
+If `f2c_state.json` becomes corrupted, the only valid fix is to delete it and let edd_loop.py regenerate from scratch with `--reset`.
 
 ## 7. Never Change Compiler/Platform Flags Speculatively
 
@@ -158,7 +158,7 @@ Before modifying ANY file under `src/`:
 | | [`docs/compatibility.md`](docs/compatibility.md) | ABI, compiler differences, type system |
 | **Mid** | [`docs/codegen.md`](docs/codegen.md) | Code generation conventions |
 | **Bottom** | [`docs/syntax/`](docs/syntax/) | Fortran syntax → C++ mappings (grouped by feature) |
-| **Project** | [`docs/project/`](docs/project/) | NASTRAN-95 build, prod loop workflow |
+| **Project** | [`docs/project/`](docs/project/) | NASTRAN-95 build, edd loop workflow |
 | **Ref** | [`docs/reference/`](docs/reference/) | Quick reference, common pitfalls |
 | **Skills** | `.github/skills/` | Skill breakdown for each EDD layer |
 
@@ -168,13 +168,13 @@ Before modifying ANY file under `src/`:
 ## 🔁 Error-Driven Development (EDD): Error Production → Gap Extraction → TDD Fix
 
 DeepF2C development follows an Error-Driven Development (EDD) cycle driven by **real production projects** (e.g. NASTRAN-95).
-The outer loop (`prod-loop`) applies deepf2c to an actual Fortran codebase;
+The outer loop (`edd-loop`) applies deepf2c to an actual Fortran codebase;
 when it hits a failure, `extract-f2c-gap` isolates a minimal test case; then `deepf2c-tdd`
 fixes deepf2c itself.
 
 ```
 ┌─────────────────────────────────┐
-│  Error Production (prod-loop)   │  outer loop: 1-by-1 replacement on real project
+│  Error Production (edd-loop)   │  outer loop: 1-by-1 replacement on real project
 │  encounters FAIL/DIFF           │  never modifies src/
 └──────────┬──────────────────────┘
            │
@@ -199,7 +199,7 @@ fixes deepf2c itself.
 
 ### Rules
 
-1. **`prod-loop` (Error Production) never modifies `src/`.** On failure, delegate to `extract-f2c-gap`.
+1. **`edd-loop` (Error Production) never modifies `src/`.** On failure, delegate to `extract-f2c-gap`.
 2. **`extract-f2c-gap` (Gap Extraction) only writes to `tests/`.** Produces a test case that triggers deepf2c failure.
    Once the test is legal (Fortran passes, deepf2c fails), commit immediately.
    Do not refine it to better match the original problem — any deepf2c-failing
@@ -214,7 +214,7 @@ fixes deepf2c itself.
 
 | Key | Used by | Purpose |
 |-----|---------|---------|
-| `extract-gap` | `prod_loop.py --fix` (Phase 1) | Agent-only: investigate prod failure, produce minimal test case, commit |
+| `extract-gap` | `edd_loop.py --fix` (Phase 1) | Agent-only: investigate prod failure, produce minimal test case, commit |
 | `tests` | `tdd_loop.py` / `deepf2c-tdd` | Inner loop TDD: run regression, fix src/, commit |
 
 The `extract-gap` template is used in the first phase of the `--fix` pipeline.
@@ -259,7 +259,7 @@ The `nastran` key has been removed (previously used by the old monolithic prompt
 
 ### `agent_runner.py` — Unified agent interface
 
-**Purpose:** Abstract over `copilot -p`, `codex exec`, and `claude -p` for non-interactive agent calls. Used internally by `tdd_loop.py` and `prod_loop.py`.
+**Purpose:** Abstract over `copilot -p`, `codex exec`, and `claude -p` for non-interactive agent calls. Used internally by `tdd_loop.py` and `edd_loop.py`.
 **Usage (as library):** `from agent_runner import run_agent; run_agent(prompt, agent="codex")`
 **Also callable directly:** `python3 agent_runner.py "prompt" --agent codex`
 
@@ -294,7 +294,7 @@ The `nastran` key has been removed (previously used by the old monolithic prompt
 ### `build_nastran95.py` — Fortran & mixed Fortran/C++ build (Python)
 
 **Path:** `.github/skills/nastran95-build/scripts/build_nastran95.py`  
-**Purpose:** Unified build — pure Fortran or mixed (reads `f2c_state.json`). Called by `prod_loop.py` via `import build_nastran95`.  
+**Purpose:** Unified build — pure Fortran or mixed (reads `f2c_state.json`). Called by `edd_loop.py` via `import build_nastran95`.  
 **Usage:** `python3 build_nastran95.py [-b DIR] [-j N] [--clean] [--mode debug|release] [--f2c-state PATH]`
 | Key function | What it does |
 |-------------|--------------|
@@ -324,11 +324,11 @@ The `nastran` key has been removed (previously used by the old monolithic prompt
 - **Restart chains** → `TEST_DEPENDENCIES` dict for tests needing prior `.sof1` files.
 - Baseline `.out` files live in `verification/<name>/<stem>.out`.
 
-### `prod_loop.py` — Production-Driven Incremental Replacement Engine
+### `edd_loop.py` — Production-Driven Incremental Replacement Engine
 
-**Path:** `scripts/prod_loop.py`
+**Path:** `scripts/edd_loop.py`
 **Purpose:** A project-level automation tool driven by **real production codebases** (e.g. NASTRAN-95). Calls deepf2c externally to incrementally replace Fortran sources in a target project with their C++ translations, one file at a time. Each replacement is verified via build + benchmark before advancing. Primary action: `prod` (1-by-1 incremental replacement). The initial bulk `f2c` conversion is handled by the `convert` skill.
-**Usage:** `python3 scripts/prod_loop.py -c cfg.json [--resume] [--fix] [flags]`
+**Usage:** `python3 scripts/edd_loop.py -c cfg.json [--resume] [--fix] [flags]`
 | Flag | Effect |
 |------|--------|
 | `--config / -c JSON` | Project config (required) |
@@ -343,14 +343,14 @@ The `nastran` key has been removed (previously used by the old monolithic prompt
 | `--incremental / -i` | Preserve `.o` files |
 | `--strategy clean\|overwrite\|rotate` | Build strategy (default: overwrite) |
 | `--jobs / -j N` | Parallel jobs |
-**Prod loop flow:**
+**EDD loop flow:**
 1. Read `f2c_state.json` from target dir
 2. Build baseline (current PASS stems as C++, rest as Fortran) + benchmark
 3. If baseline FAIL → abort
 4. Pick next TODO stem → deepf2c → build → benchmark
 5. If PASS → update state; if FAIL → mark as BUILD_FAIL/DIFF/TIMEOUT etc.
 6. Repeat until all stems processed
-**Critical:** `f2c_state.json` is the SYSTEM STATE — do NOT manually edit. `prod_loop.py` is the only valid updater.
+**Critical:** `f2c_state.json` is the SYSTEM STATE — do NOT manually edit. `edd_loop.py` is the only valid updater.
 
 ---
 

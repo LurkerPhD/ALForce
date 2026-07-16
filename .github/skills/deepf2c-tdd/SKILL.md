@@ -75,17 +75,17 @@ agent on each iteration. Currently:
 This skill is the **third** step in a three-skill pipeline:
 
 ```
-prod-loop  →  extract-prod-gap  →  deepf2c-tdd  →  prod-loop (verify)
+edd-loop  →  extract-edd-gap  →  deepf2c-tdd  →  edd-loop (verify)
 encounters     isolates test      fixes src/       rebuilds + benchmarks
    FAIL          commits it        regresses        promotes on PASS
 ```
 
 **Entry criteria:** a failing test case must already be committed under `tests/`
 before this skill engages. The test was produced by `extract-f2c-gap` from an
-outer-loop failure. Do not accept problems directly from prod loop.
+outer-loop failure. Do not accept problems directly from edd loop.
 
 **Exit criteria:** full regression (`run.py` + `run.py -i8`) shows 0 FAIL 0 DIFF,
-and the fix is committed. Then return control to `prod-loop` for verification.
+and the fix is committed. Then return control to `edd-loop` for verification.
 
 **Scope:** if a fix requires changes outside `src/` (e.g., documentation),
 those must be committed separately from the src/ fix.
@@ -95,5 +95,5 @@ those must be committed separately from the src/ fix.
 | Skill | Purpose |
 |-------|---------|
 | [`extract-f2c-gap`](../extract-f2c-gap/SKILL.md) | Bridge: reduce outer-loop failures to minimal test cases |
-| [`prod-loop`](../prod-loop/SKILL.md) | Outer loop: 1-by-1 incremental replacement for real projects |
+| [`edd-loop`](../edd-loop/SKILL.md) | Outer loop: 1-by-1 incremental replacement for real projects |
 | [`convert`](../convert/SKILL.md) | Bulk f2c conversion pipeline |

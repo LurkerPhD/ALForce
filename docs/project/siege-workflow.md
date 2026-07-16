@@ -1,11 +1,11 @@
-# Incremental Conversion (Prod Loop) Workflow
+# Incremental Conversion (EDD Loop) Workflow
 
 > Parent: [`../architecture.md`](../architecture.md)
-> Script: `scripts/prod_loop.py`
+> Script: `scripts/edd_loop.py`
 
 ## Overview
 
-The prod loop iterates through `.cpp` files, replacing one `.f` with `.cpp` at a time,
+The edd loop iterates through `.cpp` files, replacing one `.f` with `.cpp` at a time,
 building, running benchmarks, and updating `f2c_state.json`. This is a **production-driven**
 development workflow — deepf2c improves by converting a real Fortran project (e.g. NASTRAN-95).
 
@@ -21,7 +21,7 @@ TODO → WIP → CRASHED     (runtime crash)
 TODO → F2C_FAIL          (pipeline conversion failed)
 ```
 
-## The Prod Loop Cycle
+## The EDD Loop Cycle
 
 1. **Baseline check** — if no WIP stems, do a full clean build to validate current state
 2. **Pick next** — select first TODO or WIP stem
@@ -32,8 +32,8 @@ TODO → F2C_FAIL          (pipeline conversion failed)
 
 ## Key Rules
 
-- **Never manually edit `f2c_state.json`** — only `prod_loop.py` updates it
-- **Baseline must pass before prod loop proceeds** — if baseline fails, fix the issue first
+- **Never manually edit `f2c_state.json`** — only `edd_loop.py` updates it
+- **Baseline must pass before edd loop proceeds** — if baseline fails, fix the issue first
 - **`--fresh`** cleans build artifacts but preserves `f2c_state.json`
 - **`--reset`** marks all stems as TODO
 - **`--resume`** continues from saved state

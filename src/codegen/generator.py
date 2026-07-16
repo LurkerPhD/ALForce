@@ -7562,6 +7562,10 @@ class CppGenerator:
             self.indent_level += 1
             self.current_function = ename.lower()
             self._is_function = False
+            # Declare _f2c_alt_ret for entries with alternate returns;
+            # it is referenced by the return statement at line 7736.
+            if entry.get("alternate_returns", 0) > 0:
+                self._emit("f2c_integer _f2c_alt_ret = 0;")
 
             # Use file-scope shared locals (emitted by _emit_unit before this function)
             _entry_shared_locals = _body_entry_shared_locals if _body_entry_shared_locals is not None else set()

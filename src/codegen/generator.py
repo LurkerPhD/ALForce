@@ -7,7 +7,6 @@ COMMON block declarations.
 """
 
 import re
-import sys
 from typing import Dict, List, Optional, Set, Tuple
 from src.ast_nodes import (
     ASTNode, NodeType, Program, Subroutine, Function,
@@ -1834,7 +1833,31 @@ class CppGenerator:
                         _ret = "void"
                     if _params:
                         _n = len([p for p in _params if p.get("type") != "alt_return"])
+                        # Count hidden f2c_len parameters for CHARACTER*(*) args.
+                        # Scan the function body for CHARACTER declarations matching param names,
+                        # since param entries themselves don't carry type info.
+                        _n_char = 0
+                        _body_decls = _u.get("body", []) if _u else []
+                        _char_param_names: set = set()
+                        for _bs in _body_decls:
+                            if isinstance(_bs, dict) and _bs.get("__type__") == "Declaration":
+                                _vt = _bs.get("var_type", "").upper()
+                                if _vt == "CHARACTER":
+                                    _cl = _bs.get("length", 0)
+                                    if _cl <= 0:  # CHARACTER*(*) or bare CHARACTER
+                                        for _bvi in _bs.get("variables", []):
+                                            if isinstance(_bvi, dict):
+                                                _bv_name = _bvi.get("name", "").lower()
+                                                if _bv_name:
+                                                    _char_param_names.add(_bv_name)
+                        for _p in _params:
+                            if _p.get("type") != "alt_return":
+                                _pn = _p.get("name", "").lower()
+                                if _pn in _char_param_names:
+                                    _n_char += 1
                         _void_params = ", ".join(["void*"] * _n) if _n else "void"
+                        if _n_char > 0:
+                            _void_params += ", " + ", ".join(["f2c_len"] * _n_char)
                     else:
                         _void_params = "void*, void*"
                     self._emit(f"extern {_ret} {_abi_fn}({_void_params});")
@@ -4902,14 +4925,32 @@ class CppGenerator:
 
     def _pre_collect_extern_calls(self, body: list) -> None:
         """Pre-scan body recursively for external function calls and emit forward decls.
+
         Called at function scope before any nested scopes are entered.
-        
+
         Also pre-populates _stmt_funcs with statement function definitions found
         in this body, so that forward decls are skipped for names that are
         statement functions (they are emitted as C++ lambdas and colliding
         with a forward declaration causes "redeclared as different kind of
         entity" errors in C++).
         """
+        # Pre-scan for CHARACTER variable names so _add_extern_forward_decl
+        # can correctly add hidden f2c_len parameters to forward declarations.
+        # Only set _prescanned_char_vars when this is NOT a recursive call
+        # (i.e., we're processing the top-level function body).  Recursive
+        # calls from nested statements should not overwrite the parent's set.
+        _local_char_vars: set = set()
+        if not getattr(self, '_in_recursive_prescan', False):
+            for _s in body:
+                if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                    _vt = _s.get("var_type", "").upper()
+                    if _vt in ("CHARACTER",):
+                        for _vi in _s.get("variables", []):
+                            if isinstance(_vi, dict):
+                                _vn = _vi.get("name", "").lower()
+                                if _vn:
+                                    _local_char_vars.add(_vn)
+            self._prescanned_char_vars = _local_char_vars
         # Pre-scan for statement function definitions before processing
         # FunctionCall nodes — the recursive scan below will encounter
         # FunctionCall nodes inside Assignments (e.g. R = COMPL(5)) and
@@ -4926,7 +4967,7 @@ class CppGenerator:
                 stype = stmt.get("__type__", "")
                 name = stmt.get("name", "")
                 if stype in ("Call", "FunctionCall") and name:
-                    self._add_extern_forward_decl(stmt)
+                    self._add_extern_forward_decl(stmt, _local_char_vars)
                 # Recurse into child statements
                 for key in stmt:
                     if key in ("true_body", "false_body", "then_body", "else_body",
@@ -4961,7 +5002,7 @@ class CppGenerator:
                     elif isinstance(val, dict):
                         self._deep_scan_extern_calls([val])
 
-    def _add_extern_forward_decl(self, stmt: dict) -> None:
+    def _add_extern_forward_decl(self, stmt: dict, local_char_vars: set = None) -> None:
         """Add forward declaration for an external function call."""
         name = stmt.get("name", "")
         if not name:
@@ -5017,7 +5058,20 @@ class CppGenerator:
         c_func = self._abi_name(name)
         args = stmt.get("args", [])
         n_void = len(args)
+        # Count CHARACTER*(*) arguments that need hidden f2c_len parameters.
+        # A CHARACTER argument is detected when the arg is an Identifier
+        # whose name is in _char_vars (populated from CHARACTER declarations).
+        n_char = 0
+        _char_check = local_char_vars if local_char_vars else (getattr(self, "_prescanned_char_vars", None) or self._char_vars)
+        for a in args:
+            if isinstance(a, dict) and a.get("__type__") == "Identifier":
+                aname = a.get("name", "").lower()
+                if aname in _char_check:
+                    n_char += 1
         void_params = ", ".join(["void*"] * n_void) if n_void else "void"
+        if n_char > 0:
+            char_params = ", ".join(["f2c_len"] * n_char)
+            void_params = f"{void_params}, {char_params}"
         alt_labels = stmt.get("alternate_return_labels", [])
         has_alt = bool(alt_labels)
         if stmt.get("__type__") == "FunctionCall":
@@ -8770,7 +8824,7 @@ class CppGenerator:
                     cl = param_f_char_lens.get(pname_low, 1)
                     if cl <= 0:
                         # CHARACTER*(*) assumed-length: use fstring_view with hidden len param
-                        cast_lines.append(f"    f2c::fstring_view {pname_low}(static_cast<char*>(_p_{pname}), _f2c_len_{pname});")
+                        cast_lines.append(f"    f2c::fstring_view {pname_low}(static_cast<char*>(_p_{pname}), _f2c_len_{pname_low});")
                         self._char_vars.add(pname_low)
                         continue
                     ptype = f"f2c::fstring<{cl}>"
@@ -14825,8 +14879,8 @@ class CppGenerator:
                 if name_lower not in self._extern_func_decls:
                     self._extern_func_decls.add(name_lower)
                     n_args_fc = len(stmt.get("args", []))
+                    _n_char_fc = len([a for a in stmt.get("args", []) if isinstance(a, dict) and a.get("__type__") == "Identifier" and a.get("name","").lower() in self._char_vars])
                     void_params = ", ".join(["void*"] * n_args_fc) if n_args_fc else "void"
-                    self._pending_extern_decls.add(f"extern f2c_integer {c_func}({void_params});")
             shape_args_extra = self._get_shape_args_for_call(name, stmt.get("args", []), [])
             if shape_args_extra:
                 if args:

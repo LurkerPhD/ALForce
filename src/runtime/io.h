@@ -1337,6 +1337,7 @@ struct inquire_file_builder {
     int   formatted_len = 0;
 
     inquire_file_builder(const char* f) : filename(f) {}
+    inquire_file_builder(const fstring_view& f) : filename(f.data()) {}
     inquire_file_builder(const inquire_file_builder&) = delete;
     inquire_file_builder& operator=(const inquire_file_builder&) = delete;
 
@@ -1447,6 +1448,10 @@ struct inquire_file_builder {
 };
 
 inline inquire_file_builder inquire_file(const char* filename) {
+    return inquire_file_builder(filename);
+}
+
+inline inquire_file_builder inquire_file(const fstring_view& filename) {
     return inquire_file_builder(filename);
 }
 

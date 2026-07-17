@@ -113,7 +113,7 @@ def _get_flags(mode: str) -> tuple[str, str]:
             '-fno-code-hoisting', '-fno-tree-pre',
         ])
         cxxflags = ' '.join([
-            '-std=c++17', '-O2', '-fcf-protection=none',
+            '-std=c++17', '-O2', '-fcf-protection=none', '-fno-inline', '-MMD', '-MP',
         ])
     else:  # debug
         fflags = ' '.join([
@@ -124,7 +124,7 @@ def _get_flags(mode: str) -> tuple[str, str]:
             '-fno-code-hoisting', '-fno-tree-pre',
         ])
         cxxflags = ' '.join([
-            '-std=c++17', '-O0', '-fcf-protection=none',
+            '-std=c++17', '-O0', '-fcf-protection=none', '-MMD', '-MP',
         ])
     fflags += ' -g'
     cxxflags += ' -g'
@@ -200,9 +200,12 @@ def _pch_rule_make(build_dir: Path, default_goal: str = 'all') -> str:
     return f"""# ── Precompiled header (covers runtime/common.h + Eigen + all runtime) ──
 .DEFAULT_GOAL := {default_goal}
 PCH = $(BUILD_DIR)/pch/runtime/common.h.gch
+PCH_D = $(PCH:.gch=.d)
 
 $(PCH): $(BUILD_DIR)/pch/runtime/common.h
 \t$(CXX) $(CXXFLAGS) -x c++-header -c $< -o $@
+
+-include $(PCH_D)
 
 """
 
@@ -236,6 +239,8 @@ BIN_DIR = {bin_dir}
 {pch}.SUFFIXES:
 .PHONY: all clean
 
+-include $(wildcard *.d)
+
 all: $(BIN_DIR)/libfcom.so
 
 common_blocks.o: common_blocks.cpp $(PCH)
@@ -249,6 +254,7 @@ $(BIN_DIR):
 clean:
 \t-$(DELETE) common_blocks.o
 \t-$(DELETE) $(BIN_DIR)/libfcom.so
+\t-$(DELETE) *.d
 """
 
 
@@ -307,6 +313,8 @@ ALL_OBJS = {' '.join(all_objs)}
 {pch_rule}default: libnastran.a
 all: libnastran.a
 
+-include $(wildcard *.d)
+
 libnastran.a: $(ALL_OBJS)
 \t$(AR) $(MOD) -o $@ $(ALL_OBJS)
 
@@ -319,6 +327,7 @@ distclean: clean
 \t-$(DELETE) libnastran.a
 clean:
 \t-$(DELETE) *.o
+\t-$(DELETE) *.d
 """
 
 
@@ -361,6 +370,8 @@ ALL_OBJS = {' '.join(sorted(set(all_objs)))}
 {pch_rule}default: all
 all: $(ALL_OBJS)
 
+-include $(wildcard *.d)
+
 {rules_f}
 
 {rules_cpp}
@@ -370,6 +381,7 @@ distclean: clean
 \t-$(DELETE) libbd.a
 clean:
 \t-$(DELETE) *.o
+\t-$(DELETE) *.d
 """
 
 
@@ -467,6 +479,8 @@ CB_FIX_OBJ = {cb_fix_obj}
 {pch_rule}default: $(BIN_DIR)/nastran
 all: $(BIN_DIR)/nastran $(BIN_DIR)/chkfil $(BIN_DIR)/nastplot
 
+-include $(wildcard *.d)
+
 $(BIN_DIR)/nastran: nastran.f90 $(NASTTRAN_OBJS) $(BD_OBJS) text77.o $(LIBNASTRAN) $(CB_FIX_OBJ) | $(BIN_DIR)
 \t$(FC) $(FFLAGS) -o $@ $< $(NASTTRAN_OBJS) $(BD_OBJS) text77.o $(CB_FIX_OBJ) $(LIBNASTRAN) $(FCOMLIB) $(LDFLAGS) -Wl,--no-warn-mismatch
 
@@ -489,6 +503,7 @@ distclean: clean
 \t-$(DELETE) $(BIN_DIR)/nastran $(BIN_DIR)/chkfil $(BIN_DIR)/nastplot
 clean:
 \t-$(DELETE) *.o
+\t-$(DELETE) *.d
 """
 
 

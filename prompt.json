@@ -1,7 +1,7 @@
 {
   "tests": [
     "处理问题: {first_todo}，流程为（严格按照该顺序执行）：",
-    "1. 修复 deepf2c 使其 PASS，修复时先观察 git 历史，理解原代码的意图，不要破坏已有功能",
+    "1. 只允许修改 src/，修复 src/ 使其 PASS，修复时先观察 git 历史，理解原代码的意图，不要破坏已有功能",
     "2. 做全量回归测试：python3 run.py 和 python3 run.py -i8(不允许加别的参数)，所有 tests 案例必须 PASS（0 FAIL 0 DIFF）",
     "   如果出现回归（FAIL 或 DIFF），必须修复，不允许跳过",
     "3. 禁止执行任何 git 操作（add、commit、push 等）。提交由外部脚本在验证通过后统一处理。"

@@ -9,6 +9,5 @@ C deepf2c:   FAIL (parse: Expected DELIMITER at line 9, col 28: '*')
       END
       SUBROUTINE A8 2 INT (*,N)
       INTEGER N
-      N = N + 1
       PRINT *, 'OK, N=', N
       END

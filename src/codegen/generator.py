@@ -2666,12 +2666,17 @@ class CppGenerator:
                                                 _body_entry_shared_decls=_fse_shared_decls)
                     # Each entry (Subroutine node) was removed from the parent body,
                     # shifting all subsequent entries' body_pos by 1.
+                    # Only count entries that actually have a Subroutine-type
+                    # node in the parent body (some entries are tracked via the
+                    # entries list without a corresponding Subroutine node).
                     if entry.get("body", None) is not None:
                         _entry_shift += 1
-                    else:
-                        # Body-less entry (alias) also occupies a position in the body
-                        body_pos = entry.get("body_pos", -1)
-                        if body_pos >= 0:
+                    elif entry.get("body_pos", -1) >= 0:
+                        _ep_body = unit.get("body", [])
+                        _ep_idx = entry.get("body_pos", -1)
+                        if (_ep_idx < len(_ep_body)
+                                and isinstance(_ep_body[_ep_idx], dict)
+                                and _ep_body[_ep_idx].get("__type__") == "Subroutine"):
                             _entry_shift += 1
         elif unit_type == "Function":
             # Check for body entry Subroutine nodes and emit file-scope statics for shared SAVE'd variables
@@ -7606,12 +7611,12 @@ class CppGenerator:
                 if _pn:
                     entry_param_names.add(_pn)
         # Prefer the adjusted position from _entry_positions, then raw body_pos
-        body_pos = (_entry_positions.get(ename.lower(), -1) if _entry_positions 
+        adjusted_body_pos = (_entry_positions.get(ename.lower(), -1) if _entry_positions 
                     else entry.get("body_pos", -1))
 
         if not has_params:
             # Check if this entry has body statements in the parent body
-            if body_pos < 0:
+            if adjusted_body_pos < 0:
                 # Pure alias: no body, no position info
                 parent_name = parent.get("name", "unknown")
                 parent_sym = self._abi_name(parent_name)
@@ -7627,10 +7632,11 @@ class CppGenerator:
 
             # No-param entry with trailing body: extract from parent and emit proper function
             parent_body = parent.get("body", [])
-            # body_pos is the index of the entry Subroutine in the ORIGINAL body.
-            # After removing previous entry Subroutine nodes, the entry's body
-            # starts at (body_pos - entry_shift) in the current body.
-            entry_start = body_pos - entry_shift
+            # body_pos is the index of the entry in the original body.
+            # Use the raw body_pos from entry, not the _entry_positions
+            # adjustment (which pre-counts entry_shift and would double-count).
+            raw_entry_pos = entry.get("body_pos", adjusted_body_pos)
+            entry_start = raw_entry_pos - entry_shift
             entry_body = []
             for stmt in parent_body[entry_start:]:
                 if isinstance(stmt, dict) and stmt.get("__type__") == "Subroutine":

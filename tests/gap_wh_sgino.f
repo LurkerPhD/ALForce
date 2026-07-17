@@ -16,16 +16,24 @@ C Fortran:   OK (compile & run)
 C deepf2c:   FAIL (C++ build error — PTAPE not declared in entry)
       SUBROUTINE SGINO
       IMPLICIT INTEGER (A-Z)
+      print *, 'SGINO begin'
       GO TO 100
+      print *, 'error: should not reach here'
       ENTRY SOPEN
+      print *, 'SOPEN begin'
       PTAPE = 10
+      print *, 'SOPEN end'
       RETURN
-  100 CONTINUE
+      print *, 'SGINO end'
       ENTRY SCLOSE
+      print *, 'SCLOSE begin'
       ENDFILE PTAPE
+      print *, 'SCLOSE end'
       RETURN
       ENTRY SWRITETAPE
       WRITE(PTAPE, '(A)') 'hello'
+  100 CONTINUE
+      print *, 'end'
       RETURN
       END
 

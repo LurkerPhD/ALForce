@@ -2,7 +2,7 @@ c     Cray Pointer + COMMON + EQUIVALENCE all mixed together
 c     This is a realistic legacy code pattern (ifort)
       program prog
 c     COMMON block with raw data
-      integer icray
+      integer*8 icray
       real buffer(8)
       common /workspace/ icray, buffer
 
@@ -47,7 +47,7 @@ c     Call subroutine that also uses this COMMON
 
       subroutine sub_worker()
 c     Same COMMON layout
-      integer icray
+      integer*8 icray
       real buffer(8)
       common /workspace/ icray, buffer
 

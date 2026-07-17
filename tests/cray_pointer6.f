@@ -3,6 +3,7 @@
       Double Precision DBCXXX_dz
       Real    DBCXXX_rz
       common / DBCXXX / dbcwork
+      Integer*8 dbcwork
       
       Integer DBCXXX_iz
       Pointer ( dbcwork, DBCXXX_iz(*) )
@@ -19,7 +20,7 @@
 
       subroutine bar
         common / DBCXXX / dbcwork
-        integer dbcwork
+        integer*8 dbcwork
         Integer a
         Pointer ( dbcwork, a(*) )
         dbcwork = malloc(80)
@@ -33,7 +34,7 @@
 
       subroutine baz
         common / DBCXXX / dbcwork
-        integer dbcwork
+        integer*8 dbcwork
         Integer a
         Pointer ( dbcwork, a(*) )
         call free(dbcwork)

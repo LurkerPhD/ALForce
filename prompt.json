@@ -4,7 +4,8 @@
     "1. 只允许修改 src/，修复 src/ 使其 PASS，修复时先观察 git 历史，理解原代码的意图，不要破坏已有功能",
     "2. 做全量回归测试：python3 run.py 和 python3 run.py -i8(不允许加别的参数)，所有 tests 案例必须 PASS（0 FAIL 0 DIFF）",
     "   如果出现回归（FAIL 或 DIFF），必须修复，不允许跳过",
-    "3. 禁止执行任何 git 操作（add、commit、push 等）。提交由外部脚本在验证通过后统一处理。"
+    "3. 禁止执行任何 git 操作（add、commit、push 等）。提交由外部脚本在验证通过后统一处理。",
+    "4. 绝对禁止修改tests/下已有的测试案例，禁止删除已有测试案例，禁止修改cache txt文件"
   ],
   "extract-gap": [
     "仅从当前失败的循环 stem: {stem} 中提取最小复现案例，可以调查原因来帮助最小复现案例的生成，但绝对不允许直接修复deepf2c。",

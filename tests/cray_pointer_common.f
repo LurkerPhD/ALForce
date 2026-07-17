@@ -2,7 +2,7 @@ c     Cray Pointer in COMMON block
 c     Both the pointer variable and pointee can be in COMMON
       program prog
 c     COMMON block containing a Cray pointer variable
-      integer cray_ptr
+      integer*8 cray_ptr
       real target_data(5)
       common /craycom/ cray_ptr, target_data
 
@@ -32,7 +32,7 @@ c     Call subroutine that shares the COMMON
 
       subroutine sub_use_cray()
 c     Same COMMON block, same Cray pointer arrangement
-      integer cray_ptr
+      integer*8 cray_ptr
       real target_data(5)
       common /craycom/ cray_ptr, target_data
 

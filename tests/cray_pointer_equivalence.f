@@ -2,7 +2,7 @@ c     Cray Pointer with EQUIVALENCE
 c     Test EQUIVALENCE of pointee targets with Cray pointers
       program prog
       real arr(6)
-      integer raw_ptr
+      integer*8 raw_ptr, p
       real a1(4), a2(4)
       dimension pointee(6)
       dimension ptee(4)

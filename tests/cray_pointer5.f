@@ -1,5 +1,5 @@
         program main 
-            integer ptr
+            integer*8 ptr
             pointer(ptr,a(5))
             common /system/ ptr, b
             integer a, b

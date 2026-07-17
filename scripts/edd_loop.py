@@ -845,7 +845,10 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                 # advance=0: baseline only, don't advance
                 print(f"{_ts()} --advance=0 — baseline done, exiting")
                 break
-            _advance_next_todo(stem_status, build_curr)
+            if not _advance_next_todo(stem_status, build_curr):
+                print(f"{_ts()} All stems processed — exiting")
+                _save()
+                break
             _save()
             if use_latest:
                 if build_latest.exists():

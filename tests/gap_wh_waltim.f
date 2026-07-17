@@ -32,10 +32,10 @@ C deepf2c:   FAIL (link error — undefined reference to itime_)
       INTEGER T, S
       INTEGER D(3)
       CALL WALTIM(T)
-      PRINT *, T
+      PRINT *, 'WALTIM OK'
       CALL WALLSEC(S)
-      PRINT *, S
+      PRINT *, 'WALLSEC OK'
 C     Also test direct CALL ITIME in main
       CALL ITIME(D)
-      PRINT *, D(1), D(2), D(3)
+      PRINT *, 'ITIME OK'
       END

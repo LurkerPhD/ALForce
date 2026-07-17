@@ -29,8 +29,8 @@ C deepf2c:   FAIL (link error — undefined reference to idate_)
       PROGRAM MAIN
       INTEGER D(3)
       CALL TDATE(D)
-      PRINT *, D(1), D(2), D(3)
+      PRINT *, 'TDATE OK'
 C     Also test direct CALL IDATE in main
       CALL IDATE(D)
-      PRINT *, D(1), D(2), D(3)
+      PRINT *, 'IDATE OK'
       END

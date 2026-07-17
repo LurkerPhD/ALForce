@@ -1,3 +1,0 @@
-# gap_wh_a42k8: both a42a8.f and bug.f → C++ (full conversion)
-a42a8.f
-bug.f

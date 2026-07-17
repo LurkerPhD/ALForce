@@ -1,3 +1,0 @@
-# gap_wh_facsf_call: both dummy.f and main.f → C++ (full conversion)
-dummy.f
-main.f

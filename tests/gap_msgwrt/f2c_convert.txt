@@ -1,0 +1,5 @@
+# gap_msgwrt: both dummy.f and main.f → C++ (full conversion)
+# dummy.f defines SUBROUTINE DUMMY with ENTRY MSGUNI (0 params)
+# main.f calls MSGUNI(1) with 1 arg → header mismatch on msguni_() decl
+dummy.f
+main.f

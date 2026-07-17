@@ -1069,16 +1069,16 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
 
                     # Collect test names from changed files.
                     # Test name always derives from the original Fortran stem
-                    # (e.g. rfopen → gap_wh_rfopen, gap_wh_rfopen_2, ...)
-                    gap_prefix = f'gap_wh_{next_stem}'
+                    # (e.g. rfopen → gap_rfopen, gap_rfopen_2, ...)
+                    gap_prefix = f'gap_{next_stem}'
                     new_test_names = set()
                     for t in changed_tests:
                         p = Path(t)
-                        # Single-file tests: gap_wh_rfopen.f, gap_wh_rfopen_2.f, ...
+                        # Single-file tests: gap_rfopen.f, gap_rfopen_2.f, ...
                         if p.suffix.lower() in {'.f', '.f90', '.F', '.F90', '.for', '.f77'}:
                             if p.stem.startswith(gap_prefix):
                                 new_test_names.add(p.stem)
-                        # Multi-file tests: gap_wh_rfopen/, gap_wh_rfopen_2/, ...
+                        # Multi-file tests: gap_rfopen/, gap_rfopen_2/, ...
                         elif p.parent.name.startswith(gap_prefix):
                             new_test_names.add(p.parent.name)
 

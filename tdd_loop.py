@@ -470,7 +470,7 @@ def main():
 
         # 如果修复了测试案例，回归通过后由脚本统一提交
         if rc_test == 0 and "(测试案例 " in test_name:
-            # Extract test name from todo line, e.g. "gap_wh_com12 (测试案例 BUILD 失败)"
+            # Extract test name from todo line, e.g. "gap_com12 (测试案例 BUILD 失败)"
             # Strip checkbox prefix ("- [ ]" or "[ ]") from test_name
             cleaned = test_name
             if cleaned.startswith("- [ ]"):

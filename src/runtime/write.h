@@ -18,6 +18,19 @@
 
 namespace f2c {
 
+// ── Compiler-specific numeric formatting parameters ────────────
+// gfortran list-directed REAL*4: 9 significant digits, 17-char field
+// ifort   list-directed REAL*4: 7 significant digits, 15-char field
+// gfortran list-directed REAL*8: 16 significant digits, 24-char field
+// ifort   list-directed REAL*8: 15 significant digits, 24-char field
+#if defined(F2C_FC_GFORTRAN)
+constexpr int F2C_SIGD_R4 = 9;
+constexpr int F2C_SIGD_R8 = 16;
+#else
+constexpr int F2C_SIGD_R4 = 7;
+constexpr int F2C_SIGD_R8 = 15;
+#endif
+
 // ── Nested I/O depth counter ──
 // Fortran (ifort) suppresses I/O from functions called within I/O
 // statements. This counter tracks write nesting depth; nested writes
@@ -175,8 +188,13 @@ inline std::string fortran_list_real(double val) {
         return result;
     }
 
-    // gfortran thresholds: E for |val|<0.1 or |val|>=10^SigDigits
+    // E/F threshold: gfortran allows F format up to 10^(SigDigits+1),
+    // ifort switches to E at 10^SigDigits.
+#if defined(F2C_FC_GFORTRAN)
+    double hi_thresh = std::pow(10.0, SigDigits + 1);
+#else
     double hi_thresh = std::pow(10.0, SigDigits);
+#endif
     bool use_e = (absv < 0.1) || (absv >= hi_thresh);
 
     if (use_e) {
@@ -223,11 +241,23 @@ inline std::string fortran_list_real(double val) {
             return std::string(leading, ' ') + s + std::string(trailing, ' ');
         } else {
             int num_int_digits = static_cast<int>(std::floor(std::log10(absv))) + 1;
+            // gfortran F-format shows SigDigits+1 significant digits (e.g. 17 for REAL*8),
+            // ifort shows exactly SigDigits (e.g. 15 for REAL*8).
+#if defined(F2C_FC_GFORTRAN)
+            int dec_places = std::max(0, SigDigits + 1 - num_int_digits);
+            int num_part_len = num_int_digits + 1 + dec_places;
+#else
             int dec_places = std::max(0, SigDigits - num_int_digits);
+            int num_part_len = SigDigits + 1;
+#endif
             std::snprintf(buf, sizeof(buf), "%.*f", dec_places, val);
             std::string s(buf);
-            if (dec_places == 0 && s.find('.') == std::string::npos) s += '.';
-            int num_part_len = SigDigits + 1;
+            if (dec_places == 0 && s.find('.') == std::string::npos) {
+                // gfortran: show ".0" when integer digits == SigDigits (spare precision),
+                // show just "." when integer digits exceed SigDigits
+                if (num_int_digits <= SigDigits) s += ".0";
+                else s += '.';
+            }
             // Account for negative sign: -7.40000010 is 11 chars (not 10)
             if (val < 0) num_part_len += 1;
             if (static_cast<int>(s.size()) > num_part_len) {
@@ -863,7 +893,7 @@ inline void write_default_fp(FILE* fp, T val) {
         fprintf(fp, F2C_FMT_INTEGER, val);
     } else if constexpr (std::is_same_v<T, f2c_real>) {
 #ifdef F2C_REAL_IS_DOUBLE
-        std::string s = fortran_list_real<15>((double)val);
+        std::string s = fortran_list_real<F2C_SIGD_R8>((double)val);
         fprintf(fp, "%s", s.c_str());
 #elif defined(F2C_COMPILER_IFORT)
         // ifort REAL*4 (float): use 7-digit ifort-compatible format
@@ -893,13 +923,17 @@ inline void write_default_fp(FILE* fp, T val) {
             }
             fprintf(fp, " %s", s.c_str());
         } else {
-            std::string s = fortran_list_real<15>(dval);
+            std::string s = fortran_list_real<F2C_SIGD_R8>(dval);
             fprintf(fp, "%s", s.c_str());
         }
     }
     else if constexpr (std::is_same_v<T, f2c_r4>) {
-        // REAL*4 (float): match ifort REAL*4 list-directed format
+        // REAL*4 (float): match target compiler's list-directed format
+#if defined(F2C_FC_GFORTRAN)
+        std::string s = fortran_list_real<F2C_SIGD_R4>((double)val);
+#else
         std::string s = fortran_list_real_r4((double)val);
+#endif
         fprintf(fp, "%s", s.c_str());
     }
     else if constexpr (std::is_same_v<T, f2c_logical>) {
@@ -915,7 +949,7 @@ inline void write_default_fp(FILE* fp, T val) {
         std::string rs = fortran_list_real_r4((double)val.r);
         std::string is = fortran_list_real_r4((double)val.i);
 #else
-        constexpr int cp = 9;  // always single-precision (9 significant digits)
+        constexpr int cp = F2C_SIGD_R4;
         std::string rs = fortran_list_real<cp>((double)val.r);
         std::string is = fortran_list_real<cp>((double)val.i);
 #endif
@@ -930,8 +964,8 @@ inline void write_default_fp(FILE* fp, T val) {
         fprintf(fp, " (%s,%s)", rs.c_str(), is.c_str());
     } else if constexpr (std::is_same_v<T, f2c_dcomplex>) {
         {
-            std::string rs = fortran_list_real<15>((double)val.r);
-            std::string is = fortran_list_real<15>((double)val.i);
+            std::string rs = fortran_list_real<F2C_SIGD_R8>((double)val.r);
+            std::string is = fortran_list_real<F2C_SIGD_R8>((double)val.i);
             size_t rs_start = rs.find_first_not_of(' ');
             size_t is_start = is.find_first_not_of(' ');
             if (rs_start != std::string::npos) rs = rs.substr(rs_start);
@@ -1033,8 +1067,8 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
         fprintf(fp, "(%s,%s)", rs.c_str(), is.c_str());
     } else if constexpr (std::is_same_v<T, f2c_dcomplex>) {
         {
-            std::string rs = fortran_list_real<15>((double)val.r);
-            std::string is = fortran_list_real<15>((double)val.i);
+            std::string rs = fortran_list_real<F2C_SIGD_R8>((double)val.r);
+            std::string is = fortran_list_real<F2C_SIGD_R8>((double)val.i);
             size_t rs_start = rs.find_first_not_of(' ');
             size_t is_start = is.find_first_not_of(' ');
             if (rs_start != std::string::npos) rs = rs.substr(rs_start);
@@ -1705,8 +1739,8 @@ struct write_builder {
                 is = fortran_list_real<cp>((double)val.i);
 #endif
             } else if constexpr (std::is_same_v<std::decay_t<T>, f2c_dcomplex>) {
-                rs = fortran_list_real<15>((double)val.r);
-                is = fortran_list_real<15>((double)val.i);
+                rs = fortran_list_real<F2C_SIGD_R8>((double)val.r);
+                is = fortran_list_real<F2C_SIGD_R8>((double)val.i);
             } else {
                 rs = fortran_list_real_ld(val.r);
                 is = fortran_list_real_ld(val.i);

@@ -13148,8 +13148,14 @@ class CppGenerator:
     def _emit_stop(self, stmt: dict):
         msg = stmt.get("message", "")
         if msg:
-            self._emit(f'printf("{msg}\\n");')
-        self._emit("exit(0);")
+            try:
+                val = int(msg)
+                self._emit(f"f2c::stop({val});")
+            except ValueError:
+                self._emit(f'f2c::stop("{msg}");')
+        else:
+            # Bare STOP: no message, just exit (both compilers behave the same)
+            self._emit("std::exit(0);")
 
     def _internal_target_expr(self, node) -> str:
         """Convert an internal-file target expression to C++.

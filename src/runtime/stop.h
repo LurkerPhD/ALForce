@@ -17,25 +17,32 @@ namespace f2c {
 
 // ── STOP ────────────────────────────────────────────────────────
 
-// STOP with optional message and code
-// Fortran: STOP 'error message'
-// Fortran: STOP 123
-[[noreturn]] inline void fortran_stop(const char* msg = nullptr, int code = 0) {
-    if (msg && msg[0] != '\0') {
-        fprintf(stderr, "STOP %s\n", msg);
-    } else if (code != 0) {
-        fprintf(stderr, "STOP %d\n", code);
-    }
+// STOP with integer code.
+// gfortran: prints "STOP n\n" to stderr, exits with code n.
+// ifort:    prints "n\n" to stderr (no "STOP" prefix), exits with code n.
+[[noreturn]] inline void stop(int code) {
+#if defined(F2C_FC_GFORTRAN)
+    fprintf(stderr, "STOP %d\n", code);
+#else
+    fprintf(stderr, "%d\n", code);
+#endif
     fflush(stderr);
     fflush(stdout);
     std::exit(code);
 }
 
-[[noreturn]] inline void fortran_stop(int code) {
-    fprintf(stderr, "STOP %d\n", code);
+// STOP with string message.
+// gfortran: prints "STOP msg\n" to stderr, exits with code 0.
+// ifort:    prints "msg\n" to stderr (no "STOP" prefix), exits with code 0.
+[[noreturn]] inline void stop(const char* msg) {
+#if defined(F2C_FC_GFORTRAN)
+    fprintf(stderr, "STOP %s\n", msg);
+#else
+    fprintf(stderr, "%s\n", msg);
+#endif
     fflush(stderr);
     fflush(stdout);
-    std::exit(code);
+    std::exit(0);
 }
 
 // ── ERROR STOP (F2008) ──────────────────────────────────────────

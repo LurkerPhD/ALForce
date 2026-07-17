@@ -22,6 +22,7 @@ C deepf2c:   FAIL (C++ build error — PTAPE not declared in entry)
       ENTRY SOPEN
       print *, 'SOPEN begin'
       PTAPE = 10
+      OPEN(PTAPE, FORM='FORMATTED', STATUS='SCRATCH')
       print *, 'SOPEN end'
       RETURN
       print *, 'SGINO end'

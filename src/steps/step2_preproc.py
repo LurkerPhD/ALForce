@@ -170,9 +170,10 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
       but continuation fragments that join within a string literal are not
       stripped (to avoid treating ! inside a string as an inline comment).
     """
-    # Step 1: truncate to 72 columns and normalize.
-    # Handle VMS $ terminator (statement separator in fixed-format):
-    # strip $ before truncation so tokens aren't split by the 72-col rule.
+    # Step 1: normalize, handle $, truncate at 72.
+    # Tabs are kept as-is during truncation (they count as 1 char each).
+    # Tab expansion happens later in the lexer, AFTER column-72 truncation.
+    _truncate_at_72 = True
     processed = []
     for line in lines:
         stripped = line.rstrip('\n\r')
@@ -185,9 +186,6 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
         stripped = stripped.rstrip('\n\r').rstrip('$')
         # Fixed-format: cols 73+ are ignored (unless $ was present)
         if not had_dollar and len(stripped) > 72:
-            stripped = stripped[:72]
-        # fixed-format: cols 73+ are ignored
-        if len(stripped) > 72:
             stripped = stripped[:72]
         processed.append(stripped)
 
@@ -204,6 +202,21 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
         # Also handle ! in column 1 (free-format comment convention commonly
         # used even in fixed-format files by modern Fortran compilers).
         is_comment = bool(line) and line[0] in 'Cc*!'
+
+        # Handle tab-format lines (DEC extension, enabled via -fdec):
+        # gfortran with -fdec treats tabs in columns 1-6 as tab-format.
+        # ifort does NOT use -fdec, so skip tab-format handling for ifort
+        # to avoid changing C++ output that would then DIFF against ifort's
+        # Fortran baseline.
+        if fc == "gfortran" and not is_comment:
+            tab_pos = line.find('\t')
+            if 0 <= tab_pos < 6:
+                # Tab-format: reconstruct with standard 6-column prefix
+                after_tab = line[tab_pos + 1:]
+                line = '      ' + after_tab  # 6 spaces + statement content
+                # Re-truncate at 72 after reconstruction
+                if len(line) > 72:
+                    line = line[:72]
 
         if len(line) < 7:
             # Short line: pad to at least 7 chars by appending spaces on the right,

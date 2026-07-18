@@ -64,15 +64,22 @@ def save_diff(name: str, diffs: list, fort_exe: str, cpp_exe: str, fc: str):
     diff_lines.append(f"DIFF: {name}")
     diff_lines.append("")
     diff_lines.append(f"  Differences ({len(diffs)} total):")
-    diff_lines.append(f"  {'-' * 70}")
+    diff_lines.append("")
+    # Build side-by-side table
+    rows = []
     for lineno, gl, bl in diffs:
         if lineno is None:
-            diff_lines.append(f"    ... {gl} {bl}")
+            rows.append(("...", str(gl), str(bl)))
         else:
-            diff_lines.append(f"\n    --- Line {lineno} ---")
-            diff_lines.append(f"      Fortran: {gl}")
-            diff_lines.append(f"      C++:     {bl}")
-    diff_lines.append(f"  {'-' * 70}")
+            rows.append((str(lineno), str(gl), str(bl)))
+    # Side by side: gl = gen_text (C++), bl = base_text (Fortran)
+    diff_lines.append("  Line  C++                                        | Fortran")
+    diff_lines.append("  ----- ---------------------------------------- | ----------------------------------------")
+    for lineno, gl, bl in rows:
+        gg = gl.replace('\n', '\\n')[:40]
+        bb = bl.replace('\n', '\\n')[:40]
+        diff_lines.append(f"  {lineno:>5}  {gg:<40} | {bb:<40}")
+    diff_lines.append("  ----- ---------------------------------------- | ----------------------------------------")
     diff_path = os.path.join(gen, f"{name}_diff.txt")
     with open(diff_path, "w") as f:
         f.write("\n".join(diff_lines) + "\n")
@@ -235,17 +242,20 @@ def main():
         # Save artifacts
         save_diff(args.name, diffs, fort_exe, cpp_exe, args.fc)
 
-        # Print diff
+        # Print diff (side by side)
         print()
         print(f"  Differences ({len(diffs)} total):")
-        print(f"  {'-' * 70}")
+        print()
+        print("  Line  C++                                        | Fortran")
+        print("  ----- ---------------------------------------- | ----------------------------------------")
         for lineno, gl, bl in diffs[:10]:
             if lineno is None:
                 print(f"    ... {gl} {bl}")
             else:
-                print(f"\n    --- Line {lineno} ---")
-                print(f"      Fortran: {gl[:80]}")
-                print(f"      C++:     {bl[:80]}")
+                gg = gl[:40].replace('\n', '\\n') if gl else ''
+                bb = bl[:40].replace('\n', '\\n') if bl else ''
+                print(f"  {str(lineno):>5}  {gg:<40} | {bb:<40}")
+        print()
 
         gen = _gen_dir(args.name)
         print(f"\n  Diff saved: {os.path.join(gen, args.name + '_diff.txt')}")

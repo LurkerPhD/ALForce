@@ -29,9 +29,11 @@ C this is a fortran77 comment line3
         method_return = real_a
         return
         entry just_print()
+        just_print = 0
         print *, "hello"
         return
         entry just_print2
+        just_print2 = 0
         print *, "world"
         return
         entry method_compart_largest(a, b, c)

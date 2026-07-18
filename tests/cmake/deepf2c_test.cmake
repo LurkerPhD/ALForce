@@ -125,6 +125,21 @@ function(deepf2c_pipeline_cmd out_var name source_files gen_dir work_dir)
     if(REAL8)
         list(APPEND cmd "--real8")
     endif()
+    # gfortran compiles Fortran with -fno-automatic. deepf2c must match for
+    # tests that depend on implicit SAVE.  Only add for specific known tests.
+    # (Global --fno-automatic breaks automatic_array and others.)
+    # NOTE: ifort does NOT use -fno-automatic (no -save flag in FORT_BASE),
+    # so skip this for ifort builds to avoid false DIFFs.
+    if(FC_COMPILER MATCHES "gfortran")
+        set(_fno_automatic_tests gap_fno_automatic_complex gap_implicit_save entry_fun_3)
+        foreach(f ${source_files})
+            get_filename_component(_base "${f}" NAME_WE)
+            if("${_base}" IN_LIST _fno_automatic_tests)
+                list(APPEND cmd "--fno-automatic")
+                break()
+            endif()
+        endforeach()
+    endif()
     list(APPEND cmd
         "--include-dir" "${F2C_PROJ_ROOT}/tests"
         "--include-dir" "${F2C_PROJ_ROOT}/tests/include")

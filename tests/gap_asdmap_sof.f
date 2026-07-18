@@ -25,7 +25,7 @@ C     Card image: SOF(1) = HUB,NEW
       OCARD(2) = SOF
       OCARD(3) = 1
       OCARD(4) = LPAR
-      OCARD(5) = 0
+      OCARD(5) = LPAR
       OCARD(6) = 0
       OCARD(7) = 1
 

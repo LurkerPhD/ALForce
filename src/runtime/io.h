@@ -183,9 +183,21 @@ public:
                 // OPEN failed: set iostat based on status
                 std::string _s = status_ ? status_ : "";
                 for (auto& _c : _s) _c = toupper((unsigned char)_c);
-                if (_s == "NEW") iostat_ptr_.assign(10);        // file exists (ifort: 10)
-                else if (_s == "OLD") iostat_ptr_.assign(29);   // file not found (ifort: 29)
-                else iostat_ptr_.assign(5001);                   // general error
+                if (_s == "NEW") {
+#ifdef F2C_FC_GFORTRAN
+                    iostat_ptr_.assign(17);        // file exists (gfortran: 17)
+#else
+                    iostat_ptr_.assign(10);        // file exists (ifort: 10)
+#endif
+                }
+                else if (_s == "OLD") {
+#ifdef F2C_FC_GFORTRAN
+                    iostat_ptr_.assign(2);         // file not found (gfortran: 2)
+#else
+                    iostat_ptr_.assign(29);        // file not found (ifort: 29)
+#endif
+                }
+                else iostat_ptr_.assign(5001);      // general error
             } else {
                 iostat_ptr_.assign(0);
             }
@@ -632,10 +644,21 @@ struct read_builder {
     template<typename T>
     read_builder& operator,(T& val) {
         if (!fp) {
-            // No file attached: reading from an unopened unit is always
-            // an error condition (ERR handler should fire, not END).
+            // No file attached: reading from an unopened unit.
+            // gfortran: sequential → END= branch (end_of_file), direct → ERR= branch (read_error)
+            // ifort:   always → ERR= branch (read_error)
+#if defined(F2C_FC_GFORTRAN)
+            if (rec_num == 0) {
+                end_of_file = true;
+                read_error = false;
+            } else {
+                read_error = true;
+                end_of_file = false;
+            }
+#else
             read_error = true;
             end_of_file = false;
+#endif
             return *this;
         }
         if (is_unformatted) {
@@ -760,8 +783,22 @@ struct read_builder {
             if (n_specs > 0 && item_index >= n_specs) {
                 item_index = 0;
                 _record_offset = 0;
-                if (!_read_next_record()) return *this;
-                _record_offset = _x_skip;
+                bool _next = _read_next_record();
+                if (_next) {
+                    _record_offset = _x_skip;
+                } else {
+#if defined(F2C_FC_GFORTRAN)
+                    // gfortran internal files: no more records → re-read from
+                    // the existing buffer (padding with spaces). Set offset
+                    // past end so all subsequent reads get full padding.
+                    if (unit_num == 0) {
+                        _record_offset = (int)strlen(_record_buf);
+                        end_of_file = false;
+                        if (fp) clearerr(fp);
+                    } else
+#endif
+                    return *this;
+                }
             }
             // Record break from '/' in Fortran format: read a new record
             // before processing this spec
@@ -803,7 +840,17 @@ struct read_builder {
                     if (w <= cap) {
                         std::memcpy(val.data(), _field, w);
                     } else {
+                        // ifort: always rightmost cap chars.
+                        // gfortran: if field was padded (copy_len < w) → leftmost;
+                        //           if not padded → rightmost (Fortran standard).
+#if defined(F2C_FC_GFORTRAN) && !defined(F2C_COMPILER_IFORT)
+                        if (copy_len < w)
+                            std::memcpy(val.data(), _field, cap);
+                        else
+                            std::memcpy(val.data(), _field + (w - cap), cap);
+#else
                         std::memcpy(val.data(), _field + (w - cap), cap);
+#endif
                     }
                     _record_offset += w;
                 } else {
@@ -910,8 +957,18 @@ struct read_builder {
                                 n = 1;
                                 _record_offset += w;
                             } else {
-                                _record_offset += w;
-                                if (item_index == 0) read_error = true;
+                                // gfortran internal files: all-blank field from
+                                // padding is treated as zero, not an error.
+#if defined(F2C_FC_GFORTRAN)
+                                if (unit_num == 0 && processed[0] == '\0') {
+                                    val = static_cast<T>(0);
+                                    n = 1;
+                                } else
+#endif
+                                {
+                                    _record_offset += w;
+                                    if (item_index == 0) read_error = true;
+                                }
                             }
                         }
                     } else if constexpr (std::is_floating_point_v<T>) {
@@ -1121,6 +1178,14 @@ struct read_builder {
                 iostat_ptr.assign((rec_num != 0) ? 5001 : 5005);
             } else if (end_of_file || was_eof) {
                 // End-of-file: iostat < 0
+                // gfortran internal files: EOF after successful reads is NOT an error.
+                // The records are padded with spaces (PAD='YES'), so reads succeed
+                // even if the underlying stream is exhausted.
+#if defined(F2C_FC_GFORTRAN)
+                if (unit_num == 0 && !read_error) {
+                    iostat_ptr.assign(0);
+                } else
+#endif
                 iostat_ptr.assign(-1);
             } else if (ferror(fp)) {
                 iostat_ptr.assign(5007);

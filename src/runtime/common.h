@@ -70,9 +70,16 @@ using f2c_real    = float;       // REAL (default kind)
 
 using f2c_r4      = float;       // REAL*4 (always 4 bytes)
 using f2c_r8      = double;      // REAL*8 (always 8 bytes)
-using f2c_r16     = long double; // REAL*16 (16 bytes)
-using f2c_double  = double;      // REAL*8, DOUBLE PRECISION (always 8 bytes)
-                                   // With -fdefault-real-8 (-r8), both REAL and DOUBLE PRECISION
+#if defined(F2C_REAL_IS_DOUBLE) && defined(F2C_FC_GFORTRAN)
+// gfortran -fdefault-real-8 (-r8): DOUBLE PRECISION promoted to 16 bytes
+// (ifort -r8 keeps DOUBLE PRECISION at 8 bytes)
+using f2c_r16     = long double;
+using f2c_double  = long double;
+#else
+using f2c_r16     = long double;
+using f2c_double  = double;      // REAL*8, DOUBLE PRECISION (always 8 bytes
+                                   // unless gfortran -fdefault-real-8 promotes to 16)
+#endif
                                    // are 8 bytes (DOUBLE PRECISION is NOT promoted to 16 bytes).
 
 using f2c_ptr_int = intptr_t;     // Pointer-sized integer (for Cray pointers, LOC())
@@ -305,6 +312,21 @@ inline f2c_dcomplex operator/(f2c_double s, f2c_dcomplex a) {
     double d = a.r*a.r + a.i*a.i;
     return {(s * a.r) / d, (-s * a.i) / d};
 }
+// gfortran -r8: f2c_double = long double ≠ double, so plain double literals
+// (e.g. 0.0) are ambiguous between f2c_double and f2c_dcomplex overloads.
+#if defined(F2C_REAL_IS_DOUBLE) && defined(F2C_FC_GFORTRAN)
+inline f2c_dcomplex operator+(f2c_dcomplex a, double s) { return {a.r + s, a.i}; }
+inline f2c_dcomplex operator-(f2c_dcomplex a, double s) { return {a.r - s, a.i}; }
+inline f2c_dcomplex operator*(f2c_dcomplex a, double s) { return {a.r * s, a.i * s}; }
+inline f2c_dcomplex operator/(f2c_dcomplex a, double s) { return {a.r / s, a.i / s}; }
+inline f2c_dcomplex operator+(double s, f2c_dcomplex a) { return {s + a.r, a.i}; }
+inline f2c_dcomplex operator-(double s, f2c_dcomplex a) { return {s - a.r, -a.i}; }
+inline f2c_dcomplex operator*(double s, f2c_dcomplex a) { return {s * a.r, s * a.i}; }
+inline f2c_dcomplex operator/(double s, f2c_dcomplex a) {
+    double d = a.r*a.r + a.i*a.i;
+    return {(s * a.r) / d, (-s * a.i) / d};
+}
+#endif
 inline f2c_dcomplex operator+(f2c_dcomplex a, int s) { return {a.r + static_cast<f2c_double>(s), a.i}; }
 inline f2c_dcomplex operator-(f2c_dcomplex a, int s) { return {a.r - static_cast<f2c_double>(s), a.i}; }
 inline f2c_dcomplex operator*(f2c_dcomplex a, int s) { return {a.r * static_cast<f2c_double>(s), a.i * static_cast<f2c_double>(s)}; }

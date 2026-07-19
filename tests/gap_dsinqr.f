@@ -21,5 +21,5 @@ C deepf2c:   FAIL (C++ build error — type mismatch)
       END
 
       PROGRAM MAIN
-      CALL CHECKFILE('test.txt')
+      CALL CHECKFILE('test_dsinqr.txt')
       END

@@ -311,8 +311,8 @@ inline std::string fortran_list_real(double val) {
 // ── Long-double list-directed format (for COMPLEX*32) ──────────
 // Matches ifort's complex*32 list-directed output format (~33 significant digits)
 inline std::string fortran_list_real_ld(long double val) {
-    constexpr int SigDigits = 33;
-    constexpr int FieldWidth = 44;
+    constexpr int SigDigits = 36;
+    constexpr int FieldWidth = 49;
     constexpr int ExpDigits = 4;
     char buf[128];
     long double absv = fabsl(val);
@@ -941,6 +941,12 @@ inline void write_default_fp(FILE* fp, T val) {
 #endif
     }
     else if constexpr (std::is_same_v<T, f2c_double>) {
+#if defined(F2C_REAL_IS_DOUBLE) && defined(F2C_FC_GFORTRAN)
+        // gfortran -r8: DOUBLE PRECISION promoted to long double (80-bit).
+        // Use long double formatter to preserve precision.
+        std::string s = fortran_list_real_ld(static_cast<long double>(val));
+        fprintf(fp, "%s", s.c_str());
+#else
         double dval = (double)val;
         if (std::isinf(dval) && dval > 0) {
             // long double value exceeds double range (e.g. HUGE(long double)).
@@ -961,6 +967,7 @@ inline void write_default_fp(FILE* fp, T val) {
             std::string s = fortran_list_real<F2C_SIGD_R8>(dval);
             fprintf(fp, "%s", s.c_str());
         }
+#endif
     }
     else if constexpr (std::is_same_v<T, f2c_r4>) {
         // REAL*4 (float): match target compiler's list-directed format

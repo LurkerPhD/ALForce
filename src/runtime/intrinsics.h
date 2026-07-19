@@ -577,6 +577,19 @@ inline f2c_dcomplex pow(f2c_dcomplex x, f2c_double y) {
     return {r_y * std::cos(theta_y), r_y * std::sin(theta_y)};
 }
 
+// Double-complex with plain double exponent (needed when -r8 makes
+// f2c_double = long double != double, causing ambiguous overload).
+// Guarded: in non -r8 mode f2c_double==double so this would be a redefinition.
+#if defined(F2C_REAL_IS_DOUBLE) && defined(F2C_FC_GFORTRAN)
+inline f2c_dcomplex pow(f2c_dcomplex x, double y) {
+    f2c_double r = std::sqrt(x.r * x.r + x.i * x.i);
+    f2c_double theta = std::atan2(x.i, x.r);
+    f2c_double r_y = std::pow(r, static_cast<f2c_double>(y));
+    f2c_double theta_y = theta * static_cast<f2c_double>(y);
+    return {r_y * std::cos(theta_y), r_y * std::sin(theta_y)};
+}
+#endif
+
 // Double-complex base with integer exponent — use binary exponentiation
 // to match Fortran COMPLEX**INTEGER semantics.
 inline f2c_dcomplex pow(f2c_dcomplex x, f2c_integer m) {
@@ -669,12 +682,32 @@ inline void etime(f2c_real* array, f2c_real* totim) {
     *totim = array[0] + array[1];
 }
 
+// KIND=4 overload (needed for -i8/-r8 where f2c_real=double but etime still uses float)
+// Guarded: in non -r8 mode f2c_real==f2c_r4==float so this would be a redefinition.
+#if defined(F2C_REAL_IS_DOUBLE)
+inline void etime(f2c_r4* array, f2c_r4* totim) {
+    struct tms cpu;
+    times(&cpu);
+    array[0] = static_cast<f2c_r4>(cpu.tms_utime) / static_cast<f2c_r4>(sysconf(_SC_CLK_TCK));
+    array[1] = static_cast<f2c_r4>(cpu.tms_stime) / static_cast<f2c_r4>(sysconf(_SC_CLK_TCK));
+    *totim = array[0] + array[1];
+}
+#endif
+
 // RAND — Sun/HP Fortran extension, returns uniform random in [0, 1)
 // Takes an integer seed argument; returns REAL.
 inline f2c_real rand(f2c_integer seed) {
+    return static_cast<f2c_real>((seed = seed * 1103515245 + 12345) & 0x7fffffff) / 2147483648.0f;
+}
+
+// KIND=4 overload (needed for -i8 where f2c_integer=int64_t but rand still uses int32_t)
+// Guarded: in i4 mode f2c_integer==int32_t so this would be a redefinition.
+#if defined(F2C_INTEGER_IS_I8)
+inline f2c_real rand(int32_t seed) {
     static thread_local std::mt19937_64 _rng_rand{static_cast<unsigned long long>(seed)};
     static thread_local std::uniform_real_distribution<f2c_real> _dist_rand{0.0, 1.0};
     return _dist_rand(_rng_rand);
 }
+#endif
 
 } // namespace f2c

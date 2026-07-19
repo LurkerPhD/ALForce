@@ -2632,6 +2632,15 @@ class CppGenerator:
                 # across ENTRY points via file-scope statics when --fno-automatic
                 # is enabled, otherwise each ENTRY wrapper gets its own local copy.
                 _impl_names = set()
+                # Collect COMMON block member names so they are excluded from
+                # implicit variable promotion (they are already handled by
+                # common_ref emission and must not have _f2c_shared_* aliases).
+                _common_member_names = set()
+                for _s in _func_body:
+                    if isinstance(_s, dict) and _s.get("var_type") == "COMMON":
+                        for _vi in _s.get("variables", []):
+                            if isinstance(_vi, dict):
+                                _common_member_names.add(_vi.get("name", "").lower())
                 for _s in _func_body:
                     if isinstance(_s, dict):
                         _st = _s.get("__type__", "")
@@ -2656,6 +2665,9 @@ class CppGenerator:
                             self._scan_impl_identifiers(_s.get("unit", {}), _impl_names)
                 # Remove explicitly declared names; only keep truly implicit ones
                 _impl_names -= _explicit_names
+                # Also remove COMMON block member names — they are handled by
+                # common_ref emission and must not get _f2c_shared_* aliases.
+                _impl_names -= _common_member_names
                 
                 # NOTE: implicit names are NOT added to _fse_save_names here.
                 # They are handled via _fse_shared_decls after _emit_entry_shared_locals.
@@ -2680,7 +2692,7 @@ class CppGenerator:
                 if self.config.get("saveall", False):
                     _fse_implicit_emitted = set()
                     for _vn in _impl_names:
-                        if _vn not in _fse_shared_names and _vn not in _fse_save_names and _vn not in _param_names:
+                        if _vn not in _fse_shared_names and _vn not in _fse_save_names and _vn not in _param_names and _vn not in _common_member_names:
                             _first = _vn[0] if _vn else 'x'
                             _c_type = self._c_type("INTEGER") if _first in 'ijklmn' else self._c_type("REAL")
                             _safe_name = _safe_ident(_vn)

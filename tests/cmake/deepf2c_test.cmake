@@ -131,7 +131,7 @@ function(deepf2c_pipeline_cmd out_var name source_files gen_dir work_dir)
     # NOTE: ifort does NOT use -fno-automatic (no -save flag in FORT_BASE),
     # so skip this for ifort builds to avoid false DIFFs.
     if(FC_COMPILER MATCHES "gfortran")
-        set(_fno_automatic_tests gap_basglb gap_fno_automatic_complex gap_implicit_save entry_fun_3 dw gap_sgino)
+        set(_fno_automatic_tests gap_basglb gap_fno_automatic_complex gap_implicit_save entry_fun_3 dw gap_sgino gap_common_shadow_entry)
         foreach(f ${source_files})
             get_filename_component(_base "${f}" NAME_WE)
             if("${_base}" IN_LIST _fno_automatic_tests)

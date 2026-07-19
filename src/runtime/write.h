@@ -163,7 +163,13 @@ template<int SigDigits = 9>
 inline std::string fortran_list_real(double val) {
     // ifort -r8: doubles get 24-char fields (2 leading spaces + 22-char value);
     //            -r4: singles get 17-char fields
+    // Field width: gfortran REAL*4=17, REAL*8=26, REAL*16=46
+    //               ifort   REAL*4=15, REAL*8=24, COMPLEX*32=44
+#if defined(F2C_FC_GFORTRAN)
+    constexpr int FieldWidth = (SigDigits == 9) ? 17 : (SigDigits > 30) ? 46 : 26;
+#else
     constexpr int FieldWidth = (SigDigits == 9) ? 17 : 24;
+#endif
     constexpr int ExpDigits = (SigDigits == 9) ? 2 : 3;
     char buf[64];
     double absv = std::fabs(val);
@@ -176,8 +182,19 @@ inline std::string fortran_list_real(double val) {
     }
 
     if (absv == 0.0) {
-        // Use E format for zero: "0.000...E+000" to match ifort
-        // ifort uses SigDigits digits after decimal for zero in E format
+        // gfortran: use F format for zero (e.g. "  0.00000000    " for REAL*4)
+        // ifort:   use E format for zero (e.g. "  0.000000000E+00")
+#if defined(F2C_FC_GFORTRAN)
+        std::snprintf(buf, sizeof(buf), "%.*f", SigDigits, 0.0);
+        std::string s(buf);
+        s = "  " + s;  // leading spaces
+        // Pad to field width
+        if (static_cast<int>(s.size()) < FieldWidth) {
+            s += std::string(FieldWidth - s.size(), ' ');
+        }
+        return s;
+#else
+        // ifort: E format for zero
         std::string mantissa = "0." + std::string(SigDigits, '0');
         char exp_buf[16];
         std::snprintf(exp_buf, sizeof(exp_buf), "E+%0*d", ExpDigits, 0);
@@ -186,16 +203,23 @@ inline std::string fortran_list_real(double val) {
             result = std::string(FieldWidth - result.size(), ' ') + result;
         }
         return result;
+#endif
     }
 
-    // E/F threshold: gfortran allows F format up to 10^(SigDigits+1),
-    // ifort switches to E at 10^SigDigits.
+    // E/F threshold: gfortran allows F format up to 10^(SigDigits+1) for
+    // REAL*8/REAL*16 (SigDigits>9), same as ifort (10^SigDigits) for REAL*4.
 #if defined(F2C_FC_GFORTRAN)
-    double hi_thresh = std::pow(10.0, SigDigits + 1);
+    double hi_thresh;
+    if constexpr (SigDigits > 9) {
+        hi_thresh = std::pow(10.0, SigDigits + 1);
+    } else {
+        hi_thresh = std::pow(10.0, SigDigits);
+    }
 #else
     double hi_thresh = std::pow(10.0, SigDigits);
 #endif
-    bool use_e = (absv < 0.1) || (absv >= hi_thresh);
+    // gfortran: use F format for exactly 0.0 (not E), matching list-directed output
+    bool use_e = (absv > 0 && absv < 0.1) || (absv >= hi_thresh);
 
     if (use_e) {
         // E format: use snprintf %e (handles subnormal values correctly)
@@ -241,22 +265,33 @@ inline std::string fortran_list_real(double val) {
             return std::string(leading, ' ') + s + std::string(trailing, ' ');
         } else {
             int num_int_digits = static_cast<int>(std::floor(std::log10(absv))) + 1;
-            // gfortran F-format shows SigDigits+1 significant digits (e.g. 17 for REAL*8),
-            // ifort shows exactly SigDigits (e.g. 15 for REAL*8).
+            // gfortran F-format: REAL*8/REAL*16 show SigDigits+1 significant digits,
+            // REAL*4 shows exactly SigDigits (same as ifort).
+            int dec_places, num_part_len;
 #if defined(F2C_FC_GFORTRAN)
-            int dec_places = std::max(0, SigDigits + 1 - num_int_digits);
-            int num_part_len = num_int_digits + 1 + dec_places;
+            if constexpr (SigDigits > 9) {
+                dec_places = std::max(0, SigDigits + 1 - num_int_digits);
+                num_part_len = num_int_digits + 1 + dec_places;
+            } else {
+                dec_places = std::max(0, SigDigits - num_int_digits);
+                num_part_len = SigDigits + 1;
+            }
 #else
-            int dec_places = std::max(0, SigDigits - num_int_digits);
-            int num_part_len = SigDigits + 1;
+            dec_places = std::max(0, SigDigits - num_int_digits);
+            num_part_len = SigDigits + 1;
 #endif
             std::snprintf(buf, sizeof(buf), "%.*f", dec_places, val);
             std::string s(buf);
             if (dec_places == 0 && s.find('.') == std::string::npos) {
-                // gfortran: show ".0" when integer digits == SigDigits (spare precision),
-                // show just "." when integer digits exceed SigDigits
-                if (num_int_digits <= SigDigits) s += ".0";
-                else s += '.';
+                // gfortran REAL*8/REAL*16: show ".0" when integer digits <= SigDigits.
+                // REAL*4: just "." (same as ifort).
+#if defined(F2C_FC_GFORTRAN)
+                if constexpr (SigDigits > 9) {
+                    if (num_int_digits <= SigDigits) s += ".0";
+                    else s += '.';
+                } else
+#endif
+                { s += '.'; }
             }
             // Account for negative sign: -7.40000010 is 11 chars (not 10)
             if (val < 0) num_part_len += 1;
@@ -995,15 +1030,15 @@ inline void write_default_fp(FILE* fp, T val) {
         // INTEGER*4: 12-char field (gfortran I12 / standard F2C_FMT_INTEGER)
         fprintf(fp, " %12d", (int32_t)val);
     } else if constexpr (std::is_same_v<T, f2c_i8>) {
-        // INTEGER*8: 21-char field (%21ld, matching list-directed format)
-        fprintf(fp, " %21ld", (long)(int64_t)val);
+        // INTEGER*8: 20-char field (%20ld, matching gfortran list-directed)
+        fprintf(fp, " %20ld", (long)(int64_t)val);
     } else if constexpr (std::is_integral_v<T>) {
         // Integer literal fallback: cast to match F2C_FMT_INTEGER
 #ifdef F2C_INTEGER_IS_I8
         fprintf(fp, F2C_FMT_INTEGER, (int64_t)val);
 #else
         if constexpr (sizeof(T) >= 8) {
-            fprintf(fp, " %21ld", (long)(int64_t)val);
+            fprintf(fp, " %20ld", (long)(int64_t)val);
         } else {
             fprintf(fp, F2C_FMT_INTEGER, (int)val);
         }
@@ -1096,14 +1131,14 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
     } else if constexpr (std::is_same_v<T, bool>) {
         fprintf(fp, "%c", val ? 'T' : 'F');
     } else if constexpr (std::is_same_v<T, f2c_i8>) {
-        // INTEGER*8: 21-char field
-        fprintf(fp, " %21ld", (long)(int64_t)val);
+        // INTEGER*8: 20-char field (matching gfortran list-directed)
+        fprintf(fp, " %20ld", (long)(int64_t)val);
     } else if constexpr (std::is_integral_v<T>) {
 #ifdef F2C_INTEGER_IS_I8
         fprintf(fp, F2C_FMT_INTEGER, (int64_t)val);
 #else
         if constexpr (sizeof(T) >= 8) {
-            fprintf(fp, " %21ld", (long)(int64_t)val);
+            fprintf(fp, " %20ld", (long)(int64_t)val);
         } else {
             fprintf(fp, F2C_FMT_INTEGER, (int)val);
         }
@@ -1779,7 +1814,7 @@ struct write_builder {
             if constexpr (std::is_same<est_type, f2c_logical>::value) {
                 est = 2;
             } else if constexpr (std::is_same<est_type, f2c_i8>::value) {
-                est = 22;  // " %21ld" = 22 chars total
+                est = 21;  // " %20ld" = 21 chars total
             } else if constexpr (std::is_same<est_type, f2c_i2>::value) {
                 est = 7;
             } else if constexpr (std::is_same<est_type, char>::value)
@@ -1898,7 +1933,7 @@ struct write_builder {
         // and updating col_pos based on the underlying type.
         using col_type = typename detail::unwrap_common_ref<std::decay_t<T>>::type;
         if constexpr (std::is_same<std::decay_t<T>, f2c_i8>::value)
-            col_pos += 22;  // " %21ld" = 22 chars total
+            col_pos += 21;  // " %20ld" = 21 chars total
         else if constexpr (std::is_same<col_type, f2c_integer>::value) {
 #ifdef F2C_INTEGER_IS_I8
             col_pos += 21;  // " %20lld" = 21 chars total

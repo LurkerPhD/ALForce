@@ -2418,9 +2418,33 @@ class CppGenerator:
         self._emit('extern "C" {')
         self._emit()
 
-    def _emit_entry_shared_locals(self, unit: dict, save_names: set = None, param_names: set = None):
+    def _scan_impl_identifiers(self, node: dict, names: set):
+        """Recursively scan an AST node for Identifier names (implicit variables)."""
+        if not isinstance(node, dict):
+            return
+        t = node.get("__type__", "")
+        if t == "Identifier":
+            n = node.get("name", "").lower()
+            if n:
+                names.add(n)
+        elif t == "ArrayRef":
+            n = node.get("name", "").lower()
+            if n:
+                names.add(n)
+            for idx in node.get("indices", []):
+                self._scan_impl_identifiers(idx, names)
+        elif t in ("BinaryOp", "UnaryOp"):
+            for k in ("left", "right", "operand"):
+                self._scan_impl_identifiers(node.get(k), names)
+        elif t == "FunctionCall":
+            for a in node.get("args", []):
+                self._scan_impl_identifiers(a, names)
+
+    def _emit_entry_shared_locals(self, unit: dict, save_names: set = None, param_names: set = None,
+                                   promote_scalars: bool = False):
         """Emit file-scope statics for non-COMMON locals shared across ENTRY points.
-        Returns (shared_names, shared_decls) where shared_decls is {name: (decl_str, shared_var_name)}."""
+        Returns (shared_names, shared_decls) where shared_decls is {name: (decl_str, shared_var_name)}.
+        promote_scalars: also promote scalar (non-array) locals. Only enabled for --fno-automatic."""
         if save_names is None:
             save_names = set()
         if param_names is None:
@@ -2547,6 +2571,8 @@ class CppGenerator:
                             decl = f"static {c_type} {shared_name} = {{}};"
                         else:
                             decl = f"static {c_type} {shared_name} = {{0}};"
+                        if promote_scalars:
+                            shared_names.add(vname_vi)
                     
                     shared_decls[vname_vi] = (decl, shared_name)
         
@@ -2581,26 +2607,90 @@ class CppGenerator:
             _fse_save_names = set()
             _fse_save_types = {}
             if _has_entries:
+                # Collect explicitly declared names (SAVE, declaration, etc.)
+                _explicit_names = set()
                 for _s in _func_body:
-                    if isinstance(_s, dict) and _s.get("__type__") == "Declaration" and _s.get("var_type") == "SAVE":
-                        for _vi in _s.get("variables", []):
-                            if isinstance(_vi, dict):
-                                _vn = _vi.get("name", "").lower()
-                                if _vn:
-                                    _fse_save_names.add(_vn)
-                                    _first = _vn[0] if _vn else 'x'
-                                    _fse_save_types[_vn] = self._c_type("INTEGER") if _first in 'ijklmn' else self._c_type("REAL")
+                    if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
+                        _vt = _s.get("var_type", "")
+                        if _vt not in ("COMMON", "PARAMETER", "EXTERNAL", "EQUIVALENCE"):
+                            for _vi in _s.get("variables", []):
+                                if isinstance(_vi, dict):
+                                    _vn = _vi.get("name", "").lower()
+                                    if _vn:
+                                        _explicit_names.add(_vn)
+                        if _vt == "SAVE":
+                            for _vi in _s.get("variables", []):
+                                if isinstance(_vi, dict):
+                                    _vn = _vi.get("name", "").lower()
+                                    if _vn:
+                                        _fse_save_names.add(_vn)
+                                        _first = _vn[0] if _vn else 'x'
+                                        _fse_save_types[_vn] = self._c_type("INTEGER") if _first in 'ijklmn' else self._c_type("REAL")
+                
+                # Collect implicit variable names used in body statements
+                # (identifiers not in explicit declarations). These must be shared
+                # across ENTRY points via file-scope statics when --fno-automatic
+                # is enabled, otherwise each ENTRY wrapper gets its own local copy.
+                _impl_names = set()
+                for _s in _func_body:
+                    if isinstance(_s, dict):
+                        _st = _s.get("__type__", "")
+                        if _st in ("Assignment", "AssignStmt"):
+                            self._scan_impl_identifiers(_s.get("target", {}), _impl_names)
+                            self._scan_impl_identifiers(_s.get("value", {}), _impl_names)
+                        elif _st in ("WriteStmt", "ReadStmt", "PrintStmt"):
+                            for _io in _s.get("io_list", []):
+                                self._scan_impl_identifiers(_io, _impl_names)
+                            self._scan_impl_identifiers(_s.get("unit", {}), _impl_names)
+                            self._scan_impl_identifiers(_s.get("fmt", {}), _impl_names)
+                        elif _st in ("IfStmt", "ArithmeticIf"):
+                            self._scan_impl_identifiers(_s.get("cond", {}), _impl_names)
+                        elif _st == "DoStmt":
+                            self._scan_impl_identifiers(_s.get("var", {}), _impl_names)
+                            self._scan_impl_identifiers(_s.get("start", {}), _impl_names)
+                            self._scan_impl_identifiers(_s.get("end", {}), _impl_names)
+                            self._scan_impl_identifiers(_s.get("step", {}), _impl_names)
+                        elif _st in ("OpenStmt", "CloseStmt"):
+                            self._scan_impl_identifiers(_s.get("unit", {}), _impl_names)
+                        elif _st == "EndfileStmt":
+                            self._scan_impl_identifiers(_s.get("unit", {}), _impl_names)
+                # Remove explicitly declared names; only keep truly implicit ones
+                _impl_names -= _explicit_names
+                
+                # NOTE: implicit names are NOT added to _fse_save_names here.
+                # They are handled via _fse_shared_decls after _emit_entry_shared_locals.
                 if _fse_save_names:
                     self._emit(f"// Shared SAVE'd variables for {name} entries")
                     for _vn in sorted(_fse_save_names):
                         self._emit(f"static {_fse_save_types[_vn]} _f2c_save_{name.lower()}_{_vn} = {{0}};")
                     self._emit()
-            # Emit file-scope statics for all non-COMMON locals shared across ENTRY points
+            # Emit file-scope statics for all non-COMMON locals shared across ENTRY points.
+            # Arrays (DIMENSION) are always promoted because Fortran ENTRY points always share
+            # the parent subroutine's local variable storage. Scalar promotion is only enabled
+            # when --fno-automatic is active (gfortran), because ifort does not implicitly SAVE
+            # scalars and promoting them would change behavior.
             _fse_shared_names, _fse_shared_decls = set(), {}
             if _has_entries:
                 _param_names = {p.get("name", "").lower() for p in unit.get("params", []) if p.get("name")}
                 _fse_shared_names, _fse_shared_decls = self._emit_entry_shared_locals(unit, save_names=_fse_save_names,
-                                                                                       param_names=_param_names)
+                                                                                       param_names=_param_names,
+                                                                                       promote_scalars=self.config.get("saveall", False))
+                # Also promote implicit variable names (used in body but not explicitly declared)
+                # to file-scope statics so ENTRY wrappers share them.
+                if self.config.get("saveall", False):
+                    _fse_implicit_emitted = set()
+                    for _vn in _impl_names:
+                        if _vn not in _fse_shared_names and _vn not in _fse_save_names and _vn not in _param_names:
+                            _first = _vn[0] if _vn else 'x'
+                            _c_type = self._c_type("INTEGER") if _first in 'ijklmn' else self._c_type("REAL")
+                            _safe_name = _safe_ident(_vn)
+                            _shared_name = f"_f2c_shared_{name.lower()}_{_safe_name}"
+                            self._emit(f"static {_c_type} {_shared_name} = {{0}};")
+                            _fse_shared_names.add(_vn)
+                            _fse_shared_decls[_vn] = (_c_type, _shared_name)
+                            _fse_implicit_emitted.add(_vn)
+                    if _fse_implicit_emitted:
+                        self._emit()
             # Pre-scan entries to detect those whose body references labels
             # defined before the entry point (external label references).
             # These entries cannot be split into separate functions and need
@@ -2699,12 +2789,15 @@ class CppGenerator:
                     for _vn in sorted(_fse_save_names):
                         self._emit(f"static {_fse_save_types[_vn]} _f2c_save_{name.lower()}_{_vn} = {{0}};")
                     self._emit()
-            # Emit file-scope statics for all non-COMMON locals shared across ENTRY points
+            # Emit file-scope statics for all non-COMMON locals shared across ENTRY points.
+            # Arrays are always promoted (Fortran ENTRY always shares locals). Scalars only
+            # promoted when --fno-automatic is active (gfortran).
             _fse_shared_names, _fse_shared_decls = set(), {}
             if _has_body_entries:
                 _param_names = {p.get("name", "").lower() for p in unit.get("params", []) if p.get("name")}
                 _fse_shared_names, _fse_shared_decls = self._emit_entry_shared_locals(unit, save_names=_fse_save_names,
-                                                                                       param_names=_param_names)
+                                                                                       param_names=_param_names,
+                                                                                       promote_scalars=self.config.get("saveall", False))
             self._emit_function(unit, contained_subs=unit.get("contains", []),
                                 _body_entry_save_names=_fse_save_names, _body_entry_save_types=_fse_save_types,
                                 _body_entry_shared_locals=_fse_shared_names,
@@ -7260,6 +7353,7 @@ class CppGenerator:
             for vn in sorted(_entry_shared_locals):
                 self._emit(f"auto& {vn} = _f2c_shared_{name.lower()}_{vn};")
                 self._emitted_vars.add(vn)
+                self._pending_merge_decls.pop(vn, None)
 
         # Emit COMMON variable local references into the extern C buffer
         self._emit_common_refs(common_names, body)
@@ -9090,6 +9184,7 @@ class CppGenerator:
             for vn in sorted(_entry_shared_locals):
                 self._emit(f"auto& {vn} = _f2c_shared_{name.lower()}_{vn};")
                 self._emitted_vars.add(vn)
+                self._pending_merge_decls.pop(vn, None)
 
         # Emit COMMON variable local references into the extern C buffer
         self._emit_common_refs(common_names, body)

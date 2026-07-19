@@ -65,7 +65,7 @@ add_custom_command(
     OUTPUT "${MOD_FILE}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${MODULE_DIR}"
     COMMAND "${CMAKE_Fortran_COMPILER}" ${_fort_flags}
-        -module "${MODULE_DIR}"
+        "${FORT_MOD_PREFIX}" "${MODULE_DIR}"
         -c "${MODULE_STUB}"
         -o "${MODULE_DIR}/math_mod2_stub.o"
     DEPENDS f2c_test_mod_interop_2_convert

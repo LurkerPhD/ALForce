@@ -8,6 +8,7 @@ C
 C This test has a subroutine INITCOUNT and a subroutine SHOWCOUNT:
 C INITCOUNT initializes a counter, SHOWCOUNT increments and prints it.
 C Without implicit SAVE, the counter resets each call.
+C NEEDS_FNO_AUTOMATIC
       SUBROUTINE INITCOUNT
       IMPLICIT INTEGER (A-Z)
       DATA INIT / 0 /

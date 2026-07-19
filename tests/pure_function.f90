@@ -1,3 +1,4 @@
+! NEEDS_NO_IMPLICIT_SAVE
 ! PURE function
 module pure_mod
   implicit none

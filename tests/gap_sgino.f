@@ -7,6 +7,7 @@ C When PTAPE is used as I/O unit only, it's never collected as
 C an implicit variable. In ENTRY wrappers without the variable,
 C this causes:
 C   error: 'ptape' was not declared in this scope
+C NEEDS_FNO_AUTOMATIC
 C
 C Variants covered:
 C   - ENDFILE PTAPE              (ENDFILE unit)

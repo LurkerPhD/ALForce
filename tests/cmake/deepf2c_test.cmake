@@ -35,7 +35,7 @@ macro(deepf2c_setup)
 
     # ── Fortran flags ──────────────────────────────────────────
     if(FC_COMPILER MATCHES "gfortran")
-        set(FORT_BASE "-std=legacy -fcray-pointer -fno-automatic -fallow-argument-mismatch -fallow-invalid-boz -fdec -finit-character=32 -finit-local-zero -fPIE")
+        set(FORT_BASE "-std=legacy -fcray-pointer -fallow-argument-mismatch -fallow-invalid-boz -fdec -finit-character=32 -finit-local-zero -fPIE")
         set(FORT_MOD_PREFIX "-J")
         if(INT8)
             set(FORT_INT8 " -fdefault-integer-8")
@@ -125,21 +125,15 @@ function(deepf2c_pipeline_cmd out_var name source_files gen_dir work_dir)
     if(REAL8)
         list(APPEND cmd "--real8")
     endif()
-    # gfortran compiles Fortran with -fno-automatic. deepf2c must match for
-    # tests that depend on implicit SAVE.  Only add for specific known tests.
-    # (Global --fno-automatic breaks automatic_array and others.)
-    # NOTE: ifort does NOT use -fno-automatic (no -save flag in FORT_BASE),
-    # so skip this for ifort builds to avoid false DIFFs.
-    if(FC_COMPILER MATCHES "gfortran")
-        set(_fno_automatic_tests gap_basglb gap_fno_automatic_complex gap_implicit_save entry_fun_3 dw gap_sgino gap_common_shadow_entry)
-        foreach(f ${source_files})
-            get_filename_component(_base "${f}" NAME_WE)
-            if("${_base}" IN_LIST _fno_automatic_tests)
-                list(APPEND cmd "--fno-automatic")
-                break()
-            endif()
-        endforeach()
-    endif()
+    # Per-test flags declared via marker comments in source:
+    #   NEEDS_FNO_AUTOMATIC  → add --fno-automatic to pipeline
+    foreach(f ${source_files})
+        file(STRINGS "${f}" _fno_lines REGEX "NEEDS_FNO_AUTOMATIC")
+        if(_fno_lines)
+            list(APPEND cmd "--fno-automatic")
+            break()
+        endif()
+    endforeach()
     list(APPEND cmd
         "--include-dir" "${F2C_PROJ_ROOT}/tests"
         "--include-dir" "${F2C_PROJ_ROOT}/tests/include")
@@ -166,41 +160,33 @@ function(deepf2c_add_single NAME FORT_SRC)
 
     # ── 1. Fortran executable ──────────────────────────────────
     add_executable(f2c_${NAME}_${FC_COMPILER} "${FORT_SRC_ABS}")
-    # Some files need special handling:
-    #   - Fortran_PREPROCESS OFF: files where Ninja's 72-col padding breaks
-    #     Hollerith constants spanning continuation lines (e.g. hollerith.f)
-    #   - COMPILE_FLAGS "-fixed": .f90 files using fixed-format features
-    #     (c-in-col-1 comments, DEC STRUCTURE/RECORD, etc.)
-    set(_no_preprocess
-        hollerith.f
-    )
-    set(_fixed_format
-        structure_record.f90
-    )
-    # PURE procedures are incompatible with -fno-automatic (SAVE in pure=error)
-    # Override per-file for gfortran: re-enable automatic variables.
-    set(_pure_proc
-        pure_function.f90
-    )
-    if(FORT_SRC_NAME IN_LIST _no_preprocess)
-        set_source_files_properties("${FORT_SRC_ABS}" PROPERTIES
-            Fortran_PREPROCESS OFF)
-    endif()
-    if(FORT_SRC_NAME IN_LIST _fixed_format)
-        if(FC_COMPILER MATCHES "gfortran")
-            set_source_files_properties("${FORT_SRC_ABS}" PROPERTIES
-                COMPILE_FLAGS "-ffixed-form")
-        else()
-            set_source_files_properties("${FORT_SRC_ABS}" PROPERTIES
-                COMPILE_FLAGS "-fixed")
+    # Per-file Fortran flags declared via marker comments in source:
+    #   NEEDS_FNO_AUTOMATIC    → add -fno-automatic to Fortran flags
+    #   NEEDS_NO_PREPROCESS    → Fortran_PREPROCESS OFF (Hollerith + continuation)
+    #   NEEDS_FIXED_FORMAT     → -ffixed-form / -fixed (.f90 with fixed-format features)
+    #   NEEDS_NO_IMPLICIT_SAVE → -fautomatic override (PURE + -fno-automatic incompatible)
+    file(STRINGS "${FORT_SRC_ABS}" _f2c_tags REGEX "NEEDS_(FNO_AUTOMATIC|NO_PREPROCESS|FIXED_FORMAT|NO_IMPLICIT_SAVE)")
+    foreach(_tag ${_f2c_tags})
+        if(_tag MATCHES "FNO_AUTOMATIC")
+            if(FC_COMPILER MATCHES "gfortran")
+                set_source_files_properties("${FORT_SRC_ABS}" PROPERTIES COMPILE_FLAGS "-fno-automatic")
+            else()
+                set_source_files_properties("${FORT_SRC_ABS}" PROPERTIES COMPILE_FLAGS "-save")
+            endif()
+        elseif(_tag MATCHES "NO_PREPROCESS")
+            set_source_files_properties("${FORT_SRC_ABS}" PROPERTIES Fortran_PREPROCESS OFF)
+        elseif(_tag MATCHES "FIXED_FORMAT")
+            if(FC_COMPILER MATCHES "gfortran")
+                set_source_files_properties("${FORT_SRC_ABS}" PROPERTIES COMPILE_FLAGS "-ffixed-form")
+            else()
+                set_source_files_properties("${FORT_SRC_ABS}" PROPERTIES COMPILE_FLAGS "-fixed")
+            endif()
+        elseif(_tag MATCHES "NO_IMPLICIT_SAVE")
+            if(FC_COMPILER MATCHES "gfortran")
+                set_source_files_properties("${FORT_SRC_ABS}" PROPERTIES COMPILE_FLAGS "-fautomatic")
+            endif()
         endif()
-    endif()
-    if(FORT_SRC_NAME IN_LIST _pure_proc)
-        if(FC_COMPILER MATCHES "gfortran")
-            set_source_files_properties("${FORT_SRC_ABS}" PROPERTIES
-                COMPILE_FLAGS "-fautomatic")
-        endif()
-    endif()
+    endforeach()
     set_target_properties(f2c_${NAME}_${FC_COMPILER} PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
         Fortran_MODULE_DIRECTORY "${GEN_DIR}/modules")

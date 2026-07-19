@@ -1,3 +1,4 @@
+C NEEDS_NO_PREPROCESS
       program prog
       character*3 hols(4)
       data hols /1hX,2hYz,3HPqR,4hSTuv/

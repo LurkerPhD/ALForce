@@ -86,7 +86,7 @@ def main():
     parser.add_argument("--int8", action="store_true", help="INTEGER is 8 bytes (Fortran -i8)")
     parser.add_argument("--real8", action="store_true", help="REAL is 8 bytes (Fortran -r8)")
     parser.add_argument("--fno-automatic", action="store_true",
-                        help="All local variables are implicitly SAVE'd (Fortran -fno-automatic)")
+                        help="All local variables are implicitly SAVE'd (gfortran -fno-automatic / ifort -save)")
     parser.add_argument("--fc", default="gfortran", help="Fortran compiler name (gfortran, ifort, etc.)")
     args = parser.parse_args()
 

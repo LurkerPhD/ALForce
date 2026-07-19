@@ -5,6 +5,7 @@ C local variables as 'static' to match this behavior.
 C
 C This subroutine uses variable N to accumulate across calls,
 C testing that the generated C++ uses 'static' for implicit locals.
+C NEEDS_FNO_AUTOMATIC
             SUBROUTINE ACCUM(N)
             IMPLICIT INTEGER (A-Z)
             NTOT = NTOT + N

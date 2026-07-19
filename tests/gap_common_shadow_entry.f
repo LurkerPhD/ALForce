@@ -13,6 +13,7 @@ C               referenced as PREC4 = PREC1 - 1 before ENTRY points,
 C               with IMPLICIT INTEGER (A-Z) and --fno-automatic
 C     gfortran: OK
 C     deepf2c:  FAIL (duplicate declaration in generated C++)
+C NEEDS_FNO_AUTOMATIC
       subroutine s1(z)
       implicit integer (a-z)
       real z(1)

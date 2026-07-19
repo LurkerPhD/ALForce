@@ -1,4 +1,5 @@
         function method_max(a, b)
+C NEEDS_FNO_AUTOMATIC
 C this is a fortran77 comment line
 C     this is a fortran77 comment line2
             ! this is explicit declaration

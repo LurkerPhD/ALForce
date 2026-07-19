@@ -1,3 +1,4 @@
+! NEEDS_FIXED_FORMAT
 ! STRUCTURE/RECORD (DEC extension, similar to TYPE)
 ! NOTE: This is a DEC/Intel extension, not standard F90
 !       But commonly supported by many compilers

@@ -7,6 +7,7 @@ C
 C     In Fortran, ENTRY points share the subroutine's local variable stack
 C     frame. If BASGLB sets TL(1,1) = 42.0 and returns, a subsequent call to
 C     GLBBAS should see TL(1,1) == 42.0 (Fortran SAVE behavior for locals).
+C NEEDS_FNO_AUTOMATIC
 C
 C     Extracted from: benchmarks/NASTRAN-95/source/mis/basglb.f
 C     Original: ENTRY GLBBAS shares TL and COMMON /TRANX/ with BASGLB

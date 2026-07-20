@@ -1966,7 +1966,9 @@ class CppGenerator:
         shared = {}
         if getattr(self, '_common_block_info', None):
             shared["common_blocks.h"] = self._generate_common_blocks_h()
-            shared["common_blocks.cpp"] = self._generate_common_blocks_cpp()
+            _bd_blocks = self._scan_bd_initialized_commons(parse_result)
+            shared["common_blocks.cpp"] = self._generate_common_blocks_cpp(
+                bd_blocks=_bd_blocks)
 
         return {
             "files": files_output,
@@ -18036,18 +18038,17 @@ class CppGenerator:
                                      strong: bool = False) -> str:
         """Generate common_blocks.cpp with COMMON block buffer definitions.
         
-        When strong=False (default): emits __attribute__((weak)) for ALL blocks
-        (original behavior). BD-initialized blocks coexist with Fortran BLOCK DATA
-        because the weak symbol is overridden by the BD file's .data symbol.
-        
-        When strong=True: emits strong B (BSS) symbols for NON-BD blocks only.
-        These strong symbols override both the weak definition in common_blocks.cpp
-        AND Fortran COMMON (C) symbols, ensuring the correct full COMMON size.
+        When strong=False (default): emits __attribute__((weak)) for ALL blocks.
+        BD-initialized blocks always use weak so Fortran BLOCK DATA can override.
+        Non-BD blocks use strong B symbols so Fortran COMMON (C) symbols can't
+        shrink the buffer below what C++ code expects, preventing overflow into
+        adjacent COMMON blocks.
         
         Args:
             extern_only: If True, emit only extern declarations (no definition).
             bd_blocks: Set of COMMON block names that have BLOCK DATA initializers.
-            strong: If True, emit strong definitions for non-BD blocks only.
+            strong: If True, overrides the default behavior — emit strong for ALL
+                    non-BD blocks (regardless of size).  BD blocks still use weak.
         """
         if bd_blocks is None:
             bd_blocks = set()
@@ -18063,18 +18064,16 @@ class CppGenerator:
             if not total:
                 continue
             is_bd = bname in bd_blocks
-            if strong:
-                # Strong file: only emit non-BD blocks (BD blocks stay weak)
-                if is_bd:
-                    continue
-            # Skip if extern_only
+            is_strong = strong or not is_bd
+            if is_strong and is_bd:
+                continue
             lines.append(f"    // COMMON /{bname}/ ({total} bytes)")
             if not extern_only:
-                if strong:
+                if is_strong:
                     # Strong B symbol — overrides both weak and Fortran COMMON (C)
                     lines.append(f"    char {sym}[{total}];")
                 else:
-                    # Weak definition — overridden by BD data and strong anchors
+                    # Weak definition — for BD blocks so Fortran BLOCK DATA wins
                     lines.append(f"    char __attribute__((weak)) {sym}[{total}] = {{0}};")
         lines.append("} // extern \"C\"")
         lines.append("")

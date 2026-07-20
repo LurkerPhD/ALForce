@@ -1066,6 +1066,20 @@ class CppGenerator:
         # Pre-initialize accumulated COMMON block sizes (merged across ALL files).
         self._accumulated_common_sizes: dict[str, int] = {}
 
+        # Pre-pass: accumulate COMMON block sizes from ALL files so that
+        # weak COMMON definitions emitted per-file use the global max size
+        # (matching common_blocks.h/cpp which are generated after the loop).
+        # Without this, per-file weak definitions may use incomplete sizes
+        # (e.g. /XMSSG/ declared as 23 in one file and 102 in another),
+        # causing "conflicting declaration" errors when common_blocks.h
+        # includes the larger extern declaration alongside the smaller weak def.
+        _all_units = []
+        for _fi in parse_result.get("files", []):
+            if _fi.get("status") != "error":
+                _all_units.extend(_fi.get("units", []))
+        if _all_units:
+            self._build_common_block_info(_all_units)
+
         for file_info in parse_result.get("files", []):
             file_id = file_info["id"]
             source_path = file_info.get("source_path", file_info.get("path", ""))

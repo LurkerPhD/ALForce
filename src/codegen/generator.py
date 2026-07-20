@@ -3698,6 +3698,13 @@ class CppGenerator:
                     # storage and don't need their own dimension expansion.
                     if vname in equiv_map:
                         continue
+                    # Skip variables already expanded by the type-size-aware
+                    # logic above — the raw-group max_extent uses plain element
+                    # counts and would under-expand cross-type EQUIVALENCE
+                    # (e.g. REAL vs DOUBLE PRECISION), overwriting the correct
+                    # byte-adjusted expansion with an incorrect smaller one.
+                    if vname in self._equiv_expanded_sizes:
+                        continue
                     vdims = body_dims.get(vname)
                     if not vdims:
                         continue

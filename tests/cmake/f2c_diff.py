@@ -232,7 +232,7 @@ def main():
         print(f"FAIL: C++ runtime error: {out_c[:120]}", file=sys.stderr)
         sys.exit(1)
 
-    matched, diffs = compare_outputs(out_f, out_c)
+    matched, diffs = compare_outputs(out_c, out_f)
     if matched:
         print(f"PASS: {args.name}")
         sys.exit(0)

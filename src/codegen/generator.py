@@ -1872,6 +1872,17 @@ class CppGenerator:
                 self._current_file_id = ""
                 continue
 
+            # Emit weak COMMON block definitions as fallback.
+            # These provide symbol definitions when common_blocks.cpp is not linked
+            # (e.g., multi-file test builds).  __attribute__((weak)) ensures strong
+            # definitions in common_blocks.cpp override these without linker errors.
+            if getattr(self, '_common_block_info', None):
+                for bname, binfo in self._common_block_info.items():
+                    sym = binfo.get('sym', f'{bname}_')
+                    total = binfo.get('total_size', 0)
+                    if total:
+                        self._emit(f'    __attribute__((weak)) char {sym}[{total}] = {{0}};')
+
             # Close extern "C" block
             self._emit("} // extern \"C\"")
             # Emit C++ wrapper forward declarations (outside extern C)

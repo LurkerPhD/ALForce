@@ -3469,6 +3469,52 @@ class CppGenerator:
                                     break
                             if base_var in equiv_map:
                                 break
+        # Second pass: propagate COMMON bindings through cross-group chains.
+        # When group A (Y, IY, PARM(8)) is processed before group B (CORE, PARM(1)),
+        # Y is registered as a local-local base without COMMON mapping.  After
+        # group B adds parm→(core, [1], [1]), Y should become core→Y with
+        # adjusted indices so it is emitted as a COMMON alias (not a local).
+        # Scan raw groups to find local bases that need COMMON propagation.
+        _local_bases_to_common: dict[str, tuple] = {}
+        for _rg in getattr(self, '_equiv_raw_groups', []):
+            _rg_local_base = None
+            _rg_has_cm_alias = False
+            for _rvn, _rvi in _rg:
+                if _rvn in common_names:
+                    _rg_has_cm_alias = True
+                    break
+                if _rvn in equiv_map:
+                    for _rbn, _, _ in equiv_map[_rvn]:
+                        if _rbn in common_names:
+                            _rg_has_cm_alias = True
+                            break
+                if _rvn not in equiv_map and _rg_local_base is None:
+                    _rg_local_base = (_rvn, _rvi)
+            if not _rg_has_cm_alias or _rg_local_base is None:
+                continue
+            _bvn, _bvi = _rg_local_base
+            if _bvn in common_names or _bvn in equiv_map:
+                continue
+            for _rvn, _rvi in _rg:
+                if _rvn == _bvn or _rvn not in equiv_map:
+                    continue
+                for _rbn, _rbi, _rai in equiv_map[_rvn]:
+                    if _rbn in common_names:
+                        _chained = []
+                        for _k in range(len(_rbi)):
+                            _vv = int(_bvi[_k]) if _k < len(_bvi) and not isinstance(_bvi[_k], str) else 1
+                            _ra = int(_rai[_k]) if _k < len(_rai) and not isinstance(_rai[_k], str) else 1
+                            _rb = int(_rbi[_k]) if not isinstance(_rbi[_k], str) else 1
+                            _chained.append(_rb + _vv - _ra)
+                        if not _chained:
+                            _chained = _rbi[:]
+                        _local_bases_to_common[_bvn] = (_rbn, _chained, _bvi if _bvi else [1])
+                        break
+                if _bvn in _local_bases_to_common:
+                    break
+        for _bvn, (_rbn, _chi, _bvi) in _local_bases_to_common.items():
+            equiv_map.setdefault(_bvn, []).append((_rbn, _chi, _bvi))
+
         # Simplify: when an alias maps to multiple COMMON variables, keep only the
         # mapping to the COMMON variable with the smallest byte offset (the array
         # base).  Offsets are available from _common_var_offsets when called from

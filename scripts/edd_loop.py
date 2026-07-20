@@ -1149,15 +1149,26 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                             print(f"    [{_C['yellow']}WARN{_C['reset']}] git commit: {err}")
                         break  # exit retry loop, proceed to Phase 4
 
-                    # ── Verification failed: discard invalid .f files ──
-                    _cleanup_invalid_tests(changed_tests)
+                    # ── Verification failed: discard only this gap's test files ──
+                    gap_test_files = {t for t in changed_tests
+                                      if f'gap_{next_stem}' in t}
+                    _cleanup_invalid_tests(gap_test_files)
                     if verify_attempt < MAX_VERIFY_RETRIES - 1:
-                        print(f"    [{_C['yellow']}WARN{_C['reset']}] Verification failed — cleaning up and retrying Phase 1+2")
+                        print(f"    [{_C['yellow']}WARN{_C['reset']}] Verification failed — cleaning up gap files and retrying Phase 1+2")
                     else:
                         print(f"    [{_C['red']}FAIL{_C['reset']}] Verification failed after {MAX_VERIFY_RETRIES} attempts — cleaned up")
                 # ── End of Phase 1+2 retry loop ──
 
                 if not all_valid or not new_test_names:
+                    # Clean up any leftover gap test files from the last attempt
+                    gap_dir = Path('tests') / f'gap_{next_stem}'
+                    gap_file = Path('tests') / f'gap_{next_stem}.f'
+                    if gap_dir.is_dir():
+                        shutil.rmtree(gap_dir)
+                        print(f"    [{_C['yellow']}clean{_C['reset']}] removed {gap_dir}/")
+                    if gap_file.exists():
+                        gap_file.unlink(missing_ok=True)
+                        print(f"    [{_C['yellow']}clean{_C['reset']}] removed {gap_file}")
                     print(f"    [{_C['red']}FAIL{_C['reset']}] No valid test case found — will retry next cycle")
                     stem_status[next_key] = STATE_WIP
                     (build_curr / subdir / f'{next_stem}.o').unlink(missing_ok=True)

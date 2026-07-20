@@ -2717,8 +2717,7 @@ class CppGenerator:
                     _fse_implicit_emitted = set()
                     for _vn in _impl_names:
                         if _vn not in _fse_shared_names and _vn not in _fse_save_names and _vn not in _param_names and _vn not in _common_member_names:
-                            _first = _vn[0] if _vn else 'x'
-                            _c_type = self._c_type("INTEGER") if _first in 'ijklmn' else self._c_type("REAL")
+                            _c_type = self._get_implicit_type(unit, _vn)
                             _safe_name = _safe_ident(_vn)
                             _shared_name = f"_f2c_shared_{name.lower()}_{_safe_name}"
                             self._emit(f"static {_c_type} {_shared_name} = {{0}};")

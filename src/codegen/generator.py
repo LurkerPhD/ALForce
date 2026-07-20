@@ -2641,6 +2641,18 @@ class CppGenerator:
                         for _vi in _s.get("variables", []):
                             if isinstance(_vi, dict):
                                 _common_member_names.add(_vi.get("name", "").lower())
+                # Also collect EQUIVALENCE alias names — they are emitted as
+                # reinterpret_cast/reference aliases by _emit_equivalence_refs
+                # and must not get _f2c_shared_* promotion.
+                for _s in _func_body:
+                    if isinstance(_s, dict) and _s.get("__type__") == "Equivalence":
+                        for _grp in _s.get("groups", []):
+                            if isinstance(_grp, list):
+                                for _vi in _grp:
+                                    if isinstance(_vi, dict):
+                                        _vn = _vi.get("name", "").lower()
+                                        if _vn:
+                                            _common_member_names.add(_vn)
                 for _s in _func_body:
                     if isinstance(_s, dict):
                         _st = _s.get("__type__", "")

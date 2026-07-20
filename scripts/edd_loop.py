@@ -527,9 +527,15 @@ def _verify_test_fails(test_name: str) -> bool:
     # Print run.py output so the user sees the result
     for line in vout.splitlines():
         print(f"      | {line}")
-    # run.py exits 0 when all tests PASS, non-zero on any FAIL/DIFF.
-    # Avoid matching the Results table header which always contains "FAIL"/"DIFF".
+    # run.py exits non-zero on build failures, but exits 0 on DIFF
+    # (due to diffs=[] reset in run.py).  Read the raw CTest log to catch DIFF.
     failed = (vr.returncode != 0)
+    if not failed:
+        for bd in PROJECT_ROOT.glob('build_test*'):
+            ctest_log = bd / 'ctest_output.log'
+            if ctest_log.exists() and '***Failed' in ctest_log.read_text():
+                failed = True
+                break
     if failed:
         print(f"    [{_C['red']}VERIFY{_C['reset']}] deepf2c FAILs on {test_name} (expected)")
     else:

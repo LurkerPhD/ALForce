@@ -450,7 +450,7 @@ _ALL_FAILS     = (STATE_BUILD, STATE_DIFF, STATE_TIMEOUT, STATE_SLOW, STATE_CRAS
 RETRY_RESET_STATES = (
     STATE_WIP,
     STATE_BUILD,
-    # STATE_CRASHED,
+    STATE_CRASHED,
     # STATE_DIFF,
     # STATE_SLOW,
     # STATE_TIMEOUT,
@@ -461,7 +461,7 @@ RETRY_RESET_STATES = (
 # Edit this list to control which failures get the agent loop.
 FIX_TRIGGER_STATES = (
     STATE_BUILD,
-    # STATE_CRASHED,
+    STATE_CRASHED,
     # STATE_DIFF,
     # STATE_SLOW,
     # STATE_TIMEOUT,
@@ -527,7 +527,9 @@ def _verify_test_fails(test_name: str) -> bool:
     # Print run.py output so the user sees the result
     for line in vout.splitlines():
         print(f"      | {line}")
-    failed = ('FAIL' in vout or 'DIFF' in vout or '***Failed' in vout)
+    # run.py exits 0 when all tests PASS, non-zero on any FAIL/DIFF.
+    # Avoid matching the Results table header which always contains "FAIL"/"DIFF".
+    failed = (vr.returncode != 0)
     if failed:
         print(f"    [{_C['red']}VERIFY{_C['reset']}] deepf2c FAILs on {test_name} (expected)")
     else:
@@ -1088,8 +1090,24 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                             continue
                         break
 
-                    # ── Verify B: test must FAIL on deepf2c ──
+                    # ── Verify B: multi-file tests must have CMakeLists.txt + f2c_convert.txt ──
                     all_valid = True
+                    for tn in sorted(new_test_names):
+                        test_dir = Path('tests') / tn
+                        if test_dir.is_dir():
+                            cmake = test_dir / 'CMakeLists.txt'
+                            convert = test_dir / 'f2c_convert.txt'
+                            missing = []
+                            if not cmake.exists():
+                                missing.append('CMakeLists.txt')
+                            if not convert.exists():
+                                missing.append('f2c_convert.txt')
+                            if missing:
+                                print(f"    [{_C['red']}VERIFY FAIL{_C['reset']}] {tn}/ missing: {', '.join(missing)}")
+                                all_valid = False
+                                break
+
+                    # ── Verify C: test must FAIL on deepf2c ──
                     for tn in sorted(new_test_names):
                         print(f"    Verifying {tn} ...")
                         if not _verify(_verify_test_fails(tn),
@@ -1104,17 +1122,25 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                     if all_valid:
                         # ── Verification passed: commit valid test files ──
                         print(f"    [{_C['cyan']}fix phase 2b/4{_C['reset']}] Committing gap test ...")
-                        test_files = _collect_new_test_files(tests_before, _snapshot_test_files())
-                        if test_files:
-                            commit_msg = f"gap: {next_stem} — {fail_summary[:60]}"
-                            subprocess.run(['git', 'add'] + test_files, cwd=PROJECT_ROOT, check=False)
-                            cr = subprocess.run(['git', 'commit', '-m', commit_msg],
-                                                cwd=PROJECT_ROOT, capture_output=True, text=True)
-                            if cr.returncode == 0:
-                                print(f"    [{_C['green']}OK{_C['reset']}] Committed: {commit_msg[:80]}")
+                        commit_msg = f"gap: {next_stem} — {fail_summary[:60]}"
+                        # For multi-file tests, git-add the whole directory so that
+                        # CMakeLists.txt, f2c_convert.txt, and all .f files go in together.
+                        # For single-file tests, add the .f directly.
+                        add_args = []
+                        for tn in sorted(new_test_names):
+                            p = Path('tests') / tn
+                            if p.is_dir():
+                                add_args.append(str(p) + '/')
                             else:
-                                err = (cr.stdout + cr.stderr)[-200:]
-                                print(f"    [{_C['yellow']}WARN{_C['reset']}] git commit: {err}")
+                                add_args.append(str(p.with_suffix('.f')))
+                        subprocess.run(['git', 'add'] + add_args, cwd=PROJECT_ROOT, check=False)
+                        cr = subprocess.run(['git', 'commit', '-m', commit_msg],
+                                            cwd=PROJECT_ROOT, capture_output=True, text=True)
+                        if cr.returncode == 0:
+                            print(f"    [{_C['green']}OK{_C['reset']}] Committed: {commit_msg[:80]}")
+                        else:
+                            err = (cr.stdout + cr.stderr)[-200:]
+                            print(f"    [{_C['yellow']}WARN{_C['reset']}] git commit: {err}")
                         break  # exit retry loop, proceed to Phase 4
 
                     # ── Verification failed: discard invalid .f files ──

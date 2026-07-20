@@ -1,0 +1,5 @@
+      PROGRAM MAIN
+      EXTERNAL MYENT
+      CALL MYENT(42)
+      STOP
+      END

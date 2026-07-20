@@ -3524,13 +3524,31 @@ class CppGenerator:
             return
         # Build body_dims: dimension info from body declarations
         body_dims: dict[str, list] = {}
+        # Also track element type sizes for cross-type EQUIVALENCE
+        # (e.g., REAL vs DOUBLE PRECISION) so the byte-level span
+        # can be computed correctly.
+        body_elem_sizes: dict[str, int] = {}
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                vt = stmt.get("var_type", "")
+                decl_kind = stmt.get("kind", 0)
+                decl_char_len = stmt.get("length", 0)
                 for vi in stmt.get("variables", []):
                     vn = vi.get("name", "").lower()
                     dd = vi.get("dimension", [])
                     if vn and dd:
                         body_dims[vn] = dd
+                        # Compute element size for this variable
+                        vi_kind = vi.get("kind", 0) or decl_kind
+                        vi_char_len = vi.get("char_len", 0) or decl_char_len
+                        body_elem_sizes[vn] = self._fortran_type_size(vt, vi_kind, vi_char_len)
+
+        def _elem_size(vn: str, default: int = 4) -> int:
+            """Get byte size of one element for variable vn."""
+            return body_elem_sizes.get(vn,
+                   body_elem_sizes.get(vn.lower(),
+                   getattr(self, 'real_width', 4)))
+
         for aname, (bname, bindices, aindices) in list(equiv_map.items()):
             if bname in common_names:
                 # COMMON-based: already handled by COMMON block extension
@@ -3590,7 +3608,15 @@ class CppGenerator:
             # Save original write size and track expanded size
             if bname.lower() not in self._equiv_write_sizes:
                 self._equiv_write_sizes[bname.lower()] = base_size if base_size > 0 else 1
-            group_span = max(base_size, _ptr_off + alias_size)
+            # Account for type size differences: when alias and base have
+            # different element sizes (e.g., REAL vs DOUBLE PRECISION),
+            # group_span must cover alias_size * alias_elem_size bytes
+            # expressed in base-element units.
+            _b_esize = _elem_size(bname, 4)
+            _a_esize = _elem_size(aname, 4)
+            _byte_span = _ptr_off * _b_esize + alias_size * _a_esize
+            _adj_span = (_byte_span + _b_esize - 1) // _b_esize
+            group_span = max(base_size, _adj_span)
             if base_size > 0 and group_span > base_size:
                 self._equiv_expanded_sizes[bname.lower()] = group_span
                 # Save original multi-dimensional dimensions before overwriting

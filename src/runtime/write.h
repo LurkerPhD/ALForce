@@ -2140,8 +2140,11 @@ struct write_builder {
     }
 
     // ── operator, for regular values ──
+    // Take by value to force materialization of type-punned COMMON
+    // block accesses at call sites.  Without this, -O3 may elide
+    // subsequent writes (gap_xcsa_2 cross-file type mismatch).
     template<typename T>
-    write_builder& operator,(const T& val) {
+    write_builder& operator,(T val) {
         if (!fp || _nested) return *this;
         // If a nested write occurred since the last comma (e.g. from a
         // function call in the I/O list), advance the record to match
@@ -2434,7 +2437,7 @@ inline void f2c_flush_fortran_unit(int unit) {
     }
 }
 
-inline write_builder write(int unit) {
+inline __attribute__((noinline)) write_builder write(int unit) {
     f2c_flush_fortran_unit(unit);
     return write_builder(units().get_fp(unit), unit);
 }

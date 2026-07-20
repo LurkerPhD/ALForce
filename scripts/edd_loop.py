@@ -1168,7 +1168,14 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                 print(f"    [{_C['cyan']}fix phase 4/4{_C['reset']}] Running tdd_loop.py --update for TDD fix ...")
                 loop_cmd = [sys.executable, str(PROJECT_ROOT / 'tdd_loop.py'),
                            '--agent', agent, '--update', '--wait', '5']
-                lr = subprocess.run(loop_cmd, cwd=PROJECT_ROOT, timeout=3600)
+                try:
+                    lr = subprocess.run(loop_cmd, cwd=PROJECT_ROOT, timeout=3600)
+                except subprocess.TimeoutExpired:
+                    print(f"    [{_C['red']}TIMEOUT{_C['reset']}] tdd_loop.py timed out after 3600s — treating as failure")
+                    stem_status[next_key] = STATE_WIP
+                    (build_curr / subdir / f'{next_stem}.o').unlink(missing_ok=True)
+                    _save()
+                    continue
 
                 # ── Verify C: tdd_loop.py MUST NOT modify tests/ ──
                 tests_dirty = _git_diff_dir('tests')

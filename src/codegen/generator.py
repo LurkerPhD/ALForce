@@ -363,28 +363,6 @@ class CppGenerator:
                     pass
         return 1  # default Fortran lower bound
 
-    def _is_ptr_based_array(self, name: str) -> bool:
-        """Check if a variable is a pointer-based array (parameter or * dim).
-        Pointer-based arrays are passed as raw pointers, not stack arrays.
-        Cray pointer pointees are also pointer-based."""
-        if name.lower() in self._pointee_map:
-            return True
-        dims = self._get_var_dim(name)
-        if not dims:
-            return False
-        for d in dims:
-            if isinstance(d, list) and len(d) > 0:
-                val = d[0]
-                if isinstance(val, str) and val in ("*", ":"):
-                    return True
-                if isinstance(val, str) and not val.lstrip('-').isdigit():
-                    return True
-                if len(d) >= 2:
-                    hi = d[1]
-                    if isinstance(hi, str) and hi in ("*", ":"):
-                        return True
-        return False
-
     # ── Assumed-shape dimension helpers ─────────────────────────
     _assumed_shape_params: dict = {}  # {pname_low: [shape_param_name_1, ...]}
                                       # Set during function/subroutine emission.
@@ -914,42 +892,6 @@ class CppGenerator:
                                     ctype = "f2c::fstring<1>"
                             parent_vars[vn] = (ctype, is_array, char_len)
         return parent_vars
-
-    def _get_parent_host_vars_for_contained(self, contained: dict, parent: dict) -> list:
-        """Find which parent host variables are referenced in a contained subprogram.
-
-        Returns list of (varname, ctype, is_array) tuples for parent variables
-        that are used by the contained subprogram but not declared locally.
-        """
-        # Collect parent's local variable declarations
-        parent_vars = self._get_parent_declared_vars(parent)
-
-        # Collect parameter names and local declaration names of contained sub
-        contained_param_names = set()
-        for p in contained.get("params", []):
-            pname = p.get("name", "").lower()
-            if pname:
-                contained_param_names.add(pname)
-        contained_declared = set(contained_param_names)
-        for stmt in contained.get("body", []):
-            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
-                for vi in stmt.get("variables", []):
-                    if isinstance(vi, dict):
-                        vn = vi.get("name", "").lower()
-                        if vn:
-                            contained_declared.add(vn)
-
-        # Scan body for references to parent vars
-        referenced = set()
-        self._collect_contained_refs(contained.get("body", []), referenced, contained_declared)
-
-        # Intersect with parent vars
-        result = []
-        for vn in referenced:
-            if vn in parent_vars:
-                ctype, is_array, char_len = parent_vars[vn]
-                result.append((vn, ctype, is_array))
-        return result
 
     def _collect_contained_refs(self, body: list, refs: set, declared: set):
         """Collect all variable names referenced in a body (recursive)."""
@@ -3561,43 +3503,6 @@ class CppGenerator:
                 merged[aname] = eq_list[0]
         return merged
 
-    def _collect_equiv_alias_names(self, body: list, common_names: set) -> set:
-        """Return set of EQUIVALENCE alias variable names (not base names).
-
-        For each EQUIVALENCE group, the first variable with indices (or the
-        first variable for scalar-to-scalar) is the base.  All other variables
-        in the group are aliases.  Commmon variables are always bases.
-        """
-        aliases = set()
-        for stmt in body:
-            if isinstance(stmt, dict) and stmt.get("__type__") == "Equivalence":
-                for group in stmt.get("groups", []):
-                    if not group or len(group) < 2:
-                        continue
-                    # Find if any variable in this group is a COMMON variable
-                    base_var = None
-                    for var in group:
-                        vname = var.get("name", "").lower()
-                        if vname in common_names:
-                            base_var = vname
-                            break
-                    if base_var is None:
-                        # Local-to-local: first variable with indices is base
-                        for var in group:
-                            indices = var.get("indices", [])
-                            if indices:
-                                base_var = var.get("name", "").lower()
-                                break
-                    if base_var is None:
-                        # Scalar-to-scalar: first variable is base
-                        base_var = group[0].get("name", "").lower()
-                    # All other variables are aliases
-                    for var in group:
-                        vname = var.get("name", "").lower()
-                        if vname != base_var:
-                            aliases.add(vname)
-        return aliases
-
     def _expand_equiv_storage(self, equiv_map: dict, body: list, common_names: set):
         """Expand EQUIVALENCE storage variables to accommodate aliases.
         
@@ -3700,6 +3605,46 @@ class CppGenerator:
                             if isinstance(vi, dict) and vi.get("name", "").lower() == bname:
                                 vi["dimension"] = [[group_span]]
                                 break
+                # Propagate upstream: if base is itself an EQUIVALENCE alias,
+                # the expansion must reach the ultimate storage variable.
+                # E.g. QQQINV aliases CMT, which aliases CTM.  Expanding CMT's
+                # declared dimension is useless (CMT emits as pointer).  CTM
+                # needs the expansion.
+                _chain_name = bname.lower()
+                _chain_offset = 0
+                while _chain_name in equiv_map:
+                    _nb, _nbi, _nai = equiv_map[_chain_name]
+                    if _nb in common_names:
+                        break
+                    # Compute flat offset from _chain_name to _nb
+                    _ndims = body_dims.get(_nb, [])
+                    if _nbi and _nai and len(_nbi) >= 2 and len(_nai) >= 2 and len(_ndims) >= 1:
+                        _d0 = int(_ndims[0][0]) if isinstance(_ndims[0], list) else int(_ndims[0])
+                        _noff = ((int(_nbi[0]) - 1) + (int(_nbi[1]) - 1) * _d0) - \
+                                ((int(_nai[0]) - 1) + (int(_nai[1]) - 1) * _d0)
+                    elif _nbi and _nai:
+                        _noff = int(_nbi[0]) - int(_nai[0])
+                    else:
+                        _noff = 0
+                    _chain_offset += _noff
+                    _chain_name = _nb.lower()
+                if _chain_name != bname.lower():
+                    # Propagate expansion to ultimate base
+                    _ult_dims = body_dims.get(_chain_name)
+                    if _ult_dims:
+                        _ult_size = self._compute_total_size(_ult_dims)
+                        _ult_span = group_span + _chain_offset
+                        if _ult_span > _ult_size:
+                            self._equiv_expanded_sizes[_chain_name] = _ult_span
+                            _orig_ult_dims = body_dims.get(_chain_name, [])
+                            if len(_orig_ult_dims) >= 2:
+                                self._equiv_orig_dims[_chain_name] = list(_orig_ult_dims)
+                            for stmt in body:
+                                if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                                    for vi in stmt.get("variables", []):
+                                        if isinstance(vi, dict) and vi.get("name", "").lower() == _chain_name:
+                                            vi["dimension"] = [[_ult_span]]
+                                            break
 
     def _merge_equiv_data_values(self, data_map: dict, common_names: set):
         """Merge DATA values across EQUIVALENCE groups into expanded base arrays.
@@ -17164,19 +17109,6 @@ class CppGenerator:
         chars = chars.replace('\\', '\\\\').replace('"', '\\"')
         return f'f2c::hollerith<{c_type}>("{chars}")'
 
-    @staticmethod
-    def _hollerith_int_size_static(c_type: str) -> int:
-        """Determine integer byte size from C++ type name for Hollerith packing."""
-        ct = c_type.lower()
-        if 'f2c_i4' in ct or 'int32_t' in ct:
-            return 4
-        elif 'f2c_i2' in ct or 'int16_t' in ct:
-            return 2
-        elif 'f2c_i1' in ct or 'int8_t' in ct:
-            return 1
-        else:
-            return 8  # f2c_integer, f2c_i8, int64_t
-
     def _hollerith_int_size(self, c_type: str) -> int:
         """Determine integer byte size from C++ type name for Hollerith packing.
         Respects the configured integer width."""
@@ -17265,53 +17197,6 @@ class CppGenerator:
             if not (isinstance(raw[0], str) and raw[0] == "HOLLERITH"):
                 return ctype + "{" + str(raw[0]) + ", " + str(raw[1]) + "}"
         return str(raw)
-
-    @staticmethod
-    def _fmt_to_printf(fmt: str) -> str:
-        """Convert single Fortran format spec like '(i4)' to printf '%4d'."""
-        import re
-        inner = fmt.strip("'\"() ")
-        m = re.match(r'^(\d*)([ifedalgx])(\d*)', inner, re.IGNORECASE)
-        if m:
-            c_char = {'i':'d','f':'f','e':'e','d':'e','a':'s','l':'d','g':'g','x':'s'}.get(m.group(2).lower(),'g')
-            width = m.group(3) or ''
-            return f'%{width}{c_char}'
-        return '%g'
-
-    def _convert_format(self, fmt_str: str) -> str:
-        """Convert Fortran FORMAT string to C printf format (simplified)."""
-        if not fmt_str or fmt_str == "*":
-            return '"%g\\n"'
-        # Strip quotes
-        fmt_str = fmt_str.strip("'\"")
-        # Basic conversions: I → %d, F → %f, E → %e, A → %s, X → space
-        result = []
-        i = 0
-        while i < len(fmt_str):
-            c = fmt_str[i]
-            if c == "(":
-                result.append('"')
-            elif c == ")":
-                result.append('"')
-            elif c == ",":
-                result.append(" ")
-            elif c.upper() == "I":
-                result.append("%d")
-            elif c.upper() == "F":
-                result.append("%f")
-            elif c.upper() == "E":
-                result.append("%e")
-            elif c.upper() == "A":
-                result.append("%s")
-            elif c.upper() == "X":
-                result.append(" ")
-            elif c.isdigit():
-                # Skip width specifiers for now
-                pass
-            else:
-                result.append(c)
-            i += 1
-        return '"' + "".join(result) + '\\n"'
 
     # ── Name mangling ─────────────────────────────────────────
 
@@ -18083,72 +17968,4 @@ class CppGenerator:
             return ""
         return "\n".join(lines)
 
-    def _generate_abi_config_h(self) -> str:
-        """Generate abi_config.h with configurable Fortran type typedefs."""
-        return """// Generated by deepf2c — ABI configuration
-// ═══════════════════════════════════════════════════════════════
-// Fortran type widths can be changed via compiler flags.
-// Adjust the typedefs below to match your Fortran compilation:
-//
-//   gfortran -fdefault-real-8    → using f2c_real = double;
-//   gfortran -fdefault-integer-8 → using f2c_integer = int64_t;
-//   ifort -r8                    → using f2c_real = double;
-//   ifort -i8                    → using f2c_integer = int64_t;
-// ═══════════════════════════════════════════════════════════════
-#pragma once
-#include <cstdint>
 
-// ── Platform export macros ──
-#if defined(_WIN32) || defined(_WIN64)
-  #ifdef F2C_EXPORTS
-    #define F2C_API __declspec(dllexport)
-  #else
-    #define F2C_API __declspec(dllimport)
-  #endif
-#else
-  #define F2C_API __attribute__((visibility("default")))
-#endif
-
-// ── Fortran type aliases (adjust to match compiler flags) ──
-// Default: matches gfortran/ifort defaults on x86_64 Linux
-
-using f2c_integer = int32_t;     // INTEGER, INTEGER*4
-using f2c_i2      = int16_t;     // INTEGER*2
-using f2c_i8      = int64_t;     // INTEGER*8
-using f2c_real    = float;       // REAL, REAL*4
-using f2c_r8      = double;      // REAL*8 (always 8 bytes)
-using f2c_double  = double;      // DOUBLE PRECISION (may be long double with -fdefault-real-8)
-using f2c_logical = int32_t;     // LOGICAL
-using f2c_l1      = int8_t;      // LOGICAL*1
-using f2c_l2      = int16_t;     // LOGICAL*2
-
-// Complex types (Fortran memory layout: {real, imag})
-struct f2c_complex  { f2c_real r, i; };
-struct f2c_dcomplex { f2c_double r, i; };
-
-// ── Intrinsic function wrappers ──
-namespace f2c {
-
-inline f2c_real sign_real(f2c_real a, f2c_real b)   { return b >= 0 ? fabsf(a) : -fabsf(a); }
-inline f2c_double sign_double(f2c_double a, f2c_double b) { return b >= 0 ? fabs(a) : -fabs(a); }
-inline f2c_integer sign_int(f2c_integer a, f2c_integer b) { return b >= 0 ? abs(a) : -abs(a); }
-inline f2c_real dim_real(f2c_real a, f2c_real b)       { return a > b ? a - b : 0.0f; }
-inline f2c_double dim_double(f2c_double a, f2c_double b) { return a > b ? a - b : 0.0; }
-inline f2c_integer dim_int(f2c_integer a, f2c_integer b) { return a > b ? a - b : 0; }
-inline f2c_integer mod_int(f2c_integer a, f2c_integer b) { return a % b; }
-inline f2c_integer nint(f2c_real a) { return (f2c_integer)(a >= 0 ? a + 0.5f : a - 0.5f); }
-
-} // namespace f2c
-"""
-
-    def _generate_column_major_h(self) -> str:
-        """Generate column_major.h."""
-        return """// Generated by deepf2c — Column-major array access macros
-#pragma once
-
-// Fortran uses column-major order. These macros enable
-// 1-based indexing with column-major layout.
-
-#define F2C_IDX2(i, j, d1) (((j)-1)*(d1) + ((i)-1))
-#define F2C_IDX3(i, j, k, d1, d2) (((k)-1)*(d1)*(d2) + ((j)-1)*(d1) + ((i)-1))
-"""

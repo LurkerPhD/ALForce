@@ -2653,6 +2653,18 @@ class CppGenerator:
                                         _vn = _vi.get("name", "").lower()
                                         if _vn:
                                             _common_member_names.add(_vn)
+                # Also collect EQUIVALENCE alias names — they are emitted as
+                # reinterpret_cast/reference aliases by _emit_equivalence_refs
+                # and must not get _f2c_shared_* promotion.
+                for _s in _func_body:
+                    if isinstance(_s, dict) and _s.get("__type__") == "Equivalence":
+                        for _grp in _s.get("groups", []):
+                            if isinstance(_grp, list):
+                                for _vi in _grp:
+                                    if isinstance(_vi, dict):
+                                        _vn = _vi.get("name", "").lower()
+                                        if _vn:
+                                            _common_member_names.add(_vn)
                 for _s in _func_body:
                     if isinstance(_s, dict):
                         _st = _s.get("__type__", "")
@@ -7370,12 +7382,12 @@ class CppGenerator:
         # Emit reference aliases for file-scope shared SAVE'd variables (used by entries)
         if _entry_save_names:
             for vn in sorted(_entry_save_names):
-                self._emit(f"auto& {vn} = _f2c_save_{name.lower()}_{vn};")
+                self._emit(f"auto& {_safe_ident(vn)} = _f2c_save_{name.lower()}_{_safe_ident(vn)};")
                 self._emitted_vars.add(vn)
         # Emit reference aliases for file-scope shared local variables (used by entries)
         if _entry_shared_locals:
             for vn in sorted(_entry_shared_locals):
-                self._emit(f"auto& {vn} = _f2c_shared_{name.lower()}_{vn};")
+                self._emit(f"auto& {_safe_ident(vn)} = _f2c_shared_{name.lower()}_{_safe_ident(vn)};")
                 self._emitted_vars.add(vn)
                 self._pending_merge_decls.pop(vn, None)
 
@@ -7939,7 +7951,7 @@ class CppGenerator:
                                 if _vn in _entry_shared_locals and _dd:
                                     self._declared_dims[_vn] = _dd
                 for vn in sorted(_entry_shared_locals):
-                    self._emit(f"auto& {vn} = _f2c_shared_{parent_name.lower()}_{vn};")
+                    self._emit(f"auto& {_safe_ident(vn)} = _f2c_shared_{parent_name.lower()}_{_safe_ident(vn)};")
                     self._emitted_vars.add(vn)
             
             # Implicit variable declarations from entry body
@@ -8370,7 +8382,7 @@ class CppGenerator:
         if parent_save_names:
             parent_name = parent.get("name", "unknown")
             for vn in sorted(parent_save_names):
-                self._emit(f"auto& {vn} = _f2c_save_{parent_name.lower()}_{vn};")
+                self._emit(f"auto& {_safe_ident(vn)} = _f2c_save_{parent_name.lower()}_{_safe_ident(vn)};")
                 self._emitted_vars.add(vn)
         # Emit reference aliases for file-scope shared local variables (used by entries)
         if _entry_shared_locals:
@@ -8388,7 +8400,7 @@ class CppGenerator:
             for vn in sorted(_entry_shared_locals):
                 if vn in param_names:
                     continue
-                self._emit(f"auto& {vn} = _f2c_shared_{parent_name.lower()}_{vn};")
+                self._emit(f"auto& {_safe_ident(vn)} = _f2c_shared_{parent_name.lower()}_{_safe_ident(vn)};")
                 self._emitted_vars.add(vn)
 
         # ── COMMON variable references (shared from parent) ──
@@ -9201,12 +9213,12 @@ class CppGenerator:
         # Emit reference aliases for file-scope shared SAVE'd variables (used by entries)
         if _entry_save_names:
             for vn in sorted(_entry_save_names):
-                self._emit(f"auto& {vn} = _f2c_save_{name.lower()}_{vn};")
+                self._emit(f"auto& {_safe_ident(vn)} = _f2c_save_{name.lower()}_{_safe_ident(vn)};")
                 self._emitted_vars.add(vn)
         # Emit reference aliases for file-scope shared local variables (used by entries)
         if _entry_shared_locals:
             for vn in sorted(_entry_shared_locals):
-                self._emit(f"auto& {vn} = _f2c_shared_{name.lower()}_{vn};")
+                self._emit(f"auto& {_safe_ident(vn)} = _f2c_shared_{name.lower()}_{_safe_ident(vn)};")
                 self._emitted_vars.add(vn)
                 self._pending_merge_decls.pop(vn, None)
 
@@ -9637,14 +9649,14 @@ class CppGenerator:
 
             # Add reference aliases for shared SAVE'd variables
             for vn in sorted(entry_save_names):
-                self._emit(f"auto& {vn} = _f2c_save_{name.lower()}_{vn};")
+                self._emit(f"auto& {_safe_ident(vn)} = _f2c_save_{name.lower()}_{_safe_ident(vn)};")
                 self._emitted_vars.add(vn)
             # Add reference aliases for file-scope shared local variables
             # (exclude names that are this entry's own parameters — they are cast from void*)
             _param_names_entry = {p.get("name", "").lower() for p in eparams}
             for vn in sorted(entry_shared_locals):
                 if vn not in _param_names_entry:
-                    self._emit(f"auto& {vn} = _f2c_shared_{name.lower()}_{vn};")
+                    self._emit(f"auto& {_safe_ident(vn)} = _f2c_shared_{name.lower()}_{_safe_ident(vn)};")
                     self._emitted_vars.add(vn)
                     # Register the type in _local_var_types so temp variable generation works
                     if vn in self._local_var_types:

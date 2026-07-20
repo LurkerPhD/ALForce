@@ -1,0 +1,5 @@
+      PROGRAM MAIN
+      EXTERNAL XGPIBS, OPTPR2
+      CALL XGPIBS
+      STOP
+      END

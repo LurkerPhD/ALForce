@@ -3501,6 +3501,30 @@ class CppGenerator:
                             equiv_map.setdefault(vname, []).append(
                                 (base_var, base_indices if base_indices else [1],
                                  indices if indices else [1]))
+                    # If base_var is not a COMMON variable but one of its aliases
+                    # IS already mapped to a COMMON variable (via a previous group),
+                    # also add base_var as an alias of that COMMON variable with
+                    # chain-adjusted indices.  Without this, base_var falls through
+                    # to a standalone declaration instead of being a COMMON alias.
+                    for var in group:
+                        vname = var.get("name", "").lower()
+                        indices = var.get("indices", [])
+                        if vname != base_var and vname in equiv_map:
+                            for (_cb, _cbi, _cai) in equiv_map[vname]:
+                                if _cb in common_names:
+                                    _chained = []
+                                    for i in range(len(_cbi)):
+                                        _vni = int(indices[i]) if i < len(indices) and not isinstance(indices[i], str) else 1
+                                        _cai_ = int(_cai[i]) if i < len(_cai) and not isinstance(_cai[i], str) else 1
+                                        _cbi_ = int(_cbi[i]) if not isinstance(_cbi[i], str) else 1
+                                        _chained.append(_cbi_ + _vni - _cai_)
+                                    if not _chained:
+                                        _chained = _cbi[:]
+                                    equiv_map.setdefault(base_var, []).append(
+                                        (_cb, _chained, base_indices if base_indices else [1]))
+                                    break
+                            if base_var in equiv_map:
+                                break
         # Simplify: when an alias maps to multiple COMMON variables, keep only the
         # mapping to the COMMON variable with the smallest byte offset (the array
         # base).  Offsets are available from _common_var_offsets when called from

@@ -8664,12 +8664,18 @@ class CppGenerator:
                             self._extern_sub_decls.discard(_sym_name)
 
         # Emit forward decls for functions actually called in the entry
-        # body + shared trailing body.  Do NOT replay the global
-        # _file_extern_decls (which accumulates externs from ALL functions
-        # in the file) — that would inject spurious declarations like
-        # intrinsic TRIM from other files into this entry function.
+        # body + shared trailing body.  Also replay saved extern decls
+        # from the parent function (_file_extern_decls) which may include
+        # implicitly-external subroutines (e.g. CALL SUB1) that the body
+        # scan may miss (e.g. when the called function is defined in another
+        # file and appears in _known_subroutines, or is not caught by
+        # _pre_collect_extern_calls for the entry body).  An unused extern
+        # forward decl is harmless; a missing one causes a compile error.
         self._pre_collect_extern_calls(_all_entry_body)
         self._deep_scan_extern_calls(_all_entry_body)
+        if getattr(self, '_file_extern_decls', None):
+            for d in sorted(self._file_extern_decls):
+                self._emit(d)
         self._flush_pending_extern()
 
         # Pre-scan shared body for DO loop variables and declare them at

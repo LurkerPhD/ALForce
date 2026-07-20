@@ -3672,6 +3672,52 @@ class CppGenerator:
                                             vi["dimension"] = [[_ult_span]]
                                             break
 
+        # Also expand local variables based on raw EQUIVALENCE groups.
+        # When a variable (PARM) appears in both a local and COMMON group,
+        # the merge redirects it to COMMON, leaving local aliases unexpanded.
+        # Scan raw groups to find the max extent and expand only NON-ALIAS
+        # local members whose declared size is insufficient.
+        if hasattr(self, '_equiv_raw_groups'):
+            for group in self._equiv_raw_groups:
+                max_extent = 0
+                for vname, vidx in group:
+                    start = vidx[0] if vidx else 1
+                    vdims = body_dims.get(vname)
+                    if vdims:
+                        end = start + self._compute_total_size(vdims) - 1
+                    else:
+                        end = start
+                    max_extent = max(max_extent, end)
+                if max_extent <= 0:
+                    continue
+                for vname, vidx in group:
+                    if vname in common_names:
+                        continue
+                    # Skip variables that are EQUIVALENCE aliases (emitted
+                    # as reinterpret_cast pointers) — they use another var's
+                    # storage and don't need their own dimension expansion.
+                    if vname in equiv_map:
+                        continue
+                    vdims = body_dims.get(vname)
+                    if not vdims:
+                        continue
+                    vsz = self._compute_total_size(vdims)
+                    start = vidx[0] if vidx else 1
+                    need = start + vsz - 1
+                    if need < max_extent:
+                        span = max(vsz, max_extent - start + 1)
+                        if span > vsz:
+                            self._equiv_expanded_sizes[vname] = span
+                            _orig_md = body_dims.get(vname, [])
+                            if len(_orig_md) >= 2:
+                                self._equiv_orig_dims[vname] = list(_orig_md)
+                            for stmt in body:
+                                if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                                    for vi in stmt.get("variables", []):
+                                        if isinstance(vi, dict) and vi.get("name", "").lower() == vname:
+                                            vi["dimension"] = [[span]]
+                                            break
+
     def _merge_equiv_data_values(self, data_map: dict, common_names: set):
         """Merge DATA values across EQUIVALENCE groups into expanded base arrays.
 

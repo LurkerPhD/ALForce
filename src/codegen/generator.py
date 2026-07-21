@@ -14676,8 +14676,12 @@ class CppGenerator:
                 else:
                     is_static = True
                     first_val = init_vals[0]
-                    # If implicit type is REAL but DATA value is integer, prefer INTEGER
-                    if isinstance(first_val, int) and c_type == self._c_type("REAL"):
+                    # If implicit type is REAL but DATA value is integer, prefer INTEGER.
+                    # Skip this override for EQUIVALENCE storage bases — changing the
+                    # base variable's type would break EQUIVALENCE aliases that use
+                    # the implicit type (e.g. REAL SOLU aliased to INTEGER-base SOLREC).
+                    if (isinstance(first_val, int) and c_type == self._c_type("REAL")
+                            and vname not in getattr(self, '_equiv_expanded_sizes', {})):
                         c_type = self._c_type("INTEGER")
                     if len(init_vals) > 1 and dims:
                         # Array with multiple DATA values: build braced init list
@@ -15052,9 +15056,14 @@ class CppGenerator:
                             if not _is_equiv_md:
                                 _static_kw = "static " if (is_static and self.current_function) else ""
                                 _skip_init = (is_static and self.current_function and init_str == " = {0}")
-                                if init_str.startswith(" = {") and not self.current_function:
+                                _is_equiv_base = vname in getattr(self, '_equiv_expanded_sizes', {})
+                                if (init_str.startswith(" = {") and not self.current_function) or (_is_equiv_base and init_str.startswith(" = {") and not _skip_init):
                                     _vals1 = init_str[3:]
-                                    self._emit(f"{_static_kw}static constexpr {c_type} _f2c_tmp_{_sn1}[] = {_vals1};")
+                                    # For EQUIVALENCE bases, size the temp C array to the
+                                    # expanded dim so the owning-pointer constructor copies
+                                    # the right number of elements (excess is zero-filled).
+                                    _tmp_dim = dim_expr if _is_equiv_base else ""
+                                    self._emit(f"static constexpr {c_type} _f2c_tmp_{_sn1}[{_tmp_dim}] = {_vals1};")
                                     self._emit(f"{_static_kw}f2c::arr<{c_type}> {_sn1}(_f2c_tmp_{_sn1}, {{{dim_expr}}});")
                                 else:
                                     self._emit(f"{_static_kw}f2c::arr<{c_type}> {_sn1}({dim_expr});")

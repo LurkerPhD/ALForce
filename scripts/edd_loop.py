@@ -710,7 +710,7 @@ def _run_full_regression() -> tuple[int, str]:
     """Run python3 run.py full regression. Print output and return (exit_code, output)."""
     print(f"    [{_C['cyan']}regression{_C['reset']}] python3 run.py ...")
     r = subprocess.run([sys.executable, 'run.py'], capture_output=True, text=True,
-                       cwd=PROJECT_ROOT, timeout=600)
+                       cwd=PROJECT_ROOT, timeout=3600)
     out = (r.stdout or '') + '\n' + (r.stderr or '')
     for line in out.splitlines():
         print(f"      | {line}")
@@ -1349,9 +1349,9 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                     continue
 
                 # ── Phase 4: TDD fix via tdd_loop.py ───────────────────
-                print(f"    [{_C['cyan']}fix phase 4/4{_C['reset']}] Running tdd_loop.py --update for TDD fix ...")
+                print(f"    [{_C['cyan']}fix phase 4/4{_C['reset']}] Running tdd_loop.py for TDD fix ...")
                 loop_cmd = [sys.executable, str(PROJECT_ROOT / 'tdd_loop.py'),
-                           '--agent', agent, '--update', '--wait', '5']
+                           '--agent', agent]
                 try:
                     lr = subprocess.run(loop_cmd, cwd=PROJECT_ROOT, timeout=7200)
                 except subprocess.TimeoutExpired:

@@ -3329,6 +3329,11 @@ class CppGenerator:
         if t == "CHARACTER":
             return max(1, char_len) if char_len > 0 else 1
         if t == "DOUBLE PRECISION" or t == "DOUBLE":
+            # With --real8 + gfortran, f2c_double = long double (16 bytes on x86_64).
+            # The EQUIVALENCE byte-span calculation must use the C++ runtime size
+            # to avoid buffer overflow.
+            if getattr(self, 'real_width', 4) == 8 and self.fortran_compiler == 'gfortran':
+                return 16  # sizeof(long double) on x86_64
             return 8
         if t == "COMPLEX":
             rw = getattr(self, 'real_width', 4)

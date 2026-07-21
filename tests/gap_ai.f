@@ -1,0 +1,9 @@
+      PROGRAM GAP_AI
+      IMPLICIT INTEGER (A-Z)
+      DIMENSION X(10),Y(10),Z(10)
+      COMMON /SYSTEM/ SYSBUF,OUT
+      COMMON /ZZZZZZ/ CORE(100)
+      SYSBUF = 100; OUT = 6
+      PRINT *, 'OUT=', OUT
+      IF (OUT .EQ. 6) PRINT *, 'PASS: gap_ai'
+      END

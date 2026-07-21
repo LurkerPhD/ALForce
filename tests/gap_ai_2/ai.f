@@ -1,0 +1,7 @@
+      SUBROUTINE AI
+      IMPLICIT INTEGER (A-Z)
+      COMMON /SYSTEM/ SYSBUF,OUT
+      SYSBUF = 100; OUT = 6
+      PRINT *, 'OUT=', OUT
+      RETURN
+      END

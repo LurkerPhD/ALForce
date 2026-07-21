@@ -119,6 +119,9 @@ def main():
                     choices=("copilot", "codex", "claude"),
                     help='后端 agent: copilot、codex 或 claude (默认: copilot)')
     args = ap.parse_args()
+    me = subprocess.run(
+        ['git', 'config', 'user.name'], capture_output=True, text=True,
+        cwd=PROJECT_ROOT).stdout.strip()
 
     all_pass = False
     iteration = 1
@@ -166,17 +169,19 @@ def main():
         if modified or added:
             changed_files = (modified + '\n' + added).strip().splitlines()
             changed_files = sorted(set(f for f in changed_files if f.strip()))
-            print(f"[{ts()}] 📝 Code review on {len(changed_files)} changed file(s) ...")
+            print(f"[{ts()}] 📝 Code review + fix on {len(changed_files)} changed file(s) ...")
             review_prompt = (
-                "code review\n\n"
-                "请严格审查以下对 deepf2c 的修改，检查是否有违反泛化原则的问题：\n"
+                "code review and fix\n\n"
+                "请严格审查以下对 deepf2c 的修改，检查是否有违反泛化原则的问题，"
+                "并直接修复发现的问题：\n"
                 "1. 禁止硬编码特定变量名/路径/数值\n"
                 "2. 禁止单场景分支无抽象\n"
                 "3. 禁止调试/临时代码\n"
                 "4. 禁止异常吞噬\n"
                 "5. 禁止魔法数字\n\n"
                 f"修改的文件：\n" + "\n".join(f"- {f}" for f in changed_files) + "\n\n"
-                "逐文件审查，输出严重等级。"
+                "审查每个文件，发现问题直接修改代码修复，不要仅输出报告。"
+                "修复完成后确保语法正确。"
             )
             run_agent(review_prompt, agent=args.agent)
 
@@ -239,8 +244,9 @@ def main():
             if src_changed:
                 commit_msg = f"fix: {test_stem}"
                 subprocess.run(['git', 'add', 'src/'], cwd=PROJECT_ROOT, check=False)
-                cr = subprocess.run(['git', 'commit', '-m', commit_msg],
-                                    cwd=PROJECT_ROOT, capture_output=True, text=True)
+                git_cmd = ['git', '-c', f'user.name={me}/{args.agent}',
+                           'commit', '-m', commit_msg]
+                cr = subprocess.run(git_cmd, cwd=PROJECT_ROOT, capture_output=True, text=True)
                 if cr.returncode == 0:
                     print(f"[{ts()}] ✅ Committed: {commit_msg}")
                 else:

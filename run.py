@@ -18,6 +18,7 @@ Usage:
 import sys, subprocess, argparse, time, os, json, re
 from datetime import datetime
 from pathlib import Path
+from typing import Optional
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 TEST_DIR = PROJECT_ROOT / "tests"
@@ -165,8 +166,8 @@ def _todo_build_dir_config(bd: Path) -> str:
     return name
 
 
-def _todo_aggregate_all(fc_filter: str | None = None,
-                        int8_filter: bool | None = None) -> dict:
+def _todo_aggregate_all(fc_filter: Optional[str] = None,
+                        int8_filter: Optional[bool] = None) -> dict:
     """Scan matching build_test* dirs → {stem: {build: {cfg: status}, test: {cfg: status}}}.
 
     Args:
@@ -277,8 +278,8 @@ def _build_todo_content(agg: dict) -> str:
     return "".join(lines)
 
 
-def _generate_todo(fc_filter: str | None = None,
-                   int8_filter: bool | None = None) -> None:
+def _generate_todo(fc_filter: Optional[str] = None,
+                   int8_filter: Optional[bool] = None) -> None:
     """Regenerate todo.md from matching build_test* directories.
 
     Args:
@@ -322,7 +323,7 @@ def main():
     p.add_argument("--mode", "-m", choices=["debug", "release", "d", "r"],
                    default="release", help="Build type: debug/release (default: release)")
     p.add_argument("-k", "--keep-going", action="store_true",
-                   help="Continue building remaining targets after a failure")
+                   help="Continue building remaining targets after a failure (ninja -k 0)")
     p.add_argument("-v", "--verbose", action="store_true",
                    help="Show full compiler commands in build output")
     p.add_argument("--dry-run", action="store_true",
@@ -335,11 +336,11 @@ def main():
                    help="Run all configs, generate todo.md, then auto-fix via tdd_loop.py")
     args = p.parse_args()
 
-    def _int8(val: int | None) -> bool:
+    def _int8(val: Optional[int]) -> bool:
         """Convert -i value to bool for _run_single_config."""
         return val == 8 if val is not None else False
 
-    def _i8_filter(val: int | None) -> bool | None:
+    def _i8_filter(val: Optional[int]) -> Optional[bool]:
         """Convert -i value to int8_filter for todo generation."""
         return None if val is None else (val == 8)
 
@@ -566,8 +567,9 @@ def _run_single_config(fc: str, int8: bool, args, update_only: bool = False) -> 
         return 0
 
     # ── Build targets (single batch, progress from cmake_build.log) ──
-    # Ninja: always keep going through failures (like old Make -k behavior)
-    batch_cmd = ["ninja", "-k", "0"]
+    batch_cmd = ["ninja"]
+    if args.keep_going:
+        batch_cmd.extend(["-k", "0"])
     if args.jobs > 1:
         batch_cmd.extend(["-j", str(args.jobs)])
     if args.verbose:

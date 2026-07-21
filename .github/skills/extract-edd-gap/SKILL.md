@@ -5,91 +5,78 @@ argument-hint: '[--stem <stem>] [--log <log_dir>] — Extract a failing test cas
 user-invocable: true
 ---
 
-# Extract Prod Gap — Prod Loop Failure Test Case Reducer
+# 提取生产环境 Gap — EDD 循环失败测试案例缩减器
 
-> When a edd loop cycle FAILs, isolate the `.f`→`.cpp` conversion that
-> introduced the failure and produce a minimal standalone test case under `tests/`.
+> 当 edd loop 循环失败时，隔离导致失败的 `.f`→`.cpp` 转换，并在 `tests/` 下生成最小独立测试案例。
 >
-> The edd loop maintains a hard invariant: **at the start of every cycle, the full
-> benchmark suite is all-PASS**. Whether a prior cycle succeeded (`.cpp` promoted)
-> or failed (`.cpp` discarded, `.f` restored), the system is always in a known-good
-> state before the current cycle begins. Therefore, any FAIL in the current cycle
-> is attributable solely to the `.f`→`.cpp` conversion performed **in this cycle**.
+> EDD 循环维护一个硬性不变条件：**每个循环开始时，完整基准测试套件全部 PASS**。
+> 无论前一个循环成功（`.cpp` 被提升）还是失败（`.cpp` 被丢弃，`.f` 被恢复），
+> 系统在当前循环开始前始终处于已知的良好状态。因此，当前循环的任何失败
+> 都完全归因于**本次循环**执行的 `.f`→`.cpp` 转换。
 
-## Context
+## 背景
 
-The edd loop (`scripts/edd_loop.py`) replaces Fortran `.f` files with
-C++ `.cpp` translations **one by one**. Each cycle:
+EDD 循环（`scripts/edd_loop.py`）逐个将 Fortran `.f` 文件替换为 C++ `.cpp` 翻译。每个循环：
 
-1. Picks the next TODO stem → deepf2c converts → build → benchmark
-2. On PASS: promotes the stem, advances to next
-3. On FAIL: marks the stem as BUILD_FAIL / DIFF / TIMEOUT, falls back to `.f`
+1. 选择下一个 TODO stem → deepf2c 转换 → 构建 → 基准测试
+2. 如果 PASS：提升该 stem，前进到下一个
+3. 如果 FAIL：将该 stem 标记为 BUILD_FAIL / DIFF / TIMEOUT，回退到 `.f`
 
-**At the start of every cycle, the benchmark suite is all-PASS.** Prior cycles
-either succeeded (`.cpp` promoted to PASS) or failed (`.cpp` discarded, `.f`
-restored to restore the PASS state). The invariant ensures the current cycle's
-FAIL is triggered by the `.f`→`.cpp` conversion performed in **this cycle**.
+**每个循环开始时，基准测试套件全部 PASS。** 之前的循环要么成功（`.cpp` 提升为 PASS）
+要么失败（`.cpp` 被丢弃，`.f` 被恢复以还原 PASS 状态）。这个不变条件确保
+当前循环的失败是由**本次循环**执行的 `.f`→`.cpp` 转换触发的。
 
-However, the root cause may not be isolated to the current `.cpp` alone. The
-failure can also arise from an **interaction** between the current `.cpp` and
-one or more `.cpp` files from **prior cycles**. These prior `.cpp` files were
-benign in isolation but expose a latent bug when combined with the new conversion.
-In such cases, the minimal test case must include **both** files to reproduce the
-cross-`.cpp` coupling.
+然而，根本原因可能不仅仅局限于当前的 `.cpp`。失败也可能源于当前 `.cpp` 与
+**之前循环**的一个或多个 `.cpp` 文件之间的**交互**。这些之前的 `.cpp` 文件
+在隔离状态下是良性的，但与新的转换结合时会暴露潜在的 bug。
+在这种情况下，最小测试案例必须包含**两个**文件才能复现跨 `.cpp` 耦合。
 
-This skill is invoked as **Phase 1** of `edd_loop.py --fix` via
-`prompt.json["extract-gap"]`. It is the **only** agent-invoked step in the
-pipeline — all subsequent phases (verification, git commit, TDD fix via
-`tdd_loop.py`) are scripted and do not involve the agent.
+该技能作为 `edd_loop.py --fix` 的**阶段 1** 通过 `prompt.json["extract-gap"]` 调用。
+它是流水线中**唯一**由 agent 驱动的步骤——所有后续阶段（验证、git 提交、通过 `tdd_loop.py` 进行 TDD 修复）
+都是脚本化的，不涉及 agent。
 
-The skill's job is to bridge the gap between "edd loop FAIL" and "committed
-test case" so that `deepf2c-tdd` can fix the transpiler. The current NASTRAN
-binary is assembled incrementally across cycles — consult `<target_dir>/f2c_log/`
-for the full build provenance trail (baseline, per-stem build logs, warnings).
+该技能的工作是桥接"edd loop FAIL"和"已提交的测试案例"之间的差距，以便 `deepf2c-tdd`
+可以修复转换器。当前的 NASTRAN 二进制文件是跨循环增量构建的——查阅 `<target_dir>/f2c_log/`
+获取完整的构建溯源追踪（基线、每个 stem 的构建日志、警告）。
 
-## When to Use
+## 何时使用
 
-- `edd_loop.py` reports `BUILD_FAIL`, `DIFF`, or `TIMEOUT` for a stem
-- A previously PASSing benchmark now FAILs after converting the current stem
-- You need to extract a **minimal reproducer** from a complex project failure
+- `edd_loop.py` 报告某个 stem 的状态为 `BUILD_FAIL`、`DIFF` 或 `TIMEOUT`
+- 之前 PASS 的基准测试在转换当前 stem 后现在 FAIL
+- 需要从复杂的项目失败中提取**最小可复现案例**
 
-## Prerequisites
+## 前置条件
 
-- A running (or recently failed) edd loop with `f2c_state.json`
-- Build logs under `<target_dir>/f2c_log/` — each cycle writes a log file
-  documenting the build output for that stem. Since the current NASTRAN binary
-  is assembled incrementally across cycles (each PASS stem contributes its
-  `.cpp`, each failed stem falls back to `.f`), the `f2c_log/` directory is
-  the **build provenance trail** — it records exactly how the current binary
-  was constructed. Key files:
-  - `baseline.log` — pure-Fortran baseline build + benchmark (cycle 0)
-  - `<stem>.log` — build output for the cycle that processed `<stem>`
-  - `cycle_<N>_<stem>.log` — older naming convention for cycle logs
-- Benchmark results under `<target_dir>/curr/benchmark_results/`
+- 正在运行（或最近失败）的 edd loop，带有 `f2c_state.json`
+- `<target_dir>/f2c_log/` 下的构建日志——每个循环都会为那个 stem 写一个日志文件记录构建输出。
+  由于当前的 NASTRAN 二进制文件是跨循环增量构建的（每个 PASS stem 贡献其 `.cpp`，
+  每个失败 stem 回退到 `.f`），`f2c_log/` 目录是**构建溯源追踪**——它准确记录了当前二进制文件是如何构建的。
+  关键文件：
+  - `baseline.log`——纯 Fortran 基线构建 + 基准测试（循环 0）
+  - `<stem>.log`——处理 `<stem>` 的循环的构建输出
+  - `cycle_<N>_<stem>.log`——旧版循环日志命名约定
+- `<target_dir>/curr/benchmark_results/` 下的基准测试结果
 
-## Debugging Tools
+## 调试工具
 
-You may use **any** debugging and analysis tools available on the system to
-investigate the failure. These are especially useful when the failure occurs
-at runtime (crash, output mismatch, or intermittent behavior) and the cause
-is not obvious from source code alone.
+你可以使用系统上可用的**任何**调试和分析工具来调查失败。
+当失败发生在运行时（崩溃、输出不匹配或间歇性行为）且原因从源代码不容易看出时，这些工具特别有用。
 
-| Tool | Use case |
+| 工具 | 用途 |
 |------|----------|
-| **gdb** | Step through Fortran or C++ execution, inspect variables, backtrace crashes |
-| **perf** | Profile execution, identify hotspots, detect algorithmic divergence |
-| **valgrind** | Detect memory errors (uninitialized reads, buffer overflows, leaks) |
-| **objdump** | Disassemble Fortran `.o` vs C++ `.o`, compare generated code |
-| **nm** | Compare symbol tables — check for `C` (COMMON) vs `U` (undefined) differences, `.init_array` entries, extra weak symbols |
-| **readelf** | Inspect ELF sections, `.init_array` entries, symbol visibility |
-| **strace** | Trace system calls — compare Fortran vs C++ syscall sequences |
-| **diff / xxd / hexdump** | Binary-level comparison of outputs when text diff is insufficient |
-| **bisect_revert.py** | Temporarily revert prior PASS stems from `.cpp` → `.f` to isolate cross-cycle coupling |
+| **gdb** | 单步执行 Fortran 或 C++，检查变量，崩溃回溯 |
+| **perf** | 性能分析，识别热点，检测算法差异 |
+| **valgrind** | 检测内存错误（未初始化读取、缓冲区溢出、泄漏） |
+| **objdump** | 反汇编 Fortran `.o` 与 C++ `.o`，比较生成的代码 |
+| **nm** | 比较符号表——检查 `C`（COMMON）与 `U`（未定义）的差异、`.init_array` 条目、多余的弱符号 |
+| **readelf** | 检查 ELF 段、`.init_array` 条目、符号可见性 |
+| **strace** | 追踪系统调用——比较 Fortran 与 C++ 的系统调用序列 |
+| **diff / xxd / hexdump** | 当文本差异不够时进行二进制级别的输出比较 |
+| **bisect_revert.py** | 临时将之前 PASS 的 stem 从 `.cpp` 回退到 `.f` 以隔离跨周期耦合 |
 
-### Installing Missing Tools
+### 安装缺失工具
 
-If a needed tool is not available, **try to install it** via the system
-package manager before giving up:
+如果某个需要的工具不可用，**尝试通过系统包管理器安装**，不要轻易放弃：
 
 ```bash
 # Debian/Ubuntu
@@ -99,19 +86,17 @@ sudo apt-get install -y gdb perf valgrind binutils strace
 sudo dnf install -y gdb perf valgrind binutils strace
 ```
 
-Prefer `sudo apt-get` on this system. If installation fails (e.g. no sudo
-access), note the limitation and work around it with available tools.
+优先使用 `sudo apt-get`。如果安装失败（例如没有 sudo 权限），注明限制并使用可用工具绕过。
 
-## Investigation Workflow
+## 调查工作流
 
-### Step 1 — Identify the Failing Stem
+### 步骤 1 — 识别失败的 Stem
 
-Read `f2c_state.json` from the target build directory. The stem(s) with
-status `BUILD_FAIL`, `DIFF`, `TIMEOUT`, or any non-PASS status in the
-current cycle are the culprits.
+从目标构建目录读取 `f2c_state.json`。状态为 `BUILD_FAIL`、`DIFF`、`TIMEOUT`
+或当前循环中任何非 PASS 状态的 stem 是罪魁祸首。
 
 ```bash
-# Find the failing stem(s)
+# 查找失败的 stem(s)
 python3 -c "
 import json
 state = json.load(open('build_nastran/f2c_state.json'))
@@ -120,178 +105,176 @@ print(json.dumps(fails, indent=2))
 "
 ```
 
-If multiple stems failed, pick the **first** one (earliest in alphabet) as
-the primary suspect; additional stems should be investigated separately.
+如果多个 stem 失败，选择**第一个**（字母顺序最早）作为主要嫌疑人；
+额外的 stem 应单独调查。
 
-### Step 2 — Categorize the Failure
+### 步骤 2 — 分类失败
 
-Check `<target_dir>/f2c_log/<stem>.log` (or the baseline/cycle log) for:
+检查 `<target_dir>/f2c_log/<stem>.log`（或基线/循环日志）中的内容：
 
-| Failure Mode | Detection | Next Step |
-|---|---|---|
-| **BUILD_FAIL** | Compilation or link error in the build log | Step 3a |
-| **DIFF** | Benchmark reports `FAIL` with diff output | Step 3b |
-| **TIMEOUT** | Test exceeds time limit | Step 3b (check for infinite loop) |
+| 失败模式 | 检测方法 | 下一步 |
+|---------|---------|--------|
+| **BUILD_FAIL** | 构建日志中的编译或链接错误 | 步骤 3a |
+| **DIFF** | 基准测试报告 `FAIL` 并带有差异输出 | 步骤 3b |
+| **TIMEOUT** | 测试超过时间限制 | 步骤 3b（检查无限循环） |
 
-### Step 3a — Build Failure
+### 步骤 3a — 构建失败
 
-The `.cpp` translation compiles with errors. Common causes:
-- deepf2c generated invalid C++ syntax
-- Missing type declarations or headers
-- Template instantiation failures
+`.cpp` 翻译编译出错。常见原因：
+- deepf2c 生成了无效的 C++ 语法
+- 缺少类型声明或头文件
+- 模板实例化失败
 
-**Procedure:**
-1. Read the **native Fortran source** `benchmarks/NASTRAN-95/source/<dir>/<stem>.f`
-2. Read the **generated C++** `<target_dir>/cpp_candidates/<dir>/<stem>.cpp`
-3. Find the **first error** in the build log — this is the line that g++ rejects
-4. Trace that line back to the original Fortran syntax
-5. **Locate the Python codegen that produced the erroneous C++:**
-   - Search `src/codegen/generator.py` (or `src/transformer/`) for the C++ pattern that appears in the error
-   - Common entry points: `_visit_*` methods in `generator.py`, AST node handlers
-   - **Debugging methods** (choose one):
-     - **`print()`** — add `print(f"DEBUG: var={var}")` before the problematic emission line, then run normally and check stdout
-     - **`pdb.set_trace()`** — insert `import pdb; pdb.set_trace()` to drop into an interactive debugger at that point
-   - Run the **full prod flow** on the failing stem, using a separate target directory to avoid overwriting the current state:
+**流程：**
+1. 读取**原始 Fortran 源文件** `benchmarks/NASTRAN-95/source/<dir>/<stem>.f`
+2. 读取**生成的 C++** `<target_dir>/cpp_candidates/<dir>/<stem>.cpp`
+3. 在构建日志中找到**第一个错误**——这是 g++ 拒绝的那一行
+4. 将该行回溯到原始的 Fortran 语法
+5. **定位生成错误 C++ 的 Python 代码生成器：**
+   - 在 `src/codegen/generator.py`（或 `src/transformer/`）中搜索错误中出现的 C++ 模式
+   - 常见入口点：`generator.py` 中的 `_visit_*` 方法、AST 节点处理器
+   - **调试方法**（选择一种）：
+     - **`print()`**——在问题代码行之前添加 `print(f"DEBUG: var={var}")`，然后正常运行并检查 stdout
+     - **`pdb.set_trace()`**——插入 `import pdb; pdb.set_trace()` 在该点进入交互式调试器
+   - 在失败的 stem 上运行**完整的生产流程**，使用单独的目标目录以避免覆盖当前状态：
      ```bash
-     # Copy the config and modify target_dir to a temp directory
+     # 复制配置并将 target_dir 修改为临时目录
      cp f2c_nastran95.json /tmp/debug_cfg.json
-     # Edit /tmp/debug_cfg.json → change "target_dir" to "/tmp/debug_nastran"
+     # 编辑 /tmp/debug_cfg.json → 将 "target_dir" 改为 "/tmp/debug_nastran"
      python3 scripts/edd_loop.py -c /tmp/debug_cfg.json -a edd --resume
      ```
-   - When edd_loop calls deepf2c for the failing stem, the pipeline will hit the breakpoint
-   - Use `p` (print), `u` (up stack frame), `l` (list source) to inspect variables and AST nodes at the point of code generation
-   - The full prod flow ensures all pipeline stages run with the real project context (includes, COMMON blocks, cross-file symbols)
+   - 当 edd_loop 为失败的 stem 调用 deepf2c 时，流水线将命中断点
+   - 使用 `p`（打印）、`u`（上移栈帧）、`l`（列出源代码）来检查代码生成点的变量和 AST 节点
+   - 完整的生产流程确保所有流水线阶段在真实项目上下文中运行（includes、COMMON 块、跨文件符号）
 
-   > ⚠️ **After finding the root cause, do NOT modify `src/` directly.** Instead, work backwards to build a **minimal test case** that reproduces the issue (go to Step 4), commit it, and let `deepf2c-tdd` fix `src/`.
-6. Build a minimal Fortran program containing ONLY that syntax pattern
-7. Verify: Fortran compiles ✓, deepf2c-generated C++ fails to compile ✗
+   > ⚠️ **找到根本原因后，不要直接修改 `src/`。** 而应反向工作，构建一个可复现问题的**最小测试案例**（转到步骤 4），提交它，然后让 `deepf2c-tdd` 修复 `src/`。
+6. 构建一个仅包含该语法模式的最小 Fortran 程序
+7. 验证：Fortran 编译通过 ✓，deepf2c 生成的 C++ 编译失败 ✗
 
-### Step 3b — Benchmark DIFF
+### 步骤 3b — 基准测试 DIFF
 
-The `.cpp` translation compiles but produces **different output** than the
-Fortran version. This is a **semantic gap** — the C++ behaves differently.
+`.cpp` 翻译编译通过，但产生了**与 Fortran 版本不同的输出**。这是一个**语义差距**——C++ 的行为不同。
 
-**Procedure:**
-1. Identify **which benchmark test(s)** failed from the benchmark log
-2. Read the `compare.txt` in the benchmark results directory to see the diff
-3. Determine whether the diff is:
-   - **Numerical**: floating-point values differ → likely type/promotion issue
-   - **Line shift**: extra/missing output lines → likely I/O or control-flow issue
-   - **Crash**: segmentation fault or abort → likely memory or ABI issue
-4. Study the **call graph**: which functions in the failing stem are called
-   by the failing benchmark test?
-5. If the benchmark test does NOT call any function from the failing stem:
-   - The failure is a **side effect** — COMMON block layout, static initialization, symbol interposition
-   - Compare `nm` / `objdump` of the Fortran `.o` vs C++ `.o` for the stem
-   - Look for: extra symbols, COMMON block (`C`) vs undefined (`U`) differences, `.init_array` entries
-   - The minimal test case must capture the **cross-file interaction** (multi-file test)
-6. If the failure is a **cross-cycle coupling** (current `.cpp` + prior `.cpp` interact):
-   - Identify which prior PASS stem(s) interact with the current failing stem
-     - Check the call graph: does the failing test call a prior-`.cpp` function that calls the current stem?
-     - Check for shared COMMON blocks between current and prior `.cpp` files
-     - Use `scripts/bisect_revert.py` to temporarily revert prior `.cpp` files one by one to `.f` and check if the FAIL disappears:
+**流程：**
+1. 从基准测试日志中确定**哪些基准测试**失败
+2. 读取基准测试结果目录中的 `compare.txt` 查看差异
+3. 确定差异的类型：
+   - **数值型**：浮点值不同 → 可能是类型/提升问题
+   - **行偏移**：多余/缺失的输出行 → 可能是 I/O 或控制流问题
+   - **崩溃**：段错误或 abort → 可能是内存或 ABI 问题
+4. 研究**调用图**：失败的基准测试调用了失败 stem 中的哪些函数？
+5. 如果基准测试没有调用失败 stem 中的任何函数：
+   - 失败是**副作用**——COMMON 块布局、静态初始化、符号介入
+   - 比较该 stem 的 Fortran `.o` 与 C++ `.o` 的 `nm` / `objdump`
+   - 寻找：多余的符号、COMMON 块（`C`）与未定义（`U`）的差异、`.init_array` 条目
+   - 最小测试案例必须捕获**跨文件交互**（多文件测试）
+6. 如果失败是**跨周期耦合**（当前 `.cpp` + 之前的 `.cpp` 交互）：
+   - 确定哪些之前的 PASS stem 与当前失败的 stem 交互
+     - 检查调用图：失败的测试是否调用了某个之前 `.cpp` 中的函数，而该函数又调用了当前 stem？
+     - 检查当前与之前 `.cpp` 文件之间共享的 COMMON 块
+     - 使用 `scripts/bisect_revert.py` 逐个将之前的 `.cpp` 文件临时回退到 `.f`，检查 FAIL 是否消失：
        ```bash
-       # Revert akapm to .f, rebuild, benchmark D07-02-1A
+       # 将 akapm 回退到 .f，重新构建，对 D07-02-1A 运行基准测试
        python3 scripts/bisect_revert.py --stem akapm --benchmark --test D07-02-1A -n 20
 
-       # Revert multiple stems at once
+       # 一次回退多个 stem
        python3 scripts/bisect_revert.py --stem akapm --stem akp2 --benchmark
 
-       # Patch state only (no build), keep temp file for inspection
+       # 仅修改状态（不构建），保留临时文件供检查
        python3 scripts/bisect_revert.py --stem akapm --no-build --keep-temp
        ```
-     - The script creates a **temporary copy** of `f2c_state.json` (never touches the real one), patches the target stems to `_REVERTED_`, builds, and optionally runs the benchmark
-   - The minimal test case will be **multi-file**: include the current stem `.f` + the coupling prior stem `.f`, both marked for conversion in `f2c_convert.txt`
-7. Build a minimal Fortran program + the failing stem function that:
-   - Calls the stem function with representative inputs
-   - Prints output that differs between Fortran and C++ compilation
-   - (For side-effect issues) Replicates the cross-file linkage pattern
+     - 该脚本创建 `f2c_state.json` 的**临时副本**（绝不触碰真实文件），将目标 stem 修补为 `_REVERTED_`，构建，并可选地运行基准测试
+   - 最小测试案例将是**多文件**的：包含当前 stem `.f` + 耦合的之前 stem `.f`，两者都在 `f2c_convert.txt` 中标记为要转换
+   - ⚠️ **常见盲点：运行时的 CRASHED 并不总能被独立测试复现。** 一个 `.cpp` 文件可能编译、链接并通过所有独立和多文件测试，但在完整项目构建中运行时崩溃。根本原因：每个 `.cpp` 文件为每个 COMMON 块生成 `__attribute__((weak)) char blockname_[N]`。当 10+ 个 `.cpp` 文件为同一个变量声明了同一个 COMMON 块但具有不同的 Fortran 类型（由于 IMPLICIT 规则），链接器选择一个弱定义，但访问大小不同 → 内存损坏。示例：`/BLANK/ ZCOM` 在一个有 `IMPLICIT INTEGER (A-Z)` 的文件中是 INTEGER，但在另一个使用默认类型的文件中是 REAL。创建一个包含失败 stem 和所有共享不匹配 COMMON 块的 PASS stem 的多文件测试，但注意如果崩溃依赖于多个文件之间的静态初始化顺序，即使是这个测试也可能无法复现。
+7. 构建一个最小 Fortran 程序 + 失败 stem 的函数，该程序：
+   - 使用代表性输入调用 stem 函数
+   - 打印在 Fortran 和 C++ 编译之间不同的输出
+   - （对于副作用问题）复现跨文件链接模式
 
-### Step 4 — Build the Minimal Test Case
+### 步骤 4 — 构建最小测试案例
 
-Follow the **same validity criteria** as `extract-f2c-gap` (see [Legal Test
-Case](#what-is-a-legal-minimal-test-case) below).
+遵循与 `extract-f2c-gap` 相同的**有效性标准**（参见下面的[合法测试案例](#什么是合法的最小测试案例)）。
 
-**For single-file cases** (the gap is isolated to one `.f` file):
+**对于单文件案例**（差距隔离在一个 `.f` 文件中）：
 
 ```fortran
-C gap_wh_<stem>.f — Source: benchmarks/NASTRAN-95/source/<dir>/<stem>.f
-C Prod cycle: <stem>  Failure: <BUILD_FAIL|DIFF>
-C Fortran:   OK (compile & run)
-C deepf2c:   FAIL (<failure_mode>)
+C gap_wh_<stem>.f — 来源: benchmarks/NASTRAN-95/source/<dir>/<stem>.f
+C 生产周期: <stem>  失败: <BUILD_FAIL|DIFF>
+C Fortran:   通过 (编译并运行)
+C deepf2c:   失败 (<failure_mode>)
       PROGRAM GAP_WH_<STEM>
-      <extracted declarations and logic>
-      PRINT *, <result>
+      <提取的声明和逻辑>
+      PRINT *, <结果>
       END
 ```
 
-Place directly in `tests/gap_wh_<stem>.f`.
+直接放在 `tests/gap_wh_<stem>.f` 中。
 
-**For multi-file cases** (cross-file interaction, COMMON block side effects):
+**对于多文件案例**（跨文件交互、COMMON 块副作用）：
 
-Create `tests/gap_wh_<stem>/` with:
-- `CMakeLists.txt` — **modeled after** `tests/gap_cross_file_var/CMakeLists.txt`
-- `f2c_convert.txt` — lists which `.f` files to convert to C++
-- Multiple `.f` files — the minimal set that reproduces the gap
-- `README.md` — explains the cross-file relationship and why it's multi-file
+创建 `tests/gap_wh_<stem>/` 包含：
+- `CMakeLists.txt`——**模仿** `tests/gap_cross_file_var/CMakeLists.txt`
+- `f2c_convert.txt`——列出要转换为 C++ 的 `.f` 文件
+- 多个 `.f` 文件——复现该差距的最小集合
+- `README.md`——解释跨文件关系以及为什么需要多文件
 
-**Critical for multi-file CMakeLists.txt:**
+**多文件 CMakeLists.txt 的关键点：**
 ```cmake
 include(../cmake/deepf2c_test.cmake)
-# ... follow the exact pattern from tests/gap_cross_file_var/
+# ... 遵循 tests/gap_cross_file_var/ 的精确模式
 ```
-The top-level `tests/CMakeLists.txt` already has `add_subdirectory()` for all
-subdirectories. If your new directory isn't picked up, check that it's not in
-`.gitignore` and re-run cmake configure.
+顶层的 `tests/CMakeLists.txt` 已经为所有子目录添加了 `add_subdirectory()`。
+如果你的新目录没有被识别，检查它是否在 `.gitignore` 中，然后重新运行 cmake 配置。
 
-### Step 5 — Verify & Commit
+### 步骤 5 — 验证并提交
 
 ```bash
-# 1. Fortran compilation & execution
+# 1. Fortran 编译与执行
 gfortran tests/gap_wh_<stem>.f -o /tmp/t && /tmp/t
 
-# 2. deepf2c pipeline — must FAIL
+# 2. deepf2c 流水线——必须 FAIL
 python3 run.py --filter gap_wh_<stem> 2>&1 | grep -E 'FAIL|DIFF'
 ```
 
-If both pass (Fortran OK ✓, deepf2c FAIL ✗), **commit immediately**:
+如果两者都通过（Fortran 通过 ✓，deepf2c 失败 ✗），**立即提交**：
 
 ```bash
-git add tests/gap_wh_<stem>.*   # or tests/gap_wh_<stem>/
-git commit -m "gap: <stem> — <brief failure description>"
+git add tests/gap_wh_<stem>.*   # 或 tests/gap_wh_<stem>/
+git commit -m "gap: <stem> — <简短失败描述>"
 ```
 
-Then hand off to `deepf2c-tdd` to fix `src/`.
+然后交给 `deepf2c-tdd` 修复 `src/`。
 
 ---
 
-## What Is a Legal Minimal Test Case
+## 什么是合法的最小测试案例
 
-| # | Criterion | Check |
-|---|-----------|-------|
-| 1 | Fortran compiles and runs | `gfortran tests/<name>.f -o /tmp/t && /tmp/t` exits 0 |
-| 2 | Output has self-check | stdout includes a pass/fail indicator or reference values |
-| 3 | deepf2c fails somewhere | `python3 run.py --filter <name>` shows FAIL or DIFF |
-| 4 | Standalone or coherent multi-file | Single `.f` with `PROGRAM`, or directory with CMakeLists.txt |
-| 5 | Provenance comment | Header identifies the original NASTRAN source file and failure mode |
-| 6 | Committed | `git add ... && git commit -m "gap: ..."` |
-| 7 | Root cause annotated | If the root cause is already known, write it as a comment in the `.f` test file to reduce `deepf2c-tdd`'s work |
+| # | 标准 | 检查方法 |
+|---|------|---------|
+| 1 | Fortran 编译并运行 | `gfortran tests/<name>.f -o /tmp/t && /tmp/t` 退出码为 0 |
+| 2 | 输出包含自检 | stdout 包含通过/失败指示或参考值 |
+| 3 | deepf2c 在某处失败 | `python3 run.py --filter <name>` 显示 FAIL 或 DIFF |
+| 4 | 独立或连贯的多文件 | 单个带 `PROGRAM` 的 `.f`，或带 CMakeLists.txt 的目录 |
+| 5 | 溯源注释 | 头部标识原始的 NASTRAN 源文件和失败模式 |
+| 6 | 已提交 | `git add ... && git commit -m "gap: ..."` |
+| 7 | 根本原因注释 | 如果已知根本原因，在 `.f` 测试文件中写为注释，以减少 `deepf2c-tdd` 的工作 |
 
-**If the first attempt at a minimal case meets criteria 1–5, commit immediately.**
-Do not refine it further. A deepf2c-failing case is independently valuable.
+**如果第一次尝试的最小案例满足标准 1–5，立即提交。**
+不要进一步细化。一个会让 deepf2c 失败的案例本身就具有独立价值。
 
 ---
 
-## Common Prod Loop Failure Patterns
+## 常见生产循环失败模式
 
-| Symptom | Likely Cause | Investigation |
-|---------|-------------|---------------|
-| `BUILD_FAIL` — missing symbol | Generated C++ references undeclared identifier | Check Fortran source for implicit typing, cross-file EXTERNAL |
-| `DIFF` — extra lines in output | C++ writes extra `[f2c]` debug or differs in page layout | Compare raw output; check I/O formatting differences |
-| `DIFF` — line shift (like BANDIT) | Extra/missing BANDIT iterations from numeric sensitivity | Pre-existing gfortran issue, not deepf2c — retry the benchmark |
-| `DIFF` — numerical values differ | Type mismatch (REAL*4 vs REAL*8), promotion, or precision | Check `-i8`/`-r8` flags; compare Fortran vs C++ type sizes |
-| `DIFF` — benchmark test that doesn't call the stem | Side effect: COMMON layout, `.init_array`, symbol interposition | Compare `nm` of Fortran `.o` vs C++ `.o`; multi-file test needed |
-| `DIFF` — only fails when ≥2 specific stems are both `.cpp` | Cross-cycle coupling: current `.cpp` + prior `.cpp` interact | Bisect prior `.cpp`→`.f` to find the coupling partner; multi-file test with both stems |
+| 症状 | 可能原因 | 调查方法 |
+|------|---------|---------|
+| `BUILD_FAIL` — 缺少符号 | 生成的 C++ 引用了未声明的标识符 | 检查 Fortran 源文件中的隐式类型、跨文件 EXTERNAL |
+| `DIFF` — 输出中多余行 | C++ 写了额外的 `[f2c]` 调试信息或页面布局不同 | 比较原始输出；检查 I/O 格式化差异 |
+| `DIFF` — 行偏移（如 BANDIT） | 由数值敏感性导致的多余/缺失 BANDIT 迭代 | 这是 gfortran 的已知问题，不是 deepf2c 的问题——重新运行基准测试 |
+| `DIFF` — 数值不同 | 类型不匹配（REAL*4 vs REAL*8）、提升或精度 | 检查 `-i8`/`-r8` 标志；比较 Fortran 与 C++ 的类型大小 |
+| `DIFF` — 不调用该 stem 的基准测试 | 副作用：COMMON 布局、`.init_array`、符号介入 | 比较 Fortran `.o` 与 C++ `.o` 的 `nm`；需要多文件测试 |
+| `DIFF` — 仅当 ≥2 个特定 stem 都是 `.cpp` 时才失败 | 跨周期耦合：当前 `.cpp` + 之前 `.cpp` 交互 | 用二分法找到耦合伙伴；用两个 stem 创建多文件测试 |
+| `CRASHED` — 二进制文件在启动或执行早期崩溃 | 不同 `.cpp` 文件之间的 COMMON 块变量类型不匹配：由于 IMPLICIT 规则，同一个 COMMON 变量在不同文件中具有不同类型（例如 `/BLANK/ ZCOM` 在一个文件中是 INTEGER，在另一个文件中是 REAL）。每个 `.cpp` 生成一个弱 `char blockname_[SIZE]`——链接器选择一个缓冲区，但访问大小不同 → 内存损坏。 | 比较共享该 COMMON 块的所有 PASS stem 中的 `COMMON /name/ var1, var2` 声明。检查 IMPLICIT INTEGER 与默认 REAL 类型。在二进制文件上运行 `nm` 以确认是单个弱定义。无法通过单文件/多文件测试单独复现——需要大约 10+ 个 `.cpp` 文件的完整组合，所有这些文件都声明了重叠的 COMMON 块。修复：确保所有文件对同一个 COMMON 变量的类型一致。 |
 
 ---
 
@@ -310,18 +293,69 @@ Do not refine it further. A deepf2c-failing case is independently valuable.
    → 即使是完整文件，也是一个有效的测试案例
 5. **如果完整原文件测试也 PASS（与 edd loop 结果矛盾）**，说明 bug 是跨 stem 交互造成的
    → 创建多文件测试案例，包含这个 stem 和所有依赖的其他 stem 源文件
+6. **如果多文件测试仍然 PASS**，说明需要完整的项目上下文（COMMON 块跨 10+ 文件的累积交互）。
+   使用以下方法创建临时构建环境，只转换当前 stem，其他 stem 保持 Fortran，验证 crash 是否复现：
+   ```bash
+   # 1. 从原始 f2c_state.json 创建一个临时副本，只标记目标 stem 为 TODO
+   python3 -c "
+   import json, shutil, os, sys
+   stem = sys.argv[1]
+   src = 'build_nastran/f2c_state.json'
+   dst = '/tmp/f2c_state_isolated.json'
+   state = json.load(open(src))
+   # 将所有 stem 设置为 TODO，除了当前 stem 保持 TODO
+   for s in state.get('stem_status', {}):
+      state['stem_status'][s] = 'TODO'
+   json.dump(state, open(dst, 'w'))
+   print(f'已创建 {dst}，所有 stem 重置为 TODO')
+   " '$stem'
+
+   # 2. 构建纯 Fortran 基线，确认不转换任何文件时 benchmark 全 PASS
+   python3 scripts/edd_loop.py -c /tmp/f2c_state_isolated.json -a edd --resume -k
+
+   # 3. 将 f2c_state 改回只对目标 stem 标记 PASS
+   python3 -c "
+   import json
+   stem = '$stem'
+   state = json.load(open('/tmp/f2c_state_isolated.json'))
+   for s in state.get('stem_status', {}):
+      state['stem_status'][s] = 'TODO'
+   # 将所有 PASS stem（除了目标 stem）标记为 PASS
+   # （从原始 f2c_state.json 中读取哪些是 PASS）
+   orig = json.load(open('build_nastran/f2c_state.json'))
+   for s in orig.get('stem_status', {}):
+      if orig['stem_status'][s] == 'PASS':
+          state['stem_status'][s] = 'PASS'
+   json.dump(state, open('/tmp/f2c_state_isolated.json', 'w'))
+   "
+
+   # 4. 用临时 config 运行 edd loop，只处理目标 stem
+   # 先创建临时 config
+   python3 -c "
+   import json
+   cfg = json.load(open('f2c_nastran95.json'))
+   cfg['target_dir'] = '/tmp/isolated_build'
+   cfg['f2c_state'] = '/tmp/f2c_state_isolated.json'
+   json.dump(cfg, open('/tmp/isolated_cfg.json', 'w'))
+   "
+
+   # 5. 运行：转换目标 stem + 构建 + benchmark
+   # （注意：只转换目标 stem，其他 PASS stem 作为 .f 编译）
+   python3 scripts/edd_loop.py -c /tmp/isolated_cfg.json -a edd --resume -k
+   ```
+   如果隔离构建中 crash 消失，说明是跨文件累积交互；如果 crash 仍然出现，说明问题出在目标 stem 自身的 COMMON 声明与其他 PASS stem 生成的 `.cpp` 文件之间的符号冲突。
 
 ⚡ **核心原则：ANY test case is better than NO test case。**
 即使不是最「最小」的，完整原文件作为测试案例也有价值。绝不删除！
 
 ---
 
-## Related Skills
+## 相关技能
 
-| Skill | Purpose |
-|-------|---------|
-| [`extract-f2c-gap`](../extract-f2c-gap/SKILL.md) | General-purpose gap extraction (not edd-loop specific) |
-| [`deepf2c-tdd`](../deepf2c-tdd/SKILL.md) | Next step: fix deepf2c to make this test pass |
-| [`edd-loop`](../edd-loop/SKILL.md) | Outer loop that invokes this skill on FAIL |
-| [`nastran95-benchmark`](../nastran95-benchmark/SKILL.md) | The benchmark suite used to detect DIFF |
-| [`nastran95-build`](../nastran95-build/SKILL.md) | Build NASTRAN-95 (pure or mixed) |
+| 技能 | 用途 |
+|------|------|
+| [`extract-f2c-gap`](../extract-f2c-gap/SKILL.md) | 通用差距提取（不限于 edd loop） |
+| [`deepf2c-tdd`](../deepf2c-tdd/SKILL.md) | 下一步：修复 deepf2c 使此测试通过 |
+| [`edd-loop`](../edd-loop/SKILL.md) | 在 FAIL 时调用此技能的外层循环 |
+| [`nastran95-benchmark`](../nastran95-benchmark/SKILL.md) | 用于检测 DIFF 的基准测试套件 |
+| [`nastran95-build`](../nastran95-build/SKILL.md) | 构建 NASTRAN-95（纯 Fortran 或混合模式） |

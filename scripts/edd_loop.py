@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import argparse
 import json
+from typing import Optional
 import os
 import signal
 import time
@@ -715,7 +716,7 @@ def _run_full_regression() -> tuple[int, str]:
         print(f"      | {line}")
     return (r.returncode, out)
 
-def _advance_next_todo(stem_status: dict, build_curr: Path) -> str | None:
+def _advance_next_todo(stem_status: dict, build_curr: Path) -> Optional[str]:
     """Mark first TODO stem as WIP, delete its .o, save. Return key or None."""
     for k in stem_status:
         if stem_status[k] == STATE_TODO:
@@ -802,6 +803,9 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
       rotate    — copy curr→latest on PASS, keep .o, advance WIP only
     """
     _reset_ts()
+    me = subprocess.run(
+        ['git', 'config', 'user.name'], capture_output=True, text=True,
+        cwd=PROJECT_ROOT).stdout.strip()
 
     # ── 自动 setup（如果 benchmarks/ 目录不存在）──
     _run_setup_if_needed(cfg)
@@ -1154,7 +1158,13 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
 
                     # ── Phase 1: extract-edd-gap ──────────────
                     prompt_json = json.loads((PROJECT_ROOT / 'prompt.json').read_text())
-                    prompt = '\n'.join(prompt_json['extract-gap']).format(
+                    prompt = ''
+                    if verify_attempt > 0:
+                        prompt += (
+                            f"**注意：这是你第{verify_attempt+1}次尝试生成最小复现案例，"
+                            f"前面生成的案例已经被弃用了。事实证明前面的尝试和已有复现案例都没有抓住关键问题，"
+                            f"请换一种思路重新生成。不要在前面的基础上修修补补。**\n\n")
+                    prompt += '\n'.join(prompt_json['extract-gap']).format(
                         stem=next_stem, subdir=subdir, fail_summary=fail_summary,
                         src_file=src_file, build_log=build_log)
                     print(f"    [{_C['cyan']}fix phase 1/4{_C['reset']}] extract-edd-gap for {key} (attempt {verify_attempt+1}/{MAX_VERIFY_RETRIES}) ...")
@@ -1291,8 +1301,9 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                             else:
                                 add_args.append(str(p.with_suffix('.f')))
                         subprocess.run(['git', 'add'] + add_args, cwd=PROJECT_ROOT, check=False)
-                        cr = subprocess.run(['git', 'commit', '-m', commit_msg],
-                                            cwd=PROJECT_ROOT, capture_output=True, text=True)
+                        git_cmd = ['git', '-c', f'user.name={me}/{agent}',
+                                   'commit', '-m', commit_msg]
+                        cr = subprocess.run(git_cmd, cwd=PROJECT_ROOT, capture_output=True, text=True)
                         if cr.returncode == 0:
                             print(f"    [{_C['green']}OK{_C['reset']}] Committed: {commit_msg[:80]}")
                         else:
@@ -1378,8 +1389,9 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                     commit_msg = f"fix: {next_key} — {fail_summary[:60]}"
                     subprocess.run(['git', 'add'] + src_dirty,
                                    cwd=PROJECT_ROOT, check=False)
-                    cr = subprocess.run(['git', 'commit', '-m', commit_msg],
-                                        cwd=PROJECT_ROOT, capture_output=True, text=True)
+                    git_cmd = ['git', '-c', f'user.name={me}/{agent}',
+                               'commit', '-m', commit_msg]
+                    cr = subprocess.run(git_cmd, cwd=PROJECT_ROOT, capture_output=True, text=True)
                     if cr.returncode == 0:
                         print(f"    [{_C['green']}OK{_C['reset']}] Committed fix: {commit_msg[:80]}")
                     else:

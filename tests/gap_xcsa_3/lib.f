@@ -1,0 +1,5 @@
+      LOGICAL FUNCTION TAPBIT(N)
+      INTEGER N
+      TAPBIT = N .GT. 5
+      RETURN
+      END

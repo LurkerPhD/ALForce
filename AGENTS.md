@@ -165,48 +165,74 @@ Before modifying ANY file under `src/`:
 ---
 
 
-## 🔁 Error-Driven Development (EDD): Error Production → Gap Extraction → TDD Fix
+## 🔁 EDD Cycle: Per-Stem Clean-Transaction Flow
 
-DeepF2C development follows an Error-Driven Development (EDD) cycle driven by **real production projects** (e.g. NASTRAN-95).
-The outer loop (`edd-loop`) applies deepf2c to an actual Fortran codebase;
-when it hits a failure, `extract-f2c-gap` isolates a minimal test case; then `deepf2c-tdd`
-fixes deepf2c itself.
+Each EDD cycle treats one stem as an **atomic transaction**: start clean → extract gap →
+commit/lose test → fix src → commit fix → verify. Only the current stem's uncommitted
+files exist at any moment; everything else is committed.
 
 ```
-┌─────────────────────────────────┐
-│  Error Production (edd-loop)   │  outer loop: 1-by-1 replacement on real project
-│  encounters FAIL/DIFF           │  never modifies src/
-└──────────┬──────────────────────┘
-           │
-           ▼
-┌─────────────────────────────────┐
-│  Gap Extraction (extract-f2c)   │  bridge: isolate minimal test
-│  writes to tests/               │  no src/ changes
-└──────────┬──────────────────────┘
-           │
-           ▼
-┌─────────────────────────────────┐
-│  TDD Fix (deepf2c-tdd)          │  inner loop: fix src/ via TDD
-│  full regression                │  only modifies src/
-└──────────┬──────────────────────┘
-           │
-           ▼
-┌─────────────────────────────────┐
-│  Error Production (resume)      │  rebuild + benchmark
-│  PASS → advance                 │  FAIL → loop back
-└─────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────┐
+│  ① start: working tree is CLEAN (no uncommitted changes)     │
+└────────────────────────┬───────────────────────────────────────┘
+                         ▼
+┌────────────────────────────────────────────────────────────────┐
+│  ② FAIL on stem N — enter --fix flow                          │
+│     ✓ EDD loop never modifies src/                             │
+└────────────────────────┬───────────────────────────────────────┘
+                         ▼
+┌────────────────────────────────────────────────────────────────┐
+│  ③ extract-gap: agent creates test case(s) in tests/         │
+│     (uncommitted, only this stem's gap_* files)               │
+└────────────────────────┬───────────────────────────────────────┘
+                         ▼
+┌────────────────────────────────────────────────────────────────┐
+│  ④ verify test cases:                                         │
+│     ├─ PASS: git add + git commit (tests/ only)               │
+│     └─ FAIL: delete all gap_* files, retry or abandon         │
+│     Result: tests/ is clean again (committed or discarded)    │
+└────────────────────────┬───────────────────────────────────────┘
+                         ▼
+┌────────────────────────────────────────────────────────────────┐
+│  ⑤ tdd fix: agent modifies src/ (uncommitted)                 │
+│     ✓ tdd_loop must NOT modify tests/                          │
+│     ✓ tdd_loop guarantees no regression (0 FAIL, 0 DIFF)       │
+└────────────────────────┬───────────────────────────────────────┘
+                         ▼
+┌────────────────────────────────────────────────────────────────┐
+│  ⑥ verify fix:                                                │
+│     ├─ tdd_loop PASS (all tests pass) → git add + git commit  │
+│     └─ tdd_loop FAIL or tests/ dirty → rollback src/, abandon │
+│     Result: src/ is clean again (committed or rolled back)    │
+└────────────────────────┬───────────────────────────────────────┘
+                         ▼
+┌────────────────────────────────────────────────────────────────┐
+│  ⑦ reconvert (if src/ changed) → build → benchmark → next     │
+│     Result: working tree is CLEAN → back to ① for next stem   │
+└────────────────────────────────────────────────────────────────┘
 ```
 
-### Rules
+### Invariants (enforced by code)
 
-1. **`edd-loop` (Error Production) never modifies `src/`.** On failure, delegate to `extract-f2c-gap`.
-2. **`extract-f2c-gap` (Gap Extraction) only writes to `tests/`.** Produces a test case that triggers deepf2c failure.
-   Once the test is legal (Fortran passes, deepf2c fails), commit immediately.
-   Do not refine it to better match the original problem — any deepf2c-failing
-   case is independently valuable and will be fixed in the next iteration.
-3. **`deepf2c-tdd` (TDD Fix) only modifies `src/`.** Driven by a committed test in `tests/`.
-4. **One commit, one layer.** A single commit must not mix test cases and src/ fixes.
-5. **No shortcut.** Bypassing the pipeline produces untested, non-general fixes.
+| Point | Invariant | Enforcement |
+|-------|-----------|-------------|
+| Loop start | No uncommitted changes in `tests/`, `src/`, or elsewhere | `_git_status_all()` check, abort if dirty |
+| After extract-gap | Agent must not modify `src/`, NASTRAN source, `build_nastran/`, or existing `tests/` files | `_git_status_all()` → Verify A block (rollback + retry) |
+| Invalid test cleanup | All `gap_{stem}*` files removed on verify fail | Glob cleanup in retry loop + after exhaustion |
+| Gap commit | Only `tests/gap_{stem}*` files are committed | `git add` scoped to gap paths |
+| After tdd | `tests/` must be unchanged (tdd only touches `src/`) | `_git_status_all()` check, rollback if dirty |
+| Fix commit | Only `src/` changes are committed | `git add` scoped to `src/` paths |
+| Reconvert | Triggered automatically when `src/` content changes | `_snapshot_src_files()` mtime diff |
+
+### One commit, one layer
+
+A single commit must never mix test cases and src/ fixes:
+- `gap: <stem> — <reason>` — only `tests/gap_{stem}*` files
+- `fix: <stem> — <reason>` — only `src/` files
+
+### No shortcut
+
+Bypassing this sequence produces untested, non-general fixes.
 
 ### Templates in `prompt.json`
 

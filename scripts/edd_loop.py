@@ -25,6 +25,65 @@ from pathlib import Path
 from os import cpu_count
 
 
+# ── Canonical state names ─────────────────────────────────────
+STATE_PASS      = 'PASS'
+STATE_WIP       = 'WIP'
+STATE_TODO      = 'TODO'
+STATE_BUILD     = 'BUILD_FAIL'
+STATE_DIFF      = 'DIFF'       # benchmark numerical mismatch
+STATE_TIMEOUT   = 'TIMEOUT'
+STATE_SLOW      = 'SLOW'
+STATE_CRASHED   = 'CRASHED'
+STATE_F2C_FAIL  = 'F2C_FAIL'
+_RUNTIME_FAILS = (STATE_DIFF, STATE_TIMEOUT, STATE_SLOW, STATE_CRASHED)
+_ALL_FAILS     = (STATE_BUILD, STATE_DIFF, STATE_TIMEOUT, STATE_SLOW, STATE_CRASHED, STATE_F2C_FAIL)
+
+# ── Retry-configurable states ─────────────────────────────────
+# When --retry is used, these states are reset back to TODO.
+# Edit this list to control which failure types get retried.
+RETRY_RESET_STATES = (
+    STATE_WIP,
+    STATE_BUILD,
+    STATE_CRASHED,
+    # STATE_DIFF,
+    # STATE_SLOW,
+    # STATE_TIMEOUT,
+)
+
+# ── Fix-trigger states ─────────────────────────────────────────
+# When --fix is active, only these failure types trigger auto-fix.
+# Edit this list to control which failures get the agent loop.
+FIX_TRIGGER_STATES = (
+    STATE_BUILD,
+    STATE_CRASHED,
+    # STATE_DIFF,
+    # STATE_SLOW,
+    # STATE_TIMEOUT,
+)
+
+
+# ── Status colors ──────────────────────────────────────────────
+_C = {
+    'green': '\033[32m', 'red': '\033[31m', 'yellow': '\033[33m',
+    'blue': '\033[34m', 'magenta': '\033[35m',
+    'cyan': '\033[36m', 'bold': '\033[1m', 'reset': '\033[0m',
+}
+_STATUS_COLOR = {
+    STATE_PASS: _C['green'],
+    STATE_WIP: _C['cyan'],
+    STATE_TODO: '',
+    STATE_BUILD: _C['red'],
+    STATE_DIFF: _C['yellow'],
+    STATE_TIMEOUT: _C['yellow'],
+    STATE_SLOW: _C['yellow'],
+    STATE_CRASHED: _C['magenta'],
+    STATE_F2C_FAIL: _C['blue'],
+    'baseline': _C['cyan'],
+}
+FAIL_TYPES = tuple(k for k in _STATUS_COLOR if k not in (STATE_PASS, STATE_WIP, STATE_TODO))
+
+
+
 # ── Tee: duplicate stdout/stderr to a log file ────────────────
 class _Tee:
     """Duplicate writes to both the original stream and a log file."""
@@ -79,12 +138,6 @@ BENCHMARK_SCRIPT = (
     / 'scripts' / 'benchmark.py')
 
 STATE_FILE = 'f2c_state.json'
-
-_C = {
-    'green': '\033[32m', 'red': '\033[31m', 'yellow': '\033[33m',
-    'blue': '\033[34m', 'magenta': '\033[35m',
-    'cyan': '\033[36m', 'bold': '\033[1m', 'reset': '\033[0m',
-}
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -237,59 +290,6 @@ def _snapshot_src_files() -> dict[str, float]:
             for p in src_dir.rglob('*') if p.is_file()}
 
 
-def _snapshot_test_files() -> set[str]:
-    """Return set of relative paths under tests/ (for change detection)."""
-    tests_dir = PROJECT_ROOT / 'tests'
-    if not tests_dir.is_dir():
-        return set()
-    return {str(p.relative_to(PROJECT_ROOT))
-            for p in tests_dir.rglob('*') if p.is_file()}
-
-
-def _snapshot_test_mtimes() -> dict[str, float]:
-    """Return {relpath: mtime} for all test/ files (for modified-file detection)."""
-    tests_dir = PROJECT_ROOT / 'tests'
-    if not tests_dir.is_dir():
-        return {}
-    return {str(p.relative_to(PROJECT_ROOT)): p.stat().st_mtime
-            for p in tests_dir.rglob('*') if p.is_file()}
-
-
-def _detect_changed_tests(before: dict[str, float], after: dict[str, float]) -> set[str]:
-    """Return set of test file paths that are new or modified.
-
-    Uses git to detect untracked and modified files under tests/, plus
-    filesystem mtime comparison as a fallback for edge cases.
-    """
-    changed = set()
-    tests_prefix = 'tests/'
-
-    # 1) Git: untracked files (never committed)
-    r = subprocess.run(['git', 'ls-files', '--others', '--exclude-standard',
-                        '--', 'tests/'],
-                       capture_output=True, text=True, cwd=PROJECT_ROOT)
-    for line in r.stdout.splitlines():
-        line = line.strip()
-        if line and line.startswith(tests_prefix):
-            changed.add(line)
-
-    # 2) Git: modified tracked files
-    r = subprocess.run(['git', 'ls-files', '--modified', '--', 'tests/'],
-                       capture_output=True, text=True, cwd=PROJECT_ROOT)
-    for line in r.stdout.splitlines():
-        line = line.strip()
-        if line and line.startswith(tests_prefix):
-            changed.add(line)
-
-    # 3) Filesystem: new or mtime-changed files (catches files not in git)
-    for path, mtime in after.items():
-        if path not in before or before.get(path) != mtime:
-            if path.startswith(tests_prefix):
-                changed.add(path)
-
-    return changed
-
-
 def _cleanup_invalid_tests(new_tests: set[str]) -> None:
     """Remove invalid test files/dirs created by a failed gap extraction attempt."""
     tests_dir = PROJECT_ROOT / 'tests'
@@ -422,66 +422,13 @@ def _build_and_benchmark(stem_status: dict[str, str], cfg: dict,
     build_output += '\n' + bench_output
 
     fail_lines = [l.strip() for l in bench_output.splitlines()
-                  if l.strip().startswith(('CRASHED', 'TIMEOUT', 'SLOW', 'FAIL '))]
+                  if l.strip().startswith((STATE_CRASHED, STATE_TIMEOUT, STATE_SLOW, 'FAIL '))]
     fail_details = '; '.join(fail_lines) if fail_lines else ''
 
     if not fail_lines:
         if not bench_ok:
             fail_details = 'DIFF (unknown)'
     return True, build_output, fail_details, bench_elapsed
-
-
-# ── Canonical state names ─────────────────────────────────────
-STATE_PASS      = 'PASS'
-STATE_WIP       = 'WIP'
-STATE_TODO      = 'TODO'
-STATE_BUILD     = 'BUILD_FAIL'
-STATE_DIFF      = 'DIFF'       # benchmark numerical mismatch
-STATE_TIMEOUT   = 'TIMEOUT'
-STATE_SLOW      = 'SLOW'
-STATE_CRASHED   = 'CRASHED'
-STATE_F2C_FAIL  = 'F2C_FAIL'
-_RUNTIME_FAILS = (STATE_DIFF, STATE_TIMEOUT, STATE_SLOW, STATE_CRASHED)
-_ALL_FAILS     = (STATE_BUILD, STATE_DIFF, STATE_TIMEOUT, STATE_SLOW, STATE_CRASHED, STATE_F2C_FAIL)
-
-# ── Retry-configurable states ─────────────────────────────────
-# When --retry is used, these states are reset back to TODO.
-# Edit this list to control which failure types get retried.
-RETRY_RESET_STATES = (
-    STATE_WIP,
-    STATE_BUILD,
-    STATE_CRASHED,
-    # STATE_DIFF,
-    # STATE_SLOW,
-    # STATE_TIMEOUT,
-)
-
-# ── Fix-trigger states ─────────────────────────────────────────
-# When --fix is active, only these failure types trigger auto-fix.
-# Edit this list to control which failures get the agent loop.
-FIX_TRIGGER_STATES = (
-    STATE_BUILD,
-    STATE_CRASHED,
-    # STATE_DIFF,
-    # STATE_SLOW,
-    # STATE_TIMEOUT,
-)
-
-
-# ── Status colors ──────────────────────────────────────────────
-_STATUS_COLOR = {
-    STATE_PASS: _C['green'],
-    STATE_WIP: _C['cyan'],
-    STATE_TODO: '',
-    STATE_BUILD: _C['red'],
-    STATE_DIFF: _C['yellow'],
-    STATE_TIMEOUT: _C['yellow'],
-    STATE_SLOW: _C['yellow'],
-    STATE_CRASHED: _C['magenta'],
-    STATE_F2C_FAIL: _C['blue'],
-    'baseline': _C['cyan'],
-}
-FAIL_TYPES = tuple(k for k in _STATUS_COLOR if k not in (STATE_PASS, STATE_WIP, STATE_TODO))
 
 
 def _color_status(s: str) -> str:
@@ -491,6 +438,88 @@ def _color_status(s: str) -> str:
 
 
 # ── Guard helpers ────────────────────────────────────────────
+def _categorize_paths(paths: list[str]) -> dict:
+    """Split file paths into pre-defined directory categories.
+
+    Returns:
+        src:     {'runtime': [...], 'non_runtime': [...], 'all': [...]}
+        tests:   {'by_stem': {stem: [...]}, 'all': [...]}
+        nastran, build_nastran, other: [...]
+    """
+    src_runtime, src_other = [], []
+    tests_by_stem: dict[str, list[str]] = {}
+    tests_all, nastran, build_nastran, other = [], [], [], []
+    for p in paths:
+        if p.startswith('src/runtime/'):
+            src_runtime.append(p)
+        elif p.startswith('src/'):
+            src_other.append(p)
+        elif p.startswith('tests/'):
+            tests_all.append(p)
+            rel = p[len('tests/'):]
+            # stem from first path component, strip extension
+            stem = rel.split('/')[0]
+            stem = stem.rsplit('.', 1)[0] if '.' in stem else stem
+            tests_by_stem.setdefault(stem, []).append(p)
+        elif p.startswith('benchmarks/NASTRAN-95/'):
+            nastran.append(p)
+        elif p.startswith('build_nastran'):
+            build_nastran.append(p)
+        else:
+            other.append(p)
+    return {
+        'src': {'runtime': src_runtime, 'non_runtime': src_other,
+                'all': src_runtime + src_other},
+        'tests': {'by_stem': tests_by_stem, 'all': tests_all},
+        'nastran': nastran,
+        'build_nastran': build_nastran,
+        'other': other,
+    }
+
+
+def _git_status_all() -> dict:
+    """Single git status --porcelain call returning all change categories.
+
+    Top-level keys ('modified', 'untracked', 'deleted', 'staged', 'all')
+    contain flat lists for simple iteration.
+    ``by_type`` → same keys, each pre-categorized via ``_categorize_paths``
+    into ``{src: {runtime, non_runtime}, tests: {by_stem, all}, ...}``.
+
+    Example::
+        gs = _git_status_all()
+        gs['by_type']['modified']['tests']['all']    # modified tests/
+        gs['by_type']['untracked']['tests']['by_stem']['gap_rfopen']  # untracked files for one stem
+        gs['by_type']['modified']['src']['runtime']  # modified src/runtime/*.h
+    """
+    r = subprocess.run(['git', 'status', '--porcelain'],
+                       capture_output=True, text=True, cwd=PROJECT_ROOT)
+    modified, untracked, deleted, staged = [], [], [], []
+    for line in r.stdout.splitlines():
+        if not line.rstrip():
+            continue
+        xy = line[:2]
+        path = line[3:].rstrip()
+        if xy == '??':
+            untracked.append(path)
+        elif 'M' in xy[1]:
+            modified.append(path)
+        elif xy[0] == ' ' and xy[1] == 'D':
+            deleted.append(path)
+        else:
+            staged.append(path)
+    return {
+        'modified': modified, 'untracked': untracked,
+        'deleted': deleted, 'staged': staged,
+        'all': modified + untracked + deleted + staged,
+        'by_type': {
+            'modified': _categorize_paths(modified),
+            'untracked': _categorize_paths(untracked),
+            'deleted': _categorize_paths(deleted),
+            'staged': _categorize_paths(staged),
+        },
+    }
+
+
 def _git_diff_dir(dirname: str) -> list[str]:
     """Return list of files under dirname/ modified (unstaged) since last commit."""
     r = subprocess.run(['git', 'diff', '--name-only', '--', dirname + '/'],
@@ -529,6 +558,8 @@ def _verify_test_fails(test_name: str) -> bool:
         print(f"      | {line}")
     # run.py exits non-zero on build failures, but exits 0 on DIFF
     # (due to diffs=[] reset in run.py).  Read the raw CTest log to catch DIFF.
+    # build_test* dirs are cleaned at edd loop start, so any ***Failed here
+    # is from the current run.
     failed = (vr.returncode != 0)
     if not failed:
         for bd in PROJECT_ROOT.glob('build_test*'):
@@ -578,33 +609,6 @@ def _run_full_regression() -> tuple[int, str]:
     for line in out.splitlines():
         print(f"      | {line}")
     return (r.returncode, out)
-
-def _collect_new_test_files(tests_before: set[str], tests_after: set[str]) -> list[str]:
-    """Return sorted list of new files under tests/ (not .txt files).
-
-    Uses git to detect untracked/modified files (not filesystem snapshot diff),
-    so files already on disk from previous cycles are still detected as "new".
-    """
-    new = set()
-
-    # Git: untracked files
-    r = subprocess.run(['git', 'ls-files', '--others', '--exclude-standard',
-                        '--', 'tests/'],
-                       capture_output=True, text=True, cwd=PROJECT_ROOT)
-    for line in r.stdout.splitlines():
-        line = line.strip()
-        if line.startswith('tests/') and not line.endswith('.txt'):
-            new.add(line)
-
-    # Git: modified tracked files
-    r = subprocess.run(['git', 'ls-files', '--modified', '--', 'tests/'],
-                       capture_output=True, text=True, cwd=PROJECT_ROOT)
-    for line in r.stdout.splitlines():
-        line = line.strip()
-        if line.startswith('tests/') and not line.endswith('.txt'):
-            new.add(line)
-
-    return sorted(new)
 
 def _advance_next_todo(stem_status: dict, build_curr: Path) -> str | None:
     """Mark first TODO stem as WIP, delete its .o, save. Return key or None."""
@@ -697,10 +701,27 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
     log_dir = target_dir / 'f2c_log'
     fflags, cxxflags = build_nastran95._get_flags(mode)
 
+    # Verify clean working tree at start — no uncommitted changes allowed
+    gs_start = _git_status_all()
+    if gs_start['all']:
+        dirty_list = '\n      '.join(gs_start['all'][:20])
+        print(f"{_ts()} {_C['red']}ERROR:{_C['reset']} Uncommitted changes detected:")
+        print(f"      {dirty_list}")
+        if len(gs_start['all']) > 20:
+            print(f"      ... and {len(gs_start['all']) - 20} more")
+        sys.exit(1)
+
     # Clean build log directory at start of every edd loop run
     if log_dir.exists():
         shutil.rmtree(log_dir)
         print(f"{_ts()} Cleaned {log_dir}")
+
+    # Purge all build_test* dirs so _verify_test_fails doesn't pick up stale
+    # ***Failed from previous runs with different FC/int8 configs.
+    for bd in PROJECT_ROOT.glob('build_test*'):
+        if bd.is_dir():
+            shutil.rmtree(bd)
+            print(f"{_ts()} Purged {bd.name}")
 
     # Must have pipeline output before prod — auto-run f2c if missing
     if not cpp_candidates.exists() or not list(cpp_candidates.rglob('*.cpp')):
@@ -975,8 +996,6 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
             n_attempts = fix_attempts.get(next_key, 0)
             if n_attempts < MAX_FIX_ATTEMPTS:
                 fix_attempts[next_key] = n_attempts + 1
-                tests_before = _snapshot_test_files()  # for cleanup
-                tests_before_mtime = _snapshot_test_mtimes()  # for change detection
                 src_before = _snapshot_src_files()
                 key = f"{subdir}/{next_stem}"
                 # ── Collect context for the agent ──
@@ -1011,64 +1030,64 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                         f"extract-edd-gap for {key}")
                     if rc != 0:
                         print(f"    [{_C['red']}FAIL{_C['reset']}] Agent returned non-zero")
-                        tests_after_agent = _snapshot_test_files()
-                        _cleanup_invalid_tests(tests_after_agent - tests_before)
+                        _gs_fail = _git_status_all()
+                        _cleanup_invalid_tests(set(_gs_fail['by_type']['untracked']['tests']['all']))
                         break
 
                     # ── Verify A: agent must NOT modify protected paths ──
-                    # If agent touched protected paths, rollback and check
-                    # whether valid test files were created. If yes, proceed
-                    # to Phase 2 instead of wasting the attempt.
-                    src_dirty = _git_diff_dir('src')
-                    if not _verify(not src_dirty,
-                            f'Agent modified src/: {src_dirty}', 'src'):
-                        tests_after_agent = _snapshot_test_files()
-                        new_files = tests_after_agent - tests_before
-                        if not new_files:
-                            _cleanup_invalid_tests(new_files)
-                            if verify_attempt < MAX_VERIFY_RETRIES - 1:
-                                continue
-                            break
-                        # else: test files exist, src/ rolled back → proceed
-                    nastran_dirty = _git_diff_dir('benchmarks/NASTRAN-95/source')
-                    if not _verify(not nastran_dirty,
-                            f'Agent modified NASTRAN source: {nastran_dirty}',
+                    gs = _git_status_all()
+                    t = gs['by_type']
+                    gap_prefix = f'tests/gap_{next_stem}'
+
+                    # Check tests/ — forbid modifying/deleting existing tests
+                    old_test_mods = [f for f in t['modified']['tests']['all'] + t['deleted']['tests']['all']
+                                     if not f.startswith(gap_prefix)]
+                    if not _verify(not old_test_mods,
+                            f'Agent modified existing test files: {old_test_mods}', 'tests'):
+                        _cleanup_invalid_tests(set(t['untracked']['tests']['all']))
+                        if verify_attempt < MAX_VERIFY_RETRIES - 1:
+                            continue
+                        break
+
+                    # Check src/ (runtime + non-runtime)
+                    src_mods = t['modified']['src']['all'] + t['untracked']['src']['all']
+                    if not _verify(not src_mods,
+                            f'Agent modified src/: {src_mods}', 'src'):
+                        _cleanup_invalid_tests(set(t['untracked']['tests']['all']))
+                        if verify_attempt < MAX_VERIFY_RETRIES - 1:
+                            continue
+                        break
+
+                    # Check NASTRAN source/
+                    if not _verify(not (t['modified']['nastran'] + t['untracked']['nastran']),
+                            f'Agent modified NASTRAN source: {t["modified"]["nastran"] + t["untracked"]["nastran"]}',
                             'benchmarks/NASTRAN-95/source'):
-                        tests_after_agent = _snapshot_test_files()
-                        new_files = tests_after_agent - tests_before
-                        if not new_files:
-                            _cleanup_invalid_tests(new_files)
-                            if verify_attempt < MAX_VERIFY_RETRIES - 1:
-                                continue
-                            break
-                    build_dirty = _git_diff_dir('build_nastran')
-                    if not _verify(not build_dirty,
-                            f'Agent modified build_nastran/: {build_dirty}'):
-                        tests_after_agent = _snapshot_test_files()
-                        new_files = tests_after_agent - tests_before
-                        if not new_files:
-                            _cleanup_invalid_tests(new_files)
-                            if verify_attempt < MAX_VERIFY_RETRIES - 1:
-                                continue
-                            break
-                    other_dirty = _git_diff_dir('.')
-                    # Only block changes to src/ — scripts/ and docs/ are expected
-                    src_bad = [f for f in other_dirty if f.startswith('src/')]
+                        _cleanup_invalid_tests(set(t['untracked']['tests']['all']))
+                        if verify_attempt < MAX_VERIFY_RETRIES - 1:
+                            continue
+                        break
+
+                    # Check build_nastran/
+                    if not _verify(not (t['modified']['build_nastran'] + t['untracked']['build_nastran']),
+                            f'Agent modified build_nastran/: {t["modified"]["build_nastran"] + t["untracked"]["build_nastran"]}'):
+                        _cleanup_invalid_tests(set(t['untracked']['tests']['all']))
+                        if verify_attempt < MAX_VERIFY_RETRIES - 1:
+                            continue
+                        break
+
+                    # Also catch src/ changes via deleted/staged (renames etc.)
+                    src_all = t['modified']['src']['all'] + t['untracked']['src']['all']
+                    src_bad = [f for f in gs['all'] if f.startswith('src/') and f not in src_all]
                     if not _verify(not src_bad,
-                            f'Agent changed files in src/: {src_bad}',
-                            'src'):  # rollback src/ only, not entire tree
-                        tests_after_agent = _snapshot_test_files()
-                        new_files = tests_after_agent - tests_before
-                        if not new_files:
-                            _cleanup_invalid_tests(new_files)
-                            if verify_attempt < MAX_VERIFY_RETRIES - 1:
-                                continue
-                            break
+                            f'Agent changed src/ (non-obvious): {src_bad}', 'src'):
+                        _cleanup_invalid_tests(set(t['untracked']['tests']['all']))
+                        if verify_attempt < MAX_VERIFY_RETRIES - 1:
+                            continue
+                        break
 
                     # ── Phase 2: Verify changed test cases (new or modified) ──
                     print(f"    [{_C['cyan']}fix phase 2/4{_C['reset']}] Verifying changed test cases ...")
-                    tests_after_mtime = _snapshot_test_mtimes()
-                    changed_tests = _detect_changed_tests(tests_before_mtime, tests_after_mtime)
+                    changed_tests = set(t['modified']['tests']['all'] + t['untracked']['tests']['all'] + t['deleted']['tests']['all'])
                     if not changed_tests:
                         print(f"    [{_C['red']}FAIL{_C['reset']}] No new or modified test under tests/")
                         if verify_attempt < MAX_VERIFY_RETRIES - 1:
@@ -1150,8 +1169,16 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                         break  # exit retry loop, proceed to Phase 4
 
                     # ── Verification failed: discard only this gap's test files ──
+                    gap_prefix = f'gap_{next_stem}'
                     gap_test_files = {t for t in changed_tests
-                                      if f'gap_{next_stem}' in t}
+                                      if gap_prefix in t}
+                    # Also sweep for any _2, _3 variants that agent may have
+                    # created but _detect_changed_tests might have missed
+                    for p in sorted((PROJECT_ROOT / 'tests').glob(f'{gap_prefix}*'), reverse=True):
+                        if p.is_dir() and not p.is_symlink():
+                            gap_test_files.add(p.name)
+                        elif p.exists():
+                            gap_test_files.add(p.name)
                     _cleanup_invalid_tests(gap_test_files)
                     if verify_attempt < MAX_VERIFY_RETRIES - 1:
                         print(f"    [{_C['yellow']}WARN{_C['reset']}] Verification failed — cleaning up gap files and retrying Phase 1+2")
@@ -1160,15 +1187,18 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                 # ── End of Phase 1+2 retry loop ──
 
                 if not all_valid or not new_test_names:
-                    # Clean up any leftover gap test files from the last attempt
-                    gap_dir = Path('tests') / f'gap_{next_stem}'
-                    gap_file = Path('tests') / f'gap_{next_stem}.f'
-                    if gap_dir.is_dir():
-                        shutil.rmtree(gap_dir)
-                        print(f"    [{_C['yellow']}clean{_C['reset']}] removed {gap_dir}/")
-                    if gap_file.exists():
-                        gap_file.unlink(missing_ok=True)
-                        print(f"    [{_C['yellow']}clean{_C['reset']}] removed {gap_file}")
+                    # Clean up ALL gap test files from this stem (including _2, _3 variants)
+                    gap_prefix = f'gap_{next_stem}'
+                    for p in sorted((PROJECT_ROOT / 'tests').glob(f'{gap_prefix}*'), reverse=True):
+                        try:
+                            if p.is_dir() and not p.is_symlink():
+                                shutil.rmtree(p)
+                                print(f"    [{_C['yellow']}clean{_C['reset']}] removed {p.name}/")
+                            elif p.exists():
+                                p.unlink(missing_ok=True)
+                                print(f"    [{_C['yellow']}clean{_C['reset']}] removed {p.name}")
+                        except OSError as e:
+                            print(f"    [{_C['yellow']}WARN{_C['reset']}] Could not remove {p.name}: {e}")
                     print(f"    [{_C['red']}FAIL{_C['reset']}] No valid test case found — will retry next cycle")
                     stem_status[next_key] = STATE_WIP
                     (build_curr / subdir / f'{next_stem}.o').unlink(missing_ok=True)
@@ -1180,7 +1210,7 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                 loop_cmd = [sys.executable, str(PROJECT_ROOT / 'tdd_loop.py'),
                            '--agent', agent, '--update', '--wait', '5']
                 try:
-                    lr = subprocess.run(loop_cmd, cwd=PROJECT_ROOT, timeout=3600)
+                    lr = subprocess.run(loop_cmd, cwd=PROJECT_ROOT, timeout=7200)
                 except subprocess.TimeoutExpired:
                     print(f"    [{_C['red']}TIMEOUT{_C['reset']}] tdd_loop.py timed out after 3600s — treating as failure")
                     stem_status[next_key] = STATE_WIP
@@ -1189,9 +1219,11 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                     continue
 
                 # ── Verify C: tdd_loop.py MUST NOT modify tests/ ──
-                tests_dirty = _git_diff_dir('tests')
-                if not _verify(not tests_dirty,
-                        f'tdd_loop.py modified tests/: {tests_dirty}', 'tests'):
+                gs_tdd = _git_status_all()
+                tt = gs_tdd['by_type']
+                tdd_tests_dirty = tt['modified']['tests']['all'] + tt['untracked']['tests']['all'] + tt['deleted']['tests']['all']
+                if not _verify(not tdd_tests_dirty,
+                        f'tdd_loop.py modified tests/: {tdd_tests_dirty}', 'tests'):
                     stem_status[next_key] = STATE_WIP
                     _save()
                     continue
@@ -1209,7 +1241,7 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                     print(f"    [{_C['green']}OK{_C['reset']}] tdd_loop.py completed — all tests PASS")
 
                 # ── Commit the src/ fix (separate from gap test) ──
-                src_dirty = _git_diff_dir('src')
+                src_dirty = tt['modified']['src']['all'] + tt['untracked']['src']['all']
                 if src_dirty:
                     commit_msg = f"fix: {next_key} — {fail_summary[:60]}"
                     subprocess.run(['git', 'add'] + src_dirty,

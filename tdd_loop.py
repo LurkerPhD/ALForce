@@ -177,6 +177,152 @@ def merge_results(build_results: dict[str, str],
     return merged
 
 
+# ═══════════════════════════════════════════════════════════════
+# 多配置聚合: 扫描所有 build_test* 目录
+# ═══════════════════════════════════════════════════════════════
+
+def _build_dir_config(bd: Path) -> str:
+    """Extract config string like 'i4_ifort' from a build_test* dir name."""
+    name = bd.name
+    if name.startswith('build_test_'):
+        return name[len('build_test_'):]
+    return name
+
+
+def _aggregate_all() -> dict:
+    """Scan all build_test* dirs and aggregate per-stem results with per-config info.
+
+    Returns {stem: {"build": {config: status}, "test": {config: status}}}
+    """
+    agg: dict = {}
+    for bd in sorted(PROJECT_ROOT.glob('build_test*')):
+        if not bd.is_dir():
+            continue
+        config = _build_dir_config(bd)
+        build_res = parse_build_status(bd / 'cmake_build.log')
+        test_res = parse_ctest_output(bd / 'ctest_output.log')
+        for stem, status in build_res.items():
+            agg.setdefault(stem, {}).setdefault('build', {})[config] = status
+        for stem, status in test_res.items():
+            agg.setdefault(stem, {}).setdefault('test', {})[config] = status
+    return agg
+
+
+def _agg_worst_status(entry: dict) -> str:
+    """Determine worst status across all configs (fail_f2c > fail_cpp > diff > pass)."""
+    for cfg, st in entry.get('build', {}).items():
+        if st == 'fail_f2c':
+            return 'fail_f2c'
+    for cfg, st in entry.get('build', {}).items():
+        if st == 'fail_cpp':
+            return 'fail_cpp'
+    for cfg, st in entry.get('test', {}).items():
+        if st == 'diff':
+            return 'diff'
+    return 'pass'
+
+
+def _agg_failing_configs(entry: dict, status: str) -> list[str]:
+    """Return sorted list of configs where build/test equals status."""
+    cfgs: set[str] = set()
+    for cfg, st in entry.get('build', {}).items():
+        if st == status:
+            cfgs.add(cfg)
+    for cfg, st in entry.get('test', {}).items():
+        if st == status:
+            cfgs.add(cfg)
+    return sorted(cfgs)
+
+
+def _agg_passing_configs(entry: dict) -> list[str]:
+    """Return sorted list of configs where the test passed."""
+    cfgs: set[str] = set()
+    for cfg, st in entry.get('test', {}).items():
+        if st == 'pass':
+            cfgs.add(cfg)
+    for cfg, st in entry.get('build', {}).items():
+        if st == 'pass' and cfg not in entry.get('test', {}):
+            cfgs.add(cfg)
+    return sorted(cfgs)
+
+
+def build_todo_aggregated(agg: dict) -> str:
+    """Generate todo.md content from multi-config aggregated data.
+
+    Each [ ] entry includes the failing configs (e.g. 'i4_ifort, i8_ifort').
+    """
+    # Categorize stems by worst status
+    fail_f2c_stems: dict[str, list[str]] = {}
+    fail_cpp_stems: dict[str, list[str]] = {}
+    diff_stems: dict[str, list[str]] = {}
+    pass_stems: set[str] = set()
+
+    for stem, entry in agg.items():
+        ws = _agg_worst_status(entry)
+        if ws == 'fail_f2c':
+            fail_f2c_stems[stem] = _agg_failing_configs(entry, 'fail_f2c')
+        elif ws == 'fail_cpp':
+            fail_cpp_stems[stem] = _agg_failing_configs(entry, 'fail_cpp')
+        elif ws == 'diff':
+            diff_stems[stem] = _agg_failing_configs(entry, 'diff')
+        else:
+            pass_stems.add(stem)
+
+    total = len(agg)
+    lines = []
+    lines.append("# DeepF2C 待办列表\n\n")
+    lines.append("> 自动生成: `python3 tdd_loop.py --update-only`\n")
+    configs = sorted(set(
+        _build_dir_config(bd) for bd in PROJECT_ROOT.glob('build_test*') if bd.is_dir()
+    ))
+    lines.append(f"> 来源配置: {', '.join(configs)}\n\n")
+    lines.append("**状态标记**: ` - [ ]` 待修复 | `[x]` 已完成\n\n")
+    lines.append("## 统计\n\n")
+    lines.append("| 状态 | 数量 |\n")
+    lines.append("|------|------|\n")
+    lines.append(f"| ❌ 编译失败 FAIL(f2c) | {len(fail_f2c_stems)} |\n")
+    lines.append(f"| ❌ 编译失败 FAIL(CPP) | {len(fail_cpp_stems)} |\n")
+    lines.append(f"| ⚠ 输出不一致 (DIFF) | {len(diff_stems)} |\n")
+    lines.append(f"| ✅ 通过 (PASS) | {len(pass_stems)} |\n")
+    lines.append(f"| **总计** | **{total}** |\n\n")
+
+    lines.append("### ❌ 编译失败 FAIL(f2c)\n\n")
+    lines.append("> Fortran→C++ 转换错误\n\n")
+    if fail_f2c_stems:
+        for t in sorted(fail_f2c_stems):
+            cfg_str = ', '.join(fail_f2c_stems[t])
+            lines.append(f" - [ ] {t} [f2c: {cfg_str}] (测试案例 f2c 失败)\n")
+    else:
+        lines.append("_(无)_\n")
+    lines.append("\n")
+
+    lines.append("### ❌ 编译失败 FAIL(CPP)\n\n")
+    lines.append("> C++ 编译错误\n\n")
+    if fail_cpp_stems:
+        for t in sorted(fail_cpp_stems):
+            cfg_str = ', '.join(fail_cpp_stems[t])
+            lines.append(f" - [ ] {t} [build: {cfg_str}] (测试案例 BUILD 失败)\n")
+    else:
+        lines.append("_(无)_\n")
+    lines.append("\n")
+
+    lines.append("### ⚠ 输出不一致 (DIFF)\n\n")
+    lines.append("> C++ 输出与 Fortran 基准对比不一致\n\n")
+    if diff_stems:
+        for t in sorted(diff_stems):
+            cfg_str = ', '.join(diff_stems[t])
+            # Also show which configs PASS for context
+            pass_cfgs = _agg_passing_configs(agg[t])
+            extra = ''
+            if pass_cfgs:
+                extra = f' ✅ {", ".join(pass_cfgs)}'
+            lines.append(f" - [ ] {t} [DIFF: {cfg_str}{extra}] (测试案例 DIFF 失败)\n")
+    else:
+        lines.append("_(无)_\n")
+    lines.append("\n")
+    return "".join(lines)
+
+
 def build_todo(results: dict[str, str]) -> str:
     """Generate todo.md content."""
     pass_set = {n for n, s in results.items() if s == "pass"}
@@ -262,7 +408,13 @@ def update_todo(ctest_log: Path = DEFAULT_CTEST_LOG,
 
 def gen_prompt(first_todo) -> str:
     prompt_json = json.loads((Path("prompt.json")).read_text())
-    return "\n".join(prompt_json["tests"]).format(first_todo=first_todo)
+    base = "\n".join(prompt_json["tests"]).format(first_todo=first_todo)
+    # If the entry contains config info in brackets, extract it for the prompt
+    # e.g. "gap_xxx [DIFF: i4_ifort] (测试案例 DIFF 失败)"
+    m = re.search(r'\[([^\]]+)\]', first_todo)
+    if m:
+        base += f"\n\n**配置信息**: {m.group(1)} — agent 需确保修复对指定编译配置生效。"
+    return base
 
 
 def ts() -> str:
@@ -344,7 +496,8 @@ def main():
     ap.add_argument("--fc", default="ifort",
                     help="Fortran 编译器 (默认: ifort)")
     args = ap.parse_args()
-    # ── 根据 --int8/--fc 计算构建目录 ──
+
+    # ── 用于单配置回归测试的构建目录（循环内使用） ──
     int8_suffix = "_i8" if args.int8 else "_i4"
     fc_short = Path(args.fc).stem
     build_dir = PROJECT_ROOT / f"build_test{int8_suffix}_{fc_short}"
@@ -352,15 +505,35 @@ def main():
     build_log = build_dir / "cmake_build.log"
     args.ctest_log = args.ctest_log if args.ctest_log != DEFAULT_CTEST_LOG else ctest_log
     args.build_log = args.build_log if args.build_log != DEFAULT_BUILD_LOG else build_log
+
+    # ── 多配置汇总: 扫描所有 build_test* 目录 ──
+    def _regenerate_todo_all():
+        """Aggregate results from all build_test* dirs into todo.md."""
+        agg = _aggregate_all()
+        if not agg:
+            print("ERROR: No build_test* directories found with results.")
+            return
+        content = build_todo_aggregated(agg)
+        if args.output.is_file():
+            existing = args.output.read_text(encoding="utf-8")
+            m = re.search(r"^### .+需求", existing, re.MULTILINE)
+            if m:
+                content += existing[m.start():] + "\n"
+        args.output.write_text(content, encoding="utf-8")
+        n_pass = sum(1 for e in agg.values() if _agg_worst_status(e) == 'pass')
+        n_fail = sum(1 for e in agg.values() if _agg_worst_status(e) != 'pass')
+        print(f"{args.output} generated (scan all build_test* dirs)")
+        print(f"  FAIL: {n_fail}, PASS: {n_pass}")
+
     # ── --update-only: 仅重新生成 todo.md 后退出 ──
     if args.update_only:
-        rc = update_todo(args.ctest_log, args.build_log, args.build_system, args.output)
-        sys.exit(rc)
+        _regenerate_todo_all()
+        sys.exit(0)
 
     # ── --update: 一开始先更新一次 todo.md ──
     if args.update:
         print(f"[{ts()}] 重新生成 todo.md ...")
-        update_todo(args.ctest_log, args.build_log, args.build_system, args.output)
+        _regenerate_todo_all()
 
     all_pass = False
     iteration = 1
@@ -465,8 +638,8 @@ def main():
         if args.fc != "ifort":
             cmd.extend(["--fc", args.fc])
         rc_test = subprocess.run(cmd, cwd=PROJECT_ROOT).returncode
-        # 重新生成 todo.md，反映当前测试状态
-        update_todo(args.ctest_log, args.build_log, args.build_system, args.output)
+        # 重新生成 todo.md，汇总所有配置的测试状态
+        _regenerate_todo_all()
 
         # 如果修复了测试案例，回归通过后由脚本统一提交
         if rc_test == 0 and "(测试案例 " in test_name:

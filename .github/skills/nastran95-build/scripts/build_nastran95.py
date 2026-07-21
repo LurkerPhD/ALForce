@@ -988,7 +988,10 @@ def _build_mixed(build_dir: Path, f2c_state: dict, jobs: int,
         d = build_dir / sub
         d.mkdir(parents=True, exist_ok=True)
         for cpp in list(d.glob('*.cpp')):
+            stem = cpp.stem
             cpp.unlink(missing_ok=True)
+            # Also remove stale .d — it references the now-deleted .cpp
+            (d / f'{stem}.d').unlink(missing_ok=True)
         for h in list(d.glob('*.h')):
             h.unlink(missing_ok=True)
 

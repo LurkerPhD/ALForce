@@ -15706,9 +15706,23 @@ class CppGenerator:
         known_types = self._func_ret_types
         if name in known_types:
             return known_types[name]
-        # Character-returning intrinsic: TRIM returns a (trimmed) character string
-        if name == "trim":
-            return "CHARACTER"
+        # Check if this is an array reference disguised as FunctionCall
+        # (e.g. XSYS(40) where XSYS is a dimensioned array in COMMON).
+        # The parser may produce FunctionCall for such nodes, but the
+        # type should be the array's element type, not implicit-function typing.
+        # If type info is available from local declarations, use it directly;
+        # otherwise fall through to implicit typing (skip function-specific checks).
+        arr_dims = self._get_var_dim(name)
+        if arr_dims:
+            var_type = self._local_var_types.get(name, "")
+            if var_type:
+                elem_type = self._arr_element_type(var_type)
+                if elem_type:
+                    return elem_type
+        else:
+            # Character-returning intrinsic: TRIM returns a (trimmed) character string
+            if name == "trim":
+                return "CHARACTER"
         # Fall back to implicit typing
         first = name[0] if name else 'i'
         return "f2c_integer" if first in 'ijklmn' else "f2c_real"

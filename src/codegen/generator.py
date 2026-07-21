@@ -221,6 +221,10 @@ class CppGenerator:
                     val = stmt.get("value")
                     if isinstance(val, dict):
                         names.update(self._collect_func_call_names([val]))
+                # Check condition of IfStmt/IfBlock for function calls (e.g. TAPBIT(I))
+                cond = stmt.get("condition")
+                if isinstance(cond, dict):
+                    names.update(self._collect_func_call_names([cond]))
         return names
 
     def _is_stmt_func_def(self, stmt: dict, declared_vars: set = None) -> bool:
@@ -7741,6 +7745,17 @@ class CppGenerator:
                     for _vi in _s.get("variables", []):
                         if isinstance(_vi, dict):
                             self._external_names.add(_vi.get("name", "").lower())
+                elif _s.get("var_type", "") not in ("", "COMMON", "PARAMETER", "SAVE", "IMPLICIT", "EXTERNAL", "DIMENSION", "EQUIVALENCE", "DATA"):
+                    # Pre-process type declarations for known function names
+                    _c_t = self._c_type(_s.get("var_type", ""))
+                    for _vi in _s.get("variables", []):
+                        if isinstance(_vi, dict):
+                            _vn = _vi.get("name", "").lower()
+                            if _vn:
+                                if _vn.upper() in self._known_subroutines:
+                                    self._known_func_declared_types[_vn] = _c_t
+                                if _vn in self._external_names:
+                                    self._local_var_types[_vn] = _c_t
 
         self._pre_collect_extern_calls(body)
         self._deep_scan_extern_calls(body)

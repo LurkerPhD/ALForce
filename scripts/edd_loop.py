@@ -398,6 +398,9 @@ def _cleanup_invalid_tests(new_tests: set[str]) -> None:
     """Remove invalid test files/dirs created by a failed gap extraction attempt."""
     tests_dir = PROJECT_ROOT / 'tests'
     for rel in sorted(new_tests, reverse=True):
+        # Strip leading tests/ prefix if present (callers may pass bare names or full paths)
+        if rel.startswith('tests/'):
+            rel = rel[len('tests/'):]
         p = tests_dir / rel
         try:
             if p.is_dir() and not p.is_symlink():

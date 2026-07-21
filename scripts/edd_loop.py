@@ -109,6 +109,32 @@ def _install_tee(log_path: Path) -> tuple:
     sys.stderr = _Tee(sys.stderr, lf)
     return old_out, old_err
 
+
+# ── Timestamp / elapsed tracking ──────────────────────────────
+_START_TS = time.monotonic()
+_STEP_TS = time.monotonic()
+
+
+def _ts(step_override: float | None = None) -> str:
+    """Return combined timestamp + elapsed: ``[HH:MM:SS +step(total)]``."""
+    now = time.monotonic()
+    step = step_override if step_override is not None else (now - _STEP_TS)
+    total = now - _START_TS
+    return f"[{time.strftime('%H:%M:%S')} +{step:.1f}({total:.1f})]"
+
+
+def _reset_ts() -> None:
+    global _START_TS, _STEP_TS
+    now = time.monotonic()
+    _START_TS = now
+    _STEP_TS = now
+
+
+def _reset_step_ts() -> None:
+    global _STEP_TS
+    _STEP_TS = time.monotonic()
+
+
 # ── Helper: write log with timestamp header ──────────────────
 def _write_log(path: Path, content: str) -> None:
     """Write *content* to *path*, prefixed with a timestamp header."""
@@ -120,24 +146,101 @@ def _write_log(path: Path, content: str) -> None:
 _SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = _SCRIPT_DIR.parent
 _SKILLS = PROJECT_ROOT / '.github' / 'skills'
-_BUILD_DIR   = _SKILLS / 'nastran95-build' / 'scripts'
 _CONVERT_DIR = _SKILLS / 'convert' / 'scripts'
-for d in (_BUILD_DIR, _CONVERT_DIR):
+for d in (_CONVERT_DIR,):
     if str(d) not in sys.path:
         sys.path.insert(0, str(d))
-import build_nastran95
-from build_nastran95 import _ts, _reset_ts, _reset_step_ts
 import convert_project
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+if str(PROJECT_ROOT / 'scripts') not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT / 'scripts'))
 from agent_runner import run_agent
 
 RUN_PIPELINE = PROJECT_ROOT / 'run_pipeline.py'
-BENCHMARK_SCRIPT = (
-    PROJECT_ROOT / '.github' / 'skills' / 'nastran95-benchmark'
-    / 'scripts' / 'benchmark.py')
 
 STATE_FILE = 'f2c_state.json'
+
+
+def _resolve_script(path_str: str, cfg: dict) -> Path:
+    """Resolve a script path from config (relative to config dir)."""
+    p = Path(path_str)
+    if p.is_absolute():
+        return p
+    return cfg.get('_config_dir', PROJECT_ROOT) / p
+
+
+def _run_setup_if_needed(cfg: dict) -> None:
+    """Run setup_script if any source_dir is missing."""
+    script = cfg.get('setup_script')
+    if not script:
+        return
+    source_dirs = cfg.get('source_dirs', [])
+    all_ok = True
+    for sd in source_dirs:
+        d = Path(sd)
+        if not d.exists() or not any(d.iterdir()):
+            all_ok = False
+            break
+    if all_ok:
+        return
+
+    script_path = _resolve_script(script, cfg)
+    if not script_path.exists():
+        print(f"{_ts()} {_C['yellow']}WARNING:{_C['reset']} setup_script not found: {script_path}")
+        return
+
+    print(f"{_ts()} 运行 setup_script: {script_path.name} ...")
+    import subprocess
+    result = subprocess.run(
+        [sys.executable, str(script_path)],
+        cwd=PROJECT_ROOT, capture_output=True, text=True)
+    if result.stdout:
+        for line in result.stdout.splitlines():
+            print(f"  {line}")
+    if result.returncode != 0:
+        print(f"{_ts()} {_C['red']}ERROR:{_C['reset']} setup_script 失败")
+        if result.stderr:
+            print(f"  {result.stderr[:500]}")
+        sys.exit(1)
+    print(f"{_ts()} {_C['green']}setup OK{_C['reset']}")
+
+
+def _import_build_script(cfg: dict):
+    """Import the build script module from cfg['build_script'].
+
+    The module must export:
+      - BINARY_NAME          (str, e.g. 'nastran' or 'mystran')
+      - _get_flags(mode)     → (fflags, cxxflags)
+      - _setup_build_dir(build_dir, cpp_candidates_dir)
+      - _build_fort(build_dir, jobs, fflags, clean) → (ok, output)
+      - _build_mixed(build_dir, f2c_state, jobs, fflags, cxxflags,
+                     clean, incremental, cpp_candidates_dir) → (ok, output)
+      - _regenerate_makefiles(build_dir, converted, fflags, cxxflags)
+    """
+    script = cfg.get('build_script')
+    if not script:
+        print(f"{_ts()} {_C['red']}ERROR:{_C['reset']} config must specify 'build_script'",
+              file=sys.stderr)
+        sys.exit(1)
+    script_path = _resolve_script(script, cfg)
+    sys.path.insert(0, str(script_path.parent))
+    mod_name = script_path.stem
+    import importlib
+    mod = importlib.import_module(mod_name)
+    if not hasattr(mod, 'BINARY_NAME'):
+        mod.BINARY_NAME = 'nastran'
+    return mod
+
+
+def _benchmark_script(cfg: dict) -> Path:
+    """Return the benchmark script path from config."""
+    script = cfg.get('benchmark_script')
+    if not script:
+        print(f"{_ts()} {_C['red']}ERROR:{_C['reset']} config must specify 'benchmark_script'",
+              file=sys.stderr)
+        sys.exit(1)
+    return _resolve_script(script, cfg)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -351,10 +454,11 @@ def _check_and_reconcile_cpp_candidates(
     if py_stale:
         print(f"    {_C['yellow']}.py newer than cpp_candidates → purging & reconverting{_C['reset']}")
         shutil.rmtree(cpp_candidates)
-        action_f2c(cfg, reset=False, force=False, timeout=1800, explicit=False)
+        builder = _import_build_script(cfg)
+        action_f2c(cfg, reset=False, force=False, timeout=7200, explicit=False)
         pass_wip_set = {s for s, st in stem_status.items() if st in (STATE_PASS, STATE_WIP)}
-        f2, c2 = build_nastran95._get_flags(mode)
-        build_nastran95._regenerate_makefiles(build_curr, pass_wip_set, f2, c2)
+        f2, c2 = builder._get_flags(mode)
+        builder._regenerate_makefiles(build_curr, pass_wip_set, f2, c2)
         return True
     elif rt_stale:
         print(f"    {_C['yellow']}runtime .h newer than cpp_candidates → purging all .o{_C['reset']}")
@@ -406,18 +510,19 @@ def _build_and_benchmark(stem_status: dict[str, str], cfg: dict,
 
     *stem_status* is the FULL state dict — PASS+WIP use .cpp, everything else uses .f.
     """
+    builder = _import_build_script(cfg)
     state = {'stem_status': stem_status}
 
-    ok, build_output = build_nastran95._build_mixed(
+    ok, build_output = builder._build_mixed(
         build_dir, state, jobs, fflags, cxxflags,
         clean=False, incremental=incremental,
         cpp_candidates_dir=cpp_candidates)
     if not ok:
         return False, build_output, '', 0.0
 
-    nastran_exe = build_dir / 'bin' / 'nastran'
+    exe_path = build_dir / 'bin' / builder.BINARY_NAME
     bench_start = time.monotonic()
-    bench_output, bench_ok = _run_benchmark_suite(nastran_exe)
+    bench_output, bench_ok = _run_benchmark_suite(exe_path, cfg=cfg)
     bench_elapsed = time.monotonic() - bench_start
     build_output += '\n' + bench_output
 
@@ -636,10 +741,14 @@ def _parse_error_tag(fail_details: str, bc: dict) -> tuple[str, int]:
         return raw, bc.get(raw.lower(), 0)
     return STATE_DIFF, bc.get('diff', 0)
 
-def _run_benchmark_suite(nastran_exe: Path, timeout: int = 120) -> tuple[str, bool]:
-    """Run benchmark suite. Returns (output, ok)."""
-    cmd = [sys.executable, '-u', str(BENCHMARK_SCRIPT), '-x', str(nastran_exe),
-           '--timeout', '10', '--max-test-time', '30', '--retry', '3']
+def _run_benchmark_suite(exe_path: Path, timeout: int = 120,
+                          cfg: dict | None = None) -> tuple[str, bool]:
+    """Run the configured benchmark suite. Returns (output, ok)."""
+    bscript = _benchmark_script(cfg or {})
+    cmd = [sys.executable, '-u', str(bscript), '-x', str(exe_path),
+           '--timeout', '10']
+    if 'nastran95' in str(bscript):
+        cmd += ['--max-test-time', '30', '--retry', '3']
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, cwd=PROJECT_ROOT, start_new_session=True)
     try:
@@ -693,13 +802,18 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
       rotate    — copy curr→latest on PASS, keep .o, advance WIP only
     """
     _reset_ts()
+
+    # ── 自动 setup（如果 benchmarks/ 目录不存在）──
+    _run_setup_if_needed(cfg)
+
     target_dir = cfg['target_dir']
     cpp_candidates = target_dir / 'cpp_candidates'
     state_path = target_dir / STATE_FILE
     build_curr = target_dir / 'curr'
     build_latest = target_dir / 'latest'
     log_dir = target_dir / 'f2c_log'
-    fflags, cxxflags = build_nastran95._get_flags(mode)
+    builder = _import_build_script(cfg)
+    fflags, cxxflags = builder._get_flags(mode)
 
     # Verify clean working tree for critical paths at start.
     # Paths like scripts/, docs/, *.md, *.json may have uncommitted
@@ -744,7 +858,7 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
     # Must have pipeline output before prod — auto-run f2c if missing
     if not cpp_candidates.exists() or not list(cpp_candidates.rglob('*.cpp')):
         print(f"{_ts()} cpp_candidates not found — auto-running f2c pipeline ...")
-        action_f2c(cfg, reset=(not resume), force=False, timeout=1800, explicit=False)
+        action_f2c(cfg, reset=(not resume), force=False, timeout=7200, explicit=False)
 
     # Load state
     _STATE_ALIAS = {'FAIL': STATE_BUILD}  # legacy normalization
@@ -840,16 +954,16 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
             _check_and_reconcile_cpp_candidates(cpp_candidates, cfg, build_curr, stem_status, mode)
 
             build_curr.mkdir(parents=True, exist_ok=True)
-            build_nastran95._setup_build_dir(build_curr, cpp_candidates_dir=cpp_candidates)
+            builder._setup_build_dir(build_curr, cpp_candidates_dir=cpp_candidates)
 
             # Build + benchmark
             b_start = time.monotonic()
             if n_pass == 0:
                 # Pure Fortran baseline
-                ok, fort_build_output = build_nastran95._build_fort(build_curr, jobs, fflags, clean=True)
+                ok, fort_build_output = builder._build_fort(build_curr, jobs, fflags, clean=True)
                 if ok:
-                    nastran_exe = build_curr / 'bin' / 'nastran'
-                    bench_output, _ = _run_benchmark_suite(nastran_exe, timeout=120)
+                    exe_path = build_curr / 'bin' / builder.BINARY_NAME
+                    bench_output, _ = _run_benchmark_suite(exe_path, timeout=120, cfg=cfg)
                     build_output = fort_build_output + '\n' + bench_output
                 else:
                     build_output = fort_build_output
@@ -943,7 +1057,7 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
             shutil.copytree(str(build_latest), str(build_curr), symlinks=True)
 
         build_curr.mkdir(parents=True, exist_ok=True)
-        build_nastran95._setup_build_dir(build_curr, cpp_candidates_dir=cpp_candidates)
+        builder._setup_build_dir(build_curr, cpp_candidates_dir=cpp_candidates)
 
         # Fresh WIP: delete stale .o so Make rebuilds from .cpp not old Fortran .o
         if old_status in (STATE_TODO, STATE_BUILD):
@@ -1281,8 +1395,8 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                     action_f2c(cfg, reset=False, force=False, timeout=1800, explicit=False)
                     pass_wip2 = {s for s, st in stem_status.items()
                                  if st in (STATE_PASS, STATE_WIP)}
-                    f2, c2 = build_nastran95._get_flags(mode)
-                    build_nastran95._regenerate_makefiles(build_curr, pass_wip2, f2, c2)
+                    f2, c2 = builder._get_flags(mode)
+                    builder._regenerate_makefiles(build_curr, pass_wip2, f2, c2)
                 else:
                     print(f"    src/ unchanged — skipping reconvert")
 
@@ -1340,7 +1454,7 @@ def main() -> None:
                         help='Auto-fix failures on FAIL/DIFF/TIMEOUT')
     parser.add_argument('--agent', default='copilot',
                         choices=('copilot', 'codex', 'claude'),
-                        help='Agent backend (default: copilot)')
+                        help='AI agent (copilot/codex/claude, default: copilot)')
     parser.add_argument('--incremental', '-i', action='store_true',
                         help='Incremental build (preserve .o files)')
     parser.add_argument('-s', '--strategy', choices=['clean', 'overwrite', 'rotate'],

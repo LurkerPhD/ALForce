@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+"""
+MYSTRAN Unified Build Script
+=============================
+Builds MYSTRAN from source. Two modes:
+
+  * Pure Fortran (no --f2c-state)  → CMake + Ninja
+  * Mixed F/C++  (--f2c-state)     → overlay approach: copy sources, replace .f with .cpp
+
+Exports API functions used by edd_loop:
+  _build_fort, _build_mixed, _get_flags, _setup_build_dir,
+  _regenerate_makefiles, BINARY_NAME, _ts, _reset_ts, _reset_step_ts
+
+Usage:
+    pypy3 build_mystran.py                                       # Pure Fortran
+    pypy3 build_mystran.py --f2c-state path/to/f2c_state.json    # Mixed F/C++
+    pypy3 build_mystran.py --clean
+    pypy3 build_mystran.py --mode release
+"""
+
+from __future__ import annotations
+
+import sys
+import shutil
+import subprocess
+import argparse
+import json
+import time
+import re
+from pathlib import Path
+from os import cpu_count
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent.parent
+MYSTRAN_ROOT = PROJECT_ROOT / "benchmarks" / "MYSTRAN"
+RUNTIME_DIR   = PROJECT_ROOT / "src"
+DEFAULT_BUILD_DIR = PROJECT_ROOT / "build_mystran"
+
+BINARY_NAME = 'mystran'
+
+_C = {
+    'green': '\033[32m', 'red': '\033[31m',
+    'yellow': '\033[33m', 'cyan': '\033[36m',
+    'bold': '\033[1m', 'reset': '\033[0m',
+}
+
+_START_TS = time.monotonic()
+_STEP_TS = time.monotonic()
+
+
+def _ts(step_override: float | None = None) -> str:
+    now = time.monotonic()
+    step = step_override if step_override is not None else (now - _STEP_TS)
+    total = now - _START_TS
+    return f"[{time.strftime('%H:%M:%S')} +{step:.1f}({total:.1f})]"
+
+
+def _reset_ts() -> None:
+    global _START_TS, _STEP_TS
+    now = time.monotonic()
+    _START_TS = now
+    _STEP_TS = now
+
+
+def _reset_step_ts() -> None:
+    global _STEP_TS
+    _STEP_TS = time.monotonic()
+
+
+def _info(msg: str) -> None:
+    print(f"{_C['cyan']}{_ts()}{_C['reset']} {msg}")
+
+
+def _warn(msg: str) -> None:
+    print(f"{_C['yellow']}{_ts()}{_C['reset']} [WARN] {msg}", file=sys.stderr)
+
+
+def _ok(msg: str) -> None:
+    print(f"{_C['green']}{_ts()}{_C['reset']} {msg}")
+
+
+def _err(msg: str) -> None:
+    print(f"{_C['red']}{_ts()}{_C['reset']} ERROR: {msg}", file=sys.stderr)
+
+
+# ── Compiler flags ────────────────────────────────────────────
+
+def _get_flags(mode: str) -> tuple[str, str]:
+    """Return (fflags, cxxflags)."""
+    if mode == "release":
+        fflags = '-O2 -w -fno-range-check -fno-automatic -fallow-argument-mismatch -fallow-invalid-boz'
+        cxxflags = '-std=c++17 -O2 -fcf-protection=none'
+    else:
+        fflags = '-O0 -g -w -fno-range-check -fno-automatic -fallow-argument-mismatch -fallow-invalid-boz'
+        cxxflags = '-std=c++17 -O0 -g -fcf-protection=none'
+    return fflags, cxxflags
+
+
+# ── Utility ───────────────────────────────────────────────────
+
+_FORTRAN_EXTS = {'.f', '.f90', '.f95', '.f03', '.f08', '.for', '.f77'}
+
+
+def _is_fortran_src(p: Path) -> bool:
+    return p.suffix.lower() in _FORTRAN_EXTS
+
+
+# ── Setup ─────────────────────────────────────────────────────
+
+def _setup_build_dir(build_dir: Path, cpp_candidates_dir: Path | None = None) -> None:
+    """Create bin/ dir and symlink cpp_candidates."""
+    (build_dir / 'bin').mkdir(parents=True, exist_ok=True)
+    cpp_candidates = cpp_candidates_dir or (build_dir / 'cpp_candidates')
+    link = build_dir / 'cpp_candidates'
+    if cpp_candidates.resolve() != link.resolve() and cpp_candidates.exists():
+        if link.is_symlink():
+            link.unlink()
+        elif link.exists():
+            shutil.rmtree(link)
+        try:
+            link.symlink_to(cpp_candidates.resolve())
+        except OSError:
+            pass
+    (build_dir / 'bin').mkdir(parents=True, exist_ok=True)
+
+
+def _setup_pch_dir(build_dir: Path) -> None:
+    """No-op: MYSTRAN does not use PCH."""
+    pass
+
+
+def _clean_objects(build_dir: Path) -> None:
+    """Delete CMake build dir to force full rebuild."""
+    build_out = build_dir / '_build'
+    if build_out.exists():
+        shutil.rmtree(build_out)
+
+
+# ── Overlay management ───────────────────────────────────────
+
+def _ensure_overlay(build_dir: Path,
+                     cpp_candidates: Path | None = None) -> Path:
+    """Create overlay dir under build_dir if it doesn't exist."""
+    overlay_dir = build_dir / 'src_overlay'
+    if overlay_dir.exists():
+        if cpp_candidates:
+            overlay_cpp = overlay_dir / 'cpp_candidates'
+            if not overlay_cpp.exists() and cpp_candidates.exists():
+                try:
+                    overlay_cpp.symlink_to(cpp_candidates.resolve())
+                except OSError:
+                    pass
+        return overlay_dir
+
+    _info("Creating source overlay (first time)...")
+    shutil.copytree(MYSTRAN_ROOT / "Source", overlay_dir / "Source")
+    shutil.copytree(MYSTRAN_ROOT / "submodules", overlay_dir / "submodules",
+                    ignore=shutil.ignore_patterns('*.git', '.git*'))
+
+    for name in ["CMakeLists.txt", "LICENSE.txt", "README.md",
+                  "mystran.rc", "dependencies_licenses",
+                  "Build_Test_Cases", "dev_docs"]:
+        src = MYSTRAN_ROOT / name
+        dst = overlay_dir / name
+        if src.is_file() and src.exists():
+            shutil.copy2(src, dst)
+        elif src.is_dir() and src.exists():
+            shutil.copytree(src, dst, dirs_exist_ok=True)
+
+    for fname in ["STATIC_LICENSES_GENERATED.F90.inc",
+                  "BUILD_INFO_GENERATED.F90.inc"]:
+        src = MYSTRAN_ROOT / "Source" / "INCLUDE" / fname
+        dst = overlay_dir / "Source" / "INCLUDE" / fname
+        if src.exists():
+            shutil.copy2(src, dst)
+
+    # Symlink cpp_candidates into overlay root
+    if cpp_candidates and cpp_candidates.exists():
+        overlay_cpp = overlay_dir / 'cpp_candidates'
+        if not overlay_cpp.exists():
+            try:
+                overlay_cpp.symlink_to(cpp_candidates.resolve())
+            except OSError:
+                pass
+
+    # Modify CMakeLists.txt for C++ support
+    cmake_path = overlay_dir / "CMakeLists.txt"
+    cmake_text = cmake_path.read_text()
+    cmake_text = cmake_text.replace(
+        'enable_language(Fortran)',
+        'enable_language(Fortran)\nenable_language(CXX)')
+    old_exec = (
+        'add_executable(\n'
+        '  mystran\n'
+        '  ${ALL_FORTRAN_FILES}\n'
+        '  ${SLU_DRIVER}\n')
+    new_exec = (
+        'file(GLOB_RECURSE ALL_CPP_FILES\n'
+        '  "${CMAKE_SOURCE_DIR}/*.cpp")\n'
+        '\n'
+        'add_executable(\n'
+        '  mystran\n'
+        '  ${ALL_FORTRAN_FILES}\n'
+        '  ${ALL_CPP_FILES}\n'
+        '  ${SLU_DRIVER}\n')
+    cmake_text = cmake_text.replace(old_exec, new_exec)
+    runtime_include = str(RUNTIME_DIR).replace('\\', '/')
+    cmake_text = cmake_text.replace(
+        'include_directories("${CMAKE_SOURCE_DIR}/INCLUDE")',
+        f'include_directories("${{CMAKE_SOURCE_DIR}}/INCLUDE")\n'
+        f'include_directories("{runtime_include}")\n'
+        f'include_directories("${{CMAKE_SOURCE_DIR}}/cpp_candidates")')
+    cmake_path.write_text(cmake_text)
+
+    return overlay_dir
+
+
+def _apply_cpp_replacement(overlay_dir: Path, stem: str,
+                            cpp_candidates: Path) -> None:
+    """Replace one .f/.f90 file with .cpp in the overlay."""
+    stem_p = Path(stem)
+    f_path = overlay_dir / "Source" / stem
+    if not f_path.exists():
+        found = False
+        for ext in ('.f90', '.f95', '.f03', '.f08', '.F90', '.F03', '.f', '.for'):
+            alt = f_path.with_suffix(ext)
+            if alt.exists():
+                f_path = alt
+                found = True
+                break
+        if not found:
+            _warn(f"source not found: {stem}")
+            return
+
+    cpp_src = cpp_candidates / stem_p.parent / (stem_p.stem + '.cpp')
+    if not cpp_src.exists():
+        _warn(f".cpp not found: {cpp_src}")
+        return
+
+    cpp_dst = f_path.with_suffix('.cpp')
+    shutil.copy2(cpp_src, cpp_dst)
+    f_path.unlink()
+    h_src = cpp_src.with_suffix('.h')
+    if h_src.exists():
+        shutil.copy2(h_src, cpp_dst.with_suffix('.h'))
+
+
+def _restore_overlay_from_source(overlay_dir: Path) -> None:
+    """Restore overlay by re-copying all source files."""
+    src_root = MYSTRAN_ROOT / "Source"
+    dst_root = overlay_dir / "Source"
+    if not dst_root.exists():
+        return
+    for cpp in dst_root.rglob('*.cpp'):
+        cpp.unlink()
+    for ext in ('*.f', '*.f90', '*.F90', '*.F03', '*.f95', '*.f03', '*.for'):
+        for src_file in src_root.rglob(ext):
+            rel = src_file.relative_to(src_root)
+            dst = dst_root / rel
+            if not dst.exists():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_file, dst)
+
+
+# ── CMake build ──────────────────────────────────────────────
+
+def _cmake_build(src_dir: Path, build_dir: Path, jobs: int, mode: str,
+                 reconfigure: bool = False) -> tuple[bool, str]:
+    """CMake configure + build. Returns (ok, output)."""
+    build_type = "Release" if mode == "release" else "Debug"
+    build_out = build_dir / '_build'
+    build_out.mkdir(parents=True, exist_ok=True)
+
+    if reconfigure:
+        cache = build_out / 'CMakeCache.txt'
+        if cache.exists():
+            cache.unlink()
+        ninja = build_out / 'build.ninja'
+        if ninja.exists():
+            ninja.unlink()
+
+    need_cmake = reconfigure or not (build_out / 'build.ninja').exists()
+    cmake_out = ''
+    if need_cmake:
+        result = subprocess.run(
+            ["cmake", "-G", "Ninja",
+             "-S", str(src_dir), "-B", str(build_out),
+             f"-DCMAKE_BUILD_TYPE={build_type}",
+             "-DCMAKE_Fortran_FLAGS_RELEASE:STRING=-O3 -U NDEBUG",
+             "-DMYSTRAN_BLAS_LAPACK=EMBEDDED",
+             "-DUSE_SUPERLU_MT=OFF",
+             "-Denable_examples=OFF", "-Denable_tests=OFF"],
+            capture_output=True, text=True)
+        if result.returncode != 0:
+            return False, f"CMake configure failed:\n{result.stderr}"
+        cmake_out = result.stdout or ''
+
+    build_result = subprocess.run(
+        ["ninja", f"-j{jobs}"], cwd=build_out,
+        capture_output=True, text=True)
+    output = cmake_out + '\n' + (build_result.stdout or '')
+    if build_result.returncode != 0:
+        output += '\n' + (build_result.stderr or '')
+        return False, output
+
+    bin_dst = build_dir / 'bin'
+    bin_dst.mkdir(parents=True, exist_ok=True)
+    for candidate in [
+        src_dir / "Binaries" / "mystran",
+        build_out / "Binaries" / "mystran"
+    ]:
+        if candidate.exists():
+            shutil.copy2(candidate, bin_dst / 'mystran')
+            break
+    return True, output
+
+
+# ── Build entry points (API for edd_loop) ────────────────────
+
+def _build_fort(build_dir: Path, jobs: int, fflags: str,
+                clean: bool = False) -> tuple[bool, str]:
+    """Pure Fortran build."""
+    if clean and build_dir.exists():
+        shutil.rmtree(build_dir)
+    build_dir.mkdir(parents=True, exist_ok=True)
+    _setup_build_dir(build_dir)
+    overlay_dir = _ensure_overlay(build_dir)
+    return _cmake_build(overlay_dir, build_dir, jobs,
+                        'release' if '-O2' in fflags else 'debug',
+                        reconfigure=True)
+
+
+def _regenerate_makefiles(build_dir: Path, converted: set[str],
+                           fflags: str, cxxflags: str) -> None:
+    """Re-apply .cpp replacements in overlay and force CMake reconfigure."""
+    cpp_candidates = build_dir / 'cpp_candidates'
+    overlay_dir = build_dir / 'src_overlay'
+    if not overlay_dir.exists() or not cpp_candidates.exists():
+        return
+    _info(f"Regenerating overlay for {len(converted)} converted stems ...")
+    _restore_overlay_from_source(overlay_dir)
+    for stem in converted:
+        _apply_cpp_replacement(overlay_dir, stem, cpp_candidates)
+    build_out = build_dir / '_build'
+    cache = build_out / 'CMakeCache.txt'
+    if cache.exists():
+        cache.unlink()
+    ninja = build_out / 'build.ninja'
+    if ninja.exists():
+        ninja.unlink()
+
+
+def _build_mixed(build_dir: Path, f2c_state: dict, jobs: int,
+                 fflags: str, cxxflags: str,
+                 clean: bool, incremental: bool,
+                 cpp_candidates_dir: Path | None = None) -> tuple[bool, str]:
+    """Mixed Fortran/C++ build with incremental overlay updates."""
+    stem_status = f2c_state.get('stem_status', {})
+    pass_wip = {s for s, st in stem_status.items() if st in ('PASS', 'WIP')}
+    cpp_candidates = cpp_candidates_dir or (build_dir / 'cpp_candidates')
+
+    if clean:
+        if build_dir.exists():
+            shutil.rmtree(build_dir)
+        build_dir.mkdir(parents=True, exist_ok=True)
+        _setup_build_dir(build_dir, cpp_candidates_dir=cpp_candidates_dir)
+        overlay_dir = _ensure_overlay(build_dir, cpp_candidates)
+        for stem in pass_wip:
+            _apply_cpp_replacement(overlay_dir, stem, cpp_candidates)
+        return _cmake_build(overlay_dir, build_dir, jobs,
+                            'release' if '-O2' in fflags else 'debug',
+                            reconfigure=True)
+
+    build_dir.mkdir(parents=True, exist_ok=True)
+    _setup_build_dir(build_dir, cpp_candidates_dir=cpp_candidates_dir)
+    overlay_dir = _ensure_overlay(build_dir, cpp_candidates)
+    need_reconfigure = False
+
+    for stem in pass_wip:
+        cpp_dst = overlay_dir / "Source" / Path(stem).with_suffix('.cpp')
+        if not cpp_dst.exists():
+            _apply_cpp_replacement(overlay_dir, stem, cpp_candidates)
+            need_reconfigure = True
+
+    if incremental and not need_reconfigure:
+        return _cmake_build(overlay_dir, build_dir, jobs,
+                            'release' if '-O2' in fflags else 'debug',
+                            reconfigure=False)
+
+    return _cmake_build(overlay_dir, build_dir, jobs,
+                        'release' if '-O2' in fflags else 'debug',
+                        reconfigure=True)
+
+
+# ── CLI ──────────────────────────────────────────────────────
+
+def main():
+    parser = argparse.ArgumentParser(description="Build MYSTRAN")
+    parser.add_argument("-b", "--build-dir", type=Path, default=DEFAULT_BUILD_DIR)
+    parser.add_argument("-j", "--jobs", type=int, default=cpu_count() or 4)
+    parser.add_argument("--clean", action="store_true")
+    parser.add_argument("--mode", choices=["debug", "release"], default="debug")
+    parser.add_argument("--f2c-state", type=Path)
+    parser.add_argument("--incremental", "-i", action="store_true")
+    args = parser.parse_args()
+
+    build_dir = args.build_dir.resolve()
+
+    if args.f2c_state:
+        if not args.f2c_state.exists():
+            _err(f"f2c_state.json not found: {args.f2c_state}")
+            sys.exit(1)
+        state = json.loads(args.f2c_state.read_text())
+        fflags, cxxflags = _get_flags(args.mode)
+        ok, _ = _build_mixed(build_dir, state, args.jobs, fflags, cxxflags,
+                             clean=args.clean, incremental=args.incremental)
+    else:
+        fflags, _ = _get_flags(args.mode)
+        ok, _ = _build_fort(build_dir, args.jobs, fflags, clean=args.clean)
+
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

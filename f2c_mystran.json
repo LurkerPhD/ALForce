@@ -1,0 +1,33 @@
+{
+  "comment": "MYSTRAN Fortran-to-C++ project config",
+  "setup_script": ".github/skills/mystran-build/scripts/setup_mystran.py",
+  "build_script": ".github/skills/mystran-build/scripts/build_mystran.py",
+  "benchmark_script": ".github/skills/mystran-benchmark/scripts/benchmark_mystran.py",
+  "jobs": 16,
+  "source_dirs": [
+    "benchmarks/MYSTRAN/Source/ARPACK",
+    "benchmarks/MYSTRAN/Source/EMG",
+    "benchmarks/MYSTRAN/Source/Interfaces",
+    "benchmarks/MYSTRAN/Source/LK1",
+    "benchmarks/MYSTRAN/Source/LK2",
+    "benchmarks/MYSTRAN/Source/LK3",
+    "benchmarks/MYSTRAN/Source/LK4",
+    "benchmarks/MYSTRAN/Source/LK5",
+    "benchmarks/MYSTRAN/Source/LK6",
+    "benchmarks/MYSTRAN/Source/LK9",
+    "benchmarks/MYSTRAN/Source/MAIN",
+    "benchmarks/MYSTRAN/Source/Modules",
+    "benchmarks/MYSTRAN/Source/USE_IFs",
+    "benchmarks/MYSTRAN/Source/UTIL"
+  ],
+  "include_dirs": [
+    "benchmarks/MYSTRAN/Source/INCLUDE",
+    "benchmarks/MYSTRAN/Source/Modules"
+  ],
+  "fc": "gfortran",
+  "target_dir": "build_mystran",
+  "pipeline_args": [
+    "--fc", "gfortran",
+    "--fno-automatic"
+  ]
+}

@@ -1,5 +1,8 @@
 {
   "comment": "NASTRAN-95 Fortran-to-C++ project config",
+  "setup_script": ".github/skills/nastran95-build/scripts/setup_nastran95.py",
+  "build_script": ".github/skills/nastran95-build/scripts/build_nastran95.py",
+  "benchmark_script": ".github/skills/nastran95-benchmark/scripts/benchmark.py",
   "jobs": 16,
   "source_dirs": [
     "benchmarks/NASTRAN-95/source/mis",

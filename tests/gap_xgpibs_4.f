@@ -1,27 +1,21 @@
-C gap_xgpibs_4 — EQUIVALENCE chain through COMMON bridge (same structure as xgpibs.f)
+C gap_xgpibs_4 — OPNCOR(1)=OS(2)=CORE(2) with same group structure as xgpibs.f
 C Source: benchmarks/NASTRAN-95/source/mis/xgpibs.f
-C Prod cycle: xgpibs  Failure: CRASHED D01-00-0A (3.4s)
-C Root cause: Multiple EQUIVALENCE groups where OS bridges COMMON CORE
-C and local OPNCOR.  Processing order (OPNCOR→OS then CORE→OS) leaves
-C OPNCOR at offset 0 instead of +1 from CORE.
+C Prod cycle: xgpibs  Failure: CRASHED D01-00-0A (3.5s)
+C Root cause: EQUIVALENCE groups processed in declaration order.
+C Group A (OPNCOR,OS) before Group B (CORE,OS).  At Group A time,
+C OS is not yet in equiv_map, so OPNCOR→OS→CORE chain is missed.
       PROGRAM GAP_XGPIBS_4
       IMPLICIT INTEGER (A-Z)
-      DIMENSION XSYS(100)
-      DIMENSION OPNCOR(5), OS(2)
       COMMON /ZZZZZZ/ CORE(10)
-      EQUIVALENCE (XSYS(2), OPTAP)
-      EQUIVALENCE (XSYS(9), NLPP)
-      EQUIVALENCE (XSYS(12), NLINES)
-      EQUIVALENCE (XSYS(4), INTAP)
-      EQUIVALENCE (OPNCOR(1), OS(2))
+      DIMENSION OPNCOR(5), LNKSPC(1), OPBUFF(1), OS(2), UTILTY(1)
+      EQUIVALENCE (OPNCOR(1), LNKSPC(1), OPBUFF(1), OS(2), UTILTY(1))
       EQUIVALENCE (CORE(1), OS(1))
-      CORE(1) = 100
-      CORE(2) = 200
-      PRINT *, 'CORE(1)=', CORE(1), ' CORE(2)=', CORE(2)
-      PRINT *, 'OPNCOR(1)=', OPNCOR(1)
-      IF (OPNCOR(1) .EQ. 200) THEN
+C Correct: CORE(1)=OS(1), OS(2)=OPNCOR(1) → OPNCOR(1)=CORE(2)
+      CORE(1) = 111
+      CORE(2) = 222
+      IF (OPNCOR(1) .EQ. 222) THEN
         PRINT *, 'PASS: gap_xgpibs_4'
       ELSE
-        PRINT *, 'FAIL: offset', OPNCOR(1)
+        PRINT *, 'FAIL:', OPNCOR(1), 'exp 222'
       ENDIF
       END

@@ -3539,7 +3539,7 @@ class CppGenerator:
                     if _rbn in common_names:
                         _chained = []
                         for _k in range(len(_rbi)):
-                            _vv = int(_bvi[_k]) if _k < len(_bvi) and not isinstance(_bvi[_k], str) else 1
+                            _vv = int(_rvi[_k]) if _k < len(_rvi) and not isinstance(_rvi[_k], str) else 1
                             _ra = int(_rai[_k]) if _k < len(_rai) and not isinstance(_rai[_k], str) else 1
                             _rb = int(_rbi[_k]) if not isinstance(_rbi[_k], str) else 1
                             _chained.append(_rb + _vv - _ra)

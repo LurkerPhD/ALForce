@@ -115,8 +115,8 @@ print(json.dumps(fails, indent=2))
 | 失败模式 | 检测方法 | 下一步 |
 |---------|---------|--------|
 | **BUILD_FAIL** | 构建日志中的编译或链接错误 | 步骤 3a |
-| **DIFF** | 基准测试报告 `FAIL` 并带有差异输出 | 步骤 3b |
-| **TIMEOUT** | 测试超过时间限制 | 步骤 3b（检查无限循环） |
+| **DIFF** | 基准测试报告 `FAIL` 并带有差异输出。包含两种子类型：**数值/行偏移 DIFF**（C++ 输出与 Fortran 不同）和 **CRASHED**（二进制崩溃，输出为空或只有几行） | 步骤 3b（CRASHED）或 步骤 3c（普通 DIFF） |
+| **TIMEOUT** | 测试超过时间限制 | 步骤 3c（检查无限循环） |
 
 ### 步骤 3a — 构建失败
 
@@ -151,7 +151,67 @@ print(json.dumps(fails, indent=2))
 6. 构建一个仅包含该语法模式的最小 Fortran 程序
 7. 验证：Fortran 编译通过 ✓，deepf2c 生成的 C++ 编译失败 ✗
 
-### 步骤 3b — 基准测试 DIFF
+### 步骤 3b — CRASHED 诊断（优先于 DIFF 分析）
+
+**CRASHED 表示二进制在运行过程中崩溃（段错误、异常终止等），输出为空或不完整。**
+遇到 CRASHED 时，**第一反应永远是 gdb backtrace**，不要猜原因。
+
+```bash
+# 用 benchmark 的环境运行 gdb 获取崩溃回溯
+cd <project_root>
+python3 -c "
+import subprocess, os, time, shutil
+from pathlib import Path
+
+na_root = Path('benchmarks/NASTRAN-95').resolve()
+exe = Path('build_nastran/curr/bin/nastran').resolve()
+nml_path = na_root / 'bin' / 'nastran.nml'
+inp_dir = na_root / 'verification' / '<TEST_DIR>'
+
+run_id = int(time.time())
+tmp_home = Path(f'/tmp/nastran_home_{run_id}')
+tmp_home.mkdir(parents=True, exist_ok=True)
+(tmp_home / 'dmap').symlink_to(na_root / 'dmap')
+
+work_dir = Path(f'/tmp/bench_work_{run_id}')
+work_dir.mkdir(parents=True, exist_ok=True)
+shutil.copy2(inp_dir / '<INP_FILE>', work_dir / '<INP_FILE>')
+
+scratch_dir = tmp_home / f'<TEST_DIR>_{run_id}' / 'scratch'
+scratch_dir.mkdir(parents=True, exist_ok=True)
+
+nml_text = nml_path.read_text()
+nml_text = nml_text.replace(\"dircty = 'scratch'\", f\"dircty = '<TEST_DIR>_{run_id}/scratch'\")
+(work_dir / 'nastran.nml').write_text(nml_text)
+
+env = os.environ.copy()
+env.update({'NASTRANHOME': str(tmp_home), 'NASTRANCFG': str(work_dir / 'nastran.nml'),
+            'GFORTRAN_ERROR_BACKTRACE': '0'})
+
+result = subprocess.run(
+    ['gdb', '-batch',
+     '-ex', f'file {exe}',
+     '-ex', f'set environment NASTRANHOME {tmp_home}',
+     '-ex', f'set environment NASTRANCFG {work_dir / chr(97) + nastran.nml}',
+     '-ex', 'run',
+     '-ex', 'bt',
+     '-ex', 'bt full',
+     '--args', exe, '<INP_FILE>'],
+    cwd=str(work_dir), capture_output=True, text=True, timeout=15, env=env
+)
+# 提取崩溃信息
+for line in (result.stdout + result.stderr).split(chr(10)):
+    if any(kw in line for kw in ['Signal', 'signal', 'SIGSEGV', 'SIGABRT', '#0 ', '#1 ',
+                                  'in ', 'at ']):
+        print(line)
+"
+```
+
+**backtrace 分析原则：**
+1. **看调用链** — 崩溃的函数是否在当前 stem 的调用链中？如果不是（如本案例中崩在 `mesage` 而当前 stem 是 `xcsa`，调用链是 `nastran→xsem00→semint→tmtsio→page→mesage`），说明是**副作用**问题（COMMON 布局、静态初始化顺序等）
+2. **看崩溃指令** — `rax` 等寄存器值能揭示问题：`rax=0x20202020`（4 个空格）说明 Hollerith DATA 初始化值被覆盖为零
+
+### 步骤 3c — 基准测试 DIFF
 
 `.cpp` 翻译编译通过，但产生了**与 Fortran 版本不同的输出**。这是一个**语义差距**——C++ 的行为不同。
 

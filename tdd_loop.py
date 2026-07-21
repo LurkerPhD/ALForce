@@ -183,7 +183,7 @@ def main():
                 "审查每个文件，发现问题直接修改代码修复，不要仅输出报告。"
                 "修复完成后确保语法正确。"
             )
-            run_agent(review_prompt, agent=args.agent)
+            run_agent(review_prompt, agent=args.agent, continue_session=False)
 
         # 更新 todo.md：案例类需验证通过才打勾，非案例类直接打勾
         def _check_todo(line_idx: int, full_text: str) -> None:

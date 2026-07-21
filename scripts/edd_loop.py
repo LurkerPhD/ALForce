@@ -648,10 +648,12 @@ def _verify(condition: bool, fail_msg: str, rollback_dir: str = '') -> bool:
     print(f"    [{_C['green']}VERIFY OK{_C['reset']}] {fail_msg}")
     return True
 
-def _run_agent_wrapper(prompt: str, agent: str, label: str, env: dict = None) -> int:
+def _run_agent_wrapper(prompt: str, agent: str, label: str,
+                       env: dict = None, continue_session: bool = True) -> int:
     """Run agent with prompt; print label. Return agent's exit code."""
     print(f"    [{_C['cyan']}agent{_C['reset']}] {label} ...")
-    return run_agent(prompt, agent=agent, cwd=PROJECT_ROOT, continue_session=True, env=env)
+    return run_agent(prompt, agent=agent, cwd=PROJECT_ROOT,
+                     continue_session=continue_session, env=env)
 
 def _verify_test_fails(test_name: str) -> bool:
     """Return True if run.py <test> shows FAIL or DIFF (deepf2c fails)."""
@@ -901,8 +903,8 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
         state_path.write_text(json.dumps(state, indent=2) + '\n')
 
     log_dir.mkdir(parents=True, exist_ok=True)
-    MAX_FIX_ATTEMPTS = 5
-    MAX_VERIFY_RETRIES = 4  # Phase 2 retries within one fix attempt
+    MAX_FIX_ATTEMPTS = 2
+    MAX_VERIFY_RETRIES = 3  # Phase 2 retries within one fix attempt
     fix_attempts: dict[str, int] = {}
 
     # -k=keep_going: fallback to Fortran on failure; default: keep .cpp
@@ -1173,7 +1175,8 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                         src_file=src_file, build_log=build_log)
                     print(f"    [{_C['cyan']}fix phase 1/4{_C['reset']}] extract-edd-gap for {key} (attempt {verify_attempt+1}/{MAX_VERIFY_RETRIES}) ...")
                     rc = _run_agent_wrapper(prompt, agent,
-                        f"extract-edd-gap for {key}")
+                        f"extract-edd-gap for {key}",
+                        continue_session=(verify_attempt > 0))
                     if rc != 0:
                         print(f"    [{_C['red']}FAIL{_C['reset']}] Agent returned non-zero")
                         _gs_fail = _git_status_all()

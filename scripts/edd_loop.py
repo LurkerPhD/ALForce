@@ -1282,15 +1282,18 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                                 break
 
                     # ── Verify C: test must FAIL on deepf2c ──
+                    invalid_test_names: set[str] = set()
                     for tn in sorted(new_test_names):
                         print(f"    Verifying {tn} ...")
                         if not _verify(_verify_test_fails(tn),
                                 f'deepf2c PASSES on {tn} — invalid test case'):
                             all_valid = False
+                            invalid_test_names.add(tn)
                             break
                         if not _verify(_verify_test_passes_fortran(tn),
                                 f'Fortran binary not found for {tn}'):
                             all_valid = False
+                            invalid_test_names.add(tn)
                             break
 
                     if all_valid:
@@ -1318,10 +1321,11 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                             print(f"    [{_C['yellow']}WARN{_C['reset']}] git commit: {err}")
                         break  # exit retry loop, proceed to Phase 4
 
-                    # ── Verification failed: discard only this gap's test files ──
+                    # ── Verification failed: discard only invalid test files ──
                     gap_prefix = f'gap_{next_stem}'
                     gap_test_files = {t for t in changed_tests
-                                      if gap_prefix in t}
+                                      if gap_prefix in t
+                                      and any(tn in t for tn in invalid_test_names)}
                     _cleanup_invalid_tests(gap_test_files)
                     if verify_attempt < MAX_VERIFY_RETRIES - 1:
                         print(f"    [{_C['yellow']}WARN{_C['reset']}] Verification failed — cleaning up gap files and retrying Phase 1+2")

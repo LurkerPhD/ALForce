@@ -1327,19 +1327,12 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                 # ── End of Phase 1+2 retry loop ──
 
                 if not all_valid or not new_test_names:
-                    # Clean up ALL gap test files from this stem (including _2, _3 variants)
+                    # Clean up only uncommitted gap test files from this stem
+                    gs_clean = _git_status_all()
                     gap_prefix = f'gap_{next_stem}'
-                    for p in sorted((PROJECT_ROOT / 'tests').glob(f'{gap_prefix}*'), reverse=True):
-                        try:
-                            if p.is_dir() and not p.is_symlink():
-                                shutil.rmtree(p)
-                                print(f"    [{_C['yellow']}clean{_C['reset']}] removed {p.name}/")
-                            elif p.exists():
-                                p.unlink(missing_ok=True)
-                                print(f"    [{_C['yellow']}clean{_C['reset']}] removed {p.name}")
-                        except OSError as e:
-                            print(f"    [{_C['yellow']}WARN{_C['reset']}] Could not remove {p.name}: {e}")
-                    print(f"    [{_C['red']}FAIL{_C['reset']}] No valid test case found — will retry next cycle")
+                    gap_files = {f for f in gs_clean['all']
+                                 if f.startswith(f'tests/{gap_prefix}')}
+                    _cleanup_invalid_tests(gap_files)
                     stem_status[next_key] = STATE_WIP
                     (build_curr / subdir / f'{next_stem}.o').unlink(missing_ok=True)
                     _save()

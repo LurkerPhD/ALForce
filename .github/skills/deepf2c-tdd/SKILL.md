@@ -1,7 +1,7 @@
 ---
 name: deepf2c-tdd
 description: 'Inner loop: iterative TDD cycle for deepf2c itself. Picks failing test cases from tests/, invokes agent (copilot/codex) to fix src/, runs full regression. Trigger words: deepf2c tdd, inner loop, fix deepf2c, tdd_loop.py, regression test.'
-argument-hint: '[--agent codex|codex] [--wait N] — Iterative TDD repair loop for deepf2c'
+argument-hint: '[--agent codex|codex] — Iterative TDD repair loop for deepf2c'
 user-invocable: true
 ---
 
@@ -22,27 +22,25 @@ user-invocable: true
 
 ## Workflow
 
-Standard procedure, exactly two commands:
+Standard procedure:
 
 ```bash
-# 1. Confirm the new gap test fails (optional but recommended)
-python3 run.py --filter <test_name>
+# 1. Generate todo.md from latest build logs
+python3 run.py --update-only
 
 # 2. Let tdd_loop.py drive the full TDD cycle
-python3 tdd_loop.py --update --agent codex
+python3 tdd_loop.py --agent codex
 ```
 
-`tdd_loop.py --update` handles the rest internally:
+`tdd_loop.py` handles the rest internally:
 
-1. Run full regression → parse logs → generate `todo.md`
-2. Pick first FAIL/DIFF from `todo.md`
-3. Call agent to fix `src/`
-4. Full regression (`run.py` + `run.py -i8`) — must show 0 FAIL, 0 DIFF
-5. Commit fix
-6. Repeat until all tests PASS
+1. Read `todo.md` → pick first FAIL/DIFF
+2. Call agent to fix `src/`
+3. Full regression via `python3 run.py` (all 4 configs) — must show 0 FAIL, 0 DIFF
+4. Commit fix
+5. Repeat until all tests PASS
 
-The `--update` flag ensures `todo.md` is regenerated from the latest build logs
-at the start of each iteration. The `--agent` flag selects the backend.
+The `--agent` flag selects the backend.
 
 If the agent fails to fix a test case after one iteration (the test still
 appears in `todo.md`), `tdd_loop.py` will pick it up again on the next pass.

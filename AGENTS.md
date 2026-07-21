@@ -141,7 +141,7 @@ Before modifying ANY file under `src/`:
    - ✅ The test can be a single `.f` file or a multi-file directory, as needed
 3. **Commit the failing test case alone** — `git add tests/<name>.* && git commit -m "gap: <description>"`
 4. **Only then modify `src/`** — changes must be limited to making the newly-added test PASS. Never directly modify the external project files (NASTRAN-95, etc.) that triggered the discovery.
-5. **Full regression** — `python3 run.py --int8` and `python3 run.py` must show 0 FAIL, 0 new DIFF.
+5. **Full regression** — `python3 run.py -i 8` and `python3 run.py` must show 0 FAIL, 0 new DIFF.
 6. **Commit the fix separately** from the test case.
 
 **deepf2c development and external project engineering are decoupled.** The transpiler improves through isolated, reproducible test cases — not by patching generated code or tweaking external project sources.
@@ -261,27 +261,25 @@ The `nastran` key has been removed (previously used by the old monolithic prompt
 **Usage:** `python3 run.py [test_names...]`
 | Flag | Effect |
 |------|--------|
-| `--fc gfortran` | Fortran compiler (default: `ifort`) |
-| `--build-dir PATH` | Build directory (default: `build_test`) |
-| `--int8 / -i8` | 8-byte INTEGER & REAL |
+| `--fc gfortran` | Filter by Fortran compiler (default: both ifort+gfortran) |
+| `-i 4` / `-i 8` | Filter by integer size (default: both i4+i8) |
 | `--filter STR` | Only tests whose name contains STR |
 | `-j N` | Parallel jobs (default: 16) |
-| `--refresh-cache` | Delete cached Fortran .txt files before rebuild |
-| `--keep-going / -k` | Continue after build failures |
-**Important:** `BLACKLIST` → do **NOT** touch. Ifort is the default FC; output files cached as `tests/<name>_ifort_i4.txt`.
+| `--update` | Run all configs then regenerate todo.md |
+| `--update-only` | Regenerate todo.md from existing logs, skip tests |
+| `--fix` | Run → update → auto-fix via tdd_loop.py |
+| `--dry-run` | Print target counts and exit |
+**Important:** `BLACKLIST` → do **NOT** touch. Output files cached as `tests/<name>_<fc>_<i4/i8>.txt`.
 
 
 ### `tdd_loop.py` — Iterative test-driven repair loop
 
-**Purpose:** Repeatedly run regression tests; on failure, invoke an agent (`copilot`, `codex`, or `claude`) to fix deepf2c.
-**Usage:** `python3 tdd_loop.py [--agent copilot|codex|claude] [--wait N] [--update]`
+**Purpose:** Read `todo.md`, invoke an agent (`copilot`, `codex`, or `claude`) to fix each item, run full regression via `run.py`, commit fix.
+**Usage:** `python3 tdd_loop.py [--agent copilot|codex|claude]`
 | Flag | Effect |
 |------|--------|
-| `--agent` | Agent backend: `copilot`, `codex`, or `claude` (default: `codex`) |
-| `--wait N` | Seconds to wait between iterations (default: 1) |
-| `--update` | Regenerate `todo.md` before each iteration |
-| `--update-only` | Regenerate `todo.md` from build logs and exit |
-**Flow:** Run `python3 run.py` → parse logs → generate `todo.md` → pick first unchecked item → call agent to fix → repeat until all pass.
+| `--agent` | Agent backend: `copilot`, `codex`, or `claude` (default: `copilot`) |
+**Flow:** Read `todo.md` → call agent to fix → run `python3 run.py` (all 4 configs) → commit src/ on PASS → repeat until empty.
 
 ### `agent_runner.py` — Unified agent interface
 

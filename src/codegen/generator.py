@@ -5370,7 +5370,19 @@ class CppGenerator:
         alt_labels = stmt.get("alternate_return_labels", [])
         has_alt = bool(alt_labels)
         if stmt.get("__type__") == "FunctionCall":
-            ret_type = self._func_ret_types.get(name_lower, "f2c_integer")
+            ret_type = self._func_ret_types.get(name_lower)
+            if ret_type is None:
+                # Check explicit type declaration (e.g., INTEGER CFRUNC)
+                if name_lower in self._local_var_types:
+                    ret_type = self._local_var_types[name_lower]
+                # Check IMPLICIT rules (e.g., IMPLICIT INTEGER (A-Z))
+                elif self._implicit_rules.get(name_lower[0:1]):
+                    ret_type = self._c_type(self._implicit_rules[name_lower[0:1]])
+                # Fall back to Fortran default typing (I-N → INTEGER, A-H/O-Z → REAL)
+                elif name_lower[0:1] in 'ijklmn':
+                    ret_type = "f2c_integer"
+                else:
+                    ret_type = "f2c_real"
         else:
             ret_type = "f2c_integer" if has_alt else "void"
         self._pending_extern_decls.add(f"{ret_type} {c_func}({void_params});")
@@ -5394,6 +5406,7 @@ class CppGenerator:
         # Build _unit_var_types from the body's Fortran type declarations
         # (captures types for EXTERNAL functions like INTEGER ORF/COMPLF)
         self._unit_var_types = {}
+        self._implicit_rules = {}  # Cache IMPLICIT rules for extern forward decls
         _prog_body = prog.get("body", [])
         for _s in _prog_body:
             if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
@@ -5405,6 +5418,10 @@ class CppGenerator:
                             _vn = _vi.get("name", "").lower()
                             if _vn and _vn not in self._unit_var_types:
                                 self._unit_var_types[_vn] = _ct
+                elif _vt == "IMPLICIT":
+                    _rules = _s.get("implicit_rules")
+                    if _rules:
+                        self._implicit_rules.update(_rules)
         self._vector_vars = set()
         self._declared_dims = {}
         self._pointee_map = {}
@@ -6270,6 +6287,19 @@ class CppGenerator:
                             _vn = _vi.get("name", "").lower()
                             if _vn:
                                 self._external_names.add(_vn)
+                elif _s.get("var_type", "") not in ("", "COMMON", "PARAMETER", "SAVE", "IMPLICIT", "EXTERNAL", "DIMENSION", "EQUIVALENCE", "DATA"):
+                    # Pre-process type declarations for known function names
+                    # (e.g., "INTEGER CFRUNC") so _add_extern_forward_decl can
+                    # use the declared type instead of implicit typing fallback.
+                    _c_t = self._c_type(_s.get("var_type", ""))
+                    for _vi in _s.get("variables", []):
+                        if isinstance(_vi, dict):
+                            _vn = _vi.get("name", "").lower()
+                            if _vn:
+                                if _vn.upper() in self._known_subroutines:
+                                    self._known_func_declared_types[_vn] = _c_t
+                                if _vn in self._external_names:
+                                    self._local_var_types[_vn] = _c_t
 
         self._pre_collect_extern_calls(body)
         self._flush_pending_extern()
@@ -6913,6 +6943,7 @@ class CppGenerator:
         # Build _unit_var_types from the body's Fortran type declarations
         # (captures types for EXTERNAL functions like INTEGER ORF)
         self._unit_var_types = {}
+        self._implicit_rules = {}  # Cache IMPLICIT rules for extern forward decls
         _body = sub.get("body", [])
         for _s in _body:
             if isinstance(_s, dict) and _s.get("__type__") == "Declaration":
@@ -6924,6 +6955,10 @@ class CppGenerator:
                             _vn = _vi.get("name", "").lower()
                             if _vn and _vn not in self._unit_var_types:
                                 self._unit_var_types[_vn] = _ct
+                elif _vt == "IMPLICIT":
+                    _rules = _s.get("implicit_rules")
+                    if _rules:
+                        self._implicit_rules.update(_rules)
         # Track pre-existing (module-level) state keys so we can remove
         # per-subroutine state added during this call, preventing cross-
         # subroutine leakage (e.g. CONTAM's 'a' leaking into MYSUB).

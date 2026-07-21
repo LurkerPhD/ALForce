@@ -3,14 +3,16 @@
 DeepF2C Test Runner
 
 Usage:
-  python run.py                           # diff mode, all tests
-  python run.py <test> ...                # specific tests
-  python run.py --fc ifort                # use ifort
-  python run.py -j4                       # parallel build
-  python run.py --filter common           # filter by name
-  python run.py                           # default: clean build dir
-  python run.py --int8                   # 8-byte integer & real flags
-  python run.py --dry-run               # print target counts, skip build
+  python run.py                              # 4 configs: ifort+i4, ifort+i8, gfortran+i4, gfortran+i8
+  python run.py <test> ...                 # specific tests
+  python run.py --fc gfortran              # only gfortran (both i4+i8)
+  python run.py -j4                        # parallel build
+  python run.py --filter common            # filter by name
+  python run.py -i 8                       # only 8-byte configs
+  python run.py --update                   # run + generate todo.md
+  python run.py --update-only              # generate todo.md from existing logs
+  python run.py --fix                      # run + update + auto-fix via tdd_loop.py
+  python run.py --dry-run                  # print target counts, skip build
 """
 
 import sys, subprocess, argparse, time, os, json, re
@@ -87,15 +89,235 @@ def _target_label(t: str, fc_short: str) -> tuple[str, str]:
     else:
         return "Fortran", t.removeprefix("f2c_").removesuffix(f"_{fc_short}")
 
+
+# ═══════════════════════════════════════════════════════════════
+# todo.md 生成（原 tdd_loop.py 搬入）
+# ═══════════════════════════════════════════════════════════════
+
+def _todo_parse_ctest_output(log_path: Path) -> dict[str, str]:
+    """Extract test results from ctest_output.log. Returns {name: 'pass'|'diff'}."""
+    if not log_path.is_file():
+        return {}
+    results: dict[str, str] = {}
+    for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        m = re.search(r"Test #\d+: (\S+)\s+\.+?\s+Passed\s", line)
+        if m:
+            results[m.group(1)] = "pass"
+            continue
+        m = re.search(r"Test\s+#\d+: (\S+)\s+\.+\*+\*+\*Failed\s", line)
+        if m:
+            results[m.group(1)] = "diff"
+            continue
+    return results
+
+
+def _todo_parse_build_status(build_log_path: Path) -> dict[str, str]:
+    """Extract build results from cmake_build.log. Returns {name: 'pass'|'fail_cpp'|'fail_f2c'}."""
+    if not build_log_path.is_file():
+        return {}
+    text = build_log_path.read_text(encoding="utf-8", errors="replace")
+    lines = text.splitlines()
+    all_targets: set[str] = set()
+    for line in lines:
+        if "ninja command:" in line:
+            for m in re.finditer(r"\bf2c_(\w+)_cpp\b", line):
+                all_targets.add(m.group(1))
+            break
+    if not all_targets:
+        return {}
+    fail_f2c: set[str] = set()
+    fail_cpp: set[str] = set()
+    for line in lines:
+        if line.startswith("FAILED:"):
+            remainder = line[len("FAILED:"):].strip()
+            first_path = remainder.split()[0] if remainder else ""
+            m = re.search(r"(?:^|/)gen/(\w+)/(\w+)(\.cpp(?:\.o)?)", first_path)
+            if m:
+                name = m.group(1)
+                if m.group(3) == ".cpp":
+                    fail_f2c.add(name)
+                else:
+                    fail_cpp.add(name)
+                continue
+            m = re.search(r"\bf2c_(\w+)_cpp\b", first_path)
+            if m:
+                fail_cpp.add(m.group(1))
+                continue
+            if "/" in first_path:
+                dir_name = first_path.split("/")[0]
+                if dir_name in all_targets:
+                    fail_cpp.add(dir_name)
+    results: dict[str, str] = {}
+    for name in all_targets:
+        if name in fail_f2c:
+            results[name] = "fail_f2c"
+        elif name in fail_cpp:
+            results[name] = "fail_cpp"
+        else:
+            results[name] = "pass"
+    return results
+
+
+def _todo_build_dir_config(bd: Path) -> str:
+    name = bd.name
+    if name.startswith('build_test_'):
+        return name[len('build_test_'):]
+    return name
+
+
+def _todo_aggregate_all(fc_filter: str | None = None,
+                        int8_filter: bool | None = None) -> dict:
+    """Scan matching build_test* dirs → {stem: {build: {cfg: status}, test: {cfg: status}}}.
+
+    Args:
+        fc_filter: if set, only scan dirs matching this compiler (e.g. 'gfortran')
+        int8_filter: True=only i8, False=only i4, None=both
+    """
+    agg: dict = {}
+    for bd in sorted(PROJECT_ROOT.glob('build_test*')):
+        if not bd.is_dir():
+            continue
+        config = _todo_build_dir_config(bd)
+        # Apply filters
+        if fc_filter is not None and not config.endswith(fc_filter):
+            continue
+        if int8_filter is True and not config.startswith('i8'):
+            continue
+        if int8_filter is False and not config.startswith('i4'):
+            continue
+        build_res = _todo_parse_build_status(bd / 'cmake_build.log')
+        test_res = _todo_parse_ctest_output(bd / 'ctest_output.log')
+        for stem, status in build_res.items():
+            agg.setdefault(stem, {}).setdefault('build', {})[config] = status
+        for stem, status in test_res.items():
+            agg.setdefault(stem, {}).setdefault('test', {})[config] = status
+    return agg
+
+
+def _todo_worst_status(entry: dict) -> str:
+    for cfg, st in entry.get('build', {}).items():
+        if st == 'fail_f2c': return 'fail_f2c'
+    for cfg, st in entry.get('build', {}).items():
+        if st == 'fail_cpp': return 'fail_cpp'
+    for cfg, st in entry.get('test', {}).items():
+        if st == 'diff': return 'diff'
+    return 'pass'
+
+
+def _todo_failing_configs(entry: dict, status: str) -> list[str]:
+    cfgs: set[str] = set()
+    for cfg, st in entry.get('build', {}).items():
+        if st == status: cfgs.add(cfg)
+    for cfg, st in entry.get('test', {}).items():
+        if st == status: cfgs.add(cfg)
+    return sorted(cfgs)
+
+
+def _todo_passing_configs(entry: dict) -> list[str]:
+    cfgs: set[str] = set()
+    for cfg, st in entry.get('test', {}).items():
+        if st == 'pass': cfgs.add(cfg)
+    for cfg, st in entry.get('build', {}).items():
+        if st == 'pass' and cfg not in entry.get('test', {}): cfgs.add(cfg)
+    return sorted(cfgs)
+
+
+def _build_todo_content(agg: dict) -> str:
+    """Generate todo.md from aggregated data."""
+    f2c_stems: dict[str, list[str]] = {}
+    cpp_stems: dict[str, list[str]] = {}
+    diff_stems: dict[str, list[str]] = {}
+    pass_stems: set[str] = set()
+    for stem, entry in agg.items():
+        ws = _todo_worst_status(entry)
+        if ws == 'fail_f2c': f2c_stems[stem] = _todo_failing_configs(entry, 'fail_f2c')
+        elif ws == 'fail_cpp': cpp_stems[stem] = _todo_failing_configs(entry, 'fail_cpp')
+        elif ws == 'diff': diff_stems[stem] = _todo_failing_configs(entry, 'diff')
+        else: pass_stems.add(stem)
+    total = len(agg)
+    cfg_list = sorted(set(
+        _todo_build_dir_config(bd) for bd in PROJECT_ROOT.glob('build_test*') if bd.is_dir()))
+    lines = [
+        "# DeepF2C 待办列表\n\n",
+        f"> 更新: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | 自动生成: `python3 run.py --update-only`\n",
+        f"> 来源配置: {', '.join(cfg_list)}\n\n",
+        "**状态标记**: ` - [ ]` 待修复 | `[x]` 已完成\n\n",
+        "## 统计\n\n",
+        "| 状态 | 数量 |\n",
+        "|------|------|\n",
+        f"| ❌ 编译失败 FAIL(f2c) | {len(f2c_stems)} |\n",
+        f"| ❌ 编译失败 FAIL(CPP) | {len(cpp_stems)} |\n",
+        f"| ⚠ 输出不一致 (DIFF) | {len(diff_stems)} |\n",
+        f"| ✅ 通过 (PASS) | {len(pass_stems)} |\n",
+        f"| **总计** | **{total}** |\n\n",
+        "### ❌ 编译失败 FAIL(f2c)\n\n",
+        "> Fortran→C++ 转换错误\n\n",
+    ]
+    if f2c_stems:
+        for t in sorted(f2c_stems):
+            lines.append(f" - [ ] {t} [f2c: {', '.join(f2c_stems[t])}] (测试案例 f2c 失败)\n")
+    else:
+        lines.append("_(无)_\n")
+    lines.append("\n### ❌ 编译失败 FAIL(CPP)\n\n> C++ 编译错误\n\n")
+    if cpp_stems:
+        for t in sorted(cpp_stems):
+            lines.append(f" - [ ] {t} [build: {', '.join(cpp_stems[t])}] (测试案例 BUILD 失败)\n")
+    else:
+        lines.append("_(无)_\n")
+    lines.append("\n### ⚠ 输出不一致 (DIFF)\n\n> C++ 输出与 Fortran 基准对比不一致\n\n")
+    if diff_stems:
+        for t in sorted(diff_stems):
+            extra = ''
+            pc = _todo_passing_configs(agg[t])
+            if pc: extra = f' ✅ {", ".join(pc)}'
+            lines.append(f" - [ ] {t} [DIFF: {', '.join(diff_stems[t])}{extra}] (测试案例 DIFF 失败)\n")
+    else:
+        lines.append("_(无)_\n")
+    lines.append("\n")
+    return "".join(lines)
+
+
+def _generate_todo(fc_filter: str | None = None,
+                   int8_filter: bool | None = None) -> None:
+    """Regenerate todo.md from matching build_test* directories.
+
+    Args:
+        fc_filter: if set, only scan dirs for this compiler
+        int8_filter: True=only i8, False=only i4, None=both
+    """
+    agg = _todo_aggregate_all(fc_filter, int8_filter)
+    if not agg:
+        print(f"{ts()} {red('ERROR')}: No build_test* directories with results found.")
+        return
+    content = _build_todo_content(agg)
+    todo_path = PROJECT_ROOT / 'todo.md'
+    if todo_path.is_file():
+        existing = todo_path.read_text(encoding="utf-8")
+        m = re.search(r"^### .+需求", existing, re.MULTILINE)
+        if m:
+            content += existing[m.start():] + "\n"
+    todo_path.write_text(content, encoding="utf-8")
+    n_pass = sum(1 for e in agg.values()
+                 if e.get('build', {}) == 'pass' or e.get('test', {}) == 'pass')
+    n_fail = len(agg) - n_pass
+    print(f"{ts()} Generated {todo_path} (scan all build_test* dirs)")
+    print(f"{ts()}   FAIL: {n_fail}, PASS: {n_pass}")
+
+
+def _update_todo_and_exit(fc_filter=None, int8_filter=None) -> None:
+    """Regenerate todo.md and exit."""
+    _generate_todo(fc_filter, int8_filter)
+    sys.exit(0)
+
+
 def main():
     p = argparse.ArgumentParser(description="DeepF2C Test Runner")
     p.add_argument("names", nargs="*", help="Test names (default: all)")
     p.add_argument("-j", "--jobs", type=int, default=16, help="Parallel jobs (default: 20)")
     p.add_argument("--filter", default="", help="Filter by name substring")
-    p.add_argument("--build-dir", "--bd", dest="build_dir", default=None,
-                   help="Build directory (default: build_test)")
-    p.add_argument("-i8", "--int8", action="store_true", help="INTEGER & REAL are 8 bytes")
-    p.add_argument("--fc", "--fortran-compiler", dest="fc", default="ifort")
+    p.add_argument("-i", type=int, choices=[4, 8], help="Integer size filter: 4 or 8 (default: both)")
+    p.add_argument("--fc", "--fortran-compiler", dest="fc", default=None,
+                   help="Fortran compiler (default: both ifort and gfortran)")
     p.add_argument("--cc", "--cpp-compiler", dest="cc", default="g++")
     p.add_argument("--mode", "-m", choices=["debug", "release", "d", "r"],
                    default="release", help="Build type: debug/release (default: release)")
@@ -105,18 +327,70 @@ def main():
                    help="Show full compiler commands in build output")
     p.add_argument("--dry-run", action="store_true",
                    help="Print target counts and exit without building")
+    p.add_argument("--update", action="store_true",
+                   help="Run all configs then regenerate todo.md")
+    p.add_argument("--update-only", action="store_true",
+                   help="Regenerate todo.md from existing logs, skip tests")
+    p.add_argument("--fix", action="store_true",
+                   help="Run all configs, generate todo.md, then auto-fix via tdd_loop.py")
     args = p.parse_args()
 
-    int8_suffix = "_i8" if args.int8 else "_i4"
-    fc_short = compiler_short(args.fc)
-    
-    if args.build_dir:
-        global BUILD_DIR
-        BUILD_DIR = Path(args.build_dir)
-        if not BUILD_DIR.is_absolute():
-            BUILD_DIR = PROJECT_ROOT / BUILD_DIR
-    else:
-        BUILD_DIR = Path(str(BUILD_DIR) + int8_suffix + f"_{fc_short}")
+    def _int8(val: int | None) -> bool:
+        """Convert -i value to bool for _run_single_config."""
+        return val == 8 if val is not None else False
+
+    def _i8_filter(val: int | None) -> bool | None:
+        """Convert -i value to int8_filter for todo generation."""
+        return None if val is None else (val == 8)
+
+    # ── Single-config path: --fc and/or -i explicitly given ──
+    if args.fc is not None:
+        _run_single_config(args.fc, _int8(args.i), args, args.update_only)
+        if args.update or args.fix:
+            _generate_todo(fc_filter=args.fc, int8_filter=_i8_filter(args.i))
+        if args.fix:
+            subprocess.run([sys.executable or 'python3', str(PROJECT_ROOT / 'tdd_loop.py')],
+                           cwd=PROJECT_ROOT)
+        sys.exit(0)
+
+    # ── --update-only: regenerate todo.md from existing logs ──
+    if args.update_only:
+        _generate_todo(fc_filter=args.fc, int8_filter=_i8_filter(args.i))
+        sys.exit(0)
+
+    # ── Default: run all 4 configs ──
+    int8_modes = [False, True]
+    if args.i == 8:
+        int8_modes = [True]
+    elif args.i == 4:
+        int8_modes = [False]
+    fc_list = ['ifort', 'gfortran']
+
+    exit_codes = []
+    for int8 in int8_modes:
+        for fc in fc_list:
+            print(f"\n{'='*60}")
+            print(f"{ts()} Config: {fc} INT8={'ON' if int8 else 'OFF'}")
+            print(f"{'='*60}")
+            rc = _run_single_config(fc, int8, args, update_only=False)
+            exit_codes.append(rc)
+
+    if args.update or args.fix:
+        _generate_todo(fc_filter=args.fc, int8_filter=_i8_filter(args.i))
+
+    if args.fix:
+        subprocess.run([sys.executable or 'python3', str(PROJECT_ROOT / 'tdd_loop.py')],
+                       cwd=PROJECT_ROOT)
+
+    if any(exit_codes):
+        sys.exit(1)
+    sys.exit(0)
+
+def _run_single_config(fc: str, int8: bool, args, update_only: bool = False) -> int:
+    """Run tests for one (fc, int8) combination. Returns exit code."""
+    int8_suffix = "_i8" if int8 else "_i4"
+    fc_short = compiler_short(fc)
+    BUILD_DIR = PROJECT_ROOT / f"build_test{int8_suffix}_{fc_short}"
         
     blacklist = load_blacklist()
     bl = blacklist.get(fc_short, set())
@@ -127,7 +401,7 @@ def main():
         missing = set(args.names) - set(selected)
         if missing:
             print(f"{ts()} {red('ERROR')}: test(s) not found: {', '.join(missing)}")
-            sys.exit(1)
+            return 1
     else:
         selected = all_tests
 
@@ -144,7 +418,7 @@ def main():
     build_env = intel_env()
 
     print(f"{ts()} {bold('DeepF2C Test Runner')}")
-    print(f"{ts()} Tests: {len(selected)}  |  FC: {args.fc}  CC: {args.cc}  |  Build type: {args.mode}  |  INT8: {'ON' if args.int8 else 'OFF'}")
+    print(f"{ts()} Tests: {len(selected)}  |  FC: {fc}  CC: {args.cc}  |  Build type: {args.mode}  |  INT8: {'ON' if int8 else 'OFF'}")
 
     # ── CMake configure ────────────────────────────────────────
     cache = BUILD_DIR / "CMakeCache.txt"
@@ -166,11 +440,11 @@ def main():
         "cmake", "-G", "Ninja", "-S", str(TEST_DIR), "-B", str(BUILD_DIR),
         f"-DCMAKE_BUILD_TYPE={_bt}",
         f"-DFC_COMPILER={fc_short}",
-        f"-DCMAKE_Fortran_COMPILER={args.fc}",
+        f"-DCMAKE_Fortran_COMPILER={fc}",
         f"-DCMAKE_CXX_COMPILER={args.cc}",
     ]
-    cfg_cmd.append(f"-DINT8={'ON' if args.int8 else 'OFF'}")
-    if args.int8:
+    cfg_cmd.append(f"-DINT8={'ON' if int8 else 'OFF'}")
+    if int8:
         cfg_cmd.append("-DREAL8=ON")
 
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
@@ -194,7 +468,7 @@ def main():
         print(f"{ts()} {red('CONFIGURE FAILED')}")
         for l in lines[-20:]:
             print(f"  {l}");
-        sys.exit(1)
+        return 1
     print(f"{ts()} {green('OK')} Configure ({cfg_time:.1f}s)")
     import glob
     for f in glob.glob(str(BUILD_DIR / "gen" / "*" / "build.log")):
@@ -278,7 +552,7 @@ def main():
         print(f"  Build:     {n_build}")
         print(f"  Skip:      {n_skip_total}")
         print(f"  Targets:   {len(selected)} active, {len(skipped)} blacklisted")
-        sys.exit(0)
+        return 0
 
     # ── Report skipped (with sequence numbers) ─────────────────
     all_skipped = list(skipped) + list(other_skip)
@@ -289,7 +563,7 @@ def main():
 
     if not targets:
         print(f"{ts()} {yellow('No targets to build')}")
-        return
+        return 0
 
     # ── Build targets (single batch, progress from cmake_build.log) ──
     # Ninja: always keep going through failures (like old Make -k behavior)
@@ -575,8 +849,9 @@ def main():
     
     has_diff = bool(diffs)
     if fail_list or has_diff:
-        sys.exit(1)
-    sys.exit(0)
+        return 1
+    return 0
+
 
 if __name__ == "__main__":
     main()

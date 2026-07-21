@@ -701,15 +701,33 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
     log_dir = target_dir / 'f2c_log'
     fflags, cxxflags = build_nastran95._get_flags(mode)
 
-    # Verify clean working tree at start — no uncommitted changes allowed
+    # Verify clean working tree for critical paths at start.
+    # Paths like scripts/, docs/, *.md, *.json may have uncommitted
+    # changes (e.g. workflow development) — those are allowed.
     gs_start = _git_status_all()
-    if gs_start['all']:
-        dirty_list = '\n      '.join(gs_start['all'][:20])
-        print(f"{_ts()} {_C['red']}ERROR:{_C['reset']} Uncommitted changes detected:")
+    t0 = gs_start['by_type']
+    critical_dirty = (
+        t0['modified']['src']['all'] + t0['untracked']['src']['all']
+        + t0['deleted']['src']['all']
+        + t0['modified']['tests']['all'] + t0['untracked']['tests']['all']
+        + t0['deleted']['tests']['all']
+        + t0['modified']['nastran'] + t0['untracked']['nastran']
+        + t0['deleted']['nastran']
+        + t0['modified']['build_nastran'] + t0['untracked']['build_nastran']
+        + t0['deleted']['build_nastran']
+    )
+    if critical_dirty:
+        dirty_list = '\n      '.join(critical_dirty[:20])
+        print(f"{_ts()} {_C['red']}ERROR:{_C['reset']} Uncommitted changes in critical paths:")
         print(f"      {dirty_list}")
-        if len(gs_start['all']) > 20:
-            print(f"      ... and {len(gs_start['all']) - 20} more")
+        if len(critical_dirty) > 20:
+            print(f"      ... and {len(critical_dirty) - 20} more")
         sys.exit(1)
+    # Warn about non-critical dirt but don't block
+    non_critical = [f for f in gs_start['all'] if f not in critical_dirty]
+    if non_critical:
+        print(f"{_ts()} {_C['yellow']}NOTE:{_C['reset']} Non-critical paths have uncommitted changes "
+              f"({len(non_critical)} file(s)) — continuing")
 
     # Clean build log directory at start of every edd loop run
     if log_dir.exists():

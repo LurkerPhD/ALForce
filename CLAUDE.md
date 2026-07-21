@@ -12,20 +12,22 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 | Task | Command |
 |------|---------|
-| Full regression test | `python3 run.py` (ifort default) |
-| 8-byte regression | `python3 run.py --int8` |
+| Full regression test | `python3 run.py` (ifort+i4, ifort+i8, gfortran+i4, gfortran+i8) |
+| 8-byte regression | `python3 run.py -i 8` |
+| Run + generate todo | `python3 run.py --update` |
+| Generate todo from logs | `python3 run.py --update-only` |
+| Run + auto-fix | `python3 run.py --fix` |
 | Single test | `python3 run.py <test_name>` |
 | Filter tests by name | `python3 run.py --filter <substring>` |
 | Convert Fortran→C++ | `pypy3 run_pipeline.py <path>` |
-| Convert step-controlled | `pypy3 run_pipeline.py <path> --to-step parse` |
 | Build pure Fortran NASTRAN | `./scripts/build_nastran_manual.sh` |
 | EDD loop (incremental replacement) | `pypy3 scripts/edd_loop.py -c <config>.json -a edd --resume` |
 | Benchmark NASTRAN | `python3 benchmark.py -x <nastran_exe>` |
-| Auto-TDD loop | `python3 tdd_loop.py --update --agent codex` |
+| Auto-TDD loop | `python3 tdd_loop.py --agent codex` |
 
 ### Compiler & Build Flags
 
-- Default Fortran compiler: **ifort** (set via `--fc gfortran` to switch)
+- Default: all 4 configs (ifort+gfortran × i4+i8); filter via `--fc` / `-i`
 - Default C++ compiler: **g++**
 - Pass `-j4` for parallel build
 - Cached Fortran outputs: `tests/<name>_ifort_i4.txt`, `tests/<name>_gfortran_i8.txt`, etc.

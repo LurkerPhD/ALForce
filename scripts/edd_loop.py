@@ -666,6 +666,10 @@ def _verify_test_fails(test_name: str) -> bool:
     # (due to diffs=[] reset in run.py).  Read the raw CTest log to catch DIFF.
     # build_test* dirs are cleaned at edd loop start, so any ***Failed here
     # is from the current run.
+    # If run.py says "test(s) not found", the test file doesn't exist — fail.
+    if 'test(s) not found' in (vr.stdout or '') + (vr.stderr or ''):
+        print(f"    [{_C['red']}VERIFY FAIL{_C['reset']}] Test {test_name} not found — invalid test case")
+        return False
     failed = (vr.returncode != 0)
     if not failed:
         for bd in PROJECT_ROOT.glob('build_test*'):
@@ -1315,13 +1319,6 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                     gap_prefix = f'gap_{next_stem}'
                     gap_test_files = {t for t in changed_tests
                                       if gap_prefix in t}
-                    # Also sweep for any _2, _3 variants that agent may have
-                    # created but _detect_changed_tests might have missed
-                    for p in sorted((PROJECT_ROOT / 'tests').glob(f'{gap_prefix}*'), reverse=True):
-                        if p.is_dir() and not p.is_symlink():
-                            gap_test_files.add(p.name)
-                        elif p.exists():
-                            gap_test_files.add(p.name)
                     _cleanup_invalid_tests(gap_test_files)
                     if verify_attempt < MAX_VERIFY_RETRIES - 1:
                         print(f"    [{_C['yellow']}WARN{_C['reset']}] Verification failed — cleaning up gap files and retrying Phase 1+2")

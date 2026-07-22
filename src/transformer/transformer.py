@@ -68,6 +68,8 @@ class FortranToCppTransformer:
         self._global_symbols: dict = {}
         # Current unit's declared variables (set by _transform_unit_body)
         self._declared_vars: Dict[str, CppType] = {}
+        # FORMAT label lookup
+        self._format_labels: Dict[int, str] = {}
 
     # ═══════════════════════════════════════════════════════════════
     # File-level entry point
@@ -381,8 +383,9 @@ class FortranToCppTransformer:
                         if len(group) >= 2:
                             equiv_groups.append(group)
 
-        # Store declared vars for expression disambiguation
+        # Store declared vars and format labels for expression/IO disambiguation
         self._declared_vars = dict(declared)
+        self._format_labels = self._collect_format_labels(unit)
 
         # Implicit DATA-variable declarations
         for vname in data_inits:
@@ -943,19 +946,23 @@ class FortranToCppTransformer:
         return [CppIf(cond=cond, then_body=then_body, else_body=else_body)]
 
     def _transform_do(self, stmt: dict) -> Optional[List[CppStatement]]:
-        """Transform a DO loop."""
+        """Transform a DO loop (regular or DO WHILE)."""
+        is_do_while = stmt.get("is_do_while", False)
+
+        if is_do_while:
+            return self._transform_do_while(stmt)
+
         var = stmt.get("var_name", "")
         start = self._transform_expr(stmt.get("start"))
         end = self._transform_expr(stmt.get("end"))
         step = self._transform_expr(stmt.get("step", None))
 
-        if start is None or end is None:
+        if var is None or var == "" or start is None or end is None:
             return None
 
         step_str = step or "1"
         init = f"{var} = {start}"
-        # Determine comparison: >= for negative step, <= for positive
-        cond = f"{var} <= {end}"  # default (positive step)
+        cond = f"{var} <= {end}"
         incr = f"++{var}"
 
         body_stmts = []
@@ -965,6 +972,20 @@ class FortranToCppTransformer:
                 body_stmts.extend(r if isinstance(r, list) else [r])
 
         return [CppFor(init=init, cond=cond, incr=incr, body=body_stmts)]
+
+    def _transform_do_while(self, stmt: dict) -> Optional[List[CppStatement]]:
+        """Transform a DO WHILE loop into a for loop with condition."""
+        cond = self._transform_expr(stmt.get("while_condition"))
+        if cond is None:
+            return None
+
+        body_stmts = []
+        for s in stmt.get("body", []):
+            r = self._transform_statement(s, {})
+            if r:
+                body_stmts.extend(r if isinstance(r, list) else [r])
+
+        return [CppFor(init="", cond=cond, incr="", body=body_stmts)]
 
     def _transform_goto(self, stmt: dict) -> Optional[List[CppStatement]]:
         """Transform a GOTO statement."""
@@ -1047,7 +1068,12 @@ class FortranToCppTransformer:
         io_list = stmt.get("io_list", [])
 
         if io_type in ("write", "print"):
-            parts = [f"f2c::{io_type}({unit})"]
+            # Handle format: if fmt is a string literal, include it
+            fmt_str = self._format_to_str(stmt)
+            if fmt_str:
+                parts = [f"f2c::{io_type}({unit}, {fmt_str})"]
+            else:
+                parts = [f"f2c::{io_type}({unit})"]
             for item in io_list:
                 s = self._transform_io_item(item)
                 if s:
@@ -1056,7 +1082,11 @@ class FortranToCppTransformer:
             return [CppExprStmt(expr)]
 
         elif io_type == "read":
-            parts = [f"f2c::read({unit})"]
+            fmt_str = self._format_to_str(stmt)
+            if fmt_str:
+                parts = [f"f2c::read({unit}, {fmt_str})"]
+            else:
+                parts = [f"f2c::read({unit})"]
             for item in io_list:
                 s = self._transform_io_item(item)
                 if s:
@@ -1083,6 +1113,52 @@ class FortranToCppTransformer:
         elif io_type == "inquire":
             return [CppExprStmt(f"f2c::inquire({unit})")]
 
+        return None
+
+    def _collect_format_labels(self, unit: dict) -> Dict[int, str]:
+        """Scan body for FORMAT statements and build a label->text map."""
+        fmt_map: Dict[int, str] = {}
+        for stmt in unit.get("body", []):
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Format":
+                label = stmt.get("label", 0)
+                # format_string is the full FORMAT text
+                fmt_str = stmt.get("format_string", "")
+                if not fmt_str:
+                    # Fallback: check items
+                    items = stmt.get("items", [])
+                    if items:
+                        fmt_str = "(" + ", ".join(str(i) for i in items) + ")"
+                if label and fmt_str:
+                    fmt_map[label] = str(fmt_str)
+        return fmt_map
+
+    def _format_to_str(self, stmt: dict) -> Optional[str]:
+        """Convert a FORMAT specifier to a C++ string expression.
+
+        Handles:
+        - ``*`` → None (list-directed)
+        - ``'...'`` → ``\"...\"`` (string literal)
+        - Integer label (fmt_label) → resolved from collected FORMAT statements
+        """
+        fmt_label = stmt.get("fmt_label", 0)
+        fmt = stmt.get("fmt")
+
+        if fmt_label:
+            # Format label — look up in _format_labels
+            label_text = self._format_labels.get(fmt_label, "")
+            if label_text:
+                return f'"{label_text}"'
+            return None
+
+        if fmt is None or fmt == "*":
+            return None
+        if isinstance(fmt, str):
+            inner = fmt.strip("'")
+            return f'"{inner}"'
+        if isinstance(fmt, dict):
+            ft = fmt.get("__type__", "")
+            if ft == "Literal" and fmt.get("lit_type") == "CHARACTER":
+                return str(fmt.get("value", "")).strip("'")
         return None
 
     def _build_open_args(self, stmt: dict) -> list:

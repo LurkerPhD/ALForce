@@ -70,6 +70,10 @@ class FortranToCppTransformer:
         self._declared_vars: Dict[str, CppType] = {}
         # FORMAT label lookup
         self._format_labels: Dict[int, str] = {}
+        # Local COMMON blocks detected from the current file's body
+        self._local_common_blocks: List[CppCommonBlock] = []
+        # Set of COMMON member variable names (to skip regular decl)
+        self._common_var_names: set = set()
 
     # ═══════════════════════════════════════════════════════════════
     # File-level entry point
@@ -127,12 +131,18 @@ class FortranToCppTransformer:
         if self._file_uses_common(file_id):
             includes.append('"common_blocks.h"')
 
-        # Build COMMON block refs for this file
+        # Build COMMON block refs for this file (from analyze.json)
         if self._file_uses_common(file_id):
             for cb in self._common_blocks:
                 files = cb.get("files", [])
                 if file_id in files:
                     common_refs.append(self._build_common_block(cb, file_id))
+
+        # Also add locally-detected COMMON blocks (from _scan_local_common)
+        for cb in self._local_common_blocks:
+            # Avoid duplicates
+            if not any(c.cpp_name == cb.cpp_name for c in common_refs):
+                common_refs.append(cb)
 
         hdr_name = f"{base}.h"
 
@@ -239,12 +249,14 @@ class FortranToCppTransformer:
         all_body: List[CppStatement] = []
         all_body.append(CppExprStmt("f2c::init_command_args(argc, argv)"))
 
-        # COMMON block refs
+        # COMMON block refs (from analyze.json and local detection)
         file_id = getattr(self, '_current_file_id', '')
         if self._file_uses_common(file_id):
-            for cb in self._common_blocks:
-                if file_id in cb.get("files", []):
-                    self._add_common_refs_to_body(cb, all_body)
+            for cb_dict in self._common_blocks:
+                if file_id in cb_dict.get("files", []):
+                    self._add_common_refs_from_dict(cb_dict, all_body)
+        for cb in self._local_common_blocks:
+            self._add_common_refs_to_body(cb, all_body)
 
         all_body.extend(body_stmts)
 
@@ -268,11 +280,9 @@ class FortranToCppTransformer:
                 if tname and init_expr:
                     data_map[tname] = init_expr
 
-    def _add_common_refs_to_body(self, cb: dict, body: List[CppStatement]):
-        """Add COMMON ref/registration statements to a function body."""
+    def _add_common_refs_from_dict(self, cb: dict, body: List[CppStatement]):
+        """Add COMMON refs from analyze.json dict entry."""
         name = cb.get("name", "")
-        total_size = cb.get("max_size", 0) or 8
-        # Note: the comment is a C++ line comment, not a statement
         from src.cpp_ir import CppExprStmt
         for m in cb.get("members", []):
             mname = m.get("name", "")
@@ -284,19 +294,19 @@ class FortranToCppTransformer:
             body.append(CppExprStmt(f"F2C_COMMON({name}), {', '.join(reg_names)}"))
 
     def _transform_subroutine(self, unit: dict) -> Optional[CppFunction]:
-        """Transform a Fortran SUBROUTINE into a CppFunction.
-
-        If the subroutine has ENTRY points, returns None — the entries
-        are handled by ``_transform_subroutine_with_entries()`` instead.
-        """
+        """Transform a Fortran SUBROUTINE into a CppFunction."""
         entries = unit.get("entries", [])
         if entries:
-            # ENTRY handling is done in _transform_subroutine_with_entries
-            # which returns multiple functions. We return a dummy placeholder
-            # and emit the real functions elsewhere.
             return None
 
         body_stmts, declared = self._transform_unit_body(unit)
+
+        # Add COMMON refs from local detection
+        comm_refs: List[CppStatement] = []
+        for cb in self._local_common_blocks:
+            self._add_common_refs_to_body(cb, comm_refs)
+        body_stmts = comm_refs + body_stmts
+
         params = self._transform_params(unit.get("params", []))
         self._resolve_param_types(params, declared)
         name = unit.get("name", "").lower()
@@ -306,6 +316,15 @@ class FortranToCppTransformer:
             params=params,
             body=body_stmts,
         )
+
+    def _add_common_refs_to_body(self, cb: CppCommonBlock, body: List[CppStatement]):
+        """Add COMMON ref/registration statements to a function body as CppExprStmts."""
+        for m in cb.members:
+            cpp_name = m.type.name if hasattr(m.type, 'name') else "f2c_integer"
+            body.append(CppExprStmt(f"f2c::common_ref<{cpp_name}> {m.name}"))
+        reg_names = [m.name for m in cb.members]
+        if reg_names:
+            body.append(CppExprStmt(f"F2C_COMMON({cb.name}), {', '.join(reg_names)}"))
 
     def _transform_subroutine_with_entries(self, unit: dict) -> List[CppFunction]:
         """Transform a subroutine with ENTRY points into multiple functions."""
@@ -364,6 +383,42 @@ class FortranToCppTransformer:
 
         return functions
 
+    def _scan_local_common(self, body: list, declared: Dict[str, CppType]):
+        """Detect COMMON blocks from the body directly (supplements analyze.json)."""
+        for stmt in body:
+            if not (isinstance(stmt, dict) and stmt.get("__type__") == "Declaration"):
+                continue
+            if stmt.get("var_type") != "COMMON":
+                continue
+            common_name = stmt.get("common_name", "")
+            if not common_name:
+                continue
+            members = stmt.get("variables", [])
+            cb_members = []
+            offset = 0
+            for m in members:
+                mname = m.get("name", "")
+                if not mname:
+                    continue
+                mtype = declared.get(mname.lower())
+                if mtype is None:
+                    mtype = CppFundamentalType("f2c_real", 4)
+                cpp_type = CppFundamentalType(
+                    name=mtype.name if hasattr(mtype, 'name') else "f2c_integer",
+                    size=mtype.size if hasattr(mtype, 'size') else 4,
+                )
+                cb_members.append(CppCommonMember(name=mname, type=cpp_type, offset=offset))
+                offset += cpp_type.size
+            if cb_members:
+                self._local_common_blocks.append(CppCommonBlock(
+                    name=common_name,
+                    cpp_name=f"{common_name}_",
+                    size=offset,
+                    members=cb_members,
+                ))
+                for m in members:
+                    self._common_var_names.add(m.get("name", "").lower())
+
     def _transform_unit_body(self, unit: dict) -> tuple:
         """Common body transformation for subroutines/functions/programs.
 
@@ -374,6 +429,7 @@ class FortranToCppTransformer:
         declared: Dict[str, CppType] = {}
         data_inits: Dict[str, str] = {}
         equiv_groups: List[list] = []
+        self._local_common_blocks = []
 
         for stmt in body:
             if isinstance(stmt, dict):
@@ -386,6 +442,9 @@ class FortranToCppTransformer:
                     for group in stmt.get("groups", []):
                         if len(group) >= 2:
                             equiv_groups.append(group)
+
+        # Detect COMMON blocks from body directly (analyze.json may be incomplete)
+        self._scan_local_common(body, declared)
 
         # Store declared vars and format labels for expression/IO disambiguation
         self._declared_vars = dict(declared)
@@ -480,8 +539,15 @@ class FortranToCppTransformer:
                 p.type = cpp_type
 
     def _collect_declared_types(self, stmt: dict, declared: Dict[str, CppType]):
-        """Collect variable types from a Declaration statement."""
+        """Collect variable types from a Declaration statement.
+
+        Skips COMMON-only declarations (they get COMMON refs instead).
+        """
         var_type = stmt.get("var_type", "")
+        if var_type == "COMMON":
+            # Don't create CppVarDecl for COMMON variables
+            return
+
         kind = stmt.get("kind", 0)
         length = stmt.get("length", 0)
         for vi in stmt.get("variables", []):
@@ -644,6 +710,9 @@ class FortranToCppTransformer:
         stmts = []
         for vi in variables:
             vname = vi.get("name", "")
+            # Skip variables that belong to COMMON blocks
+            if vname.lower() in self._common_var_names:
+                continue
             dims = vi.get("dimension", [])
             init_val = vi.get("initial_value", None)
             char_len = vi.get("char_len", 0) or length

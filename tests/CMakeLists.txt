@@ -68,6 +68,8 @@ foreach(D ${SUBDIRS})
     if(IS_DIRECTORY "${D}" AND EXISTS "${D}/CMakeLists.txt")
         get_filename_component(DIRNAME "${D}" NAME)
         message(STATUS "  + multi-file test: ${DIRNAME}")
-        add_subdirectory("${D}")
+        # Redirect CMake scaffolding to cmake/<dirname>/ to keep build root clean.
+        # gen/, CTest, and f2c_diff.py still use CMAKE_BINARY_DIR directly.
+        add_subdirectory("${D}" "cmake/${DIRNAME}")
     endif()
 endforeach()

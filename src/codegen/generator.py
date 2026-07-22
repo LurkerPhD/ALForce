@@ -14,7 +14,7 @@ from src.ast_nodes import (
     Goto, ComputedGoto, Return, Stop,
     IoStatement, Literal, Identifier, ArrayRef, SubstringRef,
     FunctionCall, VariableInfo, Allocate, Deallocate, NullifyStmt, ArrayConstructor,
-    FORTRAN_TO_C_TYPE, FORTRAN_INTRINSIC_TO_C, INTRINSIC_NAMES
+    FORTRAN_TO_C_TYPE, FORTRAN_INTRINSIC_TO_C, INTRINSIC_NAMES, ScopeStack
 )
 from src.codegen.runtime_symbols import RTS
 from src.codegen.intrinsic_handler import create_default_registry
@@ -156,6 +156,7 @@ class CppGenerator:
         self._vector_vars: Set[str] = set()  # variables using std::vector (heap) instead of stack arrays
         self._subroutine_decl_types: dict[str, dict[int, str]] = {}  # sub_name → {param_idx: cpp_type_str}
         self._local_var_types: dict[str, str] = {}  # var_name → cpp_type_str for the current scope
+        self._scope_stack = ScopeStack()  # scoped variable lookup (gradually replacing _local_var_types)
         self._stmt_funcs: dict[str, tuple] = {}  # name → (param_names_list, expr_node)
         self._where_depth = 0  # nesting depth of WHERE constructs (for nested WHERE handling)
         self._where_idx_var = "_f2c_wi"  # current WHERE loop index variable name
@@ -353,6 +354,14 @@ class CppGenerator:
         if not result:
             result = getattr(self, '_param_dims', {}).get(name.lower(), [])
         return result
+
+    def enter_scope(self):
+        """Push a new variable scope (e.g., for contained subprograms)."""
+        self._scope_stack.enter()
+
+    def exit_scope(self):
+        """Pop the current variable scope."""
+        return self._scope_stack.exit()
 
     def _dim_lower_bound(self, dim_idx: int, name: str) -> int:
         """Extract the Fortran lower bound for dimension dim_idx of variable name.

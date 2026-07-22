@@ -13,7 +13,7 @@ from typing import List, Dict
 from src.ast_nodes import (
     Program, Subroutine, Function, BlockData,
     Declaration, SymbolInfo, CommonBlockInfo, ASTNode, NodeType,
-    VariableInfo, Identifier, Assignment, Call
+    VariableInfo, Identifier, Assignment, Call, INTRINSIC_NAMES
 )
 
 
@@ -55,6 +55,9 @@ class SemanticAnalyzer:
 
         # Phase 4: Detect argument mismatches
         self._detect_arg_mismatches()
+
+        # Phase 5: Mark intrinsic calls in the AST
+        self._mark_intrinsic_calls(file_asts)
 
         return {
             "global_symbols": self._serialize_symbols(),
@@ -211,6 +214,45 @@ class SemanticAnalyzer:
                 # mark for future argument validation
                 if sym.sym_type in ("SUBROUTINE", "FUNCTION"):
                     pass  # placeholder for detailed arg validation
+
+    def _mark_intrinsic_calls(self, file_asts: list):
+        """Walk the AST and mark FunctionCall/Call nodes as intrinsic.
+        A call is intrinsic if its name is in INTRINSIC_NAMES and no
+        user-defined subroutine/function overrides it."""
+        for finfo in file_asts:
+            for unit in finfo.get("units", []):
+                self._mark_intrinsic_node(unit)
+                self._mark_intrinsic_body(unit.get("body", []))
+                for sub in unit.get("contains", []):
+                    self._mark_intrinsic_node(sub)
+                    self._mark_intrinsic_body(sub.get("body", []))
+
+    def _mark_intrinsic_body(self, body: list):
+        """Recursively walk body statements and mark intrinsic calls."""
+        for stmt in body:
+            if not isinstance(stmt, dict):
+                continue
+            tt = stmt.get("__type__", "")
+            if tt in ("Call", "FunctionCall"):
+                self._mark_intrinsic_node(stmt)
+            for key in ("then_body", "else_body", "body", "cases",
+                        "else_if_blocks", "args", "io_list", "targets",
+                        "values", "initial_value", "expr", "items", "value",
+                        "var_name", "start", "end", "step", "condition",
+                        "left", "right", "operand", "iter_var"):
+                child = stmt.get(key)
+                if isinstance(child, list):
+                    self._mark_intrinsic_body(child)
+                elif isinstance(child, dict) and child.get("__type__"):
+                    self._mark_intrinsic_body([child])
+
+    def _mark_intrinsic_node(self, node: dict):
+        """Set is_intrinsic=True on a Call/FunctionCall if the name is in
+        INTRINSIC_NAMES and not shadowed by a user-defined symbol."""
+        name = node.get("name", "").lower()
+        nu = name.upper()
+        if nu in INTRINSIC_NAMES and name not in self.symbols:
+            node["is_intrinsic"] = True
 
     def _serialize_symbols(self) -> dict:
         """Serialize symbol table to JSON-compatible dict."""

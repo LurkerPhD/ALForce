@@ -36,6 +36,9 @@ def main():
     analyzer = SemanticAnalyzer()
     result = analyzer.analyze(file_asts)
 
+    # Mark intrinsic calls in the AST and write back (codegen reads parse.json)
+    write_json(args.work_dir, "parse.json", parse_result)
+
     # Add metadata
     result["step"] = "analyze"
 

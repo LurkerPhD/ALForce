@@ -323,6 +323,7 @@ class Call(ASTNode):
     name: str = ""
     args: list = field(default_factory=list)
     alternate_return_labels: list = field(default_factory=list)  # * label indices
+    is_intrinsic: bool = False
 
     def __post_init__(self):
         self.node_type = NodeType.CALL

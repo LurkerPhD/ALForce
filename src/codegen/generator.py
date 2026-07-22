@@ -5264,9 +5264,7 @@ class CppGenerator:
                 if stype in ("Call", "FunctionCall") and name:
                     # Skip Fortran intrinsics — they are handled by the codegen
                     # or runtime and should never get void* forward declarations.
-                    _nu = name.upper()
-                    _nl = name.lower()
-                    if not (_nu in INTRINSIC_NAMES and _nl not in self._func_def_file):
+                    if not stmt.get("is_intrinsic", False):
                         self._add_extern_forward_decl(stmt, _local_char_vars)
                 # Recurse into child statements
                 for key in stmt:
@@ -5294,8 +5292,7 @@ class CppGenerator:
                 n = stmt.get("name", "").lower()
                 if tt in ("Call", "FunctionCall") and n:
                     # Skip Fortran intrinsics — same as _pre_collect_extern_calls.
-                    _nu = n.upper()
-                    if not (_nu in INTRINSIC_NAMES and n not in self._func_def_file):
+                    if not stmt.get("is_intrinsic", False):
                         self._add_extern_forward_decl(stmt)
                 for key, val in stmt.items():
                     if key in ("__type__", "name", "source_file"):
@@ -5315,7 +5312,7 @@ class CppGenerator:
         # Skip known Fortran intrinsics that are NOT overridden by a user
         # subroutine.  NASTRAN has a user-defined PACK subroutine (in
         # FORTRAN_INTRINSIC_TO_C), so we only skip if not user-defined.
-        if name_upper in INTRINSIC_NAMES and name_lower not in self._func_def_file:
+        if stmt.get("is_intrinsic", False):
             return
         # Skip if this subroutine/function is defined in the same unit file
         # (_known_subroutines tracks ALL known subroutines across all files).
@@ -15736,7 +15733,7 @@ class CppGenerator:
                     if _m:
                         return _m.group(1)
         # Character-returning intrinsics handled inline by expression layer
-        if name.upper() in INTRINSIC_NAMES:
+        if node.get("is_intrinsic", False):
             return "CHARACTER"
         # Fall back to implicit typing
         first = name[0] if name else 'i'

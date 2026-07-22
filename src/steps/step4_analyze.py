@@ -8,6 +8,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 import argparse
 from src.pipeline_utils import read_json, write_json, setup_logging
 from src.semantic.analyzer import SemanticAnalyzer
+from src.semantic.type_resolver import TypeResolver
 
 
 def main():
@@ -35,6 +36,18 @@ def main():
     # Run semantic analysis
     analyzer = SemanticAnalyzer()
     result = analyzer.analyze(file_asts)
+
+    # Resolve expression types and annotate AST
+    symbols = result.get("global_symbols", {})
+    for finfo in parse_result["files"]:
+        if finfo["status"] != "ok":
+            continue
+        resolver = TypeResolver(symbols)
+        for unit in finfo.get("units", []):
+            resolver.resolve_unit(unit)
+            # Also resolve contained subprograms
+            for sub in unit.get("contains", []):
+                resolver.resolve_unit(sub)
 
     # Mark intrinsic calls in the AST and write back (codegen reads parse.json)
     write_json(args.work_dir, "parse.json", parse_result)

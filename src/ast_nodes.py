@@ -578,6 +578,7 @@ class BinaryOp(ASTNode):
     op: str = ""    # + - * / ** .EQ. .NE. .LT. .LE. .GT. .GE. .AND. .OR. .EQV. .NEQV. //
     left: Any = None
     right: Any = None
+    resolved_type: str = ""  # populated by semantic analysis
 
     def __post_init__(self):
         self.node_type = NodeType.BINARY_OP
@@ -587,6 +588,7 @@ class BinaryOp(ASTNode):
 class UnaryOp(ASTNode):
     op: str = ""    # - .NOT.
     operand: Any = None
+    resolved_type: str = ""  # populated by semantic analysis
 
     def __post_init__(self):
         self.node_type = NodeType.UNARY_OP
@@ -605,6 +607,7 @@ class Literal(ASTNode):
 @dataclass
 class Identifier(ASTNode):
     name: str = ""
+    resolved_type: str = ""  # populated by semantic analysis
 
     def __post_init__(self):
         self.node_type = NodeType.IDENTIFIER
@@ -614,6 +617,7 @@ class Identifier(ASTNode):
 class ArrayRef(ASTNode):
     name: str = ""
     indices: list = field(default_factory=list)  # list of index expressions
+    resolved_type: str = ""  # populated by semantic analysis
 
     def __post_init__(self):
         self.node_type = NodeType.ARRAY_REF
@@ -645,6 +649,7 @@ class FunctionCall(ASTNode):
     name: str = ""
     args: list = field(default_factory=list)
     is_intrinsic: bool = False
+    resolved_type: str = ""  # populated by semantic analysis
 
     def __post_init__(self):
         self.node_type = NodeType.FUNCTION_CALL

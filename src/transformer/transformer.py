@@ -404,6 +404,7 @@ class FortranToCppTransformer:
         body = unit.get("body", [])
         declared: Dict[str, CppType] = {}
         data_inits: Dict[str, str] = {}
+        equiv_groups: List[list] = []
 
         for stmt in body:
             if isinstance(stmt, dict):
@@ -412,6 +413,10 @@ class FortranToCppTransformer:
                     self._collect_declared_types(stmt, declared)
                 elif tt == "DataStmt":
                     self._collect_data_init(stmt, data_inits)
+                elif tt == "Equivalence":
+                    for group in stmt.get("groups", []):
+                        if len(group) >= 2:
+                            equiv_groups.append(group)
 
         # Implicit DATA-variable declarations
         for vname in data_inits:
@@ -441,7 +446,54 @@ class FortranToCppTransformer:
             cpp_type = declared.get(vname, CppFundamentalType("f2c_real", 4))
             body_stmts.insert(0, CppVarDecl(name=vname, type=cpp_type, init=init_str, is_static=True))
 
+        # Emit EQUIVALENCE aliases after all declarations
+        if equiv_groups:
+            self._emit_equiv_aliases(body_stmts, equiv_groups, declared)
+
         return body_stmts, declared
+
+    def _emit_equiv_aliases(self, body_stmts: List[CppStatement],
+                             equiv_groups: List[list],
+                             declared: Dict[str, CppType]):
+        """Emit EQUIVALENCE reference aliases as CppExprStmts.
+
+        For each equivalence group, the first variable is the "primary"
+        and subsequent variables get reference aliases.
+        """
+        # Find position after the last CppVarDecl
+        insert_pos = 0
+        for i, s in enumerate(body_stmts):
+            if isinstance(s, CppVarDecl):
+                insert_pos = i + 1
+
+        alias_stmts: List[CppStatement] = []
+        for group in equiv_groups:
+            if len(group) < 2:
+                continue
+            primary = group[0].get("name", "") if isinstance(group[0], dict) else ""
+            for member in group[1:]:
+                mname = member.get("name", "") if isinstance(member, dict) else ""
+                if not primary or not mname:
+                    continue
+                # Look up type
+                mlow = mname.lower()
+                plow = primary.lower()
+                mtype = declared.get(mlow)
+                ptype = declared.get(plow)
+                if mtype is None:
+                    mtype = CppFundamentalType("f2c_integer", 4)
+                cpp_typename = CppFundamentalType(
+                    name=mtype.name if hasattr(mtype, 'name') else "f2c_integer",
+                    size=mtype.size if hasattr(mtype, 'size') else 4,
+                )
+                cpp_name = cpp_typename.name
+                alias_stmts.append(CppExprStmt(
+                    f"{cpp_name}& {mname} = *reinterpret_cast<{cpp_name}*>(&{primary});"
+                ))
+
+        # Insert after declarations
+        for i, s in enumerate(alias_stmts):
+            body_stmts.insert(insert_pos + i, s)
 
     def _resolve_param_types(self, params: List[CppParam], declared: Dict[str, CppType]):
         """Resolve parameter types from declaration info."""
@@ -571,6 +623,8 @@ class FortranToCppTransformer:
             return self._transform_data(stmt)  # handled in pre-pass
         elif tt == "Continue":
             return [CppExprStmt("/* continue */")]
+        elif tt == "Equivalence":
+            return None  # Handled in the pre-pass (_collect_equiv_info)
         elif tt in ("Entry", "Interface", "UseStmt"):
             return None  # Handled separately or not supported
         return None

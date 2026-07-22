@@ -11301,6 +11301,11 @@ class CppGenerator:
                 and tgt_key):
             tgt_ctype = self._scope_stack.get(tgt_key, "")
             if tgt_ctype and "integer" in tgt_ctype.lower():
+                # Strip storage class keywords that may leak into scope_stack
+                for _prefix in ("static ", "constexpr ", "const "):
+                    if tgt_ctype.startswith(_prefix):
+                        tgt_ctype = tgt_ctype[len(_prefix):]
+                        break
                 h_str = str(value.get("value", "0"))
                 int_size = self._hollerith_int_size(tgt_ctype)
                 val_str = CppGenerator._hollerith_to_f2c_call(h_str, int_size, tgt_ctype)

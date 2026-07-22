@@ -103,16 +103,29 @@ class CppEmitter:
             self._w(f"#include {inc}")
         self._w("")
         self._w("extern \"C\" {")
-        self._w("")
 
+        # Forward declarations (non-main only)
+        non_main_funcs = [
+            func
+            for block in tu.extern_c_blocks
+            for func in block.functions
+            if func.name != "main"
+        ]
+        for i, func in enumerate(non_main_funcs):
+            self._emit_func_forward_decl(func)
+            if i < len(non_main_funcs) - 1:
+                self._w("")
+        if non_main_funcs:
+            self._w("")
+
+        # Function bodies
         for block in tu.extern_c_blocks:
             for func in block.functions:
-                # Forward declaration
-                self._emit_func_forward_decl(func)
-                self._w("")
-                # Function body
                 self.emit_function(func)
-                self._w("")
+                if not (block == tu.extern_c_blocks[-1] and
+                        func == block.functions[-1] and
+                        not tu.common_blocks):
+                    self._w("")
 
         # Weak symbol definitions for COMMON blocks (after functions)
         for cb in tu.common_blocks:
@@ -124,7 +137,9 @@ class CppEmitter:
         return self._flush()
 
     def _emit_func_forward_decl(self, func: CppFunction):
-        """Emit a forward declaration for a function."""
+        """Emit a forward declaration for a function (skipped for main)."""
+        if func.name == "main":
+            return  # main doesn't need a forward decl
         ret = self.emit_type(func.return_type)
         if func.name == "main" and len(func.params) >= 2:
             params = "int argc, char** argv"
@@ -149,14 +164,21 @@ class CppEmitter:
         self._w('#include "runtime/common.h"')
         self._w('#include "runtime/abi_mangle.h"')
         self._w("")
-        self._w("// ABI entry points (extern \"C\", void* convention)")
-        self._w("extern \"C\" {")
-        for block in tu.extern_c_blocks:
-            for i_func, func in enumerate(block.functions):
-                self._emit_func_forward_decl(func)
-                if i_func < len(block.functions) - 1:
-                    self._w("")
-        self._w("}")
+        # Only emit extern C forward decls for non-main functions
+        has_abi_funcs = any(
+            func.name != "main"
+            for block in tu.extern_c_blocks
+            for func in block.functions
+        )
+        if has_abi_funcs:
+            self._w("// ABI entry points (extern \"C\", void* convention)")
+            self._w("extern \"C\" {")
+            for block in tu.extern_c_blocks:
+                for i_func, func in enumerate(block.functions):
+                    self._emit_func_forward_decl(func)
+                    if i_func < len(block.functions) - 1:
+                        self._w("")
+            self._w("}")
         self._w("")
         for cb in tu.common_blocks:
             self._w(f"extern char _f2c_common_{cb.cpp_name}[{cb.size}];")
@@ -192,21 +214,8 @@ class CppEmitter:
                 self._w(f"{cpp_type_name}& {p.name} = *static_cast<{cpp_type_name}*>({void_name});")
             self._w("")
 
-        # Match old generator's body layout:
-        # 1. All CppVarDecl stmts go between two "// Local variables" comments
-        # 2. All other stmts come after the second comment
-        var_stmts = [s for s in func.body if isinstance(s, CppVarDecl)]
-        other_stmts = [s for s in func.body if not isinstance(s, CppVarDecl)]
-
-        if var_stmts:
-            self._w("// Local variables")
-            for s in var_stmts:
-                self.emit_statement(s)
-            self._w("")
-            self._w("// Local variables")
-            self._w("")
-
-        for s in other_stmts:
+        # Emit body statements in order — no automatic grouping
+        for s in func.body:
             self.emit_statement(s)
 
         # Ensure void functions have a return (matches old generator)

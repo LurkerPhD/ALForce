@@ -219,14 +219,12 @@ class FortranToCppTransformer:
         """Transform a Fortran PROGRAM into a ``main()`` function."""
         body_stmts: List[CppStatement] = []
         declared: Dict[str, CppType] = {}
+        prog_name = unit.get("name", "prog")
 
         # First pass: collect declarations and types
         for stmt in unit.get("body", []):
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                 self._collect_declared_types(stmt, declared)
-
-        # Add init_command_args
-        body_stmts.append(CppExprStmt("f2c::init_command_args(argc, argv)"))
 
         # COMMON block refs inside the function body
         file_id = getattr(self, '_current_file_id', '')
@@ -235,18 +233,26 @@ class FortranToCppTransformer:
                 if file_id in cb.get("files", []):
                     self._add_common_refs_to_body(cb, body_stmts)
 
-        # Second pass: transform statements
+        # Second pass: transform statements — collect them first
+        stmt_results = []
         for stmt in unit.get("body", []):
             s = self._transform_statement(stmt, declared)
             if s is not None:
-                body_stmts.extend(s if isinstance(s, list) else [s])
+                stmt_results.extend(s if isinstance(s, list) else [s])
+
+        # Build body: init_command_args, then COMMON refs, then program statements
+        all_body: List[CppStatement] = []
+        all_body.append(CppExprStmt("f2c::init_command_args(argc, argv)"))
+        all_body.extend(body_stmts)  # COMMON refs from above
+        all_body.extend(stmt_results)
 
         return CppFunction(
             name="main",
             return_type=CppFundamentalType("int", 4),
             params=[CppParam("argc", CppFundamentalType("int", 4), is_void_ptr=False),
                     CppParam("argv", CppFundamentalType("char", 1), is_void_ptr=False)],
-            body=body_stmts,
+            body=all_body,
+            comment=f"PROGRAM {prog_name}",
         )
 
     def _add_common_refs_to_body(self, cb: dict, body: List[CppStatement]):
@@ -402,12 +408,8 @@ class FortranToCppTransformer:
             return self._transform_return(stmt)
         elif tt == "Stop":
             return [CppExprStmt("return 0")]
-        elif tt == "Write":
-            return self._transform_io(stmt, "write")
-        elif tt == "Read":
-            return self._transform_io(stmt, "read")
-        elif tt == "Print":
-            return self._transform_io(stmt, "print")
+        elif tt == "IoStatement":
+            return self._transform_io(stmt)
         elif tt == "Format":
             return None  # FORMAT is referenced at compile time
         elif tt == "DataStmt":
@@ -742,22 +744,68 @@ class FortranToCppTransformer:
         return [CppReturn()]
 
     # ═══════════════════════════════════════════════════════════════
-    # I/O (stubs)
+    # I/O
     # ═══════════════════════════════════════════════════════════════
 
-    def _transform_io(self, stmt: dict, kind: str) -> Optional[List[CppStatement]]:
-        """Transform an I/O statement."""
+    def _transform_io(self, stmt: dict) -> Optional[List[CppStatement]]:
+        """Transform an I/O statement (WRITE/READ/PRINT/OPEN/CLOSE)."""
+        io_type = stmt.get("io_type", "WRITE").lower()
         unit = stmt.get("unit", 6)
-        fmt = stmt.get("format", "*")
+        fmt = stmt.get("fmt", "*")
         io_list = stmt.get("io_list", [])
 
-        args = [str(unit), str(fmt)]
-        for item in io_list:
-            s = self._transform_expr(item)
-            if s:
-                args.append(s)
+        if io_type in ("write", "print"):
+            # f2c::write(unit), item1, item2, ...;
+            # Build the comma-chain: f2c::write(6), i, j
+            parts = [f"f2c::{io_type}({unit})"]
+            for item in io_list:
+                s = self._transform_expr(item)
+                if s:
+                    parts.append(s)
+            expr = ", ".join(parts)
+            return [CppExprStmt(expr)]
 
-        return [CppIoStmt(kind=kind, args=args)]
+        elif io_type == "read":
+            parts = [f"f2c::read({unit})"]
+            for item in io_list:
+                s = self._transform_expr(item)
+                if s:
+                    parts.append(s)
+            expr = ", ".join(parts)
+            return [CppExprStmt(expr)]
+
+        elif io_type == "open":
+            args = self._build_open_args(stmt)
+            return [CppExprStmt(f"f2c::open({', '.join(args)})")]
+
+        elif io_type == "close":
+            return [CppExprStmt(f"f2c::close({unit})")]
+
+        elif io_type == "rewind":
+            return [CppExprStmt(f"f2c::rewind({unit})")]
+
+        elif io_type == "backspace":
+            return [CppExprStmt(f"f2c::backspace({unit})")]
+
+        elif io_type == "endfile":
+            return [CppExprStmt(f"f2c::endfile({unit})")]
+
+        elif io_type == "inquire":
+            return [CppExprStmt(f"f2c::inquire({unit})")]
+
+        return None
+
+    def _build_open_args(self, stmt: dict) -> list:
+        """Build argument list for f2c::open()."""
+        args = []
+        unit = stmt.get("unit", 0)
+        args.append(f"unit={unit}")
+        for key in ("file", "status", "access", "form", "recl",
+                     "position", "action", "delim", "pad", "blank"):
+            val = stmt.get(key)
+            if val is not None and val != "":
+                args.append(f"{key}='{val}'")
+        return args
 
     # ═══════════════════════════════════════════════════════════════
     # DATA (stub)

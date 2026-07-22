@@ -706,6 +706,8 @@ class FortranToCppTransformer:
             return self._transform_array_ref(node)
         elif ntype == "FunctionCall":
             return self._transform_func_call(node)
+        elif ntype == "ArrayConstructor":
+            return self._transform_array_constructor(node)
         return None
 
     def _transform_literal(self, node) -> Optional[str]:
@@ -781,16 +783,39 @@ class FortranToCppTransformer:
         return None
 
     def _transform_array_ref(self, node: dict) -> Optional[str]:
-        """Transform an array reference ``A(i, j)`` to C++ ``a(i, j)``."""
+        """Transform an array reference ``A(i, j)`` or substring ``S(i:j)``."""
         name = node.get("name", "")
         indices = node.get("indices", [])
-        idx_strs = []
-        for idx in indices:
-            s = self._transform_expr(idx)
-            if s is None:
-                return None
-            idx_strs.append(s)
-        return f"{name}({', '.join(idx_strs)})"
+
+        # Check if this is a substring reference (range index on CHARACTER var)
+        is_char_var = name.lower() in self._declared_vars and isinstance(
+            self._declared_vars.get(name.lower()), CppStringType)
+
+        if is_char_var and indices and isinstance(indices[0], list) and len(indices[0]) == 2:
+            # Substring: S(i:j) → s.substring(i, j)
+            lo = self._transform_expr(indices[0][0])
+            hi = self._transform_expr(indices[0][1])
+            if lo and hi:
+                return f"{name}.substring({lo}, {hi})"
+            # Fall back to array form if expression transform fails
+            idx_strs = []
+            for idx in indices:
+                s = self._transform_expr(idx)
+                idx_strs.append(s if s else "?")
+            return f"{name}({', '.join(idx_strs)})"
+        else:
+            # Normal array reference: A(i, j) → a(i, j)
+            idx_strs = []
+            for idx in indices:
+                if isinstance(idx, list):
+                    # Range index for non-CHAR var — emit as two args
+                    lo = self._transform_expr(idx[0])
+                    hi = self._transform_expr(idx[1])
+                    idx_strs.append(f"{lo or '?'}, {hi or '?'}")
+                else:
+                    s = self._transform_expr(idx)
+                    idx_strs.append(s if s else "?")
+            return f"{name}({', '.join(idx_strs)})"
 
     def _transform_func_call(self, node: dict) -> Optional[str]:
         """Transform a function call to C++ expression.
@@ -826,9 +851,31 @@ class FortranToCppTransformer:
     # ═══════════════════════════════════════════════════════════════
 
     def _transform_assignment(self, stmt: dict) -> Optional[List[CppStatement]]:
-        """Transform an assignment ``a = b``."""
-        target = self._transform_expr(stmt.get("target"))
-        value = self._transform_expr(stmt.get("value"))
+        """Transform an assignment ``a = b``.
+
+        Handles substring assignment ``s(i:j) = 'abc'`` → ``s.write_substr(i, j, "abc", 3)``.
+        """
+        target_node = stmt.get("target")
+        value_node = stmt.get("value")
+
+        # Check for substring assignment
+        if isinstance(target_node, dict) and target_node.get("__type__") == "ArrayRef":
+            name = target_node.get("name", "")
+            indices = target_node.get("indices", [])
+            is_char_var = name.lower() in self._declared_vars and isinstance(
+                self._declared_vars.get(name.lower()), CppStringType)
+            if is_char_var and indices and isinstance(indices[0], list) and len(indices[0]) == 2:
+                lo = self._transform_expr(indices[0][0])
+                hi = self._transform_expr(indices[0][1])
+                val = self._transform_expr(value_node)
+                if lo and hi and val:
+                    # Count characters in the string value
+                    val_str = value_node.get("value", "") if isinstance(value_node, dict) else ""
+                    char_count = len(str(val_str).strip("'"))
+                    return [CppExprStmt(f"{name}.write_substr({lo}, {hi}, {val}, {char_count})")]
+
+        target = self._transform_expr(target_node)
+        value = self._transform_expr(value_node)
         if target is None or value is None:
             return None
         return [CppExprStmt(f"{target} = {value}")]
@@ -1055,6 +1102,18 @@ class FortranToCppTransformer:
         if isinstance(item, dict) and item.get("__type__") == "ImpliedDo":
             return self._transform_implied_do(item)
         return self._transform_expr(item)
+
+    def _transform_array_constructor(self, node: dict) -> Optional[str]:
+        """Transform an array constructor ``(/1, 2, 3/)`` to initializer list ``{1, 2, 3}``."""
+        values = node.get("values", [])
+        parts = []
+        for v in values:
+            s = self._transform_expr(v)
+            if s is not None:
+                parts.append(s)
+        if not parts:
+            return None
+        return "{" + ", ".join(parts) + "}"
 
     def _transform_implied_do(self, node: dict) -> Optional[str]:
         """Transform an Implied DO loop in I/O context.

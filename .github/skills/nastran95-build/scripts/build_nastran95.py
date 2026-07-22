@@ -37,7 +37,7 @@ _LD_WARN_PATTERNS = [
 
 # ── Paths ──────────────────────────────────────────────────────
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent.parent
-NASTRAN_ROOT = PROJECT_ROOT / "benchmarks" / "NASTRAN-95"
+NASTRAN_ROOT = PROJECT_ROOT / "benchmarks" / "nastran95"
 SOURCE_MIS   = NASTRAN_ROOT / 'source' / 'mis'
 SOURCE_MDS   = NASTRAN_ROOT / 'source' / 'mds'
 SOURCE_BD    = NASTRAN_ROOT / 'source' / 'bd'

@@ -164,13 +164,22 @@ def main():
                         help="Shadow mode: run both old and new codegen, compare outputs")
     parser.add_argument("--new-codegen", action="store_true",
                         help="Use new transformer+emitter instead of old generator")
+    parser.add_argument("--new-codegen-force", action="store_true",
+                        help="Like --new-codegen but crash on any transformer error")
     parser.add_argument("--shadow-diff-only", action="store_true",
                         help="Run shadow mode but only report diffs, don't write output")
     args = parser.parse_args()
 
+    # Environment variable override (for CMake-based pipeline)
+    if os.environ.get("F2C_CODEGEN") == "new" and not args.new_codegen and not args.shadow:
+        args.new_codegen = True
+
     if args.new_codegen and args.shadow:
         print("[ERROR] Cannot use both --new-codegen and --shadow", file=sys.stderr)
         sys.exit(1)
+
+    if args.new_codegen_force:
+        args.new_codegen = True
 
     setup_logging(args.work_dir, "step6_generate")
 
@@ -241,14 +250,20 @@ def main():
             if diffs:
                 for d in diffs:
                     print(f"[SHADOW] {d}", file=sys.stderr)
+                if args.new_codegen_force:
+                    print("[ERROR] --new-codegen-force: diffs detected, aborting",
+                          file=sys.stderr)
+                    sys.exit(1)
             else:
                 print("[SHADOW] All outputs match between old and new codegen.")
         else:
-            print("[SHADOW] New codegen produced no output (not yet implemented for these files).",
-                  file=sys.stderr)
+            msg = "New codegen produced no output (not yet implemented for these files)."
+            if args.new_codegen_force:
+                print(f"[ERROR] --new-codegen-force: {msg}", file=sys.stderr)
+                sys.exit(1)
+            print(f"[SHADOW] {msg}", file=sys.stderr)
 
         if args.new_codegen and new_map:
-            # Replace result with new-codegen output
             new_result_files = []
             for fout in result.get("files", []):
                 base = os.path.splitext(fout.get("file", ""))[0]
@@ -262,7 +277,6 @@ def main():
             print("[SHADOW] Using new codegen output.")
 
         if args.shadow_diff_only:
-            # Don't write output, just exit
             print("[SHADOW] Diff-only mode, no files written.")
             return
 

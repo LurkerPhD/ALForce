@@ -155,7 +155,7 @@ class CppGenerator:
         self._char_star_returns: set = set()  # function names returning CHARACTER*(*)
         self._vector_vars: Set[str] = set()  # variables using std::vector (heap) instead of stack arrays
         self._subroutine_decl_types: dict[str, dict[int, str]] = {}  # sub_name → {param_idx: cpp_type_str}
-        self._local_var_types: dict[str, str] = {}  # [DEPRECATED - use _scope_stack]
+
         self._scope_stack = ScopeStack()  # scoped variable lookup (gradually replacing _local_var_types)
         self._stmt_funcs: dict[str, tuple] = {}  # name → (param_names_list, expr_node)
         self._where_depth = 0  # nesting depth of WHERE constructs (for nested WHERE handling)
@@ -5408,7 +5408,6 @@ class CppGenerator:
         self._param_dims = {}
         self._param_dims = {}
         self._scope_stack.enter()
-        self._local_var_types = {}
         if hasattr(self, '_external_var_types'):
             self._scope_stack.update(self._external_var_types)
         # Build _unit_var_types from the body's Fortran type declarations
@@ -6409,7 +6408,6 @@ class CppGenerator:
         self._tmp_counter = 0
         self._emitted_vars = set()
         self._scope_stack.enter()
-        self._local_var_types = {}
         if hasattr(self, '_external_var_types'):
             self._scope_stack.update(self._external_var_types)
         self._do_vars = set()
@@ -6946,7 +6944,6 @@ class CppGenerator:
         self._tmp_counter = 0
         self._emitted_vars = set()
         self._scope_stack.enter()
-        self._local_var_types = {}
         # Restore EXTERNAL variable types (persist across scope resets)
         if hasattr(self, '_external_var_types'):
             self._scope_stack.update(self._external_var_types)
@@ -8945,7 +8942,6 @@ class CppGenerator:
         self._tmp_counter = 0
         self._emitted_vars = set()
         self._scope_stack.enter()
-        self._local_var_types = {}
         if hasattr(self, '_external_var_types'):
             self._scope_stack.update(self._external_var_types)
         # Build _unit_var_types from the body's Fortran type declarations

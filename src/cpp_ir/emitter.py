@@ -98,9 +98,14 @@ class CppEmitter:
         self._w('#include "runtime/common.h"')
         self._w('#include "runtime/abi_mangle.h"')
         if tu.header_name:
+            seen_includes = set()
+        if tu.header_name and tu.header_name not in seen_includes:
             self._w(f'#include "{tu.header_name}"')
+            seen_includes.add(tu.header_name)
         for inc in tu.includes:
-            self._w(f"#include {inc}")
+            if inc not in seen_includes:
+                self._w(f"#include {inc}")
+                seen_includes.add(inc)
         self._w("")
         self._w("extern \"C\" {")
 
@@ -237,6 +242,9 @@ class CppEmitter:
             for p in void_params:
                 cpp_type_name = self.emit_type(p.type)
                 void_name = self._param_void_ptr_name(p)
+                # Skip void* parameters that couldn't be resolved
+                if cpp_type_name == "void":
+                    continue
                 self._w(f"{cpp_type_name}& {p.name} = *static_cast<{cpp_type_name}*>({void_name});")
             self._w("")
 
@@ -315,11 +323,27 @@ class CppEmitter:
             prefix += "const "
         if stmt.is_extern:
             prefix += "extern "
-        cpp_type = self.emit_type(stmt.type)
-        # Old generator always uses = {0} initializer for scalars
-        init = f" = {stmt.init}" if stmt.init else " = {0}"
+        cpp_type_str = self.emit_type(stmt.type)
+        cpp_type = stmt.type
+
+        # Array: use dimension expressions as constructor args
+        if isinstance(cpp_type, CppArrayType) and cpp_type.extents:
+            dim_args = ", ".join(cpp_type.extents)
+            if stmt.init:
+                init = f" = {stmt.init}"
+            else:
+                init = f"({dim_args})"
+        else:
+            is_string = "fstring" in cpp_type_str
+            if stmt.init:
+                init = f" = {stmt.init}"
+            elif is_string:
+                init = " = {}"
+            else:
+                init = " = {0}"
+
         comment = f"  // {stmt.comment}" if stmt.comment else ""
-        self._w(f"{prefix}{cpp_type} {stmt.name}{init};{comment}")
+        self._w(f"{prefix}{cpp_type_str} {stmt.name}{init};{comment}")
 
     def _emit_for(self, stmt: CppFor):
         """Emit a for loop."""

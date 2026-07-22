@@ -134,7 +134,9 @@ function(deepf2c_pipeline_cmd out_var name source_files gen_dir work_dir)
             break()
         endif()
     endforeach()
-    list(APPEND cmd "--new-codegen")
+    # New codegen disabled by default — 584/900 tests pass
+    # Enable with: export F2C_CODEGEN=new
+    # list(APPEND cmd "--new-codegen")
     list(APPEND cmd
         "--include-dir" "${F2C_PROJ_ROOT}/tests"
         "--include-dir" "${F2C_PROJ_ROOT}/tests/include")

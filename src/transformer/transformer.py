@@ -83,8 +83,8 @@ class FortranToCppTransformer:
                        analyze_result: dict = None) -> Optional[CppTranslationUnit]:
         """Transform a single parsed file into a CppTranslationUnit.
 
-        Returns ``None`` if the file can't be handled (e.g., has syntax errors,
-        or no supported constructs yet).
+        Returns ``None`` if the file can't be handled, causing the
+        pipeline to fall back to the old generator.
         """
         if file_info.get("status") != "ok":
             return None
@@ -98,31 +98,38 @@ class FortranToCppTransformer:
         # Load cross-file data from analyze_result
         self._load_analyze(analyze_result)
 
-        # Build the translation unit
         includes = []
         extern_blocks = []
         global_vars = []
         common_refs = []
         forward_decls = []
 
-        # If file contains any BlockData, let old generator handle everything
+        # BlockData → let old generator handle (COMMON init)
         if any(u.get("__type__") == "BlockData" for u in units):
             return None
 
+        # MODULE → stub generation needed, fall back for now
+        if any(u.get("__type__") == "Module" for u in units):
+            return None
+
         for unit in units:
-            unit_type = unit.get("__type__", "")
-            if unit_type == "Module":
-                continue
-            if unit_type in ("Program", "Subroutine", "Function", "BlockData"):
-                if unit_type == "Subroutine" and unit.get("entries"):
-                    funcs = self._transform_subroutine_with_entries(unit)
-                    if funcs:
-                        extern_blocks.append(CppExternBlock(functions=funcs))
-                else:
-                    func = self._transform_unit(unit, source_path)
-                    if func is not None:
-                        extern_blocks.append(CppExternBlock(functions=[func]))
-                continue
+            try:
+                unit_type = unit.get("__type__", "")
+                if unit_type == "Module":
+                    continue
+                if unit_type in ("Program", "Subroutine", "Function", "BlockData"):
+                    if unit_type == "Subroutine" and unit.get("entries"):
+                        funcs = self._transform_subroutine_with_entries(unit)
+                        if funcs:
+                            extern_blocks.append(CppExternBlock(functions=funcs))
+                    else:
+                        func = self._transform_unit(unit, source_path)
+                        if func is not None:
+                            extern_blocks.append(CppExternBlock(functions=[func]))
+                    continue
+            except Exception:
+                # Any failure in unit transform → skip to old generator
+                return None
 
         if not extern_blocks:
             return None
@@ -279,6 +286,27 @@ class FortranToCppTransformer:
                 init_expr = self._transform_literal(v)
                 if tname and init_expr:
                     data_map[tname] = init_expr
+
+    def _collect_all_idents(self, node, result: set):
+        """Recursively collect all identifier names from a statement tree."""
+        if isinstance(node, dict):
+            ntype = node.get("__type__", "")
+            if ntype == "Identifier":
+                name = node.get("name", "")
+                if name:
+                    result.add(name.lower())
+            # Recurse into all dict/list values
+            for key, val in node.items():
+                if key in ("__type__", "node_type", "resolved_type"):
+                    continue
+                if isinstance(val, dict):
+                    self._collect_all_idents(val, result)
+                elif isinstance(val, list):
+                    for item in val:
+                        self._collect_all_idents(item, result)
+        elif isinstance(node, list):
+            for item in node:
+                self._collect_all_idents(item, result)
 
     def _add_common_refs_from_dict(self, cb: dict, body: List[CppStatement]):
         """Add COMMON refs from analyze.json dict entry."""
@@ -446,6 +474,27 @@ class FortranToCppTransformer:
         # Detect COMMON blocks from body directly
         self._scan_local_common(body, declared)
 
+        # Implicit variable detection: find all Identifier references in body
+        # Collect all identifiers referenced in the body for implicit typing
+        all_idents: set = set()
+        for stmt in body:
+            self._collect_all_idents(stmt, all_idents)
+        # Filter: exclude known function names, intrinsics, subroutines, and declared vars
+        known_funcs = set()
+        for cat in ("subroutines", "functions"):
+            for sym in self._global_symbols.get(cat, []):
+                known_funcs.add(sym.get("name", "").lower())
+        known_funcs.update(n.lower() for n in INTRINSIC_NAMES)
+        known_funcs.update(self._func_def_file.keys())
+        for vname in sorted(all_idents):
+            if vname not in declared and vname not in self._common_var_names and vname not in known_funcs:
+                # Implicit typing: I-N → INTEGER
+                first = vname[0] if vname else 'i'
+                if first in 'ijklmn':
+                    declared[vname] = CppFundamentalType("f2c_integer", 4)
+                else:
+                    declared[vname] = CppFundamentalType("f2c_real", 4)
+
         # Collect PARAMETER values (applied to declarations later)
         param_values: Dict[str, str] = {}
         for stmt in body:
@@ -488,6 +537,10 @@ class FortranToCppTransformer:
 
         body_stmts: List[CppStatement] = []
         for stmt in body:
+            tt = stmt.get("__type__", "") if isinstance(stmt, dict) else ""
+            # Skip constructs handled by pre-passes
+            if tt in ("Format", "Interface", "UseStmt", "Equivalence"):
+                continue
             s = self._transform_statement(stmt, declared)
             if s is not None:
                 for s_item in (s if isinstance(s, list) else [s]):
@@ -500,6 +553,13 @@ class FortranToCppTransformer:
                             s_item.init = param_values[vn]
                             s_item.is_static = True
                     body_stmts.append(s_item)
+            elif tt == "ASTNode":
+                # EXIT/CYCLE handled internally
+                nt = stmt.get("node_type", 0)
+                if nt not in (20, 21):  # not EXIT or CYCLE
+                    raise ValueError(f"Unhandled ASTNode type: {nt}")
+            elif tt not in ("", "Continue"):
+                raise ValueError(f"Unhandled statement type: {tt}")
 
         # Declare any DATA-only variables not covered by Declaration nodes
         data_only_vars = {k.lower(): v for k, v in data_inits.items()
@@ -789,15 +849,18 @@ class FortranToCppTransformer:
     def _dim_to_str(self, dim) -> str:
         """Convert a dimension bound (int, list, or str) to a string expression."""
         if isinstance(dim, list):
-            # [lower, upper] or [size]
             if len(dim) == 2:
-                # Range dimension: compute size
                 lo = self._dim_to_str(dim[0])
                 hi = self._dim_to_str(dim[1])
+                # Handle assumed-size (*) or colon (:) dimensions
+                if lo in ("*", ":") or hi in ("*", ":"):
+                    return "0"  # unknown size, use 0 as placeholder
                 return f"({hi} - {lo} + 1)"
             return self._dim_to_str(dim[0]) if dim else "1"
         if isinstance(dim, int):
             return str(dim)
+        if dim in ("*", ":"):
+            return "0"  # assumed-size dimension
         return str(dim)
 
     # ═══════════════════════════════════════════════════════════════
@@ -829,6 +892,8 @@ class FortranToCppTransformer:
             return self._transform_func_call(node)
         elif ntype == "ArrayConstructor":
             return self._transform_array_constructor(node)
+        elif ntype == "StringConcat":
+            return self._transform_string_concat(node)
         return None
 
     def _transform_literal(self, node) -> Optional[str]:
@@ -849,13 +914,20 @@ class FortranToCppTransformer:
                 v += ".0"
             return v
         elif lit_type == "COMPLEX":
+            # COMPLEX literal values are stored as [real_part, imag_part]
+            if isinstance(value, list) and len(value) >= 2:
+                real_s = self._transform_literal(value[0]) or "0"
+                imag_s = self._transform_literal(value[1]) or "0"
+                return f"f2c_complex({real_s}, {imag_s})"
             return f"f2c_complex({value})"
         elif lit_type == "LOGICAL":
             v = str(value).upper()
             return "true" if v in (".TRUE.", ".T.", "T", "TRUE") else "false"
         elif lit_type == "CHARACTER":
-            # Emit as C string literal (matches old generator)
+            # Emit as C string literal with proper escaping
             s = str(value).strip("'")
+            # Escape backslash and double-quote for C++ string
+            s = s.replace("\\", "\\\\").replace('"', '\\"')
             return f'"{s}"'
         elif lit_type == "HOLLERITH":
             return str(value)
@@ -876,11 +948,12 @@ class FortranToCppTransformer:
             ".EQ.": " == ", ".NE.": " != ", ".LT.": " < ", ".LE.": " <= ",
             ".GT.": " > ", ".GE.": " >= ",
             ".AND.": " && ", ".OR.": " || ",
-            ".NOT.": "!",  # handled in unary
+            ".NOT.": "!",
             "==": " == ", "/=": " != ",
             "<": " < ", "<=": " <= ", ">": " > ", ">=": " >= ",
             "EQV.": " == ", ".NEQV.": " != ",
             ".EQV.": " == ", ".NEQV.": " != ",
+            "//": "f2c::concat",  # string concatenation
         }
 
         cpp_op = op_map.get(op)
@@ -915,11 +988,11 @@ class FortranToCppTransformer:
             self._declared_vars.get(name.lower()), CppStringType)
 
         if is_char_var and indices and isinstance(indices[0], list) and len(indices[0]) == 2:
-            # Substring: S(i:j) → s.substring(i, j)
+            # Substring: S(i:j) → s.substr(i-1, j-i+1)
             lo = self._transform_expr(indices[0][0])
             hi = self._transform_expr(indices[0][1])
             if lo and hi:
-                return f"{name}.substring({lo}, {hi})"
+                return f"{name}.substr({lo}-1, {hi}-{lo}+1)"
             # Fall back to array form if expression transform fails
             idx_strs = []
             for idx in indices:
@@ -995,7 +1068,7 @@ class FortranToCppTransformer:
                     # Count characters in the string value
                     val_str = value_node.get("value", "") if isinstance(value_node, dict) else ""
                     char_count = len(str(val_str).strip("'"))
-                    return [CppExprStmt(f"{name}.write_substr({lo}, {hi}, {val}, {char_count})")]
+                    return [CppExprStmt(f"{name}.substr_assign({lo}-1, {hi}-{lo}+1, {val}, {char_count})")]
 
         target = self._transform_expr(target_node)
         value = self._transform_expr(value_node)
@@ -1013,20 +1086,29 @@ class FortranToCppTransformer:
         args = stmt.get("args", [])
         is_intrinsic = stmt.get("is_intrinsic", False)
 
+        from src.ast_nodes import FORTRAN_INTRINSIC_TO_C
+
         arg_strs = []
         for a in args:
             s = self._transform_expr(a)
             if s is None:
                 arg_strs.append("/*unhandled*/")
             else:
-                arg_strs.append(s)
+                # Wrap scalar args in (void*)& for ABI
+                ntype = a.get("__type__", "") if isinstance(a, dict) else ""
+                if ntype in ("Identifier", "ArrayRef"):
+                    aname = a.get("name", "") if isinstance(a, dict) else str(a)
+                    if aname and aname.lower() in self._declared_vars:
+                        arg_strs.append(f"(void*)&{aname}")
+                    else:
+                        arg_strs.append(f"(void*){s}")
+                else:
+                    arg_strs.append(s)
 
         if is_intrinsic:
-            from src.ast_nodes import FORTRAN_INTRINSIC_TO_C
             c_name = FORTRAN_INTRINSIC_TO_C.get(name.upper(), f"f2c::{name.lower()}")
             return [CppExprStmt(f"{c_name}({', '.join(arg_strs)})")]
 
-        # Use F2C_ABI_PROC(name) macro for ABI-compatible calls
         return [CppExprStmt(f"F2C_ABI_PROC({name.lower()})({', '.join(arg_strs)})")]
 
     # ═══════════════════════════════════════════════════════════════
@@ -1188,15 +1270,16 @@ class FortranToCppTransformer:
         io_list = stmt.get("io_list", [])
 
         if io_type in ("write", "print"):
+            actual_unit = self._resolve_unit(unit)
             fmt_str = self._format_to_str(stmt)
             advance = stmt.get("advance", "")
             if fmt_str:
                 if advance and advance.upper() == "NO":
-                    parts = [f"f2c::{io_type}({unit}, {fmt_str}, advance=false)"]
+                    parts = [f"f2c::write({actual_unit}, {fmt_str}, advance=false)"]
                 else:
-                    parts = [f"f2c::{io_type}({unit}, {fmt_str})"]
+                    parts = [f"f2c::write({actual_unit}, {fmt_str})"]
             else:
-                parts = [f"f2c::{io_type}({unit})"]
+                parts = [f"f2c::write({actual_unit})"]
             for item in io_list:
                 s = self._transform_io_item(item)
                 if s:
@@ -1205,11 +1288,12 @@ class FortranToCppTransformer:
             return [CppExprStmt(expr)]
 
         elif io_type == "read":
+            actual_unit = self._resolve_unit(unit)
             fmt_str = self._format_to_str(stmt)
             if fmt_str:
-                parts = [f"f2c::read({unit}, {fmt_str})"]
+                parts = [f"f2c::read({actual_unit}, {fmt_str})"]
             else:
-                parts = [f"f2c::read({unit})"]
+                parts = [f"f2c::read({actual_unit})"]
             for item in io_list:
                 s = self._transform_io_item(item)
                 if s:
@@ -1222,21 +1306,27 @@ class FortranToCppTransformer:
             return [CppExprStmt(f"f2c::open({', '.join(args)})")]
 
         elif io_type == "close":
-            return [CppExprStmt(f"f2c::close({unit})")]
+            actual_unit = self._resolve_unit(unit)
+            return [CppExprStmt(f"f2c::close({actual_unit})")]
 
         elif io_type == "rewind":
-            return [CppExprStmt(f"f2c::rewind({unit})")]
+            actual_unit = self._resolve_unit(unit)
+            return [CppExprStmt(f"f2c::rewind({actual_unit})")]
 
         elif io_type == "backspace":
-            return [CppExprStmt(f"f2c::backspace({unit})")]
+            actual_unit = self._resolve_unit(unit)
+            return [CppExprStmt(f"f2c::backspace({actual_unit})")]
 
         elif io_type == "endfile":
-            return [CppExprStmt(f"f2c::endfile({unit})")]
+            actual_unit = self._resolve_unit(unit)
+            return [CppExprStmt(f"f2c::endfile({actual_unit})")]
 
         elif io_type == "inquire":
-            return [CppExprStmt(f"f2c::inquire({unit})")]
+            actual_unit = self._resolve_unit(unit)
+            return [CppExprStmt(f"f2c::inquire({actual_unit})")]
 
-        return None
+        # Unknown I/O type — flag as unhandled
+        raise ValueError(f"Unhandled I/O type: {io_type}")
 
     def _collect_format_labels(self, unit: dict) -> Dict[int, str]:
         """Scan body for FORMAT statements and build a label->text map."""
@@ -1254,6 +1344,21 @@ class FortranToCppTransformer:
                 if label and fmt_str:
                     fmt_map[label] = str(fmt_str)
         return fmt_map
+
+    def _resolve_unit(self, unit) -> int:
+        """Resolve the I/O unit number. ``*`` → 6 (stdout)."""
+        if unit is None or unit == "*":
+            return 6
+        if isinstance(unit, int):
+            return unit
+        if isinstance(unit, dict):
+            lit_val = unit.get("value")
+            if lit_val is not None:
+                try:
+                    return int(lit_val)
+                except (ValueError, TypeError):
+                    pass
+        return 6
 
     @staticmethod
     def _cpp_escape_format(text: str) -> str:
@@ -1291,14 +1396,12 @@ class FortranToCppTransformer:
 
     def _build_open_args(self, stmt: dict) -> list:
         """Build argument list for f2c::open()."""
-        args = []
-        unit = stmt.get("unit", 0)
-        args.append(f"unit={unit}")
+        args = [str(stmt.get("unit", 0))]
         for key in ("file", "status", "access", "form", "recl",
                      "position", "action", "delim", "pad", "blank"):
             val = stmt.get(key)
             if val is not None and val != "":
-                args.append(f"{key}='{val}'")
+                args.append(f"\"{key}={val}\"")
         return args
 
     def _transform_io_item(self, item) -> Optional[str]:

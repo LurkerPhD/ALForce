@@ -45,6 +45,7 @@
         "read_fmt_double",
         "read_unformatted_str_arr",
         "real_hollerith",
+        "save_equivalence_1",
         "sbut11",
         "sizeRev",
         "statement_function",

@@ -217,34 +217,43 @@ class FortranToCppTransformer:
 
     def _transform_program(self, unit: dict) -> CppFunction:
         """Transform a Fortran PROGRAM into a ``main()`` function."""
-        body_stmts: List[CppStatement] = []
         declared: Dict[str, CppType] = {}
         prog_name = unit.get("name", "prog")
 
-        # First pass: collect declarations and types
+        # Collect DATA initializers
+        data_inits: Dict[str, str] = {}
+        for stmt in unit.get("body", []):
+            if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
+                self._collect_data_init(stmt, data_inits)
+
+        # First pass: collect declarations and types, applying DATA values
         for stmt in unit.get("body", []):
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                 self._collect_declared_types(stmt, declared)
 
-        # COMMON block refs inside the function body
+        # Transform body statements
+        all_body: List[CppStatement] = []
+        all_body.append(CppExprStmt("f2c::init_command_args(argc, argv)"))
+
+        # COMMON block refs
         file_id = getattr(self, '_current_file_id', '')
         if self._file_uses_common(file_id):
             for cb in self._common_blocks:
                 if file_id in cb.get("files", []):
-                    self._add_common_refs_to_body(cb, body_stmts)
+                    self._add_common_refs_to_body(cb, all_body)
 
-        # Second pass: transform statements — collect them first
-        stmt_results = []
+        # Transform statements with DATA info
         for stmt in unit.get("body", []):
             s = self._transform_statement(stmt, declared)
             if s is not None:
-                stmt_results.extend(s if isinstance(s, list) else [s])
-
-        # Build body: init_command_args, then COMMON refs, then program statements
-        all_body: List[CppStatement] = []
-        all_body.append(CppExprStmt("f2c::init_command_args(argc, argv)"))
-        all_body.extend(body_stmts)  # COMMON refs from above
-        all_body.extend(stmt_results)
+                for s_item in (s if isinstance(s, list) else [s]):
+                    # Apply DATA initializer to var decls
+                    if isinstance(s_item, CppVarDecl):
+                        vname = s_item.name.lower()
+                        if vname in data_inits:
+                            s_item.init = data_inits[vname]
+                            s_item.is_static = True
+                    all_body.append(s_item)
 
         return CppFunction(
             name="main",
@@ -254,6 +263,17 @@ class FortranToCppTransformer:
             body=all_body,
             comment=f"PROGRAM {prog_name}",
         )
+
+    def _collect_data_init(self, stmt: dict, data_map: Dict[str, str]):
+        """Extract variable -> initializer mapping from a DataStmt."""
+        targets = stmt.get("targets", [])
+        values = stmt.get("values", [])
+        for t, v in zip(targets, values):
+            if isinstance(t, dict) and isinstance(v, dict):
+                tname = t.get("name", "").lower()
+                init_expr = self._transform_literal(v)
+                if tname and init_expr:
+                    data_map[tname] = init_expr
 
     def _add_common_refs_to_body(self, cb: dict, body: List[CppStatement]):
         """Add COMMON ref/registration statements to a function body."""
@@ -413,7 +433,7 @@ class FortranToCppTransformer:
         elif tt == "Format":
             return None  # FORMAT is referenced at compile time
         elif tt == "DataStmt":
-            return self._transform_data(stmt)
+            return self._transform_data(stmt)  # handled in pre-pass
         elif tt == "Continue":
             return [CppExprStmt("/* continue */")]
         elif tt in ("Entry", "Interface", "UseStmt"):
@@ -812,6 +832,10 @@ class FortranToCppTransformer:
     # ═══════════════════════════════════════════════════════════════
 
     def _transform_data(self, stmt: dict) -> Optional[List[CppStatement]]:
-        """Transform a DATA statement."""
-        # Simplified: return a no-op for now
-        return [CppExprStmt("/* DATA */")]
+        """Transform a DATA statement.
+
+        DATA values are applied to variable declarations during the
+        first pass (see ``_collect_data_init``).  This method returns
+        None so the DataStmt node is skipped during statement transform.
+        """
+        return None

@@ -93,27 +93,23 @@ def parse_file(file_text: str, source_file: str, free_format: bool) -> dict:
 
     # Parse
     parser = FortranParser(tokens, source_file)
-    try:
-        units = parser.parse()
-    except ParseError as e:
-        return {
-            "status": "error",
-            "tokens": [],
-            "units": [],
-            "errors": [str(e)],
-            "warnings": [],
-        }
+    units = parser.parse()
+    errors = parser.errors if hasattr(parser, 'errors') else []
 
     # Convert to dict
     units_dict = [ast_to_dict(u) for u in units]
+
+    result_errors = [str(e) for e in errors]
+    result_status = "error" if not units_dict and errors else "ok"
 
     return {
         "status": "ok",
         "tokens": [{"kind": t.kind.name, "value": t.value, "line": t.line, "col": t.col}
                     for t in tokens],
         "units": units_dict,
-        "errors": [],
+        "errors": result_errors,
         "warnings": [],
+        "status": result_status,
     }
 
 

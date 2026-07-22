@@ -33,8 +33,9 @@ class FortranParser:
 
     def __init__(self, tokens: List[Token], source_file: str = ""):
         self.tokens = tokens
-        self.source_file = source_file
         self.pos = 0
+        self.source_file = source_file
+        self.errors: list = []  # non-fatal parse errors from error recovery
         # Accumulated PARAMETER values: name.lower() -> int
         self._param_values: Dict[str, int] = {}
         # Accumulated NAMELIST group names: group_name.lower() -> bool
@@ -241,23 +242,32 @@ class FortranParser:
                             self.advance()
                     if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "FUNCTION":
                         self.pos = save_pos
-                        func = self._parse_typed_function()
+                        func = self._try_parse_unit(self._parse_typed_function)
+                        if func:
+                            func.is_elemental = is_elemental
+                            func.is_recursive = func.is_recursive or is_recursive
+                            units.append(func)
+                            continue
+                        self.skip_to_eol()
+                        continue
+                    self.pos = save_pos
+                elif keyword == "FUNCTION":
+                    func = self._try_parse_unit(self.parse_function)
+                    if func:
                         func.is_elemental = is_elemental
                         func.is_recursive = func.is_recursive or is_recursive
                         units.append(func)
                         continue
-                    self.pos = save_pos
-                elif keyword == "FUNCTION":
-                    func = self.parse_function()
-                    func.is_elemental = is_elemental
-                    func.is_recursive = func.is_recursive or is_recursive
-                    units.append(func)
+                    self.skip_to_eol()
                     continue
                 elif keyword == "SUBROUTINE":
-                    sub = self.parse_subroutine()
-                    sub.is_elemental = is_elemental
-                    sub.is_recursive = sub.is_recursive or is_recursive
-                    units.append(sub)
+                    sub = self._try_parse_unit(self.parse_subroutine)
+                    if sub:
+                        sub.is_elemental = is_elemental
+                        sub.is_recursive = sub.is_recursive or is_recursive
+                        units.append(sub)
+                        continue
+                    self.skip_to_eol()
                     continue
                 else:
                     continue
@@ -277,14 +287,20 @@ class FortranParser:
                 if found_function:
                     # It's a type-prefixed FUNCTION — restore and parse type info
                     self.pos = save_pos
-                    units.append(self._parse_typed_function())
+                    unit = self._try_parse_unit(self._parse_typed_function)
+                    if unit:
+                        units.append(unit)
                     continue
                 self.pos = save_pos  # restore, not a function; fall through
 
             if keyword == "PROGRAM":
-                units.append(self.parse_program())
+                unit = self._try_parse_unit(self.parse_program)
+                if unit:
+                    units.append(unit)
             elif keyword == "SUBROUTINE":
-                units.append(self.parse_subroutine())
+                unit = self._try_parse_unit(self.parse_subroutine)
+                if unit:
+                    units.append(unit)
             elif keyword in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL",
                            "CHARACTER", "BYTE",
                            "DIMENSION", "COMMON", "PARAMETER",
@@ -297,7 +313,9 @@ class FortranParser:
                 self._parse_remaining_into_body(prog.body)
                 units.append(prog)
             elif keyword == "FUNCTION":
-                units.append(self.parse_function())
+                unit = self._try_parse_unit(self.parse_function)
+                if unit:
+                    units.append(unit)
             elif keyword == "BLOCK":
                 # Could be BLOCK DATA program unit, BLOCK construct, or BLOCK as identifier
                 # Check next token to decide.
@@ -306,7 +324,9 @@ class FortranParser:
                 if _next_val == "DATA":
                     self.advance()  # consume BLOCK
                     self.advance()  # consume DATA
-                    units.append(self.parse_block_data())
+                    unit = self._try_parse_unit(self.parse_block_data)
+                    if unit:
+                        units.append(unit)
                 else:
                     # BLOCK used as identifier — parse as statement in implied program
                     stmt = self.parse_assignment_or_call()
@@ -315,7 +335,9 @@ class FortranParser:
                     self._parse_remaining_into_body(prog.body)
                     units.append(prog)
             elif keyword == "MODULE":
-                units.append(self.parse_module())
+                unit = self._try_parse_unit(self.parse_module)
+                if unit:
+                    units.append(unit)
             elif keyword == "TYPE":
                 # TYPE :: name ... END TYPE  vs  TYPE(name) :: v (type declaration)
                 save = self.pos
@@ -323,7 +345,9 @@ class FortranParser:
                 has_dcolon = (self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":")
                 self.pos = save
                 if has_dcolon:
-                    units.append(self.parse_type_block())
+                    unit = self._try_parse_unit(self.parse_type_block)
+                    if unit:
+                        units.append(unit)
                 else:
                     # TYPE(name) :: var — fall through to parse_statement
                     stmt = self.parse_statement()
@@ -375,6 +399,15 @@ class FortranParser:
                 else:
                     self.advance()
         return units
+
+    def _try_parse_unit(self, parse_method):
+        """Try parsing a unit; on error, record and skip to EOL."""
+        try:
+            return parse_method()
+        except ParseError as e:
+            self.errors.append(str(e))
+            self.skip_to_eol()
+            return None
 
     def _parse_remaining_into_body(self, body: list):
         """Parse remaining statements into a body list."""

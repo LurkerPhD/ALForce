@@ -1,0 +1,243 @@
+"""
+Unified Fortran → C++ type mapping.
+
+The single source of truth for converting ``FortranType`` into ``CppType``,
+respecting compiler flags (``-i8``, ``-r8``) and ABI conventions.
+
+Usage::
+
+    from src.type_mapping import fortran_to_cpp_type
+    cpp_type = fortran_to_cpp_type(fortran_type, int_width=4, real_width=4)
+"""
+
+from dataclasses import dataclass, field
+from typing import Dict, Optional
+
+from src.ast_nodes import FortranType, ScalarType, ArrayType, CharacterType, DerivedType
+from src.cpp_ir.cpp_types import (
+    CppType,
+    CppFundamentalType,
+    CppArrayType,
+    CppStringType,
+    CppPointerType,
+    CppNamedType,
+)
+
+
+@dataclass
+class TypeMappingFlags:
+    """Compiler flags that affect type mapping."""
+    int_width: int = 4      # 4 or 8 (-i4 / -i8)
+    real_width: int = 4     # 4 or 8 (-r8)
+    name_suffix: str = "_"  # trailing underscore for COMMON block names
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Internal lookup tables
+# ═══════════════════════════════════════════════════════════════════
+
+# Fortran type string → C++ fundamental name (with width template marker)
+# {w} is replaced by the effective width (4 or 8).
+_BASE_MAP: Dict[str, str] = {
+    "INTEGER":          "f2c_integer",     # depends on -i4/-i8
+    "INTEGER*1":        "f2c_i1",
+    "INTEGER*2":        "f2c_i2",
+    "INTEGER*4":        "f2c_i4",
+    "INTEGER*8":        "f2c_i8",
+    "BYTE":             "f2c_i1",
+    "REAL":             "f2c_real",        # depends on -r8
+    "REAL*4":           "f2c_r4",
+    "REAL*8":           "f2c_r8",
+    "REAL*16":          "f2c_r16",
+    "DOUBLE PRECISION": "f2c_double",
+    "DOUBLE":           "f2c_double",
+    "COMPLEX":          "f2c_complex",     # depends on -r8
+    "COMPLEX*8":        "f2c_complex",
+    "COMPLEX*16":       "f2c_dcomplex",
+    "COMPLEX*32":       "f2c_c32",
+    "DOUBLE COMPLEX":   "f2c_dcomplex",
+    "LOGICAL":          "f2c_logical",
+    "LOGICAL*1":        "f2c_l1",
+    "LOGICAL*2":        "f2c_l2",
+    "LOGICAL*4":        "f2c_logical",
+    "CHARACTER":        "char",
+}
+
+# Fortran type string → byte size (independent of -i4/-i8 for fixed-kinded types)
+_SIZE_MAP: Dict[str, int] = {
+    "INTEGER":          4,       # 4 or 8 depending on -i8
+    "INTEGER*1":        1,
+    "INTEGER*2":        2,
+    "INTEGER*4":        4,
+    "INTEGER*8":        8,
+    "BYTE":             1,
+    "REAL":             4,       # 4 or 8 depending on -r8
+    "REAL*4":           4,
+    "REAL*8":           8,
+    "REAL*16":          16,
+    "DOUBLE PRECISION": 8,
+    "COMPLEX":          8,       # 8 or 16 depending on -r8
+    "COMPLEX*8":        8,
+    "COMPLEX*16":       16,
+    "COMPLEX*32":       32,
+    "LOGICAL":          4,
+    "LOGICAL*1":        1,
+    "LOGICAL*2":        2,
+    "LOGICAL*4":        4,
+    "CHARACTER":        1,
+}
+
+
+def _resolve_width(base: str, flags: TypeMappingFlags) -> int:
+    """Return the effective width for a bare (un-kinded) Fortran type."""
+    if base in ("INTEGER",):
+        return flags.int_width
+    if base in ("REAL", "DOUBLE PRECISION", "COMPLEX"):
+        return flags.real_width
+    return 4
+
+
+def _fundamental_name(base: str, effective_width: int) -> str:
+    """Return the C++ type name for a given Fortran base type + width."""
+    name = _BASE_MAP.get(base, "")
+    if not name:
+        return "f2c_integer"  # fallback
+    # For bare types (no explicit kind), width-dependent:
+    if base == "INTEGER":
+        return "f2c_integer"  # same name, just different size
+    if base == "REAL":
+        return "f2c_real"
+    if base == "COMPLEX":
+        return "f2c_complex"
+    if base == "DOUBLE PRECISION":
+        return "f2c_double"
+    if base == "LOGICAL":
+        return "f2c_logical"
+    if base == "CHARACTER":
+        return "char"
+    return name
+
+
+def _fundamental_size(base: str, effective_width: int) -> int:
+    """Return the byte size for a given Fortran base type + width."""
+    if base in ("INTEGER",):
+        return effective_width
+    if base == "REAL":
+        return effective_width
+    if base == "DOUBLE PRECISION":
+        return 8
+    if base == "COMPLEX":
+        return effective_width * 2
+    if base == "LOGICAL":
+        return effective_width
+    return _SIZE_MAP.get(base, 4)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Public API
+# ═══════════════════════════════════════════════════════════════════
+
+def fortran_to_cpp_type(ft: FortranType, flags: TypeMappingFlags = None) -> CppType:
+    """Convert a ``FortranType`` to the corresponding ``CppType``.
+
+    Args:
+        ft: The Fortran type to convert.
+        flags: Compiler flags affecting width. ``None`` → defaults (i4, r4).
+
+    Returns:
+        The equivalent ``CppType``.
+    """
+    if flags is None:
+        flags = TypeMappingFlags()
+    return _map_type(ft, flags)
+
+
+def fortran_type_str_to_cpp(fort_type: str, flags: TypeMappingFlags = None,
+                              kind: int = 0, length: int = 0) -> str:
+    """Legacy helper: map a Fortran type string to a C++ type *string*.
+
+    This is a bridge for callers that don't have a ``FortranType`` object yet.
+    Preserves the exact output of ``generator._c_type`` for backward compat.
+    Prefer ``fortran_to_cpp_type`` for new code.
+    """
+    import re
+    upper = fort_type.upper()
+    # Bare CHARACTER → "char" (preserving legacy behavior)
+    if upper == "CHARACTER" or upper == "CHARACTER(*)":
+        return "char"
+    if upper.startswith("CHARACTER*"):
+        m = re.match(r'CHARACTER\*(\d+)', upper)
+        if m:
+            return f"f2c::fstring<{m.group(1)}>"
+    if upper.startswith("TYPE("):
+        m = re.match(r'TYPE\((\w+)\)', fort_type, re.IGNORECASE)
+        return m.group(1) if m else "f2c_integer"
+    # Preserve *N suffix for exact type lookups (e.g., REAL*4 → f2c_r4)
+    # But only if FORTRAN_TO_C_TYPE has the exact match
+    from src.ast_nodes import FORTRAN_TO_C_TYPE
+    exact = FORTRAN_TO_C_TYPE.get(upper)
+    if exact:
+        return exact
+    # Resolve width-dependent types via FortranType path
+    ft = FortranType(base=fort_type, kind=kind, length=length)
+    cpp = _map_type(ft, flags or TypeMappingFlags())
+    return _cpp_type_to_name(cpp)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Internal dispatch
+# ═══════════════════════════════════════════════════════════════════
+
+def _map_type(ft: FortranType, flags: TypeMappingFlags) -> CppType:
+    """Dispatch to the right handler based on FortranType subclass/content."""
+    import re
+    base = ft.base.upper()
+
+    # TYPE(name) → CppNamedType
+    if base.startswith("TYPE("):
+        m = re.match(r'TYPE\((\w+)\)', ft.base, re.IGNORECASE)
+        name = m.group(1) if m else ft.base
+        return CppNamedType(name=name)
+
+    # CHARACTER / CHARACTER*N → CppStringType
+    if base == "CHARACTER" or base.startswith("CHARACTER*"):
+        m = re.match(r'CHARACTER\*(\d+)', base)
+        if m:
+            return CppStringType(length=int(m.group(1)))
+        # Bare CHARACTER or CHARACTER*(*) → length from ft or default 1
+        length = ft.length if ft.length > 0 else 1
+        return CppStringType(length=length)
+
+    # Strip kind suffix like *4, *8 for the lookup (e.g., REAL*4 → REAL)
+    clean_base = base
+    m = re.match(r'(\w+)\*\d+', base)
+    if m:
+        clean_base = m.group(1)
+
+    # Scalar → CppFundamentalType
+    eff_w = _resolve_width(clean_base, flags)
+    cpp_name = _fundamental_name(clean_base, eff_w)
+    cpp_size = _fundamental_size(clean_base, eff_w)
+    return CppFundamentalType(name=cpp_name, size=cpp_size)
+
+
+def _cpp_type_to_name(t: CppType) -> str:
+    """Convert a ``CppType`` to its C++ source-code name (string)."""
+    if isinstance(t, CppFundamentalType):
+        return t.name
+    if isinstance(t, CppStringType):
+        return f"f2c::fstring<{t.length}>"
+    if isinstance(t, CppArrayType):
+        elem = _cpp_type_to_name(t.element_type)
+        # f2c::arr<elem, N>  or  f2c::arr_view<elem, N>
+        prefix = "f2c::arr_view" if t.is_view else "f2c::arr"
+        if t.is_assumed_size:
+            return f"{prefix}<{elem}, 0>"  # 0 = unknown rank
+        return f"{prefix}<{elem}, {len(t.extents)}>"
+    if isinstance(t, CppPointerType):
+        if t.is_function:
+            return t.signature
+        return f"{_cpp_type_to_name(t.pointee_type)}*"
+    if isinstance(t, CppNamedType):
+        return t.name
+    return "f2c_integer"

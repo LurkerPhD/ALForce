@@ -8,6 +8,7 @@ Called by the semantic analyzer after symbol collection.
 from src.ast_nodes import (
     INTRINSIC_NAMES,
 )
+from src.type_mapping import fortran_type_str_to_cpp
 
 
 class TypeResolver:
@@ -222,15 +223,8 @@ class TypeResolver:
 
     @staticmethod
     def _fort_type_to_c(fort_type: str) -> str:
-        """Convert Fortran type name to C++ type string."""
-        mapping = {
-            "INTEGER": "f2c_integer",
-            "REAL": "f2c_real",
-            "DOUBLE PRECISION": "f2c_double",
-            "DOUBLE": "f2c_double",
-            "COMPLEX": "f2c_complex",
-            "LOGICAL": "f2c_logical",
-            "CHARACTER": "f2c::fstring<1>",
-            "BYTE": "f2c_i1",
-        }
-        return mapping.get(fort_type.upper(), "f2c_integer")
+        """Convert Fortran type name to C++ type string.
+
+        Delegates to the unified mapping in ``src/type_mapping.py``.
+        """
+        return fortran_type_str_to_cpp(fort_type)

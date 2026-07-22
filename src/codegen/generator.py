@@ -19,6 +19,7 @@ from src.ast_nodes import (
 )
 from src.codegen.runtime_symbols import RTS
 from src.codegen.intrinsic_handler import create_default_registry
+from src.type_mapping import fortran_type_str_to_cpp, TypeMappingFlags
 
 # ── Regex patterns for fallback scanning of unparsed files ──
 _RE_FALLBACK_SUB = re.compile(r'^\s*subroutine\s+(\w+)', re.I | re.M)
@@ -325,27 +326,16 @@ class CppGenerator:
         return f'"{inner}"'
 
     def _c_type(self, fort_type: str) -> str:
-        """Map Fortran type to C++ type, respecting int_width/real_width flags."""
-        # Handle TYPE(name) → return the struct name
-        if fort_type.upper().startswith("TYPE("):
-            # Extract the type name from TYPE(name)
-            import re
-            m = re.match(r'TYPE\((\w+)\)', fort_type, re.IGNORECASE)
-            if m:
-                return m.group(1)
-            return "f2c_integer"  # fallback
-        # Handle CHARACTER*N (e.g., CHARACTER*4 → f2c::fstring<4>)
-        if fort_type.upper().startswith("CHARACTER"):
-            import re
-            m = re.match(r'CHARACTER\*(\d+)', fort_type.upper())
-            if m:
-                return f"f2c::fstring<{m.group(1)}>"
-            # CHARACTER*(*) or bare CHARACTER (no length spec)
-            return FORTRAN_TO_C_TYPE.get("CHARACTER", "char")
-        # With --real8, bare COMPLEX (no kind) is promoted to COMPLEX*16 by gfortran
-        if self.real_width == 8 and fort_type == "COMPLEX":
-            return FORTRAN_TO_C_TYPE.get("COMPLEX*16", "f2c_dcomplex")
-        return FORTRAN_TO_C_TYPE.get(fort_type, "f2c_real")
+        """Map Fortran type to C++ type string.
+
+        Delegates to the unified ``fortran_type_str_to_cpp`` in
+        ``src/type_mapping.py``.  Kept as a thin wrapper for backward
+        compat with the ~30 call sites in the generator."""
+        flags = TypeMappingFlags(
+            int_width=self.int_width,
+            real_width=self.real_width,
+        )
+        return fortran_type_str_to_cpp(fort_type, flags=flags)
 
     def _get_var_dim(self, name: str) -> list:
         """Return the declared dimensions for a variable name.

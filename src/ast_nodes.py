@@ -145,6 +145,53 @@ class Module(ASTNode):
         self.node_type = NodeType.MODULE
 
 
+@dataclass
+class FortranType:
+    """Structured Fortran type representation.
+
+    Encapsulates base type, kind, length, and array dimensions.
+    Designed to eventually replace the string-based var_type system.
+    """
+    base: str = ""             # INTEGER, REAL, DOUBLE PRECISION, COMPLEX, LOGICAL, CHARACTER, TYPE(name)
+    kind: int = 0              # KIND value (0 = default)
+    length: int = 0            # CHARACTER length
+    is_array: bool = False
+    dimensions: list = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        """Serialize to JSON-compatible dict."""
+        return {
+            "base": self.base,
+            "kind": self.kind,
+            "length": self.length,
+            "is_array": self.is_array,
+            "dimensions": list(self.dimensions),
+        }
+
+    @staticmethod
+    def from_dict(d: dict) -> 'FortranType':
+        """Deserialize from dict."""
+        return FortranType(
+            base=d.get("base", ""),
+            kind=d.get("kind", 0),
+            length=d.get("length", 0),
+            is_array=d.get("is_array", False),
+            dimensions=list(d.get("dimensions", [])),
+        )
+
+    @staticmethod
+    def from_decl(var_type: str, kind: int, length: int,
+                  dimension: list = None) -> 'FortranType':
+        """Create from legacy Declaration fields."""
+        return FortranType(
+            base=var_type,
+            kind=kind,
+            length=length,
+            is_array=bool(dimension),
+            dimensions=list(dimension) if dimension else [],
+        )
+
+
 # ── Statements ─────────────────────────────────────────────────────
 
 @dataclass
@@ -158,6 +205,7 @@ class Declaration(ASTNode):
     common_name: str = ""    # if in COMMON block
     dimension: list = field(default_factory=list)  # dimension bounds
     implicit_rules: dict = field(default_factory=dict)  # IMPLICIT rules: {first_letter: Fortran_type}
+    fortran_type: Any = None  # Optional[FortranType] — structured type (currently unused by codegen)
 
     def __post_init__(self):
         self.node_type = NodeType.DECLARATION
@@ -170,6 +218,7 @@ class VariableInfo:
     dimension: list = field(default_factory=list)
     initial_value: Any = None
     char_len: int = 0  # CHARACTER length, per-variable (0 = use declaration's length)
+    fortran_type: Any = None  # Optional[FortranType] — structured type (currently unused by codegen)
 
 
 @dataclass

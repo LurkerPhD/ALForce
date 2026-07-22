@@ -74,6 +74,11 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
             cmd.append("--fno-automatic")
         if inplace:
             cmd.append("--inplace")
+    if step_name == "transform":
+        if int8:
+            cmd.append("--int8")
+        if real8:
+            cmd.append("--real8")
     if step_name == "fallback":
         cmd.extend(["--output-dir", output_dir])
     if step_name == "package":

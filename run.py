@@ -322,8 +322,6 @@ def main():
     p.add_argument("--cc", "--cpp-compiler", dest="cc", default="g++")
     p.add_argument("--mode", "-m", choices=["debug", "release", "d", "r"],
                    default="release", help="Build type: debug/release (default: release)")
-    p.add_argument("-k", "--keep-going", action="store_true",
-                   help="Continue building remaining targets after a failure (ninja -k 0)")
     p.add_argument("-v", "--verbose", action="store_true",
                    help="Show full compiler commands in build output")
     p.add_argument("--dry-run", action="store_true",
@@ -567,9 +565,7 @@ def _run_single_config(fc: str, int8: bool, args, update_only: bool = False) -> 
         return 0
 
     # ── Build targets (single batch, progress from cmake_build.log) ──
-    batch_cmd = ["ninja"]
-    if args.keep_going:
-        batch_cmd.extend(["-k", "0"])
+    batch_cmd = ["ninja", "-k", "0"]
     if args.jobs > 1:
         batch_cmd.extend(["-j", str(args.jobs)])
     if args.verbose:

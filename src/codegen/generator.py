@@ -155,7 +155,7 @@ class CppGenerator:
         self._char_star_returns: set = set()  # function names returning CHARACTER*(*)
         self._vector_vars: Set[str] = set()  # variables using std::vector (heap) instead of stack arrays
         self._subroutine_decl_types: dict[str, dict[int, str]] = {}  # sub_name → {param_idx: cpp_type_str}
-        self._local_var_types: dict[str, str] = {}  # var_name → cpp_type_str for the current scope
+        self._local_var_types: dict[str, str] = {}  # [DEPRECATED - use _scope_stack]
         self._scope_stack = ScopeStack()  # scoped variable lookup (gradually replacing _local_var_types)
         self._stmt_funcs: dict[str, tuple] = {}  # name → (param_names_list, expr_node)
         self._where_depth = 0  # nesting depth of WHERE constructs (for nested WHERE handling)
@@ -543,7 +543,7 @@ class CppGenerator:
                 # For pointer-based arrays (EQUIVALENCE aliases, Cray pointers,
                 # deferred-shape non-vector), wrap in ido since write.h can't iterate
                 # a bare pointer.
-                _cxx_type = self._local_var_types.get(iname, "")
+                _cxx_type = self._scope_stack.get(iname, "")
                 _is_ptr = (_cxx_type.endswith("*") or iname in self._pointee_map
                            or iname in getattr(self, '_pointer_vars', set())
                            or iname in getattr(self, '_param_dims', {}))
@@ -599,7 +599,7 @@ class CppGenerator:
                             else:
                                 idx_strs.append(f"({self._expr_str(idx)} - {lb})")
                     # Flatten to column-major (same logic as _expr_str)
-                    _is_arr = ("arr<" in self._local_var_types.get(name, "") or "arr_view" in self._local_var_types.get(name, ""))
+                    _is_arr = ("arr<" in self._scope_stack.get(name, "") or "arr_view" in self._scope_stack.get(name, ""))
                     if _is_arr:
                         _adj_strs = []
                         for _ai in sorted(range_params.keys()):
@@ -635,7 +635,7 @@ class CppGenerator:
                     # This avoids nested f2c::ido which has runtime issues.
                     #
                     # For 2D arr with a single range: attempt row()/col() detection.
-                    _vtype = self._local_var_types.get(name, "")
+                    _vtype = self._scope_stack.get(name, "")
                     if _is_arr and len(dims) == 2 and len(range_dims) == 1:
                         # Row access: dim 0 is scalar, dim 1 is range
                         if range_dims[0] == 1:
@@ -2348,7 +2348,7 @@ class CppGenerator:
         """Return the address-of expression for a variable, correctly handling
         common_ref<T> types (which need &static_cast<T&>(var) instead of &var)."""
         safe = _safe_ident(aname)
-        _atype = self._local_var_types.get(aname.lower(), "")
+        _atype = self._scope_stack.get(aname.lower(), "")
         if "common_ref<" in _atype:
             import re as _re_ad
             _m = _re_ad.search(r"common_ref<(.+)>$", _atype)
@@ -4045,7 +4045,7 @@ class CppGenerator:
                             self._emit(f"f2c::fstring<{cl}>& {safe_vn} = *reinterpret_cast<f2c::fstring<{cl}>*>({buf_id} + {offset});")
                         else:
                             self._emit(f"f2c::fstring<{cl}>& {safe_vn} = *reinterpret_cast<f2c::fstring<{cl}>*>({buf_id});")
-                    self._local_var_types[vn] = f"f2c::fstring<{cl}>"
+                    self._scope_stack[vn] = f"f2c::fstring<{cl}>"
                     buf_group_vars.add(vn)
         self._emit("// EQUIVALENCE aliases")
         # Topological sort: if alias A depends on alias B as its base (A.base_name
@@ -4124,7 +4124,7 @@ class CppGenerator:
 
                         if vname not in self._declared_dims:
                             self._declared_dims[vname] = alias_dims
-                        self._local_var_types[vname] = f"f2c::fstring<{char_len}>"
+                        self._scope_stack[vname] = f"f2c::fstring<{char_len}>"
                         continue  # Skip the rest of the EQUIVALENCE emit logic
 
             if base_name in common_names:
@@ -4149,7 +4149,7 @@ class CppGenerator:
                         else:
                             alias_type = f"f2c::arr<{c_type}>"
                         # Check if base is a different arr_view/common_arr variant -> use auto&
-                        base_type = self._local_var_types.get(base_name, "")
+                        base_type = self._scope_stack.get(base_name, "")
                         if base_type and base_type != alias_type:
                             # Alias has different dimensionality from base
                             # (e.g. S(12,12) ≡ KE(144)).  auto& would deduce base's
@@ -4176,10 +4176,10 @@ class CppGenerator:
                             _n_dim = len(_resolved)
                             _arr_type = alias_type
                             self._emit(f"{_arr_type} {safe_name}({safe_base}.data(), std::array<int, {_n_dim}>{{{', '.join(_resolved)}}});")
-                            self._local_var_types[vname] = _arr_type
+                            self._scope_stack[vname] = _arr_type
                         else:
                             self._emit(f"{alias_type}& {safe_name} = {safe_base};")
-                        self._local_var_types[vname] = alias_type
+                        self._scope_stack[vname] = alias_type
                     else:
                         # Different size or different type: use reinterpret_cast from COMMON buffer
                         buf_sym = self._common_block_info.get(
@@ -4187,7 +4187,7 @@ class CppGenerator:
                         ).get('sym', '')
                         buf_offset = self._common_var_offsets.get(base_name, 0) if hasattr(self, '_common_var_offsets') else 0
                         if buf_sym:
-                            self._local_var_types[vname] = f"{c_type}*"
+                            self._scope_stack[vname] = f"{c_type}*"
                             self._emit(f"{c_type}* {safe_name} = reinterpret_cast<{c_type}*>({buf_sym} + {buf_offset});")
                         else:
                             # Fallback: reference the base variable with its original type
@@ -4213,7 +4213,7 @@ class CppGenerator:
                         lb = self._dim_lower_bound(0, base_name) if base_dims else 1
                         alias_ofs = f"({alias_indices[0]} - 1)" if alias_indices else "0"
                         sub = f"({indices[0]} - {lb}) - {alias_ofs}" if indices else "0"
-                        self._local_var_types[vname] = f"{c_type}*"
+                        self._scope_stack[vname] = f"{c_type}*"
                         sub_op = f"({sub}) + 1"
                         if types_match:
                             self._emit(f"{c_type}* {safe_name} = &{safe_base}({sub_op});")
@@ -4245,7 +4245,7 @@ class CppGenerator:
                             alias_offset_parts.append(term)
                         if alias_offset_parts:
                             flat_idx = f"({flat_idx}) - ({' + '.join(alias_offset_parts)})"
-                        self._local_var_types[vname] = f"{c_type}*"
+                        self._scope_stack[vname] = f"{c_type}*"
                         if types_match:
                             self._emit(f"{c_type}* {safe_name} = {safe_base}.data() + ({flat_idx});")
                         else:
@@ -4279,20 +4279,20 @@ class CppGenerator:
                                 sub_strs.append(f"({idx} - {lb}) - {alias_ofs}")
                             subscript = "][".join(sub_strs)
                             # Use 1-based operator() with reinterpret_cast for type-mismatched EQUIVALENCE
-                            _be_type = self._local_var_types.get(base_name, "")
+                            _be_type = self._scope_stack.get(base_name, "")
                             _needs_cast = False
                             if "arr<" in _be_type:
                                 _be_elem = _be_type.split('<', 1)[1].split(',')[0].split('>')[0].strip()
                                 if _be_elem and _be_elem != c_type:
                                     _needs_cast = True
                             if _needs_cast:
-                                _ibe = self._local_var_types.get(base_name, "")
+                                _ibe = self._scope_stack.get(base_name, "")
                                 if _ibe.endswith('*'):
                                     self._emit(f"{c_type}& {safe_name} = *reinterpret_cast<{c_type}*>({safe_base});")
                                 else:
                                     self._emit(f"{c_type}& {safe_name} = *reinterpret_cast<{c_type}*>(&{safe_base}({indices[0]}));")
                             else:
-                                _ibe = self._local_var_types.get(base_name, "")
+                                _ibe = self._scope_stack.get(base_name, "")
                                 if _ibe.endswith('*'):
                                     self._emit(f"{c_type}& {safe_name} = *{safe_base};")
                                 else:
@@ -4321,7 +4321,7 @@ class CppGenerator:
                                 alias_offset_parts.append(term)
                             if alias_offset_parts:
                                 flat_idx = f"({flat_idx}) - ({' + '.join(alias_offset_parts)})"
-                            _be_type = self._local_var_types.get(base_name, "")
+                            _be_type = self._scope_stack.get(base_name, "")
                             _needs_cast = False
                             if "arr<" in _be_type:
                                 _be_elem = _be_type.split('<', 1)[1].split(',')[0].split('>')[0].strip()
@@ -4339,7 +4339,7 @@ class CppGenerator:
                 _cl = var_char_len.get(vname, 0)
                 if c_type == "char" and _cl > 0:
                     c_type = f"f2c::fstring<{_cl}>"
-                self._local_var_types[vname] = f"{c_type}*"
+                self._scope_stack[vname] = f"{c_type}*"
                 # Compute pointer offset: base[bindices[0]-1] = alias[aindices[0]-1]
                 #   -> alias ptr = base ptr + (bindices[0] - aindices[0])
                 # Only apply offset when both indices are simple integers.
@@ -4351,7 +4351,7 @@ class CppGenerator:
                     _ptr_off = int(_bi_str) - int(_ai_str)
                 else:
                     _ptr_off = 0  # Symbolic indices (e.g. PARAMETER refs): skip offset
-                _base_type = self._local_var_types.get(base_name, "")
+                _base_type = self._scope_stack.get(base_name, "")
                 _base_expr = f"{safe_base}.data()" if ("arr<" in _base_type or "arr_view<" in _base_type) else safe_base
                 # Add reinterpret_cast if alias type differs from base element type
                 _needs_cast = False
@@ -4405,17 +4405,17 @@ class CppGenerator:
                         # array-style subscripting (e.g. lst[i]) works correctly.
                         if c_type == "char" and char_len > 0:
                             alias_type = f"f2c::fstring<{char_len}>"
-                            self._local_var_types[vname] = f"{alias_type}*"
+                            self._scope_stack[vname] = f"{alias_type}*"
                             self._emit(f"{alias_type}* {safe_name} = reinterpret_cast<{alias_type}*>(&{safe_base});")
                         else:
-                            self._local_var_types[vname] = f"{c_type}*"
+                            self._scope_stack[vname] = f"{c_type}*"
                             self._emit(f"{c_type}* {safe_name} = reinterpret_cast<{c_type}*>(&{safe_base});")
                         if vname not in self._declared_dims:
                             self._declared_dims[vname] = alias_dims
                     else:
                         if c_type == "char" and char_len > 0:
                             alias_type = f"f2c::fstring<{char_len}>"
-                            self._local_var_types[vname] = alias_type
+                            self._scope_stack[vname] = alias_type
                             self._emit(f"{alias_type}& {safe_name} = *reinterpret_cast<{alias_type}*>(&{safe_base});")
                         else:
                             self._emit(f"{c_type}& {safe_name} = *reinterpret_cast<{c_type}*>(&{safe_base});")
@@ -4428,7 +4428,7 @@ class CppGenerator:
                     if subscript:
                         # Check type compatibility: if alias type differs from base
                         # element type, use reinterpret_cast to get the right-sized reference.
-                        _base_type = self._local_var_types.get(base_name, "")
+                        _base_type = self._scope_stack.get(base_name, "")
                         _needs_cast = False
                         if "arr<" in _base_type or "arr_view<" in _base_type or "common_arr<" in _base_type:
                             _base_elem = _base_type.split('<', 1)[1].split(',')[0].split('>')[0].strip()
@@ -4452,9 +4452,9 @@ class CppGenerator:
                             # f2c::read_str() and other fstring methods work.
                             _cl = var_char_len.get(vname, 0)
                             _actual_type = f"f2c::fstring<{_cl}>" if (c_type == "char" and _cl > 0) else c_type
-                            self._local_var_types[vname] = _actual_type
+                            self._scope_stack[vname] = _actual_type
                             sub_op = ", ".join(f"{idx}" for idx in indices)
-                            _ibe = self._local_var_types.get(base_name, "")
+                            _ibe = self._scope_stack.get(base_name, "")
                             if _ibe.endswith('*'):
                                 _ptr_lb = self._dim_lower_bound(0, base_name) if base_dims else 1
                                 _ptr_off = f"({indices[0]} - {_ptr_lb})"
@@ -4463,7 +4463,7 @@ class CppGenerator:
                                 self._emit(f"{_actual_type}& {safe_name} = *reinterpret_cast<{_actual_type}*>(&{safe_base}({sub_op}));")
                         else:
                             sub_op = ", ".join(f"{idx}" for idx in indices)
-                            _ibe = self._local_var_types.get(base_name, "")
+                            _ibe = self._scope_stack.get(base_name, "")
                             if _ibe.endswith('*'):
                                 # Compute flat pointer offset from indices
                                 _ptr_lb = self._dim_lower_bound(0, base_name) if base_dims else 1
@@ -4478,8 +4478,8 @@ class CppGenerator:
             if vname not in self._emitted_vars:
                 self._emitted_vars.add(vname)
             # Set local_var_types for aliases that don't already have it
-            if vname not in self._local_var_types:
-                self._local_var_types[vname] = c_type
+            if vname not in self._scope_stack:
+                self._scope_stack[vname] = c_type
             # Build reverse mapping: EQUIVALENCE base → Cray pointer aliases
             # Used by _emit_assignment to update pointees when base is assigned
             if vname in self._pointee_map.values():
@@ -4927,7 +4927,7 @@ class CppGenerator:
                                     self._has_explicit_lb.add(safe_name)
                             except (ValueError, TypeError):
                                 pass
-                    self._local_var_types[safe_name] = type_str
+                    self._scope_stack[safe_name] = type_str
                 else:
                     c_type = self._c_type(vt_name)
                     # Respect explicit kind specifiers (INTEGER*2 → f2c_i2, etc.)
@@ -4946,7 +4946,7 @@ class CppGenerator:
                     if c_type == "f2c_integer" and kind >= 8:
                         c_type = "f2c_ptr_int"
                     self._emit(f"f2c::common_ref<{c_type}> {safe_name};")
-                    self._local_var_types[safe_name] = f"f2c::common_ref<{c_type}>"
+                    self._scope_stack[safe_name] = f"f2c::common_ref<{c_type}>"
 
             # Emit binding
             nonstr_vars = [
@@ -5342,7 +5342,7 @@ class CppGenerator:
         # they are recorded in _local_var_types.  They still need forward decls.
         _call_names = getattr(self, '_current_func_call_names', set())
         if name_lower not in self._external_names:
-            if name_lower in self._local_var_types or name_lower in self._unit_var_types:
+            if name_lower in self._scope_stack or name_lower in self._unit_var_types:
                 if name_lower not in _call_names:
                     return
         # NOTE: we deliberately do NOT skip names in _known_subroutines here.
@@ -5380,8 +5380,8 @@ class CppGenerator:
             ret_type = self._func_ret_types.get(name_lower)
             if ret_type is None:
                 # Check explicit type declaration (e.g., INTEGER CFRUNC)
-                if name_lower in self._local_var_types:
-                    ret_type = self._local_var_types[name_lower]
+                if name_lower in self._scope_stack:
+                    ret_type = self._scope_stack[name_lower]
                 # Check IMPLICIT rules (e.g., IMPLICIT INTEGER (A-Z))
                 elif self._implicit_rules.get(name_lower[0:1]):
                     ret_type = self._c_type(self._implicit_rules[name_lower[0:1]])
@@ -5407,9 +5407,10 @@ class CppGenerator:
         self._emitted_vars = set()
         self._param_dims = {}
         self._param_dims = {}
+        self._scope_stack.enter()
         self._local_var_types = {}
         if hasattr(self, '_external_var_types'):
-            self._local_var_types.update(self._external_var_types)
+            self._scope_stack.update(self._external_var_types)
         # Build _unit_var_types from the body's Fortran type declarations
         # (captures types for EXTERNAL functions like INTEGER ORF/COMPLF)
         self._unit_var_types = {}
@@ -6101,7 +6102,7 @@ class CppGenerator:
                         _info = self._common_var_types_info.get(_varname, (None, 0, 0))
                         if _info[1] > 0:
                             _is_char = True
-                    _is_ptr = self._local_var_types.get(_varname, "").endswith("*")
+                    _is_ptr = self._scope_stack.get(_varname, "").endswith("*")
                     _safe_name = _safe_ident(_varname)
                     if len(_vals) == 1:
                         self._emit(f"{_safe_name} = {self._hollerith_or_char_str(_vals[0], _is_char)};")
@@ -6234,7 +6235,7 @@ class CppGenerator:
                             self._emit("// DATA initialization for COMMON variables via EQUIVALENCE")
                             _equiv_comdata_emitted = True
                         _safe_aname = _safe_ident(_aname)
-                        _is_ptr = self._local_var_types.get(_aname, "").endswith("*")
+                        _is_ptr = self._scope_stack.get(_aname, "").endswith("*")
                         if len(_vals) == 1:
                             self._emit(f"{_safe_aname}[0] = {self._hollerith_or_char_str(_vals[0], False)};")
                         elif not _is_ptr:
@@ -6306,7 +6307,7 @@ class CppGenerator:
                                 if _vn.upper() in self._known_subroutines:
                                     self._known_func_declared_types[_vn] = _c_t
                                 if _vn in self._external_names:
-                                    self._local_var_types[_vn] = _c_t
+                                    self._scope_stack[_vn] = _c_t
 
         self._pre_collect_extern_calls(body)
         self._flush_pending_extern()
@@ -6322,7 +6323,7 @@ class CppGenerator:
                             if vname:
                                 self._external_names.add(vname)
                                 if vname in self._known_func_declared_types:
-                                    self._local_var_types[vname] = self._known_func_declared_types[vname]
+                                    self._scope_stack[vname] = self._known_func_declared_types[vname]
                 elif var_type and var_type not in ("COMMON", "PARAMETER", "SAVE", "IMPLICIT"):
                     # Type declaration for a known function name (e.g., "integer real_func")
                     # Save the declared type for potential EXTERNAL use
@@ -6334,7 +6335,7 @@ class CppGenerator:
                                 if vname.upper() in self._known_subroutines:
                                     self._known_func_declared_types[vname] = c_type
                                 if vname in self._external_names:
-                                    self._local_var_types[vname] = c_type
+                                    self._scope_stack[vname] = c_type
         stmt_index = 0
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") in ("Declaration", "Format"):
@@ -6380,7 +6381,7 @@ class CppGenerator:
         saved_current_char_params = self._current_char_params
         saved_tmp_counter = self._tmp_counter
         saved_emitted_vars = self._emitted_vars.copy()
-        saved_local_var_types = self._local_var_types.copy()
+
         saved_do_vars = self._do_vars.copy()
         saved_pointee_map = self._pointee_map.copy()
         saved_pointee_dims = self._pointee_dims.copy()
@@ -6407,9 +6408,10 @@ class CppGenerator:
         self._current_char_params = set()
         self._tmp_counter = 0
         self._emitted_vars = set()
+        self._scope_stack.enter()
         self._local_var_types = {}
         if hasattr(self, '_external_var_types'):
-            self._local_var_types.update(self._external_var_types)
+            self._scope_stack.update(self._external_var_types)
         self._do_vars = set()
         self._hoisted_do_vars = set()
         self._pointee_map = {}
@@ -6521,7 +6523,7 @@ class CppGenerator:
                         ptype = self._c_type(vt) if vt else self._get_implicit_type(sub, pname)
                 else:
                     ptype = self._get_implicit_type(sub, pname)
-                self._local_var_types[pname_low] = ptype
+                self._scope_stack[pname_low] = ptype
                 param_strs.append(f"void* _p_{pname}")
                 self._param_void_ptrs[pname_low] = f"_p_{pname}"
                 safe_vlow = _safe_ident(pname_low)
@@ -6563,7 +6565,7 @@ class CppGenerator:
         for (decl_info, av_pname) in deferred_arr_decls:
             decl_line, av_type = decl_info
             cast_lines.append(f"{decl_line};")
-            self._local_var_types[av_pname] = av_type
+            self._scope_stack[av_pname] = av_type
             if not hasattr(self, '_arr_view_param_names'):
                 self._arr_view_param_names = set()
             self._arr_view_param_names.add(av_pname)
@@ -6758,7 +6760,7 @@ class CppGenerator:
                         _info = self._common_var_types_info.get(_varname, (None, 0, 0))
                         if _info[1] > 0:
                             _is_char = True
-                    _is_ptr = self._local_var_types.get(_varname, "").endswith("*")
+                    _is_ptr = self._scope_stack.get(_varname, "").endswith("*")
                     _safe_name = _safe_ident(_varname)
                     if len(_vals) == 1:
                         self._emit(f"{_safe_name} = {self._hollerith_or_char_str(_vals[0], _is_char)};")
@@ -6909,7 +6911,7 @@ class CppGenerator:
         self._current_char_params = saved_current_char_params
         self._tmp_counter = saved_tmp_counter
         self._emitted_vars = saved_emitted_vars
-        self._local_var_types = saved_local_var_types
+        self._scope_stack.exit()
         self._do_vars = saved_do_vars
         self._pointee_map = saved_pointee_map
         self._pointee_dims = saved_pointee_dims
@@ -6943,10 +6945,11 @@ class CppGenerator:
         self._current_char_params = set()
         self._tmp_counter = 0
         self._emitted_vars = set()
+        self._scope_stack.enter()
         self._local_var_types = {}
         # Restore EXTERNAL variable types (persist across scope resets)
         if hasattr(self, '_external_var_types'):
-            self._local_var_types.update(self._external_var_types)
+            self._scope_stack.update(self._external_var_types)
         # Build _unit_var_types from the body's Fortran type declarations
         # (captures types for EXTERNAL functions like INTEGER ORF)
         self._unit_var_types = {}
@@ -7134,7 +7137,7 @@ class CppGenerator:
                 ptr_vals = set(self._pointee_map.values())
                 if pname_low in ptr_vals:
                     ptype = "f2c_ptr_int"
-                self._local_var_types[pname_low] = ptype
+                self._scope_stack[pname_low] = ptype
                 param_strs.append(f"void* _p_{pname}")
                 self._param_void_ptrs[pname_low] = f"_p_{pname}"
                 safe_vlow = _safe_ident(pname_low)
@@ -7166,8 +7169,8 @@ class CppGenerator:
                         ef_ret_type = "void"
                     elif pname_low in param_types:
                         ef_ret_type = self._c_type(param_types[pname_low])
-                    elif pname_low in self._local_var_types:
-                        ef_ret_type = self._local_var_types[pname_low]
+                    elif pname_low in self._scope_stack:
+                        ef_ret_type = self._scope_stack[pname_low]
                     else:
                         # Default: void (subroutine parameter, no explicit type → treat as subroutine)
                         ef_ret_type = "void"
@@ -7227,7 +7230,7 @@ class CppGenerator:
         for (decl_info, av_pname) in deferred_arr_decls:
             decl_line, av_type = decl_info
             cast_lines.append(f"{decl_line};")
-            self._local_var_types[av_pname] = av_type
+            self._scope_stack[av_pname] = av_type
             if not hasattr(self, '_arr_view_param_names'):
                 self._arr_view_param_names = set()
             self._arr_view_param_names.add(av_pname)
@@ -7257,7 +7260,7 @@ class CppGenerator:
                         _hv_da = "{" + ", ".join(_hv_dim_strs) + "}"
                         _hv_av = f"f2c::arr<{hv_ctype}, {_hv_n}>" if _hv_n > 1 else f"f2c::arr<{hv_ctype}>"
                         host_cast_lines.append(f"{_hv_av} {hv_name}(static_cast<{hv_ctype}*>(_p_host_{hv_name}), std::array<int, {_hv_n}>{_hv_da});")
-                        self._local_var_types[_hv_low] = _hv_av
+                        self._scope_stack[_hv_low] = _hv_av
                     else:
                         host_cast_lines.append(f"{hv_ctype}* {hv_name} = static_cast<{hv_ctype}*>(_p_host_{hv_name});")
                         self._ptr_vars.add(hv_name)
@@ -7577,7 +7580,7 @@ class CppGenerator:
                         _info = self._common_var_types_info.get(_varname, (None, 0, 0))
                         if _info[1] > 0:
                             _is_char = True
-                    _is_ptr = self._local_var_types.get(_varname, "").endswith("*")
+                    _is_ptr = self._scope_stack.get(_varname, "").endswith("*")
                     _safe_name = _safe_ident(_varname)
                     if len(_vals) == 1:
                         self._emit(f"{_safe_name} = {self._hollerith_or_char_str(_vals[0], _is_char)};")
@@ -7753,7 +7756,7 @@ class CppGenerator:
                                 if _vn.upper() in self._known_subroutines:
                                     self._known_func_declared_types[_vn] = _c_t
                                 if _vn in self._external_names:
-                                    self._local_var_types[_vn] = _c_t
+                                    self._scope_stack[_vn] = _c_t
 
         self._pre_collect_extern_calls(body)
         self._deep_scan_extern_calls(body)
@@ -8086,7 +8089,7 @@ class CppGenerator:
                                 else:
                                     self._emit(f"static f2c::arr<{_ct}> {_safe_ident(vn)}(1);")
                                 self._emitted_vars.add(vn)
-                                self._local_var_types[vn] = f"f2c::arr<{_ct}, {_nd}>" if _nd > 1 else f"f2c::arr<{_ct}>"
+                                self._scope_stack[vn] = f"f2c::arr<{_ct}, {_nd}>" if _nd > 1 else f"f2c::arr<{_ct}>"
                                 self._declared_dims[vn] = vi.get("dimension", [])
                         continue
                     for vi in stmt.get("variables", []):
@@ -8293,7 +8296,7 @@ class CppGenerator:
                             safe_vlow = _safe_ident(pname_low)
                             param_strs.append(f"void* _p_{pname}")
                             self._param_void_ptrs[pname_low] = f"_p_{pname}"
-                            self._local_var_types[pname_low] = ptype
+                            self._scope_stack[pname_low] = ptype
                             self._declared_dims[pname_low] = pdims  # needed to suppress statement-function detection
                             cast_lines.append(f"{ptype}* {safe_vlow} = static_cast<{ptype}*>(_p_{pname});")
                             self._ptr_vars.add(pname_low)
@@ -8318,7 +8321,7 @@ class CppGenerator:
                         safe_vlow = _safe_ident(pname_low)
                         param_strs.append(f"void* _p_{pname}")
                         self._param_void_ptrs[pname_low] = f"_p_{pname}"
-                        self._local_var_types[pname_low] = ptype
+                        self._scope_stack[pname_low] = ptype
                         _n_dim = len(pdims) if len(pdims) >= 1 else 1
                         _decl_line = f"{ptype} {safe_vlow}(static_cast<{base_type}*>(_p_{pname}), std::array<int, {_n_dim}>{{"
                         # Resolve dimension values
@@ -8502,7 +8505,7 @@ class CppGenerator:
                             else:
                                 self._emit(f"static f2c::arr<{_ct}> {_safe_ident(vn)}(1);")
                             self._emitted_vars.add(vn)
-                            self._local_var_types[vn] = f"f2c::arr<{_ct}, {_nd}>" if _nd > 1 else f"f2c::arr<{_ct}>"
+                            self._scope_stack[vn] = f"f2c::arr<{_ct}, {_nd}>" if _nd > 1 else f"f2c::arr<{_ct}>"
                             self._declared_dims[vn] = vi.get("dimension", [])
                     continue
                 for vi in stmt.get("variables", []):
@@ -8596,7 +8599,7 @@ class CppGenerator:
                         if _vals:
                             self._emit(f"// DATA initialization for {_aname}")
                             _a_safe = _safe_ident(_aname)
-                            _a_type = self._local_var_types.get(_aname, "")
+                            _a_type = self._scope_stack.get(_aname, "")
                             if _a_type.endswith("*"):
                                 # Pointer-type EQUIVALENCE alias (e.g. f2c_integer*):
                                 # emit element-by-element assignment.  Determine the
@@ -8755,7 +8758,7 @@ class CppGenerator:
             for _s in ss:
                 if isinstance(_s, dict) and _s.get("__type__") == "DoLoop":
                     _v = _s.get("var_name", "").lower()
-                    if _v and _v not in self._emitted_vars and _v not in self._local_var_types and _v not in self._common_var_names:
+                    if _v and _v not in self._emitted_vars and _v not in self._scope_stack and _v not in self._common_var_names:
                         _shared_do_vars.add(_v)
                     _collect_shared_do_vars(_s.get("body", []))
                 elif isinstance(_s, dict) and _s.get("__type__") not in ("Declaration", "Subroutine"):
@@ -8847,7 +8850,7 @@ class CppGenerator:
                 for _s in ss:
                     if isinstance(_s, dict) and _s.get("__type__") == "DoLoop":
                         _v = _s.get("var_name", "").lower()
-                        if _v and _v not in self._emitted_vars and _v not in self._local_var_types and _v not in self._common_var_names:
+                        if _v and _v not in self._emitted_vars and _v not in self._scope_stack and _v not in self._common_var_names:
                             _shared_do_vars.add(_v)
                         _collect_do_vars_recursive(_s.get("body", []))
                     elif isinstance(_s, dict) and _s.get("__type__") not in ("Declaration", "Subroutine"):
@@ -8941,9 +8944,10 @@ class CppGenerator:
         self._ptr_vars = set()   # Track void* pointer variables
         self._tmp_counter = 0
         self._emitted_vars = set()
+        self._scope_stack.enter()
         self._local_var_types = {}
         if hasattr(self, '_external_var_types'):
-            self._local_var_types.update(self._external_var_types)
+            self._scope_stack.update(self._external_var_types)
         # Build _unit_var_types from the body's Fortran type declarations
         # (captures types for EXTERNAL functions like INTEGER ORF/COMPLF)
         self._unit_var_types = {}
@@ -9113,7 +9117,7 @@ class CppGenerator:
                         _hv_da = "{" + ", ".join(_hv_dim_strs) + "}"
                         _hv_av = f"f2c::arr<{hv_ctype}, {_hv_n}>" if _hv_n > 1 else f"f2c::arr<{hv_ctype}>"
                         host_cast_lines.append(f"    {_hv_av} {hv_name}(static_cast<{hv_ctype}*>(_p_host_{hv_name}), std::array<int, {_hv_n}>{_hv_da});")
-                        self._local_var_types[_hv_low] = _hv_av
+                        self._scope_stack[_hv_low] = _hv_av
                     else:
                         host_cast_lines.append(f"    {hv_ctype}* {hv_name} = static_cast<{hv_ctype}*>(_p_host_{hv_name});")
                         self._ptr_vars.add(hv_name)
@@ -9207,7 +9211,7 @@ class CppGenerator:
         for (decl_info, av_pname) in deferred_arr_decls:
             decl_line, av_type = decl_info
             cast_lines.append(f"    {decl_line};")
-            self._local_var_types[av_pname] = av_type
+            self._scope_stack[av_pname] = av_type
             if not hasattr(self, '_arr_view_param_names'):
                 self._arr_view_param_names = set()
             self._arr_view_param_names.add(av_pname)
@@ -9425,7 +9429,7 @@ class CppGenerator:
                         _info = self._common_var_types_info.get(_varname, (None, 0, 0))
                         if _info[1] > 0:
                             _is_char = True
-                    _is_ptr = self._local_var_types.get(_varname, "").endswith("*")
+                    _is_ptr = self._scope_stack.get(_varname, "").endswith("*")
                     _safe_name = _safe_ident(_varname)
                     if len(_vals) == 1:
                         self._emit(f"{_safe_name} = {self._hollerith_or_char_str(_vals[0], _is_char)};")
@@ -9812,12 +9816,12 @@ class CppGenerator:
                             # CHARACTER*(*) — use fstring_view + hidden length
                             _len_param = f"_f2c_len_{pname}"
                             self._emit(f"f2c::fstring_view {pname}(static_cast<char*>(_p_{pname}), {_len_param});")
-                            self._local_var_types[pname] = "f2c::fstring_view"
+                            self._scope_stack[pname] = "f2c::fstring_view"
                             continue  # skip generic reference cast
                     else:
                         ptype = self._c_type(_ft)
                 self._emit(f"{ptype}& {pname} = *static_cast<{ptype}*>(_p_{pname});")
-                self._local_var_types[pname] = ptype
+                self._scope_stack[pname] = ptype
 
             # Declare _result_val
             self._emit(f"{_entry_c_ret} _result_val = {{}};")
@@ -9838,7 +9842,7 @@ class CppGenerator:
                     self._emit(f"auto& {_safe_ident(vn)} = _f2c_shared_{name.lower()}_{_safe_ident(vn)};")
                     self._emitted_vars.add(vn)
                     # Register the type in _local_var_types so temp variable generation works
-                    if vn in self._local_var_types:
+                    if vn in self._scope_stack:
                         pass  # Already known
                     elif entry_shared_decls and vn in entry_shared_decls:
                         _decl_str, _shared_name = entry_shared_decls[vn]
@@ -9846,7 +9850,7 @@ class CppGenerator:
                         import re as _re_ty
                         _m_ty = _re_ty.search(r'static\s+(.+?)\s+' + _re_ty.escape(_shared_name), _decl_str)
                         if _m_ty:
-                            self._local_var_types[vn] = _m_ty.group(1)
+                            self._scope_stack[vn] = _m_ty.group(1)
 
             # Collect implicit variables from entry body
             _implicit = set()
@@ -10032,8 +10036,8 @@ class CppGenerator:
             return False
         name_low = name.lower()
         # Check explicit type declarations
-        if name_low in self._local_var_types:
-            ctype = self._local_var_types[name_low].lower()
+        if name_low in self._scope_stack:
+            ctype = self._scope_stack[name_low].lower()
             if "real" in ctype or "float" in ctype or "double" in ctype:
                 return True
             if "integer" in ctype or "int" in ctype:
@@ -10574,7 +10578,7 @@ class CppGenerator:
     def _emit_array_constructor_implied_do(self, vals: list, tgt_str: str, tgt_key: str):
         """Emit for-loop expansion for ArrayConstructor with ImpliedDo values."""
         # Determine element type from target variable
-        pt = self._local_var_types.get(tgt_key, "")
+        pt = self._scope_stack.get(tgt_key, "")
         elem_type = pt if pt else "f2c_integer"
         # Strip pointer/array type decorators to get base type
         base_type = elem_type.replace("*", "").strip()
@@ -11010,7 +11014,7 @@ class CppGenerator:
                                 except (ValueError, TypeError):
                                     dim_stride *= total
                     start_idx = " + ".join(offset_parts) if offset_parts else "0"
-                    elem_type = self._local_var_types.get(tgt_name, self._get_implicit_type({"body": []}, tgt_name))
+                    elem_type = self._scope_stack.get(tgt_name, self._get_implicit_type({"body": []}, tgt_name))
                     # Extract scalar type for arr/arr_view targets
                     _et_str = str(elem_type)
                     if _et_str.startswith("f2c::arr<") or _et_str.startswith("f2c::arr<"):
@@ -11023,7 +11027,7 @@ class CppGenerator:
                         _needs_row_col = False
                         _row_idx = None
                         _is_row = False
-                        if "arr<" in self._local_var_types.get(tgt_name, "") and dims and len(dims) == 2:
+                        if "arr<" in self._scope_stack.get(tgt_name, "") and dims and len(dims) == 2:
                             # Check if dim 0 is scalar and dim 1 is range (explicit or implied)
                             if len(tgt_ranges) == 1 and tgt_ranges[0][0] == 1:
                                 # Explicit second-dim range, first dim is scalar
@@ -11062,7 +11066,7 @@ class CppGenerator:
                         # Also detect column access on 2D: m2(:,1) where range is first dim.
                         _needs_col = False
                         _col_idx = None
-                        if "arr<" in self._local_var_types.get(tgt_name, "") and len(tgt_ranges) == 1:
+                        if "arr<" in self._scope_stack.get(tgt_name, "") and len(tgt_ranges) == 1:
                             _range_dim = tgt_ranges[0][0]
                             for _di, _ix in enumerate(tgt_indices):
                                 if _di != _range_dim:
@@ -11206,7 +11210,7 @@ class CppGenerator:
                 def _sf_type(n: str) -> str:
                     first = n[0].lower() if n else ''
                     # Check declared local variables for explicit type
-                    declared_type = self._local_var_types.get(n.lower(), "")
+                    declared_type = self._scope_stack.get(n.lower(), "")
                     if declared_type:
                         return declared_type
                     # Also check _sf_type_map (pre-computed from body declarations)
@@ -11289,13 +11293,13 @@ class CppGenerator:
         # A plain (re, im) literal defaults to f2c_complex (float components),
         # but when assigned to an f2c_dcomplex target it should be f2c_dcomplex.
         if (isinstance(value, dict) and value.get("lit_type") == "COMPLEX"
-                and tgt_key and "f2c_dcomplex" in self._local_var_types.get(tgt_key, "")):
+                and tgt_key and "f2c_dcomplex" in self._scope_stack.get(tgt_key, "")):
             val_str = val_str.replace("f2c_complex{", "f2c_dcomplex{", 1)
 
         # HOLLERITH to integer target: emit integer literal directly (bit-preserving)
         if (isinstance(value, dict) and value.get("lit_type") == "HOLLERITH"
                 and tgt_key):
-            tgt_ctype = self._local_var_types.get(tgt_key, "")
+            tgt_ctype = self._scope_stack.get(tgt_key, "")
             if tgt_ctype and "integer" in tgt_ctype.lower():
                 h_str = str(value.get("value", "0"))
                 int_size = self._hollerith_int_size(tgt_ctype)
@@ -11304,7 +11308,7 @@ class CppGenerator:
         # CHARACTER literal to integer target: pack chars into little-endian integer
         if (isinstance(value, dict) and value.get("lit_type") == "CHARACTER"
                 and tgt_key):
-            tgt_ctype = self._local_var_types.get(tgt_key, "")
+            tgt_ctype = self._scope_stack.get(tgt_key, "")
             if tgt_ctype and "integer" in tgt_ctype.lower():
                 raw = str(value.get("value", ""))
                 if raw.startswith("'") and raw.endswith("'"):
@@ -11320,7 +11324,7 @@ class CppGenerator:
         # CHARACTER literal to real target: use hollerith_to_real
         if (isinstance(value, dict) and value.get("lit_type") == "CHARACTER"
                 and tgt_key):
-            tgt_ctype = self._local_var_types.get(tgt_key, "")
+            tgt_ctype = self._scope_stack.get(tgt_key, "")
             if tgt_ctype and ("real" in tgt_ctype.lower() or "double" in tgt_ctype.lower()):
                 raw = str(value.get("value", ""))
                 inner = ""
@@ -11388,7 +11392,7 @@ class CppGenerator:
                     flats = "[0]"
                     # Determine element type from target or value literals
                     if tgt_key:
-                        elem_type = self._local_var_types.get(tgt_key, self._get_implicit_type({"body": []}, tgt_key))
+                        elem_type = self._scope_stack.get(tgt_key, self._get_implicit_type({"body": []}, tgt_key))
                     else:
                         # For MemberAccess or other complex targets, infer from value lit_type
                         val_lit_type = None
@@ -11405,7 +11409,7 @@ class CppGenerator:
                     # For arr_view targets, use direct initializer_list assignment
                     if tgt_key and tgt_key in self._common_var_names:
                         self._emit(f"{tgt_str} = {{{items}}};")
-                    elif tgt_key and ("arr<" in str(self._local_var_types.get(tgt_key, "")) or "arr_view" in str(self._local_var_types.get(tgt_key, ""))):
+                    elif tgt_key and ("arr<" in str(self._scope_stack.get(tgt_key, "")) or "arr_view" in str(self._scope_stack.get(tgt_key, ""))):
                         self._emit(f"{tgt_str} = {{{items}}};")
                     else:
                         _et = str(elem_type)
@@ -11456,7 +11460,7 @@ class CppGenerator:
                                     total = 0
                     if total == 0:
                         total = len(vals)
-                    elem_type = self._local_var_types.get(tgt_key, "f2c_integer")
+                    elem_type = self._scope_stack.get(tgt_key, "f2c_integer")
                     _et2 = str(elem_type)
                     _sc2 = self._arr_element_type(_et2)
                     self._emit(f"{{ f2c::arr<{_sc2}>(&{tgt_str}[0], {{{total}}}) = {{{items}}}; }}")
@@ -11490,13 +11494,13 @@ class CppGenerator:
                                 total_parts.append(str(val).lower())
                 total_expr = " * ".join(total_parts) if total_parts else "1"
                 total = total_expr
-                _tgt_type = self._local_var_types.get(tgt_key, "")
+                _tgt_type = self._scope_stack.get(tgt_key, "")
                 _is_arr_target = "arr<" in _tgt_type and "arr_view" not in _tgt_type
                 _is_arr_view_target = tgt_key in getattr(self, '_arr_view_param_names', set())
                 # Check if value is also an array variable → array copy
                 val_name = value.get("name", "") if isinstance(value, dict) else ""
                 val_dims = self._get_var_dim(val_name.lower()) if val_name else []
-                _val_type = self._local_var_types.get(val_name.lower(), "") if val_name else ""
+                _val_type = self._scope_stack.get(val_name.lower(), "") if val_name else ""
                 _is_arr_val = "arr<" in _val_type and "arr_view" not in _val_type
                 if val_dims:
                     if _is_arr_target and _is_arr_val and not _is_arr_view_target:
@@ -11542,7 +11546,7 @@ class CppGenerator:
                             # variables are only needed for non-arr array types.
                             _all_are_arr = True
                             for vn in arr_vars:
-                                _vt = self._local_var_types.get(vn, "")
+                                _vt = self._scope_stack.get(vn, "")
                                 if "arr<" not in _vt and "arr_view" not in _vt and "col_arr" not in _vt:
                                     _all_are_arr = False
                                     break
@@ -11556,7 +11560,7 @@ class CppGenerator:
                                 _aw_batch = self._tmp_counter
                                 for vn in sorted(arr_vars):
                                     fnm = _safe_ident(vn)
-                                    raw_type = self._local_var_types.get(vn, "f2c_real")
+                                    raw_type = self._scope_stack.get(vn, "f2c_real")
                                     if "arr<" in raw_type or "col_arr2d" in raw_type or "col_arr3d" in raw_type:
                                         _start = raw_type.find('<')
                                         _end = raw_type.find(',')
@@ -11601,7 +11605,7 @@ class CppGenerator:
                             # Create temp array for the function result
                             self._tmp_counter += 1
                             tmp_res = f"_f2c_arr_res_{self._tmp_counter}"
-                            elem_type = self._local_var_types.get(tgt_key, "f2c_real")
+                            elem_type = self._scope_stack.get(tgt_key, "f2c_real")
                             if not elem_type or elem_type == "f2c_real" and tgt_key:
                                 # Get element type from assignment target
                                 pass
@@ -11669,7 +11673,7 @@ class CppGenerator:
                             # Check if ALL array variables are f2c::arr — no wrapping needed
                             _all_are_arr = True
                             for vn in arr_vars:
-                                _vt = self._local_var_types.get(vn, "")
+                                _vt = self._scope_stack.get(vn, "")
                                 if "arr<" not in _vt and "col_arr" not in _vt:
                                     _all_are_arr = False
                                     break
@@ -11682,7 +11686,7 @@ class CppGenerator:
                                 _aw_batch = self._tmp_counter
                                 for vn in sorted(arr_vars):
                                     fnm = _safe_ident(vn)
-                                    raw_type = self._local_var_types.get(vn, "f2c_real")
+                                    raw_type = self._scope_stack.get(vn, "f2c_real")
                                     if "arr<" in raw_type or "col_arr2d" in raw_type or "col_arr3d" in raw_type:
                                         _start = raw_type.find('<')
                                         _end = raw_type.find(',')
@@ -11742,7 +11746,7 @@ class CppGenerator:
                 return
         # Fix: complex-valued expression assigned to a real variable → extract real part
         if isinstance(value, dict):
-            vt = self._local_var_types.get(tgt_key, "")
+            vt = self._scope_stack.get(tgt_key, "")
             _complex_types = ("f2c_complex", "f2c_dcomplex", "f2c_c32",
                               "f2c::f2c_complex", "f2c::f2c_dcomplex", "f2c::f2c_c32")
             # Check if the target is a complex type, including array wrappers
@@ -11768,7 +11772,7 @@ class CppGenerator:
                             return False  # This intrinsic returns scalar; nested complex refs are safe
                         if n.get("__type__") in ("Identifier", "FunctionCall"):
                             nm = n.get("name", "").lower()
-                            vt2 = self._local_var_types.get(nm)
+                            vt2 = self._scope_stack.get(nm)
                             if vt2 in _complex_types:
                                 return True
                         for v in n.values():
@@ -11811,7 +11815,7 @@ class CppGenerator:
         if tgt_key and tgt_key in self._pointee_map.values():
             for pointee_name, ptr_name in self._pointee_map.items():
                 if ptr_name == tgt_key:
-                    ptype = self._local_var_types.get(pointee_name, "f2c_integer")
+                    ptype = self._scope_stack.get(pointee_name, "f2c_integer")
                     pointee_type = self._arr_element_type(ptype) if "arr<" in ptype else ptype
                     if tgt_key in self._common_var_names:
                         # COMMON variables are references (e.g., f2c_real&),
@@ -11830,7 +11834,7 @@ class CppGenerator:
             for alias_name in self._equiv_cray_ptr_reverse[tgt_key]:
                 for pointee_name, ptr_name in self._pointee_map.items():
                     if ptr_name == alias_name:
-                        ptype = self._local_var_types.get(pointee_name, "f2c_integer")
+                        ptype = self._scope_stack.get(pointee_name, "f2c_integer")
                         pointee_type = self._arr_element_type(ptype) if "arr<" in ptype else ptype
                         rhs = f"reinterpret_cast<{pointee_type}*>({_safe_ident(alias_name)})"
                         if "arr<" in ptype:
@@ -12006,7 +12010,7 @@ class CppGenerator:
         for a in args:
             if isinstance(a, dict) and a.get("__type__") == "Identifier":
                 aname = a.get("name", "").lower()
-                atype = self._local_var_types.get(aname, "")
+                atype = self._scope_stack.get(aname, "")
                 arg_types.append(atype)
             elif isinstance(a, dict) and a.get("__type__") == "Literal":
                 lit_type = a.get("lit_type", "")
@@ -12120,7 +12124,7 @@ class CppGenerator:
                 for a in args:
                     if isinstance(a, dict) and a.get("__type__") == "Identifier":
                         aname = a["name"].lower()
-                        _atype = self._local_var_types.get(aname, "")
+                        _atype = self._scope_stack.get(aname, "")
                         if "arr<" in _atype or "arr_view<" in _atype:
                             arg_strs.append(f"{_safe_ident(aname)}.data()")
                         elif _atype.endswith("*") or aname in getattr(self, '_ptr_vars', set()):
@@ -12152,7 +12156,7 @@ class CppGenerator:
             for a in args:
                 if isinstance(a, dict) and a.get("__type__") == "Identifier":
                     aname = a["name"].lower()
-                    _atype = self._local_var_types.get(aname, "")
+                    _atype = self._scope_stack.get(aname, "")
                     if "arr<" in _atype or "arr_view<" in _atype:
                         call_arg_strs.append(f"{_safe_ident(aname)}.data()")
                     elif _atype.endswith("*") or aname in getattr(self, '_ptr_vars', set()):
@@ -12179,7 +12183,7 @@ class CppGenerator:
                 for a in args:
                     if isinstance(a, dict) and a.get("__type__") == "Identifier":
                         aname = a["name"].lower()
-                        _atype = self._local_var_types.get(aname, "")
+                        _atype = self._scope_stack.get(aname, "")
                         if "arr<" in _atype or "arr_view<" in _atype:
                             call_arg_strs.append(f"{_safe_ident(aname)}.data()")
                         else:
@@ -12197,7 +12201,7 @@ class CppGenerator:
                 for a in args:
                     if isinstance(a, dict) and a.get("__type__") == "Identifier":
                         aname = a["name"].lower()
-                        _atype = self._local_var_types.get(aname, "")
+                        _atype = self._scope_stack.get(aname, "")
                         if "arr<" in _atype or "arr_view<" in _atype:
                             call_arg_strs.append(f"{_safe_ident(aname)}.data()")
                         else:
@@ -12270,7 +12274,7 @@ class CppGenerator:
             for a in args:
                 if isinstance(a, dict) and a.get("__type__") == "Identifier":
                     aname = a["name"].lower()
-                    _atype = self._local_var_types.get(aname, "")
+                    _atype = self._scope_stack.get(aname, "")
                     if "arr<" in _atype or "arr_view<" in _atype:
                         call_arg_strs.append(f"{_safe_ident(aname)}.data()")
                     elif _atype.endswith("*") or aname in getattr(self, '_ptr_vars', set()):
@@ -12348,7 +12352,7 @@ class CppGenerator:
                 # (it was used as a FunctionCall target in the current scope).
                 # Exclude known variables/arrays — an array reference like nums(i)
                 # inside an ImpliedDo may be parsed as FunctionCall but is not a callback.
-                if arg_name in self._current_func_call_names and arg_name not in self._emitted_vars and arg_name not in self._local_var_types:
+                if arg_name in self._current_func_call_names and arg_name not in self._emitted_vars and arg_name not in self._scope_stack:
                     mangled = self._abi_name(arg_name)
                     arg_strs.append(f"reinterpret_cast<void*>({mangled})")
                     continue
@@ -12368,7 +12372,7 @@ class CppGenerator:
                         hidden_len_args.append(f"_f2c_len_{arg_name}")
                     # Check if this is a local C array (CHARACTER or non-CHARACTER)
                     elif self._get_var_dim(arg_name):
-                        _arg_type = self._local_var_types.get(arg_name, "")
+                        _arg_type = self._scope_stack.get(arg_name, "")
                         if "f2c::fstring" in _arg_type:
                             # CHARACTER array: pass first element's data + element capacity
                             arg_strs.append(f"{safe_name}[0].data()")
@@ -12386,7 +12390,7 @@ class CppGenerator:
                         len_expr = f"{safe_name}.capacity()"
                         hidden_len_args.append(len_expr)
                         # fstring_view needs .data() (not &var) to pass underlying buffer
-                        if arg_name in self._local_var_types and self._local_var_types[arg_name] == "f2c::fstring_view":
+                        if arg_name in self._scope_stack and self._scope_stack[arg_name] == "f2c::fstring_view":
                             arg_strs.append(f"{safe_name}.data()")
                         else:
                             arg_strs.append(f"&{safe_name}")
@@ -12395,15 +12399,15 @@ class CppGenerator:
                     arg_strs.append(f"&{_safe_ident(arg_name)}")
                 else:
                     # For arr/arr_view arguments, always pass .data()
-                    _arg_type = self._local_var_types.get(arg_name, "")
+                    _arg_type = self._scope_stack.get(arg_name, "")
                     if "f2c::arr<" in _arg_type or "f2c::arr<" in _arg_type:
                         arg_strs.append(f"{_safe_ident(arg_name)}.data()")
                         continue
                     # Handle type mismatch between argument and callee param
                     callee_param_types = self._subroutine_decl_types.get(name.lower(), {})
                     expected_ctype = callee_param_types.get(a_idx, "")
-                    if expected_ctype and arg_name in self._local_var_types:
-                        arg_ctype = self._local_var_types[arg_name]
+                    if expected_ctype and arg_name in self._scope_stack:
+                        arg_ctype = self._scope_stack[arg_name]
                         if arg_ctype != expected_ctype and expected_ctype not in ("void*", "", "char"):
                             # If argument is a parameter of current function (already a void*),
                             # forward the raw void* pointer directly for ABI compatibility.
@@ -12444,7 +12448,7 @@ class CppGenerator:
                                 # Fortran passes addresses as-is with no type checking;
                                 # callee reads however many bytes expected, even if it
                                 # extends beyond the variable in memory.
-                                _atype = self._local_var_types.get(arg_name, "")
+                                _atype = self._scope_stack.get(arg_name, "")
                                 if _atype.endswith("*"):
                                     arg_strs.append(_safe_ident(arg_name))
                                 elif "common_ref<" in _atype:
@@ -12453,13 +12457,13 @@ class CppGenerator:
                                     arg_strs.append(f"&{_safe_ident(arg_name)}")
                         else:
                             addr_name = "_result_val" if arg_name == self.current_function else _safe_ident(arg_name)
-                            if arg_name in self._parameter_vars and arg_name in self._local_var_types:
-                                ptype = self._local_var_types[arg_name]
+                            if arg_name in self._parameter_vars and arg_name in self._scope_stack:
+                                ptype = self._scope_stack[arg_name]
                                 arg_strs.append(f"const_cast<{ptype}*>(&{addr_name})")
                             elif arg_name in self._vector_vars:
                                 arg_strs.append(f"{addr_name}.data()")
                             else:
-                                _atype = self._local_var_types.get(arg_name, "")
+                                _atype = self._scope_stack.get(arg_name, "")
                                 if _atype.endswith("*") or arg_name in getattr(self, '_ptr_vars', set()):
                                     arg_strs.append(_safe_ident(arg_name))
                                 elif "common_ref<" in _atype:
@@ -12468,13 +12472,13 @@ class CppGenerator:
                                     arg_strs.append(f"&{addr_name}")
                     else:
                         addr_name = "_result_val" if arg_name == self.current_function else _safe_ident(arg_name)
-                        if arg_name in self._parameter_vars and arg_name in self._local_var_types:
-                            ptype = self._local_var_types[arg_name]
+                        if arg_name in self._parameter_vars and arg_name in self._scope_stack:
+                            ptype = self._scope_stack[arg_name]
                             arg_strs.append(f"const_cast<{ptype}*>(&{addr_name})")
                         elif arg_name in self._vector_vars:
                             arg_strs.append(f"{addr_name}.data()")
                         else:
-                            _atype = self._local_var_types.get(arg_name, "")
+                            _atype = self._scope_stack.get(arg_name, "")
                             if _atype.endswith("*") or arg_name in getattr(self, '_ptr_vars', set()):
                                 arg_strs.append(_safe_ident(arg_name))
                             elif "common_ref<" in _atype:
@@ -12782,7 +12786,7 @@ class CppGenerator:
                     updated_ptrs.add(aname)
                     for pn, pv in self._pointee_map.items():
                         if pv == aname:
-                            pt = self._local_var_types.get(pn, "f2c_integer")
+                            pt = self._scope_stack.get(pn, "f2c_integer")
                             self._emit(f"{_safe_ident(pn)} = reinterpret_cast<{pt}*>({_safe_ident(aname)});")
         # After a subroutine call, also update pointees when the argument
         # is an EQUIVALENCE base that aliases Cray pointer variables
@@ -12797,14 +12801,14 @@ class CppGenerator:
                             if alias_name not in updated_ptrs:
                                 for pn, pv in self._pointee_map.items():
                                     if pv == alias_name:
-                                        pt = self._local_var_types.get(pn, "f2c_integer")
+                                        pt = self._scope_stack.get(pn, "f2c_integer")
                                         self._emit(f"{_safe_ident(pn)} = reinterpret_cast<{pt}*>({_safe_ident(alias_name)});")
         # After a subroutine call, also update pointees for Cray pointer vars in COMMON
         # (COMMON variables are shared across call boundaries and may be modified by
         #  the called subroutine even when not passed as arguments)
         for pn, pv in list(self._pointee_map.items()):
             if pv in self._common_var_names:
-                pt = self._local_var_types.get(pn, "f2c_integer")
+                pt = self._scope_stack.get(pn, "f2c_integer")
                 self._emit(f"{_safe_ident(pn)} = reinterpret_cast<{pt}*>(*reinterpret_cast<f2c_ptr_int*>(&{_safe_ident(pv)}));")
         for alt_var, alt_labels_list in alt_labels:
             for i, lbl in enumerate(alt_labels_list):
@@ -13004,7 +13008,7 @@ class CppGenerator:
         elif var:
             if var in self._do_vars and var not in self._common_var_names:
                 self._emit(f"for (f2c_integer {var} = {start}; {var} {comp_op} {end}; {var} += {step}) {{")
-            elif var not in self._emitted_vars and var not in self._local_var_types and var not in self._common_var_names:
+            elif var not in self._emitted_vars and var not in self._scope_stack and var not in self._common_var_names:
                 # DO variable not tracked in _do_vars (may have been removed
                 # by -= declared logic for implicit I-N range variables).
                 # Declare inline to avoid "not declared in this scope" errors.
@@ -13743,7 +13747,7 @@ class CppGenerator:
                         iname = item.get("name", "").lower()
                         dims = self._get_var_dim(iname)
                         if dims and (iname in self._common_var_names or
-                                     "arr_view" in self._local_var_types.get(iname, "") or "arr<" in self._local_var_types.get(iname, "")):
+                                     "arr_view" in self._scope_stack.get(iname, "") or "arr<" in self._scope_stack.get(iname, "")):
                             if iname in self._equiv_write_sizes:
                                 return self._write_item_expr(item)
                             return _safe_ident(iname)
@@ -13801,7 +13805,7 @@ class CppGenerator:
                     iname = item.get("name", "").lower()
                     dims = self._get_var_dim(iname)
                     if dims and (iname in self._common_var_names or
-                                 "arr_view" in self._local_var_types.get(iname, "") or "arr<" in self._local_var_types.get(iname, "")):
+                                 "arr_view" in self._scope_stack.get(iname, "") or "arr<" in self._scope_stack.get(iname, "")):
                         return _safe_ident(iname)
                 return None  # fall through to normal handling
             def _print_items_str(its):
@@ -13832,7 +13836,7 @@ class CppGenerator:
                                 a0 = args[0]
                                 if isinstance(a0, dict) and a0.get("__type__") == "Identifier":
                                     aname = a0.get("name", "").lower()
-                                    atype = self._local_var_types.get(aname, "")
+                                    atype = self._scope_stack.get(aname, "")
                                     if atype == "f2c_double":
                                         parts.append(arg_strs[0])
                                         continue
@@ -13841,7 +13845,7 @@ class CppGenerator:
                                 first_arg = args[0]
                                 if isinstance(first_arg, dict) and first_arg.get("__type__") == "Identifier":
                                     aname = first_arg.get("name", "").lower()
-                                    vtype = self._local_var_types.get(aname, "")
+                                    vtype = self._scope_stack.get(aname, "")
                                     if "arr<" in vtype or "arr_view<" in vtype:
                                         _et = self._arr_element_type(vtype)
                                         parts.append(f"({_safe_ident(aname)}.size() * sizeof({_et}))")
@@ -14413,7 +14417,7 @@ class CppGenerator:
                     self._external_names.add(vname)
                     # Restore declared type if it was recorded from a preceding declaration
                     if vname in self._known_func_declared_types:
-                        self._local_var_types[vname] = self._known_func_declared_types[vname]
+                        self._scope_stack[vname] = self._known_func_declared_types[vname]
             return
         if var_type == "PARAMETER":
             for vi in stmt.get("variables", []):
@@ -14438,14 +14442,14 @@ class CppGenerator:
                     safe_vlow = _safe_ident(vlow)
                     char_type = f"f2c::fstring<{char_len}>"
                     self._emit(f"{char_type} {safe_vlow} = {val_str};")
-                    self._local_var_types[vlow] = char_type
+                    self._scope_stack[vlow] = char_type
                 # Handle HOLLERITH PARAMETER for INTEGER type: 4hSTAT → int bit pattern
                 elif isinstance(value, dict) and value.get("lit_type") == "HOLLERITH":
                     h_str = str(value.get("value", "0"))
                     int_size = self._hollerith_int_size(c_type)
                     int_str = CppGenerator._hollerith_to_f2c_call(h_str, int_size, c_type)
                     self._emit(f"constexpr {c_type} {_safe_ident(vlow)} = {int_str};")
-                    self._local_var_types[vlow] = c_type
+                    self._scope_stack[vlow] = c_type
                 else:
                     expr_str = self._expr_str(value)
                     # COMPLEX literal type must match the target variable type.
@@ -14468,7 +14472,7 @@ class CppGenerator:
                     if not is_constexpr:
                         self._non_constexpr_params.add(vlow)
                     self._emit(f"{kw}{c_type} {_safe_ident(vlow)} = {expr_str};")
-                    self._local_var_types[vlow] = c_type
+                    self._scope_stack[vlow] = c_type
                 self._emitted_vars.add(vlow)
                 self._parameter_vars.add(vlow)
             return
@@ -14507,7 +14511,7 @@ class CppGenerator:
             dims = vi.get("dimension", [])
             # Skip: variable name matches EXTERNAL function — no local variable needed
             if vname in self._external_names:
-                self._local_var_types[vname] = c_type if var_type not in ("", "IMPLICIT") else "f2c_integer"
+                self._scope_stack[vname] = c_type if var_type not in ("", "IMPLICIT") else "f2c_integer"
                 continue
             # Skip: bare-type variable name used as FunctionCall target in this
             # scope (e.g. INTEGER CORWDS used as CORWDS(I,J) — this declares
@@ -14516,7 +14520,7 @@ class CppGenerator:
             # IDATA(24) used as IDATA(I) are array refs, not function calls.
             _func_call_names = getattr(self, '_current_func_call_names', set())
             if vname in _func_call_names and not dims:
-                self._local_var_types[vname] = c_type if var_type not in ("", "IMPLICIT") else "f2c_integer"
+                self._scope_stack[vname] = c_type if var_type not in ("", "IMPLICIT") else "f2c_integer"
                 continue
             # Skip: variable name matches a known function/subroutine defined in this file
             # BUT for EXTERNAL names, record the declared type for ABI type-mismatch handling
@@ -14526,7 +14530,7 @@ class CppGenerator:
             if vname.upper() in self._known_subroutines:
                 if vname in self._external_names:
                     # External function: record type but skip variable declaration
-                    self._local_var_types[vname] = c_type
+                    self._scope_stack[vname] = c_type
                     continue
                 elif var_type and var_type not in ("", "COMMON", "PARAMETER", "SAVE", "IMPLICIT", "EXTERNAL", "DIMENSION"):
                     # Explicit type declaration: local variable takes precedence
@@ -14570,7 +14574,7 @@ class CppGenerator:
                     c_type = f"f2c::fstring<{vi_char_len}>"
                 else:
                     c_type = self._c_type(vi_type)
-                self._local_var_types[vname] = c_type
+                self._scope_stack[vname] = c_type
                 # Don't add to _emitted_vars — PointerStmt handler emits the pointee pointer
                 continue
             # Cray pointer variables: always emit as f2c_ptr_int (pointer-sized integer)
@@ -14579,7 +14583,7 @@ class CppGenerator:
             if vname in ptr_vals:
                 c_type = "f2c_ptr_int"
                 self._emitted_vars.add(vname)
-                self._local_var_types[vname] = c_type
+                self._scope_stack[vname] = c_type
                 self._declared_dims.pop(vname, None)
                 init_str = " = {0}"
                 self._emit(f"f2c_ptr_int {_safe_ident(vname)}{init_str};")
@@ -14712,8 +14716,8 @@ class CppGenerator:
             self._emitted_vars.add(vname)
             # Track variable type for call-site type mismatch detection
             # Skip for arr types (already set by the arr declaration path)
-            if c_type and vname and vname != '_' and "arr<" not in self._local_var_types.get(vname, ""):
-                self._local_var_types[vname] = c_type
+            if c_type and vname and vname != '_' and "arr<" not in self._scope_stack.get(vname, ""):
+                self._scope_stack[vname] = c_type
             # Handle negative or zero char_len (parser couldn't determine length)
             # Use init value length as fallback, or default to 1
             if vi_char_len <= 0:
@@ -14857,9 +14861,9 @@ class CppGenerator:
             if var_type == "CHARACTER":
                 if char_dims:
                     ndim = len(char_dims)
-                    self._local_var_types[vname] = f"f2c::arr<f2c::fstring<{effective_char_len}>, {ndim}>"
+                    self._scope_stack[vname] = f"f2c::arr<f2c::fstring<{effective_char_len}>, {ndim}>"
                 else:
-                    self._local_var_types[vname] = f"f2c::fstring<{effective_char_len}>"
+                    self._scope_stack[vname] = f"f2c::fstring<{effective_char_len}>"
             # CHARACTER handling done; skip generic array/fallback paths below
             if var_type == "CHARACTER":
                 continue
@@ -14889,7 +14893,7 @@ class CppGenerator:
                     _rank = len(dims) if dims else 1
                     _arr_type = f"f2c::arr<{c_type}, {_rank}>"
                     self._emit(f"f2c::arr<{c_type}, {_rank}> {_safe_ident(vname)};")
-                    self._local_var_types[vname] = _arr_type
+                    self._scope_stack[vname] = _arr_type
                     self._declared_dims[vname.lower()] = dims
                     self._vector_vars.add(vname)
                     continue
@@ -14904,7 +14908,7 @@ class CppGenerator:
                     _rank = len(dims) if dims else 1
                     _arr_type = f"f2c::arr<{c_type}, {_rank}>"
                     self._emit(f"{_arr_type} {_safe_ident(vname)};")
-                    self._local_var_types[vname] = _arr_type
+                    self._scope_stack[vname] = _arr_type
                     self._declared_dims[vname.lower()] = dims
                     self._vector_vars.add(vname)
                     continue
@@ -14975,29 +14979,29 @@ class CppGenerator:
                                 else:
                                     _static_kw2 = "static " if (is_static and self.current_function) else ""
                                     self._emit(f"{_static_kw2}{_arr_type} {_sn}({_dim_args});")
-                                self._local_var_types[_sn] = _arr_type
+                                self._scope_stack[_sn] = _arr_type
                             elif _total_elems > 0 and _total_elems < 262144:
                                 # All multi-D arrays use f2c::arr<T, N>
                                 _nd = len(dim_strs)
                                 _static_kw2 = "static " if (is_static and self.current_function) else ""
                                 if _nd == 2:
                                     self._emit(f"{_static_kw2}f2c::arr<{c_type}, 2> {_safe_ident(vname)}({dim_strs[0]}, {dim_strs[1]});")
-                                    self._local_var_types[_safe_ident(vname)] = f"f2c::arr<{c_type}, 2>"
+                                    self._scope_stack[_safe_ident(vname)] = f"f2c::arr<{c_type}, 2>"
                                 elif _nd == 3:
                                     self._emit(f"{_static_kw2}f2c::arr<{c_type}, 3> {_safe_ident(vname)}({dim_strs[0]}, {dim_strs[1]}, {dim_strs[2]});")
-                                    self._local_var_types[_safe_ident(vname)] = f"f2c::arr<{c_type}, 3>"
+                                    self._scope_stack[_safe_ident(vname)] = f"f2c::arr<{c_type}, 3>"
                                 else:
                                     # 4+ dims: use f2c::arr<T, N> with proper rank, flat operator() access
                                     _dim_args = ", ".join(dim_strs)
                                     self._emit(f"{_static_kw2}f2c::arr<{c_type}, {_nd}> {_safe_ident(vname)}({_dim_args});")
-                                    self._local_var_types[_safe_ident(vname)] = f"f2c::arr<{c_type}, {_nd}>"
+                                    self._scope_stack[_safe_ident(vname)] = f"f2c::arr<{c_type}, {_nd}>"
                             else:
                                 # Large or variable-sized array: use f2c::arr
                                 _nd = len(dim_strs)
                                 _static_kw2 = "static " if (is_static and self.current_function) else ""
                                 _dim_args = ", ".join(dim_strs)
                                 self._emit(f"{_static_kw2}f2c::arr<{c_type}, {_nd}> {_safe_ident(vname)}({_dim_args});")
-                                self._local_var_types[_safe_ident(vname)] = f"f2c::arr<{c_type}, {_nd}>"
+                                self._scope_stack[_safe_ident(vname)] = f"f2c::arr<{c_type}, {_nd}>"
                                 self._vector_vars.add(vname)
                         elif len(dim_strs) == 1:
                             dim_expr = dim_strs[0]
@@ -15045,7 +15049,7 @@ class CppGenerator:
                                         # arr would resize to 1 element, corrupting the buffer.
                                         if not init_str.startswith(" = {0}"):
                                             self._emit(f"{_flat_name} = {init_str[3:]};")
-                                    self._local_var_types[_sn1] = f"f2c::arr<{c_type}, {_n_dim}>"
+                                    self._scope_stack[_sn1] = f"f2c::arr<{c_type}, {_n_dim}>"
                                     if vname not in self._declared_dims:
                                         self._declared_dims[vname] = list(_orig_md)
                                 else:
@@ -15076,16 +15080,16 @@ class CppGenerator:
                                         self._emit(f"{_sn1} = {init_str[3:]};")
                                     elif init_str.startswith(" = ") and is_static and self.current_function:
                                         self._static_arr_inits.append(f"{_sn1} = {init_str[3:]};")
-                                self._local_var_types[_sn1] = f"f2c::arr<{c_type}>"
+                                self._scope_stack[_sn1] = f"f2c::arr<{c_type}>"
                         else:
                             self._emit(f"{static_kw}f2c::arr<{c_type}> {_safe_ident(vname)}(1);")
-                            self._local_var_types[_safe_ident(vname)] = f"f2c::arr<{c_type}>"
+                            self._scope_stack[_safe_ident(vname)] = f"f2c::arr<{c_type}>"
                             _skip_init = (is_static and self.current_function and init_str == " = {0}")
                             if init_str.startswith(" = {") and not _skip_init:
                                 self._emit(f"{_safe_ident(vname)} = {init_str[3:]};")
                     else:
                         self._emit(f"{static_kw}f2c::arr<{c_type}> {_safe_ident(vname)}(1);")
-                        self._local_var_types[_safe_ident(vname)] = f"f2c::arr<{c_type}>"
+                        self._scope_stack[_safe_ident(vname)] = f"f2c::arr<{c_type}>"
                         _skip_init = (is_static and init_str == " = {0}")
                         if init_str.startswith(" = {") and not _skip_init:
                             self._emit(f"{_safe_ident(vname)} = {init_str[3:]};")
@@ -15097,7 +15101,7 @@ class CppGenerator:
                 # Scalar POINTER: emit as C++ pointer initialized to nullptr
                 self._emit(f"{c_type}* {_safe_ident(vname)} = nullptr;")
                 self._emitted_vars.add(vname)
-                self._local_var_types[vname] = f"{c_type}*"
+                self._scope_stack[vname] = f"{c_type}*"
                 continue
             else:
                 # Skip if this is an EXTERNAL function name (not a local variable)
@@ -15122,13 +15126,13 @@ class CppGenerator:
             # Skip if it's a subroutine parameter (already declared via cast)
             if ptr_name not in self._emitted_vars and ptr_name not in self._common_var_names:
                 # Also skip if already declared (e.g. as subroutine parameter)
-                if ptr_name not in self._local_var_types:
+                if ptr_name not in self._scope_stack:
                     self._emit(f"f2c_ptr_int {_safe_ident(ptr_name)};")
                     self._emitted_vars.add(ptr_name)
-                    self._local_var_types[ptr_name] = "f2c_ptr_int"
+                    self._scope_stack[ptr_name] = "f2c_ptr_int"
 
             # Determine the pointee's C type from previously registered info
-            pointee_type = self._local_var_types.get(pointee_name, "f2c_integer")
+            pointee_type = self._scope_stack.get(pointee_name, "f2c_integer")
 
             # Emit the pointee declaration
             if pointee_name not in self._emitted_vars:
@@ -15140,7 +15144,7 @@ class CppGenerator:
                         arr_type = f"f2c::arr<{pointee_type}>"
                     else:
                         arr_type = f"f2c::arr<{pointee_type}, {rank}>"
-                    self._local_var_types[pointee_name] = arr_type
+                    self._scope_stack[pointee_name] = arr_type
                     # Build dimension expression for construction: extract explicit sizes
                     dim_exprs = []
                     all_explicit = True
@@ -15198,7 +15202,7 @@ class CppGenerator:
             # (COMMON vars are references, not regular variables, so no assignment
             #  statement exists to trigger the pointee auto-update in _emit_assignment)
             if ptr_name in self._common_var_names:
-                arr_type = self._local_var_types.get(pointee_name, "")
+                arr_type = self._scope_stack.get(pointee_name, "")
                 if "arr<" in arr_type:
                     ptr_cast = f"reinterpret_cast<{pointee_type}*>({ptr_val})"
                     if all_explicit and dim_exprs:
@@ -15209,8 +15213,8 @@ class CppGenerator:
                     self._emit(f"{_safe_ident(pointee_name)} = reinterpret_cast<{pointee_type}*>({ptr_val});")
             # If the pointer is already declared (e.g. subroutine parameter or
             # EQUIVALENCE alias), initialize pointee from the pointer's value.
-            elif ptr_name in self._local_var_types and (ptr_previously_emitted or ptr_name not in self._emitted_vars):
-                arr_type = self._local_var_types.get(pointee_name, "")
+            elif ptr_name in self._scope_stack and (ptr_previously_emitted or ptr_name not in self._emitted_vars):
+                arr_type = self._scope_stack.get(pointee_name, "")
                 if "arr<" in arr_type:
                     ptr_cast = f"reinterpret_cast<{pointee_type}*>({_safe_ident(ptr_name)})"
                     if all_explicit and dim_exprs:
@@ -15306,7 +15310,7 @@ class CppGenerator:
                     aname = a.get("name", "").lower()
                     for pn, pv in list(self._pointee_map.items()):
                         if pv == aname:
-                            pt = self._local_var_types.get(pn, "f2c_integer")
+                            pt = self._scope_stack.get(pn, "f2c_integer")
                             self._emit(f"{_safe_ident(pn)} = reinterpret_cast<{pt}*>({_safe_ident(aname)});")
 
     def _infer_expr_type(self, node) -> str:
@@ -15347,7 +15351,7 @@ class CppGenerator:
             for side in (left, right):
                 if isinstance(side, dict) and side.get("__type__") == "Identifier":
                     vn = side.get("name", "").lower()
-                    vt = self._local_var_types.get(vn, "")
+                    vt = self._scope_stack.get(vn, "")
                     if "f2c_integer" in vt or vt in ("int32_t", "int64_t", "int"):
                         return "f2c_integer"
                     if "f2c_real" in vt or vt in ("float", "double"):
@@ -15355,7 +15359,7 @@ class CppGenerator:
             return left_type or right_type or ""
         if ntype == "Identifier":
             vn = node.get("name", "").lower()
-            vt = self._local_var_types.get(vn, "")
+            vt = self._scope_stack.get(vn, "")
             if "f2c_integer" in vt or vt in ("int32_t", "int64_t", "int"):
                 return "f2c_integer"
             if "f2c_real" in vt or vt in ("float", "double"):
@@ -15418,7 +15422,7 @@ class CppGenerator:
             if "REAL" in _vt_name or "DOUBLE" in _vt_name:
                 return "f2c_real"
         # Check _local_var_types for array container types or direct type
-        lvt = self._local_var_types.get(aname, "")
+        lvt = self._scope_stack.get(aname, "")
         if lvt:
             et = self._arr_element_type(lvt)
             if et != lvt:
@@ -15533,7 +15537,7 @@ class CppGenerator:
             if dims and len(dims) > 0:
                 return ("", f"&{_safe_ident(aname)}[0]")
             # Scalar identifier: use declared type from current scope
-            vtype = self._local_var_types.get(aname, "")
+            vtype = self._scope_stack.get(aname, "")
             if not vtype:
                 first = aname[0].lower() if aname else ''
                 vtype = "f2c_integer" if first in 'ijklmn' else "f2c_real"
@@ -15598,7 +15602,7 @@ class CppGenerator:
                         vtype = "f2c_logical"
                 elif otype == "Identifier":
                     aname = operand.get("name", "").lower()
-                    vtype = self._local_var_types.get(aname, "")
+                    vtype = self._scope_stack.get(aname, "")
                     if not vtype:
                         first = aname[0].lower() if aname else ''
                         vtype = "f2c_integer" if first in 'ijklmn' else "f2c_real"
@@ -15641,7 +15645,7 @@ class CppGenerator:
             if not func_ret:
                 # Also check _local_var_types (used in _emit_program for EXTERNAL
                 # declarations with explicit types).
-                func_ret = self._local_var_types.get(aname, "")
+                func_ret = self._scope_stack.get(aname, "")
             if func_ret:
                 vtype = func_ret
             else:
@@ -15676,7 +15680,7 @@ class CppGenerator:
                 return "f2c_integer"
             if nt == "Identifier":
                 aname = n.get("name", "").lower()
-                vt = self._local_var_types.get(aname, "")
+                vt = self._scope_stack.get(aname, "")
                 if vt:
                     return vt
                 first = aname[0].lower() if aname else ''
@@ -15709,7 +15713,7 @@ class CppGenerator:
         # otherwise fall through to implicit typing (skip function-specific checks).
         arr_dims = self._get_var_dim(name)
         if arr_dims:
-            var_type = self._local_var_types.get(name, "")
+            var_type = self._scope_stack.get(name, "")
             if var_type:
                 if "arr<" in var_type:
                     # f2c::arr<T,N> → T (local arrays)
@@ -16150,7 +16154,7 @@ class CppGenerator:
                             idx_strs.append(f"({self._expr_str(idx)} - {lb})")
                 if len(idx_strs) > 1:
                     # Check for arr-based char arrays — use operator()
-                    _vtype = self._local_var_types.get(name_raw, "")
+                    _vtype = self._scope_stack.get(name_raw, "")
                     if "arr<" in _vtype or "arr_view" in _vtype:
                         _adj = []
                         for i, idx in enumerate(indices):
@@ -16173,7 +16177,7 @@ class CppGenerator:
                                 stride_parts.append(sz_str)
                     return f"{name}[{' + '.join(flat_parts)}]"
                 # 1D arr/arr_view: use operator() with 1-based index
-                _vtype = self._local_var_types.get(name_raw, "")
+                _vtype = self._scope_stack.get(name_raw, "")
                 if ("arr<" in _vtype or "arr_view" in _vtype) and len(idx_strs) == 1:
                     _idx = self._expr_str(indices[0]) if not (isinstance(indices[0], list) and len(indices[0]) >= 2) else self._expr_str(indices[0][0])
                     _lb = self._dim_lower_bound(0, name_raw)
@@ -16220,7 +16224,7 @@ class CppGenerator:
             # source indices (expr - lb + 1) to avoid (2-1)+1 round-trip.
             # Each dimension has its own lower bound.
             if len(idx_strs) > 1:
-                var_type = self._local_var_types.get(name_raw, "")
+                var_type = self._scope_stack.get(name_raw, "")
                 if ("common_arr2d" in var_type or "arr_view" in var_type or "arr<" in var_type or "col_arr2d" in var_type) and len(idx_strs) == 2:
                     idx1 = self._expr_str(indices[0]) if not (isinstance(indices[0], list) and len(indices[0]) >= 2) else self._expr_str(indices[0][0])
                     idx2 = self._expr_str(indices[1]) if not (isinstance(indices[1], list) and len(indices[1]) >= 2) else self._expr_str(indices[1][0])
@@ -16261,7 +16265,7 @@ class CppGenerator:
                 return f"{name}[{' + '.join(flat_parts)}]"
             # For 1D f2c::arr/arr_view, use 1-based operator() instead of 0-based operator[]
             if len(idx_strs) == 1:
-                _vtype = self._local_var_types.get(name_raw, "")
+                _vtype = self._scope_stack.get(name_raw, "")
                 if "arr<" in _vtype or "arr_view" in _vtype:
                     _idx0 = self._expr_str(indices[0]) if not (isinstance(indices[0], list) and len(indices[0]) >= 2) else self._expr_str(indices[0][0])
                     _lb0 = self._dim_lower_bound(0, name_raw)
@@ -16297,7 +16301,7 @@ class CppGenerator:
                 args = node.get("args", [])
                 name_raw = node.get("name", "")
                 # If this uses operator() (f2c::arr type), emit 1-based call
-                _vtype = self._local_var_types.get(name, "")
+                _vtype = self._scope_stack.get(name, "")
                 if "arr<" in _vtype or "arr_view" in _vtype:
                     _adj = []
                     for i, idx in enumerate(args):
@@ -16374,7 +16378,7 @@ class CppGenerator:
                 elif isinstance(arg0, dict) and arg0.get("__type__") == "Identifier":
                     # Look up the type of the identifier to determine kind
                     aname = arg0.get("name", "").lower()
-                    ftype = self._local_var_types.get(aname, "")
+                    ftype = self._scope_stack.get(aname, "")
                     if ftype in ("f2c_real", "float"):
                         return str(self.real_width)
                     elif ftype in ("f2c_dcomplex", "double", "f2c_dcomplex"):
@@ -16463,7 +16467,7 @@ class CppGenerator:
                     first_arg = args[0]
                     if isinstance(first_arg, dict) and first_arg.get("__type__") == "Identifier":
                         aname = first_arg.get("name", "").lower()
-                        vtype = self._local_var_types.get(aname, "")
+                        vtype = self._scope_stack.get(aname, "")
                         if "arr<" in vtype or "arr_view<" in vtype:
                             _et = self._arr_element_type(vtype)
                             return f"({_safe_ident(aname)}.size() * sizeof({_et}))"
@@ -16493,7 +16497,7 @@ class CppGenerator:
                     a0 = args[0]
                     if isinstance(a0, dict) and a0.get("__type__") == "Identifier":
                         aname = a0.get("name", "").lower()
-                        atype = self._local_var_types.get(aname, "")
+                        atype = self._scope_stack.get(aname, "")
                         # f2c_double is always double regardless of -i8/-r8 flags
                         if atype == "f2c_double":
                             return arg_strs[0]
@@ -16512,7 +16516,7 @@ class CppGenerator:
                 needs_flatten_fn = False
                 if arr_dims and len(arg_strs) > 1:
                     # Skip flattening for f2c::arr types — operator() handles it
-                    _ftype = self._local_var_types.get(name.lower(), "")
+                    _ftype = self._scope_stack.get(name.lower(), "")
                     if "arr<" in _ftype or "arr_view" in _ftype:
                         needs_flatten_fn = False
                     else:
@@ -16545,7 +16549,7 @@ class CppGenerator:
                 # arg_strs are Fortran-based indices (may use ido loop variables
                 # with non-1 lower bounds); operator() expects 1-based.
                 name_low = name.lower()
-                var_type = self._local_var_types.get(name_low, "")
+                var_type = self._scope_stack.get(name_low, "")
                 if ("common_arr2d" in var_type or "arr_view" in var_type or "arr<" in var_type or "col_arr2d" in var_type) and len(arg_strs) == 2:
                     arg0 = arg_strs[0]
                     arg1 = arg_strs[1]
@@ -16618,7 +16622,7 @@ class CppGenerator:
                                 call_args.append(f"_f2c_base_{aname}")
                                 hidden_len_args.append(f"_f2c_len_{aname}")
                             elif self._get_var_dim(aname):
-                                _arg_type = self._local_var_types.get(aname, "")
+                                _arg_type = self._scope_stack.get(aname, "")
                                 if "f2c::fstring" in _arg_type:
                                     call_args.append(f"{safe_name}[0].data()")
                                     hidden_len_args.append(f"{safe_name}[0].capacity()")
@@ -16701,7 +16705,7 @@ class CppGenerator:
                     # from the actual return type, cast the function pointer to simulate
                     # Fortran's ABI register-mismatch behavior (return read from wrong reg).
                     if name in self._external_names:
-                        declared_type = self._local_var_types.get(name, "")
+                        declared_type = self._scope_stack.get(name, "")
                         actual_type = self._func_ret_types.get(name, "")
                         if declared_type and actual_type and declared_type != actual_type:
                             n_args = len(all_call_args)
@@ -16779,7 +16783,7 @@ class CppGenerator:
                             call_args.append(f"_f2c_base_{aname}")
                             hidden_len_args.append(f"_f2c_len_{aname}")
                         elif self._get_var_dim(aname):
-                            _arg_type = self._local_var_types.get(aname, "")
+                            _arg_type = self._scope_stack.get(aname, "")
                             if "f2c::fstring" in _arg_type:
                                 call_args.append(f"{safe_name}[0].data()")
                                 hidden_len_args.append(f"{safe_name}[0].capacity()")
@@ -16822,7 +16826,7 @@ class CppGenerator:
                     return _char_tmp
                 # Check for EXTERNAL type mismatch in the lower path too
                 if name in self._external_names:
-                    declared_type = self._local_var_types.get(name, "")
+                    declared_type = self._scope_stack.get(name, "")
                     actual_type = self._func_ret_types.get(name, "")
                     if declared_type and actual_type and declared_type != actual_type:
                         n_args = len(all_call_args)
@@ -16910,7 +16914,7 @@ class CppGenerator:
                 # Check left side: if right is HOLLERITH, determine type from left
                 if isinstance(right_node, dict) and right_node.get("__type__") == "Literal" and right_node.get("lit_type") == "HOLLERITH":
                     other_name = _get_node_name(left_node)
-                    other_type = self._local_var_types.get(other_name, "") if other_name else ""
+                    other_type = self._scope_stack.get(other_name, "") if other_name else ""
                     if other_type and ("string" in other_type.lower() or "fstring" in other_type.lower() or other_type == "char"):
                         chars = CppGenerator._hollerith_to_chars(str(right_node.get("value", "0")))
                         right = '"' + chars + '"'
@@ -16921,7 +16925,7 @@ class CppGenerator:
                 # Check right side: if left is HOLLERITH, determine type from right
                 if isinstance(left_node, dict) and left_node.get("__type__") == "Literal" and left_node.get("lit_type") == "HOLLERITH":
                     other_name = _get_node_name(right_node)
-                    other_type = self._local_var_types.get(other_name, "") if other_name else ""
+                    other_type = self._scope_stack.get(other_name, "") if other_name else ""
                     if other_type and ("string" in other_type.lower() or "fstring" in other_type.lower() or other_type == "char"):
                         chars = CppGenerator._hollerith_to_chars(str(left_node.get("value", "0")))
                         left = '"' + chars + '"'
@@ -16932,7 +16936,7 @@ class CppGenerator:
                 # CHARACTER literal compared with real target: wrap with hollerith_to_real
                 if isinstance(right_node, dict) and right_node.get("__type__") == "Literal" and right_node.get("lit_type") == "CHARACTER":
                     other_name = _get_node_name(left_node)
-                    other_type = self._local_var_types.get(other_name, "") if other_name else ""
+                    other_type = self._scope_stack.get(other_name, "") if other_name else ""
                     if other_type and ("real" in other_type.lower() or "double" in other_type.lower()):
                         raw = str(right_node.get("value", ""))
                         inner = ""
@@ -16947,7 +16951,7 @@ class CppGenerator:
                             right = f'f2c::hollerith<f2c_real>("{escaped}")'
                 if isinstance(left_node, dict) and left_node.get("__type__") == "Literal" and left_node.get("lit_type") == "CHARACTER":
                     other_name = _get_node_name(right_node)
-                    other_type = self._local_var_types.get(other_name, "") if other_name else ""
+                    other_type = self._scope_stack.get(other_name, "") if other_name else ""
                     if other_type and ("real" in other_type.lower() or "double" in other_type.lower()):
                         raw = str(left_node.get("value", ""))
                         inner = ""
@@ -16977,12 +16981,12 @@ class CppGenerator:
                 # can't be compared directly in C++.
                 if isinstance(right_node, dict) and right_node.get("__type__") == "Literal" and right_node.get("lit_type") == "COMPLEX":
                     other_name = _get_node_name(left_node)
-                    other_type = self._local_var_types.get(other_name, "") if other_name else ""
+                    other_type = self._scope_stack.get(other_name, "") if other_name else ""
                     if other_type and "f2c_dcomplex" in other_type:
                         right = right.replace("f2c_complex{", "f2c_dcomplex{", 1)
                 if isinstance(left_node, dict) and left_node.get("__type__") == "Literal" and left_node.get("lit_type") == "COMPLEX":
                     other_name = _get_node_name(right_node)
-                    other_type = self._local_var_types.get(other_name, "") if other_name else ""
+                    other_type = self._scope_stack.get(other_name, "") if other_name else ""
                     if other_type and "f2c_dcomplex" in other_type:
                         left = left.replace("f2c_complex{", "f2c_dcomplex{", 1)
             # Check for operator overloading: operator(+), operator(*), etc.
@@ -17040,7 +17044,7 @@ class CppGenerator:
                         is_int_exp = True
                     elif right_node.get("__type__") == "Identifier":
                         rname = right_node.get("name", "").lower()
-                        rtype = self._local_var_types.get(rname, "")
+                        rtype = self._scope_stack.get(rname, "")
                         # Types like "f2c_integer" or "int" indicate integer exponents
                         if "f2c_integer" in rtype or rtype == "int":
                             is_int_exp = True
@@ -17075,7 +17079,7 @@ class CppGenerator:
                     if _is_array_node(orig):
                         nm = orig.get("name", "").lower()
                         fnm = _safe_ident(nm)
-                        raw_type = self._local_var_types.get(nm, "f2c_real")
+                        raw_type = self._scope_stack.get(nm, "f2c_real")
                         # Skip wrapper for f2c::arr types — unified arr uses Eigen::Map internally
                         if "arr<" in raw_type or "col_arr" in raw_type:
                             # Just record to prevent fallthrough to else
@@ -17126,7 +17130,7 @@ class CppGenerator:
                         return n.get("lit_type", "") in ("REAL", "DOUBLE", "COMPLEX")
                     if nt == "Identifier":
                         vn = n.get("name", "").lower()
-                        vt = self._local_var_types.get(vn, "")
+                        vt = self._scope_stack.get(vn, "")
                         if not vt:
                             return False
                         tl = vt.lower()

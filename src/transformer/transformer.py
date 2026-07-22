@@ -295,30 +295,40 @@ class FortranToCppTransformer:
         name = unit.get("name", "").lower()
         params = self._transform_params(unit.get("params", []))
         body_stmts: List[CppStatement] = []
-        # First pass: collect declared variable types
         declared: Dict[str, CppType] = {}
+
+        # Collect DATA initializers
+        data_inits: Dict[str, str] = {}
+        for stmt in unit.get("body", []):
+            if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
+                self._collect_data_init(stmt, data_inits)
+
+        # First pass: collect declared variable types
         for stmt in unit.get("body", []):
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                 self._collect_declared_types(stmt, declared)
 
-        # Second pass: transform statements
+        # Second pass: transform statements (applying DATA inits)
         for stmt in unit.get("body", []):
             s = self._transform_statement(stmt, declared)
             if s is not None:
-                body_stmts.extend(s if isinstance(s, list) else [s])
+                for s_item in (s if isinstance(s, list) else [s]):
+                    if isinstance(s_item, CppVarDecl):
+                        vname = s_item.name.lower()
+                        if vname in data_inits:
+                            s_item.init = data_inits[vname]
+                            s_item.is_static = True
+                    body_stmts.append(s_item)
 
         # Void* dereference block needs type info from declarations
         for p in params:
             if p.is_void_ptr:
                 pname = p.name
-                # Look up type from declared variables or use default
                 cpp_type = declared.get(pname.lower())
                 if cpp_type is None:
-                    # Default to f2c_real (matches old generator's implicit typing)
                     cpp_type = CppFundamentalType("f2c_real", 4)
                 p.type = cpp_type
 
-        # Use F2C_ABI_PROC macro name
         func_name = f"F2C_ABI_PROC({name})"
 
         return CppFunction(
@@ -422,6 +432,16 @@ class FortranToCppTransformer:
             return self._transform_if(stmt)
         elif tt == "DoLoop":
             return self._transform_do(stmt)
+        elif tt == "ArithmeticIf":
+            return self._transform_arithmetic_if(stmt)
+        elif tt == "ComputedGoto":
+            return self._transform_computed_goto(stmt)
+        elif tt == "SelectCase":
+            return self._transform_select_case(stmt)
+        elif tt == "WhereConstruct":
+            return self._transform_where(stmt)
+        elif tt == "ForallConstruct":
+            return self._transform_forall(stmt)
         elif tt == "Goto":
             return self._transform_goto(stmt)
         elif tt == "Return":
@@ -762,6 +782,64 @@ class FortranToCppTransformer:
     def _transform_return(self, stmt: dict) -> Optional[List[CppStatement]]:
         """Transform a RETURN statement."""
         return [CppReturn()]
+
+    def _transform_arithmetic_if(self, stmt: dict) -> Optional[List[CppStatement]]:
+        """Transform an Arithmetic IF: IF (X) NEG, ZERO, POS."""
+        expr = self._transform_expr(stmt.get("expression"))
+        neg = stmt.get("neg_label", 0)
+        zero = stmt.get("zero_label", 0)
+        pos = stmt.get("pos_label", 0)
+        if expr is None or not (neg or zero or pos):
+            return None
+        return [CppExprStmt(
+            f"if ({expr} < 0) goto label_{neg}; "
+            f"else if ({expr} == 0) goto label_{zero}; "
+            f"else goto label_{pos};"
+        )]
+
+    def _transform_computed_goto(self, stmt: dict) -> Optional[List[CppStatement]]:
+        """Transform a Computed GOTO: GOTO (L1, L2, L3), I."""
+        labels = stmt.get("labels", [])
+        expr = self._transform_expr(stmt.get("expression"))
+        if not labels or expr is None:
+            return None
+        cases = []
+        for i, lbl in enumerate(labels):
+            cases.append(f"case {i + 1}: goto label_{lbl};")
+        return [CppExprStmt(f"switch ({expr}) {{ {' '.join(cases)} }}")]
+
+    def _transform_select_case(self, stmt: dict) -> Optional[List[CppStatement]]:
+        """Transform a SELECT CASE into a switch statement."""
+        expr = self._transform_expr(stmt.get("select_expr"))
+        if expr is None:
+            return None
+        cases = stmt.get("cases", [])
+        cpp_cases = []
+        for case in cases:
+            case_exprs = case.get("case_value", [])
+            body_stmts = []
+            for s in case.get("body", []):
+                r = self._transform_statement(s, {})
+                if r:
+                    body_stmts.extend(r if isinstance(r, list) else [r])
+            if case_exprs:
+                for cv in case_exprs:
+                    cpp_cases.append(CppCase(
+                        value=self._transform_expr(cv) or "?",
+                        body=list(body_stmts),
+                    ))
+            else:
+                cpp_cases.append(CppCase(value="", body=body_stmts, is_default=True))
+        return [CppSwitch(expr=expr, cases=cpp_cases)]
+
+    def _transform_where(self, stmt: dict) -> Optional[List[CppStatement]]:
+        """Transform a WHERE construct."""
+        # Simplified: emit a for loop with the mask
+        return None  # Not yet implemented
+
+    def _transform_forall(self, stmt: dict) -> Optional[List[CppStatement]]:
+        """Transform a FORALL construct."""
+        return None  # Not yet implemented
 
     # ═══════════════════════════════════════════════════════════════
     # I/O

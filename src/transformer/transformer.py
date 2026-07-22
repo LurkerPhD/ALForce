@@ -1,0 +1,617 @@
+"""
+Fortran AST → C++ IR transformer.
+
+Reads the Fortran AST (from ``parse.json``) and semantic analysis
+results (from ``analyze.json``) and produces CppIR nodes ready for
+the emitter.
+
+This is designed for incremental implementation: individual node-type
+handlers are added one at a time as the shadow-mode comparison drives
+them.
+"""
+
+from __future__ import annotations
+from typing import Dict, List, Optional, Set, Any
+
+from src.ast_nodes import (
+    INTRINSIC_NAMES, FORTRAN_TO_C_TYPE,
+)
+from src.cpp_ir import (
+    CppTranslationUnit, CppExternBlock,
+    CppFunction, CppParam,
+    CppStatement, CppCompound, CppVarDecl, CppExprStmt, CppReturn,
+    CppFor, CppIf, CppGoto, CppLabel, CppSwitch, CppCase,
+    CppIoStmt, CppGlobalVar, CppCommonBlock, CppCommonMember,
+    CppDataInit,
+    CppType, CppFundamentalType, CppArrayType, CppStringType,
+    CppPointerType, CppNamedType,
+    cpp_type_to_dict, cpp_type_from_dict,
+)
+from src.type_mapping import fortran_type_str_to_cpp, TypeMappingFlags
+
+
+class FortranToCppTransformer:
+    """Transform the Fortran AST into CppIR nodes.
+
+    Usage::
+
+        transformer = FortranToCppTransformer(config)
+        tu = transformer.transform_file(file_info, analyze_result)
+        cpp_text = emitter.emit_translation_unit(tu)
+    """
+
+    def __init__(self, config: dict = None):
+        self.config = config or {}
+        self.int_width = self.config.get("int_width", 4)
+        self.real_width = self.config.get("real_width", 4)
+        self.fortran_compiler = self.config.get("fortran_compiler", "gfortran")
+        self._type_flags = TypeMappingFlags(
+            int_width=self.int_width,
+            real_width=self.real_width,
+        )
+        # Call graph and cross-file info from analyze.json
+        self._func_def_file: Dict[str, str] = {}   # func_name -> file_id
+        self._call_graph: List[dict] = []
+        self._common_blocks: List[dict] = []
+        self._global_symbols: dict = {}
+
+    # ═══════════════════════════════════════════════════════════════
+    # File-level entry point
+    # ═══════════════════════════════════════════════════════════════
+
+    def transform_file(self, file_info: dict,
+                       analyze_result: dict = None) -> Optional[CppTranslationUnit]:
+        """Transform a single parsed file into a CppTranslationUnit.
+
+        Returns ``None`` if the file can't be handled (e.g., has syntax errors,
+        or no supported constructs yet).
+        """
+        if file_info.get("status") != "ok":
+            return None
+
+        source_path = file_info.get("source_path", "")
+        base = self._basename(source_path)
+        units = file_info.get("units", [])
+
+        # Load cross-file data from analyze_result
+        self._load_analyze(analyze_result)
+
+        # Build the translation unit
+        includes = []
+        extern_blocks = []
+        global_vars = []
+        common_refs = []
+        forward_decls = []
+
+        for unit in units:
+            unit_type = unit.get("__type__", "")
+            if unit_type == "Module":
+                # Modules are handled via stubs, skip for now
+                continue
+            if unit_type in ("Program", "Subroutine", "Function", "BlockData"):
+                func = self._transform_unit(unit, source_path)
+                if func is not None:
+                    extern_blocks.append(CppExternBlock(functions=[func]))
+                continue
+
+        if not extern_blocks:
+            return None  # Nothing we can handle
+
+        # Build header name
+        ext = os.path.splitext(source_path)[1] if 'os' in dir() else ".f"
+        hdr_name = f"{base}.h"
+
+        tu = CppTranslationUnit(
+            source_path=source_path,
+            header_name=hdr_name,
+            includes=includes,
+            extern_c_blocks=extern_blocks,
+            global_vars=global_vars,
+            common_blocks=common_refs,
+            forward_decls=forward_decls,
+        )
+        return tu
+
+    def _basename(self, path: str) -> str:
+        """Return the stem (no dir, no ext) of a file path."""
+        import os
+        return os.path.splitext(os.path.basename(path))[0]
+
+    def _load_analyze(self, analyze_result: dict):
+        """Load cross-file information from semantic analysis."""
+        if not analyze_result:
+            return
+        self._call_graph = analyze_result.get("call_graph", [])
+        self._common_blocks = analyze_result.get("common_blocks", [])
+        self._global_symbols = analyze_result.get("global_symbols", {})
+        # Build func_def_file from call graph
+        for edge in self._call_graph:
+            callee = edge.get("callee", "").lower()
+            f = edge.get("caller_file", "")
+            if callee and f:
+                self._func_def_file[callee] = f
+
+    # ═══════════════════════════════════════════════════════════════
+    # Program unit transformation
+    # ═══════════════════════════════════════════════════════════════
+
+    def _transform_unit(self, unit: dict, source_path: str) -> Optional[CppFunction]:
+        """Transform a Program/Subroutine/Function into a CppFunction."""
+        unit_type = unit.get("__type__", "")
+        name = unit.get("name", "")
+
+        if unit_type == "Subroutine":
+            return self._transform_subroutine(unit)
+        elif unit_type == "Function":
+            return self._transform_function(unit)
+        elif unit_type == "Program":
+            return self._transform_program(unit)
+        elif unit_type == "BlockData":
+            # Block data is emitted as global COMMON initialization
+            return None
+        return None
+
+    def _transform_program(self, unit: dict) -> CppFunction:
+        """Transform a Fortran PROGRAM into a ``main()`` function."""
+        body_stmts: List[CppStatement] = []
+        for stmt in unit.get("body", []):
+            s = self._transform_statement(stmt, {})
+            if s is not None:
+                body_stmts.extend(s if isinstance(s, list) else [s])
+
+        return CppFunction(
+            name="main",
+            return_type=CppFundamentalType("int", 4),
+            params=[CppParam("argc", CppFundamentalType("int", 4), is_void_ptr=False),
+                    CppParam("argv", CppPointerType(pointee_type=CppFundamentalType("char", 1)),
+                             is_void_ptr=False)],
+            body=body_stmts,
+        )
+
+    def _transform_subroutine(self, unit: dict) -> CppFunction:
+        """Transform a Fortran SUBROUTINE into a CppFunction."""
+        name = unit.get("name", "").lower()
+        params = self._transform_params(unit.get("params", []))
+        body_stmts: List[CppStatement] = []
+        for stmt in unit.get("body", []):
+            s = self._transform_statement(stmt, {})
+            if s is not None:
+                body_stmts.extend(s if isinstance(s, list) else [s])
+
+        return CppFunction(
+            name=f"{name}_",
+            return_type=CppFundamentalType("void", 0),
+            params=params,
+            body=body_stmts,
+        )
+
+    def _transform_function(self, unit: dict) -> CppFunction:
+        """Transform a Fortran FUNCTION into a CppFunction."""
+        name = unit.get("name", "").lower()
+        ret_type_str = unit.get("return_type", "INTEGER")
+        ret_type = CppFundamentalType(
+            fortran_type_str_to_cpp(ret_type_str, flags=self._type_flags),
+            4,
+        )
+        params = self._transform_params(unit.get("params", []))
+        body_stmts: List[CppStatement] = []
+        for stmt in unit.get("body", []):
+            s = self._transform_statement(stmt, {})
+            if s is not None:
+                body_stmts.extend(s if isinstance(s, list) else [s])
+
+        return CppFunction(
+            name=f"{name}_",
+            return_type=ret_type,
+            params=params,
+            body=body_stmts,
+        )
+
+    def _transform_params(self, params: list) -> List[CppParam]:
+        """Transform Fortran parameter list to CppParam list.
+
+        Parameters come in as dicts with ``{"name": ..., "type": ...}``
+        or as simple strings.
+        """
+        result = []
+        for p in params:
+            if isinstance(p, dict):
+                pname = p.get("name", "")
+            else:
+                pname = str(p)
+            # All Fortran args become void* in the ABI
+            result.append(CppParam(
+                name=pname,
+                type=CppFundamentalType("void", 0),
+                is_void_ptr=True,
+            ))
+        return result
+
+    # ═══════════════════════════════════════════════════════════════
+    # Statement transformation
+    # ═══════════════════════════════════════════════════════════════
+
+    def _transform_statement(self, stmt: dict, declared_vars: dict
+                             ) -> Optional[List[CppStatement]]:
+        """Transform a single Fortran AST statement.
+
+        Returns a list of CppStatements (possibly empty) or None
+        if the statement type is not yet handled.
+        """
+        if not isinstance(stmt, dict):
+            return None
+
+        tt = stmt.get("__type__", "")
+
+        if tt == "Declaration":
+            return self._transform_declaration(stmt, declared_vars)
+        elif tt == "Assignment":
+            return self._transform_assignment(stmt)
+        elif tt == "Call":
+            return self._transform_call(stmt)
+        elif tt == "IfBlock":
+            return self._transform_if(stmt)
+        elif tt == "DoLoop":
+            return self._transform_do(stmt)
+        elif tt == "Goto":
+            return self._transform_goto(stmt)
+        elif tt == "Return":
+            return self._transform_return(stmt)
+        elif tt == "Stop":
+            return [CppExprStmt("return 0")]
+        elif tt == "Write":
+            return self._transform_io(stmt, "write")
+        elif tt == "Read":
+            return self._transform_io(stmt, "read")
+        elif tt == "Print":
+            return self._transform_io(stmt, "print")
+        elif tt == "Format":
+            return None  # FORMAT is referenced at compile time
+        elif tt == "DataStmt":
+            return self._transform_data(stmt)
+        elif tt == "Continue":
+            return [CppExprStmt("/* continue */")]
+        elif tt in ("Entry", "Interface", "UseStmt"):
+            return None  # Handled separately or not supported
+        return None
+
+    # ═══════════════════════════════════════════════════════════════
+    # Declaration transformation
+    # ═══════════════════════════════════════════════════════════════
+
+    def _transform_declaration(self, stmt: dict, declared_vars: dict
+                               ) -> Optional[List[CppStatement]]:
+        """Transform a Declaration statement into CppVarDecl(s)."""
+        var_type = stmt.get("var_type", "")
+        kind = stmt.get("kind", 0)
+        length = stmt.get("length", 0)
+        variables = stmt.get("variables", [])
+        attributes = stmt.get("attributes", [])
+        is_save = "SAVE" in attributes
+
+        stmts = []
+        for vi in variables:
+            vname = vi.get("name", "")
+            dims = vi.get("dimension", [])
+            init_val = vi.get("initial_value", None)
+            char_len = vi.get("char_len", 0) or length
+
+            # Determine the C++ type
+            if var_type.upper().startswith("CHARACTER"):
+                clen = char_len if char_len > 0 else 1
+                cpp_type = CppStringType(length=clen)
+            else:
+                # Use the type mapping
+                cpp_name = fortran_type_str_to_cpp(
+                    var_type, flags=self._type_flags, kind=kind, length=length,
+                )
+                cpp_size = 4  # default
+                if dims:
+                    # Array type
+                    elem_type = CppFundamentalType(name=cpp_name, size=cpp_size)
+                    extents = [self._dim_to_str(d) for d in dims]
+                    cpp_type = CppArrayType(
+                        element_type=elem_type,
+                        extents=extents,
+                    )
+                else:
+                    cpp_type = CppFundamentalType(name=cpp_name, size=cpp_size)
+
+            # Initializer
+            init_str = None
+            if init_val is not None:
+                init_str = self._transform_literal(init_val)
+                if init_str is None:
+                    init_str = "{}"
+
+            decl = CppVarDecl(
+                name=vname,
+                type=cpp_type,
+                init=init_str,
+                is_static=is_save,
+            )
+            declared_vars[vname.lower()] = cpp_type
+            stmts.append(decl)
+
+        return stmts if stmts else None
+
+    def _dim_to_str(self, dim) -> str:
+        """Convert a dimension bound (int, list, or str) to a string expression."""
+        if isinstance(dim, list):
+            # [lower, upper] or [size]
+            if len(dim) == 2:
+                # Range dimension: compute size
+                lo = self._dim_to_str(dim[0])
+                hi = self._dim_to_str(dim[1])
+                return f"({hi} - {lo} + 1)"
+            return self._dim_to_str(dim[0]) if dim else "1"
+        if isinstance(dim, int):
+            return str(dim)
+        return str(dim)
+
+    # ═══════════════════════════════════════════════════════════════
+    # Expression transformation
+    # ═══════════════════════════════════════════════════════════════
+
+    def _transform_expr(self, node) -> Optional[str]:
+        """Transform an expression node to C++ expression text.
+
+        Returns a string (C++ expression) or None if not yet handled.
+        """
+        if node is None or not isinstance(node, dict):
+            return None
+
+        ntype = node.get("__type__", "")
+
+        if ntype == "Literal":
+            return self._transform_literal(node)
+        elif ntype == "Identifier":
+            return node.get("name", "")
+        elif ntype == "BinaryOp":
+            return self._transform_binary_op(node)
+        elif ntype == "UnaryOp":
+            return self._transform_unary_op(node)
+        elif ntype == "ArrayRef":
+            return self._transform_array_ref(node)
+        elif ntype == "FunctionCall":
+            return self._transform_func_call(node)
+        return None
+
+    def _transform_literal(self, node) -> Optional[str]:
+        """Transform a Fortran literal to C++ expression text."""
+        if not isinstance(node, dict):
+            if isinstance(node, (int, float)):
+                return str(node)
+            return str(node) if node is not None else None
+
+        lit_type = node.get("lit_type", "INTEGER")
+        value = node.get("value", "")
+
+        if lit_type == "INTEGER":
+            return str(value)
+        elif lit_type in ("REAL", "DOUBLE"):
+            v = str(value)
+            if "." not in v and "e" not in v and "E" not in v:
+                v += ".0"
+            return v
+        elif lit_type == "COMPLEX":
+            return f"f2c_complex({value})"
+        elif lit_type == "LOGICAL":
+            v = str(value).upper()
+            return "true" if v in (".TRUE.", ".T.", "T", "TRUE") else "false"
+        elif lit_type == "CHARACTER":
+            return f'f2c::fstring("{str(value).strip(chr(39))}")'  # strip single quotes
+        elif lit_type == "HOLLERITH":
+            return str(value)
+        return str(value)
+
+    def _transform_binary_op(self, node: dict) -> Optional[str]:
+        """Transform a binary operation to C++ expression text."""
+        left = self._transform_expr(node.get("left"))
+        right = self._transform_expr(node.get("right"))
+        op = node.get("op", "").upper()
+
+        if left is None or right is None:
+            return None
+
+        op_map = {
+            "+": " + ", "-": " - ", "*": " * ", "/": " / ",
+            "**": "f2c::pow",  # power is a function call
+            ".EQ.": " == ", ".NE.": " != ", ".LT.": " < ", ".LE.": " <= ",
+            ".GT.": " > ", ".GE.": " >= ",
+            ".AND.": " && ", ".OR.": " || ",
+            "==": " == ", "/=": " != ",
+            "<": " < ", "<=": " <= ", ">": " > ", ">=": " >= ",
+            "EQV.": " == ", ".NEQV.": " != ",
+        }
+
+        cpp_op = op_map.get(op)
+        if cpp_op is None:
+            return None
+
+        if op == "**":
+            return f"{cpp_op}({left}, {right})"
+        return f"({left}{cpp_op}{right})"
+
+    def _transform_unary_op(self, node: dict) -> Optional[str]:
+        """Transform a unary operation to C++ expression text."""
+        operand = self._transform_expr(node.get("operand"))
+        op = node.get("op", "").upper()
+        if operand is None:
+            return None
+        if op == "-":
+            return f"-({operand})"
+        if op == ".NOT.":
+            return f"!({operand})"
+        if op == "+":
+            return f"+({operand})"
+        return None
+
+    def _transform_array_ref(self, node: dict) -> Optional[str]:
+        """Transform an array reference ``A(i, j)`` to C++ ``a(i, j)``."""
+        name = node.get("name", "")
+        indices = node.get("indices", [])
+        idx_strs = []
+        for idx in indices:
+            s = self._transform_expr(idx)
+            if s is None:
+                return None
+            idx_strs.append(s)
+        return f"{name}({', '.join(idx_strs)})"
+
+    def _transform_func_call(self, node: dict) -> Optional[str]:
+        """Transform a function call to C++ expression."""
+        name = node.get("name", "")
+        is_intrinsic = node.get("is_intrinsic", False)
+        args = node.get("args", [])
+
+        arg_strs = []
+        for a in args:
+            s = self._transform_expr(a)
+            if s is None:
+                return None
+            arg_strs.append(s)
+
+        if is_intrinsic:
+            # Map to intrinsic library call
+            from src.ast_nodes import FORTRAN_INTRINSIC_TO_C
+            c_name = FORTRAN_INTRINSIC_TO_C.get(name.upper(), f"f2c::{name.lower()}")
+            return f"{c_name}({', '.join(arg_strs)})"
+
+        # User function call
+        return f"{name.lower()}_({', '.join(arg_strs)})"
+
+    # ═══════════════════════════════════════════════════════════════
+    # Assignment
+    # ═══════════════════════════════════════════════════════════════
+
+    def _transform_assignment(self, stmt: dict) -> Optional[List[CppStatement]]:
+        """Transform an assignment ``a = b``."""
+        target = self._transform_expr(stmt.get("target"))
+        value = self._transform_expr(stmt.get("value"))
+        if target is None or value is None:
+            return None
+        return [CppExprStmt(f"{target} = {value}")]
+
+    # ═══════════════════════════════════════════════════════════════
+    # Call statement
+    # ═══════════════════════════════════════════════════════════════
+
+    def _transform_call(self, stmt: dict) -> Optional[List[CppStatement]]:
+        """Transform a CALL statement."""
+        name = stmt.get("name", "")
+        args = stmt.get("args", [])
+        is_intrinsic = stmt.get("is_intrinsic", False)
+
+        arg_strs = []
+        for a in args:
+            s = self._transform_expr(a)
+            if s is None:
+                arg_strs.append("/*unhandled*/")
+            else:
+                arg_strs.append(s)
+
+        if is_intrinsic:
+            from src.ast_nodes import FORTRAN_INTRINSIC_TO_C
+            c_name = FORTRAN_INTRINSIC_TO_C.get(name.upper(), f"f2c::{name.lower()}")
+            return [CppExprStmt(f"{c_name}({', '.join(arg_strs)})")]
+
+        return [CppExprStmt(f"{name.lower()}_({', '.join(arg_strs)})")]
+
+    # ═══════════════════════════════════════════════════════════════
+    # Control flow (stubs)
+    # ═══════════════════════════════════════════════════════════════
+
+    def _transform_if(self, stmt: dict) -> Optional[List[CppStatement]]:
+        """Transform an IF block."""
+        cond = self._transform_expr(stmt.get("condition"))
+        if cond is None:
+            return None
+
+        then_body = []
+        for s in stmt.get("then_body", []):
+            r = self._transform_statement(s, {})
+            if r:
+                then_body.extend(r if isinstance(r, list) else [r])
+
+        else_body = []
+        for s in stmt.get("else_body", []):
+            r = self._transform_statement(s, {})
+            if r:
+                else_body.extend(r if isinstance(r, list) else [r])
+
+        # Handle else-if blocks by nesting
+        for eif in stmt.get("else_if_blocks", []):
+            eif_cond = self._transform_expr(eif.get("condition"))
+            if eif_cond:
+                eif_body = []
+                for s in eif.get("body", []):
+                    r = self._transform_statement(s, {})
+                    if r:
+                        eif_body.extend(r if isinstance(r, list) else [r])
+                # Nest: ... else { if (eif_cond) { eif_body } }
+                else_body.append(CppIf(cond=eif_cond, then_body=eif_body))
+
+        return [CppIf(cond=cond, then_body=then_body, else_body=else_body)]
+
+    def _transform_do(self, stmt: dict) -> Optional[List[CppStatement]]:
+        """Transform a DO loop."""
+        var = stmt.get("var_name", "")
+        start = self._transform_expr(stmt.get("start"))
+        end = self._transform_expr(stmt.get("end"))
+        step = self._transform_expr(stmt.get("step", None))
+
+        if start is None or end is None:
+            return None
+
+        step_str = step or "1"
+        init = f"{var} = {start}"
+        # Determine comparison: >= for negative step, <= for positive
+        cond = f"{var} <= {end}"  # default (positive step)
+        incr = f"++{var}"
+
+        body_stmts = []
+        for s in stmt.get("body", []):
+            r = self._transform_statement(s, {})
+            if r:
+                body_stmts.extend(r if isinstance(r, list) else [r])
+
+        return [CppFor(init=init, cond=cond, incr=incr, body=body_stmts)]
+
+    def _transform_goto(self, stmt: dict) -> Optional[List[CppStatement]]:
+        """Transform a GOTO statement."""
+        target = stmt.get("target_label", 0)
+        if target:
+            return [CppGoto(label=target)]
+        return None
+
+    def _transform_return(self, stmt: dict) -> Optional[List[CppStatement]]:
+        """Transform a RETURN statement."""
+        return [CppReturn()]
+
+    # ═══════════════════════════════════════════════════════════════
+    # I/O (stubs)
+    # ═══════════════════════════════════════════════════════════════
+
+    def _transform_io(self, stmt: dict, kind: str) -> Optional[List[CppStatement]]:
+        """Transform an I/O statement."""
+        unit = stmt.get("unit", 6)
+        fmt = stmt.get("format", "*")
+        io_list = stmt.get("io_list", [])
+
+        args = [str(unit), str(fmt)]
+        for item in io_list:
+            s = self._transform_expr(item)
+            if s:
+                args.append(s)
+
+        return [CppIoStmt(kind=kind, args=args)]
+
+    # ═══════════════════════════════════════════════════════════════
+    # DATA (stub)
+    # ═══════════════════════════════════════════════════════════════
+
+    def _transform_data(self, stmt: dict) -> Optional[List[CppStatement]]:
+        """Transform a DATA statement."""
+        # Simplified: return a no-op for now
+        return [CppExprStmt("/* DATA */")]

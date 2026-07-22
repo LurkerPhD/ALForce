@@ -101,6 +101,10 @@ class FortranToCppTransformer:
         common_refs = []
         forward_decls = []
 
+        # If file contains any BlockData, let old generator handle everything
+        if any(u.get("__type__") == "BlockData" for u in units):
+            return None
+
         for unit in units:
             unit_type = unit.get("__type__", "")
             if unit_type == "Module":
@@ -597,6 +601,21 @@ class FortranToCppTransformer:
             return None  # Handled in the pre-pass (_collect_equiv_info)
         elif tt in ("Entry", "Interface", "UseStmt"):
             return None  # Handled separately or not supported
+
+        # EXIT/CYCLE are ASTNode with specific node_type values
+        # (parser doesn't give them distinct __type__)
+        if tt == "ASTNode":
+            nt = stmt.get("node_type", 0)
+            loop_name = stmt.get("loop_name", "")
+            if nt == 21:  # EXIT
+                if loop_name:
+                    return [CppExprStmt(f"goto {loop_name}_break")]
+                return [CppExprStmt("break")]
+            if nt == 20:  # CYCLE
+                if loop_name:
+                    return [CppExprStmt(f"goto {loop_name}_continue")]
+                return [CppExprStmt("continue")]
+
         return None
 
     # ═══════════════════════════════════════════════════════════════
@@ -754,13 +773,15 @@ class FortranToCppTransformer:
 
         op_map = {
             "+": " + ", "-": " - ", "*": " * ", "/": " / ",
-            "**": "f2c::pow",  # power is a function call
+            "**": "f2c::pow",
             ".EQ.": " == ", ".NE.": " != ", ".LT.": " < ", ".LE.": " <= ",
             ".GT.": " > ", ".GE.": " >= ",
             ".AND.": " && ", ".OR.": " || ",
+            ".NOT.": "!",  # handled in unary
             "==": " == ", "/=": " != ",
             "<": " < ", "<=": " <= ", ">": " > ", ">=": " >= ",
             "EQV.": " == ", ".NEQV.": " != ",
+            ".EQV.": " == ", ".NEQV.": " != ",
         }
 
         cpp_op = op_map.get(op)
@@ -1132,33 +1153,36 @@ class FortranToCppTransformer:
                     fmt_map[label] = str(fmt_str)
         return fmt_map
 
-    def _format_to_str(self, stmt: dict) -> Optional[str]:
-        """Convert a FORMAT specifier to a C++ string expression.
+    @staticmethod
+    def _cpp_escape_format(text: str) -> str:
+        """Escape a FORMAT string for use as a C++ string literal.
 
-        Handles:
-        - ``*`` → None (list-directed)
-        - ``'...'`` → ``\"...\"`` (string literal)
-        - Integer label (fmt_label) → resolved from collected FORMAT statements
+        Escapes ``\"`` and ``\\`` for C++ double-quoted strings.
         """
+        return text.replace("\\", "\\\\").replace('"', '\\"')
+
+    def _format_to_str(self, stmt: dict) -> Optional[str]:
+        """Convert a FORMAT specifier to a C++ string expression."""
         fmt_label = stmt.get("fmt_label", 0)
         fmt = stmt.get("fmt")
 
         if fmt_label:
-            # Format label — look up in _format_labels
             label_text = self._format_labels.get(fmt_label, "")
             if label_text:
-                return f'"{label_text}"'
+                return f'"{self._cpp_escape_format(label_text)}"'
             return None
 
         if fmt is None or fmt == "*":
             return None
         if isinstance(fmt, str):
+            # fmt is like "'(a, i3)'" — Fortran single-quoted
             inner = fmt.strip("'")
-            return f'"{inner}"'
+            return f'"{self._cpp_escape_format(inner)}"'
         if isinstance(fmt, dict):
             ft = fmt.get("__type__", "")
             if ft == "Literal" and fmt.get("lit_type") == "CHARACTER":
-                return str(fmt.get("value", "")).strip("'")
+                raw = str(fmt.get("value", "")).strip("'")
+                return f'"{self._cpp_escape_format(raw)}"'
         return None
 
     def _build_open_args(self, stmt: dict) -> list:

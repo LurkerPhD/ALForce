@@ -189,6 +189,29 @@ class CppEmitter:
         self._w(f"#endif // {guard}")
         return self._flush()
 
+    def emit_common_blocks_header(self, common_blocks: list) -> str:
+        """Emit the shared ``common_blocks.h`` file."""
+        self._w("#ifndef _F2C_COMMON_BLOCKS_H")
+        self._w("#define _F2C_COMMON_BLOCKS_H")
+        self._w("")
+        self._w('#include "runtime/common.h"')
+        self._w("")
+        for cb in common_blocks:
+            sz = cb.size or 8
+            self._w(f"extern char _f2c_common_{cb.cpp_name}[{sz}];")
+        self._w("")
+        self._w("#endif")
+        return self._flush()
+
+    def emit_common_blocks_source(self, common_blocks: list) -> str:
+        """Emit the shared ``common_blocks.cpp`` file."""
+        self._w('#include "runtime/common.h"')
+        self._w("")
+        for cb in common_blocks:
+            sz = cb.size or 8
+            self._w(f"__attribute__((weak)) char _f2c_common_{cb.cpp_name}[{sz}] = {{0}};")
+        return self._flush()
+
     # ── Functions ─────────────────────────────────────────────────
 
     def emit_function(self, func: CppFunction):

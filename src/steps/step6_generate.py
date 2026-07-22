@@ -105,13 +105,13 @@ def _try_new_codegen(parse_result: dict, analyze_result: dict, manifest_result: 
         transformer = FortranToCppTransformer(config)
         emitter = CppEmitter()
         new_files = {}
+        all_common_blocks = []
         # Process each parsed file
         for finfo in parse_result.get("files", []):
             if finfo.get("status") != "ok":
                 continue
             file_id = finfo.get("id", "")
             source_path = finfo.get("source_path", "")
-            # Source path -> output basename
             base = os.path.splitext(os.path.basename(source_path))[0]
             try:
                 tu = transformer.transform_file(finfo, analyze_result)
@@ -120,12 +120,22 @@ def _try_new_codegen(parse_result: dict, analyze_result: dict, manifest_result: 
                     hdr_text = emitter.emit_header(tu)
                     new_files[f"{base}.cpp"] = cpp_text
                     new_files[f"{base}.h"] = hdr_text
+                    all_common_blocks.extend(tu.common_blocks)
             except Exception as e:
-                # Silently skip files the new transformer can't handle yet
                 pass
+        # Generate shared COMMON block files if any
+        if all_common_blocks:
+            # Deduplicate by cpp_name
+            seen = set()
+            unique_cbs = []
+            for cb in all_common_blocks:
+                if cb.cpp_name not in seen:
+                    seen.add(cb.cpp_name)
+                    unique_cbs.append(cb)
+            new_files["common_blocks.h"] = emitter.emit_common_blocks_header(unique_cbs)
+            new_files["common_blocks.cpp"] = emitter.emit_common_blocks_source(unique_cbs)
         return new_files
     except (ImportError, Exception) as e:
-        # Transformer or emitter not yet available
         return {}
 
 

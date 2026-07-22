@@ -30,6 +30,18 @@ from src.cpp_ir import (
 from src.type_mapping import fortran_type_str_to_cpp, TypeMappingFlags
 
 
+def _base_type_size(cpp_name: str) -> int:
+    """Return the byte size for a C++ fundamental type name."""
+    size_map = {
+        "f2c_integer": 4, "f2c_i1": 1, "f2c_i2": 2, "f2c_i4": 4, "f2c_i8": 8,
+        "f2c_real": 4, "f2c_r4": 4, "f2c_r8": 8, "f2c_r16": 16,
+        "f2c_double": 8, "f2c_complex": 8, "f2c_dcomplex": 16, "f2c_c32": 32,
+        "f2c_logical": 4, "f2c_l1": 1, "f2c_l2": 2,
+        "char": 1,
+    }
+    return size_map.get(cpp_name, 4)
+
+
 class FortranToCppTransformer:
     """Transform the Fortran AST into CppIR nodes.
 
@@ -154,8 +166,12 @@ class FortranToCppTransformer:
     def _transform_program(self, unit: dict) -> CppFunction:
         """Transform a Fortran PROGRAM into a ``main()`` function."""
         body_stmts: List[CppStatement] = []
+        declared: Dict[str, CppType] = {}
         for stmt in unit.get("body", []):
-            s = self._transform_statement(stmt, {})
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                self._collect_declared_types(stmt, declared)
+        for stmt in unit.get("body", []):
+            s = self._transform_statement(stmt, declared)
             if s is not None:
                 body_stmts.extend(s if isinstance(s, list) else [s])
 
@@ -173,17 +189,64 @@ class FortranToCppTransformer:
         name = unit.get("name", "").lower()
         params = self._transform_params(unit.get("params", []))
         body_stmts: List[CppStatement] = []
+        # First pass: collect declared variable types
+        declared: Dict[str, CppType] = {}
         for stmt in unit.get("body", []):
-            s = self._transform_statement(stmt, {})
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                self._collect_declared_types(stmt, declared)
+
+        # Second pass: transform statements
+        for stmt in unit.get("body", []):
+            s = self._transform_statement(stmt, declared)
             if s is not None:
                 body_stmts.extend(s if isinstance(s, list) else [s])
 
+        # Void* dereference block needs type info from declarations
+        for p in params:
+            if p.is_void_ptr:
+                pname = p.name
+                # Look up type from declared variables or use default
+                cpp_type = declared.get(pname.lower())
+                if cpp_type is None:
+                    # Default to f2c_real (matches old generator's implicit typing)
+                    cpp_type = CppFundamentalType("f2c_real", 4)
+                p.type = cpp_type
+
+        # Use F2C_ABI_PROC macro name
+        func_name = f"F2C_ABI_PROC({name})"
+
         return CppFunction(
-            name=f"{name}_",
+            name=func_name,
             return_type=CppFundamentalType("void", 0),
             params=params,
             body=body_stmts,
         )
+
+    def _collect_declared_types(self, stmt: dict, declared: Dict[str, CppType]):
+        """Collect variable types from a Declaration statement."""
+        var_type = stmt.get("var_type", "")
+        kind = stmt.get("kind", 0)
+        length = stmt.get("length", 0)
+        for vi in stmt.get("variables", []):
+            vname = vi.get("name", "").lower()
+            dims = vi.get("dimension", [])
+            char_len = vi.get("char_len", 0) or length
+
+            if var_type.upper().startswith("CHARACTER"):
+                clen = char_len if char_len > 0 else 1
+                cpp_type = CppStringType(length=clen)
+            else:
+                cpp_name = fortran_type_str_to_cpp(
+                    var_type, flags=self._type_flags, kind=kind, length=length,
+                )
+                cpp_size = _base_type_size(cpp_name)
+                if dims:
+                    elem_type = CppFundamentalType(name=cpp_name, size=cpp_size)
+                    extents = [self._dim_to_str(d) for d in dims]
+                    cpp_type = CppArrayType(element_type=elem_type, extents=extents)
+                else:
+                    cpp_type = CppFundamentalType(name=cpp_name, size=cpp_size)
+            declared[vname] = cpp_type
 
     def _transform_function(self, unit: dict) -> CppFunction:
         """Transform a Fortran FUNCTION into a CppFunction."""

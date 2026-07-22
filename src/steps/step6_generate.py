@@ -78,7 +78,10 @@ def _generate_module_stub(unit: dict) -> str:
 
 
 def _shadow_compare(old_file_map: dict, new_file_map: dict) -> list:
-    """Compare old and new generator outputs per file. Returns list of diff descriptions."""
+    """Compare old and new generator outputs per file. Returns list of diff descriptions.
+
+    Ignores trailing whitespace differences to focus on semantic differences.
+    """
     diffs = []
     all_names = set(old_file_map) | set(new_file_map)
     for name in sorted(all_names):
@@ -88,10 +91,7 @@ def _shadow_compare(old_file_map: dict, new_file_map: dict) -> list:
             diffs.append(f"[NEW-ONLY] {name}")
         elif old_val is not None and new_val is None:
             diffs.append(f"[OLD-ONLY] {name}")
-        elif old_val != new_val:
-            # Truncate long values for display
-            o = old_val[:80] if len(old_val) > 80 else old_val
-            n = new_val[:80] if len(new_val) > 80 else new_val
+        elif old_val.rstrip() != new_val.rstrip():
             diffs.append(f"[DIFF] {name} ({len(old_val)} vs {len(new_val)} bytes)")
     return diffs
 

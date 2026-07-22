@@ -7995,6 +7995,7 @@ class CppGenerator:
                     self._emit()
                     return
 
+            self._scope_stack.enter()
             self._char_vars = set()
             self._current_char_params = set()
             self._tmp_counter = 0
@@ -8205,9 +8206,11 @@ class CppGenerator:
             self.indent_level -= 1
             self._emit("}")
             self._emit()
+            self._scope_stack.exit()
             self.current_function = ""
             return
 
+        self._scope_stack.enter()
         self._char_vars = set()
         self._current_char_params = set()
         self._tmp_counter = 0
@@ -8920,6 +8923,7 @@ class CppGenerator:
         self.indent_level -= 1
         self._emit("}")
         self._emit()
+        self._scope_stack.exit()
         self.current_function = ""
 
     def _emit_function(self, func: dict, parent_host_vars: list = None, contained_subs: list = None,

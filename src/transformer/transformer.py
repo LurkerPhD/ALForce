@@ -66,6 +66,8 @@ class FortranToCppTransformer:
         self._call_graph: List[dict] = []
         self._common_blocks: List[dict] = []
         self._global_symbols: dict = {}
+        # Current unit's declared variables (set by _transform_unit_body)
+        self._declared_vars: Dict[str, CppType] = {}
 
     # ═══════════════════════════════════════════════════════════════
     # File-level entry point
@@ -222,30 +224,12 @@ class FortranToCppTransformer:
 
     def _transform_program(self, unit: dict) -> CppFunction:
         """Transform a Fortran PROGRAM into a ``main()`` function."""
-        declared: Dict[str, CppType] = {}
         prog_name = unit.get("name", "prog")
 
-        # Collect DATA initializers
-        data_inits: Dict[str, str] = {}
-        for stmt in unit.get("body", []):
-            if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
-                self._collect_data_init(stmt, data_inits)
+        # Use shared body transformer
+        body_stmts, declared = self._transform_unit_body(unit)
 
-        # First pass: collect declarations and types, applying DATA values
-        for stmt in unit.get("body", []):
-            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
-                self._collect_declared_types(stmt, declared)
-
-        # Declare implicitly-typed DATA variables
-        for vname in data_inits:
-            if vname not in declared:
-                # Fortran implicit typing: I-N → INTEGER, A-H and O-Z → REAL
-                first = vname[0].lower() if vname else 'i'
-                is_int = first in 'ijklmn'
-                cpp_name = "f2c_integer" if is_int else "f2c_real"
-                declared[vname] = CppFundamentalType(name=cpp_name, size=4)
-
-        # Transform body statements
+        # Prepend init_command_args
         all_body: List[CppStatement] = []
         all_body.append(CppExprStmt("f2c::init_command_args(argc, argv)"))
 
@@ -256,29 +240,7 @@ class FortranToCppTransformer:
                 if file_id in cb.get("files", []):
                     self._add_common_refs_to_body(cb, all_body)
 
-        # Emit declarations for DATA-only variables (implicitly typed)
-        for vname, init_str in data_inits.items():
-            if vname not in [s.name.lower() for s in all_body if isinstance(s, CppVarDecl)]:
-                cpp_type = declared.get(vname, CppFundamentalType("f2c_real", 4))
-                all_body.append(CppVarDecl(
-                    name=vname,
-                    type=cpp_type,
-                    init=init_str,
-                    is_static=True,
-                ))
-
-        # Transform statements with DATA info
-        for stmt in unit.get("body", []):
-            s = self._transform_statement(stmt, declared)
-            if s is not None:
-                for s_item in (s if isinstance(s, list) else [s]):
-                    # Apply DATA initializer to var decls
-                    if isinstance(s_item, CppVarDecl):
-                        vname = s_item.name.lower()
-                        if vname in data_inits:
-                            s_item.init = data_inits[vname]
-                            s_item.is_static = True
-                    all_body.append(s_item)
+        all_body.extend(body_stmts)
 
         return CppFunction(
             name="main",
@@ -400,6 +362,7 @@ class FortranToCppTransformer:
         """Common body transformation for subroutines/functions/programs.
 
         Returns (body_stmts, declared_types_map).
+        Updates ``self._declared_vars`` for expression transform disambiguation.
         """
         body = unit.get("body", [])
         declared: Dict[str, CppType] = {}
@@ -418,6 +381,9 @@ class FortranToCppTransformer:
                         if len(group) >= 2:
                             equiv_groups.append(group)
 
+        # Store declared vars for expression disambiguation
+        self._declared_vars = dict(declared)
+
         # Implicit DATA-variable declarations
         for vname in data_inits:
             if vname.lower() not in {k.lower() for k in declared}:
@@ -425,6 +391,7 @@ class FortranToCppTransformer:
                 is_int = first in 'ijklmn'
                 cpp_name = "f2c_integer" if is_int else "f2c_real"
                 declared[vname.lower()] = CppFundamentalType(name=cpp_name, size=4)
+                self._declared_vars[vname.lower()] = declared[vname.lower()]
 
         body_stmts: List[CppStatement] = []
         for stmt in body:
@@ -720,6 +687,7 @@ class FortranToCppTransformer:
         """Transform an expression node to C++ expression text.
 
         Returns a string (C++ expression) or None if not yet handled.
+        Uses ``self._declared_vars`` for array/function disambiguation.
         """
         if node is None or not isinstance(node, dict):
             return None
@@ -825,7 +793,11 @@ class FortranToCppTransformer:
         return f"{name}({', '.join(idx_strs)})"
 
     def _transform_func_call(self, node: dict) -> Optional[str]:
-        """Transform a function call to C++ expression."""
+        """Transform a function call to C++ expression.
+
+        Uses ``self._declared_vars`` to distinguish array references
+        (no ``_`` suffix) from function calls (``_`` suffix).
+        """
         name = node.get("name", "")
         is_intrinsic = node.get("is_intrinsic", False)
         args = node.get("args", [])
@@ -838,12 +810,15 @@ class FortranToCppTransformer:
             arg_strs.append(s)
 
         if is_intrinsic:
-            # Map to intrinsic library call
             from src.ast_nodes import FORTRAN_INTRINSIC_TO_C
             c_name = FORTRAN_INTRINSIC_TO_C.get(name.upper(), f"f2c::{name.lower()}")
             return f"{c_name}({', '.join(arg_strs)})"
 
-        # User function call
+        # Array variable reference → no trailing _
+        if name.lower() in self._declared_vars:
+            return f"{name.lower()}({', '.join(arg_strs)})"
+
+        # User function call → trailing _ for ABI
         return f"{name.lower()}_({', '.join(arg_strs)})"
 
     # ═══════════════════════════════════════════════════════════════
@@ -1025,11 +1000,9 @@ class FortranToCppTransformer:
         io_list = stmt.get("io_list", [])
 
         if io_type in ("write", "print"):
-            # f2c::write(unit), item1, item2, ...;
-            # Build the comma-chain: f2c::write(6), i, j
             parts = [f"f2c::{io_type}({unit})"]
             for item in io_list:
-                s = self._transform_expr(item)
+                s = self._transform_io_item(item)
                 if s:
                     parts.append(s)
             expr = ", ".join(parts)
@@ -1038,7 +1011,7 @@ class FortranToCppTransformer:
         elif io_type == "read":
             parts = [f"f2c::read({unit})"]
             for item in io_list:
-                s = self._transform_expr(item)
+                s = self._transform_io_item(item)
                 if s:
                     parts.append(s)
             expr = ", ".join(parts)
@@ -1076,6 +1049,31 @@ class FortranToCppTransformer:
             if val is not None and val != "":
                 args.append(f"{key}='{val}'")
         return args
+
+    def _transform_io_item(self, item) -> Optional[str]:
+        """Transform an I/O list item, handling ImpliedDo specially."""
+        if isinstance(item, dict) and item.get("__type__") == "ImpliedDo":
+            return self._transform_implied_do(item)
+        return self._transform_expr(item)
+
+    def _transform_implied_do(self, node: dict) -> Optional[str]:
+        """Transform an Implied DO loop in I/O context.
+
+        Emitted as: ``f2c::ido(start, end, [&](f2c_integer i) { return expr; })``
+        """
+        var = node.get("var", "i")
+        start = self._transform_expr(node.get("start"))
+        end = self._transform_expr(node.get("end"))
+        body = node.get("body", {})
+
+        if start is None or end is None:
+            return None
+
+        body_expr = self._transform_expr(body)
+        if body_expr is None:
+            return None
+
+        return f"f2c::ido({start}, {end}, [&](f2c_integer {var}) {{ return {body_expr}; }})"
 
     # ═══════════════════════════════════════════════════════════════
     # DATA (stub)

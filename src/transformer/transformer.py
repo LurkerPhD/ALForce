@@ -102,9 +102,14 @@ class FortranToCppTransformer:
             if unit_type == "Module":
                 continue
             if unit_type in ("Program", "Subroutine", "Function", "BlockData"):
-                func = self._transform_unit(unit, source_path)
-                if func is not None:
-                    extern_blocks.append(CppExternBlock(functions=[func]))
+                if unit_type == "Subroutine" and unit.get("entries"):
+                    funcs = self._transform_subroutine_with_entries(unit)
+                    if funcs:
+                        extern_blocks.append(CppExternBlock(functions=funcs))
+                else:
+                    func = self._transform_unit(unit, source_path)
+                    if func is not None:
+                        extern_blocks.append(CppExternBlock(functions=[func]))
                 continue
 
         if not extern_blocks:
@@ -310,37 +315,136 @@ class FortranToCppTransformer:
         if reg_names:
             body.append(CppExprStmt(f"F2C_COMMON({name}), {', '.join(reg_names)}"))
 
-    def _transform_subroutine(self, unit: dict) -> CppFunction:
-        """Transform a Fortran SUBROUTINE into a CppFunction."""
-        name = unit.get("name", "").lower()
+    def _transform_subroutine(self, unit: dict) -> Optional[CppFunction]:
+        """Transform a Fortran SUBROUTINE into a CppFunction.
+
+        If the subroutine has ENTRY points, returns None — the entries
+        are handled by ``_transform_subroutine_with_entries()`` instead.
+        """
+        entries = unit.get("entries", [])
+        if entries:
+            # ENTRY handling is done in _transform_subroutine_with_entries
+            # which returns multiple functions. We return a dummy placeholder
+            # and emit the real functions elsewhere.
+            return None
+
+        body_stmts, declared = self._transform_unit_body(unit)
         params = self._transform_params(unit.get("params", []))
-        body_stmts: List[CppStatement] = []
+        self._resolve_param_types(params, declared)
+        name = unit.get("name", "").lower()
+        return CppFunction(
+            name=f"F2C_ABI_PROC({name})",
+            return_type=CppFundamentalType("void", 0),
+            params=params,
+            body=body_stmts,
+        )
+
+    def _transform_subroutine_with_entries(self, unit: dict) -> List[CppFunction]:
+        """Transform a subroutine with ENTRY points into multiple functions."""
+        functions = []
+        body = unit.get("body", [])
+        parent_name = unit.get("name", "").lower()
+        params = self._transform_params(unit.get("params", []))
         declared: Dict[str, CppType] = {}
 
-        # Collect DATA initializers
-        data_inits: Dict[str, str] = {}
-        for stmt in unit.get("body", []):
-            if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
-                self._collect_data_init(stmt, data_inits)
-
-        # First pass: collect declared variable types
-        for stmt in unit.get("body", []):
+        for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                 self._collect_declared_types(stmt, declared)
+        self._resolve_param_types(params, declared)
 
-        # Second pass: transform statements (applying DATA inits)
-        for stmt in unit.get("body", []):
+        # Main function body (all statements)
+        main_body, _ = self._transform_unit_body(unit)
+        functions.append(CppFunction(
+            name=f"F2C_ABI_PROC({parent_name})",
+            return_type=CppFundamentalType("void", 0),
+            params=list(params),
+            body=main_body,
+        ))
+
+        # Entry point functions (share body from body_pos)
+        for entry in unit.get("entries", []):
+            ename = entry.get("name", "").lower()
+            ebody_pos = entry.get("body_pos", -1)
+            entry_params = self._transform_params(entry.get("params", []))
+
+            # Body from entry point onward
+            entry_body: List[CppStatement] = []
+            data_inits: Dict[str, str] = {}
+            for stmt in body:
+                if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
+                    self._collect_data_init(stmt, data_inits)
+
+            for i in range(ebody_pos, len(body)):
+                stmt = body[i]
+                if isinstance(stmt, dict):
+                    s = self._transform_statement(stmt, declared)
+                    if s is not None:
+                        for s_item in (s if isinstance(s, list) else [s]):
+                            if isinstance(s_item, CppVarDecl):
+                                vn = s_item.name.lower()
+                                if vn in data_inits:
+                                    s_item.init = data_inits[vn]
+                                    s_item.is_static = True
+                            entry_body.append(s_item)
+
+            functions.append(CppFunction(
+                name=f"F2C_ABI_PROC({ename})",
+                return_type=CppFundamentalType("void", 0),
+                params=entry_params,
+                body=entry_body,
+            ))
+
+        return functions
+
+    def _transform_unit_body(self, unit: dict) -> tuple:
+        """Common body transformation for subroutines/functions/programs.
+
+        Returns (body_stmts, declared_types_map).
+        """
+        body = unit.get("body", [])
+        declared: Dict[str, CppType] = {}
+        data_inits: Dict[str, str] = {}
+
+        for stmt in body:
+            if isinstance(stmt, dict):
+                tt = stmt.get("__type__")
+                if tt == "Declaration":
+                    self._collect_declared_types(stmt, declared)
+                elif tt == "DataStmt":
+                    self._collect_data_init(stmt, data_inits)
+
+        # Implicit DATA-variable declarations
+        for vname in data_inits:
+            if vname.lower() not in {k.lower() for k in declared}:
+                first = vname[0].lower() if vname else 'i'
+                is_int = first in 'ijklmn'
+                cpp_name = "f2c_integer" if is_int else "f2c_real"
+                declared[vname.lower()] = CppFundamentalType(name=cpp_name, size=4)
+
+        body_stmts: List[CppStatement] = []
+        for stmt in body:
             s = self._transform_statement(stmt, declared)
             if s is not None:
                 for s_item in (s if isinstance(s, list) else [s]):
                     if isinstance(s_item, CppVarDecl):
-                        vname = s_item.name.lower()
-                        if vname in data_inits:
-                            s_item.init = data_inits[vname]
+                        vn = s_item.name.lower()
+                        if vn in data_inits:
+                            s_item.init = data_inits[vn]
                             s_item.is_static = True
                     body_stmts.append(s_item)
 
-        # Void* dereference block needs type info from declarations
+        # Declare any DATA-only variables not covered by Declaration nodes
+        data_only_vars = {k.lower(): v for k, v in data_inits.items()
+                         if not any(isinstance(s, CppVarDecl) and s.name.lower() == k.lower()
+                                    for s in body_stmts)}
+        for vname, init_str in data_only_vars.items():
+            cpp_type = declared.get(vname, CppFundamentalType("f2c_real", 4))
+            body_stmts.insert(0, CppVarDecl(name=vname, type=cpp_type, init=init_str, is_static=True))
+
+        return body_stmts, declared
+
+    def _resolve_param_types(self, params: List[CppParam], declared: Dict[str, CppType]):
+        """Resolve parameter types from declaration info."""
         for p in params:
             if p.is_void_ptr:
                 pname = p.name
@@ -348,15 +452,6 @@ class FortranToCppTransformer:
                 if cpp_type is None:
                     cpp_type = CppFundamentalType("f2c_real", 4)
                 p.type = cpp_type
-
-        func_name = f"F2C_ABI_PROC({name})"
-
-        return CppFunction(
-            name=func_name,
-            return_type=CppFundamentalType("void", 0),
-            params=params,
-            body=body_stmts,
-        )
 
     def _collect_declared_types(self, stmt: dict, declared: Dict[str, CppType]):
         """Collect variable types from a Declaration statement."""
@@ -732,7 +827,8 @@ class FortranToCppTransformer:
             c_name = FORTRAN_INTRINSIC_TO_C.get(name.upper(), f"f2c::{name.lower()}")
             return [CppExprStmt(f"{c_name}({', '.join(arg_strs)})")]
 
-        return [CppExprStmt(f"{name.lower()}_({', '.join(arg_strs)})")]
+        # Use F2C_ABI_PROC(name) macro for ABI-compatible calls
+        return [CppExprStmt(f"F2C_ABI_PROC({name.lower()})({', '.join(arg_strs)})")]
 
     # ═══════════════════════════════════════════════════════════════
     # Control flow (stubs)

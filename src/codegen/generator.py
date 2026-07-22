@@ -7,6 +7,7 @@ COMMON block declarations.
 """
 
 import re
+import sys
 from typing import Dict, List, Optional, Set, Tuple
 from src.ast_nodes import (
     ASTNode, NodeType, Program, Subroutine, Function,
@@ -11234,7 +11235,7 @@ class CppGenerator:
             tgt_ntype = target.get("__type__") if isinstance(target, dict) else ""
             if tgt_ntype == "Identifier":
                 tgt_name = target.get("name", "").lower()
-                tgt_type = getattr(self, '_local_var_types', {}).get(tgt_name, "")
+                tgt_type = self._scope_stack.get(tgt_name, "")
                 derived_names = getattr(self, '_derived_type_names', set())
                 if tgt_type in derived_names:
                     # Only apply when RHS is a Literal or scalar Identifier
@@ -11244,7 +11245,7 @@ class CppGenerator:
                         _should_overload = True
                     elif val_ntype == "Identifier":
                         val_name = value.get("name", "").lower()
-                        val_type = getattr(self, '_local_var_types', {}).get(val_name, "")
+                        val_type = self._scope_stack.get(val_name, "")
                         if val_type not in derived_names:
                             _should_overload = True
                     if _should_overload:
@@ -17003,7 +17004,7 @@ class CppGenerator:
                         if nt == "Identifier":
                             aname = n.get("name", "").lower()
                             return (aname in derived_names or
-                                    getattr(self, '_local_var_types', {}).get(aname, "") in derived_names or
+                                    self._scope_stack.get(aname, "") in derived_names or
                                     aname in getattr(self, '_derived_type_names', set()))
                         # Also check if the variable's type name is derived
                         if nt == "MemberAccess":

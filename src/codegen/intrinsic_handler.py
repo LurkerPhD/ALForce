@@ -68,7 +68,7 @@ class ConjgHandler(IntrinsicHandler):
         arg0 = args[0]
         if isinstance(arg0, dict):
             aname = arg0.get("name", "").lower()
-            return gen._local_var_types.get(aname) in (
+            return gen._scope_stack.get(aname) in (
                 RTS.f2c_dcomplex_bare, RTS.f2c_dcomplex
             )
         return False
@@ -221,7 +221,7 @@ class LocHandler(IntrinsicHandler):
             if isinstance(_a0, dict) and _a0.get("__type__") == _AST_IDENTIFIER:
                 _aname0 = _a0.get("name", "").lower()
                 if _aname0 in gen._pointee_map and _aname0 not in gen._current_param_names:
-                    _ptype = gen._local_var_types.get(_aname0, "")
+                    _ptype = gen._scope_stack.get(_aname0, "")
                     if RTS.arr_prefix in _ptype:
                         return f"reinterpret_cast<{RTS.f2c_ptr_int}>({_safe_ident(_aname0)}.data())"
                     return f"reinterpret_cast<{RTS.f2c_ptr_int}>({_safe_ident(_aname0)})"
@@ -230,7 +230,7 @@ class LocHandler(IntrinsicHandler):
         for a in args:
             if isinstance(a, dict) and a.get("__type__") == _AST_IDENTIFIER:
                 aname = a.get("name", "").lower()
-                vtype = gen._local_var_types.get(aname, "")
+                vtype = gen._scope_stack.get(aname, "")
                 mtype = gen._module_var_types.get(aname, ("", False))[0] if hasattr(gen, "_module_var_types") else ""
                 _is_fstring_arr = vtype.startswith(RTS.fstring_prefix) and bool(gen._get_var_dim(aname))
                 if _is_fstring_arr:

@@ -231,6 +231,15 @@ class FortranToCppTransformer:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
                 self._collect_declared_types(stmt, declared)
 
+        # Declare implicitly-typed DATA variables
+        for vname in data_inits:
+            if vname not in declared:
+                # Fortran implicit typing: I-N → INTEGER, A-H and O-Z → REAL
+                first = vname[0].lower() if vname else 'i'
+                is_int = first in 'ijklmn'
+                cpp_name = "f2c_integer" if is_int else "f2c_real"
+                declared[vname] = CppFundamentalType(name=cpp_name, size=4)
+
         # Transform body statements
         all_body: List[CppStatement] = []
         all_body.append(CppExprStmt("f2c::init_command_args(argc, argv)"))
@@ -241,6 +250,17 @@ class FortranToCppTransformer:
             for cb in self._common_blocks:
                 if file_id in cb.get("files", []):
                     self._add_common_refs_to_body(cb, all_body)
+
+        # Emit declarations for DATA-only variables (implicitly typed)
+        for vname, init_str in data_inits.items():
+            if vname not in [s.name.lower() for s in all_body if isinstance(s, CppVarDecl)]:
+                cpp_type = declared.get(vname, CppFundamentalType("f2c_real", 4))
+                all_body.append(CppVarDecl(
+                    name=vname,
+                    type=cpp_type,
+                    init=init_str,
+                    is_static=True,
+                ))
 
         # Transform statements with DATA info
         for stmt in unit.get("body", []):
@@ -594,7 +614,9 @@ class FortranToCppTransformer:
             v = str(value).upper()
             return "true" if v in (".TRUE.", ".T.", "T", "TRUE") else "false"
         elif lit_type == "CHARACTER":
-            return f'f2c::fstring("{str(value).strip(chr(39))}")'  # strip single quotes
+            # Emit as C string literal (matches old generator)
+            s = str(value).strip("'")
+            return f'"{s}"'
         elif lit_type == "HOLLERITH":
             return str(value)
         return str(value)

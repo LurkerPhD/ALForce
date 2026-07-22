@@ -12157,7 +12157,7 @@ class CppGenerator:
                 if isinstance(a, dict) and a.get("__type__") == "Identifier":
                     aname = a["name"].lower()
                     _atype = self._scope_stack.get(aname, "")
-                    if "arr<" in _atype or "arr_view<" in _atype:
+                    if ("arr<" in _atype or "arr_view<" in _atype) and self._get_var_dim(aname):
                         call_arg_strs.append(f"{_safe_ident(aname)}.data()")
                     elif _atype.endswith("*") or aname in getattr(self, '_ptr_vars', set()):
                         call_arg_strs.append(_safe_ident(aname))
@@ -12400,7 +12400,7 @@ class CppGenerator:
                 else:
                     # For arr/arr_view arguments, always pass .data()
                     _arg_type = self._scope_stack.get(arg_name, "")
-                    if "f2c::arr<" in _arg_type or "f2c::arr<" in _arg_type:
+                    if ("f2c::arr<" in _arg_type or "f2c::arr<" in _arg_type) and self._get_var_dim(arg_name):
                         arg_strs.append(f"{_safe_ident(arg_name)}.data()")
                         continue
                     # Handle type mismatch between argument and callee param

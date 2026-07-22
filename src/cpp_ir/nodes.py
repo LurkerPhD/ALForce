@@ -1,0 +1,212 @@
+"""
+C++ IR AST nodes.
+
+This module defines the intermediate representation between the
+Fortran→C++ transformer and the C++ emitter.  Each node represents
+a C++ language construct that can appear in the generated output.
+"""
+
+from __future__ import annotations
+from dataclasses import dataclass, field
+from typing import List, Optional, Dict, Any
+from src.cpp_ir.cpp_types import CppType, CppFundamentalType
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Top-level
+# ═══════════════════════════════════════════════════════════════════
+
+@dataclass
+class CppTranslationUnit:
+    """A single ``.cpp`` file."""
+    source_path: str = ""                # original .f path (for header comment)
+    header_name: str = ""                # corresponding .h file basename
+    includes: List[str] = field(default_factory=list)
+    extern_c_blocks: List[CppExternBlock] = field(default_factory=list)
+    global_vars: List[CppGlobalVar] = field(default_factory=list)
+    common_blocks: List[CppCommonBlock] = field(default_factory=list)
+    forward_decls: List[str] = field(default_factory=list)  # extern "C" { void f_(); }
+
+
+@dataclass
+class CppExternBlock:
+    """``extern \"C\" { ... }`` block containing ABI-compatible functions."""
+    functions: List[CppFunction] = field(default_factory=list)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Functions
+# ═══════════════════════════════════════════════════════════════════
+
+@dataclass
+class CppFunction:
+    """A generated ``extern \"C\"`` function (Fortran subroutine/function)."""
+    name: str = ""
+    return_type: CppType = field(default_factory=lambda: CppFundamentalType("void", 0))
+    params: List[CppParam] = field(default_factory=list)
+    body: List[CppStatement] = field(default_factory=list)
+    is_entry: bool = False               # True for ENTRY-point wrapper
+    entry_shift: int = 0                 # label offset for ENTRY dispatch
+    comment: str = ""                    # Fortran source signature for annotation
+
+
+@dataclass
+class CppParam:
+    """A function parameter (always ``void*`` for ABI, with typed alias)."""
+    name: str = ""
+    type: CppType = field(default_factory=lambda: CppFundamentalType("void", 0))
+    is_void_ptr: bool = True             # wrapped in void* for ABI
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Statements (base)
+# ═══════════════════════════════════════════════════════════════════
+
+class CppStatement:
+    """Base class for all C++ statements."""
+    pass
+
+
+@dataclass
+class CppCompound(CppStatement):
+    """A brace-enclosed block ``{ ... }``."""
+    stmts: List[CppStatement] = field(default_factory=list)
+
+
+@dataclass
+class CppVarDecl(CppStatement):
+    """A variable declaration (with optional initializer)."""
+    name: str = ""
+    type: CppType = field(default_factory=lambda: CppFundamentalType("f2c_integer", 4))
+    init: Optional[str] = None           # initializer expression text
+    is_static: bool = False
+    is_const: bool = False
+    is_extern: bool = False
+    comment: str = ""                    # Fortran variable name for annotation
+
+
+@dataclass
+class CppExprStmt(CppStatement):
+    """An expression statement (e.g. ``a = b + c;``)."""
+    expr: str = ""
+
+
+@dataclass
+class CppReturn(CppStatement):
+    """``return [value];``."""
+    value: str = ""
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Control flow
+# ═══════════════════════════════════════════════════════════════════
+
+@dataclass
+class CppFor(CppStatement):
+    """``for (init; cond; incr) { body }``."""
+    init: str = ""
+    cond: str = ""
+    incr: str = ""
+    body: List[CppStatement] = field(default_factory=list)
+
+
+@dataclass
+class CppIf(CppStatement):
+    """``if (cond) { then_body } [else { else_body }]``."""
+    cond: str = ""
+    then_body: List[CppStatement] = field(default_factory=list)
+    else_body: List[CppStatement] = field(default_factory=list)
+
+
+@dataclass
+class CppGoto(CppStatement):
+    """``goto label_N;``."""
+    label: int = 0
+
+
+@dataclass
+class CppLabel(CppStatement):
+    """``label_N:;`` — a label for goto targets."""
+    label: int = 0
+
+
+@dataclass
+class CppSwitch(CppStatement):
+    """``switch (expr) { case ... }``."""
+    expr: str = ""
+    cases: List[CppCase] = field(default_factory=list)
+
+
+@dataclass
+class CppCase:
+    """A single ``case N:`` within a switch."""
+    value: str = ""                      # case value expression
+    body: List[CppStatement] = field(default_factory=list)
+    is_default: bool = False
+
+
+# ═══════════════════════════════════════════════════════════════════
+# I/O
+# ═══════════════════════════════════════════════════════════════════
+
+@dataclass
+class CppIoStmt(CppStatement):
+    """Fortran I/O statement (WRITE, READ, PRINT, OPEN, CLOSE, etc.)."""
+    kind: str = ""                       # "write", "read", "print", "open", "close", etc.
+    args: List[str] = field(default_factory=list)  # expression text per argument
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Global variables / COMMON blocks
+# ═══════════════════════════════════════════════════════════════════
+
+@dataclass
+class CppGlobalVar:
+    """A global variable declaration (extern or definition)."""
+    name: str = ""
+    type: CppType = field(default_factory=lambda: CppFundamentalType("f2c_integer", 4))
+    is_extern: bool = True
+    init: Optional[str] = None
+
+
+@dataclass
+class CppCommonBlock:
+    """A COMMON block memory region.
+
+    Generated as ``extern char _f2c_common_NAME_[SIZE];`` plus
+    per-file anonymous-namespace accessors via ``reinterpret_cast``.
+    """
+    name: str = ""                       # COMMON block name (e.g., "foo")
+    cpp_name: str = ""                   # mangled C++ name (e.g., "foo_")
+    size: int = 0                        # total bytes
+    members: List[CppCommonMember] = field(default_factory=list)
+
+
+@dataclass
+class CppCommonMember:
+    """A single variable within a COMMON block.
+
+    Emitted as::
+        auto& x = *reinterpret_cast<f2c_real*>(_f2c_common_foo_ + 8);
+    """
+    name: str = ""
+    type: CppType = field(default_factory=lambda: CppFundamentalType("f2c_integer", 4))
+    offset: int = 0
+    is_array: bool = False
+    array_extents: List[str] = field(default_factory=list)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# DATA statement initializers
+# ═══════════════════════════════════════════════════════════════════
+
+@dataclass
+class CppDataInit(CppStatement):
+    """A DATA-statement-like static initializer.
+
+    Emitted as a sequence of static-variable assignments or
+    ``memcpy`` for array DATA blocks.
+    """
+    target: str = ""                     # variable name or address expression
+    value: str = ""                      # initializer value expression
+    count: int = 1                       # repeat count

@@ -7948,39 +7948,26 @@ class CppGenerator:
                 if isinstance(stmt, dict) and stmt.get("__type__") == "Subroutine":
                     break
                 entry_body.append(stmt)
-
-            # If the entry body references labels (via GOTO or alternate return)
-            # that are not defined in the entry body itself, we cannot split
-            # the function — fall back to the alias approach.
+            # If the entry body references labels not defined inside it,
+            # use flag-based dispatch wrapper instead of split function.
             if entry_body:
-                referenced_labels = set()
-                for stmt in entry_body:
-                    if isinstance(stmt, dict) and stmt.get("__type__") == "Goto":
-                        tgt = stmt.get("target_label", 0)
-                        if tgt:
-                            referenced_labels.add(tgt)
-                    # Arithmetic IF also generates goto
-                    if isinstance(stmt, dict) and stmt.get("__type__") == "ArithmeticIf":
-                        for _lbl_key in ("neg_label", "zero_label", "pos_label"):
-                            _lbl = stmt.get(_lbl_key, 0)
-                            if _lbl:
-                                referenced_labels.add(_lbl)
-                    # Alternate return labels also generate goto
-                    if isinstance(stmt, dict) and stmt.get("__type__") == "Call":
-                        alt_lbls = stmt.get("alternate_return_labels", [])
-                        for lbl in alt_lbls:
-                            if lbl:
-                                referenced_labels.add(lbl)
-                entry_body_labels = set()
-                for stmt in entry_body:
-                    lbl = stmt.get("label", 0) if isinstance(stmt, dict) else 0
-                    if lbl:
-                        entry_body_labels.add(lbl)
-                if referenced_labels - entry_body_labels:
-                    # Entry body references external labels — cannot split function.
-                    # Use flag-based dispatch: entry wrapper sets a static flag,
-                    # then calls the parent. The parent function checks the flag
-                    # at its start and jumps to the entry label.
+                _ref_labels = set()
+                for _s in entry_body:
+                    if _s.get("__type__") == "Goto":
+                        _tgt = _s.get("target_label", 0)
+                        if _tgt: _ref_labels.add(_tgt)
+                    if _s.get("__type__") == "ArithmeticIf":
+                        for _lk in ("neg_label", "zero_label", "pos_label"):
+                            _lbl = _s.get(_lk, 0)
+                            if _lbl: _ref_labels.add(_lbl)
+                    if _s.get("__type__") == "Call":
+                        for _lbl in _s.get("alternate_return_labels", []):
+                            if _lbl: _ref_labels.add(_lbl)
+                _def_labels = set()
+                for _s in entry_body:
+                    _lbl = _s.get("label", 0) if isinstance(_s, dict) else 0
+                    if _lbl: _def_labels.add(_lbl)
+                if _ref_labels - _def_labels:
                     parent_name = parent.get("name", "unknown")
                     parent_sym = self._abi_name(parent_name)
                     flag_name = f"_f2c_entry_flag_{parent_name.lower()}_{ename.lower()}"
@@ -7994,6 +7981,39 @@ class CppGenerator:
                     self._emit("}")
                     self._emit()
                     return
+        else:
+            # Entry with params: body is stored in the entry's own body field.
+            self._scope_stack.enter()
+            parent_body = parent.get("body", [])
+            entry_body = list(entry.get("body", []))
+            # If the entry body references labels defined outside itself
+            # (in the parent's trailing shared body), append the shared body
+            # so labels are available in the emitted function.
+            if entry_body:
+                _ref_labels = set()
+                for _s in entry_body:
+                    if _s.get("__type__") == "Goto":
+                        _tgt = _s.get("target_label", 0)
+                        if _tgt: _ref_labels.add(_tgt)
+                    if _s.get("__type__") == "ArithmeticIf":
+                        for _lk in ("neg_label", "zero_label", "pos_label"):
+                            _lbl = _s.get(_lk, 0)
+                            if _lbl: _ref_labels.add(_lbl)
+                    if _s.get("__type__") == "Call":
+                        for _lbl in _s.get("alternate_return_labels", []):
+                            if _lbl: _ref_labels.add(_lbl)
+                _def_labels = set()
+                for _s in entry_body:
+                    _lbl = _s.get("label", 0) if isinstance(_s, dict) else 0
+                    if _lbl: _def_labels.add(_lbl)
+                if _ref_labels - _def_labels:
+                    # Append parent's shared trailing body from body_pos onwards
+                    _parent_body = parent.get("body", [])
+                    _bp = entry.get("body_pos", -1)
+                    if _bp >= 0 and _bp < len(_parent_body):
+                        for _s in _parent_body[_bp:]:
+                            if _s.get("__type__") not in ("Subroutine",):
+                                entry_body.append(_s)
 
             self._char_vars = set()
             self._current_char_params = set()
@@ -8017,10 +8037,36 @@ class CppGenerator:
 
             self._current_subr_entry_int_ret = (parent.get("__type__") != "Function")
             self._emit(f"// Entry: {ename}")
-            self._emit(f"f2c_integer {sym_name}() {{")
+            # Determine return type: match parent Function type or use int for subroutines
+            _entry_ret_type = "f2c_integer"
+            if parent.get("__type__") == "Function":
+                _entry_ret_type = self._func_ret_types.get(ename.lower(), "")
+                if not _entry_ret_type:
+                    _entry_ret_type = self._func_ret_types.get(parent.get("name", "").lower(), "f2c_real")
+            # Build void* parameter list from entry params
+            _eparam_names = []
+            for _p in eparams:
+                if _p.get("type") != "alt_return":
+                    _pn = _p.get("name", "").lower()
+                    if _pn:
+                        _eparam_names.append(f"void* _p_{_pn.upper()}")
+            _eparam_list = ", ".join(_eparam_names) if _eparam_names else "void"
+            self._emit(f"{_entry_ret_type} {sym_name}({_eparam_list}) {{")
             self.indent_level += 1
             self.current_function = ename.lower()
-            self._is_function = False
+            # For Function entries, declare result value variable
+            if parent.get("__type__") == "Function":
+                self._emit(f"{_entry_ret_type} _result_val = {{}};")
+            # Restore typed references from void* parameters
+            for _p in eparams:
+                if _p.get("type") != "alt_return":
+                    _pn = _p.get("name", "").lower()
+                    if _pn:
+                        _pt = self._scope_stack.get(_pn, "f2c_integer")
+                        if _pt:
+                            _safe_pn = _safe_ident(_pn)
+                            self._emit(f"{_pt}& {_safe_pn} = *static_cast<{_pt}*>(_p_{_pn.upper()});")
+            self._is_function = (parent.get("__type__") == "Function")
             # Declare _f2c_alt_ret for entries with alternate returns;
             # it is referenced by the return statement at line 7736.
             if entry.get("alternate_returns", 0) > 0:
@@ -8920,6 +8966,8 @@ class CppGenerator:
         self.indent_level -= 1
         self._emit("}")
         self._emit()
+        if has_params:
+            self._scope_stack.exit()
         self.current_function = ""
 
     def _emit_function(self, func: dict, parent_host_vars: list = None, contained_subs: list = None,

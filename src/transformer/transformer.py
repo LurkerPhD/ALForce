@@ -443,8 +443,35 @@ class FortranToCppTransformer:
                         if len(group) >= 2:
                             equiv_groups.append(group)
 
-        # Detect COMMON blocks from body directly (analyze.json may be incomplete)
+        # Detect COMMON blocks from body directly
         self._scan_local_common(body, declared)
+
+        # Collect PARAMETER values (applied to declarations later)
+        param_values: Dict[str, str] = {}
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                if stmt.get("var_type") == "PARAMETER":
+                    for vi in stmt.get("variables", []):
+                        vname = vi.get("name", "").lower()
+                        iv = vi.get("initial_value")
+                        if iv and isinstance(iv, dict):
+                            iv_type = iv.get("__type__")
+                            if iv_type == "Literal" and iv.get("lit_type") != "COMPLEX":
+                                # Simple value
+                                val_str = self._transform_literal(iv)
+                                if val_str:
+                                    param_values[vname] = val_str
+                            elif iv_type == "Literal" and isinstance(iv.get("value"), list):
+                                # COMPLEX literal: value is [real_part, imag_part]
+                                parts = iv.get("value", [])
+                                real_s = self._transform_literal(parts[0]) if parts else "0"
+                                imag_s = self._transform_literal(parts[1]) if len(parts) > 1 else "0"
+                                param_values[vname] = f"f2c_complex({real_s}, {imag_s})"
+                            else:
+                                # Expression — try to evaluate
+                                val_str = self._transform_expr(iv)
+                                if val_str:
+                                    param_values[vname] = val_str
 
         # Store declared vars and format labels for expression/IO disambiguation
         self._declared_vars = dict(declared)
@@ -468,6 +495,9 @@ class FortranToCppTransformer:
                         vn = s_item.name.lower()
                         if vn in data_inits:
                             s_item.init = data_inits[vn]
+                            s_item.is_static = True
+                        if vn in param_values and s_item.init is None:
+                            s_item.init = param_values[vn]
                             s_item.is_static = True
                     body_stmts.append(s_item)
 
@@ -1158,10 +1188,13 @@ class FortranToCppTransformer:
         io_list = stmt.get("io_list", [])
 
         if io_type in ("write", "print"):
-            # Handle format: if fmt is a string literal, include it
             fmt_str = self._format_to_str(stmt)
+            advance = stmt.get("advance", "")
             if fmt_str:
-                parts = [f"f2c::{io_type}({unit}, {fmt_str})"]
+                if advance and advance.upper() == "NO":
+                    parts = [f"f2c::{io_type}({unit}, {fmt_str}, advance=false)"]
+                else:
+                    parts = [f"f2c::{io_type}({unit}, {fmt_str})"]
             else:
                 parts = [f"f2c::{io_type}({unit})"]
             for item in io_list:
@@ -1224,11 +1257,13 @@ class FortranToCppTransformer:
 
     @staticmethod
     def _cpp_escape_format(text: str) -> str:
-        """Escape a FORMAT string for use as a C++ string literal.
-
-        Escapes ``\"`` and ``\\`` for C++ double-quoted strings.
-        """
-        return text.replace("\\", "\\\\").replace('"', '\\"')
+        """Escape a FORMAT string for use as a C++ string literal."""
+        # Handle single-quote-within-single-quote: ''' -> '
+        # Fortran represents ' as '' within a string, so we need to convert
+        result = text.replace("\\", "\\\\").replace('"', '\\"')
+        # Convert Fortran '' (escaped quote within string) to C++ '
+        result = result.replace("''", "'")
+        return result
 
     def _format_to_str(self, stmt: dict) -> Optional[str]:
         """Convert a FORMAT specifier to a C++ string expression."""
@@ -1285,23 +1320,30 @@ class FortranToCppTransformer:
         return "{" + ", ".join(parts) + "}"
 
     def _transform_implied_do(self, node: dict) -> Optional[str]:
-        """Transform an Implied DO loop in I/O context.
-
-        Emitted as: ``f2c::ido(start, end, [&](f2c_integer i) { return expr; })``
-        """
+        """Transform an Implied DO loop in I/O context."""
         var = node.get("var", "i")
         start = self._transform_expr(node.get("start"))
         end = self._transform_expr(node.get("end"))
+        step = self._transform_expr(node.get("step"))
         body = node.get("body", {})
 
         if start is None or end is None:
             return None
 
+        # Include step if present and not default (1)
+        step_part = f", {step}" if step else ""
+
+        # Handle nested ImpliedDo
+        if isinstance(body, dict) and body.get("__type__") == "ImpliedDo":
+            inner = self._transform_implied_do(body)
+            if inner:
+                return f"f2c::ido({start}, {end}{step_part}, [&](f2c_integer {var}) {{ {inner}; }})"
+
         body_expr = self._transform_expr(body)
         if body_expr is None:
             return None
 
-        return f"f2c::ido({start}, {end}, [&](f2c_integer {var}) {{ return {body_expr}; }})"
+        return f"f2c::ido({start}, {end}{step_part}, [&](f2c_integer {var}) {{ return {body_expr}; }})"
 
     # ═══════════════════════════════════════════════════════════════
     # DATA (stub)

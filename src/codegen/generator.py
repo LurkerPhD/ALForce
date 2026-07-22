@@ -6364,6 +6364,7 @@ class CppGenerator:
         self._emit("}")
         self._emit()
         self.current_function = ""
+        self.exit_scope()
 
     def _emit_contained_subprogram_as_lambda(self, sub: dict, parent_vars: set = None):
         """Emit a CONTAINS subprogram as a C++ lambda with [&] capture.
@@ -7886,6 +7887,7 @@ class CppGenerator:
                 # the number of Subroutine nodes removed before it.
                 positions[_e.get("name", "").lower()] = _bp - _num_earlier
             _num_earlier += 1
+        self.exit_scope()
         return positions
 
     def _emit_subroutine_entry(self, entry: dict, parent: dict, entry_shift: int = 0,
@@ -9696,6 +9698,7 @@ class CppGenerator:
         for _k in list(getattr(self, '_param_dims', {}).keys()):
             if _k not in _pre_param_dims:
                 del self._param_dims[_k]
+        self.exit_scope()
 
     def _emit_function_body_entries(self, func, body_entries, full_body, entry_save_names, entry_save_types,
                                      entry_shared_locals=None, entry_shared_decls=None):
@@ -15105,6 +15108,7 @@ class CppGenerator:
                 if vname.lower() in self._external_names:
                     continue
                 self._emit(f"{type_str} {_safe_ident(vname)}{init_str};")
+                self._scope_stack[vname] = type_str
 
     def _emit_pointer_stmt(self, stmt: dict):
         """Emit C++ declarations for Cray POINTER statements."""

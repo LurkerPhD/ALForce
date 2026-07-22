@@ -20,6 +20,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | Run + auto-fix | `python3 run.py --fix` |
 | Single test | `python3 run.py <test_name>` |
 | Filter tests by name | `python3 run.py --filter <substring>` |
+| Continue on build failure | `python3 run.py -k` |
 
 > **⚠️ 不要混淆 `-i` 和 `-j`：** `-i 4` = 只跑 4-byte 整数，`-j 4` = 4 个并行任务。加 `-j` 不加 `-i` 会跑全部 4 个配置 (gfortran+i4, gfortran+i8, ifort+i4, ifort+i8)。
 | Convert Fortran→C++ | `pypy3 run_pipeline.py <path>` |

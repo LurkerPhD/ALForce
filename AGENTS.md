@@ -268,6 +268,7 @@ The `nastran` key has been removed (previously used by the old monolithic prompt
 | `--update` | Run all configs then regenerate todo.md |
 | `--update-only` | Regenerate todo.md from existing logs, skip tests |
 | `--fix` | Run → update → auto-fix via tdd_loop.py |
+| `-k / --keep-going` | Continue building after a failure (ninja `-k 0`) |
 | `--dry-run` | Print target counts and exit |
 **Important:** `BLACKLIST` → do **NOT** touch. Output files cached as `tests/<name>_<fc>_<i4/i8>.txt`.
 

@@ -1351,17 +1351,15 @@ class FortranParser:
                     if self.match(TokenKind.DELIMITER, ")"):
                         self.advance()
                 vi = VariableInfo(name=var_name, dimension=dim)
-                vi.fortran_type = FortranType(
-                    base=f"TYPE({type_name})",
-                    is_array=bool(dim),
-                    dimensions=list(dim) if dim else [],
+                vi.fortran_type = FortranType.from_decl(
+                    f"TYPE({type_name})", 0, 0, dim,
                 )
                 decl.variables.append(vi)
             else:
                 break
         self.skip_to_eol()
-        decl.fortran_type = FortranType(
-            base=f"TYPE({type_name})",
+        decl.fortran_type = FortranType.from_decl(
+            f"TYPE({type_name})", 0, 0, None,
         )
         return decl
 
@@ -1971,24 +1969,16 @@ class FortranParser:
         # Populate structured type info for real type declarations
         _meta_types = {"COMMON", "NAMELIST", "PARAMETER", "IMPLICIT", "EXTERNAL", ""}
         if var_type not in _meta_types:
-            decl.fortran_type = FortranType(
-                base=var_type,
-                kind=kind,
-                length=length,
-                is_array=bool(decl.dimension),
-                dimensions=list(decl.dimension) if decl.dimension else [],
+            decl.fortran_type = FortranType.from_decl(
+                var_type, kind, length, decl.dimension,
             )
             # Also annotate each variable with the declaration-level type
             decl_base = var_type
             decl_kind = kind
             decl_len = length
             for _vi in decl.variables:
-                _vi.fortran_type = FortranType(
-                    base=decl_base,
-                    kind=decl_kind,
-                    length=_vi.char_len or decl_len,
-                    is_array=bool(_vi.dimension),
-                    dimensions=list(_vi.dimension) if _vi.dimension else [],
+                _vi.fortran_type = FortranType.from_decl(
+                    decl_base, decl_kind, _vi.char_len or decl_len, _vi.dimension,
                 )
 
         return decl

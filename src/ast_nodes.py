@@ -224,10 +224,11 @@ class ScopeStack:
 
 @dataclass
 class FortranType:
-    """Structured Fortran type representation.
+    """Base Fortran type representation.
 
-    Encapsulates base type, kind, length, and array dimensions.
-    Designed to eventually replace the string-based var_type system.
+    Common fields shared by all type kinds.  Direct instantiation
+    is fine for simple/unknown cases; prefer subclasses when the
+    type structure is known.
     """
     base: str = ""             # INTEGER, REAL, DOUBLE PRECISION, COMPLEX, LOGICAL, CHARACTER, TYPE(name)
     kind: int = 0              # KIND value (0 = default)
@@ -237,36 +238,100 @@ class FortranType:
 
     def to_dict(self) -> dict:
         """Serialize to JSON-compatible dict."""
-        return {
+        d = {
             "base": self.base,
             "kind": self.kind,
             "length": self.length,
             "is_array": self.is_array,
             "dimensions": list(self.dimensions),
         }
+        # Annotate with the concrete subclass name for dispatch
+        d["__type__"] = type(self).__name__
+        return d
 
     @staticmethod
     def from_dict(d: dict) -> 'FortranType':
-        """Deserialize from dict."""
-        return FortranType(
-            base=d.get("base", ""),
-            kind=d.get("kind", 0),
-            length=d.get("length", 0),
-            is_array=d.get("is_array", False),
-            dimensions=list(d.get("dimensions", [])),
-        )
+        """Deserialize from dict, dispatching to the right subclass."""
+        kind_map = {
+            "ScalarType": ScalarType,
+            "CharacterType": CharacterType,
+            "ArrayType": ArrayType,
+            "DerivedType": DerivedType,
+        }
+        cls = kind_map.get(d.get("__type__", ""), FortranType)
+        # Filter fields to only those the target class accepts
+        valid_fields = set(cls.__dataclass_fields__) & set(d.keys())
+        kwargs = {k: v for k, v in d.items() if k in valid_fields and k != "__type__"}
+        # Special handling for nested element_type in ArrayType
+        if issubclass(cls, ArrayType) and "element_type" in d and isinstance(d["element_type"], dict):
+            kwargs["element_type"] = FortranType.from_dict(d["element_type"])
+        # Special handling for nested members in DerivedType
+        if issubclass(cls, DerivedType) and "members" in d:
+            kwargs["members"] = {
+                k: FortranType.from_dict(v) if isinstance(v, dict) else v
+                for k, v in kwargs.get("members", {}).items()
+            }
+        return cls(**kwargs)
 
     @staticmethod
     def from_decl(var_type: str, kind: int, length: int,
                   dimension: list = None) -> 'FortranType':
-        """Create from legacy Declaration fields."""
-        return FortranType(
-            base=var_type,
-            kind=kind,
-            length=length,
-            is_array=bool(dimension),
-            dimensions=list(dimension) if dimension else [],
-        )
+        """Create from legacy Declaration fields, returning the best subtype."""
+        upper = var_type.upper()
+        is_arr = bool(dimension)
+        dims = list(dimension) if dimension else []
+        if upper == "CHARACTER":
+            return CharacterType(base="CHARACTER", length=length, is_array=is_arr, dimensions=dims)
+        if upper.startswith("TYPE("):
+            return DerivedType(base=var_type, is_array=is_arr, dimensions=dims)
+        if is_arr:
+            # For arrays, create an ArrayType wrapping the element type
+            elem = ScalarType(base=upper, kind=kind, length=length)
+            return ArrayType(
+                base=upper, kind=kind, length=length,
+                is_array=True, dimensions=dims,
+                element_type=elem,
+            )
+        return ScalarType(base=upper, kind=kind, length=length)
+
+
+@dataclass
+class ScalarType(FortranType):
+    """Explicit scalar type (INTEGER, REAL, DOUBLE PRECISION, COMPLEX, LOGICAL)."""
+    pass
+
+
+@dataclass
+class CharacterType(FortranType):
+    """CHARACTER type.
+
+    The CHARACTER length is stored in the inherited ``length`` field.
+    ``base`` is always ``"CHARACTER"``.
+    """
+    pass
+
+
+@dataclass
+class ArrayType(FortranType):
+    """Array type wrapping an element type with dimensions.
+
+    ``element_type`` records the element's full type (scalar, character,
+    derived, or nested array).  The inherited ``dimensions`` holds the
+    shape, and ``is_array`` is always True.
+    """
+    element_type: FortranType = field(default_factory=FortranType)
+
+    def __post_init__(self):
+        self.is_array = True
+
+
+@dataclass
+class DerivedType(FortranType):
+    """TYPE(name) or STRUCTURE derived type.
+
+    ``members`` holds the field-level type map (name -> FortranType).
+    """
+    members: dict = field(default_factory=dict)
 
 
 # ── Statements ─────────────────────────────────────────────────────

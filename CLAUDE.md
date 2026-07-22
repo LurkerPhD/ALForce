@@ -13,12 +13,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | Task | Command |
 |------|---------|
 | Full regression test | `python3 run.py` (ifort+i4, ifort+i8, gfortran+i4, gfortran+i8) |
-| 8-byte regression | `python3 run.py -i 8` |
+| 4-byte only | `python3 run.py -i 4` (runs only i4 — gfortran + ifort) |
+| 8-byte only | `python3 run.py -i 8` (runs only i8 — gfortran + ifort) |
 | Run + generate todo | `python3 run.py --update` |
 | Generate todo from logs | `python3 run.py --update-only` |
 | Run + auto-fix | `python3 run.py --fix` |
 | Single test | `python3 run.py <test_name>` |
 | Filter tests by name | `python3 run.py --filter <substring>` |
+
+> **⚠️ 不要混淆 `-i` 和 `-j`：** `-i 4` = 只跑 4-byte 整数，`-j 4` = 4 个并行任务。加 `-j` 不加 `-i` 会跑全部 4 个配置 (gfortran+i4, gfortran+i8, ifort+i4, ifort+i8)。
 | Convert Fortran→C++ | `pypy3 run_pipeline.py <path>` |
 | Build pure Fortran NASTRAN | `./scripts/build_nastran_manual.sh` |
 | EDD loop (incremental replacement) | `pypy3 scripts/edd_loop.py -c <config>.json -a edd --resume` |

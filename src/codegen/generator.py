@@ -15716,13 +15716,19 @@ class CppGenerator:
         if arr_dims:
             var_type = self._local_var_types.get(name, "")
             if var_type:
-                elem_type = self._arr_element_type(var_type)
-                if elem_type:
-                    return elem_type
-        else:
-            # Character-returning intrinsic: TRIM returns a (trimmed) character string
-            if name == "trim":
-                return "CHARACTER"
+                if "arr<" in var_type:
+                    # f2c::arr<T,N> → T (local arrays)
+                    elem_type = self._arr_element_type(var_type)
+                    if elem_type:
+                        return elem_type
+                elif "common_ref<" in var_type:
+                    # f2c::common_ref<T> → T (COMMON block arrays)
+                    _m = re.search(r"common_ref<(.+)>$", var_type)
+                    if _m:
+                        return _m.group(1)
+        # Character-returning intrinsics handled inline by expression layer
+        if name.upper() in self._CHAR_INTRINSICS:
+            return "CHARACTER"
         # Fall back to implicit typing
         first = name[0] if name else 'i'
         return "f2c_integer" if first in 'ijklmn' else "f2c_real"

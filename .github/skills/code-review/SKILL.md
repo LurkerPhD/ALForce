@@ -32,6 +32,7 @@ user-invocable: true
 | 8 | No dead code paths that exist for a single (now-removed) scenario | 🟡 Warning |
 | 9 | Functions over 50 lines without a clear single responsibility | 🟢 Suggest |
 | 10 | Inconsistent error handling (some callers check, others don't) | 🟢 Suggest |
+| 11 | **Speculating about test behavior without running the test** — every claim about PASS/DIFF/FAIL must cite `scripts/verify_behavior.py <test> -i <N>` output | 🔴 Blocking |
 
 ## Output Format
 

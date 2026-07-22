@@ -477,11 +477,15 @@ constexpr f2c_integer ibset(f2c_integer i, f2c_integer pos) {
 }
 
 // Fortran ISHFT(i, shift): logical shift. shift>0 → left, shift<0 → right
+// Fortran semantics: ISHFT(i, shift) returns 0 when |shift| >= bit_size(i).
 constexpr f2c_integer ishft(f2c_integer i, f2c_integer shift) {
     using UT = std::make_unsigned<f2c_integer>::type;
+    constexpr int bits = static_cast<int>(sizeof(f2c_integer) * 8);
     if (shift > 0) {
+        if (shift >= bits) return 0;
         return static_cast<f2c_integer>(static_cast<UT>(i) << shift);
     } else if (shift < 0) {
+        if (-shift >= bits) return 0;
         return static_cast<f2c_integer>(static_cast<UT>(i) >> -shift);
     }
     return i;

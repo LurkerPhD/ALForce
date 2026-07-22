@@ -110,7 +110,20 @@ class SemanticAnalyzer:
 
         if stmt_type == "Declaration":
             var_type = stmt.get("var_type", "")
-            if var_type in ("COMMON", "PARAMETER"):
+            common_name = stmt.get("common_name", "")
+            if var_type == "PARAMETER":
+                return
+            if var_type == "COMMON":
+                # COMMON declaration: register variable with its block info
+                for vi in stmt.get("variables", []):
+                    vname = vi.get("name", "")
+                    if vname:
+                        self.symbols[vname.lower()] = SymbolInfo(
+                            name=vname, sym_type="VARIABLE",
+                            data_type=vi.get("type", ""), file_id=file_id,
+                            is_array=len(vi.get("dimension", [])) > 0,
+                            common_name=common_name or "_BLANK_",
+                        )
                 return
             if not var_type:
                 # DIMENSION-only declaration: register if the variable has dimensions
@@ -150,8 +163,28 @@ class SemanticAnalyzer:
 
     def _merge_common_blocks(self):
         """Merge COMMON block declarations across files."""
-        # For now, simplified: just collect what we have
-        pass
+        # Group COMMON variables by block name
+        blocks: dict[str, list] = {}
+        for sym_name, sym in self.symbols.items():
+            cn = sym.common_name
+            if cn:
+                if cn not in blocks:
+                    blocks[cn] = []
+                blocks[cn].append(sym)
+
+        for block_name, members in blocks.items():
+            cb = CommonBlockInfo(
+                name=block_name,
+                symbol_name=f"{block_name}_",
+                members=members,
+            )
+            # Track file references
+            files = set()
+            for m in members:
+                if m.file_id:
+                    files.add(m.file_id)
+            cb.referenced_files = sorted(files)
+            self.common_blocks[block_name] = cb
 
     def _build_call_graph(self, unit: dict, file_id: str):
         """Build call graph from a program unit."""
@@ -170,8 +203,14 @@ class SemanticAnalyzer:
 
     def _detect_arg_mismatches(self):
         """Detect argument count mismatches in calls."""
-        # Simplified: just note potential issues
-        pass
+        for edge in self.call_graph:
+            callee = edge.get("callee", "").lower()
+            if callee in self.symbols:
+                sym = self.symbols[callee]
+                # Basic check: if callee is a known subroutine/function,
+                # mark for future argument validation
+                if sym.sym_type in ("SUBROUTINE", "FUNCTION"):
+                    pass  # placeholder for detailed arg validation
 
     def _serialize_symbols(self) -> dict:
         """Serialize symbol table to JSON-compatible dict."""

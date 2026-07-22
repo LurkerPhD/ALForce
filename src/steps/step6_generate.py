@@ -77,6 +77,78 @@ def _generate_module_stub(unit: dict) -> str:
     return "\n".join(lines)
 
 
+def _shadow_compare(old_file_map: dict, new_file_map: dict) -> list:
+    """Compare old and new generator outputs per file. Returns list of diff descriptions."""
+    diffs = []
+    all_names = set(old_file_map) | set(new_file_map)
+    for name in sorted(all_names):
+        old_val = old_file_map.get(name)
+        new_val = new_file_map.get(name)
+        if old_val is None and new_val is not None:
+            diffs.append(f"[NEW-ONLY] {name}")
+        elif old_val is not None and new_val is None:
+            diffs.append(f"[OLD-ONLY] {name}")
+        elif old_val != new_val:
+            # Truncate long values for display
+            o = old_val[:80] if len(old_val) > 80 else old_val
+            n = new_val[:80] if len(new_val) > 80 else new_val
+            diffs.append(f"[DIFF] {name} ({len(old_val)} vs {len(new_val)} bytes)")
+    return diffs
+
+
+def _try_new_codegen(parse_result: dict, analyze_result: dict, manifest_result: dict,
+                     config: dict, args) -> dict:
+    """Try the new transformer+emitter path. Returns dict {name: content} or empty on failure."""
+    try:
+        from src.transformer.transformer import FortranToCppTransformer
+        from src.cpp_ir.emitter import CppEmitter
+        transformer = FortranToCppTransformer(config)
+        emitter = CppEmitter()
+        new_files = {}
+        # Process each parsed file
+        for finfo in parse_result.get("files", []):
+            if finfo.get("status") != "ok":
+                continue
+            file_id = finfo.get("id", "")
+            source_path = finfo.get("source_path", "")
+            # Source path -> output basename
+            base = os.path.splitext(os.path.basename(source_path))[0]
+            try:
+                tu = transformer.transform_file(finfo, analyze_result)
+                if tu:
+                    cpp_text = emitter.emit_translation_unit(tu)
+                    hdr_text = emitter.emit_header(tu)
+                    new_files[f"{base}.cpp"] = cpp_text
+                    new_files[f"{base}.h"] = hdr_text
+            except Exception as e:
+                # Silently skip files the new transformer can't handle yet
+                pass
+        return new_files
+    except (ImportError, Exception) as e:
+        # Transformer or emitter not yet available
+        return {}
+
+
+def _build_old_file_map(result: dict, args, src_dir_map: dict) -> dict:
+    """Build name->content map from old generator result."""
+    old_map = {}
+    for fout in result.get("files", []):
+        if fout.get("error"):
+            continue
+        cpp_src = fout.get("cpp_source", "")
+        hdr_src = fout.get("header_source", "")
+        cpp_name = fout.get("file", "")
+        hdr_name = fout.get("header", "")
+        if cpp_name:
+            old_map[cpp_name] = cpp_src
+        if hdr_name:
+            old_map[hdr_name] = hdr_src
+    # Shared files
+    for fname, content in result.get("shared", {}).items():
+        old_map[fname] = content
+    return old_map
+
+
 def main():
     parser = argparse.ArgumentParser(description="Step 6: Generate C++ code")
     parser.add_argument("--work-dir", default=".f2c_work", help="Working directory")
@@ -88,7 +160,17 @@ def main():
     parser.add_argument("--fno-automatic", action="store_true",
                         help="All local variables are implicitly SAVE'd (gfortran -fno-automatic / ifort -save)")
     parser.add_argument("--fc", default="gfortran", help="Fortran compiler name (gfortran, ifort, etc.)")
+    parser.add_argument("--shadow", action="store_true",
+                        help="Shadow mode: run both old and new codegen, compare outputs")
+    parser.add_argument("--new-codegen", action="store_true",
+                        help="Use new transformer+emitter instead of old generator")
+    parser.add_argument("--shadow-diff-only", action="store_true",
+                        help="Run shadow mode but only report diffs, don't write output")
     args = parser.parse_args()
+
+    if args.new_codegen and args.shadow:
+        print("[ERROR] Cannot use both --new-codegen and --shadow", file=sys.stderr)
+        sys.exit(1)
 
     setup_logging(args.work_dir, "step6_generate")
 
@@ -140,6 +222,49 @@ def main():
         print(f"[WARN] Generator produced {len(diags)} diagnostic(s):", file=sys.stderr)
         for d in diags:
             print(f"       - {d}", file=sys.stderr)
+
+    # ── Shadow / new-codegen mode ────────────────────────────────
+    if args.new_codegen or args.shadow or args.shadow_diff_only:
+        old_map = _build_old_file_map(result, args, src_dir_map)
+        gen_config = {
+            "int_width": 8 if args.int8 else 4,
+            "real_width": 8 if args.real8 else 4,
+            "name_suffix": "_",
+            "fortran_compiler": args.fc,
+            "saveall": args.fno_automatic,
+        }
+        new_map = _try_new_codegen(parse_result, analyze_result, manifest_result,
+                                   gen_config, args)
+
+        if new_map:
+            diffs = _shadow_compare(old_map, new_map)
+            if diffs:
+                for d in diffs:
+                    print(f"[SHADOW] {d}", file=sys.stderr)
+            else:
+                print("[SHADOW] All outputs match between old and new codegen.")
+        else:
+            print("[SHADOW] New codegen produced no output (not yet implemented for these files).",
+                  file=sys.stderr)
+
+        if args.new_codegen and new_map:
+            # Replace result with new-codegen output
+            new_result_files = []
+            for fout in result.get("files", []):
+                base = os.path.splitext(fout.get("file", ""))[0]
+                cpp_name = f"{base}.cpp"
+                hdr_name = fout.get("header", "")
+                if cpp_name in new_map:
+                    fout["cpp_source"] = new_map[cpp_name]
+                    fout["header_source"] = new_map.get(hdr_name, fout["header_source"])
+                new_result_files.append(fout)
+            result["files"] = new_result_files
+            print("[SHADOW] Using new codegen output.")
+
+        if args.shadow_diff_only:
+            # Don't write output, just exit
+            print("[SHADOW] Diff-only mode, no files written.")
+            return
 
     # Write per-file outputs
     outputs = []

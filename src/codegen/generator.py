@@ -14,7 +14,7 @@ from src.ast_nodes import (
     Goto, ComputedGoto, Return, Stop,
     IoStatement, Literal, Identifier, ArrayRef, SubstringRef,
     FunctionCall, VariableInfo, Allocate, Deallocate, NullifyStmt, ArrayConstructor,
-    FORTRAN_TO_C_TYPE, FORTRAN_INTRINSIC_TO_C
+    FORTRAN_TO_C_TYPE, FORTRAN_INTRINSIC_TO_C, INTRINSIC_NAMES
 )
 from src.codegen.runtime_symbols import RTS
 from src.codegen.intrinsic_handler import create_default_registry
@@ -374,12 +374,6 @@ class CppGenerator:
                                           # Set during generation prep.
 
     # Fortran character intrinsics handled inline by the codegen expression
-    # layer (e.g. TRIM → str.trim().to_string()).  These are NOT external
-    # function calls and must never reach _add_extern_forward_decl.
-    _CHAR_INTRINSICS = frozenset({
-        "TRIM", "ADJUSTL", "ADJUSTR", "LEN_TRIM", "SCAN", "VERIFY",
-        "INDEX", "REPEAT",
-    })
 
     @staticmethod
     def _is_assumed_shape_dim(dim) -> bool:
@@ -5262,9 +5256,7 @@ class CppGenerator:
                     # or runtime and should never get void* forward declarations.
                     _nu = name.upper()
                     _nl = name.lower()
-                    if not (_nu in FORTRAN_INTRINSIC_TO_C and _nl not in self._func_def_file) \
-                       and not (_nu in ("IDATE", "ITIME") and _nl not in self._func_def_file) \
-                       and not (_nu in self._CHAR_INTRINSICS and _nl not in self._func_def_file):
+                    if not (_nu in INTRINSIC_NAMES and _nl not in self._func_def_file):
                         self._add_extern_forward_decl(stmt, _local_char_vars)
                 # Recurse into child statements
                 for key in stmt:
@@ -5293,9 +5285,7 @@ class CppGenerator:
                 if tt in ("Call", "FunctionCall") and n:
                     # Skip Fortran intrinsics — same as _pre_collect_extern_calls.
                     _nu = n.upper()
-                    if not (_nu in FORTRAN_INTRINSIC_TO_C and n not in self._func_def_file) \
-                       and not (_nu in ("IDATE", "ITIME") and n not in self._func_def_file) \
-                       and not (_nu in self._CHAR_INTRINSICS and n not in self._func_def_file):
+                    if not (_nu in INTRINSIC_NAMES and n not in self._func_def_file):
                         self._add_extern_forward_decl(stmt)
                 for key, val in stmt.items():
                     if key in ("__type__", "name", "source_file"):
@@ -5315,11 +5305,7 @@ class CppGenerator:
         # Skip known Fortran intrinsics that are NOT overridden by a user
         # subroutine.  NASTRAN has a user-defined PACK subroutine (in
         # FORTRAN_INTRINSIC_TO_C), so we only skip if not user-defined.
-        if name_upper in FORTRAN_INTRINSIC_TO_C and name_lower not in self._func_def_file:
-            return
-        # Skip runtime-handled intrinsic subroutines — they are handled by
-        # _emit_call before the generic extern mechanism fires.
-        if name_upper in ("IDATE", "ITIME") and name_lower not in self._func_def_file:
+        if name_upper in INTRINSIC_NAMES and name_lower not in self._func_def_file:
             return
         # Skip if this subroutine/function is defined in the same unit file
         # (_known_subroutines tracks ALL known subroutines across all files).
@@ -15727,7 +15713,7 @@ class CppGenerator:
                     if _m:
                         return _m.group(1)
         # Character-returning intrinsics handled inline by expression layer
-        if name.upper() in self._CHAR_INTRINSICS:
+        if name.upper() in INTRINSIC_NAMES:
             return "CHARACTER"
         # Fall back to implicit typing
         first = name[0] if name else 'i'

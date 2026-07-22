@@ -721,6 +721,17 @@ FORTRAN_INTRINSIC_TO_C = {
     "RAN":     "f2c::rand",
 }
 
+# ── Complete set of Fortran intrinsic names handled by deepf2c ────
+# This is the union of:
+#   - FORTRAN_INTRINSIC_TO_C keys (mapped to runtime C++ functions)
+#   - Character intrinsics handled inline by the codegen expression layer
+#   - Runtime-handled subroutines (IDATE, ITIME)
+# All names in UPPER CASE.
+INTRINSIC_NAMES: frozenset = frozenset().union(
+    FORTRAN_INTRINSIC_TO_C.keys(),
+    {"TRIM", "LEN_TRIM", "SCAN", "VERIFY", "REPEAT", "IDATE", "ITIME"},
+)
+
 # ── Symbol Table ───────────────────────────────────────────────────
 
 @dataclass

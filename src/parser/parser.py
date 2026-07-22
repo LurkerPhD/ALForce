@@ -17,6 +17,7 @@ from src.ast_nodes import (
     SubstringRef, ImpliedDo, Allocate, Deallocate, NullifyStmt, ArrayConstructor, UseStmt,
     MemberAccess, TypeDeclaration, TypeMember,
     StructureDeclaration,
+    FortranType,
     ASTNode, NodeType
 )
 
@@ -1350,10 +1351,18 @@ class FortranParser:
                     if self.match(TokenKind.DELIMITER, ")"):
                         self.advance()
                 vi = VariableInfo(name=var_name, dimension=dim)
+                vi.fortran_type = FortranType(
+                    base=f"TYPE({type_name})",
+                    is_array=bool(dim),
+                    dimensions=list(dim) if dim else [],
+                )
                 decl.variables.append(vi)
             else:
                 break
         self.skip_to_eol()
+        decl.fortran_type = FortranType(
+            base=f"TYPE({type_name})",
+        )
         return decl
 
     def _parse_identifier_list(self) -> list:
@@ -1958,6 +1967,29 @@ class FortranParser:
                     _resolved = self._eval_param_expr(_vi.initial_value)
                     if _resolved is not None:
                         self._param_values[_vi.name.lower()] = _resolved
+
+        # Populate structured type info for real type declarations
+        _meta_types = {"COMMON", "NAMELIST", "PARAMETER", "IMPLICIT", "EXTERNAL", ""}
+        if var_type not in _meta_types:
+            decl.fortran_type = FortranType(
+                base=var_type,
+                kind=kind,
+                length=length,
+                is_array=bool(decl.dimension),
+                dimensions=list(decl.dimension) if decl.dimension else [],
+            )
+            # Also annotate each variable with the declaration-level type
+            decl_base = var_type
+            decl_kind = kind
+            decl_len = length
+            for _vi in decl.variables:
+                _vi.fortran_type = FortranType(
+                    base=decl_base,
+                    kind=decl_kind,
+                    length=_vi.char_len or decl_len,
+                    is_array=bool(_vi.dimension),
+                    dimensions=list(_vi.dimension) if _vi.dimension else [],
+                )
 
         return decl
 

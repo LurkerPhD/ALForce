@@ -185,6 +185,16 @@ def main():
             )
             run_agent(review_prompt, agent=args.agent, continue_session=False)
 
+        # ── Restore any modified existing test files (agent must NOT change tests/) ──
+        modified_tests = subprocess.run(
+            ['git', 'diff', '--name-only', '--', 'tests/'],
+            capture_output=True, text=True, cwd=PROJECT_ROOT).stdout.strip()
+        if modified_tests:
+            n_restored = len(modified_tests.splitlines())
+            print(f"[{ts()}] ⚠ Agent modified {n_restored} existing test file(s) — restoring")
+            subprocess.run(['git', 'checkout', '--', 'tests/'],
+                           cwd=PROJECT_ROOT, capture_output=True)
+
         # 更新 todo.md：案例类需验证通过才打勾，非案例类直接打勾
         def _check_todo(line_idx: int, full_text: str) -> None:
             """Mark checkbox (and its nested children) as done by line index."""

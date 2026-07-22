@@ -114,13 +114,22 @@ class CppEmitter:
                 self.emit_function(func)
                 self._w("")
 
+        # Weak symbol definitions for COMMON blocks (after functions)
+        for cb in tu.common_blocks:
+            sym_name = cb.cpp_name or f"{cb.name}_"
+            sz = cb.size or 8
+            self._w(f"    __attribute__((weak)) char {sym_name}[{sz}] = {{0}};")
+
         self._w("} // extern \"C\"")
         return self._flush()
 
     def _emit_func_forward_decl(self, func: CppFunction):
         """Emit a forward declaration for a function."""
         ret = self.emit_type(func.return_type)
-        params = ", ".join(self.emit_param(p) for p in func.params)
+        if func.name == "main" and len(func.params) >= 2:
+            params = "int argc, char** argv"
+        else:
+            params = ", ".join(self.emit_param(p) for p in func.params)
         self._w(f"{ret} {func.name}({params});")
 
     def emit_header(self, tu: CppTranslationUnit) -> str:
@@ -165,7 +174,11 @@ class CppEmitter:
         if func.comment:
             self._w(f"// {func.comment}")
         ret = self.emit_type(func.return_type)
-        params = ", ".join(self.emit_param(p) for p in func.params)
+        # Special case: main(int argc, char** argv)
+        if func.name == "main" and len(func.params) >= 2:
+            params = "int argc, char** argv"
+        else:
+            params = ", ".join(self.emit_param(p) for p in func.params)
         self._w(f"{ret} {func.name}({params})" + " {")
         self._indent += 1
 
@@ -202,7 +215,10 @@ class CppEmitter:
         if is_void and not has_return:
             self._w("return;")
         elif not is_void and not has_return:
-            self._w("return {};")
+            if func.name == "main":
+                self._w("return 0;")
+            else:
+                self._w("return {};")
 
         self._indent -= 1
         self._w("}")
@@ -324,24 +340,20 @@ class CppEmitter:
         self._w(f"{ext}{self.emit_type(stmt.type)} {stmt.name}{init};")
 
     def _emit_common_block(self, stmt: CppCommonBlock):
-        """Emit COMMON block accessors (inside anonymous namespace)."""
-        self._w(f"// COMMON block: {stmt.name}")
+        """Emit COMMON block accessors matching old generator style.
+
+        Emits ``f2c::common_ref<T>`` declarations and ``F2C_COMMON(name)``
+        registration.
+        """
+        total_size = stmt.size or 8
+        self._w(f"// COMMON /{stmt.name}/ ({total_size} bytes)")
         for m in stmt.members:
             cpp_type = self.emit_type(m.type)
-            if m.is_array and m.array_extents:
-                # arr_view for COMMON arrays
-                ext = ", ".join(m.array_extents)
-                self._w(
-                    f"auto& {m.name} = "
-                    f"*reinterpret_cast<f2c::arr_view<{cpp_type}, {len(m.array_extents)}>*>("
-                    f"_f2c_common_{stmt.cpp_name} + {m.offset});"
-                )
-            else:
-                self._w(
-                    f"auto& {m.name} = "
-                    f"*reinterpret_cast<{cpp_type}*>("
-                    f"_f2c_common_{stmt.cpp_name} + {m.offset});"
-                )
+            self._w(f"f2c::common_ref<{cpp_type}> {m.name};")
+        # F2C_COMMON registration
+        reg_names = ", ".join(m.name for m in stmt.members)
+        if reg_names:
+            self._w(f"F2C_COMMON({stmt.name}), {reg_names};")
 
     def _emit_data_init(self, stmt: CppDataInit):
         """Emit a DATA statement initializer."""

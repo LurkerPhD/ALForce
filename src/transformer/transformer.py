@@ -1274,7 +1274,8 @@ class FortranToCppTransformer:
                 elif ntype == "ArrayRef":
                     arg_strs.append(f"(void*){s}")
                 else:
-                    arg_strs.append(s)
+                    # Literals/expressions need f2c_arg() for void* ABI
+                    arg_strs.append(f"f2c_arg({s})")
 
         sym = self.symtab.lookup(name)
         is_intr = stmt.get("is_intrinsic", False) or (sym and sym.sym_type == "INTRINSIC")

@@ -30,6 +30,30 @@ from src.cpp_ir import (
 from src.type_mapping import fortran_type_str_to_cpp, TypeMappingFlags
 
 
+CXX_KEYWORDS = {
+    "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor",
+    "bool", "break", "case", "catch", "char", "class", "compl", "const",
+    "constexpr", "const_cast", "continue", "decltype", "default", "delete",
+    "do", "double", "dynamic_cast", "else", "enum", "explicit", "export",
+    "extern", "false", "float", "for", "friend", "fun", "goto", "if", "inline",
+    "int", "long", "mutable", "namespace", "new", "noexcept", "not",
+    "not_eq", "nullptr", "operator", "or", "or_eq", "override", "private",
+    "protected", "public", "register", "reinterpret_cast", "return",
+    "short", "signed", "sizeof", "static", "static_assert", "static_cast",
+    "struct", "switch", "template", "this", "throw", "true", "try",
+    "typedef", "typeid", "typename", "union", "unsigned", "using",
+    "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq",
+    "errno",
+}
+
+
+def _safe_ident(name: str) -> str:
+    """Escape Fortran identifier if it conflicts with C++ keyword."""
+    if name in CXX_KEYWORDS:
+        return name + "_"
+    return name
+
+
 def _base_type_size(cpp_name: str) -> int:
     """Return the byte size for a C++ fundamental type name."""
     size_map = {
@@ -551,12 +575,16 @@ class FortranToCppTransformer:
             tt = stmt.get("__type__", "") if isinstance(stmt, dict) else ""
             if tt in ("Format", "Interface", "UseStmt", "Equivalence"):
                 continue
+            # Emit statement label if present (for GOTO targets)
+            stmt_label = stmt.get("label", 0) if isinstance(stmt, dict) else 0
+            if stmt_label:
+                body_stmts.append(CppLabel(label=stmt_label))
+
             s = self._transform_statement(stmt, declared)
             if s is not None:
                 for s_item in (s if isinstance(s, list) else [s]):
                     if isinstance(s_item, CppVarDecl):
                         vn = s_item.name.lower()
-                        # Deduplicate: skip if already emitted (e.g. COMMON member)
                         if vn in emitted_vars and not s_item.init:
                             continue
                         if vn in data_inits:
@@ -799,11 +827,15 @@ class FortranToCppTransformer:
         elif tt == "IoStatement":
             return self._transform_io(stmt)
         elif tt == "Format":
-            return None  # FORMAT is referenced at compile time
+            # FORMAT labels may be used as GOTO targets
+            fmt_label = stmt.get("label", 0)
+            if fmt_label:
+                return [CppLabel(label=fmt_label)]
+            return None
         elif tt == "DataStmt":
             return self._transform_data(stmt)  # handled in pre-pass
         elif tt == "Continue":
-            return [CppExprStmt("/* continue */")]
+            return None
         elif tt == "Equivalence":
             return None  # Handled in the pre-pass (_collect_equiv_info)
         elif tt in ("Entry", "Interface", "UseStmt"):
@@ -996,7 +1028,6 @@ class FortranToCppTransformer:
 
         op_map = {
             "+": " + ", "-": " - ", "*": " * ", "/": " / ",
-            "**": "f2c::pow",
             ".EQ.": " == ", ".NE.": " != ", ".LT.": " < ", ".LE.": " <= ",
             ".GT.": " > ", ".GE.": " >= ",
             ".AND.": " && ", ".OR.": " || ",
@@ -1005,15 +1036,19 @@ class FortranToCppTransformer:
             "<": " < ", "<=": " <= ", ">": " > ", ">=": " >= ",
             "EQV.": " == ", ".NEQV.": " != ",
             ".EQV.": " == ", ".NEQV.": " != ",
-            "//": "f2c::concat",  # string concatenation
         }
+
+        # Special handling for power (**)
+        if op == "**":
+            return f"f2c::pow({left}, {right})"
+        # String concatenation (//) maps to + for f2c::fstring
+        if op == "//":
+            return f"({left} + {right})"
 
         cpp_op = op_map.get(op)
         if cpp_op is None:
             return None
 
-        if op == "**":
-            return f"{cpp_op}({left}, {right})"
         return f"({left}{cpp_op}{right})"
 
     def _transform_unary_op(self, node: dict) -> Optional[str]:
@@ -1138,6 +1173,9 @@ class FortranToCppTransformer:
         value = self._transform_expr(value_node)
         if target is None or value is None:
             return None
+        # Fix: RESULT (uppercase) from parser → lower-case variable name
+        if target == "RESULT":
+            target = "result"
         return [CppExprStmt(f"{target} = {value}")]
 
     # ═══════════════════════════════════════════════════════════════
@@ -1173,11 +1211,8 @@ class FortranToCppTransformer:
 
         result = [CppExprStmt(f"F2C_ABI_PROC({name.lower()})({', '.join(arg_strs)})")]
 
-        # Emit goto labels for alternate returns
-        alt_labels = stmt.get("alternate_return_labels", [])
-        for lbl in alt_labels:
-            if isinstance(lbl, int) and lbl > 0:
-                result.append(CppLabel(label=lbl))
+        # Skip alternate return labels — they'll be emitted as statement labels
+        # (Prevents duplicate label errors)
 
         return result
 
@@ -1191,28 +1226,24 @@ class FortranToCppTransformer:
         if cond is None:
             return None
 
-        then_body = []
-        for s in stmt.get("then_body", []):
-            r = self._transform_statement(s, {})
-            if r:
-                then_body.extend(r if isinstance(r, list) else [r])
+        def _process_if_body(body_list):
+            res = []
+            for s in body_list:
+                lbl = s.get("label", 0) if isinstance(s, dict) else 0
+                if lbl:
+                    res.append(CppLabel(label=lbl))
+                r = self._transform_statement(s, {})
+                if r:
+                    res.extend(r if isinstance(r, list) else [r])
+            return res
 
-        else_body = []
-        for s in stmt.get("else_body", []):
-            r = self._transform_statement(s, {})
-            if r:
-                else_body.extend(r if isinstance(r, list) else [r])
+        then_body = _process_if_body(stmt.get("then_body", []))
+        else_body = _process_if_body(stmt.get("else_body", []))
 
-        # Handle else-if blocks by nesting
         for eif in stmt.get("else_if_blocks", []):
             eif_cond = self._transform_expr(eif.get("condition"))
             if eif_cond:
-                eif_body = []
-                for s in eif.get("body", []):
-                    r = self._transform_statement(s, {})
-                    if r:
-                        eif_body.extend(r if isinstance(r, list) else [r])
-                # Nest: ... else { if (eif_cond) { eif_body } }
+                eif_body = _process_if_body(eif.get("body", []))
                 else_body.append(CppIf(cond=eif_cond, then_body=eif_body))
 
         return [CppIf(cond=cond, then_body=then_body, else_body=else_body)]

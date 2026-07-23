@@ -106,7 +106,6 @@ def _try_new_codegen(parse_result: dict, analyze_result: dict, manifest_result: 
         emitter = CppEmitter()
         new_files = {}
         all_common_blocks = []
-        # Process each parsed file
         for finfo in parse_result.get("files", []):
             if finfo.get("status") != "ok":
                 continue
@@ -121,11 +120,11 @@ def _try_new_codegen(parse_result: dict, analyze_result: dict, manifest_result: 
                     new_files[f"{base}.cpp"] = cpp_text
                     new_files[f"{base}.h"] = hdr_text
                     all_common_blocks.extend(tu.common_blocks)
+                else:
+                    print(f"[NEWCG] FALLBACK (no tu): {source_path}", file=sys.stderr)
             except Exception as e:
-                pass
-        # Generate shared COMMON block files if any
+                print(f"[NEWCG] FALLBACK (exception) in {source_path}: {e}", file=sys.stderr)
         if all_common_blocks:
-            # Deduplicate by cpp_name
             seen = set()
             unique_cbs = []
             for cb in all_common_blocks:
@@ -134,8 +133,11 @@ def _try_new_codegen(parse_result: dict, analyze_result: dict, manifest_result: 
                     unique_cbs.append(cb)
             new_files["common_blocks.h"] = emitter.emit_common_blocks_header(unique_cbs)
             new_files["common_blocks.cpp"] = emitter.emit_common_blocks_source(unique_cbs)
+        if not new_files and not all_common_blocks:
+            print("[NEWCG] FALLBACK: no files produced for any input", file=sys.stderr)
         return new_files
     except (ImportError, Exception) as e:
+        print(f"[NEWCG] FALLBACK (import/init error): {e}", file=sys.stderr)
         return {}
 
 

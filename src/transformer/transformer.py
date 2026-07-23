@@ -126,12 +126,15 @@ class FortranToCppTransformer:
         common_refs = []
         forward_decls = []
 
+        import sys as _sys
         # BlockData → let old generator handle (COMMON init)
         if any(u.get("__type__") == "BlockData" for u in units):
+            print(f"[NEWCG] FALLBACK: {source_path} contains BlockData", file=_sys.stderr)
             return None
 
         # MODULE → stub generation needed, fall back for now
         if any(u.get("__type__") == "Module" for u in units):
+            print(f"[NEWCG] FALLBACK: {source_path} contains Module", file=_sys.stderr)
             return None
 
         for unit in units:

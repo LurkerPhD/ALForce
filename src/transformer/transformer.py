@@ -13,9 +13,6 @@ them.
 from __future__ import annotations
 from typing import Dict, List, Optional, Set, Any
 
-from src.ast_nodes import (
-    INTRINSIC_NAMES, FORTRAN_TO_C_TYPE,
-)
 from src.cpp_ir import (
     CppTranslationUnit, CppExternBlock,
     CppFunction, CppParam,
@@ -28,6 +25,7 @@ from src.cpp_ir import (
     cpp_type_to_dict, cpp_type_from_dict,
 )
 from src.type_mapping import fortran_type_str_to_cpp, TypeMappingFlags
+from src.symbol_table import SymbolTable
 
 
 CXX_KEYWORDS = {
@@ -78,7 +76,7 @@ class FortranToCppTransformer:
 
     _emitted_labels: set = set()  # Track labels already emitted (per-file)
 
-    def __init__(self, config: dict = None):
+    def __init__(self, config: dict = None, symtab: SymbolTable = None):
         self.config = config or {}
         self.int_width = self.config.get("int_width", 4)
         self.real_width = self.config.get("real_width", 4)
@@ -87,16 +85,17 @@ class FortranToCppTransformer:
             int_width=self.int_width,
             real_width=self.real_width,
         )
+        self.symtab = symtab or SymbolTable(type_flags=self._type_flags)
         self._func_def_file: Dict[str, str] = {}
         self._call_graph: List[dict] = []
         self._common_blocks: List[dict] = []
         self._global_symbols: dict = {}
-        self._declared_vars: Dict[str, CppType] = {}
         self._format_labels: Dict[int, str] = {}
         self._local_common_blocks: List[CppCommonBlock] = []
         self._common_var_names: set = set()
         self._func_param_names: set = set()
         self._emitted_labels = set()
+        self._pending_global_decls: List[CppGlobalVar] = []
 
     def _reset_unit_state(self):
         """Reset per-unit state before transforming a new unit."""
@@ -126,6 +125,8 @@ class FortranToCppTransformer:
 
         # Load cross-file data from analyze_result
         self._load_analyze(analyze_result)
+        if analyze_result:
+            self.symtab = SymbolTable(analyze_result, type_flags=self._type_flags)
 
         includes = []
         extern_blocks = []
@@ -575,31 +576,22 @@ class FortranToCppTransformer:
         # Detect COMMON blocks from body directly
         self._scan_local_common(body, declared)
 
-        # Implicit variable detection: find all Identifier references in body
-        # Collect all identifiers referenced in the body for implicit typing
+        # Sync declared dict from symbol table for backward compat
+        for name, sym in self.symtab.items():
+            if sym.sym_type == "VARIABLE" and sym.cpp_type is not None:
+                if name not in declared:
+                    declared[name] = sym.cpp_type
+
+        # Implicit typing via symbol table: declare all identifiers not yet known
         all_idents: set = set()
         for stmt in body:
             self._collect_all_idents(stmt, all_idents)
-            # Also collect DO loop variables (stored in top-level fields)
             if isinstance(stmt, dict) and stmt.get("__type__") == "DoLoop":
                 dv = stmt.get("var_name", "")
                 if dv:
                     all_idents.add(dv.lower())
-        # Filter: exclude known function names, intrinsics, subroutines, and declared vars
-        known_funcs = set()
-        for cat in ("subroutines", "functions"):
-            for sym in self._global_symbols.get(cat, []):
-                known_funcs.add(sym.get("name", "").lower())
-        known_funcs.update(n.lower() for n in INTRINSIC_NAMES)
-        known_funcs.update(self._func_def_file.keys())
-        for vname in sorted(all_idents):
-            if vname not in declared and vname not in self._common_var_names and vname not in known_funcs:
-                # Implicit typing: I-N → INTEGER
-                first = vname[0] if vname else 'i'
-                if first in 'ijklmn':
-                    declared[vname] = CppFundamentalType("f2c_integer", 4)
-                else:
-                    declared[vname] = CppFundamentalType("f2c_real", 4)
+        # Let symtab handle implicit typing (filters out known funcs/intrinsics)
+        self.symtab.ensure_implicit_decls(all_idents)
 
         # Collect PARAMETER values (applied to declarations later)
         param_values: Dict[str, str] = {}
@@ -767,14 +759,13 @@ class FortranToCppTransformer:
                     cpp_type = CppFundamentalType("f2c_real", 4)
                 p.type = cpp_type
 
-    def _collect_declared_types(self, stmt: dict, declared: Dict[str, CppType]):
-        """Collect variable types from a Declaration statement.
+    def _collect_declared_types(self, stmt: dict, declared: Dict[str, CppType] = None):
+        """Collect variable types from a Declaration statement into symtab.
 
         Skips COMMON-only declarations (they get COMMON refs instead).
         """
         var_type = stmt.get("var_type", "")
-        if var_type == "COMMON":
-            # Don't create CppVarDecl for COMMON variables
+        if var_type in ("COMMON", "SAVE"):
             return
 
         kind = stmt.get("kind", 0)
@@ -783,6 +774,10 @@ class FortranToCppTransformer:
             vname = vi.get("name", "").lower()
             dims = vi.get("dimension", [])
             char_len = vi.get("char_len", 0) or length
+
+            is_arr = bool(dims)
+            attrs = stmt.get("attributes", [])
+            is_save = "SAVE" in attrs
 
             if var_type.upper().startswith("CHARACTER"):
                 clen = char_len if char_len > 0 else 1
@@ -798,7 +793,12 @@ class FortranToCppTransformer:
                     cpp_type = CppArrayType(element_type=elem_type, extents=extents)
                 else:
                     cpp_type = CppFundamentalType(name=cpp_name, size=cpp_size)
-            declared[vname] = cpp_type
+
+            self.symtab.declare(vname, cpp_type=cpp_type, fortran_type=var_type,
+                               is_array=is_arr, dimensions=dims,
+                               is_save=is_save, char_len=char_len)
+            if declared is not None:
+                declared[vname] = cpp_type
 
     def _transform_function(self, unit: dict) -> CppFunction:
         """Transform a Fortran FUNCTION into a CppFunction."""
@@ -1188,20 +1188,12 @@ class FortranToCppTransformer:
                     idx_strs.append(s if s else "?")
             return f"{name}({', '.join(idx_strs)})"
 
-    def _is_known_function(self, name: str) -> bool:
-        """Check if a name is a known function/subroutine in global symbols."""
-        low = name.lower()
-        for cat in ("subroutines", "functions"):
-            for sym in self._global_symbols.get(cat, []):
-                if sym.get("name", "").lower() == low:
-                    return True
-        return False
-
     def _transform_func_call(self, node: dict) -> Optional[str]:
-        """Transform a function call to C++ expression."""
+        """Transform a function call to C++ expression.
+        All name resolution goes through symtab."""
         name = node.get("name", "")
-        is_intrinsic = node.get("is_intrinsic", False)
         args = node.get("args", [])
+        low = name.lower()
 
         arg_strs = []
         for a in args:
@@ -1210,21 +1202,23 @@ class FortranToCppTransformer:
                 return None
             arg_strs.append(s)
 
-        if is_intrinsic:
-            from src.ast_nodes import FORTRAN_INTRINSIC_TO_C
-            c_name = FORTRAN_INTRINSIC_TO_C.get(name.upper(), f"f2c::{name.lower()}")
+        sym = self.symtab.lookup(name)
+
+        if sym and sym.sym_type == "INTRINSIC":
+            c_name = sym.cpp_name or f"f2c::{low}"
             return f"{c_name}({', '.join(arg_strs)})"
 
-        # Known function → trailing _ for ABI
-        if self._is_known_function(name):
-            return f"{name.lower()}_({', '.join(arg_strs)})"
+        if sym and sym.sym_type in ("SUBROUTINE", "FUNCTION"):
+            return f"{low}_({', '.join(arg_strs)})"
 
-        # Array variable reference (with arguments as indices) → no trailing _
-        if name.lower() in self._declared_vars:
-            return f"{name.lower()}({', '.join(arg_strs)})"
+        if sym and sym.sym_type == "VARIABLE":
+            return f"{low}({', '.join(arg_strs)})"
 
-        # Unknown → assume function call
-        return f"{name.lower()}_({', '.join(arg_strs)})"
+        if node.get("is_intrinsic", False):
+            c_name = sym.cpp_name if sym else f"f2c::{low}"
+            return f"{c_name}({', '.join(arg_strs)})"
+
+        return f"{low}_({', '.join(arg_strs)})"
 
     # ═══════════════════════════════════════════════════════════════
     # Assignment
@@ -1283,9 +1277,7 @@ class FortranToCppTransformer:
         """Transform a CALL statement."""
         name = stmt.get("name", "")
         args = stmt.get("args", [])
-        is_intrinsic = stmt.get("is_intrinsic", False)
-
-        from src.ast_nodes import FORTRAN_INTRINSIC_TO_C
+        low = name.lower()
 
         arg_strs = []
         for a in args:
@@ -1302,8 +1294,11 @@ class FortranToCppTransformer:
                 else:
                     arg_strs.append(s)
 
-        if is_intrinsic:
-            c_name = FORTRAN_INTRINSIC_TO_C.get(name.upper(), f"f2c::{name.lower()}")
+        sym = self.symtab.lookup(name)
+        is_intr = stmt.get("is_intrinsic", False) or (sym and sym.sym_type == "INTRINSIC")
+
+        if is_intr:
+            c_name = sym.cpp_name if sym else f"f2c::{low}"
             return [CppExprStmt(f"{c_name}({', '.join(arg_strs)})")]
 
         # Caller-side alternate return handling

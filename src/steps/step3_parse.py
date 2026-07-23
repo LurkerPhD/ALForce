@@ -113,16 +113,14 @@ def parse_file(file_text: str, source_file: str, free_format: bool) -> dict:
     }
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Step 3: Parse Fortran files")
-    parser.add_argument("--work-dir", default=".f2c_work", help="Working directory")
-    parser.add_argument("--force", action="store_true", help="Force re-run")
-    args = parser.parse_args()
+def run_parse(work_dir: str, force: bool = False) -> dict:
+    """Parse all preprocessed files and return parse_result dict.
 
-    setup_logging(args.work_dir, "step3_parse")
+    Also writes parse.json to work_dir for caching/debugging.
+    """
+    setup_logging(work_dir, "step3_parse")
 
-    # Read preprocessed files
-    preproc = read_json(args.work_dir, "preproc.json")
+    preproc = read_json(work_dir, "preproc.json")
 
     parse_result = {
         "step": "parse",
@@ -134,7 +132,6 @@ def main():
         source_path = finfo["source_path"]
         text = finfo["preprocessed_text"]
 
-        # Determine format: prefer format from preproc metadata, fall back to extension
         fmt = finfo.get("format", "")
         if fmt == "fixed":
             is_free = False
@@ -151,12 +148,25 @@ def main():
         status = "OK" if result["status"] == "ok" else "FAIL"
         print(f"  [{status}] {source_path}")
 
-    write_json(args.work_dir, "parse.json", parse_result)
+    write_json(work_dir, "parse.json", parse_result)
 
     ok_count = sum(1 for f in parse_result["files"] if f["status"] == "ok")
     fail_count = len(parse_result["files"]) - ok_count
     print(f"Parsed {ok_count}/{len(parse_result['files'])} file(s) successfully")
-    # Continue even if some files failed — later steps handle error-status files
+
+    return parse_result
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Step 3: Parse Fortran files")
+    parser.add_argument("--work-dir", default=".f2c_work", help="Working directory")
+    parser.add_argument("--force", action="store_true", help="Force re-run")
+    args = parser.parse_args()
+    run_parse(args.work_dir, args.force)
+
+
+if __name__ == "__main__":
+    main()
 
 
 if __name__ == "__main__":

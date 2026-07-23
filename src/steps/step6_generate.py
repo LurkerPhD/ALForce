@@ -159,6 +159,165 @@ def _build_old_file_map(result: dict, args, src_dir_map: dict) -> dict:
     return old_map
 
 
+def run_generate(work_dir: str, output_dir: str,
+                    parse_result: dict = None, analyze_result: dict = None,
+                    int8: bool = False, real8: bool = False,
+                    fno_automatic: bool = False, fc: str = "gfortran",
+                    inplace: bool = False,
+                    new_codegen: bool = False, new_codegen_force: bool = False,
+                    shadow: bool = False, shadow_diff_only: bool = False) -> dict:
+    """Generate C++ code and return the result dict.
+
+    Optionally accepts parse_result and analyze_result in-memory to avoid
+    re-reading from disk.  Always writes generated files to output_dir.
+    """
+    if not hasattr(run_generate, "_log_setup"):
+        setup_logging(work_dir, "step6_generate")
+        run_generate._log_setup = True
+
+    if parse_result is None:
+        parse_result = read_json(work_dir, "parse.json")
+    if analyze_result is None:
+        analyze_result = read_json(work_dir, "analyze.json")
+
+    manifest_result = read_json(work_dir, "manifest.json")
+
+    # Build source path lookup
+    src_dir_map = {}
+    for entry in manifest_result.get("files", []):
+        src_path = entry.get("path", "")
+        base = os.path.splitext(os.path.basename(src_path))[0]
+        src_dir_map[base] = os.path.dirname(src_path)
+
+    if not inplace:
+        os.makedirs(output_dir, exist_ok=True)
+
+    # Generate with old generator
+    gen = CppGenerator(config={
+        "int_width": 8 if int8 else 4,
+        "real_width": 8 if real8 else 4,
+        "name_suffix": "_",
+        "fortran_compiler": fc,
+        "saveall": fno_automatic,
+    })
+    try:
+        result = gen.generate(parse_result, analyze_result)
+    except Exception as e:
+        current_file_id = getattr(gen, '_current_file_id', '')
+        current_unit = getattr(gen, 'current_function', '')
+        current_src = current_file_id
+        if analyze_result and 'files' in analyze_result:
+            for af in analyze_result['files']:
+                if af.get('id', '') == current_file_id:
+                    current_src = af.get('source_path', current_file_id)
+                    break
+        print(f"[ERROR] Generator crashed while processing: {current_src}", file=sys.stderr)
+        if current_unit:
+            print(f"[ERROR] Current function/subroutine: {current_unit}", file=sys.stderr)
+        raise
+
+    diags = gen.flush_diagnostics()
+    if diags:
+        print(f"[WARN] Generator produced {len(diags)} diagnostic(s):", file=sys.stderr)
+        for d in diags:
+            print(f"       - {d}", file=sys.stderr)
+
+    # Shadow / new-codegen mode
+    if new_codegen or shadow or shadow_diff_only:
+        old_map = _build_old_file_map(result, None, src_dir_map)
+        gen_config = {
+            "int_width": 8 if int8 else 4,
+            "real_width": 8 if real8 else 4,
+            "name_suffix": "_",
+            "fortran_compiler": fc,
+            "saveall": fno_automatic,
+        }
+        new_map = _try_new_codegen(parse_result, analyze_result, manifest_result,
+                                   gen_config, None)
+        if new_map:
+            diffs = _shadow_compare(old_map, new_map)
+            if diffs:
+                for d in diffs:
+                    print(f"[SHADOW] {d}", file=sys.stderr)
+                if new_codegen_force:
+                    print("[ERROR] --new-codegen-force: diffs detected, aborting", file=sys.stderr)
+                    sys.exit(1)
+            else:
+                print("[SHADOW] All outputs match between old and new codegen.")
+        else:
+            msg = "New codegen produced no output (not yet implemented for these files)."
+            if new_codegen_force:
+                print(f"[ERROR] --new-codegen-force: {msg}", file=sys.stderr)
+                sys.exit(1)
+            print(f"[SHADOW] {msg}", file=sys.stderr)
+
+        if new_codegen and new_map:
+            new_result_files = []
+            for fout in result.get("files", []):
+                base = os.path.splitext(fout.get("file", ""))[0]
+                cpp_name = f"{base}.cpp"
+                hdr_name = fout.get("header", "")
+                if cpp_name in new_map:
+                    fout["cpp_source"] = new_map[cpp_name]
+                    fout["header_source"] = new_map.get(hdr_name, fout["header_source"])
+                new_result_files.append(fout)
+            result["files"] = new_result_files
+            print("[SHADOW] Using new codegen output.")
+
+        if shadow_diff_only:
+            print("[SHADOW] Diff-only mode, no files written.")
+            return result
+
+    outputs = []
+    for fout in result["files"]:
+        if fout.get("error"):
+            continue
+        base_name = os.path.splitext(fout.get("file", ""))[0]
+        cpp_path = os.path.join(output_dir, f"{base_name}.cpp")
+        hdr_path = os.path.join(output_dir, fout.get("header", f"{base_name}.h"))
+        cpp_src = fout.get("cpp_source", "")
+        hdr_src = fout.get("header_source", "")
+
+        if not inplace:
+            os.makedirs(os.path.dirname(cpp_path), exist_ok=True)
+
+        if cpp_src:
+            with open(cpp_path, "w") as f:
+                f.write(cpp_src)
+            outputs.append(cpp_path)
+        if hdr_src:
+            with open(hdr_path, "w") as f:
+                f.write(hdr_src)
+            outputs.append(hdr_path)
+
+        # Write next to source (for inplace builds like CMake)
+        if inplace:
+            base_src = os.path.join(src_dir_map.get(base_name, ""), base_name)
+            inplace_cpp = f"{base_src}.cpp"
+            inplace_hdr = f"{base_src}.h"
+            if cpp_src:
+                with open(inplace_cpp, "w") as f:
+                    f.write(cpp_src)
+                outputs.append(inplace_cpp)
+            if hdr_src:
+                with open(inplace_hdr, "w") as f:
+                    f.write(hdr_src)
+                outputs.append(inplace_hdr)
+
+    for fname, content in result.get("shared", {}).items():
+        out_path = os.path.join(output_dir, fname)
+        with open(out_path, "w") as f:
+            f.write(content)
+        outputs.append(out_path)
+
+    # Write generate.json for subprocess-based steps (package, etc.)
+    from src.pipeline_utils import write_json as _wj
+    _wj(work_dir, "generate.json", result)
+
+    print(f"Generated {len(result.get('files', []))} file(s), {len(outputs)} output(s)")
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description="Step 6: Generate C++ code")
     parser.add_argument("--work-dir", default=".f2c_work", help="Working directory")
@@ -180,7 +339,6 @@ def main():
                         help="Run shadow mode but only report diffs, don't write output")
     args = parser.parse_args()
 
-    # Environment variable override (for CMake-based pipeline)
     if os.environ.get("F2C_CODEGEN") == "new" and not args.new_codegen and not args.shadow:
         args.new_codegen = True
 
@@ -191,49 +349,17 @@ def main():
     if args.new_codegen_force:
         args.new_codegen = True
 
-    setup_logging(args.work_dir, "step6_generate")
-
-    parse_result = read_json(args.work_dir, "parse.json")
-    manifest_result = read_json(args.work_dir, "manifest.json")
-    analyze_result = read_json(args.work_dir, "analyze.json")
-
-    # Build source path lookup: generated basename -> source directory
-    src_dir_map = {}
-    for entry in manifest_result.get("files", []):
-        src_path = entry.get("path", "")
-        base = os.path.splitext(os.path.basename(src_path))[0]
-        src_dir = os.path.dirname(src_path) if not args.inplace else ""
-        src_dir_map[base] = os.path.dirname(src_path)
-
-    # Create output directory (not needed for --inplace)
-    if not args.inplace:
-        os.makedirs(args.output_dir, exist_ok=True)
-
-    # Generate
-    gen = CppGenerator(config={
-        "int_width": 8 if args.int8 else 4,
-        "real_width": 8 if args.real8 else 4,
-        "name_suffix": "_",  # Both gfortran and ifort use _ suffix for COMMON blocks
-        "fortran_compiler": args.fc,
-        "saveall": args.fno_automatic,
-    })
-    try:
-        result = gen.generate(parse_result, analyze_result)
-    except Exception as e:
-        # Try to find which source file was being processed
-        current_file_id = getattr(gen, '_current_file_id', '')
-        current_unit = getattr(gen, 'current_function', '')
-        # Look up the source path from the file ID
-        current_src = current_file_id
-        if analyze_result and 'files' in analyze_result:
-            for af in analyze_result['files']:
-                if af.get('id', '') == current_file_id:
-                    current_src = af.get('source_path', current_file_id)
-                    break
-        print(f"[ERROR] Generator crashed while processing: {current_src}", file=sys.stderr)
-        if current_unit:
-            print(f"[ERROR] Current function/subroutine: {current_unit}", file=sys.stderr)
-        raise
+    run_generate(
+        work_dir=args.work_dir,
+        output_dir=args.output_dir,
+        int8=args.int8, real8=args.real8,
+        fno_automatic=args.fno_automatic,
+        fc=args.fc, inplace=args.inplace,
+        new_codegen=args.new_codegen,
+        new_codegen_force=args.new_codegen_force,
+        shadow=args.shadow,
+        shadow_diff_only=args.shadow_diff_only,
+    )
 
     # Flush generator diagnostics (non-fatal warnings collected during codegen)
     diags = gen.flush_diagnostics()

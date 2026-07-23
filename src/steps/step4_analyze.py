@@ -11,18 +11,17 @@ from src.semantic.analyzer import SemanticAnalyzer
 from src.semantic.type_resolver import TypeResolver
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Step 4: Semantic analysis")
-    parser.add_argument("--work-dir", default=".f2c_work", help="Working directory")
-    parser.add_argument("--force", action="store_true", help="Force re-run")
-    args = parser.parse_args()
+def run_analyze(work_dir: str, parse_result: dict = None, force: bool = False) -> dict:
+    """Run semantic analysis and return analyze_result dict.
 
-    setup_logging(args.work_dir, "step4_analyze")
+    Also writes parse.json (annotated) and analyze.json to work_dir.
+    Can accept parse_result in-memory to avoid re-reading from disk.
+    """
+    setup_logging(work_dir, "step4_analyze")
 
-    # Read parse results
-    parse_result = read_json(args.work_dir, "parse.json")
+    if parse_result is None:
+        parse_result = read_json(work_dir, "parse.json")
 
-    # Prepare file ASTs for analyzer
     file_asts = []
     for finfo in parse_result["files"]:
         if finfo["status"] != "ok":
@@ -33,11 +32,9 @@ def main():
             "units": finfo.get("units", []),
         })
 
-    # Run semantic analysis
     analyzer = SemanticAnalyzer()
     result = analyzer.analyze(file_asts)
 
-    # Resolve expression types and annotate AST
     symbols = result.get("global_symbols", {})
     for finfo in parse_result["files"]:
         if finfo["status"] != "ok":
@@ -45,23 +42,30 @@ def main():
         resolver = TypeResolver(symbols)
         for unit in finfo.get("units", []):
             resolver.resolve_unit(unit)
-            # Also resolve contained subprograms
             for sub in unit.get("contains", []):
                 resolver.resolve_unit(sub)
 
-    # Mark intrinsic calls in the AST and write back (codegen reads parse.json)
-    write_json(args.work_dir, "parse.json", parse_result)
+    write_json(work_dir, "parse.json", parse_result)
 
-    # Add metadata
     result["step"] = "analyze"
+    write_json(work_dir, "analyze.json", result)
 
-    write_json(args.work_dir, "analyze.json", result)
     print(f"Analyzed {len(file_asts)} file(s)")
     print(f"  Symbols: {len(result['global_symbols'].get('subroutines', []))} subroutines, "
           f"{len(result['global_symbols'].get('functions', []))} functions")
     print(f"  COMMON blocks: {len(result['common_blocks'])}")
     print(f"  Call graph edges: {len(result['call_graph'])}")
     print(f"  Warnings: {len(result['warnings'])}")
+
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Step 4: Semantic analysis")
+    parser.add_argument("--work-dir", default=".f2c_work", help="Working directory")
+    parser.add_argument("--force", action="store_true", help="Force re-run")
+    args = parser.parse_args()
+    run_analyze(args.work_dir, force=args.force)
 
 
 if __name__ == "__main__":

@@ -44,6 +44,24 @@ _STEP_SCRIPTS = {
 }
 
 
+# In-memory step runners (avoid subprocess serialization)
+_IN_PROCESS_STEPS = {
+    "parse":    ("src.steps.step3_parse", "run_parse"),
+    "analyze":  ("src.steps.step4_analyze", "run_analyze"),
+    "generate": ("src.steps.step6_generate", "run_generate"),
+}
+
+
+def _import_step_function(step_name: str):
+    """Import and return the run_* function for an in-process step."""
+    module_path, func_name = _IN_PROCESS_STEPS.get(step_name, (None, None))
+    if module_path is None:
+        return None
+    import importlib
+    module = importlib.import_module(module_path)
+    return getattr(module, func_name)
+
+
 def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
              config_path: str = None, output_dir: str = ".f2c_output", force: bool = False,
              int8: bool = False, real8: bool = False,
@@ -51,7 +69,26 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
              fc: str = "gfortran", include_dirs: list = None,
              quiet: bool = False, inplace: bool = False,
              new_codegen: bool = False, new_codegen_force: bool = False):
-    """Run a single pipeline step."""
+    """Run a single pipeline step -- in-process when possible, subprocess otherwise."""
+    step_fn = _import_step_function(step_name)
+    if step_fn is not None:
+        if not quiet:
+            print(f"[RUN ] {step_name} (in-process)")
+        kwargs = {"work_dir": work_dir}
+        if step_name == "generate":
+            kwargs["output_dir"] = output_dir
+            kwargs["int8"] = int8
+            kwargs["real8"] = real8
+            kwargs["fno_automatic"] = fno_automatic
+            kwargs["fc"] = fc
+            kwargs["inplace"] = inplace
+            kwargs["new_codegen"] = new_codegen
+            kwargs["new_codegen_force"] = new_codegen_force
+        result = step_fn(**kwargs)
+        if not quiet:
+            print(f"[DONE] {step_name}")
+        return result
+
     script_path = _STEP_SCRIPTS.get(step_name, script)
     cmd = [sys.executable, script_path, "--work-dir", work_dir]
 

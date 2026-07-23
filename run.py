@@ -332,7 +332,13 @@ def main():
                    help="Regenerate todo.md from existing logs, skip tests")
     p.add_argument("--fix", action="store_true",
                    help="Run all configs, generate todo.md, then auto-fix via tdd_loop.py")
+    p.add_argument("--old", action="store_true",
+                   help="Use old codegen instead of new transformer+emitter")
     args = p.parse_args()
+
+    # Codegen selection: --old → F2C_CODEGEN=old env var (CMake reads this)
+    if args.old:
+        os.environ["F2C_CODEGEN"] = "old"
 
     def _int8(val: Optional[int]) -> bool:
         """Convert -i value to bool for _run_single_config."""

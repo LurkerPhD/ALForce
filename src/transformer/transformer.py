@@ -139,11 +139,9 @@ class FortranToCppTransformer:
         common_refs = []
         forward_decls = []
 
-        # BlockData → let old generator handle (needs DATA init, COMMON+DATA are complex)
-        if any(u.get("__type__") == "BlockData" for u in units):
-            import sys
-            print(f"[NEWCG] FALLBACK: {source_path} contains BlockData", file=sys.stderr)
-            return None
+        # BlockData: generate constructor for DATA initialization
+        blockdata_units = [u for u in units if u.get("__type__") == "BlockData"]
+        blockdata_constructors = []
 
         for unit in units:
             try:
@@ -181,8 +179,52 @@ class FortranToCppTransformer:
                 # Any failure in unit transform → skip to old generator
                 return None
 
-        if not extern_blocks:
+        if not extern_blocks and not blockdata_constructors:
             return None
+
+        # Generate BlockData constructor functions
+        for bd_unit in blockdata_units:
+            bd_body = bd_unit.get("body", [])
+            bd_data_inits = {}
+            bd_common_name = ""
+            for s in bd_body:
+                if not isinstance(s, dict):
+                    continue
+                if s.get("__type__") == "Declaration" and s.get("var_type") == "COMMON":
+                    bd_common_name = s.get("common_name", "")
+                elif s.get("__type__") == "DataStmt":
+                    self._collect_data_init(s, bd_data_inits)
+            
+            if bd_data_inits and bd_common_name:
+                # Generate: __attribute__((constructor)) static void _f2c_blockdata_init()
+                init_stmts = []
+                cb_sym = f"{bd_common_name}_"
+                for var_name, init_val in bd_data_inits.items():
+                    # Get COMMON offset
+                    sym = self.symtab.lookup(var_name)
+                    if sym and sym.is_common:
+                        init_str = init_val.render() if hasattr(init_val, 'render') else str(init_val)
+                        init_stmts.append(
+                            CppExprStmt(expr=f"*reinterpret_cast<f2c_integer*>({cb_sym} + 0) = {init_str}",
+                                        expr_obj=CppRawExpr(text=f"*reinterpret_cast<f2c_integer*>({cb_sym} + 0) = {init_str}"))
+                        )
+                
+                if init_stmts:
+                    guard_var = f"_f2c_comdata_init"
+                    constructor_body = [CppVarDecl(name=guard_var, type=CppFundamentalType("bool", 1), init="false", is_static=True)]
+                    constructor_body.append(CppIf(cond=f"!{guard_var}", then_body=init_stmts))
+                    constructor_body.append(CppExprStmt(expr=f"{guard_var} = true"))
+                    
+                    bd_comment = f"BLOCK DATA initialization for COMMON blocks"
+                    bd_func = CppFunction(
+                        name="_f2c_blockdata_init",
+                        return_type=CppFundamentalType("void", 0),
+                        params=[],
+                        body=constructor_body,
+                        comment=bd_comment,
+                        is_constructor=True,
+                    )
+                    blockdata_constructors.append(bd_func)
 
         # Add common_blocks.h include if this file uses COMMON blocks
         if self._file_uses_common(file_id):
@@ -221,6 +263,7 @@ class FortranToCppTransformer:
             global_vars=global_vars,
             common_blocks=common_refs,
             forward_decls=forward_decls,
+            constructor_functions=blockdata_constructors,
         )
         return tu
 
@@ -568,7 +611,9 @@ class FortranToCppTransformer:
                     continue
                 mtype = declared.get(mname.lower())
                 if mtype is None:
-                    mtype = CppFundamentalType("f2c_real", 4)
+                    # Check symbol table before defaulting to real
+                    sym = self.symtab.lookup(mname.lower())
+                    mtype = sym.cpp_type if (sym and sym.cpp_type) else CppFundamentalType("f2c_real", 4)
                 cpp_type = CppFundamentalType(
                     name=_cpp_type_name(mtype),
                     size=mtype.size if hasattr(mtype, 'size') else 4,
@@ -625,8 +670,6 @@ class FortranToCppTransformer:
                         if len(group) >= 2:
                             equiv_groups.append(group)
 
-        self._scan_local_common(body, declared)
-
         for name, sym in self.symtab.items():
             if sym.sym_type == "VARIABLE" and sym.cpp_type is not None:
                 if name not in declared:
@@ -640,6 +683,13 @@ class FortranToCppTransformer:
                 if dv:
                     all_idents.add(dv.lower())
         self.symtab.ensure_implicit_decls(all_idents)
+
+        for name, sym in self.symtab.items():
+            if sym.sym_type == "VARIABLE" and sym.cpp_type is not None:
+                if name not in declared:
+                    declared[name] = sym.cpp_type
+
+        self._scan_local_common(body, declared)
 
         for name, sym in self.symtab.items():
             if sym.sym_type == "VARIABLE" and sym.cpp_type is not None:

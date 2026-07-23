@@ -115,7 +115,7 @@ class CppEmitter:
             func
             for block in tu.extern_c_blocks
             for func in block.functions
-            if func.name != "main"
+            if func.name != "main" and not func.is_constructor
         ]
         for i, func in enumerate(non_main_funcs):
             self._emit_func_forward_decl(func)
@@ -137,6 +137,9 @@ class CppEmitter:
         # (the old generator emits these, but the new one relies on common_blocks.cpp)
         # For now skip to avoid duplicate with common_blocks.cpp
         self._w("} // extern \"C\"")
+        if tu.constructor_functions:
+            for func in tu.constructor_functions:
+                self.emit_function(func)
         return self._flush()
 
     def _emit_func_forward_decl(self, func: CppFunction):
@@ -231,6 +234,15 @@ class CppEmitter:
         """Emit a function definition matching old generator style."""
         if func.comment:
             self._w(f"// {func.comment}")
+        if func.is_constructor:
+            self._w("__attribute__((constructor)) void _f2c_blockdata_init()" + " {")
+            self._indent += 1
+            self._w("// BLOCK DATA initialization for COMMON blocks")
+            for s in func.body:
+                self.emit_statement(s)
+            self._indent -= 1
+            self._w("}")
+            return
         ret = self.emit_type(func.return_type)
         # Special case: main(int argc, char** argv)
         if func.name == "main" and len(func.params) >= 2:

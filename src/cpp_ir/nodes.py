@@ -26,6 +26,7 @@ class CppTranslationUnit:
     global_vars: List[CppGlobalVar] = field(default_factory=list)
     common_blocks: List[CppCommonBlock] = field(default_factory=list)
     forward_decls: List[str] = field(default_factory=list)  # extern "C" { void f_(); }
+    constructor_functions: List[CppFunction] = field(default_factory=list)
 
 
 @dataclass
@@ -48,6 +49,7 @@ class CppFunction:
     is_entry: bool = False               # True for ENTRY-point wrapper
     entry_shift: int = 0                 # label offset for ENTRY dispatch
     comment: str = ""                    # Fortran source signature for annotation
+    is_constructor: bool = False         # True for BlockData __attribute__((constructor))
 
 
 @dataclass

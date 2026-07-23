@@ -25,7 +25,7 @@ from src.cpp_ir import (
     cpp_type_to_dict, cpp_type_from_dict,
 )
 from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
-from src.ast_nodes import FortranType, ArrayType
+from src.ast_nodes import FortranType, ArrayType, ScalarType
 from src.cpp_ir.expressions import (
     CppExpression, CppLiteral, CppVariableRef, CppVoidPtrRef,
     CppF2CArg, CppBinaryOp, CppUnaryOp, CppFunctionCall,
@@ -898,6 +898,11 @@ class FortranToCppTransformer:
             vi_ft_dict = vi.get("fortran_type")
             if vi_ft_dict and isinstance(vi_ft_dict, dict):
                 var_ft = FortranType.from_dict(vi_ft_dict)
+            elif dims and not var_type:
+                # DIMENSION-only declaration: build ArrayType from defaults
+                base = "INTEGER" if vname[0] in 'ijklmn' else "REAL"
+                var_ft = ArrayType(base=base, is_array=True, dimensions=dims,
+                                   element_type=ScalarType(base=base))
             else:
                 var_ft = decl_ft
 

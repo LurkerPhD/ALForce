@@ -214,6 +214,23 @@ def _map_type(ft: FortranType, flags: TypeMappingFlags) -> CppType:
     if m:
         clean_base = m.group(1)
 
+    # Array → CppArrayType wrapping the element type
+    if isinstance(ft, ArrayType) or ft.is_array:
+        elem_ft = getattr(ft, 'element_type', None)
+        if elem_ft is None:
+            # Create a scalar FortranType for the element
+            elem_ft = FortranType(base=clean_base, kind=ft.kind, length=ft.length)
+        elem_cpp = _map_type(elem_ft, flags)
+        # Convert dimensions to string extents
+        extents = []
+        for d in ft.dimensions:
+            if isinstance(d, list):
+                # Range dimension: [lo, hi] or [size]
+                extents.append(str(d[-1]) if len(d) <= 2 else str(d))
+            else:
+                extents.append(str(d))
+        return CppArrayType(element_type=elem_cpp, extents=extents)
+
     # Scalar → CppFundamentalType
     eff_w = _resolve_width(clean_base, flags)
     cpp_name = _fundamental_name(clean_base, eff_w)

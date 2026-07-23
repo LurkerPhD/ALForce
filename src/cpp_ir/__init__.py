@@ -39,4 +39,20 @@ from src.cpp_ir.nodes import (
     CppDataInit,
 )
 
+from src.cpp_ir.expressions import (
+    CppExpression,
+    CppLiteral,
+    CppVariableRef,
+    CppVoidPtrRef,
+    CppF2CArg,
+    CppBinaryOp,
+    CppUnaryOp,
+    CppFunctionCall,
+    CppF2CAbiCall,
+    CppArrayRef,
+    CppVoidPtrCast,
+    CppStringLiteral,
+    CppRawExpr,
+)
+
 from src.cpp_ir.emitter import CppEmitter

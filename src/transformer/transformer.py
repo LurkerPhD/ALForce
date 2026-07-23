@@ -26,6 +26,12 @@ from src.cpp_ir import (
 )
 from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
 from src.ast_nodes import FortranType, ArrayType
+from src.cpp_ir.expressions import (
+    CppExpression, CppLiteral, CppVariableRef, CppVoidPtrRef,
+    CppF2CArg, CppBinaryOp, CppUnaryOp, CppFunctionCall,
+    CppF2CAbiCall, CppArrayRef, CppVoidPtrCast, CppStringLiteral,
+    CppRawExpr,
+)
 from src.symbol_table import SymbolTable
 
 
@@ -616,7 +622,7 @@ class FortranToCppTransformer:
                                 param_values[vname] = f"f2c_complex({real_s}, {imag_s})"
                             else:
                                 # Expression — try to evaluate
-                                val_str = self._transform_expr(iv)
+                                val_str = self._expr_str(iv)
                                 if val_str:
                                     param_values[vname] = val_str
 
@@ -1012,10 +1018,18 @@ class FortranToCppTransformer:
     # Expression transformation
     # ═══════════════════════════════════════════════════════════════
 
-    def _transform_expr(self, node) -> Optional[str]:
-        """Transform an expression node to C++ expression text.
+    def _expr_str(self, node) -> Optional[str]:
+        """Transform an expression node to C++ text string.
 
-        Returns a string (C++ expression) or None if not yet handled.
+        Bridge method: calls _transform_expr and renders the result.
+        Migrate callers to _transform_expr + .render() gradually."""
+        e = self._transform_expr(node)
+        return e.render() if e is not None else None
+
+    def _transform_expr(self, node) -> Optional[CppExpression]:
+        """Transform an expression node to a CppExpression.
+
+        Returns a CppExpression or None if not yet handled.
         """
         if node is None or not isinstance(node, dict):
             return None
@@ -1025,7 +1039,7 @@ class FortranToCppTransformer:
         if ntype == "Literal":
             return self._transform_literal(node)
         elif ntype == "Identifier":
-            return _safe_ident(node.get("name", "").lower())
+            return CppVariableRef(name=node.get("name", "").lower())
         elif ntype == "BinaryOp":
             return self._transform_binary_op(node)
         elif ntype == "UnaryOp":
@@ -1040,50 +1054,51 @@ class FortranToCppTransformer:
             return self._transform_string_concat(node)
         return None
 
-    def _transform_literal(self, node) -> Optional[str]:
-        """Transform a Fortran literal to C++ expression text."""
+    def _transform_literal(self, node) -> Optional[CppExpression]:
+        """Transform a Fortran literal to a CppExpression."""
         if not isinstance(node, dict):
             if isinstance(node, (int, float)):
-                return str(node)
-            return str(node) if node is not None else None
+                return CppLiteral(value=str(node), lit_type="INTEGER")
+            return CppRawExpr(text=str(node)) if node is not None else None
 
         lit_type = node.get("lit_type", "INTEGER")
         value = node.get("value", "")
 
         if lit_type == "INTEGER":
-            return str(value)
+            return CppLiteral(value=str(value), lit_type="INTEGER")
         elif lit_type in ("REAL", "DOUBLE"):
             v = str(value)
             if "." not in v and "e" not in v and "E" not in v:
                 v += ".0"
-            return v
+            return CppLiteral(value=v, lit_type="REAL")
         elif lit_type == "COMPLEX":
-            # COMPLEX literal values are stored as [real_part, imag_part]
             if isinstance(value, list) and len(value) >= 2:
-                real_s = self._transform_literal(value[0]) or "0"
-                imag_s = self._transform_literal(value[1]) or "0"
-                return f"f2c_complex({real_s}, {imag_s})"
-            return f"f2c_complex({value})"
+                real_e = self._transform_literal(value[0])
+                imag_e = self._transform_literal(value[1])
+                real_s = real_e.render() if real_e else "0"
+                imag_s = imag_e.render() if imag_e else "0"
+                return CppRawExpr(text=f"f2c_complex({real_s}, {imag_s})")
+            return CppRawExpr(text=f"f2c_complex({value})")
         elif lit_type == "LOGICAL":
             v = str(value).upper()
-            return "true" if v in (".TRUE.", ".T.", "T", "TRUE") else "false"
+            val = "true" if v in (".TRUE.", ".T.", "T", "TRUE") else "false"
+            return CppLiteral(value=val, lit_type="LOGICAL")
         elif lit_type == "CHARACTER":
             s = str(value).strip(chr(34) + chr(39))
             s = s.replace("\\", "\\\\").replace('"', '\\"')
-            return f'"{s}"'
+            return CppStringLiteral(value=f'"{s}"')
         elif lit_type == "HOLLERITH":
             val_str = str(value)
             import re
             m = re.match(r'(\d+)[Hh](.*)', val_str)
             if m:
-                count = int(m.group(1))
                 text = m.group(2)
-                return f'f2c::hollerith<f2c_integer>("{text}")'
-            return f'f2c::hollerith<f2c_integer>("{val_str}")'
-        return str(value)
+                return CppRawExpr(text=f'f2c::hollerith<f2c_integer>("{text}")')
+            return CppRawExpr(text=f'f2c::hollerith<f2c_integer>("{val_str}")')
+        return CppRawExpr(text=str(value))
 
-    def _transform_binary_op(self, node: dict) -> Optional[str]:
-        """Transform a binary operation to C++ expression text."""
+    def _transform_binary_op(self, node: dict) -> Optional[CppExpression]:
+        """Transform a binary operation to a CppBinaryOp."""
         left = self._transform_expr(node.get("left"))
         right = self._transform_expr(node.get("right"))
         op = node.get("op", "").upper()
@@ -1105,29 +1120,29 @@ class FortranToCppTransformer:
 
         # Special handling for power (**)
         if op == "**":
-            return f"f2c::pow({left}, {right})"
+            return CppRawExpr(text=f"f2c::pow({left.render()}, {right.render()})")
         # String concatenation (//) maps to + for f2c::fstring
         if op == "//":
-            return f"({left} + {right})"
+            return CppRawExpr(text=f"({left.render()} + {right.render()})")
 
         cpp_op = op_map.get(op)
         if cpp_op is None:
             return None
 
-        return f"({left}{cpp_op}{right})"
+        return CppBinaryOp(left=left, op=cpp_op, right=right)
 
-    def _transform_unary_op(self, node: dict) -> Optional[str]:
-        """Transform a unary operation to C++ expression text."""
+    def _transform_unary_op(self, node: dict) -> Optional[CppExpression]:
+        """Transform a unary operation to a CppUnaryOp."""
         operand = self._transform_expr(node.get("operand"))
         op = node.get("op", "").upper()
         if operand is None:
             return None
         if op == "-":
-            return f"-({operand})"
+            return CppUnaryOp(op="-", operand=operand)
         if op == ".NOT.":
-            return f"!({operand})"
+            return CppUnaryOp(op="!", operand=operand)
         if op == "+":
-            return f"+({operand})"
+            return CppUnaryOp(op="+", operand=operand)
         return None
 
     def _transform_array_ref(self, node: dict) -> Optional[str]:
@@ -1215,7 +1230,7 @@ class FortranToCppTransformer:
             if indices and all(isinstance(idx, list) for idx in indices):
                 # All indices are ranges — full array assignment
                 name = target_node.get("name", "")
-                val = self._transform_expr(value_node)
+                val = self._expr_str(value_node)
                 if name and val is not None:
                     return [CppExprStmt(f"{name} = {val}")]
 
@@ -1226,9 +1241,9 @@ class FortranToCppTransformer:
             v_sym = self.symtab.lookup(name)
             is_char_var = v_sym is not None and isinstance(v_sym.cpp_type, CppStringType)
             if is_char_var and indices and isinstance(indices[0], list) and len(indices[0]) == 2:
-                lo = self._transform_expr(indices[0][0])
-                hi = self._transform_expr(indices[0][1])
-                val = self._transform_expr(value_node)
+                lo = self._expr_str(indices[0][0])
+                hi = self._expr_str(indices[0][1])
+                val = self._expr_str(value_node)
                 if lo and hi and val:
                     # If the value is from a FunctionCall (returns std::string), add .c_str()
                     val_node_type = value_node.get("__type__", "") if isinstance(value_node, dict) else ""
@@ -1237,14 +1252,20 @@ class FortranToCppTransformer:
                     char_count = len(str(val_str).strip("'"))
                     return [CppExprStmt(f"{name}.write_substr({lo}, {hi}, {val_for_substr}, {char_count})")]
 
-        target = self._transform_expr(target_node)
-        value = self._transform_expr(value_node)
+        target = self._expr_str(target_node)
+        value = self._expr_str(value_node)
         if target is None or value is None:
             return None
         # Fix: RESULT (uppercase) from parser → lower-case variable name
         if target == "RESULT":
             target = "result"
-        return [CppExprStmt(f"{target} = {value}")]
+        # Build typed expression object (migrating from string bridge)
+        target_expr = self._transform_expr(target_node)
+        value_expr = self._transform_expr(value_node)
+        assign_expr = CppRawExpr(text=f"{target} = {value}")
+        if target_expr is not None and value_expr is not None:
+            assign_expr = CppRawExpr(text=f"{target_expr.render()} = {value_expr.render()}")
+        return [CppExprStmt(expr=f"{target} = {value}", expr_obj=assign_expr)]
 
     # ═══════════════════════════════════════════════════════════════
     # Call statement
@@ -1258,7 +1279,7 @@ class FortranToCppTransformer:
 
         arg_strs = []
         for a in args:
-            s = self._transform_expr(a)
+            s = self._expr_str(a)
             if s is None:
                 arg_strs.append("/*unhandled*/")
             else:
@@ -1299,7 +1320,7 @@ class FortranToCppTransformer:
 
     def _transform_if(self, stmt: dict) -> Optional[List[CppStatement]]:
         """Transform an IF block."""
-        cond = self._transform_expr(stmt.get("condition"))
+        cond = self._expr_str(stmt.get("condition"))
         if cond is None:
             return None
 
@@ -1307,7 +1328,7 @@ class FortranToCppTransformer:
         else_body = self._process_body_with_labels(stmt.get("else_body", []))
 
         for eif in stmt.get("else_if_blocks", []):
-            eif_cond = self._transform_expr(eif.get("condition"))
+            eif_cond = self._expr_str(eif.get("condition"))
             if eif_cond:
                 eif_body = self._process_body_with_labels(eif.get("body", []))
                 else_body.append(CppIf(cond=eif_cond, then_body=eif_body))
@@ -1340,9 +1361,9 @@ class FortranToCppTransformer:
             return self._transform_do_while(stmt)
 
         var = stmt.get("var_name", "").lower()
-        start = self._transform_expr(stmt.get("start"))
-        end = self._transform_expr(stmt.get("end"))
-        step = self._transform_expr(stmt.get("step", None))
+        start = self._expr_str(stmt.get("start"))
+        end = self._expr_str(stmt.get("end"))
+        step = self._expr_str(stmt.get("step", None))
 
         if var is None or var == "" or start is None or end is None:
             return None
@@ -1363,7 +1384,7 @@ class FortranToCppTransformer:
 
     def _transform_do_while(self, stmt: dict) -> Optional[List[CppStatement]]:
         """Transform a DO WHILE loop into a for loop with condition."""
-        cond = self._transform_expr(stmt.get("while_condition"))
+        cond = self._expr_str(stmt.get("while_condition"))
         if cond is None:
             return None
 
@@ -1390,7 +1411,7 @@ class FortranToCppTransformer:
 
     def _transform_arithmetic_if(self, stmt: dict) -> Optional[List[CppStatement]]:
         """Transform an Arithmetic IF: IF (X) NEG, ZERO, POS."""
-        expr = self._transform_expr(stmt.get("expression"))
+        expr = self._expr_str(stmt.get("expression"))
         neg = stmt.get("neg_label", 0)
         zero = stmt.get("zero_label", 0)
         pos = stmt.get("pos_label", 0)
@@ -1405,7 +1426,7 @@ class FortranToCppTransformer:
     def _transform_computed_goto(self, stmt: dict) -> Optional[List[CppStatement]]:
         """Transform a Computed GOTO: GOTO (L1, L2, L3), I."""
         labels = stmt.get("labels", [])
-        expr = self._transform_expr(stmt.get("expression"))
+        expr = self._expr_str(stmt.get("expression"))
         if not labels or expr is None:
             return None
         cases = []
@@ -1415,7 +1436,7 @@ class FortranToCppTransformer:
 
     def _transform_select_case(self, stmt: dict) -> Optional[List[CppStatement]]:
         """Transform a SELECT CASE into a switch statement."""
-        expr = self._transform_expr(stmt.get("select_expr"))
+        expr = self._expr_str(stmt.get("select_expr"))
         if expr is None:
             return None
         cases = stmt.get("cases", [])
@@ -1430,7 +1451,7 @@ class FortranToCppTransformer:
             if case_exprs:
                 for cv in case_exprs:
                     cpp_cases.append(CppCase(
-                        value=self._transform_expr(cv) or "?",
+                        value=self._expr_str(cv) or "?",
                         body=list(body_stmts),
                     ))
             else:
@@ -1601,14 +1622,14 @@ class FortranToCppTransformer:
         """Transform an I/O list item, handling ImpliedDo specially."""
         if isinstance(item, dict) and item.get("__type__") == "ImpliedDo":
             return self._transform_implied_do(item)
-        return self._transform_expr(item)
+        return self._expr_str(item)
 
     def _transform_array_constructor(self, node: dict) -> Optional[str]:
         """Transform an array constructor ``(/1, 2, 3/)`` to initializer list ``{1, 2, 3}``."""
         values = node.get("values", [])
         parts = []
         for v in values:
-            s = self._transform_expr(v)
+            s = self._expr_str(v)
             if s is not None:
                 parts.append(s)
         if not parts:
@@ -1618,9 +1639,9 @@ class FortranToCppTransformer:
     def _transform_implied_do(self, node: dict) -> Optional[str]:
         """Transform an Implied DO loop in I/O context."""
         var = node.get("var", "i")
-        start = self._transform_expr(node.get("start"))
-        end = self._transform_expr(node.get("end"))
-        step = self._transform_expr(node.get("step"))
+        start = self._expr_str(node.get("start"))
+        end = self._expr_str(node.get("end"))
+        step = self._expr_str(node.get("step"))
         body = node.get("body", {})
 
         if start is None or end is None:
@@ -1635,7 +1656,7 @@ class FortranToCppTransformer:
             if inner:
                 return f"f2c::ido({start}, {end}{step_part}, [&](f2c_integer {var}) {{ {inner}; }})"
 
-        body_expr = self._transform_expr(body)
+        body_expr = self._expr_str(body)
         if body_expr is None:
             return None
 

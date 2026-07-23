@@ -8,7 +8,7 @@ a C++ language construct that can appear in the generated output.
 
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Union
 from src.cpp_ir.cpp_types import CppType, CppFundamentalType
 
 
@@ -89,6 +89,8 @@ class CppVarDecl(CppStatement):
 class CppExprStmt(CppStatement):
     """An expression statement (e.g. ``a = b + c;``)."""
     expr: str = ""
+    # Expression object (supersedes expr string). When set, emitter renders this.
+    expr_obj: Optional['CppExpression'] = None
 
 
 @dataclass

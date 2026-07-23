@@ -24,6 +24,7 @@ from src.cpp_ir.nodes import (
     CppIoStmt, CppGlobalVar, CppCommonBlock, CppCommonMember,
     CppDataInit,
 )
+from src.cpp_ir.expressions import CppExpression
 
 
 class CppEmitter:
@@ -292,7 +293,10 @@ class CppEmitter:
         elif isinstance(stmt, CppVarDecl):
             self._emit_var_decl(stmt)
         elif isinstance(stmt, CppExprStmt):
-            self._w(f"{stmt.expr};")
+            if stmt.expr_obj is not None:
+                self._w(f"{stmt.expr_obj.render(self.emit_type)};")
+            else:
+                self._w(f"{stmt.expr};")
         elif isinstance(stmt, CppReturn):
             if stmt.value:
                 self._w(f"return {stmt.value};")

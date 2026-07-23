@@ -767,9 +767,8 @@ class FortranToCppTransformer:
                     size=mtype.size if hasattr(mtype, 'size') else 4,
                 )
                 cpp_name = cpp_typename.name
-                alias_stmts.append(CppExprStmt(
-                    f"{cpp_name}& {mname} = *reinterpret_cast<{cpp_name}*>(&{primary});"
-                ))
+                alias_text = f"{cpp_name}& {mname} = *reinterpret_cast<{cpp_name}*>(&{primary});"
+                alias_stmts.append(CppExprStmt(expr=alias_text, expr_obj=CppRawExpr(text=alias_text)))
 
         # Insert after declarations
         for i, s in enumerate(alias_stmts):
@@ -957,11 +956,11 @@ class FortranToCppTransformer:
             loop_name = stmt.get("loop_name", "")
             if nt == 21:  # EXIT
                 if loop_name:
-                    return [CppExprStmt(f"goto {loop_name}_break")]
+                    return [CppExprStmt(expr=f"goto {loop_name}_break", expr_obj=CppRawExpr(text=f"goto {loop_name}_break"))]
                 return [CppExprStmt(expr="break", expr_obj=CppRawExpr(text="break"))]
             if nt == 20:  # CYCLE
                 if loop_name:
-                    return [CppExprStmt(f"goto {loop_name}_continue")]
+                    return [CppExprStmt(expr=f"goto {loop_name}_continue", expr_obj=CppRawExpr(text=f"goto {loop_name}_continue"))]
                 return [CppExprStmt(expr="continue", expr_obj=CppRawExpr(text="continue"))]
 
         return None
@@ -1258,7 +1257,7 @@ class FortranToCppTransformer:
                 name = target_node.get("name", "")
                 val = self._expr_str(value_node)
                 if name and val is not None:
-                    return [CppExprStmt(f"{name} = {val}")]
+                    return [CppExprStmt(expr=f"{name} = {val}", expr_obj=CppRawExpr(text=f"{name} = {val}"))]
 
         # Check for substring assignment
         if isinstance(target_node, dict) and target_node.get("__type__") == "ArrayRef":
@@ -1276,7 +1275,7 @@ class FortranToCppTransformer:
                     val_for_substr = f"({val}).c_str()" if val_node_type == "FunctionCall" else val
                     val_str = value_node.get("value", "") if isinstance(value_node, dict) else ""
                     char_count = len(str(val_str).strip("'"))
-                    return [CppExprStmt(f"{name}.write_substr({lo}, {hi}, {val_for_substr}, {char_count})")]
+                    return [CppExprStmt(expr=f"{name}.write_substr({lo}, {hi}, {val_for_substr}, {char_count})", expr_obj=CppRawExpr(text=f"{name}.write_substr({lo}, {hi}, {val_for_substr}, {char_count})"))]
 
         target = self._expr_str(target_node)
         value = self._expr_str(value_node)
@@ -1349,7 +1348,7 @@ class FortranToCppTransformer:
             block_stmts.append(CppExprStmt(expr=alt_call_text, expr_obj=alt_call_expr))
             for i, lbl in enumerate(alt_labels):
                 if isinstance(lbl, int) and lbl > 0:
-                    block_stmts.append(CppExprStmt(f"if (_f2c_alt_ret_0 == {i + 1}) goto label_{lbl}"))
+                    block_stmts.append(CppExprStmt(expr=f"if (_f2c_alt_ret_0 == {i + 1}) goto label_{lbl}", expr_obj=CppRawExpr(text=f"if (_f2c_alt_ret_0 == {i + 1}) goto label_{lbl}")))
             return [CppCompound(stmts=block_stmts)]
 
         if is_module_call:
@@ -1455,10 +1454,10 @@ class FortranToCppTransformer:
         """Transform a RETURN statement."""
         alt_idx = stmt.get("alternate_index", 0)
         if alt_idx > 0:
-            return [CppExprStmt(f"_f2c_alt_ret = {alt_idx}; return _f2c_alt_ret")]
+            return [CppExprStmt(expr=f"_f2c_alt_ret = {alt_idx}; return _f2c_alt_ret", expr_obj=CppRawExpr(text=f"_f2c_alt_ret = {alt_idx}; return _f2c_alt_ret"))]
         alt_var = stmt.get("alternate_var", "")
         if alt_var:
-            return [CppExprStmt(f"_f2c_alt_ret = {alt_var}; return _f2c_alt_ret")]
+            return [CppExprStmt(expr=f"_f2c_alt_ret = {alt_var}; return _f2c_alt_ret", expr_obj=CppRawExpr(text=f"_f2c_alt_ret = {alt_var}; return _f2c_alt_ret"))]
         return [CppReturn()]
 
     def _transform_arithmetic_if(self, stmt: dict) -> Optional[List[CppStatement]]:
@@ -1469,11 +1468,10 @@ class FortranToCppTransformer:
         pos = stmt.get("pos_label", 0)
         if expr is None or not (neg or zero or pos):
             return None
-        return [CppExprStmt(
-            f"if ({expr} < 0) goto label_{neg}; "
-            f"else if ({expr} == 0) goto label_{zero}; "
-            f"else goto label_{pos};"
-        )]
+        if_text = f"if ({expr} < 0) goto label_{neg}; " \
+                  f"else if ({expr} == 0) goto label_{zero}; " \
+                  f"else goto label_{pos};"
+        return [CppExprStmt(expr=if_text, expr_obj=CppRawExpr(text=if_text))]
 
     def _transform_computed_goto(self, stmt: dict) -> Optional[List[CppStatement]]:
         """Transform a Computed GOTO: GOTO (L1, L2, L3), I."""
@@ -1484,7 +1482,7 @@ class FortranToCppTransformer:
         cases = []
         for i, lbl in enumerate(labels):
             cases.append(f"case {i + 1}: goto label_{lbl};")
-        return [CppExprStmt(f"switch ({expr}) {{ {' '.join(cases)} }}")]
+        return [CppExprStmt(expr=f"switch ({expr}) {{ {' '.join(cases)} }}", expr_obj=CppRawExpr(text=f"switch ({expr}) {{ {' '.join(cases)} }}"))]
 
     def _transform_select_case(self, stmt: dict) -> Optional[List[CppStatement]]:
         """Transform a SELECT CASE into a switch statement."""
@@ -1547,7 +1545,7 @@ class FortranToCppTransformer:
                 if s:
                     parts.append(s)
             expr = ", ".join(parts)
-            return [CppExprStmt(expr)]
+            return [CppExprStmt(expr=expr, expr_obj=CppRawExpr(text=expr))]
 
         elif io_type == "read":
             actual_unit = self._resolve_unit(unit)
@@ -1561,7 +1559,7 @@ class FortranToCppTransformer:
                 if s:
                     parts.append(s)
             expr = ", ".join(parts)
-            return [CppExprStmt(expr)]
+            return [CppExprStmt(expr=expr, expr_obj=CppRawExpr(text=expr))]
 
         elif io_type == "open":
             chain = [f"f2c::open({actual_unit})"]
@@ -1570,27 +1568,27 @@ class FortranToCppTransformer:
                 val = stmt.get(key)
                 if val is not None and val != "":
                     chain.append(f'.{key}("{val}")')
-            return [CppExprStmt("".join(chain))]
+            return [CppExprStmt(expr="".join(chain), expr_obj=CppRawExpr(text="".join(chain)))]
 
         elif io_type == "close":
             actual_unit = self._resolve_unit(unit)
-            return [CppExprStmt(f"f2c::close({actual_unit})")]
+            return [CppExprStmt(expr=f"f2c::close({actual_unit})", expr_obj=CppRawExpr(text=f"f2c::close({actual_unit})"))]
 
         elif io_type == "rewind":
             actual_unit = self._resolve_unit(unit)
-            return [CppExprStmt(f"f2c::rewind({actual_unit})")]
+            return [CppExprStmt(expr=f"f2c::rewind({actual_unit})", expr_obj=CppRawExpr(text=f"f2c::rewind({actual_unit})"))]
 
         elif io_type == "backspace":
             actual_unit = self._resolve_unit(unit)
-            return [CppExprStmt(f"f2c::backspace({actual_unit})")]
+            return [CppExprStmt(expr=f"f2c::backspace({actual_unit})", expr_obj=CppRawExpr(text=f"f2c::backspace({actual_unit})"))]
 
         elif io_type == "endfile":
             actual_unit = self._resolve_unit(unit)
-            return [CppExprStmt(f"f2c::endfile({actual_unit})")]
+            return [CppExprStmt(expr=f"f2c::endfile({actual_unit})", expr_obj=CppRawExpr(text=f"f2c::endfile({actual_unit})"))]
 
         elif io_type == "inquire":
             actual_unit = self._resolve_unit(unit)
-            return [CppExprStmt(f"f2c::inquire({actual_unit})")]
+            return [CppExprStmt(expr=f"f2c::inquire({actual_unit})", expr_obj=CppRawExpr(text=f"f2c::inquire({actual_unit})"))]
 
         # Unknown I/O type — flag as unhandled
         raise ValueError(f"Unhandled I/O type: {io_type}")

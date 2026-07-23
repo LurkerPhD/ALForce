@@ -106,6 +106,19 @@ def _try_new_codegen(parse_result: dict, analyze_result: dict, manifest_result: 
         emitter = CppEmitter()
         new_files = {}
         all_common_blocks = []
+
+        # Build module procedure map (cross-file)
+        module_proc_map: dict[str, str] = {}
+        for finfo in parse_result.get("files", []):
+            for unit in finfo.get("units", []):
+                if unit.get("__type__") == "Module":
+                    mod_name = unit.get("name", "").lower()
+                    for c in unit.get("contains", []):
+                        c_name = c.get("name", "").lower()
+                        if c_name:
+                            module_proc_map[c_name] = mod_name
+        transformer._module_proc_map = module_proc_map
+
         for finfo in parse_result.get("files", []):
             if finfo.get("status") != "ok":
                 continue

@@ -86,6 +86,7 @@ class FortranToCppTransformer:
         self._common_blocks: List[dict] = []
         self._global_symbols: dict = {}
         self._format_labels: Dict[int, str] = {}
+        self._module_proc_map: dict[str, str] = {}
         self._local_common_blocks: List[CppCommonBlock] = []
         self._emitted_labels = set()
         self._pending_global_decls: List[CppGlobalVar] = []
@@ -126,21 +127,25 @@ class FortranToCppTransformer:
         common_refs = []
         forward_decls = []
 
-        import sys as _sys
         # BlockData → let old generator handle (COMMON init)
         if any(u.get("__type__") == "BlockData" for u in units):
-            print(f"[NEWCG] FALLBACK: {source_path} contains BlockData", file=_sys.stderr)
-            return None
-
-        # MODULE → stub generation needed, fall back for now
-        if any(u.get("__type__") == "Module" for u in units):
-            print(f"[NEWCG] FALLBACK: {source_path} contains Module", file=_sys.stderr)
+            print(f"[NEWCG] FALLBACK: {source_path} contains BlockData", file=sys.stderr)
             return None
 
         for unit in units:
             try:
                 unit_type = unit.get("__type__", "")
                 if unit_type == "Module":
+                    # Transform module-contained subprograms with module prefix
+                    module_name = unit.get("name", "").lower()
+                    for c in unit.get("contains", []):
+                        c_type = c.get("__type__", "")
+                        if c_type in ("Subroutine", "Function"):
+                            c_func = self._transform_unit(c, source_path)
+                            if c_func is not None:
+                                # Wrap in module-qualified name
+                                c_func.name = f"F2C_ABI_MODULE({module_name}, {c.get('name', '').lower()})"
+                                extern_blocks.append(CppExternBlock(functions=[c_func]))
                     continue
                 if unit_type in ("Program", "Subroutine", "Function", "BlockData"):
                     if unit_type == "Subroutine" and unit.get("entries"):
@@ -641,7 +646,7 @@ class FortranToCppTransformer:
         emitted_vars: set = set()
         for stmt in body:
             tt = stmt.get("__type__", "") if isinstance(stmt, dict) else ""
-            if tt in ("Format", "Interface", "UseStmt", "Equivalence"):
+            if tt in ("Declaration", "Format", "Interface", "UseStmt", "Equivalence"):
                 continue
             stmt_label = stmt.get("label", 0) if isinstance(stmt, dict) else 0
             if stmt_label:
@@ -1310,6 +1315,10 @@ class FortranToCppTransformer:
         sym = self.symtab.lookup(name)
         is_intr = stmt.get("is_intrinsic", False) or (sym and sym.sym_type == "INTRINSIC")
 
+        # Module-qualified call: F2C_ABI_MODULE(mod, name) instead of F2C_ABI_PROC(name)
+        mod_name = self._module_proc_map.get(low, "") if hasattr(self, '_module_proc_map') else ""
+        abi_prefix = f"F2C_ABI_MODULE({mod_name}, {low})" if mod_name else f"F2C_ABI_PROC({low})"
+
         if is_intr:
             c_name = sym.cpp_name if sym else f"f2c::{low}"
             call_expr = CppFunctionCall(name=c_name, args=arg_exprs, is_intrinsic=True)
@@ -1317,7 +1326,7 @@ class FortranToCppTransformer:
 
         alt_labels = stmt.get("alternate_return_labels", [])
         if alt_labels:
-            alt_call_text = f"_f2c_alt_ret_0 = F2C_ABI_PROC({name.lower()})({', '.join(arg_strs)})"
+            alt_call_text = f"_f2c_alt_ret_0 = {abi_prefix}({', '.join(arg_strs)})"
             alt_call_expr = CppRawExpr(text=alt_call_text)
             block_stmts = [CppVarDecl(name="_f2c_alt_ret_0", type=CppFundamentalType("f2c_integer", 4))]
             block_stmts.append(CppExprStmt(expr=alt_call_text, expr_obj=alt_call_expr))
@@ -1326,8 +1335,8 @@ class FortranToCppTransformer:
                     block_stmts.append(CppExprStmt(f"if (_f2c_alt_ret_0 == {i + 1}) goto label_{lbl}"))
             return [CppCompound(stmts=block_stmts)]
 
-        call_expr = CppF2CAbiCall(name=name.lower(), args=arg_exprs)
-        call_text = f"F2C_ABI_PROC({name.lower()})({', '.join(arg_strs)})"
+        call_expr = CppF2CAbiCall(name=abi_prefix, args=arg_exprs)
+        call_text = f"{abi_prefix}({', '.join(arg_strs)})"
         return [CppExprStmt(expr=call_text, expr_obj=call_expr)]
 
     # ═══════════════════════════════════════════════════════════════

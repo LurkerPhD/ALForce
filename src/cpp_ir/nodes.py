@@ -110,6 +110,7 @@ class CppFor(CppStatement):
     cond: str = ""
     incr: str = ""
     body: List[CppStatement] = field(default_factory=list)
+    cond_obj: Optional[CppExpression] = None
 
 
 @dataclass
@@ -118,6 +119,7 @@ class CppIf(CppStatement):
     cond: str = ""
     then_body: List[CppStatement] = field(default_factory=list)
     else_body: List[CppStatement] = field(default_factory=list)
+    cond_obj: Optional[CppExpression] = None
 
 
 @dataclass
@@ -137,6 +139,7 @@ class CppSwitch(CppStatement):
     """``switch (expr) { case ... }``."""
     expr: str = ""
     cases: List[CppCase] = field(default_factory=list)
+    expr_obj: Optional[CppExpression] = None
 
 
 @dataclass

@@ -358,7 +358,8 @@ class CppEmitter:
 
     def _emit_for(self, stmt: CppFor):
         """Emit a for loop."""
-        self._w(f"for ({stmt.init}; {stmt.cond}; {stmt.incr})" + " {")
+        cond = stmt.cond_obj.render() if stmt.cond_obj else stmt.cond
+        self._w(f"for ({stmt.init}; {cond}; {stmt.incr})" + " {")
         self._indent += 1
         for s in stmt.body:
             self.emit_statement(s)
@@ -367,7 +368,8 @@ class CppEmitter:
 
     def _emit_if(self, stmt: CppIf):
         """Emit an if/else statement."""
-        self._w(f"if ({stmt.cond})" + " {")
+        cond = stmt.cond_obj.render() if stmt.cond_obj else stmt.cond
+        self._w(f"if ({cond})" + " {")
         self._indent += 1
         for s in stmt.then_body:
             self.emit_statement(s)
@@ -384,7 +386,8 @@ class CppEmitter:
 
     def _emit_switch(self, stmt: CppSwitch):
         """Emit a switch statement."""
-        self._w(f"switch ({stmt.expr})" + " {")
+        expr = stmt.expr_obj.render() if stmt.expr_obj else stmt.expr
+        self._w(f"switch ({expr})" + " {")
         self._indent += 1
         for case in stmt.cases:
             if case.is_default:

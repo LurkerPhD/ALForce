@@ -1444,8 +1444,9 @@ class FortranToCppTransformer:
 
     def _transform_select_case(self, stmt: dict) -> Optional[List[CppStatement]]:
         """Transform a SELECT CASE into a switch statement."""
-        expr = self._expr_str(stmt.get("select_expr"))
-        if expr is None:
+        expr_str = self._expr_str(stmt.get("select_expr"))
+        expr_obj = self._transform_expr(stmt.get("select_expr"))
+        if expr_str is None:
             return None
         cases = stmt.get("cases", [])
         cpp_cases = []
@@ -1464,7 +1465,7 @@ class FortranToCppTransformer:
                     ))
             else:
                 cpp_cases.append(CppCase(value="", body=body_stmts, is_default=True))
-        return [CppSwitch(expr=expr, cases=cpp_cases)]
+        return [CppSwitch(expr=expr_str, cases=cpp_cases, expr_obj=expr_obj)]
 
     def _transform_where(self, stmt: dict) -> Optional[List[CppStatement]]:
         """Transform a WHERE construct."""

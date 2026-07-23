@@ -235,16 +235,17 @@ class CppEmitter:
         self._w(f"{ret} {func.name}({params})" + " {")
         self._indent += 1
 
-        # Void* dereference block for parameters
+        # Void* dereference block for parameters (deduplicated names)
         void_params = [p for p in func.params if p.is_void_ptr]
         if void_params:
             self._w("// Restore typed references from void*")
+            used_void_names = set()
             for p in void_params:
                 cpp_type_name = self.emit_type(p.type)
-                void_name = self._param_void_ptr_name(p)
-                # Skip void* parameters that couldn't be resolved
                 if cpp_type_name == "void":
                     continue
+                void_name = self._param_void_ptr_name(p, used_void_names)
+                used_void_names.add(void_name)
                 self._w(f"{cpp_type_name}& {p.name} = *static_cast<{cpp_type_name}*>({void_name});")
             self._w("")
 
@@ -266,9 +267,15 @@ class CppEmitter:
         self._indent -= 1
         self._w("}")
 
-    def _param_void_ptr_name(self, p: CppParam) -> str:
+    def _param_void_ptr_name(self, p: CppParam, used_names: set = None) -> str:
         """Return the void* parameter name (with _p_ prefix)."""
-        return f"_p_{p.name}"
+        base = f"_p_{p.name}" if p.name else "_p_"
+        if used_names and base in used_names:
+            i = 1
+            while f"{base}{i}" in used_names:
+                i += 1
+            return f"{base}{i}"
+        return base
 
     def emit_param(self, p: CppParam) -> str:
         """Emit a parameter declaration matching old generator style."""

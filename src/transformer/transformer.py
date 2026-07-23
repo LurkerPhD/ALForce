@@ -1336,20 +1336,21 @@ class FortranToCppTransformer:
 
     def _transform_if(self, stmt: dict) -> Optional[List[CppStatement]]:
         """Transform an IF block."""
-        cond = self._expr_str(stmt.get("condition"))
-        if cond is None:
+        cond_str = self._expr_str(stmt.get("condition"))
+        cond_obj = self._transform_expr(stmt.get("condition"))
+        if cond_str is None:
             return None
 
         then_body = self._process_body_with_labels(stmt.get("then_body", []))
         else_body = self._process_body_with_labels(stmt.get("else_body", []))
 
         for eif in stmt.get("else_if_blocks", []):
-            eif_cond = self._expr_str(eif.get("condition"))
-            if eif_cond:
+            eif_cond_str = self._expr_str(eif.get("condition"))
+            if eif_cond_str:
                 eif_body = self._process_body_with_labels(eif.get("body", []))
-                else_body.append(CppIf(cond=eif_cond, then_body=eif_body))
+                else_body.append(CppIf(cond=eif_cond_str, then_body=eif_body))
 
-        return [CppIf(cond=cond, then_body=then_body, else_body=else_body)]
+        return [CppIf(cond=cond_str, then_body=then_body, else_body=else_body, cond_obj=cond_obj)]
 
     def _emit_label_once(self, label_val: int, stmts: list):
         """Emit CppLabel only if not already emitted in this file."""
@@ -1384,6 +1385,10 @@ class FortranToCppTransformer:
         if var is None or var == "" or start is None or end is None:
             return None
 
+        end_expr = self._transform_expr(stmt.get("end"))
+        var_ref = CppVariableRef(name=var)
+        cond_obj = CppBinaryOp(left=var_ref, op=" <= ", right=end_expr) if end_expr else None
+
         step_str = step or "1"
         init = f"{var} = {start}"
         cond = f"{var} <= {end}"
@@ -1391,22 +1396,22 @@ class FortranToCppTransformer:
 
         body_stmts = self._process_body_with_labels(stmt.get("body", []))
 
-        # If the DO loop has a terminal label
         do_label = stmt.get("label", 0)
         if do_label:
             self._emit_label_once(do_label, body_stmts)
 
-        return [CppFor(init=init, cond=cond, incr=incr, body=body_stmts)]
+        return [CppFor(init=init, cond=cond, incr=incr, body=body_stmts, cond_obj=cond_obj)]
 
     def _transform_do_while(self, stmt: dict) -> Optional[List[CppStatement]]:
         """Transform a DO WHILE loop into a for loop with condition."""
-        cond = self._expr_str(stmt.get("while_condition"))
-        if cond is None:
+        cond_str = self._expr_str(stmt.get("while_condition"))
+        cond_obj = self._transform_expr(stmt.get("while_condition"))
+        if cond_str is None:
             return None
 
         body_stmts = self._process_body_with_labels(stmt.get("body", []))
 
-        return [CppFor(init="", cond=cond, incr="", body=body_stmts)]
+        return [CppFor(init="", cond=cond_str, incr="", body=body_stmts, cond_obj=cond_obj)]
 
     def _transform_goto(self, stmt: dict) -> Optional[List[CppStatement]]:
         """Transform a GOTO statement."""

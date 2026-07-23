@@ -42,22 +42,31 @@ class VarSymbol:
 class SymbolTable:
     """Unified symbol table for Fortran → C++ translation.
 
-    Provides:
-    - ``lookup(name)``      → VarSymbol or None
-    - ``resolve_type(name)`` → CppType (with implicit typing fallback)
-    - ``declare(name, ...)`` → register a new symbol
-    - ``is_function(name)`` → bool
+    Supports scope-based isolation: each program unit (subroutine/function/
+    program) gets its own scope.  ``lookup()`` searches innermost first.
+
+    Two-phase usage::
+
+        # Phase 1 — scan all units
+        for unit in units:
+            symtab.enter_scope(unit)
+            symtab.declare_params(unit)
+            ...
+            symtab.exit_scope()
+
+        # Phase 2 — transform using symtab (read-only)
+        for unit in units:
+            symtab.enter_scope(unit)
+            # emit statements
+            symtab.exit_scope()
     """
 
     def __init__(self, analyze_result: dict = None,
                  type_flags: TypeMappingFlags = None):
-        self._symbols: Dict[str, VarSymbol] = {}
+        self._scopes: List[Dict[str, VarSymbol]] = [{}]  # stack; index 0 = global
         self._type_flags = type_flags or TypeMappingFlags()
-        self._implicit_rules: Dict[str, str] = {}
 
-        # Always load intrinsics (language built-ins)
         self._load_intrinsics()
-
         if analyze_result:
             self._load_from_analyze(analyze_result)
 
@@ -77,7 +86,7 @@ class SymbolTable:
                 ret = "REAL"
             if "double" in c_name or "_double" in c_name:
                 ret = "DOUBLE PRECISION"
-            self._symbols[low] = VarSymbol(
+            self._scopes[0][low] = VarSymbol(
                 name=low, sym_type="INTRINSIC",
                 cpp_name=c_name,
                 return_type=ret,
@@ -88,14 +97,13 @@ class SymbolTable:
             )
 
     def _load_from_analyze(self, analyze_result: dict):
-        """Load symbols from the semantic analyzer output.
-        Always pre-loads intrinsics first."""
+        """Load symbols from the semantic analyzer output into global scope."""
         self._load_intrinsics()
         gs = analyze_result.get("global_symbols", {})
         for sym in gs.get("subroutines", []):
             name = sym.get("name", "").lower()
             if name:
-                self._symbols[name] = VarSymbol(
+                self._scopes[0][name] = VarSymbol(
                     name=name, sym_type="SUBROUTINE",
                     file_id=sym.get("file_id", ""),
                 )
@@ -104,7 +112,7 @@ class SymbolTable:
             name = sym.get("name", "").lower()
             if name:
                 rt = sym.get("data_type", "")
-                self._symbols[name] = VarSymbol(
+                self._scopes[0][name] = VarSymbol(
                     name=name, sym_type="FUNCTION",
                     return_type=rt,
                     cpp_type=self._fort_str_to_cpp(rt) if rt else None,
@@ -118,7 +126,7 @@ class SymbolTable:
             ft = sym.get("data_type", "")
             is_save = ft == "SAVE"
             cn = sym.get("common_name", "")
-            self._symbols[name] = VarSymbol(
+            self._scopes[0][name] = VarSymbol(
                 name=name, sym_type="VARIABLE",
                 fortran_type=ft if not is_save else "",
                 is_array=sym.get("is_array", False),
@@ -141,12 +149,18 @@ class SymbolTable:
                 dimensions: list = None, is_save: bool = False,
                 is_parameter: bool = False, char_len: int = 0,
                 is_common: bool = False, common_name: str = ""):
-        """Declare a variable (overwrites if exists, to refine type)."""
+        """Declare a variable in the current scope.
+        For parameters with no explicit type, applies implicit typing."""
         low = name.lower()
-        existing = self._symbols.get(low)
+        existing = self.lookup(low)
         if existing and existing.sym_type != "VARIABLE":
-            return  # don't overwrite subroutines/functions
-        self._symbols[low] = VarSymbol(
+            return
+        if cpp_type is None and is_parameter:
+            first = low[0] if low else 'i'
+            is_int = first in 'ijklmn'
+            cpp_name = "f2c_integer" if is_int else "f2c_real"
+            cpp_type = CppFundamentalType(name=cpp_name, size=4)
+        self._current[low] = VarSymbol(
             name=low,
             cpp_type=cpp_type,
             fortran_type=fortran_type,
@@ -162,23 +176,31 @@ class SymbolTable:
 
     def declare_function(self, name: str, sym_type: str = "SUBROUTINE",
                           return_type: str = "", file_id: str = ""):
-        """Declare a subroutine/function."""
+        """Declare a subroutine/function in global scope."""
         low = name.lower()
-        self._symbols[low] = VarSymbol(
+        self._scopes[0][low] = VarSymbol(
             name=low, sym_type=sym_type,
             return_type=return_type,
             file_id=file_id,
             cpp_type=self._fort_str_to_cpp(return_type) if return_type else None,
         )
 
-    # ── Implicit typing ───────────────────────────────────────────
-
     def declare_implicit(self, name: str) -> VarSymbol:
         """Declare a variable using Fortran implicit typing rules.
-        I-N → INTEGER, A-H and O-Z → REAL."""
+        I-N → INTEGER, A-H and O-Z → REAL.
+        Does NOT overwrite already-typed symbols (except parameters from other scopes)."""
         low = name.lower()
-        if low in self._symbols:
-            return self._symbols[low]
+        # Check only the current scope first
+        existing = self.lookup_current(low)
+        if existing is not None:
+            # Already known in this scope — keep as-is
+            return existing
+
+        # Check parent scopes
+        existing_any = self.lookup(low)
+        if existing_any is not None and existing_any.cpp_type is not None and not existing_any.is_parameter:
+            # Non-parameter in outer scope — can use that definition
+            return existing_any
 
         first = low[0] if low else 'i'
         is_int = first in 'ijklmn'
@@ -186,67 +208,89 @@ class SymbolTable:
         cpp_type = CppFundamentalType(name=cpp_name, size=4)
         ft = "INTEGER" if is_int else "REAL"
 
-        self._symbols[low] = VarSymbol(
+        self._current[low] = VarSymbol(
             name=low, cpp_type=cpp_type, fortran_type=ft,
         )
-        return self._symbols[low]
+        return self._current[low]
+        return self._current[low]
 
     def ensure_implicit_decls(self, names: Set[str]):
         """Declare all names that aren't already known via implicit typing.
-        Skips known symbols (intrinsics, functions, subroutines)."""
+        Updates existing entries with missing cpp_type."""
         for name in names:
-            low = name.lower()
-            if low in self._symbols:
-                # Already known — skip (could be intrinsic/func/var)
-                continue
             self.declare_implicit(name)
+
+    # ── Scopes ────────────────────────────────────────────────────
+
+    def enter_scope(self, scope_name: str = ""):
+        """Push a new scope (e.g., for a subroutine/function/program)."""
+        self._scopes.append({})
+
+    def exit_scope(self):
+        """Pop the current scope. Returns the popped scope dict."""
+        return self._scopes.pop()
+
+    @property
+    def _current(self) -> Dict[str, VarSymbol]:
+        """The innermost (current) scope."""
+        return self._scopes[-1]
+
+    @property
+    def _symbols(self) -> Dict[str, VarSymbol]:
+        """Merged view of all scopes (for iteration)."""
+        result = {}
+        for scope in self._scopes:
+            result.update(scope)
+        return result
 
     # ── Lookup ────────────────────────────────────────────────────
 
     def lookup(self, name: str) -> Optional[VarSymbol]:
-        """Look up a symbol by name."""
-        return self._symbols.get(name.lower())
+        """Look up a symbol by name, searching innermost scope first."""
+        low = name.lower()
+        for scope in reversed(self._scopes):
+            if low in scope:
+                return scope[low]
+        return None
+
+    def lookup_current(self, name: str) -> Optional[VarSymbol]:
+        """Look up a symbol only in the current (innermost) scope."""
+        low = name.lower()
+        if low in self._current:
+            return self._current[low]
+        return None
 
     def resolve_type(self, name: str) -> Optional[CppType]:
         """Resolve a variable's C++ type, with implicit typing fallback."""
-        low = name.lower()
-        sym = self._symbols.get(low)
+        sym = self.lookup(name)
         if sym is not None and sym.cpp_type is not None:
             return sym.cpp_type
-        # Implicit typing fallback
         sym = self.declare_implicit(name)
         return sym.cpp_type
 
     def is_function(self, name: str) -> bool:
         """Check if a name is a known subroutine or function."""
-        low = name.lower()
-        sym = self._symbols.get(low)
+        sym = self.lookup(name)
         return sym is not None and sym.sym_type in ("SUBROUTINE", "FUNCTION")
 
     def is_intrinsic(self, name: str) -> bool:
         """Check if a name is an intrinsic (in symbol table with INTRINSIC type)."""
-        low = name.lower()
-        sym = self._symbols.get(low)
-        if sym is None:
-            return False
-        return sym.sym_type == "INTRINSIC"
+        sym = self.lookup(name)
+        return sym is not None and sym.sym_type == "INTRINSIC"
 
     def is_save(self, name: str) -> bool:
         """Check if a variable has the SAVE attribute."""
-        low = name.lower()
-        sym = self._symbols.get(low)
+        sym = self.lookup(name)
         return sym is not None and sym.is_save
 
     def is_common_member(self, name: str) -> bool:
         """Check if a variable is a member of a COMMON block."""
-        low = name.lower()
-        sym = self._symbols.get(low)
+        sym = self.lookup(name)
         return sym is not None and sym.is_common
 
     def get_file_id(self, name: str) -> str:
         """Get the file_id where a symbol is defined."""
-        low = name.lower()
-        sym = self._symbols.get(low)
+        sym = self.lookup(name)
         return sym.file_id if sym else ""
 
     def get_cpp_type(self, name: str) -> Optional[CppType]:
@@ -254,10 +298,13 @@ class SymbolTable:
         return self.resolve_type(name)
 
     def __contains__(self, name: str) -> bool:
-        return name.lower() in self._symbols
+        return self.lookup(name) is not None
 
     def __getitem__(self, name: str) -> VarSymbol:
-        return self._symbols[name.lower()]
+        sym = self.lookup(name)
+        if sym is None:
+            raise KeyError(name)
+        return sym
 
     def items(self):
         return self._symbols.items()

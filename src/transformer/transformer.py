@@ -90,6 +90,7 @@ class FortranToCppTransformer:
         self._emitted_labels = set()
         self._local_common_blocks = []
         self._common_var_names = set()
+        self._func_param_names = set()
 
     # ═══════════════════════════════════════════════════════════════
     # File-level entry point
@@ -277,6 +278,7 @@ class FortranToCppTransformer:
 
         # Programs don't have parameters — clear any stale param names
         self._func_param_names = set()
+        self.symtab.enter_scope(prog_name)
         body_stmts, declared = self._transform_unit_body(unit)
 
         all_body: List[CppStatement] = []
@@ -292,6 +294,7 @@ class FortranToCppTransformer:
 
         all_body.extend(body_stmts)
 
+        self.symtab.exit_scope()
         func = CppFunction(
             name="main",
             return_type=CppFundamentalType("int", 4),
@@ -386,10 +389,14 @@ class FortranToCppTransformer:
         if entries:
             return None
 
+        name = unit.get("name", "").lower()
+        self.symtab.enter_scope(name)
+
         has_alt_ret = self._has_alternate_returns(unit)
 
         params = self._transform_params(unit.get("params", []))
-        self._func_param_names = {p.name.lower() for p in params}
+        for p in params:
+            self.symtab.declare(p.name, is_parameter=True)
 
         body_stmts, declared = self._transform_unit_body(unit)
 
@@ -399,13 +406,13 @@ class FortranToCppTransformer:
         body_stmts = comm_refs + body_stmts
 
         self._resolve_param_types(params, declared)
-        name = unit.get("name", "").lower()
 
         if has_alt_ret:
             body_stmts.insert(0, CppVarDecl(name="_f2c_alt_ret",
                                               type=CppFundamentalType("f2c_integer", 4),
                                               init="0"))
             self._replace_returns_with_alt(body_stmts)
+            self.symtab.exit_scope()
             return CppFunction(
                 name=f"F2C_ABI_PROC({name})",
                 return_type=CppFundamentalType("f2c_integer", 4),
@@ -413,6 +420,7 @@ class FortranToCppTransformer:
                 body=body_stmts,
             )
 
+        self.symtab.exit_scope()
         return CppFunction(
             name=f"F2C_ABI_PROC({name})",
             return_type=CppFundamentalType("void", 0),
@@ -536,7 +544,9 @@ class FortranToCppTransformer:
                     members=cb_members,
                 ))
                 for m in members:
-                    self._common_var_names.add(m.get("name", "").lower())
+                    mname = m.get("name", "").lower()
+                    self._common_var_names.add(mname)
+                    self.symtab.declare(mname, is_common=True)
 
     def _transform_unit_body(self, unit: dict) -> tuple:
         """Common body transformation for subroutines/functions/programs.
@@ -675,9 +685,11 @@ class FortranToCppTransformer:
         # Declare implicitly-typed variables (in declared dict but not emitted)
         emitted_vnames = {s.name.lower().rstrip('_') for s in body_stmts if isinstance(s, CppVarDecl)}
         for vname in sorted(declared.keys()):
-            if vname not in emitted_vnames and vname not in self._common_var_names:
-                if vname in self._func_param_names:
+            sym = self.symtab.lookup(vname)
+            if sym:
+                if sym.is_parameter or sym.is_common:
                     continue
+            if vname not in emitted_vnames:
                 cpp_type = declared[vname]
                 body_stmts.insert(0, CppVarDecl(name=_safe_ident(vname), type=cpp_type))
 
@@ -797,15 +809,16 @@ class FortranToCppTransformer:
     def _transform_function(self, unit: dict) -> CppFunction:
         """Transform a Fortran FUNCTION into a CppFunction."""
         name = unit.get("name", "").lower()
+        self.symtab.enter_scope(name)
 
         params = self._transform_params(unit.get("params", []))
-        self._func_param_names = {p.name.lower() for p in params}
+        for p in params:
+            self.symtab.declare(p.name, is_parameter=True)
         ret_type_str = unit.get("return_type", "INTEGER")
         ret_type = CppFundamentalType(
             fortran_type_str_to_cpp(ret_type_str, flags=self._type_flags),
             4,
         )
-        params = self._transform_params(unit.get("params", []))
 
         body_stmts, declared = self._transform_unit_body(unit)
 
@@ -822,6 +835,7 @@ class FortranToCppTransformer:
             body_stmts.insert(0, CppVarDecl(name=result_name, type=ret_type))
 
         self._resolve_param_types(params, declared)
+        self.symtab.exit_scope()
         return CppFunction(
             name=f"{name}_",
             return_type=ret_type,
@@ -956,9 +970,8 @@ class FortranToCppTransformer:
         stmts = []
         for vi in variables:
             vname = vi.get("name", "").lower()
-            if vname in self._common_var_names:
-                continue
-            if vname in self._func_param_names:
+            sym = self.symtab.lookup(vname)
+            if sym and (sym.is_parameter or sym.is_common):
                 continue
             init_val = vi.get("initial_value", None)
 

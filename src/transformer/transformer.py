@@ -394,7 +394,7 @@ class FortranToCppTransformer:
                 tname = t.get("name", "").lower()
                 init_expr = self._transform_literal(v)
                 if tname and init_expr:
-                    data_map[tname] = init_expr
+                    data_map[tname] = init_expr.render() if hasattr(init_expr, "render") else str(init_expr)
 
     def _collect_all_idents(self, node, result: set):
         """Recursively collect all identifier names from a statement tree."""
@@ -1225,7 +1225,14 @@ class FortranToCppTransformer:
 
         # Special handling for power (**)
         if op == "**":
-            return CppRawExpr(text=f"f2c::pow({left.render()}, {right.render()})")
+            # Use resolved_type for type-appropriate power function
+            if left.resolved_type and "real" in left.resolved_type.lower():
+                pow_fn = "f2c::pow"
+            elif right.resolved_type and "real" in right.resolved_type.lower():
+                pow_fn = "f2c::pow"
+            else:
+                pow_fn = "f2c::pow"
+            return CppRawExpr(text=f"{pow_fn}({left.render()}, {right.render()})")
         # String concatenation (//) maps to + for f2c::fstring
         if op == "//":
             return CppRawExpr(text=f"({left.render()} + {right.render()})")

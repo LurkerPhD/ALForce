@@ -24,7 +24,8 @@ from src.cpp_ir import (
     CppPointerType, CppNamedType,
     cpp_type_to_dict, cpp_type_from_dict,
 )
-from src.type_mapping import fortran_type_str_to_cpp, TypeMappingFlags
+from src.type_mapping import fortran_type_str_to_cpp, fortran_to_cpp_type, TypeMappingFlags
+from src.ast_nodes import FortranType, ArrayType
 from src.symbol_table import SymbolTable
 
 
@@ -213,9 +214,8 @@ class FortranToCppTransformer:
             # Resolve type from the local unit declarations when empty
             cpp_type = CppFundamentalType("f2c_integer", 4)
             if mtype_str:
-                cpp_name_str = fortran_type_str_to_cpp(mtype_str, flags=self._type_flags)
-                sz = cpp_type.size if hasattr(cpp_type, 'size') else 4
-                cpp_type = CppFundamentalType(name=cpp_name_str, size=sz)
+                mtype_ft = FortranType.from_decl(mtype_str, kind=0, length=0)
+                cpp_type = fortran_to_cpp_type(mtype_ft, flags=self._type_flags)
             members.append(CppCommonMember(
                 name=mname,
                 type=cpp_type,
@@ -349,7 +349,9 @@ class FortranToCppTransformer:
         for m in cb.get("members", []):
             mname = m.get("name", "")
             mtype = m.get("type", "") or "INTEGER"
-            cpp_name = fortran_type_str_to_cpp(mtype, flags=self._type_flags)
+            mtype_ft = FortranType.from_decl(mtype, kind=0, length=0)
+            cpp_type = fortran_to_cpp_type(mtype_ft, flags=self._type_flags)
+            cpp_name = cpp_type.name if hasattr(cpp_type, 'name') else "f2c_integer"
             body.append(CppExprStmt(f"f2c::common_ref<{cpp_name}> {mname}"))
         reg_names = [m.get("name", "") for m in cb.get("members", [])]
         if reg_names:
@@ -769,39 +771,44 @@ class FortranToCppTransformer:
     def _collect_declared_types(self, stmt: dict, declared: Dict[str, CppType] = None):
         """Collect variable types from a Declaration statement into symtab.
 
+        Uses structured FortranType from JSON when available, falling back
+        to legacy flat fields for backward compatibility.
+
         Skips COMMON-only declarations (they get COMMON refs instead).
         """
         var_type = stmt.get("var_type", "")
         if var_type in ("COMMON", "SAVE"):
             return
 
-        kind = stmt.get("kind", 0)
-        length = stmt.get("length", 0)
+        # Try to use structured FortranType from JSON
+        ft_dict = stmt.get("fortran_type")
+        if ft_dict and isinstance(ft_dict, dict):
+            decl_ft = FortranType.from_dict(ft_dict)
+        else:
+            # Fallback to legacy flat fields
+            kind = stmt.get("kind", 0)
+            length = stmt.get("length", 0)
+            decl_ft = FortranType.from_decl(var_type, kind, length)
+
         for vi in stmt.get("variables", []):
             vname = vi.get("name", "").lower()
             dims = vi.get("dimension", [])
-            char_len = vi.get("char_len", 0) or length
+            char_len = vi.get("char_len", 0) or stmt.get("length", 0)
 
-            is_arr = bool(dims)
             attrs = stmt.get("attributes", [])
             is_save = "SAVE" in attrs
 
-            if var_type.upper().startswith("CHARACTER"):
-                clen = char_len if char_len > 0 else 1
-                cpp_type = CppStringType(length=clen)
+            # Use per-variable FortranType if available, else declaration-level
+            vi_ft_dict = vi.get("fortran_type")
+            if vi_ft_dict and isinstance(vi_ft_dict, dict):
+                var_ft = FortranType.from_dict(vi_ft_dict)
             else:
-                cpp_name = fortran_type_str_to_cpp(
-                    var_type, flags=self._type_flags, kind=kind, length=length,
-                )
-                if dims:
-                    elem_type = CppFundamentalType(name=cpp_name, size=4)
-                    extents = [self._dim_to_str(d) for d in dims]
-                    cpp_type = CppArrayType(element_type=elem_type, extents=extents)
-                else:
-                    cpp_type = CppFundamentalType(name=cpp_name, size=4)
+                var_ft = decl_ft
+
+            cpp_type = fortran_to_cpp_type(var_ft, flags=self._type_flags)
 
             self.symtab.declare(vname, cpp_type=cpp_type, fortran_type=var_type,
-                               is_array=is_arr, dimensions=dims,
+                               is_array=bool(dims), dimensions=dims,
                                is_save=is_save, char_len=char_len)
             if declared is not None:
                 declared[vname] = cpp_type
@@ -815,10 +822,8 @@ class FortranToCppTransformer:
         for p in params:
             self.symtab.declare(p.name, is_parameter=True)
         ret_type_str = unit.get("return_type", "INTEGER")
-        ret_type = CppFundamentalType(
-            fortran_type_str_to_cpp(ret_type_str, flags=self._type_flags),
-            4,
-        )
+        ret_ft = FortranType.from_decl(ret_type_str, kind=unit.get("return_kind", 0), length=0)
+        ret_type = fortran_to_cpp_type(ret_ft, flags=self._type_flags)
 
         body_stmts, declared = self._transform_unit_body(unit)
 

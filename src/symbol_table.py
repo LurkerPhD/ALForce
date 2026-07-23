@@ -188,13 +188,14 @@ class SymbolTable:
     def declare_implicit(self, name: str) -> VarSymbol:
         """Declare a variable using Fortran implicit typing rules.
         I-N → INTEGER, A-H and O-Z → REAL.
-        Does NOT overwrite already-typed symbols (except parameters from other scopes)."""
+        Updates existing entries if they lack a C++ type."""
         low = name.lower()
         # Check only the current scope first
         existing = self.lookup_current(low)
         if existing is not None:
-            # Already known in this scope — keep as-is
-            return existing
+            if existing.cpp_type is not None:
+                return existing
+            # Has cpp_type=None — fall through to apply implicit typing
 
         # Check parent scopes
         existing_any = self.lookup(low)
@@ -208,16 +209,29 @@ class SymbolTable:
         cpp_type = CppFundamentalType(name=cpp_name, size=4)
         ft = "INTEGER" if is_int else "REAL"
 
+        # If the existing entry is in current scope, update it in-place
+        existing_curr = self.lookup_current(low)
+        if existing_curr is not None:
+            existing_curr.cpp_type = cpp_type
+            existing_curr.fortran_type = ft
+            return existing_curr
+
         self._current[low] = VarSymbol(
             name=low, cpp_type=cpp_type, fortran_type=ft,
         )
         return self._current[low]
-        return self._current[low]
 
     def ensure_implicit_decls(self, names: Set[str]):
-        """Declare all names that aren't already known via implicit typing.
-        Updates existing entries with missing cpp_type."""
+        """Apply implicit typing to all variable names that lack a C++ type.
+        Skips intrinsics, functions, and subroutines."""
         for name in names:
+            low = name.lower()
+            existing = self._symbols.get(low)
+            if existing:
+                if existing.sym_type != "VARIABLE":
+                    continue  # intrinsic, function, subroutine
+                if existing.cpp_type is not None:
+                    continue  # already typed
             self.declare_implicit(name)
 
     # ── Scopes ────────────────────────────────────────────────────

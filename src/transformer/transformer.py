@@ -1271,12 +1271,12 @@ class FortranToCppTransformer:
             lo = self._transform_expr(indices[0][0])
             hi = self._transform_expr(indices[0][1])
             if lo and hi:
-                return CppRawExpr(text=f"{name}.substr({lo}-1, {hi}-{lo}+1)")
+                return CppRawExpr(text=f"{name}.substr({lo.render()}-1, {hi.render()}-{lo.render()}+1)")
             # Fall back to array form if expression transform fails
             idx_strs = []
             for idx in indices:
                 s = self._transform_expr(idx)
-                idx_strs.append(s if s else "?")
+                idx_strs.append(s.render() if s else "?")
             return CppRawExpr(text=f"{name}({', '.join(idx_strs)})")
         else:
             # Normal array reference: A(i, j) → a(i, j)
@@ -1286,10 +1286,10 @@ class FortranToCppTransformer:
                     # Range index for non-CHAR var — emit as two args
                     lo = self._transform_expr(idx[0])
                     hi = self._transform_expr(idx[1])
-                    idx_strs.append(f"{lo or '?'}, {hi or '?'}")
+                    idx_strs.append(f"{lo.render() if lo else '?'}, {hi.render() if hi else '?'}")
                 else:
                     s = self._transform_expr(idx)
-                    idx_strs.append(s if s else "?")
+                    idx_strs.append(s.render() if s else "?")
             return CppRawExpr(text=f"{name}({', '.join(idx_strs)})")
 
     def _transform_func_call(self, node: dict) -> Optional[CppExpression]:

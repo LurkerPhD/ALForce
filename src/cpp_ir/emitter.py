@@ -402,9 +402,10 @@ class CppEmitter:
         self._w("}")
 
     def _emit_io(self, stmt: CppIoStmt):
-        """Emit an I/O statement."""
-        args = ", ".join(stmt.args)
-        self._w(f"f2c::{stmt.kind}({args});")
+        """Emit an I/O statement as comma-separated expression list.
+        First arg already contains f2c::write/read(...), extras are
+        comma-separated items: f2c::write(6, "(i2)"), num"""
+        self._w(f"{', '.join(stmt.args)};")
 
     def _emit_global_var(self, stmt: CppGlobalVar):
         """Emit a global variable."""

@@ -52,18 +52,6 @@ def _safe_ident(name: str) -> str:
     return name
 
 
-def _base_type_size(cpp_name: str) -> int:
-    """Return the byte size for a C++ fundamental type name."""
-    size_map = {
-        "f2c_integer": 4, "f2c_i1": 1, "f2c_i2": 2, "f2c_i4": 4, "f2c_i8": 8,
-        "f2c_real": 4, "f2c_r4": 4, "f2c_r8": 8, "f2c_r16": 16,
-        "f2c_double": 8, "f2c_complex": 8, "f2c_dcomplex": 16, "f2c_c32": 32,
-        "f2c_logical": 4, "f2c_l1": 1, "f2c_l2": 2,
-        "char": 1,
-    }
-    return size_map.get(cpp_name, 4)
-
-
 class FortranToCppTransformer:
     """Transform the Fortran AST into CppIR nodes.
 
@@ -225,13 +213,14 @@ class FortranToCppTransformer:
             cpp_type = CppFundamentalType("f2c_integer", 4)
             if mtype_str:
                 cpp_name_str = fortran_type_str_to_cpp(mtype_str, flags=self._type_flags)
-                cpp_type = CppFundamentalType(name=cpp_name_str, size=_base_type_size(cpp_name_str))
+                sz = cpp_type.size if hasattr(cpp_type, 'size') else 4
+                cpp_type = CppFundamentalType(name=cpp_name_str, size=sz)
             members.append(CppCommonMember(
                 name=mname,
                 type=cpp_type,
                 offset=offset,
             ))
-            offset += _base_type_size(cpp_type.name)
+            offset += cpp_type.size if hasattr(cpp_type, 'size') else 4
 
         if not max_size and offset:
             max_size = offset
@@ -590,8 +579,14 @@ class FortranToCppTransformer:
                 dv = stmt.get("var_name", "")
                 if dv:
                     all_idents.add(dv.lower())
-        # Let symtab handle implicit typing (filters out known funcs/intrinsics)
+        # Let symtab handle implicit typing
         self.symtab.ensure_implicit_decls(all_idents)
+
+        # Sync symtab back to declared dict (ensure_implicit_decls may have added new vars)
+        for name, sym in self.symtab.items():
+            if sym.sym_type == "VARIABLE" and sym.cpp_type is not None:
+                if name not in declared:
+                    declared[name] = sym.cpp_type
 
         # Collect PARAMETER values (applied to declarations later)
         param_values: Dict[str, str] = {}
@@ -786,13 +781,12 @@ class FortranToCppTransformer:
                 cpp_name = fortran_type_str_to_cpp(
                     var_type, flags=self._type_flags, kind=kind, length=length,
                 )
-                cpp_size = _base_type_size(cpp_name)
                 if dims:
-                    elem_type = CppFundamentalType(name=cpp_name, size=cpp_size)
+                    elem_type = CppFundamentalType(name=cpp_name, size=4)
                     extents = [self._dim_to_str(d) for d in dims]
                     cpp_type = CppArrayType(element_type=elem_type, extents=extents)
                 else:
-                    cpp_type = CppFundamentalType(name=cpp_name, size=cpp_size)
+                    cpp_type = CppFundamentalType(name=cpp_name, size=4)
 
             self.symtab.declare(vname, cpp_type=cpp_type, fortran_type=var_type,
                                is_array=is_arr, dimensions=dims,
@@ -962,44 +956,19 @@ class FortranToCppTransformer:
         stmts = []
         for vi in variables:
             vname = vi.get("name", "").lower()
-            safe_name = _safe_ident(vname)
-            # Skip variables that belong to COMMON blocks or are parameters
             if vname in self._common_var_names:
                 continue
-            # Parameters are declared via void* dereference, not as CppVarDecl
-            if vname.lower() in self._func_param_names:
+            if vname in self._func_param_names:
                 continue
-            dims = vi.get("dimension", [])
             init_val = vi.get("initial_value", None)
-            char_len = vi.get("char_len", 0) or length
 
-            # Determine the C++ type
-            if var_type.upper().startswith("CHARACTER"):
-                clen = char_len if char_len > 0 else 1
-                cpp_type = CppStringType(length=clen)
-            else:
-                # Use the type mapping
-                cpp_name = fortran_type_str_to_cpp(
-                    var_type, flags=self._type_flags, kind=kind, length=length,
-                )
-                cpp_size = _base_type_size(cpp_name) or 4
-                if dims:
-                    # Array type
-                    elem_type = CppFundamentalType(name=cpp_name, size=cpp_size)
-                    extents = [self._dim_to_str(d) for d in dims]
-                    cpp_type = CppArrayType(
-                        element_type=elem_type,
-                        extents=extents,
-                    )
-                else:
-                    cpp_type = CppFundamentalType(name=cpp_name, size=cpp_size)
+            # Get type from symbol table (populated by _collect_declared_types)
+            sym = self.symtab.lookup(vname)
+            cpp_type = sym.cpp_type if (sym and sym.cpp_type) else CppFundamentalType("f2c_real", 4)
 
-            # Initializer
             init_str = None
             if init_val is not None:
-                init_str = self._transform_literal(init_val)
-                if init_str is None:
-                    init_str = "{}"
+                init_str = self._transform_literal(init_val) or "{}"
 
             safe_name = _safe_ident(vname)
             decl = CppVarDecl(
@@ -1159,8 +1128,8 @@ class FortranToCppTransformer:
         indices = node.get("indices", [])
 
         # Check if this is a substring reference (range index on CHARACTER var)
-        is_char_var = name.lower() in self._declared_vars and isinstance(
-            self._declared_vars.get(name.lower()), CppStringType)
+        v_sym = self.symtab.lookup(name)
+        is_char_var = v_sym is not None and isinstance(v_sym.cpp_type, CppStringType)
 
         if is_char_var and indices and isinstance(indices[0], list) and len(indices[0]) == 2:
             # Substring: S(i:j) → s.substr(i-1, j-i+1)
@@ -1246,8 +1215,8 @@ class FortranToCppTransformer:
         if isinstance(target_node, dict) and target_node.get("__type__") == "ArrayRef":
             name = target_node.get("name", "")
             indices = target_node.get("indices", [])
-            is_char_var = name.lower() in self._declared_vars and isinstance(
-                self._declared_vars.get(name.lower()), CppStringType)
+            v_sym = self.symtab.lookup(name)
+            is_char_var = v_sym is not None and isinstance(v_sym.cpp_type, CppStringType)
             if is_char_var and indices and isinstance(indices[0], list) and len(indices[0]) == 2:
                 lo = self._transform_expr(indices[0][0])
                 hi = self._transform_expr(indices[0][1])

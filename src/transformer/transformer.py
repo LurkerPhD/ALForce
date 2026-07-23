@@ -52,6 +52,19 @@ CXX_KEYWORDS = {
 }
 
 
+def _cpp_type_name(cpp_type) -> str:
+    """Get the C++ type name from a CppType, handling all subtypes."""
+    if cpp_type is None:
+        return "f2c_integer"
+    if hasattr(cpp_type, 'name') and cpp_type.name:
+        return cpp_type.name
+    if hasattr(cpp_type, 'element_type') and hasattr(cpp_type.element_type, 'name'):
+        return cpp_type.element_type.name
+    if hasattr(cpp_type, 'length') and cpp_type.length:
+        return f"f2c::fstring<{cpp_type.length}>"
+    return "f2c_integer"
+
+
 def _safe_ident(name: str) -> str:
     """Escape Fortran identifier if it conflicts with C++ keyword."""
     if name in CXX_KEYWORDS:
@@ -291,7 +304,7 @@ class FortranToCppTransformer:
         body_stmts, declared = self._transform_unit_body(unit)
 
         all_body: List[CppStatement] = []
-        all_body.append(CppExprStmt("f2c::init_command_args(argc, argv)"))
+        all_body.append(CppExprStmt(expr="f2c::init_command_args(argc, argv)", expr_obj=CppRawExpr(text="f2c::init_command_args(argc, argv)")))
 
         file_id = getattr(self, '_current_file_id', '')
         if self._file_uses_common(file_id):
@@ -360,11 +373,11 @@ class FortranToCppTransformer:
             mtype = m.get("type", "") or "INTEGER"
             mtype_ft = FortranType.from_decl(mtype, kind=0, length=0)
             cpp_type = fortran_to_cpp_type(mtype_ft, flags=self._type_flags)
-            cpp_name = cpp_type.name if hasattr(cpp_type, 'name') else "f2c_integer"
-            body.append(CppExprStmt(f"f2c::common_ref<{cpp_name}> {mname}"))
+            cpp_name = _cpp_type_name(cpp_type)
+            body.append(CppExprStmt(expr=f"f2c::common_ref<{cpp_name}> {mname}", expr_obj=CppRawExpr(text=f"f2c::common_ref<{cpp_name}> {mname}")))
         reg_names = [m.get("name", "") for m in cb.get("members", [])]
         if reg_names:
-            body.append(CppExprStmt(f"F2C_COMMON({name}), {', '.join(reg_names)}"))
+            body.append(CppExprStmt(expr=f"F2C_COMMON({name}), {', '.join(reg_names)}", expr_obj=CppRawExpr(text=f"F2C_COMMON({name}), {', '.join(reg_names)}")))
 
     def _has_alternate_returns(self, unit: dict) -> bool:
         """Check if a subroutine has alternate return parameters (*)."""
@@ -443,7 +456,7 @@ class FortranToCppTransformer:
         """Recursively replace bare CppReturn with return _f2c_alt_ret."""
         for i, s in enumerate(stmts):
             if isinstance(s, CppReturn):
-                stmts[i] = CppExprStmt("return _f2c_alt_ret")
+                stmts[i] = CppExprStmt(expr="return _f2c_alt_ret", expr_obj=CppRawExpr(text="return _f2c_alt_ret"))
             elif isinstance(s, CppIf):
                 self._replace_returns_with_alt(s.then_body)
                 self._replace_returns_with_alt(s.else_body)
@@ -458,11 +471,11 @@ class FortranToCppTransformer:
     def _add_common_refs_to_body(self, cb: CppCommonBlock, body: List[CppStatement]):
         """Add COMMON ref/registration statements to a function body as CppExprStmts."""
         for m in cb.members:
-            cpp_name = m.type.name if hasattr(m.type, 'name') else "f2c_integer"
-            body.append(CppExprStmt(f"f2c::common_ref<{cpp_name}> {m.name}"))
+            cpp_name = _cpp_type_name(m.type)
+            body.append(CppExprStmt(expr=f"f2c::common_ref<{cpp_name}> {m.name}", expr_obj=CppRawExpr(text=f"f2c::common_ref<{cpp_name}> {m.name}")))
         reg_names = [m.name for m in cb.members]
         if reg_names:
-            body.append(CppExprStmt(f"F2C_COMMON({cb.name}), {', '.join(reg_names)}"))
+            body.append(CppExprStmt(expr=f"F2C_COMMON({cb.name}), {', '.join(reg_names)}", expr_obj=CppRawExpr(text=f"F2C_COMMON({cb.name}), {', '.join(reg_names)}")))
 
     def _transform_subroutine_with_entries(self, unit: dict) -> List[CppFunction]:
         """Transform a subroutine with ENTRY points into multiple functions."""
@@ -542,7 +555,7 @@ class FortranToCppTransformer:
                 if mtype is None:
                     mtype = CppFundamentalType("f2c_real", 4)
                 cpp_type = CppFundamentalType(
-                    name=mtype.name if hasattr(mtype, 'name') else "f2c_integer",
+                    name=_cpp_type_name(mtype),
                     size=mtype.size if hasattr(mtype, 'size') else 4,
                 )
                 cb_members.append(CppCommonMember(name=mname, type=cpp_type, offset=offset))
@@ -750,7 +763,7 @@ class FortranToCppTransformer:
                 if mtype is None:
                     mtype = CppFundamentalType("f2c_integer", 4)
                 cpp_typename = CppFundamentalType(
-                    name=mtype.name if hasattr(mtype, 'name') else "f2c_integer",
+                    name=_cpp_type_name(mtype),
                     size=mtype.size if hasattr(mtype, 'size') else 4,
                 )
                 cpp_name = cpp_typename.name
@@ -923,7 +936,7 @@ class FortranToCppTransformer:
         elif tt == "Return":
             return self._transform_return(stmt)
         elif tt == "Stop":
-            return [CppExprStmt("return 0")]
+            return [CppExprStmt(expr="return 0", expr_obj=CppRawExpr(text="return 0"))]
         elif tt == "IoStatement":
             return self._transform_io(stmt)
         elif tt == "Format":
@@ -945,11 +958,11 @@ class FortranToCppTransformer:
             if nt == 21:  # EXIT
                 if loop_name:
                     return [CppExprStmt(f"goto {loop_name}_break")]
-                return [CppExprStmt("break")]
+                return [CppExprStmt(expr="break", expr_obj=CppRawExpr(text="break"))]
             if nt == 20:  # CYCLE
                 if loop_name:
                     return [CppExprStmt(f"goto {loop_name}_continue")]
-                return [CppExprStmt("continue")]
+                return [CppExprStmt(expr="continue", expr_obj=CppRawExpr(text="continue"))]
 
         return None
 
@@ -1317,7 +1330,7 @@ class FortranToCppTransformer:
 
         # Module-qualified call: F2C_ABI_MODULE(mod, name) instead of F2C_ABI_PROC(name)
         mod_name = self._module_proc_map.get(low, "") if hasattr(self, '_module_proc_map') else ""
-        abi_prefix = f"F2C_ABI_MODULE({mod_name}, {low})" if mod_name else f"F2C_ABI_PROC({low})"
+        is_module_call = bool(mod_name)
 
         if is_intr:
             c_name = sym.cpp_name if sym else f"f2c::{low}"
@@ -1326,7 +1339,11 @@ class FortranToCppTransformer:
 
         alt_labels = stmt.get("alternate_return_labels", [])
         if alt_labels:
-            alt_call_text = f"_f2c_alt_ret_0 = {abi_prefix}({', '.join(arg_strs)})"
+            if is_module_call:
+                alt_call_name = f"F2C_ABI_MODULE({mod_name}, {low})"
+            else:
+                alt_call_name = f"F2C_ABI_PROC({low})"
+            alt_call_text = f"_f2c_alt_ret_0 = {alt_call_name}({', '.join(arg_strs)})"
             alt_call_expr = CppRawExpr(text=alt_call_text)
             block_stmts = [CppVarDecl(name="_f2c_alt_ret_0", type=CppFundamentalType("f2c_integer", 4))]
             block_stmts.append(CppExprStmt(expr=alt_call_text, expr_obj=alt_call_expr))
@@ -1335,8 +1352,13 @@ class FortranToCppTransformer:
                     block_stmts.append(CppExprStmt(f"if (_f2c_alt_ret_0 == {i + 1}) goto label_{lbl}"))
             return [CppCompound(stmts=block_stmts)]
 
-        call_expr = CppF2CAbiCall(name=abi_prefix, args=arg_exprs)
-        call_text = f"{abi_prefix}({', '.join(arg_strs)})"
+        if is_module_call:
+            callee_name = f"F2C_ABI_MODULE({mod_name}, {low})"
+            call_expr = CppFunctionCall(name=callee_name, args=arg_exprs)
+        else:
+            callee_name = f"F2C_ABI_PROC({low})"
+            call_expr = CppF2CAbiCall(name=low, args=arg_exprs)
+        call_text = f"{callee_name}({', '.join(arg_strs)})"
         return [CppExprStmt(expr=call_text, expr_obj=call_expr)]
 
     # ═══════════════════════════════════════════════════════════════

@@ -81,8 +81,6 @@ class FortranToCppTransformer:
         self._global_symbols: dict = {}
         self._format_labels: Dict[int, str] = {}
         self._local_common_blocks: List[CppCommonBlock] = []
-        self._common_var_names: set = set()
-        self._func_param_names: set = set()
         self._emitted_labels = set()
         self._pending_global_decls: List[CppGlobalVar] = []
 
@@ -90,8 +88,6 @@ class FortranToCppTransformer:
         """Reset per-unit state before transforming a new unit."""
         self._emitted_labels = set()
         self._local_common_blocks = []
-        self._common_var_names = set()
-        self._func_param_names = set()
 
     # ═══════════════════════════════════════════════════════════════
     # File-level entry point
@@ -276,8 +272,7 @@ class FortranToCppTransformer:
         """Transform a Fortran PROGRAM into a ``main()`` function."""
         prog_name = unit.get("name", "prog")
 
-        # Programs don't have parameters — clear any stale param names
-        self._func_param_names = set()
+        # Programs don't have parameters — scope handles isolation
         self.symtab.enter_scope(prog_name)
         body_stmts, declared = self._transform_unit_body(unit)
 
@@ -547,14 +542,12 @@ class FortranToCppTransformer:
                 ))
                 for m in members:
                     mname = m.get("name", "").lower()
-                    self._common_var_names.add(mname)
                     self.symtab.declare(mname, is_common=True)
 
     def _transform_unit_body(self, unit: dict) -> tuple:
         """Common body transformation for subroutines/functions/programs.
 
         Returns (body_stmts, declared_types_map).
-        Updates ``self._declared_vars`` for expression transform disambiguation.
         """
         body = unit.get("body", [])
         declared: Dict[str, CppType] = {}
@@ -627,8 +620,7 @@ class FortranToCppTransformer:
                                 if val_str:
                                     param_values[vname] = val_str
 
-        # Store declared vars and format labels for expression/IO disambiguation
-        self._declared_vars = dict(declared)
+        # Store format labels for IO disambiguation
         self._format_labels = self._collect_format_labels(unit)
 
         # Implicit DATA-variable declarations
@@ -638,7 +630,6 @@ class FortranToCppTransformer:
                 is_int = first in 'ijklmn'
                 cpp_name = "f2c_integer" if is_int else "f2c_real"
                 declared[vname.lower()] = CppFundamentalType(name=cpp_name, size=4)
-                self._declared_vars[vname.lower()] = declared[vname.lower()]
 
         body_stmts: List[CppStatement] = []
         emitted_vars: set = set()
@@ -1025,7 +1016,6 @@ class FortranToCppTransformer:
         """Transform an expression node to C++ expression text.
 
         Returns a string (C++ expression) or None if not yet handled.
-        Uses ``self._declared_vars`` for array/function disambiguation.
         """
         if node is None or not isinstance(node, dict):
             return None

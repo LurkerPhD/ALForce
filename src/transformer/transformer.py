@@ -1028,30 +1028,36 @@ class FortranToCppTransformer:
     def _transform_expr(self, node) -> Optional[CppExpression]:
         """Transform an expression node to a CppExpression.
 
-        Returns a CppExpression or None if not yet handled.
+        Propagates ``resolved_type`` from semantic analysis into
+        the expression object for type-aware code generation.
         """
         if node is None or not isinstance(node, dict):
             return None
 
         ntype = node.get("__type__", "")
+        rt = node.get("resolved_type", "")
 
+        expr = None
         if ntype == "Literal":
-            return self._transform_literal(node)
+            expr = self._transform_literal(node)
         elif ntype == "Identifier":
-            return CppVariableRef(name=node.get("name", "").lower())
+            expr = CppVariableRef(name=node.get("name", "").lower())
         elif ntype == "BinaryOp":
-            return self._transform_binary_op(node)
+            expr = self._transform_binary_op(node)
         elif ntype == "UnaryOp":
-            return self._transform_unary_op(node)
+            expr = self._transform_unary_op(node)
         elif ntype == "ArrayRef":
-            return self._transform_array_ref(node)
+            expr = self._transform_array_ref(node)
         elif ntype == "FunctionCall":
-            return self._transform_func_call(node)
+            expr = self._transform_func_call(node)
         elif ntype == "ArrayConstructor":
-            return self._transform_array_constructor(node)
+            expr = self._transform_array_constructor(node)
         elif ntype == "StringConcat":
-            return self._transform_string_concat(node)
-        return None
+            expr = self._transform_string_concat(node)
+
+        if expr is not None and rt:
+            expr.resolved_type = rt
+        return expr
 
     def _transform_literal(self, node) -> Optional[CppExpression]:
         """Transform a Fortran literal to a CppExpression."""

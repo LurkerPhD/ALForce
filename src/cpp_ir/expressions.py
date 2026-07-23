@@ -20,7 +20,12 @@ EmitTypeFn = Callable[['CppType'], str]
 
 @dataclass
 class CppExpression:
-    """Base for all C++ expressions."""
+    """Base for all C++ expressions.
+    
+    ``resolved_type`` carries the Fortran-level type string (e.g. "f2c_integer")
+    from semantic analysis, for use in type-aware code generation.
+    """
+    resolved_type: str = ""
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
         """Render this expression to C++ source text."""

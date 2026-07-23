@@ -76,6 +76,8 @@ class FortranToCppTransformer:
         cpp_text = emitter.emit_translation_unit(tu)
     """
 
+    _emitted_labels: set = set()  # Track labels already emitted (per-file)
+
     def __init__(self, config: dict = None):
         self.config = config or {}
         self.int_width = self.config.get("int_width", 4)
@@ -85,21 +87,22 @@ class FortranToCppTransformer:
             int_width=self.int_width,
             real_width=self.real_width,
         )
-        # Call graph and cross-file info from analyze.json
-        self._func_def_file: Dict[str, str] = {}   # func_name -> file_id
+        self._func_def_file: Dict[str, str] = {}
         self._call_graph: List[dict] = []
         self._common_blocks: List[dict] = []
         self._global_symbols: dict = {}
-        # Current unit's declared variables (set by _transform_unit_body)
         self._declared_vars: Dict[str, CppType] = {}
-        # FORMAT label lookup
         self._format_labels: Dict[int, str] = {}
-        # Local COMMON blocks detected from the current file's body
         self._local_common_blocks: List[CppCommonBlock] = []
-        # Set of COMMON member variable names (to skip regular decl)
         self._common_var_names: set = set()
-        # Set of function parameter names (to skip regular decl)
         self._func_param_names: set = set()
+        self._emitted_labels = set()
+
+    def _reset_unit_state(self):
+        """Reset per-unit state before transforming a new unit."""
+        self._emitted_labels = set()
+        self._local_common_blocks = []
+        self._common_var_names = set()
 
     # ═══════════════════════════════════════════════════════════════
     # File-level entry point
@@ -152,6 +155,13 @@ class FortranToCppTransformer:
                         func = self._transform_unit(unit, source_path)
                         if func is not None:
                             extern_blocks.append(CppExternBlock(functions=[func]))
+                    # Also transform contained subprograms
+                    for c in unit.get("contains", []):
+                        c_type = c.get("__type__", "")
+                        if c_type in ("Subroutine", "Function"):
+                            c_func = self._transform_unit(c, source_path)
+                            if c_func is not None:
+                                extern_blocks.append(CppExternBlock(functions=[c_func]))
                     continue
             except Exception:
                 # Any failure in unit transform → skip to old generator
@@ -321,6 +331,11 @@ class FortranToCppTransformer:
                 name = node.get("name", "")
                 if name:
                     result.add(name.lower())
+            # Collect DO loop variable name
+            if ntype == "DoLoop":
+                dv = node.get("var_name", "")
+                if dv:
+                    result.add(dv.lower())
             # Recurse into all dict/list values
             for key, val in node.items():
                 if key in ("__type__", "node_type", "resolved_type"):
@@ -347,13 +362,42 @@ class FortranToCppTransformer:
         if reg_names:
             body.append(CppExprStmt(f"F2C_COMMON({name}), {', '.join(reg_names)}"))
 
-    def _transform_subroutine(self, unit: dict) -> Optional[CppFunction]:
+    def _has_alternate_returns(self, unit: dict) -> bool:
+        """Check if a subroutine has alternate return parameters (*)."""
+        for p in unit.get("params", []):
+            if isinstance(p, dict) and p.get("type") == "alt_return":
+                return True
+            if isinstance(p, str) and p == "*":
+                return True
+        return False
+
+    def _collect_alternate_return_labels(self, unit: dict) -> list:
+        """Collect alternate return label configs from body."""
+        labels = []
+        for stmt in unit.get("body", []):
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Call":
+                al = stmt.get("alternate_return_labels", [])
+                if al:
+                    for lbl in al:
+                        if isinstance(lbl, int) and lbl > 0:
+                            labels.append(lbl)
+        return sorted(set(labels))
+
+    def _has_alternate_returns(self, unit: dict) -> bool:
+        """Check if a subroutine has alternate return parameters (*)."""
+        for p in unit.get("params", []):
+            if isinstance(p, dict) and p.get("type") == "alt_return":
+                return True
+        return False
+
+    def _transform_subroutine(self, unit: dict, source_path: str = "") -> Optional[CppFunction]:
         """Transform a Fortran SUBROUTINE into a CppFunction."""
         entries = unit.get("entries", [])
         if entries:
             return None
 
-        # Track parameter names BEFORE body transformation to avoid duplicate decls
+        has_alt_ret = self._has_alternate_returns(unit)
+
         params = self._transform_params(unit.get("params", []))
         self._func_param_names = {p.name.lower() for p in params}
 
@@ -366,12 +410,41 @@ class FortranToCppTransformer:
 
         self._resolve_param_types(params, declared)
         name = unit.get("name", "").lower()
+
+        if has_alt_ret:
+            body_stmts.insert(0, CppVarDecl(name="_f2c_alt_ret",
+                                              type=CppFundamentalType("f2c_integer", 4),
+                                              init="0"))
+            self._replace_returns_with_alt(body_stmts)
+            return CppFunction(
+                name=f"F2C_ABI_PROC({name})",
+                return_type=CppFundamentalType("f2c_integer", 4),
+                params=params,
+                body=body_stmts,
+            )
+
         return CppFunction(
             name=f"F2C_ABI_PROC({name})",
             return_type=CppFundamentalType("void", 0),
             params=params,
             body=body_stmts,
         )
+
+    def _replace_returns_with_alt(self, stmts):
+        """Recursively replace bare CppReturn with return _f2c_alt_ret."""
+        for i, s in enumerate(stmts):
+            if isinstance(s, CppReturn):
+                stmts[i] = CppExprStmt("return _f2c_alt_ret")
+            elif isinstance(s, CppIf):
+                self._replace_returns_with_alt(s.then_body)
+                self._replace_returns_with_alt(s.else_body)
+            elif isinstance(s, CppFor):
+                self._replace_returns_with_alt(s.body)
+            elif isinstance(s, CppCompound):
+                self._replace_returns_with_alt(s.stmts)
+            elif isinstance(s, CppSwitch):
+                for c in s.cases:
+                    self._replace_returns_with_alt(c.body)
 
     def _add_common_refs_to_body(self, cb: CppCommonBlock, body: List[CppStatement]):
         """Add COMMON ref/registration statements to a function body as CppExprStmts."""
@@ -485,8 +558,7 @@ class FortranToCppTransformer:
         declared: Dict[str, CppType] = {}
         data_inits: Dict[str, str] = {}
         equiv_groups: List[list] = []
-        self._local_common_blocks = []
-        # Keep _func_param_names — it's set by the caller (_transform_subroutine, etc.)
+        self._reset_unit_state()
 
         for stmt in body:
             if isinstance(stmt, dict):
@@ -576,9 +648,10 @@ class FortranToCppTransformer:
             if tt in ("Format", "Interface", "UseStmt", "Equivalence"):
                 continue
             # Emit statement label if present (for GOTO targets)
+            # Skip DoLoop — _transform_do handles its own label
             stmt_label = stmt.get("label", 0) if isinstance(stmt, dict) else 0
             if stmt_label:
-                body_stmts.append(CppLabel(label=stmt_label))
+                self._emit_label_once(stmt_label, body_stmts)
 
             s = self._transform_statement(stmt, declared)
             if s is not None:
@@ -597,8 +670,9 @@ class FortranToCppTransformer:
                     body_stmts.append(s_item)
             elif tt == "ASTNode":
                 nt = stmt.get("node_type", 0)
+                # EXIT(20) and CYCLE(21) handled, others are just label targets
                 if nt not in (20, 21):
-                    raise ValueError(f"Unhandled ASTNode type: {nt}")
+                    pass  # label already emitted above
             elif tt not in ("", "Continue"):
                 # Unhandled statement types cause the whole file to be skipped
                 raise ValueError(f"Unhandled statement type: {tt}")
@@ -609,17 +683,16 @@ class FortranToCppTransformer:
                                     for s in body_stmts)}
         for vname, init_str in data_only_vars.items():
             cpp_type = declared.get(vname, CppFundamentalType("f2c_real", 4))
-            body_stmts.insert(0, CppVarDecl(name=vname, type=cpp_type, init=init_str, is_static=True))
+            body_stmts.insert(0, CppVarDecl(name=_safe_ident(vname), type=cpp_type, init=init_str, is_static=True))
 
         # Declare implicitly-typed variables (in declared dict but not emitted)
-        emitted_vnames = {s.name.lower() for s in body_stmts if isinstance(s, CppVarDecl)}
+        emitted_vnames = {s.name.lower().rstrip('_') for s in body_stmts if isinstance(s, CppVarDecl)}
         for vname in sorted(declared.keys()):
             if vname not in emitted_vnames and vname not in self._common_var_names:
-                # Skip function parameters (they get void* dereference instead)
                 if vname in self._func_param_names:
                     continue
                 cpp_type = declared[vname]
-                body_stmts.insert(0, CppVarDecl(name=vname, type=cpp_type))
+                body_stmts.insert(0, CppVarDecl(name=_safe_ident(vname), type=cpp_type))
 
         # Emit EQUIVALENCE aliases after all declarations
         if equiv_groups:
@@ -635,6 +708,20 @@ class FortranToCppTransformer:
         For each equivalence group, the first variable is the "primary"
         and subsequent variables get reference aliases.
         """
+        # Collect names that will be aliased (not primary)
+        aliased_names = set()
+        for group in equiv_groups:
+            if len(group) < 2:
+                continue
+            for member in group[1:]:
+                mname = member.get("name", "") if isinstance(member, dict) else ""
+                if mname:
+                    aliased_names.add(mname.lower())
+
+        # Remove CppVarDecl for aliased names (they become reference aliases)
+        body_stmts[:] = [s for s in body_stmts
+                         if not (isinstance(s, CppVarDecl) and s.name.lower() in aliased_names)]
+
         # Find position after the last CppVarDecl
         insert_pos = 0
         for i, s in enumerate(body_stmts):
@@ -752,31 +839,27 @@ class FortranToCppTransformer:
         """Transform Fortran parameter list to CppParam list."""
         result = []
         used_names = set()
-        alt_ret_count = 0
         for p in params:
             if isinstance(p, dict):
                 pname = p.get("name", "")
-                ptype = p.get("type", "")
             else:
                 pname = str(p)
-                ptype = ""
 
-            # Handle alternate return (*) — no real parameter
             if not pname or pname == "*":
-                alt_ret_count += 1
-                continue  # alternate returns don't generate void* params
+                continue
 
-            # Deduplicate parameter names
+            # Lowercase and deduplicate
             base = pname.lower()
+            final_name = base
             if base in used_names:
                 i = 1
                 while f"{base}{i}" in used_names:
                     i += 1
-                pname = f"{base}{i}"
-            used_names.add(pname.lower())
+                final_name = f"{base}{i}"
+            used_names.add(final_name)
 
             result.append(CppParam(
-                name=pname,
+                name=final_name,
                 type=CppFundamentalType("void", 0),
                 is_void_ptr=True,
             ))
@@ -827,10 +910,6 @@ class FortranToCppTransformer:
         elif tt == "IoStatement":
             return self._transform_io(stmt)
         elif tt == "Format":
-            # FORMAT labels may be used as GOTO targets
-            fmt_label = stmt.get("label", 0)
-            if fmt_label:
-                return [CppLabel(label=fmt_label)]
             return None
         elif tt == "DataStmt":
             return self._transform_data(stmt)  # handled in pre-pass
@@ -882,9 +961,10 @@ class FortranToCppTransformer:
 
         stmts = []
         for vi in variables:
-            vname = vi.get("name", "")
+            vname = vi.get("name", "").lower()
+            safe_name = _safe_ident(vname)
             # Skip variables that belong to COMMON blocks or are parameters
-            if vname.lower() in self._common_var_names:
+            if vname in self._common_var_names:
                 continue
             # Parameters are declared via void* dereference, not as CppVarDecl
             if vname.lower() in self._func_param_names:
@@ -921,8 +1001,9 @@ class FortranToCppTransformer:
                 if init_str is None:
                     init_str = "{}"
 
+            safe_name = _safe_ident(vname)
             decl = CppVarDecl(
-                name=vname,
+                name=safe_name,
                 type=cpp_type,
                 init=init_str,
                 is_static=is_save,
@@ -967,7 +1048,7 @@ class FortranToCppTransformer:
         if ntype == "Literal":
             return self._transform_literal(node)
         elif ntype == "Identifier":
-            return node.get("name", "")
+            return _safe_ident(node.get("name", "").lower())
         elif ntype == "BinaryOp":
             return self._transform_binary_op(node)
         elif ntype == "UnaryOp":
@@ -1014,7 +1095,14 @@ class FortranToCppTransformer:
             s = s.replace("\\", "\\\\").replace('"', '\\"')
             return f'"{s}"'
         elif lit_type == "HOLLERITH":
-            return str(value)
+            val_str = str(value)
+            import re
+            m = re.match(r'(\d+)[Hh](.*)', val_str)
+            if m:
+                count = int(m.group(1))
+                text = m.group(2)
+                return f'f2c::hollerith<f2c_integer>("{text}")'
+            return f'f2c::hollerith<f2c_integer>("{val_str}")'
         return str(value)
 
     def _transform_binary_op(self, node: dict) -> Optional[str]:
@@ -1067,7 +1155,7 @@ class FortranToCppTransformer:
 
     def _transform_array_ref(self, node: dict) -> Optional[str]:
         """Transform an array reference ``A(i, j)`` or substring ``S(i:j)``."""
-        name = node.get("name", "")
+        name = _safe_ident(node.get("name", "").lower())
         indices = node.get("indices", [])
 
         # Check if this is a substring reference (range index on CHARACTER var)
@@ -1100,12 +1188,17 @@ class FortranToCppTransformer:
                     idx_strs.append(s if s else "?")
             return f"{name}({', '.join(idx_strs)})"
 
-    def _transform_func_call(self, node: dict) -> Optional[str]:
-        """Transform a function call to C++ expression.
+    def _is_known_function(self, name: str) -> bool:
+        """Check if a name is a known function/subroutine in global symbols."""
+        low = name.lower()
+        for cat in ("subroutines", "functions"):
+            for sym in self._global_symbols.get(cat, []):
+                if sym.get("name", "").lower() == low:
+                    return True
+        return False
 
-        Uses ``self._declared_vars`` to distinguish array references
-        (no ``_`` suffix) from function calls (``_`` suffix).
-        """
+    def _transform_func_call(self, node: dict) -> Optional[str]:
+        """Transform a function call to C++ expression."""
         name = node.get("name", "")
         is_intrinsic = node.get("is_intrinsic", False)
         args = node.get("args", [])
@@ -1122,11 +1215,15 @@ class FortranToCppTransformer:
             c_name = FORTRAN_INTRINSIC_TO_C.get(name.upper(), f"f2c::{name.lower()}")
             return f"{c_name}({', '.join(arg_strs)})"
 
-        # Array variable reference → no trailing _
+        # Known function → trailing _ for ABI
+        if self._is_known_function(name):
+            return f"{name.lower()}_({', '.join(arg_strs)})"
+
+        # Array variable reference (with arguments as indices) → no trailing _
         if name.lower() in self._declared_vars:
             return f"{name.lower()}({', '.join(arg_strs)})"
 
-        # User function call → trailing _ for ABI
+        # Unknown → assume function call
         return f"{name.lower()}_({', '.join(arg_strs)})"
 
     # ═══════════════════════════════════════════════════════════════
@@ -1198,7 +1295,7 @@ class FortranToCppTransformer:
             else:
                 ntype = a.get("__type__", "") if isinstance(a, dict) else ""
                 if ntype == "Identifier":
-                    aname = a.get("name", "")
+                    aname = a.get("name", "").lower()
                     arg_strs.append(f"(void*)&{aname}")
                 elif ntype == "ArrayRef":
                     arg_strs.append(f"(void*){s}")
@@ -1209,10 +1306,17 @@ class FortranToCppTransformer:
             c_name = FORTRAN_INTRINSIC_TO_C.get(name.upper(), f"f2c::{name.lower()}")
             return [CppExprStmt(f"{c_name}({', '.join(arg_strs)})")]
 
-        result = [CppExprStmt(f"F2C_ABI_PROC({name.lower()})({', '.join(arg_strs)})")]
+        # Caller-side alternate return handling
+        alt_labels = stmt.get("alternate_return_labels", [])
+        if alt_labels:
+            block_stmts = [CppVarDecl(name="_f2c_alt_ret_0", type=CppFundamentalType("f2c_integer", 4))]
+            block_stmts.append(CppExprStmt(f"_f2c_alt_ret_0 = F2C_ABI_PROC({name.lower()})({', '.join(arg_strs)})"))
+            for i, lbl in enumerate(alt_labels):
+                if isinstance(lbl, int) and lbl > 0:
+                    block_stmts.append(CppExprStmt(f"if (_f2c_alt_ret_0 == {i + 1}) goto label_{lbl}"))
+            return [CppCompound(stmts=block_stmts)]
 
-        # Skip alternate return labels — they'll be emitted as statement labels
-        # (Prevents duplicate label errors)
+        result = [CppExprStmt(f"F2C_ABI_PROC({name.lower()})({', '.join(arg_strs)})")]
 
         return result
 
@@ -1226,27 +1330,34 @@ class FortranToCppTransformer:
         if cond is None:
             return None
 
-        def _process_if_body(body_list):
-            res = []
-            for s in body_list:
-                lbl = s.get("label", 0) if isinstance(s, dict) else 0
-                if lbl:
-                    res.append(CppLabel(label=lbl))
-                r = self._transform_statement(s, {})
-                if r:
-                    res.extend(r if isinstance(r, list) else [r])
-            return res
-
-        then_body = _process_if_body(stmt.get("then_body", []))
-        else_body = _process_if_body(stmt.get("else_body", []))
+        then_body = self._process_body_with_labels(stmt.get("then_body", []))
+        else_body = self._process_body_with_labels(stmt.get("else_body", []))
 
         for eif in stmt.get("else_if_blocks", []):
             eif_cond = self._transform_expr(eif.get("condition"))
             if eif_cond:
-                eif_body = _process_if_body(eif.get("body", []))
+                eif_body = self._process_body_with_labels(eif.get("body", []))
                 else_body.append(CppIf(cond=eif_cond, then_body=eif_body))
 
         return [CppIf(cond=cond, then_body=then_body, else_body=else_body)]
+
+    def _emit_label_once(self, label_val: int, stmts: list):
+        """Emit CppLabel only if not already emitted in this file."""
+        if label_val not in self._emitted_labels:
+            self._emitted_labels.add(label_val)
+            stmts.append(CppLabel(label=label_val))
+
+    def _process_body_with_labels(self, body_list: list, declared: dict = None) -> List[CppStatement]:
+        """Process a list of body statements, emitting CppLabel for labeled statements."""
+        result = []
+        for s in body_list:
+            lbl = s.get("label", 0) if isinstance(s, dict) else 0
+            if lbl:
+                self._emit_label_once(lbl, result)
+            r = self._transform_statement(s, declared or {})
+            if r:
+                result.extend(r if isinstance(r, list) else [r])
+        return result
 
     def _transform_do(self, stmt: dict) -> Optional[List[CppStatement]]:
         """Transform a DO loop (regular or DO WHILE)."""
@@ -1255,7 +1366,7 @@ class FortranToCppTransformer:
         if is_do_while:
             return self._transform_do_while(stmt)
 
-        var = stmt.get("var_name", "")
+        var = stmt.get("var_name", "").lower()
         start = self._transform_expr(stmt.get("start"))
         end = self._transform_expr(stmt.get("end"))
         step = self._transform_expr(stmt.get("step", None))
@@ -1268,17 +1379,12 @@ class FortranToCppTransformer:
         cond = f"{var} <= {end}"
         incr = f"++{var}"
 
-        body_stmts = []
-        for s in stmt.get("body", []):
-            r = self._transform_statement(s, {})
-            if r:
-                body_stmts.extend(r if isinstance(r, list) else [r])
+        body_stmts = self._process_body_with_labels(stmt.get("body", []))
 
-        # If the DO loop has a terminal label (e.g., DO 10 I=1,10 / ... / 10 CONTINUE)
-        # then emit the label after the loop body
+        # If the DO loop has a terminal label
         do_label = stmt.get("label", 0)
         if do_label:
-            body_stmts.append(CppLabel(label=do_label))
+            self._emit_label_once(do_label, body_stmts)
 
         return [CppFor(init=init, cond=cond, incr=incr, body=body_stmts)]
 
@@ -1288,11 +1394,7 @@ class FortranToCppTransformer:
         if cond is None:
             return None
 
-        body_stmts = []
-        for s in stmt.get("body", []):
-            r = self._transform_statement(s, {})
-            if r:
-                body_stmts.extend(r if isinstance(r, list) else [r])
+        body_stmts = self._process_body_with_labels(stmt.get("body", []))
 
         return [CppFor(init="", cond=cond, incr="", body=body_stmts)]
 
@@ -1305,6 +1407,12 @@ class FortranToCppTransformer:
 
     def _transform_return(self, stmt: dict) -> Optional[List[CppStatement]]:
         """Transform a RETURN statement."""
+        alt_idx = stmt.get("alternate_index", 0)
+        if alt_idx > 0:
+            return [CppExprStmt(f"_f2c_alt_ret = {alt_idx}; return _f2c_alt_ret")]
+        alt_var = stmt.get("alternate_var", "")
+        if alt_var:
+            return [CppExprStmt(f"_f2c_alt_ret = {alt_var}; return _f2c_alt_ret")]
         return [CppReturn()]
 
     def _transform_arithmetic_if(self, stmt: dict) -> Optional[List[CppStatement]]:

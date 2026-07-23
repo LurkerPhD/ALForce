@@ -418,7 +418,7 @@ def _run_single_config(fc: str, int8: bool, args, update_only: bool = False) -> 
 
     if BUILD_DIR.exists():
         import shutil
-        shutil.rmtree(BUILD_DIR)
+        shutil.rmtree(BUILD_DIR, ignore_errors=True)
 
     build_env = intel_env()
 

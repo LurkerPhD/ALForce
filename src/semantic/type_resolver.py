@@ -8,7 +8,8 @@ Called by the semantic analyzer after symbol collection.
 from src.ast_nodes import (
     INTRINSIC_NAMES,
 )
-from src.type_mapping import fortran_type_str_to_cpp
+from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
+from src.ast_nodes import FortranType
 
 
 class TypeResolver:
@@ -227,4 +228,6 @@ class TypeResolver:
 
         Delegates to the unified mapping in ``src/type_mapping.py``.
         """
-        return fortran_type_str_to_cpp(fort_type)
+        ft = FortranType.from_decl(fort_type, kind=0, length=0)
+        cpp = fortran_to_cpp_type(ft, flags=TypeMappingFlags())
+        return cpp.name if hasattr(cpp, 'name') else "f2c_integer"

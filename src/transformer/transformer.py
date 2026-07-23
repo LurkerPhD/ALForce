@@ -24,7 +24,7 @@ from src.cpp_ir import (
     CppPointerType, CppNamedType,
     cpp_type_to_dict, cpp_type_from_dict,
 )
-from src.type_mapping import fortran_type_str_to_cpp, fortran_to_cpp_type, TypeMappingFlags
+from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
 from src.ast_nodes import FortranType, ArrayType
 from src.symbol_table import SymbolTable
 

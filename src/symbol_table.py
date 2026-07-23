@@ -15,7 +15,8 @@ from typing import Dict, List, Optional, Set
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppStringType,
 )
-from src.type_mapping import fortran_type_str_to_cpp, TypeMappingFlags
+from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
+from src.ast_nodes import FortranType
 
 
 @dataclass
@@ -90,9 +91,9 @@ class SymbolTable:
                 name=low, sym_type="INTRINSIC",
                 cpp_name=c_name,
                 return_type=ret,
-                cpp_type=CppFundamentalType(
-                    name=fortran_type_str_to_cpp(ret, flags=self._type_flags),
-                    size=4,
+                cpp_type=fortran_to_cpp_type(
+                    FortranType.from_decl(ret, kind=0, length=0),
+                    flags=self._type_flags,
                 ) if ret else None,
             )
 
@@ -139,8 +140,8 @@ class SymbolTable:
 
     def _fort_str_to_cpp(self, fort_type: str) -> Optional[CppType]:
         """Map a Fortran type string to CppType."""
-        cpp_name = fortran_type_str_to_cpp(fort_type, flags=self._type_flags)
-        return CppFundamentalType(name=cpp_name, size=4)
+        ft = FortranType.from_decl(fort_type, kind=0, length=0)
+        return fortran_to_cpp_type(ft, flags=self._type_flags)
 
     # ── Declaration ───────────────────────────────────────────────
 

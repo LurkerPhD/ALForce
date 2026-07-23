@@ -183,9 +183,13 @@ class CppEmitter:
                         self._w("")
             self._w("}")
         self._w("")
-        for cb in tu.common_blocks:
-            sym = cb.cpp_name
-            self._w(f"extern char {sym}[{cb.size}];")
+        if tu.common_blocks:
+            self._w('extern "C" {')
+            for cb in tu.common_blocks:
+                sym = cb.cpp_name
+                sz = cb.size or 8
+                self._w(f"    extern char {sym}[{sz}];")
+            self._w("}")
         for gv in tu.global_vars:
             ext = "extern " if gv.is_extern else ""
             init = f" = {gv.init}" if gv.init else ""

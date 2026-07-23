@@ -107,7 +107,6 @@ class FortranToCppTransformer:
     def _reset_unit_state(self):
         """Reset per-unit state before transforming a new unit."""
         self._emitted_labels = set()
-        self._local_common_blocks = []
 
     # ═══════════════════════════════════════════════════════════════
     # File-level entry point
@@ -140,8 +139,9 @@ class FortranToCppTransformer:
         common_refs = []
         forward_decls = []
 
-        # BlockData → let old generator handle (COMMON init)
+        # BlockData → let old generator handle (needs DATA init, COMMON+DATA are complex)
         if any(u.get("__type__") == "BlockData" for u in units):
+            import sys
             print(f"[NEWCG] FALLBACK: {source_path} contains BlockData", file=sys.stderr)
             return None
 
@@ -197,8 +197,18 @@ class FortranToCppTransformer:
 
         # Also add locally-detected COMMON blocks (from _scan_local_common)
         for cb in self._local_common_blocks:
-            # Avoid duplicates
-            if not any(c.cpp_name == cb.cpp_name for c in common_refs):
+            # Avoid duplicates with analyze.json COMMON _and_ within local blocks
+            dup = False
+            for c in common_refs:
+                if c.cpp_name == cb.cpp_name:
+                    # Merge members from both sources
+                    existing_names = {m.name for m in c.members}
+                    for m in cb.members:
+                        if m.name not in existing_names:
+                            c.members.append(m)
+                    dup = True
+                    break
+            if not dup:
                 common_refs.append(cb)
 
         hdr_name = f"{base}.h"
@@ -221,6 +231,14 @@ class FortranToCppTransformer:
                 return True
         return False
 
+
+    def _is_common_in_local(self, cb_name: str) -> bool:
+        """Check if a COMMON block is already handled by local detection."""
+        name = cb_name.lower().rstrip('_')
+        for cb in self._local_common_blocks:
+            if cb.name.lower() == name or cb.cpp_name.lower() == cb_name.lower():
+                return True
+        return False
     def _build_common_block(self, cb: dict, file_id: str) -> CppCommonBlock:
         """Build a CppCommonBlock from analyze.json info."""
         name = cb.get("name", "")
@@ -307,10 +325,7 @@ class FortranToCppTransformer:
         all_body.append(CppExprStmt(expr="f2c::init_command_args(argc, argv)", expr_obj=CppRawExpr(text="f2c::init_command_args(argc, argv)")))
 
         file_id = getattr(self, '_current_file_id', '')
-        if self._file_uses_common(file_id):
-            for cb_dict in self._common_blocks:
-                if file_id in cb_dict.get("files", []):
-                    self._add_common_refs_from_dict(cb_dict, all_body)
+        # COMMON blocks handled by _local_common_blocks (scanned from body)
         for cb in self._local_common_blocks:
             self._add_common_refs_to_body(cb, all_body)
 
@@ -561,12 +576,27 @@ class FortranToCppTransformer:
                 cb_members.append(CppCommonMember(name=mname, type=cpp_type, offset=offset))
                 offset += cpp_type.size
             if cb_members:
-                self._local_common_blocks.append(CppCommonBlock(
-                    name=common_name,
-                    cpp_name=f"{common_name}_",
-                    size=offset,
-                    members=cb_members,
-                ))
+                # Deduplicate by common block name
+                existing_idx = -1
+                for idx, cb in enumerate(self._local_common_blocks):
+                    if cb.name == common_name:
+                        existing_idx = idx
+                        break
+                if existing_idx >= 0:
+                    # Merge members (skip duplicates)
+                    existing = self._local_common_blocks[existing_idx]
+                    existing_member_names = {m.name for m in existing.members}
+                    for m in cb_members:
+                        if m.name not in existing_member_names:
+                            existing.members.append(m)
+                            existing.size += m.type.size
+                else:
+                    self._local_common_blocks.append(CppCommonBlock(
+                        name=common_name,
+                        cpp_name=f"{common_name}_",
+                        size=offset,
+                        members=cb_members,
+                    ))
                 for m in members:
                     mname = m.get("name", "").lower()
                     self.symtab.declare(mname, is_common=True)

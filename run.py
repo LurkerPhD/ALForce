@@ -299,7 +299,7 @@ def _generate_todo(fc_filter: Optional[str] = None,
             content += existing[m.start():] + "\n"
     todo_path.write_text(content, encoding="utf-8")
     n_pass = sum(1 for e in agg.values()
-                 if e.get('build', {}) == 'pass' or e.get('test', {}) == 'pass')
+                 if _todo_worst_status(e) == 'pass')
     n_fail = len(agg) - n_pass
     print(f"{ts()} Generated {todo_path} (scan all build_test* dirs)")
     print(f"{ts()}   FAIL: {n_fail}, PASS: {n_pass}")

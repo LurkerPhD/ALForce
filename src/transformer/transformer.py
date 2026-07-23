@@ -550,10 +550,11 @@ class FortranToCppTransformer:
                     mname = m.get("name", "").lower()
                     self.symtab.declare(mname, is_common=True)
 
-    def _transform_unit_body(self, unit: dict) -> tuple:
-        """Common body transformation for subroutines/functions/programs.
+    def _scan_unit_body(self, unit: dict) -> tuple:
+        """Phase 1: scan a program unit body, build symbol table.
 
-        Returns (body_stmts, declared_types_map).
+        Returns (declared, data_inits, equiv_groups, param_values).
+        All scanning side effects (symtab, _format_labels) happen here.
         """
         body = unit.get("body", [])
         declared: Dict[str, CppType] = {}
@@ -573,16 +574,13 @@ class FortranToCppTransformer:
                         if len(group) >= 2:
                             equiv_groups.append(group)
 
-        # Detect COMMON blocks from body directly
         self._scan_local_common(body, declared)
 
-        # Sync declared dict from symbol table for backward compat
         for name, sym in self.symtab.items():
             if sym.sym_type == "VARIABLE" and sym.cpp_type is not None:
                 if name not in declared:
                     declared[name] = sym.cpp_type
 
-        # Implicit typing via symbol table: declare all identifiers not yet known
         all_idents: set = set()
         for stmt in body:
             self._collect_all_idents(stmt, all_idents)
@@ -590,16 +588,13 @@ class FortranToCppTransformer:
                 dv = stmt.get("var_name", "")
                 if dv:
                     all_idents.add(dv.lower())
-        # Let symtab handle implicit typing
         self.symtab.ensure_implicit_decls(all_idents)
 
-        # Sync symtab back to declared dict (ensure_implicit_decls may have added new vars)
         for name, sym in self.symtab.items():
             if sym.sym_type == "VARIABLE" and sym.cpp_type is not None:
                 if name not in declared:
                     declared[name] = sym.cpp_type
 
-        # Collect PARAMETER values (applied to declarations later)
         param_values: Dict[str, str] = {}
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
@@ -610,26 +605,21 @@ class FortranToCppTransformer:
                         if iv and isinstance(iv, dict):
                             iv_type = iv.get("__type__")
                             if iv_type == "Literal" and iv.get("lit_type") != "COMPLEX":
-                                # Simple value
                                 val_str = self._transform_literal(iv)
                                 if val_str:
                                     param_values[vname] = val_str
                             elif iv_type == "Literal" and isinstance(iv.get("value"), list):
-                                # COMPLEX literal: value is [real_part, imag_part]
                                 parts = iv.get("value", [])
                                 real_s = self._transform_literal(parts[0]) if parts else "0"
                                 imag_s = self._transform_literal(parts[1]) if len(parts) > 1 else "0"
                                 param_values[vname] = f"f2c_complex({real_s}, {imag_s})"
                             else:
-                                # Expression — try to evaluate
                                 val_str = self._expr_str(iv)
                                 if val_str:
                                     param_values[vname] = val_str
 
-        # Store format labels for IO disambiguation
         self._format_labels = self._collect_format_labels(unit)
 
-        # Implicit DATA-variable declarations
         for vname in data_inits:
             if vname.lower() not in {k.lower() for k in declared}:
                 first = vname[0].lower() if vname else 'i'
@@ -637,14 +627,19 @@ class FortranToCppTransformer:
                 cpp_name = "f2c_integer" if is_int else "f2c_real"
                 declared[vname.lower()] = CppFundamentalType(name=cpp_name, size=4)
 
+        return declared, data_inits, equiv_groups, param_values
+
+    def _emit_unit_body(self, body: list, declared: Dict[str, CppType],
+                         data_inits: Dict[str, str],
+                         param_values: Dict[str, str],
+                         equiv_groups: List[list]) -> List[CppStatement]:
+        """Phase 2: emit CppIR from a pre-scanned body."""
         body_stmts: List[CppStatement] = []
         emitted_vars: set = set()
         for stmt in body:
             tt = stmt.get("__type__", "") if isinstance(stmt, dict) else ""
             if tt in ("Format", "Interface", "UseStmt", "Equivalence"):
                 continue
-            # Emit statement label if present (for GOTO targets)
-            # Skip DoLoop — _transform_do handles its own label
             stmt_label = stmt.get("label", 0) if isinstance(stmt, dict) else 0
             if stmt_label:
                 self._emit_label_once(stmt_label, body_stmts)
@@ -666,14 +661,11 @@ class FortranToCppTransformer:
                     body_stmts.append(s_item)
             elif tt == "ASTNode":
                 nt = stmt.get("node_type", 0)
-                # EXIT(20) and CYCLE(21) handled, others are just label targets
                 if nt not in (20, 21):
-                    pass  # label already emitted above
+                    pass
             elif tt not in ("", "Continue"):
-                # Unhandled statement types cause the whole file to be skipped
                 raise ValueError(f"Unhandled statement type: {tt}")
 
-        # Declare any DATA-only variables not covered by Declaration nodes
         data_only_vars = {k.lower(): v for k, v in data_inits.items()
                          if not any(isinstance(s, CppVarDecl) and s.name.lower() == k.lower()
                                     for s in body_stmts)}
@@ -681,21 +673,28 @@ class FortranToCppTransformer:
             cpp_type = declared.get(vname, CppFundamentalType("f2c_real", 4))
             body_stmts.insert(0, CppVarDecl(name=_safe_ident(vname), type=cpp_type, init=init_str, is_static=True))
 
-        # Declare implicitly-typed variables (in declared dict but not emitted)
         emitted_vnames = {s.name.lower().rstrip('_') for s in body_stmts if isinstance(s, CppVarDecl)}
         for vname in sorted(declared.keys()):
             sym = self.symtab.lookup(vname)
-            if sym:
-                if sym.is_parameter or sym.is_common:
-                    continue
+            if sym and (sym.is_parameter or sym.is_common):
+                continue
             if vname not in emitted_vnames:
-                cpp_type = declared[vname]
-                body_stmts.insert(0, CppVarDecl(name=_safe_ident(vname), type=cpp_type))
+                body_stmts.insert(0, CppVarDecl(name=_safe_ident(vname), type=declared[vname]))
 
-        # Emit EQUIVALENCE aliases after all declarations
         if equiv_groups:
             self._emit_equiv_aliases(body_stmts, equiv_groups, declared)
 
+        return body_stmts
+
+    def _transform_unit_body(self, unit: dict) -> tuple:
+        """Two-phase body transformation: scan then emit.
+
+        Phase 1 (_scan_unit_body): build symbol table, collect types.
+        Phase 2 (_emit_unit_body): emit CppIR statements.
+        """
+        body = unit.get("body", [])
+        declared, data_inits, equiv_groups, param_values = self._scan_unit_body(unit)
+        body_stmts = self._emit_unit_body(body, declared, data_inits, param_values, equiv_groups)
         return body_stmts, declared
 
     def _emit_equiv_aliases(self, body_stmts: List[CppStatement],

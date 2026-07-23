@@ -1166,14 +1166,14 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                         print(f"    [{_C['cyan']}fix phase 1 retry{_C['reset']}] Verify attempt {verify_attempt+1}/{MAX_VERIFY_RETRIES} ...")
 
                     # ── Phase 1: extract-edd-gap ──────────────
-                    prompt_json = json.loads((PROJECT_ROOT / 'prompt.json').read_text())
+                    prompt_json = json.loads((PROJECT_ROOT / 'config.json').read_text())
                     prompt = ''
                     if verify_attempt > 0:
                         prompt += (
                             f"**注意：这是你第{verify_attempt+1}次尝试生成最小复现案例，"
                             f"前面生成的案例已经被弃用了。事实证明前面的尝试和已有复现案例都没有抓住关键问题，"
                             f"请换一种思路重新生成。不要在前面的基础上修修补补。**\n\n")
-                    prompt += '\n'.join(prompt_json['extract-gap']).format(
+                    prompt += '\n'.join(prompt_json['extract-gap']['prompt']).format(
                         stem=next_stem, subdir=subdir, fail_summary=fail_summary,
                         src_file=src_file, build_log=build_log)
                     print(f"    [{_C['cyan']}fix phase 1/4{_C['reset']}] extract-edd-gap for {key} (attempt {verify_attempt+1}/{MAX_VERIFY_RETRIES}) ...")

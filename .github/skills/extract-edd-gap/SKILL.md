@@ -31,7 +31,7 @@ EDD 循环（`scripts/edd_loop.py`）逐个将 Fortran `.f` 文件替换为 C++ 
 在隔离状态下是良性的，但与新的转换结合时会暴露潜在的 bug。
 在这种情况下，最小测试案例必须包含**两个**文件才能复现跨 `.cpp` 耦合。
 
-该技能作为 `edd_loop.py --fix` 的**阶段 1** 通过 `prompt.json["extract-gap"]` 调用。
+该技能作为 `edd_loop.py --fix` 的**阶段 1** 通过 `config.json["extract-gap"]` 调用。
 它是流水线中**唯一**由 agent 驱动的步骤——所有后续阶段（验证、git 提交、通过 `tdd_loop.py` 进行 TDD 修复）
 都是脚本化的，不涉及 agent。
 

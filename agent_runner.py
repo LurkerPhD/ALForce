@@ -166,10 +166,10 @@ def run_agent(prompt: str, *, agent: str = "codex",
     """
     # Merge: agent default env < caller override env
     merged_env = _load_agent_env(agent)
-    if merged_env is None:
-        print(f"[agent_runner] ERROR: {_AGENT_CONFIG_PATH} missing or has no '{agent}_env' key. "
-              f"Please configure it before running agent '{agent}'.", file=sys.stderr)
-        sys.exit(1)
+    # if merged_env is None:
+    #     print(f"[agent_runner] ERROR: {_AGENT_CONFIG_PATH} missing or has no '{agent}_env' key. "
+    #           f"Please configure it before running agent '{agent}'.", file=sys.stderr)
+    #     sys.exit(1)
     if env:
         merged_env.update(env)
 

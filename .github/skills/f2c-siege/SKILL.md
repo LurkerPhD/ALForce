@@ -105,7 +105,7 @@ edd-loop (resume)           # 5. rebuild + benchmark {key}
                              # 6. PASS → advance; FAIL → revisit
 ```
 
-The `prompt.json` `nastran` template encodes this handoff. When `--fix` is
+The `config.json` `nastran` template encodes this handoff. When `--fix` is
 active and a stem fails, the agent is prompted to:
 
 1. Investigate (no `src/` changes)

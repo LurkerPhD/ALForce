@@ -41,15 +41,15 @@ PYTHON_RUNNER = shutil.which("pypy3") or sys.executable
 # copilot 环境变量
 # ── Agent environment auto-loaded from .vscode/agent.json by agent_runner ──
 _here = Path(__file__).resolve().parent
-_PJ = json.loads((_here / 'prompt.json').read_text())
 
 # ── Default paths for todo.md generation ──
 PROJECT_ROOT = _here
 
 
-def gen_prompt(first_todo) -> str:
-    prompt_json = json.loads((Path("prompt.json")).read_text())
-    base = "\n".join(prompt_json["tests"]).format(first_todo=first_todo)
+def gen_prompt(first_todo, prompt_lines, args_str) -> str:
+    base = "\n".join(prompt_lines).format(
+        first_todo=first_todo,
+        args=args_str)
     # If the entry contains config info in brackets, extract it for the prompt
     # e.g. "gap_xxx [DIFF: i4_ifort] (测试案例 DIFF 失败)"
     m = re.search(r'\[([^\]]+)\]', first_todo)
@@ -123,6 +123,12 @@ def main():
         ['git', 'config', 'user.name'], capture_output=True, text=True,
         cwd=PROJECT_ROOT).stdout.strip()
 
+    # Load config once
+    cfg = json.loads((Path("config.json")).read_text())
+    prompt_lines = cfg["tests"]["prompt"]
+    args_str = " ".join(cfg["tests"]["args"])
+    run_args = [PYTHON_RUNNER, "run.py"] + cfg["tests"]["args"] + ["--update"]
+
     all_pass = False
     iteration = 1
     while True:
@@ -146,7 +152,7 @@ def main():
             cwd=PROJECT_ROOT).stdout.strip()
 
         # 调用 agent（实时输出到终端）
-        prompt = gen_prompt(test_name)
+        prompt = gen_prompt(test_name, prompt_lines, args_str)
         print(f"[{ts()}] 调用 agent: {args.agent}")
         run_agent(prompt, agent=args.agent, continue_session = True)
 
@@ -230,9 +236,9 @@ def main():
             print(f"[{ts()}] 非案例 todo，直接打勾: {test_name}")
             _check_todo(test_line_idx, test_name)
 
-        # 跑回归测试（全部 4 个配置），验证 agent 修复是否通过
+        # 跑回归测试，验证 agent 修复是否通过
         print(f"[{ts()}] 运行回归测试 ...")
-        rc_test = subprocess.run([PYTHON_RUNNER, "run.py", "--update"], cwd=PROJECT_ROOT).returncode
+        rc_test = subprocess.run(run_args, cwd=PROJECT_ROOT).returncode
         # 如果修复了测试案例，回归通过后由脚本统一提交
         if rc_test == 0 and "(测试案例 " in test_name:
             # Extract test name from todo line, e.g. "gap_com12 (测试案例 BUILD 失败)"

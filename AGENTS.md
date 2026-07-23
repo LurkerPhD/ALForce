@@ -234,18 +234,14 @@ A single commit must never mix test cases and src/ fixes:
 
 Bypassing this sequence produces untested, non-general fixes.
 
-### Templates in `prompt.json`
+### Templates in `config.json`
 
-`prompt.json` encodes the EDD flow:
+`config.json` encodes the EDD flow:
 
 | Key | Used by | Purpose |
 |-----|---------|---------|
 | `extract-gap` | `edd_loop.py --fix` (Phase 1) | Agent-only: investigate prod failure, produce minimal test case, commit |
 | `tests` | `tdd_loop.py` / `deepf2c-tdd` | Inner loop TDD: run regression, fix src/, commit |
-
-The `extract-gap` template is used in the first phase of the `--fix` pipeline.
-It is narrowly scoped to gap extraction only — no `src/` changes, no TDD.
-The `nastran` key has been removed (previously used by the old monolithic prompt).
 
 The `extract-gap` template is used in the first phase of the `--fix` pipeline.
 It is narrowly scoped to gap extraction only — no `src/` changes, no TDD.

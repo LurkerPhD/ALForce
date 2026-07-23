@@ -58,7 +58,7 @@ Manual inspection may be needed for complex cases.
 
 ## Prompt Template
 
-The `tests` key in `prompt.json` encodes the inner loop instructions sent to the
+The `tests` key in `config.json` encodes the inner loop instructions sent to the
 agent on each iteration. Currently:
 
 1. Fix deepf2c `src/` to make the test PASS

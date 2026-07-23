@@ -58,6 +58,7 @@ class CppParam:
     name: str = ""
     type: CppType = field(default_factory=lambda: CppFundamentalType("void", 0))
     is_void_ptr: bool = True             # wrapped in void* for ABI
+    is_assumed_char: bool = False        # character*(*): needs hidden length + fstring_view
 
 
 # ═══════════════════════════════════════════════════════════════════

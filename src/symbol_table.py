@@ -156,6 +156,10 @@ class SymbolTable:
         existing = self.lookup(low)
         if existing and existing.sym_type != "VARIABLE":
             return
+        # Preserve parameter flag if already set — prevents body-level
+        # declarations from overwriting subroutine/function parameter status.
+        if existing and existing.is_parameter:
+            is_parameter = True
         if cpp_type is None and is_parameter:
             first = low[0] if low else 'i'
             is_int = first in 'ijklmn'

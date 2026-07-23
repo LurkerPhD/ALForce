@@ -253,8 +253,9 @@ class CppEmitter:
         self._indent += 1
 
         # Void* dereference block for parameters (deduplicated names)
-        void_params = [p for p in func.params if p.is_void_ptr]
-        if void_params:
+        void_params = [p for p in func.params if p.is_void_ptr and not p.is_assumed_char]
+        assumed_char_params = [p for p in func.params if p.is_assumed_char]
+        if void_params or assumed_char_params:
             self._w("// Restore typed references from void*")
             used_void_names = set()
             for p in void_params:
@@ -264,6 +265,10 @@ class CppEmitter:
                 void_name = self._param_void_ptr_name(p, used_void_names)
                 used_void_names.add(void_name)
                 self._w(f"{cpp_type_name}& {p.name} = *static_cast<{cpp_type_name}*>({void_name});")
+            for p in assumed_char_params:
+                void_name = self._param_void_ptr_name(p, used_void_names)
+                used_void_names.add(void_name)
+                self._w(f"::f2c::fstring_view {p.name}(static_cast<char*>({void_name}), _f2c_len_{p.name});")
             self._w("")
 
         # Emit body statements in order — no automatic grouping

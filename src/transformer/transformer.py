@@ -103,10 +103,49 @@ class FortranToCppTransformer:
         self._local_common_blocks: List[CppCommonBlock] = []
         self._emitted_labels = set()
         self._pending_global_decls: List[CppGlobalVar] = []
+        self._assumed_char_params: Dict[str, List[int]] = {}  # func_name → param indexes with character*(*)
+        self._cat_counter: int = 0  # counter for unnamed temporaries (concatenation results)
 
     def _reset_unit_state(self):
         """Reset per-unit state before transforming a new unit."""
         self._emitted_labels = set()
+
+    def _build_assumed_char_cache(self, units: list):
+        """Scan units for character*(*) parameters (assumed-length character).
+        
+        Populates self._assumed_char_params with {func_name: [param_indexes...]}.
+        Used by _transform_call to generate correct argument calling sequences.
+        """
+        for unit in units:
+            utype = unit.get("__type__", "")
+            uname = unit.get("name", "").lower()
+            if utype not in ("Subroutine", "Function"):
+                continue
+            params = unit.get("params", [])
+            if not params:
+                continue
+            assumed_indexes: List[int] = []
+            # Build map of param_name → param_index
+            param_index = {}
+            for pi, p in enumerate(params):
+                pname = p.get("name", "") if isinstance(p, dict) else str(p)
+                if pname:
+                    param_index[pname.lower()] = pi
+            # Check body declarations for character*(*)
+            body = unit.get("body", [])
+            for stmt in body:
+                if not (isinstance(stmt, dict) and stmt.get("__type__") == "Declaration"):
+                    continue
+                var_type = stmt.get("var_type", "")
+                if var_type == "PARAMETER":
+                    continue
+                for vi in stmt.get("variables", []):
+                    vname = vi.get("name", "")
+                    char_len = vi.get("char_len", 0)
+                    if char_len == -1 and vname.lower() in param_index:
+                        assumed_indexes.append(param_index[vname.lower()])
+            if assumed_indexes:
+                self._assumed_char_params[uname] = sorted(set(assumed_indexes))
 
     # ═══════════════════════════════════════════════════════════════
     # File-level entry point
@@ -126,12 +165,22 @@ class FortranToCppTransformer:
         base = self._basename(source_path)
         file_id = file_info.get("id", "")
         self._current_file_id = file_id
+        self._cat_counter = 0
         units = file_info.get("units", [])
 
         # Load cross-file data from analyze_result
         self._load_analyze(analyze_result)
         if analyze_result:
             self.symtab = SymbolTable(analyze_result, type_flags=self._type_flags)
+
+        # Build cache of character*(*) parameters for all units (used by call sites)
+        self._build_assumed_char_cache(units)
+
+        # Also scan other files in the analyze result for cross-file calls
+        if analyze_result:
+            for other_finfo in analyze_result.get("files", []):
+                if other_finfo.get("id") != file_id:
+                    self._build_assumed_char_cache(other_finfo.get("units", []))
 
         includes = []
         extern_blocks = []
@@ -437,6 +486,25 @@ class FortranToCppTransformer:
         if reg_names:
             body.append(CppExprStmt(expr=f"F2C_COMMON({name}), {', '.join(reg_names)}", expr_obj=CppRawExpr(text=f"F2C_COMMON({name}), {', '.join(reg_names)}")))
 
+    def _add_hidden_char_len_params(self, params: List[CppParam]) -> None:
+        """Add hidden length parameters for character*(*) dummy arguments.
+        
+        Fortran CHARACTER*(*) parameters have an implicit hidden length argument
+        passed after the void* data pointer. This sets ``is_assumed_char`` on the
+        original parameter and appends the hidden ``_f2c_len_{name}`` param.
+        """
+        for p in list(params):
+            if not p.is_void_ptr:
+                continue
+            sym = self.symtab.lookup(p.name)
+            if sym and isinstance(sym.cpp_type, CppStringType) and sym.char_len < 0:
+                p.is_assumed_char = True
+                params.append(CppParam(
+                    name=f"_f2c_len_{p.name}",
+                    type=CppFundamentalType("f2c_len", 4),
+                    is_void_ptr=False,
+                ))
+
     def _has_alternate_returns(self, unit: dict) -> bool:
         """Check if a subroutine has alternate return parameters (*)."""
         for p in unit.get("params", []):
@@ -488,6 +556,8 @@ class FortranToCppTransformer:
         body_stmts = comm_refs + body_stmts
 
         self._resolve_param_types(params, declared)
+
+        self._add_hidden_char_len_params(params)
 
         if has_alt_ret:
             body_stmts.insert(0, CppVarDecl(name="_f2c_alt_ret",
@@ -941,6 +1011,9 @@ class FortranToCppTransformer:
             body_stmts.insert(0, CppVarDecl(name=result_name, type=ret_type))
 
         self._resolve_param_types(params, declared)
+
+        self._add_hidden_char_len_params(params)
+
         self.symtab.exit_scope()
         return CppFunction(
             name=f"{name}_",
@@ -1194,7 +1267,16 @@ class FortranToCppTransformer:
             val = "true" if v in (".TRUE.", ".T.", "T", "TRUE") else "false"
             return CppLiteral(value=val, lit_type="LOGICAL")
         elif lit_type == "CHARACTER":
-            s = str(value).strip(chr(34) + chr(39))
+            s = str(value)
+            # Remove outer quotes precisely (not strip — that removes ALL leading/trailing
+            # occurrences, corrupting content like 'i\''l' → i\''l → i\\''l).
+            if s.startswith("'") and s.endswith("'"):
+                s = s[1:-1]
+                s = s.replace("''", "'")  # Fortran '' → '
+            elif s.startswith('"') and s.endswith('"'):
+                s = s[1:-1]
+                s = s.replace('""', '"')  # Fortran "" → "
+            # Escape backslash and double-quote for C++ string literal
             s = s.replace("\\", "\\\\").replace('"', '\\"')
             return CppStringLiteral(value=f'"{s}"')
         elif lit_type == "HOLLERITH":
@@ -1272,11 +1354,12 @@ class FortranToCppTransformer:
         is_char_var = v_sym is not None and isinstance(v_sym.cpp_type, CppStringType)
 
         if is_char_var and indices and isinstance(indices[0], list) and len(indices[0]) == 2:
-            # Substring: S(i:j) → s.substr(i-1, j-i+1)
+            # Substring: S(i:j) → s.substr(i, j)
+            # f2c::fstring::substr(i, j) uses 1-based inclusive Fortran convention.
             lo = self._expr_str(indices[0][0])
             hi = self._expr_str(indices[0][1])
             if lo and hi:
-                return CppRawExpr(text=f"{name}.substr({lo}-1, {hi}-{lo}+1)")
+                return CppRawExpr(text=f"{name}.substr({lo}, {hi})")
             # Fall back to array form if expression transform fails
             idx_strs = []
             for idx in indices:
@@ -1416,6 +1499,42 @@ class FortranToCppTransformer:
                     arg_strs.append(f"f2c_arg({s})")
                     arg_exprs.append(CppF2CArg(inner=e) if e else CppRawExpr(text=f"f2c_arg({s})"))
 
+        # Handle character*(*) parameters: insert hidden length arguments
+        assumed_idx_list = self._assumed_char_params.get(low, [])
+        stmts_before: List[CppStatement] = []
+        if assumed_idx_list:
+            new_arg_strs = []
+            new_arg_exprs = []
+            for ai, (a_node, a_str, a_expr) in enumerate(zip(args, arg_strs, arg_exprs)):
+                new_arg_strs.append(a_str)
+                new_arg_exprs.append(a_expr)
+                if ai in assumed_idx_list:
+                    ntype = a_node.get("__type__", "") if isinstance(a_node, dict) else ""
+                    if ntype == "Identifier":
+                        aname = a_node.get("name", "").lower()
+                        new_arg_strs[-1] = f"(void*)&{aname}"
+                        new_arg_strs.append(f"(f2c_len){aname}.size()")
+                        new_arg_exprs.append(CppRawExpr(text=f"(f2c_len){aname}.size()"))
+                    else:
+                        s_expr = self._expr_str(a_node)
+                        if s_expr is None:
+                            # Can't create temp var for this arg; emit dummy length
+                            new_arg_strs.append("(f2c_len)0")
+                            new_arg_exprs.append(CppRawExpr(text="(f2c_len)0"))
+                        else:
+                            self._cat_counter += 1
+                            temp_name = f"_f2c_cat_{self._cat_counter}"
+                            stmts_before.append(CppExprStmt(
+                                expr=f"auto {temp_name} = {s_expr}",
+                                expr_obj=CppRawExpr(text=f"auto {temp_name} = {s_expr}"),
+                            ))
+                            new_arg_strs[-1] = f"(void*){temp_name}.data()"
+                            new_arg_strs.append(f"(f2c_len){temp_name}.size()")
+                            new_arg_exprs[-1] = CppRawExpr(text=f"(void*){temp_name}.data()")
+                            new_arg_exprs.append(CppRawExpr(text=f"(f2c_len){temp_name}.size()"))
+            arg_strs = new_arg_strs
+            arg_exprs = new_arg_exprs
+
         sym = self.symtab.lookup(name)
         is_intr = stmt.get("is_intrinsic", False) or (sym and sym.sym_type == "INTRINSIC")
 
@@ -1450,7 +1569,8 @@ class FortranToCppTransformer:
             callee_name = f"F2C_ABI_PROC({low})"
             call_expr = CppF2CAbiCall(name=low, args=arg_exprs)
         call_text = f"{callee_name}({', '.join(arg_strs)})"
-        return [CppExprStmt(expr=call_text, expr_obj=call_expr)]
+        result_stmts = stmts_before + [CppExprStmt(expr=call_text, expr_obj=call_expr)]
+        return result_stmts
 
     # ═══════════════════════════════════════════════════════════════
     # Control flow (stubs)

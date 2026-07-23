@@ -345,7 +345,7 @@ class FortranToCppTransformer:
             mname = m.get("name", "")
             mtype_str = m.get("type", "")
             # Resolve type from the local unit declarations when empty
-            cpp_type = CppFundamentalType("f2c_integer", 4)
+            cpp_type = CppFundamentalType("f2c_integer", self.int_width)
             if mtype_str:
                 mtype_ft = FortranType.from_decl(mtype_str, kind=0, length=0)
                 cpp_type = fortran_to_cpp_type(mtype_ft, flags=self._type_flags)
@@ -354,7 +354,7 @@ class FortranToCppTransformer:
                 type=cpp_type,
                 offset=offset,
             ))
-            offset += cpp_type.size if hasattr(cpp_type, 'size') else 4
+            offset += cpp_type.size if hasattr(cpp_type, 'size') else self.int_width
 
         if not max_size and offset:
             max_size = offset
@@ -426,8 +426,8 @@ class FortranToCppTransformer:
         self.symtab.exit_scope()
         func = CppFunction(
             name="main",
-            return_type=CppFundamentalType("int", 4),
-            params=[CppParam("argc", CppFundamentalType("int", 4), is_void_ptr=False),
+            return_type=CppFundamentalType("int", self.int_width),
+            params=[CppParam("argc", CppFundamentalType("int", self.int_width), is_void_ptr=False),
                     CppParam("argv", CppFundamentalType("char", 1), is_void_ptr=False)],
             body=all_body,
             comment=f"PROGRAM {prog_name}",
@@ -501,7 +501,7 @@ class FortranToCppTransformer:
                 p.is_assumed_char = True
                 params.append(CppParam(
                     name=f"_f2c_len_{p.name}",
-                    type=CppFundamentalType("f2c_len", 4),
+                    type=CppFundamentalType("f2c_len", self.int_width),
                     is_void_ptr=False,
                 ))
 
@@ -561,13 +561,13 @@ class FortranToCppTransformer:
 
         if has_alt_ret:
             body_stmts.insert(0, CppVarDecl(name="_f2c_alt_ret",
-                                              type=CppFundamentalType("f2c_integer", 4),
+                                              type=CppFundamentalType("f2c_integer", self.int_width),
                                               init="0"))
             self._replace_returns_with_alt(body_stmts)
             self.symtab.exit_scope()
             return CppFunction(
                 name=f"F2C_ABI_PROC({name})",
-                return_type=CppFundamentalType("f2c_integer", 4),
+                return_type=CppFundamentalType("f2c_integer", self.int_width),
                 params=params,
                 body=body_stmts,
             )
@@ -683,10 +683,10 @@ class FortranToCppTransformer:
                 if mtype is None:
                     # Check symbol table before defaulting to real
                     sym = self.symtab.lookup(mname.lower())
-                    mtype = sym.cpp_type if (sym and sym.cpp_type) else CppFundamentalType("f2c_real", 4)
+                    mtype = sym.cpp_type if (sym and sym.cpp_type) else CppFundamentalType("f2c_real", self.int_width)
                 cpp_type = CppFundamentalType(
                     name=_cpp_type_name(mtype),
-                    size=mtype.size if hasattr(mtype, 'size') else 4,
+                    size=mtype.size if hasattr(mtype, 'size') else self.int_width,
                 )
                 cb_members.append(CppCommonMember(name=mname, type=cpp_type, offset=offset))
                 offset += cpp_type.size
@@ -796,7 +796,7 @@ class FortranToCppTransformer:
                 first = vname[0].lower() if vname else 'i'
                 is_int = first in 'ijklmn'
                 cpp_name = "f2c_integer" if is_int else "f2c_real"
-                declared[vname.lower()] = CppFundamentalType(name=cpp_name, size=4)
+                declared[vname.lower()] = CppFundamentalType(name=cpp_name, size=self.int_width)
 
         return declared, data_inits, equiv_groups, param_values
 
@@ -841,7 +841,7 @@ class FortranToCppTransformer:
                          if not any(isinstance(s, CppVarDecl) and s.name.lower() == k.lower()
                                     for s in body_stmts)}
         for vname, init_str in data_only_vars.items():
-            cpp_type = declared.get(vname, CppFundamentalType("f2c_real", 4))
+            cpp_type = declared.get(vname, CppFundamentalType("f2c_real", self.real_width))
             body_stmts.insert(0, CppVarDecl(name=_safe_ident(vname), type=cpp_type, init=init_str, is_static=True))
 
         emitted_vnames = {s.name.lower().rstrip('_') for s in body_stmts if isinstance(s, CppVarDecl)}
@@ -911,10 +911,10 @@ class FortranToCppTransformer:
                 mtype = declared.get(mlow)
                 ptype = declared.get(plow)
                 if mtype is None:
-                    mtype = CppFundamentalType("f2c_integer", 4)
+                    mtype = CppFundamentalType("f2c_integer", self.int_width)
                 cpp_typename = CppFundamentalType(
                     name=_cpp_type_name(mtype),
-                    size=mtype.size if hasattr(mtype, 'size') else 4,
+                    size=mtype.size if hasattr(mtype, 'size') else self.int_width,
                 )
                 cpp_name = cpp_typename.name
                 alias_text = f"{cpp_name}& {mname} = *reinterpret_cast<{cpp_name}*>(&{primary});"
@@ -931,7 +931,7 @@ class FortranToCppTransformer:
                 pname = p.name
                 cpp_type = declared.get(pname.lower())
                 if cpp_type is None:
-                    cpp_type = CppFundamentalType("f2c_real", 4)
+                    cpp_type = CppFundamentalType("f2c_real", self.int_width)
                 p.type = cpp_type
 
     def _collect_declared_types(self, stmt: dict, declared: Dict[str, CppType] = None):
@@ -1156,7 +1156,7 @@ class FortranToCppTransformer:
 
             # Get type from symbol table (populated by _collect_declared_types)
             sym = self.symtab.lookup(vname)
-            cpp_type = sym.cpp_type if (sym and sym.cpp_type) else CppFundamentalType("f2c_real", 4)
+            cpp_type = sym.cpp_type if (sym and sym.cpp_type) else CppFundamentalType("f2c_real", self.int_width)
 
             init_str = None
             if init_val is not None:
@@ -1555,7 +1555,7 @@ class FortranToCppTransformer:
                 alt_call_name = f"F2C_ABI_PROC({low})"
             alt_call_text = f"_f2c_alt_ret_0 = {alt_call_name}({', '.join(arg_strs)})"
             alt_call_expr = CppRawExpr(text=alt_call_text)
-            block_stmts = [CppVarDecl(name="_f2c_alt_ret_0", type=CppFundamentalType("f2c_integer", 4))]
+            block_stmts = [CppVarDecl(name="_f2c_alt_ret_0", type=CppFundamentalType("f2c_integer", self.int_width))]
             block_stmts.append(CppExprStmt(expr=alt_call_text, expr_obj=alt_call_expr))
             for i, lbl in enumerate(alt_labels):
                 if isinstance(lbl, int) and lbl > 0:

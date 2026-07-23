@@ -1145,7 +1145,7 @@ class FortranToCppTransformer:
             return CppUnaryOp(op="+", operand=operand)
         return None
 
-    def _transform_array_ref(self, node: dict) -> Optional[str]:
+    def _transform_array_ref(self, node: dict) -> Optional[CppExpression]:
         """Transform an array reference ``A(i, j)`` or substring ``S(i:j)``."""
         name = _safe_ident(node.get("name", "").lower())
         indices = node.get("indices", [])
@@ -1159,13 +1159,13 @@ class FortranToCppTransformer:
             lo = self._transform_expr(indices[0][0])
             hi = self._transform_expr(indices[0][1])
             if lo and hi:
-                return f"{name}.substr({lo}-1, {hi}-{lo}+1)"
+                return CppRawExpr(text=f"{name}.substr({lo}-1, {hi}-{lo}+1)")
             # Fall back to array form if expression transform fails
             idx_strs = []
             for idx in indices:
                 s = self._transform_expr(idx)
                 idx_strs.append(s if s else "?")
-            return f"{name}({', '.join(idx_strs)})"
+            return CppRawExpr(text=f"{name}({', '.join(idx_strs)})")
         else:
             # Normal array reference: A(i, j) → a(i, j)
             idx_strs = []
@@ -1178,9 +1178,9 @@ class FortranToCppTransformer:
                 else:
                     s = self._transform_expr(idx)
                     idx_strs.append(s if s else "?")
-            return f"{name}({', '.join(idx_strs)})"
+            return CppRawExpr(text=f"{name}({', '.join(idx_strs)})")
 
-    def _transform_func_call(self, node: dict) -> Optional[str]:
+    def _transform_func_call(self, node: dict) -> Optional[CppExpression]:
         """Transform a function call to C++ expression.
         All name resolution goes through symtab."""
         name = node.get("name", "")
@@ -1277,42 +1277,50 @@ class FortranToCppTransformer:
         args = stmt.get("args", [])
         low = name.lower()
 
+        # Build argument expressions + string fallbacks
+        arg_exprs = []
         arg_strs = []
         for a in args:
             s = self._expr_str(a)
+            e = self._transform_expr(a)
             if s is None:
                 arg_strs.append("/*unhandled*/")
+                arg_exprs.append(CppRawExpr(text="/*unhandled*/"))
             else:
                 ntype = a.get("__type__", "") if isinstance(a, dict) else ""
                 if ntype == "Identifier":
                     aname = a.get("name", "").lower()
                     arg_strs.append(f"(void*)&{aname}")
+                    arg_exprs.append(CppVoidPtrRef(name=aname))
                 elif ntype == "ArrayRef":
                     arg_strs.append(f"(void*){s}")
+                    arg_exprs.append(CppVoidPtrCast(inner=e) if e else CppRawExpr(text=f"(void*){s}"))
                 else:
-                    # Literals/expressions need f2c_arg() for void* ABI
                     arg_strs.append(f"f2c_arg({s})")
+                    arg_exprs.append(CppF2CArg(inner=e) if e else CppRawExpr(text=f"f2c_arg({s})"))
 
         sym = self.symtab.lookup(name)
         is_intr = stmt.get("is_intrinsic", False) or (sym and sym.sym_type == "INTRINSIC")
 
         if is_intr:
             c_name = sym.cpp_name if sym else f"f2c::{low}"
-            return [CppExprStmt(f"{c_name}({', '.join(arg_strs)})")]
+            call_expr = CppFunctionCall(name=c_name, args=arg_exprs, is_intrinsic=True)
+            return [CppExprStmt(expr=f"{c_name}({', '.join(arg_strs)})", expr_obj=call_expr)]
 
-        # Caller-side alternate return handling
         alt_labels = stmt.get("alternate_return_labels", [])
         if alt_labels:
+            alt_call_text = f"_f2c_alt_ret_0 = F2C_ABI_PROC({name.lower()})({', '.join(arg_strs)})"
+            alt_call_expr = CppRawExpr(text=alt_call_text)
             block_stmts = [CppVarDecl(name="_f2c_alt_ret_0", type=CppFundamentalType("f2c_integer", 4))]
-            block_stmts.append(CppExprStmt(f"_f2c_alt_ret_0 = F2C_ABI_PROC({name.lower()})({', '.join(arg_strs)})"))
+            block_stmts.append(CppExprStmt(expr=alt_call_text, expr_obj=alt_call_expr))
             for i, lbl in enumerate(alt_labels):
                 if isinstance(lbl, int) and lbl > 0:
                     block_stmts.append(CppExprStmt(f"if (_f2c_alt_ret_0 == {i + 1}) goto label_{lbl}"))
             return [CppCompound(stmts=block_stmts)]
 
-        result = [CppExprStmt(f"F2C_ABI_PROC({name.lower()})({', '.join(arg_strs)})")]
-
-        return result
+        call_expr = CppF2CAbiCall(name=name.lower(), args=arg_exprs)
+        call_text = f"F2C_ABI_PROC({name.lower()})({', '.join(arg_strs)})"
+        return [CppExprStmt(expr=call_text, expr_obj=call_expr)]
 
     # ═══════════════════════════════════════════════════════════════
     # Control flow (stubs)
@@ -1624,7 +1632,7 @@ class FortranToCppTransformer:
             return self._transform_implied_do(item)
         return self._expr_str(item)
 
-    def _transform_array_constructor(self, node: dict) -> Optional[str]:
+    def _transform_array_constructor(self, node: dict) -> Optional[CppExpression]:
         """Transform an array constructor ``(/1, 2, 3/)`` to initializer list ``{1, 2, 3}``."""
         values = node.get("values", [])
         parts = []
@@ -1634,7 +1642,7 @@ class FortranToCppTransformer:
                 parts.append(s)
         if not parts:
             return None
-        return "{" + ", ".join(parts) + "}"
+        return CppRawExpr(text="{" + ", ".join(parts) + "}")
 
     def _transform_implied_do(self, node: dict) -> Optional[str]:
         """Transform an Implied DO loop in I/O context."""

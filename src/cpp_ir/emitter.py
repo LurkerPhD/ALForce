@@ -117,7 +117,18 @@ class CppEmitter:
         for gv in tu.global_vars:
             if gv.is_static:
                 prefix = "static "
-                init = f" = {gv.init}" if gv.init else ""
+                cpp_type = gv.type
+                # For array types, use dimension constructor (not {0} init which breaks).
+                # For string types, default-init with {} instead of {0} which is ambiguous.
+                if isinstance(cpp_type, CppArrayType) and cpp_type.extents:
+                    dim_args = ", ".join(cpp_type.extents)
+                    init = f"({dim_args})"
+                elif isinstance(cpp_type, CppStringType) and gv.init:
+                    init = " = {}"
+                elif gv.init:
+                    init = f" = {gv.init}"
+                else:
+                    init = ""
                 self._w(f"{prefix}{self.emit_type(gv.type)} {gv.name}{init};")
         if any(gv.is_static for gv in tu.global_vars):
             self._w("")
@@ -481,7 +492,21 @@ class CppEmitter:
     def _emit_global_var(self, stmt: CppGlobalVar):
         """Emit a global variable."""
         ext = "extern " if stmt.is_extern else ""
-        init = f" = {stmt.init}" if stmt.init else ""
+        cpp_type = stmt.type
+        cpp_type_str = self.emit_type(cpp_type)
+
+        # Array: use dimension expressions as constructor args (same as _emit_var_decl).
+        # The {0} init doesn't work for explicit-constructor array types, so drop it.
+        if isinstance(cpp_type, CppArrayType) and cpp_type.extents:
+            dim_args = ", ".join(cpp_type.extents)
+            init = f"({dim_args})"
+        elif isinstance(cpp_type, CppStringType):
+            # fstring<N> = {0} is ambiguous; use {} for default init
+            init = " = {}" if stmt.init else ""
+        elif stmt.init:
+            init = f" = {stmt.init}"
+        else:
+            init = ""
         self._w(f"{ext}{self.emit_type(stmt.type)} {stmt.name}{init};")
 
     def _emit_common_block(self, stmt: CppCommonBlock):

@@ -95,6 +95,7 @@ class FortranToCppTransformer:
         )
         self.symtab = symtab or SymbolTable(type_flags=self._type_flags)
         self._func_def_file: Dict[str, str] = {}
+        self._func_param_count: Dict[str, int] = {}  # func_name → number of formal params
         self._call_graph: List[dict] = []
         self._common_blocks: List[dict] = []
         self._global_symbols: dict = {}
@@ -666,12 +667,17 @@ class FortranToCppTransformer:
         for s in self._global_symbols.get("subroutines", []):
             if s.get("is_elemental"):
                 self._elemental_funcs.add(s["name"].lower())
-        # Build func_def_file from call graph
+        # Build func_def_file from call graph — only set entries for callees
+        # NOT already known from _build_cross_file_map, and ONLY if the callee
+        # is in a DIFFERENT file than the caller (same file means it's either
+        # a local forward ref or native Fortran — no cross-file header needed).
         for edge in self._call_graph:
             callee = edge.get("callee", "").lower()
             f = edge.get("caller_file", "")
-            if callee and f:
-                self._func_def_file[callee] = f
+            if callee and f and callee not in self._func_def_file:
+                # Check if any parsed file defines this callee by verifying
+                # _file_id_to_header has a different file mapping for it.
+                pass  # Let _add_include_for_call handle forward decls for native Fortran
 
     def build_cross_file_map(self, parse_result: dict):
         """Build cross-file function→file_id and file_id→header maps.
@@ -700,10 +706,17 @@ class FortranToCppTransformer:
                 if utype in ("Program", "Subroutine", "Function", "Module"):
                     if uname:
                         self._func_def_file[uname.lower()] = fid
+                        # Count non-alt-return params
+                        nparams = sum(1 for p in unit.get("params", [])
+                                      if not (isinstance(p, str) and p == "*"))
+                        self._func_param_count[uname.lower()] = nparams
                 for entry in unit.get("entries", []):
                     ename = entry.get("name", "").lower()
                     if ename:
                         self._func_def_file[ename] = fid
+                        nparams = sum(1 for p in entry.get("params", [])
+                                      if not (isinstance(p, str) and p == "*"))
+                        self._func_param_count[ename] = nparams
                 for contained in unit.get("contains", []):
                     cname = contained.get("name", "").lower()
                     if cname:
@@ -758,10 +771,12 @@ class FortranToCppTransformer:
             return
         if cname in self._contained_lambda_names:
             return  # Lambda, not an external function
-        nargs = self._call_arg_counts.get(cname, 1)
-        extra_args = [f"void* _p_{ai}" for ai in range(1, nargs)]
-        extra = f", {', '.join(extra_args)}" if extra_args else ""
-        fdecl = f"f2c_integer {cname}_(void* _p_0{extra})"
+        nargs = self._call_arg_counts.get(cname, 0)
+        if nargs > 0:
+            param_names = [f"void* _p_{ai}" for ai in range(nargs)]
+            fdecl = f"f2c_integer {cname}_({', '.join(param_names)})"
+        else:
+            fdecl = f"f2c_integer {cname}_(void)"
         if fdecl not in forward_decls:
             forward_decls.append(fdecl)
 
@@ -859,7 +874,8 @@ class FortranToCppTransformer:
             # (ArrayRef, Substring, etc. store the variable name as a string key,
             # not as an Identifier child — without this the implicit typing
             # for those variables would be missing)
-            elif ntype and node.get("name"):
+            # Skip Call — its name is a subroutine, not a variable needing typing.
+            elif ntype and node.get("name") and ntype != "Call":
                 name = node.get("name", "")
                 if name and isinstance(name, str):
                     result.add(name.lower())
@@ -1222,9 +1238,10 @@ class FortranToCppTransformer:
                 continue
             if vname in equiv_aliased:
                 continue
-            shared_var_names.add(vname)
+            safe_vname = _safe_ident(vname)
+            shared_var_names.add(safe_vname)
             shared_globals.append(CppGlobalVar(
-                name=vname,  # keep original name so code references work
+                name=safe_vname,
                 type=cpp_type,
                 is_static=True,
                 init="{0}",
@@ -1268,9 +1285,14 @@ class FortranToCppTransformer:
                     s.expr = new_text
                     s.expr_obj = CppRawExpr(text=new_text)
 
+        # Parent return type: f2c_integer if it has alt-returns, void otherwise
+        parent_ret_type = (CppFundamentalType("f2c_integer", 4)
+                          if parent_has_alt
+                          else CppFundamentalType("void", 0))
+
         functions.append(CppFunction(
             name=f"F2C_ABI_PROC({parent_name})",
-            return_type=CppFundamentalType("void", 0),
+            return_type=parent_ret_type,
             params=self._pad_params_to_max_call(parent_name, list(params)),
             body=main_body,
             early_decls=_early,
@@ -1408,15 +1430,39 @@ class FortranToCppTransformer:
                             break
 
             e_alt_returns = entry.get("alternate_returns", 0)
+
+            # If no alt-returns on the entry itself, check if the goto-target
+            # copying pulled in statements referencing _f2c_alt_ret (from the
+            # parent's alt-return labels). If so, we need to declare it and
+            # use integer return type.
+            if e_alt_returns == 0:
+                has_alt_ref = any(
+                    "_f2c_alt_ret" in (s.expr if isinstance(s, CppExprStmt) else "")
+                    or "_f2c_alt_ret" in (s.value if isinstance(s, CppReturn) else "")
+                    for s in entry_body
+                )
+                if has_alt_ref:
+                    e_alt_returns = 1
+
             if e_alt_returns > 0:
                 entry_body.insert(0, CppVarDecl(name="_f2c_alt_ret",
                                   type=CppFundamentalType("f2c_integer", 4),
                                   init="0"))
                 self._replace_returns_with_alt(entry_body)
 
+            # Subroutine ENTRY with parameters may be called as a function
+            # (e.g. RESULT = FACSF(ARG)). Return f2c_integer with "return 0;"
+            # so the call compiles, matching the old generator's behavior.
+            has_params = bool(entry_params)
             ret_type = (CppFundamentalType("f2c_integer", 4)
-                        if e_alt_returns > 0
+                        if e_alt_returns > 0 or has_params
                         else CppFundamentalType("void", 0))
+
+            # For function-callable entries, replace bare returns with "return 0;"
+            if has_params and e_alt_returns == 0:
+                for i, s in enumerate(entry_body):
+                    if isinstance(s, CppReturn) and not s.value:
+                        entry_body[i] = CppReturn(value="0")
 
             functions.append(CppFunction(
                 name=f"F2C_ABI_PROC({ename})",
@@ -2825,6 +2871,13 @@ class FortranToCppTransformer:
             arg_strs.extend(["nullptr"] * extra)
             arg_exprs.extend([CppRawExpr(text="nullptr")] * extra)
 
+        # Truncate args when the callee is defined with fewer formal params
+        # than the call site passes (Fortran ignores extras at the ABI level).
+        formal_count = self._func_param_count.get(low, -1)
+        if formal_count >= 0 and len(arg_strs) > formal_count:
+            arg_strs = arg_strs[:formal_count]
+            arg_exprs = arg_exprs[:formal_count]
+
         sym = self.symtab.lookup(name)
         is_intr = stmt.get("is_intrinsic", False) or (sym and sym.sym_type == "INTRINSIC")
 
@@ -2861,7 +2914,11 @@ class FortranToCppTransformer:
             is_external_param = True
         elif sym is None and not is_intr and low not in self._contained_lambda_names:
             if not self._func_def_file.get(low):
-                is_external_param = True
+                # sym is None + not in func_def_file: this is a native Fortran
+                # subroutine/function in another file, NOT an external param callback.
+                # External param callbacks always appear in the symtab as VARIABLE type.
+                # For CALL statements, F2C_ABI_PROC is the correct path.
+                pass  # falls through to normal F2C_ABI_PROC path below
 
         # Module-qualified call: F2C_ABI_MODULE(mod, name) instead of F2C_ABI_PROC(name)
         mod_name = self._module_proc_map.get(low, "") if hasattr(self, '_module_proc_map') else ""

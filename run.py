@@ -9,8 +9,8 @@ Usage:
   python run.py -j4                        # parallel build
   python run.py --filter common            # filter by name
   python run.py -i 8                       # only 8-byte configs
-  python run.py --update                   # run + generate todo.md
-  python run.py --update-only              # generate todo.md from existing logs
+  python run.py                            # run + auto-generate todo.md
+  python run.py --update-only              # generate todo.md from existing logs, skip tests
   python run.py --fix                      # run + update + auto-fix via tdd_loop.py
   python run.py --dry-run                  # print target counts, skip build
 """
@@ -223,64 +223,13 @@ def _todo_passing_configs(entry: dict) -> list[str]:
     return sorted(cfgs)
 
 
-def _build_todo_content(agg: dict) -> str:
-    """Generate todo.md from aggregated data."""
-    f2c_stems: dict[str, list[str]] = {}
-    cpp_stems: dict[str, list[str]] = {}
-    diff_stems: dict[str, list[str]] = {}
-    pass_stems: set[str] = set()
-    for stem, entry in agg.items():
-        ws = _todo_worst_status(entry)
-        if ws == 'fail_f2c': f2c_stems[stem] = _todo_failing_configs(entry, 'fail_f2c')
-        elif ws == 'fail_cpp': cpp_stems[stem] = _todo_failing_configs(entry, 'fail_cpp')
-        elif ws == 'diff': diff_stems[stem] = _todo_failing_configs(entry, 'diff')
-        else: pass_stems.add(stem)
-    total = len(agg)
-    cfg_list = sorted(set(
-        _todo_build_dir_config(bd) for bd in PROJECT_ROOT.glob('build_test*') if bd.is_dir()))
-    lines = [
-        "# DeepF2C 待办列表\n\n",
-        f"> 更新: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | 自动生成: `python3 run.py --update-only`\n",
-        f"> 来源配置: {', '.join(cfg_list)}\n\n",
-        "**状态标记**: ` - [ ]` 待修复 | `[x]` 已完成\n\n",
-        "## 统计\n\n",
-        "| 状态 | 数量 |\n",
-        "|------|------|\n",
-        f"| ❌ 编译失败 FAIL(f2c) | {len(f2c_stems)} |\n",
-        f"| ❌ 编译失败 FAIL(CPP) | {len(cpp_stems)} |\n",
-        f"| ⚠ 输出不一致 (DIFF) | {len(diff_stems)} |\n",
-        f"| ✅ 通过 (PASS) | {len(pass_stems)} |\n",
-        f"| **总计** | **{total}** |\n\n",
-        "### ❌ 编译失败 FAIL(f2c)\n\n",
-        "> Fortran→C++ 转换错误\n\n",
-    ]
-    if f2c_stems:
-        for t in sorted(f2c_stems):
-            lines.append(f" - [ ] {t} [f2c: {', '.join(f2c_stems[t])}] (测试案例 f2c 失败)\n")
-    else:
-        lines.append("_(无)_\n")
-    lines.append("\n### ❌ 编译失败 FAIL(CPP)\n\n> C++ 编译错误\n\n")
-    if cpp_stems:
-        for t in sorted(cpp_stems):
-            lines.append(f" - [ ] {t} [build: {', '.join(cpp_stems[t])}] (测试案例 BUILD 失败)\n")
-    else:
-        lines.append("_(无)_\n")
-    lines.append("\n### ⚠ 输出不一致 (DIFF)\n\n> C++ 输出与 Fortran 基准对比不一致\n\n")
-    if diff_stems:
-        for t in sorted(diff_stems):
-            extra = ''
-            pc = _todo_passing_configs(agg[t])
-            if pc: extra = f' ✅ {", ".join(pc)}'
-            lines.append(f" - [ ] {t} [DIFF: {', '.join(diff_stems[t])}{extra}] (测试案例 DIFF 失败)\n")
-    else:
-        lines.append("_(无)_\n")
-    lines.append("\n")
-    return "".join(lines)
-
-
 def _generate_todo(fc_filter: Optional[str] = None,
                    int8_filter: Optional[bool] = None) -> None:
     """Regenerate todo.md from matching build_test* directories.
+
+    Preserves existing item order within each section (user may have manually
+    reordered). Adds a PASS section with [x]. Keeps all manual sections
+    (everything after the auto-generated sections) intact.
 
     Args:
         fc_filter: if set, only scan dirs for this compiler
@@ -290,17 +239,152 @@ def _generate_todo(fc_filter: Optional[str] = None,
     if not agg:
         print(f"{ts()} {red('ERROR')}: No build_test* directories with results found.")
         return
-    content = _build_todo_content(agg)
+
     todo_path = PROJECT_ROOT / 'todo.md'
+
+    # ── 1. Parse existing todo: per-section stem order + manual tail ──
+    existing_order: dict[str, list[str]] = {
+        'fail_f2c': [], 'fail_cpp': [], 'diff': [], 'pass': [],
+    }
+    manual_tail = ""
+
     if todo_path.is_file():
-        existing = todo_path.read_text(encoding="utf-8")
-        m = re.search(r"^### .+需求", existing, re.MULTILINE)
-        if m:
-            content += existing[m.start():] + "\n"
+        existing_text = todo_path.read_text(encoding="utf-8")
+        lines = existing_text.split('\n')
+
+        section_keywords = {
+            'FAIL(f2c)': 'fail_f2c',
+            'FAIL(CPP)': 'fail_cpp',
+            'DIFF': 'diff',
+        }
+        # Also match PASS / 通过
+        current_section: str | None = None
+        in_auto = False
+        auto_end = len(lines)
+
+        for i, line in enumerate(lines):
+            m = re.match(r'^###\s+(.+)', line)
+            if m:
+                title = m.group(1)
+                matched = False
+                for kw, key in section_keywords.items():
+                    if kw in title:
+                        current_section = key
+                        in_auto = True
+                        matched = True
+                        break
+                if not matched and ('通过' in title or 'PASS' in title):
+                    current_section = 'pass'
+                    in_auto = True
+                    matched = True
+                if not matched and in_auto:
+                    # First manual section after auto sections → stop
+                    auto_end = i
+                    break
+            elif (m2 := re.match(r'^\s*-\s+\[[ x]\]\s+(\S+)', line)) and in_auto and current_section:
+                existing_order[current_section].append(m2.group(1))
+
+        manual_tail = '\n'.join(lines[auto_end:])
+
+    # ── 2. Compute current category for tested stems ──
+    cat_stems: dict[str, list[str]] = {
+        'fail_f2c': [], 'fail_cpp': [], 'diff': [], 'pass': [],
+    }
+    for stem in sorted(agg):
+        ws = _todo_worst_status(agg[stem])
+        cat = ws if ws in cat_stems else 'pass'
+        cat_stems[cat].append(stem)
+
+    all_tested = set(agg.keys())
+
+    # ── 3. Merge: preserve existing order, append new, keep untested stems in place ──
+    merged: dict[str, list[str]] = {}
+    for cat in cat_stems:
+        old = existing_order[cat]
+        new_set = set(cat_stems[cat])
+        # Keep stems that belong here from new results OR were in old and weren't tested
+        merged[cat] = [s for s in old if s in new_set or s not in all_tested] + sorted(new_set - set(old))
+
+    # ── 4. Build content ──
+    total = sum(len(v) for v in merged.values())
+    cfg_list = sorted(set(
+        _todo_build_dir_config(bd) for bd in PROJECT_ROOT.glob('build_test*') if bd.is_dir()))
+
+    def _stem_line(stem: str, cat: str) -> str:
+        if stem not in agg:
+            # Untested stem — keep in-place without config annotation
+            return f" - {'[x]' if cat == 'pass' else '[ ]'} {stem}\n"
+        entry = agg[stem]
+        if cat == 'fail_f2c':
+            cfgs = _todo_failing_configs(entry, 'fail_f2c')
+            return f" - [ ] {stem} [f2c: {', '.join(cfgs)}] (测试案例 f2c 失败)\n"
+        if cat == 'fail_cpp':
+            cfgs = _todo_failing_configs(entry, 'fail_cpp')
+            return f" - [ ] {stem} [build: {', '.join(cfgs)}] (测试案例 BUILD 失败)\n"
+        if cat == 'diff':
+            cfgs = _todo_failing_configs(entry, 'diff')
+            extra = ''
+            pc = _todo_passing_configs(entry)
+            if pc:
+                extra = f' ✅ {", ".join(pc)}'
+            return f" - [ ] {stem} [DIFF: {', '.join(cfgs)}{extra}] (测试案例 DIFF 失败)\n"
+        # pass
+        return f" - [x] {stem}\n"
+
+    lines = [
+        "# DeepF2C 待办列表\n\n",
+        f"> 更新: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | 自动生成: `python3 run.py --update-only`\n",
+        f"> 来源配置: {', '.join(cfg_list)}\n\n",
+        "**状态标记**: ` - [ ]` 待修复 | `[x]` 已完成\n\n",
+        "## 统计\n\n",
+        "| 状态 | 数量 |\n",
+        "|------|------|\n",
+        f"| ❌ 编译失败 FAIL(f2c) | {len(merged['fail_f2c'])} |\n",
+        f"| ❌ 编译失败 FAIL(CPP) | {len(merged['fail_cpp'])} |\n",
+        f"| ⚠ 输出不一致 (DIFF) | {len(merged['diff'])} |\n",
+        f"| ✅ 通过 (PASS) | {len(merged['pass'])} |\n",
+        f"| **总计** | **{total}** |\n\n",
+        "### ❌ 编译失败 FAIL(f2c)\n\n",
+        "> Fortran→C++ 转换错误\n\n",
+    ]
+
+    if merged['fail_f2c']:
+        for t in merged['fail_f2c']:
+            lines.append(_stem_line(t, 'fail_f2c'))
+    else:
+        lines.append("_(无)_\n")
+
+    lines.append("\n### ❌ 编译失败 FAIL(CPP)\n\n> C++ 编译错误\n\n")
+    if merged['fail_cpp']:
+        for t in merged['fail_cpp']:
+            lines.append(_stem_line(t, 'fail_cpp'))
+    else:
+        lines.append("_(无)_\n")
+
+    lines.append("\n### ⚠ 输出不一致 (DIFF)\n\n> C++ 输出与 Fortran 基准对比不一致\n\n")
+    if merged['diff']:
+        for t in merged['diff']:
+            lines.append(_stem_line(t, 'diff'))
+    else:
+        lines.append("_(无)_\n")
+
+    lines.append("\n### ✅ 通过 (PASS)\n\n> 已通过所有测试\n\n")
+    if merged['pass']:
+        for t in merged['pass']:
+            lines.append(_stem_line(t, 'pass'))
+    else:
+        lines.append("_(无)_\n")
+
+    content = "".join(lines)
+
+    # ── 5. Append all manual sections (unchanged) ──
+    if manual_tail:
+        content += "\n" + manual_tail
+
     todo_path.write_text(content, encoding="utf-8")
-    n_pass = sum(1 for e in agg.values()
-                 if _todo_worst_status(e) == 'pass')
-    n_fail = len(agg) - n_pass
+
+    n_pass = len(merged['pass'])
+    n_fail = total - n_pass
     print(f"{ts()} Generated {todo_path} (scan all build_test* dirs)")
     print(f"{ts()}   FAIL: {n_fail}, PASS: {n_pass}")
 
@@ -326,8 +410,6 @@ def main():
                    help="Show full compiler commands in build output")
     p.add_argument("--dry-run", action="store_true",
                    help="Print target counts and exit without building")
-    p.add_argument("--update", action="store_true",
-                   help="Run all configs then regenerate todo.md")
     p.add_argument("--update-only", action="store_true",
                    help="Regenerate todo.md from existing logs, skip tests")
     p.add_argument("--fix", action="store_true",
@@ -353,8 +435,9 @@ def main():
         rc = 0
         if not args.update_only:
             rc = _run_single_config(args.fc, _int8(args.i), args, update_only=False)
-        if args.update_only or args.update or args.fix:
-            _generate_todo(fc_filter=args.fc, int8_filter=_i8_filter(args.i))
+        # Always regenerate todo.md after running tests (unless --update-only, in
+        # which case we skip tests and just regenerate)
+        _generate_todo(fc_filter=args.fc, int8_filter=_i8_filter(args.i))
         if args.fix:
             subprocess.run([sys.executable or 'python3', str(PROJECT_ROOT / 'tdd_loop.py')],
                            cwd=PROJECT_ROOT)
@@ -382,8 +465,8 @@ def main():
             rc = _run_single_config(fc, int8, args, update_only=False)
             exit_codes.append(rc)
 
-    if args.update or args.fix:
-        _generate_todo(fc_filter=args.fc, int8_filter=_i8_filter(args.i))
+    # Always regenerate todo.md after running all configs
+    _generate_todo(fc_filter=args.fc, int8_filter=_i8_filter(args.i))
 
     if args.fix:
         subprocess.run([sys.executable or 'python3', str(PROJECT_ROOT / 'tdd_loop.py')],

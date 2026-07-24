@@ -618,8 +618,31 @@ class FortranToCppTransformer:
                 self._collect_declared_types(stmt, declared)
         self._resolve_param_types(params, declared)
 
-        # Main function body (all statements)
+        # Main function body (all statements including entry section)
         main_body, _ = self._transform_unit_body(unit)
+
+        # Parent has no alternate returns (Fortran *params are on entries, not parent)
+        parent_has_alt = self._has_alternate_returns(unit)
+        entry_has_alt = any(e.get("alternate_returns", 0) > 0
+                            for e in unit.get("entries", []))
+        if parent_has_alt:
+            main_body.insert(0, CppVarDecl(name="_f2c_alt_ret",
+                              type=CppFundamentalType("f2c_integer", 4),
+                              init="0"))
+            self._replace_returns_with_alt(main_body)
+        elif entry_has_alt:
+            main_body.insert(0, CppVarDecl(name="_f2c_alt_ret",
+                              type=CppFundamentalType("f2c_integer", 4),
+                              init="0"))
+            # Dead alt-return expressions in the parent body (unreachable after
+            # goto) contain the alt-return assignments. Strip the return part —
+            # the assignment alone suffices for dead code and keeps the
+            # declaration alive for the entry path.
+            for s in main_body:
+                if isinstance(s, CppExprStmt) and s.expr.endswith("; return _f2c_alt_ret"):
+                    s.expr = s.expr[:-len("; return _f2c_alt_ret")]
+                    s.expr_obj = None
+
         functions.append(CppFunction(
             name=f"F2C_ABI_PROC({parent_name})",
             return_type=CppFundamentalType("void", 0),
@@ -632,6 +655,7 @@ class FortranToCppTransformer:
             ename = entry.get("name", "").lower()
             ebody_pos = entry.get("body_pos", -1)
             entry_params = self._transform_params(entry.get("params", []))
+            self._resolve_param_types(entry_params, declared)
 
             # Body from entry point onward
             entry_body: List[CppStatement] = []
@@ -653,9 +677,20 @@ class FortranToCppTransformer:
                                     s_item.is_static = True
                             entry_body.append(s_item)
 
+            e_alt_returns = entry.get("alternate_returns", 0)
+            if e_alt_returns > 0:
+                entry_body.insert(0, CppVarDecl(name="_f2c_alt_ret",
+                                  type=CppFundamentalType("f2c_integer", 4),
+                                  init="0"))
+                self._replace_returns_with_alt(entry_body)
+
+            ret_type = (CppFundamentalType("f2c_integer", 4)
+                        if e_alt_returns > 0
+                        else CppFundamentalType("void", 0))
+
             functions.append(CppFunction(
                 name=f"F2C_ABI_PROC({ename})",
-                return_type=CppFundamentalType("void", 0),
+                return_type=ret_type,
                 params=entry_params,
                 body=entry_body,
             ))

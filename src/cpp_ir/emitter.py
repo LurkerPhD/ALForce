@@ -365,10 +365,7 @@ class CppEmitter:
         elif isinstance(stmt, CppVarDecl):
             self._emit_var_decl(stmt)
         elif isinstance(stmt, CppExprStmt):
-            if stmt.expr_obj is not None:
-                self._w(f"{stmt.expr_obj.render(self.emit_type)};")
-            else:
-                self._w(f"{stmt.expr};")
+            self._w(f"{stmt.expr_obj.render(self.emit_type)};")
         elif isinstance(stmt, CppReturn):
             if stmt.value:
                 self._w(f"return {stmt.value};")

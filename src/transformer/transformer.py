@@ -889,7 +889,6 @@ class FortranToCppTransformer:
     def _add_common_refs_from_dict(self, cb: dict, body: List[CppStatement]):
         """Add COMMON refs from analyze.json dict entry."""
         name = cb.get("name", "")
-        from src.cpp_ir import CppExprStmt
         for m in cb.get("members", []):
             mname = m.get("name", "")
             mtype = m.get("type", "") or "INTEGER"
@@ -1265,8 +1264,9 @@ class FortranToCppTransformer:
             # declaration alive for the entry path.
             for s in main_body:
                 if isinstance(s, CppExprStmt) and s.expr.endswith("; return _f2c_alt_ret"):
-                    s.expr = s.expr[:-len("; return _f2c_alt_ret")]
-                    s.expr_obj = None
+                    new_text = s.expr[:-len("; return _f2c_alt_ret")]
+                    s.expr = new_text
+                    s.expr_obj = CppRawExpr(text=new_text)
 
         functions.append(CppFunction(
             name=f"F2C_ABI_PROC({parent_name})",
@@ -2248,9 +2248,13 @@ class FortranToCppTransformer:
             sym = self.symtab.lookup(vname)
             cpp_type = sym.cpp_type if (sym and sym.cpp_type) else CppFundamentalType("f2c_real", self.int_width)
 
+            # Implicit SAVE: variables with initial_value in declaration are
+            # implicitly SAVE'd in Fortran (the old generator uses the same rule).
+            var_is_save = is_save or (init_val is not None)
+
             init_str = None
             if init_val is not None:
-                e = self._transform_literal(init_val)
+                e = self._transform_expr(init_val)
                 if e is not None:
                     init_str = e.render()
                 else:
@@ -2261,22 +2265,32 @@ class FortranToCppTransformer:
             # For array types with a scalar initial value, emit the declaration
             # with the dimension constructor (no init), then add a separate
             # assignment statement to fill all elements.
+            # For SAVE'd arrays, wrap the assignment in a one-time guard
+            # so it doesn't re-initialize on every function call.
             is_array_type = isinstance(cpp_type, CppArrayType)
             if init_str is not None and is_array_type:
                 decl = CppVarDecl(
                     name=safe_name,
                     type=cpp_type,
                     init=None,
-                    is_static=is_save,
+                    is_static=var_is_save,
                 )
                 stmts.append(decl)
-                stmts.append(CppExprStmt(expr=f"{safe_name} = {init_str}"))
+                if var_is_save:
+                    guard_var = f"_f2c_init_{safe_name}"
+                    guard_decl = CppVarDecl(name=guard_var, type=CppFundamentalType("bool", 1), init="false", is_static=True)
+                    assign_stmt = CppExprStmt(expr=f"{safe_name} = {init_str}")
+                    guard_if = CppIf(cond=f"!{guard_var}", then_body=[assign_stmt])
+                    guard_set = CppExprStmt(expr=f"{guard_var} = true")
+                    stmts.append(CppCompound(stmts=[guard_decl, guard_if, guard_set]))
+                else:
+                    stmts.append(CppExprStmt(expr=f"{safe_name} = {init_str}"))
             else:
                 decl = CppVarDecl(
                     name=safe_name,
                     type=cpp_type,
                     init=init_str,
-                    is_static=is_save,
+                    is_static=var_is_save,
                 )
                 stmts.append(decl)
             declared_vars[vname.lower()] = cpp_type

@@ -110,10 +110,27 @@ class CppVarDecl(CppStatement):
 
 @dataclass
 class CppExprStmt(CppStatement):
-    """An expression statement (e.g. ``a = b + c;``)."""
+    """An expression statement (e.g. ``a = b + c;``).
+
+    ``expr_obj`` is the canonical typed expression used for IR-level analysis
+    and rendering. ``expr`` is a cached string for backward-compatible pattern
+    matching in the transformer (e.g. checking for alt-return suffixes).
+
+    Construction: ``CppExprStmt(expr="foo")`` auto-derives ``expr_obj`` from
+    ``expr``, while ``CppExprStmt(expr_obj=some_obj)`` auto-derives ``expr``
+    from the object.  When both are given, ``expr_obj`` takes precedence.
+    """
     expr: str = ""
-    # Expression object (supersedes expr string). When set, emitter renders this.
-    expr_obj: Optional['CppExpression'] = None
+    expr_obj: 'CppExpression' = None  # type: ignore[assignment]
+
+    def __post_init__(self):
+        from src.cpp_ir.expressions import CppRawExpr
+        if self.expr_obj is None and self.expr:
+            self.expr_obj = CppRawExpr(text=self.expr)
+        elif self.expr_obj is None:
+            self.expr_obj = CppRawExpr(text="")
+        else:
+            self.expr = self.expr_obj.render(None)
 
 
 @dataclass

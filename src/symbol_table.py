@@ -113,7 +113,7 @@ class SymbolTable:
         for sym in gs.get("functions", []):
             name = sym.get("name", "").lower()
             if name:
-                rt = sym.get("data_type", "")
+                rt = sym.get("type", "")
                 self._scopes[0][name] = VarSymbol(
                     name=name, sym_type="FUNCTION",
                     return_type=rt,
@@ -125,7 +125,7 @@ class SymbolTable:
             name = sym.get("name", "").lower()
             if not name:
                 continue
-            ft = sym.get("data_type", "")
+            ft = sym.get("type", "")
             is_save = ft == "SAVE"
             cn = sym.get("common_name", "")
             self._scopes[0][name] = VarSymbol(

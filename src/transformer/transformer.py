@@ -1662,6 +1662,12 @@ class FortranToCppTransformer:
 
         self._format_labels = self._collect_format_labels(unit)
 
+        # Detect if this unit uses module symbols — the new codegen doesn't
+        # propagate module PARAMETER values (types only). Fall back to old codegen.
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "UseStmt":
+                raise NotImplementedError("USE statement not supported in new codegen")
+
         for vname in data_inits:
             if vname.lower() not in {k.lower() for k in declared}:
                 first = vname[0].lower() if vname else 'i'

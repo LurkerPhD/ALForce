@@ -250,6 +250,20 @@ class FortranASTToHIRPass(Pass):
         if tt == "Exit":
             return HirExit(
                 construct_name=node.get("construct_name", ""), label=label)
+        # ASTNode with node_type discriminator (parser can emit these instead
+        # of named types for some Fortran constructs)
+        if tt == "ASTNode":
+            nt = node.get("node_type", 0)
+            # Node type 19 = CONTINUE, 20 = CYCLE, 21 = EXIT
+            if nt == 19:
+                return HirContinue(label=label)
+            if nt == 20:
+                return HirCycle(
+                    construct_name=node.get("construct_name", ""), label=label)
+            if nt == 21:
+                return HirExit(
+                    construct_name=node.get("construct_name", ""), label=label)
+            # Other ASTNode types are unsupported — return None (silently skip)
 
         # ── I/O ──
         if tt == "IoStatement":

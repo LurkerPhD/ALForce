@@ -501,7 +501,7 @@ class LowerToCppIRPass(Pass):
         elif isinstance(stmt, HirGoto):
             target = getattr(stmt, 'target_label', 0)
             if target:
-                return [CppGoto(label=f"label_{target}")]
+                return [CppGoto(label=target)]
             return None
         elif isinstance(stmt, HirReturn):
             is_prog = hu.kind == HirUnitKind.PROGRAM if hasattr(hu, 'kind') else False

@@ -1183,9 +1183,12 @@ class FortranToCppTransformer:
                 dim_strs = []
                 for d in mdims:
                     if isinstance(d, list):
-                        dim_strs.append(str(d[-1]) if len(d) <= 2 else str(d))
+                        s = str(d[-1]) if len(d) <= 2 else str(d)
                     else:
-                        dim_strs.append(str(d))
+                        s = str(d)
+                    # Lowercase the dimension string so Fortran PARAMETER names
+                    # like N3Dmax become n3dmax (C++ variable names are lowercase).
+                    dim_strs.append(s.lower())
                 ndim = len(dim_strs)
                 body.append(CppExprStmt(expr=f"f2c::arr<{cpp_name}, {ndim}> {safe_name};", expr_obj=CppRawExpr(text=f"f2c::arr<{cpp_name}, {ndim}> {safe_name};")))
                 body.append(CppExprStmt(expr=f"{safe_name}._dims = {{{', '.join(dim_strs)}}};", expr_obj=CppRawExpr(text=f"{safe_name}._dims = {{{', '.join(dim_strs)}}};")))
@@ -1876,7 +1879,7 @@ class FortranToCppTransformer:
                 if primary_idx and member_idx and alias_is_arr and alias_dims:
                     alias_dim_strs = []
                     for d in alias_dims:
-                        ds = str(d[-1]) if isinstance(d, list) else str(d)
+                        ds = str(d[-1]).lower() if isinstance(d, list) else str(d).lower()
                         alias_dim_strs.append(ds)
                     if prim_is_arr:
                         # Use .data() for safe element pointer access regardless of array rank
@@ -1912,11 +1915,11 @@ class FortranToCppTransformer:
                                 elif isinstance(hi, (int, float)):
                                     dim_strs.append(str(int(hi)))
                                 else:
-                                    dim_strs.append(str(hi))
+                                    dim_strs.append(str(hi).lower())
                             elif isinstance(d, (int, float)):
                                 dim_strs.append(str(int(d)))
                             else:
-                                dim_strs.append(self._dim_to_str(d))
+                                dim_strs.append(self._dim_to_str(d).lower())
                         dim_args = ", ".join(dim_strs)
                         rank = len(dim_strs)
                         alias_text = (f"f2c::arr_view<{cpp_name}, {rank}> {mlow}"
@@ -3613,6 +3616,14 @@ class FortranToCppTransformer:
         """Transform an I/O list item, handling ImpliedDo specially."""
         if isinstance(item, dict) and item.get("__type__") == "ImpliedDo":
             return self._transform_implied_do(item)
+        # ArrayRef with range indices in I/O context (e.g. smat(1, 1:36))
+        # cannot be emitted as simple comma args — the runtime arr has no
+        # overload for expanded range indices. Trigger fallback by raising.
+        if isinstance(item, dict) and item.get("__type__") == "ArrayRef":
+            for idx in item.get("indices", []):
+                if isinstance(idx, list) and len(idx) == 2:
+                    # Range index found — raise to trigger fallback
+                    raise ValueError("ArrayRef with range indices in I/O: not supported")
         return self._expr_str(item)
 
     def _transform_array_constructor(self, node: dict) -> Optional[CppExpression]:

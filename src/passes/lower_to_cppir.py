@@ -304,18 +304,27 @@ class LowerToCppIRPass(Pass):
             emit_equiv_aliases(body, equiv_groups, declared,
                                symtab=None, int_width=ctx.int_width)
 
-        # ── COMMON refs ──
+        # ── COMMON refs (filter to only blocks this unit references) ──
         common_body: List[CppStatement] = []
         cb_bindings: List[str] = []
-        cb_member_names: Set[str] = set()
+        unit_declared_names = {vname.lower() for vname in declared}
+        # A unit references a COMMON block if any of its members appear in
+        # the unit's declaration scope.
+        unit_commons = []
         for cb in common_blocks:
+            if not (hasattr(cb, 'members') and hasattr(cb, 'cpp_name')):
+                continue
+            cb_names = {m.name.lower() for m in cb.members if hasattr(m, 'name') and m.name}
+            if cb_names & unit_declared_names:
+                unit_commons.append(cb)
+        
+        for cb in unit_commons:
             if not (hasattr(cb, 'members') and hasattr(cb, 'cpp_name')):
                 continue
             for m in cb.members:
                 if not (hasattr(m, 'name') and m.name):
                     continue
                 mname = m.name.lower()
-                cb_member_names.add(mname)
                 if m.is_array and m.array_extents:
                     # COMMON array: use f2c::arr<T,N> (has _bind for F2C_COMMON)
                     from src.cpp_ir.cpp_types import CppArrayType as ArrType
@@ -336,16 +345,16 @@ class LowerToCppIRPass(Pass):
                     expr_obj=CppRawExpr(text=f"F2C_COMMON({cb.cpp_name.rstrip('_')}), {', '.join(cb_bindings)}")))
         body = common_body + body
 
-        # Remove body declarations for COMMON members (they are already declared
-        # in the COMMON section above).
-        body_deduped = []
-        for s in body:
-            if isinstance(s, CppVarDecl) and s.name.lower() in cb_member_names:
-                # Keep the COMMON version (first occurrence), skip duplicates
-                if any(isinstance(t, CppVarDecl) and t.name == s.name for t in body_deduped):
-                    continue
-            body_deduped.append(s)
-        body = body_deduped
+        # Remove body-declared CppVarDecls that overlap with COMMON member names
+        # (COMMON section already declares them)
+        comm_names = set()
+        for cb in unit_commons:
+            for m in cb.members:
+                if hasattr(m, 'name') and m.name:
+                    comm_names.add(m.name.lower())
+        body = [s for s in body
+                if not (isinstance(s, CppVarDecl) and s.name.lower() in comm_names
+                        and s not in common_body)]
 
         # ── Resolve parameter types from declared variables + global symbols ──
         for hp in hu.params:
@@ -793,7 +802,10 @@ class LowerToCppIRPass(Pass):
                 call_args.append(self._abi_arg(a, arg_str, ctx))
 
         if not call_args:
-            return None
+            # Subroutine with no arguments: still emit the call
+            call_expr = f"F2C_ABI_PROC({name})()"
+            call_stmt = CppExprStmt(expr_obj=CppRawExpr(text=call_expr))
+            return [call_stmt]
 
         # Pad call args with nullptr to match function definition (handles extra
         # actual args left over from Fortran calls with mismatched arg counts).

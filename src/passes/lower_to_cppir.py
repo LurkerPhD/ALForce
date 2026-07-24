@@ -265,11 +265,24 @@ class LowerToCppIRPass(Pass):
                 if vname.lower() in stmt_func_names:
                     continue  # statement function — don't shadow with var decl
                 if not any(isinstance(s, CppVarDecl) and s.name.lower() == vname.lower() for s in body):
-                    implicit_decls.append(CppVarDecl(
-                        name=_safe_ident(vname.lower()),
-                        type=cpp_type,
-                        init="{0}",
-                    ))
+                    from src.cpp_ir.cpp_types import CppArrayType as CArrType
+                    # Check global_symbols for array info (e.g. Cray pointer pointees)
+                    gs = getattr(ctx, 'global_symbols', {})
+                    gs_sym = gs.get(vname.lower())
+                    if gs_sym and getattr(gs_sym, 'is_array', False) and gs_sym.dimensions:
+                        extents = [str(d.upper) if d.upper and d.upper > 0 else "0" for d in gs_sym.dimensions]
+                        arr_type = CArrType(element_type=cpp_type or CppFundamentalType("f2c_integer", 4),
+                                           extents=extents)
+                        implicit_decls.append(CppVarDecl(
+                            name=_safe_ident(vname.lower()),
+                            type=arr_type,
+                        ))
+                    else:
+                        implicit_decls.append(CppVarDecl(
+                            name=_safe_ident(vname.lower()),
+                            type=cpp_type,
+                            init="{0}",
+                        ))
         body = implicit_decls + body
 
         # ── If unit has ENTRY points, hoist shared variables to file statics ──

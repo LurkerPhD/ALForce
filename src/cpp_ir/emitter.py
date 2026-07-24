@@ -345,6 +345,21 @@ def emit_translation_unit(tu: CppTranslationUnit) -> str:
             else:
                 cblock_funcs.append(func)
 
+    # Forward declarations for non-main functions (so main() can see them
+    # when it's outside extern "C").
+    from src.abi.calling import param_void_ptr_name as _pvn
+    fwd_seen = set()
+    for func in cblock_funcs:
+        params = []
+        for p in func.params:
+            params.append(f"void* {_pvn(p)}")
+        fwd_text = f"{emit_type(func.return_type)} {func.name}({', '.join(params)});"
+        if fwd_text not in fwd_seen:
+            lines.append(fwd_text)
+            fwd_seen.add(fwd_text)
+    if cblock_funcs:
+        lines.append("")
+
     if cblock_funcs or tu.forward_decls:
         lines.append('extern "C" {')
         for func in cblock_funcs:

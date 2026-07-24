@@ -361,46 +361,57 @@ class FortranASTToHIRPass(Pass):
                     tname = body.get("name", "").lower() if isinstance(body, dict) else ""
                 return tname
 
-            def _convert_value(v: dict):
-                """Convert a value dict to HirExpr, handling ImpliedDo as list."""
-                if isinstance(v, dict) and v.get("__type__") == "ImpliedDo":
-                    # Collect values from implied DO
-                    vals = []
-                    for cv in v.get("values", []):
-                        ve = self._convert_expr(cv)
-                        if ve is not None:
-                            vals.append(ve)
-                    return vals  # return list for array init
-                return None
+            def _target_value_count(t: dict) -> int:
+                """Number of values this target consumes."""
+                if isinstance(t, dict) and t.get("__type__") == "ImpliedDo":
+                    start_n = t.get("start", {})
+                    end_n = t.get("end", {})
+                    if isinstance(start_n, dict) and isinstance(end_n, dict):
+                        sv = start_n.get("value", 1) if start_n.get("__type__") == "Literal" else 1
+                        ev = end_n.get("value", 1) if end_n.get("__type__") == "Literal" else 1
+                        if isinstance(sv, (int, float)) and isinstance(ev, (int, float)):
+                            return int(ev) - int(sv) + 1
+                return 1
 
             pairs = []
-            if len(values) > len(targets):
-                for ti, t in enumerate(targets):
-                    if ti == len(targets) - 1:
-                        vals = [self._convert_expr(v) for v in values[ti:]
-                                if isinstance(v, dict) and self._convert_expr(v) is not None]
-                        pairs.append(HirDataPair(target=_target_name(t), value=vals[0] if vals else None,
-                                                 array_values=vals))
+            vi = 0
+            for ti, t in enumerate(targets):
+                tname = _target_name(t)
+                vcount = _target_value_count(t)
+                if not tname:
+                    vi += vcount
+                    continue
+                if isinstance(t, dict) and t.get("__type__") == "ImpliedDo":
+                    arr_name = t.get("body", {}).get("name", "").lower() if isinstance(t.get("body"), dict) else ""
+                    if arr_name and vcount > 1 and vi + vcount <= len(values):
+                        start_val = t.get("start", {}).get("value", 1) if isinstance(t.get("start"), dict) else 1
+                        for j in range(vcount):
+                            ve = self._convert_expr(values[vi + j]) if isinstance(values[vi + j], dict) else None
+                            if ve is not None:
+                                idx = int(start_val) + j if isinstance(start_val, int) else j + 1
+                                pairs.append(HirDataPair(target=f"{arr_name}({idx})", value=ve))
+                        vi += vcount
+                        continue
+                # Single target — consume 1 value, or all remaining for last bare identifier
+                if ti == len(targets) - 1 and vi < len(values):
+                    remaining = [self._convert_expr(v) for v in values[vi:]
+                                 if isinstance(v, dict) and self._convert_expr(v) is not None]
+                    # Only use array init if remaining > 1 AND target is a bare identifier
+                    is_bare_ident = not (isinstance(t, dict) and t.get("__type__") in ("ArrayRef",))
+                    if len(remaining) > 1 and is_bare_ident:
+                        ve = remaining[0]
+                        pairs.append(HirDataPair(target=tname, value=ve,
+                                                 array_values=remaining))
                     else:
-                        ve = self._convert_expr(values[ti]) if isinstance(values[ti], dict) else None
+                        # Single value or ArrayRef target — use element assign
+                        ve = self._convert_expr(values[vi]) if isinstance(values[vi], dict) else None
                         if ve is not None:
-                            pairs.append(HirDataPair(target=_target_name(t), value=ve))
-            else:
-                for t, v in zip(targets, values):
-                    tname = _target_name(t)
-                    if isinstance(t, dict) and t.get("__type__") == "ImpliedDo":
-                        # Implied DO DATA: emit as array init with all values
-                        vals = _convert_value(v) if False else []
-                        vals = [self._convert_expr(cv) for cv in values
-                                if isinstance(cv, dict) and self._convert_expr(cv) is not None]
-                        arr_name = t.get("body", {}).get("name", "").lower() if isinstance(t.get("body"), dict) else ""
-                        if arr_name and vals:
-                            pairs.append(HirDataPair(target=arr_name, value=vals[0] if vals else None,
-                                                     array_values=vals))
-                    else:
-                        ve = self._convert_expr(v) if isinstance(v, dict) else None
-                        if tname and ve is not None:
                             pairs.append(HirDataPair(target=tname, value=ve))
+                elif vi < len(values):
+                    ve = self._convert_expr(values[vi]) if isinstance(values[vi], dict) else None
+                    if ve is not None:
+                        pairs.append(HirDataPair(target=tname, value=ve))
+                vi += 1
             if pairs:
                 return HirDataStmt(pairs=pairs, label=label)
             return None

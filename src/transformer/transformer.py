@@ -3771,6 +3771,7 @@ class FortranToCppTransformer:
 
     def _format_to_str(self, stmt: dict) -> Optional[str]:
         """Convert a FORMAT specifier to a C++ string expression."""
+        import re
         fmt_label = stmt.get("fmt_label", 0)
         fmt = stmt.get("fmt")
 
@@ -3785,13 +3786,22 @@ class FortranToCppTransformer:
         if isinstance(fmt, str):
             # fmt is like "'(a, i3)'" — Fortran single-quoted
             inner = fmt.strip("'")
+            had_hollerith = bool(re.search(r'\d+[hH]', inner))
             inner = self._convert_hollerith(inner)
+            # Pure Hollerith format (e.g. '(1hb)' → '(b)'): the content inside
+            # parens has no format descriptors — emit as CHARACTER literal.
+            if had_hollerith and re.match(r'\([a-zA-Z \t]+\)$', inner):
+                return f"\"'{self._cpp_escape_format(inner[1:-1])}'\""
             return f'"{self._cpp_escape_format(inner)}"'
         if isinstance(fmt, dict):
             ft = fmt.get("__type__", "")
             if ft == "Literal" and fmt.get("lit_type") == "CHARACTER":
                 raw = str(fmt.get("value", "")).strip("'")
+                had_hollerith = bool(re.search(r'\d+[hH]', raw))
                 raw = self._convert_hollerith(raw)
+                # Pure Hollerith format — emit as CHARACTER literal
+                if had_hollerith and re.match(r'\([a-zA-Z \t]+\)$', raw):
+                    return f"\"'{self._cpp_escape_format(raw[1:-1])}'\""
                 return f'"{self._cpp_escape_format(raw)}"'
         return None
 

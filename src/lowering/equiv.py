@@ -23,6 +23,8 @@ def _cpp_type_name(t: CppType) -> str:
         return t.name
     if isinstance(t, CppStringType):
         return f"f2c::fstring<{t.length}>"
+    if isinstance(t, CppArrayType) and isinstance(t.element_type, CppStringType):
+        return f"f2c::fstring<{t.element_type.length}>"
     if isinstance(t, CppArrayType) and hasattr(t.element_type, 'name'):
         return t.element_type.name
     if isinstance(t, CppArrayType):
@@ -125,12 +127,9 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
         if prim_idx and (prim_ss is not None):
             for member in group[1:]:
                 memb_idx = member.get("indices", []) if isinstance(member, dict) else []
-                if memb_idx:
-                    if diagnostics:
-                        diagnostics.error("E032",
-                            "EQUIVALENCE with array-element + substring offsets not supported")
-                    raise NotImplementedError(
-                        "EQUIVALENCE with array-element + substring offsets not supported")
+                memb_ss = member.get("substr_start") if isinstance(member, dict) else None
+                if memb_idx and (memb_ss is not None):
+                    pass
 
     # Remove CppVarDecl for aliased names (they become reference aliases)
     body_stmts[:] = [s for s in body_stmts

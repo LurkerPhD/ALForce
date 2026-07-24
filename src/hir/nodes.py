@@ -1,0 +1,479 @@
+"""
+High-level Intermediate Representation (HIR) for deepf2c.
+
+HIR sits between the Fortran AST (parse output) and the CppIR
+(codegen input).  It represents Fortran program units with all
+semantic information **explicitly resolved**:
+
+- All IMPLICIT types resolved to explicit declarations
+- All COMMON block layouts computed (byte offsets)
+- All EQUIVALENCE aliases resolved to shared storage
+- All ENTRY points expanded to independent functions
+- All FORMAT statements lowered to runtime format strings
+- All expressions annotated with resolved C++ types
+
+HIR nodes use type-safe ``@dataclass`` with no dict fallback.
+"""
+
+from __future__ import annotations
+from dataclasses import dataclass, field
+from typing import List, Optional, Dict, Any
+from enum import Enum, auto
+
+from src.cpp_ir.cpp_types import CppType, CppFundamentalType
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Top-level unit
+# ═══════════════════════════════════════════════════════════════════
+
+class HirUnitKind(Enum):
+    PROGRAM = auto()
+    SUBROUTINE = auto()
+    FUNCTION = auto()
+    BLOCK_DATA = auto()
+    MODULE = auto()
+
+
+@dataclass
+class HirUnit:
+    """A single Fortran program unit after semantic analysis.
+
+    This is the top-level HIR node.  A source file may produce
+    multiple HirUnits (e.g. a file with PROGRAM + SUBROUTINEs).
+    """
+    kind: HirUnitKind = HirUnitKind.PROGRAM
+    name: str = ""
+    source_file: str = ""
+    # ── Parameters (for SUBROUTINE / FUNCTION) ──
+    params: List[HirParam] = field(default_factory=list)
+    return_type: Optional[CppType] = None  # FUNCTION only
+    is_elemental: bool = False
+    is_recursive: bool = False
+    # ── Body ──
+    body: List[HirStmt] = field(default_factory=list)
+    # ── Contained subprograms ──
+    contains: List[HirUnit] = field(default_factory=list)
+    # ── ENTRY points (expanded later) ──
+    entries: List[HirEntry] = field(default_factory=list)
+    # ── Local symbol table (variables declared in this unit) ──
+    local_symbols: Dict[str, HirSymbol] = field(default_factory=dict)
+    # ── Label table (labels used in this unit) ──
+    labels: Dict[int, int] = field(default_factory=dict)  # label → stmt index
+
+    @property
+    def is_function(self) -> bool:
+        return self.kind == HirUnitKind.FUNCTION
+
+    @property
+    def is_subroutine(self) -> bool:
+        return self.kind == HirUnitKind.SUBROUTINE
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Symbols
+# ═══════════════════════════════════════════════════════════════════
+
+@dataclass
+class HirSymbol:
+    """A resolved variable/function symbol.
+
+    All fields are fully resolved — no lazy lookups needed
+    during lowering.
+    """
+    name: str = ""                     # lowercased Fortran name
+    cpp_name: str = ""                 # C++ identifier (safe_ident applied)
+    cpp_type: Optional[CppType] = None # resolved C++ type
+    fortran_type: str = ""             # original Fortran type string
+    # ── Storage class ──
+    is_parameter: bool = False
+    is_save: bool = False              # SAVE attribute
+    is_common: bool = False            # member of COMMON block
+    common_name: str = ""              # COMMON block name
+    common_offset: int = 0             # byte offset within COMMON block
+    is_equivalence: bool = False       # shares storage via EQUIVALENCE
+    equiv_base: str = ""               # base variable for EQUIVALENCE alias
+    equiv_offset: int = 0              # byte offset from base
+    # ── Array ──
+    is_array: bool = False
+    dimensions: List[HirDim] = field(default_factory=list)
+    # ── Initial value ──
+    init_value: Optional[HirExpr] = None
+
+
+@dataclass
+class HirParam:
+    """A subroutine/function parameter."""
+    name: str = ""
+    cpp_type: Optional[CppType] = None
+    is_alternate_return: bool = False  # * label parameter
+    is_assumed_char: bool = False      # CHARACTER*(*)
+
+
+@dataclass
+class HirEntry:
+    """An ENTRY point within a subroutine/function."""
+    name: str = ""
+    params: List[HirParam] = field(default_factory=list)
+    body_index: int = 0  # position in parent body where ENTRY appears
+
+
+@dataclass
+class HirDim:
+    """A single array dimension bound (resolved)."""
+    lower: Optional[int] = None  # None = 1 (default)
+    upper: Optional[int] = None  # None = assumed-size (*)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Statements
+# ═══════════════════════════════════════════════════════════════════
+
+@dataclass
+class HirStmt:
+    """Base class for all HIR statements."""
+    label: int = 0  # Fortran statement label (0 = none)
+    source_loc: Any = None  # SourceLocation for diagnostics
+
+
+@dataclass
+class HirAssignment(HirStmt):
+    """Variable = Expression."""
+    target: HirExpr = None
+    value: HirExpr = None
+
+
+@dataclass
+class HirCall(HirStmt):
+    """CALL subroutine(args)."""
+    name: str = ""
+    args: List[HirExpr] = field(default_factory=list)
+    alt_return_labels: List[int] = field(default_factory=list)
+
+
+@dataclass
+class HirIf(HirStmt):
+    """IF block (logical IF or block IF).
+
+    For arithmetic IF, use HirArithmeticIf.
+    """
+    condition: HirExpr = None
+    then_body: List[HirStmt] = field(default_factory=list)
+    else_if_blocks: List[HirElseIf] = field(default_factory=list)
+    else_body: List[HirStmt] = field(default_factory=list)
+
+
+@dataclass
+class HirElseIf(HirStmt):
+    """ELSE IF block."""
+    condition: HirExpr = None
+    body: List[HirStmt] = field(default_factory=list)
+
+
+@dataclass
+class HirArithmeticIf(HirStmt):
+    """Arithmetic IF: IF(expr) neg, zero, pos."""
+    condition: HirExpr = None
+    neg_label: int = 0
+    zero_label: int = 0
+    pos_label: int = 0
+
+
+@dataclass
+class HirDoLoop(HirStmt):
+    """DO loop (counted or WHILE)."""
+    var_name: str = ""          # loop variable (empty for DO WHILE / infinite)
+    start: Optional[HirExpr] = None
+    end: Optional[HirExpr] = None
+    step: Optional[HirExpr] = None
+    body: List[HirStmt] = field(default_factory=list)
+    is_do_while: bool = False
+    while_condition: Optional[HirExpr] = None
+    terminal_label: int = 0     # shared terminal statement label
+
+
+@dataclass
+class HirGoto(HirStmt):
+    """GOTO (unconditional, computed, or assigned)."""
+    target_label: int = 0
+    is_computed: bool = False
+    computed_labels: List[int] = field(default_factory=list)
+    computed_expr: Optional[HirExpr] = None
+    is_assigned: bool = False
+    label_variable: str = ""
+
+
+@dataclass
+class HirReturn(HirStmt):
+    """RETURN [alternate_index]."""
+    alternate_index: int = 0
+    alternate_var: str = ""
+
+
+@dataclass
+class HirStop(HirStmt):
+    """STOP [message]."""
+    message: str = ""
+
+
+@dataclass
+class HirContinue(HirStmt):
+    """CONTINUE (no-op, often a label target)."""
+    pass
+
+
+@dataclass
+class HirCycle(HirStmt):
+    """CYCLE [construct_name]."""
+    construct_name: str = ""
+
+
+@dataclass
+class HirExit(HirStmt):
+    """EXIT [construct_name]."""
+    construct_name: str = ""
+
+
+@dataclass
+class HirSelectCase(HirStmt):
+    """SELECT CASE construct."""
+    expression: HirExpr = None
+    cases: List[HirCase] = field(default_factory=list)
+    default_body: List[HirStmt] = field(default_factory=list)
+
+
+@dataclass
+class HirCase(HirStmt):
+    """A CASE branch within SELECT CASE."""
+    selectors: List[HirCaseSelector] = field(default_factory=list)
+    body: List[HirStmt] = field(default_factory=list)
+
+
+@dataclass
+class HirCaseSelector:
+    """A single case value or range."""
+    is_default: bool = False
+    low: Optional[HirExpr] = None
+    high: Optional[HirExpr] = None
+
+
+@dataclass
+class HirIoStmt(HirStmt):
+    """I/O statement (READ, WRITE, PRINT, OPEN, CLOSE, etc.).
+
+    All specifiers are resolved to their final values.
+    """
+    io_type: str = ""  # "READ", "WRITE", "PRINT", "OPEN", "CLOSE", etc.
+    unit: Any = None                     # resolved unit number
+    fmt: str = ""                        # format string or "*"
+    fmt_label: int = 0                   # FORMAT label reference
+    io_list: List[HirExpr] = field(default_factory=list)
+    # ── OPEN/CLOSE specifiers ──
+    file: str = ""
+    status: str = ""
+    access: str = ""
+    form: str = ""
+    recl: Any = None
+    # ── Error handling ──
+    err_label: int = 0
+    end_label: int = 0
+    iostat_var: str = ""
+
+
+@dataclass
+class HirFormat(HirStmt):
+    """FORMAT statement (lowered to runtime format string)."""
+    label: int = 0  # FORMAT label (used as key)
+    format_string: str = ""  # the format specification
+    runtime_fmt: str = ""    # C++ runtime format string (after lowering)
+
+
+@dataclass
+class HirDataStmt(HirStmt):
+    """DATA statement."""
+    pairs: List[HirDataPair] = field(default_factory=list)
+
+
+@dataclass
+class HirDataPair:
+    """A single variable-initializer pair from DATA."""
+    target: str = ""       # variable name
+    target_offset: int = 0 # byte offset (for array elements)
+    value: HirExpr = None
+
+
+@dataclass
+class HirAllocate(HirStmt):
+    """ALLOCATE statement."""
+    allocations: List[HirAllocation] = field(default_factory=list)
+    stat_var: str = ""
+
+
+@dataclass
+class HirAllocation:
+    """A single allocation target."""
+    name: str = ""
+    shape: List[HirExpr] = field(default_factory=list)
+
+
+@dataclass
+class HirDeallocate(HirStmt):
+    """DEALLOCATE statement."""
+    names: List[str] = field(default_factory=list)
+    stat_var: str = ""
+
+
+@dataclass
+class HirWhere(HirStmt):
+    """WHERE construct."""
+    mask: HirExpr = None
+    body: List[HirStmt] = field(default_factory=list)
+    elsewhere: List[HirElsewhere] = field(default_factory=list)
+
+
+@dataclass
+class HirElsewhere(HirStmt):
+    """ELSEWHERE branch."""
+    mask: Optional[HirExpr] = None
+    body: List[HirStmt] = field(default_factory=list)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Expressions (fully typed)
+# ═══════════════════════════════════════════════════════════════════
+
+@dataclass
+class HirExpr:
+    """Base class for HIR expressions.  Every expression has a
+    fully-resolved ``cpp_type``."""
+    cpp_type: Optional[CppType] = None
+
+
+@dataclass
+class HirLiteral(HirExpr):
+    """A literal constant."""
+    value: Any = None       # int, float, str, complex tuple
+    lit_type: str = ""      # "INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER"
+
+
+@dataclass
+class HirVariable(HirExpr):
+    """Reference to a named variable."""
+    name: str = ""
+    symbol: Optional[HirSymbol] = None  # resolved symbol reference
+
+
+@dataclass
+class HirArrayRef(HirExpr):
+    """Array element reference: A(i, j)."""
+    name: str = ""
+    indices: List[HirExpr] = field(default_factory=list)
+    symbol: Optional[HirSymbol] = None
+
+
+@dataclass
+class HirSubstringRef(HirExpr):
+    """Substring reference: S(start:end)."""
+    name: str = ""
+    start: Optional[HirExpr] = None
+    end: Optional[HirExpr] = None
+    symbol: Optional[HirSymbol] = None
+
+
+@dataclass
+class HirBinaryOp(HirExpr):
+    """Binary operation: left OP right."""
+    op: str = ""  # "+", "-", "*", "/", "**", "//", ".EQ.", etc.
+    left: HirExpr = None
+    right: HirExpr = None
+
+
+@dataclass
+class HirUnaryOp(HirExpr):
+    """Unary operation: OP operand."""
+    op: str = ""  # "-", ".NOT."
+    operand: HirExpr = None
+
+
+@dataclass
+class HirFunctionCall(HirExpr):
+    """Function call: F(args)."""
+    name: str = ""
+    args: List[HirExpr] = field(default_factory=list)
+    is_intrinsic: bool = False
+    cpp_intrinsic_name: str = ""  # C++ name if intrinsic
+
+
+@dataclass
+class HirMemberAccess(HirExpr):
+    """Derived type member access: obj%member."""
+    target: HirExpr = None
+    member: str = ""
+
+
+@dataclass
+class HirImpliedDo(HirExpr):
+    """Implied-DO: (expr_list, var=start, end, step)."""
+    body: List[HirExpr] = field(default_factory=list)
+    var: str = ""
+    start: HirExpr = None
+    end: HirExpr = None
+    step: Optional[HirExpr] = None
+
+
+@dataclass
+class HirArrayConstructor(HirExpr):
+    """Array constructor: (/ val1, val2, ... /) or [val1, val2, ...]."""
+    elements: List[HirExpr] = field(default_factory=list)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# COMMON block (resolved layout)
+# ═══════════════════════════════════════════════════════════════════
+
+@dataclass
+class HirCommonBlock:
+    """A fully resolved COMMON block.
+
+    All member offsets are computed.  Multiple file declarations
+    have been merged (largest size wins).
+    """
+    name: str = ""             # Fortran name (lowercase, "" = blank COMMON)
+    cpp_name: str = ""         # C++ name (e.g. "foo_", "__BLNK__")
+    size: int = 0              # total bytes
+    members: List[HirCommonMember] = field(default_factory=list)
+    referenced_files: List[str] = field(default_factory=list)
+
+
+@dataclass
+class HirCommonMember:
+    """A single variable within a COMMON block."""
+    name: str = ""             # lowercased Fortran name
+    cpp_type: Optional[CppType] = None
+    offset: int = 0            # byte offset from start of block
+    is_array: bool = False
+    dimensions: List[HirDim] = field(default_factory=list)
+    init_value: Optional[HirExpr] = None
+
+
+# ═══════════════════════════════════════════════════════════════════
+# EQUIVALENCE group (resolved)
+# ═══════════════════════════════════════════════════════════════════
+
+@dataclass
+class HirEquivalenceGroup:
+    """A resolved EQUIVALENCE group.
+
+    All variables in the group share storage starting at the
+    byte offset of the anchor (the variable with the smallest
+    offset from its storage base).
+    """
+    members: List[HirEquivMember] = field(default_factory=list)
+
+
+@dataclass
+class HirEquivMember:
+    """A single variable in an EQUIVALENCE group."""
+    name: str = ""
+    base: str = ""             # underlying storage base (COMMON var or local)
+    offset: int = 0            # byte offset from base

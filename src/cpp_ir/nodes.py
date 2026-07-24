@@ -114,6 +114,9 @@ class CppExprStmt(CppStatement):
 
     ``expr_obj`` is the single source of truth — a typed CppExpression
     node that can be rendered to C++ text.
+
+    For compatibility during migration, ``CppExprStmt.from_raw(text)``
+    creates a statement from a raw C++ string.
     """
     expr_obj: 'CppExpression' = None  # type: ignore[assignment]
 
@@ -121,11 +124,24 @@ class CppExprStmt(CppStatement):
         from src.cpp_ir.expressions import CppRawExpr
         if self.expr_obj is None:
             self.expr_obj = CppRawExpr(text="")
+        # Normalize: if constructed with bare string, wrap in CppRawExpr
+        elif isinstance(self.expr_obj, str):
+            self.expr_obj = CppRawExpr(text=self.expr_obj)
 
     @property
     def expr(self) -> str:
-        """Render the expression to string (compatibility view)."""
+        """Render the expression to string."""
         return self.expr_obj.render(None) if self.expr_obj else ""
+
+    @classmethod
+    def from_raw(cls, text: str) -> 'CppExprStmt':
+        """Create a CppExprStmt from raw C++ text (migration helper).
+
+        Prefer using typed expression objects directly.  This factory
+        exists for code that hasn't been migrated yet.
+        """
+        from src.cpp_ir.expressions import CppRawExpr
+        return cls(expr_obj=CppRawExpr(text=text))
 
 
 @dataclass

@@ -9,7 +9,7 @@ Performs cross-file analysis:
 - Call graph construction
 """
 
-from typing import List, Dict
+from typing import List, Dict, Optional
 from src.ast_nodes import (
     Program, Subroutine, Function, BlockData,
     Declaration, SymbolInfo, CommonBlockInfo, ASTNode, NodeType,
@@ -20,11 +20,23 @@ from src.ast_nodes import (
 class SemanticAnalyzer:
     """Cross-file semantic analysis for Fortran code."""
 
-    def __init__(self):
+    def __init__(self, diagnostics: 'DiagnosticCollector' = None):
         self.symbols: Dict[str, SymbolInfo] = {}  # global symbol table
         self.common_blocks: Dict[str, CommonBlockInfo] = {}
         self.call_graph: list = []
         self.warnings: list = []
+        # Diagnostic collector (shared across pipeline)
+        if diagnostics is None:
+            from src.diagnostics import DiagnosticCollector
+            diagnostics = DiagnosticCollector()
+        self.diagnostics = diagnostics
+
+    def _warn(self, code: str, message: str, file_id: str = "", line: int = 0):
+        """Emit a warning to both legacy list and DiagnosticCollector."""
+        self.warnings.append(message)
+        from src.diagnostics import SourceLocation
+        loc = SourceLocation(file=file_id, line=line, col=0) if file_id else None
+        self.diagnostics.warning(code, message, loc)
 
     def analyze(self, file_asts: List[dict]) -> dict:
         """
@@ -64,6 +76,7 @@ class SemanticAnalyzer:
             "common_blocks": self._serialize_common_blocks(),
             "call_graph": self.call_graph,
             "warnings": self.warnings,
+            "diagnostics": self.diagnostics.to_json(),
         }
 
     def _collect_symbols(self, unit: dict, file_id: str):

@@ -29,19 +29,7 @@ def expand_void_params(params) -> tuple:
     """
     # Lazy import to avoid circular dependency: caller loads cpp_ir → emitter → calling
     from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType, CppStringType
-
-    def _emit_type_str(t) -> str:
-        if isinstance(t, CppFundamentalType):
-            return t.name
-        if isinstance(t, CppStringType):
-            return f"f2c::fstring<{t.length}>"
-        if isinstance(t, CppArrayType):
-            elem = _emit_type_str(t.element_type)
-            prefix = "f2c::arr_view" if t.is_view else "f2c::arr"
-            if t.is_assumed_size:
-                return f"{prefix}<{elem}, 0>"
-            return f"{prefix}<{elem}, {len(t.extents)}>"
-        return "f2c_integer"
+    from src.abi.types import type_to_string as _emit_type_str
 
     void_params = [p for p in params if p.is_void_ptr and not p.is_assumed_char]
     assumed_char_params = [p for p in params if p.is_assumed_char]

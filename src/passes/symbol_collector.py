@@ -1,0 +1,321 @@
+"""
+Symbol collection pass.
+
+Walks the Fortran AST (dict-based, from parse.json) and populates
+the global symbol table.  This is the first HIR pass — it does NOT
+modify the AST, only collects information.
+
+Replaces the ad-hoc symbol collection currently scattered across
+``semantic/analyzer.py`` and ``transformer/transformer.py``.
+"""
+
+from __future__ import annotations
+from typing import Dict, List, Any
+
+from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.diagnostics import DiagnosticCollector, SourceLocation, DiagnosticSeverity
+from src.hir.nodes import (
+    HirSymbol, HirDim, HirCommonBlock, HirCommonMember,
+    HirUnitKind,
+)
+from src.cpp_ir.cpp_types import (
+    CppType, CppFundamentalType, CppArrayType, CppStringType,
+)
+from src.type_mapping import fortran_to_cpp_type, fortran_type_str_to_cpp, TypeMappingFlags
+
+
+class SymbolCollectorPass(Pass):
+    """Collect all symbols from Fortran AST into a global symbol table.
+
+    This pass:
+    1. Walks all program units in parse.json format
+    2. Extracts variable declarations (type, dimensions, COMMON, SAVE, etc.)
+    3. Extracts subroutine/function signatures
+    4. Builds COMMON block layouts (preliminary — sizes refined later)
+    5. Populates ``ctx.global_symbols`` and ``ctx.common_blocks``
+
+    Input:  parse_result dict (from parse.json)
+    Output: same parse_result dict, unmodified (side effect on ctx)
+    """
+
+    name = "symbol-collect"
+    description = "Collect Fortran symbols into global symbol table"
+    input_type = dict
+    output_type = dict
+
+    def __init__(self):
+        self._symbols: Dict[str, HirSymbol] = {}
+        self._common_blocks: Dict[str, HirCommonBlock] = {}
+        self._dc = DiagnosticCollector()
+
+    def run(self, ctx: PassContext, input_data: dict) -> PassResult:
+        self._symbols = {}
+        self._common_blocks = {}
+        self._dc = DiagnosticCollector()
+
+        flags = TypeMappingFlags(
+            int_width=ctx.int_width,
+            real_width=ctx.real_width,
+            name_suffix=ctx.name_suffix,
+        )
+
+        files = input_data.get("files", [])
+        for finfo in files:
+            if finfo.get("status") != "ok":
+                continue
+            file_id = finfo.get("id", "")
+            units = finfo.get("units", [])
+            for unit in units:
+                self._collect_unit(unit, file_id, flags)
+
+        # Merge COMMON blocks
+        self._merge_common_blocks()
+
+        # Write back to context
+        ctx.global_symbols = self._symbols
+        ctx.common_blocks = {
+            name: {
+                "name": cb.name,
+                "cpp_name": cb.cpp_name,
+                "size": cb.size,
+                "members": [
+                    {"name": m.name, "type": m.cpp_type.name if m.cpp_type else "",
+                     "offset": m.offset}
+                    for m in cb.members
+                ],
+                "files": cb.referenced_files,
+            }
+            for name, cb in self._common_blocks.items()
+        }
+
+        return PassResult.success(input_data)
+
+    # ── Unit-level collection ─────────────────────────────────
+
+    def _collect_unit(self, unit: dict, file_id: str, flags: TypeMappingFlags):
+        """Collect symbols from a single program unit."""
+        utype = unit.get("__type__", "")
+        uname = unit.get("name", "")
+
+        if utype == "Subroutine":
+            self._symbols[uname.lower()] = HirSymbol(
+                name=uname.lower(), cpp_name=uname.lower() + "_",
+            )
+            for p in unit.get("params", []):
+                if isinstance(p, dict) and p.get("type") == "variable":
+                    pname = p.get("name", "")
+                    if pname:
+                        self._symbols[pname.lower()] = HirSymbol(
+                            name=pname.lower(), cpp_name=pname.lower(),
+                        )
+            for entry in unit.get("entries", []):
+                ename = entry.get("name", "")
+                if ename:
+                    self._symbols[ename.lower()] = HirSymbol(
+                        name=ename.lower(), cpp_name=ename.lower() + "_",
+                    )
+        elif utype == "Function":
+            ret_type = unit.get("return_type", "")
+            ret_kind = unit.get("return_kind", 0)
+            self._symbols[uname.lower()] = HirSymbol(
+                name=uname.lower(), cpp_name=uname.lower() + "_",
+                fortran_type=ret_type,
+                cpp_type=self._fort_to_cpp(ret_type, ret_kind, flags),
+            )
+            for p in unit.get("params", []):
+                if isinstance(p, dict) and p.get("type") == "variable":
+                    pname = p.get("name", "")
+                    if pname:
+                        self._symbols[pname.lower()] = HirSymbol(
+                            name=pname.lower(), cpp_name=pname.lower(),
+                        )
+
+        # Recurse into CONTAINS
+        for child in unit.get("contains", []):
+            self._collect_unit(child, file_id, flags)
+
+        # Process body declarations
+        body = unit.get("body", [])
+        for stmt in body:
+            self._collect_declaration(stmt, file_id, flags)
+
+    def _collect_declaration(self, stmt: dict, file_id: str,
+                              flags: TypeMappingFlags):
+        """Extract symbols from a single declaration statement."""
+        if not isinstance(stmt, dict) or stmt.get("__type__") != "Declaration":
+            return
+
+        var_type = stmt.get("var_type", "")
+        common_name = stmt.get("common_name", "")
+        kind = stmt.get("kind", 0)
+        length = stmt.get("length", 0)
+        attributes = stmt.get("attributes", [])
+
+        if var_type == "PARAMETER":
+            return  # handled by a separate pass
+
+        if var_type == "COMMON":
+            for vi in stmt.get("variables", []):
+                vname = vi.get("name", "").lower()
+                if not vname:
+                    continue
+                ft = vi.get("type", "")
+                dims_raw = vi.get("dimension", [])
+                dims = self._parse_dims(dims_raw)
+                cl = vi.get("char_len", 0) or length
+                cpp_type = self._decl_to_cpp(ft, kind, cl, dims, flags)
+
+                block_name = common_name or "_BLANK_"
+                if block_name not in self._common_blocks:
+                    self._common_blocks[block_name] = HirCommonBlock(
+                        name=block_name,
+                        cpp_name=self._common_cpp_name(block_name, flags),
+                    )
+
+                sym = self._symbols.get(vname, HirSymbol(name=vname, cpp_name=vname))
+                sym.cpp_type = cpp_type
+                sym.fortran_type = ft
+                sym.is_common = True
+                sym.common_name = block_name
+                sym.is_array = len(dims) > 0
+                sym.dimensions = dims
+                self._symbols[vname] = sym
+            return
+
+        if var_type == "EXTERNAL":
+            for vi in stmt.get("variables", []):
+                vname = vi.get("name", "").lower()
+                if vname:
+                    if vname in self._symbols:
+                        self._symbols[vname].is_common = False  # mark external
+                    else:
+                        self._symbols[vname] = HirSymbol(
+                            name=vname, cpp_name=vname,
+                        )
+            return
+
+        if var_type == "SAVE":
+            for vi in stmt.get("variables", []):
+                vname = vi.get("name", "").lower()
+                if vname and vname in self._symbols:
+                    self._symbols[vname].is_save = True
+            return
+
+        if not var_type or var_type in ("IMPLICIT", "NAMELIST"):
+            return
+
+        # Regular type declaration
+        is_save = "SAVE" in [a.upper() for a in attributes]
+        is_param = "PARAMETER" in [a.upper() for a in attributes]
+        for vi in stmt.get("variables", []):
+            vname = vi.get("name", "").lower()
+            if not vname:
+                continue
+            ft = vi.get("type", var_type)
+            dims_raw = vi.get("dimension", [])
+            dims = self._parse_dims(dims_raw)
+            cl = vi.get("char_len", 0) or length
+            cpp_type = self._decl_to_cpp(ft, kind, cl, dims, flags)
+
+            sym = self._symbols.get(vname, HirSymbol(name=vname, cpp_name=vname))
+            sym.cpp_type = cpp_type
+            sym.fortran_type = ft
+            sym.is_array = len(dims) > 0
+            sym.dimensions = dims
+            sym.is_save = sym.is_save or is_save
+            sym.is_parameter = is_param
+            self._symbols[vname] = sym
+
+    # ── Helpers ───────────────────────────────────────────────
+
+    @staticmethod
+    def _parse_dims(dims_raw: list) -> List[HirDim]:
+        """Convert raw dimension list to HirDim list."""
+        result = []
+        for d in dims_raw:
+            if isinstance(d, list):
+                if len(d) >= 2:
+                    lo = d[0] if isinstance(d[0], int) else None
+                    hi = d[1] if isinstance(d[1], int) else None
+                elif len(d) == 1:
+                    lo = None
+                    hi = d[0] if isinstance(d[0], int) else None
+                else:
+                    lo, hi = None, None
+            elif isinstance(d, int):
+                lo, hi = None, d
+            else:
+                lo, hi = None, None
+            result.append(HirDim(lower=lo, upper=hi))
+        return result
+
+    @staticmethod
+    def _fort_to_cpp(fort_type: str, kind: int,
+                      flags: TypeMappingFlags) -> CppType:
+        """Map a Fortran type string to CppType."""
+        from src.ast_nodes import FortranType
+        ft = FortranType.from_decl(fort_type, kind, 0)
+        return fortran_to_cpp_type(ft, flags)
+
+    @staticmethod
+    def _decl_to_cpp(fort_type: str, kind: int, char_len: int,
+                      dims: List[HirDim],
+                      flags: TypeMappingFlags) -> CppType:
+        """Map a declaration type to CppType, including CHARACTER length."""
+        if fort_type == "CHARACTER" and char_len > 0:
+            return CppStringType(length=char_len)
+        if fort_type == "CHARACTER":
+            return CppFundamentalType("char", 1)
+        return SymbolCollectorPass._fort_to_cpp(fort_type, kind, flags)
+
+    @staticmethod
+    def _common_cpp_name(block_name: str, flags: TypeMappingFlags) -> str:
+        """Compute C++ name for a COMMON block."""
+        if not block_name or block_name == "_BLANK_":
+            return "__BLNK__"
+        return (block_name + flags.name_suffix).replace("-", "_").lower()
+
+    def _merge_common_blocks(self):
+        """Compute COMMON block sizes and assign member offsets.
+
+        Members are sorted by name for deterministic order.
+        Byte offsets are assigned sequentially (simplified —
+        a proper layout pass handles alignment later).
+        """
+        for block_name, cb in self._common_blocks.items():
+            # Collect members from symbols
+            members: List[HirCommonMember] = []
+            for sym_name, sym in self._symbols.items():
+                if sym.is_common and sym.common_name == block_name:
+                    members.append(HirCommonMember(
+                        name=sym_name,
+                        cpp_type=sym.cpp_type,
+                        is_array=sym.is_array,
+                        dimensions=sym.dimensions,
+                    ))
+
+            # Sort by name for deterministic layout
+            members.sort(key=lambda m: m.name)
+
+            # Assign offsets (simplified)
+            offset = 0
+            for m in members:
+                m.offset = offset
+                elem_size = 4  # simplified; proper pass handles this
+                if m.cpp_type:
+                    if isinstance(m.cpp_type, CppFundamentalType):
+                        elem_size = m.cpp_type.size
+                    elif isinstance(m.cpp_type, CppStringType):
+                        elem_size = m.cpp_type.length
+                if m.is_array:
+                    arr_size = 1
+                    for d in m.dimensions:
+                        if d.upper is not None and d.lower is not None:
+                            arr_size *= (d.upper - d.lower + 1)
+                        elif d.upper is not None:
+                            arr_size *= d.upper
+                    elem_size *= arr_size
+                offset += elem_size
+
+            cb.members = members
+            cb.size = offset

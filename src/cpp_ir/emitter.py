@@ -27,29 +27,6 @@ from src.abi.calling import param_void_ptr_name, expand_void_params
 from src.abi.types import type_to_string as emit_type
 
 
-# ── Type printing (pure) ───────────────────────────────────────
-
-def emit_type(t: CppType) -> str:
-    """Convert a ``CppType`` to its C++ source name."""
-    if isinstance(t, CppFundamentalType):
-        return t.name
-    if isinstance(t, CppStringType):
-        return f"f2c::fstring<{t.length}>"
-    if isinstance(t, CppArrayType):
-        elem = emit_type(t.element_type)
-        prefix = "f2c::arr_view" if t.is_view else "f2c::arr"
-        if t.is_assumed_size:
-            return f"{prefix}<{elem}, 0>"
-        return f"{prefix}<{elem}, {len(t.extents)}>"
-    if isinstance(t, CppPointerType):
-        if t.is_function:
-            return t.signature
-        return f"{emit_type(t.pointee_type)}*"
-    if isinstance(t, CppNamedType):
-        return t.name
-    return "f2c_integer"
-
-
 # ── Statement / body emission helpers ───────────────────────────
 
 def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int):

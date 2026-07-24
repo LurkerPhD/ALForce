@@ -61,7 +61,9 @@ class FortranToCppTransformer:
         cpp_text = emitter.emit_translation_unit(tu)
     """
 
-    def __init__(self, config: dict = None, symtab: SymbolTable = None):
+    def __init__(self, config: dict = None, symtab: SymbolTable = None,
+                 diagnostics: 'DiagnosticCollector' = None,
+                 ctx: 'PassContext' = None):
         self.config = config or {}
         self.int_width = self.config.get("int_width", 4)
         self.real_width = self.config.get("real_width", 4)
@@ -71,6 +73,12 @@ class FortranToCppTransformer:
             real_width=self.real_width,
         )
         self.symtab = symtab or SymbolTable(type_flags=self._type_flags)
+        if diagnostics is None:
+            from src.diagnostics import DiagnosticCollector
+            diagnostics = DiagnosticCollector()
+        self.diagnostics = diagnostics
+        # PassContext from the HIR pipeline (may be None for backward compat)
+        self.ctx = ctx
         self._func_def_file: Dict[str, str] = {}
         self._func_param_count: Dict[str, int] = {}  # func_name → number of formal params
         self._call_graph: List[dict] = []
@@ -276,9 +284,10 @@ class FortranToCppTransformer:
                     # do NOT emit them as separate extern "C" functions.
                     continue
             except Exception as exc:
-                # Any failure in unit transform → skip to old generator
+                # Any failure in unit transform → record and skip
                 import sys, traceback
-                print(f"[NEWCG] unit transform FAILED ({unit.get('__type__','?')} {unit.get('name','?')}): {exc}", file=sys.stderr)
+                msg = f"[NEWCG] unit transform FAILED ({unit.get('__type__','?')} {unit.get('name','?')}): {exc}"
+                self.diagnostics.error("E030", msg, SourceLocation(file=source_path))
                 traceback.print_exc(file=sys.stderr)
                 return None
 
@@ -641,11 +650,24 @@ class FortranToCppTransformer:
         return os.path.splitext(os.path.basename(path))[0]
 
     def _load_analyze(self, analyze_result: dict, parse_result: dict = None):
-        """Load cross-file information from semantic analysis."""
+        """Load cross-file information from semantic analysis.
+        
+        When PassContext (self.ctx) is available, prefers it over
+        analyze_result for symbols and COMMON blocks."""
+        # Prefer PassContext data when available
+        if self.ctx is not None:
+            if hasattr(self.ctx, 'common_blocks') and self.ctx.common_blocks:
+                self._common_blocks = list(self.ctx.common_blocks.values())
+            else:
+                self._common_blocks = (analyze_result or {}).get("common_blocks", [])
+        elif analyze_result:
+            self._common_blocks = analyze_result.get("common_blocks", [])
+        else:
+            self._common_blocks = []
+
         if not analyze_result:
             return
         self._call_graph = analyze_result.get("call_graph", [])
-        self._common_blocks = analyze_result.get("common_blocks", [])
         # Extract elemental function names from global_symbols
         self._elemental_funcs = set()
         gs = analyze_result.get("global_symbols", {})
@@ -1623,14 +1645,14 @@ class FortranToCppTransformer:
                 if name not in declared:
                     declared[name] = sym.cpp_type
 
-        all_idents: set = set()
-        for stmt in body:
-            self._collect_all_idents(stmt, all_idents)
-            if isinstance(stmt, dict) and stmt.get("__type__") == "DoLoop":
-                dv = stmt.get("var_name", "")
-                if dv:
-                    all_idents.add(dv.lower())
-        self.symtab.ensure_implicit_decls(all_idents)
+        # ── Resolve implicit types from HIR passes (no fallback) ──
+        if self.ctx is not None:
+            unit_name = unit.get("name", "implied")
+            file_id = getattr(self, '_current_file_id', '')
+            implicit_types = getattr(self.ctx, 'implicit_types', {}).get((file_id, unit_name))
+            if implicit_types:
+                for vname, cpp_type in implicit_types.items():
+                    self.symtab.declare(vname, cpp_type=cpp_type)
 
         for name, sym in self.symtab.items():
             if sym.sym_type == "VARIABLE" and sym.cpp_type is not None:
@@ -1886,6 +1908,8 @@ class FortranToCppTransformer:
                 for member in group[1:]:
                     memb_idx = member.get("indices", []) if isinstance(member, dict) else []
                     if memb_idx:
+                        self.diagnostics.error("E032",
+                            "EQUIVALENCE with array-element + substring offsets not supported")
                         raise NotImplementedError(
                             "EQUIVALENCE with array-element + substring offsets not supported")
         body_stmts[:] = [s for s in body_stmts

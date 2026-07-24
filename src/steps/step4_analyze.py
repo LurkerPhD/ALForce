@@ -32,8 +32,13 @@ def run_analyze(work_dir: str, parse_result: dict = None, force: bool = False) -
             "units": finfo.get("units", []),
         })
 
-    analyzer = SemanticAnalyzer()
+    from src.diagnostics import DiagnosticCollector
+    dc = DiagnosticCollector()
+    analyzer = SemanticAnalyzer(diagnostics=dc)
     result = analyzer.analyze(file_asts)
+
+    # Attach diagnostics from semantic analysis
+    result["diagnostics"] = dc.to_json()
 
     symbols = result.get("global_symbols", {})
     for finfo in parse_result["files"]:
@@ -56,6 +61,7 @@ def run_analyze(work_dir: str, parse_result: dict = None, force: bool = False) -
     print(f"  COMMON blocks: {len(result['common_blocks'])}")
     print(f"  Call graph edges: {len(result['call_graph'])}")
     print(f"  Warnings: {len(result['warnings'])}")
+    print(f"  Diagnostics: {dc.error_count} error(s), {dc.warning_count} warning(s)")
 
     return result
 

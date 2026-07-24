@@ -91,10 +91,17 @@ def parse_file(file_text: str, source_file: str, free_format: bool) -> dict:
     lexer = FortranLexer(file_text, source_file, free_format)
     tokens = lexer.tokenize()
 
+    # Create diagnostics collector for this file
+    from src.diagnostics import DiagnosticCollector
+    dc = DiagnosticCollector()
+
     # Parse
-    parser = FortranParser(tokens, source_file)
+    parser = FortranParser(tokens, source_file, diagnostics=dc)
     units = parser.parse()
     errors = parser.errors if hasattr(parser, 'errors') else []
+
+    # Collect parser diagnostics
+    parse_diags = dc.to_json()
 
     # Convert to dict
     units_dict = [ast_to_dict(u) for u in units]
@@ -108,6 +115,7 @@ def parse_file(file_text: str, source_file: str, free_format: bool) -> dict:
                     for t in tokens],
         "units": units_dict,
         "errors": result_errors,
+        "diagnostics": parse_diags,
         "warnings": [],
         "status": result_status,
     }

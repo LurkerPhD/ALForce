@@ -32,11 +32,17 @@ class ParseError(Exception):
 class FortranParser:
     """Recursive descent parser for Fortran 77/90."""
 
-    def __init__(self, tokens: List[Token], source_file: str = ""):
+    def __init__(self, tokens: List[Token], source_file: str = "",
+                 diagnostics: 'DiagnosticCollector' = None):
         self.tokens = tokens
         self.pos = 0
         self.source_file = source_file
         self.errors: list = []  # non-fatal parse errors from error recovery
+        # Lazy import to avoid circular dependency
+        if diagnostics is None:
+            from src.diagnostics import DiagnosticCollector
+            diagnostics = DiagnosticCollector()
+        self.diagnostics = diagnostics
         # Accumulated PARAMETER values: name.lower() -> int
         self._param_values: Dict[str, int] = {}
         # Accumulated NAMELIST group names: group_name.lower() -> bool
@@ -144,10 +150,27 @@ class FortranParser:
     def expect(self, kind: TokenKind, value: Optional[str] = None) -> Token:
         tok = self.advance()
         if tok.kind != kind:
+            self._emit_parse_error(f"Expected {kind.name}, got {tok.kind.name}", tok)
             raise ParseError(f"Expected {kind.name}", tok)
         if value is not None and tok.value.upper() != value.upper():
+            self._emit_parse_error(f"Expected '{value}', got '{tok.value}'", tok)
             raise ParseError(f"Expected '{value}'", tok)
         return tok
+
+    def _token_location(self, token: Token) -> 'SourceLocation':
+        """Create a SourceLocation from a Token."""
+        from src.diagnostics import SourceLocation
+        return SourceLocation(
+            file=self.source_file,
+            line=token.line,
+            col=token.col,
+        )
+
+    def _emit_parse_error(self, message: str, token: Token):
+        """Emit a parse error to the DiagnosticCollector."""
+        from src.diagnostics import Diagnostic
+        loc = self._token_location(token)
+        self.diagnostics.emit(Diagnostic.error("E010", message, loc))
 
     def match(self, kind: TokenKind, value: Optional[str] = None) -> bool:
         tok = self.peek()
@@ -407,6 +430,9 @@ class FortranParser:
             return parse_method()
         except ParseError as e:
             self.errors.append(str(e))
+            # Emit to DiagnosticCollector if a token context is available
+            tok = self.peek()
+            self._emit_parse_error(str(e), tok)
             self.skip_to_eol()
             return None
 

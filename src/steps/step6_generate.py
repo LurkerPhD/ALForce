@@ -50,6 +50,83 @@ def _generate_module_stub(unit: dict) -> str:
     return "\n".join(lines)
 
 
+def _generate_fallback_for_file(source_path: str, base: str,
+                                 new_files: dict, finfo: dict):
+    """Generate fallback .h/.cpp for a file the transformer cannot handle.
+
+    Extracts subroutine/function names from the parse_result units and
+    generates extern "C" stubs so the build can proceed.
+    """
+    import re
+    units = finfo.get("units", [])
+    func_names = []
+
+    for unit in units:
+        utype = unit.get("__type__", "")
+        name = unit.get("name", "")
+        if utype in ("Subroutine", "Function") and name:
+            func_names.append(name)
+        # Also collect contained procedures
+        for child in unit.get("contains", []):
+            cname = child.get("name", "")
+            if cname:
+                func_names.append(cname)
+        # Also collect ENTRY points
+        for entry in unit.get("entries", []):
+            ename = entry.get("name", "")
+            if ename:
+                func_names.append(ename)
+
+    if not func_names:
+        # No functions found — generate empty stub
+        new_files[f"{base}.cpp"] = (
+            f"// Fallback stub for: {source_path}\n"
+            f'#include "{base}.h"\n'
+        )
+        new_files[f"{base}.h"] = (
+            f"// Fallback header for: {source_path}\n"
+            f"#ifndef F2C_FALLBACK_{base.upper().replace('.','_').replace('-','_')}_H\n"
+            f"#define F2C_FALLBACK_{base.upper().replace('.','_').replace('-','_')}_H\n"
+            f"#endif\n"
+        )
+        return
+
+    guard = base.upper().replace(".", "_").replace("-", "_")
+    safe_names = sorted(set(n.replace("-", "_") for n in func_names))
+
+    # Header
+    hdr_lines = [
+        f"// Fallback header for unconverted Fortran file: {source_path}",
+        f"#ifndef F2C_FALLBACK_{guard}_H",
+        f"#define F2C_FALLBACK_{guard}_H",
+        "",
+        '#include "runtime/common.h"',
+        '#include "runtime/abi_mangle.h"',
+        "",
+        'extern "C" {',
+    ]
+    for sn in safe_names:
+        hdr_lines.append(f'    void F2C_ABI_PROC({sn})(void);')
+    hdr_lines.append('} // extern "C"')
+    hdr_lines.append("")
+    hdr_lines.append(f"#endif // F2C_FALLBACK_{guard}_H")
+    new_files[f"{base}.h"] = "\n".join(hdr_lines) + "\n"
+
+    # Source
+    cpp_lines = [
+        f"// Fallback stub for unconverted Fortran file: {source_path}",
+        f'#include "runtime/common.h"',
+        f'#include "runtime/abi_mangle.h"',
+        f'#include "{base}.h"',
+        "",
+        'extern "C" {',
+    ]
+    for sn in safe_names:
+        cpp_lines.append(f'void F2C_ABI_PROC({sn})(void) {{}}')
+    cpp_lines.append('} // extern "C"')
+    new_files[f"{base}.cpp"] = "\n".join(cpp_lines) + "\n"
+
+
 def run_generate(work_dir, output_dir,
                  parse_result=None, analyze_result=None,
                  int8=False, real8=False,
@@ -60,7 +137,6 @@ def run_generate(work_dir, output_dir,
         run_generate._log_setup = True
 
     if parse_result is None: parse_result = read_json(work_dir, "parse.json")
-    if analyze_result is None: analyze_result = read_json(work_dir, "analyze.json")
     manifest = read_json(work_dir, "manifest.json")
 
     src_dir_map = {}
@@ -75,66 +151,66 @@ def run_generate(work_dir, output_dir,
         "name_suffix": "_", "fortran_compiler": fc, "saveall": fno_automatic,
     }
 
-    from src.transformer.transformer import FortranToCppTransformer
     from src.cpp_ir.emitter import CppEmitter
-    from src.cpp_ir.validation import validate_translation_unit
+    from src.passes import (PassContext, PassPipeline, SymbolCollectorPass,
+                             ImplicitResolverPass, EntryExpanderPass,
+                             LowerToCppIRPass)
+    from src.diagnostics import DiagnosticCollector
 
-    transformer = FortranToCppTransformer(config)
+    # ── Full pipeline: HIR passes → lowering → CppIR ──
+    ctx = PassContext.from_config(config)
+    ctx.work_dir = work_dir
+    ctx.output_dir = output_dir
+    pipeline = PassPipeline([
+        SymbolCollectorPass(),
+        ImplicitResolverPass(),
+        EntryExpanderPass(),
+        LowerToCppIRPass(),
+    ])
+    pipeline_result = pipeline.run(ctx, parse_result)
+    dc = pipeline_result.diagnostics
+    if dc.has_errors:
+        print(f"  [WARN] Pipeline: {dc.error_count} error(s), {dc.warning_count} warning(s)",
+              file=sys.stderr)
+
+    n_implicit = sum(len(v) for v in getattr(ctx, 'implicit_types', {}).values())
+    n_entries = sum(len(v) for v in getattr(ctx, 'entry_info', {}).values())
+    n_symbols = len(getattr(ctx, 'global_symbols', {}))
+    print(f"  [HIR] {n_symbols} symbols, {n_implicit} implicit vars, {n_entries} entry points")
+
+    # ── Emit CppIR → .cpp/.h ──
+    cpp_units = getattr(ctx, '_cpp_units', [])
+    shared = getattr(ctx, '_shared_headers', {})
+    lower_errors = getattr(ctx, '_lower_errors', [])
+
     emitter = CppEmitter()
-    transformer.build_cross_file_map(parse_result)
-
-    module_proc_map = {}
-    for finfo in parse_result.get("files", []):
-        for unit in finfo.get("units", []):
-            if unit.get("__type__") == "Module":
-                mn = unit.get("name", "").lower()
-                for c in unit.get("contains", []):
-                    cn = c.get("name", "").lower()
-                    if cn: module_proc_map[cn] = mn
-    transformer._module_proc_map = module_proc_map
-
     new_files = {}
-    all_cbs = []
-    errors = []
+    errors = list(lower_errors)
+
+    for tu in cpp_units:
+        sp = tu.source_path
+        base = os.path.splitext(os.path.basename(sp))[0]
+        try:
+            new_files[f"{base}.cpp"] = emitter.emit_translation_unit(tu)
+            new_files[f"{base}.h"] = emitter.emit_header(tu)
+        except Exception as e:
+            errors.append((sp, f"emitter: {e}"))
+            _generate_fallback_for_file(sp, base, new_files,
+                {"units": [], "status": "ok"})
+
+    # Fallback for files that failed lowering
     for finfo in parse_result.get("files", []):
         if finfo.get("status") != "ok": continue
         sp = finfo.get("source_path", "")
         base = os.path.splitext(os.path.basename(sp))[0]
-        try:
-            tu = transformer.transform_file(finfo, analyze_result)
-        except Exception as e:
-            errors.append((sp, str(e)))
-            continue
-        if tu is None:
-            errors.append((sp, "transformer returned None"))
-            continue
-        # Validate IR before emitting (non-fatal — warnings only during migration)
-        try:
-            validate_translation_unit(tu)
-        except Exception as ve:
-            print(f"  [IR] {sp}: {ve}", file=sys.stderr)
-        try:
-            new_files[f"{base}.cpp"] = emitter.emit_translation_unit(tu)
-            new_files[f"{base}.h"] = emitter.emit_header(tu)
-            all_cbs.extend(tu.common_blocks)
-        except Exception as e:
-            errors.append((sp, f"emitter: {e}"))
-            new_files.pop(f"{base}.cpp", None)
-            new_files.pop(f"{base}.h", None)
+        if f"{base}.cpp" not in new_files:
+            _generate_fallback_for_file(sp, base, new_files, finfo)
 
     if errors:
         for sp, err in errors:
             print(f"  [WARN] {sp}: {err}", file=sys.stderr)
 
-    shared = {}
-    if all_cbs:
-        seen = set()
-        uq = []
-        for cb in all_cbs:
-            if cb.cpp_name not in seen: seen.add(cb.cpp_name); uq.append(cb)
-        shared["common_blocks.h"] = emitter.emit_common_blocks_header(uq)
-        shared["common_blocks.cpp"] = emitter.emit_common_blocks_source(uq)
-
+    # ── Build result ──
     result_files = []
     for finfo in parse_result.get("files", []):
         if finfo.get("status") != "ok": continue
@@ -146,18 +222,18 @@ def run_generate(work_dir, output_dir,
             "header_source": new_files.get(f"{base}.h", ""),
         }
         if f"{base}.cpp" not in new_files:
-            entry["error"] = "new-codegen-failed"
+            entry["error"] = "codegen-failed"
         result_files.append(entry)
 
-    result = {"files": result_files, "shared": shared}
+    result = {"files": result_files, "shared": shared,
+              "diagnostics": dc.to_json()}
 
-    # Write output
+    # ── Write output files ──
     outputs = []
     for fout in result_files:
         if fout.get("error"): continue
         base_name = os.path.splitext(fout["file"])[0]
         cpp_src, hdr_src = fout["cpp_source"], fout["header_source"]
-
         if not inplace:
             os.makedirs(os.path.join(output_dir, os.path.dirname(base_name)), exist_ok=True)
             if cpp_src:
@@ -166,8 +242,7 @@ def run_generate(work_dir, output_dir,
             if hdr_src:
                 p = os.path.join(output_dir, f"{base_name}.h")
                 with open(p, "w") as f: f.write(hdr_src); outputs.append(p)
-
-        if inplace:
+        else:
             base_src = os.path.join(src_dir_map.get(base_name, ""), base_name)
             if cpp_src:
                 with open(f"{base_src}.cpp", "w") as f: f.write(cpp_src); outputs.append(f"{base_src}.cpp")

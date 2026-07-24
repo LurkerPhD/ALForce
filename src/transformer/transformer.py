@@ -1273,6 +1273,9 @@ class FortranToCppTransformer:
             for i in range(ebody_pos, len(body)):
                 stmt = body[i]
                 if isinstance(stmt, dict):
+                    stmt_label = stmt.get("label", 0)
+                    if stmt_label:
+                        entry_body.append(CppLabel(label=stmt_label))
                     s = self._transform_statement(stmt, declared)
                     if s is not None:
                         for s_item in (s if isinstance(s, list) else [s]):
@@ -1325,29 +1328,31 @@ class FortranToCppTransformer:
             entry_body = entry_comm_refs + eq_stmts + entry_body
 
             # Check if entry GOTOs reference labels defined in the parent body
-            # section. If so, include the parent's fall-through statements.
-            entry_goto_targets: set = set()
-            for s in entry_body:
-                if isinstance(s, CppGoto) and s.label > 0:
-                    entry_goto_targets.add(s.label)
-            if entry_goto_targets:
-                for i in range(ebody_pos):
-                    stmt = body[i]
-                    if isinstance(stmt, dict):
-                        sl = stmt.get("label", 0)
-                        if sl > 0 and sl in entry_goto_targets:
-                            entry_body.append(CppLabel(label=sl))
-                            for j in range(i + 1, ebody_pos):
-                                ps = body[j]
-                                if isinstance(ps, dict):
-                                    psl = ps.get("label", 0)
-                                    if psl > 0:
-                                        entry_body.append(CppLabel(label=psl))
-                                    pstmts = self._transform_statement(ps, declared)
-                                    if pstmts is not None:
-                                        for p in pstmts if isinstance(pstmts, list) else [pstmts]:
-                                            entry_body.append(p)
-                            break
+            # section (before body_pos). This includes CppGoto AND CppExprStmt
+            # containing 'goto label_' (from alt-return dispatch).
+            def _collect_goto_labels(stmts):
+                result = set()
+                for s in stmts:
+                    if isinstance(s, CppGoto) and s.label > 0:
+                        result.add(s.label)
+                    if isinstance(s, CppExprStmt):
+                        import re
+                        m = re.search(r'goto label_(\d+)', s.expr)
+                        if m:
+                            result.add(int(m.group(1)))
+                    if isinstance(s, CppIf):
+                        result.update(_collect_goto_labels(s.then_body))
+                        result.update(_collect_goto_labels(s.else_body))
+                    if isinstance(s, CppCompound):
+                        result.update(_collect_goto_labels(s.stmts))
+                    if isinstance(s, CppFor):
+                        result.update(_collect_goto_labels(s.body))
+                    if isinstance(s, CppSwitch):
+                        for c in s.cases:
+                            result.update(_collect_goto_labels(c.body))
+                return result
+            entry_goto_targets = _collect_goto_labels(entry_body)
+
 
             e_alt_returns = entry.get("alternate_returns", 0)
             if e_alt_returns > 0:

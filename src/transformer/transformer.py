@@ -381,8 +381,18 @@ class FortranToCppTransformer:
                     )
                     blockdata_constructors.append(bd_func)
 
+        # Pre-scan: check if any unit in this file declares COMMON blocks
+        # (before transform populates _local_common_blocks).
+        local_has_common = False
+        for unit in units:
+            for stmt in unit.get("body", []):
+                if (isinstance(stmt, dict) and stmt.get("__type__") == "Declaration"
+                        and stmt.get("var_type") == "COMMON"):
+                    local_has_common = True
+                    break
+
         # Add common_blocks.h include if this file uses COMMON blocks
-        if self._file_uses_common(file_id):
+        if self._file_uses_common(file_id) or local_has_common:
             includes.append('"common_blocks.h"')
 
         # Build COMMON block refs for this file (from analyze.json)
@@ -508,6 +518,8 @@ class FortranToCppTransformer:
         for cb in self._common_blocks:
             if file_id in cb.get("files", []):
                 return True
+        if self._local_common_blocks:
+            return True
         return False
 
 

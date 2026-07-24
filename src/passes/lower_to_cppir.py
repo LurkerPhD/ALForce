@@ -300,13 +300,33 @@ class LowerToCppIRPass(Pass):
                     expr_obj=CppRawExpr(text=f"F2C_COMMON({cb.cpp_name.rstrip('_')}), {', '.join(cb_bindings)}")))
         body = common_body + body
 
-        # ── Resolve parameter types from declared variables ──
+        # ── Resolve parameter types from declared variables + global symbols ──
         for hp in hu.params:
             pname = hp.name.lower()
-            if pname in declared:
-                dt = declared[pname]
-                if dt is not None and hasattr(dt, 'name') and dt.name != 'void':
-                    hp.cpp_type = dt
+            # First check declared (from body declarations)
+            dt = declared.get(pname)
+            if dt is not None and hasattr(dt, 'name') and dt.name != 'void':
+                hp.cpp_type = dt
+            else:
+                # Fall back to global_symbols (parameter was declared in
+                # function signature but has no body HirDeclaration)
+                gs = getattr(ctx, 'global_symbols', {})
+                gs_sym = gs.get(pname)
+                if gs_sym and gs_sym.cpp_type:
+                    if getattr(gs_sym, 'is_array', False) and gs_sym.dimensions:
+                        # Construct CppArrayType with proper extents
+                        extents = []
+                        for d in gs_sym.dimensions:
+                            if d.upper is not None:
+                                lo = d.lower if d.lower is not None else 1
+                                extents.append(str(d.upper - lo + 1))
+                            else:
+                                extents.append("0")  # assumed-size: extent unknown
+                        from src.cpp_ir.cpp_types import CppArrayType
+                        hp.cpp_type = CppArrayType(
+                            element_type=gs_sym.cpp_type, extents=extents)
+                    else:
+                        hp.cpp_type = gs_sym.cpp_type
 
         # ── Parameters ──
         assumed_char = getattr(ctx, 'assumed_char_params', {}) or {}
@@ -337,6 +357,12 @@ class LowerToCppIRPass(Pass):
                     is_void_ptr=True))
 
         ret_type = hu.return_type if is_func and hu.return_type else CppFundamentalType("void", 0)
+        if is_func and (hu.return_type is None or (hasattr(hu.return_type, 'name') and hu.return_type.name == 'void')):
+            # Fall back to global_symbols for function return type
+            gs = getattr(ctx, 'global_symbols', {})
+            gs_sym = gs.get(name)
+            if gs_sym and gs_sym.cpp_type:
+                ret_type = gs_sym.cpp_type
 
         func_name = "main" if is_prog else (
             f"{name}_" if is_func else f"F2C_ABI_PROC({name})")
@@ -479,7 +505,13 @@ class LowerToCppIRPass(Pass):
             return None
         elif isinstance(stmt, HirReturn):
             is_prog = hu.kind == HirUnitKind.PROGRAM if hasattr(hu, 'kind') else False
-            return [CppReturn(value="0" if is_prog else "")]
+            is_func = hu.kind == HirUnitKind.FUNCTION if hasattr(hu, 'kind') else False
+            if is_func:
+                # Fortran function return: return the variable named after the function
+                return [CppReturn(value=hu.name.lower())]
+            if is_prog:
+                return [CppReturn(value="0")]
+            return [CppReturn(value="")]
         elif isinstance(stmt, HirStop):
             return [CppExprStmt(expr_obj=CppRawExpr(text="f2c::stop(0);"))]
         elif isinstance(stmt, HirContinue):
@@ -691,8 +723,8 @@ class LowerToCppIRPass(Pass):
         from src.cpp_ir.cpp_types import CppArrayType
         if isinstance(expr, HirVariable):
             sym = ctx.global_symbols.get(expr.name.lower())
-            if sym and sym.cpp_type:
-                if isinstance(sym.cpp_type, CppArrayType):
+            if sym:
+                if getattr(sym, 'is_array', False) or isinstance(getattr(sym, 'cpp_type', None), CppArrayType):
                     return f"{arg_str}.data()"
                 return f"&{arg_str}"
         # Non-variable: wrap in f2c_arg for void* conversion
@@ -855,6 +887,14 @@ class LowerToCppIRPass(Pass):
             return {"__type__": "UnaryOp", "op": expr.op,
                     "operand": self._hir_expr_to_dict(expr.operand)}
         elif isinstance(expr, HirFunctionCall):
+            # If this is actually an array access disguised as a function call
+            # (parser ambiguity: `a(i,j)` could be array or function),
+            # emit it as ArrayRef for io.py compatibility.
+            gs = getattr(self, '_global_symbols', {})
+            sym = gs.get(expr.name.lower())
+            if sym and getattr(sym, 'is_array', False):
+                indices = [self._hir_expr_to_dict(a) for a in expr.args]
+                return {"__type__": "ArrayRef", "name": expr.name, "indices": indices}
             return {"__type__": "FunctionCall", "name": expr.name,
                     "args": [self._hir_expr_to_dict(a) for a in expr.args],
                     "is_intrinsic": expr.is_intrinsic}
@@ -935,16 +975,35 @@ class LowerToCppIRPass(Pass):
             if op == ".NOT.": return f"(!{operand})"
             return f"({op}{operand})"
         elif isinstance(expr, HirFunctionCall):
-            args = [self._hir_expr_str(a) or "" for a in expr.args]
+            args_raw = [self._hir_expr_str(a) or "" for a in expr.args]
             name = expr.name.lower()
             # Intrinsic function → use C++ name, not ABI mangled name
             if expr.is_intrinsic:
                 from src.ast_nodes import FORTRAN_INTRINSIC_TO_C
                 c_name = FORTRAN_INTRINSIC_TO_C.get(expr.name.upper())
                 if c_name:
-                    return f"{c_name}({', '.join(args)})"
-            # Regular function → ABI mangled via F2C_ABI_PROC
-            return f"F2C_ABI_PROC({name})({', '.join(args)})"
+                    return f"{c_name}({', '.join(args_raw)})"
+            # Check if this is actually a local array variable being indexed,
+            # not a function call (Fortran parser emits FunctionCall for
+            # ambiguous `name(args)` — could be array or function).
+            gs = getattr(self, '_global_symbols', {})
+            sym = gs.get(name)
+            if sym and getattr(sym, 'is_array', False):
+                return f"{name}({', '.join(args_raw)})"
+            # Regular function → ABI mangled via F2C_ABI_PROC.
+            # Wrap array args with .data() for void* ABI.
+            args_abi = []
+            for a in expr.args:
+                arg_str = self._hir_expr_str(a) or ""
+                if arg_str:
+                    a_sym = gs.get(a.name.lower()) if hasattr(a, 'name') else None
+                    if a_sym and getattr(a_sym, 'is_array', False):
+                        args_abi.append(f"{arg_str}.data()")
+                    else:
+                        args_abi.append(arg_str)
+                else:
+                    args_abi.append("nullptr")
+            return f"F2C_ABI_PROC({name})({', '.join(args_abi)})"
         elif isinstance(expr, HirArrayConstructor):
             vals = [self._hir_expr_str(v) or "0" for v in expr.elements]
             return "{" + ", ".join(vals) + "}"

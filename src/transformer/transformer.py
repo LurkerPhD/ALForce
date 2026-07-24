@@ -114,6 +114,7 @@ class FortranToCppTransformer:
     def _reset_unit_state(self):
         """Reset per-unit state before transforming a new unit."""
         self._emitted_labels = set()
+        self._local_common_blocks = []
 
     def _collect_call_arg_counts(self, units: list):
         """Scan all units for CALL statements to track max actual args per callee.
@@ -1549,7 +1550,30 @@ class FortranToCppTransformer:
                     m0 = str(member_idx[0]) if not isinstance(member_idx[0], dict) else self._expr_str(member_idx[0]) or "1"
                     alias_text = f"{cpp_name}* {mname} = &{primary_name}(({p0} - {m0}) + 1);"
                 else:
-                    alias_text = f"{cpp_name}& {mname} = *reinterpret_cast<{cpp_name}*>(&{primary_name});"
+                    # If the alias variable has array dimensions, emit an
+                    # f2c::arr_view so that nums(i) bracket access works.
+                    if alias_is_arr and alias_dims:
+                        dim_strs = []
+                        for d in alias_dims:
+                            if isinstance(d, list):
+                                lo, hi = d[0], d[-1] if len(d) >= 2 else (1, d[0])
+                                if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
+                                    dim_strs.append(str(int(hi) - int(lo) + 1))
+                                elif isinstance(hi, (int, float)):
+                                    dim_strs.append(str(int(hi)))
+                                else:
+                                    dim_strs.append(str(hi))
+                            elif isinstance(d, (int, float)):
+                                dim_strs.append(str(int(d)))
+                            else:
+                                dim_strs.append(self._dim_to_str(d))
+                        dim_args = ", ".join(dim_strs)
+                        rank = len(dim_strs)
+                        alias_text = (f"f2c::arr_view<{cpp_name}, {rank}> {mname}"
+                                      f"(static_cast<{cpp_name}*>(&{primary_name}), "
+                                      f"std::array<int, {rank}>{{{dim_args}}});")
+                    else:
+                        alias_text = f"{cpp_name}& {mname} = *reinterpret_cast<{cpp_name}*>(&{primary_name});"
                 alias_stmts.append(CppExprStmt(expr=alias_text, expr_obj=CppRawExpr(text=alias_text)))
 
         # Insert after declarations

@@ -719,10 +719,15 @@ class FortranToCppTransformer:
         self._prepopulate_contained_names(contained_subs)
         body_stmts, declared = self._transform_unit_body(unit)
 
-        # Prepend CONTAINS subprograms as lambdas
+        # Prepend CONTAINS subprograms as lambdas — insert AFTER all variable
+        # declarations so parent scope variables are visible to [&] capture.
         if contained_subs:
             cont_lambdas = self._transform_contained_subs_as_lambdas(contained_subs, prog_name)
-            body_stmts = cont_lambdas + body_stmts
+            insert_at = 0
+            for i, s in enumerate(body_stmts):
+                if isinstance(s, CppVarDecl):
+                    insert_at = i + 1
+            body_stmts = body_stmts[:insert_at] + cont_lambdas + body_stmts[insert_at:]
 
         all_body: List[CppStatement] = []
         all_body.append(CppExprStmt(expr="f2c::init_command_args(argc, argv)", expr_obj=CppRawExpr(text="f2c::init_command_args(argc, argv)")))
@@ -879,6 +884,21 @@ class FortranToCppTransformer:
                         is_void_ptr=False,
                     ))
             self.symtab.exit_scope()
+            # Remove lambda-local declarations that shadow parent host variables.
+            # With [&] capture and lambdas placed after all parent decls, parent
+            # variables are accessible without redeclaration in lambda body.
+            if sub_body_stmts:
+                parent_vars = set()
+                for name, _ in self.symtab.items():
+                    vs = self.symtab.lookup(name)
+                    if vs and vs.sym_type == "VARIABLE" and not vs.is_parameter and not vs.is_common:
+                        parent_vars.add(name)
+                filtered = []
+                for s in sub_body_stmts:
+                    if isinstance(s, CppVarDecl) and s.name.lower() in parent_vars:
+                        continue
+                    filtered.append(s)
+                sub_body_stmts = filtered
             if stype == "Function":
                 ret_ft = FortranType.from_decl(sub.get("return_type", "INTEGER"),
                                                kind=sub.get("return_kind", 0), length=0)
@@ -929,10 +949,15 @@ class FortranToCppTransformer:
 
         body_stmts, declared = self._transform_unit_body(unit)
 
-        # Prepend CONTAINS subprograms as lambdas
+        # Prepend CONTAINS subprograms as lambdas — insert AFTER all variable
+        # declarations so parent scope variables are visible to [&] capture.
         if contained_subs:
             cont_lambdas = self._transform_contained_subs_as_lambdas(contained_subs, name)
-            body_stmts = cont_lambdas + body_stmts
+            insert_at = 0
+            for i, s in enumerate(body_stmts):
+                if isinstance(s, CppVarDecl):
+                    insert_at = i + 1
+            body_stmts = body_stmts[:insert_at] + cont_lambdas + body_stmts[insert_at:]
 
         comm_refs: List[CppStatement] = []
         equiv_skip = self._get_equiv_aliased_names(unit.get("body", []))
@@ -1714,10 +1739,15 @@ class FortranToCppTransformer:
         self._prepopulate_contained_names(contained_subs)
         body_stmts, declared = self._transform_unit_body(unit)
 
-        # Prepend CONTAINS subprograms as lambdas
+        # Prepend CONTAINS subprograms as lambdas — insert AFTER all variable
+        # declarations so parent scope variables are visible to [&] capture.
         if contained_subs:
             cont_lambdas = self._transform_contained_subs_as_lambdas(contained_subs, name)
-            body_stmts = cont_lambdas + body_stmts
+            insert_at = 0
+            for i, s in enumerate(body_stmts):
+                if isinstance(s, CppVarDecl):
+                    insert_at = i + 1
+            body_stmts = body_stmts[:insert_at] + cont_lambdas + body_stmts[insert_at:]
 
         # Add function name as local variable for return value
         func_var_name = name.lower()

@@ -1723,12 +1723,45 @@ class FortranToCppTransformer:
         value = self._expr_str(value_node)
         if target is None or value is None:
             return None
+
+        # CHARACTER literal assigned to INTEGER target: pack chars into
+        # little-endian integer (Hollerith-like Fortran behavior).
+        char_to_int_value = None
+        if (isinstance(target_node, dict) and target_node.get("__type__") == "Identifier"
+                and isinstance(value_node, dict) and value_node.get("__type__") == "Literal"
+                and value_node.get("lit_type") == "CHARACTER"):
+            tgt_name = target_node.get("name", "").lower()
+            tgt_sym = self.symtab.lookup(tgt_name)
+            if tgt_sym and tgt_sym.cpp_type and hasattr(tgt_sym.cpp_type, 'name'):
+                tgt_cpp_name = tgt_sym.cpp_type.name
+                if "f2c_integer" in tgt_cpp_name:
+                    raw = str(value_node.get("value", ""))
+                    if raw.startswith("'") and raw.endswith("'"):
+                        inner = raw[1:-1].replace("''", "'")
+                    elif raw.startswith('"') and raw.endswith('"'):
+                        inner = raw[1:-1].replace('""', '"')
+                    else:
+                        inner = raw
+                    int_size = self.int_width
+                    chars = inner[:int_size].ljust(int_size, ' ')
+                    val = 0
+                    for i in range(int_size):
+                        val |= ord(chars[i]) << (i * 8)
+                    char_to_int_value = str(val)
+                    value = char_to_int_value
+
         # Fix: RESULT (uppercase) from parser → lower-case variable name
         if target == "RESULT":
             target = "result"
         # Build typed expression object (migrating from string bridge)
         target_expr = self._transform_expr(target_node)
-        value_expr = self._transform_expr(value_node)
+        if char_to_int_value is not None:
+            value_expr = CppLiteral(value=char_to_int_value, lit_type="INTEGER")
+        else:
+            value_expr = self._transform_expr(value_node)
+        assign_expr = CppRawExpr(text=f"{target} = {value}")
+        if target_expr is not None and value_expr is not None:
+            assign_expr = CppRawExpr(text=f"{target_expr.render()} = {value_expr.render()}")
         assign_expr = CppRawExpr(text=f"{target} = {value}")
         if target_expr is not None and value_expr is not None:
             assign_expr = CppRawExpr(text=f"{target_expr.render()} = {value_expr.render()}")

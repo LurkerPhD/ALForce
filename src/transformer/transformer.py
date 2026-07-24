@@ -3257,7 +3257,23 @@ class FortranToCppTransformer:
         return [CppFor(init="", cond=cond_str, incr="", body=body_stmts, cond_obj=cond_obj)]
 
     def _transform_goto(self, stmt: dict) -> Optional[List[CppStatement]]:
-        """Transform a GOTO statement."""
+        """Transform a GOTO statement.
+        
+        Handles both regular GOTO (unconditional jump to label) and
+        assigned/assigned-computed GOTO: GO TO var, (L1, L2, ...)
+        which dispatches at runtime based on the value of var.
+        """
+        is_assigned = stmt.get("is_assigned", False)
+        if is_assigned:
+            label_var = stmt.get("label_variable", "").lower()
+            allowed = stmt.get("allowed_labels", [])
+            if label_var and allowed:
+                cases = []
+                for lbl in allowed:
+                    cases.append(f"case {lbl}: goto label_{lbl};")
+                switch = f"switch ({label_var}) {{ {' '.join(cases)} }}"
+                return [CppExprStmt(expr=switch, expr_obj=CppRawExpr(text=switch))]
+            return None
         target = stmt.get("target_label", 0)
         if target:
             return [CppGoto(label=target)]

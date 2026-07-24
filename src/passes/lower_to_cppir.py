@@ -642,6 +642,12 @@ class LowerToCppIRPass(Pass):
                     cpp_type = CppStringType(length=length)
                 elif vt in ("DOUBLE PRECISION", "DOUBLE"):
                     cpp_type = CppFundamentalType("f2c_double", 8)
+                elif vt in ("COMPLEX",):
+                    k = stmt.kind or 0
+                    if k >= 8:
+                        cpp_type = CppFundamentalType("f2c_dcomplex", 16)
+                    else:
+                        cpp_type = CppFundamentalType("f2c_complex", 8)
                 elif vt in ("REAL",):
                     # real*4 → f2c_r4(4), real*8 → f2c_r8(8)
                     k = stmt.kind or 0
@@ -704,19 +710,131 @@ class LowerToCppIRPass(Pass):
             declared[vname] = cpp_type
         return stmts if stmts else None
 
+    def _lower_hir_slice_assign(self, stmt, ctx):
+        """Lower a slice assignment (a(1:3) = expr) to a for loop.
+
+        Fortran array slices like a(1:3) = b(1:3, 2) - b(1:3, 1) are converted
+        to element-wise loops: for (i = lo; i <= hi; ++i) a(i) = b(i, 2) - b(i, 1);
+        """
+        from src.hir.nodes import HirArrayRef, HirSubstringRef
+        
+        if isinstance(stmt.target, HirSubstringRef):
+            tgt_name = stmt.target.name.lower()
+            lo_s = self._hir_expr_str(stmt.target.start) or "1"
+            hi_s = self._hir_expr_str(stmt.target.end) or lo_s
+        elif isinstance(stmt.target, HirArrayRef):
+            tgt_name = stmt.target.name.lower()
+            first_range = None
+            for i in stmt.target.indices:
+                if isinstance(i, (list, tuple)) and i:
+                    first_range = i
+                    break
+            if not first_range or len(first_range) < 2:
+                return None
+            lo_s = self._hir_expr_str(first_range[0]) or "1"
+            hi_s = self._hir_expr_str(first_range[1]) or lo_s
+        else:
+            return None
+        
+        loop_var = f"_f2c_s{getattr(self, '_cat_counter', 0)}"
+        self._cat_counter = getattr(self, '_cat_counter', 0) + 1
+        
+        # Build expressions with range indices replaced by loop variable
+        # Replace all occurrences of range [lo, hi] with the loop variable
+        def _replace_ranges(expr, lv):
+            if expr is None:
+                return None
+            from src.hir.nodes import (HirArrayRef, HirSubstringRef, 
+                HirBinaryOp, HirUnaryOp, HirVariable, HirFunctionCall,
+                HirLiteral, HirArrayConstructor, HirImpliedDo, HirMemberAccess)
+            if isinstance(expr, HirBinaryOp):
+                left = _replace_ranges(expr.left, lv)
+                right = _replace_ranges(expr.right, lv)
+                if left and right:
+                    op = expr.op
+                    op_map = {"+": "+", "-": "-", "*": "*", "/": "/", "**": "pow",
+                              ".EQ.": "==", ".NE.": "!=", ".LT.": "<", ".LE.": "<=",
+                              ".GT.": ">", ".GE.": ">=", ".AND.": "&&", ".OR.": "||",
+                              "//": "+"}
+                    cpp_op = op_map.get(op, op)
+                    if op == "**":
+                        return f"f2c::pow({left}, {right})"
+                    return f"({left} {cpp_op} {right})"
+                return None
+            if isinstance(expr, HirUnaryOp):
+                inner = _replace_ranges(expr.operand, lv)
+                if inner:
+                    op = expr.op
+                    if op == "-": return f"(-{inner})"
+                    if op == ".NOT.": return f"(!{inner})"
+                    return f"({op}{inner})"
+                return None
+            if isinstance(expr, HirFunctionCall):
+                args = [_replace_ranges(a, lv) for a in expr.args]
+                args_strs = [a for a in args if a]
+                name = expr.name.lower()
+                if expr.is_intrinsic:
+                    from src.ast_nodes import FORTRAN_INTRINSIC_TO_C
+                    c_name = FORTRAN_INTRINSIC_TO_C.get(expr.name.upper())
+                    if c_name:
+                        return f"{c_name}({', '.join(args_strs)})"
+                return f"{name}({', '.join(args_strs)})"
+            if isinstance(expr, HirLiteral):
+                return self._hir_literal_str(expr)
+            if isinstance(expr, HirVariable):
+                return expr.name.lower()
+            if isinstance(expr, HirArrayRef):
+                has_range = any(isinstance(i, (list, tuple)) for i in expr.indices)
+                if has_range:
+                    new_indices = []
+                    for i in expr.indices:
+                        if isinstance(i, (list, tuple)):
+                            new_indices.append(lv)
+                        else:
+                            new_indices.append(self._hir_expr_str(i) or "?")
+                    return f"{expr.name.lower()}({', '.join(new_indices)})"
+                return self._hir_expr_str(expr)
+            return self._hir_expr_str(expr)
+        
+        val_str = _replace_ranges(stmt.value, loop_var)
+        if val_str is None:
+            return None
+        
+        body = [CppExprStmt(expr_obj=CppRawExpr(
+            text=f"{tgt_name}({loop_var}) = {val_str}"))]
+        return [CppFor(
+            init=f"f2c_integer {loop_var} = {lo_s}",
+            cond_obj=CppRawExpr(text=f"{loop_var} <= {hi_s}"),
+            incr=f"++{loop_var}",
+            body=body)]
+    
     def _lower_hir_assign(self, stmt, ctx):
         """Lower HirAssignment to CppExprStmt.
 
         Detects statement functions (Fortran one-line F(x) = expr) where
         the target is an array reference on an undeclared variable.
-        Emits them as C++ lambdas: auto name = [](params) { return expr; };
+        Emits them as C++ lambdas.
 
         Also renames function return value assignments: if the target is the
         function name itself (e.g. `fun = 'x'` in function `fun`), the C++
         return variable uses the mangled name (`fun_`).
         """
-        from src.hir.nodes import HirArrayRef, HirVariable
+        from src.hir.nodes import HirArrayRef, HirSubstringRef, HirVariable
         is_stmt_func = False
+        
+        # Check for array slice assignment: target has range indices
+        is_slice = False
+        if isinstance(stmt.target, (HirArrayRef, HirSubstringRef)):
+            if isinstance(stmt.target, HirArrayRef):
+                if any(isinstance(i, (list, tuple)) for i in stmt.target.indices):
+                    is_slice = True
+            elif isinstance(stmt.target, HirSubstringRef):
+                if stmt.target.start is not None or stmt.target.end is not None:
+                    is_slice = True
+        
+        if is_slice:
+            return self._lower_hir_slice_assign(stmt, ctx)
+        
         if isinstance(stmt.target, HirArrayRef):
             name = stmt.target.name.lower()
             gs = getattr(self, '_global_symbols', {})
@@ -1038,7 +1156,13 @@ class LowerToCppIRPass(Pass):
         elif isinstance(expr, HirVariable):
             return {"__type__": "Identifier", "name": expr.name}
         elif isinstance(expr, HirArrayRef):
-            indices = [self._hir_expr_to_dict(i) for i in expr.indices]
+            indices = []
+            for i in expr.indices:
+                if isinstance(i, (list, tuple)):
+                    range_dict = [self._hir_expr_to_dict(x) for x in i if x is not None]
+                    indices.append(range_dict)
+                else:
+                    indices.append(self._hir_expr_to_dict(i))
             return {"__type__": "ArrayRef", "name": expr.name, "indices": indices}
         elif isinstance(expr, HirSubstringRef):
             lo = self._hir_expr_to_dict(expr.start)
@@ -1116,10 +1240,24 @@ class LowerToCppIRPass(Pass):
             return expr.name.lower()
         elif isinstance(expr, HirArrayRef):
             indices = []
+            has_range = any(isinstance(i, (list, tuple)) for i in expr.indices)
+            if has_range:
+                # Multi-dimensional slice: use .slice({lo1, hi1}, {lo2, hi2})
+                slice_args = []
+                for i in expr.indices:
+                    if isinstance(i, (list, tuple)):
+                        lo_s = self._hir_expr_str(i[0]) if i and i[0] is not None else "1"
+                        hi_s = self._hir_expr_str(i[1]) if len(i) > 1 and i[1] is not None else lo_s
+                        slice_args.append(f"{{{lo_s or '1'}, {hi_s or '1'}}}")
+                    else:
+                        # Scalar index in a slice context: emit as singleton range
+                        s = self._hir_expr_str(i) or "1"
+                        slice_args.append(f"{{{s}, {s}}}")
+                return f"{expr.name.lower()}.slice({', '.join(slice_args)})"
             for i in expr.indices:
                 s = self._hir_expr_str(i)
                 if s is None:
-                    indices.append("0")  # Fortran slice (:) → default index
+                    indices.append("0")
                 elif s == "?":
                     indices.append("0")
                 else:
@@ -1294,4 +1432,22 @@ class LowerToCppIRPass(Pass):
             # Escape for C++
             s = s.replace("\\", "\\\\").replace('"', '\\"')
             return f'"{s}"'
+        elif lit_type == "COMPLEX":
+            if isinstance(value, list) and len(value) >= 2:
+                def _extract_value(v):
+                    if isinstance(v, dict):
+                        return str(v.get("value", "0.0"))
+                    return str(v)
+                def _extract_type_suffix(v):
+                    if isinstance(v, dict):
+                        lt = v.get("lit_type", "REAL").upper()
+                        if lt == "DOUBLE":
+                            return ""
+                        if lt in ("INTEGER",):
+                            return ".0"
+                    return ""
+                re_val = _extract_value(value[0]) + _extract_type_suffix(value[0])
+                im_val = _extract_value(value[1]) + _extract_type_suffix(value[1])
+                return f"f2c_complex({re_val}, {im_val})"
+            return str(value)
         return str(value)

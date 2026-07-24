@@ -296,6 +296,12 @@ struct arr {
             std::copy(il.begin(), il.begin() + n, _start);
             return *this;
         }
+        // Assign from a 1D array (result of element-wise expression like a(1:3) = b(1:3) + c(1:3))
+        slice_proxy& operator=(const arr<T, 1>& src) {
+            int n = src.size() < _count ? src.size() : _count;
+            for (int i = 0; i < n; i++) _start[i] = src(i + 1);
+            return *this;
+        }
         int size() const { return _count; }
         int capacity() const { return _count; }
         T* data() { return _start; }
@@ -303,6 +309,32 @@ struct arr {
         T& operator[](int i) { return _start[i]; }
         const T& operator[](int i) const { return _start[i]; }
     };
+
+    // ── slice_proxy arithmetic operators (return arr<T,1>) ──
+    friend arr<T, 1> operator-(const slice_proxy& a, const slice_proxy& b) {
+        int n = std::min(a._count, b._count);
+        arr<T, 1> result({n});
+        for (int i = 0; i < n; i++) result._data[i] = a._start[i] - b._start[i];
+        return result;
+    }
+    friend arr<T, 1> operator+(const slice_proxy& a, const slice_proxy& b) {
+        int n = std::min(a._count, b._count);
+        arr<T, 1> result({n});
+        for (int i = 0; i < n; i++) result._data[i] = a._start[i] + b._start[i];
+        return result;
+    }
+    friend arr<T, 1> operator*(const slice_proxy& a, const slice_proxy& b) {
+        int n = std::min(a._count, b._count);
+        arr<T, 1> result({n});
+        for (int i = 0; i < n; i++) result._data[i] = a._start[i] * b._start[i];
+        return result;
+    }
+    friend arr<T, 1> operator/(const slice_proxy& a, const slice_proxy& b) {
+        int n = std::min(a._count, b._count);
+        arr<T, 1> result({n});
+        for (int i = 0; i < n; i++) result._data[i] = a._start[i] / b._start[i];
+        return result;
+    }
 
     // 1D slice: arr.slice({3, 10}) → elements 3..10
     template<int M = N, std::enable_if_t<M == 1, int> = 0>

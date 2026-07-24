@@ -454,13 +454,27 @@ class FortranASTToHIRPass(Pass):
             raw_indices = node.get("indices", [])
             # Detect range/slice: indices[i] is a list → a(1:2) style
             if raw_indices and isinstance(raw_indices[0], list):
-                # Substring/range reference: a(1:2)
-                range_pair = raw_indices[0]
-                start = self._convert_expr(range_pair[0]) if len(range_pair) > 0 else None
-                end = self._convert_expr(range_pair[1]) if len(range_pair) > 1 else None
-                return HirSubstringRef(
+                # Single range with 1D array or CHARACTER var → substring/slice
+                if len(raw_indices) == 1:
+                    # 1D slice: a(1:2) → HirSubstringRef (used for both strings and array slices)
+                    range_pair = raw_indices[0]
+                    start = self._convert_expr(range_pair[0]) if len(range_pair) > 0 else None
+                    end = self._convert_expr(range_pair[1]) if len(range_pair) > 1 else None
+                    return HirSubstringRef(
+                        name=node.get("name", "").lower(),
+                        start=start, end=end,
+                    )
+                # Multi-dimensional slice: a(1:2, 3) → HirArrayRef with mixed indices
+                conv_indices = []
+                for idx in raw_indices:
+                    if isinstance(idx, list):
+                        # Range: emit as list of HirExpr
+                        conv_indices.append([self._convert_expr(i) for i in idx])
+                    else:
+                        conv_indices.append(self._convert_expr(idx))
+                return HirArrayRef(
                     name=node.get("name", "").lower(),
-                    start=start, end=end,
+                    indices=conv_indices,
                 )
             return HirArrayRef(
                 name=node.get("name", "").lower(),

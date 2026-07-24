@@ -1681,7 +1681,13 @@ class LowerToCppIRPass(Pass):
         if isinstance(expr, HirLiteral):
             return self._hir_literal_str(expr)
         elif isinstance(expr, HirVariable):
-            return expr.name.lower()
+            # Map function name to mangled return variable (ifun → ifun_)
+            cur = getattr(self, '_current_unit_name', '')
+            entries = getattr(self, '_current_entry_names', set())
+            name = expr.name.lower()
+            if name == cur or name in entries:
+                return f"{name}_"
+            return name
         elif isinstance(expr, HirArrayRef):
             indices = []
             has_range = any(isinstance(i, (list, tuple)) for i in expr.indices)

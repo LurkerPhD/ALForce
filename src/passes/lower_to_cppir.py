@@ -150,6 +150,18 @@ class LowerToCppIRPass(Pass):
                 errors.append((source_path, "HIR lowering produced no functions"))
                 continue
 
+            # Build forward declarations from all generated functions
+            from src.abi.calling import param_void_ptr_name
+            seen_fwd = set()
+            for block in extern_blocks:
+                for func in block.functions:
+                    if func.name == "main":
+                        continue
+                    sig = self._build_fwd_decl(func, param_void_ptr_name)
+                    if sig and sig not in seen_fwd:
+                        forward_decls.append(sig)
+                        seen_fwd.add(sig)
+
             # ENTRY shared statics (PARAMETERs emitted locally, not globally)
             global_vars.extend(file_level_static_vars)
 
@@ -255,12 +267,32 @@ class LowerToCppIRPass(Pass):
 
         # ── COMMON refs ──
         common_body: List[CppStatement] = []
+        cb_bindings: List[str] = []
         for cb in common_blocks:
-            if hasattr(cb, 'members') and hasattr(cb, 'cpp_name'):
-                for m in cb.members:
-                    if hasattr(m, 'name') and m.name:
-                        common_body.append(CppExprStmt(expr_obj=CppRawExpr(
-                            text=f"f2c_integer& {m.name.lower()} = *reinterpret_cast<f2c_integer*>({cb.cpp_name});")))
+            if not (hasattr(cb, 'members') and hasattr(cb, 'cpp_name')):
+                continue
+            for m in cb.members:
+                if not (hasattr(m, 'name') and m.name):
+                    continue
+                mname = m.name.lower()
+                if m.is_array and m.array_extents:
+                    ext = ", ".join(m.array_extents)
+                    common_body.append(CppVarDecl(
+                        name=mname, type=CppFundamentalType("f2c_integer", 4),
+                        init=None))
+                    common_body.append(CppExprStmt(
+                        expr_obj=CppRawExpr(text=f"{mname}._dims = {{{ext}}}")))
+                else:
+                    mt = m.type
+                    mt_name = mt.name if hasattr(mt, 'name') else "f2c_integer"
+                    mt_size = mt.size if hasattr(mt, 'size') else 4
+                    common_body.append(CppVarDecl(
+                        name=mname, type=CppFundamentalType(mt_name, mt_size),
+                        init=None))
+                cb_bindings.append(mname)
+            if cb_bindings:
+                common_body.append(CppExprStmt(
+                    expr_obj=CppRawExpr(text=f"F2C_COMMON({cb.cpp_name.rstrip('_')}), {', '.join(cb_bindings)}")))
         body = common_body + body
 
         # ── Parameters ──
@@ -345,12 +377,26 @@ class LowerToCppIRPass(Pass):
 
         # COMMON refs for entry
         common_stmts: List[CppStatement] = []
+        entry_cb_bindings: List[str] = []
         for cb in common_blocks:
-            if hasattr(cb, 'members') and hasattr(cb, 'cpp_name'):
-                for m in cb.members:
-                    if hasattr(m, 'name') and m.name:
-                        common_stmts.append(CppExprStmt(expr_obj=CppRawExpr(
-                            text=f"f2c_integer& {m.name.lower()} = *reinterpret_cast<f2c_integer*>({cb.cpp_name});")))
+            if not (hasattr(cb, 'members') and hasattr(cb, 'cpp_name')):
+                continue
+            for m in cb.members:
+                if not (hasattr(m, 'name') and m.name):
+                    continue
+                mname = m.name.lower()
+                if m.is_array and m.array_extents:
+                    ext = ", ".join(m.array_extents)
+                    common_stmts.append(CppVarDecl(name=mname, type=CppFundamentalType("f2c_integer", 4), init=None))
+                    common_stmts.append(CppExprStmt(expr_obj=CppRawExpr(text=f"{mname}._dims = {{{ext}}}")))
+                else:
+                    mt = m.type
+                    mt_name = mt.name if hasattr(mt, 'name') else "f2c_integer"
+                    mt_size = mt.size if hasattr(mt, 'size') else 4
+                    common_stmts.append(CppVarDecl(name=mname, type=CppFundamentalType(mt_name, mt_size), init=None))
+                entry_cb_bindings.append(mname)
+            if entry_cb_bindings:
+                common_stmts.append(CppExprStmt(expr_obj=CppRawExpr(text=f"F2C_COMMON({cb.cpp_name.rstrip('_')}), {', '.join(entry_cb_bindings)}")))
         entry_body = common_stmts + entry_body
 
         return CppFunction(
@@ -444,14 +490,14 @@ class LowerToCppIRPass(Pass):
             if vname in declared:
                 continue
 
-            # PARAMETER → local const or constexpr, skip regular decl
+            # PARAMETER → local variable (no const/constexpr — Fortran PARAMETERs
+            # can be re-declared or used as modifiable targets in entry points)
             if vname in param_map:
                 ptype, pinit = param_map[vname]
                 declared[vname] = ptype
-                is_int = hasattr(ptype, 'name') and ptype.name in ("f2c_integer", "f2c_real", "f2c_double", "int", "float", "double", "f2c_logical")
                 stmts.append(CppVarDecl(
                     name=_safe_ident(vname), type=ptype,
-                    init=pinit, is_constexpr=is_int, is_const=not is_int))
+                    init=pinit, is_constexpr=False, is_const=False))
                 continue
 
             # Resolve cpp_type: prefer sym.cpp_type, then derive from var_type/kind/length
@@ -554,12 +600,12 @@ class LowerToCppIRPass(Pass):
                 # Append the hidden f2c_len argument
                 call_args.append(f"{temp_name}.size()")
             elif i in ac_set:
-                # Simple variable → use name directly, append its length
-                call_args.append(arg_str)
+                # Simple variable → &var for void* ABI, append length
+                call_args.append(self._abi_arg(a, arg_str, ctx))
                 char_len = self._get_char_len(a, ctx)
                 call_args.append(char_len)
             else:
-                call_args.append(arg_str)
+                call_args.append(self._abi_arg(a, arg_str, ctx))
 
         if not call_args:
             return None
@@ -596,6 +642,41 @@ class LowerToCppIRPass(Pass):
                         return str(pt.length)
                     return "1"
         return "1"
+
+    @staticmethod
+    def _abi_arg(expr, arg_str: str, ctx) -> str:
+        """Convert a call argument to void* ABI form.
+
+        Scalars/fstrings → &var   (address for void*)
+        Arrays           → .data() (pointer to element storage)
+        Expressions      → as-is   (temporaries, not addressable)
+        """
+        from src.hir.nodes import HirVariable
+        from src.cpp_ir.cpp_types import CppArrayType
+        if isinstance(expr, HirVariable):
+            sym = ctx.global_symbols.get(expr.name.lower())
+            if sym and sym.cpp_type:
+                if isinstance(sym.cpp_type, CppArrayType):
+                    return f"{arg_str}.data()"
+                return f"&{arg_str}"
+        return arg_str
+
+    @staticmethod
+    def _build_fwd_decl(func, param_void_ptr_name) -> str:
+        """Build a forward declaration string for a CppFunction."""
+        from src.cpp_ir.cpp_types import CppFundamentalType
+        ret = "void"
+        if not (isinstance(func.return_type, CppFundamentalType) and func.return_type.name == "void"):
+            from src.cpp_ir.emitter import emit_type
+            ret = emit_type(func.return_type)
+        params = []
+        for p in func.params:
+            if p.is_void_ptr:
+                params.append(f"void* {param_void_ptr_name(p)}")
+            else:
+                from src.cpp_ir.emitter import emit_type as _et
+                params.append(f"{_et(p.type)} {p.name}")
+        return f"{ret} {func.name}({', '.join(params)});"
 
     def _lower_hir_if(self, stmt, hu, ctx, declared):
         """Lower HirIf to CppIf."""
@@ -712,7 +793,8 @@ class LowerToCppIRPass(Pass):
         if expr is None:
             return None
         from src.hir.nodes import (HirLiteral, HirVariable, HirArrayRef,
-            HirBinaryOp, HirFunctionCall)
+            HirBinaryOp, HirFunctionCall, HirUnaryOp, HirSubstringRef,
+            HirMemberAccess, HirImpliedDo, HirArrayConstructor)
 
         if isinstance(expr, HirLiteral):
             return {"__type__": "Literal", "lit_type": expr.lit_type, "value": expr.value}
@@ -721,14 +803,40 @@ class LowerToCppIRPass(Pass):
         elif isinstance(expr, HirArrayRef):
             indices = [self._hir_expr_to_dict(i) for i in expr.indices]
             return {"__type__": "ArrayRef", "name": expr.name, "indices": indices}
+        elif isinstance(expr, HirSubstringRef):
+            lo = self._hir_expr_to_dict(expr.start)
+            hi = self._hir_expr_to_dict(expr.end)
+            result = {"__type__": "SubstringRef", "name": expr.name}
+            if lo: result["start"] = lo
+            if hi: result["end"] = hi
+            return result
         elif isinstance(expr, HirBinaryOp):
             return {"__type__": "BinaryOp", "op": expr.op,
                     "left": self._hir_expr_to_dict(expr.left),
                     "right": self._hir_expr_to_dict(expr.right)}
+        elif isinstance(expr, HirUnaryOp):
+            return {"__type__": "UnaryOp", "op": expr.op,
+                    "operand": self._hir_expr_to_dict(expr.operand)}
         elif isinstance(expr, HirFunctionCall):
             return {"__type__": "FunctionCall", "name": expr.name,
                     "args": [self._hir_expr_to_dict(a) for a in expr.args],
                     "is_intrinsic": expr.is_intrinsic}
+        elif isinstance(expr, HirMemberAccess):
+            target = self._hir_expr_to_dict(expr.target) or {"__type__": "Identifier", "name": "?"}
+            return {"__type__": "MemberAccess", "target": target, "member": expr.member}
+        elif isinstance(expr, HirImpliedDo):
+            # Implied DO inside IO list: collect body elements
+            body = [self._hir_expr_to_dict(e) for e in expr.body]
+            result = {"__type__": "ImpliedDo", "var": expr.var,
+                      "start": self._hir_expr_to_dict(expr.start),
+                      "end": self._hir_expr_to_dict(expr.end),
+                      "body": body}
+            if expr.step is not None:
+                result["step"] = self._hir_expr_to_dict(expr.step)
+            return result
+        elif isinstance(expr, HirArrayConstructor):
+            return {"__type__": "ArrayConstructor",
+                    "elements": [self._hir_expr_to_dict(e) for e in expr.elements]}
         # Fallback: simple string representation
         return {"__type__": "Identifier", "name": str(expr)}
 
@@ -740,7 +848,7 @@ class LowerToCppIRPass(Pass):
             return None
         from src.hir.nodes import (HirLiteral, HirVariable, HirArrayRef,
             HirSubstringRef, HirBinaryOp, HirUnaryOp, HirFunctionCall,
-            HirArrayConstructor)
+            HirArrayConstructor, HirImpliedDo, HirMemberAccess)
 
         if isinstance(expr, HirLiteral):
             return self._hir_literal_str(expr)
@@ -803,6 +911,35 @@ class LowerToCppIRPass(Pass):
         elif isinstance(expr, HirArrayConstructor):
             vals = [self._hir_expr_str(v) or "0" for v in expr.elements]
             return "{" + ", ".join(vals) + "}"
+        elif isinstance(expr, HirImpliedDo):
+            # Expand implied DO: (expr, var=start, end, step)
+            body_exprs = [self._hir_expr_str(e) for e in expr.body]
+            if not body_exprs and expr.var:
+                # Simple: (var, var=start, end) → var is the value
+                body_exprs = [expr.var.lower()]
+            start = self._hir_expr_str(expr.start)
+            end = self._hir_expr_str(expr.end)
+            step = self._hir_expr_str(expr.step) if expr.step else None
+            if start and end and body_exprs:
+                try:
+                    s_val = int(start)
+                    e_val = int(end)
+                    s_val_step = int(step) if step else 1
+                    expanded = []
+                    for val in range(s_val, e_val + 1, s_val_step):
+                        for be in body_exprs:
+                            expanded.append(be.replace(expr.var.lower(), str(val)))
+                    return ", ".join(expanded)
+                except (ValueError, TypeError):
+                    pass
+                be_str = ", ".join(body_exprs)
+                return f"/* implied do: {expr.var}={start},{end} */ {be_str}"
+            return "0"
+        elif isinstance(expr, HirMemberAccess):
+            target = self._hir_expr_str(expr.target)
+            if target is None:
+                return f"/* member */{expr.member}"
+            return f"{target}.{expr.member}"
         elif hasattr(expr, 'value'):
             return str(expr.value)
         return str(expr)

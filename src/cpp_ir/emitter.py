@@ -250,9 +250,13 @@ def emit_header(tu: CppTranslationUnit) -> str:
                     lines.append(f"    {mtype} {m.name}{init};")
             lines.append("};")
             lines.append("")
-    # Forward declarations
-    for fd in tu.forward_decls:
-        lines.append(fd)
+    # Forward declarations (wrapped in extern "C" for ABI linkage)
+    if tu.forward_decls:
+        lines.append('extern "C" {')
+        for fd in tu.forward_decls:
+            lines.append(f"    {fd}")
+        lines.append("} // extern \"C\"")
+        lines.append("")
     # Global vars (in header, as extern)
     for gv in tu.global_vars:
         if gv.is_static:

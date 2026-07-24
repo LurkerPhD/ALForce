@@ -18,6 +18,23 @@ from src.hir.nodes import (
     HirSymbol, HirDim, HirCommonBlock, HirCommonMember,
     HirUnitKind,
 )
+from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType, CppStringType
+
+
+def _cpp_type_name(tp) -> str:
+    """Get a string representation for any CppType."""
+    if tp is None:
+        return ""
+    if isinstance(tp, CppFundamentalType):
+        return tp.name
+    if isinstance(tp, CppArrayType):
+        base = _cpp_type_name(tp.element_type)
+        if tp.extents:
+            return f"{base}({'x'.join(tp.extents)})"
+        return f"{base}(*)"
+    if isinstance(tp, CppStringType):
+        return f"character(len={tp.length})"
+    return str(tp)
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppStringType,
 )
@@ -79,7 +96,7 @@ class SymbolCollectorPass(Pass):
                 "cpp_name": cb.cpp_name,
                 "size": cb.size,
                 "members": [
-                    {"name": m.name, "type": m.cpp_type.name if m.cpp_type else "",
+                    {"name": m.name, "type": _cpp_type_name(m.cpp_type),
                      "offset": m.offset}
                     for m in cb.members
                 ],

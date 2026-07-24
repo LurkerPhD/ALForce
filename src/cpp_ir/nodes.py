@@ -241,24 +241,23 @@ class CppGlobalVar:
 class CppCommonBlock:
     """A COMMON block memory region.
 
-    Generated as ``extern char _f2c_common_NAME_[SIZE];`` plus
-    per-file anonymous-namespace accessors via ``reinterpret_cast``.
+    Emitted as weak storage + per-function F2C_COMMON bindings.
+    Storage: ``__attribute__((weak)) char NAME_[SIZE] = {0};``
     """
-    name: str = ""                       # COMMON block name (e.g., "foo")
-    cpp_name: str = ""                   # mangled C++ name (e.g., "foo_")
+    name: str = ""                       # COMMON block name (e.g., "system")
+    cpp_name: str = ""                   # mangled C++ name (e.g., "system_")
     size: int = 0                        # total bytes
     members: List[CppCommonMember] = field(default_factory=list)
 
 
 @dataclass
 class CppCommonMember:
-    """A single variable within a COMMON block.
-
-    Emitted as::
-        auto& x = *reinterpret_cast<f2c_real*>(_f2c_common_foo_ + 8);
-    """
+    """A single variable within a COMMON block."""
     name: str = ""
     type: CppType = field(default_factory=lambda: CppFundamentalType("f2c_integer", 4))
+    offset: int = 0
+    is_array: bool = False
+    array_extents: List[str] = field(default_factory=list)
     offset: int = 0
     is_array: bool = False
     array_extents: List[str] = field(default_factory=list)

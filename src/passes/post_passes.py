@@ -69,7 +69,7 @@ class SaveParamPass(Pass):
                         ctx.global_symbols[vname].is_parameter = True
 
         for child in unit.get("contains", []):
-            self._scan(child)
+            self._scan(child, ctx)
 
 
 # ═══════════════════════════════════════════════════════════════════

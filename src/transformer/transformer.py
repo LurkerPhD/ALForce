@@ -3123,7 +3123,10 @@ class FortranToCppTransformer:
         step_str = step or "1"
         init = f"{var} = {start}"
         cond = f"{var} <= {end}"
-        incr = f"++{var}"
+        if step_str == "1":
+            incr = f"++{var}"
+        else:
+            incr = f"{var} += {step_str}"
 
         body_stmts = self._process_body_with_labels(stmt.get("body", []))
 

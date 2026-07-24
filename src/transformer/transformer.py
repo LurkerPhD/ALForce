@@ -1369,6 +1369,21 @@ class FortranToCppTransformer:
         """Phase 2: emit CppIR from a pre-scanned body."""
         body_stmts: List[CppStatement] = []
         emitted_vars: set = set()
+        # Collect PARAMETER declarations separately to emit them first
+        param_stmts: List[CppStatement] = []
+        for stmt in body:
+            tt = stmt.get("__type__", "") if isinstance(stmt, dict) else ""
+            if tt == "Declaration" and stmt.get("var_type") == "PARAMETER":
+                ps = self._transform_declaration(stmt, declared)
+                if ps:
+                    for s in ps if isinstance(ps, list) else [ps]:
+                        param_stmts.append(s)
+                        if isinstance(s, CppVarDecl):
+                            emitted_vars.add(s.name.lower())
+                continue
+
+        body_stmts.extend(param_stmts)
+
         for stmt in body:
             tt = stmt.get("__type__", "") if isinstance(stmt, dict) else ""
             if tt in ("Declaration", "Format", "Interface", "UseStmt", "Equivalence"):
@@ -1412,12 +1427,17 @@ class FortranToCppTransformer:
             body_stmts.insert(0, CppVarDecl(name=_safe_ident(vname), type=cpp_type, init=init_str, is_static=True))
 
         emitted_vnames = {s.name.lower().rstrip('_') for s in body_stmts if isinstance(s, CppVarDecl)}
+        insert_pos = 0
+        for i, s in enumerate(body_stmts):
+            if isinstance(s, CppVarDecl):
+                insert_pos = i + 1
         for vname in sorted(declared.keys()):
             sym = self.symtab.lookup(vname)
             if sym and (sym.is_parameter or sym.is_common):
                 continue
             if vname not in emitted_vnames:
-                body_stmts.insert(0, CppVarDecl(name=_safe_ident(vname), type=declared[vname]))
+                body_stmts.insert(insert_pos, CppVarDecl(name=_safe_ident(vname), type=declared[vname]))
+                insert_pos += 1
 
         if equiv_groups:
             self._emit_equiv_aliases(body_stmts, equiv_groups, declared)
@@ -1845,8 +1865,32 @@ class FortranToCppTransformer:
         is_save = "SAVE" in attributes
 
         # Handle meta-types that should be skipped
-        if var_type in ("PARAMETER", "IMPLICIT", "EXTERNAL", "NAMELIST", ""):
+        if var_type in ("IMPLICIT", "EXTERNAL", "NAMELIST", ""):
             return None
+
+        # PARAMETER: emit as static constexpr so they can be used in array dimensions
+        if var_type == "PARAMETER":
+            stmts = []
+            for vi in variables:
+                vname = vi.get("name", "").lower()
+                init_val = vi.get("initial_value", None)
+                init_str = None
+                if init_val is not None:
+                    e = self._transform_expr(init_val)
+                    if e:
+                        init_str = e.render()
+                    else:
+                        init_str = self._expr_str(init_val)
+                if init_str:
+                    stmts.append(CppVarDecl(
+                        name=_safe_ident(vname),
+                        type=CppFundamentalType("f2c_integer", self.int_width),
+                        init=init_str,
+                        is_const=True,
+                        is_static=True,
+                    ))
+                    declared_vars[vname] = CppFundamentalType("f2c_integer", self.int_width)
+            return stmts if stmts else None
 
         stmts = []
         for vi in variables:

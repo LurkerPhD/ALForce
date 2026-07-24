@@ -164,16 +164,19 @@ class SymbolCollectorPass(Pass):
         uname = unit.get("name", "")
 
         if utype == "Subroutine":
-            self._symbols[uname.lower()] = HirSymbol(
-                name=uname.lower(), cpp_name=uname.lower() + "_",
-            )
+            if uname.lower() not in self._symbols:
+                self._symbols[uname.lower()] = HirSymbol(
+                    name=uname.lower(), cpp_name=uname.lower() + "_",
+                )
             for p in unit.get("params", []):
                 if isinstance(p, dict) and p.get("type") == "variable":
                     pname = p.get("name", "")
                     if pname:
-                        self._symbols[pname.lower()] = HirSymbol(
-                            name=pname.lower(), cpp_name=pname.lower(),
-                        )
+                        plow = pname.lower()
+                        if plow not in self._symbols:
+                            self._symbols[plow] = HirSymbol(
+                                name=plow, cpp_name=plow,
+                            )
             for entry in unit.get("entries", []):
                 ename = entry.get("name", "")
                 if ename:
@@ -183,18 +186,21 @@ class SymbolCollectorPass(Pass):
         elif utype == "Function":
             ret_type = unit.get("return_type", "")
             ret_kind = unit.get("return_kind", 0)
-            self._symbols[uname.lower()] = HirSymbol(
-                name=uname.lower(), cpp_name=uname.lower() + "_",
-                fortran_type=ret_type,
-                cpp_type=self._fort_to_cpp(ret_type, ret_kind, flags),
-            )
+            if uname.lower() not in self._symbols:
+                self._symbols[uname.lower()] = HirSymbol(
+                    name=uname.lower(), cpp_name=uname.lower() + "_",
+                    fortran_type=ret_type,
+                    cpp_type=self._fort_to_cpp(ret_type, ret_kind, flags),
+                )
             for p in unit.get("params", []):
                 if isinstance(p, dict) and p.get("type") == "variable":
                     pname = p.get("name", "")
                     if pname:
-                        self._symbols[pname.lower()] = HirSymbol(
-                            name=pname.lower(), cpp_name=pname.lower(),
-                        )
+                        plow = pname.lower()
+                        if plow not in self._symbols:
+                            self._symbols[plow] = HirSymbol(
+                                name=plow, cpp_name=plow,
+                            )
             # Also register ENTRY point params from Subroutine nodes in the body
             for stmt in unit.get("body", []):
                 if isinstance(stmt, dict) and stmt.get("__type__") == "Subroutine":
@@ -218,7 +224,7 @@ class SymbolCollectorPass(Pass):
         for child in unit.get("contains", []):
             self._collect_unit(child, file_id, flags)
 
-        # Process body declarations (collect PARAMETER first for dim resolution)
+        # ── Process body declarations (collect PARAMETER first for dim resolution)
         body = unit.get("body", [])
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration" and stmt.get("var_type") == "PARAMETER":
@@ -240,6 +246,15 @@ class SymbolCollectorPass(Pass):
                 ir = stmt.get("implicit_rules", {})
                 if isinstance(ir, dict):
                     self._implicit_rules.update(ir)
+
+        # Pre-register function params as symbols BEFORE body declarations
+        # (so EXTERNAL declarations on params can see them)
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration" and stmt.get("var_type") == "EXTERNAL":
+                for vi in stmt.get("variables", []):
+                    vname = vi.get("name", "").lower()
+                    if vname and vname not in self._symbols:
+                        self._symbols[vname] = HirSymbol(name=vname, cpp_name=vname)
 
         for stmt in body:
             self._collect_declaration(stmt, file_id, flags)

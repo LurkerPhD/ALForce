@@ -103,10 +103,15 @@ class LowerToCppIRPass(Pass):
         for hu in h_units:
             for entry in getattr(hu, 'entries', []):
                 self._all_unit_names.add(entry.name.lower())
-        # Also add EXTERNAL-declared function names
+        # Also add EXTERNAL-declared function names (but not function pointer params)
+        # Only those defined in other units (not function parameters)
+        all_param_names = set()
+        for hu in h_units:
+            for hp in hu.params:
+                all_param_names.add(hp.name.lower())
         gs = getattr(ctx, 'global_symbols', {})
         for name, sym in gs.items():
-            if getattr(sym, 'is_external', False):
+            if getattr(sym, 'is_external', False) and name not in all_param_names:
                 self._all_unit_names.add(name)
 
         # Group units by source file
@@ -179,19 +184,30 @@ class LowerToCppIRPass(Pass):
                         seen_fwd.add(sig)
 
             # Add forward declarations for EXTERNAL functions
-            # Count call args from HIR function calls in all units
+            # Only for EXTERNAL functions NOT defined in this compilation unit
+            # (those in _all_unit_names already have proper forward decls from the existing mechanism)
             ext_call_args = {}
             for hu in h_units:
                 self._count_func_call_args(hu, ext_call_args)
             gs = getattr(ctx, 'global_symbols', {})
+            all_param_names = set()
+            for hu in h_units:
+                for hp in hu.params:
+                    all_param_names.add(hp.name.lower())
             for name, sym in gs.items():
-                if getattr(sym, 'is_external', False) and name not in seen_fwd:
+                if getattr(sym, 'is_external', False):
+                    # Check if already in seen_fwd by name
+                    already_has_decl = any(name in s for s in seen_fwd)
+                    if already_has_decl:
+                        continue
+                    if name in all_param_names:
+                        continue
                     ret_type_name = sym.cpp_type.name if (hasattr(sym.cpp_type, 'name') and sym.cpp_type.name) else "f2c_integer"
                     n_args = ext_call_args.get(name, 1)
                     void_params = ", ".join(["void*"] * n_args)
                     sig = f"{ret_type_name} F2C_ABI_PROC({name})({void_params});"
                     forward_decls.append(sig)
-                    seen_fwd.add(name)
+                    seen_fwd.add(sig)
 
             # ENTRY shared statics (PARAMETERs emitted locally, not globally)
             global_vars.extend(file_level_static_vars)
@@ -248,6 +264,13 @@ class LowerToCppIRPass(Pass):
         # ── Pre-populate function params → don't re-declare them ──
         for hp in hu.params:
             declared[hp.name.lower()] = CppFundamentalType("void", 0)
+
+        # Collect call target names (for EXTERNAL detection)
+        call_target_names = set()
+        for s in hu.body:
+            nm = type(s).__name__
+            if nm == 'HirCall' and hasattr(s, 'name'):
+                call_target_names.add(s.name.lower())
 
         # ── Pre-populate implicit variables ──
         implicit_types = getattr(ctx, 'implicit_types', {}) or {}
@@ -482,6 +505,12 @@ class LowerToCppIRPass(Pass):
                         hp.cpp_type = CppArrayType(element_type=elem_type, extents=extents)
                     elif gs_sym and gs_sym.cpp_type:
                         hp.cpp_type = gs_sym.cpp_type
+                    elif gs_sym and getattr(gs_sym, 'is_external', False):
+                        # EXTERNAL function pointer: keep as void*
+                        hp.cpp_type = CppFundamentalType("void", 0)
+                    elif pname in call_target_names:
+                        # Parameter used as call target (function pointer) - keep as void*
+                        hp.cpp_type = CppFundamentalType("void", 0)
                     else:
                         first = pname[0] if pname else 'i'
                         type_name = "f2c_integer" if first in 'ijklmn' else "f2c_real"
@@ -1223,7 +1252,22 @@ class LowerToCppIRPass(Pass):
                 char_len = self._get_char_len(a, ctx)
                 call_args.append(char_len)
             else:
-                call_args.append(self._abi_arg(a, arg_str, ctx))
+                # Check if this arg is an EXTERNAL function name or param
+                all_names = getattr(self, '_all_unit_names', set())
+                current_params = getattr(self, '_current_unit_params', set()) if hasattr(self, '_current_unit_params') else set()
+                a_sym = ctx.global_symbols.get(arg_str)
+                if a_sym and getattr(a_sym, 'is_external', False):
+                    if arg_str in all_names or (a_sym.cpp_type is not None and arg_str not in current_params):
+                        # EXTERNAL function with explicit type → use mangled name
+                        call_args.append(f"reinterpret_cast<void*>(&{arg_str}_)")
+                    else:
+                        # EXTERNAL function pointer parameter → use void* param name
+                        from src.abi.calling import param_void_ptr_name
+                        ptr_name = param_void_ptr_name(
+                            type('P', (), {'name': arg_str, 'is_void_ptr': True})())
+                        call_args.append(ptr_name)
+                else:
+                    call_args.append(self._abi_arg(a, arg_str, ctx))
 
         if not call_args:
             # Subroutine with no arguments: still emit the call
@@ -1240,6 +1284,24 @@ class LowerToCppIRPass(Pass):
                 call_args.append("nullptr")
 
         call_expr = f"F2C_ABI_PROC({name})({', '.join(call_args)})"
+
+        # Check: is the callee an EXTERNAL function pointer (dummy argument)?
+        # If the name is a parameter of the current function but NOT a known
+        # function (not in _all_unit_names), call via the parameter directly.
+        current_params = getattr(self, '_current_unit_params', set()) if hasattr(self, '_current_unit_params') else set()
+        gs = getattr(ctx, 'global_symbols', {})
+        callee_sym = gs.get(name)
+        if name not in self._all_unit_names and name in current_params:
+            # Dummy argument used as subroutine call — call via the function pointer
+            # Use the void_ptr_name (_p_{param}) since no local deref is generated
+            from src.abi.calling import param_void_ptr_name
+            ptr_name = param_void_ptr_name(CppParam(name=name, type=CppFundamentalType("void", 0), is_void_ptr=True))
+            call_expr = f"(*reinterpret_cast<void(*)({', '.join(['void*'] * max(len(call_args), 1))})>({ptr_name}))({', '.join(call_args)})"
+        elif name not in self._all_unit_names and callee_sym and getattr(callee_sym, 'is_external', False):
+            # EXTERNAL function passed as dummy argument — call via parameter
+            from src.abi.calling import param_void_ptr_name
+            ptr_name = param_void_ptr_name(CppParam(name=name, type=CppFundamentalType("void", 0), is_void_ptr=True))
+            call_expr = f"(*reinterpret_cast<void(*)({', '.join(['void*'] * max(len(call_args), 1))})>({ptr_name}))({', '.join(call_args)})"
         call_stmt = CppExprStmt(expr_obj=CppRawExpr(text=call_expr))
         if extra_stmts:
             stmts = [CppCompound(stmts=extra_stmts + [call_stmt])]
@@ -1275,7 +1337,6 @@ class LowerToCppIRPass(Pass):
     @staticmethod
     def _abi_arg(expr, arg_str: str, ctx) -> str:
         """Convert a call argument to void* ABI form.
-
         Scalars/fstrings → &var   (address for void*)
         Arrays           → .data() (pointer to element storage)
         Literals/exprs   → f2c_arg(x) (wrapped for void* conversion)
@@ -1731,6 +1792,11 @@ class LowerToCppIRPass(Pass):
             # from the build loop above.
             all_unit_names = getattr(self, '_all_unit_names', set())
             if name in all_unit_names:
+                return f"F2C_ABI_PROC({name})({', '.join(args_with_len)})"
+            # EXTERNAL function not in this compilation unit → use ABI mangled name
+            gs = getattr(self, '_global_symbols', {})
+            gs_sym = gs.get(name)
+            if gs_sym and getattr(gs_sym, 'is_external', False):
                 return f"F2C_ABI_PROC({name})({', '.join(args_with_len)})"
             # Variable name reference (not a function) → plain call syntax
             return f"{name}({', '.join(args_with_len)})"

@@ -86,7 +86,22 @@ class CommonLayoutPass(Pass):
                 # Use global_symbols if available (more accurate type/dim info)
                 sym = symbols.get(vname) if symbols else None
                 if sym:
-                    vtype = sym.fortran_type or "REAL"
+                    # Resolve Fortran type from CppType if not stored
+                    if sym.fortran_type:
+                        vtype = sym.fortran_type
+                    elif hasattr(sym.cpp_type, 'name') and sym.cpp_type.name:
+                        import re
+                        # Map CppType name back to Fortran type
+                        cn = sym.cpp_type.name
+                        if cn in ('f2c_integer', 'int', 'long'): vtype = 'INTEGER'
+                        elif cn in ('f2c_real', 'float'): vtype = 'REAL'
+                        elif cn in ('f2c_double', 'double'): vtype = 'DOUBLE PRECISION'
+                        elif cn in ('f2c_logical', 'bool'): vtype = 'LOGICAL'
+                        elif cn.startswith('f2c_complex'): vtype = 'COMPLEX'
+                        elif cn.startswith('char'): vtype = 'CHARACTER'
+                        else: vtype = 'INTEGER'
+                    else:
+                        vtype = 'INTEGER'
                     if sym.is_array:
                         mdims = []
                         for d in sym.dimensions:

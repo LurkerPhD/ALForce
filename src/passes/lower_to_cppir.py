@@ -559,7 +559,7 @@ class LowerToCppIRPass(Pass):
         """Lower a single HirStmt to CppStatement(s)."""
         from src.hir.nodes import (HirAssignment, HirCall, HirIf, HirDoLoop,
             HirGoto, HirReturn, HirStop, HirContinue, HirDeclaration,
-            HirIoStmt, HirArithmeticIf, HirSelectCase, HirUnitKind)
+            HirIoStmt, HirArithmeticIf, HirSelectCase, HirDataStmt, HirUnitKind)
 
         # Handle labels (only at top level, not recursive)
         if stmt.label and not getattr(stmt, '_label_emitted', False):
@@ -604,6 +604,14 @@ class LowerToCppIRPass(Pass):
             return [CppExprStmt(expr_obj=CppRawExpr(text="f2c::stop(0);"))]
         elif isinstance(stmt, HirContinue):
             return None
+        elif isinstance(stmt, HirDataStmt):
+            stmts = []
+            for pair in stmt.pairs:
+                val_str = self._hir_expr_str(pair.value)
+                if val_str:
+                    stmts.append(CppExprStmt(
+                        expr_obj=CppRawExpr(text=f"{pair.target} = {val_str}")))
+            return stmts if stmts else None
         elif isinstance(stmt, HirIoStmt):
             return self._lower_hir_io(stmt, ctx)
         elif isinstance(stmt, HirArithmeticIf):

@@ -333,6 +333,22 @@ class FortranASTToHIRPass(Pass):
         if tt == "PointerStmt":
             return None
 
+        # ── DATA statement ──
+        if tt == "DataStmt":
+            from src.hir.nodes import HirDataStmt, HirDataPair
+            targets = node.get("targets", [])
+            values = node.get("values", [])
+            # Simple case: flat DATA var / values
+            pairs = []
+            for t, v in zip(targets, values):
+                tname = t.get("name", "").lower() if isinstance(t, dict) else str(t).lower()
+                val_expr = self._convert_expr(v) if isinstance(v, dict) else None
+                if tname and val_expr is not None:
+                    pairs.append(HirDataPair(target=tname, value=val_expr))
+            if pairs:
+                return HirDataStmt(pairs=pairs, label=label)
+            return None
+
         # ── Declaration ──
         if tt == "Declaration":
             return self._convert_declaration(node, label)

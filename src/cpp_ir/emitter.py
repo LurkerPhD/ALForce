@@ -214,7 +214,9 @@ def _emit_function(func: CppFunction, lines: List[str], indent: int):
         if func.name == "main":
             lines.append("    " * i + "return 0;")
         else:
-            lines.append("    " * i + "return {};")
+            # Function with non-void return: return the function variable
+            # (Fortran ABI: function name IS the return variable name)
+            lines.append("    " * i + f"return {func.name};")
 
     lines.append("    " * indent + "}")
 

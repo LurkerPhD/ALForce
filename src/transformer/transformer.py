@@ -1427,11 +1427,16 @@ class FortranToCppTransformer:
 
         # Special handling for power (**)
         if op == "**":
-            # Use resolved_type for type-appropriate power function
-            if left.resolved_type and "real" in left.resolved_type.lower():
-                pow_fn = "f2c::pow"
-            elif right.resolved_type and "real" in right.resolved_type.lower():
-                pow_fn = "f2c::pow"
+            # Check if right operand is an integer literal → use pow_int for
+            # element-wise array power. Otherwise use f2c::pow for scalars.
+            right_node = node.get("right", {})
+            is_int_power = (
+                isinstance(right_node, dict)
+                and right_node.get("__type__") == "Literal"
+                and right_node.get("lit_type") == "INTEGER"
+            )
+            if is_int_power:
+                pow_fn = "f2c::pow_int"
             else:
                 pow_fn = "f2c::pow"
             return CppRawExpr(text=f"{pow_fn}({left.render()}, {right.render()})")
@@ -1531,23 +1536,67 @@ class FortranToCppTransformer:
     # Assignment
     # ═══════════════════════════════════════════════════════════════
 
+    def _replace_range_indices(self, node, loop_var: str):
+        """Replace range indices in ArrayRef AST nodes with a scalar loop variable.
+        
+        Returns a modified (shallow-copied) dict tree for re-transformation with
+        the loop variable instead of Fortran array section ranges.
+        """
+        if isinstance(node, dict):
+            updated = dict(node)
+            if node.get("__type__") == "ArrayRef":
+                indices = node.get("indices", [])
+                if indices and all(isinstance(idx, list) for idx in indices):
+                    updated["indices"] = [{"__type__": "Identifier", "name": loop_var}]
+            for key, val in list(updated.items()):
+                if isinstance(val, (dict, list)):
+                    updated[key] = self._replace_range_indices(val, loop_var)
+            return updated
+        elif isinstance(node, list):
+            return [self._replace_range_indices(item, loop_var) for item in node]
+        return node
+
     def _transform_assignment(self, stmt: dict) -> Optional[List[CppStatement]]:
         """Transform an assignment ``a = b``.
 
         Handles substring assignment ``s(i:j) = 'abc'`` → ``s.write_substr(i, j, "abc", 3)``.
+        Handles array sections ``a(2:4) = b(2:4) * 2`` → for-loop with element-wise access.
         """
         target_node = stmt.get("target")
         value_node = stmt.get("value")
 
-        # Array section assignment: a(1:N) = {...} → a = {...}
+        # Array section target (range indices) — generate a for-loop
         if isinstance(target_node, dict) and target_node.get("__type__") == "ArrayRef":
             indices = target_node.get("indices", [])
             if indices and all(isinstance(idx, list) for idx in indices):
-                # All indices are ranges — full array assignment
                 name = target_node.get("name", "")
-                val = self._expr_str(value_node)
-                if name and val is not None:
-                    return [CppExprStmt(expr=f"{name} = {val}", expr_obj=CppRawExpr(text=f"{name} = {val}"))]
+                # Full array range like a(:) or a(1:N) with ArrayConstructor RHS → direct assign
+                val_is_ctor = (isinstance(value_node, dict)
+                               and value_node.get("__type__") == "ArrayConstructor")
+                if val_is_ctor:
+                    val = self._expr_str(value_node)
+                    if name and val is not None:
+                        return [CppExprStmt(expr=f"{name} = {val}",
+                                            expr_obj=CppRawExpr(text=f"{name} = {val}"))]
+                # Section assignment: generate a for-loop with element-wise access
+                lo_expr = self._expr_str(indices[0][0])
+                hi_expr = self._expr_str(indices[0][1])
+                if lo_expr and hi_expr and name:
+                    loop_var = f"_f2c_s{self._cat_counter}"
+                    self._cat_counter += 1
+                    # Replace all range indices in target and value with the loop var
+                    new_target = self._replace_range_indices(target_node, loop_var)
+                    new_value = self._replace_range_indices(value_node, loop_var)
+                    new_target_str = self._expr_str(new_target)
+                    new_val_str = self._expr_str(new_value)
+                    if new_target_str and new_val_str is not None:
+                        body = [CppExprStmt(
+                            expr=f"{new_target_str} = {new_val_str}",
+                            expr_obj=CppRawExpr(text=f"{new_target_str} = {new_val_str}"))]
+                        init = f"f2c_integer {loop_var} = {lo_expr}"
+                        cond = f"{loop_var} <= {hi_expr}"
+                        incr = f"++{loop_var}"
+                        return [CppFor(init=init, cond=cond, incr=incr, body=body)]
 
         # Check for substring assignment
         if isinstance(target_node, dict) and target_node.get("__type__") == "ArrayRef":

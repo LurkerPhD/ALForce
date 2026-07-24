@@ -96,6 +96,22 @@ class FortranASTToHIRPass(Pass):
 
         self._current_unit_params = {p.get("name", "").lower() for p in unit.get("params", []) if isinstance(p, dict)}
 
+        # Scan body for ENTRY points (Subroutine nodes embedded in Function/Subroutine body)
+        body_nodes = unit.get("body", [])
+        entry_list = []
+        body_stmts = []
+        for node in body_nodes:
+            if isinstance(node, dict) and node.get("__type__") in ("Subroutine", "Function"):
+                # This is an ENTRY point embedded in the function body
+                ename = node.get("name", "").lower()
+                entry_params = self._convert_params(node.get("params", []))
+                body_pos = len(body_stmts)  # position in the body where entry starts
+                entry_list.append(HirEntry(name=ename, params=entry_params,
+                                          body_index=body_pos))
+                # Don't add the Subroutine node itself — it'll be a marker for lowering
+                # The body after this point belongs to the entry
+            body_stmts.append(node)
+
         hir = HirUnit(
             kind=kind,
             name=unit.get("name", ""),
@@ -103,8 +119,17 @@ class FortranASTToHIRPass(Pass):
             is_elemental=unit.get("is_elemental", False),
             is_recursive=unit.get("is_recursive", False),
             params=self._convert_params(unit.get("params", [])),
-            body=self._convert_body(unit.get("body", [])),
+            body=self._convert_body(body_stmts),
         )
+        hir.entries = entry_list
+
+        # Also read entries from parser's entries field (some parsers populate this)
+        for entry in unit.get("entries", []):
+            hir.entries.append(HirEntry(
+                name=entry.get("name", ""),
+                params=self._convert_params(entry.get("params", [])),
+                body_index=entry.get("body_pos", -1),
+            ))
 
         # Return type for functions
         if kind == HirUnitKind.FUNCTION:
@@ -115,14 +140,6 @@ class FortranASTToHIRPass(Pass):
                 hir.return_type = CppFundamentalType("f2c_double", 8)
             elif ret_type == "LOGICAL":
                 hir.return_type = CppFundamentalType("f2c_logical", 4)
-
-        # ENTRY points
-        for entry in unit.get("entries", []):
-            hir.entries.append(HirEntry(
-                name=entry.get("name", ""),
-                params=self._convert_params(entry.get("params", [])),
-                body_index=entry.get("body_pos", -1),
-            ))
 
         # CONTAINS (recursive)
         for child in unit.get("contains", []):

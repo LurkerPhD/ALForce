@@ -195,6 +195,24 @@ class SymbolCollectorPass(Pass):
                         self._symbols[pname.lower()] = HirSymbol(
                             name=pname.lower(), cpp_name=pname.lower(),
                         )
+            # Also register ENTRY point params from Subroutine nodes in the body
+            for stmt in unit.get("body", []):
+                if isinstance(stmt, dict) and stmt.get("__type__") == "Subroutine":
+                    ename = stmt.get("name", "").lower()
+                    # Register the entry function name as a function symbol
+                    if ename and ename not in self._symbols:
+                        self._symbols[ename] = HirSymbol(
+                            name=ename, cpp_name=ename + "_",
+                            fortran_type=ret_type,
+                            cpp_type=self._fort_to_cpp(ret_type, ret_kind, flags),
+                        )
+                    for ep in stmt.get("params", []):
+                        if isinstance(ep, dict) and ep.get("type") in ("variable", "param"):
+                            epname = ep.get("name", "")
+                            if epname and epname.lower() not in self._symbols:
+                                self._symbols[epname.lower()] = HirSymbol(
+                                    name=epname.lower(), cpp_name=epname.lower(),
+                                )
 
         # Recurse into CONTAINS
         for child in unit.get("contains", []):
@@ -308,8 +326,17 @@ class SymbolCollectorPass(Pass):
         if var_type == "SAVE":
             for vi in stmt.get("variables", []):
                 vname = vi.get("name", "").lower()
-                if vname and vname in self._symbols:
+                if not vname:
+                    continue
+                if vname in self._symbols:
                     self._symbols[vname].is_save = True
+                else:
+                    # Create symbol with implicit type; ImpicitResolverPass refines
+                    self._symbols[vname] = HirSymbol(
+                        name=vname, cpp_name=vname,
+                        is_save=True,
+                        cpp_type=CppFundamentalType("f2c_integer", flags.int_width),
+                    )
             return
 
         if not var_type or var_type in ("IMPLICIT", "NAMELIST"):

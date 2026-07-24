@@ -99,6 +99,10 @@ class LowerToCppIRPass(Pass):
         # Build set of all unit names for EXTERNAL detection
         h_units = getattr(ctx, 'hir_units', [])
         self._all_unit_names = {hu.name.lower() for hu in h_units if hu.name}
+        # Also add ENTRY point names
+        for hu in h_units:
+            for entry in getattr(hu, 'entries', []):
+                self._all_unit_names.add(entry.name.lower())
 
         # Group units by source file
         file_units: Dict[str, List[HirUnit]] = {}
@@ -216,6 +220,7 @@ class LowerToCppIRPass(Pass):
         self._global_assumed_char = getattr(ctx, 'assumed_char_params', {}) or {}
         self._stmt_func_names: set = set()  # track statement function names for var decl removal
         self._current_unit_name = hu.name.lower() if hu.name else ""
+        self._current_entry_names = {e.name.lower() for e in hu.entries}
 
         # ── Pre-populate function params → don't re-declare them ──
 
@@ -232,6 +237,11 @@ class LowerToCppIRPass(Pass):
 
         # ── Lower body ──
         body = self._lower_hir_body(hu.body, hu, ctx, declared)
+
+        # If unit has ENTRY points, trim main body to before the first entry
+        if hu.entries:
+            first_entry_pos = min(e.body_index for e in hu.entries)
+            body = body[:first_entry_pos]
 
         # Deduplicate CppVarDecls: PARAMETER wins over previous declarations.
         seen_var_decls = set()
@@ -301,7 +311,7 @@ class LowerToCppIRPass(Pass):
                         ))
         body = implicit_decls + body
 
-        # ── If unit has ENTRY points, hoist shared variables to file statics ──
+        # ── If unit has ENTRY points, hoist SAVE-d variables to file statics ──
         shared_var_names: set = set()
         if hu.entries:
             # Collect entry param names
@@ -309,15 +319,18 @@ class LowerToCppIRPass(Pass):
             for entry in hu.entries:
                 for hp in entry.params:
                     entry_param_names.add(hp.name.lower())
-            # Hoist all non-param, non-common local vars to file scope
+            # Hoist only SAVE-d variables (shared across all entries) to file scope
             for vname, cpp_type in declared.items():
                 if vname in entry_param_names:
                     continue
+                # Check if this is a SAVE'd variable via global_symbols
+                gs = getattr(ctx, 'global_symbols', {})
+                gs_sym = gs.get(vname)
+                if not (gs_sym and getattr(gs_sym, 'is_save', False)):
+                    continue
                 safe_vname = _safe_ident(vname)
                 shared_var_names.add(safe_vname)
-                init_str = "{}"
                 if cpp_type and hasattr(cpp_type, 'extents') and cpp_type.extents:
-                    # Array: no init in global (handled by constructor)
                     pass
                 file_static_vars.append(CppGlobalVar(
                     name=safe_vname, type=cpp_type,
@@ -585,17 +598,37 @@ class LowerToCppIRPass(Pass):
                          file_static_vars: List[CppGlobalVar]
                          ) -> Optional[CppFunction]:
         """Lower a single ENTRY point to CppFunction."""
-        from src.hir.nodes import HirEntry
+        from src.hir.nodes import HirEntry, HirUnitKind, HirDeclaration
 
         ename = entry.name.lower()
         body_index = entry.body_index
 
+        # Determine if parent is a function and get return type
+        is_func = hu.kind == HirUnitKind.FUNCTION
+        ret_type = hu.return_type if is_func and hu.return_type else CppFundamentalType("void", 0)
+        if is_func:
+            # Verify return type from global_symbols
+            gs = getattr(ctx, 'global_symbols', {})
+            gs_sym = gs.get(ename)
+            if gs_sym and gs_sym.cpp_type:
+                ret_type = gs_sym.cpp_type
+
         # Entry params
         entry_params = []
         for hp in entry.params:
-            cpp_type = hp.cpp_type or CppFundamentalType("void", 0)
-            entry_params.append(CppParam(name=hp.name.lower(), type=cpp_type,
-                                         is_void_ptr=hp.is_void_ptr if hasattr(hp, 'is_void_ptr') else False))
+            pname = hp.name.lower()
+            # Try to resolve type from global_symbols
+            gs = getattr(ctx, 'global_symbols', {})
+            gs_sym = gs.get(pname)
+            if gs_sym and gs_sym.cpp_type:
+                ptype = gs_sym.cpp_type
+            else:
+                # Implicit typing: I-N → INTEGER, others → REAL
+                first = pname[0] if pname else 'i'
+                type_name = "f2c_integer" if first in 'ijklmn' else "f2c_real"
+                ptype = CppFundamentalType(type_name, ctx.int_width if first in 'ijklmn' else ctx.real_width)
+            entry_params.append(CppParam(name=pname, type=ptype,
+                                         is_void_ptr=True))
 
         # Lower body from entry point onward
         entry_body: List[CppStatement] = []
@@ -608,6 +641,29 @@ class LowerToCppIRPass(Pass):
                     entry_body.extend(result)
                 else:
                     entry_body.append(result)
+
+        # Inherit declarations from before entry point for SAVE'd variables
+        inherited_decls = []
+        for i in range(0, body_index):
+            stmt = hu.body[i]
+            if isinstance(stmt, HirDeclaration):
+                for sym in stmt.variables:
+                    if sym.name.lower() not in entry_declared:
+                        # Re-declare in entry context
+                        r = self._lower_hir_decl(stmt, ctx, entry_declared)
+                        if r:
+                            for d in r:
+                                if isinstance(d, CppVarDecl) and d.name.lower() == sym.name.lower():
+                                    inherited_decls.append(d)
+        if inherited_decls:
+            entry_body = inherited_decls + entry_body
+
+        # Add return variable declaration if function
+        if is_func:
+            ret_var_name = f"{ename}_"
+            has_ret_decl = any(isinstance(s, CppVarDecl) and s.name == ret_var_name for s in entry_body)
+            if not has_ret_decl:
+                entry_body.insert(0, CppVarDecl(name=ret_var_name, type=ret_type))
 
         # EQUIVALENCE aliases for entry body
         if equiv_groups:
@@ -644,12 +700,26 @@ class LowerToCppIRPass(Pass):
                 common_stmts.append(CppExprStmt(expr_obj=CppRawExpr(text=f"F2C_COMMON({cb.cpp_name.rstrip('_')}), {', '.join(entry_cb_bindings)}")))
         entry_body = common_stmts + entry_body
 
+        # Add trailing return statement for non-void functions
+        if is_func:
+            entry_body.append(CppReturn(value=f"{ename}_"))
+
+        # Function name convention: ename_ for functions, F2C_ABI_PROC(ename) for subroutines
+        func_name = f"{ename}_" if is_func else f"F2C_ABI_PROC({ename})"
+
         return CppFunction(
-            name=f"F2C_ABI_PROC({ename})",
-            return_type=CppFundamentalType("void", 0),
+            name=func_name,
+            return_type=ret_type,
             params=entry_params,
             body=entry_body,
         )
+
+    def _build_entry_name(self, ename, hu, ctx) -> str:
+        """Build the C++ function name for an ENTRY point."""
+        from src.hir.nodes import HirUnitKind
+        if hu.kind == HirUnitKind.FUNCTION:
+            return f"{ename}_"
+        return f"F2C_ABI_PROC({ename})"
 
     def _lower_hir_body(self, body_stmts: list, hu, ctx: PassContext,
                         declared: Dict[str, CppType]) -> List[CppStatement]:
@@ -1052,8 +1122,14 @@ class LowerToCppIRPass(Pass):
         # Rename function return value assignments: `fun = expr` → `fun_ = expr`
         hu_name = getattr(self, '_current_unit_name', '')
         tgt = self._hir_expr_str(stmt.target)
-        if tgt and isinstance(stmt.target, HirVariable) and tgt == hu_name:
-            tgt = f"{hu_name}_"  # use mangled name for return variable
+        if tgt and isinstance(stmt.target, HirVariable):
+            if tgt == hu_name:
+                tgt = f"{hu_name}_"  # use mangled name for return variable
+            else:
+                # Also check ENTRY point names
+                if hasattr(self, '_current_entry_names'):
+                    if tgt in self._current_entry_names:
+                        tgt = f"{tgt}_"
         val = self._hir_expr_str(stmt.value)
         if tgt and val:
             return [CppExprStmt(expr_obj=CppRawExpr(text=f"{tgt} = {val}"))]

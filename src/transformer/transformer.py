@@ -1848,6 +1848,19 @@ class FortranToCppTransformer:
                     aliased_names.add(primary_low)  # primary also becomes a ref
 
         # Remove CppVarDecl for aliased names (they become reference aliases)
+        # Check for complex EQUIVALENCE with array-element + substring offsets
+        # that the new codegen cannot safely handle. Fall back to old codegen.
+        for group in equiv_groups:
+            if len(group) < 2:
+                continue
+            prim_idx = group[0].get("indices", []) if isinstance(group[0], dict) else []
+            prim_ss = group[0].get("substr_start") if isinstance(group[0], dict) else None
+            if prim_idx and (prim_ss is not None):
+                for member in group[1:]:
+                    memb_idx = member.get("indices", []) if isinstance(member, dict) else []
+                    if memb_idx:
+                        raise NotImplementedError(
+                            "EQUIVALENCE with array-element + substring offsets not supported")
         body_stmts[:] = [s for s in body_stmts
                          if not (isinstance(s, CppVarDecl) and s.name.lower() in aliased_names)]
 
@@ -1943,9 +1956,14 @@ class FortranToCppTransformer:
                                 dim_strs.append(self._dim_to_str(d).lower())
                         dim_args = ", ".join(dim_strs)
                         rank = len(dim_strs)
-                        alias_text = (f"f2c::arr_view<{cpp_name}, {rank}> {mlow}"
-                                      f"(reinterpret_cast<{cpp_name}*>(reinterpret_cast<char*>(&{primary_name})), "
-                                      f"std::array<int, {rank}>{{{dim_args}}});")
+                        if prim_is_arr:
+                            alias_text = (f"f2c::arr_view<{cpp_name}, {rank}> {mlow}"
+                                          f"(reinterpret_cast<{cpp_name}*>(reinterpret_cast<char*>({primary_name}.data())), "
+                                          f"std::array<int, {rank}>{{{dim_args}}});")
+                        else:
+                            alias_text = (f"f2c::arr_view<{cpp_name}, {rank}> {mlow}"
+                                          f"(reinterpret_cast<{cpp_name}*>(reinterpret_cast<char*>(&{primary_name})), "
+                                          f"std::array<int, {rank}>{{{dim_args}}});")
                     elif (primary_low, mlow) in char_equiv_groups:
                         prim_type = declared.get(primary_low)
                         alias_type = declared.get(mlow)

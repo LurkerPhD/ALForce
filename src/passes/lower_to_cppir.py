@@ -206,6 +206,7 @@ class LowerToCppIRPass(Pass):
 
         # Make global symbols available to _hir_expr_str for type-aware lowering
         self._global_symbols = getattr(ctx, 'global_symbols', {})
+        self._global_assumed_char = getattr(ctx, 'assumed_char_params', {}) or {}
         self._stmt_func_names: set = set()  # track statement function names for var decl removal
 
         # ── Pre-populate function params → don't re-declare them ──
@@ -348,12 +349,18 @@ class LowerToCppIRPass(Pass):
                                    is_void_ptr=True,
                                    is_assumed_char=is_ac))
             if is_ac:
-                # Hidden CHARACTER length parameter (after the void*) with default -1
+                # Hidden CHARACTER length parameter (after the void*)
                 params.append(CppParam(
                     name=f"_f2c_len_{hp.name.lower()}",
                     type=CppFundamentalType("f2c_len", 4),
-                    is_void_ptr=False, is_assumed_char=False,
-                    default_value="-1"))
+                    is_void_ptr=False, is_assumed_char=False))
+
+        # Set default values for trailing char len params (not all callers pass them)
+        for pi in range(len(params) - 1, -1, -1):
+            if params[pi].name.startswith("_f2c_len_"):
+                params[pi].default_value = "-1"
+            else:
+                break  # stop at first non-char-len param from the right
 
         # ── Pad parameters to match max call args ──
         call_counts = getattr(ctx, 'call_arg_counts', {}) or {}
@@ -1067,22 +1074,22 @@ class LowerToCppIRPass(Pass):
             if op == ".NOT.": return f"(!{operand})"
             return f"({op}{operand})"
         elif isinstance(expr, HirFunctionCall):
-            args_raw = [self._hir_expr_str(a) or "" for a in expr.args]
             name = expr.name.lower()
-            # Intrinsic function → use C++ name, not ABI mangled name
+            gs = getattr(self, '_global_symbols', {})
+            sym = gs.get(name)
+
+            # Intrinsic function → use C++ name
             if expr.is_intrinsic:
+                args_raw = [self._hir_expr_str(a) or "" for a in expr.args]
                 from src.ast_nodes import FORTRAN_INTRINSIC_TO_C
                 c_name = FORTRAN_INTRINSIC_TO_C.get(expr.name.upper())
                 if c_name:
                     return f"{c_name}({', '.join(args_raw)})"
-            # Check if this is actually an array variable being accessed
-            # (Fortran parser emits FunctionCall for ambiguous `name(args)`
-            #  which could be array access or function call).
-            gs = getattr(self, '_global_symbols', {})
-            sym = gs.get(name)
+                return f"{name}({', '.join(args_raw)})"
+
+            # Check if this is actually an array access
             if sym and getattr(sym, 'is_array', False):
                 args_raw = [self._hir_expr_str(a) or "0" for a in expr.args]
-                # Vector subscript: if any argument is an array, use runtime helper
                 has_vector_arg = False
                 for a in expr.args:
                     a_name = a.name.lower() if hasattr(a, 'name') else None
@@ -1092,25 +1099,41 @@ class LowerToCppIRPass(Pass):
                 if has_vector_arg:
                     return f"f2c::vector_subscript({name}, {', '.join(args_raw)})"
                 return f"{name}({', '.join(args_raw)})"
-            # Statement function or unknown callable → plain call.
-            # (Not in global_symbols = statement function or external without
-            # cross-file info; ABI mangling is not appropriate here.)
-            if sym is None:
-                return f"{name}({', '.join(args_raw)})"
-            # Regular function → ABI mangled via F2C_ABI_PROC.
-            # Wrap array args with .data() for void* ABI.
-            args_abi = []
-            for a in expr.args:
+
+            # Build args: insert hidden CHARACTER length params for assumed-char callees
+            assumed_char = getattr(self, '_global_assumed_char', {})
+            callee_ac = assumed_char.get(name, [])
+            ac_set = set(callee_ac)
+            args_with_len = []
+            for i, a in enumerate(expr.args):
                 arg_str = self._hir_expr_str(a) or ""
                 if arg_str:
-                    a_sym = gs.get(a.name.lower()) if hasattr(a, 'name') else None
-                    if a_sym and getattr(a_sym, 'is_array', False):
-                        args_abi.append(f"{arg_str}.data()")
+                    a_gs = gs.get(a.name.lower()) if hasattr(a, 'name') else None
+                    if a_gs and getattr(a_gs, 'is_array', False):
+                        args_with_len.append(f"{arg_str}.data()")
                     else:
-                        args_abi.append(arg_str)
+                        args_with_len.append(arg_str)
                 else:
-                    args_abi.append("nullptr")
-            return f"F2C_ABI_PROC({name})({', '.join(args_abi)})"
+                    args_with_len.append("nullptr")
+                # Add hidden CHARACTER*(*) length parameter
+                if i in ac_set:
+                    if hasattr(a, 'name'):
+                        a_sym = gs.get(a.name.lower())
+                        from src.cpp_ir.cpp_types import CppStringType
+                        if a_sym and isinstance(a_sym.cpp_type, CppStringType) and hasattr(a_sym.cpp_type, 'length'):
+                            args_with_len.append(str(a_sym.cpp_type.length))
+                        elif a_sym and isinstance(a_sym.cpp_type, CppStringType):
+                            args_with_len.append("0")
+                        else:
+                            args_with_len.append("0")
+                    else:
+                        args_with_len.append("0")
+
+            # Statement function (not in global_symbols) → plain call
+            if sym is None:
+                return f"{name}({', '.join(args_with_len)})"
+            # Normal function → ABI mangled
+            return f"F2C_ABI_PROC({name})({', '.join(args_with_len)})"
         elif isinstance(expr, HirArrayConstructor):
             vals = [self._hir_expr_str(v) or "0" for v in expr.elements]
             return "{" + ", ".join(vals) + "}"

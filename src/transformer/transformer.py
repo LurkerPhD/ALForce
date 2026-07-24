@@ -1669,7 +1669,7 @@ class FortranToCppTransformer:
         Skips COMMON-only declarations (they get COMMON refs instead).
         """
         var_type = stmt.get("var_type", "")
-        if var_type in ("COMMON", "SAVE"):
+        if var_type in ("COMMON", "SAVE", "PARAMETER"):
             return
 
         # Try to use structured FortranType from JSON
@@ -1927,14 +1927,21 @@ class FortranToCppTransformer:
                     else:
                         init_str = self._expr_str(init_val)
                 if init_str:
+                    # Get type from symtab (set by preceding type declaration)
+                    sym = self.symtab.lookup(vname)
+                    cpp_type = None
+                    if sym and sym.cpp_type:
+                        cpp_type = sym.cpp_type
+                    if cpp_type is None:
+                        cpp_type = CppFundamentalType("f2c_integer", self.int_width)
                     stmts.append(CppVarDecl(
                         name=_safe_ident(vname),
-                        type=CppFundamentalType("f2c_integer", self.int_width),
+                        type=cpp_type,
                         init=init_str,
                         is_const=True,
                         is_static=True,
                     ))
-                    declared_vars[vname] = CppFundamentalType("f2c_integer", self.int_width)
+                    declared_vars[vname] = cpp_type
             return stmts if stmts else None
 
         stmts = []
@@ -2831,16 +2838,33 @@ class FortranToCppTransformer:
         elif io_type == "read":
             actual_unit = self._resolve_unit(unit)
             fmt_str = self._format_to_str(stmt)
+            end_label = stmt.get("end_label", 0)
+            err_label = stmt.get("err_label", 0)
             if fmt_str:
-                parts = [f"f2c::read({actual_unit}, {fmt_str})"]
+                read_parts = [f"f2c::read({actual_unit}, {fmt_str})"]
             else:
-                parts = [f"f2c::read({actual_unit})"]
+                read_parts = [f"f2c::read({actual_unit})"]
             for item in io_list:
                 s = self._transform_io_item(item)
                 if s:
-                    parts.append(s)
-            expr = ", ".join(parts)
-            return [CppExprStmt(expr=expr, expr_obj=CppRawExpr(text=expr))]
+                    read_parts.append(s)
+            read_expr = ", ".join(read_parts)
+            if end_label:
+                var_name = f"_f2c_rd_{self._cat_counter}"
+                self._cat_counter += 1
+                stmts: List[CppStatement] = [
+                    CppExprStmt(expr=f"auto {var_name} = ({read_expr})",
+                                expr_obj=CppRawExpr(text=f"auto {var_name} = ({read_expr})")),
+                    CppExprStmt(expr=f"{var_name}._consume_record()",
+                                expr_obj=CppRawExpr(text=f"{var_name}._consume_record()")),
+                    CppExprStmt(expr=f"if ({var_name}.was_eof() || ({var_name}.fp && feof({var_name}.fp))) goto label_{end_label}",
+                                expr_obj=CppRawExpr(text=f"if ({var_name}.was_eof() || ({var_name}.fp && feof({var_name}.fp))) goto label_{end_label}")),
+                ]
+                return stmts
+            elif err_label:
+                return [CppExprStmt(expr=read_expr, expr_obj=CppRawExpr(text=read_expr))]
+            else:
+                return [CppExprStmt(expr=read_expr, expr_obj=CppRawExpr(text=read_expr))]
 
         elif io_type == "open":
             chain = [f"f2c::open({actual_unit})"]

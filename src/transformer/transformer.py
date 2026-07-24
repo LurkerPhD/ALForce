@@ -3369,7 +3369,7 @@ class FortranToCppTransformer:
 
                 # Handle substring target (e.g. buf(2:4)) via sprintf_sub
                 if isinstance(internal_file, dict) and internal_file.get("__type__") in ("ArrayRef", "SubstringRef"):
-                    name = internal_file.get("name", "")
+                    name = internal_file.get("name", "").lower()
                     indices = internal_file.get("indices", [])
                     sub = indices[0] if indices else [1, 1]
                     start_e = self._expr_str(sub[0] if isinstance(sub, list) else sub)

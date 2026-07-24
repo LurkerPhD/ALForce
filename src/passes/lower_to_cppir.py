@@ -113,6 +113,9 @@ class LowerToCppIRPass(Pass):
         for name, sym in gs.items():
             if getattr(sym, 'is_external', False) and name not in all_param_names:
                 self._all_unit_names.add(name)
+        # Remove intrinsic subroutine names from all_unit_names
+        for intrinsic in ('flush',):
+            self._all_unit_names.discard(intrinsic)
 
         # Group units by source file
         file_units: Dict[str, List[HirUnit]] = {}
@@ -943,6 +946,9 @@ class LowerToCppIRPass(Pass):
             gs_sym = gs.get(vname)
             if gs_sym and getattr(gs_sym, 'is_external', False):
                 continue
+            # Skip intrinsic subroutines
+            if vname in ('flush',):
+                continue
 
             # Resolve cpp_type: prefer sym.cpp_type, then derive from var_type/kind/length
             cpp_type = sym.cpp_type
@@ -1235,6 +1241,11 @@ class LowerToCppIRPass(Pass):
             args = [self._hir_expr_str(a) or "nullptr" for a in stmt.args]
             return [CppExprStmt(expr_obj=CppRawExpr(
                 text=f"f2c::fortran_free({', '.join(args)})"))]
+        if name in ("flush", "fortran_flush"):
+            # Fortran FLUSH(unit) → fflush(fp)
+            unit_str = self._hir_expr_str(stmt.args[0]) if stmt.args else "6"
+            return [CppExprStmt(expr_obj=CppRawExpr(
+                text=f"fflush(f2c::units().get_fp({unit_str}))"))]
         assumed_char = getattr(ctx, 'assumed_char_params', {}) or {}
         callee_ac = assumed_char.get(name, [])
         ac_set = set(callee_ac)

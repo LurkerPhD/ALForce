@@ -283,10 +283,13 @@ class SymbolCollectorPass(Pass):
             cpp_type = self._decl_to_cpp(ft, kind, cl, dims, flags)
 
             sym = self._symbols.get(vname, HirSymbol(name=vname, cpp_name=vname))
+            # Preserve array flag if already set by PointerStmt or DIMENSION
+            was_array = sym.is_array
+            had_dims = bool(sym.dimensions)
             sym.cpp_type = cpp_type
             sym.fortran_type = ft
-            sym.is_array = len(dims) > 0
-            sym.dimensions = dims
+            sym.is_array = len(dims) > 0 or was_array
+            sym.dimensions = dims if len(dims) > 0 else (sym.dimensions if had_dims else [])
             sym.is_save = sym.is_save or is_save
             sym.is_parameter = is_param
             self._symbols[vname] = sym

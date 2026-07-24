@@ -1021,4 +1021,13 @@ inline void itime(void* m) {
     arr[2] = static_cast<f2c_integer>(tm->tm_sec);
 }
 
+// ── TRIM() — free function for Fortran TRIM intrinsic ──
+inline fstring_view trim(const fstring_view& s) {
+    return s.trim();
+}
+template<size_t N>
+inline fstring<N> trim(const fstring<N>& s) {
+    return s.trim();
+}
+
 } // namespace f2c

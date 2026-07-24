@@ -284,6 +284,7 @@ class HirIoStmt(HirStmt):
     unit: Any = None                     # resolved unit number
     fmt: str = ""                        # format string or "*"
     fmt_label: int = 0                   # FORMAT label reference
+    rec: Any = None                      # direct-access record number
     io_list: List[HirExpr] = field(default_factory=list)
     # ── OPEN/CLOSE specifiers ──
     file: str = ""

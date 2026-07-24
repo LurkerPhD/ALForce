@@ -1279,6 +1279,7 @@ class LowerToCppIRPass(Pass):
             "unit": stmt.unit,
             "fmt": stmt.fmt or "*",
             "fmt_label": stmt.fmt_label,
+            "rec": getattr(stmt, 'rec', None),
             "io_list": [self._hir_expr_to_dict(e) for e in stmt.io_list],
             "err_label": stmt.err_label,
             "end_label": stmt.end_label,
@@ -1288,7 +1289,7 @@ class LowerToCppIRPass(Pass):
             "status": stmt.status,
             "access": stmt.access,
             "form": stmt.form,
-            "recl": stmt.recl,
+            "recl": getattr(stmt, 'recl', None),
             "internal_file": getattr(stmt, 'internal_file', None),
         }
         # Clean None values
@@ -1488,7 +1489,7 @@ class LowerToCppIRPass(Pass):
             op_map = {"+": "+", "-": "-", "*": "*", "/": "/", "**": "pow",
                       ".EQ.": "==", ".NE.": "!=", ".LT.": "<", ".LE.": "<=",
                       ".GT.": ">", ".GE.": ">=", ".AND.": "&&", ".OR.": "||",
-                      "//": "+"}
+                      "//": "+", "/=": "!="}
             cpp_op = op_map.get(op, op)
             if op == "**":
                 return f"f2c::pow({left}, {right})"

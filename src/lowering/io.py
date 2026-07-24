@@ -107,8 +107,20 @@ def _transform_write(stmt: dict, io_type: str, unit, fmt, io_list: list,
     actual_unit = _resolve_unit(unit)
     fmt_str = _format_to_str(stmt, ctx.format_labels)
     advance = stmt.get("advance", "")
+    rec = stmt.get("rec")
 
-    if fmt_str:
+    if rec is not None:
+        # Direct-access WRITE: chain .rec() on the write builder
+        rec_str = str(rec) if isinstance(rec, (int, str)) else _safe_ident(str(rec)).lower()
+        if fmt_str:
+            if advance and advance.upper() == "NO":
+                parts = [f"f2c::write({actual_unit}, {fmt_str}).rec({rec_str}).advance(\"NO\")"]
+            else:
+                parts = [f"f2c::write({actual_unit}, {fmt_str}).rec({rec_str})"]
+        else:
+            # No format string → unformatted direct access
+            parts = [f"f2c::write({actual_unit}).rec({rec_str}).unformatted()"]
+    elif fmt_str:
         if advance and advance.upper() == "NO":
             parts = [f"f2c::write({actual_unit}, {fmt_str}, advance=false)"]
         else:
@@ -223,7 +235,23 @@ def _transform_read(stmt: dict, unit, fmt, io_list: list,
         else:
             read_base = f"f2c::read({actual_unit})"
     else:
-        if fmt_str:
+        rec = stmt.get("rec")
+        if iostat_var:
+            iostat_name = _safe_ident(iostat_var.lower())
+            if rec is not None:
+                rec_str = str(rec) if isinstance(rec, (int, str)) else _safe_ident(str(rec)).lower()
+                read_base = f"f2c::read({actual_unit}).rec({rec_str}).iostat({iostat_name})"
+            elif fmt_str:
+                read_base = f"f2c::read({actual_unit}, {fmt_str}).iostat({iostat_name})"
+            else:
+                read_base = f"f2c::read({actual_unit}).iostat({iostat_name})"
+        elif rec is not None:
+            rec_str = str(rec) if isinstance(rec, (int, str)) else _safe_ident(str(rec)).lower()
+            if fmt_str:
+                read_base = f"f2c::read({actual_unit}, {fmt_str}).rec({rec_str})"
+            else:
+                read_base = f"f2c::read({actual_unit}).rec({rec_str}).unformatted()"
+        elif fmt_str:
             read_base = f"f2c::read({actual_unit}, {fmt_str})"
         else:
             read_base = f"f2c::read({actual_unit})"
@@ -267,11 +295,32 @@ def _transform_open(stmt: dict, unit, ctx: LoweringContext) -> List[CppStatement
     """Transform OPEN statement."""
     actual_unit = _resolve_unit(unit)
     chain = [f"f2c::open({actual_unit})"]
-    for key in ("file", "status", "access", "form", "recl",
-                 "position", "action", "delim", "pad", "blank", "err"):
-        val = stmt.get(key)
+    # Default: direct access without explicit form → unformatted
+    access_val = stmt.get("access", "")
+    form_val = stmt.get("form", "")
+    if not form_val and access_val.upper() == "DIRECT":
+        form_val = "UNFORMATTED"
+    for key, val in (("file", stmt.get("file")),
+                     ("status", stmt.get("status")),
+                     ("access", access_val),
+                     ("form", form_val),
+                     ("recl", stmt.get("recl")),
+                     ("position", stmt.get("position")),
+                     ("action", stmt.get("action")),
+                     ("delim", stmt.get("delim")),
+                     ("pad", stmt.get("pad")),
+                     ("blank", stmt.get("blank")),
+                     ("err", stmt.get("err"))):
         if val is not None and val != "":
-            chain.append(f'.{key}("{val}")')
+            # Fortran string literals in OPEN specifiers are uppercase or mixed.
+            _open_keywords = {"REPLACE", "OLD", "NEW", "SCRATCH", "UNKNOWN",
+                              "DIRECT", "SEQUENTIAL", "APPEND", "UNFORMATTED",
+                              "YES", "NO", "READ", "WRITE", "READWRITE",
+                              "FORMATTED", "UNFORMATTED", "ZERO", "UNDEFINED", "NULL"}
+            if val.upper() in _open_keywords or (isinstance(val, str) and val.startswith("'")):
+                chain.append(f'.{key}("{val}")')
+            else:
+                chain.append(f".{key}({val.lower()})")
     return [CppExprStmt(expr_obj=CppRawExpr(text="".join(chain)))]
 
 
@@ -331,6 +380,8 @@ def _resolve_unit(unit) -> str:
         return str(unit)
     elif isinstance(unit, str) and unit.isdigit():
         return unit
+    elif isinstance(unit, str):
+        return unit.lower()
     elif isinstance(unit, dict):
         return _safe_ident(unit.get("name", str(unit)).lower())
     return str(unit)

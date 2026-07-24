@@ -1078,7 +1078,9 @@ class FortranToCppTransformer:
         """Emit EQUIVALENCE reference aliases as CppExprStmts.
 
         For each equivalence group, the first variable is the "primary"
-        and subsequent variables get reference aliases.
+        and subsequent variables get reference aliases.  When the same
+        alias name appears in multiple groups (transitive equivalence),
+        only the first alias is emitted.
         """
         # Collect names that will be aliased (not primary)
         aliased_names = set()
@@ -1101,19 +1103,32 @@ class FortranToCppTransformer:
                 insert_pos = i + 1
 
         alias_stmts: List[CppStatement] = []
+        emitted_aliases: set = set()  # track already-emitted alias names
         for group in equiv_groups:
             if len(group) < 2:
                 continue
             primary = group[0].get("name", "") if isinstance(group[0], dict) else ""
+            primary_low = primary.lower()
+            if not primary:
+                continue
+            # Determine the actual C++ variable name: COMMON members use
+            # their original case (from AST), local variables use lowered.
+            prim_sym = self.symtab.lookup(primary_low)
+            if prim_sym and prim_sym.is_common:
+                primary_name = primary  # preserve case for COMMON refs
+            else:
+                primary_name = primary_low  # lowercased for local vars
             for member in group[1:]:
                 mname = member.get("name", "") if isinstance(member, dict) else ""
-                if not primary or not mname:
+                if not mname:
                     continue
-                # Look up type
                 mlow = mname.lower()
-                plow = primary.lower()
+                # Skip if this alias name was already emitted by another group
+                if mlow in emitted_aliases:
+                    continue
+                emitted_aliases.add(mlow)
+                # Look up type
                 mtype = declared.get(mlow)
-                ptype = declared.get(plow)
                 if mtype is None:
                     mtype = CppFundamentalType("f2c_integer", self.int_width)
                 cpp_typename = CppFundamentalType(
@@ -1121,7 +1136,7 @@ class FortranToCppTransformer:
                     size=mtype.size if hasattr(mtype, 'size') else self.int_width,
                 )
                 cpp_name = cpp_typename.name
-                alias_text = f"{cpp_name}& {mname} = *reinterpret_cast<{cpp_name}*>(&{primary});"
+                alias_text = f"{cpp_name}& {mname} = *reinterpret_cast<{cpp_name}*>(&{primary_name});"
                 alias_stmts.append(CppExprStmt(expr=alias_text, expr_obj=CppRawExpr(text=alias_text)))
 
         # Insert after declarations

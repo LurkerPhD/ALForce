@@ -3710,17 +3710,19 @@ class FortranToCppTransformer:
         # Include step if present and not default (1)
         step_part = f", {step}" if step else ""
 
-        # Handle nested ImpliedDo
+        # Nested ImpliedDo: capture all by value so outer vars live through
+        # recursive for_each flattening. [=] copies everything used from the
+        # enclosing scope, including outer lambda parameters.
         if isinstance(body, dict) and body.get("__type__") == "ImpliedDo":
             inner = self._transform_implied_do(body)
             if inner:
-                return f"f2c::ido({start}, {end}{step_part}, [&](f2c_integer {var}) {{ {inner}; }})"
+                return f"f2c::ido({start}, {end}{step_part}, [=](f2c_integer {var}) {{ return {inner}; }})"
 
         body_expr = self._expr_str(body)
         if body_expr is None:
             return None
 
-        return f"f2c::ido({start}, {end}{step_part}, [&](f2c_integer {var}) {{ return {body_expr}; }})"
+        return f"f2c::ido({start}, {end}{step_part}, [=](f2c_integer {var}) {{ return {body_expr}; }})"
 
     # ═══════════════════════════════════════════════════════════════
     # DATA (stub)

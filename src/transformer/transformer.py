@@ -1684,9 +1684,13 @@ class FortranToCppTransformer:
         for i, s in enumerate(body_stmts):
             if isinstance(s, CppVarDecl):
                 insert_pos = i + 1
+        # Known intrinsic subroutine names that should not be auto-declared
+        _intrinsic_sub_names = {"flush"}
         for vname in sorted(declared.keys()):
             sym = self.symtab.lookup(vname)
             if sym and (sym.is_parameter or sym.is_common):
+                continue
+            if vname in _intrinsic_sub_names:
                 continue
             if vname not in emitted_vnames and vname not in emitted_vars:
                 body_stmts.insert(insert_pos, CppVarDecl(name=_safe_ident(vname), type=declared[vname]))
@@ -2793,6 +2797,14 @@ class FortranToCppTransformer:
 
         sym = self.symtab.lookup(name)
         is_intr = stmt.get("is_intrinsic", False) or (sym and sym.sym_type == "INTRINSIC")
+
+        # Handle intrinsic subroutines that are not in symbol table
+        # (FLUSH, FREE, GETENV, etc. — not declared, but runtime functions exist)
+        if low == "flush" and not (sym and sym.sym_type in ("SUBROUTINE", "FUNCTION")):
+            call_strs = [f"f2c::flush({self._expr_str(a)})" for a in args if self._expr_str(a)]
+            # Register as subroutine so symtab doesn't create a local variable
+            self.symtab.declare_function(low, sym_type="SUBROUTINE")
+            return [CppExprStmt(expr=s, expr_obj=CppRawExpr(text=s)) for s in call_strs]
 
         # Check if callee is an EXTERNAL function parameter (callback via void*)
         is_external_param = False

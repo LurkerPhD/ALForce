@@ -48,8 +48,8 @@ class CppVariableRef(CppExpression):
     name: str = ""
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
-        from src.transformer.transformer import _safe_ident
-        return _safe_ident(self.name)
+        from src.abi.mangle import safe_ident
+        return safe_ident(self.name)
 
 
 @dataclass

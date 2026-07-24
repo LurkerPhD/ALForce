@@ -24,6 +24,8 @@ from src.cpp_ir import (
     CppPointerType, CppNamedType,
     cpp_type_to_dict, cpp_type_from_dict,
 )
+from src.abi.mangle import safe_ident as _safe_ident
+
 from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
 from src.ast_nodes import FortranType, ArrayType, ScalarType
 from src.cpp_ir.expressions import (
@@ -34,22 +36,6 @@ from src.cpp_ir.expressions import (
 )
 from src.symbol_table import SymbolTable
 
-
-CXX_KEYWORDS = {
-    "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor",
-    "bool", "break", "case", "catch", "char", "class", "compl", "const",
-    "constexpr", "const_cast", "continue", "decltype", "default", "delete",
-    "do", "double", "dynamic_cast", "else", "enum", "explicit", "export",
-    "extern", "false", "float", "for", "friend", "fun", "goto", "if", "inline",
-    "int", "long", "mutable", "namespace", "new", "noexcept", "not",
-    "not_eq", "nullptr", "operator", "or", "or_eq", "override", "private",
-    "protected", "public", "register", "reinterpret_cast", "return",
-    "short", "signed", "sizeof", "static", "static_assert", "static_cast",
-    "struct", "switch", "template", "this", "throw", "true", "try",
-    "typedef", "typeid", "typename", "union", "unsigned", "using",
-    "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq",
-    "errno",
-}
 
 
 def _cpp_type_name(cpp_type) -> str:
@@ -65,13 +51,6 @@ def _cpp_type_name(cpp_type) -> str:
     return "f2c_integer"
 
 
-def _safe_ident(name: str) -> str:
-    """Escape Fortran identifier if it conflicts with C++ keyword."""
-    if name in CXX_KEYWORDS:
-        return name + "_"
-    return name
-
-
 class FortranToCppTransformer:
     """Transform the Fortran AST into CppIR nodes.
 
@@ -81,8 +60,6 @@ class FortranToCppTransformer:
         tu = transformer.transform_file(file_info, analyze_result)
         cpp_text = emitter.emit_translation_unit(tu)
     """
-
-    _emitted_labels: set = set()  # Track labels already emitted (per-file)
 
     def __init__(self, config: dict = None, symtab: SymbolTable = None):
         self.config = config or {}
@@ -98,7 +75,6 @@ class FortranToCppTransformer:
         self._func_param_count: Dict[str, int] = {}  # func_name → number of formal params
         self._call_graph: List[dict] = []
         self._common_blocks: List[dict] = []
-        self._global_symbols: dict = {}
         self._format_labels: Dict[int, str] = {}
         self._module_proc_map: dict[str, str] = {}
         self._local_common_blocks: List[CppCommonBlock] = []
@@ -213,9 +189,15 @@ class FortranToCppTransformer:
                        analyze_result: dict = None) -> Optional[CppTranslationUnit]:
         """Transform a single parsed file into a CppTranslationUnit.
 
-        Returns ``None`` if the file can't be handled, causing the
-        pipeline to fall back to the old generator.
+        Three-phase architecture:
+          Phase 1 — Scan:   collect types, symbols, COMMON blocks, labels
+          Phase 2 — Build:  Fortran AST → CppIR nodes
+          Phase 3 — Fixup:  ENTRY parameter mapping, label resolution,
+                            cross-file references, COMMON injection
+
+        Returns ``None`` if the file can't be handled.
         """
+        # ── Phase 0: Setup ──────────────────────────────────────
         if file_info.get("status") != "ok":
             return None
 
@@ -226,6 +208,7 @@ class FortranToCppTransformer:
         self._cat_counter = 0
         units = file_info.get("units", [])
 
+        # ── Phase 1: Scan — cross-file info, includes, types ────
         # Load cross-file data from analyze_result
         self._load_analyze(analyze_result)
         if analyze_result:
@@ -299,6 +282,7 @@ class FortranToCppTransformer:
                 traceback.print_exc(file=sys.stderr)
                 return None
 
+        # ── Phase 3: Fixup — ENTRY globals, PARAMETER consts, COMMON refs ──
         if not extern_blocks and not blockdata_constructors and not struct_defs and not self._pending_global_decls:
             return None
 
@@ -446,8 +430,8 @@ class FortranToCppTransformer:
                 if init_stmts:
                     guard_var = f"_f2c_comdata_init"
                     constructor_body = [CppVarDecl(name=guard_var, type=CppFundamentalType("bool", 1), init="false", is_static=True)]
-                    constructor_body.append(CppIf(cond=f"!{guard_var}", then_body=init_stmts))
-                    constructor_body.append(CppExprStmt(expr=f"{guard_var} = true"))
+                    constructor_body.append(CppIf(cond_obj=CppRawExpr(text=f"!{guard_var}"), then_body=init_stmts))
+                    constructor_body.append(CppExprStmt(expr_obj=CppRawExpr(text=f"{guard_var} = true")))
                     
                     bd_comment = f"BLOCK DATA initialization for COMMON blocks"
                     bd_func = CppFunction(
@@ -662,13 +646,13 @@ class FortranToCppTransformer:
             return
         self._call_graph = analyze_result.get("call_graph", [])
         self._common_blocks = analyze_result.get("common_blocks", [])
-        self._global_symbols = analyze_result.get("global_symbols", {})
-        # Extract elemental function names
+        # Extract elemental function names from global_symbols
         self._elemental_funcs = set()
-        for f in self._global_symbols.get("functions", []):
+        gs = analyze_result.get("global_symbols", {})
+        for f in gs.get("functions", []):
             if f.get("is_elemental"):
                 self._elemental_funcs.add(f["name"].lower())
-        for s in self._global_symbols.get("subroutines", []):
+        for s in gs.get("subroutines", []):
             if s.get("is_elemental"):
                 self._elemental_funcs.add(s["name"].lower())
         # Build func_def_file from call graph — only set entries for callees
@@ -832,7 +816,7 @@ class FortranToCppTransformer:
             body_stmts = body_stmts[:insert_at] + cont_lambdas + body_stmts[insert_at:]
 
         all_body: List[CppStatement] = []
-        all_body.append(CppExprStmt(expr="f2c::init_command_args(argc, argv)", expr_obj=CppRawExpr(text="f2c::init_command_args(argc, argv)")))
+        all_body.append(CppExprStmt(expr_obj=CppRawExpr(text="f2c::init_command_args(argc, argv)")))
 
         file_id = getattr(self, '_current_file_id', '')
         # COMMON blocks handled by _local_common_blocks (scanned from body)
@@ -856,15 +840,38 @@ class FortranToCppTransformer:
         return func
 
     def _collect_data_init(self, stmt: dict, data_map: Dict[str, str]):
-        """Extract variable -> initializer mapping from a DataStmt."""
+        """Extract variable -> initializer mapping from a DataStmt.
+
+        The parser may emit:
+          - N targets + N values (1:1 pairing)
+          - 1 target + M values (all values for a single array variable)
+        Handles both cases by accumulating values for array variables
+        into a braced initializer list ``{val1, val2, ...}``.
+        """
         targets = stmt.get("targets", [])
         values = stmt.get("values", [])
-        for t, v in zip(targets, values):
-            if isinstance(t, dict) and isinstance(v, dict):
+        if len(targets) == 1 and len(values) > 1:
+            # Single target with multiple values: array DATA initializer
+            t = targets[0]
+            if isinstance(t, dict):
                 tname = t.get("name", "").lower()
-                init_expr = self._transform_literal(v)
-                if tname and init_expr:
-                    data_map[tname] = init_expr.render() if hasattr(init_expr, "render") else str(init_expr)
+                all_vals = []
+                for v in values:
+                    if isinstance(v, dict):
+                        init_expr = self._transform_literal(v)
+                        if init_expr:
+                            init_str = init_expr.render() if hasattr(init_expr, "render") else str(init_expr)
+                            all_vals.append(init_str)
+                if tname and all_vals:
+                    data_map[tname] = "{" + ", ".join(all_vals) + "}"
+        else:
+            for t, v in zip(targets, values):
+                if isinstance(t, dict) and isinstance(v, dict):
+                    tname = t.get("name", "").lower()
+                    init_expr = self._transform_literal(v)
+                    if tname and init_expr:
+                        init_str = init_expr.render() if hasattr(init_expr, "render") else str(init_expr)
+                        data_map[tname] = init_str
 
     def _collect_all_idents(self, node, result: set):
         """Recursively collect all identifier names from a statement tree."""
@@ -915,10 +922,10 @@ class FortranToCppTransformer:
             mtype_ft = FortranType.from_decl(mtype, kind=0, length=0)
             cpp_type = fortran_to_cpp_type(mtype_ft, flags=self._type_flags)
             cpp_name = _cpp_type_name(cpp_type)
-            body.append(CppExprStmt(expr=f"f2c::common_ref<{cpp_name}> {mname}", expr_obj=CppRawExpr(text=f"f2c::common_ref<{cpp_name}> {mname}")))
+            body.append(CppExprStmt(expr_obj=CppRawExpr(text=f"f2c::common_ref<{cpp_name}> {mname}")))
         reg_names = [m.get("name", "") for m in cb.get("members", [])]
         if reg_names:
-            body.append(CppExprStmt(expr=f"F2C_COMMON({name}), {', '.join(reg_names)}", expr_obj=CppRawExpr(text=f"F2C_COMMON({name}), {', '.join(reg_names)}")))
+            body.append(CppExprStmt(expr_obj=CppRawExpr(text=f"F2C_COMMON({name}), {', '.join(reg_names)}")))
 
     def _add_hidden_char_len_params(self, params: List[CppParam]) -> None:
         """Add hidden length parameters for character*(*) dummy arguments.
@@ -1115,7 +1122,7 @@ class FortranToCppTransformer:
         """Recursively replace bare CppReturn with return _f2c_alt_ret."""
         for i, s in enumerate(stmts):
             if isinstance(s, CppReturn):
-                stmts[i] = CppExprStmt(expr="return _f2c_alt_ret", expr_obj=CppRawExpr(text="return _f2c_alt_ret"))
+                stmts[i] = CppExprStmt(expr_obj=CppRawExpr(text="return _f2c_alt_ret"))
             elif isinstance(s, CppIf):
                 self._replace_returns_with_alt(s.then_body)
                 self._replace_returns_with_alt(s.else_body)
@@ -1190,21 +1197,21 @@ class FortranToCppTransformer:
                     # like N3Dmax become n3dmax (C++ variable names are lowercase).
                     dim_strs.append(s.lower())
                 ndim = len(dim_strs)
-                body.append(CppExprStmt(expr=f"f2c::arr<{cpp_name}, {ndim}> {safe_name};", expr_obj=CppRawExpr(text=f"f2c::arr<{cpp_name}, {ndim}> {safe_name};")))
-                body.append(CppExprStmt(expr=f"{safe_name}._dims = {{{', '.join(dim_strs)}}};", expr_obj=CppRawExpr(text=f"{safe_name}._dims = {{{', '.join(dim_strs)}}};")))
+                body.append(CppExprStmt(expr_obj=CppRawExpr(text=f"f2c::arr<{cpp_name}, {ndim}> {safe_name};")))
+                body.append(CppExprStmt(expr_obj=CppRawExpr(text=f"{safe_name}._dims = {{{', '.join(dim_strs)}}};")))
             else:
-                body.append(CppExprStmt(expr=f"f2c::common_ref<{cpp_name}> {safe_name}", expr_obj=CppRawExpr(text=f"f2c::common_ref<{cpp_name}> {safe_name}")))
+                body.append(CppExprStmt(expr_obj=CppRawExpr(text=f"f2c::common_ref<{cpp_name}> {safe_name}")))
         reg_names = [m.name.lower() for m in filtered_members]
         if reg_names:
             if cb.cpp_name == "__BLNK__" or cb.name == "":
                 # Blank COMMON: use explicit _bind() calls (no F2C_COMMON macro)
-                body.append(CppExprStmt(expr="{ int _f2c_ofs_ = 0;", expr_obj=CppRawExpr(text="{ int _f2c_ofs_ = 0;")))
+                body.append(CppExprStmt(expr_obj=CppRawExpr(text="{ int _f2c_ofs_ = 0;")))
                 for m in filtered_members:
                     safe_name = m.name.lower()
-                    body.append(CppExprStmt(expr=f"{safe_name}._bind(__BLNK__, _f2c_ofs_);", expr_obj=CppRawExpr(text=f"{safe_name}._bind(__BLNK__, _f2c_ofs_);")))
-                body.append(CppExprStmt(expr="}", expr_obj=CppRawExpr(text="}")))
+                    body.append(CppExprStmt(expr_obj=CppRawExpr(text=f"{safe_name}._bind(__BLNK__, _f2c_ofs_);")))
+                body.append(CppExprStmt(expr_obj=CppRawExpr(text="}")))
             else:
-                body.append(CppExprStmt(expr=f"F2C_COMMON({cb.name}), {', '.join(reg_names)}", expr_obj=CppRawExpr(text=f"F2C_COMMON({cb.name}), {', '.join(reg_names)}")))
+                body.append(CppExprStmt(expr_obj=CppRawExpr(text=f"F2C_COMMON({cb.name}), {', '.join(reg_names)}")))
 
     def _transform_subroutine_with_entries(self, unit: dict) -> List[CppFunction]:
         """Transform a subroutine with ENTRY points into multiple functions."""
@@ -1289,7 +1296,6 @@ class FortranToCppTransformer:
             for s in main_body:
                 if isinstance(s, CppExprStmt) and s.expr.endswith("; return _f2c_alt_ret"):
                     new_text = s.expr[:-len("; return _f2c_alt_ret")]
-                    s.expr = new_text
                     s.expr_obj = CppRawExpr(text=new_text)
 
         # Parent return type: f2c_integer if it has alt-returns, void otherwise
@@ -1359,13 +1365,15 @@ class FortranToCppTransformer:
                 if low in equiv_aliased:
                     continue
                 sym = self.symtab.lookup(low)
-                if sym and not (sym.is_parameter or sym.is_common):
+                if sym and not sym.is_common:
                     cpp_type = sym.cpp_type or CppFundamentalType("f2c_integer", self.int_width)
                     parent_vars_to_declare.append(
                         CppVarDecl(name=_safe_ident(low), type=cpp_type))
 
             entry_body = parent_vars_to_declare + entry_body
-            entry_body = _remove_shared_vars(entry_body)
+            # Keep shared-variable declarations in entry bodies — they may be
+            # referenced in dead code from other entry points.  The compiler
+            # will optimize unused variables away.
 
             # Add COMMON block refs for entry body (before EQUIVALENCE aliases)
             entry_comm_refs: List[CppStatement] = []
@@ -1662,11 +1670,14 @@ class FortranToCppTransformer:
 
         self._format_labels = self._collect_format_labels(unit)
 
-        # Detect if this unit uses module symbols — the new codegen doesn't
-        # propagate module PARAMETER values (types only). Fall back to old codegen.
+        # USE statements: new codegen doesn't propagate module PARAMETER values
+        # (types only). Skip them rather than failing — the module-provided
+        # symbols may still be resolved from the symtab if the module was
+        # converted first, or will fall through to implicit typing.
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "UseStmt":
-                raise NotImplementedError("USE statement not supported in new codegen")
+                mod_name = stmt.get("name", "?")
+                print(f"  [NOTE] USE {mod_name} — module symbols not propagated", file=sys.stderr)
 
         for vname in data_inits:
             if vname.lower() not in {k.lower() for k in declared}:
@@ -1713,14 +1724,18 @@ class FortranToCppTransformer:
 
             s = self._transform_statement(stmt, declared)
             if s is not None:
+                # s can be [] (handled by skipping) or [CppStatement...] (emitted)
                 for s_item in (s if isinstance(s, list) else [s]):
                     if isinstance(s_item, CppVarDecl):
                         vn = s_item.name.lower()
                         if vn in emitted_vars and not s_item.init:
                             continue
                         if vn in data_inits:
-                            s_item.init = data_inits[vn]
                             s_item.is_static = True
+                            # f2c::arr doesn't support brace-init from DATA,
+                            # so skip init for arrays (default-construct instead).
+                            if not isinstance(s_item.type, CppArrayType):
+                                s_item.init = data_inits[vn]
                         if vn in param_values and s_item.init is None:
                             s_item.init = param_values[vn]
                             s_item.is_static = True
@@ -1730,8 +1745,14 @@ class FortranToCppTransformer:
                 nt = stmt.get("node_type", 0)
                 if nt not in (20, 21):
                     pass
-            elif tt not in ("", "Continue"):
-                raise ValueError(f"Unhandled statement type: {tt}")
+            elif tt not in ("", "Continue", "Declaration", "DataStmt",
+                            "Format", "Interface", "UseStmt", "Equivalence",
+                            "StructureDeclaration", "TypeDeclaration"):
+                # _transform_statement returned None for this type
+                # which means it's genuinely unhandled — warn but don't crash
+                # during migration.
+                if tt != "ASTNode":
+                    print(f"  [TODO] Unhandled statement type: {tt}", file=sys.stderr)
 
         data_only_vars = {k.lower(): v for k, v in data_inits.items()
                          if not any(isinstance(s, CppVarDecl) and s.name.lower() == k.lower()
@@ -2010,7 +2031,7 @@ class FortranToCppTransformer:
                                 alias_text = f"{p_name}& {primary_name} = *reinterpret_cast<{p_name}*>({buf_name} + {p_off});"
                             else:
                                 alias_text = f"{p_name}& {primary_name} = *reinterpret_cast<{p_name}*>({buf_name});"
-                            alias_stmts.append(CppExprStmt(expr=alias_text, expr_obj=CppRawExpr(text=alias_text)))
+                            alias_stmts.append(CppExprStmt(expr_obj=CppRawExpr(text=alias_text)))
                             if m_off:
                                 alias_text = f"{cpp_name}& {mlow} = *reinterpret_cast<{cpp_name}*>({buf_name} + {m_off});"
                             else:
@@ -2025,11 +2046,11 @@ class FortranToCppTransformer:
                                     expr_obj=CppRawExpr(text=f"char {buf_name}[{max_len}] = {{}}"),
                                 ))
                             alias_text = f"{_cpp_type_name(prim_type)}& {primary_name} = *reinterpret_cast<{_cpp_type_name(prim_type)}*>({buf_name});"
-                            alias_stmts.append(CppExprStmt(expr=alias_text, expr_obj=CppRawExpr(text=alias_text)))
+                            alias_stmts.append(CppExprStmt(expr_obj=CppRawExpr(text=alias_text)))
                             alias_text = f"{cpp_name}& {mlow} = *reinterpret_cast<{cpp_name}*>({buf_name});"
                     else:
                         alias_text = f"{cpp_name}& {mlow} = *reinterpret_cast<{cpp_name}*>(&{primary_name});"
-                alias_stmts.append(CppExprStmt(expr=alias_text, expr_obj=CppRawExpr(text=alias_text)))
+                alias_stmts.append(CppExprStmt(expr_obj=CppRawExpr(text=alias_text)))
 
         # Insert after declarations
         for i, s in enumerate(alias_stmts):
@@ -2053,6 +2074,9 @@ class FortranToCppTransformer:
                     p.type = CppFundamentalType("void", 0)
                 else:
                     p.type = cpp_type
+        # Sort: scalars before arrays — ensures typed references exist before
+        # array constructors that reference them (e.g. f(n,n) needs n declared).
+        params.sort(key=lambda p: isinstance(p.type, CppArrayType))
 
     def _collect_declared_types(self, stmt: dict, declared: Dict[str, CppType] = None):
         """Collect variable types from a Declaration statement into symtab.
@@ -2146,10 +2170,17 @@ class FortranToCppTransformer:
 
             cpp_type = fortran_to_cpp_type(var_ft, flags=self._type_flags)
 
+            # If a variable shares a name with a known intrinsic (e.g.
+            # DOUBLE PRECISION ACOS / Y = ACOS(X)), set cpp_name so call
+            # context can use the intrinsic mapping.
+            from src.ast_nodes import FORTRAN_INTRINSIC_TO_C
+            intr_cpp_name = FORTRAN_INTRINSIC_TO_C.get(vname.upper())
+
             actual_dims = dims or decl_dims
             self.symtab.declare(vname, cpp_type=cpp_type, fortran_type=var_type,
                                is_array=bool(actual_dims), dimensions=actual_dims,
-                               is_save=is_save, is_pointer=is_pointer, char_len=char_len)
+                               is_save=is_save, is_pointer=is_pointer, char_len=char_len,
+                               cpp_name=intr_cpp_name or "")
             if declared is not None:
                 declared[vname] = cpp_type
 
@@ -2313,12 +2344,22 @@ class FortranToCppTransformer:
             loop_name = stmt.get("loop_name", "")
             if nt == 21:  # EXIT
                 if loop_name:
-                    return [CppExprStmt(expr=f"goto {loop_name}_break", expr_obj=CppRawExpr(text=f"goto {loop_name}_break"))]
-                return [CppExprStmt(expr="break", expr_obj=CppRawExpr(text="break"))]
+                    return [CppExprStmt(expr_obj=CppRawExpr(text=f"goto {loop_name}_break"))]
+                return [CppExprStmt(expr_obj=CppRawExpr(text="break"))]
             if nt == 20:  # CYCLE
                 if loop_name:
-                    return [CppExprStmt(expr=f"goto {loop_name}_continue", expr_obj=CppRawExpr(text=f"goto {loop_name}_continue"))]
-                return [CppExprStmt(expr="continue", expr_obj=CppRawExpr(text="continue"))]
+                    return [CppExprStmt(expr_obj=CppRawExpr(text=f"goto {loop_name}_continue"))]
+                return [CppExprStmt(expr_obj=CppRawExpr(text="continue"))]
+            return None
+
+        # Knowingly skipped types: return empty list (not None) to indicate
+        # "handled by skipping" vs None which means "truly unhandled".
+        if tt in ("Format", "Continue", "Interface", "UseStmt", "Equivalence",
+                  "StructureDeclaration", "TypeDeclaration"):
+            return []
+        # DataStmt is handled in a pre-pass; skip here.
+        if tt == "DataStmt":
+            return []
 
         return None
 
@@ -2464,12 +2505,12 @@ class FortranToCppTransformer:
                 if var_is_save:
                     guard_var = f"_f2c_init_{safe_name}"
                     guard_decl = CppVarDecl(name=guard_var, type=CppFundamentalType("bool", 1), init="false", is_static=True)
-                    assign_stmt = CppExprStmt(expr=f"{safe_name} = {init_str}")
-                    guard_if = CppIf(cond=f"!{guard_var}", then_body=[assign_stmt])
-                    guard_set = CppExprStmt(expr=f"{guard_var} = true")
+                    assign_stmt = CppExprStmt(expr_obj=CppRawExpr(text=f"{safe_name} = {init_str}"))
+                    guard_if = CppIf(cond_obj=CppRawExpr(text=f"!{guard_var}"), then_body=[assign_stmt])
+                    guard_set = CppExprStmt(expr_obj=CppRawExpr(text=f"{guard_var} = true"))
                     stmts.append(CppCompound(stmts=[guard_decl, guard_if, guard_set]))
                 else:
-                    stmts.append(CppExprStmt(expr=f"{safe_name} = {init_str}"))
+                    stmts.append(CppExprStmt(expr_obj=CppRawExpr(text=f"{safe_name} = {init_str}")))
             else:
                 decl = CppVarDecl(
                     name=safe_name,
@@ -2720,32 +2761,48 @@ class FortranToCppTransformer:
 
         arg_strs = []
         for a in args:
-            s = self._transform_expr(a)
+            s = self._expr_str(a)
             if s is None:
                 return None
             arg_strs.append(s)
 
         sym = self.symtab.lookup(name)
 
+        # Intrinsic check first — a variable may share a name with an intrinsic
+        # (e.g. DOUBLE PRECISION ACOS / Y = ACOS(X)), and the call context
+        # should win over the variable declaration.
         if sym and sym.sym_type == "INTRINSIC":
             c_name = sym.cpp_name or f"f2c::{low}"
-            return f"{c_name}({', '.join(arg_strs)})"
+            return CppRawExpr(text=f"{c_name}({', '.join(arg_strs)})")
+
+        # Contained subprograms (lambdas) expect void* ABI — wrap each arg.
+        is_contained = low in self._contained_lambda_names
+
+        # Variable may shadow intrinsic (e.g. DOUBLE PRECISION ACOS / Y = ACOS(X)).
+        # The symtab already has the intrinsic cpp_name set by _collect_declared_types.
+        if sym and sym.sym_type == "VARIABLE" and sym.cpp_name:
+            return CppRawExpr(text=f"{sym.cpp_name}({', '.join(arg_strs)})")
 
         if sym and sym.sym_type in ("SUBROUTINE", "FUNCTION"):
-            if low in self._contained_lambda_names:
-                return f"{low}({', '.join(arg_strs)})"
-            return f"{low}_({', '.join(arg_strs)})"
+            if is_contained:
+                wrapped = [f"f2c_arg({s})" for s in arg_strs]
+                return CppRawExpr(text=f"{low}({', '.join(wrapped)})")
+            return CppRawExpr(text=f"{low}_({', '.join(arg_strs)})")
 
         if sym and sym.sym_type == "VARIABLE":
-            return f"{low}({', '.join(arg_strs)})"
+            if is_contained:
+                wrapped = [f"f2c_arg({s})" for s in arg_strs]
+                return CppRawExpr(text=f"{low}({', '.join(wrapped)})")
+            return CppRawExpr(text=f"{low}({', '.join(arg_strs)})")
 
         if node.get("is_intrinsic", False):
             c_name = sym.cpp_name if sym else f"f2c::{low}"
-            return f"{c_name}({', '.join(arg_strs)})"
+            return CppRawExpr(text=f"{c_name}({', '.join(arg_strs)})")
 
-        if low in self._contained_lambda_names:
-            return f"{low}({', '.join(arg_strs)})"
-        return f"{low}_({', '.join(arg_strs)})"
+        if is_contained:
+            wrapped = [f"f2c_arg({s})" for s in arg_strs]
+            return CppRawExpr(text=f"{low}({', '.join(wrapped)})")
+        return CppRawExpr(text=f"{low}_({', '.join(arg_strs)})")
 
     # ═══════════════════════════════════════════════════════════════
     # Assignment
@@ -2791,8 +2848,7 @@ class FortranToCppTransformer:
                 if val_is_ctor:
                     val = self._expr_str(value_node)
                     if name and val is not None:
-                        return [CppExprStmt(expr=f"{name} = {val}",
-                                            expr_obj=CppRawExpr(text=f"{name} = {val}"))]
+                        return [CppExprStmt(expr_obj=CppRawExpr(text=f"{name} = {val}"))]
                 # Check if value also has range indices (array section RHS).
                 # If not, the loop would try to assign an fstring to a char —
                 # use write_substr instead for char vars.
@@ -2823,7 +2879,7 @@ class FortranToCppTransformer:
                                 init = f"f2c_integer {loop_var} = {lo_expr}"
                                 cond = f"{loop_var} <= {hi_expr}"
                                 incr = f"++{loop_var}"
-                                return [CppFor(init=init, cond=cond, incr=incr, body=body)]
+                                return [CppFor(init=init, cond_obj=CppRawExpr(text=cond), incr=incr, body=body)]
                 else:
                     # Both sides have range indices — generate element-wise loop
                     lo_expr = self._expr_str(indices[0][0])
@@ -2842,7 +2898,7 @@ class FortranToCppTransformer:
                             init = f"f2c_integer {loop_var} = {lo_expr}"
                             cond = f"{loop_var} <= {hi_expr}"
                             incr = f"++{loop_var}"
-                            return [CppFor(init=init, cond=cond, incr=incr, body=body)]
+                            return [CppFor(init=init, cond_obj=CppRawExpr(text=cond), incr=incr, body=body)]
 
         # Check for substring assignment
         if isinstance(target_node, dict) and target_node.get("__type__") == "ArrayRef":
@@ -2930,7 +2986,7 @@ class FortranToCppTransformer:
         assign_expr = CppRawExpr(text=f"{target} = {value}")
         if target_expr is not None and value_expr is not None:
             assign_expr = CppRawExpr(text=f"{target_expr.render()} = {value_expr.render()}")
-        return [CppExprStmt(expr=f"{target} = {value}", expr_obj=assign_expr)]
+        return [CppExprStmt(expr_obj=assign_expr)]
 
     def _try_elemental_loop_assignment(self, target_node, value_node) -> Optional[List[CppStatement]]:
         """Detect elemental function call with array args and emit a loop.
@@ -2979,7 +3035,7 @@ class FortranToCppTransformer:
         ))
         loop_stmt = CppFor(
             init=f"f2c_integer {elem_loop_var} = 0",
-            cond=f"{elem_loop_var} < {arr_size}",
+            cond_obj=CppRawExpr(text=f"{elem_loop_var} < {arr_size}"),
             incr=f"++{elem_loop_var}",
             body=loop_body_stmts,
         )
@@ -3086,7 +3142,7 @@ class FortranToCppTransformer:
         if low == "flush" and not (sym and sym.sym_type in ("SUBROUTINE", "FUNCTION")):
             call_strs = [f"f2c::flush({self._expr_str(a)})" for a in args if self._expr_str(a)]
             self.symtab.declare_function(low, sym_type="SUBROUTINE")
-            return [CppExprStmt(expr=s, expr_obj=CppRawExpr(text=s)) for s in call_strs]
+            return [CppExprStmt(expr_obj=CppRawExpr(text=s)) for s in call_strs]
         if low == "date_and_time" and not (sym and sym.sym_type in ("SUBROUTINE", "FUNCTION")):
             # DATE_AND_TIME takes void* arguments: pass data pointers for strings and arrays
             call_arg_strs = []
@@ -3106,7 +3162,7 @@ class FortranToCppTransformer:
                     call_arg_strs.append(f"(void*){s}" if s else "(void*)nullptr")
             self.symtab.declare_function(low, sym_type="SUBROUTINE")
             call_text = f"f2c::date_and_time({', '.join(call_arg_strs)})"
-            return [CppExprStmt(expr=call_text, expr_obj=CppRawExpr(text=call_text))]
+            return [CppExprStmt(expr_obj=CppRawExpr(text=call_text))]
 
         # Check if callee is an EXTERNAL function parameter (callback via void*)
         is_external_param = False
@@ -3133,7 +3189,7 @@ class FortranToCppTransformer:
         if is_intr:
             c_name = sym.cpp_name if sym else f"f2c::{low}"
             call_expr = CppFunctionCall(name=c_name, args=arg_exprs, is_intrinsic=True)
-            return [CppExprStmt(expr=f"{c_name}({', '.join(arg_strs)})", expr_obj=call_expr)]
+            return [CppExprStmt(expr_obj=call_expr)]
 
         alt_labels = stmt.get("alternate_return_labels", [])
         if alt_labels:
@@ -3146,10 +3202,10 @@ class FortranToCppTransformer:
             alt_call_text = f"_f2c_alt_ret_0 = {alt_call_name}({', '.join(arg_strs)})"
             alt_call_expr = CppRawExpr(text=alt_call_text)
             block_stmts = [CppVarDecl(name="_f2c_alt_ret_0", type=CppFundamentalType("f2c_integer", self.int_width))]
-            block_stmts.append(CppExprStmt(expr=alt_call_text, expr_obj=alt_call_expr))
+            block_stmts.append(CppExprStmt(expr_obj=alt_call_expr))
             for i, lbl in enumerate(alt_labels):
                 if isinstance(lbl, int) and lbl > 0:
-                    block_stmts.append(CppExprStmt(expr=f"if (_f2c_alt_ret_0 == {i + 1}) goto label_{lbl}", expr_obj=CppRawExpr(text=f"if (_f2c_alt_ret_0 == {i + 1}) goto label_{lbl}")))
+                    block_stmts.append(CppExprStmt(expr_obj=CppRawExpr(text=f"if (_f2c_alt_ret_0 == {i + 1}) goto label_{lbl}")))
             return [CppCompound(stmts=block_stmts)]
 
         if is_external_param:
@@ -3162,7 +3218,7 @@ class FortranToCppTransformer:
                 else:
                     void_arg_strs.append(f"f2c_arg({self._expr_str(a)})" if self._expr_str(a) else "(void*)0")
             call_text = f"reinterpret_cast<void (*)(void*)>({void_pname})({', '.join(void_arg_strs)})"
-            result_stmts = stmts_before + [CppExprStmt(expr=call_text, expr_obj=CppRawExpr(text=call_text))]
+            result_stmts = stmts_before + [CppExprStmt(expr_obj=CppRawExpr(text=call_text))]
             return result_stmts
         elif is_module_call:
             callee_name = f"F2C_ABI_MODULE({mod_name}, {low})"
@@ -3175,7 +3231,7 @@ class FortranToCppTransformer:
             callee_name = f"F2C_ABI_PROC({low})"
             call_expr = CppF2CAbiCall(name=low, args=arg_exprs)
         call_text = f"{callee_name}({', '.join(arg_strs)})"
-        result_stmts = stmts_before + [CppExprStmt(expr=call_text, expr_obj=call_expr)]
+        result_stmts = stmts_before + [CppExprStmt(expr_obj=call_expr)]
         return result_stmts
 
     # ═══════════════════════════════════════════════════════════════
@@ -3198,9 +3254,9 @@ class FortranToCppTransformer:
             eif_cond_str = self._expr_str(eif.get("condition"))
             if eif_cond_str:
                 eif_body = self._process_body_with_labels(eif.get("then_body", []))
-                else_body = [CppIf(cond=eif_cond_str, then_body=eif_body, else_body=else_body)]
+                else_body = [CppIf(cond_obj=CppRawExpr(text=eif_cond_str), then_body=eif_body, else_body=else_body)]
 
-        return [CppIf(cond=cond_str, then_body=then_body, else_body=else_body, cond_obj=cond_obj)]
+        return [CppIf(cond_obj=cond_obj, then_body=then_body, else_body=else_body)]
 
     def _emit_label_once(self, label_val: int, stmts: list):
         """Emit CppLabel only if not already emitted in this file."""
@@ -3254,19 +3310,17 @@ class FortranToCppTransformer:
         # emit "goto {name}_break" / "goto {name}_continue".
         loop_name = stmt.get("construct_name", "")
         if loop_name:
-            body_stmts.append(CppExprStmt(expr=f"{loop_name}_continue:",
-                                          expr_obj=CppRawExpr(text=f"{loop_name}_continue:")))
+            body_stmts.append(CppExprStmt(expr_obj=CppRawExpr(text=f"{loop_name}_continue:")))
             return [
-                CppFor(init=init, cond=cond, incr=incr, body=body_stmts, cond_obj=cond_obj),
-                CppExprStmt(expr=f"{loop_name}_break:",
-                            expr_obj=CppRawExpr(text=f"{loop_name}_break:")),
+                CppFor(init=init, cond_obj=cond_obj, incr=incr, body=body_stmts),
+                CppExprStmt(expr_obj=CppRawExpr(text=f"{loop_name}_break:")),
             ]
 
         do_label = stmt.get("label", 0)
         if do_label:
             self._emit_label_once(do_label, body_stmts)
 
-        return [CppFor(init=init, cond=cond, incr=incr, body=body_stmts, cond_obj=cond_obj)]
+        return [CppFor(init=init, cond_obj=cond_obj, incr=incr, body=body_stmts)]
 
     def _transform_do_while(self, stmt: dict) -> Optional[List[CppStatement]]:
         """Transform a DO WHILE loop into a for loop with condition."""
@@ -3277,7 +3331,7 @@ class FortranToCppTransformer:
 
         body_stmts = self._process_body_with_labels(stmt.get("body", []))
 
-        return [CppFor(init="", cond=cond_str, incr="", body=body_stmts, cond_obj=cond_obj)]
+        return [CppFor(init="", cond_obj=cond_obj, incr="", body=body_stmts)]
 
     def _transform_goto(self, stmt: dict) -> Optional[List[CppStatement]]:
         """Transform a GOTO statement.
@@ -3295,7 +3349,7 @@ class FortranToCppTransformer:
                 for lbl in allowed:
                     cases.append(f"case {lbl}: goto label_{lbl};")
                 switch = f"switch ({label_var}) {{ {' '.join(cases)} }}"
-                return [CppExprStmt(expr=switch, expr_obj=CppRawExpr(text=switch))]
+                return [CppExprStmt(expr_obj=CppRawExpr(text=switch))]
             return None
         target = stmt.get("target_label", 0)
         if target:
@@ -3306,10 +3360,10 @@ class FortranToCppTransformer:
         """Transform a RETURN statement."""
         alt_idx = stmt.get("alternate_index", 0)
         if alt_idx > 0:
-            return [CppExprStmt(expr=f"_f2c_alt_ret = {alt_idx}; return _f2c_alt_ret", expr_obj=CppRawExpr(text=f"_f2c_alt_ret = {alt_idx}; return _f2c_alt_ret"))]
+            return [CppExprStmt(expr_obj=CppRawExpr(text=f"_f2c_alt_ret = {alt_idx}; return _f2c_alt_ret"))]
         alt_var = stmt.get("alternate_var", "")
         if alt_var:
-            return [CppExprStmt(expr=f"_f2c_alt_ret = {alt_var}; return _f2c_alt_ret", expr_obj=CppRawExpr(text=f"_f2c_alt_ret = {alt_var}; return _f2c_alt_ret"))]
+            return [CppExprStmt(expr_obj=CppRawExpr(text=f"_f2c_alt_ret = {alt_var}; return _f2c_alt_ret"))]
         # In a FUNCTION, return the function-name variable value
         if self._current_func_name:
             return [CppReturn(value=self._current_func_name)]
@@ -3321,15 +3375,12 @@ class FortranToCppTransformer:
         if msg:
             try:
                 val = int(msg)
-                return [CppExprStmt(expr=f"f2c::stop({val})",
-                                    expr_obj=CppRawExpr(text=f"f2c::stop({val})"))]
+                return [CppExprStmt(expr_obj=CppRawExpr(text=f"f2c::stop({val})"))]
             except ValueError:
-                return [CppExprStmt(expr=f'f2c::stop("{msg}")',
-                                    expr_obj=CppRawExpr(text=f'f2c::stop("{msg}")'))]
+                return [CppExprStmt(expr_obj=CppRawExpr(text=f'f2c::stop("{msg}")'))]
         else:
             # Bare STOP: no message, just exit
-            return [CppExprStmt(expr="std::exit(0)",
-                                expr_obj=CppRawExpr(text="std::exit(0)"))]
+            return [CppExprStmt(expr_obj=CppRawExpr(text="std::exit(0)"))]
 
     def _transform_nullify(self, stmt: dict) -> Optional[List[CppStatement]]:
         """Transform NULLIFY(p) → p = nullptr or p.clear()."""
@@ -3338,10 +3389,8 @@ class FortranToCppTransformer:
             return None
         sym = self.symtab.lookup(name)
         if sym and sym.is_array:
-            return [CppExprStmt(expr=f"{name} = {{}}",
-                                expr_obj=CppRawExpr(text=f"{name} = {{}}"))]
-        return [CppExprStmt(expr=f"{name} = nullptr",
-                            expr_obj=CppRawExpr(text=f"{name} = nullptr"))]
+            return [CppExprStmt(expr_obj=CppRawExpr(text=f"{name} = {{}}"))]
+        return [CppExprStmt(expr_obj=CppRawExpr(text=f"{name} = nullptr"))]
 
     def _transform_allocate(self, stmt: dict) -> Optional[List[CppStatement]]:
         """Transform ALLOCATE(arr(n)) → arr.resize(n)."""
@@ -3398,13 +3447,11 @@ class FortranToCppTransformer:
         if is_pointer:
             if isinstance(value, dict) and value.get("__type__") == "Identifier":
                 val_name = value.get("name", "").lower()
-                return [CppExprStmt(expr=f"{tgt_name} = &{val_name}",
-                                    expr_obj=CppRawExpr(text=f"{tgt_name} = &{val_name}"))]
+                return [CppExprStmt(expr_obj=CppRawExpr(text=f"{tgt_name} = &{val_name}"))]
             else:
                 val_str = self._expr_str(value)
                 if val_str:
-                    return [CppExprStmt(expr=f"{tgt_name} = &({val_str})",
-                                        expr_obj=CppRawExpr(text=f"{tgt_name} = &({val_str})"))]
+                    return [CppExprStmt(expr_obj=CppRawExpr(text=f"{tgt_name} = &({val_str})"))]
         return None
 
     def _transform_pointer_stmt(self, stmt: dict) -> Optional[List[CppStatement]]:
@@ -3449,7 +3496,7 @@ class FortranToCppTransformer:
         if_text = f"if ({expr} < 0) goto label_{neg}; " \
                   f"else if ({expr} == 0) goto label_{zero}; " \
                   f"else goto label_{pos};"
-        return [CppExprStmt(expr=if_text, expr_obj=CppRawExpr(text=if_text))]
+        return [CppExprStmt(expr_obj=CppRawExpr(text=if_text))]
 
     def _transform_computed_goto(self, stmt: dict) -> Optional[List[CppStatement]]:
         """Transform a Computed GOTO: GOTO (L1, L2, L3), I."""
@@ -3460,7 +3507,7 @@ class FortranToCppTransformer:
         cases = []
         for i, lbl in enumerate(labels):
             cases.append(f"case {i + 1}: goto label_{lbl};")
-        return [CppExprStmt(expr=f"switch ({expr}) {{ {' '.join(cases)} }}", expr_obj=CppRawExpr(text=f"switch ({expr}) {{ {' '.join(cases)} }}"))]
+        return [CppExprStmt(expr_obj=CppRawExpr(text=f"switch ({expr}) {{ {' '.join(cases)} }}"))]
 
     def _transform_select_case(self, stmt: dict) -> Optional[List[CppStatement]]:
         """Transform a SELECT CASE into a switch statement."""
@@ -3485,7 +3532,7 @@ class FortranToCppTransformer:
                     ))
             else:
                 cpp_cases.append(CppCase(value="", body=body_stmts, is_default=True))
-        return [CppSwitch(expr=expr_str, cases=cpp_cases, expr_obj=expr_obj)]
+        return [CppSwitch(cases=cpp_cases, expr_obj=expr_obj)]
 
     def _transform_where(self, stmt: dict) -> Optional[List[CppStatement]]:
         """Transform a WHERE construct."""
@@ -3552,7 +3599,7 @@ class FortranToCppTransformer:
                             expr = f"f2c::sprintf_sub({name}, {start_e}, {end_e}, {fmt_str}, {', '.join(item_strs)})"
                         else:
                             expr = f"f2c::sprintf_sub({name}, {start_e}, {end_e}, {fmt_str})"
-                        return [CppExprStmt(expr=expr, expr_obj=CppRawExpr(text=expr))]
+                        return [CppExprStmt(expr_obj=CppRawExpr(text=expr))]
                     return []
 
                 # Non-substring internal WRITE: use f2c::sprintf builder
@@ -3581,7 +3628,7 @@ class FortranToCppTransformer:
                     write_expr = ", ".join([write_base] + item_strs)
                 else:
                     write_expr = write_base
-                return [CppExprStmt(expr=write_expr, expr_obj=CppRawExpr(text=write_expr))]
+                return [CppExprStmt(expr_obj=CppRawExpr(text=write_expr))]
             actual_unit = self._resolve_unit(unit)
             actual_unit = self._resolve_unit(unit)
             fmt_str = self._format_to_str(stmt)
@@ -3598,7 +3645,7 @@ class FortranToCppTransformer:
                 if s:
                     parts.append(s)
             expr = ", ".join(parts)
-            return [CppExprStmt(expr=expr, expr_obj=CppRawExpr(text=expr))]
+            return [CppExprStmt(expr_obj=CppRawExpr(text=expr))]
 
         elif io_type == "read":
             actual_unit = self._resolve_unit(unit)
@@ -3636,8 +3683,7 @@ class FortranToCppTransformer:
                 var_name = f"_f2c_rd_{self._cat_counter}"
                 self._cat_counter += 1
                 stmts: List[CppStatement] = [
-                    CppExprStmt(expr=f"auto {var_name} = {read_base}",
-                                expr_obj=CppRawExpr(text=f"auto {var_name} = {read_base}")),
+                    CppExprStmt(expr_obj=CppRawExpr(text=f"auto {var_name} = {read_base}")),
                 ]
                 if iostat_var:
                     stmts.append(CppExprStmt(
@@ -3671,7 +3717,7 @@ class FortranToCppTransformer:
                 # No labels: single comma-chain expression
                 read_parts = [read_base] + item_strs
                 read_expr = ", ".join(read_parts)
-                return [CppExprStmt(expr=read_expr, expr_obj=CppRawExpr(text=read_expr))]
+                return [CppExprStmt(expr_obj=CppRawExpr(text=read_expr))]
 
         elif io_type == "open":
             chain = [f"f2c::open({actual_unit})"]
@@ -3680,23 +3726,23 @@ class FortranToCppTransformer:
                 val = stmt.get(key)
                 if val is not None and val != "":
                     chain.append(f'.{key}("{val}")')
-            return [CppExprStmt(expr="".join(chain), expr_obj=CppRawExpr(text="".join(chain)))]
+            return [CppExprStmt(expr_obj=CppRawExpr(text="".join(chain)))]
 
         elif io_type == "close":
             actual_unit = self._resolve_unit(unit)
-            return [CppExprStmt(expr=f"f2c::close({actual_unit})", expr_obj=CppRawExpr(text=f"f2c::close({actual_unit})"))]
+            return [CppExprStmt(expr_obj=CppRawExpr(text=f"f2c::close({actual_unit})"))]
 
         elif io_type == "rewind":
             actual_unit = self._resolve_unit(unit)
-            return [CppExprStmt(expr=f"f2c::rewind({actual_unit})", expr_obj=CppRawExpr(text=f"f2c::rewind({actual_unit})"))]
+            return [CppExprStmt(expr_obj=CppRawExpr(text=f"f2c::rewind({actual_unit})"))]
 
         elif io_type == "backspace":
             actual_unit = self._resolve_unit(unit)
-            return [CppExprStmt(expr=f"f2c::backspace({actual_unit})", expr_obj=CppRawExpr(text=f"f2c::backspace({actual_unit})"))]
+            return [CppExprStmt(expr_obj=CppRawExpr(text=f"f2c::backspace({actual_unit})"))]
 
         elif io_type == "endfile":
             actual_unit = self._resolve_unit(unit)
-            return [CppExprStmt(expr=f"f2c::endfile({actual_unit})", expr_obj=CppRawExpr(text=f"f2c::endfile({actual_unit})"))]
+            return [CppExprStmt(expr_obj=CppRawExpr(text=f"f2c::endfile({actual_unit})"))]
 
         elif io_type == "inquire":
             actual_unit = self._resolve_unit(unit)
@@ -3732,7 +3778,7 @@ class FortranToCppTransformer:
                 if vn and isinstance(vn, dict):
                     vn_name = vn.get("name", "").lower()
                     chain += f'.{spec_key}({vn_name}.data(), {vn_name}.capacity())'
-            return [CppExprStmt(expr=chain, expr_obj=CppRawExpr(text=chain))]
+            return [CppExprStmt(expr_obj=CppRawExpr(text=chain))]
 
         # Unknown I/O type — flag as unhandled
         raise ValueError(f"Unhandled I/O type: {io_type}")

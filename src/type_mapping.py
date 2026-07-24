@@ -237,13 +237,14 @@ def _map_type(ft: FortranType, flags: TypeMappingFlags) -> CppType:
                 if last_str in (":", "*"):
                     extents.append("0")  # unknown extent: emit 0 (allocatable needs resize)
                 else:
-                    extents.append(last_str if len(d) <= 2 else str(d))
+                    # Lowercase so Fortran identifiers like N become n
+                    extents.append(last_str.lower() if len(d) <= 2 else str(d).lower())
             else:
                 d_str = str(d).strip()
                 if d_str in (":", "*"):
                     extents.append("0")  # unknown extent
                 else:
-                    extents.append(str(d))
+                    extents.append(d_str.lower())
         return CppArrayType(element_type=elem_cpp, extents=extents)
 
     # Scalar → CppFundamentalType

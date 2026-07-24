@@ -112,25 +112,20 @@ class CppVarDecl(CppStatement):
 class CppExprStmt(CppStatement):
     """An expression statement (e.g. ``a = b + c;``).
 
-    ``expr_obj`` is the canonical typed expression used for IR-level analysis
-    and rendering. ``expr`` is a cached string for backward-compatible pattern
-    matching in the transformer (e.g. checking for alt-return suffixes).
-
-    Construction: ``CppExprStmt(expr="foo")`` auto-derives ``expr_obj`` from
-    ``expr``, while ``CppExprStmt(expr_obj=some_obj)`` auto-derives ``expr``
-    from the object.  When both are given, ``expr_obj`` takes precedence.
+    ``expr_obj`` is the single source of truth — a typed CppExpression
+    node that can be rendered to C++ text.
     """
-    expr: str = ""
     expr_obj: 'CppExpression' = None  # type: ignore[assignment]
 
     def __post_init__(self):
         from src.cpp_ir.expressions import CppRawExpr
-        if self.expr_obj is None and self.expr:
-            self.expr_obj = CppRawExpr(text=self.expr)
-        elif self.expr_obj is None:
+        if self.expr_obj is None:
             self.expr_obj = CppRawExpr(text="")
-        else:
-            self.expr = self.expr_obj.render(None)
+
+    @property
+    def expr(self) -> str:
+        """Render the expression to string (compatibility view)."""
+        return self.expr_obj.render(None) if self.expr_obj else ""
 
 
 @dataclass
@@ -147,19 +142,25 @@ class CppReturn(CppStatement):
 class CppFor(CppStatement):
     """``for (init; cond; incr) { body }``."""
     init: str = ""
-    cond: str = ""
+    cond_obj: CppExpression = None
     incr: str = ""
     body: List[CppStatement] = field(default_factory=list)
-    cond_obj: Optional[CppExpression] = None
+
+    @property
+    def cond(self) -> str:
+        return self.cond_obj.render(None) if self.cond_obj else ""
 
 
 @dataclass
 class CppIf(CppStatement):
     """``if (cond) { then_body } [else { else_body }]``."""
-    cond: str = ""
+    cond_obj: CppExpression = None
     then_body: List[CppStatement] = field(default_factory=list)
     else_body: List[CppStatement] = field(default_factory=list)
-    cond_obj: Optional[CppExpression] = None
+
+    @property
+    def cond(self) -> str:
+        return self.cond_obj.render(None) if self.cond_obj else ""
 
 
 @dataclass
@@ -177,9 +178,12 @@ class CppLabel(CppStatement):
 @dataclass
 class CppSwitch(CppStatement):
     """``switch (expr) { case ... }``."""
-    expr: str = ""
+    expr_obj: CppExpression = None
     cases: List[CppCase] = field(default_factory=list)
-    expr_obj: Optional[CppExpression] = None
+
+    @property
+    def expr(self) -> str:
+        return self.expr_obj.render(None) if self.expr_obj else ""
 
 
 @dataclass

@@ -67,8 +67,7 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
              int8: bool = False, real8: bool = False,
              fno_automatic: bool = False,
              fc: str = "gfortran", include_dirs: list = None,
-             quiet: bool = False, inplace: bool = False,
-             new_codegen: bool = False, new_codegen_force: bool = False):
+             quiet: bool = False, inplace: bool = False):
     """Run a single pipeline step -- in-process when possible, subprocess otherwise."""
     step_fn = _import_step_function(step_name)
     if step_fn is not None:
@@ -82,8 +81,6 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
             kwargs["fno_automatic"] = fno_automatic
             kwargs["fc"] = fc
             kwargs["inplace"] = inplace
-            kwargs["new_codegen"] = new_codegen
-            kwargs["new_codegen_force"] = new_codegen_force
         result = step_fn(**kwargs)
         if not quiet:
             print(f"[DONE] {step_name}")
@@ -112,10 +109,6 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
             cmd.append("--fno-automatic")
         if inplace:
             cmd.append("--inplace")
-        if new_codegen:
-            cmd.append("--new-codegen")
-        if new_codegen_force:
-            cmd.append("--new-codegen-force")
     if step_name == "transform":
         if int8:
             cmd.append("--int8")
@@ -215,10 +208,6 @@ Examples:
                         help="All local variables are implicitly SAVE'd (gfortran -fno-automatic / ifort -save)")
     parser.add_argument("--inplace", action="store_true",
                         help="Generate .cpp/.h next to original .f source files")
-    parser.add_argument("--new-codegen", action="store_true",
-                        help="Use new transformer+emitter instead of old generator")
-    parser.add_argument("--new-codegen-force", action="store_true",
-                        help="Force new codegen, crash on error")
     parser.add_argument("--include-dir", action="append", default=[],
                         help="Additional directory to search for INCLUDE files (may be repeated)")
     parser.add_argument("--quiet", "-q", action="store_true",
@@ -339,9 +328,7 @@ Examples:
                 fc=args.fc,
                 include_dirs=args.include_dir,
                 quiet=args.quiet,
-                inplace=args.inplace,
-                new_codegen=args.new_codegen,
-                new_codegen_force=args.new_codegen_force)
+                inplace=args.inplace)
 
     if not args.quiet:
         print()

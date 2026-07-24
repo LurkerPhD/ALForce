@@ -151,7 +151,7 @@ class SymbolTable:
                 dimensions: list = None, is_save: bool = False,
                 is_parameter: bool = False, char_len: int = 0,
                 is_common: bool = False, common_name: str = "",
-                is_pointer: bool = False):
+                is_pointer: bool = False, cpp_name: str = ""):
         """Declare a variable in the current scope.
         For parameters with no explicit type, applies implicit typing."""
         low = name.lower()
@@ -165,11 +165,12 @@ class SymbolTable:
         if cpp_type is None and is_parameter:
             first = low[0] if low else 'i'
             is_int = first in 'ijklmn'
-            cpp_name = "f2c_integer" if is_int else "f2c_real"
-            cpp_type = CppFundamentalType(name=cpp_name, size=4)
+            type_name = "f2c_integer" if is_int else "f2c_real"
+            cpp_type = CppFundamentalType(name=type_name, size=4)
         self._current[low] = VarSymbol(
             name=low,
             cpp_type=cpp_type,
+            cpp_name=cpp_name,
             fortran_type=fortran_type,
             is_array=is_array,
             dimensions=dimensions or [],

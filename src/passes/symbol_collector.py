@@ -110,6 +110,54 @@ class SymbolCollectorPass(Pass):
 
     # ── Unit-level collection ─────────────────────────────────
 
+    def _eval_param_expr(self, node) -> Optional[int]:
+        """Evaluate a PARAMETER initializer expression to an integer if possible."""
+        if node is None:
+            return None
+        if isinstance(node, (int, float)):
+            return int(node)
+        if not isinstance(node, dict):
+            try:
+                return int(node)
+            except (ValueError, TypeError):
+                return None
+        tt = node.get("__type__", "")
+        if tt == "Literal" and node.get("lit_type") in ("INTEGER",):
+            val = node.get("value")
+            return int(val) if isinstance(val, (int, float)) else None
+        if tt == "Literal":
+            return None
+        if tt == "Identifier":
+            name = node.get("name", "").lower()
+            pv = getattr(self, '_param_values', {})
+            return pv.get(name)
+        if tt == "UnaryOp":
+            op = node.get("op", "").upper()
+            operand = self._eval_param_expr(node.get("operand"))
+            if operand is None:
+                return None
+            if op == "-":
+                return -operand
+            if op == "+":
+                return operand
+            return None
+        if tt == "BinaryOp":
+            left = self._eval_param_expr(node.get("left"))
+            right = self._eval_param_expr(node.get("right"))
+            if left is None or right is None:
+                return None
+            op = node.get("op", "").strip()
+            if op == "+":
+                return left + right
+            if op == "-":
+                return left - right
+            if op == "*":
+                return left * right
+            if op == "/":
+                return left // right if right != 0 else None
+            return None
+        return None
+
     def _collect_unit(self, unit: dict, file_id: str, flags: TypeMappingFlags):
         """Collect symbols from a single program unit."""
         utype = unit.get("__type__", "")
@@ -163,10 +211,9 @@ class SymbolCollectorPass(Pass):
                     if not vname:
                         continue
                     init_val = vi.get("initial_value")
-                    if isinstance(init_val, dict) and init_val.get("__type__") == "Literal":
-                        val = init_val.get("value")
-                        if isinstance(val, (int, float)):
-                            self._param_values[vname] = int(val)
+                    val = self._eval_param_expr(init_val)
+                    if isinstance(val, (int, float)):
+                        self._param_values[vname] = int(val)
 
         for stmt in body:
             self._collect_declaration(stmt, file_id, flags)

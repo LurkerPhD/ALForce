@@ -233,6 +233,17 @@ class LowerToCppIRPass(Pass):
         # ── Lower body ──
         body = self._lower_hir_body(hu.body, hu, ctx, declared)
 
+        # Deduplicate CppVarDecls: PARAMETER wins over previous declarations.
+        seen_var_decls = set()
+        deduped_body = []
+        for s in body:
+            if isinstance(s, CppVarDecl) and s.name.lower() in seen_var_decls:
+                continue  # skip duplicate
+            if isinstance(s, CppVarDecl):
+                seen_var_decls.add(s.name.lower())
+            deduped_body.append(s)
+        body = deduped_body
+
         # Remove param variable declarations from body (emitter's void* deref block handles them)
         param_names = {hp.name.lower() for hp in hu.params}
         # But first, capture array types from body declarations for param type resolution

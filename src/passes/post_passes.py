@@ -91,9 +91,13 @@ class ParamCollectPass(Pass):
     input_type = dict
     output_type = dict
 
+    def __init__(self):
+        self._param_values = {}
+
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         result = []
         flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width)
+        self._param_values = {}
 
         files = input_data.get("files", [])
         for finfo in files:
@@ -107,6 +111,17 @@ class ParamCollectPass(Pass):
 
     def _scan_unit(self, unit: dict, result: list, flags: TypeMappingFlags, ctx: PassContext = None):
         body = unit.get("body", [])
+        # Collect known PARAMETER simple values first
+        for stmt in body:
+            if not isinstance(stmt, dict): continue
+            if stmt.get("__type__") != "Declaration": continue
+            if stmt.get("var_type") != "PARAMETER": continue
+            for vi in stmt.get("variables", []):
+                vname = vi.get("name", "").lower()
+                init_val = vi.get("initial_value")
+                if vname and isinstance(init_val, dict) and init_val.get("__type__") == "Literal" and init_val.get("lit_type") == "INTEGER":
+                    self._param_values[vname] = init_val.get("value", 0)
+        # Second pass: collect all PARAMETER values (with expression resolution)
         for stmt in body:
             if not isinstance(stmt, dict):
                 continue
@@ -164,8 +179,30 @@ class ParamCollectPass(Pass):
 
     def _resolve_init(self, init_val, flags) -> str:
         if isinstance(init_val, dict):
+            tt = init_val.get("__type__", "")
             lit_type = init_val.get("lit_type", "INTEGER")
             value = init_val.get("value", "")
+            if tt == "Identifier":
+                name = init_val.get("name", "").lower()
+                if name in self._param_values:
+                    return str(self._param_values[name])
+                return "0"
+            if tt == "BinaryOp":
+                left = init_val.get("left", {})
+                right = init_val.get("right", {})
+                op = init_val.get("op", "").strip()
+                lv = self._resolve_init(left, flags)
+                rv = self._resolve_init(right, flags)
+                try:
+                    li = int(lv)
+                    ri = int(rv)
+                    if op == "+": return str(li + ri)
+                    if op == "-": return str(li - ri)
+                    if op == "*": return str(li * ri)
+                    if op == "/": return str(li // ri) if ri != 0 else ""
+                except (ValueError, TypeError):
+                    pass
+                return ""
             if lit_type in ("REAL", "DOUBLE"):
                 v = str(value)
                 if "." not in v and "e" not in v.lower():

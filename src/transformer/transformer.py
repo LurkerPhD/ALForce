@@ -3956,6 +3956,13 @@ class FortranToCppTransformer:
         if body_expr is None:
             return None
 
+        # If the body just returns the loop variable itself (e.g. (i,i=5,6)),
+        # use f2c::ido_ref which modifies the outer variable in place so the
+        # post-loop value of i is 7 (Fortran semantics: i ends at last+step).
+        if body_expr == var:
+            step_val = step or "1"
+            return f"f2c::ido_ref({start}, {end}, {step_val}, {var})"
+
         return f"f2c::ido({start}, {end}{step_part}, [=](f2c_integer {var}) {{ return {body_expr}; }})"
 
     # ═══════════════════════════════════════════════════════════════

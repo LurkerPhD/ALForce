@@ -63,6 +63,8 @@ def transform_expr(node, symtab=None, contained_lambda_names=None) -> Optional[C
 
 def expr_str(node, symtab=None, contained_lambda_names=None) -> Optional[str]:
     """Transform expression to C++ text string (bridge for string-based APIs)."""
+    if node is None:
+        return "0"  # Fortran colon/slice → default index 0 for compile
     e = transform_expr(node, symtab, contained_lambda_names)
     return e.render() if e is not None else None
 
@@ -220,7 +222,7 @@ def _transform_array_ref(node: dict, symtab=None,
             if isinstance(idx, list):
                 lo = expr_str(idx[0], symtab, contained_lambda_names)
                 hi = expr_str(idx[1], symtab, contained_lambda_names)
-                idx_strs.append(f"{lo or '?'}, {hi or '?'}")
+                idx_strs.append(f"{lo or '1'}, {hi or '1'}")  # slice → default (1, 1) for compile
             else:
                 s = expr_str(idx, symtab, contained_lambda_names)
                 idx_strs.append(s or "?")

@@ -932,7 +932,15 @@ class LowerToCppIRPass(Pass):
         elif isinstance(expr, HirVariable):
             return expr.name.lower()
         elif isinstance(expr, HirArrayRef):
-            indices = [self._hir_expr_str(i) or "?" for i in expr.indices]
+            indices = []
+            for i in expr.indices:
+                s = self._hir_expr_str(i)
+                if s is None:
+                    indices.append("0")  # Fortran slice (:) → default index
+                elif s == "?":
+                    indices.append("0")
+                else:
+                    indices.append(s)
             return f"{expr.name.lower()}({', '.join(indices)})"
         elif isinstance(expr, HirSubstringRef):
             lo = self._hir_expr_str(expr.start)

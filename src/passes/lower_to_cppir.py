@@ -373,6 +373,30 @@ class LowerToCppIRPass(Pass):
                 if not (isinstance(s, CppVarDecl) and s.name.lower() in comm_names)]
         body = common_body + body
 
+        # ── Convert local DATA-initialized variables to static ──
+        if not is_prog:
+            local_data_inits = getattr(ctx, '_local_data_inits', {}) or {}
+            if local_data_inits:
+                new_body = []
+                for s in body:
+                    if isinstance(s, CppVarDecl) and s.name.lower() in local_data_inits:
+                        s.is_static = True
+                        s.init = local_data_inits[s.name.lower()]
+                        new_body.append(s)
+                    elif isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'text'):
+                        import re
+                        # Only skip simple `name = literal;` (DATA assignments)
+                        text = s.expr_obj.text.strip().rstrip(';')
+                        m = re.match(r'^(\w+)\s*=\s*([^(\s][^,;]*)$', text)
+                        if m and m.group(1).lower() in local_data_inits:
+                            # Verify value matches DATA init to avoid removing arithmetic
+                            if m.group(2).strip() == local_data_inits[m.group(1).lower()]:
+                                continue
+                        new_body.append(s)
+                    else:
+                        new_body.append(s)
+                body = new_body
+
         # ── Resolve parameter types from declared variables + global symbols ──
         for hp in hu.params:
             pname = hp.name.lower()
@@ -449,6 +473,72 @@ class LowerToCppIRPass(Pass):
             f"{name}_" if is_func else f"F2C_ABI_PROC({name})")
         if is_prog:
             ret_type = CppFundamentalType("int", 4)
+            # Prepend COMMON DATA initialization from subprograms
+            common_data_prelude = self._build_common_data_prelude(ctx)
+            if common_data_prelude:
+                # Find which COMMON blocks to reference for DATA init
+                common_data_names = set()
+                for s in common_data_prelude:
+                    if hasattr(s, 'expr_obj') and hasattr(s.expr_obj, 'text'):
+                        import re
+                        m = re.match(r'^(\w+)\s*=', s.expr_obj.text)
+                        if m:
+                            common_data_names.add(m.group(1).lower())
+                # Add COMMON declarations for data-initialized variables
+                if common_data_names and hasattr(ctx, 'common_blocks_ir'):
+                    data_common_body = []
+                    existing_names = {
+                        s.name.lower() for s in body if isinstance(s, CppVarDecl)
+                    }
+                    for cb in (ctx.common_blocks_ir or []):
+                        cb_names = {m.name.lower() for m in cb.members if hasattr(m, 'name') and m.name}
+                        if cb_names & common_data_names:
+                            for m in cb.members:
+                                mn = m.name.lower()
+                                if mn in common_data_names and mn not in existing_names:
+                                    if m.is_array and m.array_extents:
+                                        from src.cpp_ir.cpp_types import CppArrayType as ArrType
+                                        elem = m.type or CppFundamentalType("f2c_integer", 4)
+                                        data_common_body.append(CppVarDecl(
+                                            name=mn, type=ArrType(element_type=elem, extents=list(m.array_extents))))
+                                    else:
+                                        mt_name = m.type.name if (hasattr(m.type, 'name') and m.type.name) else "f2c_integer"
+                                        from src.cpp_ir.cpp_types import CppNamedType
+                                        data_common_body.append(CppVarDecl(
+                                            name=mn, type=CppNamedType(name=f"f2c::common_ref<{mt_name}>"),
+                                            init="{}"))
+                            bind_names = [cbn for cbn in cb_names if cbn in common_data_names]
+                            if bind_names:
+                                existing_binding = any(
+                                    isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'text')
+                                    and f"F2C_COMMON({cb.cpp_name.rstrip('_')})" in s.expr_obj.text
+                                    for s in body
+                                )
+                                if not existing_binding:
+                                    data_common_body.append(CppExprStmt(
+                                        expr_obj=CppRawExpr(text=f"F2C_COMMON({cb.cpp_name.rstrip('_')}), {', '.join(bind_names)}")))
+                    if data_common_body:
+                        body = data_common_body + body
+                # Inject DATA init after COMMON bindings
+                split_idx = 0
+                for i, s in enumerate(body):
+                    if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'text'):
+                        if "F2C_COMMON(" in s.expr_obj.text:
+                            split_idx = i + 1
+                if split_idx > 0:
+                    body = body[:split_idx] + common_data_prelude + body[split_idx:]
+                else:
+                    body = common_data_prelude + body
+                    # Inject DATA init assignments after COMMON bindings
+                    split_idx = 0
+                    for i, s in enumerate(body):
+                        if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'text'):
+                            if "F2C_COMMON(" in s.expr_obj.text:
+                                split_idx = i + 1
+                    if split_idx > 0:
+                        body = body[:split_idx] + common_data_prelude + body[split_idx:]
+                    else:
+                        body = common_data_prelude + body
 
         functions = [CppFunction(
             name=func_name,
@@ -608,22 +698,19 @@ class LowerToCppIRPass(Pass):
             from src.hir.nodes import HirUnitKind
             stmts = []
             for pair in stmt.pairs:
-                # Check if target is a COMMON variable (skip DATA in non-PROGRAM)
                 target_low = pair.target.lower()
-                is_common = False
+                target_base = target_low.split('(')[0] if '(' in target_low else target_low
                 gs = getattr(ctx, 'global_symbols', {})
-                tsym = gs.get(target_low)
+                tsym = gs.get(target_base)
                 is_common = tsym is not None and getattr(tsym, 'is_common', False)
+
                 if is_common and hu.kind != HirUnitKind.PROGRAM:
+                    self._collect_common_data(ctx, pair, target_base)
                     continue
 
                 if pair.array_values:
-                    # Array initialization: emit {val1, val2, ...}
-                    val_strs = []
-                    for av in pair.array_values:
-                        s = self._hir_expr_str(av)
-                        if s:
-                            val_strs.append(s)
+                    val_strs = [self._hir_expr_str(av) for av in pair.array_values if av]
+                    val_strs = [s for s in val_strs if s]
                     if val_strs:
                         stmts.append(CppExprStmt(
                             expr_obj=CppRawExpr(
@@ -631,6 +718,9 @@ class LowerToCppIRPass(Pass):
                 else:
                     val_str = self._hir_expr_str(pair.value)
                     if val_str:
+                        if not hasattr(ctx, '_local_data_inits') or ctx._local_data_inits is None:
+                            ctx._local_data_inits = {}
+                        ctx._local_data_inits[target_base] = val_str
                         stmts.append(CppExprStmt(
                             expr_obj=CppRawExpr(text=f"{pair.target} = {val_str}")))
             return stmts if stmts else None
@@ -1054,6 +1144,28 @@ class LowerToCppIRPass(Pass):
                 return f"&{arg_str}"
         # Non-variable: wrap in f2c_arg for void* conversion
         return f"f2c_arg({arg_str})"
+
+    def _collect_common_data(self, ctx: PassContext, pair, target_base: str):
+        """Collect COMMON DATA init for emission in main()."""
+        common_data = getattr(ctx, '_common_data_init', None)
+        if common_data is None:
+            ctx._common_data_init = {}
+            common_data = ctx._common_data_init
+        # Always overwrite: last DATA for a COMMON var wins
+        val_str = self._hir_expr_str(pair.value)
+        if val_str:
+            common_data[target_base] = val_str
+
+    def _build_common_data_prelude(self, ctx: PassContext) -> List[CppStatement]:
+        """Build COMMON DATA initialization statements for main()."""
+        common_data = getattr(ctx, '_common_data_init', None)
+        if not common_data:
+            return []
+        stmts = []
+        for vname, val_str in common_data.items():
+            stmts.append(CppExprStmt(
+                expr_obj=CppRawExpr(text=f"{vname} = {val_str}")))
+        return stmts
 
     @staticmethod
     def _build_fwd_decl(func, param_void_ptr_name) -> str:

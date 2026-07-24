@@ -124,12 +124,17 @@ class FortranASTToHIRPass(Pass):
         hir.entries = entry_list
 
         # Also read entries from parser's entries field (some parsers populate this)
-        for entry in unit.get("entries", []):
-            hir.entries.append(HirEntry(
-                name=entry.get("name", ""),
-                params=self._convert_params(entry.get("params", [])),
-                body_index=entry.get("body_pos", -1),
-            ))
+        if not entry_list:
+            valid_body_len = len(body_stmts)
+            for entry in unit.get("entries", []):
+                body_pos = entry.get("body_pos", -1)
+                if body_pos < 0 or body_pos >= valid_body_len:
+                    continue  # skip entries with invalid body positions
+                hir.entries.append(HirEntry(
+                    name=entry.get("name", ""),
+                    params=self._convert_params(entry.get("params", [])),
+                    body_index=body_pos,
+                ))
 
         # Return type for functions
         if kind == HirUnitKind.FUNCTION:
@@ -286,13 +291,21 @@ class FortranASTToHIRPass(Pass):
 
         # ── I/O ──
         if tt == "IoStatement":
+            # Detect internal file: unit is a CHARACTER variable
+            raw_unit = node.get("unit")
+            io_list_raw = node.get("io_list", [])
+            internal_file = node.get("internal_file", None)
+            if not internal_file and isinstance(raw_unit, dict) and raw_unit.get("__type__") in ("Identifier", "FunctionCall"):
+                internal_file = raw_unit
+
             return HirIoStmt(
                 io_type=node.get("io_type", ""),
-                unit=node.get("unit"),
+                unit=raw_unit,
                 fmt=str(node.get("fmt", "")),
                 fmt_label=node.get("fmt_label", 0),
                 rec=node.get("rec"),
-                io_list=[self._convert_expr(i) for i in node.get("io_list", [])
+                internal_file=internal_file,
+                io_list=[self._convert_expr(i) for i in io_list_raw
                          if isinstance(i, dict)],
                 file=node.get("file", "") or "",
                 status=node.get("status", "") or "",

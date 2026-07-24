@@ -2658,11 +2658,8 @@ struct sprintf_list_builder {
 
     template<typename T>
     sprintf_list_builder& operator,(const T& val) {
-        // Format using snprintf into a temp string, then append
         char tmp[128];
         if constexpr (std::is_same_v<T, f2c_integer> || std::is_integral_v<T>) {
-            // Fortran list-directed internal write uses I12 format without leading space
-            // F2C_FMT_INTEGER has leading space which is correct for stdout but not for internal
             snprintf(tmp, sizeof(tmp), "%12d", (int)val);
         } else if constexpr (std::is_same_v<T, f2c_real>) {
             std::string s = fortran_list_real<9>((double)val);
@@ -2675,6 +2672,25 @@ struct sprintf_list_builder {
             clen = sizeof(_buf) - _pos - 1;
         memcpy(_buf + _pos, tmp, clen);
         _pos += clen;
+        _buf[_pos] = '\0';
+        return *this;
+    }
+
+    // ── fstring specialization ──
+    template<size_t M>
+    sprintf_list_builder& operator,(const f2c::fstring<M>& val) {
+        size_t et = val.len_trim();
+        if (et > sizeof(_buf) - _pos - 1) et = sizeof(_buf) - _pos - 1;
+        if (et > 0) memcpy(_buf + _pos, val.data(), et);
+        _pos += et;
+        _buf[_pos] = '\0';
+        return *this;
+    }
+    sprintf_list_builder& operator,(const f2c::fstring_view& val) {
+        size_t et = val.len_trim();
+        if (et > sizeof(_buf) - _pos - 1) et = sizeof(_buf) - _pos - 1;
+        if (et > 0) memcpy(_buf + _pos, val.data(), et);
+        _pos += et;
         _buf[_pos] = '\0';
         return *this;
     }

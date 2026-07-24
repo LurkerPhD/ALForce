@@ -205,7 +205,8 @@ class LowerToCppIRPass(Pass):
                         continue
                     if name in all_param_names:
                         continue
-                    ret_type_name = sym.cpp_type.name if (hasattr(sym.cpp_type, 'name') and sym.cpp_type.name) else "f2c_integer"
+                    ret_type_name = sym.cpp_type.name if (hasattr(sym.cpp_type, 'name') and sym.cpp_type.name) else (
+                        "f2c_real" if name and name[0] not in 'ijklmn' else "f2c_integer")
                     n_args = ext_call_args.get(name, 1)
                     void_params = ", ".join(["void*"] * n_args)
                     sig = f"{ret_type_name} F2C_ABI_PROC({name})({void_params});"
@@ -695,6 +696,8 @@ class LowerToCppIRPass(Pass):
         # Lower body from entry point onward
         entry_body: List[CppStatement] = []
         entry_declared: Dict[str, CppType] = dict(declared)
+        if body_index < 0 or body_index >= len(hu.body):
+            body_index = len(hu.body)  # empty body — end without adding anything
         for i in range(body_index, len(hu.body)):
             stmt = hu.body[i]
             result = self._lower_hir_stmt(stmt, hu, ctx, entry_declared)
@@ -1538,7 +1541,7 @@ class LowerToCppIRPass(Pass):
             "access": stmt.access,
             "form": stmt.form,
             "recl": getattr(stmt, 'recl', None),
-            "internal_file": getattr(stmt, 'internal_file', None),
+            "internal_file": stmt.internal_file,
         }
         # Clean None values
         io_dict = {k: v for k, v in io_dict.items() if v is not None and v != ""}
@@ -1547,6 +1550,20 @@ class LowerToCppIRPass(Pass):
             format_labels={stmt.fmt_label: ""} if stmt.fmt_label else {},
             cat_counter=0,
         )
+        # Populate symtab with CHARACTER variables for internal file detection
+        from src.cpp_ir.cpp_types import CppStringType as _Cst
+        from src.symbol_table import SymbolTable as _ST
+        from src.hir.nodes import HirSymbol as _HS
+        char_vars = {vn for vn, vt in gs.items()
+                     if isinstance(vt, _Cst) or
+                     (hasattr(vt, 'element_type') and isinstance(vt.element_type, _Cst))}
+        if char_vars:
+            lctx.symtab = _ST()
+            scope = lctx.symtab._scopes[0]
+            for cv in sorted(char_vars):
+                scope[cv.lower()] = _HS(name=cv, cpp_name=cv, fortran_type="CHARACTER",
+                                         cpp_type=_Cst(length=0))
+
         return _io_xform(io_dict, lctx, expr_str=_io_expr_str)
 
     def _lower_hir_select_case(self, stmt, hu, ctx, declared):

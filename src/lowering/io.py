@@ -226,6 +226,11 @@ def _transform_read(stmt: dict, unit, fmt, io_list: list,
     internal_file = stmt.get("internal_file", None)
 
     if internal_file:
+        # Only treat as internal read if the target is a CHARACTER variable
+        if not _is_char_target(internal_file, ctx):
+            internal_file = None
+
+    if internal_file:
         tgt_str = expr_str(internal_file)
         if tgt_str:
             if fmt_str:

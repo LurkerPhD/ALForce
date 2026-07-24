@@ -338,16 +338,35 @@ class FortranASTToHIRPass(Pass):
             from src.hir.nodes import HirDataStmt, HirDataPair
             targets = node.get("targets", [])
             values = node.get("values", [])
-            # Fortran DATA can have multiple values for a single array target.
+
+            def _target_name(t: dict) -> str:
+                tname = t.get("name", "").lower() if isinstance(t, dict) else str(t).lower()
+                if isinstance(t, dict) and t.get("__type__") == "ArrayRef":
+                    # Include indices in target name, e.g. nums(1)
+                    idx_strs = []
+                    for idx in t.get("indices", []):
+                        if isinstance(idx, dict) and idx.get("__type__") == "Literal":
+                            idx_strs.append(str(idx.get("value", 1)))
+                        elif isinstance(idx, dict):
+                            # Try to convert expression
+                            e = self._convert_expr(idx)
+                            if e and hasattr(e, 'value'):
+                                idx_strs.append(str(e.value))
+                            else:
+                                idx_strs.append("?")
+                        else:
+                            idx_strs.append(str(idx))
+                    if idx_strs:
+                        tname = f"{tname}({', '.join(idx_strs)})"
+                return tname
+
             pairs = []
             if len(values) > len(targets):
-                # Array init: last target gets all remaining values
                 for ti, t in enumerate(targets):
-                    tname = t.get("name", "").lower() if isinstance(t, dict) else str(t).lower()
+                    tname = _target_name(t)
                     if not tname:
                         continue
                     if ti == len(targets) - 1:
-                        # Last target gets all remaining values as array init
                         vals = [self._convert_expr(v) for v in values[ti:]
                                 if isinstance(v, dict) and self._convert_expr(v) is not None]
                         pairs.append(HirDataPair(target=tname, value=vals[0] if vals else None,
@@ -358,7 +377,7 @@ class FortranASTToHIRPass(Pass):
                             pairs.append(HirDataPair(target=tname, value=val_expr))
             else:
                 for t, v in zip(targets, values):
-                    tname = t.get("name", "").lower() if isinstance(t, dict) else str(t).lower()
+                    tname = _target_name(t)
                     val_expr = self._convert_expr(v) if isinstance(v, dict) else None
                     if tname and val_expr is not None:
                         pairs.append(HirDataPair(target=tname, value=val_expr))

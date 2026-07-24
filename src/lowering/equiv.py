@@ -181,19 +181,20 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
             if primary_idx and member_idx and alias_is_arr and alias_dims:
                 alias_dim_strs = []
                 for d in alias_dims:
-                    ds = str(d[-1]).lower() if isinstance(d, list) else str(d).lower()
-                    alias_dim_strs.append(ds)
+                    if type(d).__name__ == 'HirDim':
+                        alias_dim_strs.append(str(d.upper if d.upper is not None else (d.lower if d.lower is not None else 1)))
+                    else:
+                        ds = str(d[-1]).lower() if isinstance(d, list) else str(d).lower()
+                        alias_dim_strs.append(ds)
+                p0 = str(primary_idx[0]) if not isinstance(primary_idx[0], dict) else _expr_str(primary_idx[0]) or "1"
+                m0 = str(member_idx[0]) if not isinstance(member_idx[0], dict) else _expr_str(member_idx[0]) or "1"
                 if prim_is_arr:
-                    p0 = str(primary_idx[0]) if not isinstance(primary_idx[0], dict) else _expr_str(primary_idx[0]) or "1"
-                    m0 = str(member_idx[0]) if not isinstance(member_idx[0], dict) else _expr_str(member_idx[0]) or "1"
-                    alias_text = (f"f2c::arr<{cpp_name}, {len(alias_dim_strs)}> {mlow}"
-                                  f"(reinterpret_cast<{cpp_name}*>(reinterpret_cast<char*>(&{primary_name}) + ({p0} - {m0}) * static_cast<int>(sizeof({cpp_name}))), "
+                    alias_text = (f"f2c::arr_view<{cpp_name}, {len(alias_dim_strs)}> {mlow}"
+                                  f"(reinterpret_cast<{cpp_name}*>(reinterpret_cast<char*>({primary_name}.data()) + ({p0} - {m0}) * static_cast<int>(sizeof({cpp_name}))), "
                                   f"std::array<int, {len(alias_dim_strs)}>{{{', '.join(alias_dim_strs)}}});")
                 else:
-                    p0 = str(primary_idx[0]) if not isinstance(primary_idx[0], dict) else _expr_str(primary_idx[0]) or "1"
-                    m0 = str(member_idx[0]) if not isinstance(member_idx[0], dict) else _expr_str(member_idx[0]) or "1"
-                    alias_text = (f"f2c::arr<{cpp_name}, {len(alias_dim_strs)}> {mlow}"
-                                  f"(reinterpret_cast<{cpp_name}*>(reinterpret_cast<char*>(&{primary_name}) + {p0} - {m0}), "
+                    alias_text = (f"f2c::arr_view<{cpp_name}, {len(alias_dim_strs)}> {mlow}"
+                                  f"(reinterpret_cast<{cpp_name}*>(reinterpret_cast<char*>(&{primary_name}) + ({p0} - {m0}) * static_cast<int>(sizeof({cpp_name}))), "
                                   f"std::array<int, {len(alias_dim_strs)}>{{{', '.join(alias_dim_strs)}}});")
             elif primary_idx and member_idx and alias_is_arr:
                 p0 = str(primary_idx[0]) if not isinstance(primary_idx[0], dict) else _expr_str(primary_idx[0]) or "1"
@@ -207,7 +208,15 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                 if alias_is_arr and alias_dims:
                     dim_strs = []
                     for d in alias_dims:
-                        if isinstance(d, list):
+                        # Handle HirDim objects from new codegen path
+                        if type(d).__name__ == 'HirDim':
+                            if d.upper is not None:
+                                dim_strs.append(str(d.upper))
+                            elif d.lower is not None:
+                                dim_strs.append(str(d.lower))
+                            else:
+                                dim_strs.append("0")
+                        elif isinstance(d, list):
                             lo, hi = d[0], d[-1] if len(d) >= 2 else (1, d[0])
                             if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
                                 dim_strs.append(str(int(hi) - int(lo) + 1))

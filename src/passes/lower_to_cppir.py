@@ -314,8 +314,13 @@ class LowerToCppIRPass(Pass):
         # ── EQUIVALENCE aliases ──
         if equiv_groups:
             from src.lowering.equiv import emit_equiv_aliases
+            class _SymtabWrapper:
+                __slots__ = ('_d',)
+                def __init__(self, d): self._d = d
+                def lookup(self, name): return self._d.get(name)
+            symtab = _SymtabWrapper(ctx.global_symbols)
             emit_equiv_aliases(body, equiv_groups, declared,
-                               symtab=None, int_width=ctx.int_width)
+                               symtab=symtab, int_width=ctx.int_width)
 
         # ── COMMON refs (filter to only blocks this unit references) ──
         common_body: List[CppStatement] = []
@@ -356,7 +361,6 @@ class LowerToCppIRPass(Pass):
             if cb_bindings:
                 common_body.append(CppExprStmt(
                     expr_obj=CppRawExpr(text=f"F2C_COMMON({cb.cpp_name.rstrip('_')}), {', '.join(cb_bindings)}")))
-        body = common_body + body
 
         # Remove body-declared CppVarDecls that overlap with COMMON member names
         # (COMMON section already declares them)
@@ -366,8 +370,8 @@ class LowerToCppIRPass(Pass):
                 if hasattr(m, 'name') and m.name:
                     comm_names.add(m.name.lower())
         body = [s for s in body
-                if not (isinstance(s, CppVarDecl) and s.name.lower() in comm_names
-                        and s not in common_body)]
+                if not (isinstance(s, CppVarDecl) and s.name.lower() in comm_names)]
+        body = common_body + body
 
         # ── Resolve parameter types from declared variables + global symbols ──
         for hp in hu.params:
@@ -498,8 +502,13 @@ class LowerToCppIRPass(Pass):
         # EQUIVALENCE aliases for entry body
         if equiv_groups:
             from src.lowering.equiv import emit_equiv_aliases
+            class _SymtabWrapper2:
+                __slots__ = ('_d',)
+                def __init__(self, d): self._d = d
+                def lookup(self, name): return self._d.get(name)
+            symtab = _SymtabWrapper2(ctx.global_symbols)
             emit_equiv_aliases(entry_body, equiv_groups, entry_declared,
-                               symtab=None, int_width=ctx.int_width)
+                               symtab=symtab, int_width=ctx.int_width)
 
         # COMMON refs for entry
         common_stmts: List[CppStatement] = []

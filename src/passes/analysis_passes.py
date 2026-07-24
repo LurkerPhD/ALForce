@@ -51,19 +51,21 @@ class CommonLayoutPass(Pass):
         dc = DiagnosticCollector()
         layouts: Dict[str, dict] = {}
         flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width)
+        symbols = getattr(ctx, 'global_symbols', {})
 
         files = input_data.get("files", [])
         for finfo in files:
             if finfo.get("status") != "ok":
                 continue
             for unit in finfo.get("units", []):
-                self._scan_unit(unit, layouts, flags)
+                self._scan_unit(unit, layouts, flags, symbols)
 
         ctx.common_layouts = layouts
         return PassResult.success(input_data)
 
     def _scan_unit(self, unit: dict, layouts: Dict[str, dict],
-                    flags: TypeMappingFlags):
+                    flags: TypeMappingFlags,
+                    symbols: dict = None):
         """Scan a unit body for COMMON declarations."""
         body = unit.get("body", [])
         for stmt in body:
@@ -81,8 +83,24 @@ class CommonLayoutPass(Pass):
                 vname = vi.get("name", "").lower()
                 if not vname:
                     continue
-                vtype = vi.get("type", "REAL")
-                mdims = vi.get("dimension", [])
+                # Use global_symbols if available (more accurate type/dim info)
+                sym = symbols.get(vname) if symbols else None
+                if sym:
+                    vtype = sym.fortran_type or "REAL"
+                    if sym.is_array:
+                        mdims = []
+                        for d in sym.dimensions:
+                            if d.upper is not None:
+                                mdims.append([d.upper])
+                            elif d.lower is not None:
+                                mdims.append([d.lower])
+                            else:
+                                mdims.append([])
+                    else:
+                        mdims = []
+                else:
+                    vtype = vi.get("type", "REAL")
+                    mdims = vi.get("dimension", [])
                 # Compute element size
                 elem_size = self._fort_type_size(vtype, flags)
                 # Handle arrays
@@ -92,6 +110,8 @@ class CommonLayoutPass(Pass):
                         lo, hi = d[0], d[-1]
                         if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
                             total_size *= (int(hi) - int(lo) + 1)
+                    elif isinstance(d, list) and len(d) == 1 and isinstance(d[0], (int, float)):
+                        total_size *= int(d[0])
                     elif isinstance(d, (int, float)):
                         total_size *= int(d)
                 members.append({
@@ -114,7 +134,7 @@ class CommonLayoutPass(Pass):
 
         # Recurse into CONTAINS
         for child in unit.get("contains", []):
-            self._scan_unit(child, layouts, flags)
+            self._scan_unit(child, layouts, flags, symbols)
 
     @staticmethod
     def _fort_type_size(ftype: str, flags: TypeMappingFlags) -> int:

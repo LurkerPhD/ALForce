@@ -205,30 +205,30 @@ class SymbolCollectorPass(Pass):
             return  # handled by a separate pass
 
         if var_type == "COMMON":
+            block_name = common_name or "_BLANK_"
+            if block_name not in self._common_blocks:
+                self._common_blocks[block_name] = HirCommonBlock(
+                    name=block_name,
+                    cpp_name=self._common_cpp_name(block_name, flags),
+                )
             for vi in stmt.get("variables", []):
                 vname = vi.get("name", "").lower()
                 if not vname:
                     continue
-                ft = vi.get("type", "")
-                dims_raw = vi.get("dimension", [])
-                dims = self._parse_dims(dims_raw)
-                cl = vi.get("char_len", 0) or length
-                cpp_type = self._decl_to_cpp(ft, kind, cl, dims, flags)
-
-                block_name = common_name or "_BLANK_"
-                if block_name not in self._common_blocks:
-                    self._common_blocks[block_name] = HirCommonBlock(
-                        name=block_name,
-                        cpp_name=self._common_cpp_name(block_name, flags),
-                    )
-
-                sym = self._symbols.get(vname, HirSymbol(name=vname, cpp_name=vname))
-                sym.cpp_type = cpp_type
-                sym.fortran_type = ft
+                # Preserve existing type/array info from prior REAL/INTEGER declarations
+                if vname in self._symbols:
+                    sym = self._symbols[vname]
+                else:
+                    ft = vi.get("type", "")
+                    dims_raw = vi.get("dimension", [])
+                    dims = self._parse_dims(dims_raw)
+                    cl = vi.get("char_len", 0) or length
+                    cpp_type = self._decl_to_cpp(ft, kind, cl, dims, flags)
+                    sym = HirSymbol(name=vname, cpp_name=vname, cpp_type=cpp_type,
+                                    fortran_type=ft, is_array=len(dims) > 0,
+                                    dimensions=dims)
                 sym.is_common = True
                 sym.common_name = block_name
-                sym.is_array = len(dims) > 0
-                sym.dimensions = dims
                 self._symbols[vname] = sym
             return
 

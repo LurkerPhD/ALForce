@@ -2309,11 +2309,24 @@ class FortranToCppTransformer:
 
             init_str = None
             if init_val is not None:
-                e = self._transform_expr(init_val)
-                if e is not None:
-                    init_str = e.render()
+                # HOLLERITH literal assigned to CHARACTER variable: extract
+                # plain text (no hollerith<N> wrapping) so it assigns as a
+                # C++ string literal directly.
+                if isinstance(cpp_type, CppStringType) and isinstance(init_val, dict) and init_val.get("lit_type") == "HOLLERITH":
+                    raw = str(init_val.get("value", ""))
+                    import re
+                    m = re.match(r'(\d+)[Hh](.*)', raw)
+                    if m:
+                        text = m.group(2)
+                        init_str = f'"{text}"'
+                    else:
+                        init_str = f'"{raw}"'
                 else:
-                    init_str = "{}"
+                    e = self._transform_expr(init_val)
+                    if e is not None:
+                        init_str = e.render()
+                    else:
+                        init_str = "{}"
 
             safe_name = _safe_ident(vname)
 

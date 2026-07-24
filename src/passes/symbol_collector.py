@@ -202,6 +202,21 @@ class SymbolCollectorPass(Pass):
             return
 
         if not var_type or var_type in ("IMPLICIT", "NAMELIST"):
+            # Standalone DIMENSION statement: dim geom(7) → update existing symbol
+            for vi in stmt.get("variables", []):
+                vname = vi.get("name", "").lower()
+                dims_raw = vi.get("dimension", [])
+                if vname and dims_raw and vname in self._symbols:
+                    dims = self._parse_dims(dims_raw)
+                    sym = self._symbols[vname]
+                    sym.is_array = True
+                    sym.dimensions = dims
+                    # Recompute cpp_type with array wrapping
+                    from src.cpp_ir.cpp_types import CppArrayType
+                    elem_type = sym.cpp_type
+                    if elem_type and not isinstance(elem_type, CppArrayType):
+                        extents = [str(d.upper) if d.upper else "1" for d in dims]
+                        sym.cpp_type = CppArrayType(element_type=elem_type, extents=extents)
             return
 
         # Regular type declaration

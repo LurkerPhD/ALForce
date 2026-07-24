@@ -192,6 +192,9 @@ class LowerToCppIRPass(Pass):
         name = hu.name.lower() if hu.name else "unnamed"
         declared: Dict[str, CppType] = {}
 
+        # Make global symbols available to _hir_expr_str for type-aware lowering
+        self._global_symbols = getattr(ctx, 'global_symbols', {})
+
         # ── Pre-populate function params → don't re-declare them ──
         for hp in hu.params:
             declared[hp.name.lower()] = hp.cpp_type or CppFundamentalType("void", 0)
@@ -462,7 +465,12 @@ class LowerToCppIRPass(Pass):
                 elif vt in ("DOUBLE PRECISION", "DOUBLE"):
                     cpp_type = CppFundamentalType("f2c_double", 8)
                 elif vt in ("REAL",):
-                    cpp_type = CppFundamentalType("f2c_real", ctx.real_width or 4)
+                    # real*4 → f2c_r4(4), real*8 → f2c_r8(8)
+                    k = stmt.kind or 0
+                    if k >= 8:
+                        cpp_type = CppFundamentalType("f2c_r8", 8)
+                    else:
+                        cpp_type = CppFundamentalType("f2c_real", ctx.real_width or 4)
                 elif vt == "LOGICAL":
                     cpp_type = CppFundamentalType("f2c_logical", 4)
                 else:
@@ -482,6 +490,16 @@ class LowerToCppIRPass(Pass):
                     else:
                         extents.append("0")  # assumed/unknown
                 cpp_type = CppArrayType(element_type=cpp_type, extents=extents)
+
+            # Check if the declaration itself has array info; if not, check global_symbols
+            # (handles standalone DIMENSION statements not in the HIR)
+            has_decl_array = sym.is_array and sym.dimensions
+            if not has_decl_array and vname in ctx.global_symbols:
+                gs = ctx.global_symbols[vname]
+                if gs.is_array and gs.dimensions and not isinstance(cpp_type, CppArrayType):
+                    extents = [str(d.upper) if d.upper else "1" for d in gs.dimensions]
+                    cpp_type = CppArrayType(element_type=cpp_type, extents=extents)
+                    sym.is_array = True
 
             # Check SAVE attribute → static
             global_sym = ctx.global_symbols.get(vname)
@@ -511,32 +529,73 @@ class LowerToCppIRPass(Pass):
         return None
 
     def _lower_hir_call(self, stmt, ctx):
-        """Lower HirCall to CppExprStmt."""
+        """Lower HirCall to list of CppStatement(s)."""
         name = stmt.name.lower()
-        args = [self._hir_expr_str(a) for a in stmt.args]
-        args = [a for a in args if a is not None]
-
-        # Append hidden CHARACTER length params for CHARACTER*(*) callees
         assumed_char = getattr(ctx, 'assumed_char_params', {}) or {}
         callee_ac = assumed_char.get(name, [])
-        for pi in callee_ac:
-            if pi < len(stmt.args):
-                actual = stmt.args[pi]
-                # Try to get CHARACTER length from the argument expression
-                from src.hir.nodes import HirVariable
-                char_len = "1"  # default
-                if isinstance(actual, HirVariable):
-                    sym = ctx.global_symbols.get(actual.name.lower())
-                    if sym and sym.cpp_type:
-                        from src.cpp_ir.cpp_types import CppStringType
-                        if hasattr(sym.cpp_type, 'length') and sym.cpp_type.length > 0:
-                            char_len = str(sym.cpp_type.length)
-                args.append(char_len)
-            else:
-                args.append("1")
+        ac_set = set(callee_ac)
 
-        call_args = ", ".join(args)
-        return [CppExprStmt(expr_obj=CppRawExpr(text=f"F2C_ABI_PROC({name})({call_args})"))]
+        # Build call args and track temp vars for CHAR expressions
+        extra_stmts: List[CppStatement] = []
+        call_args: List[str] = []
+        temp_counter = 0
+
+        for i, a in enumerate(stmt.args):
+            arg_str = self._hir_expr_str(a)
+            if arg_str is None:
+                continue
+            # CHARACTER*(*) param with expression argument → materialize temp
+            if i in ac_set and not self._is_simple_var(a):
+                temp_counter += 1
+                temp_name = f"_f2c_cat_{temp_counter}"
+                extra_stmts.append(CppExprStmt(
+                    expr_obj=CppRawExpr(text=f"auto {temp_name} = {arg_str}")))
+                call_args.append(f"{temp_name}.data()")
+                # Append the hidden f2c_len argument
+                call_args.append(f"{temp_name}.size()")
+            elif i in ac_set:
+                # Simple variable → use name directly, append its length
+                call_args.append(arg_str)
+                char_len = self._get_char_len(a, ctx)
+                call_args.append(char_len)
+            else:
+                call_args.append(arg_str)
+
+        if not call_args:
+            return None
+
+        call_expr = f"F2C_ABI_PROC({name})({', '.join(call_args)})"
+        call_stmt = CppExprStmt(expr_obj=CppRawExpr(text=call_expr))
+        if extra_stmts:
+            stmts = [CppCompound(stmts=extra_stmts + [call_stmt])]
+        else:
+            stmts = [call_stmt]
+        return stmts
+
+    @staticmethod
+    def _is_simple_var(expr) -> bool:
+        """Check if a HIR expression is a simple variable reference."""
+        from src.hir.nodes import HirVariable
+        return isinstance(expr, HirVariable)
+
+    @staticmethod
+    def _get_char_len(expr, ctx) -> str:
+        """Get the CHARACTER length for a HIR expression argument."""
+        from src.hir.nodes import HirVariable
+        from src.cpp_ir.cpp_types import CppStringType
+        if isinstance(expr, HirVariable):
+            sym = ctx.global_symbols.get(expr.name.lower())
+            if sym and sym.cpp_type:
+                if hasattr(sym.cpp_type, 'length') and sym.cpp_type.length > 0:
+                    return str(sym.cpp_type.length)
+            # Fallback to PARAMETER globals
+            param_globals = getattr(ctx, 'param_globals', None) or []
+            for vn, pt, _ in param_globals:
+                if vn == expr.name.lower():
+                    if hasattr(pt, 'length') and pt.length > 0:
+                        return str(pt.length)
+                    return "1"
+        return "1"
 
     def _lower_hir_if(self, stmt, hu, ctx, declared):
         """Lower HirIf to CppIf."""
@@ -694,7 +753,18 @@ class LowerToCppIRPass(Pass):
             lo = self._hir_expr_str(expr.start)
             hi = self._hir_expr_str(expr.end)
             if lo and hi:
-                return f"{expr.name.lower()}.substr({lo}, {hi})"
+                # Check if the variable is actually an array (not a string)
+                # by looking up global_symbols
+                gs = getattr(self, '_global_symbols', {})
+                sym = gs.get(expr.name.lower())
+                is_char = False
+                if sym and sym.cpp_type:
+                    from src.cpp_ir.cpp_types import CppStringType
+                    is_char = isinstance(sym.cpp_type, CppStringType)
+                if is_char:
+                    return f"{expr.name.lower()}.substr({lo}, {hi})"
+                # Array slice → slice({lo, hi})
+                return f"{expr.name.lower()}.slice({{{lo}, {hi}}})"
             return expr.name.lower()
         elif isinstance(expr, HirBinaryOp):
             left = self._hir_expr_str(expr.left)
@@ -753,7 +823,11 @@ class LowerToCppIRPass(Pass):
         elif lit_type == "CHARACTER":
             s = str(value)
             if (s.startswith("'") and s.endswith("'")) or (s.startswith('"') and s.endswith('"')):
+                quote = s[0]
                 s = s[1:-1]
+                # Fold Fortran doubled quotes: '' → '  or  "" → "
+                s = s.replace(quote * 2, quote)
+            # Escape for C++
             s = s.replace("\\", "\\\\").replace('"', '\\"')
             return f'"{s}"'
         return str(value)

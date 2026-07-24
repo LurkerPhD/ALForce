@@ -321,10 +321,14 @@ class FortranASTToHIRPass(Pass):
         # ── Unsupported / pass-through ──
         return None
 
-    def _convert_declaration(self, node: dict, label: int) -> HirDeclaration:
+    def _convert_declaration(self, node: dict, label: int) -> Optional[HirDeclaration]:
         """Convert a Declaration dict node to HirDeclaration."""
         from src.hir.nodes import HirDeclaration, HirSymbol
         var_type = node.get("var_type", "")
+
+        # Skip standalone DIMENSION/empty-type declarations — handled by SymbolCollectorPass
+        if not var_type:
+            return None
 
         decl = HirDeclaration(
             var_type=var_type,
@@ -360,9 +364,15 @@ class FortranASTToHIRPass(Pass):
             if raw_init is not None:
                 init_val = self._convert_expr(raw_init)
 
+            cl = vi.get("char_len", 0) or node.get("length", 0)
+            cpp_type = None
+            if var_type.upper() == "CHARACTER" and cl > 0:
+                cpp_type = CppStringType(length=cl)
+
             decl.variables.append(HirSymbol(
                 name=vname,
                 cpp_name=vname,
+                cpp_type=cpp_type,
                 fortran_type=vi.get("type", var_type),
                 is_array=len(dims) > 0,
                 dimensions=dims,
@@ -422,9 +432,20 @@ class FortranASTToHIRPass(Pass):
             )
 
         if tt == "ArrayRef":
+            raw_indices = node.get("indices", [])
+            # Detect range/slice: indices[i] is a list → a(1:2) style
+            if raw_indices and isinstance(raw_indices[0], list):
+                # Substring/range reference: a(1:2)
+                range_pair = raw_indices[0]
+                start = self._convert_expr(range_pair[0]) if len(range_pair) > 0 else None
+                end = self._convert_expr(range_pair[1]) if len(range_pair) > 1 else None
+                return HirSubstringRef(
+                    name=node.get("name", "").lower(),
+                    start=start, end=end,
+                )
             return HirArrayRef(
                 name=node.get("name", "").lower(),
-                indices=[self._convert_expr(i) for i in node.get("indices", [])],
+                indices=[self._convert_expr(i) for i in raw_indices],
             )
 
         if tt == "FunctionCall":
@@ -455,7 +476,7 @@ class FortranASTToHIRPass(Pass):
 
         if tt == "ArrayConstructor":
             return HirArrayConstructor(
-                elements=[self._convert_expr(e) for e in node.get("elements", [])],
+                elements=[self._convert_expr(e) for e in node.get("values", [])],
             )
 
         if tt == "SubstringRef":

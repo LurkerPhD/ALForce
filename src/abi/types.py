@@ -34,6 +34,8 @@ def type_to_string(t: CppType) -> str:
         prefix = "f2c::arr_view" if t.is_view else "f2c::arr"
         if t.is_assumed_size:
             return f"{prefix}<{elem}, 0>"
+        if len(t.extents) == 1:
+            return f"{prefix}<{elem}>"
         return f"{prefix}<{elem}, {len(t.extents)}>"
     if isinstance(t, CppPointerType):
         if t.is_function:

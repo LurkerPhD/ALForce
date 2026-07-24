@@ -147,7 +147,22 @@ class ParamCollectPass(Pass):
             self._scan_unit(child, result, flags, ctx)
 
     @staticmethod
-    def _resolve_init(init_val, flags) -> str:
+    def _fortran_char_to_cpp(s: str) -> str:
+        """Convert a Fortran CHARACTER literal value to a C++ string literal.
+
+        Handles Fortran escaping: '' → ' inside single-quoted strings,
+        and "" → " inside double-quoted strings. Backslash is literal in Fortran.
+        """
+        if (s.startswith("'") and s.endswith("'")) or (s.startswith('"') and s.endswith('"')):
+            quote = s[0]
+            s = s[1:-1]
+            # Fold doubled quotes: '' → '  or  "" → "
+            s = s.replace(quote * 2, quote)
+        # Escape for C++: literal backslash → \\, double-quote → \"
+        s = s.replace("\\", "\\\\").replace('"', '\\"')
+        return s
+
+    def _resolve_init(self, init_val, flags) -> str:
         if isinstance(init_val, dict):
             lit_type = init_val.get("lit_type", "INTEGER")
             value = init_val.get("value", "")
@@ -159,12 +174,7 @@ class ParamCollectPass(Pass):
             if lit_type == "LOGICAL":
                 return "true" if str(value).upper() in (".TRUE.", ".T.", "TRUE") else "false"
             if lit_type == "CHARACTER":
-                # Fortran CHARACTER literal 'text' → C++ string "text"
-                s = str(value)
-                if (s.startswith("'") and s.endswith("'")) or (s.startswith('"') and s.endswith('"')):
-                    s = s[1:-1]
-                s = s.replace("\\", "\\\\").replace('"', '\\"')
-                return f'"{s}"'
+                return f'"{self._fortran_char_to_cpp(str(value))}"'
             return str(value)
         return str(init_val)
 

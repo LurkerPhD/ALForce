@@ -17,5 +17,9 @@
      *  1708 ,  17 ,  701 , 1 , ! CIFQUAD
      *  1001 ,  10 ,   65 , 1 /)! CMASS1
       !定义数组中的指不是函数 转出来应该三gm2def(num)={,,,,,,,,}
+      write(*,*) gm2def
+      gm2def(3:5) = (/
+     *  999 ,  999 ,  999/)
+      write(*,*) gm2def
       write(*,*)'sizeof error'
       end

@@ -19,6 +19,16 @@
 
 namespace f2c {
 
+// ── Range descriptor for array slicing ──
+//   arr.slice({1, 5})       → 1D: elements 1..5
+//   arr.slice({1, 3}, {2, 4}) → 2D: rows 1..3, cols 2..4
+struct range {
+    int start;
+    int end;
+    range() : start(1), end(0) {}             // empty range
+    range(int s, int e) : start(s), end(e) {} // {s, e} via init-list
+};
+
 template<typename T, int N = 1> struct arr;
 
 // ── Trait: types compatible with Eigen storage ────────────────
@@ -228,15 +238,6 @@ struct arr {
     T* operator&() { return data(); }
     const T* operator&() const { return data(); }
 
-    // ── COMMON block binding ──
-    void _bind(char* base, int& offset) {
-        int total = 1;
-        for (auto d : _dims) total *= d;
-        _view_ptr = reinterpret_cast<T*>(base + offset);
-        offset += static_cast<int>(sizeof(T) * total);
-    }
-    void _bind(T* ptr) { _view_ptr = ptr; }
-
     // ── Row/column proxy for strided assignment ──
     struct row_proxy {
         T* _row_start;
@@ -249,7 +250,6 @@ struct arr {
             for (int i = 0; i < n; i++) _row_start[i * _stride] = *it++;
             return *this;
         }
-        // write.h compatibility: iterates element by element with operator[]
         int size() const { return _count; }
         int capacity() const { return _count; }
         T* data() { return _row_start; }
@@ -266,7 +266,6 @@ struct arr {
             std::copy(il.begin(), il.begin() + n, _col_start);
             return *this;
         }
-        // write.h compatibility
         int size() const { return _count; }
         int capacity() const { return _count; }
         T* data() { return _col_start; }
@@ -274,6 +273,33 @@ struct arr {
         T& operator[](int i) { return _col_start[i]; }
         const T& operator[](int i) const { return _col_start[i]; }
     };
+
+    // ── Slice proxy for range assignment ──
+    struct slice_proxy {
+        T* _start;
+        int _count;
+        slice_proxy(T* start, int count) : _start(start), _count(count) {}
+        slice_proxy& operator=(std::initializer_list<T> il) {
+            int n = static_cast<int>(il.size()) < _count ? static_cast<int>(il.size()) : _count;
+            std::copy(il.begin(), il.begin() + n, _start);
+            return *this;
+        }
+        int size() const { return _count; }
+        int capacity() const { return _count; }
+        T* data() { return _start; }
+        const T* data() const { return _start; }
+        T& operator[](int i) { return _start[i]; }
+        const T& operator[](int i) const { return _start[i]; }
+    };
+
+    // 1D slice: arr.slice({3, 10}) → elements 3..10
+    template<int M = N, std::enable_if_t<M == 1, int> = 0>
+    slice_proxy slice(range r) {
+        int idx = r.start - _lb[0];
+        int cnt = r.end - r.start + 1;
+        if (_is_view()) return {_view_ptr + idx, cnt};
+        return {_data.data() + idx, cnt};
+    }
 
     // Fortran 1-based row/column access (2D only)
     template<int M = N, std::enable_if_t<M == 2, int> = 0>

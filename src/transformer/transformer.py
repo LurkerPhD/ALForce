@@ -480,9 +480,13 @@ class FortranToCppTransformer:
         for cb in self._local_common_blocks:
             dup = False
             for c in common_refs:
-                if c.name.lower() == cb.name.lower():
-                    # Replace member list and size with local version (correct types + offsets)
+                # Normalize: local blank COMMON name="" matches analyze _BLANK_
+                c_name_norm = c.name.lower() if c.name else ""
+                cb_name_norm = cb.name.lower() if cb.name else ""
+                if c_name_norm == cb_name_norm or (c_name_norm == "_blank_" and cb_name_norm == ""):
+                    # Replace member list, size, and cpp_name with local version (correct types, offsets, __BLNK__)
                     c.members = list(cb.members)
+                    c.cpp_name = cb.cpp_name
                     c.size = cb.size
                     dup = True
                     break
@@ -604,7 +608,12 @@ class FortranToCppTransformer:
     def _build_common_block(self, cb: dict, file_id: str) -> CppCommonBlock:
         """Build a CppCommonBlock from analyze.json info."""
         name = cb.get("name", "")
-        cpp_name = cb.get("symbol_name", f"{name}_")
+        # Blank COMMON: map _BLANK_ to __BLNK__
+        if name == "_BLANK_" or not name:
+            name = ""
+            cpp_name = "__BLNK__"
+        else:
+            cpp_name = cb.get("symbol_name", f"{name}_")
         max_size = cb.get("max_size", 0)
 
         # Find the member types from the file's declarations
@@ -844,6 +853,14 @@ class FortranToCppTransformer:
             if ntype == "Identifier":
                 name = node.get("name", "")
                 if name:
+                    result.add(name.lower())
+            # Collect names from reference-type nodes that store name directly
+            # (ArrayRef, Substring, etc. store the variable name as a string key,
+            # not as an Identifier child — without this the implicit typing
+            # for those variables would be missing)
+            elif ntype and node.get("name"):
+                name = node.get("name", "")
+                if name and isinstance(name, str):
                     result.add(name.lower())
             # Collect DO loop variable name
             if ntype == "DoLoop":
@@ -1156,7 +1173,15 @@ class FortranToCppTransformer:
                 body.append(CppExprStmt(expr=f"f2c::common_ref<{cpp_name}> {safe_name}", expr_obj=CppRawExpr(text=f"f2c::common_ref<{cpp_name}> {safe_name}")))
         reg_names = [m.name.lower() for m in filtered_members]
         if reg_names:
-            body.append(CppExprStmt(expr=f"F2C_COMMON({cb.name}), {', '.join(reg_names)}", expr_obj=CppRawExpr(text=f"F2C_COMMON({cb.name}), {', '.join(reg_names)}")))
+            if cb.cpp_name == "__BLNK__" or cb.name == "":
+                # Blank COMMON: use explicit _bind() calls (no F2C_COMMON macro)
+                body.append(CppExprStmt(expr="{ int _f2c_ofs_ = 0;", expr_obj=CppRawExpr(text="{ int _f2c_ofs_ = 0;")))
+                for m in filtered_members:
+                    safe_name = m.name.lower()
+                    body.append(CppExprStmt(expr=f"{safe_name}._bind(__BLNK__, _f2c_ofs_);", expr_obj=CppRawExpr(text=f"{safe_name}._bind(__BLNK__, _f2c_ofs_);")))
+                body.append(CppExprStmt(expr="}", expr_obj=CppRawExpr(text="}")))
+            else:
+                body.append(CppExprStmt(expr=f"F2C_COMMON({cb.name}), {', '.join(reg_names)}", expr_obj=CppRawExpr(text=f"F2C_COMMON({cb.name}), {', '.join(reg_names)}")))
 
     def _transform_subroutine_with_entries(self, unit: dict) -> List[CppFunction]:
         """Transform a subroutine with ENTRY points into multiple functions."""
@@ -1392,8 +1417,12 @@ class FortranToCppTransformer:
                 continue
             common_name = stmt.get("common_name", "")
             if not common_name:
-                continue
-            common_name_low = common_name.lower()
+                # Blank COMMON (//): use __BLNK__ 
+                common_name_low = ""
+                is_blank = True
+            else:
+                common_name_low = common_name.lower()
+                is_blank = False
             members = stmt.get("variables", [])
             cb_members = []
             offset = 0
@@ -1439,10 +1468,12 @@ class FortranToCppTransformer:
                 cb_members.append(CppCommonMember(name=mname, type=cpp_type, offset=offset))
                 offset += member_size
             if cb_members:
-                # Deduplicate by common block name
+                # Deduplicate by common block name (blank matches blank)
                 existing_idx = -1
                 for idx, cb in enumerate(self._local_common_blocks):
-                    if cb.name == common_name_low:
+                    cb_name_norm = cb.name if cb.name else ""
+                    target_norm = common_name_low if common_name_low else ""
+                    if cb_name_norm == target_norm:
                         existing_idx = idx
                         break
                 if existing_idx >= 0:
@@ -1454,12 +1485,20 @@ class FortranToCppTransformer:
                             existing.members.append(m)
                             existing.size += m.type.size
                 else:
-                    self._local_common_blocks.append(CppCommonBlock(
-                        name=common_name_low,
-                        cpp_name=f"{common_name_low}_",
-                        size=offset,
-                        members=cb_members,
-                    ))
+                    if is_blank:
+                        self._local_common_blocks.append(CppCommonBlock(
+                            name="",
+                            cpp_name="__BLNK__",
+                            size=max(offset, 4096),
+                            members=cb_members,
+                        ))
+                    else:
+                        self._local_common_blocks.append(CppCommonBlock(
+                            name=common_name_low,
+                            cpp_name=f"{common_name_low}_",
+                            size=offset,
+                            members=cb_members,
+                        ))
                 for m in members:
                     mname = m.get("name", "").lower()
                     existing = self.symtab.lookup(mname)

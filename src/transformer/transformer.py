@@ -3863,6 +3863,24 @@ class FortranToCppTransformer:
             if inner:
                 return f"f2c::ido({start}, {end}{step_part}, [=](f2c_integer {var}) {{ return {inner}; }})"
 
+        # Multi-body ImpliedDo: (a(i), b(i), i=1,N) → wrap in make_tuple
+        # so f2c's visit_implied_value iterates over each member.
+        if isinstance(body, list):
+            parts = []
+            for bi in body:
+                if isinstance(bi, dict) and bi.get("__type__") == "ImpliedDo":
+                    inner = self._transform_implied_do(bi)
+                    if inner:
+                        parts.append(inner)
+                else:
+                    s = self._expr_str(bi)
+                    if s:
+                        parts.append(s)
+            if parts:
+                body_expr = f"std::make_tuple({', '.join(parts)})"
+                return f"f2c::ido({start}, {end}{step_part}, [=](f2c_integer {var}) {{ return {body_expr}; }})"
+            return None
+
         body_expr = self._expr_str(body)
         if body_expr is None:
             return None

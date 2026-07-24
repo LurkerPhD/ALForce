@@ -338,13 +338,30 @@ class FortranASTToHIRPass(Pass):
             from src.hir.nodes import HirDataStmt, HirDataPair
             targets = node.get("targets", [])
             values = node.get("values", [])
-            # Simple case: flat DATA var / values
+            # Fortran DATA can have multiple values for a single array target.
             pairs = []
-            for t, v in zip(targets, values):
-                tname = t.get("name", "").lower() if isinstance(t, dict) else str(t).lower()
-                val_expr = self._convert_expr(v) if isinstance(v, dict) else None
-                if tname and val_expr is not None:
-                    pairs.append(HirDataPair(target=tname, value=val_expr))
+            if len(values) > len(targets):
+                # Array init: last target gets all remaining values
+                for ti, t in enumerate(targets):
+                    tname = t.get("name", "").lower() if isinstance(t, dict) else str(t).lower()
+                    if not tname:
+                        continue
+                    if ti == len(targets) - 1:
+                        # Last target gets all remaining values as array init
+                        vals = [self._convert_expr(v) for v in values[ti:]
+                                if isinstance(v, dict) and self._convert_expr(v) is not None]
+                        pairs.append(HirDataPair(target=tname, value=vals[0] if vals else None,
+                                                 array_values=vals))
+                    else:
+                        val_expr = self._convert_expr(values[ti]) if isinstance(values[ti], dict) else None
+                        if val_expr is not None:
+                            pairs.append(HirDataPair(target=tname, value=val_expr))
+            else:
+                for t, v in zip(targets, values):
+                    tname = t.get("name", "").lower() if isinstance(t, dict) else str(t).lower()
+                    val_expr = self._convert_expr(v) if isinstance(v, dict) else None
+                    if tname and val_expr is not None:
+                        pairs.append(HirDataPair(target=tname, value=val_expr))
             if pairs:
                 return HirDataStmt(pairs=pairs, label=label)
             return None

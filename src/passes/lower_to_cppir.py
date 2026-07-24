@@ -608,26 +608,31 @@ class LowerToCppIRPass(Pass):
             from src.hir.nodes import HirUnitKind
             stmts = []
             for pair in stmt.pairs:
-                val_str = self._hir_expr_str(pair.value)
-                if not val_str:
-                    continue
-                # Check if target is a COMMON variable
-                target_is_common = False
+                # Check if target is a COMMON variable (skip DATA in non-PROGRAM)
                 target_low = pair.target.lower()
-                if hasattr(stmt, 'common_targets'):
-                    target_is_common = target_low in stmt.common_targets
-                else:
-                    gs = getattr(ctx, 'global_symbols', {})
-                    tsym = gs.get(target_low)
-                    target_is_common = tsym is not None and getattr(tsym, 'is_common', False)
-
-                if target_is_common and hu.kind != HirUnitKind.PROGRAM:
-                    # COMMON DATA in subroutines/functions is static init
-                    # (runs once at program load in Fortran). Skip here to
-                    # avoid overwriting on every call.
+                is_common = False
+                gs = getattr(ctx, 'global_symbols', {})
+                tsym = gs.get(target_low)
+                is_common = tsym is not None and getattr(tsym, 'is_common', False)
+                if is_common and hu.kind != HirUnitKind.PROGRAM:
                     continue
-                stmts.append(CppExprStmt(
-                    expr_obj=CppRawExpr(text=f"{pair.target} = {val_str}")))
+
+                if pair.array_values:
+                    # Array initialization: emit {val1, val2, ...}
+                    val_strs = []
+                    for av in pair.array_values:
+                        s = self._hir_expr_str(av)
+                        if s:
+                            val_strs.append(s)
+                    if val_strs:
+                        stmts.append(CppExprStmt(
+                            expr_obj=CppRawExpr(
+                                text=f"{pair.target} = {{{', '.join(val_strs)}}}")))
+                else:
+                    val_str = self._hir_expr_str(pair.value)
+                    if val_str:
+                        stmts.append(CppExprStmt(
+                            expr_obj=CppRawExpr(text=f"{pair.target} = {val_str}")))
             return stmts if stmts else None
         elif isinstance(stmt, HirIoStmt):
             return self._lower_hir_io(stmt, ctx)

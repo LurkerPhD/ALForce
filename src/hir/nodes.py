@@ -317,6 +317,7 @@ class HirDataPair:
     target: str = ""       # variable name
     target_offset: int = 0 # byte offset (for array elements)
     value: HirExpr = None
+    array_values: List[HirExpr] = field(default_factory=list)  # for array init
 
 
 @dataclass

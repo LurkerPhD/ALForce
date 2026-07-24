@@ -813,7 +813,12 @@ class FortranToCppTransformer:
                 continue
             stmt_label = stmt.get("label", 0) if isinstance(stmt, dict) else 0
             if stmt_label:
-                self._emit_label_once(stmt_label, body_stmts)
+                # DoLoop: label handled inside _transform_do (placed at end of
+                # loop body).  Emitting it here would deduplicate the inner
+                # label, placing it before the for-loop and breaking goto-to-
+                # terminal semantics (infinite loop).
+                if tt != "DoLoop":
+                    self._emit_label_once(stmt_label, body_stmts)
 
             s = self._transform_statement(stmt, declared)
             if s is not None:

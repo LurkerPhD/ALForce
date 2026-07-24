@@ -238,17 +238,16 @@ def main():
 
         # 跑回归测试，验证 agent 修复是否通过
         print(f"[{ts()}] 运行回归测试 ...")
-        rc_test = subprocess.run(run_args, cwd=PROJECT_ROOT).returncode
+        # Extract test stem early (used both for filtering and commit message)
+        cleaned = test_name
+        if cleaned.startswith("- [ ]"):
+            cleaned = cleaned[5:]
+        elif cleaned.startswith("[ ]"):
+            cleaned = cleaned[3:]
+        test_stem = cleaned.split()[0].split("(")[0].strip()
+        rc_test = subprocess.run(run_args + [test_stem], cwd=PROJECT_ROOT).returncode
         # 如果修复了测试案例，回归通过后由脚本统一提交
         if rc_test == 0 and "(测试案例 " in test_name:
-            # Extract test name from todo line, e.g. "gap_com12 (测试案例 BUILD 失败)"
-            # Strip checkbox prefix ("- [ ]" or "[ ]") from test_name
-            cleaned = test_name
-            if cleaned.startswith("- [ ]"):
-                cleaned = cleaned[5:]
-            elif cleaned.startswith("[ ]"):
-                cleaned = cleaned[3:]
-            test_stem = cleaned.split()[0].split("(")[0].strip()
             # Check both staged and unstaged changes in src/
             staged = subprocess.run(
                 ['git', 'diff', '--cached', '--name-only', '--', 'src/'],

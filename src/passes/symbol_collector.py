@@ -152,8 +152,22 @@ class SymbolCollectorPass(Pass):
         for child in unit.get("contains", []):
             self._collect_unit(child, file_id, flags)
 
-        # Process body declarations
+        # Process body declarations (collect PARAMETER first for dim resolution)
         body = unit.get("body", [])
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration" and stmt.get("var_type") == "PARAMETER":
+                if not hasattr(self, '_param_values'):
+                    self._param_values = {}
+                for vi in stmt.get("variables", []):
+                    vname = vi.get("name", "").lower()
+                    if not vname:
+                        continue
+                    init_val = vi.get("initial_value")
+                    if isinstance(init_val, dict) and init_val.get("__type__") == "Literal":
+                        val = init_val.get("value")
+                        if isinstance(val, (int, float)):
+                            self._param_values[vname] = int(val)
+
         for stmt in body:
             self._collect_declaration(stmt, file_id, flags)
             # Also handle Cray pointer statements
@@ -221,7 +235,7 @@ class SymbolCollectorPass(Pass):
                 else:
                     ft = vi.get("type", "")
                     dims_raw = vi.get("dimension", [])
-                    dims = self._parse_dims(dims_raw)
+                    dims = self._parse_dims(dims_raw, getattr(self, '_param_values', {}))
                     cl = vi.get("char_len", 0) or length
                     cpp_type = self._decl_to_cpp(ft, kind, cl, dims, flags)
                     sym = HirSymbol(name=vname, cpp_name=vname, cpp_type=cpp_type,
@@ -257,7 +271,7 @@ class SymbolCollectorPass(Pass):
                 vname = vi.get("name", "").lower()
                 dims_raw = vi.get("dimension", [])
                 if vname and dims_raw:
-                    dims = self._parse_dims(dims_raw)
+                    dims = self._parse_dims(dims_raw, getattr(self, '_param_values', {}))
                     if vname in self._symbols:
                         sym = self._symbols[vname]
                         sym.is_array = True
@@ -285,7 +299,7 @@ class SymbolCollectorPass(Pass):
                 continue
             ft = vi.get("type", var_type)
             dims_raw = vi.get("dimension", [])
-            dims = self._parse_dims(dims_raw)
+            dims = self._parse_dims(dims_raw, getattr(self, '_param_values', {}))
             cl = vi.get("char_len", 0) or length
             cpp_type = self._decl_to_cpp(ft, kind, cl, dims, flags)
 
@@ -304,25 +318,36 @@ class SymbolCollectorPass(Pass):
     # ── Helpers ───────────────────────────────────────────────
 
     @staticmethod
-    def _parse_dims(dims_raw: list) -> List[HirDim]:
+    def _parse_dims(dims_raw: list, param_values: dict = None) -> List[HirDim]:
         """Convert raw dimension list to HirDim list."""
+        if param_values is None:
+            param_values = {}
         result = []
         for d in dims_raw:
             if isinstance(d, list):
                 if len(d) >= 2:
-                    lo = d[0] if isinstance(d[0], int) else None
-                    hi = d[1] if isinstance(d[1], int) else None
+                    lo = SymbolCollectorPass._resolve_dim(d[0], param_values) if param_values is not None else None
+                    hi = SymbolCollectorPass._resolve_dim(d[1], param_values) if param_values is not None else None
                 elif len(d) == 1:
                     lo = None
-                    hi = d[0] if isinstance(d[0], int) else None
+                    hi = SymbolCollectorPass._resolve_dim(d[0], param_values) if param_values is not None else None
                 else:
                     lo, hi = None, None
             elif isinstance(d, int):
                 lo, hi = None, d
             else:
-                lo, hi = None, None
+                lo, hi = SymbolCollectorPass._resolve_dim(d, param_values) if param_values is not None else None, None
             result.append(HirDim(lower=lo, upper=hi))
         return result
+
+    @staticmethod
+    def _resolve_dim(val, param_values: dict) -> Optional[int]:
+        """Resolve a dimension bound: int -> int, PARAMETER name -> value, else None."""
+        if isinstance(val, int):
+            return val
+        if isinstance(val, str) and val in param_values:
+            return param_values[val]
+        return None
 
     @staticmethod
     def _fort_to_cpp(fort_type: str, kind: int,

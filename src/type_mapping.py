@@ -247,6 +247,13 @@ def _map_type(ft: FortranType, flags: TypeMappingFlags) -> CppType:
         return CppArrayType(element_type=elem_cpp, extents=extents)
 
     # Scalar → CppFundamentalType
+    # If kind is explicitly set (e.g. INTEGER*2, REAL*8), use it directly.
+    if ft.kind:
+        kind_key = f"{clean_base}*{ft.kind}"
+        cpp_name = _BASE_MAP.get(kind_key)
+        cpp_size = _SIZE_MAP.get(kind_key)
+        if cpp_name and cpp_size:
+            return CppFundamentalType(name=cpp_name, size=cpp_size)
     eff_w = _resolve_width(clean_base, flags)
     cpp_name = _fundamental_name(clean_base, eff_w)
     cpp_size = _fundamental_size(clean_base, eff_w)

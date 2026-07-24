@@ -739,6 +739,11 @@ class FortranToCppTransformer:
                 dv = node.get("var_name", "")
                 if dv:
                     result.add(dv.lower())
+            # Collect alternate return variable (Return stmt with alternate_var)
+            if ntype == "Return":
+                av = node.get("alternate_var", "")
+                if av:
+                    result.add(av.lower())
             # Recurse into all dict/list values
             for key, val in node.items():
                 if key in ("__type__", "node_type", "resolved_type"):
@@ -1024,12 +1029,21 @@ class FortranToCppTransformer:
 
         # Collect local vars that must be shared across all entry points.
         # These become file-scope static globals referenced by all entry functions.
+        # Skip: subroutine parameters, COMMON members, and entry point parameters.
+        entry_param_names = set()
+        for e in unit.get("entries", []):
+            for p in e.get("params", []):
+                pname = p.get("name", "") if isinstance(p, dict) else str(p)
+                if pname and pname != "*":
+                    entry_param_names.add(pname.lower())
         shared_var_names: set = set()
         shared_globals: List[CppGlobalVar] = []
         for vname, cpp_type in local_declared.items():
             sym = self.symtab.lookup(vname)
             if sym and (sym.is_parameter or sym.is_common):
                 continue
+            if vname in entry_param_names:
+                continue  # entry parameter, not a shared local
             shared_var_names.add(vname)
             shared_globals.append(CppGlobalVar(
                 name=f"_f2c_shared_{parent_name}_{vname}",

@@ -38,6 +38,7 @@ class CppTranslationUnit:
     """A single ``.cpp`` file."""
     source_path: str = ""                # original .f path (for header comment)
     header_name: str = ""                # corresponding .h file basename
+    compiler: str = "gfortran"           # Fortran compiler name (gfortran, ifort)
     includes: List[str] = field(default_factory=list)
     extern_c_blocks: List[CppExternBlock] = field(default_factory=list)
     global_vars: List[CppGlobalVar] = field(default_factory=list)

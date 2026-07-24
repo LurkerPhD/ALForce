@@ -514,6 +514,7 @@ class FortranToCppTransformer:
         tu = CppTranslationUnit(
             source_path=source_path,
             header_name=hdr_name,
+            compiler=self.fortran_compiler,
             includes=includes,
             extern_c_blocks=extern_blocks,
             global_vars=global_vars,
@@ -2256,14 +2257,29 @@ class FortranToCppTransformer:
                     init_str = "{}"
 
             safe_name = _safe_ident(vname)
-            decl = CppVarDecl(
-                name=safe_name,
-                type=cpp_type,
-                init=init_str,
-                is_static=is_save,
-            )
+
+            # For array types with a scalar initial value, emit the declaration
+            # with the dimension constructor (no init), then add a separate
+            # assignment statement to fill all elements.
+            is_array_type = isinstance(cpp_type, CppArrayType)
+            if init_str is not None and is_array_type:
+                decl = CppVarDecl(
+                    name=safe_name,
+                    type=cpp_type,
+                    init=None,
+                    is_static=is_save,
+                )
+                stmts.append(decl)
+                stmts.append(CppExprStmt(expr=f"{safe_name} = {init_str}"))
+            else:
+                decl = CppVarDecl(
+                    name=safe_name,
+                    type=cpp_type,
+                    init=init_str,
+                    is_static=is_save,
+                )
+                stmts.append(decl)
             declared_vars[vname.lower()] = cpp_type
-            stmts.append(decl)
 
         return stmts if stmts else None
 

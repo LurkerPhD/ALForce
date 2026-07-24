@@ -189,7 +189,7 @@ class CppEmitter:
                         self._w("")
             self._w("}")
         self._w("")
-        if tu.common_blocks:
+        if tu.common_blocks and '"common_blocks.h"' not in tu.includes:
             self._w('extern "C" {')
             for cb in tu.common_blocks:
                 sym = cb.cpp_name

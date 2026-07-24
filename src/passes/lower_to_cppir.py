@@ -695,6 +695,15 @@ class LowerToCppIRPass(Pass):
             if hu_name and vname in hu_names and vname != hu_name:
                 continue
 
+            # Skip scalar declarations for Cray pointer pointees that are known
+            # to be arrays in global_symbols but declared as scalars.
+            # Declare them as array types instead for proper indexing.
+            gs_sym = ctx.global_symbols.get(vname) if hasattr(ctx, 'global_symbols') else None
+            if gs_sym and getattr(gs_sym, 'is_array', False) and not getattr(sym, 'is_array', False):
+                from src.cpp_ir.cpp_types import CppArrayType as CArrType
+                cpp_type = CArrType(element_type=cpp_type or CppFundamentalType("f2c_integer", 4),
+                                   extents=["0"])  # assumed-size array
+
             is_array = isinstance(cpp_type, CppArrayType)
             init_val = sym.init_value
             init_str = None
@@ -1449,5 +1458,17 @@ class LowerToCppIRPass(Pass):
                 re_val = _extract_value(value[0]) + _extract_type_suffix(value[0])
                 im_val = _extract_value(value[1]) + _extract_type_suffix(value[1])
                 return f"f2c_complex({re_val}, {im_val})"
+            return str(value)
+        elif lit_type == "HOLLERITH":
+            # Hollerith constant: Ntext → f2c::hollerith<T>("text")
+            h_str = str(value)
+            import re as _re
+            m = _re.match(r'(\d+)(.*)', h_str)
+            if m:
+                count = int(m.group(1))
+                text = m.group(2)
+                # Determine the integer type size based on the hollerith length
+                int_size = 4  # default for i4
+                return f"f2c::hollerith<f2c_integer>(\"{text}\")"
             return str(value)
         return str(value)

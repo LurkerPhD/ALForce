@@ -1826,6 +1826,27 @@ class FortranToCppTransformer:
                 if mname:
                     aliased_names.add(mname.lower())
 
+        # Detect EQUIVALENCE groups where CHARACTER variables of different
+        # sizes share storage (e.g., EQUIVALENCE(S1*2, S2*3)).  These need a
+        # char[N] buffer instead of aliasing one fstring from another.
+        char_equiv_groups: set = set()  # set of (primary_low, mlow) tuples
+        for group in equiv_groups:
+            if len(group) < 2:
+                continue
+            primary = group[0].get("name", "") if isinstance(group[0], dict) else ""
+            primary_low = primary.lower()
+            for member in group[1:]:
+                mname = member.get("name", "") if isinstance(member, dict) else ""
+                if not mname:
+                    continue
+                mlow = mname.lower()
+                prim_type = declared.get(primary_low)
+                alias_type = declared.get(mlow)
+                if (isinstance(prim_type, CppStringType) and isinstance(alias_type, CppStringType)
+                        and prim_type.length != alias_type.length):
+                    char_equiv_groups.add((primary_low, mlow))
+                    aliased_names.add(primary_low)  # primary also becomes a ref
+
         # Remove CppVarDecl for aliased names (they become reference aliases)
         body_stmts[:] = [s for s in body_stmts
                          if not (isinstance(s, CppVarDecl) and s.name.lower() in aliased_names)]
@@ -1925,6 +1946,20 @@ class FortranToCppTransformer:
                         alias_text = (f"f2c::arr_view<{cpp_name}, {rank}> {mlow}"
                                       f"(reinterpret_cast<{cpp_name}*>(reinterpret_cast<char*>(&{primary_name})), "
                                       f"std::array<int, {rank}>{{{dim_args}}});")
+                    elif (primary_low, mlow) in char_equiv_groups:
+                        prim_type = declared.get(primary_low)
+                        alias_type = declared.get(mlow)
+                        max_len = max(prim_type.length if hasattr(prim_type, 'length') else 0,
+                                      mtype.length if hasattr(mtype, 'length') else 0)
+                        buf_name = f"_f2c_equiv_{primary_low}_{mlow}"
+                        if not any(buf_name in str(s) for s in alias_stmts):
+                            alias_stmts.insert(0, CppExprStmt(
+                                expr=f"char {buf_name}[{max_len}] = {{}}",
+                                expr_obj=CppRawExpr(text=f"char {buf_name}[{max_len}] = {{}}"),
+                            ))
+                        alias_text = f"{_cpp_type_name(prim_type)}& {primary_name} = *reinterpret_cast<{_cpp_type_name(prim_type)}*>({buf_name});"
+                        alias_stmts.append(CppExprStmt(expr=alias_text, expr_obj=CppRawExpr(text=alias_text)))
+                        alias_text = f"{cpp_name}& {mlow} = *reinterpret_cast<{cpp_name}*>({buf_name});"
                     else:
                         alias_text = f"{cpp_name}& {mlow} = *reinterpret_cast<{cpp_name}*>(&{primary_name});"
                 alias_stmts.append(CppExprStmt(expr=alias_text, expr_obj=CppRawExpr(text=alias_text)))

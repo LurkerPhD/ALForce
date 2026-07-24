@@ -508,6 +508,17 @@ template<typename T, int N, typename S,
          std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
 inline arr<f2c_logical, N> operator<(S s, const arr<T,N>& a) { return a > static_cast<T>(s); }
 
+// ── Vector subscript: gather elements at positions from idx array ──
+// Fortran: a(idx) where idx = [2, 5, 8] → returns elements at 2, 5, 8
+template<typename T, int N>
+inline arr<T, 1> vector_subscript(const arr<T, N>& a, const arr<f2c_integer, 1>& idx) {
+    arr<T, 1> result({(int)idx.size()});
+    for (int i = 1; i <= (int)idx.size(); ++i) {
+        result(i) = a(idx(i));
+    }
+    return result;
+}
+
 // ── arr_view alias (kept for backward compatibility) ──
 template<typename T, int N = 1> using arr_view = arr<T, N>;
 

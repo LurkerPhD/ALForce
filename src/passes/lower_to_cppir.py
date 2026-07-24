@@ -791,6 +791,40 @@ class LowerToCppIRPass(Pass):
         """Lower HirIoStmt using io.py module."""
         from src.lowering.io import transform_io as _io_xform
         from src.lowering.context import LoweringContext
+        from src.lowering.expr import expr_str as _base_expr_str
+
+        # Build custom expr_str with global_symbols for vector subscript detection
+        gs = getattr(self, '_global_symbols', {})
+
+        def _io_expr_str(node, symtab=None, contained=None):
+            """expr_str wrapper with global_symbols for vector subscript."""
+            s = _base_expr_str(node, symtab, contained)
+            if s and isinstance(node, dict) and node.get("__type__") == "ArrayRef":
+                name = node.get("name", "").lower()
+                name_sym = gs.get(name)
+                if name_sym and getattr(name_sym, 'is_array', False):
+                    indices = node.get("indices", [])
+                    has_vec = False
+                    for idx in indices:
+                        if isinstance(idx, dict) and idx.get("__type__") == "Identifier":
+                            i_name = idx.get("name", "").lower()
+                            i_sym = gs.get(i_name)
+                            if i_sym and getattr(i_sym, 'is_array', False):
+                                has_vec = True
+                                break
+                    if has_vec:
+                        # Rebuild: vector_subscript(name, idx)
+                        from src.lowering.expr import expr_str as _es
+                        idx_strs = []
+                        for idx_node in indices:
+                            if isinstance(idx_node, list):
+                                lo = _es(idx_node[0], symtab, contained) or "1"
+                                hi = _es(idx_node[1], symtab, contained) or "1"
+                                idx_strs.append(f"{lo}, {hi}")
+                            else:
+                                idx_strs.append(_es(idx_node, symtab, contained) or "?")
+                        return f"f2c::vector_subscript({name}, {', '.join(idx_strs)})"
+            return s
 
         # Build the dict format io.py expects
         io_dict = {
@@ -818,7 +852,7 @@ class LowerToCppIRPass(Pass):
             format_labels={stmt.fmt_label: ""} if stmt.fmt_label else {},
             cat_counter=0,
         )
-        return _io_xform(io_dict, lctx)
+        return _io_xform(io_dict, lctx, expr_str=_io_expr_str)
 
     def _lower_hir_select_case(self, stmt, hu, ctx, declared):
         """Lower HirSelectCase to CppSwitch."""
@@ -861,6 +895,10 @@ class LowerToCppIRPass(Pass):
         """Convert HirExpr back to Fortran dict AST format for io.py compatibility."""
         if expr is None:
             return None
+        # Handle list (range index: [lo, hi] or [lo, hi, step])
+        if isinstance(expr, (list, tuple)):
+            return [self._hir_expr_to_dict(e) for e in expr]
+
         from src.hir.nodes import (HirLiteral, HirVariable, HirArrayRef,
             HirBinaryOp, HirFunctionCall, HirUnaryOp, HirSubstringRef,
             HirMemberAccess, HirImpliedDo, HirArrayConstructor)
@@ -991,12 +1029,22 @@ class LowerToCppIRPass(Pass):
                 c_name = FORTRAN_INTRINSIC_TO_C.get(expr.name.upper())
                 if c_name:
                     return f"{c_name}({', '.join(args_raw)})"
-            # Check if this is actually a local array variable being indexed,
-            # not a function call (Fortran parser emits FunctionCall for
-            # ambiguous `name(args)` — could be array or function).
+            # Check if this is actually an array variable being accessed
+            # (Fortran parser emits FunctionCall for ambiguous `name(args)`
+            #  which could be array access or function call).
             gs = getattr(self, '_global_symbols', {})
             sym = gs.get(name)
             if sym and getattr(sym, 'is_array', False):
+                args_raw = [self._hir_expr_str(a) or "0" for a in expr.args]
+                # Vector subscript: if any argument is an array, use runtime helper
+                has_vector_arg = False
+                for a in expr.args:
+                    a_name = a.name.lower() if hasattr(a, 'name') else None
+                    if a_name and gs.get(a_name) and getattr(gs.get(a_name), 'is_array', False):
+                        has_vector_arg = True
+                        break
+                if has_vector_arg:
+                    return f"f2c::vector_subscript({name}, {', '.join(args_raw)})"
                 return f"{name}({', '.join(args_raw)})"
             # Regular function → ABI mangled via F2C_ABI_PROC.
             # Wrap array args with .data() for void* ABI.

@@ -1318,6 +1318,31 @@ class FortranToCppTransformer:
 
             entry_body = entry_comm_refs + eq_stmts + entry_body
 
+            # Check if entry GOTOs reference labels defined in the parent body
+            # section. If so, include the parent's fall-through statements.
+            entry_goto_targets: set = set()
+            for s in entry_body:
+                if isinstance(s, CppGoto) and s.label > 0:
+                    entry_goto_targets.add(s.label)
+            if entry_goto_targets:
+                for i in range(ebody_pos):
+                    stmt = body[i]
+                    if isinstance(stmt, dict):
+                        sl = stmt.get("label", 0)
+                        if sl > 0 and sl in entry_goto_targets:
+                            entry_body.append(CppLabel(label=sl))
+                            for j in range(i + 1, ebody_pos):
+                                ps = body[j]
+                                if isinstance(ps, dict):
+                                    psl = ps.get("label", 0)
+                                    if psl > 0:
+                                        entry_body.append(CppLabel(label=psl))
+                                    pstmts = self._transform_statement(ps, declared)
+                                    if pstmts is not None:
+                                        for p in pstmts if isinstance(pstmts, list) else [pstmts]:
+                                            entry_body.append(p)
+                            break
+
             e_alt_returns = entry.get("alternate_returns", 0)
             if e_alt_returns > 0:
                 entry_body.insert(0, CppVarDecl(name="_f2c_alt_ret",

@@ -758,6 +758,16 @@ class LowerToCppIRPass(Pass):
         for sym in stmt.variables:
             vname = sym.name.lower()
 
+            # PARAMETER → local variable (emit BEFORE declared check, since
+            # implicit typing pre-populates declared before lowering reaches here)
+            if vname in param_map:
+                ptype, pinit = param_map[vname]
+                declared[vname] = ptype
+                stmts.append(CppVarDecl(
+                    name=_safe_ident(vname), type=ptype,
+                    init=pinit, is_constexpr=False, is_const=False))
+                continue
+
             # Skip if already declared with a non-void type (function param, duplicate decl).
             # Void means pre-populated placeholder — overwrite with real type.
             if vname in declared:
@@ -772,16 +782,6 @@ class LowerToCppIRPass(Pass):
             hu_name = getattr(self, '_current_unit_name', '')
             if hu_name and vname == hu_name:
                 continue  # return variable emitted separately
-
-            # PARAMETER → local variable (no const/constexpr — Fortran PARAMETERs
-            # can be re-declared or used as modifiable targets in entry points)
-            if vname in param_map:
-                ptype, pinit = param_map[vname]
-                declared[vname] = ptype
-                stmts.append(CppVarDecl(
-                    name=_safe_ident(vname), type=ptype,
-                    init=pinit, is_constexpr=False, is_const=False))
-                continue
 
             # Resolve cpp_type: prefer sym.cpp_type, then derive from var_type/kind/length
             cpp_type = sym.cpp_type

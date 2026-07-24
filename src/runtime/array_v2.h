@@ -279,12 +279,12 @@ struct arr {
 
     // ── _bind: bind to COMMON block memory (for F2C_COMMON macro) ──
     void _bind(char* base, int& offset) {
+        T* common_ptr = reinterpret_cast<T*>(base + offset);
         if (_is_view()) {
-            _view_ptr = reinterpret_cast<T*>(base + offset);
+            _view_ptr = common_ptr;
         } else {
-            // For non-view arrays at program init, copy storage
-            T* src = reinterpret_cast<T*>(base + offset);
-            std::copy(src, src + size(), _data.data());
+            // Convert to view: point to COMMON memory so writes go to shared storage
+            _view_ptr = common_ptr;
         }
         offset += static_cast<int>(sizeof(T)) * size();
     }

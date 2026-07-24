@@ -3661,7 +3661,39 @@ class FortranToCppTransformer:
 
         elif io_type == "inquire":
             actual_unit = self._resolve_unit(unit)
-            return [CppExprStmt(expr=f"f2c::inquire({actual_unit})", expr_obj=CppRawExpr(text=f"f2c::inquire({actual_unit})"))]
+            file_val = stmt.get("file", "")
+            if file_val:
+                if isinstance(file_val, dict):
+                    fname = file_val.get("name", "").lower()
+                    chain = f"f2c::inquire_file({fname})"
+                else:
+                    chain = f'f2c::inquire_file("{file_val}")'
+            elif unit is not None:
+                actual_unit = self._resolve_unit(unit)
+                chain = f"f2c::inquire({actual_unit})"
+            else:
+                return []
+            # Boolean/INTEGER specifiers
+            for spec_attr, spec_key in [
+                ("exist_var", "exist"), ("opened_var", "opened"),
+                ("named_var", "named"), ("number_var", "number"),
+                ("recl_var", "recl"), ("nextrec_var", "nextrec"),
+            ]:
+                vn = stmt.get(spec_attr)
+                if vn and isinstance(vn, dict):
+                    chain += f'.{spec_key}({vn.get("name", "").lower()})'
+            # String/CHARACTER specifiers
+            for spec_attr, spec_key in [
+                ("name_var", "name"), ("sequential_var", "sequential"),
+                ("direct_var", "direct"), ("access_var", "access"),
+                ("blank_var", "blank"), ("formatted_var", "formatted"),
+                ("form_var", "form"),
+            ]:
+                vn = stmt.get(spec_attr)
+                if vn and isinstance(vn, dict):
+                    vn_name = vn.get("name", "").lower()
+                    chain += f'.{spec_key}({vn_name}.data(), {vn_name}.capacity())'
+            return [CppExprStmt(expr=chain, expr_obj=CppRawExpr(text=chain))]
 
         # Unknown I/O type — flag as unhandled
         raise ValueError(f"Unhandled I/O type: {io_type}")

@@ -343,6 +343,9 @@ class LowerToCppIRPass(Pass):
             if vname.lower() not in {d.name.lower() for d in body if isinstance(d, CppVarDecl)}:
                 if vname.lower() in stmt_func_names:
                     continue  # statement function — don't shadow with var decl
+                cu_name = getattr(self, '_current_unit_name', '').lower()
+                if vname.lower() == cu_name:
+                    continue  # function name — return variable handled separately
                 if not any(isinstance(s, CppVarDecl) and s.name.lower() == vname.lower() for s in body):
                     from src.cpp_ir.cpp_types import CppArrayType as CArrType
                     # Check global_symbols for array info (e.g. Cray pointer pointees)

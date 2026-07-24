@@ -1157,7 +1157,10 @@ class FortranToCppTransformer:
         functions = []
         body = unit.get("body", [])
         parent_name = unit.get("name", "").lower()
+        self.symtab.enter_scope(parent_name)
         params = self._transform_params(unit.get("params", []))
+        for p in params:
+            self.symtab.declare(p.name, is_parameter=True)
         declared: Dict[str, CppType] = {}
 
         for stmt in body:
@@ -1264,6 +1267,9 @@ class FortranToCppTransformer:
             # Body from entry point onward
             entry_body: List[CppStatement] = []
             emitted_entry_vars: set = set()
+            # Mark entry parameters as already emitted (they're void* args)
+            for p in entry_params:
+                emitted_entry_vars.add(p.name.lower())
             for i in range(ebody_pos, len(body)):
                 stmt = body[i]
                 if isinstance(stmt, dict):
@@ -1362,6 +1368,7 @@ class FortranToCppTransformer:
             early_decls=_early,
             ))
 
+        self.symtab.exit_scope()
         return functions
 
     def _scan_local_common(self, body: list, declared: Dict[str, CppType]):
@@ -1788,7 +1795,12 @@ class FortranToCppTransformer:
                 pname = p.name
                 cpp_type = declared.get(pname.lower())
                 if cpp_type is None:
-                    cpp_type = CppFundamentalType("f2c_real", self.int_width)
+                    # Fall back to symtab (parent scope via UNRESOLVED lookup)
+                    sym = self.symtab.lookup(pname.lower())
+                    if sym and sym.cpp_type:
+                        cpp_type = sym.cpp_type
+                    else:
+                        cpp_type = CppFundamentalType("f2c_real", self.int_width)
                 p.type = cpp_type
 
     def _collect_declared_types(self, stmt: dict, declared: Dict[str, CppType] = None):

@@ -1639,7 +1639,7 @@ class FortranToCppTransformer:
                         emitted_vars.add(vname)
         for stmt in body:
             tt = stmt.get("__type__", "") if isinstance(stmt, dict) else ""
-            if tt in ("Declaration", "Format", "Interface", "UseStmt", "Equivalence"):
+            if tt in ("Format", "Interface", "UseStmt", "Equivalence"):
                 continue
             stmt_label = stmt.get("label", 0) if isinstance(stmt, dict) else 0
             if stmt_label:
@@ -2236,7 +2236,11 @@ class FortranToCppTransformer:
 
             init_str = None
             if init_val is not None:
-                init_str = self._transform_literal(init_val) or "{}"
+                e = self._transform_literal(init_val)
+                if e is not None:
+                    init_str = e.render()
+                else:
+                    init_str = "{}"
 
             safe_name = _safe_ident(vname)
             decl = CppVarDecl(
@@ -2434,11 +2438,19 @@ class FortranToCppTransformer:
         v_sym = self.symtab.lookup(name)
         is_char_var = v_sym is not None and isinstance(v_sym.cpp_type, CppStringType)
 
-        if is_char_var and indices and isinstance(indices[0], list) and len(indices[0]) == 2:
+        if is_char_var:
             # Substring: S(i:j) → s.substr(i, j)
             # f2c::fstring::substr(i, j) uses 1-based inclusive Fortran convention.
-            lo = self._expr_str(indices[0][0])
-            hi = self._expr_str(indices[0][1])
+            if indices and isinstance(indices[0], list) and len(indices[0]) == 2:
+                # Range syntax: S(i:j) where i:j is a range index
+                lo = self._expr_str(indices[0][0])
+                hi = self._expr_str(indices[0][1])
+            elif len(indices) == 2:
+                # Flat indices: S(:5) → S(1, 5) where 1 and 5 are separate indices
+                lo = self._expr_str(indices[0])
+                hi = self._expr_str(indices[1])
+            else:
+                lo = hi = None
             if lo and hi:
                 return CppRawExpr(text=f"{name}.substr({lo}, {hi})")
             # Fall back to array form if expression transform fails

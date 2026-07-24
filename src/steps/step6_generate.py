@@ -328,6 +328,21 @@ def run_generate(work_dir: str, output_dir: str,
             f.write(content)
         outputs.append(out_path)
 
+    # Generate Fortran module stubs for .mod compilation.
+    # When a module is converted to C++, other Fortran files that
+    # 'use' it still need the .mod file. The stub provides interface
+    # declarations so the Fortran compiler can generate the .mod.
+    for file_info in parse_result.get("files", []):
+        for unit in file_info.get("units", []):
+            if unit.get("__type__") == "Module":
+                stub_content = _generate_module_stub(unit)
+                stub_name = f"{unit['name']}_stub.f90"
+                stub_path = os.path.join(output_dir, stub_name)
+                os.makedirs(os.path.dirname(stub_path), exist_ok=True)
+                with open(stub_path, "w") as f:
+                    f.write(stub_content)
+                outputs.append(stub_path)
+
     # Write generate.json for subprocess-based steps (package, etc.)
     from src.pipeline_utils import write_json as _wj
     _wj(work_dir, "generate.json", result)

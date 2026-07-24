@@ -1041,6 +1041,12 @@ class FortranToCppTransformer:
 
         self._resolve_param_types(params, declared)
 
+        unit_body = unit.get("body", [])
+        body_calls = {s.get("name", "").lower() for s in unit_body if isinstance(s, dict) and s.get("__type__") == "Call"}
+        for p in params:
+            if p.name.lower() in body_calls and hasattr(p.type, 'name') and p.type.name != "void":
+                p.type = CppFundamentalType("void", 0)
+
         self._add_hidden_char_len_params(params)
 
         params = self._pad_params_to_max_call(name, params)
@@ -1815,13 +1821,17 @@ class FortranToCppTransformer:
                 pname = p.name
                 cpp_type = declared.get(pname.lower())
                 if cpp_type is None:
-                    # Fall back to symtab (parent scope via UNRESOLVED lookup)
                     sym = self.symtab.lookup(pname.lower())
                     if sym and sym.cpp_type:
                         cpp_type = sym.cpp_type
                     else:
                         cpp_type = CppFundamentalType("f2c_real", self.int_width)
-                p.type = cpp_type
+                # EXTERNAL params: keep as void* (no typed dereference)
+                sym2 = self.symtab.lookup(pname.lower())
+                if sym2 and sym2.fortran_type == "EXTERNAL":
+                    p.type = CppFundamentalType("void", 0)
+                else:
+                    p.type = cpp_type
 
     def _collect_declared_types(self, stmt: dict, declared: Dict[str, CppType] = None):
         """Collect variable types from a Declaration statement into symtab.
@@ -2637,8 +2647,18 @@ class FortranToCppTransformer:
                 ntype = a.get("__type__", "") if isinstance(a, dict) else ""
                 if ntype == "Identifier":
                     aname = a.get("name", "").lower()
-                    arg_strs.append(f"(void*)&{aname}")
-                    arg_exprs.append(CppVoidPtrRef(name=aname))
+                    a_sym = self.symtab.lookup(aname)
+                    # EXTERNAL parameter: pass void* directly
+                    if a_sym and a_sym.fortran_type == "EXTERNAL":
+                        arg_strs.append(f"_p_{aname}")
+                        arg_exprs.append(CppRawExpr(text=f"_p_{aname}"))
+                    # Known function: pass function address (ABI mangled)
+                    elif aname in self._func_def_file or (a_sym and a_sym.sym_type in ("SUBROUTINE", "FUNCTION")):
+                        arg_strs.append(f"(void*)F2C_ABI_PROC({aname})")
+                        arg_exprs.append(CppRawExpr(text=f"(void*)F2C_ABI_PROC({aname})"))
+                    else:
+                        arg_strs.append(f"(void*)&{aname}")
+                        arg_exprs.append(CppVoidPtrRef(name=aname))
                 elif ntype == "ArrayRef":
                     arg_strs.append(f"(void*){s}")
                     arg_exprs.append(CppVoidPtrCast(inner=e) if e else CppRawExpr(text=f"(void*){s}"))
@@ -2693,6 +2713,14 @@ class FortranToCppTransformer:
         sym = self.symtab.lookup(name)
         is_intr = stmt.get("is_intrinsic", False) or (sym and sym.sym_type == "INTRINSIC")
 
+        # Check if callee is an EXTERNAL function parameter (callback via void*)
+        is_external_param = False
+        if sym and sym.sym_type == "VARIABLE" and not is_intr:
+            is_external_param = True
+        elif sym is None and not is_intr and low not in self._contained_lambda_names:
+            if not self._func_def_file.get(low):
+                is_external_param = True
+
         # Module-qualified call: F2C_ABI_MODULE(mod, name) instead of F2C_ABI_PROC(name)
         mod_name = self._module_proc_map.get(low, "") if hasattr(self, '_module_proc_map') else ""
         is_module_call = bool(mod_name)
@@ -2719,7 +2747,19 @@ class FortranToCppTransformer:
                     block_stmts.append(CppExprStmt(expr=f"if (_f2c_alt_ret_0 == {i + 1}) goto label_{lbl}", expr_obj=CppRawExpr(text=f"if (_f2c_alt_ret_0 == {i + 1}) goto label_{lbl}")))
             return [CppCompound(stmts=block_stmts)]
 
-        if is_module_call:
+        if is_external_param:
+            void_pname = f"_p_{low}"
+            void_arg_strs = []
+            for a in args:
+                aname = a.get("name", "").lower() if isinstance(a, dict) and a.get("__type__") == "Identifier" else ""
+                if aname:
+                    void_arg_strs.append(f"(void*)&{aname}")
+                else:
+                    void_arg_strs.append(f"f2c_arg({self._expr_str(a)})" if self._expr_str(a) else "(void*)0")
+            call_text = f"reinterpret_cast<void (*)(void*)>({void_pname})({', '.join(void_arg_strs)})"
+            result_stmts = stmts_before + [CppExprStmt(expr=call_text, expr_obj=CppRawExpr(text=call_text))]
+            return result_stmts
+        elif is_module_call:
             callee_name = f"F2C_ABI_MODULE({mod_name}, {low})"
             call_expr = CppFunctionCall(name=callee_name, args=arg_exprs)
         elif low in self._contained_lambda_names:

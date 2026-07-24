@@ -1129,10 +1129,11 @@ class FortranToCppTransformer:
         skip_names = skip_names or set()
         filtered_members = [m for m in cb.members if m.name.lower() not in skip_names]
         for m in filtered_members:
+            safe_name = m.name.lower()
             cpp_name = _cpp_type_name(m.type)
-            mdims = self._common_member_dims.get(m.name.lower())
+            mdims = self._common_member_dims.get(safe_name)
             if not mdims:
-                sym = self.symtab.lookup(m.name.lower())
+                sym = self.symtab.lookup(safe_name)
                 if sym and sym.dimensions:
                     mdims = sym.dimensions
             if mdims:
@@ -1143,11 +1144,11 @@ class FortranToCppTransformer:
                     else:
                         dim_strs.append(str(d))
                 ndim = len(dim_strs)
-                body.append(CppExprStmt(expr=f"f2c::arr<{cpp_name}, {ndim}> {m.name};", expr_obj=CppRawExpr(text=f"f2c::arr<{cpp_name}, {ndim}> {m.name};")))
-                body.append(CppExprStmt(expr=f"{m.name}._dims = {{{', '.join(dim_strs)}}};", expr_obj=CppRawExpr(text=f"{m.name}._dims = {{{', '.join(dim_strs)}}};")))
+                body.append(CppExprStmt(expr=f"f2c::arr<{cpp_name}, {ndim}> {safe_name};", expr_obj=CppRawExpr(text=f"f2c::arr<{cpp_name}, {ndim}> {safe_name};")))
+                body.append(CppExprStmt(expr=f"{safe_name}._dims = {{{', '.join(dim_strs)}}};", expr_obj=CppRawExpr(text=f"{safe_name}._dims = {{{', '.join(dim_strs)}}};")))
             else:
-                body.append(CppExprStmt(expr=f"f2c::common_ref<{cpp_name}> {m.name}", expr_obj=CppRawExpr(text=f"f2c::common_ref<{cpp_name}> {m.name}")))
-        reg_names = [m.name for m in filtered_members]
+                body.append(CppExprStmt(expr=f"f2c::common_ref<{cpp_name}> {safe_name}", expr_obj=CppRawExpr(text=f"f2c::common_ref<{cpp_name}> {safe_name}")))
+        reg_names = [m.name.lower() for m in filtered_members]
         if reg_names:
             body.append(CppExprStmt(expr=f"F2C_COMMON({cb.name}), {', '.join(reg_names)}", expr_obj=CppRawExpr(text=f"F2C_COMMON({cb.name}), {', '.join(reg_names)}")))
 
@@ -1178,12 +1179,15 @@ class FortranToCppTransformer:
                     entry_param_names.add(pname.lower())
         shared_var_names: set = set()
         shared_globals: List[CppGlobalVar] = []
+        equiv_aliased = self._get_equiv_aliased_names(body)
         for vname, cpp_type in local_declared.items():
             sym = self.symtab.lookup(vname)
             if sym and (sym.is_parameter or sym.is_common):
                 continue
             if vname in entry_param_names:
-                continue  # entry parameter, not a shared local
+                continue
+            if vname in equiv_aliased:
+                continue
             shared_var_names.add(vname)
             shared_globals.append(CppGlobalVar(
                 name=vname,  # keep original name so code references work
@@ -1199,6 +1203,13 @@ class FortranToCppTransformer:
                     if not (isinstance(s, CppVarDecl) and s.name.lower() in shared_var_names)]
 
         main_body = _remove_shared_vars(main_body)
+
+        # Add COMMON block refs for the main body
+        main_comm_refs: List[CppStatement] = []
+        for cb in self._local_common_blocks:
+            equiv_sk = self._get_equiv_aliased_names(body)
+            self._add_common_refs_to_body(cb, main_comm_refs, skip_names=equiv_sk)
+        main_body = main_comm_refs + main_body
 
         # Parent has no alternate returns (Fortran *params are on entries, not parent)
         parent_has_alt = self._has_alternate_returns(unit)
@@ -1275,6 +1286,8 @@ class FortranToCppTransformer:
                 low = name.lower()
                 if low in param_names or low in emitted_entry_vars or low in shared_var_names:
                     continue
+                if low in equiv_aliased:
+                    continue
                 sym = self.symtab.lookup(low)
                 if sym and not (sym.is_parameter or sym.is_common):
                     cpp_type = sym.cpp_type or CppFundamentalType("f2c_integer", self.int_width)
@@ -1283,6 +1296,27 @@ class FortranToCppTransformer:
 
             entry_body = parent_vars_to_declare + entry_body
             entry_body = _remove_shared_vars(entry_body)
+
+            # Add COMMON block refs for entry body (before EQUIVALENCE aliases)
+            entry_comm_refs: List[CppStatement] = []
+            for cb in self._local_common_blocks:
+                equiv_sk = self._get_equiv_aliased_names(body)
+                self._add_common_refs_to_body(cb, entry_comm_refs, skip_names=equiv_sk)
+
+            # Emit EQUIVALENCE aliases (into a temp list, then prepend)
+            eq_stmts: List[CppStatement] = []
+            eq_groups = []
+            for stmt in body:
+                if isinstance(stmt, dict) and stmt.get("__type__") == "Equivalence":
+                    for group in stmt.get("groups", []):
+                        if len(group) >= 2:
+                            eq_groups.append(group)
+            if eq_groups:
+                eq_dummy = [CppVarDecl(name="__dummy__", type=CppFundamentalType("f2c_integer", 4))]
+                self._emit_equiv_aliases(eq_dummy, eq_groups, local_declared)
+                eq_stmts = [s for s in eq_dummy if not (isinstance(s, CppVarDecl) and s.name == "__dummy__")]
+
+            entry_body = entry_comm_refs + eq_stmts + entry_body
 
             e_alt_returns = entry.get("alternate_returns", 0)
             if e_alt_returns > 0:
@@ -1635,13 +1669,8 @@ class FortranToCppTransformer:
             primary_low = primary.lower()
             if not primary:
                 continue
-            # Determine the actual C++ variable name: COMMON members use
-            # their original case (from AST), local variables use lowered.
-            prim_sym = self.symtab.lookup(primary_low)
-            if prim_sym and prim_sym.is_common:
-                primary_name = primary  # preserve case for COMMON refs
-            else:
-                primary_name = primary_low  # lowercased for local vars
+            # Determine the actual C++ variable name: always lowercase
+            primary_name = primary_low
             for member in group[1:]:
                 mname = member.get("name", "") if isinstance(member, dict) else ""
                 member_idx = member.get("indices", []) if isinstance(member, dict) else []
@@ -1679,23 +1708,23 @@ class FortranToCppTransformer:
                         # Use .data() for safe element pointer access regardless of array rank
                         p0 = str(primary_idx[0]) if not isinstance(primary_idx[0], dict) else self._expr_str(primary_idx[0]) or "1"
                         m0 = str(member_idx[0]) if not isinstance(member_idx[0], dict) else self._expr_str(member_idx[0]) or "1"
-                        alias_text = (f"f2c::arr<{cpp_name}> {mname}"
+                        alias_text = (f"f2c::arr<{cpp_name}> {mlow}"
                                       f"(&{primary_name}.data()[(({p0} - {m0}))], "
                                       f"std::array<int, {len(alias_dim_strs)}>{{{', '.join(alias_dim_strs)}}});")
                     else:
                         p0 = str(primary_idx[0]) if not isinstance(primary_idx[0], dict) else self._expr_str(primary_idx[0]) or "1"
                         m0 = str(member_idx[0]) if not isinstance(member_idx[0], dict) else self._expr_str(member_idx[0]) or "1"
-                        alias_text = (f"f2c::arr<{cpp_name}> {mname}"
+                        alias_text = (f"f2c::arr<{cpp_name}> {mlow}"
                                       f"(&{primary_name}(({p0} - {m0}) + 1), "
                                       f"std::array<int, {len(alias_dim_strs)}>{{{', '.join(alias_dim_strs)}}});")
                 elif primary_idx and member_idx and alias_is_arr:
                     p0 = str(primary_idx[0]) if not isinstance(primary_idx[0], dict) else self._expr_str(primary_idx[0]) or "1"
                     m0 = str(member_idx[0]) if not isinstance(member_idx[0], dict) else self._expr_str(member_idx[0]) or "1"
-                    alias_text = f"{cpp_name}* {mname} = &{primary_name}(({p0} - {m0}) + 1);"
+                    alias_text = f"{cpp_name}* {mlow} = &{primary_name}(({p0} - {m0}) + 1);"
                 elif primary_idx and member_idx:
                     p0 = str(primary_idx[0]) if not isinstance(primary_idx[0], dict) else self._expr_str(primary_idx[0]) or "1"
                     m0 = str(member_idx[0]) if not isinstance(member_idx[0], dict) else self._expr_str(member_idx[0]) or "1"
-                    alias_text = f"{cpp_name}* {mname} = &{primary_name}(({p0} - {m0}) + 1);"
+                    alias_text = f"{cpp_name}* {mlow} = &{primary_name}(({p0} - {m0}) + 1);"
                 else:
                     # If the alias variable has array dimensions, emit an
                     # f2c::arr_view so that nums(i) bracket access works.
@@ -1716,11 +1745,11 @@ class FortranToCppTransformer:
                                 dim_strs.append(self._dim_to_str(d))
                         dim_args = ", ".join(dim_strs)
                         rank = len(dim_strs)
-                        alias_text = (f"f2c::arr_view<{cpp_name}, {rank}> {mname}"
+                        alias_text = (f"f2c::arr_view<{cpp_name}, {rank}> {mlow}"
                                       f"(static_cast<{cpp_name}*>(&{primary_name}), "
                                       f"std::array<int, {rank}>{{{dim_args}}});")
                     else:
-                        alias_text = f"{cpp_name}& {mname} = *reinterpret_cast<{cpp_name}*>(&{primary_name});"
+                        alias_text = f"{cpp_name}& {mlow} = *reinterpret_cast<{cpp_name}*>(&{primary_name});"
                 alias_stmts.append(CppExprStmt(expr=alias_text, expr_obj=CppRawExpr(text=alias_text)))
 
         # Insert after declarations

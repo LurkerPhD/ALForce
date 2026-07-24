@@ -94,6 +94,7 @@ class HirSymbol:
     is_equivalence: bool = False       # shares storage via EQUIVALENCE
     equiv_base: str = ""               # base variable for EQUIVALENCE alias
     equiv_offset: int = 0              # byte offset from base
+    is_external: bool = False          # EXTERNAL attribute (function defined elsewhere)
     # ── Array ──
     is_array: bool = False
     dimensions: List[HirDim] = field(default_factory=list)

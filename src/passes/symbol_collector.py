@@ -332,9 +332,11 @@ class SymbolCollectorPass(Pass):
                 if vname:
                     if vname in self._symbols:
                         self._symbols[vname].is_common = False  # mark external
+                        self._symbols[vname].is_external = True
                     else:
                         self._symbols[vname] = HirSymbol(
                             name=vname, cpp_name=vname,
+                            is_external=True,
                         )
             return
 

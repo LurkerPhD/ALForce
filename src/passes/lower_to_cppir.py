@@ -103,6 +103,11 @@ class LowerToCppIRPass(Pass):
         for hu in h_units:
             for entry in getattr(hu, 'entries', []):
                 self._all_unit_names.add(entry.name.lower())
+        # Also add EXTERNAL-declared function names
+        gs = getattr(ctx, 'global_symbols', {})
+        for name, sym in gs.items():
+            if getattr(sym, 'is_external', False):
+                self._all_unit_names.add(name)
 
         # Group units by source file
         file_units: Dict[str, List[HirUnit]] = {}
@@ -172,6 +177,21 @@ class LowerToCppIRPass(Pass):
                     if sig and sig not in seen_fwd:
                         forward_decls.append(sig)
                         seen_fwd.add(sig)
+
+            # Add forward declarations for EXTERNAL functions
+            # Count call args from HIR function calls in all units
+            ext_call_args = {}
+            for hu in h_units:
+                self._count_func_call_args(hu, ext_call_args)
+            gs = getattr(ctx, 'global_symbols', {})
+            for name, sym in gs.items():
+                if getattr(sym, 'is_external', False) and name not in seen_fwd:
+                    ret_type_name = sym.cpp_type.name if (hasattr(sym.cpp_type, 'name') and sym.cpp_type.name) else "f2c_integer"
+                    n_args = ext_call_args.get(name, 1)
+                    void_params = ", ".join(["void*"] * n_args)
+                    sig = f"{ret_type_name} F2C_ABI_PROC({name})({void_params});"
+                    forward_decls.append(sig)
+                    seen_fwd.add(name)
 
             # ENTRY shared statics (PARAMETERs emitted locally, not globally)
             global_vars.extend(file_level_static_vars)
@@ -878,6 +898,12 @@ class LowerToCppIRPass(Pass):
             if vname in param_names:
                 continue
 
+            # Skip EXTERNAL functions — they are not local variables
+            gs = getattr(ctx, 'global_symbols', {})
+            gs_sym = gs.get(vname)
+            if gs_sym and getattr(gs_sym, 'is_external', False):
+                continue
+
             # Resolve cpp_type: prefer sym.cpp_type, then derive from var_type/kind/length
             cpp_type = sym.cpp_type
             if cpp_type is None:
@@ -1286,6 +1312,31 @@ class LowerToCppIRPass(Pass):
             stmts.append(CppExprStmt(
                 expr_obj=CppRawExpr(text=f"{vname} = {val_str}")))
         return stmts
+
+    def _count_func_call_args(self, hu, result: dict):
+        """Count function call arguments from HIR expressions."""
+        from src.hir.nodes import HirFunctionCall
+        def _scan(n):
+            if isinstance(n, HirFunctionCall):
+                name = n.name.lower()
+                cnt = len(n.args)
+                if name not in result or cnt > result[name]:
+                    result[name] = cnt
+            if hasattr(n, 'args'):
+                for a in n.args:
+                    _scan(a)
+            if hasattr(n, 'body') and isinstance(n.body, list):
+                for s in n.body: _scan(s)
+            if hasattr(n, 'then_body') and isinstance(n.then_body, list):
+                for s in n.then_body: _scan(s)
+            if hasattr(n, 'else_body') and isinstance(n.else_body, list):
+                for s in n.else_body: _scan(s)
+            if hasattr(n, 'target'): _scan(n.target)
+            if hasattr(n, 'value'): _scan(n.value)
+            if hasattr(n, 'start'): _scan(n.start)
+            if hasattr(n, 'end'): _scan(n.end)
+        for s in hu.body:
+            _scan(s)
 
     @staticmethod
     def _build_fwd_decl(func, param_void_ptr_name) -> str:

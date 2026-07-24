@@ -2063,7 +2063,20 @@ class FortranToCppTransformer:
         Skips COMMON-only declarations (they get COMMON refs instead).
         """
         var_type = stmt.get("var_type", "")
-        if var_type in ("COMMON", "SAVE"):
+        if var_type in ("COMMON",):
+            return
+
+        # SAVE-only declaration: mark named variables as SAVE in the symtab.
+        if var_type == "SAVE":
+            for vi in stmt.get("variables", []):
+                vname = vi.get("name", "").lower()
+                sym = self.symtab.lookup(vname)
+                if sym:
+                    sym.is_save = True
+                else:
+                    # Variable not yet declared; declare with SAVE flag
+                    self.symtab.declare(vname, is_save=True,
+                        cpp_type=CppFundamentalType("f2c_integer", self.int_width))
             return
 
         # For PARAMETER-only variables (no preceding type decl), register type
@@ -2329,7 +2342,7 @@ class FortranToCppTransformer:
         is_save = "SAVE" in attributes
 
         # Handle meta-types that should be skipped
-        if var_type in ("IMPLICIT", "EXTERNAL", "NAMELIST", ""):
+        if var_type in ("IMPLICIT", "EXTERNAL", "NAMELIST", "SAVE", ""):
             return None
 
         # PARAMETER: emit as static constexpr so they can be used in array dimensions
@@ -2407,7 +2420,9 @@ class FortranToCppTransformer:
 
             # Implicit SAVE: variables with initial_value in declaration are
             # implicitly SAVE'd in Fortran (the old generator uses the same rule).
-            var_is_save = is_save or (init_val is not None)
+            # Also check symtab for SAVE flag set by a separate SAVE declaration.
+            sym_save = sym.is_save if sym else False
+            var_is_save = is_save or sym_save or (init_val is not None)
 
             init_str = None
             if init_val is not None:

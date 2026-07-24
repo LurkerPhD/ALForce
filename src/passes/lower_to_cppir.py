@@ -209,7 +209,7 @@ class LowerToCppIRPass(Pass):
 
         # ── Pre-populate function params → don't re-declare them ──
         for hp in hu.params:
-            declared[hp.name.lower()] = hp.cpp_type or CppFundamentalType("void", 0)
+            declared[hp.name.lower()] = CppFundamentalType("void", 0)
 
         # ── Pre-populate implicit variables ──
         implicit_types = getattr(ctx, 'implicit_types', {}) or {}
@@ -220,6 +220,11 @@ class LowerToCppIRPass(Pass):
 
         # ── Lower body ──
         body = self._lower_hir_body(hu.body, hu, ctx, declared)
+
+        # Remove param variable declarations from body (emitter's void* deref block handles them)
+        param_names = {hp.name.lower() for hp in hu.params}
+        body = [s for s in body
+                if not (isinstance(s, CppVarDecl) and s.name.lower() in param_names)]
 
         # Inject declarations for implicit vars that were not explicitly declared
         implicit_decls: List[CppStatement] = []
@@ -295,6 +300,14 @@ class LowerToCppIRPass(Pass):
                     expr_obj=CppRawExpr(text=f"F2C_COMMON({cb.cpp_name.rstrip('_')}), {', '.join(cb_bindings)}")))
         body = common_body + body
 
+        # ── Resolve parameter types from declared variables ──
+        for hp in hu.params:
+            pname = hp.name.lower()
+            if pname in declared:
+                dt = declared[pname]
+                if dt is not None and hasattr(dt, 'name') and dt.name != 'void':
+                    hp.cpp_type = dt
+
         # ── Parameters ──
         assumed_char = getattr(ctx, 'assumed_char_params', {}) or {}
         func_assumed = assumed_char.get(name, [])
@@ -303,7 +316,7 @@ class LowerToCppIRPass(Pass):
             cpp_type = hp.cpp_type or CppFundamentalType("void", 0)
             is_ac = hp.is_assumed_char or i in func_assumed
             params.append(CppParam(name=hp.name.lower(), type=cpp_type,
-                                   is_void_ptr=hp.is_void_ptr if hasattr(hp, 'is_void_ptr') else True,
+                                   is_void_ptr=True,
                                    is_assumed_char=is_ac))
             if is_ac:
                 # Hidden CHARACTER length parameter (after the void*) with default -1
@@ -312,6 +325,16 @@ class LowerToCppIRPass(Pass):
                     type=CppFundamentalType("f2c_len", 4),
                     is_void_ptr=False, is_assumed_char=False,
                     default_value="-1"))
+
+        # ── Pad parameters to match max call args ──
+        call_counts = getattr(ctx, 'call_arg_counts', {}) or {}
+        max_args = call_counts.get(name, -1)
+        if max_args > len(params):
+            for pi in range(len(params), max_args):
+                params.append(CppParam(
+                    name=f"_extra_{pi}",
+                    type=CppFundamentalType("void", 0),
+                    is_void_ptr=True))
 
         ret_type = hu.return_type if is_func and hu.return_type else CppFundamentalType("void", 0)
 
@@ -486,9 +509,14 @@ class LowerToCppIRPass(Pass):
         for sym in stmt.variables:
             vname = sym.name.lower()
 
-            # Skip if already declared (function param, duplicate decl)
+            # Skip if already declared with a non-void type (function param, duplicate decl).
+            # Void means pre-populated placeholder — overwrite with real type.
             if vname in declared:
-                continue
+                curr = declared[vname]
+                if hasattr(curr, 'name') and curr.name == 'void':
+                    pass  # placeholder — overwrite
+                else:
+                    continue
 
             # PARAMETER → local variable (no const/constexpr — Fortran PARAMETERs
             # can be re-declared or used as modifiable targets in entry points)
@@ -610,6 +638,14 @@ class LowerToCppIRPass(Pass):
         if not call_args:
             return None
 
+        # Pad call args with nullptr to match function definition (handles extra
+        # actual args left over from Fortran calls with mismatched arg counts).
+        call_counts = getattr(ctx, 'call_arg_counts', {}) or {}
+        max_args = call_counts.get(name, -1)
+        if max_args > len(call_args):
+            for _ in range(len(call_args), max_args):
+                call_args.append("nullptr")
+
         call_expr = f"F2C_ABI_PROC({name})({', '.join(call_args)})"
         call_stmt = CppExprStmt(expr_obj=CppRawExpr(text=call_expr))
         if extra_stmts:
@@ -649,7 +685,7 @@ class LowerToCppIRPass(Pass):
 
         Scalars/fstrings → &var   (address for void*)
         Arrays           → .data() (pointer to element storage)
-        Expressions      → as-is   (temporaries, not addressable)
+        Literals/exprs   → f2c_arg(x) (wrapped for void* conversion)
         """
         from src.hir.nodes import HirVariable
         from src.cpp_ir.cpp_types import CppArrayType
@@ -659,7 +695,8 @@ class LowerToCppIRPass(Pass):
                 if isinstance(sym.cpp_type, CppArrayType):
                     return f"{arg_str}.data()"
                 return f"&{arg_str}"
-        return arg_str
+        # Non-variable: wrap in f2c_arg for void* conversion
+        return f"f2c_arg({arg_str})"
 
     @staticmethod
     def _build_fwd_decl(func, param_void_ptr_name) -> str:

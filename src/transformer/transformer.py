@@ -253,7 +253,7 @@ class FortranToCppTransformer:
 
         # Add cross-file includes for functions called but defined elsewhere
         for unit in units:
-            self._add_cross_file_includes(unit, includes)
+            self._add_cross_file_includes(unit, includes, forward_decls)
 
         # BlockData: generate constructor for DATA initialization
         blockdata_units = [u for u in units if u.get("__type__") == "BlockData"]
@@ -615,17 +615,19 @@ class FortranToCppTransformer:
                     if cname:
                         self._func_def_file[cname] = fid
 
-    def _add_cross_file_includes(self, unit: dict, includes: list):
+    def _add_cross_file_includes(self, unit: dict, includes: list, forward_decls: list = None):
         """Scan unit body for CALL statements to functions defined in other files.
         
         Adds 'header_name.h' to the includes list for each cross-file reference.
+        When the defining file has no header (native Fortran), adds a forward
+        declaration instead.
         """
         body = unit.get("body", [])
-        self._scan_cross_includes(body, includes)
+        self._scan_cross_includes(body, includes, forward_decls)
         for sub in unit.get("contains", []):
-            self._scan_cross_includes(sub.get("body", []), includes)
+            self._scan_cross_includes(sub.get("body", []), includes, forward_decls)
 
-    def _scan_cross_includes(self, body: list, includes: list):
+    def _scan_cross_includes(self, body: list, includes: list, forward_decls: list = None):
         """Recursively scan body for CALL/ASTNode references to cross-file functions."""
         for stmt in body:
             if not isinstance(stmt, dict):
@@ -633,23 +635,41 @@ class FortranToCppTransformer:
             tt = stmt.get("__type__", "")
             if tt == "Call":
                 cname = stmt.get("name", "").lower()
-                self._add_include_for_call(cname, includes)
+                self._add_include_for_call(cname, includes, forward_decls)
             # Recurse into nested bodies
             for val in stmt.values():
                 if isinstance(val, list):
-                    self._scan_cross_includes(val, includes)
+                    self._scan_cross_includes(val, includes, forward_decls)
                 elif isinstance(val, dict) and "body" in val:
                     blist = val["body"]
                     if isinstance(blist, list):
-                        self._scan_cross_includes(blist, includes)
+                        self._scan_cross_includes(blist, includes, forward_decls)
 
-    def _add_include_for_call(self, cname: str, includes: list):
-        """Add the defining file's header for a cross-file call."""
+    def _add_include_for_call(self, cname: str, includes: list, forward_decls: list = None):
+        """Add the defining file's header for a cross-file call.
+        If the defining file has no header (not converted to C++), emit a
+        forward declaration so the C++ compiler can resolve the symbol."""
         def_fid = self._func_def_file.get(cname)
-        if def_fid and def_fid != self._current_file_id:
+        if def_fid:
+            if def_fid == self._current_file_id:
+                return  # Defined in the current file — no forward decl needed
             hdr = self._file_id_to_header.get(def_fid)
-            if hdr and hdr not in includes:
-                includes.append(f'"{hdr}"')
+            if hdr:
+                if hdr not in includes:
+                    includes.append(f'"{hdr}"')
+                return
+        # Function is NOT in a converted file (native Fortran) or
+        # NOT in the parse result at all. Emit forward declaration.
+        if forward_decls is None:
+            return
+        if cname in self._contained_lambda_names:
+            return  # Lambda, not an external function
+        nargs = self._call_arg_counts.get(cname, 1)
+        extra_args = [f"void* _p_{ai}" for ai in range(1, nargs)]
+        extra = f", {', '.join(extra_args)}" if extra_args else ""
+        fdecl = f"f2c_integer {cname}_(void* _p_0{extra})"
+        if fdecl not in forward_decls:
+            forward_decls.append(fdecl)
 
     # ═══════════════════════════════════════════════════════════════
     # Program unit transformation

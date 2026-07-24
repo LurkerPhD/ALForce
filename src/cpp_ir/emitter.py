@@ -110,6 +110,12 @@ class CppEmitter:
         self._w("")
         self._w("extern \"C\" {")
 
+        # Forward declarations for extern functions (cross-file Fortran callees)
+        if tu.forward_decls:
+            for fdecl in tu.forward_decls:
+                self._w(f"{fdecl};")
+            self._w("")
+
         # Forward declarations (non-main only)
         non_main_funcs = [
             func
@@ -186,7 +192,8 @@ class CppEmitter:
             for block in tu.extern_c_blocks
             for func in block.functions
         )
-        if has_abi_funcs:
+        has_ext_decls = bool(tu.forward_decls)
+        if has_abi_funcs or has_ext_decls:
             self._w("// ABI entry points (extern \"C\", void* convention)")
             self._w("extern \"C\" {")
             for block in tu.extern_c_blocks:
@@ -194,6 +201,8 @@ class CppEmitter:
                     self._emit_func_forward_decl(func)
                     if i_func < len(block.functions) - 1:
                         self._w("")
+            for fdecl in tu.forward_decls:
+                self._w(f"{fdecl};")
             self._w("}")
         self._w("")
         if tu.common_blocks and '"common_blocks.h"' not in tu.includes:

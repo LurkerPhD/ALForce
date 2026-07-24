@@ -328,6 +328,11 @@ class FortranASTToHIRPass(Pass):
                 label=label,
             )
 
+        # ── Pointer statement (Cray pointer: pointer(ptr, a(5))) ──
+        # Silently skip — handled by lower_to_cppir via global_symbols.
+        if tt == "PointerStmt":
+            return None
+
         # ── Declaration ──
         if tt == "Declaration":
             return self._convert_declaration(node, label)

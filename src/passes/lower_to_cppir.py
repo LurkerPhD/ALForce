@@ -771,6 +771,13 @@ class LowerToCppIRPass(Pass):
     def _lower_hir_call(self, stmt, ctx):
         """Lower HirCall to list of CppStatement(s)."""
         name = stmt.name.lower()
+        
+        # Special runtime functions
+        if name == "free":
+            # Fortran free → f2c::fortran_free
+            args = [self._hir_expr_str(a) or "nullptr" for a in stmt.args]
+            return [CppExprStmt(expr_obj=CppRawExpr(
+                text=f"f2c::fortran_free({', '.join(args)})"))]
         assumed_char = getattr(ctx, 'assumed_char_params', {}) or {}
         callee_ac = assumed_char.get(name, [])
         ac_set = set(callee_ac)

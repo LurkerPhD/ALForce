@@ -254,7 +254,8 @@ def emit_header(tu: CppTranslationUnit) -> str:
     if tu.forward_decls:
         lines.append('extern "C" {')
         for fd in tu.forward_decls:
-            lines.append(f"    {fd}")
+            fds = fd if fd.endswith(';') else fd + ';'
+            lines.append(f"    {fds}")
         lines.append("} // extern \"C\"")
         lines.append("")
     # Global vars (in header, as extern)
@@ -313,9 +314,11 @@ def emit_translation_unit(tu: CppTranslationUnit) -> str:
     inc_name = tu.header_name or os.path.splitext(os.path.basename(tu.source_path))[0] + ".h"
     lines.append(f'#include "{inc_name}"')
     lines.append("")
+    # Forward declarations with semicolons
     if tu.forward_decls:
         for fd in tu.forward_decls:
-            lines.append(fd)
+            fds = fd if fd.endswith(';') else fd + ';'
+            lines.append(fds)
         lines.append("")
 
     # Global vars
@@ -345,7 +348,8 @@ def emit_translation_unit(tu: CppTranslationUnit) -> str:
         for func in cblock_funcs:
             _emit_function(func, lines, 0)
         for fd in tu.forward_decls:
-            lines.append(fd)
+            fds = fd if fd.endswith(';') else fd + ';'
+            lines.append(fds)
         lines.append("} // extern \"C\"")
 
     for func in main_funcs:

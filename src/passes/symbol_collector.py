@@ -14,6 +14,7 @@ from typing import Dict, List, Any
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector, SourceLocation, DiagnosticSeverity
+from src.cpp_ir.cpp_types import CppFundamentalType
 from src.hir.nodes import (
     HirSymbol, HirDim, HirCommonBlock, HirCommonMember,
     HirUnitKind,
@@ -155,6 +156,26 @@ class SymbolCollectorPass(Pass):
         body = unit.get("body", [])
         for stmt in body:
             self._collect_declaration(stmt, file_id, flags)
+            # Also handle Cray pointer statements
+            if isinstance(stmt, dict) and stmt.get("__type__") == "PointerStmt":
+                for pair in stmt.get("pairs", []):
+                    pname = pair.get("pointee", "").lower()
+                    dims_raw = pair.get("dims", [])
+                    hdims = []
+                    if dims_raw:
+                        for d in dims_raw[0] if isinstance(dims_raw[0], list) else dims_raw:
+                            if isinstance(d, int):
+                                hdims.append(HirDim(lower=1, upper=d))
+                    if pname and pname not in self._symbols:
+                        self._symbols[pname] = HirSymbol(
+                            name=pname, cpp_name=pname,
+                            is_array=True, dimensions=hdims,
+                            cpp_type=CppFundamentalType("f2c_integer", flags.int_width),
+                        )
+                    elif pname:
+                        self._symbols[pname].is_array = True
+                        if hdims:
+                            self._symbols[pname].dimensions = hdims
 
     def _collect_declaration(self, stmt: dict, file_id: str,
                               flags: TypeMappingFlags):

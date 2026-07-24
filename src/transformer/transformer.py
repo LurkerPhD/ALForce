@@ -2507,8 +2507,15 @@ class FortranToCppTransformer:
                 pow_fn = "f2c::pow"
             return CppRawExpr(text=f"{pow_fn}({left.render()}, {right.render()})")
         # String concatenation (//) maps to + for f2c::fstring
+        # When both operands are CHARACTER literals (rendered as C string
+        # literals), "x" + "Y" is invalid C++ (pointer arithmetic). Wrap
+        # the left in std::string() to get proper concatenation.
         if op == "//":
-            return CppRawExpr(text=f"({left.render()} + {right.render()})")
+            left_s = left.render()
+            right_s = right.render()
+            if isinstance(left, CppStringLiteral) and isinstance(right, CppStringLiteral):
+                return CppRawExpr(text=f"(std::string({left_s}) + {right_s})")
+            return CppRawExpr(text=f"({left_s} + {right_s})")
 
         cpp_op = op_map.get(op)
         if cpp_op is None:

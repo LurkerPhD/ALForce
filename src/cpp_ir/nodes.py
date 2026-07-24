@@ -79,6 +79,7 @@ class CppParam:
     type: CppType = field(default_factory=lambda: CppFundamentalType("void", 0))
     is_void_ptr: bool = True             # wrapped in void* for ABI
     is_assumed_char: bool = False        # character*(*): needs hidden length + fstring_view
+    default_value: Optional[str] = None  # default value in function signature
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -104,6 +105,7 @@ class CppVarDecl(CppStatement):
     init: Optional[str] = None           # initializer expression text
     is_static: bool = False
     is_const: bool = False
+    is_constexpr: bool = False
     is_extern: bool = False
     comment: str = ""                    # Fortran variable name for annotation
 

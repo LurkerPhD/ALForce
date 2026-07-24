@@ -32,9 +32,11 @@ from src.abi.types import type_to_string as emit_type
 def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int):
     """Emit a variable declaration."""
     prefix = ""
+    if stmt.is_constexpr:
+        prefix += "constexpr "
     if stmt.is_static:
         prefix += "static "
-    if stmt.is_const:
+    if stmt.is_const and not stmt.is_constexpr:
         prefix += "const "
     if stmt.is_extern:
         prefix += "extern "
@@ -177,8 +179,12 @@ def _emit_function(func: CppFunction, lines: List[str], indent: int):
     if func.name == "main" and len(func.params) >= 2:
         params_str = "int argc, char** argv"
     else:
-        params_str = ", ".join(
-            f"void* {param_void_ptr_name(p)}" for p in func.params)
+        def _param_str(p):
+            base = f"void* {param_void_ptr_name(p)}" if p.is_void_ptr else f"{emit_type(p.type)} {p.name}"
+            if p.default_value is not None:
+                base += f" = {p.default_value}"
+            return base
+        params_str = ", ".join(_param_str(p) for p in func.params)
     lines.append("    " * indent + f"{ret} {func.name}({params_str})" + " {")
     i = indent + 1
 

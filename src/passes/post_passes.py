@@ -100,12 +100,12 @@ class ParamCollectPass(Pass):
             if finfo.get("status") != "ok":
                 continue
             for unit in finfo.get("units", []):
-                self._scan_unit(unit, result, flags)
+                self._scan_unit(unit, result, flags, ctx)
 
         ctx.param_globals = result
         return PassResult.success(input_data)
 
-    def _scan_unit(self, unit: dict, result: list, flags: TypeMappingFlags):
+    def _scan_unit(self, unit: dict, result: list, flags: TypeMappingFlags, ctx: PassContext = None):
         body = unit.get("body", [])
         for stmt in body:
             if not isinstance(stmt, dict):
@@ -114,9 +114,6 @@ class ParamCollectPass(Pass):
                 continue
             if stmt.get("var_type") != "PARAMETER":
                 continue
-            var_type = stmt.get("var_type", "")
-            kind = stmt.get("kind", 0)
-            length = stmt.get("length", 0)
 
             for vi in stmt.get("variables", []):
                 vname = vi.get("name", "").lower()
@@ -125,25 +122,29 @@ class ParamCollectPass(Pass):
                     continue
                 init_str = self._resolve_init(init_val, flags)
 
-                ft = vi.get("type", var_type)
-                cl = vi.get("char_len", 0) or length
-                from src.cpp_ir.cpp_types import CppStringType
-                from src.type_mapping import fortran_to_cpp_type
-                from src.ast_nodes import FortranType
-
-                if ft == "CHARACTER" and cl > 0:
-                    cpp_type = CppStringType(length=cl)
-                elif ft == "CHARACTER":
-                    cpp_type = CppFundamentalType("char", 1)
+                # Use pre-resolved type from global_symbols
+                sym = ctx.global_symbols.get(vname) if ctx else None
+                if sym and sym.cpp_type:
+                    cpp_type = sym.cpp_type
                 else:
+                    # Fallback: derive from PARAMETER metadata
+                    ft = vi.get("type", "INTEGER")
+                    cl = vi.get("char_len", 0) or stmt.get("length", 1)
+                    from src.cpp_ir.cpp_types import CppStringType
+                    from src.type_mapping import fortran_to_cpp_type
                     from src.ast_nodes import FortranType
-                    ft_obj = FortranType.from_decl(ft if ft not in ("PARAMETER",) else "INTEGER", kind, cl)
-                    cpp_type = fortran_to_cpp_type(ft_obj, flags)
+                    if ft == "CHARACTER" and cl > 0:
+                        cpp_type = CppStringType(length=cl)
+                    elif ft == "CHARACTER":
+                        cpp_type = CppFundamentalType("char", 1)
+                    else:
+                        ft_obj = FortranType.from_decl(ft if ft not in ("PARAMETER",) else "INTEGER", stmt.get("kind", 0), cl)
+                        cpp_type = fortran_to_cpp_type(ft_obj, flags)
 
                 result.append((vname, cpp_type, init_str))
 
         for child in unit.get("contains", []):
-            self._scan_unit(child, result, flags)
+            self._scan_unit(child, result, flags, ctx)
 
     @staticmethod
     def _resolve_init(init_val, flags) -> str:
@@ -157,6 +158,13 @@ class ParamCollectPass(Pass):
                 return v
             if lit_type == "LOGICAL":
                 return "true" if str(value).upper() in (".TRUE.", ".T.", "TRUE") else "false"
+            if lit_type == "CHARACTER":
+                # Fortran CHARACTER literal 'text' → C++ string "text"
+                s = str(value)
+                if (s.startswith("'") and s.endswith("'")) or (s.startswith('"') and s.endswith('"')):
+                    s = s[1:-1]
+                s = s.replace("\\", "\\\\").replace('"', '\\"')
+                return f'"{s}"'
             return str(value)
         return str(init_val)
 

@@ -150,12 +150,7 @@ class LowerToCppIRPass(Pass):
                 errors.append((source_path, "HIR lowering produced no functions"))
                 continue
 
-            # PARAMETER globals + ENTRY shared statics
-            param_globals = getattr(ctx, 'param_globals', None) or []
-            for vname, cpp_type, init_str in param_globals:
-                global_vars.append(CppGlobalVar(
-                    name=_safe_ident(vname), type=cpp_type,
-                    is_static=True, is_extern=False, init=init_str))
+            # ENTRY shared statics (PARAMETERs emitted locally, not globally)
             global_vars.extend(file_level_static_vars)
 
             # COMMON block refs
@@ -197,11 +192,16 @@ class LowerToCppIRPass(Pass):
         name = hu.name.lower() if hu.name else "unnamed"
         declared: Dict[str, CppType] = {}
 
+        # ── Pre-populate function params → don't re-declare them ──
+        for hp in hu.params:
+            declared[hp.name.lower()] = hp.cpp_type or CppFundamentalType("void", 0)
+
         # ── Pre-populate implicit variables ──
         implicit_types = getattr(ctx, 'implicit_types', {}) or {}
         unit_implicit = implicit_types.get((file_id, hu.name), {})
         for vname, cpp_type in unit_implicit.items():
-            declared[vname.lower()] = cpp_type
+            if vname.lower() not in declared:
+                declared[vname.lower()] = cpp_type
 
         # ── Lower body ──
         body = self._lower_hir_body(hu.body, hu, ctx, declared)
@@ -261,11 +261,22 @@ class LowerToCppIRPass(Pass):
         body = common_body + body
 
         # ── Parameters ──
+        assumed_char = getattr(ctx, 'assumed_char_params', {}) or {}
+        func_assumed = assumed_char.get(name, [])
         params = []
-        for hp in hu.params:
+        for i, hp in enumerate(hu.params):
             cpp_type = hp.cpp_type or CppFundamentalType("void", 0)
+            is_ac = hp.is_assumed_char or i in func_assumed
             params.append(CppParam(name=hp.name.lower(), type=cpp_type,
-                                   is_void_ptr=hp.is_void_ptr if hasattr(hp, 'is_void_ptr') else False))
+                                   is_void_ptr=hp.is_void_ptr if hasattr(hp, 'is_void_ptr') else True,
+                                   is_assumed_char=is_ac))
+            if is_ac:
+                # Hidden CHARACTER length parameter (after the void*) with default -1
+                params.append(CppParam(
+                    name=f"_f2c_len_{hp.name.lower()}",
+                    type=CppFundamentalType("f2c_len", 4),
+                    is_void_ptr=False, is_assumed_char=False,
+                    default_value="-1"))
 
         ret_type = hu.return_type if is_func and hu.return_type else CppFundamentalType("void", 0)
 
@@ -364,7 +375,7 @@ class LowerToCppIRPass(Pass):
         """Lower a single HirStmt to CppStatement(s)."""
         from src.hir.nodes import (HirAssignment, HirCall, HirIf, HirDoLoop,
             HirGoto, HirReturn, HirStop, HirContinue, HirDeclaration,
-            HirIoStmt, HirArithmeticIf, HirSelectCase)
+            HirIoStmt, HirArithmeticIf, HirSelectCase, HirUnitKind)
 
         # Handle labels (only at top level, not recursive)
         if stmt.label and not getattr(stmt, '_label_emitted', False):
@@ -421,8 +432,24 @@ class LowerToCppIRPass(Pass):
     def _lower_hir_decl(self, stmt, ctx, declared: Dict[str, CppType]):
         """Lower HirDeclaration to CppVarDecl list."""
         stmts = []
+        param_globals = getattr(ctx, 'param_globals', None) or []
+        param_map = {v[0]: (v[1], v[2]) for v in param_globals}
         for sym in stmt.variables:
             vname = sym.name.lower()
+
+            # Skip if already declared (function param, duplicate decl)
+            if vname in declared:
+                continue
+
+            # PARAMETER → local const or constexpr, skip regular decl
+            if vname in param_map:
+                ptype, pinit = param_map[vname]
+                declared[vname] = ptype
+                is_int = hasattr(ptype, 'name') and ptype.name in ("f2c_integer", "f2c_real", "f2c_double", "int", "float", "double", "f2c_logical")
+                stmts.append(CppVarDecl(
+                    name=_safe_ident(vname), type=ptype,
+                    init=pinit, is_constexpr=is_int, is_const=not is_int))
+                continue
 
             # Resolve cpp_type: prefer sym.cpp_type, then derive from var_type/kind/length
             cpp_type = sym.cpp_type
@@ -456,6 +483,10 @@ class LowerToCppIRPass(Pass):
                         extents.append("0")  # assumed/unknown
                 cpp_type = CppArrayType(element_type=cpp_type, extents=extents)
 
+            # Check SAVE attribute → static
+            global_sym = ctx.global_symbols.get(vname)
+            is_save = global_sym and getattr(global_sym, 'is_save', False)
+
             is_array = isinstance(cpp_type, CppArrayType)
             init_val = sym.init_value
             init_str = None
@@ -463,11 +494,11 @@ class LowerToCppIRPass(Pass):
                 init_str = self._hir_expr_str(init_val)
             safe_name = _safe_ident(vname)
             if is_array:
-                stmts.append(CppVarDecl(name=safe_name, type=cpp_type, init=None))
+                stmts.append(CppVarDecl(name=safe_name, type=cpp_type, init=None, is_static=is_save))
                 if init_str is not None:
                     stmts.append(CppExprStmt(expr_obj=CppRawExpr(text=f"{safe_name} = {init_str}")))
             else:
-                stmts.append(CppVarDecl(name=safe_name, type=cpp_type, init=init_str))
+                stmts.append(CppVarDecl(name=safe_name, type=cpp_type, init=init_str, is_static=is_save))
             declared[vname] = cpp_type
         return stmts if stmts else None
 
@@ -484,8 +515,28 @@ class LowerToCppIRPass(Pass):
         name = stmt.name.lower()
         args = [self._hir_expr_str(a) for a in stmt.args]
         args = [a for a in args if a is not None]
+
+        # Append hidden CHARACTER length params for CHARACTER*(*) callees
+        assumed_char = getattr(ctx, 'assumed_char_params', {}) or {}
+        callee_ac = assumed_char.get(name, [])
+        for pi in callee_ac:
+            if pi < len(stmt.args):
+                actual = stmt.args[pi]
+                # Try to get CHARACTER length from the argument expression
+                from src.hir.nodes import HirVariable
+                char_len = "1"  # default
+                if isinstance(actual, HirVariable):
+                    sym = ctx.global_symbols.get(actual.name.lower())
+                    if sym and sym.cpp_type:
+                        from src.cpp_ir.cpp_types import CppStringType
+                        if hasattr(sym.cpp_type, 'length') and sym.cpp_type.length > 0:
+                            char_len = str(sym.cpp_type.length)
+                args.append(char_len)
+            else:
+                args.append("1")
+
         call_args = ", ".join(args)
-        return [CppExprStmt(expr_obj=CppRawExpr(text=f"{name}_({call_args})"))]
+        return [CppExprStmt(expr_obj=CppRawExpr(text=f"F2C_ABI_PROC({name})({call_args})"))]
 
     def _lower_hir_if(self, stmt, hu, ctx, declared):
         """Lower HirIf to CppIf."""
@@ -677,8 +728,8 @@ class LowerToCppIRPass(Pass):
                 c_name = FORTRAN_INTRINSIC_TO_C.get(expr.name.upper())
                 if c_name:
                     return f"{c_name}({', '.join(args)})"
-            # Regular function → ABI mangled: name_
-            return f"{name}_({', '.join(args)})"
+            # Regular function → ABI mangled via F2C_ABI_PROC
+            return f"F2C_ABI_PROC({name})({', '.join(args)})"
         elif isinstance(expr, HirArrayConstructor):
             vals = [self._hir_expr_str(v) or "0" for v in expr.elements]
             return "{" + ", ".join(vals) + "}"

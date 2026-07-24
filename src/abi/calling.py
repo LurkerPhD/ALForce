@@ -68,7 +68,11 @@ def expand_void_params(params) -> tuple:
     for p in assumed_char_params:
         vname = param_void_ptr_name(p, used_void_names)
         used_void_names.add(vname)
+        len_var = f"_f2c_len_{p.name}"
+        # If hidden length is -1 (unspecified), compute from strlen
         deref_lines.append(
-            f"::f2c::fstring_view {p.name}(static_cast<char*>({vname}), _f2c_len_{p.name});")
+            f"f2c_len {len_var}_safe = ({len_var} != -1) ? {len_var} : static_cast<f2c_len>(strlen(static_cast<const char*>({vname})));")
+        deref_lines.append(
+            f"::f2c::fstring_view {p.name}(static_cast<char*>({vname}), {len_var}_safe);")
 
     return deref_lines, decl_lines

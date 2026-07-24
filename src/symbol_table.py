@@ -31,6 +31,7 @@ class VarSymbol:
     is_common: bool = False       # member of COMMON block
     common_name: str = ""
     is_save: bool = False
+    is_pointer: bool = False
     is_parameter: bool = False
     is_external: bool = False
     is_intrinsic: bool = False
@@ -149,7 +150,8 @@ class SymbolTable:
                 fortran_type: str = "", is_array: bool = False,
                 dimensions: list = None, is_save: bool = False,
                 is_parameter: bool = False, char_len: int = 0,
-                is_common: bool = False, common_name: str = ""):
+                is_common: bool = False, common_name: str = "",
+                is_pointer: bool = False):
         """Declare a variable in the current scope.
         For parameters with no explicit type, applies implicit typing."""
         low = name.lower()
@@ -173,6 +175,7 @@ class SymbolTable:
             dimensions=dimensions or [],
             is_save=is_save,
             is_parameter=is_parameter,
+            is_pointer=is_pointer,
             char_len=char_len,
             is_common=is_common,
             common_name=common_name,

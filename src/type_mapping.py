@@ -229,10 +229,17 @@ def _map_type(ft: FortranType, flags: TypeMappingFlags) -> CppType:
         extents = []
         for d in ft.dimensions:
             if isinstance(d, list):
-                # Range dimension: [lo, hi] or [size]
-                extents.append(str(d[-1]) if len(d) <= 2 else str(d))
+                # Range dimension: [lo, hi] or [size] or [":"] (assumed-shape/allocatable)
+                if len(d) >= 1 and str(d[-1]).strip() in (":", "*"):
+                    extents.append("0")  # unknown extent: emit 0 (allocatable needs resize)
+                else:
+                    extents.append(str(d[-1]) if len(d) <= 2 else str(d))
             else:
-                extents.append(str(d))
+                d_str = str(d).strip()
+                if d_str in (":", "*"):
+                    extents.append("0")  # unknown extent
+                else:
+                    extents.append(str(d))
         return CppArrayType(element_type=elem_cpp, extents=extents)
 
     # Scalar → CppFundamentalType

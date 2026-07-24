@@ -17,6 +17,23 @@ from src.cpp_ir.cpp_types import CppType, CppFundamentalType
 # ═══════════════════════════════════════════════════════════════════
 
 @dataclass
+class CppStructDef:
+    """A C++ struct definition for a Fortran derived type."""
+    name: str = ""
+    members: List['CppStructMember'] = field(default_factory=list)
+    comment: str = ""
+
+
+@dataclass
+class CppStructMember:
+    """A single field in a C++ struct."""
+    name: str = ""
+    type: CppType = field(default_factory=lambda: CppFundamentalType("f2c_integer", 4))
+    array_extents: List[str] = field(default_factory=list)  # e.g. ["3"] or ["2", "3"]
+    init: Optional[str] = None
+
+
+@dataclass
 class CppTranslationUnit:
     """A single ``.cpp`` file."""
     source_path: str = ""                # original .f path (for header comment)
@@ -27,6 +44,7 @@ class CppTranslationUnit:
     common_blocks: List[CppCommonBlock] = field(default_factory=list)
     forward_decls: List[str] = field(default_factory=list)  # extern "C" { void f_(); }
     constructor_functions: List[CppFunction] = field(default_factory=list)
+    struct_defs: List[CppStructDef] = field(default_factory=list)  # derived type definitions for header
 
 
 @dataclass
@@ -207,6 +225,16 @@ class CppCommonMember:
 # ═══════════════════════════════════════════════════════════════════
 # DATA statement initializers
 # ═══════════════════════════════════════════════════════════════════
+
+@dataclass
+class CppLambda(CppStatement):
+    """A C++ lambda declaration: auto name = [&](params) -> ret { body };."""
+    name: str = ""
+    params: List[CppParam] = field(default_factory=list)
+    body: List[CppStatement] = field(default_factory=list)
+    return_type: Optional[CppType] = None  # None = void
+    comment: str = ""
+
 
 @dataclass
 class CppDataInit(CppStatement):

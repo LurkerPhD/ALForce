@@ -22,7 +22,7 @@ from src.cpp_ir.nodes import (
     CppStatement, CppCompound, CppVarDecl, CppExprStmt, CppReturn,
     CppFor, CppIf, CppGoto, CppLabel, CppSwitch, CppCase,
     CppIoStmt, CppGlobalVar, CppCommonBlock, CppCommonMember,
-    CppDataInit,
+    CppDataInit, CppLambda, CppStructDef, CppStructMember,
 )
 from src.cpp_ir.expressions import CppExpression
 
@@ -173,6 +173,13 @@ class CppEmitter:
             if inc not in ('"runtime/common.h"', '"runtime/abi_mangle.h"'):
                 self._w(f'#include {inc}')
         self._w("")
+
+        # Emit derived type struct definitions (TYPE / STRUCTURE)
+        if tu.struct_defs:
+            for sd in tu.struct_defs:
+                self._emit_struct_def(sd)
+                self._w("")
+
         # Only emit extern C forward decls for non-main functions
         has_abi_funcs = any(
             func.name != "main"
@@ -354,6 +361,8 @@ class CppEmitter:
             self._emit_data_init(stmt)
         elif isinstance(stmt, CppCommonBlock):
             self._emit_common_block(stmt)
+        elif isinstance(stmt, CppLambda):
+            self._emit_lambda(stmt)
         else:
             self._w(f"/* unknown statement: {type(stmt).__name__} */;")
 
@@ -461,9 +470,66 @@ class CppEmitter:
         if reg_names:
             self._w(f"F2C_COMMON({stmt.name}), {reg_names};")
 
+    def _emit_lambda(self, stmt: CppLambda):
+        """Emit a contained subprogram as C++ lambda: auto name = [&](params) { body };."""
+        if stmt.comment:
+            self._w(f"// {stmt.comment}")
+        param_strs = []
+        for p in stmt.params:
+            if p.is_void_ptr:
+                param_strs.append(f"void* {self._param_void_ptr_name(p)}")
+            else:
+                param_strs.append(f"{self.emit_type(p.type)} {p.name}")
+        params = ", ".join(param_strs)
+        if stmt.return_type:
+            ret = self.emit_type(stmt.return_type)
+            self._w(f"auto {stmt.name} = [&]({params}) -> {ret}" + " {")
+        else:
+            self._w(f"auto {stmt.name} = [&]({params})" + " {")
+        self._indent += 1
+        void_params = [p for p in stmt.params if p.is_void_ptr]
+        used_names = set()
+        for p in void_params:
+            cpp_type_name = self.emit_type(p.type)
+            if cpp_type_name == "void":
+                continue
+            void_name = self._param_void_ptr_name(p, used_names)
+            used_names.add(void_name)
+            if p.is_assumed_char:
+                self._w(f"::f2c::fstring_view {p.name}(static_cast<char*>({void_name}), _f2c_len_{p.name});")
+            else:
+                self._w(f"{cpp_type_name}& {p.name} = *static_cast<{cpp_type_name}*>({void_name});")
+        if void_params:
+            self._w("")
+        for s in stmt.body:
+            self.emit_statement(s)
+        self._indent -= 1
+        self._w("};")
+
     def _emit_data_init(self, stmt: CppDataInit):
         """Emit a DATA statement initializer."""
         if stmt.count > 1:
             self._w(f"for (int _i = 0; _i < {stmt.count}; ++_i) {{ {stmt.target} = {stmt.value}; }}")
         else:
             self._w(f"{stmt.target} = {stmt.value};")
+
+    # ── Derived type struct definitions (for headers) ────────────
+
+    def _emit_struct_def(self, sd: CppStructDef):
+        """Emit a C++ struct definition for a Fortran derived type."""
+        if sd.comment:
+            self._w(f"// {sd.comment}")
+        self._w(f"struct {sd.name}" + " {")
+        self._indent += 1
+        for m in sd.members:
+            cpp_type_str = self.emit_type(m.type)
+            if m.array_extents:
+                dim_str = "[" + "][".join(m.array_extents) + "]"
+            else:
+                dim_str = ""
+            if m.init:
+                self._w(f"{cpp_type_str} {m.name}{dim_str} = {m.init};")
+            else:
+                self._w(f"{cpp_type_str} {m.name}{dim_str};")
+        self._indent -= 1
+        self._w("};")

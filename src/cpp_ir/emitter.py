@@ -286,6 +286,14 @@ class CppEmitter:
         # Void* dereference block for parameters (deduplicated names)
         void_params = [p for p in func.params if p.is_void_ptr and not p.is_assumed_char]
         assumed_char_params = [p for p in func.params if p.is_assumed_char]
+
+        # Emit early decls (PARAMETER constants) BEFORE void* dereference,
+        # so that f2c::arr<T,N> constructors in the deref block can use them.
+        if func.early_decls:
+            for s in func.early_decls:
+                self.emit_statement(s)
+            self._w("")
+
         if void_params or assumed_char_params:
             self._w("// Restore typed references from void*")
             used_void_names = set()

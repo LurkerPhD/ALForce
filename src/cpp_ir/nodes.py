@@ -64,6 +64,7 @@ class CppFunction:
     return_type: CppType = field(default_factory=lambda: CppFundamentalType("void", 0))
     params: List[CppParam] = field(default_factory=list)
     body: List[CppStatement] = field(default_factory=list)
+    early_decls: List[CppStatement] = field(default_factory=list)  # emitted BEFORE void* dereference
     is_entry: bool = False               # True for ENTRY-point wrapper
     entry_shift: int = 0                 # label offset for ENTRY dispatch
     comment: str = ""                    # Fortran source signature for annotation

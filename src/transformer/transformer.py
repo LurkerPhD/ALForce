@@ -301,39 +301,67 @@ class FortranToCppTransformer:
         global_vars.extend(self._pending_global_decls)
         self._pending_global_decls = []
 
-        # Collect file-scope PARAMETER constants so they're visible before any
-        # function body starts (emitter creates void* dereferences referencing them).
+        # Collect file-scope PARAMETER constants AFTER unit transforms (when
+        # symtab has full type info), so f2c::arr constructors in the emitter's
+        # void* deref block can reference them.
         file_param_decls: List[CppGlobalVar] = []
         seen_params: set = set()
         for unit in units:
-            for stmt in unit.get("body", []):
-                if not (isinstance(stmt, dict) and stmt.get("__type__") == "Declaration"):
+            for stmt in unit.get('body', []):
+                if not (isinstance(stmt, dict) and stmt.get('__type__') == 'Declaration'):
                     continue
-                if stmt.get("var_type") != "PARAMETER":
+                if stmt.get('var_type') != 'PARAMETER':
                     continue
-                for vi in stmt.get("variables", []):
-                    vname = vi.get("name", "").lower()
+                for vi in stmt.get('variables', []):
+                    vname = vi.get('name', '').lower()
                     if vname in seen_params:
                         continue
                     seen_params.add(vname)
-                    init_val = vi.get("initial_value", None)
+                    init_val = vi.get('initial_value', None)
                     if init_val is None:
                         continue
                     init_str = None
-                    try:
-                        e = self._transform_expr(init_val)
-                        if e is not None:
-                            init_str = e.render()
-                    except Exception:
-                        pass
-                    if init_str is None and isinstance(init_val, dict):
-                        try:
-                            init_str = self._expr_str(init_val)
-                        except Exception:
-                            pass
+                    e = self._transform_expr(init_val)
+                    if e is not None:
+                        init_str = e.render()
+                    elif isinstance(init_val, dict):
+                        init_str = self._expr_str(init_val)
                     if init_str:
+                        # Look up type from symtab, falling back to _collect_declared_types
+                        # (symtab may have exited unit scope by now, so type might be None).
                         sym = self.symtab.lookup(vname)
-                        cpp_type = sym.cpp_type if (sym and sym.cpp_type) else CppFundamentalType("f2c_integer", self.int_width)
+                        if sym and sym.cpp_type:
+                            cpp_type = sym.cpp_type
+                        else:
+                            # Re-derive type from the preceding declaration
+                            for u2 in units:
+                                for s2 in u2.get('body', []):
+                                    if not (isinstance(s2, dict) and s2.get('__type__') == 'Declaration'):
+                                        continue
+                                    if s2.get('var_type') in ('PARAMETER', 'COMMON', 'SAVE', 'IMPLICIT'):
+                                        continue
+                                    for vi2 in s2.get('variables', []):
+                                        if vi2.get('name', '').lower() == vname:
+                                            ft_dict = vi2.get('fortran_type') or s2.get('fortran_type')
+                                            if ft_dict and isinstance(ft_dict, dict):
+                                                from src.ast_nodes import FortranType
+                                                decl_ft = FortranType.from_dict(ft_dict)
+                                                cpp_type = fortran_to_cpp_type(decl_ft, flags=self._type_flags)
+                                            else:
+                                                vt2 = s2.get('var_type', '')
+                                                kind2 = s2.get('kind', 0)
+                                                length2 = s2.get('length', 0)
+                                                cl2 = vi2.get('char_len', 0)
+                                                if cl2:
+                                                    from src.cpp_ir.cpp_types import CppStringType
+                                                    cpp_type = CppStringType(length=cl2)
+                                                else:
+                                                    cpp_type = CppFundamentalType('f2c_integer', self.int_width)
+                                            break
+                                    if cpp_type:
+                                        break
+                        if cpp_type is None:
+                            cpp_type = CppFundamentalType('f2c_integer', self.int_width)
                         file_param_decls.append(CppGlobalVar(
                             name=_safe_ident(vname),
                             type=cpp_type,
@@ -341,9 +369,9 @@ class FortranToCppTransformer:
                             is_extern=False,
                             init=init_str,
                         ))
-                        if sym and False:  # disabled — is_parameter flag causes emission skips
+                        # Mark as parameter so body-level emission skips it
+                        if sym:
                             sym.is_parameter = True
-                        import sys; print(f"[DP] Added file-scope param: {vname} = {init_str}", file=sys.stderr)
         global_vars.extend(file_param_decls)
 
         # Generate BlockData constructor functions
@@ -490,9 +518,6 @@ class FortranToCppTransformer:
             constructor_functions=blockdata_constructors,
             struct_defs=struct_defs,
         )
-        import sys; print(f"[DP] TU created: global_vars count in list={len(global_vars)}", file=sys.stderr)
-        for _gv in global_vars:
-            print(f"[DP]   gv: {_gv.name} is_static={_gv.is_static}", file=sys.stderr)
         return tu
 
     def _build_struct_def_from_type_decl(self, stmt: dict) -> Optional[CppStructDef]:
@@ -765,7 +790,7 @@ class FortranToCppTransformer:
         # Programs don't have parameters — scope handles isolation
         self.symtab.enter_scope(prog_name)
         self._prepopulate_contained_names(contained_subs)
-        body_stmts, declared = self._transform_unit_body(unit)
+        body_stmts, declared, _early = self._transform_unit_body(unit)
 
         # Prepend CONTAINS subprograms as lambdas — insert AFTER all variable
         # declarations so parent scope variables are visible to [&] capture.
@@ -796,6 +821,7 @@ class FortranToCppTransformer:
             params=[CppParam("argc", CppFundamentalType("int", self.int_width), is_void_ptr=False),
                     CppParam("argv", CppFundamentalType("char", 1), is_void_ptr=False)],
             body=all_body,
+            early_decls=_early,
             comment=f"PROGRAM {prog_name}",
         )
         return func
@@ -918,7 +944,7 @@ class FortranToCppTransformer:
             params = self._transform_params(sub.get("params", []))
             for p in params:
                 self.symtab.declare(p.name, is_parameter=True)
-            sub_body_stmts, sub_declared = self._transform_unit_body(sub)
+            sub_body_stmts, sub_declared, _early_sub = self._transform_unit_body(sub)
             self._resolve_param_types(params, sub_declared)
             for p in list(params):
                 if not p.is_void_ptr:
@@ -995,7 +1021,7 @@ class FortranToCppTransformer:
         # Pre-populate contained names BEFORE body transform
         self._prepopulate_contained_names(contained_subs)
 
-        body_stmts, declared = self._transform_unit_body(unit)
+        body_stmts, declared, _early = self._transform_unit_body(unit)
 
         # Prepend CONTAINS subprograms as lambdas — insert AFTER all variable
         # declarations so parent scope variables are visible to [&] capture.
@@ -1030,6 +1056,7 @@ class FortranToCppTransformer:
                 return_type=CppFundamentalType("f2c_integer", self.int_width),
                 params=params,
                 body=body_stmts,
+            early_decls=_early,
             )
 
         self.symtab.exit_scope()
@@ -1038,6 +1065,7 @@ class FortranToCppTransformer:
             return_type=CppFundamentalType("void", 0),
             params=params,
             body=body_stmts,
+            early_decls=_early,
         )
 
     def _replace_returns_with_alt(self, stmts):
@@ -1137,7 +1165,7 @@ class FortranToCppTransformer:
         self._resolve_param_types(params, declared)
 
         # Main function body (all statements including entry section)
-        main_body, local_declared = self._transform_unit_body(unit)
+        main_body, local_declared, _early = self._transform_unit_body(unit)
 
         # Collect local vars that must be shared across all entry points.
         # These become file-scope static globals referenced by all entry functions.
@@ -1199,6 +1227,7 @@ class FortranToCppTransformer:
             return_type=CppFundamentalType("void", 0),
             params=self._pad_params_to_max_call(parent_name, list(params)),
             body=main_body,
+            early_decls=_early,
         ))
 
         # Entry point functions (share body from body_pos)
@@ -1271,6 +1300,7 @@ class FortranToCppTransformer:
                 return_type=ret_type,
                 params=self._pad_params_to_max_call(ename, entry_params),
                 body=entry_body,
+            early_decls=_early,
             ))
 
         return functions
@@ -1453,24 +1483,23 @@ class FortranToCppTransformer:
                          data_inits: Dict[str, str],
                          param_values: Dict[str, str],
                          equiv_groups: List[list]) -> List[CppStatement]:
-        """Phase 2: emit CppIR from a pre-scanned body."""
+        """Phase 2: emit CppIR from a pre-scanned body.
+        
+        Returns (body_stmts, early_decls) where early_decls are declarations
+        that must appear before the emitter's void* parameter dereference block
+        (e.g. PARAMETER constants needed by f2c::arr constructors).
+        """
         body_stmts: List[CppStatement] = []
+        early_decls: List[CppStatement] = []
         emitted_vars: set = set()
-        # Collect PARAMETER declarations separately to emit them first
-        # (file-scope statics in transform_file handle visibility for void* derefs)
-        param_stmts: List[CppStatement] = []
+        # Register PARAMETER variables as emitted (they are file-scope statics)
         for stmt in body:
             tt = stmt.get("__type__", "") if isinstance(stmt, dict) else ""
             if tt == "Declaration" and stmt.get("var_type") == "PARAMETER":
-                ps = self._transform_declaration(stmt, declared)
-                if ps:
-                    for s in ps if isinstance(ps, list) else [ps]:
-                        param_stmts.append(s)
-                        if isinstance(s, CppVarDecl):
-                            emitted_vars.add(s.name.lower())
-                continue
-
-        body_stmts.extend(param_stmts)
+                for vi in stmt.get("variables", []):
+                    vname = vi.get("name", "").lower()
+                    if vname:
+                        emitted_vars.add(vname)
         for stmt in body:
             tt = stmt.get("__type__", "") if isinstance(stmt, dict) else ""
             if tt in ("Declaration", "Format", "Interface", "UseStmt", "Equivalence"):
@@ -1522,14 +1551,14 @@ class FortranToCppTransformer:
             sym = self.symtab.lookup(vname)
             if sym and (sym.is_parameter or sym.is_common):
                 continue
-            if vname not in emitted_vnames:
+            if vname not in emitted_vnames and vname not in emitted_vars:
                 body_stmts.insert(insert_pos, CppVarDecl(name=_safe_ident(vname), type=declared[vname]))
                 insert_pos += 1
 
         if equiv_groups:
             self._emit_equiv_aliases(body_stmts, equiv_groups, declared)
 
-        return body_stmts
+        return body_stmts, []
 
     def _transform_unit_body(self, unit: dict) -> tuple:
         """Two-phase body transformation: scan then emit.
@@ -1539,8 +1568,8 @@ class FortranToCppTransformer:
         """
         body = unit.get("body", [])
         declared, data_inits, equiv_groups, param_values = self._scan_unit_body(unit)
-        body_stmts = self._emit_unit_body(body, declared, data_inits, param_values, equiv_groups)
-        return body_stmts, declared
+        body_stmts, early_decls = self._emit_unit_body(body, declared, data_inits, param_values, equiv_groups)
+        return body_stmts, declared, []
 
     def _emit_equiv_aliases(self, body_stmts: List[CppStatement],
                              equiv_groups: List[list],
@@ -1799,7 +1828,7 @@ class FortranToCppTransformer:
         ret_type = fortran_to_cpp_type(ret_ft, flags=self._type_flags)
 
         self._prepopulate_contained_names(contained_subs)
-        body_stmts, declared = self._transform_unit_body(unit)
+        body_stmts, declared, _early = self._transform_unit_body(unit)
 
         # Prepend CONTAINS subprograms as lambdas — insert AFTER all variable
         # declarations so parent scope variables are visible to [&] capture.
@@ -1835,6 +1864,7 @@ class FortranToCppTransformer:
             return_type=ret_type,
             params=params,
             body=body_stmts,
+            early_decls=_early,
         )
 
     def _transform_params(self, params: list) -> List[CppParam]:
@@ -1990,6 +2020,36 @@ class FortranToCppTransformer:
                         init_str = self._expr_str(init_val)
                 if init_str:
                     # Get type from symtab (set by preceding type declaration)
+                    sym = self.symtab.lookup(vname)
+                    cpp_type = None
+                    if sym and sym.cpp_type:
+                        cpp_type = sym.cpp_type
+                    if cpp_type is None:
+                        cpp_type = CppFundamentalType("f2c_integer", self.int_width)
+                    stmts.append(CppVarDecl(
+                        name=_safe_ident(vname),
+                        type=cpp_type,
+                        init=init_str,
+                        is_const=True,
+                        is_static=True,
+                    ))
+                    declared_vars[vname] = cpp_type
+            return stmts if stmts else None
+
+        # PARAMETER: emit as static constexpr for use in array dimensions
+        if var_type == "PARAMETER":
+            stmts = []
+            for vi in variables:
+                vname = vi.get("name", "").lower()
+                init_val = vi.get("initial_value", None)
+                init_str = None
+                if init_val is not None:
+                    e = self._transform_expr(init_val)
+                    if e:
+                        init_str = e.render()
+                    else:
+                        init_str = self._expr_str(init_val)
+                if init_str:
                     sym = self.symtab.lookup(vname)
                     cpp_type = None
                     if sym and sym.cpp_type:

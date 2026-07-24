@@ -698,11 +698,27 @@ class LowerToCppIRPass(Pass):
             # Skip scalar declarations for Cray pointer pointees that are known
             # to be arrays in global_symbols but declared as scalars.
             # Declare them as array types instead for proper indexing.
+            # Skip scalar declarations for Cray pointer pointees that are known
+            # to be arrays in global_symbols but declared as scalars.
+            # Declare them as array types instead for proper indexing.
             gs_sym = ctx.global_symbols.get(vname) if hasattr(ctx, 'global_symbols') else None
             if gs_sym and getattr(gs_sym, 'is_array', False) and not getattr(sym, 'is_array', False):
                 from src.cpp_ir.cpp_types import CppArrayType as CArrType
-                cpp_type = CArrType(element_type=cpp_type or CppFundamentalType("f2c_integer", 4),
-                                   extents=["0"])  # assumed-size array
+                gs_dims = getattr(gs_sym, 'dimensions', [])
+                if gs_dims:
+                    extents = []
+                    for d in gs_dims:
+                        extents.append(str(d.upper) if d.upper and d.upper > 0 else "0")
+                    cpp_type = CArrType(element_type=cpp_type or CppFundamentalType("f2c_integer", 4),
+                                       extents=extents)
+                else:
+                    cpp_type = CArrType(element_type=cpp_type or CppFundamentalType("f2c_integer", 4),
+                                       extents=["0"])
+
+            # Skip known intrinsic functions that appear as implicit variables
+            from src.ast_nodes import FORTRAN_INTRINSIC_TO_C
+            if vname.upper() in FORTRAN_INTRINSIC_TO_C:
+                continue
 
             is_array = isinstance(cpp_type, CppArrayType)
             init_val = sym.init_value

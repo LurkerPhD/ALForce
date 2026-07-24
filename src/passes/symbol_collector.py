@@ -163,8 +163,20 @@ class SymbolCollectorPass(Pass):
                     dims_raw = pair.get("dims", [])
                     hdims = []
                     if dims_raw:
-                        for d in dims_raw[0] if isinstance(dims_raw[0], list) else dims_raw:
-                            if isinstance(d, int):
+                        for d in dims_raw:
+                            if isinstance(d, list):
+                                # Multi-dimensional: d = ["N"] or ["*"] or [10]
+                                upper = None
+                                inner = d[0] if d else None
+                                if isinstance(inner, int):
+                                    upper = inner
+                                elif isinstance(inner, str) and inner != "*":
+                                    # Symbolic dimension like maxproc — use 0 as placeholder
+                                    upper = 0
+                                else:
+                                    upper = 0  # "*" or unknown → 0
+                                hdims.append(HirDim(lower=1, upper=upper))
+                            elif isinstance(d, int):
                                 hdims.append(HirDim(lower=1, upper=d))
                     if pname and pname not in self._symbols:
                         self._symbols[pname] = HirSymbol(

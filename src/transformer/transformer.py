@@ -1648,8 +1648,9 @@ class FortranToCppTransformer:
                                     param_values[vname] = val_str
                             elif iv_type == "Literal" and isinstance(iv.get("value"), list):
                                 parts = iv.get("value", [])
-                                real_s = self._transform_literal(parts[0]) if parts else "0"
-                                imag_s = self._transform_literal(parts[1]) if len(parts) > 1 else "0"
+                                # Parts may be Literal or Identifier (PARAMETER ref)
+                                real_s = self._expr_str(parts[0]) if parts else "0"
+                                imag_s = self._expr_str(parts[1]) if len(parts) > 1 else "0"
                                 param_values[vname] = f"f2c_complex({real_s}, {imag_s})"
                             else:
                                 val_str = self._expr_str(iv)
@@ -2430,8 +2431,11 @@ class FortranToCppTransformer:
             return CppLiteral(value=v, lit_type="REAL")
         elif lit_type == "COMPLEX":
             if isinstance(value, list) and len(value) >= 2:
-                real_e = self._transform_literal(value[0])
-                imag_e = self._transform_literal(value[1])
+                # Parts may be Literal nodes (real/complex immediate values) or
+                # Identifier nodes (PARAMETER references like (three, four)).
+                # Use _transform_expr for both cases.
+                real_e = self._transform_expr(value[0])
+                imag_e = self._transform_expr(value[1])
                 real_s = real_e.render() if real_e else "0"
                 imag_s = imag_e.render() if imag_e else "0"
                 return CppRawExpr(text=f"f2c_complex({real_s}, {imag_s})")

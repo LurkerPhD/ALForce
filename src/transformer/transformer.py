@@ -301,6 +301,51 @@ class FortranToCppTransformer:
         global_vars.extend(self._pending_global_decls)
         self._pending_global_decls = []
 
+        # Collect file-scope PARAMETER constants so they're visible before any
+        # function body starts (emitter creates void* dereferences referencing them).
+        file_param_decls: List[CppGlobalVar] = []
+        seen_params: set = set()
+        for unit in units:
+            for stmt in unit.get("body", []):
+                if not (isinstance(stmt, dict) and stmt.get("__type__") == "Declaration"):
+                    continue
+                if stmt.get("var_type") != "PARAMETER":
+                    continue
+                for vi in stmt.get("variables", []):
+                    vname = vi.get("name", "").lower()
+                    if vname in seen_params:
+                        continue
+                    seen_params.add(vname)
+                    init_val = vi.get("initial_value", None)
+                    if init_val is None:
+                        continue
+                    init_str = None
+                    try:
+                        e = self._transform_expr(init_val)
+                        if e is not None:
+                            init_str = e.render()
+                    except Exception:
+                        pass
+                    if init_str is None and isinstance(init_val, dict):
+                        try:
+                            init_str = self._expr_str(init_val)
+                        except Exception:
+                            pass
+                    if init_str:
+                        sym = self.symtab.lookup(vname)
+                        cpp_type = sym.cpp_type if (sym and sym.cpp_type) else CppFundamentalType("f2c_integer", self.int_width)
+                        file_param_decls.append(CppGlobalVar(
+                            name=_safe_ident(vname),
+                            type=cpp_type,
+                            is_static=True,
+                            is_extern=False,
+                            init=init_str,
+                        ))
+                        if sym and False:  # disabled — is_parameter flag causes emission skips
+                            sym.is_parameter = True
+                        import sys; print(f"[DP] Added file-scope param: {vname} = {init_str}", file=sys.stderr)
+        global_vars.extend(file_param_decls)
+
         # Generate BlockData constructor functions
         for bd_unit in blockdata_units:
             bd_body = bd_unit.get("body", [])
@@ -445,6 +490,9 @@ class FortranToCppTransformer:
             constructor_functions=blockdata_constructors,
             struct_defs=struct_defs,
         )
+        import sys; print(f"[DP] TU created: global_vars count in list={len(global_vars)}", file=sys.stderr)
+        for _gv in global_vars:
+            print(f"[DP]   gv: {_gv.name} is_static={_gv.is_static}", file=sys.stderr)
         return tu
 
     def _build_struct_def_from_type_decl(self, stmt: dict) -> Optional[CppStructDef]:
@@ -1409,6 +1457,7 @@ class FortranToCppTransformer:
         body_stmts: List[CppStatement] = []
         emitted_vars: set = set()
         # Collect PARAMETER declarations separately to emit them first
+        # (file-scope statics in transform_file handle visibility for void* derefs)
         param_stmts: List[CppStatement] = []
         for stmt in body:
             tt = stmt.get("__type__", "") if isinstance(stmt, dict) else ""
@@ -1422,7 +1471,6 @@ class FortranToCppTransformer:
                 continue
 
         body_stmts.extend(param_stmts)
-
         for stmt in body:
             tt = stmt.get("__type__", "") if isinstance(stmt, dict) else ""
             if tt in ("Declaration", "Format", "Interface", "UseStmt", "Equivalence"):
@@ -1669,7 +1717,21 @@ class FortranToCppTransformer:
         Skips COMMON-only declarations (they get COMMON refs instead).
         """
         var_type = stmt.get("var_type", "")
-        if var_type in ("COMMON", "SAVE", "PARAMETER"):
+        if var_type in ("COMMON", "SAVE"):
+            return
+
+        # For PARAMETER-only variables (no preceding type decl), register type
+        # so they're in symtab for expression resolution.
+        if var_type == "PARAMETER":
+            for vi in stmt.get("variables", []):
+                vname = vi.get("name", "").lower()
+                if not vname or self.symtab.lookup(vname):
+                    continue
+                first = vname[0] if vname else 'i'
+                implicit_type = "INTEGER" if first in 'ijklmn' else "REAL"
+                self.symtab.declare(vname,
+                    cpp_type=CppFundamentalType("f2c_integer" if first in 'ijklmn' else "f2c_real", self.int_width),
+                    fortran_type=implicit_type)
             return
 
         # Try to use structured FortranType from JSON

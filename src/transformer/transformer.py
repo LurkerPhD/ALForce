@@ -58,8 +58,8 @@ def _cpp_type_name(cpp_type) -> str:
         return "f2c_integer"
     if hasattr(cpp_type, 'name') and cpp_type.name:
         return cpp_type.name
-    if hasattr(cpp_type, 'element_type') and hasattr(cpp_type.element_type, 'name'):
-        return cpp_type.element_type.name
+    if hasattr(cpp_type, 'element_type'):
+        return _cpp_type_name(cpp_type.element_type)
     if hasattr(cpp_type, 'length') and cpp_type.length:
         return f"f2c::fstring<{cpp_type.length}>"
     return "f2c_integer"
@@ -1686,6 +1686,21 @@ class FortranToCppTransformer:
                 if mname:
                     aliased_names.add(mname.lower())
 
+        # Topological sort: groups where a members' primary is also an alias
+        # in another group must be emitted after that group.
+        all_primaries = {g[0].get("name", "").lower() if isinstance(g[0], dict) else "" for g in equiv_groups}
+        equiv_groups.sort(key=lambda g: (
+            1 if (g[0].get("name", "").lower() if isinstance(g[0], dict) else "") in aliased_names else 0,
+        ))
+
+        # Recalculate aliased names after sorting
+        aliased_names = set()
+        for group in equiv_groups:
+            for member in group[1:]:
+                mname = member.get("name", "") if isinstance(member, dict) else ""
+                if mname:
+                    aliased_names.add(mname.lower())
+
         # Remove CppVarDecl for aliased names (they become reference aliases)
         body_stmts[:] = [s for s in body_stmts
                          if not (isinstance(s, CppVarDecl) and s.name.lower() in aliased_names)]
@@ -1745,14 +1760,14 @@ class FortranToCppTransformer:
                         # Use .data() for safe element pointer access regardless of array rank
                         p0 = str(primary_idx[0]) if not isinstance(primary_idx[0], dict) else self._expr_str(primary_idx[0]) or "1"
                         m0 = str(member_idx[0]) if not isinstance(member_idx[0], dict) else self._expr_str(member_idx[0]) or "1"
-                        alias_text = (f"f2c::arr<{cpp_name}> {mlow}"
-                                      f"(&{primary_name}.data()[(({p0} - {m0}))], "
+                        alias_text = (f"f2c::arr<{cpp_name}, {len(alias_dim_strs)}> {mlow}"
+                                      f"(reinterpret_cast<{cpp_name}*>(reinterpret_cast<char*>(&{primary_name}) + ({p0} - {m0}) * static_cast<int>(sizeof({cpp_name}))), "
                                       f"std::array<int, {len(alias_dim_strs)}>{{{', '.join(alias_dim_strs)}}});")
                     else:
                         p0 = str(primary_idx[0]) if not isinstance(primary_idx[0], dict) else self._expr_str(primary_idx[0]) or "1"
                         m0 = str(member_idx[0]) if not isinstance(member_idx[0], dict) else self._expr_str(member_idx[0]) or "1"
-                        alias_text = (f"f2c::arr<{cpp_name}> {mlow}"
-                                      f"(&{primary_name}(({p0} - {m0}) + 1), "
+                        alias_text = (f"f2c::arr<{cpp_name}, {len(alias_dim_strs)}> {mlow}"
+                                      f"(reinterpret_cast<{cpp_name}*>(reinterpret_cast<char*>(&{primary_name}) + {p0} - {m0}), "
                                       f"std::array<int, {len(alias_dim_strs)}>{{{', '.join(alias_dim_strs)}}});")
                 elif primary_idx and member_idx and alias_is_arr:
                     p0 = str(primary_idx[0]) if not isinstance(primary_idx[0], dict) else self._expr_str(primary_idx[0]) or "1"
@@ -1783,7 +1798,7 @@ class FortranToCppTransformer:
                         dim_args = ", ".join(dim_strs)
                         rank = len(dim_strs)
                         alias_text = (f"f2c::arr_view<{cpp_name}, {rank}> {mlow}"
-                                      f"(static_cast<{cpp_name}*>(&{primary_name}), "
+                                      f"(reinterpret_cast<{cpp_name}*>(reinterpret_cast<char*>(&{primary_name})), "
                                       f"std::array<int, {rank}>{{{dim_args}}});")
                     else:
                         alias_text = f"{cpp_name}& {mlow} = *reinterpret_cast<{cpp_name}*>(&{primary_name});"

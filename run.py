@@ -350,14 +350,15 @@ def main():
 
     # ── Single-config path: --fc and/or -i explicitly given ──
     if args.fc is not None:
+        rc = 0
         if not args.update_only:
-            _run_single_config(args.fc, _int8(args.i), args, update_only=False)
+            rc = _run_single_config(args.fc, _int8(args.i), args, update_only=False)
         if args.update_only or args.update or args.fix:
             _generate_todo(fc_filter=args.fc, int8_filter=_i8_filter(args.i))
         if args.fix:
             subprocess.run([sys.executable or 'python3', str(PROJECT_ROOT / 'tdd_loop.py')],
                            cwd=PROJECT_ROOT)
-        sys.exit(0)
+        sys.exit(rc)
 
     # ── --update-only: regenerate todo.md from existing logs ──
     if args.update_only:

@@ -96,8 +96,11 @@ class LowerToCppIRPass(Pass):
         cpp_units: List[CppTranslationUnit] = []
         errors = []
 
-        # Group units by source file
+        # Build set of all unit names for EXTERNAL detection
         h_units = getattr(ctx, 'hir_units', [])
+        self._all_unit_names = {hu.name.lower() for hu in h_units if hu.name}
+
+        # Group units by source file
         file_units: Dict[str, List[HirUnit]] = {}
         for hu in h_units:
             sf = hu.source_file or "_unknown_"
@@ -208,6 +211,9 @@ class LowerToCppIRPass(Pass):
         self._global_symbols = getattr(ctx, 'global_symbols', {})
         self._global_assumed_char = getattr(ctx, 'assumed_char_params', {}) or {}
         self._stmt_func_names: set = set()  # track statement function names for var decl removal
+        self._current_unit_name = hu.name.lower() if hu.name else ""
+
+        # ── Pre-populate function params → don't re-declare them ──
 
         # ── Pre-populate function params → don't re-declare them ──
         for hp in hu.params:
@@ -233,6 +239,20 @@ class LowerToCppIRPass(Pass):
         if stmt_func_names:
             body = [s for s in body
                     if not (isinstance(s, CppVarDecl) and s.name.lower() in stmt_func_names)]
+
+        # Add return variable if this is a function (mangled name: fun_)
+        if is_func:
+            ret_var_name = f"{name}_"
+            ret_type = hu.return_type if hu.return_type else CppFundamentalType("void", 0)
+            if is_func and (hu.return_type is None or (hasattr(hu.return_type, 'name') and hu.return_type.name == 'void')):
+                gs = getattr(ctx, 'global_symbols', {})
+                gs_sym = gs.get(name)
+                if gs_sym and gs_sym.cpp_type:
+                    ret_type = gs_sym.cpp_type
+            # Check if body already has a CppVarDecl for the return var with mangled name
+            has_ret_decl = any(isinstance(s, CppVarDecl) and s.name == ret_var_name for s in body)
+            if not has_ret_decl:
+                body.insert(0, CppVarDecl(name=ret_var_name, type=ret_type))
 
         # Inject declarations for implicit vars that were not explicitly declared
         implicit_decls: List[CppStatement] = []
@@ -312,6 +332,22 @@ class LowerToCppIRPass(Pass):
 
         # ── Resolve parameter types from declared variables + global symbols ──
         for hp in hu.params:
+            pname = hp.name.lower()
+            # First check declared (from body declarations)
+            dt = declared.get(pname)
+            if dt is not None and hasattr(dt, 'name') and dt.name != 'void':
+                hp.cpp_type = dt
+            else:
+                # Fall back to global_symbols
+                gs = getattr(ctx, 'global_symbols', {})
+                gs_sym = gs.get(pname)
+                if gs_sym and gs_sym.cpp_type:
+                    hp.cpp_type = gs_sym.cpp_type
+                else:
+                    # Apply implicit typing rules (I-N → INTEGER, others → REAL)
+                    first = pname[0] if pname else 'i'
+                    type_name = "f2c_integer" if first in 'ijklmn' else "f2c_real"
+                    hp.cpp_type = CppFundamentalType(type_name, ctx.int_width if first in 'ijklmn' else ctx.real_width)
             pname = hp.name.lower()
             # First check declared (from body declarations)
             dt = declared.get(pname)
@@ -524,7 +560,9 @@ class LowerToCppIRPass(Pass):
             is_func = hu.kind == HirUnitKind.FUNCTION if hasattr(hu, 'kind') else False
             if is_func:
                 # Fortran function return: return the variable named after the function
-                return [CppReturn(value=hu.name.lower())]
+                # (mangled name: fun_ for gfortran convention)
+                func_name = hu.name.lower() if hu.name else ""
+                return [CppReturn(value=f"{func_name}_")]
             if is_prog:
                 return [CppReturn(value="0")]
             return [CppReturn(value="")]
@@ -565,6 +603,12 @@ class LowerToCppIRPass(Pass):
                     pass  # placeholder — overwrite
                 else:
                     continue
+
+            # Skip if this is a function return variable that shadows the function name
+            # (e.g. CHARACTER FUN*1 inside function FUN — handled via ret_var_name)
+            hu_name = getattr(self, '_current_unit_name', '')
+            if hu_name and vname == hu_name:
+                continue  # return variable emitted separately
 
             # PARAMETER → local variable (no const/constexpr — Fortran PARAMETERs
             # can be re-declared or used as modifiable targets in entry points)
@@ -627,6 +671,12 @@ class LowerToCppIRPass(Pass):
             global_sym = ctx.global_symbols.get(vname)
             is_save = global_sym and getattr(global_sym, 'is_save', False)
 
+            # Skip EXTERNAL function declarations: variable name matches a known
+            # function/subroutine from a different unit.
+            hu_names = getattr(self, '_all_unit_names', set())
+            if hu_name and vname in hu_names and vname != hu_name:
+                continue
+
             is_array = isinstance(cpp_type, CppArrayType)
             init_val = sym.init_value
             init_str = None
@@ -648,15 +698,18 @@ class LowerToCppIRPass(Pass):
         Detects statement functions (Fortran one-line F(x) = expr) where
         the target is an array reference on an undeclared variable.
         Emits them as C++ lambdas: auto name = [](params) { return expr; };
+
+        Also renames function return value assignments: if the target is the
+        function name itself (e.g. `fun = 'x'` in function `fun`), the C++
+        return variable uses the mangled name (`fun_`).
         """
-        from src.hir.nodes import HirArrayRef
+        from src.hir.nodes import HirArrayRef, HirVariable
         is_stmt_func = False
         if isinstance(stmt.target, HirArrayRef):
             name = stmt.target.name.lower()
             gs = getattr(self, '_global_symbols', {})
             sym = gs.get(name)
             if sym is None or not getattr(sym, 'is_array', False):
-                # Not a declared array → statement function definition
                 is_stmt_func = True
 
         if is_stmt_func:
@@ -666,11 +719,9 @@ class LowerToCppIRPass(Pass):
             params = []
             param_types = {}
             for idx in stmt.target.indices:
-                from src.hir.nodes import HirVariable
                 if isinstance(idx, HirVariable):
                     pname = idx.name.lower()
                     params.append(pname)
-                    # Determine type from implicit rules
                     first = pname[0] if pname else 'i'
                     ptype = "f2c_integer" if first in 'ijklmn' else "f2c_real"
                     param_types[pname] = ptype
@@ -681,7 +732,11 @@ class LowerToCppIRPass(Pass):
                     text=f"auto {name} = []({', '.join(param_strs)}) {{ return {val_str}; }}"))]
             return None
 
+        # Rename function return value assignments: `fun = expr` → `fun_ = expr`
+        hu_name = getattr(self, '_current_unit_name', '')
         tgt = self._hir_expr_str(stmt.target)
+        if tgt and isinstance(stmt.target, HirVariable) and tgt == hu_name:
+            tgt = f"{hu_name}_"  # use mangled name for return variable
         val = self._hir_expr_str(stmt.value)
         if tgt and val:
             return [CppExprStmt(expr_obj=CppRawExpr(text=f"{tgt} = {val}"))]
@@ -986,6 +1041,21 @@ class LowerToCppIRPass(Pass):
             if sym and getattr(sym, 'is_array', False):
                 indices = [self._hir_expr_to_dict(a) for a in expr.args]
                 return {"__type__": "ArrayRef", "name": expr.name, "indices": indices}
+            # External character function: return the C++ expression string directly,
+            # which _transform_io_item handles as a raw string (bypassing expr_str).
+            all_unit_names = getattr(self, '_all_unit_names', set())
+            if expr.name.lower() in all_unit_names:
+                arg_strs = []
+                for a in expr.args:
+                    a_str = self._hir_expr_str(a)
+                    gs = getattr(self, '_global_symbols', {})
+                    a_gs = gs.get(a_str) if a_str else None
+                    if a_gs and getattr(a_gs, 'is_array', False):
+                        arg_strs.append(f"{a_str}.data()")
+                    else:
+                        arg_strs.append(f"f2c_arg({a_str})")
+                func_call = f"F2C_ABI_PROC({expr.name.lower()})({', '.join(arg_strs)})"
+                return func_call  # raw string — _transform_io_item returns it as-is
             return {"__type__": "FunctionCall", "name": expr.name,
                     "args": [self._hir_expr_to_dict(a) for a in expr.args],
                     "is_intrinsic": expr.is_intrinsic}
@@ -1105,14 +1175,17 @@ class LowerToCppIRPass(Pass):
             callee_ac = assumed_char.get(name, [])
             ac_set = set(callee_ac)
             args_with_len = []
+            is_stmt_func = (sym is None) or (name in getattr(self, '_stmt_func_names', set()))
             for i, a in enumerate(expr.args):
                 arg_str = self._hir_expr_str(a) or ""
                 if arg_str:
                     a_gs = gs.get(a.name.lower()) if hasattr(a, 'name') else None
                     if a_gs and getattr(a_gs, 'is_array', False):
                         args_with_len.append(f"{arg_str}.data()")
+                    elif is_stmt_func:
+                        args_with_len.append(arg_str)  # statement function: plain args
                     else:
-                        args_with_len.append(arg_str)
+                        args_with_len.append(f"f2c_arg({arg_str})")
                 else:
                     args_with_len.append("nullptr")
                 # Add hidden CHARACTER*(*) length parameter
@@ -1132,8 +1205,14 @@ class LowerToCppIRPass(Pass):
             # Statement function (not in global_symbols) → plain call
             if sym is None:
                 return f"{name}({', '.join(args_with_len)})"
-            # Normal function → ABI mangled
-            return f"F2C_ABI_PROC({name})({', '.join(args_with_len)})"
+            # External function (in global_symbols but declared in another unit) →
+            # ABI mangled via F2C_ABI_PROC. Args already have f2c_arg() wrapping
+            # from the build loop above.
+            all_unit_names = getattr(self, '_all_unit_names', set())
+            if name in all_unit_names:
+                return f"F2C_ABI_PROC({name})({', '.join(args_with_len)})"
+            # Variable name reference (not a function) → plain call syntax
+            return f"{name}({', '.join(args_with_len)})"
         elif isinstance(expr, HirArrayConstructor):
             vals = [self._hir_expr_str(v) or "0" for v in expr.elements]
             return "{" + ", ".join(vals) + "}"

@@ -1940,11 +1940,19 @@ class FortranToCppTransformer:
 
             # Use per-variable FortranType if available, else declaration-level
             vi_ft_dict = vi.get("fortran_type")
+            # Check declaration-level dimensions (e.g. integer, dimension(3) :: x
+            # puts dimensions at declaration level, not on the variable itself)
+            decl_dims = stmt.get("dimension", [])
             if vi_ft_dict and isinstance(vi_ft_dict, dict):
                 var_ft = FortranType.from_dict(vi_ft_dict)
-            elif dims and not var_type:
+                # If the per-variable type lacks array info but the declaration
+                # has dimensions or an ArrayType, prefer the declaration-level type.
+                if decl_dims and isinstance(decl_ft, ArrayType) and not isinstance(var_ft, ArrayType):
+                    var_ft = decl_ft
+            elif (dims or decl_dims) and not var_type:
                 # DIMENSION-only declaration: check if variable already has a type
                 # from a prior declaration, then preserve it as an array type.
+                actual_dims = dims or decl_dims
                 prior_type = None
                 sym = self.symtab.lookup(vname)
                 if sym and sym.fortran_type:
@@ -1953,19 +1961,20 @@ class FortranToCppTransformer:
                     element_ft = FortranType.from_decl(prior_type, 0, 0)
                     var_ft = ArrayType(
                         base=element_ft.base if hasattr(element_ft, 'base') else "INTEGER",
-                        is_array=True, dimensions=dims,
+                        is_array=True, dimensions=actual_dims,
                         element_type=element_ft)
                 else:
                     base = "INTEGER" if vname[0] in 'ijklmn' else "REAL"
-                    var_ft = ArrayType(base=base, is_array=True, dimensions=dims,
-                                       element_type=ScalarType(base=base))
+                    var_ft = ArrayType(base=base, is_array=True, dimensions=actual_dims,
+                                      element_type=ScalarType(base=base))
             else:
                 var_ft = decl_ft
 
             cpp_type = fortran_to_cpp_type(var_ft, flags=self._type_flags)
 
+            actual_dims = dims or decl_dims
             self.symtab.declare(vname, cpp_type=cpp_type, fortran_type=var_type,
-                               is_array=bool(dims), dimensions=dims,
+                               is_array=bool(actual_dims), dimensions=actual_dims,
                                is_save=is_save, is_pointer=is_pointer, char_len=char_len)
             if declared is not None:
                 declared[vname] = cpp_type

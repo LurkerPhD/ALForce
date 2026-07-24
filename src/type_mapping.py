@@ -230,10 +230,14 @@ def _map_type(ft: FortranType, flags: TypeMappingFlags) -> CppType:
         for d in ft.dimensions:
             if isinstance(d, list):
                 # Range dimension: [lo, hi] or [size] or [":"] (assumed-shape/allocatable)
-                if len(d) >= 1 and str(d[-1]).strip() in (":", "*"):
+                last = d[-1]
+                if isinstance(last, dict):
+                    last = last.get("value", last)
+                last_str = str(last).strip()
+                if last_str in (":", "*"):
                     extents.append("0")  # unknown extent: emit 0 (allocatable needs resize)
                 else:
-                    extents.append(str(d[-1]) if len(d) <= 2 else str(d))
+                    extents.append(last_str if len(d) <= 2 else str(d))
             else:
                 d_str = str(d).strip()
                 if d_str in (":", "*"):

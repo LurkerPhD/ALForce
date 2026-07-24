@@ -367,38 +367,24 @@ class LowerToCppIRPass(Pass):
                 # Fall back to global_symbols
                 gs = getattr(ctx, 'global_symbols', {})
                 gs_sym = gs.get(pname)
-                if gs_sym and gs_sym.cpp_type:
+                if gs_sym and getattr(gs_sym, 'is_array', False) and gs_sym.dimensions:
+                    # Construct CppArrayType with proper extents
+                    elem_type = gs_sym.cpp_type or CppFundamentalType("f2c_real", ctx.real_width)
+                    extents = []
+                    for d in gs_sym.dimensions:
+                        if d.upper is not None:
+                            lo = d.lower if d.lower is not None else 1
+                            extents.append(str(d.upper - lo + 1))
+                        else:
+                            extents.append("0")  # assumed-size: extent unknown
+                    hp.cpp_type = CppArrayType(element_type=elem_type, extents=extents)
+                elif gs_sym and gs_sym.cpp_type:
                     hp.cpp_type = gs_sym.cpp_type
                 else:
                     # Apply implicit typing rules (I-N → INTEGER, others → REAL)
                     first = pname[0] if pname else 'i'
                     type_name = "f2c_integer" if first in 'ijklmn' else "f2c_real"
                     hp.cpp_type = CppFundamentalType(type_name, ctx.int_width if first in 'ijklmn' else ctx.real_width)
-            pname = hp.name.lower()
-            # First check declared (from body declarations)
-            dt = declared.get(pname)
-            if dt is not None and hasattr(dt, 'name') and dt.name != 'void':
-                hp.cpp_type = dt
-            else:
-                # Fall back to global_symbols (parameter was declared in
-                # function signature but has no body HirDeclaration)
-                gs = getattr(ctx, 'global_symbols', {})
-                gs_sym = gs.get(pname)
-                if gs_sym and gs_sym.cpp_type:
-                    if getattr(gs_sym, 'is_array', False) and gs_sym.dimensions:
-                        # Construct CppArrayType with proper extents
-                        extents = []
-                        for d in gs_sym.dimensions:
-                            if d.upper is not None:
-                                lo = d.lower if d.lower is not None else 1
-                                extents.append(str(d.upper - lo + 1))
-                            else:
-                                extents.append("0")  # assumed-size: extent unknown
-                        from src.cpp_ir.cpp_types import CppArrayType
-                        hp.cpp_type = CppArrayType(
-                            element_type=gs_sym.cpp_type, extents=extents)
-                    else:
-                        hp.cpp_type = gs_sym.cpp_type
 
         # ── Parameters ──
         assumed_char = getattr(ctx, 'assumed_char_params', {}) or {}

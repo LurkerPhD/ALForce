@@ -4,9 +4,8 @@ HIR → CppIR lowering pass.
 Takes the parse_result dict (with ctx fully populated by prior passes)
 and produces CppTranslationUnit objects ready for the emitter.
 
-Delegates to ``FortranToCppTransformer`` for the actual Fortran→C++
-lowering, but passes through the ctx so the transformer consumes
-pass-computed data instead of re-deriving it.
+Direct HIR lowering (``_lower_hir_units``) converts typed HIR
+nodes directly to CppIR using ``src.lowering.*`` modules.
 """
 
 from __future__ import annotations
@@ -14,7 +13,14 @@ from typing import Dict, List, Optional, Any
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector, SourceLocation
-from src.cpp_ir.nodes import CppTranslationUnit
+from src.cpp_ir.nodes import (CppTranslationUnit, CppExternBlock,
+    CppFunction, CppParam, CppStatement, CppVarDecl, CppExprStmt,
+    CppCompound, CppFor, CppIf, CppGoto, CppReturn, CppGlobalVar,
+    CppCommonBlock, CppStructDef, CppLabel, CppSwitch, CppCase)
+from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
+    CppArrayType, CppStringType)
+from src.cpp_ir.expressions import CppRawExpr
+from src.abi.mangle import safe_ident as _safe_ident
 
 
 class LowerToCppIRPass(Pass):
@@ -35,80 +41,30 @@ class LowerToCppIRPass(Pass):
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         self._dc = DiagnosticCollector()
 
-        from src.transformer.transformer import FortranToCppTransformer
-        from src.cpp_ir.emitter import CppEmitter
-        from src.cpp_ir.validation import validate_translation_unit
-        from src.semantic.analyzer import SemanticAnalyzer
-        import os
+        # ── Direct HIR lowering (ONLY path) ──
+        hir_units = getattr(ctx, 'hir_units', None)
+        if not hir_units:
+            self._dc.error("E040", "No HIR units available — cannot lower",
+                           SourceLocation(file="<pipeline>"))
+            ctx._cpp_units = []
+            ctx._shared_headers = {}
+            ctx._lower_errors = [("<pipeline>", "No HIR units")]
+            return PassResult.success(input_data)
 
-        config = {
-            "int_width": ctx.int_width,
-            "real_width": ctx.real_width,
-            "name_suffix": ctx.name_suffix,
-            "fortran_compiler": ctx.fortran_compiler,
-            "saveall": ctx.fno_automatic,
-        }
-
-        # Semantic analysis (still needed for _elemental_funcs, call_graph)
-        file_asts = []
-        for finfo in input_data.get("files", []):
-            if finfo.get("status") != "ok":
-                continue
-            file_asts.append({
-                "file_id": finfo["id"],
-                "source_path": finfo.get("source_path", ""),
-                "units": finfo.get("units", []),
-            })
-        analyzer = SemanticAnalyzer()
-        analyze_result = analyzer.analyze(file_asts)
-
-        xform_dc = DiagnosticCollector()
-        transformer = FortranToCppTransformer(config, diagnostics=xform_dc, ctx=ctx)
-        transformer.build_cross_file_map(input_data)
-
-        # Module proc map
-        module_proc_map = {}
-        for finfo in input_data.get("files", []):
-            for unit in finfo.get("units", []):
-                if unit.get("__type__") == "Module":
-                    mn = unit.get("name", "").lower()
-                    for c in unit.get("contains", []):
-                        cn = c.get("name", "").lower()
-                        if cn:
-                            module_proc_map[cn] = mn
-        transformer._module_proc_map = module_proc_map
-
-        # Lower each file
-        cpp_units: List[CppTranslationUnit] = []
-        errors = []
-        for finfo in input_data.get("files", []):
-            if finfo.get("status") != "ok":
-                continue
-            sp = finfo.get("source_path", "")
-            try:
-                tu = transformer.transform_file(finfo, analyze_result)
-            except Exception as e:
-                errors.append((sp, str(e)))
-                continue
-            if tu is None:
-                errors.append((sp, "transformer returned None"))
-                continue
-            try:
-                validate_translation_unit(tu)
-            except Exception as ve:
-                self._dc.warning("W020", f"IR validation: {ve}",
-                                 SourceLocation(file=sp))
-            cpp_units.append(tu)
+        cpp_units, errors = self._lower_hir_units(ctx, input_data)
 
         if errors:
             for sp, err in errors:
                 self._dc.error("E030", f"Lowering failed for {sp}: {err}",
                                SourceLocation(file=sp))
 
-        # Collect shared headers (COMMON blocks)
+        # ── Shared headers (COMMON blocks) ──
+        from src.cpp_ir.emitter import CppEmitter
         all_cbs = []
         for tu in cpp_units:
-            all_cbs.extend(tu.common_blocks)
+            for cb in tu.common_blocks:
+                if hasattr(cb, 'cpp_name'):
+                    all_cbs.append(cb)
         shared = {}
         if all_cbs:
             emitter = CppEmitter()
@@ -121,9 +77,632 @@ class LowerToCppIRPass(Pass):
             shared["common_blocks.h"] = emitter.emit_common_blocks_header(uq)
             shared["common_blocks.cpp"] = emitter.emit_common_blocks_source(uq)
 
-        # Store result in ctx for emitter
         ctx._cpp_units = cpp_units
         ctx._shared_headers = shared
         ctx._lower_errors = errors
-
         return PassResult.success(input_data)
+
+    # ── Path 1: Direct HIR lowering ──────────────────────────────────
+
+    def _lower_hir_units(self, ctx: PassContext, input_data: dict
+                         ) -> tuple:  # (List[CppTranslationUnit], errors)
+        """Lower HIR units directly to CppIR, bypassing the transformer."""
+        from src.cpp_ir.validation import validate_translation_unit
+        from src.hir.nodes import (HirUnit, HirUnitKind, HirStmt,
+            HirAssignment, HirCall, HirIf, HirDoLoop, HirGoto,
+            HirReturn, HirStop, HirContinue, HirDeclaration, HirIoStmt,
+            HirArithmeticIf, HirExit, HirCycle, HirSelectCase)
+
+        cpp_units: List[CppTranslationUnit] = []
+        errors = []
+
+        # Group units by source file
+        h_units = getattr(ctx, 'hir_units', [])
+        file_units: Dict[str, List[HirUnit]] = {}
+        for hu in h_units:
+            sf = hu.source_file or "_unknown_"
+            file_units.setdefault(sf, []).append(hu)
+
+        for source_path, units in file_units.items():
+            import os
+            base = os.path.splitext(os.path.basename(source_path))[0]
+
+            # ── Map file_id → source_path from parse_result ──
+            file_id_map = {}
+            for finfo in input_data.get("files", []):
+                file_id_map[finfo.get("source_path", "")] = finfo.get("id", "")
+
+            extern_blocks = []
+            global_vars = []
+            common_refs = []
+            includes = []
+            forward_decls = []
+            struct_defs = []
+            file_level_static_vars: List[CppGlobalVar] = []
+
+            for hu in units:
+                try:
+                    # Get EQUIVALENCE groups for this unit
+                    equiv_groups = []
+                    file_id = file_id_map.get(source_path, "")
+                    eq_map = getattr(ctx, 'equiv_groups', {}) or {}
+                    for (fid, uname), groups in eq_map.items():
+                        if fid == file_id and uname.lower() == hu.name.lower():
+                            equiv_groups = groups
+                            break
+
+                    # Get COMMON blocks (CppCommonBlock objects from CommonLoweringPass)
+                    local_commons = list(getattr(ctx, 'common_blocks_ir', []) or [])
+
+                    funcs = self._lower_hir_unit_full(hu, ctx, equiv_groups, local_commons, file_level_static_vars, file_id, source_path)
+                    if not funcs:
+                        continue
+                    for func in funcs:
+                        block = CppExternBlock(functions=[func])
+                        extern_blocks.append(block)
+                except Exception as e:
+                    errors.append((source_path, f"HIR lowering: {e}"))
+                    import traceback
+                    traceback.print_exc()
+                    continue
+
+            if not extern_blocks:
+                errors.append((source_path, "HIR lowering produced no functions"))
+                continue
+
+            # PARAMETER globals + ENTRY shared statics
+            param_globals = getattr(ctx, 'param_globals', None) or []
+            for vname, cpp_type, init_str in param_globals:
+                global_vars.append(CppGlobalVar(
+                    name=_safe_ident(vname), type=cpp_type,
+                    is_static=True, is_extern=False, init=init_str))
+            global_vars.extend(file_level_static_vars)
+
+            # COMMON block refs
+            for cb in local_commons:
+                common_refs.append(cb)
+
+            tu = CppTranslationUnit(
+                source_path=source_path, header_name=f"{base}.h",
+                compiler=ctx.fortran_compiler,
+                includes=includes, extern_c_blocks=extern_blocks,
+                global_vars=global_vars, common_blocks=common_refs,
+                forward_decls=forward_decls, struct_defs=struct_defs,
+            )
+            try:
+                validate_translation_unit(tu)
+            except Exception as ve:
+                self._dc.warning("W020", f"IR validation: {ve}",
+                                 SourceLocation(file=source_path))
+            cpp_units.append(tu)
+
+        return cpp_units, errors
+
+    def _lower_hir_unit_full(self, hu, ctx: PassContext,
+                             equiv_groups: List[list],
+                             common_blocks: List[CppCommonBlock],
+                             file_static_vars: List[CppGlobalVar],
+                             file_id: str = "",
+                             source_path: str = "",
+                             ) -> List[CppFunction]:
+        """Convert a HirUnit to one or more CppFunctions.
+
+        Handles EQUIVALENCE aliases, COMMON refs, and ENTRY points.
+        Returns a list of CppFunctions (multiple if unit has ENTRY points).
+        """
+        from src.hir.nodes import (HirUnitKind, HirEntry)
+
+        is_func = hu.kind == HirUnitKind.FUNCTION
+        is_prog = hu.kind == HirUnitKind.PROGRAM
+        name = hu.name.lower() if hu.name else "unnamed"
+        declared: Dict[str, CppType] = {}
+
+        # ── Pre-populate implicit variables ──
+        implicit_types = getattr(ctx, 'implicit_types', {}) or {}
+        unit_implicit = implicit_types.get((file_id, hu.name), {})
+        for vname, cpp_type in unit_implicit.items():
+            declared[vname.lower()] = cpp_type
+
+        # ── Lower body ──
+        body = self._lower_hir_body(hu.body, hu, ctx, declared)
+
+        # Inject declarations for implicit vars that were not explicitly declared
+        implicit_decls: List[CppStatement] = []
+        for vname, cpp_type in unit_implicit.items():
+            if vname.lower() not in {d.name.lower() for d in body if isinstance(d, CppVarDecl)}:
+                if not any(isinstance(s, CppVarDecl) and s.name.lower() == vname.lower() for s in body):
+                    implicit_decls.append(CppVarDecl(
+                        name=_safe_ident(vname.lower()),
+                        type=cpp_type,
+                        init="{0}",
+                    ))
+        body = implicit_decls + body
+
+        # ── If unit has ENTRY points, hoist shared variables to file statics ──
+        shared_var_names: set = set()
+        if hu.entries:
+            # Collect entry param names
+            entry_param_names = set()
+            for entry in hu.entries:
+                for hp in entry.params:
+                    entry_param_names.add(hp.name.lower())
+            # Hoist all non-param, non-common local vars to file scope
+            for vname, cpp_type in declared.items():
+                if vname in entry_param_names:
+                    continue
+                safe_vname = _safe_ident(vname)
+                shared_var_names.add(safe_vname)
+                init_str = "{}"
+                if cpp_type and hasattr(cpp_type, 'extents') and cpp_type.extents:
+                    # Array: no init in global (handled by constructor)
+                    pass
+                file_static_vars.append(CppGlobalVar(
+                    name=safe_vname, type=cpp_type,
+                    is_static=True, init="{0}",
+                ))
+            # Remove shared var declarations from main body
+            body = [s for s in body
+                    if not (isinstance(s, CppVarDecl) and s.name.lower() in shared_var_names)]
+
+        # ── EQUIVALENCE aliases ──
+        if equiv_groups:
+            from src.lowering.equiv import emit_equiv_aliases
+            emit_equiv_aliases(body, equiv_groups, declared,
+                               symtab=None, int_width=ctx.int_width)
+
+        # ── COMMON refs ──
+        common_body: List[CppStatement] = []
+        for cb in common_blocks:
+            if hasattr(cb, 'members') and hasattr(cb, 'cpp_name'):
+                for m in cb.members:
+                    if hasattr(m, 'name') and m.name:
+                        common_body.append(CppExprStmt(expr_obj=CppRawExpr(
+                            text=f"f2c_integer& {m.name.lower()} = *reinterpret_cast<f2c_integer*>({cb.cpp_name});")))
+        body = common_body + body
+
+        # ── Parameters ──
+        params = []
+        for hp in hu.params:
+            cpp_type = hp.cpp_type or CppFundamentalType("void", 0)
+            params.append(CppParam(name=hp.name.lower(), type=cpp_type,
+                                   is_void_ptr=hp.is_void_ptr if hasattr(hp, 'is_void_ptr') else False))
+
+        ret_type = hu.return_type if is_func and hu.return_type else CppFundamentalType("void", 0)
+
+        func_name = "main" if is_prog else (
+            f"{name}_" if is_func else f"F2C_ABI_PROC({name})")
+        if is_prog:
+            ret_type = CppFundamentalType("int", 4)
+
+        functions = [CppFunction(
+            name=func_name,
+            return_type=ret_type,
+            params=params,
+            body=body,
+        )]
+
+        # ── ENTRY points ──
+        if hu.entries:
+            for entry in hu.entries:
+                entry_func = self._lower_hir_entry(hu, entry, ctx, declared,
+                                                   common_blocks, equiv_groups,
+                                                   file_static_vars)
+                if entry_func:
+                    functions.append(entry_func)
+
+        return functions
+
+    def _lower_hir_entry(self, hu, entry, ctx: PassContext,
+                         declared: Dict[str, CppType],
+                         common_blocks: List[CppCommonBlock],
+                         equiv_groups: List[list],
+                         file_static_vars: List[CppGlobalVar]
+                         ) -> Optional[CppFunction]:
+        """Lower a single ENTRY point to CppFunction."""
+        from src.hir.nodes import HirEntry
+
+        ename = entry.name.lower()
+        body_index = entry.body_index
+
+        # Entry params
+        entry_params = []
+        for hp in entry.params:
+            cpp_type = hp.cpp_type or CppFundamentalType("void", 0)
+            entry_params.append(CppParam(name=hp.name.lower(), type=cpp_type,
+                                         is_void_ptr=hp.is_void_ptr if hasattr(hp, 'is_void_ptr') else False))
+
+        # Lower body from entry point onward
+        entry_body: List[CppStatement] = []
+        entry_declared: Dict[str, CppType] = dict(declared)
+        for i in range(body_index, len(hu.body)):
+            stmt = hu.body[i]
+            result = self._lower_hir_stmt(stmt, hu, ctx, entry_declared)
+            if result:
+                if isinstance(result, list):
+                    entry_body.extend(result)
+                else:
+                    entry_body.append(result)
+
+        # EQUIVALENCE aliases for entry body
+        if equiv_groups:
+            from src.lowering.equiv import emit_equiv_aliases
+            emit_equiv_aliases(entry_body, equiv_groups, entry_declared,
+                               symtab=None, int_width=ctx.int_width)
+
+        # COMMON refs for entry
+        common_stmts: List[CppStatement] = []
+        for cb in common_blocks:
+            if hasattr(cb, 'members') and hasattr(cb, 'cpp_name'):
+                for m in cb.members:
+                    if hasattr(m, 'name') and m.name:
+                        common_stmts.append(CppExprStmt(expr_obj=CppRawExpr(
+                            text=f"f2c_integer& {m.name.lower()} = *reinterpret_cast<f2c_integer*>({cb.cpp_name});")))
+        entry_body = common_stmts + entry_body
+
+        return CppFunction(
+            name=f"F2C_ABI_PROC({ename})",
+            return_type=CppFundamentalType("void", 0),
+            params=entry_params,
+            body=entry_body,
+        )
+
+    def _lower_hir_body(self, body_stmts: list, hu, ctx: PassContext,
+                        declared: Dict[str, CppType]) -> List[CppStatement]:
+        """Lower a list of HirStmt to CppStatement list."""
+        result: List[CppStatement] = []
+        for stmt in body_stmts:
+            r = self._lower_hir_stmt(stmt, hu, ctx, declared)
+            if r:
+                if isinstance(r, list):
+                    result.extend(r)
+                else:
+                    result.append(r)
+        return result
+
+    def _lower_hir_stmt(self, stmt, hu, ctx: PassContext,
+                        declared: Dict[str, CppType]) -> Optional[Any]:
+        """Lower a single HirStmt to CppStatement(s)."""
+        from src.hir.nodes import (HirAssignment, HirCall, HirIf, HirDoLoop,
+            HirGoto, HirReturn, HirStop, HirContinue, HirDeclaration,
+            HirIoStmt, HirArithmeticIf, HirSelectCase)
+
+        # Handle labels (only at top level, not recursive)
+        if stmt.label and not getattr(stmt, '_label_emitted', False):
+            # Mark and recurse without label
+            try:
+                stmt._label_emitted = True
+            except AttributeError:
+                pass
+            lbl_stmt = CppLabel(label=stmt.label)
+            inner = self._lower_hir_stmt(stmt, hu, ctx, declared)
+            if inner:
+                return [lbl_stmt] + (inner if isinstance(inner, list) else [inner])
+            return [lbl_stmt]
+
+        if isinstance(stmt, HirDeclaration):
+            return self._lower_hir_decl(stmt, ctx, declared)
+        elif isinstance(stmt, HirAssignment):
+            return self._lower_hir_assign(stmt, ctx)
+        elif isinstance(stmt, HirCall):
+            return self._lower_hir_call(stmt, ctx)
+        elif isinstance(stmt, HirIf):
+            return self._lower_hir_if(stmt, hu, ctx, declared)
+        elif isinstance(stmt, HirDoLoop):
+            return self._lower_hir_do(stmt, hu, ctx, declared)
+        elif isinstance(stmt, HirGoto):
+            target = getattr(stmt, 'target_label', 0)
+            if target:
+                return [CppGoto(label=f"label_{target}")]
+            return None
+        elif isinstance(stmt, HirReturn):
+            is_prog = hu.kind == HirUnitKind.PROGRAM if hasattr(hu, 'kind') else False
+            return [CppReturn(value="0" if is_prog else "")]
+        elif isinstance(stmt, HirStop):
+            return [CppExprStmt(expr_obj=CppRawExpr(text="f2c::stop(0);"))]
+        elif isinstance(stmt, HirContinue):
+            return None
+        elif isinstance(stmt, HirIoStmt):
+            return self._lower_hir_io(stmt, ctx)
+        elif isinstance(stmt, HirArithmeticIf):
+            cond = self._hir_expr_str(stmt.condition)
+            if cond:
+                lines = [
+                    f"if ({cond} < 0) goto label_{stmt.neg_label};",
+                    f"if ({cond} == 0) goto label_{stmt.zero_label};",
+                    f"goto label_{stmt.pos_label};",
+                ]
+                return [CppExprStmt(expr_obj=CppRawExpr(text="\n".join(lines)))]
+        elif isinstance(stmt, HirSelectCase):
+            return self._lower_hir_select_case(stmt, hu, ctx, declared)
+        return None
+
+    # ── HirStmt → CppIR helpers ──────────────────────────────────────
+
+    def _lower_hir_decl(self, stmt, ctx, declared: Dict[str, CppType]):
+        """Lower HirDeclaration to CppVarDecl list."""
+        stmts = []
+        for sym in stmt.variables:
+            vname = sym.name.lower()
+
+            # Resolve cpp_type: prefer sym.cpp_type, then derive from var_type/kind/length
+            cpp_type = sym.cpp_type
+            if cpp_type is None:
+                vt = stmt.var_type.upper() if stmt.var_type else "INTEGER"
+                kind = stmt.kind or 0
+                length = stmt.length or 0
+                if vt == "CHARACTER" and length > 0:
+                    cpp_type = CppStringType(length=length)
+                elif vt in ("DOUBLE PRECISION", "DOUBLE"):
+                    cpp_type = CppFundamentalType("f2c_double", 8)
+                elif vt in ("REAL",):
+                    cpp_type = CppFundamentalType("f2c_real", ctx.real_width or 4)
+                elif vt == "LOGICAL":
+                    cpp_type = CppFundamentalType("f2c_logical", 4)
+                else:
+                    cpp_type = CppFundamentalType("f2c_integer", ctx.int_width or 4)
+
+            # Resolve array type from is_array + dimensions
+            if sym.is_array and sym.dimensions:
+                extents = []
+                for d in sym.dimensions:
+                    lo = d.lower if d.lower is not None else 1
+                    hi = d.upper if d.upper is not None else 0
+                    # Fortran "A(5)" → lower=hi=5 in HIR; fix up: extent is hi
+                    if lo == hi and lo > 1:
+                        extents.append(str(hi))
+                    elif hi > 0:
+                        extents.append(str(hi - lo + 1))
+                    else:
+                        extents.append("0")  # assumed/unknown
+                cpp_type = CppArrayType(element_type=cpp_type, extents=extents)
+
+            is_array = isinstance(cpp_type, CppArrayType)
+            init_val = sym.init_value
+            init_str = None
+            if init_val is not None:
+                init_str = self._hir_expr_str(init_val)
+            safe_name = _safe_ident(vname)
+            if is_array:
+                stmts.append(CppVarDecl(name=safe_name, type=cpp_type, init=None))
+                if init_str is not None:
+                    stmts.append(CppExprStmt(expr_obj=CppRawExpr(text=f"{safe_name} = {init_str}")))
+            else:
+                stmts.append(CppVarDecl(name=safe_name, type=cpp_type, init=init_str))
+            declared[vname] = cpp_type
+        return stmts if stmts else None
+
+    def _lower_hir_assign(self, stmt, ctx):
+        """Lower HirAssignment to CppExprStmt."""
+        tgt = self._hir_expr_str(stmt.target)
+        val = self._hir_expr_str(stmt.value)
+        if tgt and val:
+            return [CppExprStmt(expr_obj=CppRawExpr(text=f"{tgt} = {val}"))]
+        return None
+
+    def _lower_hir_call(self, stmt, ctx):
+        """Lower HirCall to CppExprStmt."""
+        name = stmt.name.lower()
+        args = [self._hir_expr_str(a) for a in stmt.args]
+        args = [a for a in args if a is not None]
+        call_args = ", ".join(args)
+        return [CppExprStmt(expr_obj=CppRawExpr(text=f"{name}_({call_args})"))]
+
+    def _lower_hir_if(self, stmt, hu, ctx, declared):
+        """Lower HirIf to CppIf."""
+        cond = self._hir_expr_str(stmt.condition)
+        if cond is None:
+            return None
+        then_body = []
+        for s in stmt.then_body:
+            r = self._lower_hir_stmt(s, hu, ctx, declared)
+            if r:
+                then_body.extend(r if isinstance(r, list) else [r])
+        else_body = []
+        for s in stmt.else_body:
+            r = self._lower_hir_stmt(s, hu, ctx, declared)
+            if r:
+                else_body.extend(r if isinstance(r, list) else [r])
+        if else_body:
+            return [CppIf(cond_obj=CppRawExpr(text=cond), then_body=then_body, else_body=else_body)]
+        return [CppIf(cond_obj=CppRawExpr(text=cond), then_body=then_body)]
+
+    def _lower_hir_do(self, stmt, hu, ctx, declared):
+        """Lower HirDoLoop to CppFor."""
+        var = stmt.var_name
+        start = self._hir_expr_str(stmt.start) if stmt.start else "1"
+        end = self._hir_expr_str(stmt.end) if stmt.end else "1"
+        step = self._hir_expr_str(stmt.step) if stmt.step else None
+
+        body = []
+        for s in stmt.body:
+            r = self._lower_hir_stmt(s, hu, ctx, declared)
+            if r:
+                body.extend(r if isinstance(r, list) else [r])
+
+        if start is None or end is None:
+            return None
+
+        init = f"f2c_integer {var} = {start}"
+        cond = f"{var} <= {end}"
+        incr = f"{var} += {step}" if step else f"++{var}"
+        return [CppFor(init=init, cond_obj=CppRawExpr(text=cond), incr=incr, body=body)]
+
+    def _lower_hir_io(self, stmt, ctx):
+        """Lower HirIoStmt using io.py module."""
+        from src.lowering.io import transform_io as _io_xform
+        from src.lowering.context import LoweringContext
+
+        # Build the dict format io.py expects
+        io_dict = {
+            "__type__": "IoStatement",
+            "io_type": stmt.io_type,
+            "unit": stmt.unit,
+            "fmt": stmt.fmt or "*",
+            "fmt_label": stmt.fmt_label,
+            "io_list": [self._hir_expr_to_dict(e) for e in stmt.io_list],
+            "err_label": stmt.err_label,
+            "end_label": stmt.end_label,
+            "iostat_var": stmt.iostat_var,
+            "advance": getattr(stmt, 'advance', ''),
+            "file": stmt.file,
+            "status": stmt.status,
+            "access": stmt.access,
+            "form": stmt.form,
+            "recl": stmt.recl,
+            "internal_file": getattr(stmt, 'internal_file', None),
+        }
+        # Clean None values
+        io_dict = {k: v for k, v in io_dict.items() if v is not None and v != ""}
+
+        lctx = LoweringContext(
+            format_labels={stmt.fmt_label: ""} if stmt.fmt_label else {},
+            cat_counter=0,
+        )
+        return _io_xform(io_dict, lctx)
+
+    def _lower_hir_select_case(self, stmt, hu, ctx, declared):
+        """Lower HirSelectCase to CppSwitch."""
+        from src.hir.nodes import HirSelectCase, HirCase
+
+        expr_obj = self._hir_expr_str(stmt.expression)
+        if expr_obj is None:
+            return None
+
+        cpp_cases = []
+        for case in stmt.cases:
+            body_stmts = []
+            for s in case.body:
+                r = self._lower_hir_stmt(s, hu, ctx, declared)
+                if r:
+                    body_stmts.extend(r if isinstance(r, list) else [r])
+
+            for sel in case.selectors:
+                if sel.is_default:
+                    cpp_cases.append(CppCase(value="", body=list(body_stmts), is_default=True))
+                elif sel.low is not None:
+                    val = self._hir_expr_str(sel.low)
+                    if sel.high is not None:
+                        hi = self._hir_expr_str(sel.high)
+                        val = f"{val} ... {hi}"
+                    cpp_cases.append(CppCase(value=val or "?", body=list(body_stmts)))
+
+        # Default body (from HirSelectCase.default_body)
+        if stmt.default_body:
+            def_stmts = []
+            for s in stmt.default_body:
+                r = self._lower_hir_stmt(s, hu, ctx, declared)
+                if r:
+                    def_stmts.extend(r if isinstance(r, list) else [r])
+            cpp_cases.append(CppCase(value="", body=def_stmts, is_default=True))
+
+        return [CppSwitch(cases=cpp_cases, expr_obj=CppRawExpr(text=expr_obj))]
+
+    def _hir_expr_to_dict(self, expr):
+        """Convert HirExpr back to Fortran dict AST format for io.py compatibility."""
+        if expr is None:
+            return None
+        from src.hir.nodes import (HirLiteral, HirVariable, HirArrayRef,
+            HirBinaryOp, HirFunctionCall)
+
+        if isinstance(expr, HirLiteral):
+            return {"__type__": "Literal", "lit_type": expr.lit_type, "value": expr.value}
+        elif isinstance(expr, HirVariable):
+            return {"__type__": "Identifier", "name": expr.name}
+        elif isinstance(expr, HirArrayRef):
+            indices = [self._hir_expr_to_dict(i) for i in expr.indices]
+            return {"__type__": "ArrayRef", "name": expr.name, "indices": indices}
+        elif isinstance(expr, HirBinaryOp):
+            return {"__type__": "BinaryOp", "op": expr.op,
+                    "left": self._hir_expr_to_dict(expr.left),
+                    "right": self._hir_expr_to_dict(expr.right)}
+        elif isinstance(expr, HirFunctionCall):
+            return {"__type__": "FunctionCall", "name": expr.name,
+                    "args": [self._hir_expr_to_dict(a) for a in expr.args],
+                    "is_intrinsic": expr.is_intrinsic}
+        # Fallback: simple string representation
+        return {"__type__": "Identifier", "name": str(expr)}
+
+    # ── Expression helper ────────────────────────────────────────────
+
+    def _hir_expr_str(self, expr) -> Optional[str]:
+        """Convert a HirExpr to a C++ expression string."""
+        if expr is None:
+            return None
+        from src.hir.nodes import (HirLiteral, HirVariable, HirArrayRef,
+            HirSubstringRef, HirBinaryOp, HirUnaryOp, HirFunctionCall,
+            HirArrayConstructor)
+
+        if isinstance(expr, HirLiteral):
+            return self._hir_literal_str(expr)
+        elif isinstance(expr, HirVariable):
+            return expr.name.lower()
+        elif isinstance(expr, HirArrayRef):
+            indices = [self._hir_expr_str(i) or "?" for i in expr.indices]
+            return f"{expr.name.lower()}({', '.join(indices)})"
+        elif isinstance(expr, HirSubstringRef):
+            lo = self._hir_expr_str(expr.start)
+            hi = self._hir_expr_str(expr.end)
+            if lo and hi:
+                return f"{expr.name.lower()}.substr({lo}, {hi})"
+            return expr.name.lower()
+        elif isinstance(expr, HirBinaryOp):
+            left = self._hir_expr_str(expr.left)
+            right = self._hir_expr_str(expr.right)
+            if left is None or right is None:
+                return None
+            op = expr.op
+            # Map Fortran ops to C++
+            op_map = {"+": "+", "-": "-", "*": "*", "/": "/", "**": "pow",
+                      ".EQ.": "==", ".NE.": "!=", ".LT.": "<", ".LE.": "<=",
+                      ".GT.": ">", ".GE.": ">=", ".AND.": "&&", ".OR.": "||",
+                      "//": "+"}
+            cpp_op = op_map.get(op, op)
+            if op == "**":
+                return f"f2c::pow({left}, {right})"
+            return f"({left} {cpp_op} {right})"
+        elif isinstance(expr, HirUnaryOp):
+            operand = self._hir_expr_str(expr.operand)
+            if operand is None:
+                return None
+            op = expr.op
+            if op == "-": return f"(-{operand})"
+            if op == ".NOT.": return f"(!{operand})"
+            return f"({op}{operand})"
+        elif isinstance(expr, HirFunctionCall):
+            args = [self._hir_expr_str(a) or "" for a in expr.args]
+            name = expr.name.lower()
+            # Intrinsic function → use C++ name, not ABI mangled name
+            if expr.is_intrinsic:
+                from src.ast_nodes import FORTRAN_INTRINSIC_TO_C
+                c_name = FORTRAN_INTRINSIC_TO_C.get(expr.name.upper())
+                if c_name:
+                    return f"{c_name}({', '.join(args)})"
+            # Regular function → ABI mangled: name_
+            return f"{name}_({', '.join(args)})"
+        elif isinstance(expr, HirArrayConstructor):
+            vals = [self._hir_expr_str(v) or "0" for v in expr.elements]
+            return "{" + ", ".join(vals) + "}"
+        elif hasattr(expr, 'value'):
+            return str(expr.value)
+        return str(expr)
+
+    def _hir_literal_str(self, expr) -> str:
+        """Convert HirLiteral to C++ literal string."""
+        lit_type = expr.lit_type.upper() if expr.lit_type else "INTEGER"
+        value = expr.value
+        if lit_type in ("INTEGER",):
+            return str(value)
+        elif lit_type in ("REAL", "DOUBLE"):
+            v = str(value)
+            if "." not in v and "e" not in v.lower():
+                v += ".0"
+            return v
+        elif lit_type == "LOGICAL":
+            return "true" if str(value).upper() in (".TRUE.", "TRUE", "T", ".T.") else "false"
+        elif lit_type == "CHARACTER":
+            s = str(value)
+            if (s.startswith("'") and s.endswith("'")) or (s.startswith('"') and s.endswith('"')):
+                s = s[1:-1]
+            s = s.replace("\\", "\\\\").replace('"', '\\"')
+            return f'"{s}"'
+        return str(value)

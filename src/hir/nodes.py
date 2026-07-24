@@ -223,6 +223,23 @@ class HirContinue(HirStmt):
 
 
 @dataclass
+class HirDeclaration(HirStmt):
+    """Variable / type / COMMON / PARAMETER / IMPLICIT declaration.
+
+    This covers ALL Fortran declaration forms.  The ``var_type``
+    discriminates: "INTEGER", "REAL", "CHARACTER", "COMMON",
+    "PARAMETER", "IMPLICIT", "SAVE", "EXTERNAL", "DIMENSION", etc.
+    """
+    var_type: str = ""                     # Fortran type keyword
+    kind: int = 0                          # e.g. INTEGER*8 → kind=8
+    length: int = 0                        # e.g. CHARACTER*10 → length=10
+    variables: List[HirSymbol] = field(default_factory=list)
+    common_name: str = ""                  # for COMMON blocks
+    implicit_rules: Dict[str, str] = field(default_factory=dict)  # first_letter → type
+    attributes: List[str] = field(default_factory=list)  # SAVE, PARAMETER, ALLOCATABLE...
+
+
+@dataclass
 class HirCycle(HirStmt):
     """CYCLE [construct_name]."""
     construct_name: str = ""

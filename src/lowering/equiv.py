@@ -1,0 +1,280 @@
+"""
+EQUIVALENCE code generation: Fortran EQUIVALENCE groups → CppIR aliases.
+
+Extracted from ``FortranToCppTransformer._emit_equiv_aliases``.
+"""
+
+from __future__ import annotations
+from typing import Dict, List, Optional, Any
+
+from src.cpp_ir.nodes import (CppStatement, CppVarDecl, CppExprStmt,
+                               CppCommonBlock, CppIf, CppCompound, CppFor,
+                               CppGoto, CppSwitch, CppLabel)
+from src.cpp_ir.cpp_types import CppFundamentalType, CppStringType, CppType
+from src.cpp_ir.expressions import CppRawExpr
+from src.lowering.expr import expr_str as _expr_str, dim_to_str as _dim_to_str
+
+
+def _cpp_type_name(t: CppType) -> str:
+    """Get C++ type name from a CppType."""
+    if hasattr(t, 'name'):
+        return t.name
+    return str(t)
+
+
+def emit_equiv_aliases(body_stmts: List[CppStatement],
+                       equiv_groups: List[list],
+                       declared: Dict[str, CppType],
+                       symtab=None,
+                       int_width: int = 4,
+                       common_member_dims: dict = None,
+                       diagnostics=None):
+    """Emit EQUIVALENCE reference aliases as CppExprStmts.
+
+    For each equivalence group, the first variable is the "primary"
+    and subsequent variables get reference aliases.  When the same
+    alias name appears in multiple groups (transitive equivalence),
+    only the first alias is emitted.
+
+    Args:
+        body_stmts: Mutable list — alias stmts are inserted in-place.
+        equiv_groups: List of EQUIVALENCE groups, each a list of member dicts.
+        declared: Map of variable name → CppType.
+        symtab: SymbolTable for lookups.
+        int_width: Integer width in bytes.
+        common_member_dims: Dict of COMMON member dimension info.
+        diagnostics: DiagnosticCollector for error reporting.
+    """
+    if common_member_dims is None:
+        common_member_dims = {}
+
+    # Reorder equivalence groups: prefer COMMON-backed members as primary.
+    for gi, group in enumerate(equiv_groups):
+        if len(group) < 2:
+            continue
+        common_primary_idx = -1
+        for mi, member in enumerate(group):
+            mname = member.get("name", "") if isinstance(member, dict) else ""
+            if mname:
+                msym = symtab.lookup(mname.lower()) if symtab else None
+                if msym and msym.is_common:
+                    common_primary_idx = mi
+                    break
+        if common_primary_idx > 0:
+            equiv_groups[gi] = [group[common_primary_idx]] + [
+                m for i, m in enumerate(group) if i != common_primary_idx
+            ]
+
+    # Recalculate aliased names from potentially reordered groups
+    aliased_names = set()
+    for group in equiv_groups:
+        for member in group[1:]:
+            mname = member.get("name", "") if isinstance(member, dict) else ""
+            if mname:
+                aliased_names.add(mname.lower())
+
+    # Topological sort: groups where a member's primary is also an alias
+    # in another group must be emitted after that group.
+    all_primaries = {g[0].get("name", "").lower() if isinstance(g[0], dict) else "" for g in equiv_groups}
+    equiv_groups.sort(key=lambda g: (
+        1 if (g[0].get("name", "").lower() if isinstance(g[0], dict) else "") in aliased_names else 0,
+    ))
+
+    # Recalculate aliased names after sorting
+    aliased_names = set()
+    for group in equiv_groups:
+        for member in group[1:]:
+            mname = member.get("name", "") if isinstance(member, dict) else ""
+            if mname:
+                aliased_names.add(mname.lower())
+
+    # Detect EQUIVALENCE groups where CHARACTER variables of different
+    # sizes share storage.
+    char_equiv_groups: set = set()
+    for group in equiv_groups:
+        if len(group) < 2:
+            continue
+        primary = group[0].get("name", "") if isinstance(group[0], dict) else ""
+        primary_low = primary.lower()
+        for member in group[1:]:
+            mname = member.get("name", "") if isinstance(member, dict) else ""
+            if not mname:
+                continue
+            mlow = mname.lower()
+            prim_type = declared.get(primary_low)
+            alias_type = declared.get(mlow)
+            if (isinstance(prim_type, CppStringType) and isinstance(alias_type, CppStringType)
+                    and prim_type.length != alias_type.length):
+                char_equiv_groups.add((primary_low, mlow))
+                aliased_names.add(primary_low)
+
+    # Check for complex EQUIVALENCE with array-element + substring offsets
+    for group in equiv_groups:
+        if len(group) < 2:
+            continue
+        prim_idx = group[0].get("indices", []) if isinstance(group[0], dict) else []
+        prim_ss = group[0].get("substr_start") if isinstance(group[0], dict) else None
+        if prim_idx and (prim_ss is not None):
+            for member in group[1:]:
+                memb_idx = member.get("indices", []) if isinstance(member, dict) else []
+                if memb_idx:
+                    if diagnostics:
+                        diagnostics.error("E032",
+                            "EQUIVALENCE with array-element + substring offsets not supported")
+                    raise NotImplementedError(
+                        "EQUIVALENCE with array-element + substring offsets not supported")
+
+    # Remove CppVarDecl for aliased names (they become reference aliases)
+    body_stmts[:] = [s for s in body_stmts
+                     if not (isinstance(s, CppVarDecl) and s.name.lower() in aliased_names)]
+
+    # Find position after the last CppVarDecl
+    insert_pos = 0
+    for i, s in enumerate(body_stmts):
+        if isinstance(s, CppVarDecl):
+            insert_pos = i + 1
+
+    alias_stmts: List[CppStatement] = []
+    emitted_aliases: set = set()
+
+    for group in equiv_groups:
+        if len(group) < 2:
+            continue
+        primary = group[0].get("name", "") if isinstance(group[0], dict) else ""
+        primary_idx = group[0].get("indices", []) if isinstance(group[0], dict) else []
+        primary_low = primary.lower()
+        if not primary:
+            continue
+        primary_name = primary_low
+
+        for member in group[1:]:
+            mname = member.get("name", "") if isinstance(member, dict) else ""
+            member_idx = member.get("indices", []) if isinstance(member, dict) else []
+            if not mname:
+                continue
+            mlow = mname.lower()
+            if mlow in emitted_aliases:
+                continue
+            emitted_aliases.add(mlow)
+
+            mtype = declared.get(mlow)
+            if mtype is None:
+                mtype = CppFundamentalType("f2c_integer", int_width)
+
+            cpp_name = _cpp_type_name(mtype)
+
+            alias_sym = symtab.lookup(mlow) if symtab else None
+            alias_is_arr = alias_sym and alias_sym.is_array
+            alias_dims = (alias_sym.dimensions if alias_sym else None)
+
+            prim_sym2 = symtab.lookup(primary_low) if symtab else None
+            prim_is_arr = prim_sym2 and (prim_sym2.is_array or primary_low in common_member_dims)
+
+            if primary_idx and member_idx and alias_is_arr and alias_dims:
+                alias_dim_strs = []
+                for d in alias_dims:
+                    ds = str(d[-1]).lower() if isinstance(d, list) else str(d).lower()
+                    alias_dim_strs.append(ds)
+                if prim_is_arr:
+                    p0 = str(primary_idx[0]) if not isinstance(primary_idx[0], dict) else _expr_str(primary_idx[0]) or "1"
+                    m0 = str(member_idx[0]) if not isinstance(member_idx[0], dict) else _expr_str(member_idx[0]) or "1"
+                    alias_text = (f"f2c::arr<{cpp_name}, {len(alias_dim_strs)}> {mlow}"
+                                  f"(reinterpret_cast<{cpp_name}*>(reinterpret_cast<char*>(&{primary_name}) + ({p0} - {m0}) * static_cast<int>(sizeof({cpp_name}))), "
+                                  f"std::array<int, {len(alias_dim_strs)}>{{{', '.join(alias_dim_strs)}}});")
+                else:
+                    p0 = str(primary_idx[0]) if not isinstance(primary_idx[0], dict) else _expr_str(primary_idx[0]) or "1"
+                    m0 = str(member_idx[0]) if not isinstance(member_idx[0], dict) else _expr_str(member_idx[0]) or "1"
+                    alias_text = (f"f2c::arr<{cpp_name}, {len(alias_dim_strs)}> {mlow}"
+                                  f"(reinterpret_cast<{cpp_name}*>(reinterpret_cast<char*>(&{primary_name}) + {p0} - {m0}), "
+                                  f"std::array<int, {len(alias_dim_strs)}>{{{', '.join(alias_dim_strs)}}});")
+            elif primary_idx and member_idx and alias_is_arr:
+                p0 = str(primary_idx[0]) if not isinstance(primary_idx[0], dict) else _expr_str(primary_idx[0]) or "1"
+                m0 = str(member_idx[0]) if not isinstance(member_idx[0], dict) else _expr_str(member_idx[0]) or "1"
+                alias_text = f"{cpp_name}* {mlow} = &{primary_name}(({p0} - {m0}) + 1);"
+            elif primary_idx and member_idx:
+                p0 = str(primary_idx[0]) if not isinstance(primary_idx[0], dict) else _expr_str(primary_idx[0]) or "1"
+                m0 = str(member_idx[0]) if not isinstance(member_idx[0], dict) else _expr_str(member_idx[0]) or "1"
+                alias_text = f"{cpp_name}* {mlow} = &{primary_name}(({p0} - {m0}) + 1);"
+            else:
+                if alias_is_arr and alias_dims:
+                    dim_strs = []
+                    for d in alias_dims:
+                        if isinstance(d, list):
+                            lo, hi = d[0], d[-1] if len(d) >= 2 else (1, d[0])
+                            if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
+                                dim_strs.append(str(int(hi) - int(lo) + 1))
+                            elif isinstance(hi, (int, float)):
+                                dim_strs.append(str(int(hi)))
+                            else:
+                                dim_strs.append(str(hi).lower())
+                        elif isinstance(d, (int, float)):
+                            dim_strs.append(str(int(d)))
+                        else:
+                            dim_strs.append(_dim_to_str(d).lower())
+                    dim_args = ", ".join(dim_strs)
+                    rank = len(dim_strs)
+                    if prim_is_arr:
+                        alias_text = (f"f2c::arr_view<{cpp_name}, {rank}> {mlow}"
+                                      f"(reinterpret_cast<{cpp_name}*>(reinterpret_cast<char*>({primary_name}.data())), "
+                                      f"std::array<int, {rank}>{{{dim_args}}});")
+                    else:
+                        alias_text = (f"f2c::arr_view<{cpp_name}, {rank}> {mlow}"
+                                      f"(reinterpret_cast<{cpp_name}*>(reinterpret_cast<char*>(&{primary_name})), "
+                                      f"std::array<int, {rank}>{{{dim_args}}});")
+                elif (primary_low, mlow) in char_equiv_groups:
+                    prim_type = declared.get(primary_low)
+                    alias_type = declared.get(mlow)
+                    all_starts = []
+                    p_ss = None
+                    if isinstance(group[0], dict):
+                        ss = group[0].get("substr_start")
+                        if ss and isinstance(ss, dict):
+                            p_ss = int(ss.get("value", 1))
+                            all_starts.append(p_ss)
+                    for gmember in group[1:]:
+                        if isinstance(gmember, dict):
+                            ss = gmember.get("substr_start")
+                            if ss and isinstance(ss, dict):
+                                all_starts.append(int(ss.get("value", 1)))
+                    if all_starts:
+                        max_ss = max(all_starts)
+                        p_off = max_ss - (p_ss or 1)
+                        m_ss_raw = member.get("substr_start")
+                        m_ss = int(m_ss_raw.get("value", 1)) if isinstance(m_ss_raw, dict) else 1
+                        m_off = max_ss - m_ss
+                        p_len = prim_type.length if hasattr(prim_type, 'length') else 0
+                        m_len = mtype.length if hasattr(mtype, 'length') else 0
+                        buf_size = max(p_off + p_len, m_off + m_len) + 1
+                        buf_name = f"_f2c_equiv_{primary_low}_{mlow}"
+                        if not any(buf_name in str(s) for s in alias_stmts):
+                            alias_stmts.insert(0, CppExprStmt(
+                                expr_obj=CppRawExpr(text=f"char {buf_name}[{buf_size}] = {{}}"),
+                            ))
+                        p_type_name = _cpp_type_name(prim_type)
+                        if p_off:
+                            at = f"{p_type_name}& {primary_name} = *reinterpret_cast<{p_type_name}*>({buf_name} + {p_off});"
+                        else:
+                            at = f"{p_type_name}& {primary_name} = *reinterpret_cast<{p_type_name}*>({buf_name});"
+                        alias_stmts.append(CppExprStmt(expr_obj=CppRawExpr(text=at)))
+                        if m_off:
+                            alias_text = f"{cpp_name}& {mlow} = *reinterpret_cast<{cpp_name}*>({buf_name} + {m_off});"
+                        else:
+                            alias_text = f"{cpp_name}& {mlow} = *reinterpret_cast<{cpp_name}*>({buf_name});"
+                    else:
+                        max_len = max(prim_type.length if hasattr(prim_type, 'length') else 0,
+                                      mtype.length if hasattr(mtype, 'length') else 0)
+                        buf_name = f"_f2c_equiv_{primary_low}_{mlow}"
+                        if not any(buf_name in str(s) for s in alias_stmts):
+                            alias_stmts.insert(0, CppExprStmt(
+                                expr_obj=CppRawExpr(text=f"char {buf_name}[{max_len}] = {{}}"),
+                            ))
+                        at = f"{_cpp_type_name(prim_type)}& {primary_name} = *reinterpret_cast<{_cpp_type_name(prim_type)}*>({buf_name});"
+                        alias_stmts.append(CppExprStmt(expr_obj=CppRawExpr(text=at)))
+                        alias_text = f"{cpp_name}& {mlow} = *reinterpret_cast<{cpp_name}*>({buf_name});"
+                else:
+                    alias_text = f"{cpp_name}& {mlow} = *reinterpret_cast<{cpp_name}*>(&{primary_name});"
+            alias_stmts.append(CppExprStmt(expr_obj=CppRawExpr(text=alias_text)))
+
+    # Insert after declarations
+    for i, s in enumerate(alias_stmts):
+        body_stmts.insert(insert_pos + i, s)

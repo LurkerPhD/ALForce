@@ -219,6 +219,8 @@ def emit_header(tu: CppTranslationUnit) -> str:
     """Emit the ``.h`` file."""
     lines: List[str] = []
     guard = tu.header_name.upper().replace(".", "_") if tu.header_name else "HEADER_H"
+    if guard and guard[0].isdigit():
+        guard = "F2C_" + guard
     lines.append(f"// Header for: {tu.source_path}")
     lines.append(f"#ifndef {guard}")
     lines.append(f"#define {guard}")
@@ -318,19 +320,34 @@ def emit_translation_unit(tu: CppTranslationUnit) -> str:
     if any(gv.is_static for gv in tu.global_vars):
         lines.append("")
 
-    lines.append('extern "C" {')
-
+    # Split: main() goes outside extern "C", everything else inside
+    main_funcs = []
+    cblock_funcs = []
     for block in tu.extern_c_blocks:
         for func in block.functions:
+            if func.name == "main":
+                main_funcs.append(func)
+            else:
+                cblock_funcs.append(func)
+
+    if cblock_funcs or tu.forward_decls:
+        lines.append('extern "C" {')
+        for func in cblock_funcs:
             _emit_function(func, lines, 0)
         for fd in tu.forward_decls:
             lines.append(fd)
+        lines.append("} // extern \"C\"")
+
+    for func in main_funcs:
+        lines.append("")
+        _emit_function(func, lines, 0)
 
     if tu.constructor_functions:
+        lines.append('extern "C" {')
         for cf in tu.constructor_functions:
             _emit_function(cf, lines, 0)
+        lines.append("} // extern \"C\"")
 
-    lines.append("} // extern \"C\"")
     return "\n".join(lines)
 
 

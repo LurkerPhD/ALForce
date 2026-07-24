@@ -2,12 +2,8 @@
 """
 Step 5: TRANSFORM — Fortran AST to C++ IR transformation.
 
-Runs the ``FortranToCppTransformer`` on each parsed file and
+Runs the 18-pass HIR pipeline (via ``LowerToCppIRPass``) and
 serializes the resulting CppIR into ``transform.json``.
-
-Files that the transformer can't yet handle are marked with
-status ``"unimplemented"`` so later steps can fall back to
-the legacy path.
 """
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -69,52 +65,83 @@ def main():
     setup_logging(args.work_dir, "step5_transform")
 
     parse_result = read_json(args.work_dir, "parse.json")
-    analyze_result = read_json(args.work_dir, "analyze.json")
 
-    from src.transformer.transformer import FortranToCppTransformer
+    # ── Run 18-pass HIR pipeline to get CppTranslationUnits ──
+    from src.passes.infrastructure import PassContext, PassPipeline
+    from src.passes.ast_to_hir import FortranASTToHIRPass
+    from src.passes.symbol_collector import SymbolCollectorPass
+    from src.passes.implicit_resolver import ImplicitResolverPass
+    from src.passes.entry_expander import EntryExpanderPass
+    from src.passes.analysis_passes import CommonLayoutPass, FormatCollectorPass, CrossFileMapPass, CharLenPass, CallArgCountPass
+    from src.passes.common_lowering import CommonLoweringPass
+    from src.passes.body_passes import EquivAnalyzerPass, BlockDataPass, TypeDeclPass
+    from src.passes.cross_file import CrossFileIncludePass
+    from src.passes.post_passes import SaveParamPass, ParamCollectPass, BlockDataGenPass
+    from src.passes.lower_to_cppir import LowerToCppIRPass
 
-    config = {
+    ctx = PassContext.from_config({
         "int_width": 8 if args.int8 else 4,
         "real_width": 8 if args.real8 else 4,
         "name_suffix": "_",
-    }
-    transformer = FortranToCppTransformer(config)
+        "fortran_compiler": "gfortran",
+        "saveall": False,
+    })
+    ctx.work_dir = args.work_dir
 
+    pipeline = PassPipeline([
+        FortranASTToHIRPass(),
+        SymbolCollectorPass(),
+        ImplicitResolverPass(),
+        EntryExpanderPass(),
+        CommonLayoutPass(),
+        CommonLoweringPass(),
+        EquivAnalyzerPass(),
+        BlockDataPass(),
+        TypeDeclPass(),
+        FormatCollectorPass(),
+        CrossFileMapPass(),
+        CharLenPass(),
+        CallArgCountPass(),
+        CrossFileIncludePass(),
+        SaveParamPass(),
+        ParamCollectPass(),
+        BlockDataGenPass(),
+        LowerToCppIRPass(),
+    ])
+    pipeline.run(ctx, parse_result)
+    cpp_units = getattr(ctx, '_cpp_units', [])
+    lower_errors = getattr(ctx, '_lower_errors', [])
+
+    # ── Build transform.json from CppTranslationUnits ──
     transform_result = {
         "step": "transform",
         "files": [],
         "total_transformed": 0,
     }
 
-    for finfo in parse_result["files"]:
-        if finfo["status"] != "ok":
-            continue
+    for tu in cpp_units:
+        tu_dict = _cppir_to_dict(tu)
+        transform_result["files"].append({
+            "id": "auto",
+            "source_path": tu.source_path,
+            "status": "cppir",
+            "cppir": tu_dict,
+        })
+        transform_result["total_transformed"] += 1
 
-        try:
-            tu = transformer.transform_file(finfo, analyze_result)
-            if tu is not None:
-                tu_dict = _cppir_to_dict(tu)
-                transform_result["files"].append({
-                    "id": finfo["id"],
-                    "source_path": finfo.get("source_path", ""),
-                    "status": "cppir",
-                    "cppir": tu_dict,
-                })
-                transform_result["total_transformed"] += 1
-            else:
-                transform_result["files"].append({
-                    "id": finfo["id"],
-                    "source_path": finfo.get("source_path", ""),
-                    "status": "unimplemented",
-                })
-        except Exception as e:
-            print(f"  [WARN] Transformer failed for {finfo.get('source_path', '?')}: {e}",
-                  file=sys.stderr)
-            transform_result["files"].append({
-                "id": finfo["id"],
-                "source_path": finfo.get("source_path", ""),
-                "status": "unimplemented",
-            })
+    # Mark files not produced by pipeline as unimplemented
+    all_sources = {f.get("source_path", "") for f in parse_result.get("files", [])}
+    produced_sources = {tu.source_path for tu in cpp_units}
+    for sp in all_sources - produced_sources:
+        transform_result["files"].append({
+            "id": "auto",
+            "source_path": sp,
+            "status": "unimplemented",
+        })
+
+    if lower_errors:
+        for sp, err in lower_errors:
+            print(f"  [WARN] {sp}: {err}", file=sys.stderr)
 
     write_json(args.work_dir, "transform.json", transform_result)
     ok_count = sum(1 for f in transform_result["files"] if f["status"] == "cppir")

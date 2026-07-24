@@ -21,6 +21,7 @@ from src.hir.nodes import (
     HirContinue, HirCycle, HirExit, HirSelectCase, HirCase,
     HirCaseSelector, HirIoStmt, HirFormat, HirDataStmt, HirDataPair,
     HirAllocate, HirAllocation, HirDeallocate, HirWhere, HirElsewhere,
+    HirDeclaration,
     # Expressions
     HirExpr, HirLiteral, HirVariable, HirArrayRef, HirSubstringRef,
     HirBinaryOp, HirUnaryOp, HirFunctionCall, HirMemberAccess,
@@ -39,6 +40,7 @@ __all__ = [
     'HirContinue', 'HirCycle', 'HirExit', 'HirSelectCase', 'HirCase',
     'HirCaseSelector', 'HirIoStmt', 'HirFormat', 'HirDataStmt', 'HirDataPair',
     'HirAllocate', 'HirAllocation', 'HirDeallocate', 'HirWhere', 'HirElsewhere',
+    'HirDeclaration',
     'HirExpr', 'HirLiteral', 'HirVariable', 'HirArrayRef', 'HirSubstringRef',
     'HirBinaryOp', 'HirUnaryOp', 'HirFunctionCall', 'HirMemberAccess',
     'HirImpliedDo', 'HirArrayConstructor',

@@ -1,0 +1,468 @@
+"""
+Fortran AST (dict) → typed HIR conversion pass.
+
+This is the bridge between the parser's dict-based AST and the
+type-safe HIR.  After this pass, all downstream passes operate
+on typed ``HirUnit`` / ``HirExpr`` / ``HirStmt`` nodes — no more
+``dict.get("__type__")`` string matching.
+
+Only structural conversion is done here — semantic analysis
+(type resolution, implicit typing, COMMON layout) is left to
+subsequent passes that consume the typed HIR.
+"""
+
+from __future__ import annotations
+from typing import Dict, List, Any, Optional
+
+from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.diagnostics import DiagnosticCollector, SourceLocation
+from src.hir.nodes import (
+    HirUnit, HirUnitKind, HirSymbol, HirParam, HirEntry, HirDim,
+    HirStmt, HirAssignment, HirCall, HirIf, HirElseIf,
+    HirArithmeticIf, HirDoLoop, HirGoto, HirReturn, HirStop,
+    HirContinue, HirCycle, HirExit, HirSelectCase, HirCase,
+    HirCaseSelector, HirIoStmt, HirFormat, HirDataStmt, HirDataPair,
+    HirAllocate, HirAllocation, HirDeallocate, HirWhere, HirElsewhere,
+    HirDeclaration,
+    HirExpr, HirLiteral, HirVariable, HirArrayRef, HirSubstringRef,
+    HirBinaryOp, HirUnaryOp, HirFunctionCall, HirMemberAccess,
+    HirImpliedDo, HirArrayConstructor,
+)
+from src.cpp_ir.cpp_types import (
+    CppType, CppFundamentalType, CppArrayType, CppStringType,
+)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Unit kind mapping
+# ═══════════════════════════════════════════════════════════════════
+
+_UNIT_KIND_MAP: Dict[str, HirUnitKind] = {
+    "Program":    HirUnitKind.PROGRAM,
+    "Subroutine": HirUnitKind.SUBROUTINE,
+    "Function":   HirUnitKind.FUNCTION,
+    "BlockData":  HirUnitKind.BLOCK_DATA,
+    "Module":     HirUnitKind.MODULE,
+}
+
+
+class FortranASTToHIRPass(Pass):
+    """Convert dict-based Fortran AST to typed HIR nodes.
+
+    Input:  parse_result dict (from parse.json)
+    Output: same parse_result dict (side effect: ctx.hir_units populated)
+
+    After this pass, ``ctx.hir_units`` contains a flat list of all
+    ``HirUnit`` objects across all files.  Subsequent passes should
+    consume these instead of the raw dict AST.
+    """
+
+    name = "ast-to-hir"
+    description = "Convert Fortran dict AST to typed HIR units"
+    input_type = dict
+    output_type = dict
+
+    def __init__(self):
+        self._dc = DiagnosticCollector()
+
+    def run(self, ctx: PassContext, input_data: dict) -> PassResult:
+        self._dc = DiagnosticCollector()
+        all_units: List[HirUnit] = []
+
+        files = input_data.get("files", [])
+        for finfo in files:
+            if finfo.get("status") != "ok":
+                continue
+            source_path = finfo.get("source_path", "")
+            units = finfo.get("units", [])
+            for unit_dict in units:
+                hir_unit = self._convert_unit(unit_dict, source_path)
+                if hir_unit is not None:
+                    all_units.append(hir_unit)
+
+        ctx.hir_units = all_units
+        self._dc.note("N003", f"Converted {len(all_units)} unit(s) to typed HIR")
+        return PassResult.success(input_data)
+
+    # ═══════════════════════════════════════════════════════════════
+    # Unit conversion
+    # ═══════════════════════════════════════════════════════════════
+
+    def _convert_unit(self, unit: dict, source_file: str) -> Optional[HirUnit]:
+        utype = unit.get("__type__", "")
+        kind = _UNIT_KIND_MAP.get(utype)
+        if kind is None:
+            return None
+
+        hir = HirUnit(
+            kind=kind,
+            name=unit.get("name", ""),
+            source_file=source_file,
+            is_elemental=unit.get("is_elemental", False),
+            is_recursive=unit.get("is_recursive", False),
+            params=self._convert_params(unit.get("params", [])),
+            body=self._convert_body(unit.get("body", [])),
+        )
+
+        # Return type for functions
+        if kind == HirUnitKind.FUNCTION:
+            ret_type = unit.get("return_type", "")
+            if ret_type == "INTEGER":
+                hir.return_type = CppFundamentalType("f2c_integer", 4)
+            elif ret_type in ("REAL", "DOUBLE PRECISION"):
+                hir.return_type = CppFundamentalType("f2c_double", 8)
+            elif ret_type == "LOGICAL":
+                hir.return_type = CppFundamentalType("f2c_logical", 4)
+
+        # ENTRY points
+        for entry in unit.get("entries", []):
+            hir.entries.append(HirEntry(
+                name=entry.get("name", ""),
+                params=self._convert_params(entry.get("params", [])),
+                body_index=entry.get("body_pos", -1),
+            ))
+
+        # CONTAINS (recursive)
+        for child in unit.get("contains", []):
+            child_hir = self._convert_unit(child, source_file)
+            if child_hir:
+                hir.contains.append(child_hir)
+
+        return hir
+
+    def _convert_params(self, params: list) -> List[HirParam]:
+        result = []
+        for p in params:
+            if isinstance(p, dict):
+                result.append(HirParam(
+                    name=p.get("name", ""),
+                    is_alternate_return=(p.get("type") == "alt_return"),
+                ))
+            elif isinstance(p, str) and p == "*":
+                result.append(HirParam(name="", is_alternate_return=True))
+        return result
+
+    # ═══════════════════════════════════════════════════════════════
+    # Body / statement conversion
+    # ═══════════════════════════════════════════════════════════════
+
+    def _convert_body(self, body: list) -> List[HirStmt]:
+        stmts = []
+        for node in body:
+            if not isinstance(node, dict):
+                continue
+            s = self._convert_stmt(node)
+            if s is not None:
+                stmts.append(s)
+        return stmts
+
+    def _convert_stmt(self, node: dict) -> Optional[HirStmt]:
+        tt = node.get("__type__", "")
+        label = node.get("label", 0)
+
+        # ── Assignments ──
+        if tt == "Assignment":
+            return HirAssignment(
+                target=self._convert_expr(node.get("target")),
+                value=self._convert_expr(node.get("value")),
+                label=label,
+            )
+
+        # ── CALL ──
+        if tt == "Call":
+            return HirCall(
+                name=node.get("name", "").lower(),
+                args=[self._convert_expr(a) for a in node.get("args", [])
+                      if isinstance(a, dict)],
+                alt_return_labels=node.get("alternate_return_labels", []),
+                label=label,
+            )
+
+        # ── IF block ──
+        if tt == "IfBlock":
+            hir_if = HirIf(
+                condition=self._convert_expr(node.get("condition")),
+                label=label,
+            )
+            hir_if.then_body = self._convert_body(node.get("then_body", []))
+            for eb in node.get("else_if_blocks", []):
+                hir_if.else_if_blocks.append(HirElseIf(
+                    condition=self._convert_expr(eb.get("condition")),
+                    body=self._convert_body(eb.get("body", [])),
+                ))
+            hir_if.else_body = self._convert_body(node.get("else_body", []))
+            return hir_if
+
+        # ── Arithmetic IF ──
+        if tt == "ArithmeticIf":
+            return HirArithmeticIf(
+                condition=self._convert_expr(node.get("expression")),
+                neg_label=node.get("neg_label", 0),
+                zero_label=node.get("zero_label", 0),
+                pos_label=node.get("pos_label", 0),
+                label=label,
+            )
+
+        # ── DO loop ──
+        if tt == "DoLoop":
+            return HirDoLoop(
+                var_name=node.get("var_name", ""),
+                start=self._convert_expr(node.get("start")),
+                end=self._convert_expr(node.get("end")),
+                step=self._convert_expr(node.get("step")),
+                body=self._convert_body(node.get("body", [])),
+                is_do_while=node.get("is_do_while", False),
+                while_condition=self._convert_expr(node.get("while_condition")),
+                terminal_label=node.get("label", 0),
+                label=label,
+            )
+
+        # ── GOTO ──
+        if tt in ("Goto", "ComputedGoto"):
+            return HirGoto(
+                target_label=node.get("target_label", 0),
+                is_computed=(tt == "ComputedGoto"),
+                computed_labels=node.get("labels", []),
+                computed_expr=self._convert_expr(node.get("expression")),
+                is_assigned=node.get("is_assigned", False),
+                label_variable=node.get("label_variable", ""),
+                label=label,
+            )
+
+        # ── RETURN ──
+        if tt == "Return":
+            return HirReturn(
+                alternate_index=node.get("alternate_index", 0),
+                alternate_var=node.get("alternate_var", ""),
+                label=label,
+            )
+
+        # ── STOP ──
+        if tt == "Stop":
+            return HirStop(message=str(node.get("message", "")), label=label)
+
+        # ── CONTINUE / CYCLE / EXIT ──
+        if tt in ("Continue", "CONTINUE"):
+            return HirContinue(label=label)
+        if tt == "Cycle":
+            return HirCycle(
+                construct_name=node.get("construct_name", ""), label=label)
+        if tt == "Exit":
+            return HirExit(
+                construct_name=node.get("construct_name", ""), label=label)
+
+        # ── I/O ──
+        if tt == "IoStatement":
+            return HirIoStmt(
+                io_type=node.get("io_type", ""),
+                unit=node.get("unit"),
+                fmt=str(node.get("fmt", "")),
+                fmt_label=node.get("fmt_label", 0),
+                io_list=[self._convert_expr(i) for i in node.get("io_list", [])
+                         if isinstance(i, dict)],
+                file=str(node.get("file", "")),
+                err_label=node.get("err_label", 0),
+                end_label=node.get("end_label", 0),
+                iostat_var=node.get("iostat_var", ""),
+                label=label,
+            )
+
+        # ── FORMAT ──
+        if tt == "Format":
+            return HirFormat(
+                format_string=node.get("format_string", ""),
+                label=label,
+            )
+
+        # ── SELECT CASE ──
+        if tt == "SelectCase":
+            sc = HirSelectCase(
+                expression=self._convert_expr(node.get("expression")),
+                label=label,
+            )
+            for case_pair in node.get("cases", []):
+                if isinstance(case_pair, (list, tuple)) and len(case_pair) == 2:
+                    selectors, body = case_pair
+                    sc.cases.append(HirCase(
+                        selectors=self._convert_selectors(selectors),
+                        body=self._convert_body(body),
+                    ))
+            sc.default_body = self._convert_body(node.get("default_body", []))
+            return sc
+
+        # ── ALLOCATE / DEALLOCATE ──
+        if tt == "Allocate":
+            allocs = []
+            for a in node.get("allocations", []):
+                allocs.append(HirAllocation(
+                    name=a.get("name", ""),
+                    shape=[self._convert_expr(s) for s in a.get("shape", [])],
+                ))
+            return HirAllocate(allocations=allocs,
+                               stat_var=node.get("stat_var", ""), label=label)
+
+        if tt == "Deallocate":
+            return HirDeallocate(
+                names=[str(n) for n in node.get("allocations", [])],
+                stat_var=str(node.get("stat_var", "")), label=label)
+
+        # ── WHERE ──
+        if tt == "WhereConstruct":
+            return HirWhere(
+                mask=self._convert_expr(node.get("mask_expr")),
+                body=self._convert_body(node.get("body", [])),
+                label=label,
+            )
+
+        # ── Declaration ──
+        if tt == "Declaration":
+            return self._convert_declaration(node, label)
+
+        # ── Unsupported / pass-through ──
+        return None
+
+    def _convert_declaration(self, node: dict, label: int) -> HirDeclaration:
+        """Convert a Declaration dict node to HirDeclaration."""
+        from src.hir.nodes import HirDeclaration, HirSymbol
+        var_type = node.get("var_type", "")
+
+        decl = HirDeclaration(
+            var_type=var_type,
+            kind=node.get("kind", 0),
+            length=node.get("length", 0),
+            common_name=node.get("common_name", ""),
+            implicit_rules=dict(node.get("implicit_rules", {})),
+            attributes=list(node.get("attributes", [])),
+            label=label,
+        )
+
+        # Convert variables to HirSymbol
+        for vi in node.get("variables", []):
+            if not isinstance(vi, dict):
+                continue
+            vname = vi.get("name", "").lower()
+            if not vname:
+                continue
+            dims = []
+            for d in vi.get("dimension", []):
+                if isinstance(d, list):
+                    lo = d[0] if len(d) > 0 and isinstance(d[0], int) else None
+                    hi = d[-1] if len(d) > 0 and isinstance(d[-1], int) else None
+                elif isinstance(d, int):
+                    lo, hi = None, d
+                else:
+                    lo, hi = None, None
+                dims.append(HirDim(lower=lo, upper=hi))
+
+            # Resolve initial value
+            init_val = None
+            raw_init = vi.get("initial_value")
+            if raw_init is not None:
+                init_val = self._convert_expr(raw_init)
+
+            decl.variables.append(HirSymbol(
+                name=vname,
+                cpp_name=vname,
+                fortran_type=vi.get("type", var_type),
+                is_array=len(dims) > 0,
+                dimensions=dims,
+                init_value=init_val,
+            ))
+
+        return decl
+
+    def _convert_selectors(self, selectors: list) -> List[HirCaseSelector]:
+        result = []
+        for sel in selectors:
+            if isinstance(sel, dict):
+                result.append(HirCaseSelector(
+                    is_default=sel.get("is_default", False),
+                    low=self._convert_expr(sel.get("low")),
+                    high=self._convert_expr(sel.get("high")),
+                ))
+        return result
+
+    # ═══════════════════════════════════════════════════════════════
+    # Expression conversion
+    # ═══════════════════════════════════════════════════════════════
+
+    def _convert_expr(self, node) -> Optional[HirExpr]:
+        if node is None:
+            return None
+        if not isinstance(node, dict):
+            # Already a literal value
+            if isinstance(node, (int, float)):
+                return HirLiteral(value=node, lit_type="INTEGER")
+            if isinstance(node, str):
+                return HirLiteral(value=node, lit_type="CHARACTER")
+            return None
+
+        tt = node.get("__type__", "")
+
+        if tt == "Literal":
+            return HirLiteral(
+                value=node.get("value"),
+                lit_type=node.get("lit_type", "INTEGER"),
+            )
+
+        if tt == "Identifier":
+            return HirVariable(name=node.get("name", "").lower())
+
+        if tt == "BinaryOp":
+            return HirBinaryOp(
+                op=node.get("op", ""),
+                left=self._convert_expr(node.get("left")),
+                right=self._convert_expr(node.get("right")),
+            )
+
+        if tt == "UnaryOp":
+            return HirUnaryOp(
+                op=node.get("op", ""),
+                operand=self._convert_expr(node.get("operand")),
+            )
+
+        if tt == "ArrayRef":
+            return HirArrayRef(
+                name=node.get("name", "").lower(),
+                indices=[self._convert_expr(i) for i in node.get("indices", [])],
+            )
+
+        if tt == "FunctionCall":
+            raw_name = node.get("name", "")
+            from src.ast_nodes import INTRINSIC_NAMES
+            is_intrin = node.get("is_intrinsic", False) or raw_name.upper() in INTRINSIC_NAMES
+            return HirFunctionCall(
+                name=raw_name.lower(),
+                args=[self._convert_expr(a) for a in node.get("args", [])],
+                is_intrinsic=is_intrin,
+            )
+
+        if tt == "MemberAccess":
+            return HirMemberAccess(
+                target=self._convert_expr(node.get("target")),
+                member=node.get("member", "").lower(),
+            )
+
+        if tt == "ImpliedDo":
+            return HirImpliedDo(
+                body=[self._convert_expr(b) for b in node.get("body", [])
+                      if isinstance(b, (dict, list))],
+                var=node.get("var", ""),
+                start=self._convert_expr(node.get("start")),
+                end=self._convert_expr(node.get("end")),
+                step=self._convert_expr(node.get("step")),
+            )
+
+        if tt == "ArrayConstructor":
+            return HirArrayConstructor(
+                elements=[self._convert_expr(e) for e in node.get("elements", [])],
+            )
+
+        if tt == "SubstringRef":
+            return HirSubstringRef(
+                name=node.get("name", "").lower(),
+                start=self._convert_expr(node.get("start")),
+                end=self._convert_expr(node.get("end")),
+            )
+
+        return None

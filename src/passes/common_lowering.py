@@ -1,0 +1,116 @@
+"""
+COMMON block lowering pass.
+
+Consumes layout information from ``CommonLayoutPass`` (ctx.common_layouts)
+and type information from ``ImplicitResolverPass`` (ctx.implicit_types)
+to produce ``CppCommonBlock`` IR nodes ready for code emission.
+
+After this pass, ``ctx.common_blocks_ir`` contains the full CppIR
+representation of all COMMON blocks.  The transformer no longer
+needs to scan bodies or compute layouts — it just emits.
+"""
+
+from __future__ import annotations
+from typing import Dict, List, Any
+
+from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.diagnostics import DiagnosticCollector
+from src.cpp_ir.nodes import CppCommonBlock, CppCommonMember
+from src.cpp_ir.cpp_types import (
+    CppType, CppFundamentalType, CppArrayType, CppStringType,
+)
+from src.type_mapping import TypeMappingFlags
+
+
+class CommonLoweringPass(Pass):
+    """Build CppCommonBlock IR from pre-computed layouts and types.
+
+    Input:  parse_result dict (reads ctx.common_layouts, ctx.implicit_types)
+    Output: same dict (side effect: ctx.common_blocks_ir populated)
+    """
+
+    name = "common-lowering"
+    description = "Build CppCommonBlock IR from computed layouts"
+    input_type = dict
+    output_type = dict
+
+    def run(self, ctx: PassContext, input_data: dict) -> PassResult:
+        dc = DiagnosticCollector()
+        flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width)
+        layouts = getattr(ctx, 'common_layouts', {}) or {}
+        implicit_types = getattr(ctx, 'implicit_types', {}) or {}
+
+        common_blocks: List[CppCommonBlock] = []
+
+        for block_key, layout in layouts.items():
+            cpp_name = layout.get("cpp_name", f"{block_key}_")
+            members = []
+            for m in layout.get("members", []):
+                mname = m["name"]
+                cpp_type = self._resolve_type(mname, m.get("fortran_type", "REAL"),
+                                               implicit_types, flags)
+                members.append(CppCommonMember(
+                    name=mname,
+                    type=cpp_type,
+                    offset=m.get("offset", 0),
+                    is_array=bool(m.get("dimensions")),
+                    array_extents=[str(self._dim_size(d)) for d in m.get("dimensions", [])],
+                ))
+
+            cb = CppCommonBlock(
+                name=block_key,
+                cpp_name=cpp_name,
+                size=layout.get("size", 0),
+                members=members,
+            )
+            common_blocks.append(cb)
+
+        ctx.common_blocks_ir = common_blocks
+        return PassResult.success(input_data)
+
+    # ── Type resolution ───────────────────────────────────────
+
+    @staticmethod
+    def _resolve_type(vname: str, fort_type: str,
+                       implicit_types: Dict[tuple, Dict[str, CppType]],
+                       flags: TypeMappingFlags) -> CppType:
+        """Resolve a COMMON member's CppType from its Fortran type string."""
+        # Try implicit types first
+        for unit_types in implicit_types.values():
+            if vname in unit_types:
+                return unit_types[vname]
+
+        # Map known Fortran types
+        if fort_type in ("INTEGER",):
+            return CppFundamentalType("f2c_integer", flags.int_width)
+        if fort_type in ("REAL",):
+            return CppFundamentalType("f2c_real", flags.real_width)
+        if fort_type in ("DOUBLE PRECISION", "DOUBLE"):
+            return CppFundamentalType("f2c_double", 8)
+        if fort_type in ("COMPLEX",):
+            return CppFundamentalType("f2c_complex", flags.real_width * 2)
+        if fort_type in ("LOGICAL",):
+            return CppFundamentalType("f2c_logical", flags.int_width)
+        if fort_type.startswith("CHARACTER"):
+            # Try to extract length from CHARACTER*N
+            import re
+            m = re.search(r'\*(\d+)', fort_type)
+            if m:
+                return CppStringType(length=int(m.group(1)))
+            return CppFundamentalType("char", 1)
+
+        return CppFundamentalType("f2c_real", flags.real_width)
+
+    @staticmethod
+    def _dim_size(d) -> int:
+        """Compute array size from a dimension descriptor."""
+        if isinstance(d, list):
+            if len(d) >= 2:
+                lo, hi = d[0], d[-1]
+                if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
+                    return int(hi) - int(lo) + 1
+            if len(d) >= 1 and isinstance(d[-1], (int, float)):
+                return int(d[-1])
+        if isinstance(d, (int, float)):
+            return int(d)
+        return 1

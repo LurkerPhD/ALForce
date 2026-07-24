@@ -154,7 +154,13 @@ def run_generate(work_dir, output_dir,
     from src.cpp_ir.emitter import CppEmitter
     from src.passes import (PassContext, PassPipeline, SymbolCollectorPass,
                              ImplicitResolverPass, EntryExpanderPass,
-                             LowerToCppIRPass)
+                             LowerToCppIRPass, FortranASTToHIRPass,
+                             CommonLayoutPass, FormatCollectorPass,
+                             CrossFileMapPass, CharLenPass, CallArgCountPass,
+                             CommonLoweringPass,
+                             EquivAnalyzerPass, BlockDataPass, TypeDeclPass,
+                             CrossFileIncludePass,
+                             SaveParamPass, ParamCollectPass, BlockDataGenPass)
     from src.diagnostics import DiagnosticCollector
 
     # ── Full pipeline: HIR passes → lowering → CppIR ──
@@ -162,10 +168,25 @@ def run_generate(work_dir, output_dir,
     ctx.work_dir = work_dir
     ctx.output_dir = output_dir
     pipeline = PassPipeline([
-        SymbolCollectorPass(),
-        ImplicitResolverPass(),
-        EntryExpanderPass(),
-        LowerToCppIRPass(),
+        FortranASTToHIRPass(),      # dict AST → typed HIR
+        SymbolCollectorPass(),       # global symbols, COMMON blocks
+        ImplicitResolverPass(),      # implicit type resolution
+        EntryExpanderPass(),         # ENTRY point detection
+        CommonLayoutPass(),          # COMMON byte offsets
+        CommonLoweringPass(),        # COMMON → CppIR nodes
+        EquivAnalyzerPass(),         # EQUIVALENCE group collection
+        BlockDataPass(),             # BlockData DATA init
+        TypeDeclPass(),              # type declaration collection
+        FormatCollectorPass(),       # FORMAT label→string mapping
+        CrossFileMapPass(),          # function→file mapping
+        CharLenPass(),               # CHARACTER*(*) detection
+        CallArgCountPass(),          # max args per callee
+        CrossFileIncludePass(),      # cross-file #include directives
+        SaveParamPass(),             # SAVE/PARAMETER symtab registration
+        ParamCollectPass(),          # PARAMETER constant collection
+        BlockDataGenPass(),          # BlockData constructor generation
+        BlockDataGenPass(),          # BlockData constructor generation
+        LowerToCppIRPass(),          # Fortran→CppIR lowering
     ])
     pipeline_result = pipeline.run(ctx, parse_result)
     dc = pipeline_result.diagnostics

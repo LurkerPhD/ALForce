@@ -104,11 +104,12 @@ class ImplicitResolverPass(Pass):
             if stmt.get("__type__") == "Declaration":
                 ir = stmt.get("implicit_rules")
                 if ir is not None:
-                    if len(ir) == 0:
-                        # IMPLICIT NONE
+                    # IMPLICIT NONE → explicit empty list []
+                    # Missing/{} → no IMPLICIT statement → use defaults
+                    if isinstance(ir, list) and len(ir) == 0:
                         is_implicit_none = True
                         rules = {}
-                    else:
+                    elif isinstance(ir, dict) and ir:
                         rules.update(ir)
 
         if is_implicit_none:
@@ -209,6 +210,8 @@ class ImplicitResolverPass(Pass):
                         iname = item.get("name", "")
                         if iname:
                             result.add(iname.lower())
+                    elif isinstance(item, str) and item:
+                        result.add(item.lower())
 
             # DATA targets
             if tt == "DataStmt":

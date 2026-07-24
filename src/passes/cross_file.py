@@ -1,0 +1,102 @@
+"""
+Passes for cross-file analysis and include generation.
+
+- CrossFileIncludePass: pre-compute #include directives per file
+"""
+
+from __future__ import annotations
+from typing import Dict, List, Set
+
+from src.passes.infrastructure import Pass, PassContext, PassResult
+
+
+class CrossFileIncludePass(Pass):
+    """Pre-compute cross-file #include directives for all files.
+
+    Scans all unit bodies for CALL statements to functions defined
+    in other files, and produces the include directives that the
+    transformer previously computed during ``transform_file`` Phase 1.
+
+    Populates ``ctx.file_includes``:
+        {file_id: {"includes": [str, ...], "forward_decls": [str, ...]}}
+    """
+
+    name = "cross-file-include"
+    description = "Pre-compute cross-file #include directives"
+    input_type = dict
+    output_type = dict
+
+    def run(self, ctx: PassContext, input_data: dict) -> PassResult:
+        func_def_file = getattr(ctx, 'func_def_file', {}) or {}
+        file_id_to_header = getattr(ctx, 'file_id_to_header', {}) or {}
+        call_arg_counts = getattr(ctx, 'call_arg_counts', {}) or {}
+        file_includes: Dict[str, dict] = {}
+
+        files = input_data.get("files", [])
+        for finfo in files:
+            if finfo.get("status") != "ok":
+                continue
+            file_id = finfo.get("id", "")
+            includes: List[str] = []
+            forward_decls: List[str] = []
+
+            for unit in finfo.get("units", []):
+                self._scan_unit(unit, file_id, includes, forward_decls,
+                                func_def_file, file_id_to_header, call_arg_counts)
+
+            file_includes[file_id] = {
+                "includes": list(set(includes)),
+                "forward_decls": list(set(forward_decls)),
+            }
+
+        ctx.file_includes = file_includes
+        return PassResult.success(input_data)
+
+    def _scan_unit(self, unit: dict, current_fid: str,
+                    includes: List[str], forward_decls: List[str],
+                    func_def_file: Dict[str, str],
+                    file_id_to_header: Dict[str, str],
+                    call_arg_counts: Dict[str, int]):
+        """Scan a unit body for cross-file CALL references."""
+        body = unit.get("body", [])
+        self._scan_body(body, current_fid, includes, forward_decls,
+                         func_def_file, file_id_to_header, call_arg_counts)
+        for child in unit.get("contains", []):
+            self._scan_unit(child, current_fid, includes, forward_decls,
+                            func_def_file, file_id_to_header, call_arg_counts)
+
+    def _scan_body(self, body: list, current_fid: str,
+                    includes: List[str], forward_decls: List[str],
+                    func_def_file: Dict[str, str],
+                    file_id_to_header: Dict[str, str],
+                    call_arg_counts: Dict[str, int]):
+        """Recursively scan for CALL statements referencing cross-file functions."""
+        for stmt in body:
+            if not isinstance(stmt, dict):
+                continue
+            if stmt.get("__type__") == "Call":
+                cname = stmt.get("name", "").lower()
+                def_fid = func_def_file.get(cname)
+                if def_fid and def_fid != current_fid:
+                    hdr = file_id_to_header.get(def_fid)
+                    if hdr and hdr not in includes:
+                        includes.append(f'"{hdr}"')
+                elif not def_fid:
+                    nargs = call_arg_counts.get(cname, 0)
+                    if nargs > 0:
+                        param_names = [f"void* _p_{ai}" for ai in range(nargs)]
+                        fdecl = f"f2c_integer {cname}_({', '.join(param_names)})"
+                    else:
+                        fdecl = f"f2c_integer {cname}_(void)"
+                    if fdecl not in forward_decls:
+                        forward_decls.append(fdecl)
+            # Recurse into nested bodies
+            for val in stmt.values():
+                if isinstance(val, list):
+                    self._scan_body(val, current_fid, includes, forward_decls,
+                                    func_def_file, file_id_to_header, call_arg_counts)
+                elif isinstance(val, dict) and "body" in val:
+                    blist = val["body"]
+                    if isinstance(blist, list):
+                        self._scan_body(blist, current_fid, includes, forward_decls,
+                                        func_def_file, file_id_to_header, call_arg_counts)

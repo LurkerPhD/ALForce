@@ -716,6 +716,7 @@ class FortranToCppTransformer:
 
         # Programs don't have parameters — scope handles isolation
         self.symtab.enter_scope(prog_name)
+        self._prepopulate_contained_names(contained_subs)
         body_stmts, declared = self._transform_unit_body(unit)
 
         # Prepend CONTAINS subprograms as lambdas
@@ -897,6 +898,16 @@ class FortranToCppTransformer:
             lambdas.append(lam)
         return lambdas
 
+    def _prepopulate_contained_names(self, contained_subs: List[dict] = None):
+        """Pre-populate _contained_lambda_names before body transform.
+        This ensures _transform_call resolves contained sub calls to lambda names,
+        not F2C_ABI_PROC, even though the lambda is created after the body scan."""
+        if contained_subs:
+            for sub in contained_subs:
+                sname = sub.get("name", "").lower()
+                if sname:
+                    self._contained_lambda_names.add(sname)
+
     def _transform_subroutine(self, unit: dict, source_path: str = "",
                                contained_subs: List[dict] = None) -> Optional[CppFunction]:
         """Transform a Fortran SUBROUTINE into a CppFunction."""
@@ -912,6 +923,9 @@ class FortranToCppTransformer:
         params = self._transform_params(unit.get("params", []))
         for p in params:
             self.symtab.declare(p.name, is_parameter=True)
+
+        # Pre-populate contained names BEFORE body transform
+        self._prepopulate_contained_names(contained_subs)
 
         body_stmts, declared = self._transform_unit_body(unit)
 
@@ -1697,6 +1711,7 @@ class FortranToCppTransformer:
         ret_ft = FortranType.from_decl(ret_type_str, kind=unit.get("return_kind", 0), length=0)
         ret_type = fortran_to_cpp_type(ret_ft, flags=self._type_flags)
 
+        self._prepopulate_contained_names(contained_subs)
         body_stmts, declared = self._transform_unit_body(unit)
 
         # Prepend CONTAINS subprograms as lambdas

@@ -3359,6 +3359,23 @@ class FortranToCppTransformer:
         if io_type in ("write", "print"):
             internal_file = stmt.get("internal_file", None)
             if internal_file:
+                # Disambiguate internal vs file write: if the internal_file
+                # target is not a CHARACTER variable, it's a file unit number.
+                _is_char_unit = False
+                if isinstance(internal_file, dict):
+                    _iname = internal_file.get("name", "").lower()
+                    _isym = self.symtab.lookup(_iname)
+                    if _isym and isinstance(_isym.cpp_type, CppStringType):
+                        _is_char_unit = True
+                elif isinstance(internal_file, str):
+                    _iname = internal_file.lower()
+                    _isym = self.symtab.lookup(_iname)
+                    if _isym and isinstance(_isym.cpp_type, CppStringType):
+                        _is_char_unit = True
+                if not _is_char_unit:
+                    internal_file = None  # INTEGER variable → fall through to file write
+
+            if internal_file:
                 # Internal file WRITE: write(char_var, fmt) items
                 tgt_str = self._expr_str(internal_file)
                 if not tgt_str:
@@ -3554,8 +3571,11 @@ class FortranToCppTransformer:
                     fmt_map[label] = str(fmt_str)
         return fmt_map
 
-    def _resolve_unit(self, unit) -> int:
-        """Resolve the I/O unit number. ``*`` → 6 (stdout)."""
+    def _resolve_unit(self, unit):
+        """Resolve the I/O unit number. ``*`` → 6 (stdout).
+        
+        Returns either an int literal or a C++ expression string.
+        """
         if unit is None or unit == "*":
             return 6
         if isinstance(unit, int):
@@ -3567,6 +3587,9 @@ class FortranToCppTransformer:
                     return int(lit_val)
                 except (ValueError, TypeError):
                     pass
+        # String variable name (e.g. 'iunit') — use as-is
+        if isinstance(unit, str):
+            return unit
         return 6
 
     @staticmethod

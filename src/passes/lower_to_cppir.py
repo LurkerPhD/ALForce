@@ -206,6 +206,7 @@ class LowerToCppIRPass(Pass):
 
         # Make global symbols available to _hir_expr_str for type-aware lowering
         self._global_symbols = getattr(ctx, 'global_symbols', {})
+        self._stmt_func_names: set = set()  # track statement function names for var decl removal
 
         # ── Pre-populate function params → don't re-declare them ──
         for hp in hu.params:
@@ -226,10 +227,18 @@ class LowerToCppIRPass(Pass):
         body = [s for s in body
                 if not (isinstance(s, CppVarDecl) and s.name.lower() in param_names)]
 
+        # Remove CppVarDecl for statement function names (they are emitted as lambdas)
+        stmt_func_names = getattr(self, '_stmt_func_names', set())
+        if stmt_func_names:
+            body = [s for s in body
+                    if not (isinstance(s, CppVarDecl) and s.name.lower() in stmt_func_names)]
+
         # Inject declarations for implicit vars that were not explicitly declared
         implicit_decls: List[CppStatement] = []
         for vname, cpp_type in unit_implicit.items():
             if vname.lower() not in {d.name.lower() for d in body if isinstance(d, CppVarDecl)}:
+                if vname.lower() in stmt_func_names:
+                    continue  # statement function — don't shadow with var decl
                 if not any(isinstance(s, CppVarDecl) and s.name.lower() == vname.lower() for s in body):
                     implicit_decls.append(CppVarDecl(
                         name=_safe_ident(vname.lower()),
@@ -627,7 +636,44 @@ class LowerToCppIRPass(Pass):
         return stmts if stmts else None
 
     def _lower_hir_assign(self, stmt, ctx):
-        """Lower HirAssignment to CppExprStmt."""
+        """Lower HirAssignment to CppExprStmt.
+
+        Detects statement functions (Fortran one-line F(x) = expr) where
+        the target is an array reference on an undeclared variable.
+        Emits them as C++ lambdas: auto name = [](params) { return expr; };
+        """
+        from src.hir.nodes import HirArrayRef
+        is_stmt_func = False
+        if isinstance(stmt.target, HirArrayRef):
+            name = stmt.target.name.lower()
+            gs = getattr(self, '_global_symbols', {})
+            sym = gs.get(name)
+            if sym is None or not getattr(sym, 'is_array', False):
+                # Not a declared array → statement function definition
+                is_stmt_func = True
+
+        if is_stmt_func:
+            name = stmt.target.name.lower()
+            self._stmt_func_names.add(name)
+            # Params come from indices
+            params = []
+            param_types = {}
+            for idx in stmt.target.indices:
+                from src.hir.nodes import HirVariable
+                if isinstance(idx, HirVariable):
+                    pname = idx.name.lower()
+                    params.append(pname)
+                    # Determine type from implicit rules
+                    first = pname[0] if pname else 'i'
+                    ptype = "f2c_integer" if first in 'ijklmn' else "f2c_real"
+                    param_types[pname] = ptype
+            param_strs = [f"{param_types.get(p, 'f2c_integer')} {p}" for p in params]
+            val_str = self._hir_expr_str(stmt.value)
+            if val_str:
+                return [CppExprStmt(expr_obj=CppRawExpr(
+                    text=f"auto {name} = []({', '.join(param_strs)}) {{ return {val_str}; }}"))]
+            return None
+
         tgt = self._hir_expr_str(stmt.target)
         val = self._hir_expr_str(stmt.value)
         if tgt and val:
@@ -1045,6 +1091,11 @@ class LowerToCppIRPass(Pass):
                         break
                 if has_vector_arg:
                     return f"f2c::vector_subscript({name}, {', '.join(args_raw)})"
+                return f"{name}({', '.join(args_raw)})"
+            # Statement function or unknown callable → plain call.
+            # (Not in global_symbols = statement function or external without
+            # cross-file info; ABI mangling is not appropriate here.)
+            if sym is None:
                 return f"{name}({', '.join(args_raw)})"
             # Regular function → ABI mangled via F2C_ABI_PROC.
             # Wrap array args with .data() for void* ABI.

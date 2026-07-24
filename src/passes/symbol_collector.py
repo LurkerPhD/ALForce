@@ -233,6 +233,14 @@ class SymbolCollectorPass(Pass):
                     if isinstance(val, (int, float)):
                         self._param_values[vname] = int(val)
 
+        # Collect IMPLICIT rules for type resolution
+        self._implicit_rules = {}
+        for stmt in body:
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration" and stmt.get("var_type") == "IMPLICIT":
+                ir = stmt.get("implicit_rules", {})
+                if isinstance(ir, dict):
+                    self._implicit_rules.update(ir)
+
         for stmt in body:
             self._collect_declaration(stmt, file_id, flags)
             # Also handle Cray pointer statements
@@ -331,11 +339,12 @@ class SymbolCollectorPass(Pass):
                 if vname in self._symbols:
                     self._symbols[vname].is_save = True
                 else:
-                    # Create symbol with implicit type; ImpicitResolverPass refines
+                    # Create symbol with implicit type
+                    ir_type_name = self._implicit_rules.get(vname[0], "REAL") if vname else "REAL"
                     self._symbols[vname] = HirSymbol(
                         name=vname, cpp_name=vname,
                         is_save=True,
-                        cpp_type=CppFundamentalType("f2c_integer", flags.int_width),
+                        cpp_type=self._fort_to_cpp(ir_type_name, 0, flags),
                     )
             return
 
@@ -351,16 +360,24 @@ class SymbolCollectorPass(Pass):
                         sym.is_array = True
                         sym.dimensions = dims
                         elem_type = sym.cpp_type
+                        if elem_type is None:
+                            # Use implicit rules if symbol has no type yet
+                            ir_type_name = self._implicit_rules.get(vname[0], "REAL") if vname else "REAL"
+                            elem_type = self._fort_to_cpp(ir_type_name, 0, flags)
+                            sym.cpp_type = elem_type
                         if elem_type and not isinstance(elem_type, CppArrayType):
                             extents = [str(d.upper) if d.upper else "1" for d in dims]
                             sym.cpp_type = CppArrayType(element_type=elem_type, extents=extents)
                     else:
                         # Create symbol with default type; ImplicitResolverPass will refine
+                        ir_type_name = self._implicit_rules.get(vname[0], "REAL") if vname else "REAL"
+                        elem_type = self._fort_to_cpp(ir_type_name, 0, flags)
+                        extents = [str(d.upper) if d.upper else "0" for d in dims]
                         sym = HirSymbol(name=vname, cpp_name=vname,
                                         is_array=True, dimensions=dims,
                                         cpp_type=CppArrayType(
-                                            element_type=CppFundamentalType("f2c_integer", flags.int_width),
-                                            extents=[str(d.upper) if d.upper else "0" for d in dims]))
+                                            element_type=elem_type,
+                                            extents=extents))
                         self._symbols[vname] = sym
             return
 

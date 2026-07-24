@@ -220,6 +220,7 @@ class LowerToCppIRPass(Pass):
         self._global_assumed_char = getattr(ctx, 'assumed_char_params', {}) or {}
         self._stmt_func_names: set = set()  # track statement function names for var decl removal
         self._current_unit_name = hu.name.lower() if hu.name else ""
+        self._current_unit_params = {hp.name.lower() for hp in hu.params}
         self._current_entry_names = {e.name.lower() for e in hu.entries}
 
         # ── Pre-populate function params → don't re-declare them ──
@@ -863,6 +864,13 @@ class LowerToCppIRPass(Pass):
             hu_name = getattr(self, '_current_unit_name', '')
             if hu_name and vname == hu_name:
                 continue  # return variable emitted separately
+
+            # Skip function/subroutine params — they get void* ABI in emitter's deref block
+            param_names = set()
+            if hasattr(self, '_current_unit_params'):
+                param_names = getattr(self, '_current_unit_params', set())
+            if vname in param_names:
+                continue
 
             # Resolve cpp_type: prefer sym.cpp_type, then derive from var_type/kind/length
             cpp_type = sym.cpp_type

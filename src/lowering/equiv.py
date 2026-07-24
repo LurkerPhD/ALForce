@@ -203,6 +203,13 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                 p0 = str(primary_idx[0]) if not isinstance(primary_idx[0], dict) else _expr_str(primary_idx[0]) or "1"
                 m0 = str(member_idx[0]) if not isinstance(member_idx[0], dict) else _expr_str(member_idx[0]) or "1"
                 alias_text = f"{cpp_name}* {mlow} = reinterpret_cast<{cpp_name}*>(&{primary_name}(({p0} - {m0}) + 1));"
+            elif primary_idx and not member_idx:
+                # Primary has index (e.g. a(2)), member has none: offset to primary index
+                p0 = str(primary_idx[0]) if not isinstance(primary_idx[0], dict) else _expr_str(primary_idx[0]) or "1"
+                if prim_is_arr:
+                    alias_text = f"{cpp_name}& {mlow} = *reinterpret_cast<{cpp_name}*>(reinterpret_cast<char*>({primary_name}.data()) + ({p0} - 1) * static_cast<int>(sizeof({cpp_name})));"
+                else:
+                    alias_text = f"{cpp_name}& {mlow} = *reinterpret_cast<{cpp_name}*>(reinterpret_cast<char*>(&{primary_name}) + ({p0} - 1) * static_cast<int>(sizeof({cpp_name})));"
             else:
                 if alias_is_arr and alias_dims:
                     dim_strs = []
@@ -288,7 +295,10 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                         alias_stmts.append(CppExprStmt(expr_obj=CppRawExpr(text=at)))
                         alias_text = f"{cpp_name}& {mlow} = *reinterpret_cast<{cpp_name}*>({buf_name});"
                 else:
-                    alias_text = f"{cpp_name}& {mlow} = *reinterpret_cast<{cpp_name}*>(&{primary_name});"
+                    if prim_is_arr:
+                        alias_text = f"{cpp_name}& {mlow} = *reinterpret_cast<{cpp_name}*>({primary_name}.data());"
+                    else:
+                        alias_text = f"{cpp_name}& {mlow} = *reinterpret_cast<{cpp_name}*>(&{primary_name});"
             alias_stmts.append(CppExprStmt(expr_obj=CppRawExpr(text=alias_text)))
 
     # Insert after declarations

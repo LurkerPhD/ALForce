@@ -247,6 +247,7 @@ class SymbolCollectorPass(Pass):
             if isinstance(stmt, dict) and stmt.get("__type__") == "PointerStmt":
                 for pair in stmt.get("pairs", []):
                     pname = pair.get("pointee", "").lower()
+                    ptr_name = pair.get("pointer", "").lower()
                     dims_raw = pair.get("dims", [])
                     hdims = []
                     if dims_raw:
@@ -265,6 +266,12 @@ class SymbolCollectorPass(Pass):
                                 hdims.append(HirDim(lower=1, upper=upper))
                             elif isinstance(d, int):
                                 hdims.append(HirDim(lower=1, upper=d))
+                    # Register Cray pointer variable as INTEGER (address-sized)
+                    if ptr_name and ptr_name not in self._symbols:
+                        self._symbols[ptr_name] = HirSymbol(
+                            name=ptr_name, cpp_name=ptr_name,
+                            cpp_type=CppFundamentalType("f2c_i8", 8),
+                        )
                     if pname and pname not in self._symbols:
                         self._symbols[pname] = HirSymbol(
                             name=pname, cpp_name=pname,

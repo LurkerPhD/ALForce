@@ -232,9 +232,15 @@ class LowerToCppIRPass(Pass):
         # ── Pre-populate implicit variables ──
         implicit_types = getattr(ctx, 'implicit_types', {}) or {}
         unit_implicit = implicit_types.get((file_id, hu.name), {})
+        gs = getattr(ctx, 'global_symbols', {})
         for vname, cpp_type in unit_implicit.items():
             if vname.lower() not in declared:
-                declared[vname.lower()] = cpp_type
+                # Check if global_symbols has a more specific type (e.g. Cray pointer vars)
+                gs_sym = gs.get(vname.lower())
+                if gs_sym and gs_sym.cpp_type and getattr(gs_sym.cpp_type, 'name', '') != 'void':
+                    declared[vname.lower()] = gs_sym.cpp_type
+                else:
+                    declared[vname.lower()] = cpp_type
 
         # ── Lower body ──
         body = self._lower_hir_body(hu.body, hu, ctx, declared)
@@ -895,6 +901,16 @@ class LowerToCppIRPass(Pass):
                         cpp_type = CppFundamentalType("f2c_r8", 8)
                     else:
                         cpp_type = CppFundamentalType("f2c_real", ctx.real_width or 4)
+                elif vt in ("INTEGER",):
+                    k = stmt.kind or 0
+                    if k >= 8:
+                        cpp_type = CppFundamentalType("f2c_i8", 8)
+                    elif k == 2:
+                        cpp_type = CppFundamentalType("short", 2)
+                    elif k == 1:
+                        cpp_type = CppFundamentalType("signed char", 1)
+                    else:
+                        cpp_type = CppFundamentalType("f2c_integer", ctx.int_width or 4)
                 elif vt == "LOGICAL":
                     cpp_type = CppFundamentalType("f2c_logical", 4)
                 else:

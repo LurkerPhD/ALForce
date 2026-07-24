@@ -1685,7 +1685,7 @@ class FortranToCppTransformer:
             if isinstance(s, CppVarDecl):
                 insert_pos = i + 1
         # Known intrinsic subroutine names that should not be auto-declared
-        _intrinsic_sub_names = {"flush"}
+        _intrinsic_sub_names = {"flush", "date_and_time"}
         for vname in sorted(declared.keys()):
             sym = self.symtab.lookup(vname)
             if sym and (sym.is_parameter or sym.is_common):
@@ -2799,12 +2799,31 @@ class FortranToCppTransformer:
         is_intr = stmt.get("is_intrinsic", False) or (sym and sym.sym_type == "INTRINSIC")
 
         # Handle intrinsic subroutines that are not in symbol table
-        # (FLUSH, FREE, GETENV, etc. — not declared, but runtime functions exist)
+        # (FLUSH, FREE, GETENV, DATE_AND_TIME, etc. — not declared, but runtime functions exist)
         if low == "flush" and not (sym and sym.sym_type in ("SUBROUTINE", "FUNCTION")):
             call_strs = [f"f2c::flush({self._expr_str(a)})" for a in args if self._expr_str(a)]
-            # Register as subroutine so symtab doesn't create a local variable
             self.symtab.declare_function(low, sym_type="SUBROUTINE")
             return [CppExprStmt(expr=s, expr_obj=CppRawExpr(text=s)) for s in call_strs]
+        if low == "date_and_time" and not (sym and sym.sym_type in ("SUBROUTINE", "FUNCTION")):
+            # DATE_AND_TIME takes void* arguments: pass data pointers for strings and arrays
+            call_arg_strs = []
+            for a in args:
+                if isinstance(a, dict) and a.get("__type__") == "Identifier":
+                    aname = a.get("name", "").lower()
+                    a_sym = self.symtab.lookup(aname)
+                    if a_sym and (a_sym.is_array or isinstance(a_sym.cpp_type, CppStringType)):
+                        call_arg_strs.append(f"(void*){aname}.data()")
+                    else:
+                        call_arg_strs.append(f"(void*)&{aname}")
+                elif isinstance(a, dict) and a.get("__type__") == "ArrayRef":
+                    aname = a.get("name", "").lower()
+                    call_arg_strs.append(f"(void*){aname}.data()")
+                else:
+                    s = self._expr_str(a)
+                    call_arg_strs.append(f"(void*){s}" if s else "(void*)nullptr")
+            self.symtab.declare_function(low, sym_type="SUBROUTINE")
+            call_text = f"f2c::date_and_time({', '.join(call_arg_strs)})"
+            return [CppExprStmt(expr=call_text, expr_obj=CppRawExpr(text=call_text))]
 
         # Check if callee is an EXTERNAL function parameter (callback via void*)
         is_external_param = False

@@ -106,6 +106,7 @@ class FortranToCppTransformer:
         self._assumed_char_params: Dict[str, List[int]] = {}  # func_name → param indexes with character*(*)
         self._cat_counter: int = 0  # counter for unnamed temporaries (concatenation results)
         self._call_arg_counts: Dict[str, int] = {}  # callee → max actual args seen at call sites
+        self._file_id_to_header: Dict[str, str] = {}  # file_id → "header_basename.h"
 
     def _reset_unit_state(self):
         """Reset per-unit state before transforming a new unit."""
@@ -246,6 +247,10 @@ class FortranToCppTransformer:
         global_vars = []
         common_refs = []
         forward_decls = []
+
+        # Add cross-file includes for functions called but defined elsewhere
+        for unit in units:
+            self._add_cross_file_includes(unit, includes)
 
         # BlockData: generate constructor for DATA initialization
         blockdata_units = [u for u in units if u.get("__type__") == "BlockData"]
@@ -430,7 +435,7 @@ class FortranToCppTransformer:
         import os
         return os.path.splitext(os.path.basename(path))[0]
 
-    def _load_analyze(self, analyze_result: dict):
+    def _load_analyze(self, analyze_result: dict, parse_result: dict = None):
         """Load cross-file information from semantic analysis."""
         if not analyze_result:
             return
@@ -443,6 +448,78 @@ class FortranToCppTransformer:
             f = edge.get("caller_file", "")
             if callee and f:
                 self._func_def_file[callee] = f
+
+    def build_cross_file_map(self, parse_result: dict):
+        """Build cross-file function→file_id and file_id→header maps.
+        
+        Must be called once before processing individual files, using the
+        full parse result so that cross-file CALL references can emit
+        #include directives for the defining file's header.
+        """
+        self._build_cross_file_map(parse_result)
+
+    def _build_cross_file_map(self, parse_result: dict):
+        """Build function→file_id and file_id→header maps from all parse result files.
+        
+        Maps every unit name (subroutine, function, entry, contained subprogram)
+        to the file_id of the file that defines it, and file_ids to header names.
+        """
+        import os
+        for finfo in parse_result.get("files", []):
+            fid = finfo.get("id", "")
+            src_path = finfo.get("source_path", "")
+            base = os.path.splitext(os.path.basename(src_path))[0]
+            self._file_id_to_header[fid] = f"{base}.h"
+            for unit in finfo.get("units", []):
+                utype = unit.get("__type__", "")
+                uname = unit.get("name", "")
+                if utype in ("Program", "Subroutine", "Function", "Module"):
+                    if uname:
+                        self._func_def_file[uname.lower()] = fid
+                for entry in unit.get("entries", []):
+                    ename = entry.get("name", "").lower()
+                    if ename:
+                        self._func_def_file[ename] = fid
+                for contained in unit.get("contains", []):
+                    cname = contained.get("name", "").lower()
+                    if cname:
+                        self._func_def_file[cname] = fid
+
+    def _add_cross_file_includes(self, unit: dict, includes: list):
+        """Scan unit body for CALL statements to functions defined in other files.
+        
+        Adds 'header_name.h' to the includes list for each cross-file reference.
+        """
+        body = unit.get("body", [])
+        self._scan_cross_includes(body, includes)
+        for sub in unit.get("contains", []):
+            self._scan_cross_includes(sub.get("body", []), includes)
+
+    def _scan_cross_includes(self, body: list, includes: list):
+        """Recursively scan body for CALL/ASTNode references to cross-file functions."""
+        for stmt in body:
+            if not isinstance(stmt, dict):
+                continue
+            tt = stmt.get("__type__", "")
+            if tt == "Call":
+                cname = stmt.get("name", "").lower()
+                self._add_include_for_call(cname, includes)
+            # Recurse into nested bodies
+            for val in stmt.values():
+                if isinstance(val, list):
+                    self._scan_cross_includes(val, includes)
+                elif isinstance(val, dict) and "body" in val:
+                    blist = val["body"]
+                    if isinstance(blist, list):
+                        self._scan_cross_includes(blist, includes)
+
+    def _add_include_for_call(self, cname: str, includes: list):
+        """Add the defining file's header for a cross-file call."""
+        def_fid = self._func_def_file.get(cname)
+        if def_fid and def_fid != self._current_file_id:
+            hdr = self._file_id_to_header.get(def_fid)
+            if hdr and hdr not in includes:
+                includes.append(f'"{hdr}"')
 
     # ═══════════════════════════════════════════════════════════════
     # Program unit transformation

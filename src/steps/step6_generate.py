@@ -107,6 +107,9 @@ def _try_new_codegen(parse_result: dict, analyze_result: dict, manifest_result: 
         new_files = {}
         all_common_blocks = []
 
+        # Build cross-file function→file_id map for #include resolution
+        transformer.build_cross_file_map(parse_result)
+
         # Build module procedure map (cross-file)
         module_proc_map: dict[str, str] = {}
         for finfo in parse_result.get("files", []):

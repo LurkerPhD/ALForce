@@ -169,6 +169,9 @@ class CppEmitter:
         self._w("")
         self._w('#include "runtime/common.h"')
         self._w('#include "runtime/abi_mangle.h"')
+        for inc in tu.includes:
+            if inc not in ('"runtime/common.h"', '"runtime/abi_mangle.h"'):
+                self._w(f'#include {inc}')
         self._w("")
         # Only emit extern C forward decls for non-main functions
         has_abi_funcs = any(

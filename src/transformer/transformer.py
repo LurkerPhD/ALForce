@@ -1067,9 +1067,10 @@ class FortranToCppTransformer:
                 continue  # entry parameter, not a shared local
             shared_var_names.add(vname)
             shared_globals.append(CppGlobalVar(
-                name=f"_f2c_shared_{parent_name}_{vname}",
+                name=vname,  # keep original name so code references work
                 type=cpp_type,
-                init="{{}}",
+                is_static=True,
+                init="{0}",
             ))
         if shared_globals:
             self._pending_global_decls.extend(shared_globals)

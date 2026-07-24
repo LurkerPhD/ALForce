@@ -108,6 +108,16 @@ class CppEmitter:
                 self._w(f"#include {inc}")
                 seen_includes.add(inc)
         self._w("")
+
+        # File-scope static variables (shared entry locals, etc.)
+        for gv in tu.global_vars:
+            if gv.is_static:
+                prefix = "static "
+                init = f" = {gv.init}" if gv.init else ""
+                self._w(f"{prefix}{self.emit_type(gv.type)} {gv.name}{init};")
+        if any(gv.is_static for gv in tu.global_vars):
+            self._w("")
+
         self._w("extern \"C\" {")
 
         # Forward declarations for extern functions (cross-file Fortran callees)
@@ -213,6 +223,8 @@ class CppEmitter:
                 self._w(f"    extern char {sym}[{sz}];")
             self._w("}")
         for gv in tu.global_vars:
+            if gv.is_static:
+                continue  # file-scope static: definition in .cpp, no export in header
             ext = "extern " if gv.is_extern else ""
             init = f" = {gv.init}" if gv.init else ""
             self._w(f"{ext}{self.emit_type(gv.type)} {gv.name}{init};")

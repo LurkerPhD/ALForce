@@ -192,6 +192,7 @@ class CppGlobalVar:
     name: str = ""
     type: CppType = field(default_factory=lambda: CppFundamentalType("f2c_integer", 4))
     is_extern: bool = True
+    is_static: bool = False  # file-scope static (for entry shared locals)
     init: Optional[str] = None
 
 

@@ -328,7 +328,8 @@ def _generate_todo(fc_filter: Optional[str] = None,
                 # Otherwise, add a generic annotation based on section
                 suffix = {'fail_f2c': '(测试案例 f2c 失败)', 'fail_cpp': '(测试案例 BUILD 失败)',
                           'diff': '(测试案例 DIFF 失败)'}.get(cat, '')
-                return f" - [ ] {stem} {suffix}\n" if suffix else f" - [ ] {stem}\n"
+                checkbox = '[x]' if cat == 'pass' else '[ ]'
+                return f" - {checkbox} {stem} {suffix}\n" if suffix else f" - {checkbox} {stem}\n"
             return f" - {'[x]' if cat == 'pass' else '[ ]'} {stem}\n"
         entry = agg[stem]
         if cat == 'fail_f2c':

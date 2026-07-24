@@ -2656,25 +2656,56 @@ class FortranToCppTransformer:
                     if name and val is not None:
                         return [CppExprStmt(expr=f"{name} = {val}",
                                             expr_obj=CppRawExpr(text=f"{name} = {val}"))]
-                # Section assignment: generate a for-loop with element-wise access
-                lo_expr = self._expr_str(indices[0][0])
-                hi_expr = self._expr_str(indices[0][1])
-                if lo_expr and hi_expr and name:
-                    loop_var = f"_f2c_s{self._cat_counter}"
-                    self._cat_counter += 1
-                    # Replace all range indices in target and value with the loop var
-                    new_target = self._replace_range_indices(target_node, loop_var)
-                    new_value = self._replace_range_indices(value_node, loop_var)
-                    new_target_str = self._expr_str(new_target)
-                    new_val_str = self._expr_str(new_value)
-                    if new_target_str and new_val_str is not None:
-                        body = [CppExprStmt(
-                            expr=f"{new_target_str} = {new_val_str}",
-                            expr_obj=CppRawExpr(text=f"{new_target_str} = {new_val_str}"))]
-                        init = f"f2c_integer {loop_var} = {lo_expr}"
-                        cond = f"{loop_var} <= {hi_expr}"
-                        incr = f"++{loop_var}"
-                        return [CppFor(init=init, cond=cond, incr=incr, body=body)]
+                # Check if value also has range indices (array section RHS).
+                # If not, the loop would try to assign an fstring to a char —
+                # use write_substr instead for char vars.
+                val_has_range = (isinstance(value_node, dict)
+                                 and value_node.get("__type__") == "ArrayRef"
+                                 and any(isinstance(idx, list) for idx in value_node.get("indices", [])))
+                # For character substring assignment where RHS is scalar (no range),
+                # fall through to write_substr (Path 2 below).
+                if not val_has_range:
+                    v_sym = self.symtab.lookup(name)
+                    is_char_var = v_sym is not None and isinstance(v_sym.cpp_type, CppStringType)
+                    if is_char_var:
+                        pass  # fall through to substring assignment below
+                    else:
+                        # Numeric array section with scalar RHS — generate loop
+                        lo_expr = self._expr_str(indices[0][0])
+                        hi_expr = self._expr_str(indices[0][1])
+                        if lo_expr and hi_expr and name:
+                            loop_var = f"_f2c_s{self._cat_counter}"
+                            self._cat_counter += 1
+                            new_target = self._replace_range_indices(target_node, loop_var)
+                            new_target_str = self._expr_str(new_target)
+                            val_str = self._expr_str(value_node)
+                            if new_target_str and val_str is not None:
+                                body = [CppExprStmt(
+                                    expr=f"{new_target_str} = {val_str}",
+                                    expr_obj=CppRawExpr(text=f"{new_target_str} = {val_str}"))]
+                                init = f"f2c_integer {loop_var} = {lo_expr}"
+                                cond = f"{loop_var} <= {hi_expr}"
+                                incr = f"++{loop_var}"
+                                return [CppFor(init=init, cond=cond, incr=incr, body=body)]
+                else:
+                    # Both sides have range indices — generate element-wise loop
+                    lo_expr = self._expr_str(indices[0][0])
+                    hi_expr = self._expr_str(indices[0][1])
+                    if lo_expr and hi_expr and name:
+                        loop_var = f"_f2c_s{self._cat_counter}"
+                        self._cat_counter += 1
+                        new_target = self._replace_range_indices(target_node, loop_var)
+                        new_value = self._replace_range_indices(value_node, loop_var)
+                        new_target_str = self._expr_str(new_target)
+                        new_val_str = self._expr_str(new_value)
+                        if new_target_str and new_val_str is not None:
+                            body = [CppExprStmt(
+                                expr=f"{new_target_str} = {new_val_str}",
+                                expr_obj=CppRawExpr(text=f"{new_target_str} = {new_val_str}"))]
+                            init = f"f2c_integer {loop_var} = {lo_expr}"
+                            cond = f"{loop_var} <= {hi_expr}"
+                            incr = f"++{loop_var}"
+                            return [CppFor(init=init, cond=cond, incr=incr, body=body)]
 
         # Check for substring assignment
         if isinstance(target_node, dict) and target_node.get("__type__") == "ArrayRef":
@@ -2685,14 +2716,34 @@ class FortranToCppTransformer:
             if is_char_var and indices and isinstance(indices[0], list) and len(indices[0]) == 2:
                 lo = self._expr_str(indices[0][0])
                 hi = self._expr_str(indices[0][1])
-                val = self._expr_str(value_node)
-                if lo and hi and val:
-                    # If the value is from a FunctionCall (returns std::string), add .c_str()
-                    val_node_type = value_node.get("__type__", "") if isinstance(value_node, dict) else ""
-                    val_for_substr = f"({val}).c_str()" if val_node_type == "FunctionCall" else val
-                    val_str = value_node.get("value", "") if isinstance(value_node, dict) else ""
-                    char_count = len(str(val_str).strip("'"))
-                    return [CppExprStmt(expr=f"{name}.write_substr({lo}, {hi}, {val_for_substr}, {char_count})", expr_obj=CppRawExpr(text=f"{name}.write_substr({lo}, {hi}, {val_for_substr}, {char_count})"))]
+                if lo and hi:
+                    vtype = value_node.get("__type__", "") if isinstance(value_node, dict) else ""
+                    if vtype == "Literal" and value_node.get("lit_type") == "CHARACTER":
+                        val_raw = str(value_node.get("value", ""))
+                        val_inner = val_raw.strip("'") if val_raw.startswith("'") else val_raw.strip('"')
+                        if len(val_inner) == 1:
+                            c = val_inner
+                            if c == "'": c = "\\'"
+                            elif c == "\\": c = "\\\\"
+                            return [CppExprStmt(
+                                expr=f"{name}.write_substr({lo}, {hi}, '{c}')",
+                                expr_obj=CppRawExpr(text=f"{name}.write_substr({lo}, {hi}, '{c}')"))]
+                        else:
+                            return [CppExprStmt(
+                                expr=f"{name}.write_substr({lo}, {hi}, \"{val_inner}\", {len(val_inner)})",
+                                expr_obj=CppRawExpr(text=f"{name}.write_substr({lo}, {hi}, \"{val_inner}\", {len(val_inner)})"))]
+                    elif vtype == "FunctionCall":
+                        val = self._expr_str(value_node)
+                        if val:
+                            return [CppExprStmt(
+                                expr=f"{name}.write_substr({lo}, {hi}, ({val}).c_str())",
+                                expr_obj=CppRawExpr(text=f"{name}.write_substr({lo}, {hi}, ({val}).c_str())"))]
+                    else:
+                        val = self._expr_str(value_node)
+                        if val:
+                            return [CppExprStmt(
+                                expr=f"{name}.write_substr({lo}, {hi}, {val})",
+                                expr_obj=CppRawExpr(text=f"{name}.write_substr({lo}, {hi}, {val})"))]
 
         target = self._expr_str(target_node)
         value = self._expr_str(value_node)

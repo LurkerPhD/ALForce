@@ -199,14 +199,18 @@ def _map_type(ft: FortranType, flags: TypeMappingFlags) -> CppType:
         name = m.group(1) if m else ft.base
         return CppNamedType(name=name)
 
-    # CHARACTER / CHARACTER*N → CppStringType
+    # CHARACTER / CHARACTER*N → CppStringType (or CppArrayType if is_array)
     if base == "CHARACTER" or base.startswith("CHARACTER*"):
-        m = re.match(r'CHARACTER\*(\d+)', base)
-        if m:
-            return CppStringType(length=int(m.group(1)))
-        # Bare CHARACTER or CHARACTER*(*) → length from ft or default 1
-        length = ft.length if ft.length > 0 else 1
-        return CppStringType(length=length)
+        if ft.is_array:
+            # Defer to array handling below — build element type then wrap
+            pass
+        else:
+            m = re.match(r'CHARACTER\*(\d+)', base)
+            if m:
+                return CppStringType(length=int(m.group(1)))
+            # Bare CHARACTER or CHARACTER*(*) → length from ft or default 1
+            length = ft.length if ft.length > 0 else 1
+            return CppStringType(length=length)
 
     # Strip kind suffix like *4, *8 for the lookup (e.g., REAL*4 → REAL)
     clean_base = base

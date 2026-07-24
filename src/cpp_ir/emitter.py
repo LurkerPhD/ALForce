@@ -264,7 +264,15 @@ class CppEmitter:
                     continue
                 void_name = self._param_void_ptr_name(p, used_void_names)
                 used_void_names.add(void_name)
-                self._w(f"{cpp_type_name}& {p.name} = *static_cast<{cpp_type_name}*>({void_name});")
+                # Array-type parameters are passed as element data pointers
+                # (Fortran ABI: caller passes data(), not &arr).  Construct a
+                # non-owning arr view from the raw data pointer + extent info.
+                if isinstance(p.type, CppArrayType) and p.type.extents:
+                    elem_type = self.emit_type(p.type.element_type)
+                    dim_exprs = ", ".join(p.type.extents)
+                    self._w(f"f2c::arr<{elem_type}, {len(p.type.extents)}> {p.name}(static_cast<{elem_type}*>({void_name}), std::array<int, {len(p.type.extents)}>{{{dim_exprs}}});")
+                else:
+                    self._w(f"{cpp_type_name}& {p.name} = *static_cast<{cpp_type_name}*>({void_name});")
             for p in assumed_char_params:
                 void_name = self._param_void_ptr_name(p, used_void_names)
                 used_void_names.add(void_name)

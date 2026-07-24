@@ -3296,6 +3296,64 @@ class FortranToCppTransformer:
         io_list = stmt.get("io_list", [])
 
         if io_type in ("write", "print"):
+            internal_file = stmt.get("internal_file", None)
+            if internal_file:
+                # Internal file WRITE: write(char_var, fmt) items
+                tgt_str = self._expr_str(internal_file)
+                if not tgt_str:
+                    return []  # can't handle — skip
+                if io_type == "print":
+                    return []  # internal PRINT not supported
+                fmt_str = self._format_to_str(stmt)
+
+                # Handle substring target (e.g. buf(2:4)) via sprintf_sub
+                if isinstance(internal_file, dict) and internal_file.get("__type__") in ("ArrayRef", "SubstringRef"):
+                    name = internal_file.get("name", "")
+                    indices = internal_file.get("indices", [])
+                    sub = indices[0] if indices else [1, 1]
+                    start_e = self._expr_str(sub[0] if isinstance(sub, list) else sub)
+                    end_e = self._expr_str(sub[1] if isinstance(sub, list) else sub)
+                    if name and start_e and end_e:
+                        item_strs = []
+                        for item in io_list:
+                            s = self._transform_io_item(item)
+                            if s:
+                                item_strs.append(s)
+                        if item_strs:
+                            expr = f"f2c::sprintf_sub({name}, {start_e}, {end_e}, {fmt_str}, {', '.join(item_strs)})"
+                        else:
+                            expr = f"f2c::sprintf_sub({name}, {start_e}, {end_e}, {fmt_str})"
+                        return [CppExprStmt(expr=expr, expr_obj=CppRawExpr(text=expr))]
+                    return []
+
+                # Non-substring internal WRITE: use f2c::sprintf builder
+                if fmt_str:
+                    write_base = f"f2c::sprintf({tgt_str}, {fmt_str})"
+                else:
+                    write_base = f"f2c::sprintf({tgt_str})"
+                item_strs = []
+                for item in io_list:
+                    # For single-char CHARACTER literals, emit as C++ char 'X'
+                    # (not C++ string "X"), so sprintf_builder operator, uses
+                    # the char overload (handles %c vs %s correctly).
+                    if isinstance(item, dict) and item.get("__type__") == "Literal" and item.get("lit_type") == "CHARACTER":
+                        raw = str(item.get("value", ""))
+                        raw_inner = raw.strip("'") if raw.startswith("'") else raw.strip('"')
+                        if len(raw_inner) == 1:
+                            c = raw_inner
+                            if c == "'": c = "\\'"
+                            elif c == "\\": c = "\\\\"
+                            item_strs.append(f"'{c}'")
+                            continue
+                    s = self._transform_io_item(item)
+                    if s:
+                        item_strs.append(s)
+                if item_strs:
+                    write_expr = ", ".join([write_base] + item_strs)
+                else:
+                    write_expr = write_base
+                return [CppExprStmt(expr=write_expr, expr_obj=CppRawExpr(text=write_expr))]
+            actual_unit = self._resolve_unit(unit)
             actual_unit = self._resolve_unit(unit)
             fmt_str = self._format_to_str(stmt)
             advance = stmt.get("advance", "")
@@ -3318,30 +3376,72 @@ class FortranToCppTransformer:
             fmt_str = self._format_to_str(stmt)
             end_label = stmt.get("end_label", 0)
             err_label = stmt.get("err_label", 0)
-            if fmt_str:
-                read_parts = [f"f2c::read({actual_unit}, {fmt_str})"]
+            iostat_var = stmt.get("iostat_var", "")
+            internal_file = stmt.get("internal_file", None)
+
+            # Determine the base read expression (external file or internal string)
+            if internal_file:
+                tgt_str = self._expr_str(internal_file)
+                if tgt_str:
+                    if fmt_str:
+                        read_base = f"f2c::read_str({tgt_str}, {fmt_str})"
+                    else:
+                        read_base = f"f2c::read_str({tgt_str})"
+                else:
+                    read_base = f"f2c::read({actual_unit})"
             else:
-                read_parts = [f"f2c::read({actual_unit})"]
+                if fmt_str:
+                    read_base = f"f2c::read({actual_unit}, {fmt_str})"
+                else:
+                    read_base = f"f2c::read({actual_unit})"
+
+            # Build item strings for the io_list
+            item_strs = []
             for item in io_list:
                 s = self._transform_io_item(item)
                 if s:
-                    read_parts.append(s)
-            read_expr = ", ".join(read_parts)
-            if end_label:
+                    item_strs.append(s)
+
+            # When err/end/iostat is present, need a named variable to check afterward
+            if end_label or err_label or iostat_var:
                 var_name = f"_f2c_rd_{self._cat_counter}"
                 self._cat_counter += 1
                 stmts: List[CppStatement] = [
-                    CppExprStmt(expr=f"auto {var_name} = ({read_expr})",
-                                expr_obj=CppRawExpr(text=f"auto {var_name} = ({read_expr})")),
-                    CppExprStmt(expr=f"{var_name}._consume_record()",
-                                expr_obj=CppRawExpr(text=f"{var_name}._consume_record()")),
-                    CppExprStmt(expr=f"if ({var_name}.was_eof() || ({var_name}.fp && feof({var_name}.fp))) goto label_{end_label}",
-                                expr_obj=CppRawExpr(text=f"if ({var_name}.was_eof() || ({var_name}.fp && feof({var_name}.fp))) goto label_{end_label}")),
+                    CppExprStmt(expr=f"auto {var_name} = {read_base}",
+                                expr_obj=CppRawExpr(text=f"auto {var_name} = {read_base}")),
                 ]
+                if iostat_var:
+                    stmts.append(CppExprStmt(
+                        expr=f"{var_name}.iostat({iostat_var})",
+                        expr_obj=CppRawExpr(text=f"{var_name}.iostat({iostat_var})"),
+                    ))
+                for item_str in item_strs:
+                    stmts.append(CppExprStmt(
+                        expr=f"{var_name}, {item_str}",
+                        expr_obj=CppRawExpr(text=f"{var_name}, {item_str}"),
+                    ))
+                # _consume_record() is only needed for external file reads
+                # (f2c::read on a unit), not for read_str (internal file reads).
+                if not internal_file:
+                    stmts.append(CppExprStmt(
+                        expr=f"{var_name}._consume_record()",
+                        expr_obj=CppRawExpr(text=f"{var_name}._consume_record()"),
+                    ))
+                if err_label:
+                    stmts.append(CppExprStmt(
+                        expr=f"if (!{var_name}.ok()) goto label_{err_label}",
+                        expr_obj=CppRawExpr(text=f"if (!{var_name}.ok()) goto label_{err_label}"),
+                    ))
+                if end_label:
+                    stmts.append(CppExprStmt(
+                        expr=f"if ({var_name}.was_eof() || ({var_name}.fp && feof({var_name}.fp))) goto label_{end_label}",
+                        expr_obj=CppRawExpr(text=f"if ({var_name}.was_eof() || ({var_name}.fp && feof({var_name}.fp))) goto label_{end_label}"),
+                    ))
                 return stmts
-            elif err_label:
-                return [CppExprStmt(expr=read_expr, expr_obj=CppRawExpr(text=read_expr))]
             else:
+                # No labels: single comma-chain expression
+                read_parts = [read_base] + item_strs
+                read_expr = ", ".join(read_parts)
                 return [CppExprStmt(expr=read_expr, expr_obj=CppRawExpr(text=read_expr))]
 
         elif io_type == "open":

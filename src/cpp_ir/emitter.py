@@ -449,7 +449,7 @@ class CppEmitter:
         self._w("}")
 
     def _emit_if(self, stmt: CppIf):
-        """Emit an if/else statement."""
+        """Emit an if/else statement, with else-if chaining support."""
         cond = stmt.cond_obj.render() if stmt.cond_obj else stmt.cond
         self._w(f"if ({cond})" + " {")
         self._indent += 1
@@ -457,12 +457,38 @@ class CppEmitter:
             self.emit_statement(s)
         self._indent -= 1
         if stmt.else_body:
-            self._w("} else {")
-            self._indent += 1
-            for s in stmt.else_body:
-                self.emit_statement(s)
-            self._indent -= 1
+            # If the first (and often only) entry in else_body is another
+            # CppIf, emit as `} else if (...)` instead of nesting.
+            if (len(stmt.else_body) == 1 and isinstance(stmt.else_body[0], CppIf)):
+                self._emit_else_if(stmt.else_body[0])
+            else:
+                self._w("} else {")
+                self._indent += 1
+                for s in stmt.else_body:
+                    self.emit_statement(s)
+                self._indent -= 1
+                self._w("}")
+        else:
             self._w("}")
+
+    def _emit_else_if(self, stmt: CppIf):
+        """Emit an else if (...) { ... [optional else { ... }] } chain."""
+        cond = stmt.cond_obj.render() if stmt.cond_obj else stmt.cond
+        self._w(f"}} else if ({cond})" + " {")
+        self._indent += 1
+        for s in stmt.then_body:
+            self.emit_statement(s)
+        self._indent -= 1
+        if stmt.else_body:
+            if len(stmt.else_body) == 1 and isinstance(stmt.else_body[0], CppIf):
+                self._emit_else_if(stmt.else_body[0])
+            else:
+                self._w("} else {")
+                self._indent += 1
+                for s in stmt.else_body:
+                    self.emit_statement(s)
+                self._indent -= 1
+                self._w("}")
         else:
             self._w("}")
 

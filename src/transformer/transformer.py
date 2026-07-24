@@ -3171,11 +3171,13 @@ class FortranToCppTransformer:
         then_body = self._process_body_with_labels(stmt.get("then_body", []))
         else_body = self._process_body_with_labels(stmt.get("else_body", []))
 
-        for eif in stmt.get("else_if_blocks", []):
+        # Build a nested else-if chain: for each eif, wrap into a CppIf
+        # whose else_body is either the next eif or the original else_body.
+        for eif in reversed(stmt.get("else_if_blocks", [])):
             eif_cond_str = self._expr_str(eif.get("condition"))
             if eif_cond_str:
-                eif_body = self._process_body_with_labels(eif.get("body", []))
-                else_body.append(CppIf(cond=eif_cond_str, then_body=eif_body))
+                eif_body = self._process_body_with_labels(eif.get("then_body", []))
+                else_body = [CppIf(cond=eif_cond_str, then_body=eif_body, else_body=else_body)]
 
         return [CppIf(cond=cond_str, then_body=then_body, else_body=else_body, cond_obj=cond_obj)]
 

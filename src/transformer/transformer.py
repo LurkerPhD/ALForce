@@ -718,13 +718,22 @@ class FortranToCppTransformer:
             entry_params = self._transform_params(entry.get("params", []))
             self._resolve_param_types(entry_params, declared)
 
-            # Body from entry point onward
-            entry_body: List[CppStatement] = []
+            # Collect all identifiers used in the entry body range so we can
+            # declare parent-level variables (like implicitly-typed variables
+            # from ASSIGN statements) that aren't explicit Declaration nodes.
+            entry_all_idents: set = set()
+            for i in range(ebody_pos, len(body)):
+                self._collect_all_idents(body[i], entry_all_idents)
+
+            # Data inits for the entry body
             data_inits: Dict[str, str] = {}
             for stmt in body:
                 if isinstance(stmt, dict) and stmt.get("__type__") == "DataStmt":
                     self._collect_data_init(stmt, data_inits)
 
+            # Body from entry point onward
+            entry_body: List[CppStatement] = []
+            emitted_entry_vars: set = set()
             for i in range(ebody_pos, len(body)):
                 stmt = body[i]
                 if isinstance(stmt, dict):
@@ -736,7 +745,24 @@ class FortranToCppTransformer:
                                 if vn in data_inits:
                                     s_item.init = data_inits[vn]
                                     s_item.is_static = True
+                                emitted_entry_vars.add(vn)
                             entry_body.append(s_item)
+
+            # Add parent-level variable declarations not yet emitted in the
+            # entry body (implicitly-typed variables from parent scope).
+            parent_vars_to_declare = []
+            param_names = {p.name.lower() for p in entry_params}
+            for name in sorted(entry_all_idents):
+                low = name.lower()
+                if low in param_names or low in emitted_entry_vars:
+                    continue
+                sym = self.symtab.lookup(low)
+                if sym and not (sym.is_parameter or sym.is_common):
+                    cpp_type = sym.cpp_type or CppFundamentalType("f2c_integer", self.int_width)
+                    parent_vars_to_declare.append(
+                        CppVarDecl(name=_safe_ident(low), type=cpp_type))
+
+            entry_body = parent_vars_to_declare + entry_body
 
             e_alt_returns = entry.get("alternate_returns", 0)
             if e_alt_returns > 0:

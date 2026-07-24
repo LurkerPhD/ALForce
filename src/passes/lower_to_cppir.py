@@ -114,12 +114,17 @@ class LowerToCppIRPass(Pass):
             file_id_map = {}
             for finfo in input_data.get("files", []):
                 file_id_map[finfo.get("source_path", "")] = finfo.get("id", "")
+            file_id = file_id_map.get(source_path, "")
 
             extern_blocks = []
             global_vars = []
             common_refs = []
-            includes = []
-            forward_decls = []
+            includes = list(getattr(ctx, 'file_includes', {}).get(file_id, {}).get('includes', []))
+            forward_decls = list(getattr(ctx, 'file_includes', {}).get(file_id, {}).get('forward_decls', []))
+            # Add common_blocks.h if this file has COMMON blocks
+            local_commons_all = list(getattr(ctx, 'common_blocks_ir', []) or [])
+            if local_commons_all and '"common_blocks.h"' not in includes:
+                includes.append('"common_blocks.h"')
             struct_defs = []
             file_level_static_vars: List[CppGlobalVar] = []
 
@@ -127,7 +132,6 @@ class LowerToCppIRPass(Pass):
                 try:
                     # Get EQUIVALENCE groups for this unit
                     equiv_groups = []
-                    file_id = file_id_map.get(source_path, "")
                     eq_map = getattr(ctx, 'equiv_groups', {}) or {}
                     for (fid, uname), groups in eq_map.items():
                         if fid == file_id and uname.lower() == hu.name.lower():
@@ -303,6 +307,7 @@ class LowerToCppIRPass(Pass):
         # ── COMMON refs ──
         common_body: List[CppStatement] = []
         cb_bindings: List[str] = []
+        cb_member_names: Set[str] = set()
         for cb in common_blocks:
             if not (hasattr(cb, 'members') and hasattr(cb, 'cpp_name')):
                 continue
@@ -310,25 +315,37 @@ class LowerToCppIRPass(Pass):
                 if not (hasattr(m, 'name') and m.name):
                     continue
                 mname = m.name.lower()
+                cb_member_names.add(mname)
                 if m.is_array and m.array_extents:
-                    ext = ", ".join(m.array_extents)
+                    # COMMON array: use f2c::arr<T,N> (has _bind for F2C_COMMON)
+                    from src.cpp_ir.cpp_types import CppArrayType as ArrType
+                    elem = m.type if (hasattr(m.type, 'name') and m.type.name) else CppFundamentalType("f2c_integer", 4)
                     common_body.append(CppVarDecl(
-                        name=mname, type=CppFundamentalType("f2c_integer", 4),
-                        init=None))
-                    common_body.append(CppExprStmt(
-                        expr_obj=CppRawExpr(text=f"{mname}._dims = {{{ext}}}")))
+                        name=mname, type=ArrType(element_type=elem, extents=list(m.array_extents))))
                 else:
+                    # COMMON scalar: use common_ref<T> with _bind support
                     mt = m.type
-                    mt_name = mt.name if hasattr(mt, 'name') else "f2c_integer"
-                    mt_size = mt.size if hasattr(mt, 'size') else 4
+                    mt_name = mt.name if (hasattr(mt, 'name') and mt.name) else "f2c_integer"
+                    from src.cpp_ir.cpp_types import CppNamedType
                     common_body.append(CppVarDecl(
-                        name=mname, type=CppFundamentalType(mt_name, mt_size),
-                        init=None))
+                        name=mname, type=CppNamedType(name=f"f2c::common_ref<{mt_name}>"),
+                        init="{}"))
                 cb_bindings.append(mname)
             if cb_bindings:
                 common_body.append(CppExprStmt(
                     expr_obj=CppRawExpr(text=f"F2C_COMMON({cb.cpp_name.rstrip('_')}), {', '.join(cb_bindings)}")))
         body = common_body + body
+
+        # Remove body declarations for COMMON members (they are already declared
+        # in the COMMON section above).
+        body_deduped = []
+        for s in body:
+            if isinstance(s, CppVarDecl) and s.name.lower() in cb_member_names:
+                # Keep the COMMON version (first occurrence), skip duplicates
+                if any(isinstance(t, CppVarDecl) and t.name == s.name for t in body_deduped):
+                    continue
+            body_deduped.append(s)
+        body = body_deduped
 
         # ── Resolve parameter types from declared variables + global symbols ──
         for hp in hu.params:

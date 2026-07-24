@@ -238,6 +238,18 @@ struct arr {
     T* operator&() { return data(); }
     const T* operator&() const { return data(); }
 
+    // ── _bind: bind to COMMON block memory (for F2C_COMMON macro) ──
+    void _bind(char* base, int& offset) {
+        if (_is_view()) {
+            _view_ptr = reinterpret_cast<T*>(base + offset);
+        } else {
+            // For non-view arrays at program init, copy storage
+            T* src = reinterpret_cast<T*>(base + offset);
+            std::copy(src, src + size(), _data.data());
+        }
+        offset += static_cast<int>(sizeof(T)) * size();
+    }
+
     // ── Row/column proxy for strided assignment ──
     struct row_proxy {
         T* _row_start;

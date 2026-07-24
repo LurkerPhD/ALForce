@@ -10,16 +10,24 @@ from typing import Dict, List, Optional, Any
 from src.cpp_ir.nodes import (CppStatement, CppVarDecl, CppExprStmt,
                                CppCommonBlock, CppIf, CppCompound, CppFor,
                                CppGoto, CppSwitch, CppLabel)
-from src.cpp_ir.cpp_types import CppFundamentalType, CppStringType, CppType
+from src.cpp_ir.cpp_types import CppFundamentalType, CppStringType, CppArrayType, CppType
 from src.cpp_ir.expressions import CppRawExpr
 from src.lowering.expr import expr_str as _expr_str, dim_to_str as _dim_to_str
 
 
 def _cpp_type_name(t: CppType) -> str:
     """Get C++ type name from a CppType."""
-    if hasattr(t, 'name'):
+    if t is None:
+        return "f2c_integer"
+    if hasattr(t, 'name') and t.name:
         return t.name
-    return str(t)
+    if isinstance(t, CppStringType):
+        return f"f2c::fstring<{t.length}>"
+    if isinstance(t, CppArrayType) and hasattr(t.element_type, 'name'):
+        return t.element_type.name
+    if isinstance(t, CppArrayType):
+        return "auto"
+    return "f2c_integer"
 
 
 def emit_equiv_aliases(body_stmts: List[CppStatement],
@@ -190,11 +198,11 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
             elif primary_idx and member_idx and alias_is_arr:
                 p0 = str(primary_idx[0]) if not isinstance(primary_idx[0], dict) else _expr_str(primary_idx[0]) or "1"
                 m0 = str(member_idx[0]) if not isinstance(member_idx[0], dict) else _expr_str(member_idx[0]) or "1"
-                alias_text = f"{cpp_name}* {mlow} = &{primary_name}(({p0} - {m0}) + 1);"
+                alias_text = f"{cpp_name}* {mlow} = reinterpret_cast<{cpp_name}*>(&{primary_name}(({p0} - {m0}) + 1));"
             elif primary_idx and member_idx:
                 p0 = str(primary_idx[0]) if not isinstance(primary_idx[0], dict) else _expr_str(primary_idx[0]) or "1"
                 m0 = str(member_idx[0]) if not isinstance(member_idx[0], dict) else _expr_str(member_idx[0]) or "1"
-                alias_text = f"{cpp_name}* {mlow} = &{primary_name}(({p0} - {m0}) + 1);"
+                alias_text = f"{cpp_name}* {mlow} = reinterpret_cast<{cpp_name}*>(&{primary_name}(({p0} - {m0}) + 1));"
             else:
                 if alias_is_arr and alias_dims:
                     dim_strs = []

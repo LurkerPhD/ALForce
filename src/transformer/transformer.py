@@ -2799,6 +2799,19 @@ class FortranToCppTransformer:
 
         body_stmts = self._process_body_with_labels(stmt.get("body", []))
 
+        # Named loop: add _break label after body for EXIT, _continue label
+        # before end for CYCLE. The EXIT/CYCLE handlers in _transform_statement
+        # emit "goto {name}_break" / "goto {name}_continue".
+        loop_name = stmt.get("construct_name", "")
+        if loop_name:
+            body_stmts.append(CppExprStmt(expr=f"{loop_name}_continue:",
+                                          expr_obj=CppRawExpr(text=f"{loop_name}_continue:")))
+            return [
+                CppFor(init=init, cond=cond, incr=incr, body=body_stmts, cond_obj=cond_obj),
+                CppExprStmt(expr=f"{loop_name}_break:",
+                            expr_obj=CppRawExpr(text=f"{loop_name}_break:")),
+            ]
+
         do_label = stmt.get("label", 0)
         if do_label:
             self._emit_label_once(do_label, body_stmts)

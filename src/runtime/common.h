@@ -406,6 +406,11 @@ struct common_ref {
 
     // Allow ptr resolution
     T* operator&() { return _ptr; }
+
+    // Forward len() for string types (needed by write.h)
+    // Only enabled when T has a len() method
+    template<typename U = T>
+    auto len() const -> decltype(std::declval<U>().len(), size_t()) { return _ptr->len(); }
 };
 
 // common_ref<T> overloads for intrinsics that use template argument deduction.

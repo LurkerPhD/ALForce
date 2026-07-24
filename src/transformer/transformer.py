@@ -115,6 +115,7 @@ class FortranToCppTransformer:
         """Reset per-unit state before transforming a new unit."""
         self._emitted_labels = set()
         self._local_common_blocks = []
+        self._local_common_blocks = []
 
     def _collect_call_arg_counts(self, units: list):
         """Scan all units for CALL statements to track max actual args per callee.
@@ -404,15 +405,12 @@ class FortranToCppTransformer:
 
         # Also add locally-detected COMMON blocks (from _scan_local_common)
         for cb in self._local_common_blocks:
-            # Avoid duplicates with analyze.json COMMON _and_ within local blocks
             dup = False
             for c in common_refs:
-                if c.cpp_name == cb.cpp_name:
-                    # Merge members from both sources
-                    existing_names = {m.name for m in c.members}
-                    for m in cb.members:
-                        if m.name not in existing_names:
-                            c.members.append(m)
+                if c.name.lower() == cb.name.lower():
+                    # Replace member list and size with local version (correct types + offsets)
+                    c.members = list(cb.members)
+                    c.size = cb.size
                     dup = True
                     break
             if not dup:
@@ -1017,8 +1015,6 @@ class FortranToCppTransformer:
         filtered_members = [m for m in cb.members if m.name.lower() not in skip_names]
         for m in filtered_members:
             cpp_name = _cpp_type_name(m.type)
-            # Check if this member is an array (has dimensions in COMMON declaration).
-            # If not found in _common_member_dims, check symtab for a DIMENSION decl.
             mdims = self._common_member_dims.get(m.name.lower())
             if not mdims:
                 sym = self.symtab.lookup(m.name.lower())
@@ -1032,12 +1028,8 @@ class FortranToCppTransformer:
                     else:
                         dim_strs.append(str(d))
                 ndim = len(dim_strs)
-                body.append(CppExprStmt(
-                    expr=f"f2c::arr<{cpp_name}, {ndim}> {m.name};",
-                    expr_obj=CppRawExpr(text=f"f2c::arr<{cpp_name}, {ndim}> {m.name};")))
-                body.append(CppExprStmt(
-                    expr=f"{m.name}._dims = {{{', '.join(dim_strs)}}};",
-                    expr_obj=CppRawExpr(text=f"{m.name}._dims = {{{', '.join(dim_strs)}}};")))
+                body.append(CppExprStmt(expr=f"f2c::arr<{cpp_name}, {ndim}> {m.name};", expr_obj=CppRawExpr(text=f"f2c::arr<{cpp_name}, {ndim}> {m.name};")))
+                body.append(CppExprStmt(expr=f"{m.name}._dims = {{{', '.join(dim_strs)}}};", expr_obj=CppRawExpr(text=f"{m.name}._dims = {{{', '.join(dim_strs)}}};")))
             else:
                 body.append(CppExprStmt(expr=f"f2c::common_ref<{cpp_name}> {m.name}", expr_obj=CppRawExpr(text=f"f2c::common_ref<{cpp_name}> {m.name}")))
         reg_names = [m.name for m in filtered_members]
@@ -1221,9 +1213,15 @@ class FortranToCppTransformer:
                     # Check symbol table before defaulting to real
                     sym = self.symtab.lookup(mname.lower())
                     mtype = sym.cpp_type if (sym and sym.cpp_type) else CppFundamentalType("f2c_real", self.int_width)
+                # Extract element type: if mtype is an array, use its element type
+                # (_add_common_refs_to_body handles the array wrapping separately).
+                if isinstance(mtype, CppArrayType):
+                    elem_type = mtype.element_type
+                else:
+                    elem_type = mtype
                 cpp_type = CppFundamentalType(
-                    name=_cpp_type_name(mtype),
-                    size=mtype.size if hasattr(mtype, 'size') else self.int_width,
+                    name=_cpp_type_name(elem_type),
+                    size=elem_type.size if hasattr(elem_type, 'size') else self.int_width,
                 )
                 elem_size = cpp_type.size
                 if mdims:

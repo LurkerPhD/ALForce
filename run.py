@@ -237,14 +237,17 @@ def _generate_todo(fc_filter: Optional[str] = None,
     """
     agg = _todo_aggregate_all(fc_filter, int8_filter)
     if not agg:
-        print(f"{ts()} {red('ERROR')}: No build_test* directories with results found.")
+        print(f"{ts()} {red('ERROR')}: No build_test* directories with results found — preserving existing todo.md.")
+        # Still try to preserve existing content
+        if todo_path.is_file():
+            print(f"{ts()} Keeping existing {todo_path}")
         return
 
     todo_path = PROJECT_ROOT / 'todo.md'
 
-    # ── 1. Parse existing todo: per-section stem order + manual tail ──
-    existing_order: dict[str, list[str]] = {
-        'fail_f2c': [], 'fail_cpp': [], 'diff': [], 'pass': [],
+    # ── 1. Parse existing todo: per-section stem→line mapping + manual tail ──
+    existing_order: dict[str, dict[str, str]] = {
+        'fail_f2c': {}, 'fail_cpp': {}, 'diff': {}, 'pass': {},
     }
     manual_tail = ""
 
@@ -282,7 +285,7 @@ def _generate_todo(fc_filter: Optional[str] = None,
                     auto_end = i
                     break
             elif (m2 := re.match(r'^\s*-\s+\[[ x]\]\s+(\S+)', line)) and in_auto and current_section:
-                existing_order[current_section].append(m2.group(1))
+                existing_order[current_section][m2.group(1)] = line
 
         manual_tail = '\n'.join(lines[auto_end:])
 
@@ -300,10 +303,10 @@ def _generate_todo(fc_filter: Optional[str] = None,
     # ── 3. Merge: preserve existing order, append new, keep untested stems in place ──
     merged: dict[str, list[str]] = {}
     for cat in cat_stems:
-        old = existing_order[cat]
+        old_stems = list(existing_order[cat].keys())
         new_set = set(cat_stems[cat])
         # Keep stems that belong here from new results OR were in old and weren't tested
-        merged[cat] = [s for s in old if s in new_set or s not in all_tested] + sorted(new_set - set(old))
+        merged[cat] = [s for s in old_stems if s in new_set or s not in all_tested] + sorted(new_set - set(old_stems))
 
     # ── 4. Build content ──
     total = sum(len(v) for v in merged.values())
@@ -312,7 +315,20 @@ def _generate_todo(fc_filter: Optional[str] = None,
 
     def _stem_line(stem: str, cat: str) -> str:
         if stem not in agg:
-            # Untested stem — keep in-place without config annotation
+            # Untested stem — preserve original line text (annotations etc.)
+            old_line = existing_order.get(cat, {}).get(stem)
+            if old_line:
+                # Check if old line has annotations beyond "[ ] stem_name"
+                stripped = old_line.strip()
+                # Extract stem name and see if there's trailing text
+                m_trail = re.match(r'-\s+\[[ x]\]\s+\S+\s*(.*)', stripped)
+                if m_trail and m_trail.group(1).strip():
+                    # Has trailing annotations — preserve it
+                    return old_line.rstrip('\n') + '\n'
+                # Otherwise, add a generic annotation based on section
+                suffix = {'fail_f2c': '(测试案例 f2c 失败)', 'fail_cpp': '(测试案例 BUILD 失败)',
+                          'diff': '(测试案例 DIFF 失败)'}.get(cat, '')
+                return f" - [ ] {stem} {suffix}\n" if suffix else f" - [ ] {stem}\n"
             return f" - {'[x]' if cat == 'pass' else '[ ]'} {stem}\n"
         entry = agg[stem]
         if cat == 'fail_f2c':

@@ -111,6 +111,7 @@ class FortranToCppTransformer:
         self._call_arg_counts: Dict[str, int] = {}  # callee → max actual args seen at call sites
         self._file_id_to_header: Dict[str, str] = {}  # file_id → "header_basename.h"
         self._common_member_dims: Dict[str, list] = {}  # var_name_low → dimension list for COMMON array members
+        self._current_func_name: str = ""  # name of the function being transformed (empty = sub/program)
 
     def _reset_unit_state(self):
         """Reset per-unit state before transforming a new unit."""
@@ -291,8 +292,11 @@ class FortranToCppTransformer:
                     # Contained subprograms are now handled as lambdas inside their parent --
                     # do NOT emit them as separate extern "C" functions.
                     continue
-            except Exception:
+            except Exception as exc:
                 # Any failure in unit transform → skip to old generator
+                import sys, traceback
+                print(f"[NEWCG] unit transform FAILED ({unit.get('__type__','?')} {unit.get('name','?')}): {exc}", file=sys.stderr)
+                traceback.print_exc(file=sys.stderr)
                 return None
 
         if not extern_blocks and not blockdata_constructors and not struct_defs and not self._pending_global_decls:
@@ -2034,6 +2038,7 @@ class FortranToCppTransformer:
                              contained_subs: List[dict] = None) -> CppFunction:
         """Transform a Fortran FUNCTION into a CppFunction."""
         name = unit.get("name", "").lower()
+        self._current_func_name = name
         self.symtab.enter_scope(name)
 
         params = self._transform_params(unit.get("params", []))
@@ -2911,7 +2916,13 @@ class FortranToCppTransformer:
         # Check if callee is an EXTERNAL function parameter (callback via void*)
         is_external_param = False
         if sym and sym.sym_type == "VARIABLE" and not is_intr:
-            is_external_param = True
+            # If the name is also a known function/subroutine definition (same or
+            # other file), it's a direct call — NOT an external param callback.
+            # The analyzer sometimes puts functions as VARIABLE in global_symbols.
+            if self._func_def_file.get(low):
+                is_external_param = False  # known function — use F2C_ABI_PROC
+            else:
+                is_external_param = True
         elif sym is None and not is_intr and low not in self._contained_lambda_names:
             if not self._func_def_file.get(low):
                 # sym is None + not in func_def_file: this is a native Fortran
@@ -3083,6 +3094,9 @@ class FortranToCppTransformer:
         alt_var = stmt.get("alternate_var", "")
         if alt_var:
             return [CppExprStmt(expr=f"_f2c_alt_ret = {alt_var}; return _f2c_alt_ret", expr_obj=CppRawExpr(text=f"_f2c_alt_ret = {alt_var}; return _f2c_alt_ret"))]
+        # In a FUNCTION, return the function-name variable value
+        if self._current_func_name:
+            return [CppReturn(value=self._current_func_name)]
         return [CppReturn()]
 
     def _transform_stop(self, stmt: dict) -> Optional[List[CppStatement]]:

@@ -1070,10 +1070,22 @@ class FortranToCppTransformer:
             if vi_ft_dict and isinstance(vi_ft_dict, dict):
                 var_ft = FortranType.from_dict(vi_ft_dict)
             elif dims and not var_type:
-                # DIMENSION-only declaration: build ArrayType from defaults
-                base = "INTEGER" if vname[0] in 'ijklmn' else "REAL"
-                var_ft = ArrayType(base=base, is_array=True, dimensions=dims,
-                                   element_type=ScalarType(base=base))
+                # DIMENSION-only declaration: check if variable already has a type
+                # from a prior declaration, then preserve it as an array type.
+                prior_type = None
+                sym = self.symtab.lookup(vname)
+                if sym and sym.fortran_type:
+                    prior_type = sym.fortran_type
+                if prior_type:
+                    element_ft = FortranType.from_decl(prior_type, 0, 0)
+                    var_ft = ArrayType(
+                        base=element_ft.base if hasattr(element_ft, 'base') else "INTEGER",
+                        is_array=True, dimensions=dims,
+                        element_type=element_ft)
+                else:
+                    base = "INTEGER" if vname[0] in 'ijklmn' else "REAL"
+                    var_ft = ArrayType(base=base, is_array=True, dimensions=dims,
+                                       element_type=ScalarType(base=base))
             else:
                 var_ft = decl_ft
 

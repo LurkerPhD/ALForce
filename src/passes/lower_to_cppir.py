@@ -795,7 +795,8 @@ class LowerToCppIRPass(Pass):
         """Lower a single HirStmt to CppStatement(s)."""
         from src.hir.nodes import (HirAssignment, HirCall, HirIf, HirDoLoop,
             HirGoto, HirReturn, HirStop, HirContinue, HirDeclaration,
-            HirIoStmt, HirArithmeticIf, HirSelectCase, HirDataStmt, HirUnitKind)
+            HirIoStmt, HirArithmeticIf, HirSelectCase, HirDataStmt,
+            HirAllocate, HirDeallocate, HirUnitKind)
 
         # Handle labels (only at top level, not recursive)
         if stmt.label and not getattr(stmt, '_label_emitted', False):
@@ -883,6 +884,16 @@ class LowerToCppIRPass(Pass):
                 return [CppExprStmt(expr_obj=CppRawExpr(text="\n".join(lines)))]
         elif isinstance(stmt, HirSelectCase):
             return self._lower_hir_select_case(stmt, hu, ctx, declared)
+        elif isinstance(stmt, HirAllocate):
+            stmts = []
+            for alloc in stmt.allocations:
+                dim_strs = [self._hir_expr_str(s) or "0" for s in alloc.shape]
+                stmts.append(CppExprStmt(
+                    expr_obj=CppRawExpr(text=f"{alloc.name.lower()}.resize({', '.join(dim_strs)})")))
+            return stmts if stmts else None
+        elif isinstance(stmt, HirDeallocate):
+            return [CppExprStmt(
+                expr_obj=CppRawExpr(text=f"{stmt.names[0].lower()}.clear()"))] if stmt.names else None
         return None
 
     # ── HirStmt → CppIR helpers ──────────────────────────────────────

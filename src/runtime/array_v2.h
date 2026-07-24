@@ -267,6 +267,20 @@ struct arr {
     void shrink_to_fit() {}
     void resize_if_needed(int n) { if (!_is_view() && _data.size() != n) _data.resize(n); }
 
+    // ── Multi-dim resize for ALLOCATE(a(5,3,4))
+    template<typename... Dims>
+    int resize(int first, Dims... rest) {
+        if (_is_view()) return 1;
+        try {
+            int dims[] = {first, static_cast<int>(rest)...};
+            int s = 1;
+            for (size_t i = 0; i < sizeof...(rest) + 1; ++i) s *= dims[i];
+            _data.resize(s);
+            for (size_t i = 0; i < sizeof...(rest) + 1; ++i) _dims[i] = dims[i];
+            return 0;
+        } catch (...) { return 1; }
+    }
+
     // Dimension queries
     int extent(int dim) const { return _dims[dim]; }
     int lbound(int dim) const { return _lb[dim]; }
@@ -612,5 +626,12 @@ template<typename T> using arr3d_v2 = arr<T, 3>;
 template<typename T> using arr_view1d = arr<T, 1>;
 template<typename T> using arr_view2d = arr<T, 2>;
 template<typename T> using arr_view3d = arr<T, 3>;
+
+// ── ASSOCIATED intrinsic for f2c::arr ──
+// Returns true if arr has allocated storage (capacity > 0)
+template<typename T, int N>
+inline f2c_logical associated(const arr<T, N>& a) {
+    return f2c_logical(a.capacity() > 0 ? -1 : 0);
+}
 
 } // namespace f2c

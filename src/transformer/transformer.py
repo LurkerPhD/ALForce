@@ -1384,6 +1384,27 @@ class FortranToCppTransformer:
                 return result
             entry_goto_targets = _collect_goto_labels(entry_body)
 
+            # Check if entry GOTOs reference labels defined in the parent body
+            # section (before ebody_pos). Include those labels and their trailing
+            # statements so the goto targets are present in the entry function.
+            if entry_goto_targets:
+                for i in range(ebody_pos):
+                    stmt = body[i]
+                    if isinstance(stmt, dict):
+                        sl = stmt.get("label", 0)
+                        if sl > 0 and sl in entry_goto_targets:
+                            entry_body.append(CppLabel(label=sl))
+                            for j in range(i + 1, ebody_pos):
+                                ps = body[j]
+                                if isinstance(ps, dict):
+                                    psl = ps.get("label", 0)
+                                    if psl > 0:
+                                        entry_body.append(CppLabel(label=psl))
+                                    pstmts = self._transform_statement(ps, declared)
+                                    if pstmts is not None:
+                                        for p in pstmts if isinstance(pstmts, list) else [pstmts]:
+                                            entry_body.append(p)
+                            break
 
             e_alt_returns = entry.get("alternate_returns", 0)
             if e_alt_returns > 0:

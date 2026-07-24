@@ -165,6 +165,45 @@ struct arr {
         return _data.data()[((k - 1) * _dims[1] + (j - 1)) * _dims[0] + (i - 1)];
     }
 
+    T& operator()(int i, int j, int k, int l) {
+        static_assert(N == 4, "4-arg call requires 4D array");
+        if (_is_view())
+            return _view_ptr[(((l - _lb[3]) * _dims[2] + (k - _lb[2])) * _dims[1] + (j - _lb[1])) * _dims[0] + (i - _lb[0])];
+        return _data.data()[(((l - 1) * _dims[2] + (k - 1)) * _dims[1] + (j - 1)) * _dims[0] + (i - 1)];
+    }
+    const T& operator()(int i, int j, int k, int l) const {
+        static_assert(N == 4, "4-arg call requires 4D array");
+        if (_is_view())
+            return _view_ptr[(((l - _lb[3]) * _dims[2] + (k - _lb[2])) * _dims[1] + (j - _lb[1])) * _dims[0] + (i - _lb[0])];
+        return _data.data()[(((l - 1) * _dims[2] + (k - 1)) * _dims[1] + (j - 1)) * _dims[0] + (i - 1)];
+    }
+
+    T& operator()(int i, int j, int k, int l, int m) {
+        static_assert(N == 5, "5-arg call requires 5D array");
+        if (_is_view())
+            return _view_ptr[((((m - _lb[4]) * _dims[3] + (l - _lb[3])) * _dims[2] + (k - _lb[2])) * _dims[1] + (j - _lb[1])) * _dims[0] + (i - _lb[0])];
+        return _data.data()[((((m - 1) * _dims[3] + (l - 1)) * _dims[2] + (k - 1)) * _dims[1] + (j - 1)) * _dims[0] + (i - 1)];
+    }
+    const T& operator()(int i, int j, int k, int l, int m) const {
+        static_assert(N == 5, "5-arg call requires 5D array");
+        if (_is_view())
+            return _view_ptr[((((m - _lb[4]) * _dims[3] + (l - _lb[3])) * _dims[2] + (k - _lb[2])) * _dims[1] + (j - _lb[1])) * _dims[0] + (i - _lb[0])];
+        return _data.data()[((((m - 1) * _dims[3] + (l - 1)) * _dims[2] + (k - 1)) * _dims[1] + (j - 1)) * _dims[0] + (i - 1)];
+    }
+
+    T& operator()(int i, int j, int k, int l, int m, int n) {
+        static_assert(N == 6, "6-arg call requires 6D array");
+        if (_is_view())
+            return _view_ptr[(((((n - _lb[5]) * _dims[4] + (m - _lb[4])) * _dims[3] + (l - _lb[3])) * _dims[2] + (k - _lb[2])) * _dims[1] + (j - _lb[1])) * _dims[0] + (i - _lb[0])];
+        return _data.data()[(((((n - 1) * _dims[4] + (m - 1)) * _dims[3] + (l - 1)) * _dims[2] + (k - 1)) * _dims[1] + (j - 1)) * _dims[0] + (i - 1)];
+    }
+    const T& operator()(int i, int j, int k, int l, int m, int n) const {
+        static_assert(N == 6, "6-arg call requires 6D array");
+        if (_is_view())
+            return _view_ptr[(((((n - _lb[5]) * _dims[4] + (m - _lb[4])) * _dims[3] + (l - _lb[3])) * _dims[2] + (k - _lb[2])) * _dims[1] + (j - _lb[1])) * _dims[0] + (i - _lb[0])];
+        return _data.data()[(((((n - 1) * _dims[4] + (m - 1)) * _dims[3] + (l - 1)) * _dims[2] + (k - 1)) * _dims[1] + (j - 1)) * _dims[0] + (i - 1)];
+    }
+
     // 0-based flat access (DEPRECATED — use operator() instead)
     T& operator[](int i) { return _is_view() ? _view_ptr[i] : _data.data()[i]; }
     const T& operator[](int i) const { return _is_view() ? _view_ptr[i] : _data.data()[i]; }

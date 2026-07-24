@@ -94,6 +94,8 @@ class FortranASTToHIRPass(Pass):
         if kind is None:
             return None
 
+        self._current_unit_params = {p.get("name", "").lower() for p in unit.get("params", []) if isinstance(p, dict)}
+
         hir = HirUnit(
             kind=kind,
             name=unit.get("name", ""),
@@ -428,9 +430,20 @@ class FortranASTToHIRPass(Pass):
         from src.hir.nodes import HirDeclaration, HirSymbol
         var_type = node.get("var_type", "")
 
-        # Skip standalone DIMENSION/empty-type declarations — handled by SymbolCollectorPass
+        # Skip standalone DIMENSION/empty-type declarations — handled by SymbolCollectorPass.
+        # But function params with DIMENSION need a HirDeclaration so lowering creates CppVarDecls.
         if not var_type:
-            return None
+            # Check if these variables are function parameters by looking at unit's param names
+            unit_params = self._current_unit_params if hasattr(self, '_current_unit_params') else []
+            if not unit_params:
+                return None
+            is_param_dim = any(
+                v.get("name", "").lower() in unit_params
+                for v in node.get("variables", []) if isinstance(v, dict)
+            )
+            if not is_param_dim:
+                return None
+            var_type = "DIMENSION"
 
         decl = HirDeclaration(
             var_type=var_type,

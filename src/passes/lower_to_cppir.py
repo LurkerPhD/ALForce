@@ -235,6 +235,11 @@ class LowerToCppIRPass(Pass):
 
         # Remove param variable declarations from body (emitter's void* deref block handles them)
         param_names = {hp.name.lower() for hp in hu.params}
+        # But first, capture array types from body declarations for param type resolution
+        param_body_types = {}
+        for s in body:
+            if isinstance(s, CppVarDecl) and s.name.lower() in param_names:
+                param_body_types[s.name.lower()] = s.type
         body = [s for s in body
                 if not (isinstance(s, CppVarDecl) and s.name.lower() in param_names)]
 
@@ -405,27 +410,31 @@ class LowerToCppIRPass(Pass):
             if dt is not None and hasattr(dt, 'name') and dt.name != 'void':
                 hp.cpp_type = dt
             else:
-                # Fall back to global_symbols
-                gs = getattr(ctx, 'global_symbols', {})
-                gs_sym = gs.get(pname)
-                if gs_sym and getattr(gs_sym, 'is_array', False) and gs_sym.dimensions:
-                    # Construct CppArrayType with proper extents
-                    elem_type = gs_sym.cpp_type or CppFundamentalType("f2c_real", ctx.real_width)
-                    extents = []
-                    for d in gs_sym.dimensions:
-                        if d.upper is not None:
-                            lo = d.lower if d.lower is not None else 1
-                            extents.append(str(d.upper - lo + 1))
-                        else:
-                            extents.append("0")  # assumed-size: extent unknown
-                    hp.cpp_type = CppArrayType(element_type=elem_type, extents=extents)
-                elif gs_sym and gs_sym.cpp_type:
-                    hp.cpp_type = gs_sym.cpp_type
+                # Check saved body CppVarDecl types for param-specific array type
+                from src.cpp_ir.cpp_types import CppArrayType as CArrType
+                body_type = param_body_types.get(pname)
+                if body_type is not None and isinstance(body_type, CArrType):
+                    hp.cpp_type = body_type
                 else:
-                    # Apply implicit typing rules (I-N → INTEGER, others → REAL)
-                    first = pname[0] if pname else 'i'
-                    type_name = "f2c_integer" if first in 'ijklmn' else "f2c_real"
-                    hp.cpp_type = CppFundamentalType(type_name, ctx.int_width if first in 'ijklmn' else ctx.real_width)
+                    # Fall back to global_symbols
+                    gs = getattr(ctx, 'global_symbols', {})
+                    gs_sym = gs.get(pname)
+                    if gs_sym and getattr(gs_sym, 'is_array', False) and gs_sym.dimensions:
+                        elem_type = gs_sym.cpp_type or CppFundamentalType("f2c_real", ctx.real_width)
+                        extents = []
+                        for d in gs_sym.dimensions:
+                            if d.upper is not None:
+                                lo = d.lower if d.lower is not None else 1
+                                extents.append(str(d.upper - lo + 1))
+                            else:
+                                extents.append("0")
+                        hp.cpp_type = CppArrayType(element_type=elem_type, extents=extents)
+                    elif gs_sym and gs_sym.cpp_type:
+                        hp.cpp_type = gs_sym.cpp_type
+                    else:
+                        first = pname[0] if pname else 'i'
+                        type_name = "f2c_integer" if first in 'ijklmn' else "f2c_real"
+                        hp.cpp_type = CppFundamentalType(type_name, ctx.int_width if first in 'ijklmn' else ctx.real_width)
 
         # ── Parameters ──
         assumed_char = getattr(ctx, 'assumed_char_params', {}) or {}

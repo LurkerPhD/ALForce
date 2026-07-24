@@ -105,10 +105,60 @@ class FortranToCppTransformer:
         self._pending_global_decls: List[CppGlobalVar] = []
         self._assumed_char_params: Dict[str, List[int]] = {}  # func_name → param indexes with character*(*)
         self._cat_counter: int = 0  # counter for unnamed temporaries (concatenation results)
+        self._call_arg_counts: Dict[str, int] = {}  # callee → max actual args seen at call sites
 
     def _reset_unit_state(self):
         """Reset per-unit state before transforming a new unit."""
         self._emitted_labels = set()
+
+    def _collect_call_arg_counts(self, units: list):
+        """Scan all units for CALL statements to track max actual args per callee.
+        
+        When a subroutine is called with more arguments than formal parameters,
+        the function definition must be padded with extra void* params so the
+        C++ call sites compile (Fortran ignores extras at the ABI level).
+        """
+        for unit in units:
+            body = unit.get("body", [])
+            self._count_call_args(body, self._call_arg_counts)
+            # Also scan contained subprograms
+            for sub in unit.get("contains", []):
+                self._count_call_args(sub.get("body", []), self._call_arg_counts)
+
+    @staticmethod
+    def _count_call_args(body: list, result: dict):
+        """Recursively count max actual arguments at each CALL site."""
+        for stmt in body:
+            if not isinstance(stmt, dict):
+                continue
+            if stmt.get("__type__") == "Call":
+                callee = stmt.get("name", "").lower()
+                nargs = len(stmt.get("args", []))
+                if callee and (callee not in result or nargs > result[callee]):
+                    result[callee] = nargs
+            # Recurse into nested bodies
+            for val in stmt.values():
+                if isinstance(val, list):
+                    FortranToCppTransformer._count_call_args(val, result)
+                elif isinstance(val, dict) and "body" in val:
+                    body2 = val["body"]
+                    FortranToCppTransformer._count_call_args(
+                        body2 if isinstance(body2, list) else [], result)
+
+    def _pad_params_to_max_call(self, name: str, params: List[CppParam]) -> List[CppParam]:
+        """Pad function params with extra void* up to max call-site arity."""
+        name_low = name.lower()
+        max_count = self._call_arg_counts.get(name_low, len(params))
+        if max_count <= len(params):
+            return params
+        result = list(params)
+        for i in range(len(params) + 1, max_count + 1):
+            result.append(CppParam(
+                name=f"_p_extra_{i}",
+                type=CppFundamentalType("void", 0),
+                is_void_ptr=True,
+            ))
+        return result
 
     def _build_assumed_char_cache(self, units: list):
         """Scan units for character*(*) parameters (assumed-length character).
@@ -181,6 +231,15 @@ class FortranToCppTransformer:
             for other_finfo in analyze_result.get("files", []):
                 if other_finfo.get("id") != file_id:
                     self._build_assumed_char_cache(other_finfo.get("units", []))
+
+        # Collect max actual argument counts at all call sites (for padding
+        # function definitions with extra void* params when caller passes
+        # more arguments than the formal parameter list).
+        self._collect_call_arg_counts(units)
+        if analyze_result:
+            for other_finfo in analyze_result.get("files", []):
+                if other_finfo.get("id") != file_id:
+                    self._collect_call_arg_counts(other_finfo.get("units", []))
 
         includes = []
         extern_blocks = []
@@ -559,6 +618,8 @@ class FortranToCppTransformer:
 
         self._add_hidden_char_len_params(params)
 
+        params = self._pad_params_to_max_call(name, params)
+
         if has_alt_ret:
             body_stmts.insert(0, CppVarDecl(name="_f2c_alt_ret",
                                               type=CppFundamentalType("f2c_integer", self.int_width),
@@ -646,7 +707,7 @@ class FortranToCppTransformer:
         functions.append(CppFunction(
             name=f"F2C_ABI_PROC({parent_name})",
             return_type=CppFundamentalType("void", 0),
-            params=list(params),
+            params=self._pad_params_to_max_call(parent_name, list(params)),
             body=main_body,
         ))
 
@@ -691,7 +752,7 @@ class FortranToCppTransformer:
             functions.append(CppFunction(
                 name=f"F2C_ABI_PROC({ename})",
                 return_type=ret_type,
-                params=entry_params,
+                params=self._pad_params_to_max_call(ename, entry_params),
                 body=entry_body,
             ))
 
@@ -1053,6 +1114,8 @@ class FortranToCppTransformer:
         self._resolve_param_types(params, declared)
 
         self._add_hidden_char_len_params(params)
+
+        params = self._pad_params_to_max_call(name, params)
 
         self.symtab.exit_scope()
         return CppFunction(
@@ -1574,6 +1637,14 @@ class FortranToCppTransformer:
                             new_arg_exprs.append(CppRawExpr(text=f"(f2c_len){temp_name}.size()"))
             arg_strs = new_arg_strs
             arg_exprs = new_arg_exprs
+
+        # Pad call args with nullptr if function definition has extra params
+        # (from other call sites that pass more arguments).
+        expected = self._call_arg_counts.get(low, len(arg_strs))
+        if len(arg_strs) < expected:
+            extra = expected - len(arg_strs)
+            arg_strs.extend(["nullptr"] * extra)
+            arg_exprs.extend([CppRawExpr(text="nullptr")] * extra)
 
         sym = self.symtab.lookup(name)
         is_intr = stmt.get("is_intrinsic", False) or (sym and sym.sym_type == "INTRINSIC")

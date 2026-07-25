@@ -100,6 +100,53 @@ class ImplicitResolverPass(Pass):
                 elif sym.cpp_type is None:
                     sym.cpp_type = cpp_type  # fill in type for lowering
 
+        # ── Resolve function return types using IMPLICIT rules ──
+        # FUNCTION units without explicit return_type get their type from
+        # the function name's first letter and the unit's IMPLICIT rules.
+        # Re-derive rules from the dict AST to handle custom IMPLICIT statements.
+        hir_units = getattr(ctx, 'hir_units', [])
+        _rules_cache: Dict[str, Dict[str, str]] = {}
+
+        def _get_rules_for_unit(unit_name: str) -> Dict[str, str]:
+            """Get IMPLICIT rules for a unit (defaults + custom)."""
+            if unit_name not in _rules_cache:
+                rules = dict(_DEFAULT_IMPLICIT)
+                for finfo in files:
+                    for unit in finfo.get("units", []):
+                        if unit.get("name", "").lower() == unit_name.lower():
+                            for stmt in unit.get("body", []):
+                                if not isinstance(stmt, dict):
+                                    continue
+                                if stmt.get("__type__") == "Declaration":
+                                    ir = stmt.get("implicit_rules")
+                                    if ir is not None:
+                                        if isinstance(ir, list) and len(ir) == 0:
+                                            rules = {}  # IMPLICIT NONE
+                                        elif isinstance(ir, dict) and ir:
+                                            rules.update(ir)
+                            break
+                _rules_cache[unit_name] = rules
+            return _rules_cache[unit_name]
+
+        for hu in hir_units:
+            if hu.kind.name != 'FUNCTION' or hu.return_type is not None or not hu.name:
+                continue
+            rules = _get_rules_for_unit(hu.name)
+            first = hu.name[0].lower()
+            ft = rules.get(first, "REAL")  # IMPLICIT NONE → empty dict → REAL is wrong but that's Fortran
+            if ft == "INTEGER":
+                hu.return_type = CppFundamentalType("f2c_integer", 4)
+            elif ft == "REAL":
+                hu.return_type = CppFundamentalType("f2c_real", 4)
+            elif ft in ("DOUBLE PRECISION", "DOUBLE"):
+                hu.return_type = CppFundamentalType("f2c_double", 8)
+            elif ft == "LOGICAL":
+                hu.return_type = CppFundamentalType("f2c_logical", 4)
+            elif ft.startswith("CHARACTER"):
+                hu.return_type = CppStringType(length=1)
+            else:
+                hu.return_type = CppFundamentalType("f2c_real", 4)
+
         return PassResult.success(input_data)
 
     # ── Unit-level resolution ─────────────────────────────────

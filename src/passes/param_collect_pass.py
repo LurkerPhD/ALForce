@@ -100,6 +100,22 @@ class ParamCollectPass(Pass):
         s = s.replace("\\", "\\\\").replace('"', '\\"')
         return s
 
+    def _has_non_constexpr_dep(self, node) -> bool:
+        """Check if an expression node depends on non-PARAMETER variables."""
+        if not isinstance(node, dict):
+            return False
+        tt = node.get("__type__", "")
+        if tt == "Identifier":
+            name = node.get("name", "").lower()
+            return name not in self._param_values
+        if tt == "BinaryOp":
+            left = node.get("left", {})
+            right = node.get("right", {})
+            return self._has_non_constexpr_dep(left) or self._has_non_constexpr_dep(right)
+        if tt == "UnaryOp":
+            return self._has_non_constexpr_dep(node.get("operand", {}))
+        return False
+
     def _resolve_init(self, init_val, flags) -> str:
         if isinstance(init_val, dict):
             tt = init_val.get("__type__", "")
@@ -109,11 +125,14 @@ class ParamCollectPass(Pass):
                 name = init_val.get("name", "").lower()
                 if name in self._param_values:
                     return str(self._param_values[name])
-                return "0"
+                return ""  # unknown reference — leave empty
             if tt == "BinaryOp":
                 left = init_val.get("left", {})
                 right = init_val.get("right", {})
                 op = init_val.get("op", "").strip()
+                # Check for non-constexpr dependency first
+                if self._has_non_constexpr_dep(init_val):
+                    return ""
                 lv = self._resolve_init(left, flags)
                 rv = self._resolve_init(right, flags)
                 try:
@@ -123,6 +142,18 @@ class ParamCollectPass(Pass):
                     if op == "-": return str(li - ri)
                     if op == "*": return str(li * ri)
                     if op == "/": return str(li // ri) if ri != 0 else ""
+                    if op == "**": return str(li ** ri) if ri >= 0 else ""
+                except (ValueError, TypeError):
+                    pass
+                return ""
+            if tt == "UnaryOp":
+                op = init_val.get("op", "").strip()
+                operand = init_val.get("operand", {})
+                ov = self._resolve_init(operand, flags)
+                try:
+                    oi = int(ov)
+                    if op == "-": return str(-oi)
+                    if op == "+": return str(oi)
                 except (ValueError, TypeError):
                     pass
                 return ""

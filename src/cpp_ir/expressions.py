@@ -171,12 +171,16 @@ class CppMemberAccess(CppExpression):
 
 @dataclass
 class CppSubstringRef(CppExpression):
-    """Character substring: s.substr(lo, hi) or s.substr_from(lo)."""
+    """Character substring: s.substr(lo, hi) or s.substr_from(lo).
+
+    With indices: arr[i].substr(lo, hi) for character array element substring.
+    """
     name: str = ""
     safe_name: str = ""                  # precomputed in __post_init__
     lo: Optional[CppExpression] = None   # 1-based start index
     hi: Optional[CppExpression] = None   # 1-based end index (None = to end)
     is_char_array: bool = False          # True → .slice({lo, hi}) instead of .substr
+    indices: List[CppExpression] = field(default_factory=list)  # arr indices for arr(i)(start:end)
 
     def __post_init__(self):
         if not self.safe_name:
@@ -188,13 +192,21 @@ class CppSubstringRef(CppExpression):
         lo_s = self.lo.render(emit_type) if self.lo else "1"
         hi_s = self.hi.render(emit_type) if self.hi else None
 
+        # Build array index prefix: arr[i][j]... → prefix is "arr[i][j]"
+        prefix = sn
+        if self.indices:
+            idx_strs = [idx.render(emit_type) for idx in self.indices]
+            # Fortran 1-based → C 0-based: arr(i) → arr[i-1]
+            c_indices = [f"({s}) - 1" if s.isdigit() else f"({s}) - 1" for s in idx_strs]
+            prefix = sn + "".join(f"[{ci}]" for ci in c_indices)
+
         if self.is_char_array:
             if lo_s and hi_s:
-                return f"{sn}.slice({{{lo_s}, {hi_s}}})"
-            return sn
+                return f"{prefix}.slice({{{lo_s}, {hi_s}}})"
+            return prefix
 
         if lo_s and hi_s:
-            return f"{sn}.substr({lo_s}, {hi_s})"
+            return f"{prefix}.substr({lo_s}, {hi_s})"
         elif lo_s:
             return f"{sn}.substr_from({lo_s})"
         elif hi_s:
@@ -368,4 +380,7 @@ class CppTemplateInstantiation(CppExpression):
     def render(self, emit_type: EmitTypeFn = None) -> str:
         tpl = ", ".join(self.template_args)
         cargs = ", ".join(a.render(emit_type) for a in self.ctor_args)
+        # std::array is an aggregate — must use brace initialization, not parens
+        if self.template_name == "std::array":
+            return f"{self.template_name}<{tpl}>{{{cargs}}}"
         return f"{self.template_name}<{tpl}>({cargs})"

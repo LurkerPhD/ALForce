@@ -156,6 +156,7 @@ class HirAssignment(HirStmt):
     target: HirExpr = None
     value: HirExpr = None
     is_stmt_func: bool = False  # set by StatementFunctionPass
+    is_assign_stmt: bool = False  # True for ASSIGN label TO var
 
 
 @dataclass
@@ -222,6 +223,7 @@ class HirDoLoop(HirStmt):
     is_do_while: bool = False
     while_condition: Optional[HirExpr] = None
     terminal_label: int = 0     # shared terminal statement label
+    construct_name: str = ""    # F90 construct name for CYCLE/EXIT
 
 
 @dataclass
@@ -335,6 +337,9 @@ class HirIoStmt(HirStmt):
     err_label: int = 0
     end_label: int = 0
     iostat_var: str = ""
+    # ── NAMELIST ──
+    nml_group: str = ""
+    namelist_vars: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -397,6 +402,46 @@ class HirElsewhere(HirStmt):
 
 
 # ═══════════════════════════════════════════════════════════════════
+# FORALL construct
+# ═══════════════════════════════════════════════════════════════════
+
+@dataclass
+class HirForallIndex:
+    """A single FORALL index: var, start, end, step."""
+    var: str = ""
+    start: Optional[HirExpr] = None
+    end: Optional[HirExpr] = None
+    step: Optional[HirExpr] = None
+
+
+@dataclass
+class HirForall(HirStmt):
+    """FORALL construct."""
+    indices: List[HirForallIndex] = field(default_factory=list)
+    mask: Optional[HirExpr] = None
+    body: List[HirStmt] = field(default_factory=list)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# F90 POINTER assignment / NULLIFY
+# ═══════════════════════════════════════════════════════════════════
+
+@dataclass
+class HirPointerAssignment(HirStmt):
+    """F90 pointer assignment: pointer => target"""
+    pointer_name: str = ""
+    target: HirExpr = None
+    is_array: bool = False          # True if pointer is an array pointer
+    array_bounds: List[HirExpr] = field(default_factory=list)  # lo,hi for array sections
+
+
+@dataclass
+class HirNullify(HirStmt):
+    """NULLIFY statement."""
+    names: List[str] = field(default_factory=list)
+
+
+# ═══════════════════════════════════════════════════════════════════
 # Expressions (fully typed)
 # ═══════════════════════════════════════════════════════════════════
 
@@ -431,11 +476,12 @@ class HirArrayRef(HirExpr):
 
 @dataclass
 class HirSubstringRef(HirExpr):
-    """Substring reference: S(start:end)."""
+    """Substring reference: S(start:end) or arr(i)(start:end)."""
     name: str = ""
     start: Optional[HirExpr] = None
     end: Optional[HirExpr] = None
     symbol: Optional[HirSymbol] = None
+    indices: List[HirExpr] = field(default_factory=list)  # array indices for arr(i)(start:end)
 
 
 @dataclass

@@ -108,6 +108,9 @@ def _fundamental_name(base: str, effective_width: int) -> str:
     if base == "REAL":
         return "f2c_real"
     if base == "COMPLEX":
+        # With -r8 (F2C_REAL_IS_DOUBLE), bare COMPLEX is promoted to COMPLEX*16
+        if effective_width >= 16:
+            return "f2c_dcomplex"
         return "f2c_complex"
     if base == "DOUBLE PRECISION":
         return "f2c_double"

@@ -86,7 +86,7 @@ def expand_void_params(params) -> tuple:
         len_var = f"_f2c_len_{safe_pname}"
         # If hidden length is -1 (unspecified), compute from strlen
         deref_lines.append(
-            f"f2c_len {len_var}_safe = ({len_var} != -1) ? {len_var} : static_cast<f2c_len>(strlen(static_cast<const char*>({vname})));")
+            f"f2c_len {len_var}_safe = ::f2c::resolve_len(static_cast<const char*>({vname}), {len_var});")
         deref_lines.append(
             f"::f2c::fstring_view {safe_pname}(static_cast<char*>({vname}), {len_var}_safe);")
 

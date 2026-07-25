@@ -2995,7 +2995,8 @@ class FortranParser(_ExprMixin):
                             self.pos = saved_pos  # not a repeat count
                     if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
                                              TokenKind.STRING_LIT, TokenKind.DOUBLE_LIT,
-                                             TokenKind.HEX_LIT):
+                                             TokenKind.HEX_LIT, TokenKind.OCTAL_LIT,
+                                             TokenKind.BINARY_LIT):
                         val_node = self.parse_literal()
                         if repeat_count_param:
                             ds.values.append({"__type__": "DataRepeatCount", "count_name": repeat_count_param, "value": val_node})
@@ -3236,10 +3237,8 @@ class FortranParser(_ExprMixin):
                 else:
                     end = start  # single char: (i:i)
                 self.expect(TokenKind.DELIMITER, ")")
-                if isinstance(target, dict):
-                    target["__type__"] = "SubstringRef"
-                    target["start"] = start
-                    target["end"] = end
+                from src.ast_nodes import SubstringRef
+                target = SubstringRef(target=target, start=start, end=end)
 
             # Check for assignment: target = expr
             if self.match(TokenKind.OPERATOR, "="):

@@ -23,6 +23,8 @@ from src.hir.nodes import (
     HirContinue, HirCycle, HirExit, HirSelectCase, HirCase,
     HirCaseSelector, HirIoStmt, HirFormat, HirDataStmt, HirDataPair,
     HirAllocate, HirAllocation, HirDeallocate, HirWhere, HirElsewhere,
+    HirForall, HirForallIndex,
+    HirPointerAssignment, HirNullify,
     HirDeclaration,
     HirExpr, HirLiteral, HirVariable, HirArrayRef, HirSubstringRef,
     HirBinaryOp, HirUnaryOp, HirFunctionCall, HirMemberAccess,
@@ -249,6 +251,7 @@ class FortranASTToHIRPass(Pass):
                 target=self._convert_expr(node.get("target")),
                 value=self._convert_expr(node.get("value")),
                 label=label,
+                is_assign_stmt=node.get("is_assign_stmt", False),
             )
 
         # ── CALL ──
@@ -297,6 +300,7 @@ class FortranASTToHIRPass(Pass):
                 is_do_while=node.get("is_do_while", False),
                 while_condition=self._convert_expr(node.get("while_condition")),
                 terminal_label=label,
+                construct_name=node.get("construct_name", ""),
             )
 
         # ── GOTO ──
@@ -379,6 +383,8 @@ class FortranASTToHIRPass(Pass):
                 err_label=node.get("err_label", 0),
                 end_label=node.get("end_label", 0),
                 iostat_var=node.get("iostat_var", ""),
+                nml_group=node.get("nml_group", "") or "",
+                namelist_vars=node.get("namelist_vars", []) or [],
                 label=label,
             )
 
@@ -421,10 +427,52 @@ class FortranASTToHIRPass(Pass):
                 names=[str(n) for n in node.get("allocations", [])],
                 stat_var=str(node.get("stat_var", "")), label=label)
 
+        # ── F90 pointer assignment ──
+        if tt == "PointerAssignment":
+            pointer_name = node.get("target", {}).get("name", "").lower()
+            value = node.get("value", {})
+            bounds = node.get("bounds", [])  # array section bounds
+            return HirPointerAssignment(
+                pointer_name=pointer_name,
+                target=self._convert_expr(value),
+                is_array=bool(bounds),
+                label=label,
+            )
+
+        # ── NULLIFY ──
+        if tt == "NullifyStmt":
+            names = [n.lower() for n in node.get("names", [])]
+            return HirNullify(names=names, label=label)
+
         # ── WHERE ──
         if tt == "WhereConstruct":
+            elsewhere_list = []
+            for eb in node.get("elsewhere_body", []):
+                if isinstance(eb, dict):
+                    else_mask = self._convert_expr(eb.get("mask_expr"))
+                    else_body = self._convert_body(eb.get("body", []))
+                    elsewhere_list.append(HirElsewhere(mask=else_mask, body=else_body))
             return HirWhere(
                 mask=self._convert_expr(node.get("mask_expr")),
+                body=self._convert_body(node.get("body", [])),
+                elsewhere=elsewhere_list,
+                label=label,
+            )
+
+        # ── FORALL ──
+        if tt == "ForallConstruct":
+            indices = []
+            for idx_spec in node.get("indices", []):
+                if isinstance(idx_spec, (list, tuple)) and len(idx_spec) >= 3:
+                    indices.append(HirForallIndex(
+                        var=idx_spec[0].lower() if isinstance(idx_spec[0], str) else str(idx_spec[0]),
+                        start=self._convert_expr(idx_spec[1]),
+                        end=self._convert_expr(idx_spec[2]),
+                        step=self._convert_expr(idx_spec[3]) if len(idx_spec) > 3 and idx_spec[3] is not None else None,
+                    ))
+            return HirForall(
+                indices=indices,
+                mask=self._convert_expr(node.get("mask")),
                 body=self._convert_body(node.get("body", [])),
                 label=label,
             )
@@ -771,10 +819,22 @@ class FortranASTToHIRPass(Pass):
             )
 
         if tt == "SubstringRef":
+            name = node.get("name", "").lower()
+            indices = []
+            target = node.get("target")
+            if isinstance(target, dict):
+                t_tt = target.get("__type__", "")
+                if t_tt == "ArrayRef":
+                    name = target.get("name", name).lower()
+                    for idx in target.get("indices", []):
+                        conv = self._convert_expr(idx)
+                        if conv is not None:
+                            indices.append(conv)
             return HirSubstringRef(
-                name=node.get("name", "").lower(),
+                name=name,
                 start=self._convert_expr(node.get("start")),
                 end=self._convert_expr(node.get("end")),
+                indices=indices,
             )
 
         return None

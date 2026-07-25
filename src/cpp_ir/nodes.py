@@ -216,14 +216,16 @@ class CppIf(CppStatement):
 
 @dataclass
 class CppGoto(CppStatement):
-    """``goto label_N;``."""
+    """``goto label_N;`` or ``goto name;``."""
     label: int = 0
+    name: str = ""             # non-empty for construct-name or string targets
 
 
 @dataclass
 class CppLabel(CppStatement):
-    """``label_N:;`` — a label for goto targets."""
+    """``label_N:;`` — a numeric label for goto targets, or a named label."""
     label: int = 0
+    name: str = ""             # non-empty for construct-name labels like "f2c_exit_outer"
 
 
 @dataclass
@@ -318,14 +320,28 @@ class CppWriteStmt(CppStatement):
         items: Expressions to output.
         iostat_var: Optional IOSTAT variable name.
         err_label: Optional ERR label for error handling.
-        advance: ADVANCE specifier ("yes"/"no").
+        advance: ADVANCE specifier ("YES"/"NO").
+        rec: Direct-access record number (REC=).
+        internal_file: CHARACTER variable for internal WRITE.
+        nml_group: NAMELIST group name.
+        namelist_vars: Variable names for NAMELIST output.
+        unformatted: True for unformatted I/O.
+        is_print: True for PRINT (forces unit=6, different semantics).
+        end_label: Optional END label (rare for WRITE, included for symmetry).
     """
     unit: str = "6"
     fmt: str = "*"
     items: List['CppExpression'] = field(default_factory=list)
     iostat_var: Optional[str] = None
     err_label: Optional[int] = None
+    end_label: Optional[int] = None
     advance: str = ""
+    rec: Optional[str] = None
+    internal_file: Optional[str] = None
+    nml_group: str = ""
+    namelist_vars: List[str] = field(default_factory=list)
+    unformatted: bool = False
+    is_print: bool = False
 
 
 @dataclass
@@ -339,6 +355,12 @@ class CppReadStmt(CppStatement):
         iostat_var: Optional IOSTAT variable name.
         err_label: Optional ERR label.
         end_label: Optional END label for end-of-file.
+        rec: Direct-access record number (REC=).
+        pos: Stream position (POS=, stream I/O).
+        internal_file: CHARACTER variable for internal READ.
+        nml_group: NAMELIST group name.
+        namelist_vars: Variable names for NAMELIST input.
+        unformatted: True for unformatted I/O.
     """
     unit: str = ""
     fmt: str = "*"
@@ -346,6 +368,143 @@ class CppReadStmt(CppStatement):
     iostat_var: Optional[str] = None
     err_label: Optional[int] = None
     end_label: Optional[int] = None
+    rec: Optional[str] = None
+    pos: Optional[str] = None
+    internal_file: Optional[str] = None
+    nml_group: str = ""
+    namelist_vars: List[str] = field(default_factory=list)
+    unformatted: bool = False
+
+
+@dataclass
+class CppOpenStmt(CppStatement):
+    """OPEN statement — typed specifiers for file opening.
+
+    The emitter generates: f2c::open(unit).file("name").status("old")...;
+    """
+    unit: str = ""
+    file: str = ""
+    status: str = ""
+    access: str = ""
+    form: str = ""
+    recl: Optional[str] = None
+    action: str = ""
+    position: str = ""
+    delim: str = ""
+    pad: str = ""
+    blank: str = ""
+    iostat_var: str = ""
+    newunit_var: str = ""
+    err_label: Optional[int] = None
+
+
+@dataclass
+class CppCloseStmt(CppStatement):
+    """CLOSE statement."""
+    unit: str = ""
+    status: str = ""
+    iostat_var: str = ""
+    err_label: Optional[int] = None
+
+
+@dataclass
+class CppInquireStmt(CppStatement):
+    """INQUIRE statement — typed specifiers for file/unit inquiry.
+
+    The emitter generates: f2c::inquire(unit).exist(x).opened(y)...;
+    """
+    unit: str = ""
+    file: str = ""
+    # Boolean/INTEGER specifiers
+    exist_var: str = ""
+    opened_var: str = ""
+    named_var: str = ""
+    number_var: str = ""
+    recl_var: str = ""
+    nextrec_var: str = ""
+    # String/CHARACTER specifiers
+    name_var: str = ""
+    sequential_var: str = ""
+    direct_var: str = ""
+    access_var: str = ""
+    blank_var: str = ""
+    formatted_var: str = ""
+    form_var: str = ""
+    err_label: Optional[int] = None
+    iostat_var: str = ""
+
+
+@dataclass
+class CppRewindStmt(CppStatement):
+    """REWIND statement."""
+    unit: str = ""
+    err_label: Optional[int] = None
+    iostat_var: str = ""
+
+
+@dataclass
+class CppBackspaceStmt(CppStatement):
+    """BACKSPACE statement."""
+    unit: str = ""
+    err_label: Optional[int] = None
+    iostat_var: str = ""
+
+
+@dataclass
+class CppEndfileStmt(CppStatement):
+    """ENDFILE statement."""
+    unit: str = ""
+    err_label: Optional[int] = None
+    iostat_var: str = ""
+
+
+# ═══════════════════════════════════════════════════════════════════
+# WHERE / FORALL constructs
+# ═══════════════════════════════════════════════════════════════════
+
+@dataclass
+class CppWhereStmt(CppStatement):
+    """WHERE construct — element-wise masked array assignment.
+
+    Generates::
+        for (i = 1; i <= N; i++) if (mask[i]) { body[i]; }
+    """
+    mask_var: str = ""                # loop index variable name
+    loop_var: str = "_f2c_wi"         # loop index variable name
+    body: List[CppStatement] = field(default_factory=list)
+    elsewhere: List['CppElsewhere'] = field(default_factory=list)
+
+
+@dataclass
+class CppElsewhere:
+    """ELSEWHERE [mask] branch within a WHERE construct."""
+    mask: Optional[str] = None        # mask expression (None = ELSEWHERE)
+    body: List[CppStatement] = field(default_factory=list)
+
+
+@dataclass
+class CppForallStmt(CppStatement):
+    """FORALL construct — nested loop with optional mask.
+
+    Generates::
+        for (i = start; i <= end; i += step) {
+            for (j = start; j <= end; j += step) {
+                if (mask) { body; }
+            }
+        }
+    """
+    indices: List['CppForallIndex'] = field(default_factory=list)
+    mask_var: Optional[str] = None     # mask expression variable
+    body: List[CppStatement] = field(default_factory=list)
+
+
+@dataclass
+class CppForallIndex:
+    """A single FORALL index dimension."""
+    var: str = ""
+    start: str = "1"
+    end: str = "1"
+    step: str = "1"
 
 
 # ═══════════════════════════════════════════════════════════════════

@@ -51,6 +51,9 @@ class LowerContext:
     int_width: int = 4
     real_width: int = 4
 
+    # ── ASSIGN statement tracking ──
+    f2c_assign_vars: Set[str] = field(default_factory=set)  # vars used in ASSIGN label TO var
+
 
 # ═══════════════════════════════════════════════════════════════════
 # Main dispatcher
@@ -143,16 +146,19 @@ def _lower_literal(expr) -> CppExpression:
         return CppLiteral(value=str(value))
 
     elif lit_type == "HOLLERITH":
+        # Hollerith constants: pack into f2c::hollerith<f2c_integer>("text")
+        # The runtime template handles INTEGER / CHARACTER context transparently.
         h_str = str(value)
-        m = re.match(r'(\d+)(.*)', h_str)
+        m = re.match(r'(\d+)H(.*)', h_str, re.IGNORECASE)
         if m:
-            raw = m.group(2)
-            if raw and raw[0].upper() == 'H':
-                raw = raw[1:]
             count = int(m.group(1))
-            text = raw[:count].ljust(count)
-            text = text.replace("\\", "\\\\").replace('"', '\\"')
-            return CppStringLiteral(value=f'"{text}"')
+            chars = m.group(2)[:count]
+            chars = chars[:8].ljust(8, ' ')  # pad to 8 bytes (f2c_integer width)
+            chars = chars.replace("\\", "\\\\").replace('"', '\\"')
+            return CppFunctionCall(
+                name="f2c::hollerith<f2c_integer>",
+                args=[CppStringLiteral(value=f'"{chars}"')])
+        # Fallback: treat as raw value
         return CppLiteral(value=str(value))
 
     return CppLiteral(value=str(value))
@@ -247,7 +253,13 @@ def _safe_array_name(name: str) -> str:
 # ═══════════════════════════════════════════════════════════════════
 
 def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
-    """Convert HirSubstringRef to CppSubstringRef."""
+    """Convert HirSubstringRef to CppSubstringRef.
+
+    Handles:
+      - str(1:5)          -> str.substr(1, 5)
+      - arr(1:5)          -> arr.slice({1, 5})       (char array slice)
+      - arr(i)(1:5)       -> arr[i-1].substr(1, 5)   (char array element substring)
+    """
     lo = lower_expr(expr.start, ctx) if expr.start is not None else None
     hi = lower_expr(expr.end, ctx) if expr.end is not None else None
 
@@ -257,12 +269,16 @@ def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
     if not is_char and sym and sym.cpp_type:
         is_char = isinstance(sym.cpp_type, CppStringType) and not sym.is_array
 
+    # Lower array indices for arr(i)(start:end)
+    indices = [lower_expr(idx, ctx) for idx in expr.indices if idx is not None]
+    indices = [i for i in indices if i is not None]
+
     # Intrinsic name collision
     sname = _safe_array_name(expr.name.lower())
 
     if is_char:
-        return CppSubstringRef(name=sname, lo=lo, hi=hi, is_char_array=False)
-    # Array slice
+        return CppSubstringRef(name=sname, lo=lo, hi=hi, is_char_array=False, indices=indices)
+    # Array slice (no indices for slices)
     return CppSubstringRef(name=sname, lo=lo, hi=hi, is_char_array=True)
 
 

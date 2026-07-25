@@ -26,6 +26,8 @@ class TokenKind(Enum):
     STRING_LIT = auto()
     HOLLERITH = auto()
     HEX_LIT = auto()
+    OCTAL_LIT = auto()
+    BINARY_LIT = auto()
     OPERATOR = auto()
     DELIMITER = auto()
     LABEL = auto()
@@ -411,6 +413,30 @@ class FortranLexer:
                 if j < len(text):
                     hex_val = text[i:j + 1]
                     self.tokens.append(Token(TokenKind.HEX_LIT, hex_val, line, col, self.source_file))
+                    i = j + 1
+                    continue
+
+            # Octal: O'77' or O"77"
+            if c.upper() == "O" and i + 1 < len(text) and text[i + 1] in "'\"":
+                quote = text[i + 1]
+                j = i + 2
+                while j < len(text) and text[j] != quote:
+                    j += 1
+                if j < len(text):
+                    oct_val = text[i:j + 1]
+                    self.tokens.append(Token(TokenKind.OCTAL_LIT, oct_val, line, col, self.source_file))
+                    i = j + 1
+                    continue
+
+            # Binary: B'101' or B"101"
+            if c.upper() == "B" and i + 1 < len(text) and text[i + 1] in "'\"":
+                quote = text[i + 1]
+                j = i + 2
+                while j < len(text) and text[j] != quote:
+                    j += 1
+                if j < len(text):
+                    bin_val = text[i:j + 1]
+                    self.tokens.append(Token(TokenKind.BINARY_LIT, bin_val, line, col, self.source_file))
                     i = j + 1
                     continue
 

@@ -11,11 +11,13 @@ from typing import Dict, List, Optional
 
 from src.cpp_ir.nodes import (
     CppStatement, CppExprStmt, CppCompound, CppParam, CppVarDecl,
+    CppGoto, CppIf, CppLambda,
 )
 from src.cpp_ir.expressions import (
     CppExpression, CppF2CAbiCall, CppDataRef,
     CppAddrOf, CppReinterpretCast, CppVariableRef,
     CppLiteral, CppFunctionCall, CppFunctionPtrCall, CppStringLen,
+    CppBinaryOp, CppF2CArg,
 )
 from src.cpp_ir.cpp_types import CppFundamentalType
 from src.lowering.expr_hir import lower_expr, LowerContext
@@ -49,6 +51,12 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     builtin = _lower_builtin_runtime(name, stmt, ctx)
     if builtin is not None:
         return builtin
+
+    # ── ELEMENTAL function → wrap with f2c::ido ──
+    gs = ctx.global_symbols
+    callee_sym = gs.get(name)
+    if callee_sym and getattr(callee_sym, 'is_elemental', False):
+        return _lower_elemental_call(name, stmt, ctx)
 
     # ── General subroutine call ──
     extra_stmts: List[CppStatement] = []
@@ -101,6 +109,25 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
             n_args=max(len(call_args), 1), call_args=call_args)
     else:
         call_expr = CppF2CAbiCall(name=name, args=call_args)
+
+    # ── Alternate return handling ──
+    alt_returns = getattr(stmt, 'alt_return_labels', []) or []
+    if alt_returns:
+        ret_var = "_f2c_ret"
+        ret_decl = CppVarDecl(
+            name=ret_var,
+            type=CppFundamentalType("f2c_integer", 4),
+            init_expr=call_expr)
+        alt_stmts: List[CppStatement] = [ret_decl]
+        for idx, lbl in enumerate(alt_returns, start=1):
+            alt_stmts.append(CppIf(
+                cond_obj=CppBinaryOp(
+                    left=CppVariableRef(name=ret_var),
+                    op=" == ",
+                    right=CppLiteral(value=str(idx))),
+                then_body=[CppGoto(label=lbl)]))
+        result = extra_stmts + alt_stmts
+        return [CppCompound(stmts=result)] if len(result) > 1 else result
 
     call_stmt = CppExprStmt(expr_obj=call_expr)
     if extra_stmts:
@@ -162,3 +189,45 @@ def _lower_builtin_runtime(name: str, stmt, ctx: LowerContext) -> Optional[List[
             args.append(CppDataRef(inner=e) if (a_gs and a_gs.is_array) else e)
         return [CppExprStmt(expr_obj=CppFunctionCall(name="f2c::date_and_time", args=args))]
     return None
+
+
+# ── ELEMENTAL function call expansion ──────────────────────────────
+
+def _lower_elemental_call(name: str, stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
+    """Lower an ELEMENTAL function call with array arguments.
+
+    Generates an f2c::ido(1, N, [&](auto idx) { return func(...); })
+    wrapper to expand element-wise.
+    """
+    def _expr(a):
+        return a.expr if hasattr(a, 'expr') else a
+
+    raw_args = [_expr(a) for a in stmt.args]
+    arg_exprs = []
+    for a in raw_args:
+        e = lower_expr(a, ctx)
+        if e is None:
+            e = _NULLPTR
+        arg_exprs.append(e)
+
+    # If no array args, emit normal call
+    is_array_call = False
+    for a in raw_args:
+        if hasattr(a, 'name'):
+            gs = ctx.global_symbols
+            sym = gs.get(a.name.lower())
+            if sym and sym.is_array:
+                is_array_call = True
+                break
+    if not is_array_call:
+        call_args = [CppF2CArg(inner=e) for e in arg_exprs]
+        return [CppExprStmt(expr_obj=CppF2CAbiCall(name=name, args=call_args))]
+
+    # Elemental: wrap in f2c::ido
+    call_expr = CppF2CAbiCall(name=name, args=[CppF2CArg(inner=a) for a in arg_exprs])
+    return [CppExprStmt(expr_obj=CppFunctionCall(
+        name="f2c::elemental",
+        args=[CppLiteral(value="1"), CppLiteral(value="0"),
+              CppLambda(name="", params=[],
+                        body=[CppExprStmt(expr_obj=call_expr)],
+                        return_type=CppFundamentalType("auto", 0))]))]

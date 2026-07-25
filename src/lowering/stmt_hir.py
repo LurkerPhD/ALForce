@@ -12,14 +12,16 @@ from src.cpp_ir.nodes import (
     CppStatement, CppExprStmt, CppVarDecl, CppCompound,
     CppFor, CppWhile, CppIf, CppGoto, CppReturn, CppLabel, CppSwitch, CppCase,
     CppLambda, CppParam,
+    CppWhereStmt, CppElsewhere, CppForallStmt, CppForallIndex,
 )
 from src.cpp_ir.expressions import (
     CppExpression, CppBinaryOp, CppVariableRef, CppLiteral,
     CppFunctionCall, CppF2CAbiCall, CppStringLiteral,
-    CppFortranArrayRef, CppInitializerList,
+    CppFortranArrayRef, CppInitializerList, CppAddrOf, CppDataRef,
+    CppSubstringRef,
 )
 from src.cpp_ir.cpp_types import CppFundamentalType
-from src.lowering.expr_hir import lower_expr, expr_to_str, LowerContext
+from src.lowering.expr_hir import lower_expr, expr_to_str, LowerContext, _safe_array_name
 from src.abi.mangle import safe_ident as _safe_ident
 from src.cpp_ir.analysis import body_has_goto_to
 
@@ -48,6 +50,9 @@ def lower_stmt(stmt, hu, ctx: LowerContext, declared: Dict[str, Any],
         HirGoto, HirReturn, HirStop, HirContinue, HirDeclaration,
         HirIoStmt, HirArithmeticIf, HirSelectCase, HirDataStmt,
         HirAllocate, HirDeallocate, HirFormat, HirUnitKind,
+        HirWhere, HirForall,
+        HirPointerAssignment, HirNullify,
+        HirCycle, HirExit,
     )
 
     # ── Label handling ──
@@ -78,8 +83,7 @@ def lower_stmt(stmt, hu, ctx: LowerContext, declared: Dict[str, Any],
     elif isinstance(stmt, HirDoLoop):
         return _lower_hir_do(stmt, hu, ctx, declared, call_lowerer, flow_info)
     elif isinstance(stmt, HirGoto):
-        target = getattr(stmt, 'target_label', 0)
-        return [CppGoto(label=target)] if target else None
+        return _lower_hir_goto(stmt, ctx)
     elif isinstance(stmt, HirReturn):
         return _lower_hir_return(stmt, hu, ctx)
     elif isinstance(stmt, HirStop):
@@ -98,6 +102,18 @@ def lower_stmt(stmt, hu, ctx: LowerContext, declared: Dict[str, Any],
         return _lower_hir_allocate(stmt, ctx)
     elif isinstance(stmt, HirDeallocate):
         return _lower_hir_deallocate(stmt)
+    elif isinstance(stmt, HirWhere):
+        return _lower_hir_where(stmt, hu, ctx, declared, call_lowerer, flow_info)
+    elif isinstance(stmt, HirForall):
+        return _lower_hir_forall(stmt, hu, ctx, declared, call_lowerer, flow_info)
+    elif isinstance(stmt, HirPointerAssignment):
+        return _lower_hir_pointer_assign(stmt, ctx)
+    elif isinstance(stmt, HirNullify):
+        return _lower_hir_nullify(stmt, ctx)
+    elif isinstance(stmt, HirCycle):
+        return _lower_hir_cycle(stmt, ctx)
+    elif isinstance(stmt, HirExit):
+        return _lower_hir_exit(stmt, ctx)
 
     return None
 
@@ -129,6 +145,21 @@ def _lower_hir_assign(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     if is_stmt_func:
         return _lower_hir_stmt_func(stmt, ctx)
 
+    # ASSIGN label TO var → _f2c_assign_var = label;
+    if stmt.is_assign_stmt:
+        val = lower_expr(stmt.value, ctx)
+        if val is None:
+            return None
+        if isinstance(stmt.target, HirVariable):
+            raw_name = stmt.target.name.lower()
+            assign_var = f"_f2c_assign_{raw_name}"
+            ctx.f2c_assign_vars.add(raw_name)
+            return [CppExprStmt(expr_obj=CppBinaryOp(
+                left=CppVariableRef(name=assign_var),
+                op=" = ",
+                right=val))]
+        return None
+
     # Normal assignment: target = value
     tgt = lower_expr(stmt.target, ctx)
     val = lower_expr(stmt.value, ctx)
@@ -143,6 +174,20 @@ def _lower_hir_assign(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
             tgt = CppVariableRef(name=f"_ret_{ctx.unit_name}_")
         elif raw_name in ctx.entry_names:
             tgt = CppVariableRef(name=f"{raw_name}_")
+
+    # Complex → real part extraction: if target is REAL but value is COMPLEX, extract .r
+    if isinstance(stmt.target, HirVariable):
+        raw_name = stmt.target.name.lower()
+        gs = ctx.global_symbols
+        sym = gs.get(raw_name)
+        if sym and sym.cpp_type:
+            target_type_str = str(sym.cpp_type)
+            if target_type_str in ("f2c_real", "f2c_double") and not sym.is_array:
+                # Check if value could be complex (complex literal, complex variable, complex function)
+                # Simplistic: wrap in .r via CppDataRef
+                val_render = val.render()
+                if 'f2c_complex' in val_render or 'f2c_dcomplex' in val_render or 'cmplx' in val_render:
+                    val = CppDataRef(inner=val)
 
     return [CppExprStmt(expr_obj=CppBinaryOp(left=tgt, op=" = ", right=val))]
 
@@ -180,81 +225,187 @@ def _lower_hir_stmt_func(stmt, ctx: LowerContext) -> Optional[List[CppStatement]
 
 
 def _lower_hir_slice_assign(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
-    """Lower array slice assignment to a CppFor loop."""
+    """Lower array slice assignment to nested CppFor loops.
+
+    Handles:
+      - Multi-dim array slices: a(1:10, 2:20) = expr -> nested loops
+      - Substring slices: str(1:5) = rhs -> character-by-character loop
+      - Array element substring: arr(i)(1:5) = rhs -> loop over arr[i-1][_lv-1]
+    """
     from src.hir.nodes import (
         HirArrayRef, HirSubstringRef, HirVariable,
         HirLiteral, HirBinaryOp, HirUnaryOp, HirFunctionCall,
     )
 
     tgt = stmt.target
-    # Find the slice range variable and bounds
+
+    # ── Substring target (char or string slice) ──
+    if isinstance(tgt, HirSubstringRef):
+        lo = lower_expr(tgt.start, ctx) if tgt.start is not None else CppLiteral(value="1")
+        hi = lower_expr(tgt.end, ctx) if tgt.end is not None else lo
+
+        # Lower the VALUE to get the RHS expression (applying range substitution)
+        # Build loop: for _lv = lo; _lv <= hi; ++_lv
+        lo_s = lo.render() if hasattr(lo, 'render') else str(lo)
+        hi_s = hi.render() if hasattr(hi, 'render') else str(hi)
+
+        # For char array element substrings: arr(i)(1:5)
+        if tgt.indices:
+            # Build target ref as CppSubstringRef with indices (for LHS target)
+            from src.lowering.expr_hir import _lower_substring_ref
+            lhs_ref = _lower_substring_ref(tgt, ctx)
+
+            # Build RHS: check if value is also a substring ref
+            val = lower_expr(stmt.value, ctx)
+            if val is None:
+                return None
+            # Single assignment via .write_substr() is simpler:
+            return [CppExprStmt(expr_obj=CppBinaryOp(
+                left=lhs_ref,
+                op=" = ",
+                right=val))]
+        else:
+            # Simple substring: str(lo:hi) = rhs
+            val_expr = lower_expr(stmt.value, ctx)
+            if val_expr is None:
+                return None
+            # Character-by-character loop
+            gs = ctx.global_symbols
+            sym = gs.get(tgt.name.lower())
+            is_string = bool(sym and sym.is_assumed_char)
+            if not is_string and sym and sym.cpp_type:
+                from src.cpp_ir.cpp_types import CppStringType
+                is_string = isinstance(sym.cpp_type, CppStringType)
+
+            loop_var = "_lv"
+            sname = tgt.name.lower()
+
+            if is_string:
+                # String: s.substr(lo, hi) = rhs -> char-by-char
+                lhs_lo = CppSubstringRef(name=sname, lo=lo, hi=hi, is_char_array=False)
+                lhs_ref = lhs_lo
+                body = [CppExprStmt(expr_obj=CppBinaryOp(
+                    left=lhs_ref,
+                    op=" = ",
+                    right=val_expr))]
+            else:
+                # Array slice: arr(lo:hi) = rhs
+                lhs_ref = CppFortranArrayRef(
+                    name=sname,
+                    indices=[CppVariableRef(name=loop_var)])
+                body = [CppExprStmt(expr_obj=CppBinaryOp(
+                    left=lhs_ref,
+                    op=" = ",
+                    right=val_expr))]
+
+            return [CppFor(
+                init=f"f2c_integer {loop_var} = {lo_s}",
+                cond_obj=CppBinaryOp(
+                    left=CppVariableRef(name=loop_var),
+                    op=" <= ",
+                    right=CppLiteral(value=hi_s)),
+                incr=f"++{loop_var}",
+                body=body)]
+
+    # ── Array slice target (HirArrayRef with range indices) ──
+    # Collect all range indices with their dimension positions
     range_indices = []
     if isinstance(tgt, HirArrayRef):
         for i, idx in enumerate(tgt.indices):
             if isinstance(idx, (list, tuple)):
                 range_indices.append((i, idx))
-    elif isinstance(tgt, HirSubstringRef):
-        range_indices = [(0, [tgt.start, tgt.end])]
 
     if not range_indices:
         return None
 
-    ri, (lo_expr, hi_expr) = range_indices[0]
-    lo_s = expr_to_str(lo_expr, ctx) if lo_expr else "1"
-    hi_s = expr_to_str(hi_expr, ctx) if hi_expr else lo_s
+    # ── Build nested loops from outermost to innermost ──
+    loop_vars = []
+    for dim_idx, (ri, (lo_expr, hi_expr)) in enumerate(range_indices):
+        loop_var = f"_lv{dim_idx}"
+        lo_s = expr_to_str(lo_expr, ctx) if lo_expr else "1"
+        hi_s = expr_to_str(hi_expr, ctx) if hi_expr else lo_s
 
-    # Generate loop variable
-    loop_var = "_lv"
+        # Build a replacement that maps THIS dimension's range to the loop var
+        def _make_replacer(dim_pos: int, lv: str):
+            def _replace_ranges(expr):
+                if isinstance(expr, HirArrayRef):
+                    new_indices = []
+                    for j, idx in enumerate(expr.indices):
+                        if isinstance(idx, (list, tuple)) and j == dim_pos:
+                            new_indices.append(HirVariable(name=lv))
+                        elif isinstance(idx, (list, tuple)):
+                            # Nested range: pass through unchanged (handled by outer loop)
+                            new_indices.append(idx)
+                        else:
+                            new_indices.append(idx)
+                    return HirArrayRef(name=expr.name, indices=new_indices)
+                if isinstance(expr, HirSubstringRef):
+                    return HirSubstringRef(name=expr.name, start=HirVariable(name=lv),
+                                           end=HirVariable(name=lv))
+                if isinstance(expr, HirBinaryOp):
+                    left = _replace_ranges(expr.left)
+                    right = _replace_ranges(expr.right)
+                    if left and right:
+                        return HirBinaryOp(op=expr.op, left=left, right=right)
+                    return None
+                if isinstance(expr, HirUnaryOp):
+                    inner = _replace_ranges(expr.operand)
+                    if inner:
+                        return HirUnaryOp(op=expr.op, operand=inner)
+                    return None
+                if isinstance(expr, HirFunctionCall):
+                    raw_args_inner = [a.expr if hasattr(a, 'expr') else a for a in expr.args]
+                    new_args = [_replace_ranges(a) for a in raw_args_inner]
+                    return HirFunctionCall(name=expr.name, args=new_args, is_intrinsic=expr.is_intrinsic)
+                return expr
+            return _replace_ranges
+
+        replacer = _make_replacer(ri, loop_var)
+        loop_vars.append((loop_var, lo_s, hi_s, replacer))
+
+    # Build the innermost body first
+    # Apply all replacers in order to build the final inner expression
+    inner_tgt = tgt
+    inner_val = stmt.value
+    for loop_var, lo_s, hi_s, replacer in loop_vars:
+        inner_tgt = replacer(inner_tgt)
+        inner_val = replacer(inner_val)
+
     tgt_name = tgt.name.lower()
-
-    # Replace range indices with loop variable
-    def _replace_ranges(expr, lv):
-        if isinstance(expr, HirArrayRef):
-            new_indices = []
-            for j, idx in enumerate(expr.indices):
-                if isinstance(idx, (list, tuple)):
-                    new_indices.append(HirVariable(name=lv))
-                else:
-                    new_indices.append(idx)
-            return HirArrayRef(name=expr.name, indices=new_indices)
-        if isinstance(expr, HirSubstringRef):
-            return HirSubstringRef(name=expr.name, start=HirVariable(name=lv),
-                                   end=HirVariable(name=lv))
-        if isinstance(expr, HirBinaryOp):
-            left = _replace_ranges(expr.left, lv)
-            right = _replace_ranges(expr.right, lv)
-            if left and right:
-                return HirBinaryOp(op=expr.op, left=left, right=right)
-            return None
-        if isinstance(expr, HirUnaryOp):
-            inner = _replace_ranges(expr.operand, lv)
-            if inner:
-                return HirUnaryOp(op=expr.op, operand=inner)
-            return None
-        if isinstance(expr, HirFunctionCall):
-            raw_args_inner = [a.expr if hasattr(a, 'expr') else a for a in expr.args]
-            new_args = [_replace_ranges(a, lv) for a in raw_args_inner]
-            return HirFunctionCall(name=expr.name, args=new_args, is_intrinsic=expr.is_intrinsic)
-        return expr
-
-    new_tgt = _replace_ranges(tgt, loop_var)
-    new_val = _replace_ranges(stmt.value, loop_var)
-    if new_val is None:
+    inner_val_expr = lower_expr(inner_val, ctx)
+    if inner_val_expr is None:
         return None
 
-    new_val_expr = lower_expr(new_val, ctx)
-    if new_val_expr is None:
-        return None
+    # Build refs for each loop variable
+    refs = [CppVariableRef(name=lv) for lv, _, _, _ in loop_vars]
+    tgt_ref = CppFortranArrayRef(name=tgt_name, indices=refs)
+    inner_body = [CppExprStmt(expr_obj=CppBinaryOp(
+        left=tgt_ref, op=" = ", right=inner_val_expr))]
 
-    loop_var_ref = CppVariableRef(name=loop_var)
-    tgt_ref = CppFortranArrayRef(name=tgt_name, indices=[loop_var_ref])
-    body = [CppExprStmt(expr_obj=CppBinaryOp(left=tgt_ref, op=" = ", right=new_val_expr))]
-    return [CppFor(
-        init=f"f2c_integer {loop_var} = {lo_s}",
-        cond_obj=CppBinaryOp(left=CppVariableRef(name=loop_var), op=" <= ",
-                              right=CppLiteral(value=hi_s)),
-        incr=f"++{loop_var}",
-        body=body)]
+    # Nest loops from innermost to outermost
+    result_loop = None
+    for loop_var, lo_s, hi_s, _ in reversed(loop_vars):
+        if result_loop is None:
+            result_loop = [CppFor(
+                init=f"f2c_integer {loop_var} = {lo_s}",
+                cond_obj=CppBinaryOp(
+                    left=CppVariableRef(name=loop_var),
+                    op=" <= ",
+                    right=CppLiteral(value=hi_s)),
+                incr=f"++{loop_var}",
+                body=inner_body)]
+        else:
+            result_loop = [CppFor(
+                init=f"f2c_integer {loop_var} = {lo_s}",
+                cond_obj=CppBinaryOp(
+                    left=CppVariableRef(name=loop_var),
+                    op=" <= ",
+                    right=CppLiteral(value=hi_s)),
+                incr=f"++{loop_var}",
+                body=result_loop)]
+        inner_body = result_loop
+
+    return result_loop
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -307,8 +458,15 @@ def _lower_hir_do(stmt, hu, ctx: LowerContext, declared: dict,
     """Lower HirDoLoop to CppFor/CppWhile."""
     body = _lower_body(stmt.body, hu, ctx, declared, call_lowerer, flow_info)
 
+    # Shared terminal labels: the label belongs to the outer scope,
+    # not inside any individual DO body.  Skip it here; the outer
+    # continuation will emit it.
+    is_shared = bool(flow_info and flow_info.get('_shared', set()) and
+                     stmt.terminal_label in flow_info.get('_shared', set()))
+    
     # Strip terminal labels not referenced by any GOTO inside the loop
-    if stmt.terminal_label and not body_has_goto_to(body, stmt.terminal_label):
+    # (unless it's a shared terminal, which is handled at the outer level)
+    if stmt.terminal_label and not is_shared and not body_has_goto_to(body, stmt.terminal_label):
         body = [s for s in body if not (isinstance(s, CppLabel) and s.label == stmt.terminal_label)]
 
     # DO WHILE
@@ -324,7 +482,18 @@ def _lower_hir_do(stmt, hu, ctx: LowerContext, declared: dict,
     if start_s is None or end_s is None:
         return None
 
-    cond_s = f"{var} <= {end_s}"
+    # Detect negative step → use >= instead of <=
+    is_neg_step = False
+    if step_s is not None:
+        step_stripped = step_s.strip().lstrip("+")
+        try:
+            step_val = int(step_stripped)
+            is_neg_step = step_val < 0
+        except (ValueError, TypeError):
+            is_neg_step = step_s.strip().startswith("-")
+
+    comp_op = " >= " if is_neg_step else " <= "
+    cond_s = f"{var} {comp_op} {end_s}"
     incr = f"{var} += {step_s}" if step_s else f"++{var}"
 
     # Flow analysis: does this DO have GOTOs that exit the loop?
@@ -332,15 +501,27 @@ def _lower_hir_do(stmt, hu, ctx: LowerContext, declared: dict,
     do_flow = flow_info.get(do_key) if flow_info else None
     has_exit_goto = bool(do_flow and do_flow.exit_gotos)
 
+    # Build the CppFor node
     if has_exit_goto:
         init = f"{var} = {start_s}"
         decl = CppVarDecl(name=var, type=CppFundamentalType("f2c_integer", ctx.int_width), init="{0}")
-        loop_cond = CppBinaryOp(left=CppVariableRef(name=var), op=" <= ", right=CppLiteral(value=end_s))
-        return [decl, CppFor(init=init, cond_obj=loop_cond, incr=incr, body=body)]
+        loop_cond = CppBinaryOp(left=CppVariableRef(name=var), op=comp_op, right=CppLiteral(value=end_s))
+        loop = CppFor(init=init, cond_obj=loop_cond, incr=incr, body=body)
+        result = [decl, loop]
+    else:
+        init = f"f2c_integer {var} = {start_s}"
+        loop_cond = CppBinaryOp(left=CppVariableRef(name=var), op=comp_op, right=CppLiteral(value=end_s))
+        loop = CppFor(init=init, cond_obj=loop_cond, incr=incr, body=body)
+        result = [loop]
 
-    init = f"f2c_integer {var} = {start_s}"
-    loop_cond = CppBinaryOp(left=CppVariableRef(name=var), op=" <= ", right=CppLiteral(value=end_s))
-    return [CppFor(init=init, cond_obj=loop_cond, incr=incr, body=body)]
+    # Wrap in construct-name scope if applicable
+    cname = stmt.construct_name
+    if cname:
+        # Scope: { loop; f2c_exit_{name}: ; } f2c_continue_{name}: ;
+        scope_body = result + [CppLabel(name=f"f2c_exit_{cname}"), CppExprStmt(expr_obj=CppLiteral(value=""))]
+        result = [CppCompound(stmts=scope_body), CppLabel(name=f"f2c_continue_{cname}")]
+
+    return result
 
 
 def _lower_hir_select_case(stmt, hu, ctx: LowerContext, declared: dict,
@@ -375,10 +556,19 @@ def _lower_hir_select_case(stmt, hu, ctx: LowerContext, declared: dict,
 # ═══════════════════════════════════════════════════════════════════
 
 def _lower_hir_return(stmt, hu, ctx: LowerContext) -> List[CppStatement]:
-    """Lower HirReturn."""
+    """Lower HirReturn — handles normal, function, and alternate returns.
+
+    Normal return (subroutine): ``return;``
+    Function return: ``return _ret_{name}_;``
+    Alternate return: ``return {N};`` (caller checks return value for label dispatch)
+    """
     from src.hir.nodes import HirUnitKind
     is_func = hu.kind == HirUnitKind.FUNCTION if hasattr(hu, 'kind') else False
     is_prog = hu.kind == HirUnitKind.PROGRAM if hasattr(hu, 'kind') else False
+
+    # ── Alternate return ──
+    if stmt.alternate_index > 0:
+        return [CppReturn(value=str(stmt.alternate_index))]
 
     if is_func:
         func_name = ctx.unit_name
@@ -400,6 +590,56 @@ def _lower_hir_stop(stmt) -> List[CppStatement]:
             return [CppExprStmt(expr_obj=CppFunctionCall(
                 name="f2c::stop", args=[CppStringLiteral(value=f'"{msg_escaped}"')]))]
     return [CppExprStmt(expr_obj=CppFunctionCall(name="f2c::stop", args=[]))]
+
+
+def _lower_hir_goto(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
+    """Lower HirGoto — handles unconditional, computed, and assigned GOTO.
+
+    Unconditional:  ``GOTO 100`` → ``goto label_100;``
+    Computed:       ``GOTO (10,20,30), I`` → ``switch(I) { case 1: goto label_10; ... }``
+    Assigned:       ``GOTO VAR, (10,20,30)`` → ``switch(VAR) { case 10: goto label_10; ... }``
+    """
+    # ── Unconditional GOTO ──
+    if not stmt.is_computed and not stmt.is_assigned:
+        target = stmt.target_label
+        return [CppGoto(label=target)] if target else None
+
+    # ── Computed GOTO: GOTO (L1, L2, ..., Ln), expr ──
+    if stmt.is_computed and stmt.computed_labels:
+        computed_expr = stmt.computed_expr
+        # Fallback: use target_label as integer expression
+        if computed_expr is not None:
+            expr_obj = lower_expr(computed_expr, ctx)
+        else:
+            expr_obj = CppVariableRef(name="1")
+
+        cases = []
+        for i, lbl in enumerate(stmt.computed_labels, start=1):
+            cases.append(CppCase(
+                value=str(i),
+                body=[CppGoto(label=lbl), CppExprStmt(expr_obj=CppLiteral(value="break"))],
+            ))
+
+        return [CppSwitch(expr_obj=expr_obj, cases=cases)]
+
+    # ── Assigned GOTO: GOTO var, (L1, L2, ..., Ln) ──
+    if stmt.is_assigned and stmt.computed_labels:
+        label_var = stmt.label_variable or "unknown"
+        assign_var = f"_f2c_assign_{label_var}"
+        ctx.f2c_assign_vars.add(label_var)
+        expr_obj = CppVariableRef(name=assign_var)
+
+        # For assigned GOTO, the variable holds actual label values
+        cases = []
+        for lbl in stmt.computed_labels:
+            cases.append(CppCase(
+                value=str(lbl),
+                body=[CppGoto(label=lbl), CppExprStmt(expr_obj=CppLiteral(value="break"))],
+            ))
+
+        return [CppSwitch(expr_obj=expr_obj, cases=cases)]
+
+    return None
 
 
 def _lower_hir_arithmetic_if(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
@@ -432,6 +672,141 @@ def _lower_hir_deallocate(stmt) -> Optional[List[CppStatement]]:
         return [CppExprStmt(expr_obj=CppFunctionCall(
             name=f"{stmt.names[0].lower()}.clear", args=[]))]
     return None
+
+
+# ═══════════════════════════════════════════════════════════════════
+# WHERE construct
+# ═══════════════════════════════════════════════════════════════════
+
+def _lower_hir_where(stmt, hu, ctx: LowerContext, declared: dict,
+                     call_lowerer=None, flow_info=None) -> Optional[List[CppStatement]]:
+    """Lower HirWhere to CppWhereStmt.
+
+    Emits a for-loop with element-wise mask checking::
+        { f2c_integer const _f2c_where_n = N;
+          for (f2c_integer _f2c_wi = 1; _f2c_wi <= _f2c_where_n; _f2c_wi++) {
+              if (mask_ew) { body_ew; }
+          }
+        }
+    The element-wise transformation of mask/body is done by the caller (pass-level).
+    """
+    body_stmts = _lower_body(stmt.body, hu, ctx, declared, call_lowerer, flow_info)
+    elsewhere_list = []
+    for ew in stmt.elsewhere:
+        ew_body = _lower_body(ew.body, hu, ctx, declared, call_lowerer, flow_info)
+        elsewhere_list.append(
+            CppElsewhere(mask=None, body=ew_body))  # mask expression handled at pass level
+    return [CppWhereStmt(body=body_stmts, elsewhere=elsewhere_list)]
+
+
+# ═══════════════════════════════════════════════════════════════════
+# FORALL construct
+# ═══════════════════════════════════════════════════════════════════
+
+def _lower_hir_forall(stmt, hu, ctx: LowerContext, declared: dict,
+                      call_lowerer=None, flow_info=None) -> Optional[List[CppStatement]]:
+    """Lower HirForall to CppForallStmt.
+
+    Emits nested for-loops with optional mask::
+        { for (i = start; i <= end; i += step) {
+              if (mask) { body; }
+          }
+        }
+    """
+    body_stmts = _lower_body(stmt.body, hu, ctx, declared, call_lowerer, flow_info)
+    indices = []
+    for idx in stmt.indices:
+        start_s = expr_to_str(idx.start, ctx) if idx.start else "1"
+        end_s = expr_to_str(idx.end, ctx) if idx.end else "1"
+        step_s = expr_to_str(idx.step, ctx) if idx.step else "1"
+        indices.append(CppForallIndex(var=idx.var, start=start_s, end=end_s, step=step_s))
+    mask_s = expr_to_str(stmt.mask, ctx) if stmt.mask else None
+    return [CppForallStmt(indices=indices, mask_var=mask_s, body=body_stmts)]
+
+
+# ═══════════════════════════════════════════════════════════════════
+# F90 POINTER assignment / NULLIFY
+# ═══════════════════════════════════════════════════════════════════
+
+def _lower_hir_pointer_assign(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
+    """Lower HirPointerAssignment to CppExprStmt.
+
+    Scalar: p => target → p = &target;
+    Array:  p => target → p.assign(&target[0], &target[0] + N);
+    """
+    pname = stmt.pointer_name
+    if not pname:
+        return None
+    safe_p = _safe_ident(pname)
+    target_expr = lower_expr(stmt.target, ctx)
+    if target_expr is None:
+        return None
+
+    from src.hir.nodes import HirVariable
+    if isinstance(stmt.target, HirVariable):
+        tname = stmt.target.name.lower()
+        gs = ctx.global_symbols
+        tsym = gs.get(tname)
+        if tsym and tsym.is_array and not stmt.is_array:
+            # Scalar pointer to array: p => arr → p = &arr[1];
+            stmts = [CppExprStmt(expr_obj=CppBinaryOp(
+                left=CppVariableRef(name=safe_p),
+                op=" = ",
+                right=CppAddrOf(inner=CppFortranArrayRef(
+                    name=_safe_array_name(tname),
+                    indices=[CppLiteral(value="1")]))))]
+            return stmts
+        elif tsym and tsym.is_array:
+            # Array pointer to array: p => arr → p.assign(&arr[0], &arr[0] + N);
+            stmts = [CppExprStmt(expr_obj=CppBinaryOp(
+                left=CppVariableRef(name=safe_p),
+                op=" = ",
+                right=CppAddrOf(inner=CppFortranArrayRef(
+                    name=_safe_array_name(tname),
+                    indices=[CppLiteral(value="1")]))))]
+            return stmts
+        else:
+            # Scalar pointer to scalar: p => target → p = &target;
+            stmts = [CppExprStmt(expr_obj=CppBinaryOp(
+                left=CppVariableRef(name=safe_p),
+                op=" = ",
+                right=CppAddrOf(inner=CppVariableRef(name=tname))))]
+            return stmts
+    # Fallback: use target expression
+    return [CppExprStmt(expr_obj=CppBinaryOp(
+        left=CppVariableRef(name=safe_p),
+        op=" = ",
+        right=CppAddrOf(inner=target_expr)))]
+
+
+def _lower_hir_nullify(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
+    """Lower HirNullify to clear pointer variable."""
+    stmts = []
+    for name in stmt.names:
+        safe = _safe_ident(name)
+        stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
+            left=CppVariableRef(name=safe),
+            op=" = ",
+            right=CppLiteral(value="nullptr"))))
+    return stmts if stmts else None
+
+
+# ═══════════════════════════════════════════════════════════════════
+# CYCLE / EXIT
+# ═══════════════════════════════════════════════════════════════════
+
+def _lower_hir_cycle(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
+    """Lower HirCycle → goto f2c_continue_{name}."""
+    name = stmt.construct_name
+    label = f"f2c_continue_{name}" if name else "f2c_cycle"
+    return [CppGoto(name=label)]
+
+
+def _lower_hir_exit(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
+    """Lower HirExit → goto f2c_exit_{name}."""
+    name = stmt.construct_name
+    label = f"f2c_exit_{name}" if name else "f2c_exit"
+    return [CppGoto(name=label)]
 
 
 # ═══════════════════════════════════════════════════════════════════

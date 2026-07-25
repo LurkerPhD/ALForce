@@ -23,7 +23,7 @@ from src.diagnostics import DiagnosticCollector, SourceLocation
 from src.cpp_ir.nodes import (CppTranslationUnit, CppExternBlock,
     CppFunction, CppParam, CppStatement, CppVarDecl, CppExprStmt,
     CppCompound, CppFor, CppWhile, CppIf, CppGoto, CppReturn, CppGlobalVar,
-    CppCommonBlock, CppStructDef, CppLabel, CppSwitch, CppCase)
+    CppCommonBlock, CppStructDef, CppLabel, CppSwitch, CppCase, CppLambda)
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
     CppArrayType, CppStringType, CppNamedType)
 from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral
@@ -162,8 +162,11 @@ class LowerToCppIRPass(Pass):
                 if cb.cpp_name not in seen:
                     seen.add(cb.cpp_name)
                     uq.append(cb)
+            # Extract BD-initialized COMMON block names from BlockDataPass
+            bd_inits = ctx.bd_inits if hasattr(ctx, 'bd_inits') else getattr(ctx, 'blockdata_inits', [])
+            bd_blocks = {entry.get("common_name", "") for entry in bd_inits}
             shared["common_blocks.h"] = emitter.emit_common_blocks_header(uq)
-            shared["common_blocks.cpp"] = emitter.emit_common_blocks_source(uq)
+            shared["common_blocks.cpp"] = emitter.emit_common_blocks_source(uq, bd_blocks)
 
         ctx._cpp_units = cpp_units
         ctx._shared_headers = shared
@@ -265,9 +268,12 @@ class LowerToCppIRPass(Pass):
             ext_decls = getattr(ctx, '_external_fwd_decls', {}).get(curr_source_normalized, [])
             for decl in ext_decls:
                 if decl not in seen_fwd:
-                    # Also dedup by function name (ForwardDeclPass generates all-void* signatures
-                    # which differ from the correctly-typed signatures from emit_fwd_decl)
+                    # Normalize F2C_ABI_PROC(name) → name_ for dedup
                     decl_fname = decl.split('(')[0].strip().split()[-1] if '(' in decl else ''
+                    import re as _re
+                    m = _re.match(r'F2C_ABI_PROC\((\w+)\)', decl_fname)
+                    if m:
+                        decl_fname = f"{m.group(1)}_"
                     if decl_fname and decl_fname in seen_fwd_names:
                         continue
                     forward_decls.append(decl)
@@ -310,8 +316,23 @@ class LowerToCppIRPass(Pass):
 
         is_func = hu.kind == HirUnitKind.FUNCTION
         is_prog = hu.kind == HirUnitKind.PROGRAM
+        is_mod = hu.kind == HirUnitKind.MODULE
         name = hu.name.lower() if hu.name else "unnamed"
         declared: Dict[str, CppType] = {}
+
+        # ── MODULE ──
+        # Module itself is not a callable — process its CONTAINS subprograms
+        # and wrap them in a namespace.
+        if is_mod:
+            mod_funcs = []
+            for child_hu in hu.contains:
+                child_funcs = self._lower_hir_unit_full(child_hu, ctx, [], [], [], "", "")
+                mod_funcs.extend(child_funcs)
+            if mod_funcs:
+                # Wrap first function in a comment-marked namespace block
+                mod_funcs[0].comment = f"namespace {name}:"
+                mod_funcs[-1].comment = f"end namespace {name}"
+            return mod_funcs
 
         # Make global symbols available to LowerContext for lowering
         self._global_symbols = getattr(ctx, 'global_symbols', {})
@@ -334,6 +355,8 @@ class LowerToCppIRPass(Pass):
                 self._do_flow_by_key[key] = dl
                 if dl.is_shared_terminal and dl.terminal_label:
                     self._shared_terminal_labels.add(dl.terminal_label)
+            # Stash shared labels into the flow_info dict for lowering access
+            self._do_flow_by_key['_shared'] = self._shared_terminal_labels
 
         # ── Pre-populate function params → don't re-declare them ──
 
@@ -368,6 +391,16 @@ class LowerToCppIRPass(Pass):
         main_body = hu.body
 
         body = self._lower_hir_body(main_body, hu, ctx, declared)
+
+        # Pre-scan for ASSIGN/assigned-GOTO → collect _f2c_assign_{var} names
+        f2c_assign_vars: Set[str] = set()
+        for s in hu.body:
+            if hasattr(s, 'is_assign_stmt') and s.is_assign_stmt:
+                if hasattr(s, 'target') and hasattr(s.target, 'name'):
+                    f2c_assign_vars.add(s.target.name.lower())
+            if hasattr(s, 'is_assigned') and s.is_assigned:
+                if hasattr(s, 'label_variable') and s.label_variable:
+                    f2c_assign_vars.add(s.label_variable.lower())
 
         # If unit has ENTRY points, trim main body to before the first entry
         # (now done above at HIR level before lowering)
@@ -452,34 +485,34 @@ class LowerToCppIRPass(Pass):
                 if not already_in_body and not is_void_cpp_type(gs_sym.cpp_type):
                     body.insert(0, CppVarDecl(name=safe_name, type=gs_sym.cpp_type, init="{0}"))
 
-        # ── If unit has ENTRY points, hoist SAVE-d variables to file statics ──
+        # ── Hoist SAVE-d variables to file statics ──
         shared_var_names: set = set()
+        # Collect entry param names (if any)
+        entry_param_names = set()
         if hu.entries:
-            # Collect entry param names
-            entry_param_names = set()
             for entry in hu.entries:
                 for hp in entry.params:
                     entry_param_names.add(hp.name.lower())
-            # Hoist only SAVE-d variables (shared across all entries) to file scope
-            for vname, cpp_type in declared.items():
-                if vname in entry_param_names:
-                    continue
-                # Check if this is a SAVE'd variable via global_symbols
-                gs = getattr(ctx, 'global_symbols', {})
-                gs_sym = gs.get(vname)
-                if not (gs_sym and getattr(gs_sym, 'is_save', False)):
-                    continue
-                safe_vname = _safe_ident(vname)
-                shared_var_names.add(safe_vname)
-                if cpp_type and hasattr(cpp_type, 'extents') and cpp_type.extents:
-                    pass
-                file_static_vars.append(CppGlobalVar(
-                    name=safe_vname, type=cpp_type,
-                    is_static=True, init="{0}",
-                ))
-            # Remove shared var declarations from main body
-            body = [s for s in body
-                    if not (isinstance(s, CppVarDecl) and s.name.lower() in shared_var_names)]
+        # Hoist SAVE-d variables to file scope with static storage
+        for vname, cpp_type in declared.items():
+            if vname in entry_param_names:
+                continue
+            # Check if this is a SAVE'd variable via global_symbols
+            gs = getattr(ctx, 'global_symbols', {})
+            gs_sym = gs.get(vname)
+            if not (gs_sym and getattr(gs_sym, 'is_save', False)):
+                continue
+            safe_vname = _safe_ident(vname)
+            shared_var_names.add(safe_vname)
+            if cpp_type and hasattr(cpp_type, 'extents') and cpp_type.extents:
+                pass
+            file_static_vars.append(CppGlobalVar(
+                name=safe_vname, type=cpp_type,
+                is_static=True, init="{0}",
+            ))
+        # Remove shared var declarations from main body
+        body = [s for s in body
+                if not (isinstance(s, CppVarDecl) and s.name.lower() in shared_var_names)]
 
         # ── EQUIVALENCE aliases ──
         if equiv_groups:
@@ -502,6 +535,17 @@ class LowerToCppIRPass(Pass):
         body = [s for s in body
                 if not (isinstance(s, CppVarDecl) and s.name.lower() in (safe_comm_names - param_names))]
         body = common_body + body
+
+        # ── ASSIGN tracking variable declarations ──
+        if f2c_assign_vars:
+            for var_name in sorted(f2c_assign_vars):
+                safe = f"_f2c_assign_{var_name}"
+                if not any(isinstance(s, CppVarDecl) and s.name == safe for s in body):
+                    body.insert(0, CppVarDecl(
+                        name=safe,
+                        type=CppFundamentalType("f2c_integer", 4),
+                        init="{0}",
+                    ))
 
         if not is_prog:
             local_data_inits = getattr(ctx, '_local_data_inits', {}) or {}
@@ -534,6 +578,15 @@ class LowerToCppIRPass(Pass):
                     else:
                         new_body.append(s)
                 body = new_body
+
+        # Apply DATA initializers to SAVE static variables (hoisted to file_static_vars)
+        if not is_prog:
+            local_data_inits = getattr(ctx, '_local_data_inits', {}) or {}
+            if local_data_inits and file_static_vars:
+                for fsv in file_static_vars:
+                    dinit = local_data_inits.get(fsv.name.lower())
+                    if dinit is not None:
+                        fsv.init = dinit
 
         # ── Parameters (hp.cpp_type + is_assumed_char pre-resolved by prior passes) ──
         params = []
@@ -581,6 +634,45 @@ class LowerToCppIRPass(Pass):
                                          file_static_vars, file_id)
                 if entry_func:
                     functions.append(entry_func)
+
+        # ── CONTAINS subprograms → lambdas ──
+        if hu.contains:
+            contains_lambdas: List[CppStatement] = []
+            for child_hu in hu.contains:
+                c_name = child_hu.name.lower()
+                is_child_func = child_hu.kind.name == 'FUNCTION'
+                child_ret = child_hu.return_type if is_child_func else None
+
+                # Lower child body
+                child_body = self._lower_hir_body(child_hu.body, child_hu, ctx, {})
+                if not child_body:
+                    child_body = []
+
+                # Build child params (void* ABI)
+                child_params = []
+                for hp in child_hu.params:
+                    ptype = hp.cpp_type or CppFundamentalType("void", 0)
+                    child_params.append(CppParam(
+                        name=hp.name.lower(), type=ptype, is_void_ptr=True))
+                self._finalize_params(child_params, c_name, ctx)
+
+                # Lambda return
+                if is_child_func:
+                    ret_type = child_ret or CppFundamentalType("void", 0)
+                    ret_var = f"_ret_{c_name}_"
+                    child_body.append(CppReturn(value=ret_var))
+                else:
+                    ret_type = CppFundamentalType("void", 0)
+                    child_body.append(CppReturn(value=""))
+
+                contains_lambdas.append(CppLambda(
+                    name=c_name,
+                    params=child_params,
+                    body=child_body,
+                    return_type=ret_type if not is_void_cpp_type(ret_type) else None,
+                ))
+            # Prepend lambda declarations to main body
+            body = contains_lambdas + body
 
         return functions
 
@@ -713,6 +805,7 @@ class LowerToCppIRPass(Pass):
         """Lower HirIoStmt — delegates to io_hir."""
         return _lower_io(stmt, self._build_lower_ctx(),
                         format_labels=getattr(ctx, 'format_labels', {}) or {},
+                        fmt_pad_info=getattr(ctx, 'fmt_pad_info', {}) or {},
                         cat_counter=getattr(self, '_io_cat_counter', 0),
                         hir_units=getattr(ctx, 'hir_units', []))
 

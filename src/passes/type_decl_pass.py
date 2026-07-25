@@ -5,12 +5,13 @@ Populates ``ctx.type_decls``: {(file_id, unit_name): {var_name_lower: CppType}}
 """
 
 from __future__ import annotations
-from typing import Dict
+from typing import Dict, List
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppStringType,
 )
+from src.cpp_ir.nodes import CppStructDef, CppStructMember
 from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
 from src.ast_nodes import FortranType
 
@@ -36,6 +37,25 @@ class TypeDeclPass(Pass):
                 self._scan_unit(unit, file_id, type_decls, flags)
 
         ctx.type_decls = type_decls
+
+        # ── Collect derived type / STRUCTURE definitions ──
+        all_struct_defs: List[CppStructDef] = []
+        for finfo in files:
+            if finfo.get("status") != "ok":
+                continue
+            for unit in finfo.get("units", []):
+                all_struct_defs.extend(self._collect_struct_defs(unit, flags))
+        ctx.struct_defs = all_struct_defs
+
+        # ── Collect INTERFACE blocks (generic → specific procedure map) ──
+        interface_map: Dict[str, List[str]] = {}
+        for finfo in files:
+            if finfo.get("status") != "ok":
+                continue
+            for unit in finfo.get("units", []):
+                self._collect_interfaces(unit, interface_map)
+        ctx.interface_map = interface_map
+
         return PassResult.success(input_data)
 
     def _scan_unit(self, unit: dict, file_id: str,
@@ -66,31 +86,132 @@ class TypeDeclPass(Pass):
         kind = stmt.get("kind", 0)
         length = stmt.get("length", 0)
 
+        # Skip statements that carry no type or dimension info
         if var_type in ("PARAMETER", "IMPLICIT", "COMMON", "SAVE",
-                         "EXTERNAL", "NAMELIST", ""):
+                         "EXTERNAL", "NAMELIST"):
             return
+
+        # Even bare DIMENSION statements (no explicit var_type) carry dimensions.
+        # Also handle SAVE-like declarations that may have dimension attributes.
+        has_explicit_type = var_type not in ("",)
 
         for vi in stmt.get("variables", []):
             vname = vi.get("name", "").lower()
             if not vname:
                 continue
-            ft = vi.get("type", var_type)
+            ft = vi.get("type", var_type) if has_explicit_type else var_type
             dims = vi.get("dimension", [])
             cl = vi.get("char_len", 0) or length
 
-            if ft == "CHARACTER" and cl > 0:
-                cpp_type = CppStringType(length=cl)
+            # Build the new type from this declaration
+            if not ft:
+                # Bare DIMENSION: no type info, only dimensions
+                new_type = None
+            elif ft == "CHARACTER" and cl > 0:
+                new_type = CppStringType(length=cl)
             elif ft == "CHARACTER":
-                cpp_type = CppFundamentalType("char", 1)
+                new_type = CppFundamentalType("char", 1)
             else:
                 ft_obj = FortranType.from_decl(ft, kind, cl)
-                cpp_type = fortran_to_cpp_type(ft_obj, flags)
+                new_type = fortran_to_cpp_type(ft_obj, flags)
 
-            if dims:
-                elem = cpp_type
-                cpp_type = CppArrayType(
+            if dims and new_type is not None:
+                elem = new_type
+                new_type = CppArrayType(
                     element_type=elem,
                     extents=[str(d[-1]) if isinstance(d, list) else str(d) for d in dims],
                 )
+            elif dims and new_type is None:
+                # Bare DIMENSION: type unknown, create array of default type
+                new_type = CppArrayType(
+                    element_type=CppFundamentalType("f2c_integer", 4),
+                    extents=[str(d[-1]) if isinstance(d, list) else str(d) for d in dims],
+                )
 
-            declared[vname] = cpp_type
+            # ── Merge with existing declaration ──
+            existing = declared.get(vname)
+            if existing is None:
+                declared[vname] = new_type
+            elif new_type is not None:
+                # Variable already declared — merge info
+                # Prefer the version with explicit type (not bare DIMENSION)
+                if not has_explicit_type and isinstance(new_type, CppArrayType):
+                    # This is a bare DIMENSION: wrap existing type in array if not already
+                    if not isinstance(existing, CppArrayType) and dims:
+                        declared[vname] = CppArrayType(
+                            element_type=existing,
+                            extents=[str(d[-1]) if isinstance(d, list) else str(d) for d in dims],
+                        )
+                elif has_explicit_type and isinstance(existing, CppArrayType) and not dims:
+                    # Existing has array but new decl is scalar — keep the array type
+                    pass  # don't overwrite
+                elif has_explicit_type:
+                    # New declaration has more specific type info — use it
+                    declared[vname] = new_type
+                # else: both are bare DIMENSION, keep existing
+
+    # ═════════════════════════════════════════════════════════════
+    # Derived type / STRUCTURE collection
+    # ═════════════════════════════════════════════════════════════
+
+    def _collect_struct_defs(self, unit: dict, flags: TypeMappingFlags) -> List[CppStructDef]:
+        """Scan a unit for TYPE / STRUCTURE declarations and produce CppStructDef nodes."""
+        result = []
+        for stmt in unit.get("body", []):
+            if not isinstance(stmt, dict):
+                continue
+            tt = stmt.get("__type__", "")
+            if tt not in ("TypeDeclaration", "StructureDeclaration"):
+                continue
+            name = stmt.get("name", "").lower()
+            if not name:
+                continue
+            members = []
+            for m in stmt.get("members", []):
+                if not isinstance(m, dict):
+                    continue
+                mname = m.get("name", "").lower()
+                mtype = m.get("type", "INTEGER")
+                mkind = m.get("kind", 0)
+                mdims = m.get("dimension", [])
+                minit = m.get("initial_value")
+                ft = FortranType.from_decl(mtype, mkind, 0)
+                cpp_ft = fortran_to_cpp_type(ft, flags)
+                extents = []
+                for d in mdims:
+                    if isinstance(d, list) and len(d) >= 2:
+                        lo, hi = d[0], d[-1]
+                        if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
+                            extents.append(str(int(hi) - int(lo) + 1))
+                    elif isinstance(d, list) and len(d) == 1:
+                        extents.append(str(d[0]))
+                    elif isinstance(d, (int, float)):
+                        extents.append(str(int(d)))
+                init_str = None
+                if minit and isinstance(minit, dict) and minit.get("__type__") == "Literal":
+                    init_str = str(minit.get("value", ""))
+                members.append(CppStructMember(
+                    name=mname,
+                    type=cpp_ft if not extents else CppArrayType(element_type=cpp_ft, extents=extents),
+                    array_extents=extents,
+                    init=init_str,
+                ))
+            result.append(CppStructDef(name=name, members=members))
+        for child in unit.get("contains", []):
+            result.extend(self._collect_struct_defs(child, flags))
+        return result
+
+    @staticmethod
+    def _collect_interfaces(unit: dict, result: Dict[str, List[str]]):
+        """Scan a unit for INTERFACE blocks and populate generic→specific map."""
+        for stmt in unit.get("body", []):
+            if not isinstance(stmt, dict):
+                continue
+            if stmt.get("__type__") != "InterfaceBlock":
+                continue
+            gen_name = stmt.get("name", "").lower()
+            procs = [p.lower() for p in stmt.get("procedures", [])]
+            if gen_name and procs:
+                result[gen_name] = procs
+        for child in unit.get("contains", []):
+            TypeDeclPass._collect_interfaces(child, result)

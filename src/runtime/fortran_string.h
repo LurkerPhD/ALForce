@@ -19,6 +19,13 @@
 
 namespace f2c {
 
+// ── Helper: resolve CHARACTER length (used by generated code) ──
+/// If ``hint`` is not -1, returns hint.  Otherwise computes the length
+/// of the null-terminated string at ``ptr`` via ``strlen``.
+inline f2c_len resolve_len(const char* ptr, f2c_len hint) noexcept {
+    return (hint != -1) ? hint : static_cast<f2c_len>(std::strlen(ptr));
+}
+
 // ── Forward declaration of fstring_view (defined after fstring<N>) ──
 class fstring_view;
 

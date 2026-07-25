@@ -84,6 +84,8 @@ def run_transpile(work_dir, output_dir,
     try:
         pipeline_result = pipeline.run(ctx, parse_result)
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         print(f"  [F2C_ERROR] Pipeline crashed: {e}", file=sys.stderr)
         # Ensure a non-empty error list so the error path below fires
         errors = [(sp, str(e)) for sp in {finfo.get("source_path", "")

@@ -284,6 +284,8 @@ class _ExprMixin:
             TokenKind.DOUBLE_LIT: "DOUBLE",
             TokenKind.STRING_LIT: "CHARACTER",
             TokenKind.HEX_LIT: "INTEGER",
+            TokenKind.OCTAL_LIT: "INTEGER",
+            TokenKind.BINARY_LIT: "INTEGER",
         }.get(tok.kind, "UNKNOWN")
 
         if lit_type == "INTEGER":
@@ -295,6 +297,12 @@ class _ExprMixin:
                     else:
                         hex_raw = hex_raw[1:].strip("'\"")
                     return Literal(value=int(hex_raw, 16), lit_type=lit_type, raw=f"0x{hex_raw}")
+                if tok.kind == TokenKind.OCTAL_LIT:
+                    oct_raw = tok.value[2:].strip("'\"")
+                    return Literal(value=int(oct_raw, 8), lit_type=lit_type, raw=f"0o{oct_raw}")
+                if tok.kind == TokenKind.BINARY_LIT:
+                    bin_raw = tok.value[2:].strip("'\"")
+                    return Literal(value=int(bin_raw, 2), lit_type=lit_type, raw=f"0b{bin_raw}")
                 return Literal(value=int(tok.value), lit_type=lit_type)
             except ValueError:
                 return Literal(value=tok.value, lit_type=lit_type)

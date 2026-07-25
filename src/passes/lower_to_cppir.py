@@ -1740,8 +1740,21 @@ class LowerToCppIRPass(Pass):
             call_stmt = CppExprStmt(expr_obj=CppRawExpr(text=call_expr))
             return [call_stmt]
 
-        # Pad call args with nullptr to match function definition (handles extra
-        # actual args left over from Fortran calls with mismatched arg counts).
+        # Pad call args with nullptr to match function definition (handles both
+        # extra actual args and missing args from Fortran calls with mismatched
+        # arg counts).  First, extend call args to match the function definition's
+        # parameter count; second, use call_arg_counts to also pad for the reverse
+        # case (call has more args than definition, handled during definition gen).
+        h_units = getattr(self, '_all_hir_units', [])
+        if not h_units:
+            # Fallback: try from ctx as dicts
+            h_units = getattr(ctx, 'hir_units', [])
+        func_hu = next((hu for hu in h_units if hu.name.lower() == name), None)
+        if func_hu:
+            expected_params = len(func_hu.params)
+            if expected_params > len(call_args):
+                for _ in range(len(call_args), expected_params):
+                    call_args.append("nullptr")
         call_counts = getattr(ctx, 'call_arg_counts', {}) or {}
         max_args = call_counts.get(name, -1)
         if max_args > len(call_args):

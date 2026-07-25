@@ -916,6 +916,8 @@ FORTRAN_INTRINSIC_TO_C = {
     "IARGC":   "f2c::iargc",
     "RAND":    "f2c::rand",
     "RAN":     "f2c::rand",
+    "KIND":    "f2c::kind",
+    "SELECTED_INT_KIND": "f2c::selected_int_kind",
 }
 
 # ── Complete set of Fortran intrinsic names handled by deepf2c ────
@@ -927,7 +929,7 @@ FORTRAN_INTRINSIC_TO_C = {
 INTRINSIC_NAMES: frozenset = frozenset().union(
     FORTRAN_INTRINSIC_TO_C.keys(),
     {"TRIM", "LEN_TRIM", "SCAN", "VERIFY", "REPEAT", "IDATE", "ITIME", "ETIME",
-     "DATE", "TIME", "CPU_TIME", "GETENV"},
+     "DATE", "TIME", "CPU_TIME", "GETENV", "KIND", "SELECTED_INT_KIND"},
 )
 
 # ── Symbol Table ───────────────────────────────────────────────────

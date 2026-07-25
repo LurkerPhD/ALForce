@@ -2487,12 +2487,19 @@ class LowerToCppIRPass(Pass):
 
     def _hir_literal_str(self, expr) -> str:
         """Convert HirLiteral to C++ literal string."""
+        import re as _re
+        
         lit_type = expr.lit_type.upper() if expr.lit_type else "INTEGER"
         value = expr.value
         if lit_type in ("INTEGER",):
-            return str(value)
+            v = str(value)
+            # Strip Fortran kind suffix: 42_i4, 100_i8
+            v = _re.sub(r'_[a-zA-Z_]\w*$', '', v)
+            return v
         elif lit_type in ("REAL", "DOUBLE"):
             v = str(value)
+            # Strip Fortran kind suffix: 1.0_sp, 2.0_dp
+            v = _re.sub(r'_[a-zA-Z_]\w*$', '', v)
             if "." not in v and "e" not in v.lower():
                 v += ".0"
             if lit_type == "REAL" and "." in v:
@@ -2514,8 +2521,13 @@ class LowerToCppIRPass(Pass):
             if isinstance(value, list) and len(value) >= 2:
                 def _extract_value(v):
                     if isinstance(v, dict):
-                        return str(v.get("value", "0.0"))
-                    return str(v)
+                        raw = str(v.get("value", "0.0"))
+                        # Strip Fortran kind suffix
+                        raw = _re.sub(r'_[a-zA-Z_]\w*$', '', raw)
+                        return raw
+                    raw = str(v)
+                    raw = _re.sub(r'_[a-zA-Z_]\w*$', '', raw)
+                    return raw
                 def _extract_type_suffix(v):
                     if isinstance(v, dict):
                         lt = v.get("lit_type", "REAL").upper()

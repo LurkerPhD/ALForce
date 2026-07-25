@@ -710,4 +710,14 @@ inline f2c_real rand(int32_t seed) {
 }
 #endif
 
+inline f2c_integer kind(float) { return 4; }
+inline f2c_integer kind(double) { return 8; }
+inline f2c_integer kind(int) { return 4; }
+inline f2c_integer kind(long long) { return 8; }
+inline f2c_integer kind(const char *) { return 1; }
+
+inline f2c_integer selected_int_kind(f2c_integer n) {
+    return (n <= 4) ? 4 : (n <= 9) ? 4 : 8;
+}
+
 } // namespace f2c

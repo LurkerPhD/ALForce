@@ -2285,8 +2285,12 @@ class LowerToCppIRPass(Pass):
         from src.symbol_table import SymbolTable as _ST
         from src.hir.nodes import HirSymbol as _HS
         char_vars = {vn for vn, vt in gs.items()
-                     if isinstance(vt, _Cst) or
-                     (hasattr(vt, 'element_type') and isinstance(vt.element_type, _Cst))}
+                     if hasattr(vt, 'cpp_type') and (
+                         isinstance(getattr(vt, 'cpp_type', None), _Cst) or
+                         (hasattr(getattr(vt, 'cpp_type', None), 'element_type') and
+                          isinstance(getattr(vt, 'cpp_type', None).element_type, _Cst)))}
+        if char_vars:
+            lctx.symtab = _ST()
         if char_vars:
             lctx.symtab = _ST()
             scope = lctx.symtab._scopes[0]

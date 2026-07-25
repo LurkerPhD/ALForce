@@ -451,7 +451,9 @@ class SymbolCollectorPass(Pass):
             vname = vi.get("name", "").lower()
             if not vname:
                 continue
-            ft = vi.get("type", var_type)
+            ft = vi.get("type", var_type) or (var_type if var_type and var_type != "DIMENSION" else "")
+            if not ft:
+                ft = self._implicit_rules.get(vname[0], "REAL") if vname else "REAL"
             dims_raw = vi.get("dimension", [])
             dims = self._parse_dims(dims_raw, getattr(self, '_param_values', {}))
             cl = vi.get("char_len", 0) or length

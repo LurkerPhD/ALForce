@@ -260,6 +260,8 @@ def _transform_read(stmt: dict, unit, fmt, io_list: list,
     err_label = stmt.get("err_label", 0)
     iostat_var = stmt.get("iostat_var", "")
     internal_file = stmt.get("internal_file", None)
+    rec = stmt.get("rec")
+    iostat_name = _safe_ident(iostat_var.lower()) if iostat_var else ""
 
     if internal_file:
         # Only treat as internal read if the target is a CHARACTER variable
@@ -303,7 +305,13 @@ def _transform_read(stmt: dict, unit, fmt, io_list: list,
     if end_label or err_label or iostat_var:
         # Split path: build base WITHOUT specifiers (they are chained separately
         # below to avoid copy-constructing the non-copyable read_builder).
-        if rec is not None:
+        # Respect internal file handling: use read_str for CHARACTER internal files.
+        if internal_file and tgt_str:
+            if fmt_str:
+                split_base = f"f2c::read_str({tgt_str}, {fmt_str})"
+            else:
+                split_base = f"f2c::read_str({tgt_str})"
+        elif rec is not None:
             rec_str = str(rec) if isinstance(rec, (int, str)) else _safe_ident(str(rec)).lower()
             split_base = f"f2c::read({actual_unit}).rec({rec_str})"
         elif fmt_str:

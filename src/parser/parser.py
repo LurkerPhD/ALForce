@@ -2033,10 +2033,17 @@ class FortranParser:
                 name = name_tok.value.lower() if name_tok.kind == TokenKind.KEYWORD else name_tok.value
                 # Fortran ignores spaces within identifiers: merge consecutive
                 # IDENTIFIER/KEYWORD/INTEGER_LIT tokens into a single name.
+                # BUT: two adjacent bare IDENTIFIER tokens are separate vars,
+                # e.g. "real*8 uvect0 sfdamvect1" has two variables.
+                _is_ident_name = name_tok.kind == TokenKind.IDENTIFIER
                 while self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD, TokenKind.INTEGER_LIT):
+                    if _is_ident_name and self.peek().kind == TokenKind.IDENTIFIER:
+                        break  # two bare identifiers = separate variables
                     _next = self.advance()
                     _part = _next.value.lower() if _next.kind == TokenKind.KEYWORD else _next.value
                     name += _part
+                    if _next.kind == TokenKind.KEYWORD:
+                        _is_ident_name = False
                 dims = []
                 # Helper to read a dimension bound expression until a delimiter
                 def _read_dim_expr():
@@ -2194,10 +2201,17 @@ class FortranParser:
                 name = name_tok.value.lower() if name_tok.kind == TokenKind.KEYWORD else name_tok.value
                 # Fortran ignores spaces within identifiers: merge consecutive
                 # IDENTIFIER/KEYWORD/INTEGER_LIT tokens into a single name.
+                # BUT: two adjacent bare IDENTIFIER tokens are separate vars,
+                # e.g. "real*8 uvect0 sfdamvect1" has two variables.
+                _is_ident_name = name_tok.kind == TokenKind.IDENTIFIER
                 while self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD, TokenKind.INTEGER_LIT):
+                    if _is_ident_name and self.peek().kind == TokenKind.IDENTIFIER:
+                        break  # two bare identifiers = separate variables
                     _next = self.advance()
                     _part = _next.value.lower() if _next.kind == TokenKind.KEYWORD else _next.value
                     name += _part
+                    if _next.kind == TokenKind.KEYWORD:
+                        _is_ident_name = False
                 dims = []
                 # Helper to read a dimension bound expression until a delimiter
                 def _read_dim_expr():

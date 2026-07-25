@@ -441,7 +441,12 @@ class FortranLexer:
                     continue
 
                 # If the full word is not a keyword, extend it across internal
-                # spaces (Fortran ignores spaces in names: "CNT 1" → "CNT1").
+                # spaces — but ONLY when the next segment is a keyword or a
+                # digit suffix (which Fortran treats as part of the same name,
+                # e.g. "GOTO 10" → GOTO10, "END IF" → ENDIF, "DIMENSION I" →
+                # DIMENSIONI is NOT correct — it's DIMENSION + I).
+                # Two bare IDENTIFIERs separated by whitespace are always
+                # separate tokens (e.g. "real*8 uvect0 sfdamvect1,psfdamvect1").
                 while True:
                     k = j
                     while k < len(text) and text[k] in ' \t':
@@ -452,9 +457,14 @@ class FortranLexer:
                         j2 = k
                         while j2 < len(text) and (text[j2].isalnum() or text[j2] == "_"):
                             j2 += 1
-                        if text[k:j2].upper() in FORTRAN_KEYWORDS:
+                        next_word = text[k:j2]
+                        # Only merge if the next segment is a keyword or all
+                        # digits (Fortran suffix like "CNT1" from "CNT 1").
+                        # Two bare identifiers are separate variables.
+                        if next_word.upper() in FORTRAN_KEYWORDS or next_word.isdigit():
+                            j = j2
+                        else:
                             break
-                        j = j2
                     else:
                         break
                 word = text[i:j]

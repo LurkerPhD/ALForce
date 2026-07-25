@@ -2419,6 +2419,12 @@ class LowerToCppIRPass(Pass):
                         arg_strs.append(f"f2c_arg({a_str})")
                 func_call = f"F2C_ABI_PROC({expr.name.lower()})({', '.join(arg_strs)})"
                 return func_call  # raw string — _transform_io_item returns it as-is
+            # Statement function: use the raw C++ expression (no mangling)
+            stmt_funcs = getattr(self, '_stmt_func_names', set())
+            if expr.name.lower() in stmt_funcs:
+                from src.abi.mangle import safe_ident as _safe_id2
+                arg_strs2 = [self._hir_expr_str(a) or "" for a in expr.args]
+                return f"{_safe_id2(expr.name.lower())}({', '.join(arg_strs2)})"
             return {"__type__": "FunctionCall", "name": expr.name,
                     "args": [self._hir_expr_to_dict(a) for a in expr.args],
                     "is_intrinsic": expr.is_intrinsic}

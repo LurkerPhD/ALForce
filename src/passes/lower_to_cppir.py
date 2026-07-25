@@ -1867,6 +1867,21 @@ class LowerToCppIRPass(Pass):
             arg = self._hir_expr_str(stmt.args[0]) if stmt.args else ""
             return [CppExprStmt(expr_obj=CppRawExpr(
                 text=f"f2c::random_number({arg})"))]
+        # Intrinsic subroutine: date_and_time
+        if name == "date_and_time":
+            args = [self._hir_expr_str(a) or "" for a in stmt.args]
+            arg_strs = []
+            for a, arg in zip(stmt.args, args):
+                a_gs = ctx.global_symbols.get(a.name.lower()) if hasattr(a, 'name') else None
+                if a_gs and getattr(a_gs, 'is_array', False):
+                    arg_strs.append(f"{arg}.data()")
+                else:
+                    arg_strs.append(arg if arg else "0")
+            arg_list = ", ".join(arg_strs)
+            if not arg_list:
+                arg_list = "0"
+            return [CppExprStmt(expr_obj=CppRawExpr(
+                text=f"f2c::date_and_time({arg_list})"))]
         assumed_char = getattr(ctx, 'assumed_char_params', {}) or {}
         callee_ac = assumed_char.get(name, [])
         ac_set = set(callee_ac)
@@ -2600,19 +2615,23 @@ class LowerToCppIRPass(Pass):
                     if hp.name.lower() == expr.name.lower() and hp.is_assumed_char:
                         is_char = True
                         break
+            from src.ast_nodes import FORTRAN_INTRINSIC_TO_C as _FITC_SS, INTRINSIC_NAMES as _IN_SS
+            _substr_name = expr.name.lower()
+            if _substr_name.upper() in _FITC_SS or _substr_name.upper() in _IN_SS:
+                _substr_name = f"{_substr_name}_"
             if is_char:
                 if lo and hi:
-                    return f"{expr.name.lower()}.substr({lo}, {hi})"
+                    return f"{_substr_name}.substr({lo}, {hi})"
                 elif lo:
-                    return f"{expr.name.lower()}.substr_from({lo})"
+                    return f"{_substr_name}.substr_from({lo})"
                 elif hi:
-                    return f"{expr.name.lower()}.substr(1, {hi})"
+                    return f"{_substr_name}.substr(1, {hi})"
                 # Single character
-                return f"{expr.name.lower()}({lo or '1'})"
+                return f"{_substr_name}({lo or '1'})"
             # Array slice → slice({lo, hi})
             if lo and hi:
-                return f"{expr.name.lower()}.slice({{{lo}, {hi}}})"
-            return expr.name.lower()
+                return f"{_substr_name}.slice({{{lo}, {hi}}})"
+            return _substr_name
         elif isinstance(expr, HirBinaryOp):
             left = self._hir_expr_str(expr.left)
             right = self._hir_expr_str(expr.right)

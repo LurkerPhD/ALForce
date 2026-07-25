@@ -710,6 +710,25 @@ inline f2c_real rand(int32_t seed) {
 }
 #endif
 
+// DATE_AND_TIME — Fortran 90 intrinsic subroutine
+inline void date_and_time(char* date, char* time, char* zone, f2c_integer* values) {
+    std::time_t t = std::time(nullptr);
+    std::tm* tm = std::localtime(&t);
+    if (date) std::strftime(date, 9, "%Y%m%d", tm);
+    if (time) std::strftime(time, 11, "%H%M%S.%f", tm);
+    if (zone) std::strftime(zone, 6, "%z", tm);
+    if (values) {
+        values[0] = tm->tm_year + 1900;
+        values[1] = tm->tm_mon + 1;
+        values[2] = tm->tm_mday;
+        values[3] = tm->tm_hour;
+        values[4] = tm->tm_min;
+        values[5] = tm->tm_sec;
+        values[6] = 0;  // milliseconds (not available from std::tm)
+        values[7] = 0;  // microseconds (not available from std::tm)
+    }
+}
+
 inline f2c_integer kind(float) { return 4; }
 inline f2c_integer kind(double) { return 8; }
 inline f2c_integer kind(int) { return 4; }

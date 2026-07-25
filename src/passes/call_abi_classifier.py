@@ -85,7 +85,7 @@ class CallABIClassifierPass(Pass):
             for i, a in enumerate(node.args):
                 if not isinstance(a, HirCallArg):
                     continue
-                a.arg_abi = self._classify_arg(a.expr, i, ac_set, gs, assumed_char,
+                a.arg_abi = self._classify_arg(a.expr, i, ac_set, gs,
                                                unit_names, current_params, all_params)
 
         # Recurse into children

@@ -116,6 +116,12 @@ class FortranASTToHIRPass(Pass):
                 for vi in node.get("variables", []):
                     if isinstance(vi, str):
                         self._known_arrays.add(vi.lower())
+            # Cray pointer pointees are array-like (POINTER (ptr, arr(*)))
+            if isinstance(node, dict) and node.get("__type__") == "PointerStmt":
+                for pair in node.get("pairs", []):
+                    pname = pair.get("pointee", "").lower()
+                    if pname:
+                        self._known_arrays.add(pname)
 
         # Scan body for ENTRY points (Subroutine nodes embedded in Function/Subroutine body)
         body_nodes = unit.get("body", [])

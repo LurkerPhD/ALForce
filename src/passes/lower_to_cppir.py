@@ -1903,6 +1903,9 @@ class LowerToCppIRPass(Pass):
                         call_args.append(f"{arg_str}.data()")
                     else:
                         call_args.append(self._abi_arg(a, arg_str, ctx))
+                else:
+                    # Regular variable or expression — standard void* ABI
+                    call_args.append(self._abi_arg(a, arg_str, ctx))
 
         if not call_args:
             # Subroutine with no arguments: still emit the call

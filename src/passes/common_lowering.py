@@ -39,6 +39,7 @@ class CommonLoweringPass(Pass):
         flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width)
         layouts = getattr(ctx, 'common_layouts', {}) or {}
         implicit_types = getattr(ctx, 'implicit_types', {}) or {}
+        global_symbols = getattr(ctx, 'global_symbols', {}) or {}
 
         common_blocks: List[CppCommonBlock] = []
 
@@ -47,8 +48,15 @@ class CommonLoweringPass(Pass):
             members = []
             for m in layout.get("members", []):
                 mname = m["name"]
-                cpp_type = self._resolve_type(mname, m.get("fortran_type", "REAL"),
-                                               implicit_types, flags)
+                # Prefer type from global_symbols for Cray pointer variables
+                # (they have cpp_type=f2c_i8 instead of fortran_type=INTEGER → f2c_integer)
+                gs_sym = global_symbols.get(mname.lower())
+                if gs_sym and getattr(gs_sym, 'cpp_type', None) and \
+                   hasattr(gs_sym.cpp_type, 'name') and gs_sym.cpp_type.name == 'f2c_i8':
+                    cpp_type = gs_sym.cpp_type
+                else:
+                    cpp_type = self._resolve_type(mname, m.get("fortran_type", "REAL"),
+                                                   implicit_types, flags)
                 members.append(CppCommonMember(
                     name=mname,
                     type=cpp_type,

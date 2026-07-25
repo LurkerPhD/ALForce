@@ -306,6 +306,24 @@ class CppReinterpretCast(CppExpression):
     def render(self, emit_type: EmitTypeFn = None) -> str:
         return f"reinterpret_cast<{self.target_type}>({self.inner.render(emit_type)})"
 
+    def child_expressions(self) -> List['CppExpression']:
+        """Return child expression nodes."""
+        return [self.inner] if self.inner else []
+
+
+@dataclass
+class CppStaticCast(CppExpression):
+    """static_cast<T>(expr) — for user-defined conversion operators."""
+    target_type: str = "void"
+    inner: CppExpression = None
+
+    def render(self, emit_type: EmitTypeFn = None) -> str:
+        return f"static_cast<{self.target_type}>({self.inner.render(emit_type)})"
+
+    def child_expressions(self) -> List['CppExpression']:
+        """Return child expression nodes."""
+        return [self.inner] if self.inner else []
+
 
 @dataclass
 class CppStringLen(CppExpression):

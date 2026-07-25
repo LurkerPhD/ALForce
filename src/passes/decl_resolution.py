@@ -99,9 +99,22 @@ class DeclResolutionPass(Pass):
                     sym.cpp_type = CppArrayType(element_type=sym.cpp_type, extents=extents)
 
         # ── Cray pointee view type ──
+        # Only wrap pointees with actual array dimensions as CppArrayType.
+        # Scalar pointees (pointer(p,a) without dimensions) keep their original type.
         for vname, sym in gs.items():
             if sym.is_cray_pointee and sym.cray_pointer_name:
-                # Pointees are always array views
+                # Check if pointee has real array dimensions (not placeholder "0")
+                has_real_dims = False
+                if sym.dimensions:
+                    for d in sym.dimensions:
+                        if d.upper is not None and d.upper > 0:
+                            has_real_dims = True
+                            break
+                if not has_real_dims:
+                    # Scalar pointee — keep original scalar type
+                    # (The CrayPointerFixupPass will handle the dereference)
+                    continue
+                # Array pointee — wrap in CppArrayType as before
                 elem = sym.cpp_type
                 if isinstance(elem, CppArrayType):
                     elem = elem.element_type

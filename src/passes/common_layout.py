@@ -77,7 +77,7 @@ class CommonLayoutPass(Pass):
                                 vtype = f"CHARACTER*{ct.element_type.length}"
                     elif hasattr(sym.cpp_type, 'name') and sym.cpp_type.name:
                         cn = sym.cpp_type.name
-                        if cn in ('f2c_integer', 'int', 'long'):
+                        if cn in ('f2c_integer', 'f2c_i8', 'int', 'long'):
                             vtype = 'INTEGER'
                         elif cn in ('f2c_real', 'float'):
                             vtype = 'REAL'
@@ -113,8 +113,14 @@ class CommonLayoutPass(Pass):
                 parse_dims = vi.get("dimension", [])
                 if parse_dims and not mdims:
                     mdims = parse_dims
-                # Compute element size
-                elem_size = self._fort_type_size(vtype, flags)
+                # For Cray pointer variables in COMMON, use f2c_i8 (8 bytes) type
+                # instead of the Fortran implicit type (REAL/INTEGER, 4 bytes).
+                if sym and hasattr(sym, 'cpp_type') and sym.cpp_type and \
+                   hasattr(sym.cpp_type, 'name') and sym.cpp_type.name == 'f2c_i8':
+                    vtype = 'INTEGER'
+                    elem_size = 8
+                else:
+                    elem_size = self._fort_type_size(vtype, flags)
                 # Handle arrays
                 total_size = elem_size
                 for d in mdims:

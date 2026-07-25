@@ -4,9 +4,13 @@ Cray pointer fixup pass (CppIR post-processing).
 After lowering, scans CppIR function bodies for Cray pointer patterns
 and applies fixups:
 
-1. LOC-based pointers: p = f2c::loc(buf) → p = reinterpret_cast<f2c_i8>(buf.data())
-   plus pointee view construction (f2c::arr<...> over the LOC target).
-2. Malloc-based pointers: inserts fixup that redirects the Cray pointer
+1. LOC-based pointers: p = f2c::loc(target) → p = reinterpret_cast<f2c_i8>(...)
+   - For array targets: uses target.data()
+   - For scalar targets: uses &target
+2. Pointee view: scalar pointees use a dereference through the pointer at each
+   use site (not a static reference, to correctly track COMMON changes).
+   Array pointees use f2c::arr<...> view as before.
+3. Malloc-based pointers: inserts fixup that redirects the Cray pointer
    to the pointee's data address.
 
 This runs AFTER LowerToCppIRPass but BEFORE emission.
@@ -14,14 +18,20 @@ This runs AFTER LowerToCppIRPass but BEFORE emission.
 
 from __future__ import annotations
 import re
-from typing import List
+from typing import List, Optional, Any
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.nodes import (CppTranslationUnit, CppFunction,
-    CppVarDecl, CppExprStmt, CppStatement)
-from src.cpp_ir.cpp_types import (CppFundamentalType, CppArrayType)
-from src.cpp_ir.expressions import CppReinterpretCast, CppDataRef, CppVariableRef, CppBinaryOp, CppTemplateInstantiation, CppLiteral
+    CppVarDecl, CppExprStmt, CppStatement, CppWriteStmt)
+from src.cpp_ir.cpp_types import (CppFundamentalType, CppArrayType,
+    CppType as CppTypeClass)
+from src.cpp_ir.expressions import (
+    CppReinterpretCast, CppStaticCast, CppDataRef, CppVariableRef,
+    CppBinaryOp, CppUnaryOp, CppFunctionCall, CppArrayRef,
+    CppTemplateInstantiation, CppLiteral, CppDeref,
+    CppAddrOf, CppMemberAccess, CppExpression)
 from src.abi.mangle import safe_ident as _safe_ident
+from src.cpp_ir.emitter import emit_type
 
 
 class CrayPointerFixupPass(Pass):
@@ -36,15 +46,19 @@ class CrayPointerFixupPass(Pass):
     input_type = dict
     output_type = dict
 
+    def __init__(self):
+        super().__init__()
+        self._gs: dict = {}
+
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         cpp_units: List[CppTranslationUnit] = getattr(ctx, '_cpp_units', []) or []
         if not cpp_units:
             return PassResult.success(input_data)
 
-        gs = getattr(ctx, 'global_symbols', {}) or {}
+        self._gs = getattr(ctx, 'global_symbols', {}) or {}
         # Find all Cray pointee→pointer pairs
         cray_entries = [(name, sym.cray_pointer_name)
-                        for name, sym in gs.items()
+                        for name, sym in self._gs.items()
                         if sym.is_cray_pointee and sym.cray_pointer_name]
         if not cray_entries:
             return PassResult.success(input_data)
@@ -81,19 +95,195 @@ class CrayPointerFixupPass(Pass):
             else:
                 self._fixup_malloc_pointer(body, safe_ptr, safe_pointee)
 
+    def _is_scalar_pointee(self, pointee_name: str) -> bool:
+        """Check if a Cray pointee is a scalar (no real array dimensions).
+        
+        Pointees whose cpp_type is already CppArrayType are always arrays,
+        even if dimensions are placeholders (assumed-size or symbolic dims).
+        """
+        sym = self._gs.get(pointee_name.lower())
+        if not sym:
+            return True  # Unknown → treat as scalar for safety
+        # Pointees with CppArrayType cpp_type are always arrays (handled by
+        # DeclResolutionPass which wraps them based on explicit dimensions).
+        if isinstance(getattr(sym, 'cpp_type', None), CppArrayType):
+            return False
+        # Pointees are scalar if they have no explicit array dimensions
+        if not getattr(sym, 'dimensions', None):
+            return True
+        for d in sym.dimensions:
+            if d.upper is not None and d.upper > 0:
+                return False
+        return True  # Only placeholder dimensions → scalar
+
+    def _is_target_array(self, target_name: str) -> bool:
+        """Check if a LOC target is an array type (has .data())."""
+        sym = self._gs.get(target_name.lower())
+        if not sym:
+            return False
+        # Array: either is_array+dimensions, or cpp_type is CppArrayType
+        if getattr(sym, 'cpp_type', None) and isinstance(sym.cpp_type, CppArrayType):
+            return True
+        if getattr(sym, 'is_array', False) and getattr(sym, 'dimensions', None):
+            for d in sym.dimensions:
+                if d.upper is not None and d.upper > 0:
+                    return True
+        return False
+
+    def _build_scalar_deref_expr(self, safe_ptr: str,
+                                  pointee_type: Optional[str] = None) -> CppExpression:
+        """Build *reinterpret_cast<T*>(static_cast<f2c_ptr_int>(p)).
+        
+        Uses the pointee's actual type (from global_symbols) for the
+        reinterpret_cast target, so e.g. f2c_real pointees produce
+        f2c_real* dereferences, not hardcoded f2c_integer*.
+        
+        For Cray pointers in COMMON (common_ref), static_cast is needed
+        to invoke the user-defined conversion operator, then reinterpret_cast
+        to convert the pointer-sized integer to a typed pointer.
+        """
+        elem_name = pointee_type or "f2c_integer"
+        return CppDeref(
+            inner=CppReinterpretCast(
+                target_type=f"{elem_name}*",
+                inner=CppStaticCast(
+                    target_type="f2c_ptr_int",
+                    inner=CppVariableRef(name=safe_ptr))))
+
+    def _get_pointee_type_name(self, pointee_name: str) -> Optional[str]:
+        """Get the C++ element type name for a pointee variable.
+        
+        Returns the type name used for reinterpret_cast in the dereference
+        expression (e.g. 'f2c_integer', 'f2c_real', 'char').
+        """
+        from src.cpp_ir.cpp_types import CppStringType
+        sym = self._gs.get(pointee_name.lower())
+        if not sym or not sym.cpp_type:
+            return None
+        ct = sym.cpp_type
+        if isinstance(ct, CppArrayType):
+            ct = ct.element_type
+        # CppStringType has .length but not .name
+        if isinstance(ct, CppStringType):
+            return "char"
+        if hasattr(ct, 'name') and ct.name:
+            return ct.name
+        return "f2c_integer"
+
+    def _replace_pointee_refs_in_body(self, body: list,
+                                       pointee_name: str, safe_ptr: str):
+        """Replace all CppVariableRef for the pointee with a dereference expr.
+        
+        For scalar pointees, every reference to the pointee variable is replaced
+        with a dereference through the Cray pointer. This ensures the value is
+        re-read from the pointer at each use, correctly tracking COMMON updates.
+        """
+        safe_pointee = _safe_ident(pointee_name)
+        pointee_lower = pointee_name.lower() if pointee_name else ""
+        pointee_type = self._get_pointee_type_name(pointee_name)
+
+        for i, s in enumerate(body):
+            if isinstance(s, CppVarDecl) and s.name.lower() == pointee_lower:
+                # Keep declaration but change init to read through pointer
+                deref_expr = self._build_scalar_deref_expr(safe_ptr, pointee_type)
+                s.init = None
+                s.init_expr = deref_expr
+            elif isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
+                s.expr_obj = self._replace_var_ref(s.expr_obj, pointee_lower, safe_ptr,
+                                                    pointee_type)
+            elif isinstance(s, CppWriteStmt):
+                new_items = []
+                for item in s.items:
+                    new_items.append(
+                        self._replace_var_ref(item, pointee_lower, safe_ptr, pointee_type))
+                s.items = new_items
+            elif isinstance(s, CppVarDecl):
+                if hasattr(s, 'init_expr') and s.init_expr:
+                    s.init_expr = self._replace_var_ref(s.init_expr, pointee_lower,
+                                                        safe_ptr, pointee_type)
+
+    def _replace_var_ref(self, expr: CppExpression,
+                         pointee_lower: str, safe_ptr: str,
+                         pointee_type: Optional[str] = None) -> CppExpression:
+        """Recursively replace CppVariableRef for pointee with dereference."""
+        if expr is None:
+            return None
+
+        if isinstance(expr, CppVariableRef):
+            if expr.name.lower() == pointee_lower:
+                return self._build_scalar_deref_expr(safe_ptr, pointee_type)
+            return expr
+
+        # Walk children for known expression types
+        if isinstance(expr, CppBinaryOp):
+            expr.left = self._replace_var_ref(expr.left, pointee_lower, safe_ptr, pointee_type)
+            expr.right = self._replace_var_ref(expr.right, pointee_lower, safe_ptr, pointee_type)
+        elif isinstance(expr, CppReinterpretCast):
+            expr.inner = self._replace_var_ref(expr.inner, pointee_lower, safe_ptr, pointee_type)
+        elif isinstance(expr, CppStaticCast):
+            expr.inner = self._replace_var_ref(expr.inner, pointee_lower, safe_ptr, pointee_type)
+        elif isinstance(expr, CppDataRef):
+            expr.inner = self._replace_var_ref(expr.inner, pointee_lower, safe_ptr, pointee_type)
+        elif isinstance(expr, CppDeref):
+            expr.inner = self._replace_var_ref(expr.inner, pointee_lower, safe_ptr, pointee_type)
+        elif isinstance(expr, CppAddrOf):
+            expr.inner = self._replace_var_ref(expr.inner, pointee_lower, safe_ptr, pointee_type)
+        elif isinstance(expr, CppUnaryOp):
+            expr.operand = self._replace_var_ref(expr.operand, pointee_lower, safe_ptr, pointee_type)
+        elif isinstance(expr, CppFunctionCall):
+            expr.args = [
+                self._replace_var_ref(a, pointee_lower, safe_ptr, pointee_type) for a in expr.args]
+        elif isinstance(expr, CppArrayRef):
+            expr.indices = [
+                self._replace_var_ref(i, pointee_lower, safe_ptr, pointee_type) for i in expr.indices]
+        elif isinstance(expr, CppTemplateInstantiation):
+            expr.ctor_args = [
+                self._replace_var_ref(a, pointee_lower, safe_ptr, pointee_type) for a in expr.ctor_args]
+        elif isinstance(expr, CppMemberAccess):
+            expr.target = self._replace_var_ref(expr.target, pointee_lower, safe_ptr, pointee_type)
+
+        return expr
+
     def _fixup_loc_pointer(self, body: list, safe_ptr: str, safe_pointee: str,
                            ptr_name: str, loc_targets: dict):
         """Fixup a Cray pointer assigned via f2c::loc()."""
         loc_target = loc_targets[ptr_name.lower()]
         safe_target = _safe_ident(loc_target)
 
-        # Find the pointee declaration
+        # Determine if pointee is scalar or array
+        is_scalar = self._is_scalar_pointee(safe_pointee)
+        target_is_array = self._is_target_array(loc_target)
+
+        if is_scalar:
+            # ── Scalar pointee ──
+            # 1. Rewrite LOC: p = f2c::loc(target) → p = reinterpret_cast<f2c_i8>(&target)
+            #    For array targets: reinterpret_cast<f2c_i8>(target.data())
+            #    For scalar targets: reinterpret_cast<f2c_i8>(&target)
+            for s in body:
+                if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
+                    txt = s.expr_obj.render() if callable(s.expr_obj.render) else ""
+                    m = re.match(r'(\w+)\s*=\s*f2c::loc\((\w+)\)', txt)
+                    if m and m.group(1).lower() == ptr_name.lower():
+                        inner_expr = (CppDataRef(inner=CppVariableRef(name=safe_target))
+                                      if target_is_array
+                                      else CppAddrOf(inner=CppVariableRef(name=safe_target)))
+                        s.expr_obj = CppBinaryOp(
+                            left=CppVariableRef(name=safe_ptr),
+                            op=" = ",
+                            right=CppReinterpretCast(
+                                target_type="f2c_i8",
+                                inner=inner_expr))
+
+            # 2. Replace pointee refs in body with dereference through pointer
+            self._replace_pointee_refs_in_body(body, safe_pointee, safe_ptr)
+            return
+
+        # ── Array pointee (existing logic) ──
         pointee_decl = next((s for s in body
             if isinstance(s, CppVarDecl) and s.name.lower() == safe_pointee.lower()), None)
         if not pointee_decl:
             return
 
-        # Determine element type and extent
         if isinstance(pointee_decl.type, CppArrayType):
             elem_t = pointee_decl.type.element_type
             extent = pointee_decl.type.extents[0] if pointee_decl.type.extents else "1"
@@ -101,24 +291,32 @@ class CrayPointerFixupPass(Pass):
             elem_t = CppFundamentalType("f2c_integer", 4)
             extent = "1"
 
-        from src.cpp_ir.emitter import emit_type
         elem_name = emit_type(elem_t)
 
         # Remove owning declaration
         body[:] = [s for s in body if s is not pointee_decl]
 
-        # Rewrite LOC: ptest = f2c::loc(buf) → reinterpret_cast
+        # Rewrite LOC: p = f2c::loc(buf) → reinterpret_cast
         for s in body:
             if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
                 txt = s.expr_obj.render() if callable(s.expr_obj.render) else ""
                 m = re.match(r'(\w+)\s*=\s*f2c::loc\((\w+)\)', txt)
                 if m and m.group(1).lower() == ptr_name.lower():
-                    s.expr_obj = CppBinaryOp(
-                        left=CppVariableRef(name=safe_ptr),
-                        op=" = ",
-                        right=CppReinterpretCast(
-                            target_type="f2c_i8",
-                            inner=CppDataRef(inner=CppVariableRef(name=safe_target))))
+                    if target_is_array:
+                        s.expr_obj = CppBinaryOp(
+                            left=CppVariableRef(name=safe_ptr),
+                            op=" = ",
+                            right=CppReinterpretCast(
+                                target_type="f2c_i8",
+                                inner=CppDataRef(inner=CppVariableRef(name=safe_target))))
+                    else:
+                        s.expr_obj = CppBinaryOp(
+                            left=CppVariableRef(name=safe_ptr),
+                            op=" = ",
+                            right=CppReinterpretCast(
+                                target_type="f2c_i8",
+                                inner=CppAddrOf(
+                                    inner=CppVariableRef(name=safe_target))))
 
         # Insert view declaration after the LOC rewrite
         view_decl = CppVarDecl(
@@ -130,7 +328,7 @@ class CrayPointerFixupPass(Pass):
                 ctor_args=[
                     CppReinterpretCast(
                         target_type=f"{elem_name}*",
-                        inner=CppReinterpretCast(
+                        inner=CppStaticCast(
                             target_type="std::intptr_t",
                             inner=CppVariableRef(name=safe_ptr))),
                     CppTemplateInstantiation(
@@ -152,7 +350,14 @@ class CrayPointerFixupPass(Pass):
         """Fixup a Cray pointer assigned via malloc/alloc."""
         pointee_decl = next((s for s in body
             if isinstance(s, CppVarDecl) and s.name.lower() == safe_pointee.lower()), None)
-        if not pointee_decl or pointee_decl.init:
+        if not pointee_decl:
+            return
+
+        # For scalar pointees, replace references with derefs through the pointer.
+        # This handles the case where the pointer is set externally (e.g., via COMMON
+        # by a subroutine call) — every use of the pointee reads through the pointer.
+        if self._is_scalar_pointee(safe_pointee) or not pointee_decl.init:
+            self._replace_pointee_refs_in_body(body, safe_pointee, safe_ptr)
             return
 
         fixup_stmt = CppExprStmt(expr_obj=CppBinaryOp(

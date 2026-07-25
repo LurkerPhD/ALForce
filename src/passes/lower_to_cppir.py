@@ -1894,6 +1894,8 @@ class LowerToCppIRPass(Pass):
             v = str(value)
             if "." not in v and "e" not in v.lower():
                 v += ".0"
+            if lit_type == "REAL" and "." in v:
+                v += "f"
             return v
         elif lit_type == "LOGICAL":
             return "true" if str(value).upper() in (".TRUE.", "TRUE", "T", ".T.") else "false"

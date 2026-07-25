@@ -141,7 +141,9 @@ class FortranASTToHIRPass(Pass):
             ret_type = unit.get("return_type", "")
             if ret_type == "INTEGER":
                 hir.return_type = CppFundamentalType("f2c_integer", 4)
-            elif ret_type in ("REAL", "DOUBLE PRECISION"):
+            elif ret_type in ("REAL",):
+                hir.return_type = CppFundamentalType("f2c_real", 4)
+            elif ret_type in ("DOUBLE PRECISION", "DOUBLE"):
                 hir.return_type = CppFundamentalType("f2c_double", 8)
             elif ret_type == "LOGICAL":
                 hir.return_type = CppFundamentalType("f2c_logical", 4)

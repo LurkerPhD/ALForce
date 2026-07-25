@@ -11,7 +11,16 @@ from typing import Set
 
 def param_void_ptr_name(p, used_names: set = None) -> str:
     """Return the void* parameter name (with _p_ prefix)."""
-    base = f"_p_{p.name}" if p.name else "_p_"
+    if p.name:
+        base = f"_p_{p.name}"
+    else:
+        # Unnamed parameter (alternate return *) → generate a unique name
+        if used_names is not None:
+            i = 1
+            while f"_p_{i}" in used_names:
+                i += 1
+            return f"_p_{i}"
+        return "_p_"
     if used_names and base in used_names:
         i = 1
         while f"{base}{i}" in used_names:
@@ -52,6 +61,8 @@ def expand_void_params(params) -> tuple:
         cpp_type_name = _emit_type_str(p.type)
         if cpp_type_name == "void":
             continue
+        if not p.name:
+            continue  # unnamed param (alternate return) — no deref
         vname = param_void_ptr_name(p, used_void_names)
         used_void_names.add(vname)
         if isinstance(p.type, CppArrayType) and p.type.extents:

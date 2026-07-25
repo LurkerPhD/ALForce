@@ -179,12 +179,18 @@ def _emit_function(func: CppFunction, lines: List[str], indent: int):
     if func.name == "main" and len(func.params) >= 2:
         params_str = "int argc, char** argv"
     else:
-        def _param_str(p):
-            base = f"void* {param_void_ptr_name(p)}" if p.is_void_ptr else f"{emit_type(p.type)} {p.name}"
-            if p.default_value is not None:
-                base += f" = {p.default_value}"
-            return base
-        params_str = ", ".join(_param_str(p) for p in func.params)
+        def _param_str(p, used):
+            if p.is_void_ptr:
+                pname = param_void_ptr_name(p, used)
+                used.add(pname)
+                return f"void* {pname}"
+            else:
+                base = f"{emit_type(p.type)} {p.name}"
+                if p.default_value is not None:
+                    base += f" = {p.default_value}"
+                return base
+        used_names = set()
+        params_str = ", ".join(_param_str(p, used_names) for p in func.params)
     lines.append("    " * indent + f"{ret} {func.name}({params_str})" + " {")
     i = indent + 1
 
@@ -351,8 +357,11 @@ def emit_translation_unit(tu: CppTranslationUnit) -> str:
     fwd_seen = set()
     for func in cblock_funcs:
         params = []
+        used = set()
         for p in func.params:
-            params.append(f"void* {_pvn(p)}")
+            pname = _pvn(p, used)
+            used.add(pname)
+            params.append(f"void* {pname}")
         fwd_text = f"{emit_type(func.return_type)} {func.name}({', '.join(params)});"
         if fwd_text not in fwd_seen:
             lines.append(fwd_text)

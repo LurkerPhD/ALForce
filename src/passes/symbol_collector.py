@@ -476,6 +476,10 @@ class SymbolCollectorPass(Pass):
                       flags: TypeMappingFlags) -> CppType:
         """Map a Fortran type string to CppType."""
         from src.ast_nodes import FortranType
+        if not fort_type:
+            # Empty type → implicit typing: I-N = INTEGER, others = REAL
+            from src.cpp_ir.cpp_types import CppFundamentalType
+            return CppFundamentalType("f2c_real", flags.real_width)  # safe default
         ft = FortranType.from_decl(fort_type, kind, 0)
         return fortran_to_cpp_type(ft, flags)
 

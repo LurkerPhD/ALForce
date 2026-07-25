@@ -83,8 +83,8 @@ class CrossFileIncludePass(Pass):
                         includes.append(f'"{hdr}"')
                 elif not def_fid:
                     # Skip intrinsic subroutine names
-                    builtin_intrinsics = {'flush', 'fortran_flush'}
-                    if cname in builtin_intrinsics:
+                    from src.ast_nodes import INTRINSIC_NAMES
+                    if cname.upper() in INTRINSIC_NAMES:
                         continue
                     nargs = call_arg_counts.get(cname, 0)
                     if nargs > 0:

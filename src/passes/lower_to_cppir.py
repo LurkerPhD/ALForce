@@ -212,12 +212,16 @@ class LowerToCppIRPass(Pass):
                     all_param_names.add(hp.name.lower())
             # Also add forward decls for any call_target_name that is not a local unit
             call_targets = getattr(self, '_all_call_targets', set())
+            # Exclude intrinsic names from forward decls
+            from src.ast_nodes import INTRINSIC_NAMES
             for name, sym in gs.items():
                 if getattr(sym, 'is_external', False):
                     already_has_decl = any(name in s for s in seen_fwd)
                     if already_has_decl:
                         continue
                     if name in all_param_names:
+                        continue
+                    if name.upper() in INTRINSIC_NAMES:
                         continue
                     # Use sym.cpp_type if available, else check implicit types
                     if sym.cpp_type and hasattr(sym.cpp_type, 'name') and sym.cpp_type.name:
@@ -245,8 +249,8 @@ class LowerToCppIRPass(Pass):
             # Also add forward decls for call_target_names not in gs or not external
             call_targets = getattr(self, '_all_call_targets', set())
             # Exclude intrinsic names from forward decls
-            _intrinsic_names = {'flush', 'fortran_flush'}
-            call_targets = call_targets - _intrinsic_names
+            _intrinsic_names_full = set(n.lower() for n in INTRINSIC_NAMES)
+            call_targets = call_targets - _intrinsic_names_full
             all_unit_names_lower = {u.lower() for u in getattr(self, '_all_unit_names', set())}
             hs_sources = {hu.name.lower(): hu.source_file for hu in h_units if hu.name}
             curr_source_normalized = os.path.normpath(source_path)
@@ -319,6 +323,9 @@ class LowerToCppIRPass(Pass):
         Returns a list of CppFunctions (multiple if unit has ENTRY points).
         """
         from src.hir.nodes import (HirUnitKind, HirEntry)
+        from src.cpp_ir.cpp_types import CppArrayType as _CppArrType
+        # Reset emitted labels per unit to avoid cross-unit interference
+        self._emitted_labels = set()
 
         is_func = hu.kind == HirUnitKind.FUNCTION
         is_prog = hu.kind == HirUnitKind.PROGRAM
@@ -364,12 +371,13 @@ class LowerToCppIRPass(Pass):
                     declared[vname.lower()] = cpp_type
 
         # ── Lower body ──
-        body = self._lower_hir_body(hu.body, hu, ctx, declared)
+        # For units with ENTRY points, the main function body includes ALL code
+        # (not trimmed) so labels jumped to from the main entry are defined.
+        main_body = hu.body
+        body = self._lower_hir_body(main_body, hu, ctx, declared)
 
         # If unit has ENTRY points, trim main body to before the first entry
-        if hu.entries:
-            first_entry_pos = min(e.body_index for e in hu.entries)
-            body = body[:first_entry_pos]
+        # (now done above at HIR level before lowering)
 
         # Deduplicate CppVarDecls: PARAMETER wins over previous declarations.
         seen_var_decls = set()
@@ -509,6 +517,10 @@ class LowerToCppIRPass(Pass):
                 if not (hasattr(m, 'name') and m.name):
                     continue
                 mname = m.name.lower()
+                # Skip COMMON members that conflict with function params
+                if mname in param_names:
+                    cb_bindings.append(mname)
+                    continue
                 if m.is_array and m.array_extents:
                     # COMMON array: use f2c::arr<T,N> (has _bind for F2C_COMMON)
                     from src.cpp_ir.cpp_types import CppArrayType as ArrType
@@ -525,8 +537,11 @@ class LowerToCppIRPass(Pass):
                         init="{}"))
                 cb_bindings.append(mname)
             if cb_bindings:
-                common_body.append(CppExprStmt(
-                    expr_obj=CppRawExpr(text=f"F2C_COMMON({cb.cpp_name.rstrip('_')}), {', '.join(cb_bindings)}")))
+                # Filter out param names from F2C_COMMON binding
+                filtered_bindings = [n for n in cb_bindings if n not in param_names]
+                if filtered_bindings:
+                    common_body.append(CppExprStmt(
+                        expr_obj=CppRawExpr(text=f"F2C_COMMON({cb.cpp_name.rstrip('_')}), {', '.join(filtered_bindings)}")))
 
         # Remove body-declared CppVarDecls that overlap with COMMON member names
         # (COMMON section already declares them)
@@ -535,8 +550,10 @@ class LowerToCppIRPass(Pass):
             for m in cb.members:
                 if hasattr(m, 'name') and m.name:
                     comm_names.add(m.name.lower())
+        # Also skip COMMON members that overlap with function params (those come from void* ABI)
+        param_names = {hp.name.lower() for hp in hu.params}
         body = [s for s in body
-                if not (isinstance(s, CppVarDecl) and s.name.lower() in comm_names)]
+                if not (isinstance(s, CppVarDecl) and s.name.lower() in (comm_names - param_names))]
         body = common_body + body
 
         if not is_prog:
@@ -545,9 +562,18 @@ class LowerToCppIRPass(Pass):
                 new_body = []
                 for s in body:
                     if isinstance(s, CppVarDecl) and s.name.lower() in local_data_inits:
-                        s.is_static = True
-                        s.init = local_data_inits[s.name.lower()]
-                        new_body.append(s)
+                        # Check if this is a COMMON member (common_ref or CppArrayType)
+                        from src.cpp_ir.cpp_types import CppNamedType
+                        is_commontype = isinstance(s.type, CppNamedType) and 'common_ref' in s.type.name
+                        if is_commontype or isinstance(s.type, _CppArrType):
+                            # COMMON members can't be init'd with DATA values directly
+                            new_body.append(s)
+                            new_body.append(CppExprStmt(expr_obj=CppRawExpr(
+                                text=f"{s.name} = {local_data_inits[s.name.lower()]}")))
+                        else:
+                            s.is_static = True
+                            s.init = local_data_inits[s.name.lower()]
+                            new_body.append(s)
                     elif isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'text'):
                         import re
                         # Only skip simple `name = literal;` (DATA assignments)
@@ -580,7 +606,13 @@ class LowerToCppIRPass(Pass):
                     gs = getattr(ctx, 'global_symbols', {})
                     gs_sym = gs.get(pname)
                     if gs_sym and getattr(gs_sym, 'is_array', False) and gs_sym.dimensions:
-                        elem_type = gs_sym.cpp_type or CppFundamentalType("f2c_real", ctx.real_width)
+                        from src.cpp_ir.cpp_types import CppArrayType as _InnerCppArrType
+                        # Unwrap if the cpp_type is already an array type
+                        elem_type = gs_sym.cpp_type
+                        if isinstance(elem_type, _InnerCppArrType):
+                            elem_type = elem_type.element_type
+                        if elem_type is None:
+                            elem_type = CppFundamentalType("f2c_real", ctx.real_width)
                         extents = []
                         for d in gs_sym.dimensions:
                             if d.upper is not None:
@@ -588,7 +620,7 @@ class LowerToCppIRPass(Pass):
                                 extents.append(str(d.upper - lo + 1))
                             else:
                                 extents.append("0")
-                        hp.cpp_type = CppArrayType(element_type=elem_type, extents=extents)
+                        hp.cpp_type = _CppArrType(element_type=elem_type, extents=extents)
                     elif gs_sym and gs_sym.cpp_type:
                         hp.cpp_type = gs_sym.cpp_type
                     elif gs_sym and getattr(gs_sym, 'is_external', False):
@@ -727,7 +759,7 @@ class LowerToCppIRPass(Pass):
             for entry in hu.entries:
                 entry_func = self._lower_hir_entry(hu, entry, ctx, declared,
                                                    common_blocks, equiv_groups,
-                                                   file_static_vars)
+                                                   file_static_vars, file_id)
                 if entry_func:
                     functions.append(entry_func)
 
@@ -737,10 +769,11 @@ class LowerToCppIRPass(Pass):
                          declared: Dict[str, CppType],
                          common_blocks: List[CppCommonBlock],
                          equiv_groups: List[list],
-                         file_static_vars: List[CppGlobalVar]
+                         file_static_vars: List[CppGlobalVar],
+                         file_id: str = ""
                          ) -> Optional[CppFunction]:
         """Lower a single ENTRY point to CppFunction."""
-        from src.hir.nodes import HirEntry, HirUnitKind, HirDeclaration
+        from src.hir.nodes import HirEntry, HirUnitKind, HirDeclaration, HirGoto, HirArithmeticIf
 
         ename = entry.name.lower()
         body_index = entry.body_index
@@ -764,6 +797,12 @@ class LowerToCppIRPass(Pass):
             gs_sym = gs.get(pname)
             if gs_sym and gs_sym.cpp_type:
                 ptype = gs_sym.cpp_type
+                # If the symbol is an array, create array type
+                if gs_sym.is_array and gs_sym.dimensions:
+                    elem = gs_sym.cpp_type
+                    if not isinstance(elem, CppArrayType):
+                        extents = [str(d.upper) if d.upper else "1" for d in gs_sym.dimensions]
+                        ptype = CppArrayType(element_type=elem, extents=extents)
             else:
                 # Implicit typing: I-N → INTEGER, others → REAL
                 first = pname[0] if pname else 'i'
@@ -775,6 +814,9 @@ class LowerToCppIRPass(Pass):
         # Lower body from entry point onward
         entry_body: List[CppStatement] = []
         entry_declared: Dict[str, CppType] = dict(declared)
+        # Use a fresh emitted_labels set so entry labels are independent
+        saved_labels = set(getattr(self, '_emitted_labels', set()))
+        self._emitted_labels = set()
         if body_index < 0 or body_index >= len(hu.body):
             body_index = len(hu.body)  # empty body — end without adding anything
         for i in range(body_index, len(hu.body)):
@@ -786,21 +828,91 @@ class LowerToCppIRPass(Pass):
                 else:
                     entry_body.append(result)
 
-        # Inherit declarations from before entry point for SAVE'd variables
+        # Inject implicit variable declarations for entry body
+        implicit_types = getattr(ctx, 'implicit_types', {}) or {}
+        unit_implicit = implicit_types.get((file_id, hu.name), {})
+        existing_var_names = {s.name.lower() for s in entry_body if isinstance(s, CppVarDecl)}
+
+        # Inherit HirDeclaration statements from before entry point (handles arrays properly)
         inherited_decls = []
+        inherited_declared: Dict[str, CppType] = {}
+        common_names = {m.name.lower() for cb in common_blocks
+                        if hasattr(cb, 'members')
+                        for m in cb.members if hasattr(m, 'name') and m.name}
+        entry_param_names = {hp.name.lower() for hp in entry.params}
+        # Also include parent unit params (they may be referenced in shared entry code)
+        parent_param_names = {hp.name.lower() for hp in hu.params}
+        skip_names = common_names | entry_param_names
         for i in range(0, body_index):
             stmt = hu.body[i]
             if isinstance(stmt, HirDeclaration):
-                for sym in stmt.variables:
-                    if sym.name.lower() not in entry_declared:
-                        # Re-declare in entry context
-                        r = self._lower_hir_decl(stmt, ctx, entry_declared)
-                        if r:
-                            for d in r:
-                                if isinstance(d, CppVarDecl) and d.name.lower() == sym.name.lower():
-                                    inherited_decls.append(d)
-        if inherited_decls:
-            entry_body = inherited_decls + entry_body
+                # Save and temporarily clear _current_unit_params to allow parent
+                # params to be declared as local vars in entry context
+                saved_params = getattr(self, '_current_unit_params', set())
+                self._current_unit_params = set()
+                r = self._lower_hir_decl(stmt, ctx, inherited_declared)
+                self._current_unit_params = saved_params
+                if r:
+                    for d in r:
+                        if isinstance(d, CppVarDecl) and d.name.lower() not in existing_var_names and d.name.lower() not in skip_names:
+                            inherited_decls.append(d)
+                            existing_var_names.add(d.name.lower())
+
+        # Implicit typing vars not already covered by inherited declarations
+        entry_implicit_decls: List[CppStatement] = []
+        for vname, cpp_type in unit_implicit.items():
+            if vname.lower() not in existing_var_names:
+                entry_implicit_decls.append(CppVarDecl(
+                    name=_safe_ident(vname.lower()),
+                    type=cpp_type,
+                    init="{0}",
+                ))
+                existing_var_names.add(vname.lower())
+
+        # Include label definitions referenced by entry body but defined before body_index
+        entry_label_targets = set()
+        # Scan entry body for all HirGoto targets
+        from src.hir.nodes import HirGoto, HirArithmeticIf
+        def _scan_goto_targets(stmts, targets):
+            for s in stmts:
+                if isinstance(s, HirGoto) and s.target_label:
+                    targets.add(s.target_label)
+                if isinstance(s, HirArithmeticIf):
+                    targets.add(s.neg_label)
+                    targets.add(s.zero_label)
+                    targets.add(s.pos_label)
+                if hasattr(s, 'body') and isinstance(s.body, list):
+                    _scan_goto_targets(s.body, targets)
+                if hasattr(s, 'then_body') and isinstance(s.then_body, list):
+                    _scan_goto_targets(s.then_body, targets)
+                if hasattr(s, 'else_body') and isinstance(s.else_body, list):
+                    _scan_goto_targets(s.else_body, targets)
+        _scan_goto_targets(entry_body, entry_label_targets)
+        # Also scan the HIR source body for HirGoto targets
+        entry_hir_targets = set()
+        for i in range(body_index, len(hu.body)):
+            s = hu.body[i]
+            if isinstance(s, HirGoto) and s.target_label:
+                entry_hir_targets.add(s.target_label)
+            if isinstance(s, HirArithmeticIf):
+                entry_hir_targets.add(s.neg_label)
+                entry_hir_targets.add(s.zero_label)
+                entry_hir_targets.add(s.pos_label)
+        import sys
+        print(f"  [DBG] ENTRY {ename}: entry_hir_targets={sorted(entry_hir_targets)}", file=sys.stderr, flush=True)
+        # Find label definitions in the full parent body that are referenced
+        # by entry body but defined before body_index
+        label_stmts: List[CppStatement] = []
+        all_entry_targets = entry_label_targets | entry_hir_targets
+        for i in range(0, body_index):
+            stmt = hu.body[i]
+            label = getattr(stmt, 'label', 0)
+            if label and label in all_entry_targets:
+                print(f"  [DBG] ENTRY {ename}: adding label_{label} from body[{i}] type={type(stmt).__name__}", file=sys.stderr, flush=True)
+                label_stmts.append(CppLabel(label=label))
+        print(f"  [DBG] ENTRY {ename}: label_stmts_count={len(label_stmts)}", file=sys.stderr, flush=True)
+
+        entry_body = inherited_decls + label_stmts + entry_implicit_decls + entry_body
 
         # Add return variable declaration if function
         if is_func:
@@ -823,6 +935,13 @@ class LowerToCppIRPass(Pass):
         # COMMON refs for entry
         common_stmts: List[CppStatement] = []
         entry_cb_bindings: List[str] = []
+        # Collect all names already declared (params, inherited, implicit) to avoid conflicts
+        common_skip_names = set()
+        for s in entry_body:
+            if isinstance(s, CppVarDecl) and s.name:
+                common_skip_names.add(s.name.lower())
+        common_skip_names |= {hp.name.lower() for hp in hu.params}
+        common_skip_names |= {hp.name.lower() for hp in entry.params}
         for cb in common_blocks:
             if not (hasattr(cb, 'members') and hasattr(cb, 'cpp_name')):
                 continue
@@ -830,15 +949,21 @@ class LowerToCppIRPass(Pass):
                 if not (hasattr(m, 'name') and m.name):
                     continue
                 mname = m.name.lower()
+                if mname in common_skip_names:
+                    entry_cb_bindings.append(mname)
+                    continue
                 if m.is_array and m.array_extents:
-                    ext = ", ".join(m.array_extents)
-                    common_stmts.append(CppVarDecl(name=mname, type=CppFundamentalType("f2c_integer", 4), init=None))
-                    common_stmts.append(CppExprStmt(expr_obj=CppRawExpr(text=f"{mname}._dims = {{{ext}}}")))
+                    from src.cpp_ir.cpp_types import CppArrayType as CArrType
+                    elem = m.type if (hasattr(m.type, 'name') and m.type.name) else CppFundamentalType("f2c_integer", 4)
+                    common_stmts.append(CppVarDecl(
+                        name=mname, type=CArrType(element_type=elem, extents=list(m.array_extents))))
                 else:
                     mt = m.type
                     mt_name = mt.name if hasattr(mt, 'name') else "f2c_integer"
-                    mt_size = mt.size if hasattr(mt, 'size') else 4
-                    common_stmts.append(CppVarDecl(name=mname, type=CppFundamentalType(mt_name, mt_size), init=None))
+                    from src.cpp_ir.cpp_types import CppNamedType
+                    common_stmts.append(CppVarDecl(
+                        name=mname, type=CppNamedType(name=f"f2c::common_ref<{mt_name}>"),
+                        init="{}"))
                 entry_cb_bindings.append(mname)
             if entry_cb_bindings:
                 common_stmts.append(CppExprStmt(expr_obj=CppRawExpr(text=f"F2C_COMMON({cb.cpp_name.rstrip('_')}), {', '.join(entry_cb_bindings)}")))
@@ -887,26 +1012,20 @@ class LowerToCppIRPass(Pass):
             HirAllocate, HirDeallocate, HirUnitKind)
 
         # Handle labels (only at top level, not recursive)
-        if stmt.label and not getattr(stmt, '_label_emitted', False):
-            from src.hir.nodes import HirFormat
-            if isinstance(stmt, HirFormat):
-                return None
+        if stmt.label:
             # Track emitted labels per unit to avoid duplicates (DO loop + CONTINUE)
             if not hasattr(self, '_emitted_labels'):
                 self._emitted_labels = set()
-            if stmt.label in self._emitted_labels:
-                return None  # skip duplicate — already emitted by HirDoLoop
-            self._emitted_labels.add(stmt.label)
-            # Mark and recurse without label
-            try:
-                stmt._label_emitted = True
-            except AttributeError:
-                pass
-            lbl_stmt = CppLabel(label=stmt.label)
-            inner = self._lower_hir_stmt(stmt, hu, ctx, declared)
-            if inner:
-                return [lbl_stmt] + (inner if isinstance(inner, list) else [inner])
-            return [lbl_stmt]
+            if stmt.label not in self._emitted_labels:
+                self._emitted_labels.add(stmt.label)
+                from src.hir.nodes import HirFormat
+                if isinstance(stmt, HirFormat):
+                    return None
+                lbl_stmt = CppLabel(label=stmt.label)
+                inner = self._lower_hir_stmt(stmt, hu, ctx, declared)
+                if inner:
+                    return [lbl_stmt] + (inner if isinstance(inner, list) else [inner])
+                return [lbl_stmt]
 
         if isinstance(stmt, HirDeclaration):
             return self._lower_hir_decl(stmt, ctx, declared)
@@ -1060,6 +1179,9 @@ class LowerToCppIRPass(Pass):
             cpp_type = sym.cpp_type
             if cpp_type is None:
                 vt = stmt.var_type.upper() if stmt.var_type else "INTEGER"
+                # DIMENSION-only statements use implicit typing
+                if vt == "DIMENSION":
+                    vt = "INTEGER" if vname and vname[0] in 'ijklmn' else "REAL"
                 kind = stmt.kind or 0
                 length = stmt.length or 0
                 if vt == "CHARACTER" and length > 0:
@@ -1497,7 +1619,10 @@ class LowerToCppIRPass(Pass):
         """Recursively collect HirFunctionCall names from HIR nodes."""
         from src.hir.nodes import HirFunctionCall, HirAssignment, HirIf, HirDoLoop
         if isinstance(node, HirFunctionCall):
-            result.add(node.name.lower())
+            # Skip intrinsic functions
+            from src.ast_nodes import INTRINSIC_NAMES
+            if not node.is_intrinsic and node.name.upper() not in INTRINSIC_NAMES:
+                result.add(node.name.lower())
         if isinstance(node, HirAssignment):
             self._collect_func_calls(node.target, result)
             self._collect_func_calls(node.value, result)
@@ -1564,13 +1689,23 @@ class LowerToCppIRPass(Pass):
         if not (isinstance(func.return_type, CppFundamentalType) and func.return_type.name == "void"):
             from src.cpp_ir.emitter import emit_type
             ret = emit_type(func.return_type)
+        used_names = set()
         params = []
         for p in func.params:
             if p.is_void_ptr:
-                params.append(f"void* {param_void_ptr_name(p)}")
+                pname = param_void_ptr_name(p, used_names)
+                used_names.add(pname)
+                params.append(f"void* {pname}")
             else:
+                pname = p.name
+                if pname in used_names:
+                    i = 1
+                    while f"{pname}_{i}" in used_names:
+                        i += 1
+                    pname = f"{pname}_{i}"
+                used_names.add(pname)
                 from src.cpp_ir.emitter import emit_type as _et
-                params.append(f"{_et(p.type)} {p.name}")
+                params.append(f"{_et(p.type)} {pname}")
         return f"{ret} {func.name}({', '.join(params)});"
 
     def _lower_hir_if(self, stmt, hu, ctx, declared):

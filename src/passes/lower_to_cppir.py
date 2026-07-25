@@ -1684,6 +1684,13 @@ class LowerToCppIRPass(Pass):
                 return self._hir_literal_str(expr)
             if isinstance(expr, HirVariable):
                 return expr.name.lower()
+            if isinstance(expr, HirSubstringRef):
+                lo_s = self._hir_expr_str(expr.start) or "1"
+                hi_s = self._hir_expr_str(expr.end) or lo_s
+                # Single-element character substring → character access
+                if lo_s == hi_s:
+                    return f"{expr.name.lower()}({lo_s})"
+                return None
             if isinstance(expr, HirArrayRef):
                 has_range = any(isinstance(i, (list, tuple)) for i in expr.indices)
                 if has_range:

@@ -81,7 +81,23 @@ def run_transpile(work_dir, output_dir,
     ctx.work_dir = work_dir
     ctx.output_dir = output_dir
     pipeline = create_full_pipeline()
-    pipeline_result = pipeline.run(ctx, parse_result)
+    try:
+        pipeline_result = pipeline.run(ctx, parse_result)
+    except Exception as e:
+        print(f"  [F2C_ERROR] Pipeline crashed: {e}", file=sys.stderr)
+        # Ensure a non-empty error list so the error path below fires
+        errors = [(sp, str(e)) for sp in {finfo.get("source_path", "")
+                  for finfo in parse_result.get("files", [])
+                  if finfo.get("status") == "ok"}] or [("<pipeline>", str(e))]
+        # Still attempt to collect any emitted output
+        emitted = getattr(ctx, '_emitted', {})
+        shared = getattr(ctx, '_shared_headers', {})
+        # Print error summary and exit
+        for sp, err in errors:
+            print(f"  [WARN] {sp}: {err}", file=sys.stderr)
+        print(f"  [F2C_ERROR] {len(errors)} conversion error(s)", file=sys.stderr)
+        sys.exit(1)
+
     dc = pipeline_result.diagnostics
     if dc.has_errors:
         print(f"  [WARN] Pipeline: {dc.error_count} error(s), {dc.warning_count} warning(s)",
@@ -110,6 +126,11 @@ def run_transpile(work_dir, output_dir,
     if errors:
         for sp, err in errors:
             print(f"  [WARN] {sp}: {err}", file=sys.stderr)
+        # Propagate failure to build system: exit non-zero so
+        # CMake/Ninja correctly marks the convert step as FAILED
+        # and _todo_parse_build_status classifies it as fail_f2c.
+        print(f"  [F2C_ERROR] {len(errors)} conversion error(s)", file=sys.stderr)
+        sys.exit(1)
 
     # ── Write output files ──
     result_files = []

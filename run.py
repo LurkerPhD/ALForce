@@ -128,6 +128,29 @@ def _todo_parse_build_status(build_log_path: Path) -> dict[str, str]:
         return {}
     fail_f2c: set[str] = set()
     fail_cpp: set[str] = set()
+
+    # ── Primary signal: scan for explicit [F2C_ERROR] markers ──
+    #    The build log has lines like:
+    #      [f2c] test_name
+    #      ...
+    #      [F2C_ERROR] N conversion error(s)
+    #    We track the current [f2c] test name to associate errors.
+    current_f2c_test: Optional[str] = None
+    for line in lines:
+        m_f2c = re.search(r"\[f2c\]\s+(\S+)", line)
+        if m_f2c:
+            current_f2c_test = m_f2c.group(1)
+            continue
+        if "[F2C_ERROR]" in line and current_f2c_test:
+            fail_f2c.add(current_f2c_test)
+
+    # ── Fallback: scan FAILED: lines ──
+    #    The file extension in the first output path reliably tells us
+    #    which build step failed (no need for file-existence heuristics):
+    #      gen/xxx/xxx.cpp      → convert step (pipeline didn't produce .cpp)  → fail_f2c
+    #      gen/xxx/xxx.cpp.o    → C++ compile step (g++ errored)              → fail_cpp
+    #    Multi-file tests (e.g. ext_func_temp_type) generate files like
+    #    main.cpp, not {name}.cpp — file-existence checks are unreliable.
     for line in lines:
         if line.startswith("FAILED:"):
             remainder = line[len("FAILED:"):].strip()
@@ -135,18 +158,22 @@ def _todo_parse_build_status(build_log_path: Path) -> dict[str, str]:
             m = re.search(r"(?:^|/)gen/(\w+)/(\w+)(\.cpp(?:\.o)?)", first_path)
             if m:
                 name = m.group(1)
-                if m.group(3) == ".cpp":
-                    fail_f2c.add(name)
-                else:
+                if name in fail_f2c:
+                    continue    # already classified by [F2C_ERROR] marker
+                if m.group(3) == ".cpp.o":
                     fail_cpp.add(name)
+                else:
+                    # .cpp (without .o) means the convert step failed
+                    fail_f2c.add(name)
                 continue
             m = re.search(r"\bf2c_(\w+)_cpp\b", first_path)
             if m:
-                fail_cpp.add(m.group(1))
+                if m.group(1) not in fail_f2c:
+                    fail_cpp.add(m.group(1))
                 continue
             if "/" in first_path:
                 dir_name = first_path.split("/")[0]
-                if dir_name in all_targets:
+                if dir_name in all_targets and dir_name not in fail_f2c:
                     fail_cpp.add(dir_name)
     results: dict[str, str] = {}
     for name in all_targets:
@@ -717,7 +744,8 @@ def _run_single_config(fc: str, int8: bool, args, update_only: bool = False) -> 
         if key in reported:
             reported.discard(key)
             n_ok -= 1
-        reported.add(key)
+        else:
+            reported.add(key)
         n_fail += 1
         pct = (n_ok + n_fail) * 100 // n_total
         cnt = f"[{green(n_ok)}/{red(n_fail)}/{n_total}]"
@@ -889,6 +917,10 @@ def _run_single_config(fc: str, int8: bool, args, update_only: bool = False) -> 
                 continue
             m = re.search(r'Test\s+#\d+:\s+(\S+)', line)
             name = m.group(1) if m else ""
+            if is_pass:
+                passed.append(name)
+            elif is_diff:
+                diffs.append(name)
             pct = (ct_pass + ct_diff) * 100 // ct_total
             cnt = f"[{green(ct_pass)}/{red(ct_diff)}/{ct_total}]"
             bar = _pbar(pct)
@@ -904,8 +936,6 @@ def _run_single_config(fc: str, int8: bool, args, update_only: bool = False) -> 
         cf.close()
         ctest_time = time.time() - t2
 
-        passed = []  # kept for summary table
-        diffs = []
         if ct_pass:
             print(f"{ts()} {green(f'{ct_pass}/{ct_total} tests passed')} ({ctest_time:.1f}s)")
         if ct_diff:

@@ -308,22 +308,10 @@ def _lower_hir_slice_assign(stmt, ctx: LowerContext) -> Optional[List[CppStateme
                         slice_ref = CppSliceRef(name=sname, slices=[f"{{{lo_s}, {hi_s}}}"])
                         return [CppExprStmt(expr_obj=CppBinaryOp(
                             left=slice_ref, op=" = ", right=val_expr))]
-                # Fall back to element-by-element loop
-                lhs_ref = CppFortranArrayRef(
-                    name=sname,
-                    indices=[CppVariableRef(name=loop_var)])
-                inner_body = [CppExprStmt(expr_obj=CppBinaryOp(
-                    left=lhs_ref,
-                    op=" = ",
-                    right=val_expr))]
-                return [CppFor(
-                    init=f"f2c_integer {loop_var} = {lo_s}",
-                    cond_obj=CppBinaryOp(
-                        left=CppVariableRef(name=loop_var),
-                        op=" <= ",
-                        right=CppLiteral(value=hi_s)),
-                    incr=f"++{loop_var}",
-                    body=inner_body)]
+                # Use slice() assignment — runtime handles element-by-element via slice_proxy
+                slice_ref = CppSliceRef(name=sname, slices=[f"{{{lo_s}, {hi_s}}}"])
+                return [CppExprStmt(expr_obj=CppBinaryOp(
+                    left=slice_ref, op=" = ", right=val_expr))]
 
     # ── Array slice target (HirArrayRef with range indices) ──
     # Collect all range indices with their dimension positions

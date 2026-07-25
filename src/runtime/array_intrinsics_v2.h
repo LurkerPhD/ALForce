@@ -133,6 +133,21 @@ inline arr<T, 1> unpack(const arr<T, 1>& vec, const arr<f2c_logical, 1>& mask, S
     return r;
 }
 
+// ── POW (element-wise power for arrays) ──────────────────────
+template<typename T, int N, typename I,
+         std::enable_if_t<std::is_integral_v<I>, int> = 0>
+inline arr<T, N> pow(const arr<T, N>& a, I m) {
+    return pow_int(a, static_cast<f2c_integer>(m));
+}
+
+template<typename T, int N>
+inline arr<T, N> pow(const arr<T, N>& a, f2c_double y) {
+    int n = a.capacity(); auto* d = a.data();
+    arr<T, N> r; r._dims = a.dims(); r._data.resize(n);
+    for (int i = 0; i < n; i++) r._data[i] = static_cast<T>(std::pow(static_cast<f2c_double>(d[i]), y));
+    return r;
+}
+
 // ── POW_INT (element-wise integer power for arrays) ───────────
 template<typename T, int N>
 inline arr<T, N> pow_int(const arr<T, N>& a, f2c_integer m) {

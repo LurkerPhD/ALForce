@@ -1459,8 +1459,12 @@ class LowerToCppIRPass(Pass):
                 length = stmt.length or 0
                 if vt == "CHARACTER" and length > 0:
                     cpp_type = CppStringType(length=length)
+                elif vt == "CHARACTER":
+                    cpp_type = CppStringType(length=1)  # default character*1
                 elif vt in ("DOUBLE PRECISION", "DOUBLE"):
                     cpp_type = CppFundamentalType("f2c_double", 8)
+                elif vt == "DOUBLE COMPLEX":
+                    cpp_type = CppFundamentalType("f2c_dcomplex", 16)
                 elif vt in ("COMPLEX",):
                     k = stmt.kind or 0
                     if k >= 8:

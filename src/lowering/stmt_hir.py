@@ -19,7 +19,7 @@ from src.cpp_ir.expressions import (
     CppExpression, CppBinaryOp, CppVariableRef, CppLiteral,
     CppFunctionCall, CppF2CAbiCall, CppStringLiteral,
     CppFortranArrayRef, CppInitializerList, CppAddrOf, CppDataRef,
-    CppSubstringRef,
+    CppSubstringRef, CppSliceRef,
 )
 from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType
 from src.lowering.expr_hir import lower_expr, expr_to_str, LowerContext, _safe_array_name
@@ -289,24 +289,41 @@ def _lower_hir_slice_assign(stmt, ctx: LowerContext) -> Optional[List[CppStateme
                     left=lhs_ref,
                     op=" = ",
                     right=val_expr))]
+
+                return [CppFor(
+                    init=f"f2c_integer {loop_var} = {lo_s}",
+                    cond_obj=CppBinaryOp(
+                        left=CppVariableRef(name=loop_var),
+                        op=" <= ",
+                        right=CppLiteral(value=hi_s)),
+                    incr=f"++{loop_var}",
+                    body=body)]
             else:
                 # Array slice: arr(lo:hi) = rhs
+                # Check if RHS is an array constructor → use slice() + initializer list
+                from src.hir.nodes import HirArrayConstructor
+                if isinstance(stmt.value, HirArrayConstructor):
+                    val_expr = lower_expr(stmt.value, ctx)
+                    if val_expr is not None:
+                        slice_ref = CppSliceRef(name=sname, slices=[f"{{{lo_s}, {hi_s}}}"])
+                        return [CppExprStmt(expr_obj=CppBinaryOp(
+                            left=slice_ref, op=" = ", right=val_expr))]
+                # Fall back to element-by-element loop
                 lhs_ref = CppFortranArrayRef(
                     name=sname,
                     indices=[CppVariableRef(name=loop_var)])
-                body = [CppExprStmt(expr_obj=CppBinaryOp(
+                inner_body = [CppExprStmt(expr_obj=CppBinaryOp(
                     left=lhs_ref,
                     op=" = ",
                     right=val_expr))]
-
-            return [CppFor(
-                init=f"f2c_integer {loop_var} = {lo_s}",
-                cond_obj=CppBinaryOp(
-                    left=CppVariableRef(name=loop_var),
-                    op=" <= ",
-                    right=CppLiteral(value=hi_s)),
-                incr=f"++{loop_var}",
-                body=body)]
+                return [CppFor(
+                    init=f"f2c_integer {loop_var} = {lo_s}",
+                    cond_obj=CppBinaryOp(
+                        left=CppVariableRef(name=loop_var),
+                        op=" <= ",
+                        right=CppLiteral(value=hi_s)),
+                    incr=f"++{loop_var}",
+                    body=inner_body)]
 
     # ── Array slice target (HirArrayRef with range indices) ──
     # Collect all range indices with their dimension positions
@@ -318,6 +335,20 @@ def _lower_hir_slice_assign(stmt, ctx: LowerContext) -> Optional[List[CppStateme
 
     if not range_indices:
         return None
+
+    # ── 1D slice with array constructor RHS → use slice() + initializer list ──
+    if len(range_indices) == 1:
+        from src.hir.nodes import HirArrayConstructor
+        if isinstance(stmt.value, HirArrayConstructor):
+            (ri, (lo_expr, hi_expr)) = range_indices[0]
+            lo_s = expr_to_str(lo_expr, ctx) if lo_expr else "1"
+            hi_s = expr_to_str(hi_expr, ctx) if hi_expr else lo_s
+            tgt_name = tgt.name.lower()
+            val_expr = lower_expr(stmt.value, ctx)
+            if val_expr is not None:
+                slice_ref = CppSliceRef(name=tgt_name, slices=[f"{{{lo_s}, {hi_s}}}"])
+                return [CppExprStmt(expr_obj=CppBinaryOp(
+                    left=slice_ref, op=" = ", right=val_expr))]
 
     # ── Build nested loops from outermost to innermost ──
     loop_vars = []

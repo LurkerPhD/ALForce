@@ -398,7 +398,18 @@ def _emit_rewind(stmt: CppRewindStmt, lines: List[str], indent: int):
 def _emit_backspace(stmt: CppBackspaceStmt, lines: List[str], indent: int):
     """Emit a BACKSPACE statement."""
     I = "    " * indent
-    lines.append(I + f"f2c::backspace({stmt.unit});")
+    has_err = bool(stmt.err_label)
+    has_iostat = bool(stmt.iostat_var)
+    if has_err:
+        # Use builder with exec() so goto can check result in caller scope
+        chain = f"f2c::backspace({stmt.unit})"
+        if has_iostat:
+            chain += f".iostat({stmt.iostat_var})"
+        lines.append(I + f"if (!{chain}.exec()) goto label_{stmt.err_label};")
+    elif has_iostat:
+        lines.append(I + f"f2c::backspace({stmt.unit}).iostat({stmt.iostat_var});")
+    else:
+        lines.append(I + f"f2c::backspace({stmt.unit});")
 
 
 def _emit_endfile(stmt: CppEndfileStmt, lines: List[str], indent: int):

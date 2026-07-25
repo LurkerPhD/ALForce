@@ -275,12 +275,13 @@ public:
     // (trailing the just-read record), then continue backwards to find
     // the preceding newline that starts the record boundary.
     // Finally position just after that preceding newline.
-    void backspace_unit(int unit) {
+    // Returns true on success, false on error.
+    bool backspace_unit(int unit) {
         FILE* fp = get_fp(unit);
-        if (!fp) return;
+        if (!fp) return false;
         clearerr(fp);
         long pos = ftell(fp);
-        if (pos <= 0) return;
+        if (pos <= 0) return true;  // At BOF is not an error
         // Step 1: scan backwards from pos-1 to find the trailing newline
         // of the current record (if any)
         long first_nl = -1;
@@ -289,6 +290,7 @@ public:
             fseek(fp, i, SEEK_SET);
             int c = fgetc(fp);
             if (c == '\n') { first_nl = i; break; }
+            if (ferror(fp)) { clearerr(fp); return false; }
         }
         // Step 2: continue scanning backwards from first_nl-1 to find
         // the preceding newline (start of this record's boundary)
@@ -297,10 +299,12 @@ public:
             fseek(fp, i, SEEK_SET);
             int c = fgetc(fp);
             if (c == '\n') { second_nl = i; break; }
+            if (ferror(fp)) { clearerr(fp); return false; }
         }
         // Position just after the preceding newline (or at beginning)
         fseek(fp, second_nl + 1, SEEK_SET);
         clearerr(fp);  // prevent ferror from triggering on err= branches
+        return true;
     }
 
     // ── ENDFILE ──

@@ -261,10 +261,34 @@ inline rewind_builder rewind(int unit) {
 // ═══════════════════════════════════════════════════════════════
 struct backspace_builder {
     int unit;
+    int err_label = 0;
+    iostat_var iostat_ptr;
+    bool _executed = false;
+    bool _ok = true;
+
     explicit backspace_builder(int u) : unit(u) {}
     backspace_builder(const backspace_builder&) = delete;
     backspace_builder& operator=(const backspace_builder&) = delete;
-    ~backspace_builder() { units().backspace_unit(unit); }
+
+    backspace_builder& err(int lbl) { err_label = lbl; return *this; }
+    template<typename T>
+    backspace_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
+
+    /// Execute backspace silently and return success.
+    bool exec() {
+        if (_executed) return _ok;
+        _executed = true;
+        _ok = units().backspace_unit(unit);
+        if (iostat_ptr.is_bound()) iostat_ptr.assign(_ok ? 0 : 5001);
+        return _ok;
+    }
+
+    ~backspace_builder() {
+        if (!_executed) {
+            _ok = units().backspace_unit(unit);
+            if (iostat_ptr.is_bound()) iostat_ptr.assign(_ok ? 0 : 5001);
+        }
+    }
 };
 
 inline backspace_builder backspace(int unit) {

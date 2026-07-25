@@ -264,6 +264,20 @@ struct arr {
         catch (...) { return 1; }
     }
     void clear() { if (!_is_view()) { _data.resize(0); _dims.fill(0); } }
+
+    // Fortran NULLIFY: disassociate pointer (view or owning)
+    void nullify() {
+        _view_ptr = nullptr;
+        _dims.fill(0);
+        _lb.fill(1);
+    }
+
+    // Fortran p => target: bind as non-owning view of another arr's data
+    void bind_to(const arr<T, N>& src) {
+        _view_ptr = const_cast<T*>(src.data());
+        _dims = src._dims;
+        _lb.fill(1);
+    }
     void shrink_to_fit() {}
     void resize_if_needed(int n) { if (!_is_view() && _data.size() != n) _data.resize(n); }
 

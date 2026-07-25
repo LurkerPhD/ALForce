@@ -3421,21 +3421,19 @@ class FortranParser(_ExprMixin):
         # where it might be parsed without parens (just skip to end of statement).
         if self.match(TokenKind.DELIMITER, "("):
             self.advance()
-            # Read the first pointer name
-            name = ""
-            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                name = self.advance().value
-            # Skip any remaining arguments (comma-separated)
-            while self.match(TokenKind.DELIMITER, ","):
+            names = []
+            # Collect all comma-separated pointer names
+            while self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                names.append(self.advance().value)
+                if not self.match(TokenKind.DELIMITER, ","):
+                    break
                 self.advance()
-                if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                    self.advance()
             self.expect(TokenKind.DELIMITER, ")")
-            return NullifyStmt(name=name)
+            return NullifyStmt(names=names)
         else:
             # No parens — just consume remaining tokens until EOL
             self.skip_to_eol()
-            return NullifyStmt(name="")
+            return NullifyStmt(names=[])
 
     # ── Control flow ───────────────────────────────────────────
 

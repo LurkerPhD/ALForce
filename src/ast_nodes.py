@@ -596,7 +596,7 @@ class Deallocate(ASTNode):
 @dataclass
 class NullifyStmt(ASTNode):
     """NULLIFY statement (disassociate pointer)."""
-    name: str = ""
+    names: list = field(default_factory=list)
 
     def __post_init__(self):
         self.node_type = NodeType.NULLIFY

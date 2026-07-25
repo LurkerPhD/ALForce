@@ -21,7 +21,7 @@ from src.cpp_ir.expressions import (
     CppFortranArrayRef, CppInitializerList, CppAddrOf, CppDataRef,
     CppSubstringRef,
 )
-from src.cpp_ir.cpp_types import CppFundamentalType
+from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType
 from src.lowering.expr_hir import lower_expr, expr_to_str, LowerContext, _safe_array_name
 from src.abi.mangle import safe_ident as _safe_ident
 from src.cpp_ir.analysis import body_has_goto_to
@@ -737,7 +737,7 @@ def _lower_hir_pointer_assign(stmt, ctx: LowerContext) -> Optional[List[CppState
     """Lower HirPointerAssignment to CppExprStmt.
 
     Scalar: p => target → p = &target;
-    Array:  p => target → p.assign(&target[0], &target[0] + N);
+    Array:  p => target → p.bind_to(target);
     """
     pname = stmt.pointer_name
     if not pname:
@@ -752,7 +752,17 @@ def _lower_hir_pointer_assign(stmt, ctx: LowerContext) -> Optional[List[CppState
         tname = stmt.target.name.lower()
         gs = ctx.global_symbols
         tsym = gs.get(tname)
-        if tsym and tsym.is_array and not stmt.is_array:
+        # Check if pointer is an arr<T,N> type → use .bind_to()
+        psym = gs.get(pname.lower())
+        p_is_arr = psym and psym.cpp_type and isinstance(psym.cpp_type, CppArrayType)
+
+        if p_is_arr:
+            # Array pointer: p => target → p.bind_to(target);
+            safe_p_arr = _safe_ident(pname)
+            return [CppExprStmt(expr_obj=CppFunctionCall(
+                name=f"{safe_p_arr}.bind_to",
+                args=[CppVariableRef(name=_safe_ident(tname))]))]
+        elif tsym and tsym.is_array and not stmt.is_array:
             # Scalar pointer to array: p => arr → p = &arr[1];
             stmts = [CppExprStmt(expr_obj=CppBinaryOp(
                 left=CppVariableRef(name=safe_p),
@@ -762,7 +772,7 @@ def _lower_hir_pointer_assign(stmt, ctx: LowerContext) -> Optional[List[CppState
                     indices=[CppLiteral(value="1")]))))]
             return stmts
         elif tsym and tsym.is_array:
-            # Array pointer to array: p => arr → p.assign(&arr[0], &arr[0] + N);
+            # Array pointer to array: p => arr → p = &arr[1];
             stmts = [CppExprStmt(expr_obj=CppBinaryOp(
                 left=CppVariableRef(name=safe_p),
                 op=" = ",
@@ -785,14 +795,27 @@ def _lower_hir_pointer_assign(stmt, ctx: LowerContext) -> Optional[List[CppState
 
 
 def _lower_hir_nullify(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
-    """Lower HirNullify to clear pointer variable."""
+    """Lower HirNullify to clear pointer variable.
+
+    For arr<T,N> array pointers: call p.nullify()
+    For raw scalar pointers:     p = nullptr;
+    """
     stmts = []
+    gs = ctx.global_symbols
     for name in stmt.names:
-        safe = _safe_ident(name)
-        stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
-            left=CppVariableRef(name=safe),
-            op=" = ",
-            right=CppLiteral(value="nullptr"))))
+        sym = gs.get(name.lower())
+        if sym and sym.cpp_type and isinstance(sym.cpp_type, CppArrayType):
+            # arr<T,N> array pointer → p.nullify()
+            safe = _safe_ident(name)
+            stmts.append(CppExprStmt(expr_obj=CppFunctionCall(
+                name=f"{safe}.nullify")))
+        else:
+            # Raw scalar pointer → p = nullptr;
+            safe = _safe_ident(name)
+            stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
+                left=CppVariableRef(name=safe),
+                op=" = ",
+                right=CppLiteral(value="nullptr"))))
     return stmts if stmts else None
 
 

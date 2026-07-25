@@ -117,9 +117,17 @@ class TypeDeclPass(Pass):
 
             if dims and new_type is not None:
                 elem = new_type
+                # Deferred-shape dimensions (":") → use "0" as extent
+                ext_strs = []
+                for d in dims:
+                    if isinstance(d, list):
+                        val = str(d[-1]) if d[-1] != ":" else "0"
+                    else:
+                        val = str(d)
+                    ext_strs.append(val)
                 new_type = CppArrayType(
                     element_type=elem,
-                    extents=[str(d[-1]) if isinstance(d, list) else str(d) for d in dims],
+                    extents=ext_strs,
                 )
             elif dims and new_type is None:
                 # Bare DIMENSION: type unknown — leave unset.

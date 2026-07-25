@@ -17,7 +17,7 @@ from src.cpp_ir.nodes import (
     CppTranslationUnit, CppExternBlock,
     CppFunction, CppParam,
     CppStatement, CppCompound, CppVarDecl, CppExprStmt, CppReturn,
-    CppFor, CppIf, CppGoto, CppLabel, CppSwitch, CppCase,
+    CppFor, CppIf, CppWhile, CppGoto, CppLabel, CppSwitch, CppCase,
     CppIoStmt, CppGlobalVar, CppCommonBlock, CppCommonMember,
     CppDataInit, CppLambda, CppStructDef, CppStructMember,
 )
@@ -66,6 +66,15 @@ def _emit_for(stmt: CppFor, lines: List[str], indent: int):
     """Emit a for loop."""
     cond = stmt.cond_obj.render(emit_type) if stmt.cond_obj else stmt.cond
     lines.append("    " * indent + f"for ({stmt.init}; {cond}; {stmt.incr})" + " {")
+    for s in stmt.body:
+        _emit_statement(s, lines, indent + 1)
+    lines.append("    " * indent + "}")
+
+
+def _emit_while(stmt: CppWhile, lines: List[str], indent: int):
+    """Emit a while loop."""
+    cond = stmt.cond_obj.render(emit_type) if stmt.cond_obj else stmt.cond
+    lines.append("    " * indent + f"while ({cond})" + " {")
     for s in stmt.body:
         _emit_statement(s, lines, indent + 1)
     lines.append("    " * indent + "}")
@@ -134,6 +143,8 @@ def _emit_statement(stmt: CppStatement, lines: List[str], indent: int):
             lines.append("    " * indent + "return;")
     elif isinstance(stmt, CppFor):
         _emit_for(stmt, lines, indent)
+    elif isinstance(stmt, CppWhile):
+        _emit_while(stmt, lines, indent)
     elif isinstance(stmt, CppIf):
         _emit_if(stmt, lines, indent)
     elif isinstance(stmt, CppGoto):

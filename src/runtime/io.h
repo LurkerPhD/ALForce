@@ -514,13 +514,19 @@ struct read_builder {
             size_t _got = fread(_record_buf, 1, _rlen, fp);
             if (_got == 0) {
                 end_of_file = feof(fp) != 0;
-                if (!end_of_file) read_error = true;
+                if (!end_of_file) {
+                    read_error = true;
+                    iostat_ptr.assign((rec_num != 0) ? 5001 : 5005);
+                }
             } else {
                 clearerr(fp);
             }
         } else if (!fgets(_record_buf, sizeof(_record_buf), fp)) {
             end_of_file = feof(fp) != 0;
-            if (!end_of_file) read_error = true;
+            if (!end_of_file) {
+                read_error = true;
+                iostat_ptr.assign(5005);
+            }
         } else {
             // Success: strip newline and clear EOF
             size_t len = strlen(_record_buf);
@@ -546,14 +552,20 @@ struct read_builder {
             if (_got == 0) {
                 end_of_file = feof(fp) != 0;
                 if (end_of_file) iostat_ptr.assign(-1);
-                else read_error = true;
+                else {
+                    read_error = true;
+                    iostat_ptr.assign((rec_num != 0) ? 5001 : 5005);
+                }
                 return false;
             }
             clearerr(fp);
         } else if (!fgets(_record_buf, sizeof(_record_buf), fp)) {
             end_of_file = feof(fp) != 0;
             if (end_of_file) iostat_ptr.assign(-1);
-            else read_error = true;
+            else {
+                read_error = true;
+                iostat_ptr.assign(5005);
+            }
             return false;
         } else {
             clearerr(fp);
@@ -763,7 +775,10 @@ struct read_builder {
                         iostat_ptr.assign(-1);
                     } else {
                         // Non-EOF read error (e.g., reading from write-only file)
+                        // Assign iostat immediately (not just in destructor) so
+                        // that the caller's ios != 0 check works before ~read_builder.
                         read_error = true;
+                        iostat_ptr.assign((rec_num != 0) ? 5001 : 5005);
                     }
                     return *this;
                 }

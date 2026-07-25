@@ -157,6 +157,17 @@ class CppReturn(CppStatement):
 # ═══════════════════════════════════════════════════════════════════
 
 @dataclass
+class CppWhile(CppStatement):
+    """``while (cond) { body }``."""
+    cond_obj: CppExpression = None
+    body: List[CppStatement] = field(default_factory=list)
+
+    @property
+    def cond(self) -> str:
+        return self.cond_obj.render(None) if self.cond_obj else ""
+
+
+@dataclass
 class CppFor(CppStatement):
     """``for (init; cond; incr) { body }``."""
     init: str = ""

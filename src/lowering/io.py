@@ -108,6 +108,33 @@ def _transform_write(stmt: dict, io_type: str, unit, fmt, io_list: list,
     fmt_str = _format_to_str(stmt, ctx.format_labels)
     advance = stmt.get("advance", "")
     rec = stmt.get("rec")
+    iostat_var = stmt.get("iostat_var", "")
+    err_label = stmt.get("err_label", 0)
+
+    if iostat_var or err_label:
+        # Split path: bind iostat/err separately from builder construction
+        if rec is not None:
+            rec_str = str(rec) if isinstance(rec, (int, str)) else _safe_ident(str(rec)).lower()
+            write_base = f"f2c::write({actual_unit}).rec({rec_str})"
+        elif fmt_str:
+            write_base = f"f2c::write({actual_unit}, {fmt_str})"
+        else:
+            write_base = f"f2c::write({actual_unit})"
+        var_name = f"_f2c_wr_{ctx.cat_counter}"
+        ctx.cat_counter += 1
+        stmts = [CppExprStmt(expr_obj=CppRawExpr(text=f"auto {var_name} = {write_base}"))]
+        if iostat_var:
+            stmts.append(CppExprStmt(
+                expr_obj=CppRawExpr(text=f"{var_name}.iostat({iostat_var})")))
+        for item in io_list:
+            s = _transform_io_item(item, expr_str)
+            if s:
+                stmts.append(CppExprStmt(
+                    expr_obj=CppRawExpr(text=f"{var_name}, {s}")))
+        if err_label:
+            stmts.append(CppExprStmt(
+                expr_obj=CppRawExpr(text=f"if (!{var_name}.ok()) goto label_{err_label}")))
+        return stmts
 
     if rec is not None:
         # Direct-access WRITE: chain .rec() on the write builder
@@ -265,11 +292,27 @@ def _transform_read(stmt: dict, unit, fmt, io_list: list,
     item_strs = [s for s in item_strs if s]
 
     if end_label or err_label or iostat_var:
+        # Split path: build base WITHOUT specifiers (they are chained separately
+        # below to avoid copy-constructing the non-copyable read_builder).
+        if rec is not None:
+            rec_str = str(rec) if isinstance(rec, (int, str)) else _safe_ident(str(rec)).lower()
+            split_base = f"f2c::read({actual_unit}).rec({rec_str})"
+        elif fmt_str:
+            split_base = f"f2c::read({actual_unit}, {fmt_str})"
+        else:
+            split_base = f"f2c::read({actual_unit})"
         var_name = f"_f2c_rd_{ctx.cat_counter}"
         ctx.cat_counter += 1
         stmts: List[CppStatement] = [
-            CppExprStmt(expr_obj=CppRawExpr(text=f"auto {var_name} = {read_base}")),
+            CppExprStmt(expr_obj=CppRawExpr(text=f"auto {var_name} = {split_base}")),
         ]
+        # Chain iostat() and other specifiers separately (avoids copy of deleted copy ctor)
+        if err_label:
+            stmts.append(CppExprStmt(
+                expr_obj=CppRawExpr(text=f"{var_name}.err({err_label})")))
+        if end_label:
+            stmts.append(CppExprStmt(
+                expr_obj=CppRawExpr(text=f"{var_name}.end({end_label})")))
         if iostat_var:
             stmts.append(CppExprStmt(
                 expr_obj=CppRawExpr(text=f"{var_name}.iostat({iostat_var})")))
@@ -321,11 +364,15 @@ def _transform_open(stmt: dict, unit, ctx: LoweringContext) -> List[CppStatement
             _open_keywords = {"REPLACE", "OLD", "NEW", "SCRATCH", "UNKNOWN",
                               "DIRECT", "SEQUENTIAL", "APPEND", "UNFORMATTED",
                               "YES", "NO", "READ", "WRITE", "READWRITE",
-                              "FORMATTED", "UNFORMATTED", "ZERO", "UNDEFINED", "NULL"}
+                              "FORMATTED", "UNFORMATTED", "ZERO", "UNDEFINED", "NULL",
+                              "ASIS", "REWIND"}
             if val.upper() in _open_keywords or (isinstance(val, str) and val.startswith("'")):
                 chain.append(f'.{key}("{val}")')
-            elif isinstance(val, str) and key in ("file", "name"):
+            elif isinstance(val, str) and key in ("file", "name") and (val.startswith("'") or val.startswith('"')):
                 chain.append(f'.{key}("{val}")')
+            elif isinstance(val, str) and key in ("file", "name"):
+                # Variable reference or bare string — pass as expression (no quotes)
+                chain.append(f".{key}({val.lower()})")
             else:
                 chain.append(f".{key}({val.lower()})")
     return [CppExprStmt(expr_obj=CppRawExpr(text="".join(chain)))]

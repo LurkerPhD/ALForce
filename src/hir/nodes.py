@@ -294,6 +294,11 @@ class HirIoStmt(HirStmt):
     access: str = ""
     form: str = ""
     recl: Any = None
+    action: str = ""
+    position: str = ""
+    delim: str = ""
+    pad: str = ""
+    blank: str = ""
     # ── Error handling ──
     err_label: int = 0
     end_label: int = 0

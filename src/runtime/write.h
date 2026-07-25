@@ -1297,6 +1297,11 @@ struct write_builder {
         if (f2c_write_depth > 1) {
             _nested = true;
         }
+        // Check write access at construction time (not just destructor) so that
+        // ok() and iostat are available before the full expression ends.
+        if (f && u > 0 && !units().can_write(u)) {
+            write_error = true;
+        }
     }
 
     // ── List-directed constructor ──
@@ -1304,6 +1309,10 @@ struct write_builder {
         f2c_write_depth++;
         if (f2c_write_depth > 1) {
             _nested = true;
+        }
+        // Check write access at construction time
+        if (f && u > 0 && !units().can_write(u)) {
+            write_error = true;
         }
     }
 
@@ -2145,7 +2154,7 @@ struct write_builder {
     // subsequent writes (gap_xcsa_2 cross-file type mismatch).
     template<typename T>
     write_builder& operator,(T val) {
-        if (!fp || _nested) return *this;
+        if (!fp || _nested || write_error) return *this;
         // If a nested write occurred since the last comma (e.g. from a
         // function call in the I/O list), advance the record to match
         // ifort behavior where the outer write starts a new record.
@@ -2209,7 +2218,7 @@ struct write_builder {
 
     template<size_t N>
     write_builder& operator,(const char (&val)[N]) {
-        if (!fp || _nested) return *this;
+        if (!fp || _nested || write_error) return *this;
         if (f2c_nested_write_occurred) {
             f2c_nested_write_occurred = false;
             write_end_record_fp(fp);

@@ -16,7 +16,7 @@ from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector, SourceLocation
 from src.cpp_ir.nodes import (CppTranslationUnit, CppExternBlock,
     CppFunction, CppParam, CppStatement, CppVarDecl, CppExprStmt,
-    CppCompound, CppFor, CppIf, CppGoto, CppReturn, CppGlobalVar,
+    CppCompound, CppFor, CppWhile, CppIf, CppGoto, CppReturn, CppGlobalVar,
     CppCommonBlock, CppStructDef, CppLabel, CppSwitch, CppCase)
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
     CppArrayType, CppStringType)
@@ -457,6 +457,11 @@ class LowerToCppIRPass(Pass):
         # Inject declarations for implicit vars that were not explicitly declared
         implicit_decls: List[CppStatement] = []
         for vname, cpp_type in unit_implicit.items():
+            # Skip names that are known Fortran intrinsic functions — they are
+            # handled by the expression/call lowering, not as local variables.
+            from src.ast_nodes import FORTRAN_INTRINSIC_TO_C, INTRINSIC_NAMES
+            if vname.upper() in FORTRAN_INTRINSIC_TO_C or vname.upper() in INTRINSIC_NAMES:
+                continue
             if vname.lower() not in {d.name.lower() for d in body if isinstance(d, CppVarDecl)}:
                 if vname.lower() in stmt_func_names:
                     continue
@@ -1277,6 +1282,8 @@ class LowerToCppIRPass(Pass):
             vname = sym.name.lower()
 
             # PARAMETER → local variable (emit BEFORE declared check, since
+
+            # PARAMETER → local variable (emit BEFORE declared check, since
             # implicit typing pre-populates declared before lowering reaches here)
             if vname in param_map:
                 ptype, pinit = param_map[vname]
@@ -1429,11 +1436,7 @@ class LowerToCppIRPass(Pass):
                     cpp_type = CArrType(element_type=cpp_type or CppFundamentalType("f2c_integer", 4),
                                        extents=["0"])
 
-            # Skip known intrinsic functions that appear as implicit variables
-            from src.ast_nodes import FORTRAN_INTRINSIC_TO_C
-            if vname.upper() in FORTRAN_INTRINSIC_TO_C:
-                continue
-
+ 
             is_array = isinstance(cpp_type, CppArrayType)
             init_val = sym.init_value
             init_str = None
@@ -2005,6 +2008,16 @@ class LowerToCppIRPass(Pass):
 
     def _lower_hir_do(self, stmt, hu, ctx, declared):
         """Lower HirDoLoop to CppFor."""
+        # Handle DO WHILE separately
+        if stmt.is_do_while and stmt.while_condition:
+            cond = self._hir_expr_str(stmt.while_condition) or "true"
+            body = []
+            for s in stmt.body:
+                r = self._lower_hir_stmt(s, hu, ctx, declared)
+                if r:
+                    body.extend(r if isinstance(r, list) else [r])
+            return [CppWhile(cond_obj=CppRawExpr(text=cond), body=body)]
+
         var = stmt.var_name.lower()
         start = self._hir_expr_str(stmt.start) if stmt.start else "1"
         end = self._hir_expr_str(stmt.end) if stmt.end else "1"
@@ -2107,6 +2120,11 @@ class LowerToCppIRPass(Pass):
             "access": stmt.access,
             "form": stmt.form,
             "recl": getattr(stmt, 'recl', None),
+            "action": getattr(stmt, 'action', '') or '',
+            "position": getattr(stmt, 'position', '') or '',
+            "delim": getattr(stmt, 'delim', '') or '',
+            "pad": getattr(stmt, 'pad', '') or '',
+            "blank": getattr(stmt, 'blank', '') or '',
             "internal_file": stmt.internal_file,
         }
         # Clean None values

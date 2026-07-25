@@ -183,6 +183,11 @@ class FortranASTToHIRPass(Pass):
                 hir.return_type = CppFundamentalType("f2c_double", 8)
             elif ret_type == "LOGICAL":
                 hir.return_type = CppFundamentalType("f2c_logical", 4)
+            elif ret_type.upper().startswith("CHARACTER"):
+                import re
+                m = re.match(r'CHARACTER\*(\d+)', ret_type, re.IGNORECASE)
+                length = int(m.group(1)) if m else 1
+                hir.return_type = CppStringType(length=length)
             elif not ret_type:
                 # No explicit return type in function header — scan body
                 # declarations for a variable matching the function name.

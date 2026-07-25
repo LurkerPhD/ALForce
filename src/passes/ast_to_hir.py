@@ -296,8 +296,7 @@ class FortranASTToHIRPass(Pass):
                 body=self._convert_body(node.get("body", [])),
                 is_do_while=node.get("is_do_while", False),
                 while_condition=self._convert_expr(node.get("while_condition")),
-                terminal_label=node.get("label", 0),
-                label=label,
+                terminal_label=label,
             )
 
         # ── GOTO ──

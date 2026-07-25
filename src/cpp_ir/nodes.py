@@ -305,6 +305,50 @@ class CppDataInit(CppStatement):
 
 
 # ═══════════════════════════════════════════════════════════════════
+# I/O statements (typed CppIR nodes, architecture audit)
+# ═══════════════════════════════════════════════════════════════════
+
+@dataclass
+class CppWriteStmt(CppStatement):
+    """A WRITE / PRINT I/O statement — retains I/O semantics in CppIR.
+
+    Fields:
+        unit: I/O unit number (e.g. "6" for stdout).
+        fmt: Format specifier or "*" for list-directed.
+        items: Expressions to output.
+        iostat_var: Optional IOSTAT variable name.
+        err_label: Optional ERR label for error handling.
+        advance: ADVANCE specifier ("yes"/"no").
+    """
+    unit: str = "6"
+    fmt: str = "*"
+    items: List['CppExpression'] = field(default_factory=list)
+    iostat_var: Optional[str] = None
+    err_label: Optional[int] = None
+    advance: str = ""
+
+
+@dataclass
+class CppReadStmt(CppStatement):
+    """A READ I/O statement — retains I/O semantics in CppIR.
+
+    Fields:
+        unit: I/O unit number.
+        fmt: Format specifier or "*" for list-directed.
+        items: Expressions to read into.
+        iostat_var: Optional IOSTAT variable name.
+        err_label: Optional ERR label.
+        end_label: Optional END label for end-of-file.
+    """
+    unit: str = ""
+    fmt: str = "*"
+    items: List['CppExpression'] = field(default_factory=list)
+    iostat_var: Optional[str] = None
+    err_label: Optional[int] = None
+    end_label: Optional[int] = None
+
+
+# ═══════════════════════════════════════════════════════════════════
 # Serialization helpers (architecture audit M-4)
 # ═══════════════════════════════════════════════════════════════════
 

@@ -10,13 +10,14 @@ from typing import List, Optional
 
 from src.cpp_ir.nodes import (
     CppStatement, CppExprStmt, CppCompound, CppIf, CppGoto, CppVarDecl,
+    CppWriteStmt, CppReadStmt,
 )
 from src.cpp_ir.expressions import (
-    CppFunctionCall, CppLiteral, CppStringLiteral, CppVariableRef,
-    CppUnaryOp,
+    CppFunctionCall, CppLiteral, CppStringLiteral,
 )
 from src.cpp_ir.cpp_types import CppFundamentalType
 from src.lowering.expr_hir import lower_expr, LowerContext
+from src.intrinsics import FORTRAN_INTRINSIC_TO_C
 
 
 def _unit_str(unit) -> str:
@@ -53,8 +54,8 @@ def lower_io(stmt, ctx: LowerContext,
     item_exprs = [e for e in item_exprs if e is not None]
 
     # ── OPEN / CLOSE / REWIND / BACKSPACE / ENDFILE ──
-    if io_type in ("OPEN", "CLOSE", "REWIND", "BACKSPACE", "ENDFILE"):
-        fn_name = f"f2c::{io_type.lower()}"
+    if io_type in FORTRAN_INTRINSIC_TO_C and io_type not in ("WRITE", "READ"):
+        fn_name = FORTRAN_INTRINSIC_TO_C[io_type]
         args = [CppLiteral(value=unit)]
         if stmt.file:
             args.append(CppStringLiteral(value=f'"{stmt.file}"'))
@@ -64,20 +65,23 @@ def lower_io(stmt, ctx: LowerContext,
 
     # ── WRITE / PRINT ──
     if io_type in ("WRITE", "PRINT"):
-        # Build write base: f2c::write(unit, fmt)
-        write_fn = f"f2c::write({unit}"
-        if fmt and fmt != "*":
-            write_fn += f", {fmt}"
-        write_fn += ")"
-        return _build_io_chain(write_fn, item_exprs, advance, err_label, iostat_var)
+        return [CppWriteStmt(
+            unit=unit, fmt=fmt,
+            items=item_exprs,
+            iostat_var=iostat_var,
+            err_label=err_label,
+            advance=advance,
+        )]
 
     # ── READ ──
     if io_type == "READ":
-        read_fn = f"f2c::read({unit}"
-        if fmt and fmt != "*":
-            read_fn += f", {fmt}"
-        read_fn += ")"
-        return _build_read_chain(read_fn, item_exprs, err_label, end_label, iostat_var)
+        return [CppReadStmt(
+            unit=unit, fmt=fmt,
+            items=item_exprs,
+            iostat_var=iostat_var,
+            err_label=err_label,
+            end_label=end_label,
+        )]
 
     # ── INQUIRE ──
     if io_type == "INQUIRE":
@@ -86,54 +90,3 @@ def lower_io(stmt, ctx: LowerContext,
         return [CppExprStmt(expr_obj=CppFunctionCall(name=fn, args=[]))]
 
     return None
-
-
-def _build_io_chain(base_fn: str, items: list, advance: str,
-                    err_label, iostat_var) -> List[CppStatement]:
-    """Build a WRITE/PRINT I/O chain with optional iostat/err handling."""
-    stmts: List[CppStatement] = []
-
-    if iostat_var or err_label:
-        var_name = "_f2c_io"
-        stmts.append(CppVarDecl(
-            name=var_name, type=CppFundamentalType("auto", 0),
-            init_expr=CppFunctionCall(name=base_fn, args=[])))
-        if iostat_var:
-            stmts.append(CppExprStmt(expr_obj=CppFunctionCall(
-                name=f"{var_name}.iostat", args=[CppVariableRef(name=iostat_var)])))
-        for item in items:
-            stmts.append(CppExprStmt(expr_obj=CppFunctionCall(
-                name=var_name, args=[item])))
-        if err_label:
-            stmts.append(CppIf(
-                cond_obj=CppUnaryOp(op="!", operand=CppFunctionCall(name=f"{var_name}.ok", args=[])),
-                then_body=[CppGoto(label=err_label)]))
-        return [CppCompound(stmts=stmts)]
-
-    # Simple case: no iostat/err
-    args = [CppLiteral(value=base_fn)] + items
-    return [CppExprStmt(expr_obj=CppFunctionCall(name=base_fn, args=args))]
-
-
-def _build_read_chain(base_fn: str, items: list,
-                      err_label, end_label, iostat_var) -> List[CppStatement]:
-    """Build a READ I/O chain."""
-    stmts: List[CppStatement] = []
-    var_name = "_f2c_rd"
-
-    stmts.append(CppVarDecl(
-        name=var_name, type=CppFundamentalType("auto", 0),
-        init_expr=CppFunctionCall(name=base_fn, args=[])))
-    if iostat_var:
-        stmts.append(CppExprStmt(expr_obj=CppFunctionCall(
-            name=f"{var_name}.iostat", args=[CppVariableRef(name=iostat_var)])))
-    for item in items:
-        stmts.append(CppExprStmt(expr_obj=CppFunctionCall(
-            name=var_name, args=[item])))
-    stmts.append(CppExprStmt(expr_obj=CppFunctionCall(
-        name=f"{var_name}._consume_record", args=[])))
-    if err_label:
-        stmts.append(CppIf(
-            cond_obj=CppUnaryOp(op="!", operand=CppFunctionCall(name=f"{var_name}.ok", args=[])),
-            then_body=[CppGoto(label=err_label)]))
-    return [CppCompound(stmts=stmts)]

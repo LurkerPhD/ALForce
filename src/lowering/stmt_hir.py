@@ -21,6 +21,7 @@ from src.cpp_ir.expressions import (
 from src.cpp_ir.cpp_types import CppFundamentalType
 from src.lowering.expr_hir import lower_expr, expr_to_str, LowerContext
 from src.abi.mangle import safe_ident as _safe_ident
+from src.cpp_ir.analysis import body_has_goto_to
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -55,7 +56,10 @@ def lower_stmt(stmt, hu, ctx: LowerContext, declared: Dict[str, Any],
         if isinstance(stmt, HirFormat):
             return None
         lbl_stmt = CppLabel(label=stmt.label)
+        saved_label = stmt.label
+        stmt.label = 0
         inner = lower_stmt(stmt, hu, ctx, declared, call_lowerer, flow_info)
+        stmt.label = saved_label
         if inner:
             return [lbl_stmt] + inner
         return [lbl_stmt]
@@ -264,6 +268,21 @@ def _lower_hir_call_builtin(stmt, ctx: LowerContext) -> Optional[List[CppStateme
     return _lower_builtin_runtime(name, stmt, ctx)
 
 
+def _lower_body(body_stmts: list, hu, ctx: LowerContext,
+                declared: dict, call_lowerer=None, flow_info=None
+                ) -> List[CppStatement]:
+    """Lower a list of HIR body statements to CppStatement list."""
+    result: List[CppStatement] = []
+    for stmt in body_stmts:
+        r = lower_stmt(stmt, hu, ctx, declared, call_lowerer, flow_info)
+        if r:
+            if isinstance(r, list):
+                result.extend(r)
+            else:
+                result.append(r)
+    return result
+
+
 # ═══════════════════════════════════════════════════════════════════
 # IF / DO / SELECT CASE
 # ═══════════════════════════════════════════════════════════════════
@@ -287,6 +306,10 @@ def _lower_hir_do(stmt, hu, ctx: LowerContext, declared: dict,
                   call_lowerer=None, flow_info=None) -> Optional[List[CppStatement]]:
     """Lower HirDoLoop to CppFor/CppWhile."""
     body = _lower_body(stmt.body, hu, ctx, declared, call_lowerer, flow_info)
+
+    # Strip terminal labels not referenced by any GOTO inside the loop
+    if stmt.terminal_label and not body_has_goto_to(body, stmt.terminal_label):
+        body = [s for s in body if not (isinstance(s, CppLabel) and s.label == stmt.terminal_label)]
 
     # DO WHILE
     if stmt.is_do_while and stmt.while_condition:
@@ -312,10 +335,12 @@ def _lower_hir_do(stmt, hu, ctx: LowerContext, declared: dict,
     if has_exit_goto:
         init = f"{var} = {start_s}"
         decl = CppVarDecl(name=var, type=CppFundamentalType("f2c_integer", ctx.int_width), init="{0}")
-        return [decl, CppFor(init=init, cond_obj=cond_obj, incr=incr, body=body)]
+        loop_cond = CppBinaryOp(left=CppVariableRef(name=var), op=" <= ", right=CppLiteral(value=end_s))
+        return [decl, CppFor(init=init, cond_obj=loop_cond, incr=incr, body=body)]
 
     init = f"f2c_integer {var} = {start_s}"
-    return [CppFor(init=init, cond_obj=cond_obj, incr=incr, body=body)]
+    loop_cond = CppBinaryOp(left=CppVariableRef(name=var), op=" <= ", right=CppLiteral(value=end_s))
+    return [CppFor(init=init, cond_obj=loop_cond, incr=incr, body=body)]
 
 
 def _lower_hir_select_case(stmt, hu, ctx: LowerContext, declared: dict,

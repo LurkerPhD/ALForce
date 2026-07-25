@@ -231,10 +231,6 @@ inline f2c_integer floor(f2c_real x)     { return static_cast<f2c_integer>(std::
 
 inline f2c_real   exp_real  (f2c_real a)   { return std::exp(a); }
 inline f2c_double exp_double(f2c_double a) { return std::exp(a); }
-inline f2c_complex cexp(const f2c_complex& z) {
-    f2c_real e = std::exp(z.r);
-    return {static_cast<f2c_r4>(e * std::cos(z.i)), static_cast<f2c_r4>(e * std::sin(z.i))};
-}
 
 inline f2c_real   log_real  (f2c_real a)   { return std::log(a); }
 inline f2c_double log_double(f2c_double a) { return std::log(a); }
@@ -274,32 +270,32 @@ inline f2c_double tanh_double(f2c_double a) { return std::tanh(a); }
 // ── Complex hyperbolic (COSH, SINH, TANH) ───────────────────────
 // Generic f2c::cosh, f2c::sinh, f2c::tanh dispatch for real/double/complex.
 
-inline f2c_complex f2c_ccosh(f2c_complex z) {
+inline f2c_complex ccosh(f2c_complex z) {
     std::complex<f2c_real> cz(z.r, z.i);
     auto r = std::cosh(cz);
     return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
 }
-inline f2c_dcomplex f2c_ccosh(f2c_dcomplex z) {
+inline f2c_dcomplex ccosh(f2c_dcomplex z) {
     std::complex<f2c_double> cz(z.r, z.i);
     auto r = std::cosh(cz);
     return {r.real(), r.imag()};
 }
-inline f2c_complex f2c_csinh(f2c_complex z) {
+inline f2c_complex csinh(f2c_complex z) {
     std::complex<f2c_real> cz(z.r, z.i);
     auto r = std::sinh(cz);
     return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
 }
-inline f2c_dcomplex f2c_csinh(f2c_dcomplex z) {
+inline f2c_dcomplex csinh(f2c_dcomplex z) {
     std::complex<f2c_double> cz(z.r, z.i);
     auto r = std::sinh(cz);
     return {r.real(), r.imag()};
 }
-inline f2c_complex f2c_ctanh(f2c_complex z) {
+inline f2c_complex ctanh(f2c_complex z) {
     std::complex<f2c_real> cz(z.r, z.i);
     auto r = std::tanh(cz);
     return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
 }
-inline f2c_dcomplex f2c_ctanh(f2c_dcomplex z) {
+inline f2c_dcomplex ctanh(f2c_dcomplex z) {
     std::complex<f2c_double> cz(z.r, z.i);
     auto r = std::tanh(cz);
     return {r.real(), r.imag()};
@@ -309,22 +305,22 @@ inline f2c_real    cosh(f2c_real a)             { return std::cosh(a); }
 #if !defined(F2C_REAL_IS_DOUBLE) || defined(F2C_FC_GFORTRAN)
 inline f2c_double  cosh(f2c_double a)           { return std::cosh(a); }
 #endif
-inline f2c_complex cosh(const f2c_complex& z)   { return f2c_ccosh(z); }
-inline f2c_dcomplex cosh(const f2c_dcomplex& z) { return f2c_ccosh(z); }
+inline f2c_complex cosh(const f2c_complex& z)   { return ccosh(z); }
+inline f2c_dcomplex cosh(const f2c_dcomplex& z) { return ccosh(z); }
 
 inline f2c_real    sinh(f2c_real a)             { return std::sinh(a); }
 #if !defined(F2C_REAL_IS_DOUBLE) || defined(F2C_FC_GFORTRAN)
 inline f2c_double  sinh(f2c_double a)           { return std::sinh(a); }
 #endif
-inline f2c_complex sinh(const f2c_complex& z)   { return f2c_csinh(z); }
-inline f2c_dcomplex sinh(const f2c_dcomplex& z) { return f2c_csinh(z); }
+inline f2c_complex sinh(const f2c_complex& z)   { return csinh(z); }
+inline f2c_dcomplex sinh(const f2c_dcomplex& z) { return csinh(z); }
 
 inline f2c_real    tanh(f2c_real a)             { return std::tanh(a); }
 #if !defined(F2C_REAL_IS_DOUBLE) || defined(F2C_FC_GFORTRAN)
 inline f2c_double  tanh(f2c_double a)           { return std::tanh(a); }
 #endif
-inline f2c_complex tanh(const f2c_complex& z)   { return f2c_ctanh(z); }
-inline f2c_dcomplex tanh(const f2c_dcomplex& z) { return f2c_ctanh(z); }
+inline f2c_complex tanh(const f2c_complex& z)   { return ctanh(z); }
+inline f2c_dcomplex tanh(const f2c_dcomplex& z) { return ctanh(z); }
 
 // ── FLOAT / IFIX / IDINT / SNGL / REAL / INT etc. (F77) ───────
 // These are type conversion intrinsics with specific names.
@@ -340,60 +336,60 @@ inline f2c_integer int_double(f2c_double a)    { return static_cast<f2c_integer>
 // These use std::complex<double> for the actual math, then convert back.
 // With -r8, f2c_complex and f2c_dcomplex both use double components.
 
-inline f2c_complex f2c_cexp(f2c_complex z) {
+inline f2c_complex cexp(f2c_complex z) {
     std::complex<f2c_real> cz(z.r, z.i);
     auto r = std::exp(cz);
     return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
 }
 
-// f2c_cexp(f2c_r4): Handle when complex*float chain degenerates to float
+// cexp(f2c_r4): Handle when complex*float chain degenerates to float
 // via implicit f2c_complex→f2c_r4 conversion. Without this overload,
-// f2c_cexp(f2c_r4) is ambiguous between f2c_complex and f2c_dcomplex.
-inline f2c_complex f2c_cexp(f2c_r4 z) {
-    return f2c_cexp(f2c_complex{z, 0.0f});
+// cexp(f2c_r4) is ambiguous between f2c_complex and f2c_dcomplex.
+inline f2c_complex cexp(f2c_r4 z) {
+    return cexp(f2c_complex{z, 0.0f});
 }
 
-inline f2c_dcomplex f2c_cexp(f2c_dcomplex z) {
+inline f2c_dcomplex cexp(f2c_dcomplex z) {
     std::complex<f2c_double> cz(z.r, z.i);
     auto r = std::exp(cz);
     return {r.real(), r.imag()};
 }
-inline f2c_complex f2c_ccos(f2c_complex z) {
+inline f2c_complex ccos(f2c_complex z) {
     std::complex<f2c_real> cz(z.r, z.i);
     auto r = std::cos(cz);
     return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
 }
-inline f2c_dcomplex f2c_ccos(f2c_dcomplex z) {
+inline f2c_dcomplex ccos(f2c_dcomplex z) {
     std::complex<f2c_double> cz(z.r, z.i);
     auto r = std::cos(cz);
     return {r.real(), r.imag()};
 }
-inline f2c_complex f2c_csin(f2c_complex z) {
+inline f2c_complex csin(f2c_complex z) {
     std::complex<f2c_real> cz(z.r, z.i);
     auto r = std::sin(cz);
     return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
 }
-inline f2c_dcomplex f2c_csin(f2c_dcomplex z) {
+inline f2c_dcomplex csin(f2c_dcomplex z) {
     std::complex<f2c_double> cz(z.r, z.i);
     auto r = std::sin(cz);
     return {r.real(), r.imag()};
 }
-inline f2c_complex f2c_clog(f2c_complex z) {
+inline f2c_complex clog(f2c_complex z) {
     std::complex<f2c_real> cz(z.r, z.i);
     auto r = std::log(cz);
     return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
 }
-inline f2c_dcomplex f2c_clog(f2c_dcomplex z) {
+inline f2c_dcomplex clog(f2c_dcomplex z) {
     std::complex<f2c_double> cz(z.r, z.i);
     auto r = std::log(cz);
     return {r.real(), r.imag()};
 }
-inline f2c_complex f2c_csqrt(f2c_complex z) {
+inline f2c_complex csqrt(f2c_complex z) {
     std::complex<f2c_real> cz(z.r, z.i);
     auto r = std::sqrt(cz);
     return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
 }
-inline f2c_dcomplex f2c_csqrt(f2c_dcomplex z) {
+inline f2c_dcomplex csqrt(f2c_dcomplex z) {
     std::complex<f2c_double> cz(z.r, z.i);
     auto r = std::sqrt(cz);
     return {r.real(), r.imag()};
@@ -614,12 +610,12 @@ inline f2c_ptr_int loc(T* x) {
 
 // ── MALLOC / FREE — Cray pointer allocation ────────────────────
 // Size and pointer arguments are f2c_ptr_int for address compatibility.
-inline f2c_ptr_int fortran_malloc(f2c_ptr_int size) {
+inline f2c_ptr_int malloc(f2c_ptr_int size) {
     return reinterpret_cast<f2c_ptr_int>(
         std::malloc(static_cast<size_t>(size)));
 }
 
-inline void fortran_free(int64_t ptr) {
+inline void free(int64_t ptr) {
     std::free(reinterpret_cast<void*>(static_cast<uintptr_t>(ptr)));
 }
 

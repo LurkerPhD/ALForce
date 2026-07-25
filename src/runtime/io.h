@@ -1473,7 +1473,7 @@ struct inquire_file_builder {
     static std::string _norm_path(const std::string& p) {
 #ifdef _POSIX_C_SOURCE
         char* rp = realpath(p.c_str(), nullptr);
-        if (rp) { std::string s(rp); free(rp); return s; }
+        if (rp) { std::string s(rp); ::free(rp); return s; }
 #endif
         return p;
     }

@@ -215,13 +215,33 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
 
     label_stmts: List[CppStatement] = []
     all_entry_targets = entry_label_targets | entry_hir_targets
+    # For each label referenced by the entry but defined before it,
+    # include the label AND all statements that follow it up to the
+    # entry point — they are shared code reachable via goto.
+    added_label_positions: Set[int] = set()
     for i in range(0, body_index):
         stmt = hu.body[i]
         label = getattr(stmt, 'label', 0)
         if label and label in all_entry_targets:
-            label_stmts.append(CppLabel(label=label))
+            if i not in added_label_positions:
+                # Include label + all non-declaration statements from
+                # this position up to body_index
+                for j in range(i, body_index):
+                    s = hu.body[j]
+                    # Skip HirEntry nodes and already-inherited declarations
+                    if type(s).__name__ == 'HirEntry':
+                        continue
+                    if isinstance(s, HirDeclaration):
+                        continue
+                    lowered = pass_inst._lower_hir_stmt(s, hu, ctx, entry_declared)
+                    if lowered:
+                        if isinstance(lowered, list):
+                            label_stmts.extend(lowered)
+                        else:
+                            label_stmts.append(lowered)
+                added_label_positions.add(i)
 
-    entry_body = inherited_decls + label_stmts + entry_implicit_decls + entry_body
+    entry_body = inherited_decls + entry_implicit_decls + entry_body + label_stmts
 
     # ── Return variable declaration ──
     if is_func:

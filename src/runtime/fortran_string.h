@@ -906,7 +906,7 @@ inline void getarg(f2c_integer idx, fstring_view buf) {
 // Executes a shell command and returns the exit status.
 // Converts the fstring command to a null-terminated C string for std::system().
 template<size_t N>
-inline f2c_integer fortran_system(f2c::fstring<N>& cmd) {
+inline f2c_integer system(f2c::fstring<N>& cmd) {
     std::string cmd_str = cmd.to_string();
     return static_cast<f2c_integer>(std::system(cmd_str.c_str()));
 }

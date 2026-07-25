@@ -90,7 +90,7 @@ class CppBinaryOp(CppExpression):
     def render(self, emit_type: EmitTypeFn = None) -> str:
         l = self.left.render(emit_type) if self.left else ""
         r = self.right.render(emit_type) if self.right else ""
-        return f"({l}{self.op}{r})"
+        return f"{l}{self.op}{r}"
 
 
 @dataclass

@@ -20,6 +20,7 @@ from src.cpp_ir.nodes import (
     CppFor, CppIf, CppWhile, CppGoto, CppLabel, CppSwitch, CppCase,
     CppGlobalVar, CppCommonBlock, CppCommonMember,
     CppDataInit, CppLambda, CppStructDef, CppStructMember,
+    CppWriteStmt, CppReadStmt,
 )
 from src.cpp_ir.expressions import CppExpression
 from src.abi.mangle import compiler_header_macros
@@ -123,6 +124,61 @@ def _emit_global_var(stmt: CppGlobalVar, lines: List[str], indent: int):
     lines.append("    " * indent + f"{prefix}{type_str} {stmt.name}{init};")
 
 
+def _emit_write(stmt: CppWriteStmt, lines: List[str], indent: int):
+    """Emit a WRITE/PRINT I/O statement.
+
+    Emits: f2c::write(unit, fmt), item1, item2, ...;
+    With iostat/err: builds a temp variable and chains .iostat() / .ok.
+    """
+    write_call = f"f2c::write({stmt.unit}"
+    if stmt.fmt and stmt.fmt != "*":
+        write_call += f", {stmt.fmt}"
+    write_call += ")"
+
+    item_renders = [item.render(emit_type) for item in stmt.items if item is not None]
+    if stmt.iostat_var or stmt.err_label:
+        var = "_f2c_w"
+        chain = write_call
+        if item_renders:
+            chain += ", " + ", ".join(item_renders)
+        indent_str = "    " * indent
+        lines.append(f"{indent_str}auto {var} = {chain};")
+        if stmt.iostat_var:
+            lines.append(f"{indent_str}{var}.iostat({stmt.iostat_var});")
+        if stmt.err_label:
+            lines.append(f"{indent_str}if (!{var}.ok()) goto label_{stmt.err_label};")
+    elif item_renders:
+        lines.append("    " * indent + f"{write_call}, {', '.join(item_renders)};")
+    else:
+        lines.append("    " * indent + f"{write_call};")
+
+
+def _emit_read(stmt: CppReadStmt, lines: List[str], indent: int):
+    """Emit a READ I/O statement.
+
+    Emits: f2c::read(unit, fmt), item1, item2, ...;
+    """
+    read_call = f"f2c::read({stmt.unit}"
+    if stmt.fmt and stmt.fmt != "*":
+        read_call += f", {stmt.fmt}"
+    read_call += ")"
+
+    item_renders = [item.render(emit_type) for item in stmt.items if item is not None]
+    var = "_f2c_r"
+    indent_str = "    " * indent
+    chain = read_call
+    if item_renders:
+        chain += ", " + ", ".join(item_renders)
+    lines.append(f"{indent_str}auto {var} = {chain};")
+    if stmt.iostat_var:
+        lines.append(f"{indent_str}{var}.iostat({stmt.iostat_var});")
+    lines.append(f"{indent_str}{var}._consume_record();")
+    if stmt.err_label:
+        lines.append(f"{indent_str}if (!{var}.ok()) goto label_{stmt.err_label};")
+    if stmt.end_label:
+        lines.append(f"{indent_str}if ({var}.end()) goto label_{stmt.end_label};")
+
+
 def _emit_statement(stmt: CppStatement, lines: List[str], indent: int):
     """Dispatch to the right emitter based on type."""
     if isinstance(stmt, CppCompound):
@@ -167,6 +223,10 @@ def _emit_statement(stmt: CppStatement, lines: List[str], indent: int):
         lines.append("    " * indent + "};")
     elif isinstance(stmt, CppDataInit):
         lines.append("    " * indent + f"// DATA: {stmt.target} = {stmt.value}")
+    elif isinstance(stmt, CppWriteStmt):
+        _emit_write(stmt, lines, indent)
+    elif isinstance(stmt, CppReadStmt):
+        _emit_read(stmt, lines, indent)
 
 
 # ── Function emission ───────────────────────────────────────────

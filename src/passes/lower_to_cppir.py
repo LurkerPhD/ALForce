@@ -168,6 +168,8 @@ class LowerToCppIRPass(Pass):
         ctx._cpp_units = cpp_units
         ctx._shared_headers = shared
         ctx._lower_errors = errors
+        if errors:
+            return PassResult.failure(self._dc, partial_output=input_data)
         return PassResult.success(input_data)
 
     # ── Path 1: Direct HIR lowering ──────────────────────────────────
@@ -605,11 +607,16 @@ class LowerToCppIRPass(Pass):
             shared_labels = getattr(self, '_shared_terminal_labels', set())
             is_continue = isinstance(stmt, HirContinue)
             if stmt.label in shared_labels and not is_continue:
-                return self._lower_hir_stmt(stmt, hu, ctx, declared)
+                inner = self._lower_hir_stmt(stmt, hu, ctx, declared)
+                return inner
             if isinstance(stmt, HirFormat):
                 return None
             lbl_stmt = CppLabel(label=stmt.label)
+            # Clear label before recursion to prevent infinite loop
+            saved_label = stmt.label
+            stmt.label = 0
             inner = self._lower_hir_stmt(stmt, hu, ctx, declared)
+            stmt.label = saved_label
             if inner:
                 return [lbl_stmt] + (inner if isinstance(inner, list) else [inner])
             return [lbl_stmt]

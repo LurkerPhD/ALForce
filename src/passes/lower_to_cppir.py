@@ -955,6 +955,30 @@ class LowerToCppIRPass(Pass):
                 ))
                 existing_var_names.add(parent_ret_name)
 
+        # Inherit parent params as local variables if not declared as entry params
+        # (e.g., ENTRY ENT with no params shares body that references parent's N, M, A)
+        for hp in hu.params:
+            pname = hp.name.lower()
+            if pname in skip_names or pname in existing_var_names:
+                continue
+            # Resolve type
+            ptype = hp.cpp_type
+            if ptype is None or (hasattr(ptype, 'name') and ptype.name == 'void'):
+                gs = getattr(ctx, 'global_symbols', {})
+                gs_sym = gs.get(pname)
+                if gs_sym and gs_sym.cpp_type:
+                    ptype = gs_sym.cpp_type
+                else:
+                    first = pname[0] if pname else 'i'
+                    type_name = "f2c_integer" if first in 'ijklmn' else "f2c_real"
+                    ptype = CppFundamentalType(type_name, ctx.int_width if first in 'ijklmn' else ctx.real_width)
+            entry_implicit_decls.append(CppVarDecl(
+                name=_safe_ident(pname),
+                type=ptype,
+                init="{0}",
+            ))
+            existing_var_names.add(pname)
+
         # Include label definitions referenced by entry body but defined before body_index
         entry_label_targets = set()
         # Scan entry body for all HirGoto targets

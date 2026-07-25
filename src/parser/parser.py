@@ -3264,7 +3264,13 @@ class FortranParser:
     def parse_call(self) -> Call:
         """Parse CALL statement."""
         self.advance()  # CALL
-        name = self.advance().value
+        name_token = self.advance()
+        name = name_token.value
+        # Fortran ignores spaces in subroutine names: merge consecutive
+        # IDENTIFIER/KEYWORD/INTEGER_LIT tokens (e.g. "A4 2 K8" → "A42K8").
+        while self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD, TokenKind.INTEGER_LIT):
+            _next = self.advance()
+            name += _next.value
 
         args = []
         alt_labels = []

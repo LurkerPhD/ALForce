@@ -81,6 +81,8 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
 
     # ── Pad with nullptrs ──
     if not call_args and not alt_returns:
+        if name in ctx.contained_names:
+            return [CppExprStmt(expr_obj=CppFunctionCall(name=name, args=[]))]
         return [CppExprStmt(expr_obj=CppF2CAbiCall(name=name, args=[]))]
 
     func_hu = next((hu for hu in ctx.all_hir_units if hu.name.lower() == name), None)

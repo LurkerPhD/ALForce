@@ -51,9 +51,12 @@ class ForwardDeclPass(Pass):
 
         # ── Build all unit names (for exclusion) ──
         all_units_lower = {hu.name.lower() for hu in h_units if hu.name}
+        # Separate set of locally-defined unit names (before adding EXTERNAL below)
+        h_unit_names = set(all_units_lower)
         for hu in h_units:
             for entry in getattr(hu, 'entries', []):
                 all_units_lower.add(entry.name.lower())
+                h_unit_names.add(entry.name.lower())
         # Also add EXTERNAL-declared functions
         all_param_names: Set[str] = set()
         for hu in h_units:
@@ -98,6 +101,9 @@ class ForwardDeclPass(Pass):
                     continue
                 if name.upper() in INTRINSIC_NAMES:
                     continue
+                # Skip if locally defined (the function body provides the correct impl)
+                if name in h_unit_names:
+                    continue
                 ret = self._resolve_ret_type(name, sym, gs, impl_types, h_units)
                 n_args = call_arg_counts.get(name, 1)
                 sig = f"{ret} F2C_ABI_PROC({name})({', '.join(['void*'] * n_args)});"
@@ -129,9 +135,15 @@ class ForwardDeclPass(Pass):
     def _resolve_ret_type(name: str, sym, gs: dict, impl_types: dict,
                           h_units: list) -> str:
         """Determine the C++ return type for a function name."""
+        from src.cpp_ir.cpp_types import CppStringType
+
         # 1) From HirSymbol.cpp_type
         if sym and not is_void_cpp_type(sym.cpp_type):
-            return sym.cpp_type.name
+            # CppStringType: CHARACTER function → hidden-parameter ABI → void
+            if isinstance(sym.cpp_type, CppStringType):
+                return "void"
+            if hasattr(sym.cpp_type, 'name'):
+                return sym.cpp_type.name
 
         # 2) Check if it's a SUBROUTINE ENTRY → void
         for hu in h_units:

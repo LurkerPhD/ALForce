@@ -175,6 +175,29 @@ class FortranASTToHIRPass(Pass):
                 hir.return_type = CppFundamentalType("f2c_double", 8)
             elif ret_type == "LOGICAL":
                 hir.return_type = CppFundamentalType("f2c_logical", 4)
+            elif not ret_type:
+                # No explicit return type in function header — scan body
+                # declarations for a variable matching the function name.
+                func_name = unit.get("name", "").lower()
+                result_name = unit.get("result_name", "").lower()
+                for item in unit.get("body", []):
+                    if isinstance(item, dict) and item.get("__type__") == "Declaration":
+                        var_type = item.get("var_type", "")
+                        for vi in item.get("variables", []):
+                            vname = vi.get("name", "").lower()
+                            if vname == func_name or vname == result_name:
+                                if var_type == "CHARACTER":
+                                    char_len = vi.get("char_len", 1) or 1
+                                    hir.return_type = CppStringType(length=char_len)
+                                elif var_type == "INTEGER":
+                                    hir.return_type = CppFundamentalType("f2c_integer", 4)
+                                elif var_type == "REAL":
+                                    hir.return_type = CppFundamentalType("f2c_real", 4)
+                                elif var_type in ("DOUBLE PRECISION", "DOUBLE"):
+                                    hir.return_type = CppFundamentalType("f2c_double", 8)
+                                elif var_type == "LOGICAL":
+                                    hir.return_type = CppFundamentalType("f2c_logical", 4)
+                                break
 
         # CONTAINS (recursive)
         for child in unit.get("contains", []):

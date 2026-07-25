@@ -102,6 +102,9 @@ class LowerToCppIRPass(Pass):
         h_units = getattr(ctx, 'hir_units', [])
         self._all_hir_units = h_units
         self._all_unit_names = {hu.name.lower() for hu in h_units if hu.name}
+        # Track which units are functions (return values) vs subroutines
+        self._all_func_names = {hu.name.lower() for hu in h_units
+                                if hu.name and hu.kind == HirUnitKind.FUNCTION}
         # Also add ENTRY point names
         for hu in h_units:
             for entry in getattr(hu, 'entries', []):
@@ -1826,10 +1829,11 @@ class LowerToCppIRPass(Pass):
                 # Try void* ABI (one void* per arg)
                 void_args = [f"f2c_arg({s})" if s else "nullptr" for s in arg_strs]
                 return f"(*reinterpret_cast<f2c_real(*)({', '.join(['void*'] * max(len(void_args), 1))})>({ptr_name}))({', '.join(void_args)})"
-            # External character function: return the C++ expression string directly,
-            # which _transform_io_item handles as a raw string (bypassing expr_str).
+            # External character/function call in I/O:
+            # Emit raw C++ expression string for the function call.
             all_unit_names = getattr(self, '_all_unit_names', set())
             if expr.name.lower() in all_unit_names:
+                func_names = getattr(self, '_all_func_names', set())
                 arg_strs = []
                 for a in expr.args:
                     ea = a.expr if hasattr(a, 'expr') else a
@@ -1840,7 +1844,12 @@ class LowerToCppIRPass(Pass):
                         arg_strs.append(f"{a_str}.data()")
                     else:
                         arg_strs.append(f"f2c_arg({a_str})")
-                func_call = f"F2C_ABI_PROC({expr.name.lower()})({', '.join(arg_strs)})"
+                # FUNCTION calls return a value; SUBROUTINE calls are side-effect-only
+                if expr.name.lower() in func_names:
+                    # Use directly-mangled name (fun_) for function calls
+                    func_call = f"{expr.name.lower()}_({', '.join(arg_strs)})"
+                else:
+                    func_call = f"F2C_ABI_PROC({expr.name.lower()})({', '.join(arg_strs)})"
                 return func_call  # raw string — _transform_io_item returns it as-is
             # Statement function: use the raw C++ expression (no mangling)
             stmt_funcs = getattr(self, '_stmt_func_names', set())

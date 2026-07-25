@@ -329,6 +329,13 @@ class SymbolCollectorPass(Pass):
                     sym = self._symbols[vname]
                 else:
                     ft = vi.get("type", "")
+                    # Apply implicit typing for COMMON members without explicit types
+                    if not ft:
+                        # Use explicit IMPLICIT rules if present, else apply Fortran default
+                        if self._implicit_rules:
+                            ft = self._implicit_rules.get(vname[0], "REAL") if vname else "REAL"
+                        else:
+                            ft = "INTEGER" if vname and vname[0] in 'ijklmn' else "REAL"
                     dims_raw = vi.get("dimension", [])
                     dims = self._parse_dims(dims_raw, getattr(self, '_param_values', {}))
                     cl = vi.get("char_len", 0) or length

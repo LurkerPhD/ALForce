@@ -1399,7 +1399,23 @@ class LowerToCppIRPass(Pass):
             # Check if the declaration itself has array info; if not, check global_symbols
             # (handles standalone DIMENSION statements not in the HIR)
             has_decl_array = sym.is_array and sym.dimensions
-            if not has_decl_array and vname in ctx.global_symbols:
+            has_unresolved_dims = has_decl_array and all(
+                (d.upper is None or d.upper == 0) for d in sym.dimensions)
+            # Check if the declaration itself has array info; if not, check global_symbols
+            # (handles standalone DIMENSION statements not in the HIR, and PARAMETER-
+            # resolved dimensions that the HIR couldn't resolve, e.g. integer a(ld)
+            # where ld is a PARAMETER).
+            has_decl_array = sym.is_array and sym.dimensions
+            has_unresolved_dims = has_decl_array and all(
+                (d.upper is None or d.upper == 0) for d in sym.dimensions)
+            is_gs_array = isinstance(cpp_type, CppArrayType)
+            gs_can_override = is_gs_array and has_unresolved_dims
+            if (not has_decl_array or has_unresolved_dims or gs_can_override) and vname in ctx.global_symbols:
+                gs = ctx.global_symbols[vname]
+                if gs.is_array and gs.dimensions and (not isinstance(cpp_type, CppArrayType) or has_unresolved_dims):
+                    extents = [str(d.upper) if d.upper else "1" for d in gs.dimensions]
+                    cpp_type = CppArrayType(element_type=cpp_type.element_type if isinstance(cpp_type, CppArrayType) else cpp_type, extents=extents)
+                    sym.is_array = True
                 gs = ctx.global_symbols[vname]
                 if gs.is_array and gs.dimensions and not isinstance(cpp_type, CppArrayType):
                     extents = [str(d.upper) if d.upper else "1" for d in gs.dimensions]

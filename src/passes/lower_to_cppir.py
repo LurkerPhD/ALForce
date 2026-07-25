@@ -1635,6 +1635,11 @@ class LowerToCppIRPass(Pass):
                     arg_strs.append(f"&{arg}" if arg else "nullptr")
             return [CppExprStmt(expr_obj=CppRawExpr(
                 text=f"f2c::etime({', '.join(arg_strs)})"))]
+        # Intrinsic subroutine exit(N) → std::exit(N)
+        if name == "exit":
+            arg = self._hir_expr_str(stmt.args[0]) if stmt.args else "0"
+            return [CppExprStmt(expr_obj=CppRawExpr(
+                text=f"std::exit({arg})"))]
         assumed_char = getattr(ctx, 'assumed_char_params', {}) or {}
         callee_ac = assumed_char.get(name, [])
         ac_set = set(callee_ac)

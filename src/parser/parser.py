@@ -4354,8 +4354,22 @@ class FortranParser:
 
     def _parse_io_specifier_value(self, io: IoStatement, spec: str):
         """Parse the value of an I/O specifier (OPEN, CLOSE, REWIND, etc.)."""
+        spec_map = {
+            "UNIT": "unit", "FMT": "fmt", "REC": "rec", "END": "end_label",
+            "ERR": "err_label", "IOSTAT": "iostat_var", "FILE": "file",
+            "STATUS": "status", "ACCESS": "access", "FORM": "form",
+            "RECL": "recl", "BLANK": "blank", "POSITION": "position",
+            "ACTION": "action", "DELIM": "delim", "PAD": "pad",
+            "ADVANCE": "advance", "NML": "nml_group",
+            "POS": "pos",
+        }
+        attr = spec_map.get(spec, spec.lower())
         if self.peek().kind == TokenKind.STRING_LIT:
-            val = self.advance().value.strip("'\"")
+            val = self.advance().value
+            # For FILE/NAME, preserve Fortran quotes to distinguish string
+            # literals from variable references.
+            if attr not in ("file", "name"):
+                val = val.strip("'\"")
         elif self.peek().kind == TokenKind.INTEGER_LIT:
             val = int(self.advance().value)
         elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
@@ -4374,16 +4388,6 @@ class FortranParser:
         else:
             val = self.advance().value
 
-        spec_map = {
-            "UNIT": "unit", "FMT": "fmt", "REC": "rec", "END": "end_label",
-            "ERR": "err_label", "IOSTAT": "iostat_var", "FILE": "file",
-            "STATUS": "status", "ACCESS": "access", "FORM": "form",
-            "RECL": "recl", "BLANK": "blank", "POSITION": "position",
-            "ACTION": "action", "DELIM": "delim", "PAD": "pad",
-            "ADVANCE": "advance", "NML": "nml_group",
-            "POS": "pos",
-        }
-        attr = spec_map.get(spec, spec.lower())
         setattr(io, attr, val)
 
     def _parse_inquire_specifier_value(self, io: IoStatement, spec: str):

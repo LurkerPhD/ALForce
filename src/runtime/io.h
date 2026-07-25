@@ -220,6 +220,7 @@ inline open_builder open() {
 struct close_builder {
     int unit;
     const char* status_ = nullptr;
+    mutable iostat_var iostat_ptr_;
 
     explicit close_builder(int u) : unit(u) {}
     close_builder(const close_builder&) = delete;
@@ -227,8 +228,12 @@ struct close_builder {
 
     close_builder& status(const char* s) { status_ = s; return *this; }
 
+    template<typename T>
+    close_builder& iostat(T& v) { iostat_ptr_.bind(v); return *this; }
+
     ~close_builder() {
         units().close_unit(unit, status_);
+        iostat_ptr_.assign(0);
     }
 };
 

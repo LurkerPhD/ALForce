@@ -66,6 +66,15 @@ def transform_io(stmt: dict, ctx: LoweringContext,
         return _transform_open(stmt, unit, ctx)
     elif io_type == "close":
         actual_unit = _resolve_unit(unit)
+        iostat_var_val = stmt.get("iostat_var", "")
+        if iostat_var_val:
+            iostat_name = _safe_ident(iostat_var_val.lower())
+            var_name = f"_f2c_cl_{ctx.cat_counter}"
+            ctx.cat_counter += 1
+            return [CppExprStmt(
+                expr_obj=CppRawExpr(text=f"auto {var_name} = f2c::close({actual_unit})")),
+                CppExprStmt(
+                    expr_obj=CppRawExpr(text=f"{var_name}.iostat({iostat_name})"))]
         return [CppExprStmt(expr_obj=CppRawExpr(text=f"f2c::close({actual_unit})"))]
     elif io_type == "rewind":
         actual_unit = _resolve_unit(unit)
@@ -366,15 +375,25 @@ def _transform_open(stmt: dict, unit, ctx: LoweringContext) -> List[CppStatement
                               "YES", "NO", "READ", "WRITE", "READWRITE",
                               "FORMATTED", "UNFORMATTED", "ZERO", "UNDEFINED", "NULL",
                               "ASIS", "REWIND"}
-            if val.upper() in _open_keywords or (isinstance(val, str) and val.startswith("'")):
-                chain.append(f'.{key}("{val}")')
-            elif isinstance(val, str) and key in ("file", "name") and (val.startswith("'") or val.startswith('"')):
-                chain.append(f'.{key}("{val}")')
-            elif isinstance(val, str) and key in ("file", "name"):
-                # Variable reference or bare string — pass as expression (no quotes)
-                chain.append(f".{key}({val.lower()})")
+            raw = val
+            # Strip Fortran quotes from string values
+            if isinstance(raw, str) and len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
+                raw = raw[1:-1]
+            if raw.upper() in _open_keywords:
+                chain.append(f'.{key}("{raw}")')
+            elif key in ("file", "name"):
+                if isinstance(val, str) and len(val) >= 2 and (val[0] == "'" or val[0] == '"'):
+                    chain.append(f'.{key}("{raw}")')
+                else:
+                    # Variable reference or bare string — pass as expression (no quotes)
+                    chain.append(f".{key}({val.lower()})")
             else:
-                chain.append(f".{key}({val.lower()})")
+                chain.append(f".{key}({raw.lower()})")
+    # Handle iostat separately (it's a variable, not a string specifier)
+    iostat_var = stmt.get("iostat_var", "")
+    if iostat_var:
+        iostat_name = _safe_ident(iostat_var.lower())
+        chain.append(f".iostat({iostat_name})")
     return [CppExprStmt(expr_obj=CppRawExpr(text="".join(chain)))]
 
 

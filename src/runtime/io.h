@@ -1227,8 +1227,19 @@ struct read_builder {
 };
 
 // ── Factory functions ──
+inline read_builder read(int unit, const char* fmt) {
+    return read_builder(units().get_fp(unit), fmt, unit);
+}
+
 inline read_builder read(int unit) {
-    return read_builder(units().get_fp(unit), unit);
+    auto r = read_builder(units().get_fp(unit), unit);
+    // Auto-detect unformatted mode from unit info
+    try {
+        auto& _i = units().get_info(unit);
+        if (strcasecmp(_i.form.c_str(), "UNFORMATTED") == 0)
+            r.is_unformatted = true;
+    } catch (...) {}
+    return r;
 }
 
 // Read from internal file (CHARACTER variable)
@@ -1267,10 +1278,6 @@ inline read_builder read_str(const std::string& buf, const char* fmt = nullptr) 
         read_builder r(fp); r.owns_fp = true;
         return r;
     }
-}
-
-inline read_builder read(int unit, const char* fmt) {
-    return read_builder(units().get_fp(unit), fmt, unit);
 }
 
 // ═══════════════════════════════════════════════════════════════

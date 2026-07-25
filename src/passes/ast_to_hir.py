@@ -347,6 +347,7 @@ class FortranASTToHIRPass(Pass):
                 delim=node.get("delim", "") or "",
                 pad=node.get("pad", "") or "",
                 blank=node.get("blank", "") or "",
+                pos=node.get("pos", 0) or 0,
                 err_label=node.get("err_label", 0),
                 end_label=node.get("end_label", 0),
                 iostat_var=node.get("iostat_var", ""),

@@ -261,6 +261,7 @@ def _transform_read(stmt: dict, unit, fmt, io_list: list,
     iostat_var = stmt.get("iostat_var", "")
     internal_file = stmt.get("internal_file", None)
     rec = stmt.get("rec")
+    pos = stmt.get("pos", 0)
     iostat_name = _safe_ident(iostat_var.lower()) if iostat_var else ""
 
     if internal_file:
@@ -278,16 +279,21 @@ def _transform_read(stmt: dict, unit, fmt, io_list: list,
         else:
             read_base = f"f2c::read({actual_unit})"
     else:
-        rec = stmt.get("rec")
         if iostat_var:
             iostat_name = _safe_ident(iostat_var.lower())
-            if rec is not None:
+            if pos:
+                pos_str = str(pos) if isinstance(pos, (int, str)) else _safe_ident(str(pos)).lower()
+                read_base = f"f2c::read({actual_unit}).pos({pos_str}).iostat({iostat_name})"
+            elif rec is not None:
                 rec_str = str(rec) if isinstance(rec, (int, str)) else _safe_ident(str(rec)).lower()
                 read_base = f"f2c::read({actual_unit}).rec({rec_str}).iostat({iostat_name})"
             elif fmt_str:
                 read_base = f"f2c::read({actual_unit}, {fmt_str}).iostat({iostat_name})"
             else:
                 read_base = f"f2c::read({actual_unit}).iostat({iostat_name})"
+        elif pos:
+            pos_str = str(pos) if isinstance(pos, (int, str)) else _safe_ident(str(pos)).lower()
+            read_base = f"f2c::read({actual_unit}).pos({pos_str})"
         elif rec is not None:
             rec_str = str(rec) if isinstance(rec, (int, str)) else _safe_ident(str(rec)).lower()
             if fmt_str:
@@ -320,6 +326,10 @@ def _transform_read(stmt: dict, unit, fmt, io_list: list,
         inner_stmts.append(CppExprStmt(
             expr_obj=CppRawExpr(text=f"auto {var_name} = {split_base}")))
         # Chain specifiers separately to avoid copy-constructing the non-copyable read_builder
+        if pos:
+            pos_str = str(pos) if isinstance(pos, (int, str)) else _safe_ident(str(pos)).lower()
+            inner_stmts.append(CppExprStmt(
+                expr_obj=CppRawExpr(text=f"{var_name}.pos({pos_str})")))
         if rec is not None:
             rec_str = str(rec) if isinstance(rec, (int, str)) else _safe_ident(str(rec)).lower()
             inner_stmts.append(CppExprStmt(
@@ -382,7 +392,7 @@ def _transform_open(stmt: dict, unit, ctx: LoweringContext) -> List[CppStatement
                               "DIRECT", "SEQUENTIAL", "APPEND", "UNFORMATTED",
                               "YES", "NO", "READ", "WRITE", "READWRITE",
                               "FORMATTED", "UNFORMATTED", "ZERO", "UNDEFINED", "NULL",
-                              "ASIS", "REWIND"}
+                              "ASIS", "REWIND", "STREAM"}
             raw = val
             # Strip Fortran quotes from string values
             if isinstance(raw, str) and len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):

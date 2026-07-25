@@ -2274,10 +2274,12 @@ class LowerToCppIRPass(Pass):
             "delim": getattr(stmt, 'delim', '') or '',
             "pad": getattr(stmt, 'pad', '') or '',
             "blank": getattr(stmt, 'blank', '') or '',
+            "pos": getattr(stmt, 'pos', 0) or 0,
+            # err_label already added above
             "internal_file": stmt.internal_file,
         }
         # Clean None values
-        io_dict = {k: v for k, v in io_dict.items() if v is not None and v != ""}
+        io_dict = {k: v for k, v in io_dict.items() if v is not None and v != "" and v != 0}
 
         lctx = LoweringContext(
             format_labels=getattr(ctx, 'format_labels', {}) or {},

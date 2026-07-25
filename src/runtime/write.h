@@ -1316,6 +1316,18 @@ struct write_builder {
         }
     }
 
+    // ── List-directed constructor (with unformatted flag) ──
+    explicit write_builder(FILE* f, int u, bool uf) : fp(f), unit_num(u), is_unformatted(uf) {
+        f2c_write_depth++;
+        if (f2c_write_depth > 1) {
+            _nested = true;
+        }
+        // Check write access at construction time
+        if (f && u > 0 && !units().can_write(u)) {
+            write_error = true;
+        }
+    }
+
     write_builder(const write_builder&) = delete;
     write_builder& operator=(const write_builder&) = delete;
 
@@ -2448,6 +2460,13 @@ inline void f2c_flush_fortran_unit(int unit) {
 
 inline __attribute__((noinline)) write_builder write(int unit) {
     f2c_flush_fortran_unit(unit);
+    // Auto-detect unformatted mode from unit info
+    try {
+        auto& _i = units().get_info(unit);
+        if (strcasecmp(_i.form.c_str(), "UNFORMATTED") == 0) {
+            return write_builder(units().get_fp(unit), unit, true);
+        }
+    } catch (...) {}
     return write_builder(units().get_fp(unit), unit);
 }
 

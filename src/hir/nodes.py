@@ -286,6 +286,7 @@ class HirIoStmt(HirStmt):
     fmt: str = ""                        # format string or "*"
     fmt_label: int = 0                   # FORMAT label reference
     rec: Any = None                      # direct-access record number
+    pos: int = 0                         # stream position (POS=)
     io_list: List[HirExpr] = field(default_factory=list)
     internal_file: Any = None            # CHARACTER variable for internal I/O
     # ── OPEN/CLOSE specifiers ──

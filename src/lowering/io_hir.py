@@ -210,7 +210,7 @@ def lower_io(stmt, ctx: LowerContext,
                           iostat_var, err_label, end_label,
                           rec_str, internal_file_str)
     elif io_type == "OPEN":
-        return _lower_open(stmt, unit)
+        return _lower_open(stmt, unit, ctx)
     elif io_type == "CLOSE":
         return _lower_close(stmt, unit)
     elif io_type == "INQUIRE":
@@ -324,11 +324,16 @@ def _lower_read(stmt, ctx: LowerContext,
 # OPEN lowering
 # ═══════════════════════════════════════════════════════════════════
 
-def _lower_open(stmt, unit: str) -> List[CppStatement]:
+def _lower_open(stmt, unit: str, ctx: LowerContext = None) -> List[CppStatement]:
     """Lower OPEN to CppOpenStmt with all specifiers."""
+    file_expr = None
+    file_raw = getattr(stmt, 'file', '') or ''
+    if hasattr(stmt, 'file_expr') and stmt.file_expr is not None and ctx is not None:
+        file_expr = lower_expr(stmt.file_expr, ctx)
     return [CppOpenStmt(
         unit=unit,
-        file=getattr(stmt, 'file', '') or '',
+        file=file_raw,
+        file_expr=file_expr,
         status=getattr(stmt, 'status', '') or '',
         access=getattr(stmt, 'access', '') or '',
         form=getattr(stmt, 'form', '') or '',

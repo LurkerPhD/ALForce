@@ -323,7 +323,8 @@ class HirIoStmt(HirStmt):
     io_list: List[HirExpr] = field(default_factory=list)
     internal_file: Any = None            # CHARACTER variable for internal I/O
     # ── OPEN/CLOSE specifiers ──
-    file: str = ""
+    file: str = ""  # string literal filename (with Fortran quotes preserved)
+    file_expr: Optional[HirExpr] = None  # character expression for FILE=
     status: str = ""
     access: str = ""
     form: str = ""

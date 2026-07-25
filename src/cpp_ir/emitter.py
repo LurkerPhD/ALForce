@@ -293,7 +293,9 @@ def _emit_open(stmt: CppOpenStmt, lines: List[str], indent: int):
     else:
         parts = ["f2c::open(6)"]
 
-    if stmt.file:
+    if stmt.file_expr:
+        parts.append(f".file({stmt.file_expr.render()})")
+    elif stmt.file:
         parts.append(f'.file("{stmt.file}")' if not stmt.file.startswith("f2c::") and '(' not in stmt.file
                      else f".file({stmt.file})")
     if stmt.status:

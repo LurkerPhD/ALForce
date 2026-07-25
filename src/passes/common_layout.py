@@ -67,6 +67,14 @@ class CommonLayoutPass(Pass):
                     # Resolve Fortran type from CppType if not stored
                     if sym.fortran_type:
                         vtype = sym.fortran_type
+                        # Preserve character length (e.g. "CHARACTER" → "CHARACTER*80")
+                        if vtype == "CHARACTER" and hasattr(sym, 'cpp_type') and sym.cpp_type:
+                            from src.cpp_ir.cpp_types import CppStringType, CppArrayType
+                            ct = sym.cpp_type
+                            if isinstance(ct, CppStringType) and ct.length > 1:
+                                vtype = f"CHARACTER*{ct.length}"
+                            elif isinstance(ct, CppArrayType) and isinstance(ct.element_type, CppStringType) and ct.element_type.length > 1:
+                                vtype = f"CHARACTER*{ct.element_type.length}"
                     elif hasattr(sym.cpp_type, 'name') and sym.cpp_type.name:
                         cn = sym.cpp_type.name
                         if cn in ('f2c_integer', 'int', 'long'):
@@ -151,6 +159,12 @@ class CommonLayoutPass(Pass):
             return flags.real_width * 2
         if ftype in ("LOGICAL",):
             return flags.int_width
-        if ftype in ("CHARACTER",):
+        if ftype == "CHARACTER":
+            return 1
+        if ftype.startswith("CHARACTER*"):
+            import re
+            m = re.search(r'\*(\d+)', ftype)
+            if m:
+                return int(m.group(1))
             return 1
         return flags.int_width

@@ -381,9 +381,14 @@ class CppOpenStmt(CppStatement):
     """OPEN statement — typed specifiers for file opening.
 
     The emitter generates: f2c::open(unit).file("name").status("old")...;
+
+    ``file`` holds string literal filenames (emitted with quotes).
+    ``file_expr`` holds character expressions (emitted without quotes, e.g. variables).
+    Only one should be set at a time; ``file_expr`` takes precedence.
     """
     unit: str = ""
     file: str = ""
+    file_expr: Optional['CppExpression'] = None
     status: str = ""
     access: str = ""
     form: str = ""

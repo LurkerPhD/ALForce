@@ -360,6 +360,12 @@ class FortranASTToHIRPass(Pass):
             if not internal_file and isinstance(raw_unit, dict) and raw_unit.get("__type__") in ("Identifier", "FunctionCall"):
                 internal_file = raw_unit
 
+            raw_file = node.get("file", "") or ""
+            file_expr = None
+            if isinstance(raw_file, dict):
+                file_expr = self._convert_expr(raw_file)
+                raw_file = ""  # expression handled via file_expr
+
             return HirIoStmt(
                 io_type=node.get("io_type", ""),
                 unit=raw_unit,
@@ -369,7 +375,8 @@ class FortranASTToHIRPass(Pass):
                 internal_file=internal_file,
                 io_list=[self._convert_expr(i) for i in io_list_raw
                          if isinstance(i, dict)],
-                file=node.get("file", "") or "",
+                file=raw_file,
+                file_expr=file_expr,
                 status=node.get("status", "") or "",
                 access=node.get("access", "") or "",
                 form=node.get("form", "") or "",

@@ -76,8 +76,11 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
         if second is not None:
             call_args.append(second)
 
+    # ── Alternate return labels ──
+    alt_returns = getattr(stmt, 'alt_return_labels', []) or []
+
     # ── Pad with nullptrs ──
-    if not call_args:
+    if not call_args and not alt_returns:
         return [CppExprStmt(expr_obj=CppF2CAbiCall(name=name, args=[]))]
 
     func_hu = next((hu for hu in ctx.all_hir_units if hu.name.lower() == name), None)
@@ -111,7 +114,6 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
         call_expr = CppF2CAbiCall(name=name, args=call_args)
 
     # ── Alternate return handling ──
-    alt_returns = getattr(stmt, 'alt_return_labels', []) or []
     if alt_returns:
         ret_var = "_f2c_ret"
         ret_decl = CppVarDecl(

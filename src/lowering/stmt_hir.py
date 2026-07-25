@@ -504,7 +504,7 @@ def _lower_hir_do(stmt, hu, ctx: LowerContext, declared: dict,
     # Build the CppFor node
     if has_exit_goto:
         init = f"{var} = {start_s}"
-        decl = CppVarDecl(name=var, type=CppFundamentalType("f2c_integer", ctx.int_width), init="{0}")
+        decl = CppVarDecl(name=var, type=CppFundamentalType("f2c_integer", ctx.int_width))
         loop_cond = CppBinaryOp(left=CppVariableRef(name=var), op=comp_op, right=CppLiteral(value=end_s))
         loop = CppFor(init=init, cond_obj=loop_cond, incr=incr, body=body)
         result = [decl, loop]
@@ -896,14 +896,25 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
 
         cpp_type = sym.cpp_type
         if is_void_cpp_type(cpp_type):
+            # Fallback: look up from global_symbols (DeclResolutionPass writes there)
+            gs = ctx.global_symbols
+            gs_sym = gs.get(vname)
+            if gs_sym and not is_void_cpp_type(gs_sym.cpp_type):
+                cpp_type = gs_sym.cpp_type
+
+        if is_void_cpp_type(cpp_type):
             continue
 
         safe_name = _safe_ident(vname)
 
         if sym.is_array and sym.dimensions:
             from src.cpp_ir.cpp_types import CppArrayType as CArrType
-            extents = [str(d.upper) if d.upper and d.upper > 0 else "0" for d in sym.dimensions]
-            arr_type = CArrType(element_type=cpp_type, extents=extents)
+            if isinstance(cpp_type, CArrType):
+                # Already wrapped by DeclResolutionPass — use as-is
+                arr_type = cpp_type
+            else:
+                extents = [str(d.upper) if d.upper and d.upper > 0 else "0" for d in sym.dimensions]
+                arr_type = CArrType(element_type=cpp_type, extents=extents)
             stmts.append(CppVarDecl(name=safe_name, type=arr_type))
         elif sym.is_parameter:
             stmts.append(CppVarDecl(name=safe_name, type=cpp_type, is_constexpr=True,

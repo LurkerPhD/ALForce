@@ -65,8 +65,10 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int):
         elif is_string:
             lines.append("    " * indent + f"{prefix}{cpp_type_str} {stmt.name};{comment}")
             return
+        elif stmt.init is not None:
+            init = f" = {stmt.init}"
         else:
-            init = " = {0}"
+            init = ""
 
     comment = f"  // {stmt.comment}" if stmt.comment else ""
     lines.append("    " * indent + f"{prefix}{cpp_type_str} {stmt.name}{init};{comment}")

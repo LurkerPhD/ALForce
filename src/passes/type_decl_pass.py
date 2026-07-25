@@ -122,11 +122,10 @@ class TypeDeclPass(Pass):
                     extents=[str(d[-1]) if isinstance(d, list) else str(d) for d in dims],
                 )
             elif dims and new_type is None:
-                # Bare DIMENSION: type unknown, create array of default type
-                new_type = CppArrayType(
-                    element_type=CppFundamentalType("f2c_integer", 4),
-                    extents=[str(d[-1]) if isinstance(d, list) else str(d) for d in dims],
-                )
+                # Bare DIMENSION: type unknown — leave unset.
+                # SymbolCollectorPass + ImplicitResolverPass + DeclResolutionPass
+                # will assign the correct implicit type and wrap in CppArrayType.
+                pass
 
             # ── Merge with existing declaration ──
             existing = declared.get(vname)

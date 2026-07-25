@@ -181,8 +181,13 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                 first = pname[0] if pname else 'i'
                 type_name = "f2c_integer" if first in 'ijklmn' else "f2c_real"
                 ptype = CppFundamentalType(type_name, ctx.int_width if first in 'ijklmn' else ctx.real_width)
-        entry_implicit_decls.append(CppVarDecl(
-            name=_safe_ident(pname), type=ptype, init="{0}"))
+        # For array types, use constructor-based init with extents (no brace init)
+        if isinstance(ptype, CppArrayType) and ptype.extents:
+            entry_implicit_decls.append(CppVarDecl(
+                name=_safe_ident(pname), type=ptype))
+        else:
+            entry_implicit_decls.append(CppVarDecl(
+                name=_safe_ident(pname), type=ptype, init="{0}"))
         existing_var_names.add(pname)
 
     # ── Label definitions referenced from entry body ──
@@ -194,6 +199,10 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                 targets.add(s.neg_label)
                 targets.add(s.zero_label)
                 targets.add(s.pos_label)
+            # Alt-return labels are implicit GOTO targets
+            if hasattr(s, 'alt_return_labels') and s.alt_return_labels:
+                for lbl in s.alt_return_labels:
+                    targets.add(lbl)
             if hasattr(s, 'body') and isinstance(s.body, list):
                 _scan_goto_targets(s.body, targets)
             if hasattr(s, 'then_body') and isinstance(s.then_body, list):
@@ -204,6 +213,7 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     entry_label_targets = set()
     _scan_goto_targets(entry_body, entry_label_targets)
     entry_hir_targets = set()
+    from src.hir.nodes import HirCall as _HirCall
     for i in range(body_index, len(hu.body)):
         s = hu.body[i]
         if isinstance(s, HirGoto) and s.target_label:
@@ -212,36 +222,60 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
             entry_hir_targets.add(s.neg_label)
             entry_hir_targets.add(s.zero_label)
             entry_hir_targets.add(s.pos_label)
+        if isinstance(s, _HirCall) and s.alt_return_labels:
+            for lbl in s.alt_return_labels:
+                entry_hir_targets.add(lbl)
 
     label_stmts: List[CppStatement] = []
     all_entry_targets = entry_label_targets | entry_hir_targets
     # For each label referenced by the entry but defined before it,
     # include the label AND all statements that follow it up to the
     # entry point — they are shared code reachable via goto.
-    added_label_positions: Set[int] = set()
+    # Exclude labels already defined in the entry body to avoid duplication.
+    entry_body_labels: Set[int] = set()
+    for s in hu.body[body_index:]:
+        lbl = getattr(s, 'label', 0)
+        if lbl:
+            entry_body_labels.add(lbl)
+    # Collect all label positions before body_index, sorted ascending
+    pre_body_label_positions: List[tuple] = []  # (position, label_value)
     for i in range(0, body_index):
-        stmt = hu.body[i]
-        label = getattr(stmt, 'label', 0)
-        if label and label in all_entry_targets:
-            if i not in added_label_positions:
-                # Include label + all non-declaration statements from
-                # this position up to body_index
-                for j in range(i, body_index):
-                    s = hu.body[j]
-                    # Skip HirEntry nodes and already-inherited declarations
-                    if type(s).__name__ == 'HirEntry':
-                        continue
-                    if isinstance(s, HirDeclaration):
-                        continue
-                    lowered = pass_inst._lower_hir_stmt(s, hu, ctx, entry_declared)
-                    if lowered:
-                        if isinstance(lowered, list):
-                            label_stmts.extend(lowered)
-                        else:
-                            label_stmts.append(lowered)
-                added_label_positions.add(i)
+        s = hu.body[i]
+        lbl = getattr(s, 'label', 0)
+        if lbl and lbl in all_entry_targets and lbl not in entry_body_labels:
+            pre_body_label_positions.append((i, lbl))
+    pre_body_label_positions.sort()
+    for idx, (pos, lbl_val) in enumerate(pre_body_label_positions):
+        # Range end: next label position, or body_index
+        if idx + 1 < len(pre_body_label_positions):
+            range_end = pre_body_label_positions[idx + 1][0]
+        else:
+            range_end = body_index
+        for j in range(pos, range_end):
+            s = hu.body[j]
+            if type(s).__name__ == 'HirEntry':
+                continue
+            if isinstance(s, HirDeclaration):
+                continue
+            lowered = pass_inst._lower_hir_stmt(s, hu, ctx, entry_declared)
+            if lowered:
+                if isinstance(lowered, list):
+                    label_stmts.extend(lowered)
+                else:
+                    label_stmts.append(lowered)
 
     entry_body = inherited_decls + entry_implicit_decls + entry_body + label_stmts
+
+    # ── Deduplicate CppVarDecls in entry body ──
+    seen_var_names: Set[str] = set()
+    deduped_body: List[CppStatement] = []
+    for s in entry_body:
+        if isinstance(s, CppVarDecl) and s.name.lower() in seen_var_names:
+            continue
+        if isinstance(s, CppVarDecl):
+            seen_var_names.add(s.name.lower())
+        deduped_body.append(s)
+    entry_body = deduped_body
 
     # ── Return variable declaration ──
     if is_func:
@@ -266,10 +300,37 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
             entry_skip_names.add(s.name.lower())
     entry_skip_names |= {hp.name.lower() for hp in hu.params}
     entry_skip_names |= {hp.name.lower() for hp in entry.params}
+    # Include COMMON block member names so build_common_bindings knows
+    # which blocks this entry function references (must match parent)
+    for cb in common_blocks:
+        if hasattr(cb, 'members'):
+            for m in cb.members:
+                if hasattr(m, 'name') and m.name:
+                    entry_skip_names.add(m.name.lower())
     entry_param_names_all = {hp.name.lower() for hp in entry.params} | {hp.name.lower() for hp in hu.params}
     common_entry_decls, _, _ = build_common_bindings(
         common_blocks, entry_skip_names, entry_param_names_all)
     entry_body = common_entry_decls + entry_body
+
+    # ── ASSIGN tracking variable declarations ──
+    from src.hir.nodes import HirGoto as _HirGoto
+    f2c_assign_vars_entry: Set[str] = set()
+    for s in hu.body:
+        if hasattr(s, 'is_assign_stmt') and s.is_assign_stmt:
+            if hasattr(s, 'target') and hasattr(s.target, 'name'):
+                f2c_assign_vars_entry.add(s.target.name.lower())
+        if hasattr(s, 'is_assigned') and s.is_assigned:
+            if hasattr(s, 'label_variable') and s.label_variable:
+                f2c_assign_vars_entry.add(s.label_variable.lower())
+    if f2c_assign_vars_entry:
+        for var_name in sorted(f2c_assign_vars_entry):
+            safe = f"_f2c_assign_{var_name}"
+            if not any(isinstance(s, CppVarDecl) and s.name == safe for s in entry_body):
+                entry_body.insert(0, CppVarDecl(
+                    name=safe,
+                    type=CppFundamentalType("f2c_integer", 4),
+                    init="{0}",
+                ))
 
     # ── Trailing return ──
     if is_func:

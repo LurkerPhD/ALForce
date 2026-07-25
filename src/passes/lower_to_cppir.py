@@ -536,6 +536,17 @@ class LowerToCppIRPass(Pass):
                 if not (isinstance(s, CppVarDecl) and s.name.lower() in (safe_comm_names - param_names))]
         body = common_body + body
 
+        # Deduplicate CppVarDecls (may come from both implicit_decls and lowered body)
+        seen_var_decls = set()
+        deduped_body = []
+        for s in body:
+            if isinstance(s, CppVarDecl) and s.name.lower() in seen_var_decls:
+                continue
+            if isinstance(s, CppVarDecl):
+                seen_var_decls.add(s.name.lower())
+            deduped_body.append(s)
+        body = deduped_body
+
         # ── ASSIGN tracking variable declarations ──
         if f2c_assign_vars:
             for var_name in sorted(f2c_assign_vars):
@@ -604,7 +615,18 @@ class LowerToCppIRPass(Pass):
 
         self._finalize_params(params, name, ctx)
 
+        # Detect alternate returns (subroutines with RETURN 1, RETURN 2, etc.)
+        has_alt_return = False
+        if not is_func and not is_prog and not is_mod:
+            from src.hir.nodes import HirReturn as _HirReturn
+            for s in hu.body:
+                if isinstance(s, _HirReturn) and s.alternate_index > 0:
+                    has_alt_return = True
+                    break
+
         ret_type = hu.return_type if is_func and hu.return_type and not is_void_cpp_type(hu.return_type) else CppFundamentalType("void", 0)
+        if has_alt_return:
+            ret_type = CppFundamentalType("f2c_integer", 4)
 
         func_name = "main" if is_prog else (
             f"{name}_" if is_func else emit_abi_func_name(name))

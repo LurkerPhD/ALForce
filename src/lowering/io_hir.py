@@ -102,6 +102,9 @@ def _unit_str(unit) -> str:
         return "6"          # * → stdout (unit 6 in gfortran)
     if hasattr(unit, 'name'):
         return unit.name.lower()
+    if isinstance(unit, str):
+        # Variable name as unit — lowercase to match C++ variable name
+        return unit.lower()
     return str(unit)
 
 

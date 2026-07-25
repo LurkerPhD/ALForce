@@ -53,15 +53,25 @@ def build_implicit_decls(unit_implicit: set, hir_body: list,
             use_as_array = local_decl
 
         if use_as_array:
-            extents = [str(d.upper) if d.upper and d.upper > 0 else "0" for d in gs_sym.dimensions]
-            arr_type = CppArrayType(
-                element_type=cpp_type or CppFundamentalType("f2c_integer", 4),
-                extents=extents)
+            if isinstance(cpp_type, CppArrayType):
+                # Already wrapped by DeclResolutionPass — use as-is
+                arr_type = cpp_type
+            else:
+                extents = [str(d.upper) if d.upper and d.upper > 0 else "0" for d in gs_sym.dimensions]
+                arr_type = CppArrayType(
+                    element_type=cpp_type or CppFundamentalType("f2c_integer", 4),
+                    extents=extents)
             decls.append(CppVarDecl(name=_safe_ident(vname.lower()), type=arr_type))
         else:
-            if vname.lower() in cray_ptr_names:
+            if isinstance(cpp_type, CppArrayType) and cpp_type.extents:
+                # Array type without local declaration — use constructor init
+                decls.append(CppVarDecl(name=_safe_ident(vname.lower()), type=cpp_type))
+            elif vname.lower() in cray_ptr_names:
                 cpp_type = CppFundamentalType("f2c_i8", 8)
-            decls.append(CppVarDecl(
-                name=_safe_ident(vname.lower()), type=cpp_type, init="{0}"))
+                decls.append(CppVarDecl(
+                    name=_safe_ident(vname.lower()), type=cpp_type, init="{0}"))
+            else:
+                decls.append(CppVarDecl(
+                    name=_safe_ident(vname.lower()), type=cpp_type, init="{0}"))
 
     return decls

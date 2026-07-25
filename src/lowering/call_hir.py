@@ -87,7 +87,10 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
 
     func_hu = next((hu for hu in ctx.all_hir_units if hu.name.lower() == name), None)
     if func_hu:
-        for _ in range(max(0, len(func_hu.params) - len(call_args))):
+        # Count only non-alt-return params (alt returns use return-value mechanism)
+        real_param_count = sum(1 for hp in func_hu.params
+                               if hp.name and not hp.is_alternate_return)
+        for _ in range(max(0, real_param_count - len(call_args))):
             call_args.append(_NULLPTR)
     call_counts = getattr(ctx, 'call_arg_counts', {}) or {}
     max_args = call_counts.get(name, -1)

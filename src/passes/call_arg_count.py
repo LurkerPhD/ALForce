@@ -45,9 +45,6 @@ class CallArgCountPass(Pass):
             if stmt.get("__type__") == "Call":
                 callee = stmt.get("name", "").lower()
                 nargs = len(stmt.get("args", []))
-                # Include alternate return labels as extra void* params
-                alt_returns = stmt.get("alternate_return_labels", [])
-                nargs += len(alt_returns)
                 if callee and (callee not in result or nargs > result[callee]):
                     result[callee] = nargs
             # Recurse into nested bodies

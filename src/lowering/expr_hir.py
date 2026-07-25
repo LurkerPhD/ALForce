@@ -55,6 +55,9 @@ class LowerContext:
     # ── Pre-computed analysis data (populated by upstream passes) ──
     call_arg_counts: Dict[str, int] = field(default_factory=dict)
 
+    # ── Alternate return tracking ──
+    has_alt_return: bool = False  # subroutine uses RETURN N (alt return mechanism)
+
     # ── ASSIGN statement tracking ──
     f2c_assign_vars: Set[str] = field(default_factory=set)  # vars used in ASSIGN label TO var
 

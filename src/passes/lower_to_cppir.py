@@ -85,6 +85,7 @@ class LowerToCppIRPass(Pass):
             stmt_func_names=getattr(self, '_stmt_func_names', set()).copy(),
             contained_names=getattr(self, '_current_contained_names', set()).copy(),
             call_arg_counts=getattr(ctx_pass, 'call_arg_counts', {}),
+            has_alt_return=getattr(self, '_current_has_alt_return', False),
         )
 
     # ── Analysis: survey HIR units before lowering ────────────────────
@@ -396,6 +397,25 @@ class LowerToCppIRPass(Pass):
                 if gs_sym and not is_void_cpp_type(gs_sym.cpp_type):
                     declared[vname.lower()] = gs_sym.cpp_type
 
+        # Detect alternate returns BEFORE lowering body (needed by _build_lower_ctx)
+        has_alt_return = False
+        if not is_func and not is_prog and not is_mod:
+            from src.hir.nodes import HirReturn as _HirReturn
+
+            def _scan_for_alt_return(body_list):
+                for s in body_list:
+                    if isinstance(s, _HirReturn) and s.alternate_index > 0:
+                        return True
+                    for attr_name in ('body', 'then_body', 'else_body', 'stmts'):
+                        sub = getattr(s, attr_name, None)
+                        if isinstance(sub, list):
+                            if _scan_for_alt_return(sub):
+                                return True
+                return False
+
+            has_alt_return = _scan_for_alt_return(hu.body)
+        self._current_has_alt_return = has_alt_return
+
         # ── Lower body ──
         # For units with ENTRY points, the main function body includes ALL code
         # (not trimmed) so labels jumped to from the main entry are defined.
@@ -611,8 +631,11 @@ class LowerToCppIRPass(Pass):
                         fsv.init = dinit
 
         # ── Parameters (hp.cpp_type + is_assumed_char pre-resolved by prior passes) ──
+        # Skip unnamed (alternate return) params when using return-value mechanism
         params = []
         for i, hp in enumerate(hu.params):
+            if has_alt_return and (not hp.name or hp.is_alternate_return):
+                continue  # alt returns use return value, not void* params
             cpp_type = hp.cpp_type or CppFundamentalType("void", 0)
             is_ac = hp.is_assumed_char
             params.append(CppParam(name=hp.name.lower(), type=cpp_type,
@@ -625,15 +648,6 @@ class LowerToCppIRPass(Pass):
                     is_void_ptr=False, is_assumed_char=False))
 
         self._finalize_params(params, name, ctx)
-
-        # Detect alternate returns (subroutines with RETURN 1, RETURN 2, etc.)
-        has_alt_return = False
-        if not is_func and not is_prog and not is_mod:
-            from src.hir.nodes import HirReturn as _HirReturn
-            for s in hu.body:
-                if isinstance(s, _HirReturn) and s.alternate_index > 0:
-                    has_alt_return = True
-                    break
 
         ret_type = hu.return_type if is_func and hu.return_type and not is_void_cpp_type(hu.return_type) else CppFundamentalType("void", 0)
         if has_alt_return:

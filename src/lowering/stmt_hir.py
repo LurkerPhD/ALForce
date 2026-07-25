@@ -611,6 +611,8 @@ def _lower_hir_return(stmt, hu, ctx: LowerContext) -> List[CppStatement]:
         return [CppReturn(value=f"_ret_{func_name}_")]
     if is_prog:
         return [CppReturn(value="0")]
+    if ctx.has_alt_return:
+        return [CppReturn(value="0")]
     return [CppReturn(value="")]
 
 

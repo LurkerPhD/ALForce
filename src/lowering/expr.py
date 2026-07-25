@@ -219,6 +219,19 @@ def _transform_array_ref(node: dict, symtab=None,
         idx_strs = [_expr_idx(idx, symtab, contained_lambda_names) for idx in indices]
         return CppRawExpr(text=f"{name}({', '.join(idx_strs)})")
     else:
+        has_range = any(isinstance(idx, list) for idx in indices)
+        if has_range:
+            # Multi-dimensional slice: use .slice({lo1, hi1}, {lo2, hi2})
+            slice_args = []
+            for idx in indices:
+                if isinstance(idx, list):
+                    lo = expr_str(idx[0], symtab, contained_lambda_names) or "1"
+                    hi = expr_str(idx[1], symtab, contained_lambda_names) if len(idx) > 1 else lo
+                    slice_args.append(f"{{{lo}, {hi}}}")
+                else:
+                    s = expr_str(idx, symtab, contained_lambda_names) or "1"
+                    slice_args.append(f"{{{s}, {s}}}")
+            return CppRawExpr(text=f"{name}.slice({', '.join(slice_args)})")
         idx_strs = []
         has_vec_subscript = False
         for idx in indices:

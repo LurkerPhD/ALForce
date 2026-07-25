@@ -681,6 +681,20 @@ class FortranASTToHIRPass(Pass):
                     name=node.get("name", "").lower(),
                     indices=conv_indices,
                 )
+            # Mixed scalar + range: e.g. a(1, 1:36) where indices = [1, [1, 36]]
+            # raw_indices[0] is a scalar, but some raw_indices[i] is a list (range)
+            has_any_range = any(isinstance(i, list) for i in raw_indices)
+            if has_any_range:
+                conv_indices = []
+                for idx in raw_indices:
+                    if isinstance(idx, list):
+                        conv_indices.append([self._convert_expr(i) for i in idx])
+                    else:
+                        conv_indices.append(self._convert_expr(idx))
+                return HirArrayRef(
+                    name=node.get("name", "").lower(),
+                    indices=conv_indices,
+                )
             return HirArrayRef(
                 name=node.get("name", "").lower(),
                 indices=[self._convert_expr(i) for i in raw_indices],

@@ -6,6 +6,7 @@ Extracted from ``FortranToCppTransformer._emit_equiv_aliases``.
 
 from __future__ import annotations
 from typing import Dict, List, Optional, Any
+import re
 
 from src.cpp_ir.nodes import (CppStatement, CppVarDecl, CppExprStmt,
                                CppCommonBlock, CppIf, CppCompound, CppFor,
@@ -164,7 +165,6 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
             _msym = symtab.lookup(primary_low) if symtab else None
             if _msym and _msym.is_array and _msym.dimensions:
                 extents = [str(d.upper) if d.upper and d.upper > 0 else "0" for d in _msym.dimensions]
-                from src.cpp_ir.cpp_types import CppArrayType
                 _prim_type = CppArrayType(element_type=_prim_cpp_type, extents=extents)
                 _alias_decl = CppVarDecl(name=primary_low, type=_prim_type)
             else:
@@ -215,6 +215,37 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                     addr_prim = f"{primary_name}._ptr"
                 else:
                     addr_prim = f"&{primary_name}"
+                # Compute alias total element count to check if primary is large enough
+                alias_total = 1
+                for ds in alias_dim_strs:
+                    try:
+                        alias_total *= int(ds)
+                    except (ValueError, TypeError):
+                        alias_total = 0
+                        break
+                # If alias needs more space than primary provides, allocate a shared buffer
+                if prim_is_arr and not prim_is_common_ref and alias_total > 0:
+                    prim_extent = 1
+                    if prim_sym2 and hasattr(prim_sym2, 'cpp_type'):
+                        pt = prim_sym2.cpp_type
+                        if isinstance(pt, CppArrayType) and pt.extents:
+                            for e in pt.extents:
+                                try:
+                                    prim_extent *= int(e)
+                                except (ValueError, TypeError):
+                                    prim_extent = 0
+                                    break
+                        elif isinstance(pt, CppArrayType):
+                            prim_extent = 0
+                    if alias_total > prim_extent and alias_total > 0:
+                        # Allocate shared buffer in terms of the element type
+                        buf_name = f"_f2c_equiv_{primary_low}_{mlow}"
+                        buf_size = f"{alias_total} * sizeof({cpp_name})"
+                        if not any(buf_name in str(s) for s in alias_stmts):
+                            alias_stmts.insert(0, CppExprStmt(
+                                expr_obj=CppRawExpr(text=f"char {buf_name}[{buf_size}] = {{}}"),
+                            ))
+                        addr_prim = buf_name
                 alias_text = (f"f2c::arr_view<{cpp_name}, {len(alias_dim_strs)}> {mlow}"
                               f"(reinterpret_cast<{cpp_name}*>(reinterpret_cast<char*>({addr_prim}) + ({p0} - {m0}) * static_cast<int>(sizeof({cpp_name}))), "
                               f"std::array<int, {len(alias_dim_strs)}>{{{', '.join(alias_dim_strs)}}});")

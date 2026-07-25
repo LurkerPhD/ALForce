@@ -1586,7 +1586,7 @@ class LowerToCppIRPass(Pass):
             val_str = self._hir_expr_str(stmt.value)
             if val_str:
                 return [CppExprStmt(expr_obj=CppRawExpr(
-                    text=f"auto {name} = []({', '.join(param_strs)}) {{ return {val_str}; }}"))]
+                    text=f"auto {_safe_ident(name)} = []({', '.join(param_strs)}) {{ return {val_str}; }}"))]
             return None
 
         # Rename function return value assignments: `fun = expr` → `fun_ = expr`
@@ -2407,7 +2407,7 @@ class LowerToCppIRPass(Pass):
 
             # Statement function (not in global_symbols) → plain call
             if sym is None and name in getattr(self, '_stmt_func_names', set()):
-                return f"{name}({', '.join(args_with_len)})"
+                return f"{_safe_ident(name)}({', '.join(args_with_len)})"
             # Check if this function name is actually a subroutine ENTRY
             # (ENTRY of SUBROUTINE → void return, wrap as comma expr returning 0)
             if self._is_subroutine_entry(name):

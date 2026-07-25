@@ -29,14 +29,18 @@ from src.passes.char_len import CharLenPass
 from src.passes.call_arg_count import CallArgCountPass
 
 from src.passes.common_lowering import CommonLoweringPass
-from src.passes.body_passes import EquivAnalyzerPass, BlockDataPass, TypeDeclPass
+from src.passes.equiv_analyzer import EquivAnalyzerPass
+from src.passes.blockdata_pass import BlockDataPass
+from src.passes.type_decl_pass import TypeDeclPass
 from src.passes.decl_resolution import DeclResolutionPass
 from src.passes.param_resolution import ParamTypeResolutionPass
 from src.passes.flow_analysis import FlowAnalysisPass
 from src.passes.call_abi_classifier import CallABIClassifierPass
 from src.passes.forward_decls import ForwardDeclPass
 from src.passes.cross_file import CrossFileIncludePass
-from src.passes.post_passes import SaveParamPass, ParamCollectPass, BlockDataGenPass
+from src.passes.save_param_pass import SaveParamPass
+from src.passes.param_collect_pass import ParamCollectPass
+from src.passes.blockdata_gen_pass import BlockDataGenPass
 from src.passes.lower_to_cppir import LowerToCppIRPass
 from src.passes.cray_fixup import CrayPointerFixupPass
 from src.passes.common_data_init import CommonDataInitPass
@@ -49,7 +53,7 @@ def create_full_pipeline() -> PassPipeline:
     The pipeline converts ``parse.json`` dicts into C++ ``.cpp``/``.h``
     source text stored on ``ctx._emitted``.
 
-    Used by step6 (generate) and tests.
+    Used by step6 (transpile) and tests.
     """
     return PassPipeline([
         # ── Phase 1: AST → HIR ──

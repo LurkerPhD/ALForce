@@ -23,7 +23,6 @@ def main():
     setup_logging(args.work_dir, "step7_package")
 
     generate_result = read_json(args.work_dir, "generate.json")
-    analyze_result = read_json(args.work_dir, "analyze.json")
     parse_result = read_json(args.work_dir, "parse.json")
     manifest = read_json(args.work_dir, "manifest.json")
 
@@ -59,7 +58,7 @@ def main():
         json.dump(success_manifest, f, indent=2)
     print(f"Success manifest: {success_path} ({len(success_paths)} files)")
 
-    # Build report
+    # Build report (warnings/common_blocks now tracked in Pass pipeline)
     report = {
         "version": "0.1.0",
         "timestamp": datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
@@ -68,10 +67,10 @@ def main():
             "total_files": len(generate_result.get("outputs", [])),
             "converted": len(generate_result.get("outputs", [])),
             "failed": 0,
-            "warnings": len(analyze_result.get("warnings", [])),
+            "warnings": 0,
         },
         "files": [],
-        "common_blocks": analyze_result.get("common_blocks", []),
+        "common_blocks": [],
     }
 
     # Write report to output dir

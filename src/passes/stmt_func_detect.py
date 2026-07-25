@@ -9,7 +9,7 @@ They look like array assignments but are actually local function definitions.
 This pass detects them BEFORE lowering so the lowering code can mechanically
 emit lambdas without doing semantic analysis.
 
-Detection rules (from old generator _is_stmt_func_def):
+Detection rules for statement functions:
   1. Target must be an ArrayRef (not a plain variable)
   2. Target name must NOT be a known array (not in global_symbols as is_array)
   3. Target name must NOT be explicitly declared in the unit body

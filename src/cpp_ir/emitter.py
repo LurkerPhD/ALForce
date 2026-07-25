@@ -18,11 +18,11 @@ from src.cpp_ir.nodes import (
     CppFunction, CppParam,
     CppStatement, CppCompound, CppVarDecl, CppExprStmt, CppReturn,
     CppFor, CppIf, CppWhile, CppGoto, CppLabel, CppSwitch, CppCase,
-    CppIoStmt, CppGlobalVar, CppCommonBlock, CppCommonMember,
+    CppGlobalVar, CppCommonBlock, CppCommonMember,
     CppDataInit, CppLambda, CppStructDef, CppStructMember,
 )
 from src.cpp_ir.expressions import CppExpression
-from src.abi.mangle import safe_ident, compiler_header_macros
+from src.abi.mangle import compiler_header_macros
 from src.abi.calling import param_void_ptr_name, expand_void_params
 from src.abi.types import type_to_string as emit_type
 
@@ -30,7 +30,11 @@ from src.abi.types import type_to_string as emit_type
 # ── Statement / body emission helpers ───────────────────────────
 
 def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int):
-    """Emit a variable declaration."""
+    """Emit a variable declaration.  Uses ``init_expr`` exclusively.
+
+    Legacy ``init`` strings are auto-converted to ``CppLiteral`` by
+    ``CppVarDecl.__post_init__`` (architecture audit M-1b).
+    """
     prefix = ""
     if stmt.is_constexpr:
         prefix += "constexpr "
@@ -45,14 +49,14 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int):
 
     if isinstance(cpp_type, CppArrayType) and cpp_type.extents:
         dim_args = ", ".join(cpp_type.extents)
-        if stmt.init:
-            init = f" = {stmt.init}"
+        if stmt.init_expr is not None:
+            init = f" = {stmt.init_expr.render(emit_type)}"
         else:
             init = f"({dim_args})"
     else:
         is_string = "fstring" in cpp_type_str
-        if stmt.init:
-            init = f" = {stmt.init}"
+        if stmt.init_expr is not None:
+            init = f" = {stmt.init_expr.render(emit_type)}"
         elif is_string:
             init = " = {}"
         else:
@@ -64,7 +68,7 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int):
 
 def _emit_for(stmt: CppFor, lines: List[str], indent: int):
     """Emit a for loop."""
-    cond = stmt.cond_obj.render(emit_type) if stmt.cond_obj else stmt.cond
+    cond = stmt.cond_obj.render(emit_type) if stmt.cond_obj else ""
     lines.append("    " * indent + f"for ({stmt.init}; {cond}; {stmt.incr})" + " {")
     for s in stmt.body:
         _emit_statement(s, lines, indent + 1)
@@ -73,7 +77,7 @@ def _emit_for(stmt: CppFor, lines: List[str], indent: int):
 
 def _emit_while(stmt: CppWhile, lines: List[str], indent: int):
     """Emit a while loop."""
-    cond = stmt.cond_obj.render(emit_type) if stmt.cond_obj else stmt.cond
+    cond = stmt.cond_obj.render(emit_type) if stmt.cond_obj else ""
     lines.append("    " * indent + f"while ({cond})" + " {")
     for s in stmt.body:
         _emit_statement(s, lines, indent + 1)
@@ -82,7 +86,7 @@ def _emit_while(stmt: CppWhile, lines: List[str], indent: int):
 
 def _emit_if(stmt: CppIf, lines: List[str], indent: int):
     """Emit an if statement."""
-    cond = stmt.cond_obj.render(emit_type) if stmt.cond_obj else stmt.cond
+    cond = stmt.cond_obj.render(emit_type) if stmt.cond_obj else ""
     lines.append("    " * indent + f"if ({cond})" + " {")
     for s in stmt.then_body:
         _emit_statement(s, lines, indent + 1)
@@ -105,12 +109,6 @@ def _emit_switch(stmt: CppSwitch, lines: List[str], indent: int):
         for s in c.body:
             _emit_statement(s, lines, indent + 2)
     lines.append("    " * indent + "}")
-
-
-def _emit_io(stmt: CppIoStmt, lines: List[str], indent: int):
-    """Emit a Fortran I/O statement."""
-    args_str = ", ".join(stmt.args)
-    lines.append("    " * indent + f"f2c::{stmt.kind}({args_str});")
 
 
 def _emit_global_var(stmt: CppGlobalVar, lines: List[str], indent: int):
@@ -137,8 +135,8 @@ def _emit_statement(stmt: CppStatement, lines: List[str], indent: int):
     elif isinstance(stmt, CppExprStmt):
         lines.append("    " * indent + f"{stmt.expr_obj.render(emit_type)};")
     elif isinstance(stmt, CppReturn):
-        if stmt.value:
-            lines.append("    " * indent + f"return {stmt.value};")
+        if stmt.value_expr is not None:
+            lines.append("    " * indent + f"return {stmt.value_expr.render(emit_type)};")
         else:
             lines.append("    " * indent + "return;")
     elif isinstance(stmt, CppFor):
@@ -153,8 +151,6 @@ def _emit_statement(stmt: CppStatement, lines: List[str], indent: int):
         lines.append("    " * (indent - 1) + f"label_{stmt.label}:;")
     elif isinstance(stmt, CppSwitch):
         _emit_switch(stmt, lines, indent)
-    elif isinstance(stmt, CppIoStmt):
-        _emit_io(stmt, lines, indent)
     elif isinstance(stmt, CppGlobalVar):
         _emit_global_var(stmt, lines, indent)
     elif isinstance(stmt, CppLambda):
@@ -187,7 +183,7 @@ def _emit_function(func: CppFunction, lines: List[str], indent: int):
         return
 
     ret = emit_type(func.return_type)
-    if func.name == "main" and len(func.params) >= 2:
+    if func.is_program and len(func.params) >= 2:
         params_str = "int argc, char** argv"
     else:
         def _param_str(p, used):
@@ -228,7 +224,7 @@ def _emit_function(func: CppFunction, lines: List[str], indent: int):
     if is_void and not has_return:
         lines.append("    " * i + "return;")
     elif not is_void and not has_return:
-        if func.name == "main":
+        if func.is_program:
             lines.append("    " * i + "return 0;")
         else:
             # Function with non-void return: return the function variable
@@ -357,7 +353,7 @@ def emit_translation_unit(tu: CppTranslationUnit) -> str:
     cblock_funcs = []
     for block in tu.extern_c_blocks:
         for func in block.functions:
-            if func.name == "main":
+            if func.is_program:
                 main_funcs.append(func)
             else:
                 cblock_funcs.append(func)
@@ -403,6 +399,55 @@ def emit_translation_unit(tu: CppTranslationUnit) -> str:
 
 
 # ── Backward-compatible class wrapper ───────────────────────────
+
+def emit_abi_func_name(name: str) -> str:
+    """Return the ABI-mangled C function name for a Fortran subroutine.
+
+    Delegates to ``AbiTarget.mangle()`` (architecture audit M-5).
+    """
+    from src.abi.target import DEFAULT_TARGET
+    return DEFAULT_TARGET.mangle(name)
+
+
+def emit_abi_fwd_decl(ret: str, name: str, n_args: int) -> str:
+    """Emit an ABI forward declaration string.
+
+    Produces: ``ret F2C_ABI_PROC(name)(void*, void*, ...);``
+    """
+    args = ", ".join(["void*"] * n_args)
+    return f"{ret} F2C_ABI_PROC({name})({args});"
+
+
+def emit_fwd_decl(func, param_void_ptr_name) -> str:
+    """Build a C++ forward declaration string from a CppFunction.
+
+    Generates a properly-typed declaration like::
+
+        void sub_(void* a, f2c_integer b);
+
+    Pure function — no shared mutable state.
+    """
+    ret = "void"
+    if not (isinstance(func.return_type, CppFundamentalType) and func.return_type.name == "void"):
+        ret = emit_type(func.return_type)
+    used_names = set()
+    params = []
+    for p in func.params:
+        if p.is_void_ptr:
+            pname = param_void_ptr_name(p, used_names)
+            used_names.add(pname)
+            params.append(f"void* {pname}")
+        else:
+            pname = p.name
+            if pname in used_names:
+                i = 1
+                while f"{pname}_{i}" in used_names:
+                    i += 1
+                pname = f"{pname}_{i}"
+            used_names.add(pname)
+            params.append(f"{emit_type(p.type)} {pname}")
+    return f"{ret} {func.name}({', '.join(params)});"
+
 
 class CppEmitter:
     """Stateless emitter — each method is a pure function.

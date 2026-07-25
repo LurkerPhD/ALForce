@@ -24,8 +24,7 @@ STEPS = [
     ("preproc",    "src.steps.step2_preproc"),
     ("parse",      "src.steps.step3_parse"),
     ("fallback",   "src.steps.step_fallback"),
-    ("analyze",    "src.steps.step4_analyze"),
-    ("generate",   "src.steps.step6_generate"),
+    ("transpile",  "src.steps.step6_transpile"),
     ("package",    "src.steps.step7_package"),
 ]
 
@@ -39,17 +38,15 @@ _STEP_SCRIPTS = {
     "preproc":    os.path.join(_PROJECT_ROOT, "src", "steps", "step2_preproc.py"),
     "parse":      os.path.join(_PROJECT_ROOT, "src", "steps", "step3_parse.py"),
     "fallback":   os.path.join(_PROJECT_ROOT, "src", "steps", "step_fallback.py"),
-    "analyze":    os.path.join(_PROJECT_ROOT, "src", "steps", "step4_analyze.py"),
-    "generate":   os.path.join(_PROJECT_ROOT, "src", "steps", "step6_generate.py"),
+    "transpile":  os.path.join(_PROJECT_ROOT, "src", "steps", "step6_transpile.py"),
     "package":    os.path.join(_PROJECT_ROOT, "src", "steps", "step7_package.py"),
 }
 
 
 # In-memory step runners (avoid subprocess serialization)
 _IN_PROCESS_STEPS = {
-    "parse":    ("src.steps.step3_parse", "run_parse"),
-    "analyze":  ("src.steps.step4_analyze", "run_analyze"),
-    "generate": ("src.steps.step6_generate", "run_generate"),
+    "parse":     ("src.steps.step3_parse", "run_parse"),
+    "transpile": ("src.steps.step6_transpile", "run_transpile"),
 }
 
 
@@ -75,7 +72,7 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
         if not quiet:
             print(f"[RUN ] {step_name} (in-process)")
         kwargs = {"work_dir": work_dir}
-        if step_name == "generate":
+        if step_name == "transpile":
             kwargs["output_dir"] = output_dir
             kwargs["int8"] = int8
             kwargs["real8"] = real8
@@ -99,7 +96,7 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
             cmd.extend(["--include-dir", d])
     if step_name == "preproc":
         cmd.extend(["--fc", fc])
-    if step_name == "generate":
+    if step_name == "transpile":
         cmd.extend(["--output-dir", output_dir])
         cmd.extend(["--fc", fc])
         if int8:
@@ -177,8 +174,8 @@ Examples:
   deepf2c --project /path/to/proj       # Scan project directory
   deepf2c --project /path --manifest m.json  # With manifest
   deepf2c --single path/to/a.f          # Single file (directory as project root)
-  deepf2c --to-step parse src/          # Only parse, don't generate
-  deepf2c --from-step generate          # Resume from code generation
+  deepf2c --to-step parse src/          # Only parse, don't transpile
+  deepf2c --from-step transpile         # Resume from transpilation
   deepf2c --step parse src/             # Run only the parse step
   deepf2c --status                      # Show pipeline status
   deepf2c --clean                       # Clean intermediate files

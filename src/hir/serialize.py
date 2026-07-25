@@ -71,13 +71,11 @@ def hir_to_dict(node) -> dict:
 def hir_from_dict(d: dict) -> Any:
     """Deserialize a dict back to HIR nodes.
 
-    This is a partial implementation for pipeline I/O.
-    Full round-trip is not the primary use case — HIR is
-    primarily consumed in-memory during lowering.
+    **Intentionally minimal.**  HIR nodes are consumed in-memory during
+    the lowering pipeline — they are never deserialized from JSON in
+    production.  ``hir_to_dict`` exists for debug snapshots; this stub
+    exists for symmetry (architecture audit N-10).
     """
     if not isinstance(d, dict) or '__type__' not in d:
         return d
-
-    # Stub: in practice, HIR is passed in-memory between passes,
-    # not serialized to JSON.  This function exists for debugging.
     return d

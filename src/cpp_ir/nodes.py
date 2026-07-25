@@ -67,6 +67,7 @@ class CppFunction:
     body: List[CppStatement] = field(default_factory=list)
     early_decls: List[CppStatement] = field(default_factory=list)  # emitted BEFORE void* dereference
     is_entry: bool = False               # True for ENTRY-point wrapper
+    is_program: bool = False             # True for PROGRAM units (main)
     entry_shift: int = 0                 # label offset for ENTRY dispatch
     comment: str = ""                    # Fortran source signature for annotation
     is_constructor: bool = False         # True for BlockData __attribute__((constructor))
@@ -119,15 +120,28 @@ class CppCompound(CppStatement):
 
 @dataclass
 class CppVarDecl(CppStatement):
-    """A variable declaration (with optional initializer)."""
+    """A variable declaration (with optional initializer).
+
+    ``init_expr`` is the canonical initializer — a typed ``CppExpression``.
+    ``init`` (raw string) is auto-converted to ``CppLiteral`` in ``__post_init__``
+    for backward compatibility (architecture audit M-1b).
+    """
     name: str = ""
     type: CppType = field(default_factory=lambda: CppFundamentalType("f2c_integer", 4))
-    init: Optional[str] = None           # initializer expression text
+    init: Optional[str] = None           # raw string (auto-converted to init_expr)
+    init_expr: Optional['CppExpression'] = None  # canonical typed initializer
     is_static: bool = False
     is_const: bool = False
     is_constexpr: bool = False
     is_extern: bool = False
     comment: str = ""                    # Fortran variable name for annotation
+
+    def __post_init__(self):
+        # Auto-convert legacy string init to CppLiteral init_expr
+        if self.init is not None and self.init_expr is None:
+            from src.cpp_ir.expressions import CppLiteral
+            self.init_expr = CppLiteral(value=self.init)
+            self.init = None  # clear legacy field to avoid confusion
 
 
 @dataclass
@@ -139,17 +153,32 @@ class CppExprStmt(CppStatement):
     expr_obj: 'CppExpression' = None  # type: ignore[assignment]
 
     def __post_init__(self):
-        from src.cpp_ir.expressions import CppRawExpr
+        from src.cpp_ir.expressions import CppLiteral
         if self.expr_obj is None:
-            self.expr_obj = CppRawExpr(text="")
+            self.expr_obj = CppLiteral(value="")
         elif isinstance(self.expr_obj, str):
-            self.expr_obj = CppRawExpr(text=self.expr_obj)
+            self.expr_obj = CppLiteral(value=self.expr_obj)
 
 
 @dataclass
 class CppReturn(CppStatement):
-    """``return [value];``."""
-    value: str = ""
+    """``return [value_expr];``.
+
+    ``value_expr`` is the canonical return value — a typed ``CppExpression``.
+    ``value`` (raw string) is auto-converted to ``CppLiteral`` in
+    ``__post_init__``, except when empty (``""`` = bare ``return;``).
+    (architecture audit M-1c).
+    """
+    value: str = ""                              # raw string (auto-converted)
+    value_expr: Optional['CppExpression'] = None  # canonical typed expression
+
+    def __post_init__(self):
+        # Auto-convert legacy string value to CppLiteral value_expr.
+        # Empty string = bare "return;" (no value).
+        if self.value and self.value_expr is None:
+            from src.cpp_ir.expressions import CppLiteral
+            self.value_expr = CppLiteral(value=self.value)
+            self.value = ""  # clear legacy field
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -158,38 +187,31 @@ class CppReturn(CppStatement):
 
 @dataclass
 class CppWhile(CppStatement):
-    """``while (cond) { body }``."""
+    """``while (cond_obj) { body }``."""
     cond_obj: CppExpression = None
     body: List[CppStatement] = field(default_factory=list)
-
-    @property
-    def cond(self) -> str:
-        return self.cond_obj.render(None) if self.cond_obj else ""
 
 
 @dataclass
 class CppFor(CppStatement):
-    """``for (init; cond; incr) { body }``."""
+    """``for (init; cond_obj; incr) { body }``.
+
+    ``init`` and ``incr`` are raw C++ syntax fragments (may include
+    declarations like ``f2c_integer i = 1``).  ``cond_obj`` is a typed
+    CppExpression (architecture audit N-3).
+    """
     init: str = ""
     cond_obj: CppExpression = None
     incr: str = ""
     body: List[CppStatement] = field(default_factory=list)
 
-    @property
-    def cond(self) -> str:
-        return self.cond_obj.render(None) if self.cond_obj else ""
-
 
 @dataclass
 class CppIf(CppStatement):
-    """``if (cond) { then_body } [else { else_body }]``."""
+    """``if (cond_obj) { then_body } [else { else_body }]``."""
     cond_obj: CppExpression = None
     then_body: List[CppStatement] = field(default_factory=list)
     else_body: List[CppStatement] = field(default_factory=list)
-
-    @property
-    def cond(self) -> str:
-        return self.cond_obj.render(None) if self.cond_obj else ""
 
 
 @dataclass
@@ -206,13 +228,9 @@ class CppLabel(CppStatement):
 
 @dataclass
 class CppSwitch(CppStatement):
-    """``switch (expr) { case ... }``."""
+    """``switch (expr_obj) { case ... }``."""
     expr_obj: CppExpression = None
     cases: List[CppCase] = field(default_factory=list)
-
-    @property
-    def expr(self) -> str:
-        return self.expr_obj.render(None) if self.expr_obj else ""
 
 
 @dataclass
@@ -221,17 +239,6 @@ class CppCase:
     value: str = ""                      # case value expression
     body: List[CppStatement] = field(default_factory=list)
     is_default: bool = False
-
-
-# ═══════════════════════════════════════════════════════════════════
-# I/O
-# ═══════════════════════════════════════════════════════════════════
-
-@dataclass
-class CppIoStmt(CppStatement):
-    """Fortran I/O statement (WRITE, READ, PRINT, OPEN, CLOSE, etc.)."""
-    kind: str = ""                       # "write", "read", "print", "open", "close", etc.
-    args: List[str] = field(default_factory=list)  # expression text per argument
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -266,9 +273,6 @@ class CppCommonMember:
     """A single variable within a COMMON block."""
     name: str = ""
     type: CppType = field(default_factory=lambda: CppFundamentalType("f2c_integer", 4))
-    offset: int = 0
-    is_array: bool = False
-    array_extents: List[str] = field(default_factory=list)
     offset: int = 0
     is_array: bool = False
     array_extents: List[str] = field(default_factory=list)

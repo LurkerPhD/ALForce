@@ -1,0 +1,549 @@
+"""
+HIR expression lowering: HIR expression nodes → CppExpression nodes.
+
+Replaces ``_hir_expr_str`` / ``_hir_literal_str`` in ``LowerToCppIRPass``.
+All functions are pure — context is passed explicitly via ``LowerContext``,
+never via mutable instance state.
+"""
+
+from __future__ import annotations
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Any, Set
+import re
+
+from src.cpp_ir.expressions import (
+    CppExpression, CppLiteral, CppVariableRef, CppVoidPtrRef,
+    CppF2CArg, CppBinaryOp, CppUnaryOp, CppFunctionCall,
+    CppF2CAbiCall, CppArrayRef, CppVoidPtrCast, CppStringLiteral,
+    CppMemberAccess, CppSubstringRef, CppSliceRef,
+    CppInitializerList, CppParenExpr, CppDataRef, CppAddrOf,
+    CppReinterpretCast, CppStringLen, CppFortranArrayRef,
+    CppCommaExpr,
+)
+from src.cpp_ir.cpp_types import CppStringType, CppFundamentalType, CppType
+from src.abi.mangle import safe_ident as _safe_ident
+
+
+# ═══════════════════════════════════════════════════════════════════
+# LowerContext — pure data, no mutable state
+# ═══════════════════════════════════════════════════════════════════
+
+@dataclass
+class LowerContext:
+    """Immutable context for HIR→CppIR expression lowering.
+
+    All fields come from upstream analysis passes.  No mutation during lowering.
+    """
+
+    # ── Current unit identity ──
+    unit_name: str = ""                     # lowercased Fortran unit name
+    entry_names: Set[str] = field(default_factory=set)  # ENTRY point names
+    unit_params: Set[str] = field(default_factory=set)   # current unit param names
+
+    # ── Global knowledge ──
+    global_symbols: Dict[str, Any] = field(default_factory=dict)
+    all_hir_units: List[Any] = field(default_factory=list)
+    all_unit_names: Set[str] = field(default_factory=set)
+    all_func_names: Set[str] = field(default_factory=set)
+    stmt_func_names: Set[str] = field(default_factory=set)
+
+    # ── ABI / type system ──
+    int_width: int = 4
+    real_width: int = 4
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Main dispatcher
+# ═══════════════════════════════════════════════════════════════════
+
+def lower_expr(expr, ctx: LowerContext) -> Optional[CppExpression]:
+    """Convert a HIR expression to a CppExpression node.
+
+    This is the single entry point replacing ``_hir_expr_str``.
+    Returns a typed CppExpression node — never a raw string.
+    """
+    if expr is None:
+        return None
+
+    from src.hir.nodes import (
+        HirLiteral, HirVariable, HirArrayRef,
+        HirSubstringRef, HirBinaryOp, HirUnaryOp, HirFunctionCall,
+        HirArrayConstructor, HirImpliedDo, HirMemberAccess,
+    )
+
+    if isinstance(expr, HirLiteral):
+        return _lower_literal(expr)
+    elif isinstance(expr, HirVariable):
+        return _lower_variable(expr, ctx)
+    elif isinstance(expr, HirArrayRef):
+        return _lower_array_ref(expr, ctx)
+    elif isinstance(expr, HirSubstringRef):
+        return _lower_substring_ref(expr, ctx)
+    elif isinstance(expr, HirBinaryOp):
+        return _lower_binary_op(expr, ctx)
+    elif isinstance(expr, HirUnaryOp):
+        return _lower_unary_op(expr, ctx)
+    elif isinstance(expr, HirFunctionCall):
+        return _lower_function_call(expr, ctx)
+    elif isinstance(expr, HirArrayConstructor):
+        return _lower_array_constructor(expr, ctx)
+    elif isinstance(expr, HirImpliedDo):
+        return _lower_implied_do(expr, ctx)
+    elif isinstance(expr, HirMemberAccess):
+        return _lower_member_access(expr, ctx)
+
+    # Fallback: treat as raw value
+    if hasattr(expr, 'value'):
+        return CppLiteral(value=str(expr.value))
+    return CppLiteral(value=str(expr))
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Literal
+# ═══════════════════════════════════════════════════════════════════
+
+def _lower_literal(expr) -> CppExpression:
+    """Convert HirLiteral to CppLiteral / CppStringLiteral."""
+    lit_type = expr.lit_type.upper() if expr.lit_type else "INTEGER"
+    value = expr.value
+
+    if lit_type in ("INTEGER",):
+        v = str(value)
+        v = re.sub(r'_[a-zA-Z_]\w*$', '', v)  # strip kind suffix
+        return CppLiteral(value=v, lit_type="INTEGER")
+
+    elif lit_type in ("REAL", "DOUBLE"):
+        v = str(value)
+        v = re.sub(r'_[a-zA-Z_]\w*$', '', v)
+        if "." not in v and "e" not in v.lower():
+            v += ".0"
+        if lit_type == "REAL" and "." in v:
+            v += "f"
+        return CppLiteral(value=v, lit_type="REAL")
+
+    elif lit_type == "LOGICAL":
+        v = str(value).upper()
+        val = "true" if v in (".TRUE.", "TRUE", "T", ".T.") else "false"
+        return CppLiteral(value=val, lit_type="LOGICAL")
+
+    elif lit_type == "CHARACTER":
+        s = str(value)
+        if (s.startswith("'") and s.endswith("'")) or (s.startswith('"') and s.endswith('"')):
+            quote = s[0]
+            s = s[1:-1]
+            s = s.replace(quote * 2, quote)
+        s = s.replace("\\", "\\\\").replace('"', '\\"')
+        return CppStringLiteral(value=f'"{s}"')
+
+    elif lit_type == "COMPLEX":
+        if isinstance(value, list) and len(value) >= 2:
+            re_val = _extract_complex_part(value[0])
+            im_val = _extract_complex_part(value[1])
+            return CppFunctionCall(name="f2c_complex", args=[CppLiteral(value=re_val), CppLiteral(value=im_val)])
+        return CppLiteral(value=str(value))
+
+    elif lit_type == "HOLLERITH":
+        h_str = str(value)
+        m = re.match(r'(\d+)(.*)', h_str)
+        if m:
+            raw = m.group(2)
+            if raw and raw[0].upper() == 'H':
+                raw = raw[1:]
+            count = int(m.group(1))
+            text = raw[:count].ljust(count)
+            text = text.replace("\\", "\\\\").replace('"', '\\"')
+            return CppStringLiteral(value=f'"{text}"')
+        return CppLiteral(value=str(value))
+
+    return CppLiteral(value=str(value))
+
+
+def _extract_complex_part(v) -> str:
+    """Extract a C++ literal string from a complex component."""
+    if isinstance(v, dict):
+        raw = str(v.get("value", "0.0"))
+        raw = re.sub(r'_[a-zA-Z_]\w*$', '', raw)
+        return raw
+    raw = str(v)
+    raw = re.sub(r'_[a-zA-Z_]\w*$', '', raw)
+    return raw
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Variable reference
+# ═══════════════════════════════════════════════════════════════════
+
+def _lower_variable(expr, ctx: LowerContext) -> CppExpression:
+    """Convert HirVariable to CppVariableRef with name mangling.
+
+    Handles:
+    - Function return variable mapping (fun → _ret_fun_)
+    - ENTRY return variable mapping
+    - Intrinsic name collision avoidance (name → name_)
+    """
+    name = expr.name.lower()
+
+    # Map function name to mangled return variable
+    if name == ctx.unit_name or name in ctx.entry_names:
+        return CppVariableRef(name=f"_ret_{name}_")
+
+    # Avoid collision with Fortran intrinsic function names
+    from src.ast_nodes import FORTRAN_INTRINSIC_TO_C as _FITC, INTRINSIC_NAMES as _IN
+    if name.upper() in _FITC or name.upper() in _IN:
+        return CppVariableRef(name=f"{name}_")
+
+    return CppVariableRef(name=name)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Array reference
+# ═══════════════════════════════════════════════════════════════════
+
+def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
+    """Convert HirArrayRef to CppFortranArrayRef or CppSliceRef."""
+    indices: List[CppExpression] = []
+    has_range = any(isinstance(i, (list, tuple)) for i in expr.indices)
+
+    if has_range:
+        # Multi-dimensional slice: .slice({lo1, hi1}, {lo2, hi2})
+        slice_args: List[str] = []
+        for i in expr.indices:
+            if isinstance(i, (list, tuple)):
+                lo = lower_expr(i[0], ctx) if i and i[0] is not None else None
+                hi = lower_expr(i[1], ctx) if len(i) > 1 and i[1] is not None else lo
+                lo_s = lo.render() if lo else "1"
+                hi_s = hi.render() if hi else lo_s
+                slice_args.append(f"{{{lo_s}, {hi_s}}}")
+            else:
+                s = lower_expr(i, ctx)
+                ss = s.render() if s else "1"
+                slice_args.append(f"{{{ss}, {ss}}}")
+        return CppSliceRef(name=_safe_array_name(expr.name.lower()), slices=slice_args)
+
+    # Scalar indices
+    for i in expr.indices:
+        s = lower_expr(i, ctx)
+        if s is None:
+            indices.append(CppLiteral(value="0", lit_type="INTEGER"))
+        else:
+            indices.append(s)
+
+    return CppFortranArrayRef(
+        name=_safe_array_name(expr.name.lower()),
+        indices=indices,
+    )
+
+
+def _safe_array_name(name: str) -> str:
+    """Avoid collision with Fortran intrinsic names."""
+    from src.ast_nodes import FORTRAN_INTRINSIC_TO_C as _FITC, INTRINSIC_NAMES as _IN
+    if name.upper() in _FITC or name.upper() in _IN:
+        return f"{name}_"
+    return name
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Substring reference
+# ═══════════════════════════════════════════════════════════════════
+
+def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
+    """Convert HirSubstringRef to CppSubstringRef."""
+    lo = lower_expr(expr.start, ctx) if expr.start is not None else None
+    hi = lower_expr(expr.end, ctx) if expr.end is not None else None
+
+    gs = ctx.global_symbols
+    sym = gs.get(expr.name.lower())
+    is_char = bool(sym and sym.is_assumed_char)
+    if not is_char and sym and sym.cpp_type:
+        is_char = isinstance(sym.cpp_type, CppStringType) and not sym.is_array
+
+    # Intrinsic name collision
+    sname = _safe_array_name(expr.name.lower())
+
+    if is_char:
+        return CppSubstringRef(name=sname, lo=lo, hi=hi, is_char_array=False)
+    # Array slice
+    return CppSubstringRef(name=sname, lo=lo, hi=hi, is_char_array=True)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Binary / Unary operators
+# ═══════════════════════════════════════════════════════════════════
+
+_FORTRAN_OP_MAP = {
+    "+": " + ", "-": " - ", "*": " * ", "/": " / ",
+    ".EQ.": " == ", ".NE.": " != ", ".LT.": " < ", ".LE.": " <= ",
+    ".GT.": " > ", ".GE.": " >= ",
+    ".AND.": " && ", ".OR.": " || ",
+    ".EQV.": " == ", ".NEQV.": " != ",
+    "//": " + ", "/=": " != ",
+}
+
+
+def _lower_binary_op(expr, ctx: LowerContext) -> Optional[CppExpression]:
+    """Convert HirBinaryOp to CppBinaryOp or CppFunctionCall (for **)."""
+    left = lower_expr(expr.left, ctx)
+    right = lower_expr(expr.right, ctx)
+    if left is None or right is None:
+        return None
+
+    op = expr.op
+
+    # Power: f2c::pow()
+    if op == "**":
+        return CppFunctionCall(
+            name="f2c::pow",
+            args=[left, right],
+            is_intrinsic=True,
+        )
+
+    # For assignment '=', return just the RHS (keyword argument value)
+    if op == "=" and right:
+        return right
+
+    cpp_op = _FORTRAN_OP_MAP.get(op)
+    if cpp_op is None:
+        return None
+
+    return CppBinaryOp(left=left, op=cpp_op, right=right)
+
+
+def _lower_unary_op(expr, ctx: LowerContext) -> Optional[CppExpression]:
+    """Convert HirUnaryOp to CppUnaryOp."""
+    operand = lower_expr(expr.operand, ctx)
+    if operand is None:
+        return None
+
+    op = expr.op
+    if op == "-":
+        return CppUnaryOp(op="-", operand=operand)
+    if op == ".NOT.":
+        return CppUnaryOp(op="!", operand=operand)
+    # Fallback: treat unknown unary op
+    return CppParenExpr(inner=CppLiteral(value=f"{op}{operand.render()}"))
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Function call (the most complex case)
+# ═══════════════════════════════════════════════════════════════════
+
+def _lower_function_call(expr, ctx: LowerContext) -> CppExpression:
+    """Convert HirFunctionCall to CppFunctionCall / CppF2CAbiCall / etc.
+
+    Handles:
+    - Intrinsic function → C++ runtime name mapping
+    - Array access disguised as function call
+    - ABI-mangled calls (F2C_ABI_PROC)
+    - Statement function calls
+    - Character argument hidden length parameters
+    - Function pointer calls (via reinterpret_cast)
+    """
+    name = expr.name.lower()
+    gs = ctx.global_symbols
+    sym = gs.get(name)
+
+    # Unwrap HirCallArg → HirExpr
+    raw_args = _call_args_exprs(expr.args)
+
+    # ── Intrinsic function ──
+    if expr.is_intrinsic:
+        return _lower_intrinsic_call(name, expr, raw_args, ctx)
+
+    # ── Array access disguised as function call ──
+    if sym and sym.is_array:
+        return _lower_array_as_call(name, raw_args, ctx)
+
+    # ── General user-defined function call ──
+    return _lower_user_call(name, raw_args, ctx)
+
+
+def _call_args_exprs(args) -> list:
+    """Extract HirExpr list from HirCallArg list."""
+    return [(a.expr if hasattr(a, 'expr') else a) for a in args]
+
+
+def _lower_intrinsic_call(name: str, expr, raw_args: list, ctx: LowerContext) -> CppExpression:
+    """Lower an intrinsic function call to C++ runtime call."""
+    args_exprs = [lower_expr(a, ctx) or CppLiteral(value="0") for a in raw_args]
+    from src.ast_nodes import FORTRAN_INTRINSIC_TO_C
+
+    c_name = FORTRAN_INTRINSIC_TO_C.get(expr.name.upper())
+
+    # strlen special case: CHARACTER*(*) → .len()
+    if c_name == "strlen":
+        if raw_args:
+            a_expr = raw_args[0]
+            a_name = a_expr.name.lower() if hasattr(a_expr, 'name') else None
+            if a_name:
+                a_sym = ctx.global_symbols.get(a_name)
+                if a_sym and a_sym.is_assumed_char:
+                    return CppStringLen(inner=lower_expr(a_expr, ctx) or CppVariableRef(name=a_name))
+        return CppFunctionCall(name="strlen", args=args_exprs, is_intrinsic=True)
+
+    if c_name:
+        return CppFunctionCall(name=c_name, args=args_exprs, is_intrinsic=True)
+    return CppFunctionCall(name=name, args=args_exprs, is_intrinsic=True)
+
+
+def _lower_array_as_call(name: str, raw_args: list, ctx: LowerContext) -> CppExpression:
+    """Lower array access that was parsed as a function call."""
+    gs = ctx.global_symbols
+    args_exprs = [lower_expr(a, ctx) or CppLiteral(value="0") for a in raw_args]
+
+    # Check for vector subscript
+    has_vector_arg = False
+    for a in raw_args:
+        a_name = a.name.lower() if hasattr(a, 'name') else None
+        if a_name and gs.get(a_name) and gs.get(a_name).is_array:
+            has_vector_arg = True
+            break
+
+    if has_vector_arg:
+        return CppFunctionCall(
+            name="f2c::vector_subscript",
+            args=[CppVariableRef(name=name)] + args_exprs,
+        )
+
+    return CppFortranArrayRef(name=_safe_array_name(name), indices=args_exprs)
+
+
+def _lower_user_call(name: str, raw_args: list, ctx: LowerContext) -> CppExpression:
+    """Lower a user-defined function/subroutine call with ABI wrapping."""
+    gs = ctx.global_symbols
+
+    # Find callee HIR unit for parameter type info
+    callee_hu = next((hu for hu in ctx.all_hir_units if hu.name.lower() == name), None)
+    is_stmt_func = name in ctx.stmt_func_names
+
+    args_with_len: List[CppExpression] = []
+
+    for i, a in enumerate(raw_args):
+        arg_expr = lower_expr(a, ctx)
+        if arg_expr is None:
+            arg_expr = CppLiteral(value="")
+
+        is_char_callee = bool(
+            callee_hu and i < len(callee_hu.params) and callee_hu.params[i].is_assumed_char
+        )
+
+        if is_stmt_func:
+            args_with_len.append(arg_expr)
+        elif hasattr(a, 'name'):
+            a_gs = gs.get(a.name.lower())
+            if a_gs and a_gs.is_array:
+                args_with_len.append(CppDataRef(inner=arg_expr))
+            elif a_gs and a_gs.is_assumed_char:
+                args_with_len.append(CppDataRef(inner=arg_expr))
+            else:
+                args_with_len.append(CppF2CArg(inner=arg_expr))
+        else:
+            args_with_len.append(CppF2CArg(inner=arg_expr))
+
+        # Hidden CHARACTER length parameter
+        if is_char_callee:
+            if hasattr(a, 'name'):
+                a_sym = gs.get(a.name.lower())
+                if a_sym and isinstance(a_sym.cpp_type, CppStringType) and hasattr(a_sym.cpp_type, 'length'):
+                    args_with_len.append(CppLiteral(value=str(a_sym.cpp_type.length)))
+                elif a_sym and isinstance(a_sym.cpp_type, CppStringType):
+                    args_with_len.append(CppLiteral(value="0"))
+                else:
+                    args_with_len.append(CppLiteral(value="0"))
+            else:
+                args_with_len.append(CppLiteral(value="0"))
+
+    # ── Statement function call ──
+    if is_stmt_func:
+        return CppFunctionCall(name=_safe_ident(name), args=args_with_len)
+
+    # ── Subroutine ENTRY (returns void) → wrap in comma expression ──
+    if _is_subroutine_entry(name, ctx):
+        call = CppF2CAbiCall(name=name, args=args_with_len)
+        return CppCommaExpr(left=call, right=CppLiteral(value="0"))
+
+    # ── Function pointer parameter ──
+    if name in ctx.unit_params:
+        from src.abi.calling import param_void_ptr_name as _pvn
+        from src.cpp_ir.nodes import CppParam as _CppParam
+        from src.cpp_ir.expressions import CppFunctionPtrCall
+        ptr_name = _pvn(_CppParam(name=name, type=CppFundamentalType("void", 0), is_void_ptr=True))
+        return CppFunctionPtrCall(
+            ptr_name=ptr_name, return_type="f2c_real",
+            n_args=max(len(args_with_len), 1), call_args=args_with_len)
+
+    # ── Normal ABI call ──
+    return CppF2CAbiCall(name=name, args=args_with_len)
+
+
+def _is_subroutine_entry(name: str, ctx: LowerContext) -> bool:
+    """Check if name is an ENTRY point of a SUBROUTINE (returns void)."""
+    from src.hir.nodes import HirUnitKind
+    for hu in ctx.all_hir_units:
+        if hu.kind == HirUnitKind.SUBROUTINE:
+            for entry in getattr(hu, 'entries', []):
+                if entry.name.lower() == name.lower():
+                    return True
+    return False
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Array constructor, Implied DO, Member access
+# ═══════════════════════════════════════════════════════════════════
+
+def _lower_array_constructor(expr, ctx: LowerContext) -> CppExpression:
+    """Convert HirArrayConstructor to CppInitializerList."""
+    elements = [lower_expr(v, ctx) or CppLiteral(value="0") for v in expr.elements]
+    return CppInitializerList(elements=elements)
+
+
+def _lower_implied_do(expr, ctx: LowerContext) -> CppExpression:
+    """Convert HirImpliedDo — expand at compile time if bounds are literal."""
+    body_exprs = [lower_expr(e, ctx) for e in expr.body]
+    if not body_exprs and expr.var:
+        body_exprs = [CppVariableRef(name=expr.var.lower())]
+
+    start = lower_expr(expr.start, ctx)
+    end = lower_expr(expr.end, ctx)
+    step = lower_expr(expr.step, ctx) if expr.step else None
+
+    if start and end and body_exprs:
+        try:
+            s_val = int(start.render())
+            e_val = int(end.render())
+            s_step = int(step.render()) if step else 1
+            expanded: List[str] = []
+            for val in range(s_val, e_val + 1, s_step):
+                for be in body_exprs:
+                    be_str = be.render()
+                    expanded.append(be_str.replace(expr.var.lower(), str(val)))
+            # Compile-time expanded list → return as literal list text
+            return CppLiteral(value=", ".join(expanded))
+        except (ValueError, TypeError):
+            pass
+        be_str = ", ".join(b.render() for b in body_exprs)
+        return CppLiteral(value=f"/* implied do: {expr.var}={start.render()},{end.render()} */ {be_str}")
+
+    return CppLiteral(value="0")
+
+
+def _lower_member_access(expr, ctx: LowerContext) -> CppExpression:
+    """Convert HirMemberAccess to CppMemberAccess."""
+    target = lower_expr(expr.target, ctx)
+    if target is None:
+        return CppMemberAccess(target=CppVariableRef(name="/* ? */"), member=expr.member)
+    return CppMemberAccess(target=target, member=expr.member)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Convenience: render expression to string (for callers that need it)
+# ═══════════════════════════════════════════════════════════════════
+
+def expr_to_str(expr, ctx: LowerContext) -> Optional[str]:
+    """Lower an expression and render it to a C++ string.
+
+    Convenience wrapper for callers that still need string output.
+    Prefer using ``lower_expr()`` directly and calling ``.render()``
+    at the point of emission.
+    """
+    e = lower_expr(expr, ctx)
+    return e.render() if e is not None else None

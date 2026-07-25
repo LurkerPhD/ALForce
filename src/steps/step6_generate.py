@@ -1,8 +1,5 @@
-#!/usr/bin/env python3
 """
-Step 6: GENERATE — C++ code generation.
-
-Uses the transformer + CppIR emitter exclusively (no old generator).
+Step 6: TRANSPILE — Run the full 28-pass pipeline: parse.json → HIR → CppIR → .cpp/.h.
 
 PYTHONPATH is inherited from the pipeline runner (run_pipeline.py).
 """
@@ -52,7 +49,7 @@ def _generate_module_stub(unit: dict) -> str:
 
 
 def run_generate(work_dir, output_dir,
-                 parse_result=None, analyze_result=None,
+                 parse_result=None,
                  int8=False, real8=False,
                  fno_automatic=False, fc="gfortran",
                  inplace=False):

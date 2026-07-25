@@ -1,0 +1,72 @@
+"""
+HIR COMMON block lowering: COMMON → CppVarDecl + F2C_COMMON bindings.
+
+Extracted from ``LowerToCppIRPass._build_common_bindings``.
+"""
+
+from __future__ import annotations
+from typing import Dict, List, Set
+
+from src.cpp_ir.nodes import (
+    CppStatement, CppVarDecl, CppExprStmt, CppCommonBlock,
+)
+from src.cpp_ir.cpp_types import CppArrayType, CppNamedType, CppFundamentalType
+from src.cpp_ir.expressions import CppF2CCommonBind
+from src.abi.mangle import safe_ident as _safe_ident
+
+
+def build_common_bindings(common_blocks: List[CppCommonBlock],
+                          declared_names: Set[str],
+                          param_names: Set[str]) -> tuple:
+    """Emit COMMON block member declarations and F2C_COMMON bindings.
+
+    Returns:
+        (var_decls, unit_commons, safe_names)
+        - var_decls: List[CppStatement] — CppVarDecl + CppExprStmt for F2C_COMMON
+        - unit_commons: list of CppCommonBlock referenced by this unit
+        - safe_names: set of safe_ident'd member names (for body dedup)
+    """
+    var_decls: List[CppStatement] = []
+    unit_commons = []
+
+    for cb in common_blocks:
+        if not (hasattr(cb, 'members') and hasattr(cb, 'cpp_name')):
+            continue
+        cb_names = {m.name.lower() for m in cb.members if hasattr(m, 'name') and m.name}
+        if cb_names & declared_names:
+            unit_commons.append(cb)
+
+    safe_names: Set[str] = set()
+    for cb in unit_commons:
+        if not (hasattr(cb, 'members') and hasattr(cb, 'cpp_name')):
+            continue
+        cb_bindings = []
+        for m in cb.members:
+            if not (hasattr(m, 'name') and m.name):
+                continue
+            mname = m.name.lower()
+            if mname not in declared_names:
+                continue
+            if mname in param_names:
+                cb_bindings.append(mname)
+                continue
+            safe_mname = _safe_ident(mname)
+            if m.is_array and m.array_extents:
+                elem = m.type if (hasattr(m.type, 'name') and m.type.name) else CppFundamentalType("f2c_integer", 4)
+                var_decls.append(CppVarDecl(
+                    name=safe_mname, type=CppArrayType(element_type=elem, extents=list(m.array_extents))))
+            else:
+                mt_name = m.type.name if (hasattr(m.type, 'name') and m.type.name) else "f2c_integer"
+                var_decls.append(CppVarDecl(
+                    name=safe_mname, type=CppNamedType(name=f"f2c::common_ref<{mt_name}>"),
+                    init="{}"))
+            cb_bindings.append(safe_mname)
+            safe_names.add(safe_mname)
+        if cb_bindings:
+            filtered = [n for n in cb_bindings if n not in param_names]
+            if filtered:
+                var_decls.append(CppExprStmt(
+                    expr_obj=CppF2CCommonBind(
+                        block_name=cb.cpp_name,
+                        members=list(filtered))))
+    return var_decls, unit_commons, safe_names

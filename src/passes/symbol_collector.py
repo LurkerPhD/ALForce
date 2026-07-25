@@ -5,8 +5,8 @@ Walks the Fortran AST (dict-based, from parse.json) and populates
 the global symbol table.  This is the first HIR pass — it does NOT
 modify the AST, only collects information.
 
-Replaces the ad-hoc symbol collection currently scattered across
-``semantic/analyzer.py`` and ``transformer/transformer.py``.
+This is the canonical symbol collection path — the old semantic
+analyzer has been removed (architecture audit C-3).
 """
 
 from __future__ import annotations

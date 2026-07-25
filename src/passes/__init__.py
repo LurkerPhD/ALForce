@@ -16,7 +16,7 @@ from src.passes.entry_expander import EntryExpanderPass
 from src.passes.lower_to_cppir import LowerToCppIRPass
 from src.passes.ast_to_hir import FortranASTToHIRPass
 
-# ── Analysis passes (each in its own file — also re-exported from analysis_passes.py) ──
+# ── Analysis passes ──
 from src.passes.common_layout import CommonLayoutPass
 from src.passes.format_collector import FormatCollectorPass
 from src.passes.cross_file_map import CrossFileMapPass
@@ -24,9 +24,13 @@ from src.passes.char_len import CharLenPass
 from src.passes.call_arg_count import CallArgCountPass
 
 from src.passes.common_lowering import CommonLoweringPass
-from src.passes.body_passes import EquivAnalyzerPass, BlockDataPass, TypeDeclPass
+from src.passes.equiv_analyzer import EquivAnalyzerPass
+from src.passes.blockdata_pass import BlockDataPass
+from src.passes.type_decl_pass import TypeDeclPass
 from src.passes.cross_file import CrossFileIncludePass
-from src.passes.post_passes import SaveParamPass, ParamCollectPass, BlockDataGenPass
+from src.passes.save_param_pass import SaveParamPass
+from src.passes.param_collect_pass import ParamCollectPass
+from src.passes.blockdata_gen_pass import BlockDataGenPass
 
 # ── Canonical pipeline ──
 from src.passes.pipeline_def import create_full_pipeline

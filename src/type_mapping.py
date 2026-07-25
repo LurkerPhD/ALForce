@@ -157,7 +157,7 @@ def fortran_type_str_to_cpp(fort_type: str, flags: TypeMappingFlags = None,
     """Legacy helper: map a Fortran type string to a C++ type *string*.
 
     This is a bridge for callers that don't have a ``FortranType`` object yet.
-    Preserves the exact output of ``generator._c_type`` for backward compat.
+    Fortran→C++ type mapping for backward compatibility.
     Prefer ``fortran_to_cpp_type`` for new code.
     """
     import re

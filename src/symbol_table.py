@@ -4,8 +4,8 @@ Unified symbol table for the deepf2c transformer.
 Single source of truth for variable types, function signatures,
 COMMON block membership, SAVE status, and implicit typing.
 
-Initialized from ``analyze.json`` and augmented per-file during
-transformation.
+Initialized from intrinsic tables and augmented per-file during
+lowering.
 """
 
 from __future__ import annotations
@@ -63,14 +63,10 @@ class SymbolTable:
             symtab.exit_scope()
     """
 
-    def __init__(self, analyze_result: dict = None,
-                 type_flags: TypeMappingFlags = None):
+    def __init__(self, type_flags: TypeMappingFlags = None):
         self._scopes: List[Dict[str, VarSymbol]] = [{}]  # stack; index 0 = global
         self._type_flags = type_flags or TypeMappingFlags()
-
         self._load_intrinsics()
-        if analyze_result:
-            self._load_from_analyze(analyze_result)
 
     # ── Loading ───────────────────────────────────────────────────
 
@@ -96,47 +92,6 @@ class SymbolTable:
                     FortranType.from_decl(ret, kind=0, length=0),
                     flags=self._type_flags,
                 ) if ret else None,
-            )
-
-    def _load_from_analyze(self, analyze_result: dict):
-        """Load symbols from the semantic analyzer output into global scope."""
-        self._load_intrinsics()
-        gs = analyze_result.get("global_symbols", {})
-        for sym in gs.get("subroutines", []):
-            name = sym.get("name", "").lower()
-            if name:
-                self._scopes[0][name] = VarSymbol(
-                    name=name, sym_type="SUBROUTINE",
-                    file_id=sym.get("file_id", ""),
-                )
-
-        for sym in gs.get("functions", []):
-            name = sym.get("name", "").lower()
-            if name:
-                rt = sym.get("type", "")
-                self._scopes[0][name] = VarSymbol(
-                    name=name, sym_type="FUNCTION",
-                    return_type=rt,
-                    cpp_type=self._fort_str_to_cpp(rt) if rt else None,
-                    file_id=sym.get("file_id", ""),
-                )
-
-        for sym in gs.get("variables", []):
-            name = sym.get("name", "").lower()
-            if not name:
-                continue
-            ft = sym.get("type", "")
-            is_save = ft == "SAVE"
-            cn = sym.get("common_name", "")
-            self._scopes[0][name] = VarSymbol(
-                name=name, sym_type="VARIABLE",
-                fortran_type=ft if not is_save else "",
-                is_array=sym.get("is_array", False),
-                is_save=is_save,
-                is_common=bool(cn),
-                common_name=cn,
-                cpp_type=self._fort_str_to_cpp(ft) if ft and not is_save else None,
-                file_id=sym.get("file_id", ""),
             )
 
     def _fort_str_to_cpp(self, fort_type: str) -> Optional[CppType]:

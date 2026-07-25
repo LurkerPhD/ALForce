@@ -20,7 +20,7 @@ from src.cpp_ir.nodes import (CppTranslationUnit, CppFunction,
     CppExternBlock)
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppArrayType,
     CppNamedType)
-from src.cpp_ir.expressions import CppRawExpr
+from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral, CppF2CCommonBind
 from src.abi.mangle import safe_ident as _safe_ident
 
 
@@ -50,7 +50,7 @@ class CommonDataInitPass(Pass):
         for tu in cpp_units:
             for block in tu.extern_c_blocks:
                 for func in block.functions:
-                    if func.name == "main":
+                    if func.is_program:
                         self._inject_common_data(func, common_data,
                                                  common_blocks_ir)
                         break
@@ -67,8 +67,10 @@ class CommonDataInitPass(Pass):
         prelude: List[CppStatement] = []
         common_data_names: set = set()
         for vname, val_str in common_data.items():
-            prelude.append(CppExprStmt(
-                expr_obj=CppRawExpr(text=f"{vname} = {val_str}")))
+            prelude.append(CppExprStmt(expr_obj=CppBinaryOp(
+                left=CppVariableRef(name=vname),
+                op=" = ",
+                right=CppLiteral(value=val_str))))
             common_data_names.add(vname.lower())
 
         if not common_data_names:
@@ -116,9 +118,9 @@ class CommonDataInitPass(Pass):
                 )
                 if not existing_binding:
                     data_common_body.append(CppExprStmt(
-                        expr_obj=CppRawExpr(
-                            text=f"F2C_COMMON({cb.cpp_name.rstrip('_')}), "
-                                 f"{', '.join(bind_names)}")))
+                        expr_obj=CppF2CCommonBind(
+                            block_name=cb.cpp_name,
+                            members=list(bind_names))))
 
         if not data_common_body:
             return

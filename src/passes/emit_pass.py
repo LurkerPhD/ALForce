@@ -4,7 +4,7 @@ EmitPass — CppIR → C++ source text emission.
 Runs as the final pass in the pipeline, converting ``CppTranslationUnit``
 nodes into ``.cpp``/``.h`` source text stored in ``ctx._emitted``.
 
-Previously this logic lived outside the pipeline in step6_generate.py.
+Previously this logic lived outside the pipeline in step6 (now step6_transpile.py).
 """
 
 from __future__ import annotations

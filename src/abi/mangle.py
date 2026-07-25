@@ -1,32 +1,20 @@
 """
 ABI name mangling for Fortran → C++ translation.
 
-Centralizes all naming conventions: C++ keyword escaping, function name
-suffixes (gfortran '_', ifort none), and compiler-specific macros.
+Delegates to ``src.abi.target.DEFAULT_TARGET`` for keyword escaping
+and name mangling.  Kept for backward compatibility — new code should
+use ``AbiTarget`` directly (architecture audit M-5).
 """
 
-CXX_KEYWORDS = {
-    "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor",
-    "bool", "break", "case", "catch", "char", "class", "compl", "const",
-    "constexpr", "const_cast", "continue", "decltype", "default", "delete",
-    "do", "double", "dynamic_cast", "else", "enum", "explicit", "export",
-    "extern", "false", "float", "for", "friend", "fun", "goto", "if", "inline",
-    "int", "long", "mutable", "namespace", "new", "noexcept", "not",
-    "not_eq", "nullptr", "operator", "or", "or_eq", "override", "private",
-    "protected", "public", "register", "reinterpret_cast", "return",
-    "short", "signed", "sizeof", "static", "static_assert", "static_cast",
-    "struct", "switch", "template", "this", "throw", "true", "try",
-    "typedef", "typeid", "typename", "union", "unsigned", "using",
-    "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq",
-    "errno",
-}
+from src.abi.target import DEFAULT_TARGET, CXX_KEYWORDS as _TK
+
+# Re-export for backward compatibility
+CXX_KEYWORDS = _TK
 
 
 def safe_ident(name: str) -> str:
     """Escape a Fortran identifier if it conflicts with a C++ keyword."""
-    if name in CXX_KEYWORDS:
-        return name + "_"
-    return name
+    return DEFAULT_TARGET.safe_ident(name)
 
 
 def compiler_header_macros(compiler: str) -> list:

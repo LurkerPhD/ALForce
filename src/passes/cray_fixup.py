@@ -20,7 +20,7 @@ from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.nodes import (CppTranslationUnit, CppFunction,
     CppVarDecl, CppExprStmt, CppStatement)
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppArrayType)
-from src.cpp_ir.expressions import CppRawExpr
+from src.cpp_ir.expressions import CppReinterpretCast, CppDataRef, CppVariableRef, CppBinaryOp, CppTemplateInstantiation, CppLiteral
 from src.abi.mangle import safe_ident as _safe_ident
 
 
@@ -65,8 +65,9 @@ class CrayPointerFixupPass(Pass):
         # Phase 1: collect loc_targets (ptr_name → target_name)
         loc_targets: dict = {}
         for s in body:
-            if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'text'):
-                m = re.match(r'(\w+)\s*=\s*f2c::loc\s*\((\w+)\)', s.expr_obj.text)
+            if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
+                rendered = s.expr_obj.render() if callable(s.expr_obj.render) else ""
+                m = re.match(r'(\w+)\s*=\s*f2c::loc\s*\((\w+)\)', rendered)
                 if m:
                     loc_targets[m.group(1).lower()] = m.group(2).lower()
 
@@ -108,24 +109,40 @@ class CrayPointerFixupPass(Pass):
 
         # Rewrite LOC: ptest = f2c::loc(buf) → reinterpret_cast
         for s in body:
-            if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'text'):
-                txt = s.expr_obj.text
+            if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
+                txt = s.expr_obj.render() if callable(s.expr_obj.render) else ""
                 m = re.match(r'(\w+)\s*=\s*f2c::loc\((\w+)\)', txt)
                 if m and m.group(1).lower() == ptr_name.lower():
-                    s.expr_obj.text = (
-                        f"{safe_ptr} = reinterpret_cast<f2c_i8>"
-                        f"({safe_target}.data())")
+                    s.expr_obj = CppBinaryOp(
+                        left=CppVariableRef(name=safe_ptr),
+                        op=" = ",
+                        right=CppReinterpretCast(
+                            target_type="f2c_i8",
+                            inner=CppDataRef(inner=CppVariableRef(name=safe_target))))
 
         # Insert view declaration after the LOC rewrite
-        view_decl = CppExprStmt(expr_obj=CppRawExpr(
-            text=f"f2c::arr<{elem_name}, 1> {safe_pointee}"
-                 f"(reinterpret_cast<{elem_name}*>("
-                 f"static_cast<std::intptr_t>({safe_ptr})), "
-                 f"std::array<int, 1>{{{extent}}})"))
+        view_decl = CppVarDecl(
+            name=safe_pointee,
+            type=CppFundamentalType("auto", 0),
+            init_expr=CppTemplateInstantiation(
+                template_name="f2c::arr",
+                template_args=[elem_name, "1"],
+                ctor_args=[
+                    CppReinterpretCast(
+                        target_type=f"{elem_name}*",
+                        inner=CppReinterpretCast(
+                            target_type="std::intptr_t",
+                            inner=CppVariableRef(name=safe_ptr))),
+                    CppTemplateInstantiation(
+                        template_name="std::array",
+                        template_args=["int", "1"],
+                        ctor_args=[CppLiteral(value=extent)])
+                ]))
         loc_pos = -1
         for i, s in enumerate(body):
-            if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'text'):
-                if s.expr_obj.text.startswith(
+            if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
+                rendered = s.expr_obj.render() if callable(s.expr_obj.render) else ""
+                if isinstance(rendered, str) and rendered.startswith(
                         f"{safe_ptr} = reinterpret_cast<f2c_i8>({safe_target}.data())"):
                     loc_pos = i + 1
                     break
@@ -138,15 +155,19 @@ class CrayPointerFixupPass(Pass):
         if not pointee_decl or pointee_decl.init:
             return
 
-        fixup_stmt = CppExprStmt(expr_obj=CppRawExpr(
-            text=f"{safe_ptr} = reinterpret_cast<f2c_i8>({safe_pointee}.data())"))
+        fixup_stmt = CppExprStmt(expr_obj=CppBinaryOp(
+            left=CppVariableRef(name=safe_ptr),
+            op=" = ",
+            right=CppReinterpretCast(
+                target_type="f2c_i8",
+                inner=CppDataRef(inner=CppVariableRef(name=safe_pointee)))))
 
         # Insert after malloc/alloc statement
         insert_pos = None
         for i in range(len(body) - 1, -1, -1):
             s = body[i]
-            if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'text'):
-                text = s.expr_obj.text
+            if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
+                text = s.expr_obj.render() if callable(s.expr_obj.render) else str(s.expr_obj)
                 if text.startswith(f"{safe_ptr} = f2c::fortran_malloc") or \
                    text.startswith(f"{safe_ptr} = f2c::fortran_alloc"):
                     insert_pos = i + 1

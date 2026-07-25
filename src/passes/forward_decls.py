@@ -15,7 +15,9 @@ import os
 from typing import Dict, List, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult, is_void_cpp_type
+from src.cpp_ir.emitter import emit_abi_fwd_decl
 from src.hir.nodes import HirUnitKind
+from src.passes.hir_utils import collect_func_calls
 
 
 class ForwardDeclPass(Pass):
@@ -76,7 +78,7 @@ class ForwardDeclPass(Pass):
                 nm = type(s).__name__
                 if nm == 'HirCall' and hasattr(s, 'name'):
                     call_targets.add(s.name.lower())
-                self._collect_func_calls(s, call_targets)
+                collect_func_calls(s, call_targets)
         call_targets -= {n.lower() for n in INTRINSIC_NAMES}
 
         # ── Build source_path → file_id map ──
@@ -106,7 +108,7 @@ class ForwardDeclPass(Pass):
                     continue
                 ret = self._resolve_ret_type(name, sym, gs, impl_types, h_units)
                 n_args = call_arg_counts.get(name, 1)
-                sig = f"{ret} F2C_ABI_PROC({name})({', '.join(['void*'] * n_args)});"
+                sig = emit_abi_fwd_decl(ret, name, n_args)
                 if sig not in seen:
                     decls.append(sig)
                     seen.add(sig)
@@ -122,7 +124,7 @@ class ForwardDeclPass(Pass):
                     continue
                 ret = self._resolve_ret_type(cname, gs.get(cname), gs, impl_types, h_units)
                 n_args = call_arg_counts.get(cname, 1)
-                sig = f"{ret} F2C_ABI_PROC({cname})({', '.join(['void*'] * n_args)});"
+                sig = emit_abi_fwd_decl(ret, cname, n_args)
                 decls.append(sig)
                 seen.add(sig)
 
@@ -187,30 +189,3 @@ class ForwardDeclPass(Pass):
             if hasattr(n, 'end'): _scan(n.end)
         for s in hu.body:
             _scan(s)
-
-    @staticmethod
-    def _collect_func_calls(node, result: set):
-        """Recursively collect HirFunctionCall names."""
-        from src.hir.nodes import HirFunctionCall, HirAssignment, HirIf, HirDoLoop
-        from src.ast_nodes import INTRINSIC_NAMES
-        if isinstance(node, HirFunctionCall):
-            if not node.is_intrinsic and node.name.upper() not in INTRINSIC_NAMES:
-                result.add(node.name.lower())
-        if isinstance(node, HirAssignment):
-            ForwardDeclPass._collect_func_calls(node.target, result)
-            ForwardDeclPass._collect_func_calls(node.value, result)
-        if isinstance(node, HirIf):
-            ForwardDeclPass._collect_func_calls(node.condition, result)
-            for s in node.then_body: ForwardDeclPass._collect_func_calls(s, result)
-            for s in node.else_body: ForwardDeclPass._collect_func_calls(s, result)
-        if isinstance(node, HirDoLoop):
-            ForwardDeclPass._collect_func_calls(node.start, result)
-            ForwardDeclPass._collect_func_calls(node.end, result)
-            for s in node.body: ForwardDeclPass._collect_func_calls(s, result)
-        if hasattr(node, 'body') and isinstance(node.body, list):
-            for s in node.body: ForwardDeclPass._collect_func_calls(s, result)
-        if hasattr(node, 'target'): ForwardDeclPass._collect_func_calls(node.target, result)
-        if hasattr(node, 'value'): ForwardDeclPass._collect_func_calls(node.value, result)
-        if hasattr(node, 'args'):
-            for a in node.args:
-                ForwardDeclPass._collect_func_calls(a.expr if hasattr(a, 'expr') else a, result)

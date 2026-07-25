@@ -7,8 +7,9 @@ Each validation pass raises ValidationError if the IR is malformed.
 from src.cpp_ir.nodes import (
     CppTranslationUnit, CppExternBlock, CppFunction,
     CppStatement, CppCompound, CppVarDecl, CppExprStmt, CppReturn,
+    CppStatement, CppCompound, CppVarDecl, CppExprStmt, CppReturn,
     CppFor, CppIf, CppGoto, CppLabel, CppSwitch, CppCase,
-    CppIoStmt, CppGlobalVar, CppCommonBlock,
+    CppGlobalVar, CppCommonBlock,
     CppDataInit, CppLambda, CppStructDef,
 )
 from src.cpp_ir.cpp_types import CppType

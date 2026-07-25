@@ -243,7 +243,14 @@ class SymbolCollectorPass(Pass):
                         self._param_values[vname] = int(val)
 
         # Collect IMPLICIT rules for type resolution
+        # Start with defaults (F77: I-N → INTEGER, A-H/O-Z → REAL)
         self._implicit_rules = {}
+        for _c in range(ord('a'), ord('z') + 1):
+            _letter = chr(_c)
+            if _letter in 'ijklmn':
+                self._implicit_rules[_letter] = "INTEGER"
+            else:
+                self._implicit_rules[_letter] = "REAL"
         for stmt in body:
             if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration" and stmt.get("var_type") == "IMPLICIT":
                 ir = stmt.get("implicit_rules", {})

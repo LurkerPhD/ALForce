@@ -803,7 +803,12 @@ class LowerToCppIRPass(Pass):
                             if isinstance(elem_type, _InnerCppArrType):
                                 elem_type = elem_type.element_type
                             if elem_type is None:
-                                elem_type = CppFundamentalType("f2c_real", ctx.real_width)
+                                # Apply implicit typing: I-N → INTEGER, others → REAL
+                                first_char = pname[0] if pname else 'i'
+                                if first_char in 'ijklmn':
+                                    elem_type = CppFundamentalType("f2c_integer", ctx.int_width)
+                                else:
+                                    elem_type = CppFundamentalType("f2c_real", ctx.real_width)
                             extents = []
                             for d in gs_sym.dimensions:
                                 if d.upper is not None:

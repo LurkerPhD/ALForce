@@ -1497,7 +1497,7 @@ class LowerToCppIRPass(Pass):
                 temp_counter += 1
                 temp_name = f"_f2c_cat_{temp_counter}"
                 extra_stmts.append(CppExprStmt(
-                    expr_obj=CppRawExpr(text=f"auto {temp_name} = {arg_str}")))
+                    expr_obj=CppRawExpr(text=f"auto {temp_name} = std::string({arg_str})")))
                 call_args.append(f"{temp_name}.data()")
                 # Append the hidden f2c_len argument
                 call_args.append(f"{temp_name}.size()")

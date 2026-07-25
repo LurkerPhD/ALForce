@@ -880,11 +880,24 @@ class LowerToCppIRPass(Pass):
         entry_param_names_lower = {hp.name.lower() for hp in entry.params}
         for vname, cpp_type in unit_implicit.items():
             if vname.lower() not in existing_var_names and vname.lower() not in entry_param_names_lower:
-                entry_implicit_decls.append(CppVarDecl(
-                    name=_safe_ident(vname.lower()),
-                    type=cpp_type,
-                    init="{0}",
-                ))
+                # Check global_symbols for array info (DIMENSION-only decls are not HirDeclaration)
+                gs = getattr(ctx, 'global_symbols', {})
+                gs_sym = gs.get(vname.lower())
+                if gs_sym and getattr(gs_sym, 'is_array', False) and gs_sym.dimensions:
+                    from src.cpp_ir.cpp_types import CppArrayType as CArrType
+                    extents = [str(d.upper) if d.upper and d.upper > 0 else "0" for d in gs_sym.dimensions]
+                    arr_type = CArrType(element_type=cpp_type or CppFundamentalType("f2c_real", ctx.real_width),
+                                       extents=extents)
+                    entry_implicit_decls.append(CppVarDecl(
+                        name=_safe_ident(vname.lower()),
+                        type=arr_type,
+                    ))
+                else:
+                    entry_implicit_decls.append(CppVarDecl(
+                        name=_safe_ident(vname.lower()),
+                        type=cpp_type,
+                        init="{0}",
+                    ))
                 existing_var_names.add(vname.lower())
 
         # Include label definitions referenced by entry body but defined before body_index

@@ -2509,6 +2509,10 @@ class LowerToCppIRPass(Pass):
             cpp_op = op_map.get(op, op)
             if op == "**":
                 return f"f2c::pow({left}, {right})"
+            # For assignment '=', return just the RHS (keyword argument value
+            # in Fortran intrinsic calls like reshape(..., pad=(/0/)))
+            if op == "=" and right:
+                return right
             return f"({left} {cpp_op} {right})"
         elif isinstance(expr, HirUnaryOp):
             operand = self._hir_expr_str(expr.operand)

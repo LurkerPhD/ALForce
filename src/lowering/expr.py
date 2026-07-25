@@ -152,6 +152,7 @@ def _transform_binary_op(node: dict, symtab=None,
     }
 
     if op == "**":
+        ...
         right_node = node.get("right", {})
         is_int_power = (
             isinstance(right_node, dict)

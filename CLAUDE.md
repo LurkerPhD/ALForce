@@ -44,11 +44,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```
 S1 discover  → manifest.json    (collect source files)
-S2 preproc   → .i files         (INCLUDE expansion, encoding)
-S3 parse     → parse.json       (lex → tokens → AST)
-S4 analyze   → analyze.json     (symbols, types, COMMON merge, call graph)
-S5 transform → transform.json   (Fortran AST → C++ AST)
-S6 generate  → .cpp / .h        (code emission, ~17.6K lines in generator.py)
+S2 survey    → survey.json      (file-level scan)
+S3 preproc   → .i files         (INCLUDE expansion, encoding)
+S4 parse     → parse.json       (lex → tokens → dict AST)
+S5 fallback  → regex fallback   (unparseable files)
+S6 transpile → .cpp / .h        (28-pass pipeline: dict AST→HIR→CppIR→text)
 S7 package   → f2c_output/      (copy + runtime headers)
 ```
 
@@ -59,16 +59,28 @@ Pipeline intermediates use `__type__` discriminator JSON with `NodeType` integer
 ```
 src/
 ├── ast_nodes.py        @dataclass AST nodes, NodeType enum, intrinsic table
+├── intrinsics.py       Fortran→C++ runtime function mapping (single source)
 ├── pipeline.py         Pipeline orchestrator
 ├── pipeline_utils.py   Shared utilities
 ├── lexer/              Dual-mode: fixed-format (.f) / free-format (.f90)
 ├── parser/             Recursive-descent + Pratt expression parser
-├── semantic/           Cross-file: symbols, COMMON merge, EQUIVALENCE, call graph
-├── codegen/generator.py  Main codegen — 17.6K lines, void* ABI, extern "C"
-├── transformer/        Fortran AST → C++ AST transforms
+├── semantic/           (removed — migrated to src/passes/)
+├── hir/                Typed HIR nodes (HirUnit, HirStmt, HirExpr, HirSymbol)
+├── cpp_ir/             CppIR nodes, expressions, types, emitter, analysis
+├── passes/             28 analysis/lowering passes (1 file per pass)
+│   └── pipeline_def.py Canonical pipeline — single source of truth
+├── lowering/           HIR→CppIR lowering, by domain:
+│   ├── expr_hir.py     HIR expression → CppExpression
+│   ├── stmt_hir.py     HIR statement → CppStatement
+│   ├── call_hir.py     HIR call → CppStatement (ABI wrapping)
+│   ├── decl_hir.py     Implicit declaration generation
+│   ├── common_hir.py   COMMON block bindings
+│   ├── io_hir.py       I/O → CppWriteStmt / CppReadStmt
+│   ├── equiv_hir.py    EQUIVALENCE alias generation
+│   └── entry_hir.py    ENTRY point lowering
 ├── abi/                ABI adaptation (calling conventions, name mangling)
-├── runtime/            Header-only C++ runtime (17 headers, incl. Eigen3)
-└── steps/              S1–S7 + fallback (regex) + survey
+├── runtime/            Header-only C++ runtime (20 headers, incl. Eigen3)
+└── steps/              S1–S7 pipeline step scripts
 
 scripts/
 ├── edd_loop.py        EDD loop engine (1-by-1 incremental replacement, production-driven)
@@ -142,7 +154,7 @@ Error Production (edd-loop)  →  Gap Extraction (extract-f2c-gap)  →  TDD Fix
 
 - **Never manually edit `f2c_state.json`** — only `edd_loop.py` may update it. If corrupted, delete and regenerate with `--reset`.
 - **Never touch `run_blacklist.json`** — user-controlled exclusively.
-- **Never fix generated `.cpp`** — the fix goes in `src/` (lexer, parser, analyzer, codegen, or runtime headers). Generated code is ephemeral.
+- **Never fix generated `.cpp`** — the fix goes in `src/` (lexer, parser, passes, lowering, or runtime headers). Generated code is ephemeral.
 - **No change without a failing test case** — every `src/` modification must be driven by a committed test in `tests/`. Commit the test first, then fix `src/`, then commit the fix separately.
 - **No hardcoded special cases** — generic logic only. Never branch on specific variable names, file paths, or Fortran identifiers.
 - **No speculative compiler flag changes** — flags are design constraints. Changing them requires full benchmark verification.
@@ -162,7 +174,7 @@ The NASTRAN benchmark must always show `PASS: 129, FAIL: 0` — no exceptions. D
 
 ### O1 Optimization Roadmap
 
-The `ROADMAP.md` defines an O1 pipeline that performs 11 "safe equivalent transformations" on the AST level (no CFG construction). O1c is a **separate copy** of the codegen — never modify `src/codegen/generator.py` for O1 features. The pipeline is not yet implemented; phases are tracked in ROADMAP.md.
+The `ROADMAP.md` defines an O1 pipeline that performs 11 "safe equivalent transformations" on the AST level (no CFG construction). O1c should operate on the pass pipeline — never bypass the existing lowering structure. The pipeline is not yet implemented; phases are tracked in ROADMAP.md.
 
 ---
 

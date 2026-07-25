@@ -11,11 +11,11 @@ Fortran source (.f/.f90)
     ▼
 ┌─────────────────────────────────────────────────────┐
 │ S1 discover     → manifest.json     Input paths     │
-│ S2 preprocess   → .i files          INCLUDE expand  │
+│ S2 survey       → survey.json       File-level scan │
+│ S2 preproc      → .i files          INCLUDE expand  │
 │ S3 parse        → parse.json        Lex→Tokens→AST  │
-│ S4 analyze      → analyze.json      Symbols,COMMON  │
-│ S5 transform    → transform.json    AST→AST (pass)  │
-│ S6 generate     → .cpp / .h         Code emission   │
+│ S4 fallback     → regex fallback    Unparseable     │
+│ S6 transpile    → .cpp / .h         28-pass pipeline│
 │ S7 package      → f2c_output/       Copy+Runtime    │
 └─────────────────────────────────────────────────────┘
     │
@@ -23,21 +23,58 @@ Fortran source (.f/.f90)
 C++ source files + runtime headers
 ```
 
-Steps are incremental. JSON intermediates use `__type__` discriminator (integer from `NodeType` enum).
+**S6 (transpile)**: Internally runs a 28-pass lowering pipeline (defined in
+``src/passes/pipeline_def.py``):
+
+```
+parse.json (dict AST)
+    → [Phase 1: 6 passes] → typed HIR (src/hir/)
+    → [Phase 2: 11 passes] → cross-unit analysis
+    → [Phase 3: 4 passes] → flow & ABI
+    → [Phase 4: 4 passes] → CppIR lowering (src/lowering/)
+    → [Phase 5: 2 passes] → post-lowering fixups
+    → [Phase 6: 1 pass] → .cpp/.h emission (src/cpp_ir/emitter.py)
+```
 
 ## 2. Source Tree
 
 | Path | Purpose |
 |------|---------|
-| `src/ast_nodes.py` | `@dataclass` AST nodes, `NodeType` enum, `FORTRAN_INTRINSIC_TO_C` table |
-| `src/pipeline.py` | Pipeline orchestrator |
+| `src/ast_nodes.py` | `@dataclass` Fortran AST nodes, `NodeType` enum, intrinsic table |
+| `src/pipeline.py` | Pipeline orchestrator (S1–S7) |
 | `src/pipeline_utils.py` | Shared utilities |
 | `src/lexer/lexer.py` | Dual-mode: fixed-format (.f) / free-format (.f90) |
-| `src/parser/parser.py` | Recursive-descent + Pratt expression parser |
-| `src/semantic/analyzer.py` | Cross-file: symbols, COMMON merge, EQUIVALENCE, call graph |
-| `src/codegen/generator.py` | Main codegen (~12K lines), void* ABI, extern "C" |
-| `src/runtime/` | Header-only C++ runtime (17 headers) |
-| `src/steps/` | S1-S7 + fallback (regex) + survey |
+| `src/parser/parser.py` | Recursive-descent + Pratt expression parser (~4600 lines) |
+| `src/parser/_expr_mixin.py` | Expression parsing mixin (extracted from parser) |
+| `src/hir/nodes.py` | Typed HIR nodes (`HirUnit`, `HirStmt`, `HirExpr`, `HirSymbol`) |
+| `src/hir/serialize.py` | HIR serialization |
+| `src/cpp_ir/nodes.py` | CppIR statement/decl nodes (`CppFunction`, `CppFor`, etc.) |
+| `src/cpp_ir/expressions.py` | CppIR expression nodes (`CppBinaryOp`, `CppFunctionCall`, etc.) |
+| `src/cpp_ir/cpp_types.py` | C++ type system (`CppFundamentalType`, `CppArrayType`, etc.) |
+| `src/cpp_ir/emitter.py` | CppIR → C++ source text (stateless emitter, incl. I/O nodes) |
+| `src/cpp_ir/validation.py` | CppIR validation checks (goto→label, type, unique names) |
+| `src/cpp_ir/analysis.py` | CppIR-level analysis utilities (`body_has_goto_to`, etc.) |
+| `src/intrinsics.py` | Fortran→C++ runtime function mapping (incl. I/O runtime names) |
+| `src/passes/` | 28 analysis/lowering passes (1 file per pass) |
+| `src/passes/pipeline_def.py` | Canonical 28-pass pipeline — single source of truth |
+| `src/passes/infrastructure.py` | `Pass` base class, `PassContext`, `PassPipeline` |
+| `src/passes/hir_utils.py` | HIR traversal utilities (`collect_func_calls`) |
+| `src/passes/ast_utils.py` | Dict-AST traversal utilities (`walk_units`, `walk_body`)
+| `src/lowering/` | HIR→CppIR lowering, organized by domain: |
+| ` ├─ expr_hir.py` | Expression lowering (HIR → CppExpression nodes) |
+| ` ├─ stmt_hir.py` | Statement lowering (incl. label/DO optimization) |
+| ` ├─ call_hir.py` | Call lowering with ABI wrapping |
+| ` ├─ decl_hir.py` | Implicit declaration generation |
+| ` ├─ common_hir.py` | COMMON block bindings |
+| ` ├─ io_hir.py` | I/O lowering → CppWriteStmt / CppReadStmt |
+| ` ├─ equiv_hir.py` | EQUIVALENCE alias generation |
+| ` └─ entry_hir.py` | ENTRY point lowering (incl. shared label code) |
+| `src/abi/` | ABI adaptation (calling conventions, name mangling, types) |
+| `src/runtime/` | Header-only C++ runtime (20 headers, incl. Eigen3) |
+| `src/steps/` | S1–S7 pipeline step scripts |
+| `src/diagnostics.py` | Unified diagnostic system |
+| `src/symbol_table.py` | Symbol table (legacy, being replaced by HIR symbols) |
+| `src/type_mapping.py` | Fortran→C++ type mapping |
 
 ## 3. AST Node Types
 
@@ -69,6 +106,7 @@ Steps are incremental. JSON intermediates use `__type__` discriminator (integer 
 - **3 targets per test**: Fortran exe, f2c convert, C++ exe
 - **Diff via CTest**: `f2c_diff.py` compares stdout
 - **Fortran cache**: `tests/{name}_{FC}_i{mode}.txt`
+- **Unit tests**: `tests/unit/` — Pass-level unit tests (EmitPass, planned: lowering, HIR)
 - **Gap tests**: `gap_*.f` — known unsupported patterns (do NOT fix)
 - **Blacklist**: `run_blacklist.json` — never modify
 
@@ -90,5 +128,35 @@ build_test/
 |---------|----------|
 | Python/C++ comments | English |
 | Spec docs (problem descriptions) | Chinese |
-| Git commits | English + `Co-authored-by: Copilot <...>` |
+| Git commits | English |
+| Runtime function names | `f2c::xxx` (no redundant `f2c_`/`fortran_` prefix in namespace) |
+
+## 6. IR Layer Design
+
+### 6.1 Three-Layer Architecture
+
+```
+Fortran dict AST (parse.json)
+    → [Phase 1–2 passes] → HIR (Fortran semantics explicit)
+    → [Phase 4: lowering] → CppIR (C++ semantics, typed nodes)
+    → [Phase 6: emit] → .cpp/.h source text
+```
+
+### 6.2 CppIR I/O Nodes
+
+I/O statements use dedicated CppIR nodes (not generic comma chains):
+- `CppWriteStmt` — unit, fmt, items, iostat, err_label
+- `CppReadStmt` — unit, fmt, items, iostat, err_label, end_label
+
+These preserve I/O semantics in CppIR for pass-level analysis.
+
+### 6.3 Runtime Function Naming
+
+All Fortran→C++ runtime function mappings live in `src/intrinsics.py`
+(`FORTRAN_INTRINSIC_TO_C`, including I/O runtime names).
+No function names are string-concatenated in lowering — always
+referenced from this single source of truth.
+
+Namespace `f2c` uses clean names without redundant prefixes:
+`f2c::cexp` (not `f2c::f2c_cexp`), `f2c::malloc` (not `f2c::fortran_malloc`).
 | Test .f/.f90 files | Fortran |

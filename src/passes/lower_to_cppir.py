@@ -642,23 +642,73 @@ class LowerToCppIRPass(Pass):
         body = common_body + body
 
         # ── Cray pointer fixup: for Cray pointees with explicit dimensions
-        # (declared as owning arrays), set the Cray pointer to point to the
-        # array's data so that subroutines receiving the pointer can access
-        # the correct memory.  For pointees constructed as views (assumed-size,
-        # in subroutines), the Cray pointer is already used as the view base.
-        # Insert the fixup AFTER the Cray pointer assignment (e.g., pt = malloc)
-        # to overwrite the malloc'd address with the array's data address.
+        # (declared as owning arrays), check if the Cray pointer is assigned
+        # via f2c::loc() — if so, rebuild the pointee as a view over the
+        # LOC target so that writes through the pointee alias the target.
+        # For Cray pointers assigned via malloc, the fixup redirects the
+        # Cray pointer to the pointee's data address.
         cray_ptrmap = getattr(ctx, '_cray_pointer_map', {})
         if cray_ptrmap:
+            import re as _re
+            loc_targets = {}  # ptr_name → loc_target_name
+            for s in body:
+                if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'text'):
+                    m = _re.match(r'(\w+)\s*=\s*f2c::loc\s*\((\w+)\)', s.expr_obj.text)
+                    if m:
+                        ptr_name = m.group(1).lower()
+                        target_name = m.group(2).lower()
+                        loc_targets[ptr_name] = target_name
             for pointee_name, ptr_name in cray_ptrmap.items():
                 safe_ptr = _safe_ident(ptr_name)
                 safe_pointee = _safe_ident(pointee_name)
-                # Check if pointee is declared as an owning CppArrayType in this unit
+                if ptr_name.lower() in loc_targets:
+                    # Cray pointer is set via LOC(target) — rebuild pointee as a view
+                    # over the target's data and rewrite the LOC to use .data().
+                    loc_target = loc_targets[ptr_name.lower()]
+                    safe_target = _safe_ident(loc_target)
+                    from src.cpp_ir.cpp_types import CppFundamentalType as _CFT
+                    from src.cpp_ir.cpp_types import CppArrayType as _CArrT
+                    pointee_decl = next((s for s in body
+                        if isinstance(s, CppVarDecl) and s.name.lower() == safe_pointee.lower()), None)
+                    if pointee_decl:
+                        elem_t = (pointee_decl.type.element_type
+                                  if isinstance(pointee_decl.type, _CArrT)
+                                  else _CFT("f2c_integer", 4))
+                        from src.cpp_ir.emitter import emit_type as _emit_t
+                        elem_name = _emit_t(elem_t)
+                        extent = (pointee_decl.type.extents[0]
+                                  if isinstance(pointee_decl.type, _CArrT) and pointee_decl.type.extents
+                                  else "1")
+                        # Remove owning declaration
+                        body = [s for s in body if s is not pointee_decl]
+                        # Rewrite LOC: ptest = f2c::loc(buf) → ptest = reinterpret_cast<f2c_i8>(buf.data())
+                        for s in body:
+                            if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'text'):
+                                txt = s.expr_obj.text
+                                m2 = _re.match(r'(\w+)\s*=\s*f2c::loc\((\w+)\)', txt)
+                                if m2 and m2.group(1).lower() == ptr_name.lower():
+                                    s.expr_obj.text = (f"{safe_ptr} = reinterpret_cast<f2c_i8>"
+                                                       f"({safe_target}.data())")
+                        # Insert view declaration
+                        view_decl = CppExprStmt(expr_obj=CppRawExpr(
+                            text=f"f2c::arr<{elem_name}, 1> {safe_pointee}"
+                                 f"(reinterpret_cast<{elem_name}*>("
+                                 f"static_cast<std::intptr_t>({safe_ptr})), "
+                                 f"std::array<int, 1>{{{extent}}})"))
+                        loc_pos = -1
+                        for i, s2 in enumerate(body):
+                            if isinstance(s2, CppExprStmt) and hasattr(s2.expr_obj, 'text'):
+                                txt = s2.expr_obj.text
+                                if txt.startswith(f"{safe_ptr} = reinterpret_cast<f2c_i8>"
+                                                  f"({safe_target}.data())"):
+                                    loc_pos = i + 1
+                                    break
+                        body.insert(loc_pos if loc_pos > 0 else 0, view_decl)
+                        continue
+                # Standard fixup: owning array with malloc-like Cray pointer
                 pointee_decl = next((s for s in body
                     if isinstance(s, CppVarDecl) and s.name.lower() == safe_pointee.lower()), None)
                 if pointee_decl and not pointee_decl.init:
-                    # Owning array with no custom init → set Cray pointer to array data
-                    # Find the last assignment to the Cray pointer and insert fixup after it
                     fixup_stmt = CppExprStmt(expr_obj=CppRawExpr(
                         text=f"{safe_ptr} = reinterpret_cast<f2c_i8>({safe_pointee}.data())"))
                     insert_pos = None

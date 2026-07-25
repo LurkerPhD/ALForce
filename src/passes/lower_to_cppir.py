@@ -254,6 +254,10 @@ class LowerToCppIRPass(Pass):
             call_targets = call_targets - _intrinsic_names_full
             all_unit_names_lower = {u.lower() for u in getattr(self, '_all_unit_names', set())}
             hs_sources = {hu.name.lower(): hu.source_file for hu in h_units if hu.name}
+            # Also map ENTRY point names to their source files
+            for hu in h_units:
+                for entry in getattr(hu, 'entries', []):
+                    hs_sources[entry.name.lower()] = hu.source_file
             curr_source_normalized = os.path.normpath(source_path)
             # Build assumed-char info: which call targets have CHARACTER*(*) args
             assumed_char = getattr(ctx, 'assumed_char_params', {}) or {}
@@ -263,6 +267,11 @@ class LowerToCppIRPass(Pass):
                 def_source = hs_sources.get(cname)
                 if def_source and os.path.normpath(def_source) == curr_source_normalized:
                     continue  # defined locally, already has proper decl
+                # Skip if this function is defined in a DIFFERENT source file
+                # (the cross-file include pass already added #include "other.h"
+                # which has the correct forward declaration from the definition).
+                if def_source and os.path.normpath(def_source) != curr_source_normalized:
+                    continue
                 if any(cname in s for s in seen_fwd):
                     continue
                 # Determine return type from implicit typing rules
@@ -1021,6 +1030,18 @@ class LowerToCppIRPass(Pass):
                 ptype = CppFundamentalType(type_name, ctx.int_width if first in 'ijklmn' else ctx.real_width)
             entry_params.append(CppParam(name=pname, type=ptype,
                                          is_void_ptr=True))
+
+        # Pad ENTRY parameters to match max call args (handles Fortran calls
+        # that pass more args than the ENTRY declares — e.g. ENTRY MSGUNI
+        # called as CALL MSGUNI(L) where MSGUNI has 0 declared params).
+        call_counts = getattr(ctx, 'call_arg_counts', {}) or {}
+        max_entry_args = call_counts.get(ename, -1)
+        if max_entry_args > len(entry_params):
+            for pi in range(len(entry_params), max_entry_args):
+                entry_params.append(CppParam(
+                    name=f"_extra_{pi}",
+                    type=CppFundamentalType("void", 0),
+                    is_void_ptr=True))
 
         # Lower body from entry point onward
         entry_body: List[CppStatement] = []

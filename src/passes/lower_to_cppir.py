@@ -1409,7 +1409,13 @@ class LowerToCppIRPass(Pass):
                     pass  # placeholder — overwrite
                 else:
                     # Still emit if safe_ident would change the name (e.g. C++ keyword)
-                    if _safe_ident(vname) != vname:
+                    # or if the name collides with a Fortran intrinsic (e.g. index).
+                    from src.ast_nodes import FORTRAN_INTRINSIC_TO_C as _FITC4, INTRINSIC_NAMES as _IN4
+                    if vname.upper() in _FITC4 or vname.upper() in _IN4:
+                        # Don't skip - emit declaration with safe name.
+                        # Fall through to normal type resolution below.
+                        pass
+                    elif _safe_ident(vname) != vname:
                         # Force emit with safe name: create the declaration directly
                         safe_name = _safe_ident(vname)
                         cpp_type = sym.cpp_type
@@ -1442,6 +1448,10 @@ class LowerToCppIRPass(Pass):
             # Skip function call targets — they are not local variables
             call_names = getattr(self, '_all_call_targets', set())
             if vname in call_names:
+                continue
+            # Skip if this variable shadows a known function/subroutine/entry name
+            all_names = getattr(self, '_all_unit_names', set())
+            if vname in all_names:
                 continue
             # Skip if this variable shadows a known function/subroutine/entry name
             all_names = getattr(self, '_all_unit_names', set())
@@ -1606,6 +1616,10 @@ class LowerToCppIRPass(Pass):
             if init_val is not None:
                 init_str = self._hir_expr_str(init_val)
             safe_name = _safe_ident(vname)
+            # Also avoid Fortran intrinsic function name collisions
+            from src.ast_nodes import FORTRAN_INTRINSIC_TO_C as _FITC3, INTRINSIC_NAMES as _IN3
+            if vname.upper() in _FITC3 or vname.upper() in _IN3:
+                safe_name = f"{vname}_"
             if is_array:
                 stmts.append(CppVarDecl(name=safe_name, type=cpp_type, init=None, is_static=is_save))
                 if init_str is not None:
@@ -2508,12 +2522,16 @@ class LowerToCppIRPass(Pass):
         if isinstance(expr, HirLiteral):
             return self._hir_literal_str(expr)
         elif isinstance(expr, HirVariable):
-            # Map function name to mangled return variable (ifun → ifun_)
+            # Map function name to mangled return variable (ifun → _ret_fun_)
             cur = getattr(self, '_current_unit_name', '')
             entries = getattr(self, '_current_entry_names', set())
             name = expr.name.lower()
             if name == cur or name in entries:
                 return f"_ret_{name}_"
+            # Avoid collision with Fortran intrinsic function names
+            from src.ast_nodes import FORTRAN_INTRINSIC_TO_C as _FITC, INTRINSIC_NAMES as _IN
+            if name.upper() in _FITC or name.upper() in _IN:
+                return f"{name}_"
             return _safe_ident(name)
         elif isinstance(expr, HirArrayRef):
             indices = []
@@ -2539,7 +2557,11 @@ class LowerToCppIRPass(Pass):
                     indices.append("0")
                 else:
                     indices.append(s)
-            return f"{expr.name.lower()}({', '.join(indices)})"
+            from src.ast_nodes import FORTRAN_INTRINSIC_TO_C as _FITC2, INTRINSIC_NAMES as _IN2
+            arr_name = expr.name.lower()
+            if arr_name.upper() in _FITC2 or arr_name.upper() in _IN2:
+                arr_name = f"{arr_name}_"
+            return f"{arr_name}({', '.join(indices)})"
         elif isinstance(expr, HirSubstringRef):
             from src.cpp_ir.cpp_types import CppStringType as _CST
             lo = self._hir_expr_str(expr.start)

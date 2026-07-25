@@ -199,7 +199,12 @@ def _transform_unary_op(node: dict, symtab=None,
 def _transform_array_ref(node: dict, symtab=None,
                          contained_lambda_names=None) -> Optional[CppExpression]:
     """Transform an array reference ``A(i, j)`` or substring ``S(i:j)``."""
-    name = _safe_ident(node.get("name", "").lower())
+    raw_name = node.get("name", "").lower()
+    # Avoid Fortran intrinsic function name collisions
+    from src.ast_nodes import FORTRAN_INTRINSIC_TO_C as _FITC, INTRINSIC_NAMES as _IN
+    name = _safe_ident(raw_name)
+    if raw_name.upper() in _FITC or raw_name.upper() in _IN:
+        name = f"{raw_name}_"
     indices = node.get("indices", [])
 
     # Check if this is a substring reference (range index on CHARACTER var)

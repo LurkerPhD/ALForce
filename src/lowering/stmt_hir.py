@@ -475,6 +475,10 @@ def _lower_hir_do(stmt, hu, ctx: LowerContext, declared: dict,
         cond = lower_expr(stmt.while_condition, ctx)
         return [CppWhile(cond_obj=cond or CppLiteral(value="true"), body=body)]
 
+    # Infinite DO (no loop variable) → while (true)
+    if not stmt.var_name:
+        return [CppWhile(cond_obj=CppLiteral(value="true"), body=body)]
+
     var = stmt.var_name.lower()
     start_s = expr_to_str(stmt.start, ctx) if stmt.start else "1"
     end_s = expr_to_str(stmt.end, ctx) if stmt.end else "1"

@@ -100,6 +100,7 @@ class LowerToCppIRPass(Pass):
 
         # Build set of all unit names for EXTERNAL detection
         h_units = getattr(ctx, 'hir_units', [])
+        self._all_hir_units = h_units
         self._all_unit_names = {hu.name.lower() for hu in h_units if hu.name}
         # Also add ENTRY point names
         for hu in h_units:
@@ -268,19 +269,32 @@ class LowerToCppIRPass(Pass):
                 if gs_sym_cpp and getattr(gs_sym_cpp, 'cpp_type', None) and hasattr(gs_sym_cpp.cpp_type, 'name') and gs_sym_cpp.cpp_type.name not in (None, 'void', ''):
                     ret_type_name = gs_sym_cpp.cpp_type.name
                 else:
-                    # Try implicit_types as fallback
-                    impl_types = getattr(ctx, 'implicit_types', {}) or {}
-                    found_type = None
-                    for (fid, uname), types in impl_types.items():
-                        if cname in types:
-                            ct = types[cname]
-                            if hasattr(ct, 'name') and ct.name:
-                                found_type = ct.name
-                                break
-                    if found_type:
-                        ret_type_name = found_type
+                    # Check if this call target is a subroutine ENTRY (should return void)
+                    is_sub_entry = False
+                    for hu in h_units:
+                        if hu.kind == HirUnitKind.SUBROUTINE:
+                            for entry in getattr(hu, 'entries', []):
+                                if entry.name.lower() == cname:
+                                    is_sub_entry = True
+                                    break
+                        if is_sub_entry:
+                            break
+                    if is_sub_entry:
+                        ret_type_name = "void"
                     else:
-                        ret_type_name = "f2c_real" if cname and cname[0] not in 'ijklmn' else "f2c_integer"
+                        # Try implicit_types as fallback
+                        impl_types = getattr(ctx, 'implicit_types', {}) or {}
+                        found_type = None
+                        for (fid, uname), types in impl_types.items():
+                            if cname in types:
+                                ct = types[cname]
+                                if hasattr(ct, 'name') and ct.name:
+                                    found_type = ct.name
+                                    break
+                        if found_type:
+                            ret_type_name = found_type
+                        else:
+                            ret_type_name = "f2c_real" if cname and cname[0] not in 'ijklmn' else "f2c_integer"
                 n_args = ext_call_args.get(cname, 1)
                 void_params = ", ".join(["void*"] * n_args)
                 sig = f"{ret_type_name} F2C_ABI_PROC({cname})({void_params});"
@@ -863,8 +877,9 @@ class LowerToCppIRPass(Pass):
 
         # Implicit typing vars not already covered by inherited declarations
         entry_implicit_decls: List[CppStatement] = []
+        entry_param_names_lower = {hp.name.lower() for hp in entry.params}
         for vname, cpp_type in unit_implicit.items():
-            if vname.lower() not in existing_var_names:
+            if vname.lower() not in existing_var_names and vname.lower() not in entry_param_names_lower:
                 entry_implicit_decls.append(CppVarDecl(
                     name=_safe_ident(vname.lower()),
                     type=cpp_type,
@@ -901,8 +916,6 @@ class LowerToCppIRPass(Pass):
                 entry_hir_targets.add(s.neg_label)
                 entry_hir_targets.add(s.zero_label)
                 entry_hir_targets.add(s.pos_label)
-        import sys
-        print(f"  [DBG] ENTRY {ename}: entry_hir_targets={sorted(entry_hir_targets)}", file=sys.stderr, flush=True)
         # Find label definitions in the full parent body that are referenced
         # by entry body but defined before body_index
         label_stmts: List[CppStatement] = []
@@ -911,9 +924,7 @@ class LowerToCppIRPass(Pass):
             stmt = hu.body[i]
             label = getattr(stmt, 'label', 0)
             if label and label in all_entry_targets:
-                print(f"  [DBG] ENTRY {ename}: adding label_{label} from body[{i}] type={type(stmt).__name__}", file=sys.stderr, flush=True)
                 label_stmts.append(CppLabel(label=label))
-        print(f"  [DBG] ENTRY {ename}: label_stmts_count={len(label_stmts)}", file=sys.stderr, flush=True)
 
         entry_body = inherited_decls + label_stmts + entry_implicit_decls + entry_body
 
@@ -1582,6 +1593,17 @@ class LowerToCppIRPass(Pass):
         from src.hir.nodes import HirVariable
         return isinstance(expr, HirVariable)
 
+    def _is_subroutine_entry(self, name: str) -> bool:
+        """Check if name is an ENTRY point of a SUBROUTINE (returns void)."""
+        from src.hir.nodes import HirUnitKind
+        h_units = getattr(self, '_all_hir_units', [])
+        for hu in h_units:
+            if hu.kind == HirUnitKind.SUBROUTINE:
+                for entry in getattr(hu, 'entries', []):
+                    if entry.name.lower() == name.lower():
+                        return True
+        return False
+
     @staticmethod
     def _get_char_len(expr, ctx) -> str:
         """Get the CHARACTER length for a HIR expression argument."""
@@ -2114,6 +2136,10 @@ class LowerToCppIRPass(Pass):
             # Statement function (not in global_symbols) → plain call
             if sym is None and name in getattr(self, '_stmt_func_names', set()):
                 return f"{name}({', '.join(args_with_len)})"
+            # Check if this function name is actually a subroutine ENTRY
+            # (ENTRY of SUBROUTINE → void return, wrap as comma expr returning 0)
+            if self._is_subroutine_entry(name):
+                return f"(F2C_ABI_PROC({name})({', '.join(args_with_len)}), 0)"
             # Function call — use ABI mangling (all HirFunctionCalls are function references)
             return f"F2C_ABI_PROC({name})({', '.join(args_with_len)})"
         elif isinstance(expr, HirArrayConstructor):

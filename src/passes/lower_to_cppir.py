@@ -2278,8 +2278,9 @@ class LowerToCppIRPass(Pass):
 
         lctx = LoweringContext(
             format_labels=getattr(ctx, 'format_labels', {}) or {},
-            cat_counter=0,
+            cat_counter=getattr(self, '_io_cat_counter', 0),
         )
+        self._io_cat_counter = lctx.cat_counter + len(stmt.io_list)
         # Populate symtab with CHARACTER variables for internal file detection
         from src.cpp_ir.cpp_types import CppStringType as _Cst
         from src.symbol_table import SymbolTable as _ST

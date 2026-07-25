@@ -9,7 +9,7 @@ and related methods.
 from __future__ import annotations
 from typing import Dict, List, Optional, Any, Callable
 
-from src.cpp_ir.nodes import CppStatement, CppExprStmt
+from src.cpp_ir.nodes import CppStatement, CppExprStmt, CppCompound
 from src.cpp_ir.cpp_types import CppStringType
 from src.cpp_ir.expressions import CppRawExpr, CppStringLiteral
 from src.lowering.context import LoweringContext
@@ -131,19 +131,19 @@ def _transform_write(stmt: dict, io_type: str, unit, fmt, io_list: list,
             write_base = f"f2c::write({actual_unit})"
         var_name = f"_f2c_wr_{ctx.cat_counter}"
         ctx.cat_counter += 1
-        stmts = [CppExprStmt(expr_obj=CppRawExpr(text=f"auto {var_name} = {write_base}"))]
+        inner_wr_stmts = [CppExprStmt(expr_obj=CppRawExpr(text=f"auto {var_name} = {write_base}"))]
         if iostat_var:
-            stmts.append(CppExprStmt(
+            inner_wr_stmts.append(CppExprStmt(
                 expr_obj=CppRawExpr(text=f"{var_name}.iostat({iostat_var})")))
         for item in io_list:
             s = _transform_io_item(item, expr_str)
             if s:
-                stmts.append(CppExprStmt(
+                inner_wr_stmts.append(CppExprStmt(
                     expr_obj=CppRawExpr(text=f"{var_name}, {s}")))
         if err_label:
-            stmts.append(CppExprStmt(
+            inner_wr_stmts.append(CppExprStmt(
                 expr_obj=CppRawExpr(text=f"if (!{var_name}.ok()) goto label_{err_label}")))
-        return stmts
+        return [CppCompound(stmts=inner_wr_stmts)]
 
     if rec is not None:
         # Direct-access WRITE: chain .rec() on the write builder
@@ -320,32 +320,33 @@ def _transform_read(stmt: dict, unit, fmt, io_list: list,
             split_base = f"f2c::read({actual_unit})"
         var_name = f"_f2c_rd_{ctx.cat_counter}"
         ctx.cat_counter += 1
-        stmts: List[CppStatement] = [
-            CppExprStmt(expr_obj=CppRawExpr(text=f"auto {var_name} = {split_base}")),
-        ]
+        # Wrap in compound block to prevent `goto` from crossing `auto` declarations
+        inner_stmts: List[CppStatement] = []
+        inner_stmts.append(CppExprStmt(
+            expr_obj=CppRawExpr(text=f"auto {var_name} = {split_base}")))
         # Chain iostat() and other specifiers separately (avoids copy of deleted copy ctor)
         if err_label:
-            stmts.append(CppExprStmt(
+            inner_stmts.append(CppExprStmt(
                 expr_obj=CppRawExpr(text=f"{var_name}.err({err_label})")))
         if end_label:
-            stmts.append(CppExprStmt(
+            inner_stmts.append(CppExprStmt(
                 expr_obj=CppRawExpr(text=f"{var_name}.end({end_label})")))
         if iostat_var:
-            stmts.append(CppExprStmt(
+            inner_stmts.append(CppExprStmt(
                 expr_obj=CppRawExpr(text=f"{var_name}.iostat({iostat_var})")))
         for item_str in item_strs:
-            stmts.append(CppExprStmt(
+            inner_stmts.append(CppExprStmt(
                 expr_obj=CppRawExpr(text=f"{var_name}, {item_str}")))
         if not internal_file:
-            stmts.append(CppExprStmt(
+            inner_stmts.append(CppExprStmt(
                 expr_obj=CppRawExpr(text=f"{var_name}._consume_record()")))
         if err_label:
-            stmts.append(CppExprStmt(
+            inner_stmts.append(CppExprStmt(
                 expr_obj=CppRawExpr(text=f"if (!{var_name}.ok()) goto label_{err_label}")))
         if end_label:
-            stmts.append(CppExprStmt(
+            inner_stmts.append(CppExprStmt(
                 expr_obj=CppRawExpr(text=f"if ({var_name}.was_eof() || ({var_name}.fp && feof({var_name}.fp))) goto label_{end_label}")))
-        return stmts
+        return [CppCompound(stmts=inner_stmts)]
     else:
         read_parts = [read_base] + item_strs
         read_expr = ", ".join(read_parts)

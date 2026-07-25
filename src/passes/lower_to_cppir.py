@@ -1479,6 +1479,18 @@ class LowerToCppIRPass(Pass):
                 unit_str = self._hir_expr_str(stmt.args[0]) if stmt.args else "6"
                 return [CppExprStmt(expr_obj=CppRawExpr(
                     text=f"fflush(f2c::units().get_fp({unit_str}))"))]
+        # Intrinsic subroutine etime → f2c::etime
+        if name == "etime":
+            args = [self._hir_expr_str(a) or "nullptr" for a in stmt.args]
+            arg_strs = []
+            for a, arg in zip(stmt.args, args):
+                a_gs = ctx.global_symbols.get(a.name.lower()) if hasattr(a, 'name') else None
+                if a_gs and getattr(a_gs, 'is_array', False):
+                    arg_strs.append(f"{arg}.data()")
+                else:
+                    arg_strs.append(f"&{arg}" if arg else "nullptr")
+            return [CppExprStmt(expr_obj=CppRawExpr(
+                text=f"f2c::etime({', '.join(arg_strs)})"))]
         assumed_char = getattr(ctx, 'assumed_char_params', {}) or {}
         callee_ac = assumed_char.get(name, [])
         ac_set = set(callee_ac)

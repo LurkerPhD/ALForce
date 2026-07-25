@@ -926,7 +926,7 @@ FORTRAN_INTRINSIC_TO_C = {
 # All names in UPPER CASE.
 INTRINSIC_NAMES: frozenset = frozenset().union(
     FORTRAN_INTRINSIC_TO_C.keys(),
-    {"TRIM", "LEN_TRIM", "SCAN", "VERIFY", "REPEAT", "IDATE", "ITIME"},
+    {"TRIM", "LEN_TRIM", "SCAN", "VERIFY", "REPEAT", "IDATE", "ITIME", "ETIME"},
 )
 
 # ── Symbol Table ───────────────────────────────────────────────────

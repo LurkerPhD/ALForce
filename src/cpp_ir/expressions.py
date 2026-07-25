@@ -80,6 +80,16 @@ class CppF2CArg(CppExpression):
         return f"f2c_arg({self.inner.render(emit_type)})"
 
 
+_CPP_BINOP_PRECEDENCE = {
+    " * ": 5, " / ": 5,  # multiplicative
+    " + ": 6, " - ": 6,  # additive
+    " < ": 10, " <= ": 10, " > ": 10, " >= ": 10,  # relational
+    " == ": 11, " != ": 11,  # equality
+    " && ": 14,  # logical AND
+    " || ": 15,  # logical OR
+}
+
+
 @dataclass
 class CppBinaryOp(CppExpression):
     """Binary operation: left OP right."""
@@ -88,9 +98,28 @@ class CppBinaryOp(CppExpression):
     right: CppExpression = None
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
-        l = self.left.render(emit_type) if self.left else ""
-        r = self.right.render(emit_type) if self.right else ""
+        l = self._render_child(self.left, emit_type, side="left")
+        r = self._render_child(self.right, emit_type, side="right")
         return f"{l}{self.op}{r}"
+
+    def _render_child(self, child: "CppExpression", emit_type: EmitTypeFn,
+                      side: str) -> str:
+        """Render child, wrapping in parens if needed for C++ precedence."""
+        if child is None:
+            return ""
+        text = child.render(emit_type)
+        if not isinstance(child, CppBinaryOp):
+            return text
+        child_prec = _CPP_BINOP_PRECEDENCE.get(child.op, 99)
+        my_prec = _CPP_BINOP_PRECEDENCE.get(self.op, 99)
+        # Wrap if child has lower precedence (e.g. `-` inside `/`)
+        # For right side, also wrap on equal precedence since C++ is
+        # left-associative for arithmetic ops.
+        if child_prec > my_prec:
+            return f"({text})"
+        if side == "right" and child_prec == my_prec:
+            return f"({text})"
+        return text
 
 
 @dataclass

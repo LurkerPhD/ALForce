@@ -118,8 +118,10 @@ class ImplicitResolverPass(Pass):
                                 if not isinstance(stmt, dict):
                                     continue
                                 if stmt.get("__type__") == "Declaration":
+                                    vt = stmt.get("var_type", "")
                                     ir = stmt.get("implicit_rules")
-                                    if ir is not None:
+                                    # Only IMPLICIT statements carry meaningful implicit_rules
+                                    if ir is not None and vt == "IMPLICIT":
                                         if isinstance(ir, (list, dict)) and len(ir) == 0:
                                             rules = {}  # IMPLICIT NONE
                                         elif isinstance(ir, dict) and ir:
@@ -166,8 +168,11 @@ class ImplicitResolverPass(Pass):
             if not isinstance(stmt, dict):
                 continue
             if stmt.get("__type__") == "Declaration":
+                vt = stmt.get("var_type", "")
                 ir = stmt.get("implicit_rules")
-                if ir is not None:
+                # Only IMPLICIT statements carry implicit_rules; other declarations
+                # (REAL, INTEGER, etc.) default to {} from the dataclass field.
+                if ir is not None and vt == "IMPLICIT":
                     # IMPLICIT NONE → parser may produce {} (empty dict) or [] (empty list)
                     # Missing ir → no IMPLICIT statement → use defaults
                     if isinstance(ir, (list, dict)) and len(ir) == 0:

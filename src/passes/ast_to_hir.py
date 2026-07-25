@@ -147,14 +147,21 @@ class FortranASTToHIRPass(Pass):
         # Also read entries from parser's entries field (some parsers populate this)
         if not entry_list:
             valid_body_len = len(body_stmts)
-            for entry in unit.get("entries", []):
+            parser_entries = unit.get("entries", [])
+            for ei, entry in enumerate(parser_entries):
                 body_pos = entry.get("body_pos", -1)
-                if body_pos < 0 or body_pos >= valid_body_len:
+                if body_pos < 0 or body_pos >= valid_body_len + len(parser_entries):
                     continue  # skip entries with invalid body positions
+                # Adjust body_pos: parser sets body_pos on the ORIGINAL body
+                # (before Subroutine/ENTRY nodes are removed). Subtract the
+                # number of prior entries to get the position in the cleaned body.
+                corrected_pos = body_pos - ei
+                if corrected_pos < 0 or corrected_pos >= valid_body_len:
+                    continue
                 hir.entries.append(HirEntry(
                     name=entry.get("name", ""),
                     params=self._convert_params(entry.get("params", [])),
-                    body_index=body_pos,
+                    body_index=corrected_pos,
                 ))
 
         # Return type for functions

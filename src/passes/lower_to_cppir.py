@@ -1647,7 +1647,25 @@ class LowerToCppIRPass(Pass):
                     arg_strs.append(f"&{arg}" if arg else "nullptr")
             return [CppExprStmt(expr_obj=CppRawExpr(
                 text=f"f2c::etime({', '.join(arg_strs)})"))]
-        # Intrinsic subroutine exit(N) → std::exit(N)
+        # Intrinsic subroutines: date, time, cpu_time, getenv, system
+        if name == "date":
+            arg = self._hir_expr_str(stmt.args[0]) if stmt.args else ""
+            return [CppExprStmt(expr_obj=CppRawExpr(
+                text=f"f2c::date({arg}.data(), {arg}.size())"))]
+        if name == "time":
+            arg = self._hir_expr_str(stmt.args[0]) if stmt.args else ""
+            return [CppExprStmt(expr_obj=CppRawExpr(
+                text=f"f2c::time({arg}.data(), {arg}.size())"))]
+        if name == "cpu_time":
+            arg = self._hir_expr_str(stmt.args[0]) if stmt.args else ""
+            return [CppExprStmt(expr_obj=CppRawExpr(
+                text=f"f2c::cpu_time({arg})"))]
+        if name == "getenv":
+            name_str = self._hir_expr_str(stmt.args[0]) if stmt.args else ""
+            val_str = self._hir_expr_str(stmt.args[1]) if len(stmt.args) > 1 else ""
+            # First arg is a string literal → pass as-is; second is fstring → pass by ref
+            return [CppExprStmt(expr_obj=CppRawExpr(
+                text=f"f2c::getenv({name_str}, {val_str})"))]
         if name == "exit":
             arg = self._hir_expr_str(stmt.args[0]) if stmt.args else "0"
             return [CppExprStmt(expr_obj=CppRawExpr(

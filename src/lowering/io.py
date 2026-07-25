@@ -311,11 +311,6 @@ def _transform_read(stmt: dict, unit, fmt, io_list: list,
                 split_base = f"f2c::read_str({tgt_str}, {fmt_str})"
             else:
                 split_base = f"f2c::read_str({tgt_str})"
-        elif rec is not None:
-            rec_str = str(rec) if isinstance(rec, (int, str)) else _safe_ident(str(rec)).lower()
-            split_base = f"f2c::read({actual_unit}).rec({rec_str})"
-        elif fmt_str:
-            split_base = f"f2c::read({actual_unit}, {fmt_str})"
         else:
             split_base = f"f2c::read({actual_unit})"
         var_name = f"_f2c_rd_{ctx.cat_counter}"
@@ -324,7 +319,11 @@ def _transform_read(stmt: dict, unit, fmt, io_list: list,
         inner_stmts: List[CppStatement] = []
         inner_stmts.append(CppExprStmt(
             expr_obj=CppRawExpr(text=f"auto {var_name} = {split_base}")))
-        # Chain iostat() and other specifiers separately (avoids copy of deleted copy ctor)
+        # Chain specifiers separately to avoid copy-constructing the non-copyable read_builder
+        if rec is not None:
+            rec_str = str(rec) if isinstance(rec, (int, str)) else _safe_ident(str(rec)).lower()
+            inner_stmts.append(CppExprStmt(
+                expr_obj=CppRawExpr(text=f"{var_name}.rec({rec_str})")))
         if err_label:
             inner_stmts.append(CppExprStmt(
                 expr_obj=CppRawExpr(text=f"{var_name}.err({err_label})")))

@@ -17,7 +17,7 @@ from src.cpp_ir.nodes import (
     CppTranslationUnit, CppExternBlock,
     CppFunction, CppParam,
     CppStatement, CppCompound, CppVarDecl, CppExprStmt, CppReturn,
-    CppFor, CppIf, CppWhile, CppGoto, CppLabel, CppSwitch, CppCase,
+    CppFor, CppIf, CppWhile, CppGoto, CppContinue, CppBreak, CppLabel, CppSwitch, CppCase,
     CppGlobalVar, CppCommonBlock, CppCommonMember,
     CppDataInit, CppLambda, CppStructDef, CppStructMember,
     CppWriteStmt, CppReadStmt,
@@ -32,6 +32,22 @@ from src.abi.types import type_to_string as emit_type
 
 
 # ── Statement / body emission helpers ───────────────────────────
+
+def _c_fmt(fmt: str) -> str:
+    """Convert a Fortran format literal to a C++ string literal.
+
+    Fortran inline format strings use single quotes (e.g. ``'(i1)'``),
+    but C++ requires double quotes for string literals.  If *fmt* is
+    already a C string (double-quoted), a label number, or ``*``, it is
+    returned unchanged.
+    """
+    if not fmt or fmt == "*":
+        return fmt
+    # Fortran single-quoted literal → C++ double-quoted string
+    if fmt.startswith("'") and fmt.endswith("'"):
+        return '"' + fmt[1:-1] + '"'
+    return fmt
+
 
 def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int):
     """Emit a variable declaration.  Uses ``init_expr`` exclusively.
@@ -156,6 +172,7 @@ def _emit_write(stmt: CppWriteStmt, lines: List[str], indent: int):
         return
 
     # ── Build the write chain ──
+    fmt = _c_fmt(fmt)  # Fortran single-quoted → C++ double-quoted
     if stmt.internal_file:
         # Internal WRITE: f2c::sprintf(char_var, fmt), items;
         if not fmt or fmt == "*":
@@ -212,7 +229,7 @@ def _emit_read(stmt: CppReadStmt, lines: List[str], indent: int):
     """
     I = "    " * indent
     unit = stmt.unit
-    fmt = stmt.fmt
+    fmt = _c_fmt(stmt.fmt)  # Fortran single-quoted → C++ double-quoted
 
     # ── NAMELIST read ──
     if stmt.nml_group:
@@ -452,6 +469,10 @@ def _emit_statement(stmt: CppStatement, lines: List[str], indent: int):
             lines.append("    " * indent + f"goto {stmt.name};")
         else:
             lines.append("    " * indent + f"goto label_{stmt.label};")
+    elif isinstance(stmt, CppContinue):
+        lines.append("    " * indent + "continue;")
+    elif isinstance(stmt, CppBreak):
+        lines.append("    " * indent + "break;")
     elif isinstance(stmt, CppLabel):
         if stmt.name:
             lines.append("    " * (indent - 1) + f"{stmt.name}:;")

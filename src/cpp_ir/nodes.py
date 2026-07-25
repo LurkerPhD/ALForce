@@ -222,6 +222,16 @@ class CppGoto(CppStatement):
 
 
 @dataclass
+class CppContinue(CppStatement):
+    """``continue;`` — Fortran CYCLE equivalent for unnamed loops."""
+
+
+@dataclass
+class CppBreak(CppStatement):
+    """``break;`` — Fortran EXIT equivalent for unnamed loops."""
+
+
+@dataclass
 class CppLabel(CppStatement):
     """``label_N:;`` — a numeric label for goto targets, or a named label."""
     label: int = 0

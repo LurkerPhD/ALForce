@@ -10,7 +10,8 @@ from typing import Dict, List, Optional, Any
 
 from src.cpp_ir.nodes import (
     CppStatement, CppExprStmt, CppVarDecl, CppCompound,
-    CppFor, CppWhile, CppIf, CppGoto, CppReturn, CppLabel, CppSwitch, CppCase,
+    CppFor, CppWhile, CppIf, CppGoto, CppContinue, CppBreak, CppReturn, CppLabel,
+    CppSwitch, CppCase,
     CppLambda, CppParam,
     CppWhereStmt, CppElsewhere, CppForallStmt, CppForallIndex,
 )
@@ -796,17 +797,19 @@ def _lower_hir_nullify(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
 # ═══════════════════════════════════════════════════════════════════
 
 def _lower_hir_cycle(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
-    """Lower HirCycle → goto f2c_continue_{name}."""
+    """Lower HirCycle → continue; for unnamed, goto f2c_continue_{name} for named."""
     name = stmt.construct_name
-    label = f"f2c_continue_{name}" if name else "f2c_cycle"
-    return [CppGoto(name=label)]
+    if name:
+        return [CppGoto(name=f"f2c_continue_{name}")]
+    return [CppContinue()]
 
 
 def _lower_hir_exit(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
-    """Lower HirExit → goto f2c_exit_{name}."""
+    """Lower HirExit → break; for unnamed, goto f2c_exit_{name} for named."""
     name = stmt.construct_name
-    label = f"f2c_exit_{name}" if name else "f2c_exit"
-    return [CppGoto(name=label)]
+    if name:
+        return [CppGoto(name=f"f2c_exit_{name}")]
+    return [CppBreak()]
 
 
 # ═══════════════════════════════════════════════════════════════════

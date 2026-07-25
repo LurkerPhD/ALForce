@@ -96,6 +96,27 @@ class FortranASTToHIRPass(Pass):
 
         self._current_unit_params = {p.get("name", "").lower() for p in unit.get("params", []) if isinstance(p, dict)}
 
+        # Pre-scan body for array declarations to disambiguate ArrayRef vs FunctionCall
+        self._known_arrays: set = set()
+        body_nodes = unit.get("body", [])
+        for node in body_nodes:
+            if isinstance(node, dict) and node.get("__type__") == "Declaration":
+                var_type = node.get("var_type", "")
+                dimensions = node.get("dimensions", None) or node.get("dim", [])
+                # Check if this declaration has DIMENSION attribute
+                attrs = node.get("attributes", [])
+                has_dim_attr = any(a.upper() in ('DIMENSION', 'DIM') for a in attrs)
+                for vi in node.get("variables", []):
+                    if isinstance(vi, dict):
+                        vname = vi.get("name", "").lower()
+                        if has_dim_attr or vi.get("dimension", []) or dimensions:
+                            self._known_arrays.add(vname)
+            # Also handle DIMENSION-only statements
+            if isinstance(node, dict) and node.get("__type__") == "Dimension":
+                for vi in node.get("variables", []):
+                    if isinstance(vi, str):
+                        self._known_arrays.add(vi.lower())
+
         # Scan body for ENTRY points (Subroutine nodes embedded in Function/Subroutine body)
         body_nodes = unit.get("body", [])
         entry_list = []
@@ -616,6 +637,13 @@ class FortranASTToHIRPass(Pass):
 
         if tt == "FunctionCall":
             raw_name = node.get("name", "")
+            # Check if this is actually an array reference (not a function call)
+            if raw_name.lower() in self._known_arrays:
+                raw_indices = node.get("args", [])
+                return HirArrayRef(
+                    name=raw_name.lower(),
+                    indices=[self._convert_expr(a) for a in raw_indices],
+                )
             from src.ast_nodes import INTRINSIC_NAMES
             is_intrin = node.get("is_intrinsic", False) or raw_name.upper() in INTRINSIC_NAMES
             return HirFunctionCall(

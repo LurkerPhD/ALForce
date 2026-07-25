@@ -92,7 +92,8 @@ class LowerToCppIRPass(Pass):
         from src.hir.nodes import (HirUnit, HirUnitKind, HirStmt,
             HirAssignment, HirCall, HirIf, HirDoLoop, HirGoto,
             HirReturn, HirStop, HirContinue, HirDeclaration, HirIoStmt,
-            HirArithmeticIf, HirExit, HirCycle, HirSelectCase)
+            HirArithmeticIf, HirExit, HirCycle, HirSelectCase,
+            HirFunctionCall)
 
         cpp_units: List[CppTranslationUnit] = []
         errors = []
@@ -133,10 +134,6 @@ class LowerToCppIRPass(Pass):
                 nm = type(s).__name__
                 if nm == 'HirCall' and hasattr(s, 'name'):
                     self._all_call_targets.add(s.name.lower())
-                elif nm == 'HirAssignment':
-                    if hasattr(s, 'value') and hasattr(s.value, 'name'):
-                        self._all_call_targets.add(s.value.name.lower())
-                    self._collect_func_calls(s.value, self._all_call_targets)
                 self._collect_func_calls(s, self._all_call_targets)
 
         for source_path, units in file_units.items():
@@ -348,11 +345,6 @@ class LowerToCppIRPass(Pass):
             nm = type(s).__name__
             if nm == 'HirCall' and hasattr(s, 'name'):
                 call_target_names.add(s.name.lower())
-            if nm == 'HirAssignment':
-                if hasattr(s, 'value') and hasattr(s.value, 'name'):
-                    call_target_names.add(s.value.name.lower())
-                # Also check nested FunctionCall in assignment values
-                self._collect_func_calls(s.value, call_target_names)
             # Check all body items for embedded HirFunctionCall
             self._collect_func_calls(s, call_target_names)
         # Store as instance attr for use in downstream processing
@@ -1523,6 +1515,10 @@ class LowerToCppIRPass(Pass):
         if hasattr(node, 'value'): self._collect_func_calls(node.value, result)
         if hasattr(node, 'args'):
             for a in node.args: self._collect_func_calls(a, result)
+        # Debug: print any HirArrayRef with name added as call
+        from src.hir.nodes import HirArrayRef
+        if isinstance(node, HirArrayRef) and node.name.lower() not in result:
+            pass  # not a call target
 
     def _build_common_data_prelude(self, ctx: PassContext) -> List[CppStatement]:
         """Build COMMON DATA initialization statements for main()."""
@@ -2060,7 +2056,12 @@ class LowerToCppIRPass(Pass):
             m = _re.match(r'(\d+)(.*)', h_str)
             if m:
                 count = int(m.group(1))
-                text = m.group(2)
+                raw = m.group(2)
+                # Strip the Hollerith marker letter (H/h)
+                if raw and raw[0].upper() == 'H':
+                    raw = raw[1:]
+                # Truncate or pad to exactly count characters
+                text = raw[:count].ljust(count)
                 # Determine the integer type size based on the hollerith length
                 int_size = 4  # default for i4
                 return f"f2c::hollerith<f2c_integer>(\"{text}\")"

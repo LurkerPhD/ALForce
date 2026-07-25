@@ -95,7 +95,7 @@ def _emit_if(stmt: CppIf, lines: List[str], indent: int):
 
 def _emit_switch(stmt: CppSwitch, lines: List[str], indent: int):
     """Emit a switch statement."""
-    expr = stmt.expr_obj.render(emit_type) if stmt.expr_obj else stmt.expr
+    expr = stmt.expr_obj.render(emit_type) if stmt.expr_obj else ""
     lines.append("    " * indent + f"switch ({expr})" + " {")
     for c in stmt.cases:
         if c.is_default:

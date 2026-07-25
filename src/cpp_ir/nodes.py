@@ -87,8 +87,28 @@ class CppParam:
 # ═══════════════════════════════════════════════════════════════════
 
 class CppStatement:
-    """Base class for all C++ statements."""
-    pass
+    """Base class for all C++ statements.
+
+    Provides ``to_dict()`` / ``from_dict()`` for uniform serialization
+    across the entire CppIR node hierarchy (see architecture audit M-4).
+    """
+
+    def to_dict(self) -> dict:
+        """Recursively serialize this node and its children to a plain dict.
+
+        The dict contains ``__type__`` set to the class name, plus all
+        dataclass fields recursively converted.  Circular references
+        are NOT handled — CppIR trees are acyclic by construction.
+        """
+        return _dataclass_to_dict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> 'CppStatement':
+        """Reconstruct a CppStatement from a dict produced by ``to_dict()``.
+
+        The ``__type__`` key is used to dispatch to the correct subclass.
+        """
+        return _dataclass_from_dict(data)
 
 
 @dataclass
@@ -114,11 +134,7 @@ class CppVarDecl(CppStatement):
 class CppExprStmt(CppStatement):
     """An expression statement (e.g. ``a = b + c;``).
 
-    ``expr_obj`` is the single source of truth — a typed CppExpression
-    node that can be rendered to C++ text.
-
-    For compatibility during migration, ``CppExprStmt.from_raw(text)``
-    creates a statement from a raw C++ string.
+    ``expr_obj`` is a typed ``CppExpression`` node rendered to C++ text.
     """
     expr_obj: 'CppExpression' = None  # type: ignore[assignment]
 
@@ -126,24 +142,8 @@ class CppExprStmt(CppStatement):
         from src.cpp_ir.expressions import CppRawExpr
         if self.expr_obj is None:
             self.expr_obj = CppRawExpr(text="")
-        # Normalize: if constructed with bare string, wrap in CppRawExpr
         elif isinstance(self.expr_obj, str):
             self.expr_obj = CppRawExpr(text=self.expr_obj)
-
-    @property
-    def expr(self) -> str:
-        """Render the expression to string."""
-        return self.expr_obj.render(None) if self.expr_obj else ""
-
-    @classmethod
-    def from_raw(cls, text: str) -> 'CppExprStmt':
-        """Create a CppExprStmt from raw C++ text (migration helper).
-
-        Prefer using typed expression objects directly.  This factory
-        exists for code that hasn't been migrated yet.
-        """
-        from src.cpp_ir.expressions import CppRawExpr
-        return cls(expr_obj=CppRawExpr(text=text))
 
 
 @dataclass
@@ -298,3 +298,82 @@ class CppDataInit(CppStatement):
     target: str = ""                     # variable name or address expression
     value: str = ""                      # initializer value expression
     count: int = 1                       # repeat count
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Serialization helpers (architecture audit M-4)
+# ═══════════════════════════════════════════════════════════════════
+
+def _dataclass_to_dict(obj) -> dict:
+    """Recursively convert a dataclass instance to a plain dict.
+
+    Each dict includes ``__type__`` set to the class name.
+    Lists, dicts, and nested dataclasses are handled recursively.
+    Primitive types (str, int, float, bool, None) pass through.
+    """
+    from dataclasses import fields, is_dataclass
+    if not is_dataclass(obj):
+        if isinstance(obj, list):
+            return [_dataclass_to_dict(item) for item in obj]
+        if isinstance(obj, dict):
+            return {k: _dataclass_to_dict(v) for k, v in obj.items()}
+        if hasattr(obj, 'to_dict'):
+            return obj.to_dict()
+        return obj
+
+    result = {"__type__": type(obj).__name__}
+    try:
+        for f in fields(obj):
+            val = getattr(obj, f.name)
+            result[f.name] = _dataclass_to_dict(val)
+    except TypeError:
+        pass
+    return result
+
+
+# Registry of CppStatement subclasses for from_dict dispatch
+_STMT_REGISTRY: dict = {}
+
+def _register_stmt_subclasses():
+    """Populate _STMT_REGISTRY with all CppStatement subclasses."""
+    import sys
+    mod = sys.modules[__name__]
+    for name in dir(mod):
+        cls = getattr(mod, name)
+        if isinstance(cls, type) and issubclass(cls, CppStatement) and cls is not CppStatement:
+            _STMT_REGISTRY[cls.__name__] = cls
+
+
+def _dataclass_from_dict(data: dict):
+    """Reconstruct a dataclass instance from a dict.
+
+    Uses ``__type__`` for dispatch.  Falls back to plain dict if
+    the type is not found in the registry.
+    """
+    from dataclasses import fields, is_dataclass
+    if not isinstance(data, dict) or "__type__" not in data:
+        if isinstance(data, list):
+            return [_dataclass_from_dict(item) for item in data]
+        return data
+
+    type_name = data["__type__"]
+    if not _STMT_REGISTRY:
+        _register_stmt_subclasses()
+
+    cls = _STMT_REGISTRY.get(type_name)
+    if cls is None:
+        return {k: _dataclass_from_dict(v) for k, v in data.items()}
+
+    kwargs = {}
+    try:
+        field_types = {f.name: f.type for f in fields(cls)}
+    except TypeError:
+        field_types = {}
+    for key, val in data.items():
+        if key == "__type__":
+            continue
+        kwargs[key] = _dataclass_from_dict(val)
+    try:
+        return cls(**kwargs)
+    except TypeError:
+        return data

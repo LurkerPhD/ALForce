@@ -2,17 +2,9 @@
 """
 Step: SURVEY — Structural survey of Fortran source files (runs after discover).
 
-Scans Fortran source files and extracts:
-- Program units (PROGRAM, SUBROUTINE, FUNCTION, MODULE, BLOCK DATA) with params
-- COMMON block declarations
-- CALL statements (cross-file call dependencies)
-- MODULE USE relationships
-- BLOCK DATA ownership of COMMON blocks (via BLOCK DATA definitions)
-
-Output: survey.json with structural metadata for the pipeline.
+PYTHONPATH is inherited from the pipeline runner (run_pipeline.py).
 """
 import sys, os, re
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 import argparse
 import json

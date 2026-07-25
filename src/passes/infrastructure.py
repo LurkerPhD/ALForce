@@ -132,12 +132,25 @@ class Pass(ABC):
     Subclasses must set ``name`` and implement ``run()``.
     ``input_type`` and ``output_type`` are for documentation
     and pipeline validation.
+
+    Dependency metadata (LLVM-style)::
+
+        class MyPass(Pass):
+            name = "my-pass"
+            requires = ["symbol-collect", "common-layout"]   # must run before me
+            preserves = ["format-labels"]                     # I don't invalidate these
+            optional = False                                  # skip if deps unmet?
     """
 
     name: str = ""
     description: str = ""
     input_type: Type = object
     output_type: Type = object
+
+    # ── Dependency metadata (LLVM-style) ──
+    requires: List[str] = []    # Pass names that MUST have run before this one
+    preserves: List[str] = []   # Analysis results this pass does NOT invalidate
+    optional: bool = False      # If True, skip when dependencies are unmet
 
     @abstractmethod
     def run(self, ctx: PassContext, input_data: Any) -> PassResult:
@@ -162,10 +175,16 @@ class Pass(ABC):
 
 @dataclass
 class PassPipeline:
-    """A linear sequence of passes.
+    """A linear sequence of passes with dependency validation.
 
     Executes passes in order.  If a pass fails, subsequent passes
     are skipped (fail-fast by default).
+
+    Dependency validation (LLVM-style):
+      - Passes declare ``requires`` (names of passes that must run before).
+      - ``validate()`` checks that all dependencies are satisfied.
+      - ``run()`` warns if a pass with unmet ``requires`` is encountered
+        and skips it if ``optional=True``.
 
     Usage::
 
@@ -182,12 +201,19 @@ class PassPipeline:
     debug: bool = False
     debug_dir: str = "."
 
+    # ── Internal tracking ──
+    _completed: set = field(default_factory=set, repr=False)
+
     def add(self, p: Pass):
         self.passes.append(p)
 
     def run(self, ctx: PassContext, initial_input: Any,
             fail_fast: bool = True) -> PassResult:
         """Execute all passes in sequence.
+
+        Before running, validates dependency declarations.
+        During execution, tracks completed passes and warns/skips
+        when dependencies are unmet.
 
         Args:
             ctx: Shared context.
@@ -198,15 +224,55 @@ class PassPipeline:
             The final PassResult.
         """
         import json, os, sys
+
+        # ── Validate dependencies before running ──
+        dep_errors = self._validate_deps()
+        if dep_errors:
+            print("[WARN] PassPipeline dependency issues:", file=sys.stderr)
+            for e in dep_errors:
+                print(f"  • {e}", file=sys.stderr)
+
+        self._completed = set()
         data = initial_input
         for i, p in enumerate(self.passes):
+            # Check dependencies
+            unmet = self._unmet_deps(p)
+            if unmet:
+                if p.optional:
+                    print(f"[SKIP] {p.name} (unmet deps: {', '.join(unmet)})",
+                          file=sys.stderr)
+                    continue
+                else:
+                    print(f"[WARN] {p.name} running with unmet deps: "
+                          f"{', '.join(unmet)}", file=sys.stderr)
+
             if self.debug:
                 self._dump_debug_snapshot(p.name, i, ctx, data)
             result = p.run(ctx, data)
             if not result.ok and fail_fast:
                 return result
+            self._completed.add(p.name)
             data = result.output
         return PassResult.success(data)
+
+    def _unmet_deps(self, p: Pass) -> List[str]:
+        """Return list of required pass names that have not yet run."""
+        return [r for r in p.requires if r not in self._completed]
+
+    def _validate_deps(self) -> List[str]:
+        """Check that all declared dependencies exist in the pipeline.
+
+        Returns a list of error messages (empty = valid).
+        """
+        errors = []
+        pass_names = {p.name for p in self.passes}
+        for p in self.passes:
+            for req in p.requires:
+                if req not in pass_names:
+                    errors.append(
+                        f"{p.name}: requires '{req}' which is not in pipeline"
+                    )
+        return errors
 
     def _dump_debug_snapshot(self, pass_name: str, idx: int,
                              ctx: PassContext, data: Any):

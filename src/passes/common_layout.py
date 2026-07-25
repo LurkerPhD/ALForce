@@ -1,0 +1,156 @@
+"""
+CommonLayoutPass — Compute COMMON block byte offsets and member types.
+
+Populates ``ctx.common_layouts`` with::
+
+    {common_name_lower: {"cpp_name": str, "size": int, "members": [...]}}
+
+Input:  parse_result dict
+Output: same parse_result dict
+"""
+
+from __future__ import annotations
+from typing import Dict
+
+from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.diagnostics import DiagnosticCollector
+from src.type_mapping import TypeMappingFlags
+
+
+class CommonLayoutPass(Pass):
+    """Compute COMMON block byte offsets from body declarations."""
+
+    name = "common-layout"
+    description = "Compute COMMON block byte offsets and member types"
+    input_type = dict
+    output_type = dict
+
+    def run(self, ctx: PassContext, input_data: dict) -> PassResult:
+        dc = DiagnosticCollector()
+        layouts: Dict[str, dict] = {}
+        flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width)
+        symbols = getattr(ctx, 'global_symbols', {})
+
+        files = input_data.get("files", [])
+        for finfo in files:
+            if finfo.get("status") != "ok":
+                continue
+            for unit in finfo.get("units", []):
+                self._scan_unit(unit, layouts, flags, symbols)
+
+        ctx.common_layouts = layouts
+        return PassResult.success(input_data)
+
+    def _scan_unit(self, unit: dict, layouts: Dict[str, dict],
+                    flags: TypeMappingFlags,
+                    symbols: dict = None):
+        """Scan a unit body for COMMON declarations."""
+        body = unit.get("body", [])
+        for stmt in body:
+            if not (isinstance(stmt, dict) and stmt.get("__type__") == "Declaration"):
+                continue
+            if stmt.get("var_type") != "COMMON":
+                continue
+            common_name = stmt.get("common_name", "")
+            cpp_name = "__BLNK__" if not common_name else f"{common_name.lower()}_"
+            key = common_name.lower() if common_name else "_BLANK_"
+
+            members = []
+            offset = 0
+            for vi in stmt.get("variables", []):
+                vname = vi.get("name", "").lower()
+                if not vname:
+                    continue
+                # Use global_symbols if available (more accurate type/dim info)
+                sym = symbols.get(vname) if symbols else None
+                if sym:
+                    # Resolve Fortran type from CppType if not stored
+                    if sym.fortran_type:
+                        vtype = sym.fortran_type
+                    elif hasattr(sym.cpp_type, 'name') and sym.cpp_type.name:
+                        cn = sym.cpp_type.name
+                        if cn in ('f2c_integer', 'int', 'long'):
+                            vtype = 'INTEGER'
+                        elif cn in ('f2c_real', 'float'):
+                            vtype = 'REAL'
+                        elif cn in ('f2c_double', 'double'):
+                            vtype = 'DOUBLE PRECISION'
+                        elif cn in ('f2c_logical', 'bool'):
+                            vtype = 'LOGICAL'
+                        elif cn.startswith('f2c_complex'):
+                            vtype = 'COMPLEX'
+                        elif cn.startswith('char'):
+                            vtype = 'CHARACTER'
+                        else:
+                            vtype = 'INTEGER'
+                    else:
+                        vtype = 'INTEGER' if vname and vname[0] in 'ijklmn' else 'REAL'
+                    if sym.is_array:
+                        mdims = []
+                        for d in sym.dimensions:
+                            if d.upper is not None:
+                                mdims.append([d.upper])
+                            elif d.lower is not None:
+                                mdims.append([d.lower])
+                            else:
+                                mdims.append([])
+                    else:
+                        mdims = []
+                else:
+                    vtype = vi.get("type", "")
+                    if not vtype:
+                        vtype = 'INTEGER' if vname and vname[0] in 'ijklmn' else 'REAL'
+                    mdims = vi.get("dimension", [])
+                # Also merge parse-tree dimension info for COMMON members
+                parse_dims = vi.get("dimension", [])
+                if parse_dims and not mdims:
+                    mdims = parse_dims
+                # Compute element size
+                elem_size = self._fort_type_size(vtype, flags)
+                # Handle arrays
+                total_size = elem_size
+                for d in mdims:
+                    if isinstance(d, list) and len(d) >= 2:
+                        lo, hi = d[0], d[-1]
+                        if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
+                            total_size *= (int(hi) - int(lo) + 1)
+                    elif isinstance(d, list) and len(d) == 1 and isinstance(d[0], (int, float)):
+                        total_size *= int(d[0])
+                    elif isinstance(d, (int, float)):
+                        total_size *= int(d)
+                members.append({
+                    "name": vname,
+                    "fortran_type": vtype,
+                    "offset": offset,
+                    "size": total_size,
+                    "dimensions": mdims,
+                })
+                offset += total_size
+
+            if key not in layouts:
+                layouts[key] = {"cpp_name": cpp_name, "size": 0, "members": []}
+            layouts[key]["size"] = max(layouts[key]["size"], offset)
+            existing_names = {m["name"] for m in layouts[key]["members"]}
+            for m in members:
+                if m["name"] not in existing_names:
+                    layouts[key]["members"].append(m)
+
+        # Recurse into CONTAINS
+        for child in unit.get("contains", []):
+            self._scan_unit(child, layouts, flags, symbols)
+
+    @staticmethod
+    def _fort_type_size(ftype: str, flags: TypeMappingFlags) -> int:
+        if ftype in ("INTEGER",):
+            return flags.int_width
+        if ftype in ("REAL",):
+            return flags.real_width
+        if ftype in ("DOUBLE PRECISION", "DOUBLE"):
+            return 8
+        if ftype in ("COMPLEX",):
+            return flags.real_width * 2
+        if ftype in ("LOGICAL",):
+            return flags.int_width
+        if ftype in ("CHARACTER",):
+            return 1
+        return flags.int_width

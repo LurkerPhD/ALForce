@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """
 DeepF2C — Fortran to C++ Transpiler Pipeline Scheduler.
+
+PYTHONPATH is set by the entry point (``run_pipeline.py``) so that
+``src.*`` imports resolve without per-file ``sys.path.insert`` hacks.
+Subprocesses inherit ``PYTHONPATH`` from the parent environment.
 """
 import sys, os
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import argparse
 import subprocess
@@ -22,7 +25,6 @@ STEPS = [
     ("parse",      "src.steps.step3_parse"),
     ("fallback",   "src.steps.step_fallback"),
     ("analyze",    "src.steps.step4_analyze"),
-    ("transform",  "src.steps.step5_transform"),
     ("generate",   "src.steps.step6_generate"),
     ("package",    "src.steps.step7_package"),
 ]
@@ -38,7 +40,6 @@ _STEP_SCRIPTS = {
     "parse":      os.path.join(_PROJECT_ROOT, "src", "steps", "step3_parse.py"),
     "fallback":   os.path.join(_PROJECT_ROOT, "src", "steps", "step_fallback.py"),
     "analyze":    os.path.join(_PROJECT_ROOT, "src", "steps", "step4_analyze.py"),
-    "transform":  os.path.join(_PROJECT_ROOT, "src", "steps", "step5_transform.py"),
     "generate":   os.path.join(_PROJECT_ROOT, "src", "steps", "step6_generate.py"),
     "package":    os.path.join(_PROJECT_ROOT, "src", "steps", "step7_package.py"),
 }
@@ -109,11 +110,6 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
             cmd.append("--fno-automatic")
         if inplace:
             cmd.append("--inplace")
-    if step_name == "transform":
-        if int8:
-            cmd.append("--int8")
-        if real8:
-            cmd.append("--real8")
     if step_name == "fallback":
         cmd.extend(["--output-dir", output_dir])
     if step_name == "package":
@@ -124,7 +120,12 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
     if not quiet:
         print(f"[RUN ] {step_name} — {os.path.basename(script_path)}")
     stdout_val = subprocess.DEVNULL if quiet else None
-    result = subprocess.run(cmd, cwd=os.getcwd(), stdout=stdout_val, stderr=stdout_val)
+    # Ensure subprocess inherits PYTHONPATH so `src.*` imports resolve
+    env = os.environ.copy()
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{project_root}{os.pathsep}{existing}" if existing else project_root
+    result = subprocess.run(cmd, cwd=os.getcwd(), stdout=stdout_val, stderr=stdout_val, env=env)
     if result.returncode != 0:
         if not quiet:
             print(f"[FAIL] {step_name} exited with code {result.returncode}")

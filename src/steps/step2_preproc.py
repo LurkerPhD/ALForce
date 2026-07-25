@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
 Step 2: PREPROCESS — Fortran source preprocessing.
+
+PYTHONPATH is inherited from the pipeline runner (run_pipeline.py).
 """
 import sys, os
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 import argparse
 from typing import List, Optional, Tuple

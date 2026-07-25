@@ -1,6 +1,12 @@
 """
 Type resolver for Fortran AST.
 
+.. deprecated:: 2026-07-25
+    This module mutates ``parse.json`` in-place and duplicates logic now in:
+    - ``src/passes/implicit_resolver.py`` (ImplicitResolverPass)
+    - ``src/passes/decl_resolution.py`` (DeclResolutionPass)
+    New code should use the HIR/Pass pipeline.  Kept only for legacy step4.
+
 Walks the AST and annotates each expression node with its resolved C++ type.
 Called by the semantic analyzer after symbol collection.
 """

@@ -433,6 +433,13 @@ class LowerToCppIRPass(Pass):
             has_ret_decl = any(isinstance(s, CppVarDecl) and s.name == ret_var_name for s in body)
             if not has_ret_decl:
                 body.insert(0, CppVarDecl(name=ret_var_name, type=ret_type))
+            # Also declare ENTRY return variables (for shared trailing body code)
+            if hu.entries:
+                for entry in hu.entries:
+                    entry_ret_name = f"{entry.name.lower()}_"
+                    has_entry_ret = any(isinstance(s, CppVarDecl) and s.name == entry_ret_name for s in body)
+                    if not has_entry_ret:
+                        body.insert(0, CppVarDecl(name=entry_ret_name, type=ret_type))
 
         # Inject declarations for implicit vars that were not explicitly declared
         implicit_decls: List[CppStatement] = []
@@ -820,7 +827,17 @@ class LowerToCppIRPass(Pass):
 
         # Determine if parent is a function and get return type
         is_func = hu.kind == HirUnitKind.FUNCTION
-        ret_type = hu.return_type if is_func and hu.return_type else CppFundamentalType("void", 0)
+        ret_type = hu.return_type if is_func and hu.return_type else None
+        if ret_type is None and is_func:
+            # Try to resolve return type from global_symbols (for ENTRY points in FUNCTIONS)
+            gs = getattr(ctx, 'global_symbols', {})
+            parent_gs = gs.get(hu.name.lower())
+            if parent_gs and parent_gs.cpp_type and hasattr(parent_gs.cpp_type, 'name') and parent_gs.cpp_type.name not in (None, '', 'void'):
+                ret_type = parent_gs.cpp_type
+            else:
+                ret_type = CppFundamentalType("void", 0)
+        if ret_type is None:
+            ret_type = CppFundamentalType("void", 0)
         if is_func:
             # Verify return type from global_symbols
             gs = getattr(ctx, 'global_symbols', {})
@@ -857,6 +874,9 @@ class LowerToCppIRPass(Pass):
         # Use a fresh emitted_labels set so entry labels are independent
         saved_labels = set(getattr(self, '_emitted_labels', set()))
         self._emitted_labels = set()
+        # Set current entry return name so RETURN uses entry name not parent name
+        saved_entry_return = getattr(self, '_current_entry_return_name', '')
+        self._current_entry_return_name = ename
         if body_index < 0 or body_index >= len(hu.body):
             body_index = len(hu.body)  # empty body — end without adding anything
         for i in range(body_index, len(hu.body)):
@@ -901,6 +921,7 @@ class LowerToCppIRPass(Pass):
         # Implicit typing vars not already covered by inherited declarations
         entry_implicit_decls: List[CppStatement] = []
         entry_param_names_lower = {hp.name.lower() for hp in entry.params}
+        parent_func_name = hu.name.lower() if is_func else ""
         for vname, cpp_type in unit_implicit.items():
             if vname.lower() not in existing_var_names and vname.lower() not in entry_param_names_lower:
                 # Check global_symbols for array info (DIMENSION-only decls are not HirDeclaration)
@@ -922,6 +943,17 @@ class LowerToCppIRPass(Pass):
                         init="{0}",
                     ))
                 existing_var_names.add(vname.lower())
+        # Add parent function's return variable as local for the entry function
+        # (shared trailing body may reference parent's return var, e.g., F1 = 4)
+        if is_func and parent_func_name:
+            parent_ret_name = f"{parent_func_name}_"
+            if parent_ret_name not in existing_var_names:
+                entry_implicit_decls.append(CppVarDecl(
+                    name=parent_ret_name,
+                    type=ret_type,
+                    init="{0}",
+                ))
+                existing_var_names.add(parent_ret_name)
 
         # Include label definitions referenced by entry body but defined before body_index
         entry_label_targets = set()
@@ -1024,7 +1056,9 @@ class LowerToCppIRPass(Pass):
             entry_body.append(CppReturn(value=f"{ename}_"))
 
         # Function name convention: ename_ for functions, F2C_ABI_PROC(ename) for subroutines
-        func_name = f"{ename}_" if is_func else f"F2C_ABI_PROC({ename})"
+        # For entries of a FUNCTION parent, the return variable uses entry's name
+        # but the function name uses F2C_ABI_PROC to avoid collision with return var
+        func_name = f"F2C_ABI_PROC({ename})"
 
         return CppFunction(
             name=func_name,
@@ -1098,7 +1132,8 @@ class LowerToCppIRPass(Pass):
             if is_func:
                 # Fortran function return: return the variable named after the function
                 # (mangled name: fun_ for gfortran convention)
-                func_name = hu.name.lower() if hu.name else ""
+                entry_name = getattr(self, '_current_entry_return_name', '')
+                func_name = entry_name if entry_name else (hu.name.lower() if hu.name else "")
                 return [CppReturn(value=f"{func_name}_")]
             if is_prog:
                 return [CppReturn(value="0")]
@@ -1510,8 +1545,9 @@ class LowerToCppIRPass(Pass):
             else:
                 # Also check ENTRY point names
                 if hasattr(self, '_current_entry_names'):
-                    if tgt in self._current_entry_names:
-                        tgt = f"{tgt}_"
+                    raw_name = stmt.target.name.lower()
+                    if raw_name in self._current_entry_names:
+                        tgt = f"{raw_name}_"
         val = self._hir_expr_str(stmt.value)
         if tgt and val:
             return [CppExprStmt(expr_obj=CppRawExpr(text=f"{tgt} = {val}"))]
@@ -1789,7 +1825,8 @@ class LowerToCppIRPass(Pass):
                 used_names.add(pname)
                 from src.cpp_ir.emitter import emit_type as _et
                 params.append(f"{_et(p.type)} {pname}")
-        return f"{ret} {func.name}({', '.join(params)});"
+        sig = f"{ret} {func.name}({', '.join(params)});"
+        return sig
 
     def _lower_hir_if(self, stmt, hu, ctx, declared):
         """Lower HirIf to CppIf."""

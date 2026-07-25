@@ -7,6 +7,7 @@ block expansion used in every generated function body.
 """
 
 from typing import Set
+from src.abi.mangle import CXX_KEYWORDS
 
 
 def param_void_ptr_name(p, used_names: set = None) -> str:
@@ -48,7 +49,8 @@ def expand_void_params(params) -> tuple:
         if p.is_void_ptr:
             decl_lines.append(f"void* {param_void_ptr_name(p)}")
         else:
-            decl_lines.append(f"{_emit_type_str(p.type)} {p.name}")
+            safe_name = p.name if p.name not in CXX_KEYWORDS else p.name + "_"
+            decl_lines.append(f"{_emit_type_str(p.type)} {safe_name}")
 
     # If no void params and no assumed char, no deref block needed
     if not void_params and not assumed_char_params:
@@ -65,25 +67,27 @@ def expand_void_params(params) -> tuple:
             continue  # unnamed param (alternate return) — no deref
         vname = param_void_ptr_name(p, used_void_names)
         used_void_names.add(vname)
+        safe_pname = p.name if p.name not in CXX_KEYWORDS else p.name + "_"
         if isinstance(p.type, CppArrayType) and p.type.extents:
             elem_type = _emit_type_str(p.type.element_type)
             dim_exprs = ", ".join(p.type.extents)
             deref_lines.append(
                 f"f2c::arr<{elem_type}, {len(p.type.extents)}> "
-                f"{p.name}(static_cast<{elem_type}*>({vname}), "
+                f"{safe_pname}(static_cast<{elem_type}*>({vname}), "
                 f"std::array<int, {len(p.type.extents)}>{{{dim_exprs}}});")
         else:
             deref_lines.append(
-                f"{cpp_type_name}& {p.name} = *static_cast<{cpp_type_name}*>({vname});")
+                f"{cpp_type_name}& {safe_pname} = *static_cast<{cpp_type_name}*>({vname});")
 
     for p in assumed_char_params:
         vname = param_void_ptr_name(p, used_void_names)
         used_void_names.add(vname)
-        len_var = f"_f2c_len_{p.name}"
+        safe_pname = p.name if p.name not in CXX_KEYWORDS else p.name + "_"
+        len_var = f"_f2c_len_{safe_pname}"
         # If hidden length is -1 (unspecified), compute from strlen
         deref_lines.append(
             f"f2c_len {len_var}_safe = ({len_var} != -1) ? {len_var} : static_cast<f2c_len>(strlen(static_cast<const char*>({vname})));")
         deref_lines.append(
-            f"::f2c::fstring_view {p.name}(static_cast<char*>({vname}), {len_var}_safe);")
+            f"::f2c::fstring_view {safe_pname}(static_cast<char*>({vname}), {len_var}_safe);")
 
     return deref_lines, decl_lines

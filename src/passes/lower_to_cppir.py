@@ -465,6 +465,29 @@ class LowerToCppIRPass(Pass):
                         ))
         body = implicit_decls + body
 
+        # Add declarations for vars whose safe_ident differs from their declared name
+        # (e.g., C++ keyword 'int' → 'int_') — these were skipped by _lower_hir_decl
+        # Check global_symbols for vars that need safe-name declarations.
+        # Exclude function params (handled by void* deref block) and COMMON members.
+        param_names_set = {hp.name.lower() for hp in hu.params}
+        common_names_set = set()
+        for cb in common_blocks:
+            if hasattr(cb, 'members'):
+                for m in cb.members:
+                    if hasattr(m, 'name') and m.name:
+                        common_names_set.add(m.name.lower())
+        skip_names = param_names_set | common_names_set
+        for vname, gs_sym in gs.items():
+            if not gs_sym:
+                continue
+            if vname in skip_names:
+                continue
+            safe_name = _safe_ident(vname)
+            if safe_name != vname:
+                already_in_body = any(isinstance(s, CppVarDecl) and s.name.lower() == safe_name.lower() for s in body)
+                if not already_in_body and gs_sym.cpp_type and hasattr(gs_sym.cpp_type, 'name') and gs_sym.cpp_type.name not in (None, 'void'):
+                    body.insert(0, CppVarDecl(name=safe_name, type=gs_sym.cpp_type, init="{0}"))
+
         # ── If unit has ENTRY points, hoist SAVE-d variables to file statics ──
         shared_var_names: set = set()
         if hu.entries:
@@ -1174,9 +1197,17 @@ class LowerToCppIRPass(Pass):
                 if hasattr(curr, 'name') and curr.name == 'void':
                     pass  # placeholder — overwrite
                 else:
-                    continue
-
-            # Skip if this is a function return variable that shadows the function name
+                    # Still emit if safe_ident would change the name (e.g. C++ keyword)
+                    if _safe_ident(vname) != vname:
+                        # Force emit with safe name: create the declaration directly
+                        safe_name = _safe_ident(vname)
+                        cpp_type = sym.cpp_type
+                        if cpp_type is None:
+                            cpp_type = curr
+                        stmts.append(CppVarDecl(name=safe_name, type=cpp_type, init="{0}"))
+                        continue  # Skip the rest of the emit logic
+                    else:
+                        continue
             # (e.g. CHARACTER FUN*1 inside function FUN — handled via ret_var_name)
             hu_name = getattr(self, '_current_unit_name', '')
             if hu_name and vname == hu_name:
@@ -1645,12 +1676,14 @@ class LowerToCppIRPass(Pass):
         """
         from src.hir.nodes import HirVariable
         from src.cpp_ir.cpp_types import CppArrayType
+        from src.abi.mangle import safe_ident
         if isinstance(expr, HirVariable):
             sym = ctx.global_symbols.get(expr.name.lower())
+            safe_name = safe_ident(expr.name.lower())
             if sym:
                 if getattr(sym, 'is_array', False) or isinstance(getattr(sym, 'cpp_type', None), CppArrayType):
                     return f"{arg_str}.data()"
-                return f"&{arg_str}"
+                return f"&{safe_name}"
         # Non-variable: wrap in f2c_arg for void* conversion
         return f"f2c_arg({arg_str})"
 
@@ -2047,7 +2080,7 @@ class LowerToCppIRPass(Pass):
             name = expr.name.lower()
             if name == cur or name in entries:
                 return f"{name}_"
-            return name
+            return _safe_ident(name)
         elif isinstance(expr, HirArrayRef):
             indices = []
             has_range = any(isinstance(i, (list, tuple)) for i in expr.indices)

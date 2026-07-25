@@ -200,6 +200,7 @@ class HirIf(HirStmt):
     then_body: List[HirStmt] = field(default_factory=list)
     else_if_blocks: List[HirElseIf] = field(default_factory=list)
     else_body: List[HirStmt] = field(default_factory=list)
+    endif_label: int = 0   # label on END IF statement
 
 
 @dataclass

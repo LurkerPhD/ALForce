@@ -469,8 +469,14 @@ def _lower_hir_if(stmt, hu, ctx: LowerContext, declared: dict,
     else_body = _lower_body(stmt.else_body, hu, ctx, declared, call_lowerer, flow_info)
 
     if else_body:
-        return [CppIf(cond_obj=cond, then_body=then_body, else_body=else_body)]
-    return [CppIf(cond_obj=cond, then_body=then_body)]
+        result = [CppIf(cond_obj=cond, then_body=then_body, else_body=else_body)]
+    else:
+        result = [CppIf(cond_obj=cond, then_body=then_body)]
+
+    # END IF label: label on "end if" goes after the if-block
+    if stmt.endif_label:
+        result.append(CppLabel(label=stmt.endif_label))
+    return result
 
 
 def _lower_hir_do(stmt, hu, ctx: LowerContext, declared: dict,

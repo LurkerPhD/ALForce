@@ -277,6 +277,7 @@ class FortranASTToHIRPass(Pass):
                     body=self._convert_body(eb.get("body", [])),
                 ))
             hir_if.else_body = self._convert_body(node.get("else_body", []))
+            hir_if.endif_label = node.get("endif_label", 0)
             return hir_if
 
         # ── Arithmetic IF ──

@@ -502,9 +502,13 @@ def _format_to_str(stmt: dict, format_labels: Dict[int, str]) -> Optional[str]:
         s = fmt
         if (s.startswith("'") and s.endswith("'")) or (s.startswith('"') and s.endswith('"')):
             s = s[1:-1]
-        # If it looks like a format string, wrap in double quotes
-        if s and not s.startswith('"'):
+        # If it looks like a format string (starts with '('), wrap in double quotes
+        if s and s.startswith('('):
             return f'"{_cpp_escape_format(s)}"'
+        # Otherwise, it's a variable reference (e.g. fmt='OPT' means use variable OPT as format)
+        if s:
+            vn = s.lower()
+            return f"reinterpret_cast<const char*>({vn}.data())"
         return s
 
     if isinstance(fmt, dict) and fmt.get("__type__") == "ArrayRef":

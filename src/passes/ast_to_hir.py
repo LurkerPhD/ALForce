@@ -659,10 +659,13 @@ class FortranASTToHIRPass(Pass):
             )
 
         if tt == "ImpliedDo":
+            raw_body = node.get("body", [])
+            if isinstance(raw_body, dict):
+                raw_body = [raw_body]
             return HirImpliedDo(
-                body=[self._convert_expr(b) for b in node.get("body", [])
+                body=[self._convert_expr(b) for b in raw_body
                       if isinstance(b, (dict, list))],
-                var=node.get("var", ""),
+                var=node.get("var", "").lower(),
                 start=self._convert_expr(node.get("start")),
                 end=self._convert_expr(node.get("end")),
                 step=self._convert_expr(node.get("step")),

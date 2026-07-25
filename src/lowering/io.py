@@ -452,7 +452,8 @@ def _transform_implied_do(node: dict, expr_str: Callable) -> Optional[str]:
     var = node.get("var", "i")
     start = expr_str(node.get("start"))
     end = expr_str(node.get("end"))
-    step = expr_str(node.get("step"))
+    step_node = node.get("step")
+    step = expr_str(step_node) if step_node is not None else None
     body = node.get("body", {})
 
     if start is None or end is None:

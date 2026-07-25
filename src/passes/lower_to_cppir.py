@@ -1676,7 +1676,7 @@ class LowerToCppIRPass(Pass):
         io_dict = {k: v for k, v in io_dict.items() if v is not None and v != ""}
 
         lctx = LoweringContext(
-            format_labels={stmt.fmt_label: ""} if stmt.fmt_label else {},
+            format_labels=getattr(ctx, 'format_labels', {}) or {},
             cat_counter=0,
         )
         # Populate symtab with CHARACTER variables for internal file detection
@@ -1964,12 +1964,8 @@ class LowerToCppIRPass(Pass):
             # Statement function (not in global_symbols) → plain call
             if sym is None and name in getattr(self, '_stmt_func_names', set()):
                 return f"{name}({', '.join(args_with_len)})"
-            # Function call — use ABI mangling
-            all_unit_names = getattr(self, '_all_unit_names', set())
-            if name in all_unit_names or sym is None or (gs_sym and getattr(gs_sym, 'is_external', False)):
-                return f"F2C_ABI_PROC({name})({', '.join(args_with_len)})"
-            # Variable name reference (not a function) → plain call syntax
-            return f"{name}({', '.join(args_with_len)})"
+            # Function call — use ABI mangling (all HirFunctionCalls are function references)
+            return f"F2C_ABI_PROC({name})({', '.join(args_with_len)})"
         elif isinstance(expr, HirArrayConstructor):
             vals = [self._hir_expr_str(v) or "0" for v in expr.elements]
             return "{" + ", ".join(vals) + "}"

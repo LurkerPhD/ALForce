@@ -1766,7 +1766,7 @@ class LowerToCppIRPass(Pass):
 
     def _lower_hir_do(self, stmt, hu, ctx, declared):
         """Lower HirDoLoop to CppFor."""
-        var = stmt.var_name
+        var = stmt.var_name.lower()
         start = self._hir_expr_str(stmt.start) if stmt.start else "1"
         end = self._hir_expr_str(stmt.end) if stmt.end else "1"
         step = self._hir_expr_str(stmt.step) if stmt.step else None
@@ -1779,6 +1779,32 @@ class LowerToCppIRPass(Pass):
 
         if start is None or end is None:
             return None
+
+        # Check if the loop has a GOTO that exits to outside the loop body.
+        # If so, hoist the loop variable to function scope so it's accessible
+        # at the target label.
+        has_exit_goto = False
+        def _check_exit_goto(stmts):
+            nonlocal has_exit_goto
+            for s in stmts:
+                if isinstance(s, CppGoto):
+                    has_exit_goto = True
+                    return
+                if hasattr(s, 'body') and isinstance(s.body, list):
+                    _check_exit_goto(s.body)
+                if hasattr(s, 'then_body') and isinstance(s.then_body, list):
+                    _check_exit_goto(s.then_body)
+                if hasattr(s, 'else_body') and isinstance(s.else_body, list):
+                    _check_exit_goto(s.else_body)
+        _check_exit_goto(body)
+
+        if has_exit_goto:
+            # Hoist: declare loop variable before loop, use simple init
+            init = f"{var} = {start}"
+            decl = CppVarDecl(name=var, type=CppFundamentalType("f2c_integer", ctx.int_width), init="{0}")
+            cond = f"{var} <= {end}"
+            incr = f"{var} += {step}" if step else f"++{var}"
+            return [decl, CppFor(init=init, cond_obj=CppRawExpr(text=cond), incr=incr, body=body)]
 
         init = f"f2c_integer {var} = {start}"
         cond = f"{var} <= {end}"

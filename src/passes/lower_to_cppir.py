@@ -2220,7 +2220,10 @@ class LowerToCppIRPass(Pass):
 
         def _io_expr_str(node, symtab=None, contained=None):
             """expr_str wrapper with global_symbols for vector subscript."""
-            s = _base_expr_str(node, symtab, contained)
+            s = _base_expr_str(node, lctx.symtab, contained)
+            import sys as _s
+            if isinstance(node, dict) and node.get('name') == 'datbuf':
+                print(f"[DBG_IO_EXPR] node_type={node.get('__type__','')} name={node.get('name','')} s={s}", file=_s.stderr)
             if s and isinstance(node, dict) and node.get("__type__") == "ArrayRef":
                 name = node.get("name", "").lower()
                 name_sym = gs.get(name)
@@ -2284,14 +2287,29 @@ class LowerToCppIRPass(Pass):
         # Populate symtab with CHARACTER variables for internal file detection
         from src.cpp_ir.cpp_types import CppStringType as _Cst
         from src.symbol_table import SymbolTable as _ST
-        from src.hir.nodes import HirSymbol as _HS
+        from src.hir.nodes import HirSymbol as _HS, HirUnit as _HU
         char_vars = {vn for vn, vt in gs.items()
                      if hasattr(vt, 'cpp_type') and (
                          isinstance(getattr(vt, 'cpp_type', None), _Cst) or
                          (hasattr(getattr(vt, 'cpp_type', None), 'element_type') and
                           isinstance(getattr(vt, 'cpp_type', None).element_type, _Cst)))}
-        if char_vars:
-            lctx.symtab = _ST()
+        # Also add variables whose fortran_type is CHARACTER (includes
+        # assumed-char params where cpp_type is None but the fortran type
+        # is correctly set to CHARACTER).
+        char_vars.update(vn for vn, vt in gs.items()
+                         if hasattr(vt, 'fortran_type') and
+                         getattr(vt, 'fortran_type', '').upper() in ('CHARACTER',))
+        # Also add CHARACTER*(*) params (assumed-char) which have cpp_type=None
+        # but are still CHARACTER variables for internal file detection.
+        h_units = getattr(ctx, 'hir_units', []) or []
+        for hu in h_units:
+            for hp in hu.params:
+                if hp.is_assumed_char and hp.name.lower():
+                    import sys as _sys_d
+                    print(f"[DBG_CHARVAR] adding hp={hp.name.lower()} is_assumed=True", file=_sys_d.stderr)
+                    char_vars.add(hp.name.lower())
+        import sys as _sys_d2
+        print(f"[DBG_CHARVAR] final char_vars={sorted(char_vars)}", file=_sys_d2.stderr)
         if char_vars:
             lctx.symtab = _ST()
             scope = lctx.symtab._scopes[0]
@@ -2471,28 +2489,45 @@ class LowerToCppIRPass(Pass):
         elif isinstance(expr, HirSubstringRef):
             lo = self._hir_expr_str(expr.start)
             hi = self._hir_expr_str(expr.end)
-            if lo and hi:
-                # Check if the variable is a CHARACTER variable
-                gs = getattr(self, '_global_symbols', {})
-                sym = gs.get(expr.name.lower())
-                is_char = False
-                if sym and sym.cpp_type:
-                    from src.cpp_ir.cpp_types import CppStringType
-                    is_char = isinstance(sym.cpp_type, CppStringType)
-                if not is_char:
-                    # Check assumed_char_params for CHARACTER*(*) params
-                    assumed = getattr(self, '_global_assumed_char', {})
-                    for callee, indices in assumed.items():
-                        for idx in indices:
-                            hu = getattr(self, '_current_hu', None)
-                            if hu and idx < len(hu.params) and hu.params[idx].name.lower() == expr.name.lower():
-                                is_char = True
-                                break
-                        if is_char:
+            # Check if the variable is a CHARACTER variable
+            gs = getattr(self, '_global_symbols', {})
+            sym = gs.get(expr.name.lower())
+            is_char = False
+            if sym and sym.cpp_type:
+                from src.cpp_ir.cpp_types import CppStringType
+                is_char = isinstance(sym.cpp_type, CppStringType)
+            if not is_char:
+                # Check if the variable is an fstring_view (assumed-char param)
+                assumed = getattr(self, '_global_assumed_char', {})
+                for callee, indices in assumed.items():
+                    for idx in indices:
+                        hu = getattr(self, '_current_hu', None)
+                        if hu and idx < len(hu.params) and hu.params[idx].name.lower() == expr.name.lower():
+                            is_char = True
                             break
-                if is_char:
+                    if is_char:
+                        break
+            if not is_char:
+                # Also check if sym.cpp_type is None but assumed_char_params has it
+                # (cross-unit CHARACTER*(*) params often have no local cpp_type info)
+                from src.hir.nodes import HirParam
+                for hp in (getattr(self, '_current_hu', None) and self._current_hu.params or []):
+                    if hp.name.lower() == expr.name.lower() and hp.is_assumed_char:
+                        is_char = True
+                        break
+            if is_char:
+                if lo and hi:
                     return f"{expr.name.lower()}.substr({lo}, {hi})"
-                # Array slice → slice({lo, hi})
+                elif lo:
+                    # Open range: a(j:) → substr(lo) or a(7:) → substr(7)
+                    return f"{expr.name.lower()}.substr_from({lo})"
+                elif hi:
+                    # Open lower range: a(:7) → use lo=1, hi=7
+                    return f"{expr.name.lower()}.substr(1, {hi})"
+                # Single character
+                return f"{expr.name.lower()}({lo or '1'})"
+            # Array slice → slice({lo, hi})
+            if lo and hi:
                 return f"{expr.name.lower()}.slice({{{lo}, {hi}}})"
             return expr.name.lower()
         elif isinstance(expr, HirBinaryOp):

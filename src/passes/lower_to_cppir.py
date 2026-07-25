@@ -255,6 +255,8 @@ class LowerToCppIRPass(Pass):
             all_unit_names_lower = {u.lower() for u in getattr(self, '_all_unit_names', set())}
             hs_sources = {hu.name.lower(): hu.source_file for hu in h_units if hu.name}
             curr_source_normalized = os.path.normpath(source_path)
+            # Build assumed-char info: which call targets have CHARACTER*(*) args
+            assumed_char = getattr(ctx, 'assumed_char_params', {}) or {}
             for cname in call_targets:
                 # Skip if this function is defined in the CURRENT source file
                 # (its definition is already in extern_c_blocks → fwd decl in seen_fwd)
@@ -353,6 +355,7 @@ class LowerToCppIRPass(Pass):
         self._current_unit_name = hu.name.lower() if hu.name else ""
         self._current_unit_params = {hp.name.lower() for hp in hu.params}
         self._current_entry_names = {e.name.lower() for e in hu.entries}
+        self._current_hu = hu
 
         # ── Pre-populate function params → don't re-declare them ──
 
@@ -1675,7 +1678,26 @@ class LowerToCppIRPass(Pass):
                             type('P', (), {'name': arg_str, 'is_void_ptr': True})())
                         call_args.append(ptr_name)
                 else:
-                    call_args.append(self._abi_arg(a, arg_str, ctx))
+                    # Check if the arg is a CHARACTER*(*) variable (fstring_view)
+                    # In that case, pass .data() instead of f2c_arg() or &var
+                    is_char_var = False
+                    if hasattr(self, '_current_hu'):
+                        for hp in self._current_hu.params:
+                            if hp.name.lower() == arg_str and hp.is_assumed_char:
+                                is_char_var = True
+                                break
+                    if not is_char_var:
+                        # Check assumed_char_params for this callee
+                        assumed = getattr(ctx, 'assumed_char_params', {}) or {}
+                        callee_ac_list = assumed.get(name, [])
+                        if i in callee_ac_list:
+                            is_char_var = True
+                    if is_char_var:
+                        call_args.append(f"{arg_str}.data()")
+                        # Append hidden CHARACTER length for assumed-char callees
+                        # (only when we know the callee expects it via ac_set below)
+                    else:
+                        call_args.append(self._abi_arg(a, arg_str, ctx))
 
         if not call_args:
             # Subroutine with no arguments: still emit the call
@@ -1758,16 +1780,52 @@ class LowerToCppIRPass(Pass):
         """Convert a call argument to void* ABI form.
         Scalars/fstrings → &var   (address for void*)
         Arrays           → .data() (pointer to element storage)
+        fstring_views    → .data() (pointer to underlying char buffer)
         Literals/exprs   → f2c_arg(x) (wrapped for void* conversion)
         """
         from src.hir.nodes import HirVariable
-        from src.cpp_ir.cpp_types import CppArrayType
+        from src.cpp_ir.cpp_types import CppArrayType, CppStringType
         from src.abi.mangle import safe_ident
         if isinstance(expr, HirVariable):
             safe_name = safe_ident(expr.name.lower())
-            # Check local array names set by _lower_hir_unit_full
-            local_arrays = getattr(ctx, '_local_array_names', set())
-            if expr.name.lower() in local_arrays:
+            sym = ctx.global_symbols.get(expr.name.lower())
+            is_string = False
+            if sym:
+                if getattr(sym, 'is_array', False) or isinstance(getattr(sym, 'cpp_type', None), CppArrayType):
+                    local_arrays = getattr(ctx, '_local_array_names', set())
+                    if expr.name.lower() in local_arrays:
+                        return f"{arg_str}.data()"
+                # fstring_view → pass raw .data() for void* ABI
+                if isinstance(getattr(sym, 'cpp_type', None), CppStringType):
+                    is_string = True
+            # Check if this is an assumed-char function parameter (CHARACTER*(*))
+            if not is_string:
+                assumed_char = getattr(ctx, 'assumed_char_params', {}) or {}
+                hu_list = getattr(ctx, 'hir_units', None) or []
+                for callee, indices in assumed_char.items():
+                    for idx in indices:
+                        for hu in hu_list:
+                            if idx < len(hu.params):
+                                pname = hu.params[idx].name.lower()
+                                if pname == expr.name.lower():
+                                    is_string = True
+                                    break
+                        if is_string:
+                            break
+                    if is_string:
+                        break
+                    for idx in indices:
+                        for hu in hu_list:
+                            if idx < len(hu.params):
+                                pname = hu.params[idx].name.lower()
+                                if pname == expr.name.lower():
+                                    is_string = True
+                                    break
+                        if is_string:
+                            break
+                    if is_string:
+                        break
+            if is_string:
                 return f"{arg_str}.data()"
             return f"&{safe_name}"
         # Non-variable: wrap in f2c_arg for void* conversion
@@ -2197,14 +2255,24 @@ class LowerToCppIRPass(Pass):
             lo = self._hir_expr_str(expr.start)
             hi = self._hir_expr_str(expr.end)
             if lo and hi:
-                # Check if the variable is actually an array (not a string)
-                # by looking up global_symbols
+                # Check if the variable is a CHARACTER variable
                 gs = getattr(self, '_global_symbols', {})
                 sym = gs.get(expr.name.lower())
                 is_char = False
                 if sym and sym.cpp_type:
                     from src.cpp_ir.cpp_types import CppStringType
                     is_char = isinstance(sym.cpp_type, CppStringType)
+                if not is_char:
+                    # Check assumed_char_params for CHARACTER*(*) params
+                    assumed = getattr(self, '_global_assumed_char', {})
+                    for callee, indices in assumed.items():
+                        for idx in indices:
+                            hu = getattr(self, '_current_hu', None)
+                            if hu and idx < len(hu.params) and hu.params[idx].name.lower() == expr.name.lower():
+                                is_char = True
+                                break
+                        if is_char:
+                            break
                 if is_char:
                     return f"{expr.name.lower()}.substr({lo}, {hi})"
                 # Array slice → slice({lo, hi})
@@ -2243,6 +2311,28 @@ class LowerToCppIRPass(Pass):
                 args_raw = [self._hir_expr_str(a) or "" for a in expr.args]
                 from src.ast_nodes import FORTRAN_INTRINSIC_TO_C
                 c_name = FORTRAN_INTRINSIC_TO_C.get(expr.name.upper())
+                if c_name == "strlen":
+                    # LEN(string) where string is assumed-char → string.len()
+                    if expr.args:
+                        a_name = expr.args[0].name.lower() if hasattr(expr.args[0], 'name') else None
+                        if a_name:
+                            a_sym = gs.get(a_name)
+                            from src.cpp_ir.cpp_types import CppStringType
+                            is_char = a_sym and isinstance(a_sym.cpp_type, CppStringType)
+                            if not is_char:
+                                # Check assumed_char_params: name at index 0 is assumed char
+                                assumed = getattr(self, '_global_assumed_char', {})
+                                for callee, indices in assumed.items():
+                                    for idx in indices:
+                                        hu = getattr(self, '_current_hu', None)
+                                        if hu and idx < len(hu.params) and hu.params[idx].name.lower() == a_name:
+                                            is_char = True
+                                            break
+                                    if is_char:
+                                        break
+                            if is_char:
+                                return f"{args_raw[0]}.len()"
+                    return f"strlen({', '.join(args_raw)})"
                 if c_name:
                     return f"{c_name}({', '.join(args_raw)})"
                 return f"{name}({', '.join(args_raw)})"
@@ -2268,6 +2358,7 @@ class LowerToCppIRPass(Pass):
             is_stmt_func = name in getattr(self, '_stmt_func_names', set())
             for i, a in enumerate(expr.args):
                 arg_str = self._hir_expr_str(a) or ""
+                is_string_arg = False
                 if arg_str:
                     a_gs = gs.get(a.name.lower()) if hasattr(a, 'name') else None
                     if a_gs and getattr(a_gs, 'is_array', False):
@@ -2275,11 +2366,33 @@ class LowerToCppIRPass(Pass):
                     elif is_stmt_func:
                         args_with_len.append(arg_str)  # statement function: plain args
                     else:
-                        args_with_len.append(f"f2c_arg({arg_str})")
+                        # Check if argument is an fstring_view (CHARACTER*(*) param)
+                        if hasattr(a, 'name'):
+                            a_vname = a.name.lower()
+                            from src.cpp_ir.cpp_types import CppStringType as _CST
+                            a_vsym = gs.get(a_vname)
+                            is_string_arg = a_vsym and isinstance(a_vsym.cpp_type, _CST)
+                            if not is_string_arg:
+                                # Check assumed_char_params
+                                assumed = getattr(self, '_global_assumed_char', {})
+                                for callee_s, indices_s in assumed.items():
+                                    if callee_s == name:
+                                        pass  # already handled by ac_set
+                                    for idx_s in indices_s:
+                                        hu = getattr(self, '_current_hu', None)
+                                        if hu and idx_s < len(hu.params) and hu.params[idx_s].name.lower() == a_vname:
+                                            is_string_arg = True
+                                            break
+                                    if is_string_arg:
+                                        break
+                            if is_string_arg:
+                                args_with_len.append(f"{arg_str}.data()")
+                            else:
+                                args_with_len.append(f"f2c_arg({arg_str})")
                 else:
                     args_with_len.append("nullptr")
-                # Add hidden CHARACTER*(*) length parameter
-                if i in ac_set:
+                # Add hidden CHARACTER*(*) length parameter (skip if arg is fstring_view)
+                if i in ac_set and not is_string_arg:
                     if hasattr(a, 'name'):
                         a_sym = gs.get(a.name.lower())
                         from src.cpp_ir.cpp_types import CppStringType

@@ -17,8 +17,15 @@ def safe_ident(name: str) -> str:
     return DEFAULT_TARGET.safe_ident(name)
 
 
-def compiler_header_macros(compiler: str) -> list:
-    """Return #define lines for compiler-specific macros."""
+def compiler_header_macros(compiler: str, int_width: int = 4, real_width: int = 4) -> list:
+    """Return #define lines for compiler-specific macros and type-width flags."""
+    lines = []
     if compiler == "ifort":
-        return ['#define F2C_COMPILER_IFORT', '#define F2C_ABI_IFORT']
-    return ['#define F2C_COMPILER_GFORTRAN', '#define F2C_ABI_GFORTRAN']
+        lines.extend(['#define F2C_COMPILER_IFORT', '#define F2C_ABI_IFORT'])
+    else:
+        lines.extend(['#define F2C_COMPILER_GFORTRAN', '#define F2C_ABI_GFORTRAN'])
+    if int_width == 8:
+        lines.append('#define F2C_INTEGER_IS_I8')
+    if real_width == 8:
+        lines.append('#define F2C_REAL_IS_DOUBLE')
+    return lines

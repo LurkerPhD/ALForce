@@ -218,6 +218,26 @@ def _transform_array_ref(node: dict, symtab=None,
             return CppRawExpr(text=f"{name}.substr({lo}, {hi})")
         idx_strs = [_expr_idx(idx, symtab, contained_lambda_names) for idx in indices]
         return CppRawExpr(text=f"{name}({', '.join(idx_strs)})")
+    else:
+        idx_strs = []
+        has_vec_subscript = False
+        for idx in indices:
+            if isinstance(idx, list):
+                lo = expr_str(idx[0], symtab, contained_lambda_names)
+                hi = expr_str(idx[1], symtab, contained_lambda_names)
+                idx_strs.append(f"{lo or '1'}, {hi or '1'}")
+            else:
+                s = expr_str(idx, symtab, contained_lambda_names)
+                # Check for vector subscript: index is an array variable
+                if s and symtab and isinstance(idx, dict) and idx.get("__type__") == "Identifier":
+                    i_name = idx.get("name", "").lower()
+                    i_sym = symtab.lookup(i_name)
+                    if i_sym and getattr(i_sym, 'is_array', False):
+                        has_vec_subscript = True
+                idx_strs.append(s or "?")
+        if has_vec_subscript:
+            return CppRawExpr(text=f"f2c::vector_subscript({name}, {', '.join(idx_strs)})")
+        return CppRawExpr(text=f"{name}({', '.join(idx_strs)})")
 
 
 def _transform_substring_ref(node: dict, symtab=None,

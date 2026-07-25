@@ -1850,9 +1850,12 @@ class LowerToCppIRPass(Pass):
         fstring_views    → .data() (pointer to underlying char buffer)
         Literals/exprs   → f2c_arg(x) (wrapped for void* conversion)
         """
-        from src.hir.nodes import HirVariable
+        from src.hir.nodes import HirVariable, HirSubstringRef
         from src.cpp_ir.cpp_types import CppArrayType, CppStringType
         from src.abi.mangle import safe_ident
+        # Array slice → pass .data() (pointer to element storage)
+        if isinstance(expr, HirSubstringRef):
+            return f"{arg_str}.data()"
         if isinstance(expr, HirVariable):
             safe_name = safe_ident(expr.name.lower())
             sym = ctx.global_symbols.get(expr.name.lower())

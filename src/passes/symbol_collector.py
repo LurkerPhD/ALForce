@@ -65,10 +65,12 @@ class SymbolCollectorPass(Pass):
         self._symbols: Dict[str, HirSymbol] = {}
         self._common_blocks: Dict[str, HirCommonBlock] = {}
         self._dc = DiagnosticCollector()
+        self._cray_pointer_map: Dict[str, str] = {}  # pointee → pointer
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         self._symbols = {}
         self._common_blocks = {}
+        self._cray_pointer_map = {}
         self._dc = DiagnosticCollector()
 
         flags = TypeMappingFlags(
@@ -91,6 +93,7 @@ class SymbolCollectorPass(Pass):
 
         # Write back to context
         ctx.global_symbols = self._symbols
+        ctx._cray_pointer_map = dict(self._cray_pointer_map)
         ctx.common_blocks = {
             name: {
                 "name": cb.name,
@@ -282,11 +285,19 @@ class SymbolCollectorPass(Pass):
                             elif isinstance(d, int):
                                 hdims.append(HirDim(lower=1, upper=d))
                     # Register Cray pointer variable as INTEGER (address-sized)
-                    if ptr_name and ptr_name not in self._symbols:
-                        self._symbols[ptr_name] = HirSymbol(
-                            name=ptr_name, cpp_name=ptr_name,
-                            cpp_type=CppFundamentalType("f2c_i8", 8),
-                        )
+                    if ptr_name:
+                        if ptr_name not in self._symbols:
+                            self._symbols[ptr_name] = HirSymbol(
+                                name=ptr_name, cpp_name=ptr_name,
+                                cpp_type=CppFundamentalType("f2c_i8", 8),
+                            )
+                        elif ptr_name in self._symbols and self._symbols[ptr_name].cpp_type is None:
+                            # Cray pointer already registered (e.g. from params) but
+                            # without a proper type — update to address-sized integer.
+                            self._symbols[ptr_name].cpp_type = CppFundamentalType("f2c_i8", 8)
+                    # Record Cray pointer→pointee mapping
+                    if pname and ptr_name:
+                        self._cray_pointer_map[pname] = ptr_name
                     if pname and pname not in self._symbols:
                         self._symbols[pname] = HirSymbol(
                             name=pname, cpp_name=pname,
@@ -294,9 +305,23 @@ class SymbolCollectorPass(Pass):
                             cpp_type=CppFundamentalType("f2c_integer", flags.int_width),
                         )
                     elif pname:
-                        self._symbols[pname].is_array = True
+                        # Pointee already exists — upgrade to array with proper dimensions
+                        sym = self._symbols[pname]
+                        sym.is_array = True
                         if hdims:
-                            self._symbols[pname].dimensions = hdims
+                            sym.dimensions = hdims
+                        # Also update cpp_type to array type
+                        elem_type = sym.cpp_type
+                        if elem_type and not isinstance(elem_type, CppArrayType):
+                            if hdims:
+                                extents = [str(d.upper) if d.upper else "0" for d in hdims]
+                                sym.cpp_type = CppArrayType(
+                                    element_type=elem_type,
+                                    extents=extents)
+                            else:
+                                sym.cpp_type = CppArrayType(
+                                    element_type=elem_type or CppFundamentalType("f2c_integer", flags.int_width),
+                                    extents=["0"])
 
     def _collect_declaration(self, stmt: dict, file_id: str,
                               flags: TypeMappingFlags):

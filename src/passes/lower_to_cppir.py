@@ -488,6 +488,11 @@ class LowerToCppIRPass(Pass):
                             type=arr_type,
                         ))
                     else:
+                        # Check if this implicit variable is a Cray pointer — if so,
+                        # it must be an integer type (holds an address), not REAL.
+                        cray_ptrmap = getattr(ctx, '_cray_pointer_map', {})
+                        if vname.lower() in cray_ptrmap.values():
+                            cpp_type = CppFundamentalType("f2c_i8", 8)
                         implicit_decls.append(CppVarDecl(
                             name=_safe_ident(vname.lower()),
                             type=cpp_type,
@@ -635,6 +640,38 @@ class LowerToCppIRPass(Pass):
         body = [s for s in body
                 if not (isinstance(s, CppVarDecl) and s.name.lower() in (safe_comm_names - param_names))]
         body = common_body + body
+
+        # ── Cray pointer fixup: for Cray pointees with explicit dimensions
+        # (declared as owning arrays), set the Cray pointer to point to the
+        # array's data so that subroutines receiving the pointer can access
+        # the correct memory.  For pointees constructed as views (assumed-size,
+        # in subroutines), the Cray pointer is already used as the view base.
+        # Insert the fixup AFTER the Cray pointer assignment (e.g., pt = malloc)
+        # to overwrite the malloc'd address with the array's data address.
+        cray_ptrmap = getattr(ctx, '_cray_pointer_map', {})
+        if cray_ptrmap:
+            for pointee_name, ptr_name in cray_ptrmap.items():
+                safe_ptr = _safe_ident(ptr_name)
+                safe_pointee = _safe_ident(pointee_name)
+                # Check if pointee is declared as an owning CppArrayType in this unit
+                pointee_decl = next((s for s in body
+                    if isinstance(s, CppVarDecl) and s.name.lower() == safe_pointee.lower()), None)
+                if pointee_decl and not pointee_decl.init:
+                    # Owning array with no custom init → set Cray pointer to array data
+                    # Find the last assignment to the Cray pointer and insert fixup after it
+                    fixup_stmt = CppExprStmt(expr_obj=CppRawExpr(
+                        text=f"{safe_ptr} = reinterpret_cast<f2c_i8>({safe_pointee}.data())"))
+                    insert_pos = None
+                    for i in range(len(body) - 1, -1, -1):
+                        s = body[i]
+                        if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'text'):
+                            text = s.expr_obj.text
+                            if text.startswith(f"{safe_ptr} = f2c::fortran_malloc") or \
+                               text.startswith(f"{safe_ptr} = f2c::fortran_alloc"):
+                                insert_pos = i + 1
+                                break
+                    if insert_pos is not None:
+                        body.insert(insert_pos, fixup_stmt)
 
         if not is_prog:
             local_data_inits = getattr(ctx, '_local_data_inits', {}) or {}
@@ -1453,6 +1490,41 @@ class LowerToCppIRPass(Pass):
                                        extents=["0"])
 
  
+            # Check if this is a Cray pointer pointee — if so, construct as
+            # a non-owning array view from the Cray pointer's value.
+            # For pointees whose Cray pointer is a function param, we MUST use
+            # a view (the pointer value is only available at runtime). For
+            # pointees whose Cray pointer is a local variable, use an owning
+            # array and let the fixup code (below) set the Cray pointer to
+            # the array's data address.
+            cray_ptrmap = getattr(ctx, '_cray_pointer_map', {})
+            ptr_name = cray_ptrmap.get(vname, '')
+            ptr_is_param = ptr_name and ptr_name in param_names
+            if ptr_name and ptr_is_param:
+                from src.cpp_ir.cpp_types import CppFundamentalType as _CFT
+                from src.cpp_ir.cpp_types import CppArrayType as _CArr
+                elem_t = (cpp_type.element_type if isinstance(cpp_type, _CArr)
+                          else cpp_type or _CFT("f2c_integer", 4))
+                elem_name = (elem_t.name if hasattr(elem_t, 'name') and elem_t.name
+                             else "f2c_integer")
+                safe_name = _safe_ident(vname)
+                # Use extent 0 for assumed-size arrays (view doesn't need size)
+                ext = "0"
+                if sym.dimensions:
+                    for d in sym.dimensions:
+                        if d.upper and d.upper > 0:
+                            ext = str(d.upper - (d.lower or 1) + 1)
+                            break
+                decl_str = (f"f2c::arr<{elem_name}, 1> {safe_name}("
+                            f"reinterpret_cast<{elem_name}*>("
+                            f"static_cast<std::intptr_t>({ptr_name})), "
+                            f"std::array<int, 1>{{{ext}}})")
+                from src.cpp_ir.cpp_types import CppArrayType as _CArrType
+                arr_cpp_type = _CArrType(element_type=_CFT(elem_name, 4), extents=[ext])
+                declared[vname] = arr_cpp_type
+                stmts.append(CppExprStmt(expr_obj=CppRawExpr(text=decl_str)))
+                continue
+
             is_array = isinstance(cpp_type, CppArrayType)
             init_val = sym.init_value
             init_str = None

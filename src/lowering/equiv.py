@@ -10,7 +10,7 @@ from typing import Dict, List, Optional, Any
 from src.cpp_ir.nodes import (CppStatement, CppVarDecl, CppExprStmt,
                                CppCommonBlock, CppIf, CppCompound, CppFor,
                                CppGoto, CppSwitch, CppLabel)
-from src.cpp_ir.cpp_types import CppFundamentalType, CppStringType, CppArrayType, CppType
+from src.cpp_ir.cpp_types import CppFundamentalType, CppStringType, CppArrayType, CppType, CppNamedType
 from src.cpp_ir.expressions import CppRawExpr
 from src.lowering.expr import expr_str as _expr_str, dim_to_str as _dim_to_str
 
@@ -187,14 +187,17 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                         alias_dim_strs.append(ds)
                 p0 = str(primary_idx[0]) if not isinstance(primary_idx[0], dict) else _expr_str(primary_idx[0]) or "1"
                 m0 = str(member_idx[0]) if not isinstance(member_idx[0], dict) else _expr_str(member_idx[0]) or "1"
+                # Check if primary is a common_ref scalar — use ._ptr instead of &
+                prim_is_common_ref = isinstance(prim_type, CppNamedType) and 'common_ref<' in prim_type.name
                 if prim_is_arr:
-                    alias_text = (f"f2c::arr_view<{cpp_name}, {len(alias_dim_strs)}> {mlow}"
-                                  f"(reinterpret_cast<{cpp_name}*>(reinterpret_cast<char*>({primary_name}.data()) + ({p0} - {m0}) * static_cast<int>(sizeof({cpp_name}))), "
-                                  f"std::array<int, {len(alias_dim_strs)}>{{{', '.join(alias_dim_strs)}}});")
+                    addr_prim = f"{primary_name}.data()"
+                elif prim_is_common_ref:
+                    addr_prim = f"{primary_name}._ptr"
                 else:
-                    alias_text = (f"f2c::arr_view<{cpp_name}, {len(alias_dim_strs)}> {mlow}"
-                                  f"(reinterpret_cast<{cpp_name}*>(reinterpret_cast<char*>(&{primary_name}) + ({p0} - {m0}) * static_cast<int>(sizeof({cpp_name}))), "
-                                  f"std::array<int, {len(alias_dim_strs)}>{{{', '.join(alias_dim_strs)}}});")
+                    addr_prim = f"&{primary_name}"
+                alias_text = (f"f2c::arr_view<{cpp_name}, {len(alias_dim_strs)}> {mlow}"
+                              f"(reinterpret_cast<{cpp_name}*>(reinterpret_cast<char*>({addr_prim}) + ({p0} - {m0}) * static_cast<int>(sizeof({cpp_name}))), "
+                              f"std::array<int, {len(alias_dim_strs)}>{{{', '.join(alias_dim_strs)}}});")
             elif primary_idx and member_idx and alias_is_arr:
                 p0 = str(primary_idx[0]) if not isinstance(primary_idx[0], dict) else _expr_str(primary_idx[0]) or "1"
                 m0 = str(member_idx[0]) if not isinstance(member_idx[0], dict) else _expr_str(member_idx[0]) or "1"
@@ -206,10 +209,14 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
             elif primary_idx and not member_idx:
                 # Primary has index (e.g. a(2)), member has none: offset to primary index
                 p0 = str(primary_idx[0]) if not isinstance(primary_idx[0], dict) else _expr_str(primary_idx[0]) or "1"
+                prim_is_common_ref = isinstance(prim_type, CppNamedType) and 'common_ref<' in prim_type.name
                 if prim_is_arr:
-                    alias_text = f"{cpp_name}& {mlow} = *reinterpret_cast<{cpp_name}*>(reinterpret_cast<char*>({primary_name}.data()) + ({p0} - 1) * static_cast<int>(sizeof({cpp_name})));"
+                    addr_prim = f"{primary_name}.data()"
+                elif prim_is_common_ref:
+                    addr_prim = f"{primary_name}._ptr"
                 else:
-                    alias_text = f"{cpp_name}& {mlow} = *reinterpret_cast<{cpp_name}*>(reinterpret_cast<char*>(&{primary_name}) + ({p0} - 1) * static_cast<int>(sizeof({cpp_name})));"
+                    addr_prim = f"&{primary_name}"
+                alias_text = f"{cpp_name}& {mlow} = *reinterpret_cast<{cpp_name}*>(reinterpret_cast<char*>({addr_prim}) + ({p0} - 1) * static_cast<int>(sizeof({cpp_name})));"
             else:
                 if alias_is_arr and alias_dims:
                     dim_strs = []
@@ -297,6 +304,9 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                 else:
                     if prim_is_arr:
                         alias_text = f"{cpp_name}& {mlow} = *reinterpret_cast<{cpp_name}*>({primary_name}.data());"
+                    elif isinstance(prim_type, CppNamedType) and 'common_ref<' in prim_type.name:
+                        addr_prim = f"reinterpret_cast<char*>({primary_name}._ptr)"
+                        alias_text = f"{cpp_name}& {mlow} = *reinterpret_cast<{cpp_name}*>({addr_prim});"
                     else:
                         alias_text = f"{cpp_name}& {mlow} = *reinterpret_cast<{cpp_name}*>(&{primary_name});"
             alias_stmts.append(CppExprStmt(expr_obj=CppRawExpr(text=alias_text)))

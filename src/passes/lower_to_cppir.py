@@ -412,6 +412,11 @@ class LowerToCppIRPass(Pass):
         common_body: List[CppStatement] = []
         cb_bindings: List[str] = []
         unit_declared_names = {vname.lower() for vname in declared}
+        # Also include variables from HIR body declarations
+        for s in hu.body:
+            if hasattr(s, 'variables'):
+                for v in s.variables:
+                    unit_declared_names.add(v.name.lower())
         # A unit references a COMMON block if any of its members appear in
         # the unit's declaration scope.
         unit_commons = []
@@ -459,7 +464,6 @@ class LowerToCppIRPass(Pass):
                 if not (isinstance(s, CppVarDecl) and s.name.lower() in comm_names)]
         body = common_body + body
 
-        # ── Convert local DATA-initialized variables to static ──
         if not is_prog:
             local_data_inits = getattr(ctx, '_local_data_inits', {}) or {}
             if local_data_inits:

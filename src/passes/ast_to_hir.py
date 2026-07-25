@@ -435,43 +435,86 @@ class FortranASTToHIRPass(Pass):
 
             pairs = []
             vi = 0
-            for ti, t in enumerate(targets):
-                tname = _target_name(t)
-                vcount = _target_value_count(t)
-                if not tname:
-                    vi += vcount
-                    continue
-                if isinstance(t, dict) and t.get("__type__") == "ImpliedDo":
-                    arr_name = t.get("body", {}).get("name", "").lower() if isinstance(t.get("body"), dict) else ""
-                    if arr_name and vcount > 1 and vi + vcount <= len(values):
-                        start_val = t.get("start", {}).get("value", 1) if isinstance(t.get("start"), dict) else 1
-                        for j in range(vcount):
-                            ve = self._convert_expr(values[vi + j]) if isinstance(values[vi + j], dict) else None
+            # Use target_groups/value_groups from parser to determine grouping
+            target_groups = node.get("target_groups", [])
+            value_groups = node.get("value_groups", [])
+            if target_groups and value_groups and len(target_groups) == len(value_groups):
+                # Proper grouped DATA: each group has N targets and M values
+                group_target_start = 0
+                for gi in range(len(target_groups)):
+                    nt = target_groups[gi]
+                    nv = value_groups[gi]
+                    # If nt <= nv, first nt-1 targets get 1 value each, last gets the rest
+                    # If nt > nv, first nv targets get 1 value each
+                    remaining_targets_in_group = nt
+                    for ti_in_group in range(nt):
+                        target_idx = group_target_start + ti_in_group
+                        if target_idx >= len(targets) or vi >= len(values):
+                            break
+                        t = targets[target_idx]
+                        tname = _target_name(t)
+                        if not tname:
+                            vi += 1
+                            remaining_targets_in_group -= 1
+                            continue
+                        if ti_in_group == nt - 1 or ti_in_group >= nv - 1:
+                            # Last target in group, or no more values: consume remaining
+                            remaining_values = nv - (ti_in_group)
+                            if ti_in_group >= nv:
+                                remaining_values = 0
+                            if remaining_values > 0:
+                                remaining = [self._convert_expr(v) for v in values[vi:vi+remaining_values]
+                                             if isinstance(v, dict) and self._convert_expr(v) is not None]
+                                if len(remaining) > 1:
+                                    pairs.append(HirDataPair(target=tname, value=remaining[0],
+                                                             array_values=remaining))
+                                elif remaining:
+                                    pairs.append(HirDataPair(target=tname, value=remaining[0]))
+                            vi += remaining_values
+                        else:
+                            ve = self._convert_expr(values[vi]) if isinstance(values[vi], dict) else None
                             if ve is not None:
-                                idx = int(start_val) + j if isinstance(start_val, int) else j + 1
-                                pairs.append(HirDataPair(target=f"{arr_name}({idx})", value=ve))
+                                pairs.append(HirDataPair(target=tname, value=ve))
+                            vi += 1
+                        remaining_targets_in_group -= 1
+                    group_target_start += nt
+            else:
+                # Fallback: sequential pairing
+                for ti, t in enumerate(targets):
+                    tname = _target_name(t)
+                    vcount = _target_value_count(t)
+                    if not tname:
                         vi += vcount
                         continue
-                # Single target — consume 1 value, or all remaining for last bare identifier
-                if ti == len(targets) - 1 and vi < len(values):
-                    remaining = [self._convert_expr(v) for v in values[vi:]
-                                 if isinstance(v, dict) and self._convert_expr(v) is not None]
-                    # Only use array init if remaining > 1 AND target is a bare identifier
-                    is_bare_ident = not (isinstance(t, dict) and t.get("__type__") in ("ArrayRef",))
-                    if len(remaining) > 1 and is_bare_ident:
-                        ve = remaining[0]
-                        pairs.append(HirDataPair(target=tname, value=ve,
-                                                 array_values=remaining))
-                    else:
-                        # Single value or ArrayRef target — use element assign
+                    if isinstance(t, dict) and t.get("__type__") == "ImpliedDo":
+                        arr_name = t.get("body", {}).get("name", "").lower() if isinstance(t.get("body"), dict) else ""
+                        if arr_name and vcount > 1 and vi + vcount <= len(values):
+                            start_val = t.get("start", {}).get("value", 1) if isinstance(t.get("start"), dict) else 1
+                            for j in range(vcount):
+                                ve = self._convert_expr(values[vi + j]) if isinstance(values[vi + j], dict) else None
+                                if ve is not None:
+                                    idx = int(start_val) + j if isinstance(start_val, int) else j + 1
+                                    pairs.append(HirDataPair(target=f"{arr_name}({idx})", value=ve))
+                            vi += vcount
+                            continue
+                    # Single target — consume 1 value, or all remaining for last bare identifier
+                    if ti == len(targets) - 1 and vi < len(values):
+                        remaining = [self._convert_expr(v) for v in values[vi:]
+                                     if isinstance(v, dict) and self._convert_expr(v) is not None]
+                        is_bare_ident = not (isinstance(t, dict) and t.get("__type__") in ("ArrayRef",))
+                        if len(remaining) > 1 and is_bare_ident:
+                            ve = remaining[0]
+                            pairs.append(HirDataPair(target=tname, value=ve,
+                                                     array_values=remaining))
+                        else:
+                            ve = self._convert_expr(values[vi]) if isinstance(values[vi], dict) else None
+                            if ve is not None:
+                                pairs.append(HirDataPair(target=tname, value=ve))
+                    elif vi < len(values):
                         ve = self._convert_expr(values[vi]) if isinstance(values[vi], dict) else None
                         if ve is not None:
                             pairs.append(HirDataPair(target=tname, value=ve))
-                elif vi < len(values):
-                    ve = self._convert_expr(values[vi]) if isinstance(values[vi], dict) else None
-                    if ve is not None:
-                        pairs.append(HirDataPair(target=tname, value=ve))
-                vi += 1
+                    vi += 1
             if pairs:
                 return HirDataStmt(pairs=pairs, label=label)
             return None
@@ -490,16 +533,12 @@ class FortranASTToHIRPass(Pass):
 
         # Skip standalone DIMENSION/empty-type declarations — handled by SymbolCollectorPass.
         # But function params with DIMENSION need a HirDeclaration so lowering creates CppVarDecls.
+        # Also emit HirDeclaration for non-param DIMENSION if variables have dimensions
+        # (so downstream passes can see array declarations like SUBR(2), AIJ(4)).
         if not var_type:
-            # Check if these variables are function parameters by looking at unit's param names
-            unit_params = self._current_unit_params if hasattr(self, '_current_unit_params') else []
-            if not unit_params:
-                return None
-            is_param_dim = any(
-                v.get("name", "").lower() in unit_params
-                for v in node.get("variables", []) if isinstance(v, dict)
-            )
-            if not is_param_dim:
+            has_dims = any(vi.get("dimension", []) if isinstance(vi, dict) else False
+                          for vi in node.get("variables", []))
+            if not has_dims:
                 return None
             var_type = "DIMENSION"
 

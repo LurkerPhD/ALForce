@@ -388,6 +388,16 @@ class LowerToCppIRPass(Pass):
         # For units with ENTRY points, the main function body includes ALL code
         # (not trimmed) so labels jumped to from the main entry are defined.
         main_body = hu.body
+
+        # Collect local array names for this unit (used by _abi_arg to decide
+        # between .data() and &var for call arguments)
+        ctx._local_array_names = set()
+        for s in main_body:
+            if hasattr(s, 'variables'):
+                for v in s.variables:
+                    if getattr(v, 'is_array', False) and getattr(v, 'dimensions', []):
+                        ctx._local_array_names.add(v.name.lower())
+
         body = self._lower_hir_body(main_body, hu, ctx, declared)
 
         # If unit has ENTRY points, trim main body to before the first entry
@@ -454,9 +464,17 @@ class LowerToCppIRPass(Pass):
                 if not any(isinstance(s, CppVarDecl) and s.name.lower() == vname.lower() for s in body):
                     from src.cpp_ir.cpp_types import CppArrayType as CArrType
                     # Check global_symbols for array info (e.g. Cray pointer pointees)
+                    # Only use gs_sym if the name also appears in this unit's declarations
+                    # to avoid cross-unit contamination from same-named vars in other units
                     gs = getattr(ctx, 'global_symbols', {})
                     gs_sym = gs.get(vname.lower())
+                    use_as_array = False
                     if gs_sym and getattr(gs_sym, 'is_array', False) and gs_sym.dimensions:
+                        local_decl = any(
+                            hasattr(s, 'variables') and any(v.name.lower() == vname.lower() for v in s.variables)
+                            for s in hu.body)
+                        use_as_array = local_decl
+                    if use_as_array:
                         extents = [str(d.upper) if d.upper and d.upper > 0 else "0" for d in gs_sym.dimensions]
                         arr_type = CArrType(element_type=cpp_type or CppFundamentalType("f2c_integer", 4),
                                            extents=extents)
@@ -649,37 +667,45 @@ class LowerToCppIRPass(Pass):
                 if body_type is not None and isinstance(body_type, CArrType):
                     hp.cpp_type = body_type
                 else:
-                    # Fall back to global_symbols
+                    # Fall back to global_symbols — but only if this param actually
+                    # has a DIMENSION declaration in this unit (to avoid cross-unit
+                    # contamination from same-named arrays in other units)
                     gs = getattr(ctx, 'global_symbols', {})
                     gs_sym = gs.get(pname)
                     if gs_sym and getattr(gs_sym, 'is_array', False) and gs_sym.dimensions:
-                        from src.cpp_ir.cpp_types import CppArrayType as _InnerCppArrType
-                        # Unwrap if the cpp_type is already an array type
-                        elem_type = gs_sym.cpp_type
-                        if isinstance(elem_type, _InnerCppArrType):
-                            elem_type = elem_type.element_type
-                        if elem_type is None:
-                            elem_type = CppFundamentalType("f2c_real", ctx.real_width)
-                        extents = []
-                        for d in gs_sym.dimensions:
-                            if d.upper is not None:
-                                lo = d.lower if d.lower is not None else 1
-                                extents.append(str(d.upper - lo + 1))
-                            else:
-                                extents.append("0")
-                        hp.cpp_type = _CppArrType(element_type=elem_type, extents=extents)
-                    elif gs_sym and gs_sym.cpp_type:
-                        hp.cpp_type = gs_sym.cpp_type
-                    elif gs_sym and getattr(gs_sym, 'is_external', False):
-                        # EXTERNAL function pointer: keep as void*
-                        hp.cpp_type = CppFundamentalType("void", 0)
-                    elif pname in call_target_names:
-                        # Parameter used as call target (function pointer) - keep as void*
-                        hp.cpp_type = CppFundamentalType("void", 0)
-                    else:
-                        first = pname[0] if pname else 'i'
-                        type_name = "f2c_integer" if first in 'ijklmn' else "f2c_real"
-                        hp.cpp_type = CppFundamentalType(type_name, ctx.int_width if first in 'ijklmn' else ctx.real_width)
+                        # Verify this param is actually an array in THIS unit's scope
+                        local_dim = any(
+                            hasattr(s, 'variables') and any(
+                                v.name.lower() == pname and getattr(v, 'is_array', False) and getattr(v, 'dimensions', [])
+                                for v in s.variables
+                            ) for s in hu.body if hasattr(s, 'variables')
+                        )
+                        if local_dim:
+                            from src.cpp_ir.cpp_types import CppArrayType as _InnerCppArrType
+                            elem_type = gs_sym.cpp_type
+                            if isinstance(elem_type, _InnerCppArrType):
+                                elem_type = elem_type.element_type
+                            if elem_type is None:
+                                elem_type = CppFundamentalType("f2c_real", ctx.real_width)
+                            extents = []
+                            for d in gs_sym.dimensions:
+                                if d.upper is not None:
+                                    lo = d.lower if d.lower is not None else 1
+                                    extents.append(str(d.upper - lo + 1))
+                                else:
+                                    extents.append("0")
+                            hp.cpp_type = _CppArrType(element_type=elem_type, extents=extents)
+                    if hp.cpp_type is None:
+                        if gs_sym and gs_sym.cpp_type:
+                            hp.cpp_type = gs_sym.cpp_type
+                        elif gs_sym and getattr(gs_sym, 'is_external', False):
+                            hp.cpp_type = CppFundamentalType("void", 0)
+                        elif pname in call_target_names:
+                            hp.cpp_type = CppFundamentalType("void", 0)
+                        else:
+                            first = pname[0] if pname else 'i'
+                            type_name = "f2c_integer" if first in 'ijklmn' else "f2c_real"
+                            hp.cpp_type = CppFundamentalType(type_name, ctx.int_width if first in 'ijklmn' else ctx.real_width)
 
         # ── Parameters ──
         assumed_char = getattr(ctx, 'assumed_char_params', {}) or {}
@@ -1738,12 +1764,12 @@ class LowerToCppIRPass(Pass):
         from src.cpp_ir.cpp_types import CppArrayType
         from src.abi.mangle import safe_ident
         if isinstance(expr, HirVariable):
-            sym = ctx.global_symbols.get(expr.name.lower())
             safe_name = safe_ident(expr.name.lower())
-            if sym:
-                if getattr(sym, 'is_array', False) or isinstance(getattr(sym, 'cpp_type', None), CppArrayType):
-                    return f"{arg_str}.data()"
-                return f"&{safe_name}"
+            # Check local array names set by _lower_hir_unit_full
+            local_arrays = getattr(ctx, '_local_array_names', set())
+            if expr.name.lower() in local_arrays:
+                return f"{arg_str}.data()"
+            return f"&{safe_name}"
         # Non-variable: wrap in f2c_arg for void* conversion
         return f"f2c_arg({arg_str})"
 

@@ -143,7 +143,9 @@ def _emit_switch(stmt: CppSwitch, lines: List[str], indent: int):
 def _emit_global_var(stmt: CppGlobalVar, lines: List[str], indent: int):
     """Emit a global variable declaration."""
     prefix = ""
-    if stmt.is_static:
+    if stmt.is_constexpr:
+        prefix = "constexpr "
+    elif stmt.is_static:
         prefix = "static "
     elif stmt.is_extern:
         prefix = "extern "
@@ -638,11 +640,20 @@ def emit_header(tu: CppTranslationUnit) -> str:
         lines.append("")
     # Global vars (in header, as extern)
     for gv in tu.global_vars:
-        if gv.is_static:
+        if gv.is_static and not gv.is_constexpr:
             continue
-        ext = "extern " if gv.is_extern else ""
-        init = f" = {gv.init}" if gv.init else ""
-        lines.append(f"{ext}{emit_type(gv.type)} {gv.name}{init};")
+        if gv.is_constexpr:
+            prefix = "constexpr "
+        elif gv.is_extern:
+            prefix = "extern "
+        else:
+            prefix = ""
+        # Extern+init → extern declaration only (definition in .cpp)
+        if gv.is_extern and gv.init:
+            lines.append(f"{prefix}{emit_type(gv.type)} {gv.name};")
+        else:
+            init = f" = {gv.init}" if gv.init else ""
+            lines.append(f"{prefix}{emit_type(gv.type)} {gv.name}{init};")
     lines.append(f"#endif // {guard}")
     return "\n".join(lines)
 
@@ -711,16 +722,21 @@ def emit_translation_unit(tu: CppTranslationUnit) -> str:
             lines.append(fds)
         lines.append("")
 
-    # Global vars
+    # Global vars: definitions in .cpp (extern+init or static)
     for gv in tu.global_vars:
-        if not gv.is_static:
+        if gv.is_constexpr:
+            # constexpr goes in header only
             continue
-        ext = ""
-        if gv.is_extern:
-            ext = "extern "
+        if gv.is_extern and not gv.init:
+            continue  # pure extern → header only
+        if not gv.is_static and not gv.init:
+            continue  # extern with no init → header only
+        prefix = ""
+        if gv.is_static:
+            prefix = "static "
         init_str = f" = {gv.init}" if gv.init else " = {0}"
-        lines.append(f"{ext}{emit_type(gv.type)} {gv.name}{init_str};")
-    if any(gv.is_static for gv in tu.global_vars):
+        lines.append(f"{prefix}{emit_type(gv.type)} {gv.name}{init_str};")
+    if any(gv.is_static or (gv.init and not gv.is_constexpr) for gv in tu.global_vars):
         lines.append("")
 
     # Split: main() goes outside extern "C", everything else inside

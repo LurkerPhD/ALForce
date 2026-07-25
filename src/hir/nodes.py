@@ -128,9 +128,15 @@ class HirEntry:
 
 @dataclass
 class HirDim:
-    """A single array dimension bound (resolved)."""
+    """A single array dimension bound (resolved).
+
+    When both ``lower`` and ``upper`` are ``None`` and ``dim_expr`` is set,
+    the dimension is a symbolic expression (e.g. another variable name).
+    When ``dim_expr`` is also empty, the dimension is assumed-size (``*``).
+    """
     lower: Optional[int] = None  # None = 1 (default)
-    upper: Optional[int] = None  # None = assumed-size (*)
+    upper: Optional[int] = None  # None = assumed-size (*) or symbolic
+    dim_expr: str = ""           # raw symbolic dimension expression (e.g. "size")
 
 
 # ═══════════════════════════════════════════════════════════════════

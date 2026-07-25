@@ -124,7 +124,7 @@ class TypeDeclPass(Pass):
                         val = str(d[-1]) if d[-1] != ":" else "0"
                     else:
                         val = str(d)
-                    ext_strs.append(val)
+                    ext_strs.append(val.lower())
                 new_type = CppArrayType(
                     element_type=elem,
                     extents=ext_strs,
@@ -147,7 +147,7 @@ class TypeDeclPass(Pass):
                     if not isinstance(existing, CppArrayType) and dims:
                         declared[vname] = CppArrayType(
                             element_type=existing,
-                            extents=[str(d[-1]) if isinstance(d, list) else str(d) for d in dims],
+                            extents=[(str(d[-1]) if isinstance(d, list) else str(d)).lower() for d in dims],
                         )
                 elif has_explicit_type and isinstance(existing, CppArrayType) and not dims:
                     # Existing has array but new decl is scalar — keep the array type
@@ -155,6 +155,10 @@ class TypeDeclPass(Pass):
                 elif has_explicit_type:
                     # New declaration has more specific type info — use it
                     declared[vname] = new_type
+            # ── Lowercase extents for case-insensitive Fortran ──
+            existing = declared.get(vname)
+            if existing and isinstance(existing, CppArrayType):
+                existing.extents = [e.lower() if isinstance(e, str) else e for e in existing.extents]
                 # else: both are bare DIMENSION, keep existing
 
     # ═════════════════════════════════════════════════════════════

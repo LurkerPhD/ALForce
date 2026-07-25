@@ -934,6 +934,8 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
     all_names = ctx.all_unit_names
     hu_name = ctx.unit_name
     gs = ctx.global_symbols
+    # PARAMETER globals are emitted as file-scope constexpr — skip local decls
+    param_global_names = {p[0] for p in getattr(ctx, 'param_globals', [])}
 
     for sym in stmt.variables:
         vname = sym.name.lower()
@@ -955,6 +957,9 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
             continue
         # Skip Cray pointee (handled by CrayPointerFixupPass)
         if sym.is_cray_pointee:
+            continue
+        # Skip PARAMETERs (emitted as file-scope constexpr globals)
+        if vname in param_global_names:
             continue
 
         cpp_type = sym.cpp_type

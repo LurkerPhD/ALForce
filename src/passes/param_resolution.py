@@ -111,6 +111,9 @@ class ParamTypeResolutionPass(Pass):
                         if d.upper is not None:
                             lo = d.lower if d.lower is not None else 1
                             extents.append(str(d.upper - lo + 1))
+                        elif d.dim_expr:
+                            # Symbolic dimension expression (e.g. another variable name)
+                            extents.append(d.dim_expr)
                         else:
                             extents.append("0")
                     hp.cpp_type = CppArrayType(element_type=elem_type, extents=extents)

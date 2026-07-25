@@ -503,16 +503,25 @@ class SymbolCollectorPass(Pass):
                 if len(d) >= 2:
                     lo = SymbolCollectorPass._resolve_dim(d[0], param_values) if param_values is not None else None
                     hi = SymbolCollectorPass._resolve_dim(d[1], param_values) if param_values is not None else None
+                    expr = d[-1] if isinstance(d[-1], str) and (lo is None or hi is None) else ""
                 elif len(d) == 1:
                     lo = None
                     hi = SymbolCollectorPass._resolve_dim(d[0], param_values) if param_values is not None else None
+                    expr = d[0] if isinstance(d[0], str) and hi is None else ""
                 else:
                     lo, hi = None, None
+                    expr = ""
             elif isinstance(d, int):
                 lo, hi = None, d
+                expr = ""
             else:
-                lo, hi = SymbolCollectorPass._resolve_dim(d, param_values) if param_values is not None else None, None
-            result.append(HirDim(lower=lo, upper=hi))
+                lo = SymbolCollectorPass._resolve_dim(d, param_values) if param_values is not None else None
+                hi = None
+                expr = str(d) if isinstance(d, str) and lo is None else ""
+            if expr and lo is None and hi is None:
+                result.append(HirDim(dim_expr=expr))
+            else:
+                result.append(HirDim(lower=lo, upper=hi))
         return result
 
     @staticmethod
@@ -520,8 +529,14 @@ class SymbolCollectorPass(Pass):
         """Resolve a dimension bound: int -> int, PARAMETER name -> value, else None."""
         if isinstance(val, int):
             return val
-        if isinstance(val, str) and val in param_values:
-            return param_values[val]
+        if isinstance(val, str):
+            # Case-insensitive lookup for PARAMETER names
+            val_lower = val.lower()
+            for k, v in param_values.items():
+                if k.lower() == val_lower:
+                    return v
+            if val in param_values:
+                return param_values[val]
         # Try to evaluate arithmetic expression like "6*2*N3Dmax"
         if isinstance(val, str):
             import re

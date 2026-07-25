@@ -91,6 +91,9 @@ class DeclResolutionPass(Pass):
                         if d.upper is not None:
                             lo = d.lower if d.lower is not None else 1
                             extents.append(str(d.upper - lo + 1))
+                        elif d.dim_expr:
+                            # Symbolic dimension expression (e.g. another variable name)
+                            extents.append(d.dim_expr)
                         else:
                             extents.append("0")
                     sym.cpp_type = CppArrayType(element_type=sym.cpp_type, extents=extents)

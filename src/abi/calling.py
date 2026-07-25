@@ -59,25 +59,39 @@ def expand_void_params(params) -> tuple:
     deref_lines = ["// Restore typed references from void*"]
     used_void_names = set()
 
+    # Phase 1: scalar derefs first (other params may depend on them)
     for p in void_params:
         cpp_type_name = _emit_type_str(p.type)
         if cpp_type_name == "void":
             continue
         if not p.name:
             continue  # unnamed param (alternate return) — no deref
+        if isinstance(p.type, CppArrayType) and p.type.extents:
+            continue  # arrays deferred to phase 2
         vname = param_void_ptr_name(p, used_void_names)
         used_void_names.add(vname)
         safe_pname = p.name if p.name not in CXX_KEYWORDS else p.name + "_"
-        if isinstance(p.type, CppArrayType) and p.type.extents:
-            elem_type = _emit_type_str(p.type.element_type)
-            dim_exprs = ", ".join(p.type.extents)
-            deref_lines.append(
-                f"f2c::arr<{elem_type}, {len(p.type.extents)}> "
-                f"{safe_pname}(static_cast<{elem_type}*>({vname}), "
-                f"std::array<int, {len(p.type.extents)}>{{{dim_exprs}}});")
-        else:
-            deref_lines.append(
-                f"{cpp_type_name}& {safe_pname} = *static_cast<{cpp_type_name}*>({vname});")
+        deref_lines.append(
+            f"{cpp_type_name}& {safe_pname} = *static_cast<{cpp_type_name}*>({vname});")
+
+    # Phase 2: array derefs (scalar deps already available)
+    for p in void_params:
+        cpp_type_name = _emit_type_str(p.type)
+        if cpp_type_name == "void":
+            continue
+        if not p.name:
+            continue
+        if not (isinstance(p.type, CppArrayType) and p.type.extents):
+            continue  # already handled in phase 1
+        vname = param_void_ptr_name(p, used_void_names)
+        used_void_names.add(vname)
+        safe_pname = p.name if p.name not in CXX_KEYWORDS else p.name + "_"
+        elem_type = _emit_type_str(p.type.element_type)
+        dim_exprs = ", ".join(p.type.extents)
+        deref_lines.append(
+            f"f2c::arr<{elem_type}, {len(p.type.extents)}> "
+            f"{safe_pname}(static_cast<{elem_type}*>({vname}), "
+            f"std::array<int, {len(p.type.extents)}>{{{dim_exprs}}});")
 
     for p in assumed_char_params:
         vname = param_void_ptr_name(p, used_void_names)

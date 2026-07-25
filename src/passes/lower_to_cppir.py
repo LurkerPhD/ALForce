@@ -86,6 +86,7 @@ class LowerToCppIRPass(Pass):
             contained_names=getattr(self, '_current_contained_names', set()).copy(),
             call_arg_counts=getattr(ctx_pass, 'call_arg_counts', {}),
             has_alt_return=getattr(self, '_current_has_alt_return', False),
+            param_globals=getattr(ctx_pass, 'param_globals', []) or [],
         )
 
     # ── Analysis: survey HIR units before lowering ────────────────────
@@ -291,6 +292,22 @@ class LowerToCppIRPass(Pass):
 
             # ENTRY shared statics (PARAMETERs emitted locally, not globally)
             global_vars.extend(file_level_static_vars)
+
+            # ── PARAMETER constants → file-scope globals ──
+            # Use extern globals (not constexpr) so &param yields non-const
+            # void* for Fortran ABI compatibility.  The definition goes in
+            # the .cpp file, the extern declaration in the .h file.
+            param_globals = getattr(ctx, 'param_globals', []) or []
+            for pname, ptype, pinit in param_globals:
+                # Skip parameters with no init value
+                if not pinit:
+                    continue
+                global_vars.append(CppGlobalVar(
+                    name=pname,
+                    type=ptype,
+                    is_extern=True,     # extern in header
+                    init=pinit,         # non-None init → definition in .cpp
+                ))
 
             # COMMON block refs
             for cb in local_commons:

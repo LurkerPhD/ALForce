@@ -665,11 +665,16 @@ class FortranASTToHIRPass(Pass):
                 if isinstance(d, list):
                     lo = d[0] if len(d) > 0 and isinstance(d[0], int) else None
                     hi = d[-1] if len(d) > 0 and isinstance(d[-1], int) else None
+                    # Preserve symbolic dimension expression
+                    raw = d[-1] if len(d) > 0 and isinstance(d[-1], str) else ""
+                    if lo is None and hi is None and raw:
+                        dims.append(HirDim(dim_expr=raw.lower()))
+                    else:
+                        dims.append(HirDim(lower=lo, upper=hi))
                 elif isinstance(d, int):
-                    lo, hi = None, d
+                    dims.append(HirDim(lower=None, upper=d))
                 else:
-                    lo, hi = None, None
-                dims.append(HirDim(lower=lo, upper=hi))
+                    dims.append(HirDim(dim_expr=str(d).lower() if isinstance(d, str) else ""))
 
             # Resolve initial value
             init_val = None

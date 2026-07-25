@@ -54,6 +54,7 @@ class LowerContext:
 
     # ── Pre-computed analysis data (populated by upstream passes) ──
     call_arg_counts: Dict[str, int] = field(default_factory=dict)
+    param_globals: List[tuple] = field(default_factory=list)  # (name, cpp_type, init_str)
 
     # ── Alternate return tracking ──
     has_alt_return: bool = False  # subroutine uses RETURN N (alt return mechanism)
@@ -199,6 +200,11 @@ def _lower_variable(expr, ctx: LowerContext) -> CppExpression:
     # Map function name to mangled return variable
     if name == ctx.unit_name or name in ctx.entry_names:
         return CppVariableRef(name=f"_ret_{name}_")
+
+    # Do NOT mangle known parameters/local variables even if they collide
+    # with intrinsic names (e.g. subroutine param 'size' vs intrinsic SIZE).
+    if name in ctx.unit_params:
+        return CppVariableRef(name=name)
 
     # Avoid collision with Fortran intrinsic function names
     from src.ast_nodes import FORTRAN_INTRINSIC_TO_C as _FITC, INTRINSIC_NAMES as _IN

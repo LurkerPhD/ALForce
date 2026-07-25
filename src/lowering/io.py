@@ -324,6 +324,8 @@ def _transform_open(stmt: dict, unit, ctx: LoweringContext) -> List[CppStatement
                               "FORMATTED", "UNFORMATTED", "ZERO", "UNDEFINED", "NULL"}
             if val.upper() in _open_keywords or (isinstance(val, str) and val.startswith("'")):
                 chain.append(f'.{key}("{val}")')
+            elif isinstance(val, str) and key in ("file", "name"):
+                chain.append(f'.{key}("{val}")')
             else:
                 chain.append(f".{key}({val.lower()})")
     return [CppExprStmt(expr_obj=CppRawExpr(text="".join(chain)))]
@@ -338,6 +340,8 @@ def _transform_inquire(stmt: dict, unit, ctx: LoweringContext,
         if isinstance(file_val, dict):
             fname = file_val.get("name", "").lower()
             chain = f"f2c::inquire_file({fname})"
+        elif isinstance(file_val, str):
+            chain = f'f2c::inquire_file("{file_val}")'
         else:
             chain = f'f2c::inquire_file("{file_val}")'
     elif unit is not None:

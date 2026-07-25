@@ -186,4 +186,25 @@ inline arr<T, 2> reshape(const arr<T, 1>& source, std::initializer_list<int> sha
     return r;
 }
 
+// initializer_list overloads — accept array constructor syntax directly
+template<typename T>
+inline arr<T, 2> reshape(std::initializer_list<T> source, std::initializer_list<int> shape) {
+    arr<T, 1> src(std::array<int, 1>{static_cast<int>(source.size())});
+    src = source;
+    return reshape(static_cast<const arr<T, 1>&>(src), shape);
+}
+template<typename T, typename P>
+inline arr<T, 2> reshape(std::initializer_list<T> source, std::initializer_list<int> shape, P pad) {
+    arr<T, 1> src(std::array<int, 1>{static_cast<int>(source.size())});
+    src = source;
+    return reshape(static_cast<const arr<T, 1>&>(src), shape, pad);
+}
+template<typename T>
+inline arr<T, 2> reshape(std::initializer_list<T> source, std::initializer_list<int> shape,
+                          std::initializer_list<int> order) {
+    arr<T, 1> src(std::array<int, 1>{static_cast<int>(source.size())});
+    src = source;
+    return reshape(static_cast<const arr<T, 1>&>(src), shape, order);
+}
+
 } // namespace f2c

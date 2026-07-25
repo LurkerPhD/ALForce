@@ -207,10 +207,9 @@ def _emit_write(stmt: CppWriteStmt, lines: List[str], indent: int):
 
     if stmt.err_label or stmt.end_label:
         var = "_f2c_w"
+        lines.append(I + f"auto {var} = {chain};")
         if item_renders:
-            lines.append(I + f"auto {var} = {chain}, {', '.join(item_renders)};")
-        else:
-            lines.append(I + f"auto {var} = {chain};")
+            lines.append(I + f"{var}, {', '.join(item_renders)};")
         if stmt.iostat_var and not stmt.err_label:
             pass  # iostat already in chain
         if stmt.err_label:

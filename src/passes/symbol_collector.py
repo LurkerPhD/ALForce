@@ -346,12 +346,19 @@ class SymbolCollectorPass(Pass):
                 vname = vi.get("name", "").lower()
                 if vname:
                     if vname in self._symbols:
-                        self._symbols[vname].is_common = False  # mark external
+                        self._symbols[vname].is_common = False
                         self._symbols[vname].is_external = True
+                        # Set cpp_type from implicit rules if not already set
+                        if self._symbols[vname].cpp_type is None:
+                            ftype = self._implicit_rules.get(vname[0], "REAL") if vname else "REAL"
+                            self._symbols[vname].cpp_type = self._fort_to_cpp(ftype, 0, flags)
                     else:
+                        ftype = self._implicit_rules.get(vname[0], "REAL") if vname else "REAL"
+                        cpp_type = self._fort_to_cpp(ftype, 0, flags)
                         self._symbols[vname] = HirSymbol(
                             name=vname, cpp_name=vname,
                             is_external=True,
+                            cpp_type=cpp_type,
                         )
             return
 

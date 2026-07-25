@@ -82,6 +82,10 @@ class CrossFileIncludePass(Pass):
                     if hdr and hdr not in includes:
                         includes.append(f'"{hdr}"')
                 elif not def_fid:
+                    # Skip intrinsic subroutine names
+                    builtin_intrinsics = {'flush', 'fortran_flush'}
+                    if cname in builtin_intrinsics:
+                        continue
                     nargs = call_arg_counts.get(cname, 0)
                     if nargs > 0:
                         param_names = [f"void* _p_{ai}" for ai in range(nargs)]

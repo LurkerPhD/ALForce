@@ -9,7 +9,8 @@ nodes directly to CppIR using ``src.lowering.*`` modules.
 """
 
 from __future__ import annotations
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Set
+import sys, os
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector, SourceLocation
@@ -114,14 +115,29 @@ class LowerToCppIRPass(Pass):
             if getattr(sym, 'is_external', False) and name not in all_param_names:
                 self._all_unit_names.add(name)
         # Remove intrinsic subroutine names from all_unit_names
+        # Only if not already defined as a user subroutine in this compilation unit
         for intrinsic in ('flush',):
-            self._all_unit_names.discard(intrinsic)
+            if intrinsic not in {hu.name.lower() for hu in h_units if hu.name}:
+                self._all_unit_names.discard(intrinsic)
 
         # Group units by source file
         file_units: Dict[str, List[HirUnit]] = {}
         for hu in h_units:
             sf = hu.source_file or "_unknown_"
             file_units.setdefault(sf, []).append(hu)
+
+        # Pre-collect all call targets across all HIR units for fwd decl detection
+        self._all_call_targets: Set[str] = set()
+        for hu in h_units:
+            for s in hu.body:
+                nm = type(s).__name__
+                if nm == 'HirCall' and hasattr(s, 'name'):
+                    self._all_call_targets.add(s.name.lower())
+                elif nm == 'HirAssignment':
+                    if hasattr(s, 'value') and hasattr(s.value, 'name'):
+                        self._all_call_targets.add(s.value.name.lower())
+                    self._collect_func_calls(s.value, self._all_call_targets)
+                self._collect_func_calls(s, self._all_call_targets)
 
         for source_path, units in file_units.items():
             import os
@@ -197,21 +213,78 @@ class LowerToCppIRPass(Pass):
             for hu in h_units:
                 for hp in hu.params:
                     all_param_names.add(hp.name.lower())
+            # Also add forward decls for any call_target_name that is not a local unit
+            call_targets = getattr(self, '_all_call_targets', set())
             for name, sym in gs.items():
                 if getattr(sym, 'is_external', False):
-                    # Check if already in seen_fwd by name
                     already_has_decl = any(name in s for s in seen_fwd)
                     if already_has_decl:
                         continue
                     if name in all_param_names:
                         continue
-                    ret_type_name = sym.cpp_type.name if (hasattr(sym.cpp_type, 'name') and sym.cpp_type.name) else (
-                        "f2c_real" if name and name[0] not in 'ijklmn' else "f2c_integer")
+                    # Use sym.cpp_type if available, else check implicit types
+                    if sym.cpp_type and hasattr(sym.cpp_type, 'name') and sym.cpp_type.name:
+                        ret_type_name = sym.cpp_type.name
+                    else:
+                        # Check ImplicitResolverPass results
+                        impl_types = getattr(ctx, 'implicit_types', {}) or {}
+                        found_type = None
+                        for (fid, uname), types in impl_types.items():
+                            if name in types:
+                                ct = types[name]
+                                if hasattr(ct, 'name') and ct.name:
+                                    found_type = ct.name
+                                    break
+                        if found_type:
+                            ret_type_name = found_type
+                        else:
+                            ret_type_name = "f2c_real" if name and name[0] not in 'ijklmn' else "f2c_integer"
                     n_args = ext_call_args.get(name, 1)
                     void_params = ", ".join(["void*"] * n_args)
                     sig = f"{ret_type_name} F2C_ABI_PROC({name})({void_params});"
-                    forward_decls.append(sig)
-                    seen_fwd.add(sig)
+                    if sig not in seen_fwd:
+                        forward_decls.append(sig)
+                        seen_fwd.add(sig)
+            # Also add forward decls for call_target_names not in gs or not external
+            call_targets = getattr(self, '_all_call_targets', set())
+            # Exclude intrinsic names from forward decls
+            _intrinsic_names = {'flush', 'fortran_flush'}
+            call_targets = call_targets - _intrinsic_names
+            all_unit_names_lower = {u.lower() for u in getattr(self, '_all_unit_names', set())}
+            hs_sources = {hu.name.lower(): hu.source_file for hu in h_units if hu.name}
+            curr_source_normalized = os.path.normpath(source_path)
+            for cname in call_targets:
+                # Skip if this function is defined in the CURRENT source file
+                # (its definition is already in extern_c_blocks → fwd decl in seen_fwd)
+                def_source = hs_sources.get(cname)
+                if def_source and os.path.normpath(def_source) == curr_source_normalized:
+                    continue  # defined locally, already has proper decl
+                if any(cname in s for s in seen_fwd):
+                    continue
+                # Determine return type from implicit typing rules
+                # First check global_symbols for cpp_type (most reliable)
+                gs_sym_cpp = gs.get(cname)
+                if gs_sym_cpp and getattr(gs_sym_cpp, 'cpp_type', None) and hasattr(gs_sym_cpp.cpp_type, 'name') and gs_sym_cpp.cpp_type.name not in (None, 'void', ''):
+                    ret_type_name = gs_sym_cpp.cpp_type.name
+                else:
+                    # Try implicit_types as fallback
+                    impl_types = getattr(ctx, 'implicit_types', {}) or {}
+                    found_type = None
+                    for (fid, uname), types in impl_types.items():
+                        if cname in types:
+                            ct = types[cname]
+                            if hasattr(ct, 'name') and ct.name:
+                                found_type = ct.name
+                                break
+                    if found_type:
+                        ret_type_name = found_type
+                    else:
+                        ret_type_name = "f2c_real" if cname and cname[0] not in 'ijklmn' else "f2c_integer"
+                n_args = ext_call_args.get(cname, 1)
+                void_params = ", ".join(["void*"] * n_args)
+                sig = f"{ret_type_name} F2C_ABI_PROC({cname})({void_params});"
+                forward_decls.append(sig)
+                seen_fwd.add(sig)
 
             # ENTRY shared statics (PARAMETERs emitted locally, not globally)
             global_vars.extend(file_level_static_vars)
@@ -275,6 +348,15 @@ class LowerToCppIRPass(Pass):
             nm = type(s).__name__
             if nm == 'HirCall' and hasattr(s, 'name'):
                 call_target_names.add(s.name.lower())
+            if nm == 'HirAssignment':
+                if hasattr(s, 'value') and hasattr(s.value, 'name'):
+                    call_target_names.add(s.value.name.lower())
+                # Also check nested FunctionCall in assignment values
+                self._collect_func_calls(s.value, call_target_names)
+            # Check all body items for embedded HirFunctionCall
+            self._collect_func_calls(s, call_target_names)
+        # Store as instance attr for use in downstream processing
+        pass  # call targets now stored in _all_call_targets at file level
 
         # ── Pre-populate implicit variables ──
         implicit_types = getattr(ctx, 'implicit_types', {}) or {}
@@ -340,13 +422,14 @@ class LowerToCppIRPass(Pass):
 
         # Inject declarations for implicit vars that were not explicitly declared
         implicit_decls: List[CppStatement] = []
+        call_targets = getattr(self, '_all_call_targets', set())
         for vname, cpp_type in unit_implicit.items():
             if vname.lower() not in {d.name.lower() for d in body if isinstance(d, CppVarDecl)}:
                 if vname.lower() in stmt_func_names:
-                    continue  # statement function — don't shadow with var decl
+                    continue
+                if vname.lower() in call_targets:
+                    continue  # function call target — not a local variable
                 cu_name = getattr(self, '_current_unit_name', '').lower()
-                if vname.lower() == cu_name:
-                    continue  # function name — return variable handled separately
                 if not any(isinstance(s, CppVarDecl) and s.name.lower() == vname.lower() for s in body):
                     from src.cpp_ir.cpp_types import CppArrayType as CArrType
                     # Check global_symbols for array info (e.g. Cray pointer pointees)
@@ -860,7 +943,15 @@ class LowerToCppIRPass(Pass):
                 return [CppReturn(value="0")]
             return [CppReturn(value="")]
         elif isinstance(stmt, HirStop):
-            return [CppExprStmt(expr_obj=CppRawExpr(text="f2c::stop(0);"))]
+            if stmt.message:
+                # Try numeric first, then string
+                try:
+                    code = int(stmt.message)
+                    return [CppExprStmt(expr_obj=CppRawExpr(text=f"f2c::stop({code});"))]
+                except ValueError:
+                    msg_escaped = stmt.message.replace('"', '\\"')
+                    return [CppExprStmt(expr_obj=CppRawExpr(text=f'f2c::stop("{msg_escaped}");'))]
+            return [CppExprStmt(expr_obj=CppRawExpr(text="f2c::stop();"))]
         elif isinstance(stmt, HirContinue):
             return None
         elif isinstance(stmt, HirDataStmt):
@@ -967,6 +1058,10 @@ class LowerToCppIRPass(Pass):
                 continue
             # Skip intrinsic subroutines
             if vname in ('flush',):
+                continue
+            # Skip function call targets — they are not local variables
+            call_names = getattr(self, '_all_call_targets', set())
+            if vname in call_names:
                 continue
 
             # Resolve cpp_type: prefer sym.cpp_type, then derive from var_type/kind/length
@@ -1261,10 +1356,12 @@ class LowerToCppIRPass(Pass):
             return [CppExprStmt(expr_obj=CppRawExpr(
                 text=f"f2c::fortran_free({', '.join(args)})"))]
         if name in ("flush", "fortran_flush"):
-            # Fortran FLUSH(unit) → fflush(fp)
-            unit_str = self._hir_expr_str(stmt.args[0]) if stmt.args else "6"
-            return [CppExprStmt(expr_obj=CppRawExpr(
-                text=f"fflush(f2c::units().get_fp({unit_str}))"))]
+            # Fortran FLUSH(unit) → fflush(fp), UNLESS flush is user-defined
+            all_names = getattr(self, '_all_unit_names', set())
+            if name not in all_names:
+                unit_str = self._hir_expr_str(stmt.args[0]) if stmt.args else "6"
+                return [CppExprStmt(expr_obj=CppRawExpr(
+                    text=f"fflush(f2c::units().get_fp({unit_str}))"))]
         assumed_char = getattr(ctx, 'assumed_char_params', {}) or {}
         callee_ac = assumed_char.get(name, [])
         ac_set = set(callee_ac)
@@ -1403,6 +1500,29 @@ class LowerToCppIRPass(Pass):
         val_str = self._hir_expr_str(pair.value)
         if val_str:
             common_data[target_base] = val_str
+
+    def _collect_func_calls(self, node, result: set):
+        """Recursively collect HirFunctionCall names from HIR nodes."""
+        from src.hir.nodes import HirFunctionCall, HirAssignment, HirIf, HirDoLoop
+        if isinstance(node, HirFunctionCall):
+            result.add(node.name.lower())
+        if isinstance(node, HirAssignment):
+            self._collect_func_calls(node.target, result)
+            self._collect_func_calls(node.value, result)
+        if isinstance(node, HirIf):
+            self._collect_func_calls(node.condition, result)
+            for s in node.then_body: self._collect_func_calls(s, result)
+            for s in node.else_body: self._collect_func_calls(s, result)
+        if isinstance(node, HirDoLoop):
+            self._collect_func_calls(node.start, result)
+            self._collect_func_calls(node.end, result)
+            for s in node.body: self._collect_func_calls(s, result)
+        if hasattr(node, 'body') and isinstance(node.body, list):
+            for s in node.body: self._collect_func_calls(s, result)
+        if hasattr(node, 'target'): self._collect_func_calls(node.target, result)
+        if hasattr(node, 'value'): self._collect_func_calls(node.value, result)
+        if hasattr(node, 'args'):
+            for a in node.args: self._collect_func_calls(a, result)
 
     def _build_common_data_prelude(self, ctx: PassContext) -> List[CppStatement]:
         """Build COMMON DATA initialization statements for main()."""
@@ -1818,7 +1938,7 @@ class LowerToCppIRPass(Pass):
             callee_ac = assumed_char.get(name, [])
             ac_set = set(callee_ac)
             args_with_len = []
-            is_stmt_func = (sym is None) or (name in getattr(self, '_stmt_func_names', set()))
+            is_stmt_func = name in getattr(self, '_stmt_func_names', set())
             for i, a in enumerate(expr.args):
                 arg_str = self._hir_expr_str(a) or ""
                 if arg_str:
@@ -1846,18 +1966,11 @@ class LowerToCppIRPass(Pass):
                         args_with_len.append("0")
 
             # Statement function (not in global_symbols) → plain call
-            if sym is None:
+            if sym is None and name in getattr(self, '_stmt_func_names', set()):
                 return f"{name}({', '.join(args_with_len)})"
-            # External function (in global_symbols but declared in another unit) →
-            # ABI mangled via F2C_ABI_PROC. Args already have f2c_arg() wrapping
-            # from the build loop above.
+            # Function call — use ABI mangling
             all_unit_names = getattr(self, '_all_unit_names', set())
-            if name in all_unit_names:
-                return f"F2C_ABI_PROC({name})({', '.join(args_with_len)})"
-            # EXTERNAL function not in this compilation unit → use ABI mangled name
-            gs = getattr(self, '_global_symbols', {})
-            gs_sym = gs.get(name)
-            if gs_sym and getattr(gs_sym, 'is_external', False):
+            if name in all_unit_names or sym is None or (gs_sym and getattr(gs_sym, 'is_external', False)):
                 return f"F2C_ABI_PROC({name})({', '.join(args_with_len)})"
             # Variable name reference (not a function) → plain call syntax
             return f"{name}({', '.join(args_with_len)})"

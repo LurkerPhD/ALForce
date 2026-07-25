@@ -20,6 +20,11 @@ namespace f2c {
 // STOP with integer code.
 // gfortran: prints "STOP n\n" to stderr, exits with code n.
 // ifort:    prints "n\n" to stderr (no "STOP" prefix), exits with code n.
+// Bare STOP (no code, no message) — silent exit with code 0.
+[[noreturn]] inline void stop() {
+    std::exit(0);
+}
+
 [[noreturn]] inline void stop(int code) {
 #if defined(F2C_FC_GFORTRAN)
     fprintf(stderr, "STOP %d\n", code);

@@ -154,6 +154,26 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
             continue
         primary_name = primary_low
 
+        # Ensure primary variable is declared (may be implicitly typed via EQUIVALENCE)
+        if primary_low not in declared:
+            from src.cpp_ir.cpp_types import CppFundamentalType
+            first = primary_low[0] if primary_low else 'x'
+            _prim_cpp_type = (CppFundamentalType("f2c_integer", int_width)
+                              if first in 'ijklmn'
+                              else CppFundamentalType("f2c_real", 4 if int_width == 4 else 8))
+            _msym = symtab.lookup(primary_low) if symtab else None
+            if _msym and _msym.is_array and _msym.dimensions:
+                extents = [str(d.upper) if d.upper and d.upper > 0 else "0" for d in _msym.dimensions]
+                from src.cpp_ir.cpp_types import CppArrayType
+                _prim_type = CppArrayType(element_type=_prim_cpp_type, extents=extents)
+                _alias_decl = CppVarDecl(name=primary_low, type=_prim_type)
+            else:
+                _prim_type = _prim_cpp_type
+                _alias_decl = CppVarDecl(name=primary_low, type=_prim_type, init="{0}")
+            body_stmts.insert(insert_pos, _alias_decl)
+            insert_pos += 1
+            declared[primary_low] = _prim_type
+
         for member in group[1:]:
             mname = member.get("name", "") if isinstance(member, dict) else ""
             member_idx = member.get("indices", []) if isinstance(member, dict) else []

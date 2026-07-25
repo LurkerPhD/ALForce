@@ -456,13 +456,10 @@ class LowerToCppIRPass(Pass):
 
         # Inject declarations for implicit vars that were not explicitly declared
         implicit_decls: List[CppStatement] = []
-        call_targets = getattr(self, '_all_call_targets', set())
         for vname, cpp_type in unit_implicit.items():
             if vname.lower() not in {d.name.lower() for d in body if isinstance(d, CppVarDecl)}:
                 if vname.lower() in stmt_func_names:
                     continue
-                if vname.lower() in call_targets:
-                    continue  # function call target — not a local variable
                 cu_name = getattr(self, '_current_unit_name', '').lower()
                 if not any(isinstance(s, CppVarDecl) and s.name.lower() == vname.lower() for s in body):
                     from src.cpp_ir.cpp_types import CppArrayType as CArrType
@@ -510,7 +507,13 @@ class LowerToCppIRPass(Pass):
                 continue
             if vname in skip_names:
                 continue
+            if getattr(gs_sym, 'is_external', False):
+                continue  # EXTERNAL functions — not local variables
             safe_name = _safe_ident(vname)
+            # Skip if the variable (or its safe version) is a known function
+            all_names = getattr(self, '_all_unit_names', set())
+            if vname in all_names or safe_name in all_names:
+                continue
             if safe_name != vname:
                 already_in_body = any(isinstance(s, CppVarDecl) and s.name.lower() == safe_name.lower() for s in body)
                 if not already_in_body and gs_sym.cpp_type and hasattr(gs_sym.cpp_type, 'name') and gs_sym.cpp_type.name not in (None, 'void'):
@@ -594,16 +597,16 @@ class LowerToCppIRPass(Pass):
                     from src.cpp_ir.cpp_types import CppArrayType as ArrType
                     elem = m.type if (hasattr(m.type, 'name') and m.type.name) else CppFundamentalType("f2c_integer", 4)
                     common_body.append(CppVarDecl(
-                        name=mname, type=ArrType(element_type=elem, extents=list(m.array_extents))))
+                        name=_safe_ident(mname), type=ArrType(element_type=elem, extents=list(m.array_extents))))
                 else:
                     # COMMON scalar: use common_ref<T> with _bind support
                     mt = m.type
                     mt_name = mt.name if (hasattr(mt, 'name') and mt.name) else "f2c_integer"
                     from src.cpp_ir.cpp_types import CppNamedType
                     common_body.append(CppVarDecl(
-                        name=mname, type=CppNamedType(name=f"f2c::common_ref<{mt_name}>"),
+                        name=_safe_ident(mname), type=CppNamedType(name=f"f2c::common_ref<{mt_name}>"),
                         init="{}"))
-                cb_bindings.append(mname)
+                cb_bindings.append(_safe_ident(mname))
             if cb_bindings:
                 # Filter out param names from F2C_COMMON binding
                 filtered_bindings = [n for n in cb_bindings if n not in param_names]
@@ -618,10 +621,14 @@ class LowerToCppIRPass(Pass):
             for m in cb.members:
                 if hasattr(m, 'name') and m.name:
                     comm_names.add(m.name.lower())
+        # Also filter COMMON names through safe_ident for matching with CppVarDecl names
+        safe_comm_names = set()
+        for cn in comm_names:
+            safe_comm_names.add(_safe_ident(cn))
         # Also skip COMMON members that overlap with function params (those come from void* ABI)
         param_names = {hp.name.lower() for hp in hu.params}
         body = [s for s in body
-                if not (isinstance(s, CppVarDecl) and s.name.lower() in (comm_names - param_names))]
+                if not (isinstance(s, CppVarDecl) and s.name.lower() in (safe_comm_names - param_names))]
         body = common_body + body
 
         if not is_prog:
@@ -777,7 +784,7 @@ class LowerToCppIRPass(Pass):
                         cb_names = {m.name.lower() for m in cb.members if hasattr(m, 'name') and m.name}
                         if cb_names & common_data_names:
                             for m in cb.members:
-                                mn = m.name.lower()
+                                mn = _safe_ident(m.name.lower())
                                 if mn in common_data_names and mn not in existing_names:
                                     if m.is_array and m.array_extents:
                                         from src.cpp_ir.cpp_types import CppArrayType as ArrType
@@ -932,6 +939,7 @@ class LowerToCppIRPass(Pass):
         # Also include parent unit params (they may be referenced in shared entry code)
         parent_param_names = {hp.name.lower() for hp in hu.params}
         skip_names = common_names | entry_param_names
+        # Also filter out param names from COMMON member sets  
         for i in range(0, body_index):
             stmt = hu.body[i]
             if isinstance(stmt, HirDeclaration):
@@ -1091,15 +1099,15 @@ class LowerToCppIRPass(Pass):
                     from src.cpp_ir.cpp_types import CppArrayType as CArrType
                     elem = m.type if (hasattr(m.type, 'name') and m.type.name) else CppFundamentalType("f2c_integer", 4)
                     common_stmts.append(CppVarDecl(
-                        name=mname, type=CArrType(element_type=elem, extents=list(m.array_extents))))
+                        name=_safe_ident(mname), type=CArrType(element_type=elem, extents=list(m.array_extents))))
                 else:
                     mt = m.type
                     mt_name = mt.name if hasattr(mt, 'name') else "f2c_integer"
                     from src.cpp_ir.cpp_types import CppNamedType
                     common_stmts.append(CppVarDecl(
-                        name=mname, type=CppNamedType(name=f"f2c::common_ref<{mt_name}>"),
+                        name=_safe_ident(mname), type=CppNamedType(name=f"f2c::common_ref<{mt_name}>"),
                         init="{}"))
-                entry_cb_bindings.append(mname)
+                entry_cb_bindings.append(_safe_ident(mname))
             if entry_cb_bindings:
                 common_stmts.append(CppExprStmt(expr_obj=CppRawExpr(text=f"F2C_COMMON({cb.cpp_name.rstrip('_')}), {', '.join(entry_cb_bindings)}")))
         entry_body = common_stmts + entry_body
@@ -1319,6 +1327,10 @@ class LowerToCppIRPass(Pass):
             # Skip function call targets — they are not local variables
             call_names = getattr(self, '_all_call_targets', set())
             if vname in call_names:
+                continue
+            # Skip if this variable shadows a known function/subroutine/entry name
+            all_names = getattr(self, '_all_unit_names', set())
+            if vname in all_names:
                 continue
 
             # Resolve cpp_type: prefer sym.cpp_type, then derive from var_type/kind/length

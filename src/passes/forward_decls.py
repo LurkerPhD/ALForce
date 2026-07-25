@@ -55,6 +55,13 @@ class ForwardDeclPass(Pass):
         all_units_lower = {hu.name.lower() for hu in h_units if hu.name}
         # Separate set of locally-defined unit names (before adding EXTERNAL below)
         h_unit_names = set(all_units_lower)
+        # Also add contained function names (they are lambdas, not external ABI functions)
+        for hu in h_units:
+            for child in getattr(hu, 'contains', []):
+                if child.name:
+                    cname = child.name.lower()
+                    all_units_lower.add(cname)
+                    h_unit_names.add(cname)
         for hu in h_units:
             for entry in getattr(hu, 'entries', []):
                 all_units_lower.add(entry.name.lower())
@@ -120,6 +127,8 @@ class ForwardDeclPass(Pass):
                     continue  # defined locally
                 if def_source and os.path.normpath(def_source) != curr_norm:
                     continue  # defined in another file (cross-file include handles it)
+                if cname in all_units_lower:
+                    continue  # contained function (lambda, not ABI-exported)
                 if any(cname in s for s in seen):
                     continue
                 ret = self._resolve_ret_type(cname, gs.get(cname), gs, impl_types, h_units)

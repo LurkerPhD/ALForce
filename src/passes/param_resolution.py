@@ -41,6 +41,9 @@ class ParamTypeResolutionPass(Pass):
         for hu in h_units:
             file_id = file_id_map.get(hu.source_file or "", "")
             self._resolve_unit_params(hu, file_id, gs, impl_types, ctx)
+            # Also resolve params for contained functions
+            for child in getattr(hu, 'contains', []):
+                self._resolve_unit_params(child, file_id, gs, impl_types, ctx)
 
         return PassResult.success(input_data)
 

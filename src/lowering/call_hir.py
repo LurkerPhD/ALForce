@@ -110,6 +110,9 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
         call_expr = CppFunctionPtrCall(
             ptr_name=ptr_name, return_type="void",
             n_args=max(len(call_args), 1), call_args=call_args)
+    elif name in ctx.contained_names:
+        # Contained function → direct lambda call (no ABI mangling)
+        call_expr = CppFunctionCall(name=name, args=call_args)
     else:
         call_expr = CppF2CAbiCall(name=name, args=call_args)
 

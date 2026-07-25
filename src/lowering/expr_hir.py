@@ -46,6 +46,7 @@ class LowerContext:
     all_unit_names: Set[str] = field(default_factory=set)
     all_func_names: Set[str] = field(default_factory=set)
     stmt_func_names: Set[str] = field(default_factory=set)
+    contained_names: Set[str] = field(default_factory=set)  # CONTAINS subprogram names
 
     # ── ABI / type system ──
     int_width: int = 4
@@ -486,6 +487,10 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext) -> CppExpress
         return CppFunctionPtrCall(
             ptr_name=ptr_name, return_type="f2c_real",
             n_args=max(len(args_with_len), 1), call_args=args_with_len)
+
+    # ── Contained function → direct lambda call (no ABI mangling) ──
+    if name in ctx.contained_names:
+        return CppFunctionCall(name=name, args=args_with_len)
 
     # ── Normal ABI call ──
     return CppF2CAbiCall(name=name, args=args_with_len)

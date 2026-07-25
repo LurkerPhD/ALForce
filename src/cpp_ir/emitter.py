@@ -470,6 +470,12 @@ def _emit_statement(stmt: CppStatement, lines: List[str], indent: int):
             else f"{emit_type(p.type)} {p.name}"
             for p in stmt.params)
         lines.append("    " * indent + f"auto {stmt.name} = [&]({params}){ret}" + " {")
+        # Void* dereference block (same as CppFunction)
+        deref_lines, _ = expand_void_params(stmt.params)
+        if deref_lines:
+            for dl in deref_lines:
+                lines.append("    " * (indent + 1) + dl)
+            lines.append("")
         for s in stmt.body:
             _emit_statement(s, lines, indent + 1)
         lines.append("    " * indent + "};")

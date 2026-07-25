@@ -120,7 +120,7 @@ class ImplicitResolverPass(Pass):
                                 if stmt.get("__type__") == "Declaration":
                                     ir = stmt.get("implicit_rules")
                                     if ir is not None:
-                                        if isinstance(ir, list) and len(ir) == 0:
+                                        if isinstance(ir, (list, dict)) and len(ir) == 0:
                                             rules = {}  # IMPLICIT NONE
                                         elif isinstance(ir, dict) and ir:
                                             rules.update(ir)
@@ -168,9 +168,9 @@ class ImplicitResolverPass(Pass):
             if stmt.get("__type__") == "Declaration":
                 ir = stmt.get("implicit_rules")
                 if ir is not None:
-                    # IMPLICIT NONE → explicit empty list []
-                    # Missing/{} → no IMPLICIT statement → use defaults
-                    if isinstance(ir, list) and len(ir) == 0:
+                    # IMPLICIT NONE → parser may produce {} (empty dict) or [] (empty list)
+                    # Missing ir → no IMPLICIT statement → use defaults
+                    if isinstance(ir, (list, dict)) and len(ir) == 0:
                         is_implicit_none = True
                         rules = {}
                     elif isinstance(ir, dict) and ir:
@@ -247,7 +247,7 @@ class ImplicitResolverPass(Pass):
 
             # Direct name references
             name = stmt.get("name", "")
-            if name and tt not in ("Call", "Declaration", "Format",
+            if name and tt not in ("Call", "FunctionCall", "Declaration", "Format",
                                     "TypeDeclaration", "StructureDeclaration",
                                     "UseStmt", "Interface"):
                 if isinstance(name, str) and not name.isdigit():

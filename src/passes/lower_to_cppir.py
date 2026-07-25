@@ -1811,6 +1811,11 @@ class LowerToCppIRPass(Pass):
             arg = self._hir_expr_str(stmt.args[0]) if stmt.args else "0"
             return [CppExprStmt(expr_obj=CppRawExpr(
                 text=f"std::exit({arg})"))]
+        # Intrinsic subroutine: random_number
+        if name == "random_number":
+            arg = self._hir_expr_str(stmt.args[0]) if stmt.args else ""
+            return [CppExprStmt(expr_obj=CppRawExpr(
+                text=f"f2c::random_number({arg})"))]
         assumed_char = getattr(ctx, 'assumed_char_params', {}) or {}
         callee_ac = assumed_char.get(name, [])
         ac_set = set(callee_ac)

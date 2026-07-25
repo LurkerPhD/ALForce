@@ -929,7 +929,8 @@ FORTRAN_INTRINSIC_TO_C = {
 INTRINSIC_NAMES: frozenset = frozenset().union(
     FORTRAN_INTRINSIC_TO_C.keys(),
     {"TRIM", "LEN_TRIM", "SCAN", "VERIFY", "REPEAT", "IDATE", "ITIME", "ETIME",
-     "DATE", "TIME", "CPU_TIME", "GETENV", "KIND", "SELECTED_INT_KIND"},
+     "DATE", "TIME", "CPU_TIME", "GETENV", "KIND", "SELECTED_INT_KIND",
+     "RANDOM_NUMBER"},
 )
 
 # ── Symbol Table ───────────────────────────────────────────────────

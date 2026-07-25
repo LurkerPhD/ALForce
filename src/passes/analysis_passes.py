@@ -115,7 +115,10 @@ class CommonLayoutPass(Pass):
                     else:
                         mdims = []
                 else:
-                    vtype = vi.get("type", "REAL")
+                    vtype = vi.get("type", "")
+                    if not vtype:
+                        # Apply implicit typing: I-N → INTEGER, others → REAL
+                        vtype = 'INTEGER' if vname and vname[0] in 'ijklmn' else 'REAL'
                     mdims = vi.get("dimension", [])
                 # Compute element size
                 elem_size = self._fort_type_size(vtype, flags)

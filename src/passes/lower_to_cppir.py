@@ -517,6 +517,9 @@ class LowerToCppIRPass(Pass):
                 if not (hasattr(m, 'name') and m.name):
                     continue
                 mname = m.name.lower()
+                # Only emit COMMON members that this unit actually declares
+                if mname not in unit_declared_names:
+                    continue
                 # Skip COMMON members that conflict with function params
                 if mname in param_names:
                     cb_bindings.append(mname)

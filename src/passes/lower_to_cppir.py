@@ -813,6 +813,15 @@ class LowerToCppIRPass(Pass):
 
         # Handle labels (only at top level, not recursive)
         if stmt.label and not getattr(stmt, '_label_emitted', False):
+            from src.hir.nodes import HirFormat
+            if isinstance(stmt, HirFormat):
+                return None
+            # Track emitted labels per unit to avoid duplicates (DO loop + CONTINUE)
+            if not hasattr(self, '_emitted_labels'):
+                self._emitted_labels = set()
+            if stmt.label in self._emitted_labels:
+                return None  # skip duplicate — already emitted by HirDoLoop
+            self._emitted_labels.add(stmt.label)
             # Mark and recurse without label
             try:
                 stmt._label_emitted = True

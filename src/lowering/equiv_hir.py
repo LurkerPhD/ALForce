@@ -284,9 +284,8 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                 name=buf_name,
                                 type=CppArrayType(
                                     element_type=CppFundamentalType("char", 1),
-                                    extents=[buf_size]),
-                                init="{}"))
-                        addr_prim = buf_name
+                                    extents=[buf_size])))
+                        addr_prim = f"{buf_name}.data()"
                 alias_stmts.append(CppVarDecl(
                     name=safe_mlow,
                     type=CppFundamentalType("auto", 0),
@@ -412,25 +411,25 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                 name=buf_name,
                                 type=CppArrayType(
                                     element_type=CppFundamentalType("char", 1),
-                                    extents=[str(buf_size)]),
-                                init="{}"))
+                                    extents=[str(buf_size)])))
                         p_type_name = _cpp_type_name(prim_type)
+                        buf_data = f"{buf_name}.data()"
                         if p_off:
                             alias_stmts.append(_make_ref_decl(
                                 p_type_name, safe_primary_name,
-                                CppPtrAdd(base=CppVariableRef(name=buf_name), offset=str(p_off))))
+                                CppPtrAdd(base=CppVariableRef(name=buf_data), offset=str(p_off))))
                         else:
                             alias_stmts.append(_make_ref_decl(
                                 p_type_name, safe_primary_name,
-                                CppVariableRef(name=buf_name)))
+                                CppVariableRef(name=buf_data)))
                         if m_off:
                             alias_stmts.append(_make_ref_decl(
                                 cpp_name, safe_mlow,
-                                CppPtrAdd(base=CppVariableRef(name=buf_name), offset=str(m_off))))
+                                CppPtrAdd(base=CppVariableRef(name=buf_data), offset=str(m_off))))
                         else:
                             alias_stmts.append(_make_ref_decl(
                                 cpp_name, safe_mlow,
-                                CppVariableRef(name=buf_name)))
+                                CppVariableRef(name=buf_data)))
                     else:
                         max_len = max(prim_type.length if hasattr(prim_type, 'length') else 0,
                                       mtype.length if hasattr(mtype, 'length') else 0)
@@ -440,14 +439,14 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                 name=buf_name,
                                 type=CppArrayType(
                                     element_type=CppFundamentalType("char", 1),
-                                    extents=[str(max_len)]),
-                                init="{}"))
+                                    extents=[str(max_len)])))
+                        buf_data = f"{buf_name}.data()"
                         alias_stmts.append(_make_ref_decl(
                             _cpp_type_name(prim_type), safe_primary_name,
-                            CppVariableRef(name=buf_name)))
+                            CppVariableRef(name=buf_data)))
                         alias_stmts.append(_make_ref_decl(
                             cpp_name, safe_mlow,
-                            CppVariableRef(name=buf_name)))
+                            CppVariableRef(name=buf_data)))
                 else:
                     prim_type = declared.get(primary_low)
                     if prim_is_arr:

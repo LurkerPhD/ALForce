@@ -61,7 +61,12 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int):
     else:
         is_string = "fstring" in cpp_type_str
         if stmt.init_expr is not None:
-            init = f" = {stmt.init_expr.render(emit_type)}"
+            init_val = stmt.init_expr.render(emit_type)
+            # CppStringType cannot be zero-initialized with {0} (ambiguous constructors)
+            if is_string and init_val == "{0}":
+                init = ""
+            else:
+                init = f" = {init_val}"
         elif is_string:
             lines.append("    " * indent + f"{prefix}{cpp_type_str} {stmt.name};{comment}")
             return

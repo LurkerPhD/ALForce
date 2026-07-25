@@ -1,0 +1,52 @@
+"""
+Cray pointer resolver pass.
+
+Walks ctx.global_symbols and ctx._cray_pointer_map (populated by
+SymbolCollectorPass) and writes is_cray_pointee / cray_pointer_name
+onto each HirSymbol.
+
+After this pass, lowering no longer needs ctx._cray_pointer_map.
+"""
+
+from __future__ import annotations
+from typing import Dict
+
+from src.passes.infrastructure import Pass, PassContext, PassResult
+
+
+class CrayPointerResolverPass(Pass):
+    """Resolve Cray pointer relationships onto HirSymbol nodes.
+
+    Input:  parse_result dict (unmodified)
+    Output: same (side effect: ctx.global_symbols updated)
+    """
+
+    name = "cray-pointer-resolver"
+    description = "Write Cray pointee info onto HirSymbol nodes"
+    input_type = dict
+    output_type = dict
+
+    def run(self, ctx: PassContext, input_data: dict) -> PassResult:
+        cray_map = getattr(ctx, '_cray_pointer_map', {})
+        if not cray_map:
+            return PassResult.success(input_data)
+
+        gs = getattr(ctx, 'global_symbols', {})
+        for pointee_name, ptr_name in cray_map.items():
+            sym = gs.get(pointee_name.lower())
+            if sym:
+                sym.is_cray_pointee = True
+                sym.cray_pointer_name = ptr_name.lower()
+
+        # Also set storage_class for cray pointees
+        for sym in gs.values():
+            if sym.is_cray_pointee:
+                sym.storage_class = "CRAY_POINTEE"
+            elif sym.is_common:
+                sym.storage_class = "COMMON"
+            elif sym.is_parameter:
+                sym.storage_class = "PARAM"
+            elif not sym.storage_class:
+                sym.storage_class = "LOCAL"
+
+        return PassResult.success(input_data)

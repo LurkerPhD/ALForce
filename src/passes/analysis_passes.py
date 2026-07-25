@@ -269,8 +269,10 @@ class CrossFileMapPass(Pass):
 class CharLenPass(Pass):
     """Detect CHARACTER*(*) parameters for hidden length argument generation.
 
-    Populates ``ctx.assumed_char_params`` with:
-        {func_name_lower: [param_index, ...]}
+    Populates:
+      - ``ctx.assumed_char_params`` — {func_name_lower: [param_index, ...]} (legacy)
+      - ``ctx.global_symbols[name].is_assumed_char = True`` for each such param
+      - ``HirParam.is_assumed_char = True`` on hir_units params
     """
 
     name = "char-len"
@@ -289,6 +291,22 @@ class CharLenPass(Pass):
                 self._scan(unit, result)
 
         ctx.assumed_char_params = result
+
+        # ── Write is_assumed_char onto HirSymbol and HirParam nodes ──
+        gs = getattr(ctx, 'global_symbols', {})
+        h_units = getattr(ctx, 'hir_units', []) or []
+        for func_name, param_indexes in result.items():
+            for hu in h_units:
+                if hu.name.lower() != func_name:
+                    continue
+                for idx in param_indexes:
+                    if idx < len(hu.params):
+                        hu.params[idx].is_assumed_char = True
+                        pname = hu.params[idx].name.lower()
+                        if pname in gs:
+                            gs[pname].is_assumed_char = True
+                break
+
         return PassResult.success(input_data)
 
     def _scan(self, unit: dict, result: Dict[str, List[int]]):

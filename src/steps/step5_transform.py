@@ -60,6 +60,8 @@ def main():
     parser.add_argument("--force", action="store_true", help="Force re-run")
     parser.add_argument("--int8", action="store_true", help="INTEGER is 8 bytes")
     parser.add_argument("--real8", action="store_true", help="REAL is 8 bytes")
+    parser.add_argument("--debug", action="store_true",
+                        help="Dump intermediate JSON after each pass")
     args = parser.parse_args()
 
     setup_logging(args.work_dir, "step5_transform")
@@ -77,7 +79,14 @@ def main():
     from src.passes.body_passes import EquivAnalyzerPass, BlockDataPass, TypeDeclPass
     from src.passes.cross_file import CrossFileIncludePass
     from src.passes.post_passes import SaveParamPass, ParamCollectPass, BlockDataGenPass
+    from src.passes.cray_pointer_resolver import CrayPointerResolverPass
+    from src.passes.call_abi_classifier import CallABIClassifierPass
+    from src.passes.decl_resolution import DeclResolutionPass
+    from src.passes.forward_decls import ForwardDeclPass
+    from src.passes.param_resolution import ParamTypeResolutionPass
     from src.passes.lower_to_cppir import LowerToCppIRPass
+    from src.passes.cray_fixup import CrayPointerFixupPass
+    from src.passes.common_data_init import CommonDataInitPass
 
     ctx = PassContext.from_config({
         "int_width": 8 if args.int8 else 4,
@@ -91,6 +100,7 @@ def main():
     pipeline = PassPipeline([
         FortranASTToHIRPass(),
         SymbolCollectorPass(),
+        CrayPointerResolverPass(),
         ImplicitResolverPass(),
         EntryExpanderPass(),
         CommonLayoutPass(),
@@ -98,16 +108,28 @@ def main():
         EquivAnalyzerPass(),
         BlockDataPass(),
         TypeDeclPass(),
+        DeclResolutionPass(),
+        ParamTypeResolutionPass(),
         FormatCollectorPass(),
         CrossFileMapPass(),
         CharLenPass(),
         CallArgCountPass(),
+        CallABIClassifierPass(),
+        ForwardDeclPass(),
         CrossFileIncludePass(),
         SaveParamPass(),
         ParamCollectPass(),
         BlockDataGenPass(),
         LowerToCppIRPass(),
+        CrayPointerFixupPass(),
+        CommonDataInitPass(),
     ])
+    if args.debug:
+        import os
+        pipeline.debug = True
+        pipeline.debug_dir = os.path.join(args.work_dir, "pass_debug")
+        os.makedirs(pipeline.debug_dir, exist_ok=True)
+        print(f"[DEBUG] Dumping pass snapshots to {pipeline.debug_dir}", file=sys.stderr)
     pipeline.run(ctx, parse_result)
     cpp_units = getattr(ctx, '_cpp_units', [])
     lower_errors = getattr(ctx, '_lower_errors', [])

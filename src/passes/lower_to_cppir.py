@@ -10,16 +10,16 @@ nodes directly to CppIR using ``src.lowering.*`` modules.
 
 from __future__ import annotations
 from typing import Dict, List, Optional, Any, Set
-import sys, os
+import sys, os, re
 
-from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.passes.infrastructure import Pass, PassContext, PassResult, is_void_cpp_type
 from src.diagnostics import DiagnosticCollector, SourceLocation
 from src.cpp_ir.nodes import (CppTranslationUnit, CppExternBlock,
     CppFunction, CppParam, CppStatement, CppVarDecl, CppExprStmt,
     CppCompound, CppFor, CppWhile, CppIf, CppGoto, CppReturn, CppGlobalVar,
     CppCommonBlock, CppStructDef, CppLabel, CppSwitch, CppCase)
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
-    CppArrayType, CppStringType)
+    CppArrayType, CppStringType, CppNamedType)
 from src.cpp_ir.expressions import CppRawExpr
 from src.abi.mangle import safe_ident as _safe_ident
 
@@ -138,7 +138,6 @@ class LowerToCppIRPass(Pass):
                 self._collect_func_calls(s, self._all_call_targets)
 
         for source_path, units in file_units.items():
-            import os
             base = os.path.splitext(os.path.basename(source_path))[0]
 
             # ── Map file_id → source_path from parse_result ──
@@ -200,117 +199,13 @@ class LowerToCppIRPass(Pass):
                         forward_decls.append(sig)
                         seen_fwd.add(sig)
 
-            # Add forward declarations for EXTERNAL functions
-            # Only for EXTERNAL functions NOT defined in this compilation unit
-            # (those in _all_unit_names already have proper forward decls from the existing mechanism)
-            ext_call_args = {}
-            for hu in h_units:
-                self._count_func_call_args(hu, ext_call_args)
-            gs = getattr(ctx, 'global_symbols', {})
-            all_param_names = set()
-            for hu in h_units:
-                for hp in hu.params:
-                    all_param_names.add(hp.name.lower())
-            # Also add forward decls for any call_target_name that is not a local unit
-            call_targets = getattr(self, '_all_call_targets', set())
-            # Exclude intrinsic names from forward decls
-            from src.ast_nodes import INTRINSIC_NAMES
-            for name, sym in gs.items():
-                if getattr(sym, 'is_external', False):
-                    already_has_decl = any(name in s for s in seen_fwd)
-                    if already_has_decl:
-                        continue
-                    if name in all_param_names:
-                        continue
-                    if name.upper() in INTRINSIC_NAMES:
-                        continue
-                    # Use sym.cpp_type if available, else check implicit types
-                    if sym.cpp_type and hasattr(sym.cpp_type, 'name') and sym.cpp_type.name:
-                        ret_type_name = sym.cpp_type.name
-                    else:
-                        # Check ImplicitResolverPass results
-                        impl_types = getattr(ctx, 'implicit_types', {}) or {}
-                        found_type = None
-                        for (fid, uname), types in impl_types.items():
-                            if name in types:
-                                ct = types[name]
-                                if hasattr(ct, 'name') and ct.name:
-                                    found_type = ct.name
-                                    break
-                        if found_type:
-                            ret_type_name = found_type
-                        else:
-                            ret_type_name = "f2c_real" if name and name[0] not in 'ijklmn' else "f2c_integer"
-                    n_args = ext_call_args.get(name, 1)
-                    void_params = ", ".join(["void*"] * n_args)
-                    sig = f"{ret_type_name} F2C_ABI_PROC({name})({void_params});"
-                    if sig not in seen_fwd:
-                        forward_decls.append(sig)
-                        seen_fwd.add(sig)
-            # Also add forward decls for call_target_names not in gs or not external
-            call_targets = getattr(self, '_all_call_targets', set())
-            # Exclude intrinsic names from forward decls
-            _intrinsic_names_full = set(n.lower() for n in INTRINSIC_NAMES)
-            call_targets = call_targets - _intrinsic_names_full
-            all_unit_names_lower = {u.lower() for u in getattr(self, '_all_unit_names', set())}
-            hs_sources = {hu.name.lower(): hu.source_file for hu in h_units if hu.name}
-            # Also map ENTRY point names to their source files
-            for hu in h_units:
-                for entry in getattr(hu, 'entries', []):
-                    hs_sources[entry.name.lower()] = hu.source_file
+            # Pre-computed external/cross-file forward decls (from ForwardDeclPass)
             curr_source_normalized = os.path.normpath(source_path)
-            # Build assumed-char info: which call targets have CHARACTER*(*) args
-            assumed_char = getattr(ctx, 'assumed_char_params', {}) or {}
-            for cname in call_targets:
-                # Skip if this function is defined in the CURRENT source file
-                # (its definition is already in extern_c_blocks → fwd decl in seen_fwd)
-                def_source = hs_sources.get(cname)
-                if def_source and os.path.normpath(def_source) == curr_source_normalized:
-                    continue  # defined locally, already has proper decl
-                # Skip if this function is defined in a DIFFERENT source file
-                # (the cross-file include pass already added #include "other.h"
-                # which has the correct forward declaration from the definition).
-                if def_source and os.path.normpath(def_source) != curr_source_normalized:
-                    continue
-                if any(cname in s for s in seen_fwd):
-                    continue
-                # Determine return type from implicit typing rules
-                # First check global_symbols for cpp_type (most reliable)
-                gs_sym_cpp = gs.get(cname)
-                if gs_sym_cpp and getattr(gs_sym_cpp, 'cpp_type', None) and hasattr(gs_sym_cpp.cpp_type, 'name') and gs_sym_cpp.cpp_type.name not in (None, 'void', ''):
-                    ret_type_name = gs_sym_cpp.cpp_type.name
-                else:
-                    # Check if this call target is a subroutine ENTRY (should return void)
-                    is_sub_entry = False
-                    for hu in h_units:
-                        if hu.kind == HirUnitKind.SUBROUTINE:
-                            for entry in getattr(hu, 'entries', []):
-                                if entry.name.lower() == cname:
-                                    is_sub_entry = True
-                                    break
-                        if is_sub_entry:
-                            break
-                    if is_sub_entry:
-                        ret_type_name = "void"
-                    else:
-                        # Try implicit_types as fallback
-                        impl_types = getattr(ctx, 'implicit_types', {}) or {}
-                        found_type = None
-                        for (fid, uname), types in impl_types.items():
-                            if cname in types:
-                                ct = types[cname]
-                                if hasattr(ct, 'name') and ct.name:
-                                    found_type = ct.name
-                                    break
-                        if found_type:
-                            ret_type_name = found_type
-                        else:
-                            ret_type_name = "f2c_real" if cname and cname[0] not in 'ijklmn' else "f2c_integer"
-                n_args = ext_call_args.get(cname, 1)
-                void_params = ", ".join(["void*"] * n_args)
-                sig = f"{ret_type_name} F2C_ABI_PROC({cname})({void_params});"
-                forward_decls.append(sig)
-                seen_fwd.add(sig)
+            ext_decls = getattr(ctx, '_external_fwd_decls', {}).get(curr_source_normalized, [])
+            for decl in ext_decls:
+                if decl not in seen_fwd:
+                    forward_decls.append(decl)
+                    seen_fwd.add(decl)
 
             # ENTRY shared statics (PARAMETERs emitted locally, not globally)
             global_vars.extend(file_level_static_vars)
@@ -359,7 +254,6 @@ class LowerToCppIRPass(Pass):
 
         # Make global symbols available to _hir_expr_str for type-aware lowering
         self._global_symbols = getattr(ctx, 'global_symbols', {})
-        self._global_assumed_char = getattr(ctx, 'assumed_char_params', {}) or {}
         self._stmt_func_names: set = set()  # track statement function names for var decl removal
         self._current_unit_name = hu.name.lower() if hu.name else ""
         self._current_unit_params = {hp.name.lower() for hp in hu.params}
@@ -401,15 +295,6 @@ class LowerToCppIRPass(Pass):
         # (not trimmed) so labels jumped to from the main entry are defined.
         main_body = hu.body
 
-        # Collect local array names for this unit (used by _abi_arg to decide
-        # between .data() and &var for call arguments)
-        ctx._local_array_names = set()
-        for s in main_body:
-            if hasattr(s, 'variables'):
-                for v in s.variables:
-                    if getattr(v, 'is_array', False) and getattr(v, 'dimensions', []):
-                        ctx._local_array_names.add(v.name.lower())
-
         body = self._lower_hir_body(main_body, hu, ctx, declared)
 
         # If unit has ENTRY points, trim main body to before the first entry
@@ -428,11 +313,6 @@ class LowerToCppIRPass(Pass):
 
         # Remove param variable declarations from body (emitter's void* deref block handles them)
         param_names = {hp.name.lower() for hp in hu.params}
-        # But first, capture array types from body declarations for param type resolution
-        param_body_types = {}
-        for s in body:
-            if isinstance(s, CppVarDecl) and s.name.lower() in param_names:
-                param_body_types[s.name.lower()] = s.type
         body = [s for s in body
                 if not (isinstance(s, CppVarDecl) and s.name.lower() in param_names)]
 
@@ -473,55 +353,7 @@ class LowerToCppIRPass(Pass):
                         body.insert(0, CppVarDecl(name=entry_ret_name, type=ret_type))
 
         # Inject declarations for implicit vars that were not explicitly declared
-        implicit_decls: List[CppStatement] = []
-        for vname, cpp_type in unit_implicit.items():
-            # Skip names that are known Fortran intrinsic functions — they are
-            # handled by the expression/call lowering, not as local variables.
-            from src.ast_nodes import FORTRAN_INTRINSIC_TO_C, INTRINSIC_NAMES
-            if vname.upper() in FORTRAN_INTRINSIC_TO_C or vname.upper() in INTRINSIC_NAMES:
-                continue
-            # Skip names that are known function/subroutine/entry names
-            # (not local variables — they are function references).
-            if vname.lower() in getattr(self, '_all_unit_names', set()):
-                continue
-            if vname.lower() in getattr(self, '_all_call_targets', set()):
-                continue
-            if vname.lower() not in {d.name.lower() for d in body if isinstance(d, CppVarDecl)}:
-                if vname.lower() in stmt_func_names:
-                    continue
-                cu_name = getattr(self, '_current_unit_name', '').lower()
-                if not any(isinstance(s, CppVarDecl) and s.name.lower() == vname.lower() for s in body):
-                    from src.cpp_ir.cpp_types import CppArrayType as CArrType
-                    # Check global_symbols for array info (e.g. Cray pointer pointees)
-                    # Only use gs_sym if the name also appears in this unit's declarations
-                    # to avoid cross-unit contamination from same-named vars in other units
-                    gs = getattr(ctx, 'global_symbols', {})
-                    gs_sym = gs.get(vname.lower())
-                    use_as_array = False
-                    if gs_sym and getattr(gs_sym, 'is_array', False) and gs_sym.dimensions:
-                        local_decl = any(
-                            hasattr(s, 'variables') and any(v.name.lower() == vname.lower() for v in s.variables)
-                            for s in hu.body)
-                        use_as_array = local_decl
-                    if use_as_array:
-                        extents = [str(d.upper) if d.upper and d.upper > 0 else "0" for d in gs_sym.dimensions]
-                        arr_type = CArrType(element_type=cpp_type or CppFundamentalType("f2c_integer", 4),
-                                           extents=extents)
-                        implicit_decls.append(CppVarDecl(
-                            name=_safe_ident(vname.lower()),
-                            type=arr_type,
-                        ))
-                    else:
-                        # Check if this implicit variable is a Cray pointer — if so,
-                        # it must be an integer type (holds an address), not REAL.
-                        cray_ptrmap = getattr(ctx, '_cray_pointer_map', {})
-                        if vname.lower() in cray_ptrmap.values():
-                            cpp_type = CppFundamentalType("f2c_i8", 8)
-                        implicit_decls.append(CppVarDecl(
-                            name=_safe_ident(vname.lower()),
-                            type=cpp_type,
-                            init="{0}",
-                        ))
+        implicit_decls = self._build_implicit_decls(unit_implicit, hu.body, body, ctx)
         body = implicit_decls + body
 
         # Add declarations for vars whose safe_ident differs from their declared name
@@ -550,7 +382,7 @@ class LowerToCppIRPass(Pass):
                 continue
             if safe_name != vname:
                 already_in_body = any(isinstance(s, CppVarDecl) and s.name.lower() == safe_name.lower() for s in body)
-                if not already_in_body and gs_sym.cpp_type and hasattr(gs_sym.cpp_type, 'name') and gs_sym.cpp_type.name not in (None, 'void'):
+                if not already_in_body and not is_void_cpp_type(gs_sym.cpp_type):
                     body.insert(0, CppVarDecl(name=safe_name, type=gs_sym.cpp_type, init="{0}"))
 
         # ── If unit has ENTRY points, hoist SAVE-d variables to file statics ──
@@ -594,158 +426,19 @@ class LowerToCppIRPass(Pass):
                                symtab=symtab, int_width=ctx.int_width)
 
         # ── COMMON refs (filter to only blocks this unit references) ──
-        common_body: List[CppStatement] = []
-        cb_bindings: List[str] = []
         unit_declared_names = {vname.lower() for vname in declared}
-        # Also include variables from HIR body declarations
         for s in hu.body:
             if hasattr(s, 'variables'):
                 for v in s.variables:
                     unit_declared_names.add(v.name.lower())
-        # A unit references a COMMON block if any of its members appear in
-        # the unit's declaration scope.
-        unit_commons = []
-        for cb in common_blocks:
-            if not (hasattr(cb, 'members') and hasattr(cb, 'cpp_name')):
-                continue
-            cb_names = {m.name.lower() for m in cb.members if hasattr(m, 'name') and m.name}
-            if cb_names & unit_declared_names:
-                unit_commons.append(cb)
-        
-        for cb in unit_commons:
-            if not (hasattr(cb, 'members') and hasattr(cb, 'cpp_name')):
-                continue
-            for m in cb.members:
-                if not (hasattr(m, 'name') and m.name):
-                    continue
-                mname = m.name.lower()
-                # Only emit COMMON members that this unit actually declares
-                if mname not in unit_declared_names:
-                    continue
-                # Skip COMMON members that conflict with function params
-                if mname in param_names:
-                    cb_bindings.append(mname)
-                    continue
-                if m.is_array and m.array_extents:
-                    # COMMON array: use f2c::arr<T,N> (has _bind for F2C_COMMON)
-                    from src.cpp_ir.cpp_types import CppArrayType as ArrType
-                    elem = m.type if (hasattr(m.type, 'name') and m.type.name) else CppFundamentalType("f2c_integer", 4)
-                    common_body.append(CppVarDecl(
-                        name=_safe_ident(mname), type=ArrType(element_type=elem, extents=list(m.array_extents))))
-                else:
-                    # COMMON scalar: use common_ref<T> with _bind support
-                    mt = m.type
-                    mt_name = mt.name if (hasattr(mt, 'name') and mt.name) else "f2c_integer"
-                    from src.cpp_ir.cpp_types import CppNamedType
-                    common_body.append(CppVarDecl(
-                        name=_safe_ident(mname), type=CppNamedType(name=f"f2c::common_ref<{mt_name}>"),
-                        init="{}"))
-                cb_bindings.append(_safe_ident(mname))
-            if cb_bindings:
-                # Filter out param names from F2C_COMMON binding
-                filtered_bindings = [n for n in cb_bindings if n not in param_names]
-                if filtered_bindings:
-                    common_body.append(CppExprStmt(
-                        expr_obj=CppRawExpr(text=f"F2C_COMMON({cb.cpp_name.rstrip('_')}), {', '.join(filtered_bindings)}")))
+        common_body, unit_commons, safe_comm_names = self._build_common_bindings(
+            common_blocks, unit_declared_names, param_names)
 
         # Remove body-declared CppVarDecls that overlap with COMMON member names
         # (COMMON section already declares them)
-        comm_names = set()
-        for cb in unit_commons:
-            for m in cb.members:
-                if hasattr(m, 'name') and m.name:
-                    comm_names.add(m.name.lower())
-        # Also filter COMMON names through safe_ident for matching with CppVarDecl names
-        safe_comm_names = set()
-        for cn in comm_names:
-            safe_comm_names.add(_safe_ident(cn))
-        # Also skip COMMON members that overlap with function params (those come from void* ABI)
-        param_names = {hp.name.lower() for hp in hu.params}
         body = [s for s in body
                 if not (isinstance(s, CppVarDecl) and s.name.lower() in (safe_comm_names - param_names))]
         body = common_body + body
-
-        # ── Cray pointer fixup: for Cray pointees with explicit dimensions
-        # (declared as owning arrays), check if the Cray pointer is assigned
-        # via f2c::loc() — if so, rebuild the pointee as a view over the
-        # LOC target so that writes through the pointee alias the target.
-        # For Cray pointers assigned via malloc, the fixup redirects the
-        # Cray pointer to the pointee's data address.
-        cray_ptrmap = getattr(ctx, '_cray_pointer_map', {})
-        if cray_ptrmap:
-            import re as _re
-            loc_targets = {}  # ptr_name → loc_target_name
-            for s in body:
-                if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'text'):
-                    m = _re.match(r'(\w+)\s*=\s*f2c::loc\s*\((\w+)\)', s.expr_obj.text)
-                    if m:
-                        ptr_name = m.group(1).lower()
-                        target_name = m.group(2).lower()
-                        loc_targets[ptr_name] = target_name
-            for pointee_name, ptr_name in cray_ptrmap.items():
-                safe_ptr = _safe_ident(ptr_name)
-                safe_pointee = _safe_ident(pointee_name)
-                if ptr_name.lower() in loc_targets:
-                    # Cray pointer is set via LOC(target) — rebuild pointee as a view
-                    # over the target's data and rewrite the LOC to use .data().
-                    loc_target = loc_targets[ptr_name.lower()]
-                    safe_target = _safe_ident(loc_target)
-                    from src.cpp_ir.cpp_types import CppFundamentalType as _CFT
-                    from src.cpp_ir.cpp_types import CppArrayType as _CArrT
-                    pointee_decl = next((s for s in body
-                        if isinstance(s, CppVarDecl) and s.name.lower() == safe_pointee.lower()), None)
-                    if pointee_decl:
-                        elem_t = (pointee_decl.type.element_type
-                                  if isinstance(pointee_decl.type, _CArrT)
-                                  else _CFT("f2c_integer", 4))
-                        from src.cpp_ir.emitter import emit_type as _emit_t
-                        elem_name = _emit_t(elem_t)
-                        extent = (pointee_decl.type.extents[0]
-                                  if isinstance(pointee_decl.type, _CArrT) and pointee_decl.type.extents
-                                  else "1")
-                        # Remove owning declaration
-                        body = [s for s in body if s is not pointee_decl]
-                        # Rewrite LOC: ptest = f2c::loc(buf) → ptest = reinterpret_cast<f2c_i8>(buf.data())
-                        for s in body:
-                            if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'text'):
-                                txt = s.expr_obj.text
-                                m2 = _re.match(r'(\w+)\s*=\s*f2c::loc\((\w+)\)', txt)
-                                if m2 and m2.group(1).lower() == ptr_name.lower():
-                                    s.expr_obj.text = (f"{safe_ptr} = reinterpret_cast<f2c_i8>"
-                                                       f"({safe_target}.data())")
-                        # Insert view declaration
-                        view_decl = CppExprStmt(expr_obj=CppRawExpr(
-                            text=f"f2c::arr<{elem_name}, 1> {safe_pointee}"
-                                 f"(reinterpret_cast<{elem_name}*>("
-                                 f"static_cast<std::intptr_t>({safe_ptr})), "
-                                 f"std::array<int, 1>{{{extent}}})"))
-                        loc_pos = -1
-                        for i, s2 in enumerate(body):
-                            if isinstance(s2, CppExprStmt) and hasattr(s2.expr_obj, 'text'):
-                                txt = s2.expr_obj.text
-                                if txt.startswith(f"{safe_ptr} = reinterpret_cast<f2c_i8>"
-                                                  f"({safe_target}.data())"):
-                                    loc_pos = i + 1
-                                    break
-                        body.insert(loc_pos if loc_pos > 0 else 0, view_decl)
-                        continue
-                # Standard fixup: owning array with malloc-like Cray pointer
-                pointee_decl = next((s for s in body
-                    if isinstance(s, CppVarDecl) and s.name.lower() == safe_pointee.lower()), None)
-                if pointee_decl and not pointee_decl.init:
-                    fixup_stmt = CppExprStmt(expr_obj=CppRawExpr(
-                        text=f"{safe_ptr} = reinterpret_cast<f2c_i8>({safe_pointee}.data())"))
-                    insert_pos = None
-                    for i in range(len(body) - 1, -1, -1):
-                        s = body[i]
-                        if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'text'):
-                            text = s.expr_obj.text
-                            if text.startswith(f"{safe_ptr} = f2c::fortran_malloc") or \
-                               text.startswith(f"{safe_ptr} = f2c::fortran_alloc"):
-                                insert_pos = i + 1
-                                break
-                    if insert_pos is not None:
-                        body.insert(insert_pos, fixup_stmt)
 
         if not is_prog:
             local_data_inits = getattr(ctx, '_local_data_inits', {}) or {}
@@ -754,7 +447,6 @@ class LowerToCppIRPass(Pass):
                 for s in body:
                     if isinstance(s, CppVarDecl) and s.name.lower() in local_data_inits:
                         # Check if this is a COMMON member (common_ref or CppArrayType)
-                        from src.cpp_ir.cpp_types import CppNamedType
                         is_commontype = isinstance(s.type, CppNamedType) and 'common_ref' in s.type.name
                         if is_commontype or isinstance(s.type, _CppArrType):
                             # COMMON members can't be init'd with DATA values directly
@@ -766,7 +458,6 @@ class LowerToCppIRPass(Pass):
                             s.init = local_data_inits[s.name.lower()]
                             new_body.append(s)
                     elif isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'text'):
-                        import re
                         # Only skip simple `name = literal;` (DATA assignments)
                         text = s.expr_obj.text.strip().rstrip(';')
                         m = re.match(r'^(\w+)\s*=\s*([^(\s][^,;]*)$', text)
@@ -779,71 +470,23 @@ class LowerToCppIRPass(Pass):
                         new_body.append(s)
                 body = new_body
 
-        # ── Resolve parameter types from declared variables + global symbols ──
-        for hp in hu.params:
-            pname = hp.name.lower()
-            # First check declared (from body declarations)
-            dt = declared.get(pname)
-            if dt is not None and hasattr(dt, 'name') and dt.name != 'void':
-                hp.cpp_type = dt
-            else:
-                # Check saved body CppVarDecl types for param-specific array type
-                from src.cpp_ir.cpp_types import CppArrayType as CArrType
-                body_type = param_body_types.get(pname)
-                if body_type is not None and isinstance(body_type, CArrType):
-                    hp.cpp_type = body_type
-                else:
-                    # Fall back to global_symbols — but only if this param actually
-                    # has a DIMENSION declaration in this unit (to avoid cross-unit
-                    # contamination from same-named arrays in other units)
-                    gs = getattr(ctx, 'global_symbols', {})
-                    gs_sym = gs.get(pname)
-                    if gs_sym and getattr(gs_sym, 'is_array', False) and gs_sym.dimensions:
-                        # Verify this param is actually an array in THIS unit's scope
-                        local_dim = any(
-                            hasattr(s, 'variables') and any(
-                                v.name.lower() == pname and getattr(v, 'is_array', False) and getattr(v, 'dimensions', [])
-                                for v in s.variables
-                            ) for s in hu.body if hasattr(s, 'variables')
-                        )
-                        if local_dim:
-                            from src.cpp_ir.cpp_types import CppArrayType as _InnerCppArrType
-                            elem_type = gs_sym.cpp_type
-                            if isinstance(elem_type, _InnerCppArrType):
-                                elem_type = elem_type.element_type
-                            if elem_type is None:
-                                # Apply implicit typing: I-N → INTEGER, others → REAL
-                                first_char = pname[0] if pname else 'i'
-                                if first_char in 'ijklmn':
-                                    elem_type = CppFundamentalType("f2c_integer", ctx.int_width)
-                                else:
-                                    elem_type = CppFundamentalType("f2c_real", ctx.real_width)
-                            extents = []
-                            for d in gs_sym.dimensions:
-                                if d.upper is not None:
-                                    lo = d.lower if d.lower is not None else 1
-                                    extents.append(str(d.upper - lo + 1))
-                                else:
-                                    extents.append("0")
-                            hp.cpp_type = _CppArrType(element_type=elem_type, extents=extents)
-                    if hp.cpp_type is None:
-                        if gs_sym and gs_sym.cpp_type:
-                            hp.cpp_type = gs_sym.cpp_type
-                        elif gs_sym and getattr(gs_sym, 'is_external', False):
-                            hp.cpp_type = CppFundamentalType("void", 0)
-                        elif pname in call_target_names:
-                            hp.cpp_type = CppFundamentalType("void", 0)
-                        else:
-                            first = pname[0] if pname else 'i'
-                            type_name = "f2c_integer" if first in 'ijklmn' else "f2c_real"
-                            hp.cpp_type = CppFundamentalType(type_name, ctx.int_width if first in 'ijklmn' else ctx.real_width)
-
-        # ── Parameters ──
+        # ── Parameters (hp.cpp_type pre-resolved by ParamTypeResolutionPass) ──
         assumed_char = getattr(ctx, 'assumed_char_params', {}) or {}
         func_assumed = assumed_char.get(name, [])
         params = []
+        gs = getattr(ctx, 'global_symbols', {})
         for i, hp in enumerate(hu.params):
-            cpp_type = hp.cpp_type or CppFundamentalType("void", 0)
+            cpp_type = hp.cpp_type
+            # Fallback: if pass didn't resolve, try global_symbols
+            if is_void_cpp_type(cpp_type):
+                gs_sym = gs.get(hp.name.lower())
+                if gs_sym and not is_void_cpp_type(gs_sym.cpp_type):
+                    cpp_type = gs_sym.cpp_type
+            if is_void_cpp_type(cpp_type):
+                # Last resort: implicit typing
+                first = hp.name[0].lower() if hp.name else 'i'
+                type_name = "f2c_integer" if first in 'ijklmn' else "f2c_real"
+                cpp_type = CppFundamentalType(type_name, ctx.int_width if first in 'ijklmn' else ctx.real_width)
             is_ac = hp.is_assumed_char or i in func_assumed
             params.append(CppParam(name=hp.name.lower(), type=cpp_type,
                                    is_void_ptr=True,
@@ -884,72 +527,6 @@ class LowerToCppIRPass(Pass):
             f"{name}_" if is_func else f"F2C_ABI_PROC({name})")
         if is_prog:
             ret_type = CppFundamentalType("int", 4)
-            # Prepend COMMON DATA initialization from subprograms
-            common_data_prelude = self._build_common_data_prelude(ctx)
-            if common_data_prelude:
-                # Find which COMMON blocks to reference for DATA init
-                common_data_names = set()
-                for s in common_data_prelude:
-                    if hasattr(s, 'expr_obj') and hasattr(s.expr_obj, 'text'):
-                        import re
-                        m = re.match(r'^(\w+)\s*=', s.expr_obj.text)
-                        if m:
-                            common_data_names.add(m.group(1).lower())
-                # Add COMMON declarations for data-initialized variables
-                if common_data_names and hasattr(ctx, 'common_blocks_ir'):
-                    data_common_body = []
-                    existing_names = {
-                        s.name.lower() for s in body if isinstance(s, CppVarDecl)
-                    }
-                    for cb in (ctx.common_blocks_ir or []):
-                        cb_names = {m.name.lower() for m in cb.members if hasattr(m, 'name') and m.name}
-                        if cb_names & common_data_names:
-                            for m in cb.members:
-                                mn = _safe_ident(m.name.lower())
-                                if mn in common_data_names and mn not in existing_names:
-                                    if m.is_array and m.array_extents:
-                                        from src.cpp_ir.cpp_types import CppArrayType as ArrType
-                                        elem = m.type or CppFundamentalType("f2c_integer", 4)
-                                        data_common_body.append(CppVarDecl(
-                                            name=mn, type=ArrType(element_type=elem, extents=list(m.array_extents))))
-                                    else:
-                                        mt_name = m.type.name if (hasattr(m.type, 'name') and m.type.name) else "f2c_integer"
-                                        from src.cpp_ir.cpp_types import CppNamedType
-                                        data_common_body.append(CppVarDecl(
-                                            name=mn, type=CppNamedType(name=f"f2c::common_ref<{mt_name}>"),
-                                            init="{}"))
-                            bind_names = [cbn for cbn in cb_names if cbn in common_data_names]
-                            if bind_names:
-                                existing_binding = any(
-                                    isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'text')
-                                    and f"F2C_COMMON({cb.cpp_name.rstrip('_')})" in s.expr_obj.text
-                                    for s in body
-                                )
-                                if not existing_binding:
-                                    data_common_body.append(CppExprStmt(
-                                        expr_obj=CppRawExpr(text=f"F2C_COMMON({cb.cpp_name.rstrip('_')}), {', '.join(bind_names)}")))
-                    if data_common_body:
-                        body = data_common_body + body
-                # Inject DATA init after COMMON bindings
-                split_idx = 0
-                for i, s in enumerate(body):
-                    if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'text'):
-                        if "F2C_COMMON(" in s.expr_obj.text:
-                            split_idx = i + 1
-                if split_idx > 0:
-                    body = body[:split_idx] + common_data_prelude + body[split_idx:]
-                else:
-                    body = common_data_prelude + body
-                    # Inject DATA init assignments after COMMON bindings
-                    split_idx = 0
-                    for i, s in enumerate(body):
-                        if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'text'):
-                            if "F2C_COMMON(" in s.expr_obj.text:
-                                split_idx = i + 1
-                    if split_idx > 0:
-                        body = body[:split_idx] + common_data_prelude + body[split_idx:]
-                    else:
-                        body = common_data_prelude + body
 
         # Add trailing return for functions (auto-generated by emitter
         # would use func.name which collides with the return variable name
@@ -995,7 +572,7 @@ class LowerToCppIRPass(Pass):
             # Try to resolve return type from global_symbols (for ENTRY points in FUNCTIONS)
             gs = getattr(ctx, 'global_symbols', {})
             parent_gs = gs.get(hu.name.lower())
-            if parent_gs and parent_gs.cpp_type and hasattr(parent_gs.cpp_type, 'name') and parent_gs.cpp_type.name not in (None, '', 'void'):
+            if parent_gs and not is_void_cpp_type(parent_gs.cpp_type):
                 ret_type = parent_gs.cpp_type
             else:
                 ret_type = CppFundamentalType("void", 0)
@@ -1242,7 +819,6 @@ class LowerToCppIRPass(Pass):
                 else:
                     mt = m.type
                     mt_name = mt.name if hasattr(mt, 'name') else "f2c_integer"
-                    from src.cpp_ir.cpp_types import CppNamedType
                     common_stmts.append(CppVarDecl(
                         name=_safe_ident(mname), type=CppNamedType(name=f"f2c::common_ref<{mt_name}>"),
                         init="{}"))
@@ -1408,244 +984,66 @@ class LowerToCppIRPass(Pass):
     # ── HirStmt → CppIR helpers ──────────────────────────────────────
 
     def _lower_hir_decl(self, stmt, ctx, declared: Dict[str, CppType]):
-        """Lower HirDeclaration to CppVarDecl list."""
+        """Lower HirDeclaration to CppVarDecl list.
+
+        After DeclResolutionPass, all HirSymbols have cpp_type + cpp_name resolved.
+        Only filtering and Cray pointee view emission remain.
+        """
         stmts = []
-        param_globals = getattr(ctx, 'param_globals', None) or []
-        param_map = {v[0]: (v[1], v[2]) for v in param_globals}
+        param_names = getattr(self, '_current_unit_params', set())
+        all_names = getattr(self, '_all_unit_names', set())
+        call_names = getattr(self, '_all_call_targets', set())
+        hu_name = getattr(self, '_current_unit_name', '')
+        gs = getattr(ctx, 'global_symbols', {})
+
         for sym in stmt.variables:
             vname = sym.name.lower()
 
-            # PARAMETER → local variable (emit BEFORE declared check, since
-
-            # PARAMETER → local variable (emit BEFORE declared check, since
-            # implicit typing pre-populates declared before lowering reaches here)
-            if vname in param_map:
-                ptype, pinit = param_map[vname]
-                declared[vname] = ptype
-                stmts.append(CppVarDecl(
-                    name=_safe_ident(vname), type=ptype,
-                    init=pinit, is_constexpr=False, is_const=False))
-                continue
-
-            # Skip if already declared with a non-void type (function param, duplicate decl).
-            # Void means pre-populated placeholder — overwrite with real type.
-            if vname in declared:
-                curr = declared[vname]
-                if hasattr(curr, 'name') and curr.name == 'void':
-                    pass  # placeholder — overwrite
-                else:
-                    # Still emit if safe_ident would change the name (e.g. C++ keyword)
-                    # or if the name collides with a Fortran intrinsic (e.g. index).
-                    from src.ast_nodes import FORTRAN_INTRINSIC_TO_C as _FITC4, INTRINSIC_NAMES as _IN4
-                    if vname.upper() in _FITC4 or vname.upper() in _IN4:
-                        # Don't skip - emit declaration with safe name.
-                        # Fall through to normal type resolution below.
-                        pass
-                    elif _safe_ident(vname) != vname:
-                        # Force emit with safe name: create the declaration directly
-                        safe_name = _safe_ident(vname)
-                        cpp_type = sym.cpp_type
-                        if cpp_type is None:
-                            cpp_type = curr
-                        stmts.append(CppVarDecl(name=safe_name, type=cpp_type, init="{0}"))
-                        continue  # Skip the rest of the emit logic
-                    else:
-                        continue
-            # (e.g. CHARACTER FUN*1 inside function FUN — handled via ret_var_name)
-            hu_name = getattr(self, '_current_unit_name', '')
+            # Skip function return variable (emitted separately)
             if hu_name and vname == hu_name:
-                continue  # return variable emitted separately
-
-            # Skip function/subroutine params — they get void* ABI in emitter's deref block
-            param_names = set()
-            if hasattr(self, '_current_unit_params'):
-                param_names = getattr(self, '_current_unit_params', set())
+                continue
+            # Skip function params (void* ABI handles them)
             if vname in param_names:
                 continue
-
-            # Skip EXTERNAL functions — they are not local variables
-            gs = getattr(ctx, 'global_symbols', {})
+            # Skip EXTERNAL functions and call targets
             gs_sym = gs.get(vname)
-            if gs_sym and getattr(gs_sym, 'is_external', False):
+            if gs_sym and gs_sym.is_external:
                 continue
-            # Skip intrinsic subroutines
+            if vname in call_names or vname in all_names:
+                continue
             if vname in ('flush',):
                 continue
-            # Skip function call targets — they are not local variables
-            call_names = getattr(self, '_all_call_targets', set())
-            if vname in call_names:
-                continue
-            # Skip if this variable shadows a known function/subroutine/entry name
-            all_names = getattr(self, '_all_unit_names', set())
-            if vname in all_names:
-                continue
-            # Skip if this variable shadows a known function/subroutine/entry name
-            all_names = getattr(self, '_all_unit_names', set())
-            if vname in all_names:
-                continue
 
-            # Resolve cpp_type: prefer sym.cpp_type, then derive from var_type/kind/length
-            cpp_type = sym.cpp_type
+            # Cray pointee with param pointer → emit view construction
+            if gs_sym and gs_sym.is_cray_pointee and gs_sym.cray_pointer_name:
+                ptr = gs_sym.cray_pointer_name
+                if ptr in param_names:
+                    cpp_type = gs_sym.cpp_type or CppFundamentalType("f2c_integer", 4)
+                    elem = cpp_type.element_type if isinstance(cpp_type, CppArrayType) else cpp_type
+                    elem_name = elem.name if hasattr(elem, 'name') and elem.name else "f2c_integer"
+                    ext = cpp_type.extents[0] if isinstance(cpp_type, CppArrayType) and cpp_type.extents else "0"
+                    decl_str = (f"f2c::arr<{elem_name}, 1> {gs_sym.cpp_name}("
+                                f"reinterpret_cast<{elem_name}*>("
+                                f"static_cast<std::intptr_t>({ptr})), "
+                                f"std::array<int, 1>{{{ext}}})")
+                    declared[vname] = cpp_type
+                    stmts.append(CppExprStmt(expr_obj=CppRawExpr(text=decl_str)))
+                    continue
+
+            # Use pre-resolved cpp_type and cpp_name from HirSymbol
+            cpp_type = sym.cpp_type or gs_sym.cpp_type if gs_sym else None
             if cpp_type is None:
-                vt = stmt.var_type.upper() if stmt.var_type else "INTEGER"
-                # DIMENSION-only statements use implicit typing
-                if vt == "DIMENSION":
-                    vt = "INTEGER" if vname and vname[0] in 'ijklmn' else "REAL"
-                kind = stmt.kind or 0
-                length = stmt.length or 0
-                if vt == "CHARACTER" and length > 0:
-                    cpp_type = CppStringType(length=length)
-                elif vt == "CHARACTER":
-                    cpp_type = CppStringType(length=1)  # default character*1
-                elif vt in ("DOUBLE PRECISION", "DOUBLE"):
-                    cpp_type = CppFundamentalType("f2c_double", 8)
-                elif vt == "DOUBLE COMPLEX":
-                    cpp_type = CppFundamentalType("f2c_dcomplex", 16)
-                elif vt in ("COMPLEX",):
-                    k = stmt.kind or 0
-                    if k >= 8:
-                        cpp_type = CppFundamentalType("f2c_dcomplex", 16)
-                    else:
-                        cpp_type = CppFundamentalType("f2c_complex", 8)
-                elif vt in ("REAL",):
-                    # real*4 → f2c_r4(4), real*8 → f2c_r8(8)
-                    k = stmt.kind or 0
-                    if k >= 8:
-                        cpp_type = CppFundamentalType("f2c_r8", 8)
-                    else:
-                        cpp_type = CppFundamentalType("f2c_real", ctx.real_width or 4)
-                elif vt in ("INTEGER",):
-                    k = stmt.kind or 0
-                    if k >= 8:
-                        cpp_type = CppFundamentalType("f2c_i8", 8)
-                    elif k == 2:
-                        cpp_type = CppFundamentalType("short", 2)
-                    elif k == 1:
-                        cpp_type = CppFundamentalType("signed char", 1)
-                    else:
-                        cpp_type = CppFundamentalType("f2c_integer", ctx.int_width or 4)
-                elif vt == "LOGICAL":
-                    cpp_type = CppFundamentalType("f2c_logical", 4)
-                else:
-                    cpp_type = CppFundamentalType("f2c_integer", ctx.int_width or 4)
-
-            # Resolve array type from is_array + dimensions
-            if sym.is_array and sym.dimensions:
-                extents = []
-                for d in sym.dimensions:
-                    lo = d.lower if d.lower is not None else 1
-                    hi = d.upper if d.upper is not None else 0
-                    # Fortran "A(5)" → lower=hi=5 in HIR; fix up: extent is hi
-                    if lo == hi and lo > 1:
-                        extents.append(str(hi))
-                    elif hi > 0:
-                        extents.append(str(hi - lo + 1))
-                    else:
-                        extents.append("0")  # assumed/unknown
-                cpp_type = CppArrayType(element_type=cpp_type, extents=extents)
-
-            # Check if the declaration itself has array info; if not, check global_symbols
-            # (handles standalone DIMENSION statements not in the HIR)
-            has_decl_array = sym.is_array and sym.dimensions
-            has_unresolved_dims = has_decl_array and all(
-                (d.upper is None or d.upper == 0) for d in sym.dimensions)
-            # Check if the declaration itself has array info; if not, check global_symbols
-            # (handles standalone DIMENSION statements not in the HIR, and PARAMETER-
-            # resolved dimensions that the HIR couldn't resolve, e.g. integer a(ld)
-            # where ld is a PARAMETER).
-            has_decl_array = sym.is_array and sym.dimensions
-            has_unresolved_dims = has_decl_array and all(
-                (d.upper is None or d.upper == 0) for d in sym.dimensions)
-            is_gs_array = isinstance(cpp_type, CppArrayType)
-            gs_can_override = is_gs_array and has_unresolved_dims
-            if (not has_decl_array or has_unresolved_dims or gs_can_override) and vname in ctx.global_symbols:
-                gs = ctx.global_symbols[vname]
-                if gs.is_array and gs.dimensions and (not isinstance(cpp_type, CppArrayType) or has_unresolved_dims):
-                    extents = [str(d.upper) if d.upper else "1" for d in gs.dimensions]
-                    cpp_type = CppArrayType(element_type=cpp_type.element_type if isinstance(cpp_type, CppArrayType) else cpp_type, extents=extents)
-                    sym.is_array = True
-                gs = ctx.global_symbols[vname]
-                if gs.is_array and gs.dimensions and not isinstance(cpp_type, CppArrayType):
-                    extents = [str(d.upper) if d.upper else "1" for d in gs.dimensions]
-                    cpp_type = CppArrayType(element_type=cpp_type, extents=extents)
-                    sym.is_array = True
-
-            # Check SAVE attribute → static
-            global_sym = ctx.global_symbols.get(vname)
-            is_save = global_sym and getattr(global_sym, 'is_save', False)
-
-            # Skip EXTERNAL function declarations: variable name matches a known
-            # function/subroutine from a different unit.
-            hu_names = getattr(self, '_all_unit_names', set())
-            if hu_name and vname in hu_names and vname != hu_name:
-                continue
-
-            # Skip scalar declarations for Cray pointer pointees that are known
-            # to be arrays in global_symbols but declared as scalars.
-            # Declare them as array types instead for proper indexing.
-            # Skip scalar declarations for Cray pointer pointees that are known
-            # to be arrays in global_symbols but declared as scalars.
-            # Declare them as array types instead for proper indexing.
-            gs_sym = ctx.global_symbols.get(vname) if hasattr(ctx, 'global_symbols') else None
-            if gs_sym and getattr(gs_sym, 'is_array', False) and not getattr(sym, 'is_array', False):
-                from src.cpp_ir.cpp_types import CppArrayType as CArrType
-                gs_dims = getattr(gs_sym, 'dimensions', [])
-                if gs_dims:
-                    extents = []
-                    for d in gs_dims:
-                        extents.append(str(d.upper) if d.upper and d.upper > 0 else "0")
-                    cpp_type = CArrType(element_type=cpp_type or CppFundamentalType("f2c_integer", 4),
-                                       extents=extents)
-                else:
-                    cpp_type = CArrType(element_type=cpp_type or CppFundamentalType("f2c_integer", 4),
-                                       extents=["0"])
-
- 
-            # Check if this is a Cray pointer pointee — if so, construct as
-            # a non-owning array view from the Cray pointer's value.
-            # For pointees whose Cray pointer is a function param, we MUST use
-            # a view (the pointer value is only available at runtime). For
-            # pointees whose Cray pointer is a local variable, use an owning
-            # array and let the fixup code (below) set the Cray pointer to
-            # the array's data address.
-            cray_ptrmap = getattr(ctx, '_cray_pointer_map', {})
-            ptr_name = cray_ptrmap.get(vname, '')
-            ptr_is_param = ptr_name and ptr_name in param_names
-            if ptr_name and ptr_is_param:
-                from src.cpp_ir.cpp_types import CppFundamentalType as _CFT
-                from src.cpp_ir.cpp_types import CppArrayType as _CArr
-                elem_t = (cpp_type.element_type if isinstance(cpp_type, _CArr)
-                          else cpp_type or _CFT("f2c_integer", 4))
-                elem_name = (elem_t.name if hasattr(elem_t, 'name') and elem_t.name
-                             else "f2c_integer")
-                safe_name = _safe_ident(vname)
-                # Use extent 0 for assumed-size arrays (view doesn't need size)
-                ext = "0"
-                if sym.dimensions:
-                    for d in sym.dimensions:
-                        if d.upper and d.upper > 0:
-                            ext = str(d.upper - (d.lower or 1) + 1)
-                            break
-                decl_str = (f"f2c::arr<{elem_name}, 1> {safe_name}("
-                            f"reinterpret_cast<{elem_name}*>("
-                            f"static_cast<std::intptr_t>({ptr_name})), "
-                            f"std::array<int, 1>{{{ext}}})")
-                from src.cpp_ir.cpp_types import CppArrayType as _CArrType
-                arr_cpp_type = _CArrType(element_type=_CFT(elem_name, 4), extents=[ext])
-                declared[vname] = arr_cpp_type
-                stmts.append(CppExprStmt(expr_obj=CppRawExpr(text=decl_str)))
-                continue
-
+                cpp_type = CppFundamentalType("f2c_real", ctx.real_width if hasattr(ctx, 'real_width') else 4)
+            safe_name = gs_sym.cpp_name if gs_sym and gs_sym.cpp_name else _safe_ident(vname)
+            is_save = bool(gs_sym and gs_sym.is_save)
             is_array = isinstance(cpp_type, CppArrayType)
-            init_val = sym.init_value
+
             init_str = None
-            if init_val is not None:
-                init_str = self._hir_expr_str(init_val)
-            safe_name = _safe_ident(vname)
-            # Also avoid Fortran intrinsic function name collisions
-            from src.ast_nodes import FORTRAN_INTRINSIC_TO_C as _FITC3, INTRINSIC_NAMES as _IN3
-            if vname.upper() in _FITC3 or vname.upper() in _IN3:
-                safe_name = f"{vname}_"
+            if hasattr(sym, 'init_value_str') and sym.init_value_str:
+                init_str = sym.init_value_str
+            elif sym.init_value is not None:
+                init_str = self._hir_expr_str(sym.init_value)
+
             if is_array:
                 stmts.append(CppVarDecl(name=safe_name, type=cpp_type, init=None, is_static=is_save))
                 if init_str is not None:
@@ -1653,6 +1051,7 @@ class LowerToCppIRPass(Pass):
             else:
                 stmts.append(CppVarDecl(name=safe_name, type=cpp_type, init=init_str, is_static=is_save))
             declared[vname] = cpp_type
+
         return stmts if stmts else None
 
     def _lower_hir_slice_assign(self, stmt, ctx):
@@ -1715,7 +1114,8 @@ class LowerToCppIRPass(Pass):
                     return f"({op}{inner})"
                 return None
             if isinstance(expr, HirFunctionCall):
-                args = [_replace_ranges(a, lv) for a in expr.args]
+                raw_args = [a.expr if hasattr(a, 'expr') else a for a in expr.args]
+                args = [_replace_ranges(a, lv) for a in raw_args]
                 args_strs = [a for a in args if a]
                 name = expr.name.lower()
                 if expr.is_intrinsic:
@@ -1834,191 +1234,151 @@ class LowerToCppIRPass(Pass):
     def _lower_hir_call(self, stmt, ctx):
         """Lower HirCall to list of CppStatement(s)."""
         name = stmt.name.lower()
-        
-        # Special runtime functions
+
+        # Helper: get HirExpr from a HirCallArg (or raw HirExpr for backward compat)
+        def _expr(a):
+            return a.expr if hasattr(a, 'expr') else a
+
+        # Special runtime functions (use raw expr access)
         if name == "free":
-            # Fortran free → f2c::fortran_free
-            args = [self._hir_expr_str(a) or "nullptr" for a in stmt.args]
+            args = [self._hir_expr_str(_expr(a)) or "nullptr" for a in stmt.args]
             return [CppExprStmt(expr_obj=CppRawExpr(
                 text=f"f2c::fortran_free({', '.join(args)})"))]
         if name in ("flush", "fortran_flush"):
-            # Fortran FLUSH(unit) → fflush(fp), UNLESS flush is user-defined
             all_names = getattr(self, '_all_unit_names', set())
             if name not in all_names:
-                unit_str = self._hir_expr_str(stmt.args[0]) if stmt.args else "6"
+                unit_str = self._hir_expr_str(_expr(stmt.args[0])) if stmt.args else "6"
                 return [CppExprStmt(expr_obj=CppRawExpr(
                     text=f"fflush(f2c::units().get_fp({unit_str}))"))]
-        # Intrinsic subroutine etime → f2c::etime
         if name == "etime":
-            args = [self._hir_expr_str(a) or "nullptr" for a in stmt.args]
+            args = [self._hir_expr_str(_expr(a)) or "nullptr" for a in stmt.args]
             arg_strs = []
             for a, arg in zip(stmt.args, args):
-                a_gs = ctx.global_symbols.get(a.name.lower()) if hasattr(a, 'name') else None
+                ea = _expr(a)
+                a_gs = ctx.global_symbols.get(ea.name.lower()) if hasattr(ea, 'name') else None
                 if a_gs and getattr(a_gs, 'is_array', False):
                     arg_strs.append(f"{arg}.data()")
                 else:
                     arg_strs.append(f"&{arg}" if arg else "nullptr")
             return [CppExprStmt(expr_obj=CppRawExpr(
                 text=f"f2c::etime({', '.join(arg_strs)})"))]
-        # Intrinsic subroutines: date, time, cpu_time, getenv, system
         if name == "date":
-            arg = self._hir_expr_str(stmt.args[0]) if stmt.args else ""
+            arg = self._hir_expr_str(_expr(stmt.args[0])) if stmt.args else ""
             return [CppExprStmt(expr_obj=CppRawExpr(
                 text=f"f2c::date({arg}.data(), {arg}.size())"))]
         if name == "time":
-            arg = self._hir_expr_str(stmt.args[0]) if stmt.args else ""
+            arg = self._hir_expr_str(_expr(stmt.args[0])) if stmt.args else ""
             return [CppExprStmt(expr_obj=CppRawExpr(
                 text=f"f2c::time({arg}.data(), {arg}.size())"))]
         if name == "cpu_time":
-            arg = self._hir_expr_str(stmt.args[0]) if stmt.args else ""
+            arg = self._hir_expr_str(_expr(stmt.args[0])) if stmt.args else ""
             return [CppExprStmt(expr_obj=CppRawExpr(
                 text=f"f2c::cpu_time({arg})"))]
         if name == "getenv":
-            name_str = self._hir_expr_str(stmt.args[0]) if stmt.args else ""
-            val_str = self._hir_expr_str(stmt.args[1]) if len(stmt.args) > 1 else ""
-            # First arg is a string literal → pass as-is; second is fstring → pass by ref
+            name_str = self._hir_expr_str(_expr(stmt.args[0])) if stmt.args else ""
+            val_str = self._hir_expr_str(_expr(stmt.args[1])) if len(stmt.args) > 1 else ""
             return [CppExprStmt(expr_obj=CppRawExpr(
                 text=f"f2c::getenv({name_str}, {val_str})"))]
         if name == "exit":
-            arg = self._hir_expr_str(stmt.args[0]) if stmt.args else "0"
+            arg = self._hir_expr_str(_expr(stmt.args[0])) if stmt.args else "0"
             return [CppExprStmt(expr_obj=CppRawExpr(
                 text=f"std::exit({arg})"))]
-        # Intrinsic subroutine: random_number
         if name == "random_number":
-            arg = self._hir_expr_str(stmt.args[0]) if stmt.args else ""
+            arg = self._hir_expr_str(_expr(stmt.args[0])) if stmt.args else ""
             return [CppExprStmt(expr_obj=CppRawExpr(
                 text=f"f2c::random_number({arg})"))]
-        # Intrinsic subroutine: date_and_time
         if name == "date_and_time":
-            args = [self._hir_expr_str(a) or "" for a in stmt.args]
+            args = [self._hir_expr_str(_expr(a)) or "" for a in stmt.args]
             arg_strs = []
             for a, arg in zip(stmt.args, args):
-                a_gs = ctx.global_symbols.get(a.name.lower()) if hasattr(a, 'name') else None
+                ea = _expr(a)
+                a_gs = ctx.global_symbols.get(ea.name.lower()) if hasattr(ea, 'name') else None
                 if a_gs and getattr(a_gs, 'is_array', False):
                     arg_strs.append(f"{arg}.data()")
                 else:
                     arg_strs.append(arg if arg else "0")
-            arg_list = ", ".join(arg_strs)
-            if not arg_list:
-                arg_list = "0"
+            arg_list = ", ".join(arg_strs) or "0"
             return [CppExprStmt(expr_obj=CppRawExpr(
                 text=f"f2c::date_and_time({arg_list})"))]
-        assumed_char = getattr(ctx, 'assumed_char_params', {}) or {}
-        callee_ac = assumed_char.get(name, [])
-        ac_set = set(callee_ac)
 
-        # Build call args and track temp vars for CHAR expressions
+        # ── General subroutine call — build args via pre-classified ABI ──
         extra_stmts: List[CppStatement] = []
         call_args: List[str] = []
         temp_counter = 0
 
-        for i, a in enumerate(stmt.args):
-            arg_str = self._hir_expr_str(a)
-            if arg_str is None:
-                continue
-            # CHARACTER*(*) param with expression argument → materialize temp
-            if i in ac_set and not self._is_simple_var(a):
+        abi_map = {
+            "scalar": None,           # → &arg
+            "array": None,            # → arg.data()
+            "char_star": None,        # → arg.data() + hidden len
+            "external_func": None,    # → reinterpret_cast<void*>(&func_)
+            "literal": None,          # → f2c_arg(arg)
+            "subroutine_dummy": None, # → through function pointer (unchanged)
+        }
+
+        for a in stmt.args:
+            ea = _expr(a)
+            arg_str = self._hir_expr_str(ea)
+            abi = getattr(a, 'arg_abi', '') or "scalar"
+
+            if abi == "char_star" and not self._is_simple_var(ea):
                 temp_counter += 1
                 temp_name = f"_f2c_cat_{temp_counter}"
                 extra_stmts.append(CppExprStmt(
                     expr_obj=CppRawExpr(text=f"auto {temp_name} = std::string({arg_str})")))
                 call_args.append(f"{temp_name}.data()")
-                # Append the hidden f2c_len argument
                 call_args.append(f"{temp_name}.size()")
-            elif i in ac_set:
-                # Simple variable → &var for void* ABI, append length
-                call_args.append(self._abi_arg(a, arg_str, ctx))
-                char_len = self._get_char_len(a, ctx)
-                call_args.append(char_len)
+            elif abi == "char_star":
+                call_args.append(f"{arg_str}.data()")
+                call_args.append(str(getattr(a, 'char_len', 0)))
+            elif abi == "scalar":
+                call_args.append(f"&{arg_str}" if arg_str else "nullptr")
+            elif abi == "array":
+                call_args.append(f"{arg_str}.data()")
+            elif abi == "external_func":
+                ea_name = ea.name.lower() if hasattr(ea, 'name') else arg_str
+                call_args.append(f"reinterpret_cast<void*>(&{ea_name}_)")
+            elif abi == "literal":
+                call_args.append(f"f2c_arg({arg_str})")
+            elif abi == "subroutine_dummy":
+                call_args.append(arg_str)
             else:
-                # Check if this arg is an EXTERNAL function name or param
-                all_names = getattr(self, '_all_unit_names', set())
-                current_params = getattr(self, '_current_unit_params', set()) if hasattr(self, '_current_unit_params') else set()
-                # Use the raw (non-safe_ident'd) name for function name matching
-                raw_arg_name = a.name.lower() if hasattr(a, 'name') else arg_str
-                a_sym = ctx.global_symbols.get(raw_arg_name) if hasattr(ctx, 'global_symbols') else None
-                if a_sym and getattr(a_sym, 'is_external', False):
-                    if raw_arg_name in all_names or (a_sym.cpp_type is not None and raw_arg_name not in current_params):
-                        call_args.append(f"reinterpret_cast<void*>(&{raw_arg_name}_)")
-                    else:
-                        from src.abi.calling import param_void_ptr_name
-                        call_args.append(param_void_ptr_name(
-                            type('P', (), {'name': raw_arg_name, 'is_void_ptr': True})()))
-                elif raw_arg_name in all_names:
-                    call_args.append(f"reinterpret_cast<void*>(&{raw_arg_name}_)")
-                elif raw_arg_name in getattr(self, '_all_call_targets', set()):
-                    is_char_var = False
-                    if hasattr(self, '_current_hu'):
-                        for hp in self._current_hu.params:
-                            if hp.name.lower() == raw_arg_name and hp.is_assumed_char:
-                                is_char_var = True
-                                break
-                    if not is_char_var:
-                        assumed = getattr(ctx, 'assumed_char_params', {}) or {}
-                        callee_ac_list = assumed.get(name, [])
-                        if i in callee_ac_list:
-                            is_char_var = True
-                    if is_char_var:
-                        call_args.append(f"{arg_str}.data()")
-                    else:
-                        call_args.append(self._abi_arg(a, arg_str, ctx))
-                else:
-                    # Regular variable or expression — standard void* ABI
-                    call_args.append(self._abi_arg(a, arg_str, ctx))
+                call_args.append(f"f2c_arg({arg_str})")
 
         if not call_args:
-            # Subroutine with no arguments: still emit the call
             call_expr = f"F2C_ABI_PROC({name})()"
-            call_stmt = CppExprStmt(expr_obj=CppRawExpr(text=call_expr))
-            return [call_stmt]
+            return [CppExprStmt(expr_obj=CppRawExpr(text=call_expr))]
 
-        # Pad call args with nullptr to match function definition (handles both
-        # extra actual args and missing args from Fortran calls with mismatched
-        # arg counts).  First, extend call args to match the function definition's
-        # parameter count; second, use call_arg_counts to also pad for the reverse
-        # case (call has more args than definition, handled during definition gen).
-        # Use the raw name (without safe_ident) for function matching.
+        # Pad call args to match definition param count + max observed args
         raw_name = name
-        h_units = getattr(self, '_all_hir_units', [])
-        if not h_units:
-            h_units = getattr(ctx, 'hir_units', [])
+        h_units = getattr(ctx, 'hir_units', [])
         func_hu = next((hu for hu in h_units if hu.name.lower() == raw_name), None)
         if func_hu:
-            expected_params = len(func_hu.params)
-            if expected_params > len(call_args):
-                for _ in range(len(call_args), expected_params):
-                    call_args.append("nullptr")
+            for _ in range(max(0, len(func_hu.params) - len(call_args))):
+                call_args.append("nullptr")
         call_counts = getattr(ctx, 'call_arg_counts', {}) or {}
         max_args = call_counts.get(raw_name, -1)
-        if max_args > len(call_args):
-            for _ in range(len(call_args), max_args):
-                call_args.append("nullptr")
+        for _ in range(max(0, max_args - len(call_args))):
+            call_args.append("nullptr")
 
         call_expr = f"F2C_ABI_PROC({name})({', '.join(call_args)})"
 
-        # Check: is the callee an EXTERNAL function pointer (dummy argument)?
-        # If the name is a parameter of the current function but NOT a known
-        # function (not in _all_unit_names), call via the parameter directly.
-        current_params = getattr(self, '_current_unit_params', set()) if hasattr(self, '_current_unit_params') else set()
+        # EXTERNAL function pointer dispatch
+        current_params = getattr(self, '_current_unit_params', set())
         gs = getattr(ctx, 'global_symbols', {})
         callee_sym = gs.get(name)
         if name not in self._all_unit_names and name in current_params:
-            # Dummy argument used as subroutine call — call via the function pointer
-            # Use the void_ptr_name (_p_{param}) since no local deref is generated
             from src.abi.calling import param_void_ptr_name
             ptr_name = param_void_ptr_name(CppParam(name=name, type=CppFundamentalType("void", 0), is_void_ptr=True))
             call_expr = f"(*reinterpret_cast<void(*)({', '.join(['void*'] * max(len(call_args), 1))})>({ptr_name}))({', '.join(call_args)})"
-        elif name not in self._all_unit_names and callee_sym and getattr(callee_sym, 'is_external', False):
-            # EXTERNAL function passed as dummy argument — call via parameter
+        elif name not in self._all_unit_names and callee_sym and callee_sym.is_external:
             from src.abi.calling import param_void_ptr_name
             ptr_name = param_void_ptr_name(CppParam(name=name, type=CppFundamentalType("void", 0), is_void_ptr=True))
             call_expr = f"(*reinterpret_cast<void(*)({', '.join(['void*'] * max(len(call_args), 1))})>({ptr_name}))({', '.join(call_args)})"
+
         call_stmt = CppExprStmt(expr_obj=CppRawExpr(text=call_expr))
         if extra_stmts:
-            stmts = [CppCompound(stmts=extra_stmts + [call_stmt])]
-        else:
-            stmts = [call_stmt]
-        return stmts
+            return [CppCompound(stmts=extra_stmts + [call_stmt])]
+        return [call_stmt]
 
     @staticmethod
     def _is_simple_var(expr) -> bool:
@@ -2036,84 +1396,6 @@ class LowerToCppIRPass(Pass):
                     if entry.name.lower() == name.lower():
                         return True
         return False
-
-    @staticmethod
-    def _get_char_len(expr, ctx) -> str:
-        """Get the CHARACTER length for a HIR expression argument."""
-        from src.hir.nodes import HirVariable
-        from src.cpp_ir.cpp_types import CppStringType
-        if isinstance(expr, HirVariable):
-            sym = ctx.global_symbols.get(expr.name.lower())
-            if sym and sym.cpp_type:
-                if hasattr(sym.cpp_type, 'length') and sym.cpp_type.length > 0:
-                    return str(sym.cpp_type.length)
-            # Fallback to PARAMETER globals
-            param_globals = getattr(ctx, 'param_globals', None) or []
-            for vn, pt, _ in param_globals:
-                if vn == expr.name.lower():
-                    if hasattr(pt, 'length') and pt.length > 0:
-                        return str(pt.length)
-                    return "1"
-        return "1"
-
-    @staticmethod
-    def _abi_arg(expr, arg_str: str, ctx) -> str:
-        """Convert a call argument to void* ABI form.
-        Scalars/fstrings → &var   (address for void*)
-        Arrays           → .data() (pointer to element storage)
-        fstring_views    → .data() (pointer to underlying char buffer)
-        Literals/exprs   → f2c_arg(x) (wrapped for void* conversion)
-        """
-        from src.hir.nodes import HirVariable, HirSubstringRef
-        from src.cpp_ir.cpp_types import CppArrayType, CppStringType
-        from src.abi.mangle import safe_ident
-        # Array slice → pass .data() (pointer to element storage)
-        if isinstance(expr, HirSubstringRef):
-            return f"{arg_str}.data()"
-        if isinstance(expr, HirVariable):
-            safe_name = safe_ident(expr.name.lower())
-            sym = ctx.global_symbols.get(expr.name.lower())
-            is_string = False
-            if sym:
-                if getattr(sym, 'is_array', False) or isinstance(getattr(sym, 'cpp_type', None), CppArrayType):
-                    local_arrays = getattr(ctx, '_local_array_names', set())
-                    if expr.name.lower() in local_arrays:
-                        return f"{arg_str}.data()"
-                # fstring_view → pass raw .data() for void* ABI
-                if isinstance(getattr(sym, 'cpp_type', None), CppStringType):
-                    is_string = True
-            # Check if this is an assumed-char function parameter (CHARACTER*(*))
-            if not is_string:
-                assumed_char = getattr(ctx, 'assumed_char_params', {}) or {}
-                hu_list = getattr(ctx, 'hir_units', None) or []
-                for callee, indices in assumed_char.items():
-                    for idx in indices:
-                        for hu in hu_list:
-                            if idx < len(hu.params):
-                                pname = hu.params[idx].name.lower()
-                                if pname == expr.name.lower():
-                                    is_string = True
-                                    break
-                        if is_string:
-                            break
-                    if is_string:
-                        break
-                    for idx in indices:
-                        for hu in hu_list:
-                            if idx < len(hu.params):
-                                pname = hu.params[idx].name.lower()
-                                if pname == expr.name.lower():
-                                    is_string = True
-                                    break
-                        if is_string:
-                            break
-                    if is_string:
-                        break
-            if is_string:
-                return f"{arg_str}.data()"
-            return f"&{safe_name}"
-        # Non-variable: wrap in f2c_arg for void* conversion
-        return f"f2c_arg({arg_str})"
 
     def _collect_common_data(self, ctx: PassContext, pair, target_base: str):
         """Collect COMMON DATA init for emission in main()."""
@@ -2150,47 +1432,103 @@ class LowerToCppIRPass(Pass):
         if hasattr(node, 'target'): self._collect_func_calls(node.target, result)
         if hasattr(node, 'value'): self._collect_func_calls(node.value, result)
         if hasattr(node, 'args'):
-            for a in node.args: self._collect_func_calls(a, result)
+            for a in node.args: self._collect_func_calls(a.expr if hasattr(a, 'expr') else a, result)
         # Debug: print any HirArrayRef with name added as call
         from src.hir.nodes import HirArrayRef
         if isinstance(node, HirArrayRef) and node.name.lower() not in result:
             pass  # not a call target
 
-    def _build_common_data_prelude(self, ctx: PassContext) -> List[CppStatement]:
-        """Build COMMON DATA initialization statements for main()."""
-        common_data = getattr(ctx, '_common_data_init', None)
-        if not common_data:
-            return []
-        stmts = []
-        for vname, val_str in common_data.items():
-            stmts.append(CppExprStmt(
-                expr_obj=CppRawExpr(text=f"{vname} = {val_str}")))
-        return stmts
+    def _build_implicit_decls(self, unit_implicit, hir_body, body, ctx):
+        """Build CppVarDecls for implicit variables not yet declared in body.
 
-    def _count_func_call_args(self, hu, result: dict):
-        """Count function call arguments from HIR expressions."""
-        from src.hir.nodes import HirFunctionCall
-        def _scan(n):
-            if isinstance(n, HirFunctionCall):
-                name = n.name.lower()
-                cnt = len(n.args)
-                if name not in result or cnt > result[name]:
-                    result[name] = cnt
-            if hasattr(n, 'args'):
-                for a in n.args:
-                    _scan(a)
-            if hasattr(n, 'body') and isinstance(n.body, list):
-                for s in n.body: _scan(s)
-            if hasattr(n, 'then_body') and isinstance(n.then_body, list):
-                for s in n.then_body: _scan(s)
-            if hasattr(n, 'else_body') and isinstance(n.else_body, list):
-                for s in n.else_body: _scan(s)
-            if hasattr(n, 'target'): _scan(n.target)
-            if hasattr(n, 'value'): _scan(n.value)
-            if hasattr(n, 'start'): _scan(n.start)
-            if hasattr(n, 'end'): _scan(n.end)
-        for s in hu.body:
-            _scan(s)
+        Uses ctx.global_symbols for type info (populated by ImplicitResolverPass).
+        unit_implicit is only used as the set of variable names belonging to this unit.
+        """
+        from src.ast_nodes import FORTRAN_INTRINSIC_TO_C, INTRINSIC_NAMES
+        all_units = getattr(self, '_all_unit_names', set())
+        all_calls = getattr(self, '_all_call_targets', set())
+        stmt_funcs = getattr(self, '_stmt_func_names', set())
+        gs = getattr(ctx, 'global_symbols', {})
+        cray_ptr_names = {sym.cray_pointer_name for sym in gs.values() if sym.is_cray_pointee and sym.cray_pointer_name}
+
+        body_var_names = {d.name.lower() for d in body if isinstance(d, CppVarDecl)}
+        decls: List[CppStatement] = []
+        for vname in unit_implicit:
+            if vname.upper() in FORTRAN_INTRINSIC_TO_C or vname.upper() in INTRINSIC_NAMES:
+                continue
+            if vname.lower() in all_units or vname.lower() in all_calls:
+                continue
+            if vname.lower() in stmt_funcs or vname.lower() in body_var_names:
+                continue
+            gs_sym = gs.get(vname.lower())
+            cpp_type = gs_sym.cpp_type if gs_sym and gs_sym.cpp_type else unit_implicit.get(vname)
+            use_as_array = False
+            if gs_sym and gs_sym.is_array and gs_sym.dimensions:
+                local_decl = any(
+                    hasattr(s, 'variables') and any(v.name.lower() == vname.lower() for v in s.variables)
+                    for s in hir_body)
+                use_as_array = local_decl
+            if use_as_array:
+                extents = [str(d.upper) if d.upper and d.upper > 0 else "0" for d in gs_sym.dimensions]
+                arr_type = CppArrayType(element_type=cpp_type or CppFundamentalType("f2c_integer", 4),
+                                       extents=extents)
+                decls.append(CppVarDecl(name=_safe_ident(vname.lower()), type=arr_type))
+            else:
+                if vname.lower() in cray_ptr_names:
+                    cpp_type = CppFundamentalType("f2c_i8", 8)
+                decls.append(CppVarDecl(name=_safe_ident(vname.lower()), type=cpp_type, init="{0}"))
+        return decls
+
+    @staticmethod
+    def _build_common_bindings(common_blocks, declared_names, param_names):
+        """Emit COMMON block member declarations and F2C_COMMON bindings.
+
+        Returns (var_decls, unit_commons, safe_names) where:
+          - var_decls: List[CppStatement] — CppVarDecl + CppExprStmt for F2C_COMMON
+          - unit_commons: list of CppCommonBlock that this unit references
+          - safe_names: set of safe_ident'd member names (for body dedup)
+        """
+        var_decls: List[CppStatement] = []
+        unit_commons = []
+        for cb in common_blocks:
+            if not (hasattr(cb, 'members') and hasattr(cb, 'cpp_name')):
+                continue
+            cb_names = {m.name.lower() for m in cb.members if hasattr(m, 'name') and m.name}
+            if cb_names & declared_names:
+                unit_commons.append(cb)
+
+        safe_names = set()
+        for cb in unit_commons:
+            if not (hasattr(cb, 'members') and hasattr(cb, 'cpp_name')):
+                continue
+            cb_bindings = []
+            for m in cb.members:
+                if not (hasattr(m, 'name') and m.name):
+                    continue
+                mname = m.name.lower()
+                if mname not in declared_names:
+                    continue
+                if mname in param_names:
+                    cb_bindings.append(mname)
+                    continue
+                safe_mname = _safe_ident(mname)
+                if m.is_array and m.array_extents:
+                    elem = m.type if (hasattr(m.type, 'name') and m.type.name) else CppFundamentalType("f2c_integer", 4)
+                    var_decls.append(CppVarDecl(
+                        name=safe_mname, type=CppArrayType(element_type=elem, extents=list(m.array_extents))))
+                else:
+                    mt_name = m.type.name if (hasattr(m.type, 'name') and m.type.name) else "f2c_integer"
+                    var_decls.append(CppVarDecl(
+                        name=safe_mname, type=CppNamedType(name=f"f2c::common_ref<{mt_name}>"),
+                        init="{}"))
+                cb_bindings.append(safe_mname)
+                safe_names.add(safe_mname)
+            if cb_bindings:
+                filtered = [n for n in cb_bindings if n not in param_names]
+                if filtered:
+                    var_decls.append(CppExprStmt(
+                        expr_obj=CppRawExpr(text=f"F2C_COMMON({cb.cpp_name.rstrip('_')}), {', '.join(filtered)}")))
+        return var_decls, unit_commons, safe_names
 
     @staticmethod
     def _build_fwd_decl(func, param_void_ptr_name) -> str:
@@ -2487,7 +1825,7 @@ class LowerToCppIRPass(Pass):
             gs = getattr(self, '_global_symbols', {})
             sym = gs.get(expr.name.lower())
             if sym and getattr(sym, 'is_array', False):
-                indices = [self._hir_expr_to_dict(a) for a in expr.args]
+                indices = [self._hir_expr_to_dict(a.expr if hasattr(a, 'expr') else a) for a in expr.args]
                 return {"__type__": "ArrayRef", "name": expr.name, "indices": indices}
             # Check if this function name is a parameter of the current function
             # (function pointer). If so, emit the call expression directly to
@@ -2500,10 +1838,9 @@ class LowerToCppIRPass(Pass):
                 ptr_name = _pvn2(_CppParam(name=expr.name.lower(), type=CppFundamentalType("void", 0), is_void_ptr=True))
                 arg_strs = []
                 for a in expr.args:
-                    a_str = self._hir_expr_str(a) or ""
+                    ea = a.expr if hasattr(a, 'expr') else a
+                    a_str = self._hir_expr_str(ea) or ""
                     arg_strs.append(a_str)
-                    # Add hidden CHARACTER length if needed
-                    from src.cpp_ir.cpp_types import CppFundamentalType as _CFT3
                 # Try void* ABI (one void* per arg)
                 void_args = [f"f2c_arg({s})" if s else "nullptr" for s in arg_strs]
                 return f"(*reinterpret_cast<f2c_real(*)({', '.join(['void*'] * max(len(void_args), 1))})>({ptr_name}))({', '.join(void_args)})"
@@ -2513,7 +1850,8 @@ class LowerToCppIRPass(Pass):
             if expr.name.lower() in all_unit_names:
                 arg_strs = []
                 for a in expr.args:
-                    a_str = self._hir_expr_str(a)
+                    ea = a.expr if hasattr(a, 'expr') else a
+                    a_str = self._hir_expr_str(ea)
                     gs = getattr(self, '_global_symbols', {})
                     a_gs = gs.get(a_str) if a_str else None
                     if a_gs and getattr(a_gs, 'is_array', False):
@@ -2526,10 +1864,10 @@ class LowerToCppIRPass(Pass):
             stmt_funcs = getattr(self, '_stmt_func_names', set())
             if expr.name.lower() in stmt_funcs:
                 from src.abi.mangle import safe_ident as _safe_id2
-                arg_strs2 = [self._hir_expr_str(a) or "" for a in expr.args]
+                arg_strs2 = [self._hir_expr_str(a.expr if hasattr(a, 'expr') else a) or "" for a in expr.args]
                 return f"{_safe_id2(expr.name.lower())}({', '.join(arg_strs2)})"
             return {"__type__": "FunctionCall", "name": expr.name,
-                    "args": [self._hir_expr_to_dict(a) for a in expr.args],
+                    "args": [self._hir_expr_to_dict(a.expr if hasattr(a, 'expr') else a) for a in expr.args],
                     "is_intrinsic": expr.is_intrinsic}
         elif isinstance(expr, HirMemberAccess):
             target = self._hir_expr_to_dict(expr.target) or {"__type__": "Identifier", "name": "?"}
@@ -2551,6 +1889,11 @@ class LowerToCppIRPass(Pass):
         return {"__type__": "Identifier", "name": str(expr)}
 
     # ── Expression helper ────────────────────────────────────────────
+
+    @staticmethod
+    def _call_args_exprs(args):
+        """Extract HirExpr list from HirCallArg list (backward compat with raw HirExpr)."""
+        return [(a.expr if hasattr(a, 'expr') else a) for a in args]
 
     def _hir_expr_str(self, expr) -> Optional[str]:
         """Convert a HirExpr to a C++ expression string."""
@@ -2604,38 +1947,14 @@ class LowerToCppIRPass(Pass):
                 arr_name = f"{arr_name}_"
             return f"{arr_name}({', '.join(indices)})"
         elif isinstance(expr, HirSubstringRef):
-            from src.cpp_ir.cpp_types import CppStringType as _CST
             lo = self._hir_expr_str(expr.start)
             hi = self._hir_expr_str(expr.end)
-            # Check if the variable is a CHARACTER variable (not an array of chars)
             gs = getattr(self, '_global_symbols', {})
             sym = gs.get(expr.name.lower())
-            is_char = False
-            if sym and sym.cpp_type:
-                is_char = isinstance(sym.cpp_type, _CST) and not getattr(sym, 'is_array', False)
-            if not is_char:
-                # Also check for array of CppStringType (element type is string)
-                if sym and sym.cpp_type:
-                    from src.cpp_ir.cpp_types import CppArrayType
-                    if isinstance(sym.cpp_type, CppArrayType) and isinstance(getattr(sym.cpp_type, 'element_type', None), _CST):
-                        is_char = False  # Array of strings → not a scalar character
-                # Check if the variable is an fstring_view (assumed-char param)
-                if not is_char:
-                    assumed = getattr(self, '_global_assumed_char', {})
-                    for callee, indices in assumed.items():
-                        for idx in indices:
-                            hu = getattr(self, '_current_hu', None)
-                            if hu and idx < len(hu.params) and hu.params[idx].name.lower() == expr.name.lower():
-                                is_char = True
-                                break
-                        if is_char:
-                            break
-            if not is_char:
-                # Also check _current_hu params
-                for hp in (getattr(self, '_current_hu', None) and self._current_hu.params or []):
-                    if hp.name.lower() == expr.name.lower() and hp.is_assumed_char:
-                        is_char = True
-                        break
+            is_char = bool(sym and sym.is_assumed_char)  # CharLenPass sets this
+            if not is_char and sym and sym.cpp_type:
+                from src.cpp_ir.cpp_types import CppStringType as _CST
+                is_char = isinstance(sym.cpp_type, _CST) and not sym.is_array
             from src.ast_nodes import FORTRAN_INTRINSIC_TO_C as _FITC_SS, INTRINSIC_NAMES as _IN_SS
             _substr_name = expr.name.lower()
             if _substr_name.upper() in _FITC_SS or _substr_name.upper() in _IN_SS:
@@ -2684,32 +2003,19 @@ class LowerToCppIRPass(Pass):
             name = expr.name.lower()
             gs = getattr(self, '_global_symbols', {})
             sym = gs.get(name)
+            raw_args = self._call_args_exprs(expr.args)  # unwrap HirCallArg → HirExpr
 
             # Intrinsic function → use C++ name
             if expr.is_intrinsic:
-                args_raw = [self._hir_expr_str(a) or "" for a in expr.args]
+                args_raw = [self._hir_expr_str(a) or "" for a in raw_args]
                 from src.ast_nodes import FORTRAN_INTRINSIC_TO_C
                 c_name = FORTRAN_INTRINSIC_TO_C.get(expr.name.upper())
                 if c_name == "strlen":
-                    # LEN(string) where string is assumed-char → string.len()
-                    if expr.args:
-                        a_name = expr.args[0].name.lower() if hasattr(expr.args[0], 'name') else None
+                    if raw_args:
+                        a_name = raw_args[0].name.lower() if hasattr(raw_args[0], 'name') else None
                         if a_name:
                             a_sym = gs.get(a_name)
-                            from src.cpp_ir.cpp_types import CppStringType
-                            is_char = a_sym and isinstance(a_sym.cpp_type, CppStringType)
-                            if not is_char:
-                                # Check assumed_char_params: name at index 0 is assumed char
-                                assumed = getattr(self, '_global_assumed_char', {})
-                                for callee, indices in assumed.items():
-                                    for idx in indices:
-                                        hu = getattr(self, '_current_hu', None)
-                                        if hu and idx < len(hu.params) and hu.params[idx].name.lower() == a_name:
-                                            is_char = True
-                                            break
-                                    if is_char:
-                                        break
-                            if is_char:
+                            if a_sym and a_sym.is_assumed_char:  # CharLenPass sets this
                                 return f"{args_raw[0]}.len()"
                     return f"strlen({', '.join(args_raw)})"
                 if c_name:
@@ -2717,64 +2023,40 @@ class LowerToCppIRPass(Pass):
                 return f"{name}({', '.join(args_raw)})"
 
             # Check if this is actually an array access
-            if sym and getattr(sym, 'is_array', False):
-                args_raw = [self._hir_expr_str(a) or "0" for a in expr.args]
+            if sym and sym.is_array:
+                args_raw = [self._hir_expr_str(a) or "0" for a in raw_args]
                 has_vector_arg = False
-                for a in expr.args:
+                for a in raw_args:
                     a_name = a.name.lower() if hasattr(a, 'name') else None
-                    if a_name and gs.get(a_name) and getattr(gs.get(a_name), 'is_array', False):
+                    if a_name and gs.get(a_name) and gs.get(a_name).is_array:
                         has_vector_arg = True
                         break
                 if has_vector_arg:
                     return f"f2c::vector_subscript({name}, {', '.join(args_raw)})"
                 return f"{name}({', '.join(args_raw)})"
 
-            # Build args: insert hidden CHARACTER length params for assumed-char callees
-            assumed_char = getattr(self, '_global_assumed_char', {})
-            callee_ac = assumed_char.get(name, [])
-            ac_set = set(callee_ac)
+            # Build args: check callee HirUnit params for is_assumed_char
+            callee_hu = next((hu for hu in self._all_hir_units if hu.name.lower() == name), None)
             args_with_len = []
             is_stmt_func = name in getattr(self, '_stmt_func_names', set())
-            for i, a in enumerate(expr.args):
+            for i, a in enumerate(raw_args):
                 arg_str = self._hir_expr_str(a) or ""
-                is_string_arg = False
-                if arg_str:
-                    a_gs = gs.get(a.name.lower()) if hasattr(a, 'name') else None
-                    if a_gs and getattr(a_gs, 'is_array', False):
+                is_char_callee = bool(callee_hu and i < len(callee_hu.params) and callee_hu.params[i].is_assumed_char)
+                if is_stmt_func:
+                    args_with_len.append(arg_str)
+                elif hasattr(a, 'name'):
+                    a_gs = gs.get(a.name.lower())
+                    if a_gs and a_gs.is_array:
                         args_with_len.append(f"{arg_str}.data()")
-                    elif is_stmt_func:
-                        args_with_len.append(arg_str)  # statement function: plain args
+                    elif a_gs and a_gs.is_assumed_char:
+                        args_with_len.append(f"{arg_str}.data()")
                     else:
-                        # Check if argument is an fstring_view (CHARACTER*(*) param)
-                        if hasattr(a, 'name'):
-                            a_vname = a.name.lower()
-                            from src.cpp_ir.cpp_types import CppStringType as _CST
-                            a_vsym = gs.get(a_vname)
-                            is_string_arg = a_vsym and isinstance(a_vsym.cpp_type, _CST)
-                            if not is_string_arg:
-                                # Check assumed_char_params
-                                assumed = getattr(self, '_global_assumed_char', {})
-                                for callee_s, indices_s in assumed.items():
-                                    if callee_s == name:
-                                        pass  # already handled by ac_set
-                                    for idx_s in indices_s:
-                                        hu = getattr(self, '_current_hu', None)
-                                        if hu and idx_s < len(hu.params) and hu.params[idx_s].name.lower() == a_vname:
-                                            is_string_arg = True
-                                            break
-                                    if is_string_arg:
-                                        break
-                            if is_string_arg:
-                                args_with_len.append(f"{arg_str}.data()")
-                            else:
-                                args_with_len.append(f"f2c_arg({arg_str})")
+                        args_with_len.append(f"f2c_arg({arg_str})")
                 else:
-                    args_with_len.append("nullptr")
-                # Add hidden CHARACTER*(*) length parameter (skip if arg is fstring_view)
-                if i in ac_set and not is_string_arg:
+                    args_with_len.append(f"f2c_arg({arg_str})")
+                if is_char_callee:
                     if hasattr(a, 'name'):
                         a_sym = gs.get(a.name.lower())
-                        from src.cpp_ir.cpp_types import CppStringType
                         if a_sym and isinstance(a_sym.cpp_type, CppStringType) and hasattr(a_sym.cpp_type, 'length'):
                             args_with_len.append(str(a_sym.cpp_type.length))
                         elif a_sym and isinstance(a_sym.cpp_type, CppStringType):
@@ -2784,20 +2066,15 @@ class LowerToCppIRPass(Pass):
                     else:
                         args_with_len.append("0")
 
-            # Statement function (not in global_symbols) → plain call
             if sym is None and name in getattr(self, '_stmt_func_names', set()):
                 return f"{_safe_ident(name)}({', '.join(args_with_len)})"
-            # Check if this function name is actually a subroutine ENTRY
-            # (ENTRY of SUBROUTINE → void return, wrap as comma expr returning 0)
             if self._is_subroutine_entry(name):
                 return f"(F2C_ABI_PROC({name})({', '.join(args_with_len)}), 0)"
-            # Check if this is a function pointer parameter (EXTERNAL dummy argument).
             current_params = getattr(self, '_current_unit_params', set()) if hasattr(self, '_current_unit_params') else set()
             if name in current_params:
                 from src.abi.calling import param_void_ptr_name as _pvn
                 ptr_name = _pvn(CppParam(name=name, type=CppFundamentalType("void", 0), is_void_ptr=True))
                 return f"(*reinterpret_cast<f2c_real(*)(void*)>({ptr_name}))({', '.join(args_with_len)})"
-            # Function call — use ABI mangling (all HirFunctionCalls are function references)
             return f"F2C_ABI_PROC({name})({', '.join(args_with_len)})"
         elif isinstance(expr, HirArrayConstructor):
             vals = [self._hir_expr_str(v) or "0" for v in expr.elements]
@@ -2837,19 +2114,18 @@ class LowerToCppIRPass(Pass):
 
     def _hir_literal_str(self, expr) -> str:
         """Convert HirLiteral to C++ literal string."""
-        import re as _re
-        
+
         lit_type = expr.lit_type.upper() if expr.lit_type else "INTEGER"
         value = expr.value
         if lit_type in ("INTEGER",):
             v = str(value)
             # Strip Fortran kind suffix: 42_i4, 100_i8
-            v = _re.sub(r'_[a-zA-Z_]\w*$', '', v)
+            v = re.sub(r'_[a-zA-Z_]\w*$', '', v)
             return v
         elif lit_type in ("REAL", "DOUBLE"):
             v = str(value)
             # Strip Fortran kind suffix: 1.0_sp, 2.0_dp
-            v = _re.sub(r'_[a-zA-Z_]\w*$', '', v)
+            v = re.sub(r'_[a-zA-Z_]\w*$', '', v)
             if "." not in v and "e" not in v.lower():
                 v += ".0"
             if lit_type == "REAL" and "." in v:
@@ -2873,10 +2149,10 @@ class LowerToCppIRPass(Pass):
                     if isinstance(v, dict):
                         raw = str(v.get("value", "0.0"))
                         # Strip Fortran kind suffix
-                        raw = _re.sub(r'_[a-zA-Z_]\w*$', '', raw)
+                        raw = re.sub(r'_[a-zA-Z_]\w*$', '', raw)
                         return raw
                     raw = str(v)
-                    raw = _re.sub(r'_[a-zA-Z_]\w*$', '', raw)
+                    raw = re.sub(r'_[a-zA-Z_]\w*$', '', raw)
                     return raw
                 def _extract_type_suffix(v):
                     if isinstance(v, dict):
@@ -2893,8 +2169,7 @@ class LowerToCppIRPass(Pass):
         elif lit_type == "HOLLERITH":
             # Hollerith constant: Ntext → f2c::hollerith<T>("text")
             h_str = str(value)
-            import re as _re
-            m = _re.match(r'(\d+)(.*)', h_str)
+            m = re.match(r'(\d+)(.*)', h_str)
             if m:
                 count = int(m.group(1))
                 raw = m.group(2)

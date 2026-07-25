@@ -86,6 +86,7 @@ class HirSymbol:
     cpp_type: Optional[CppType] = None # resolved C++ type
     fortran_type: str = ""             # original Fortran type string
     # ── Storage class ──
+    storage_class: str = ""            # "LOCAL" | "PARAM" | "COMMON" | "CRAY_POINTEE"
     is_parameter: bool = False
     is_save: bool = False              # SAVE attribute
     is_common: bool = False            # member of COMMON block
@@ -95,11 +96,17 @@ class HirSymbol:
     equiv_base: str = ""               # base variable for EQUIVALENCE alias
     equiv_offset: int = 0              # byte offset from base
     is_external: bool = False          # EXTERNAL attribute (function defined elsewhere)
+    # ── Cray pointer ──
+    is_cray_pointee: bool = False      # pointee of a Cray pointer
+    cray_pointer_name: str = ""        # name of the Cray pointer variable
+    # ── CHARACTER ──
+    is_assumed_char: bool = False      # CHARACTER*(*) — assumed-length
     # ── Array ──
     is_array: bool = False
     dimensions: List[HirDim] = field(default_factory=list)
     # ── Initial value ──
     init_value: Optional[HirExpr] = None
+    init_value_str: str = ""            # pre-formatted C++ initializer string
 
 
 @dataclass
@@ -145,10 +152,27 @@ class HirAssignment(HirStmt):
 
 
 @dataclass
+class HirCallArg:
+    """A single argument in a CALL or function reference, with ABI class.
+
+    The ``arg_abi`` determines how the argument is passed via the void* ABI:
+      - "scalar"        → &var
+      - "array"         → var.data()
+      - "char_star"     → var.data() + hidden length param
+      - "external_func" → reinterpret_cast<void*>(&func_)
+      - "literal"       → f2c_arg(x)
+      - "subroutine_dummy" → through function pointer
+    """
+    expr: HirExpr = None
+    arg_abi: str = ""   # ABI classification (set by CallABIClassifierPass)
+    char_len: int = 0   # hidden CHARACTER length (for CHARACTER*(*) args)
+
+
+@dataclass
 class HirCall(HirStmt):
     """CALL subroutine(args)."""
     name: str = ""
-    args: List[HirExpr] = field(default_factory=list)
+    args: List[HirCallArg] = field(default_factory=list)
     alt_return_labels: List[int] = field(default_factory=list)
 
 
@@ -426,7 +450,7 @@ class HirUnaryOp(HirExpr):
 class HirFunctionCall(HirExpr):
     """Function call: F(args)."""
     name: str = ""
-    args: List[HirExpr] = field(default_factory=list)
+    args: List[HirCallArg] = field(default_factory=list)
     is_intrinsic: bool = False
     cpp_intrinsic_name: str = ""  # C++ name if intrinsic
 

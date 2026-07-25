@@ -1,0 +1,141 @@
+"""
+Parameter type resolution pass.
+
+Resolves HirParam.cpp_type for every HirUnit BEFORE lowering,
+so LowerToCppIRPass doesn't need to do multi-level type fallback.
+
+Reads HirDeclarations in unit body + global_symbols + implicit_types.
+Writes hp.cpp_type directly onto each HirParam.
+"""
+
+from __future__ import annotations
+from typing import Dict
+
+from src.passes.infrastructure import Pass, PassContext, PassResult, is_void_cpp_type
+from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
+    CppArrayType)
+
+
+class ParamTypeResolutionPass(Pass):
+    """Resolve HirParam.cpp_type from HIR declarations.
+
+    Input:  parse_result dict
+    Output: same (side effect: hu.params[i].cpp_type resolved)
+    """
+
+    name = "param-type-resolution"
+    description = "Resolve HirParam types before lowering"
+    input_type = dict
+    output_type = dict
+
+    def run(self, ctx: PassContext, input_data: dict) -> PassResult:
+        h_units = getattr(ctx, 'hir_units', []) or []
+        gs = getattr(ctx, 'global_symbols', {}) or {}
+        impl_types = getattr(ctx, 'implicit_types', {}) or {}
+
+        # Build file_id → source_path map
+        file_id_map = {}
+        for finfo in input_data.get("files", []):
+            file_id_map[finfo.get("source_path", "")] = finfo.get("id", "")
+
+        for hu in h_units:
+            file_id = file_id_map.get(hu.source_file or "", "")
+            self._resolve_unit_params(hu, file_id, gs, impl_types, ctx)
+
+        return PassResult.success(input_data)
+
+    def _resolve_unit_params(self, hu, file_id: str, gs: dict,
+                             impl_types: dict, ctx: PassContext):
+        """Resolve cpp_type for all params of a single HirUnit."""
+        # ── Collect explicitly declared variable types from HirDeclarations ──
+        # Build a map: var_name → (cpp_type, is_array, dimensions)
+        from src.hir.nodes import HirDeclaration
+        declared_types: Dict[str, CppType] = {}
+
+        for stmt in hu.body:
+            if isinstance(stmt, HirDeclaration):
+                for sym in stmt.variables:
+                    vname = sym.name.lower()
+                    if not is_void_cpp_type(sym.cpp_type):
+                        declared_types[vname] = sym.cpp_type
+
+        # ── Collect implicit types for this unit ──
+        unit_implicit = impl_types.get((file_id, hu.name), {})
+
+        # ── Also check for DIMENSION-only declarations in body ──
+        # (some params are declared as DIMENSION A(N) without explicit type)
+        body_array_info: Dict[str, list] = {}
+        for stmt in hu.body:
+            if hasattr(stmt, 'variables'):
+                for v in stmt.variables:
+                    vname = v.name.lower()
+                    if getattr(v, 'is_array', False) and getattr(v, 'dimensions', []):
+                        body_array_info[vname] = v.dimensions
+
+        # ── Build call target names (params that are function pointers) ──
+        call_target_names: set = set()
+        for s in hu.body:
+            nm = type(s).__name__
+            if nm == 'HirCall' and hasattr(s, 'name'):
+                call_target_names.add(s.name.lower())
+
+        # ── Resolve each param ──
+        for hp in hu.params:
+            pname = hp.name.lower()
+
+            # 1) Check explicit declaration in unit body (from HirDeclarations)
+            dt = declared_types.get(pname)
+            if dt is not None:
+                hp.cpp_type = dt
+                continue
+
+            # 2) Check global_symbols for array info (param declared with DIMENSION)
+            gs_sym = gs.get(pname)
+            if gs_sym and gs_sym.is_array and gs_sym.dimensions:
+                local_dim = pname in body_array_info
+                if local_dim:
+                    elem_type = gs_sym.cpp_type
+                    if isinstance(elem_type, CppArrayType):
+                        elem_type = elem_type.element_type
+                    if elem_type is None:
+                        first_char = pname[0] if pname else 'i'
+                        if first_char in 'ijklmn':
+                            elem_type = CppFundamentalType("f2c_integer", ctx.int_width)
+                        else:
+                            elem_type = CppFundamentalType("f2c_real", ctx.real_width)
+                    extents = []
+                    for d in gs_sym.dimensions:
+                        if d.upper is not None:
+                            lo = d.lower if d.lower is not None else 1
+                            extents.append(str(d.upper - lo + 1))
+                        else:
+                            extents.append("0")
+                    hp.cpp_type = CppArrayType(element_type=elem_type, extents=extents)
+                    continue
+
+            # 3) Check global_symbols for cpp_type
+            if gs_sym and not is_void_cpp_type(gs_sym.cpp_type):
+                hp.cpp_type = gs_sym.cpp_type
+                continue
+
+            # 4) Check implicit types
+            imp_type = unit_implicit.get(pname)
+            if imp_type is not None:
+                hp.cpp_type = imp_type
+                continue
+
+            # 5) EXTERNAL function → void*
+            if gs_sym and gs_sym.is_external:
+                hp.cpp_type = CppFundamentalType("void", 0)
+                continue
+
+            # 6) Call target → void* (function pointer)
+            if pname in call_target_names:
+                hp.cpp_type = CppFundamentalType("void", 0)
+                continue
+
+            # 7) Implicit typing: I-N → INTEGER, others → REAL
+            first = pname[0] if pname else 'i'
+            type_name = "f2c_integer" if first in 'ijklmn' else "f2c_real"
+            hp.cpp_type = CppFundamentalType(type_name,
+                ctx.int_width if first in 'ijklmn' else ctx.real_width)

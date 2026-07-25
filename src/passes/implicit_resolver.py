@@ -83,6 +83,14 @@ class ImplicitResolverPass(Pass):
         # Store in context
         ctx.implicit_types = implicit_types
 
+        # ── Write implicit types into ctx.global_symbols (HirSymbol.cpp_type) ──
+        gs = getattr(ctx, 'global_symbols', {})
+        for (file_id, uname), var_types in implicit_types.items():
+            for vname, cpp_type in var_types.items():
+                sym = gs.get(vname)
+                if sym and sym.cpp_type is None:
+                    sym.cpp_type = cpp_type  # fill in type for lowering
+
         return PassResult.success(input_data)
 
     # ── Unit-level resolution ─────────────────────────────────

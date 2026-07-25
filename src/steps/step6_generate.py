@@ -161,6 +161,9 @@ def run_generate(work_dir, output_dir,
                              EquivAnalyzerPass, BlockDataPass, TypeDeclPass,
                              CrossFileIncludePass,
                              SaveParamPass, ParamCollectPass, BlockDataGenPass)
+    from src.passes.cray_pointer_resolver import CrayPointerResolverPass
+    from src.passes.call_abi_classifier import CallABIClassifierPass
+    from src.passes.decl_resolution import DeclResolutionPass
     from src.diagnostics import DiagnosticCollector
 
     # ── Full pipeline: HIR passes → lowering → CppIR ──
@@ -168,25 +171,27 @@ def run_generate(work_dir, output_dir,
     ctx.work_dir = work_dir
     ctx.output_dir = output_dir
     pipeline = PassPipeline([
-        FortranASTToHIRPass(),      # dict AST → typed HIR
-        SymbolCollectorPass(),       # global symbols, COMMON blocks
-        ImplicitResolverPass(),      # implicit type resolution
-        EntryExpanderPass(),         # ENTRY point detection
-        CommonLayoutPass(),          # COMMON byte offsets
-        CommonLoweringPass(),        # COMMON → CppIR nodes
-        EquivAnalyzerPass(),         # EQUIVALENCE group collection
-        BlockDataPass(),             # BlockData DATA init
-        TypeDeclPass(),              # type declaration collection
-        FormatCollectorPass(),       # FORMAT label→string mapping
-        CrossFileMapPass(),          # function→file mapping
-        CharLenPass(),               # CHARACTER*(*) detection
-        CallArgCountPass(),          # max args per callee
-        CrossFileIncludePass(),      # cross-file #include directives
-        SaveParamPass(),             # SAVE/PARAMETER symtab registration
-        ParamCollectPass(),          # PARAMETER constant collection
-        BlockDataGenPass(),          # BlockData constructor generation
-        BlockDataGenPass(),          # BlockData constructor generation
-        LowerToCppIRPass(),          # Fortran→CppIR lowering
+        FortranASTToHIRPass(),       # dict AST → typed HIR
+        SymbolCollectorPass(),        # global symbols, COMMON blocks
+        CrayPointerResolverPass(),    # Cray pointee → HirSymbol fields
+        ImplicitResolverPass(),       # implicit type resolution
+        EntryExpanderPass(),          # ENTRY point detection
+        CommonLayoutPass(),           # COMMON byte offsets
+        CommonLoweringPass(),         # COMMON → CppIR nodes
+        EquivAnalyzerPass(),          # EQUIVALENCE group collection
+        BlockDataPass(),              # BlockData DATA init
+        TypeDeclPass(),               # type declaration collection
+        DeclResolutionPass(),         # resolve all decls → HirSymbol.cpp_type
+        FormatCollectorPass(),        # FORMAT label→string mapping
+        CrossFileMapPass(),           # function→file mapping
+        CharLenPass(),                # CHARACTER*(*) detection + HirSymbol
+        CallArgCountPass(),           # max args per callee
+        CallABIClassifierPass(),      # classify call arg ABI → HirCallArg
+        CrossFileIncludePass(),       # cross-file #include directives
+        SaveParamPass(),              # SAVE/PARAMETER symtab registration
+        ParamCollectPass(),           # PARAMETER constant collection
+        BlockDataGenPass(),           # BlockData constructor generation
+        LowerToCppIRPass(),           # Fortran→CppIR lowering
     ])
     pipeline_result = pipeline.run(ctx, parse_result)
     dc = pipeline_result.diagnostics

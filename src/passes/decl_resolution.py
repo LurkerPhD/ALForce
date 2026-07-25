@@ -1,0 +1,113 @@
+"""
+Declaration resolution pass.
+
+Combines outputs of SymbolCollectorPass, TypeDeclPass, and ImplicitResolverPass
+to write fully-resolved cpp_type, cpp_name, and init_value_str onto every
+HirSymbol in ctx.global_symbols.
+
+After this pass, _lower_hir_decl becomes a trivial CppVarDecl emitter.
+"""
+
+from __future__ import annotations
+from typing import Dict
+
+from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.cpp_ir.cpp_types import (
+    CppType, CppFundamentalType, CppArrayType, CppStringType,
+)
+from src.abi.mangle import safe_ident
+
+
+class DeclResolutionPass(Pass):
+    """Resolve all declarations: write final cpp_type, cpp_name, init_value_str
+    onto HirSymbols in ctx.global_symbols.
+
+    Input:  parse_result dict
+    Output: same (side effect: ctx.global_symbols updated)
+    """
+
+    name = "decl-resolution"
+    description = "Resolve Fortran declarations → HirSymbol.cpp_type + cpp_name + init_value_str"
+    input_type = dict
+    output_type = dict
+
+    def run(self, ctx: PassContext, input_data: dict) -> PassResult:
+        gs = getattr(ctx, 'global_symbols', {})
+        if not gs:
+            return PassResult.success(input_data)
+
+        type_decls = getattr(ctx, 'type_decls', {}) or {}
+        implicit_types = getattr(ctx, 'implicit_types', {}) or {}
+        param_globals = getattr(ctx, 'param_globals', []) or []
+        param_map = {v[0]: v for v in param_globals}  # name → (name, type, init_str)
+
+        # ── Merge type_decls into HirSymbol ──
+        for (file_id, uname), decls in type_decls.items():
+            for vname, cpp_type in decls.items():
+                sym = gs.get(vname)
+                if sym:
+                    sym.cpp_type = cpp_type
+                    if not sym.cpp_name:
+                        sym.cpp_name = safe_ident(vname)
+
+        # ── Merge implicit_types into HirSymbol ──
+        for (file_id, uname), decls in implicit_types.items():
+            for vname, cpp_type in decls.items():
+                sym = gs.get(vname)
+                if sym:
+                    if sym.cpp_type is None:
+                        sym.cpp_type = cpp_type
+                    if not sym.cpp_name:
+                        sym.cpp_name = safe_ident(vname)
+
+        # ── Set cpp_name for all remaining symbols ──
+        from src.ast_nodes import FORTRAN_INTRINSIC_TO_C, INTRINSIC_NAMES
+        for vname, sym in gs.items():
+            if not sym.cpp_name:
+                safe = safe_ident(vname)
+                if vname.upper() in FORTRAN_INTRINSIC_TO_C or vname.upper() in INTRINSIC_NAMES:
+                    safe = f"{vname}_"
+                sym.cpp_name = safe
+
+        # ── PARAMETER constants → init_value_str ──
+        for vname, (pn, pt, pinit) in param_map.items():
+            sym = gs.get(vname)
+            if sym:
+                if sym.cpp_type is None:
+                    sym.cpp_type = pt
+                sym.init_value_str = pinit
+                sym.is_parameter = True
+                sym.storage_class = "PARAM"
+
+        # ── Array type wrapping (if is_array + dimensions but cpp_type is not CppArrayType) ──
+        for vname, sym in gs.items():
+            if sym.is_array and sym.dimensions and sym.cpp_type is not None:
+                if not isinstance(sym.cpp_type, CppArrayType):
+                    extents = []
+                    for d in sym.dimensions:
+                        if d.upper is not None:
+                            lo = d.lower if d.lower is not None else 1
+                            extents.append(str(d.upper - lo + 1))
+                        else:
+                            extents.append("0")
+                    sym.cpp_type = CppArrayType(element_type=sym.cpp_type, extents=extents)
+
+        # ── Cray pointee view type ──
+        for vname, sym in gs.items():
+            if sym.is_cray_pointee and sym.cray_pointer_name:
+                # Pointees are always array views
+                elem = sym.cpp_type
+                if isinstance(elem, CppArrayType):
+                    elem = elem.element_type
+                if elem is None:
+                    elem = CppFundamentalType("f2c_integer", 4)
+                ext = "0"
+                if sym.dimensions:
+                    for d in sym.dimensions:
+                        if d.upper and d.upper > 0:
+                            lo = d.lower if d.lower is not None else 1
+                            ext = str(d.upper - lo + 1)
+                            break
+                sym.cpp_type = CppArrayType(element_type=elem, extents=[ext])
+
+        return PassResult.success(input_data)

@@ -1,0 +1,139 @@
+"""
+COMMON DATA initialization pass (CppIR post-processing).
+
+After lowering, injects COMMON block DATA initialization into the
+main() function body. Scans ctx._common_data_init (populated during
+lowering by DATA statements on COMMON variables), finds the
+corresponding COMMON blocks, and emits declarations + F2C_COMMON
+bindings + init assignments.
+
+This runs AFTER LowerToCppIRPass but BEFORE emission.
+"""
+
+from __future__ import annotations
+import re
+from typing import List
+
+from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.cpp_ir.nodes import (CppTranslationUnit, CppFunction,
+    CppVarDecl, CppExprStmt, CppStatement, CppCommonBlock,
+    CppExternBlock)
+from src.cpp_ir.cpp_types import (CppFundamentalType, CppArrayType,
+    CppNamedType)
+from src.cpp_ir.expressions import CppRawExpr
+from src.abi.mangle import safe_ident as _safe_ident
+
+
+class CommonDataInitPass(Pass):
+    """Inject COMMON DATA initialization into main().
+
+    Input:  parse_result dict (reads ctx._cpp_units, ctx._common_data_init)
+    Output: same (ctx._cpp_units modified in-place)
+    """
+
+    name = "common-data-init"
+    description = "Post-lowering COMMON DATA injection into main()"
+    input_type = dict
+    output_type = dict
+
+    def run(self, ctx: PassContext, input_data: dict) -> PassResult:
+        common_data = getattr(ctx, '_common_data_init', None)
+        if not common_data:
+            return PassResult.success(input_data)
+
+        cpp_units: List[CppTranslationUnit] = getattr(ctx, '_cpp_units', []) or []
+        if not cpp_units:
+            return PassResult.success(input_data)
+
+        common_blocks_ir = getattr(ctx, 'common_blocks_ir', []) or []
+
+        for tu in cpp_units:
+            for block in tu.extern_c_blocks:
+                for func in block.functions:
+                    if func.name == "main":
+                        self._inject_common_data(func, common_data,
+                                                 common_blocks_ir)
+                        break
+
+        return PassResult.success(input_data)
+
+    def _inject_common_data(self, func: CppFunction,
+                            common_data: dict,
+                            common_blocks_ir: list):
+        """Inject COMMON DATA declarations and init into main body."""
+        body = func.body
+
+        # Build DATA init prelude
+        prelude: List[CppStatement] = []
+        common_data_names: set = set()
+        for vname, val_str in common_data.items():
+            prelude.append(CppExprStmt(
+                expr_obj=CppRawExpr(text=f"{vname} = {val_str}")))
+            common_data_names.add(vname.lower())
+
+        if not common_data_names:
+            return
+
+        # Find which COMMON blocks reference these variables
+        existing_names = {
+            s.name.lower() for s in body if isinstance(s, CppVarDecl)
+        }
+        data_common_body: List[CppStatement] = []
+
+        for cb in common_blocks_ir:
+            if not (hasattr(cb, 'members') and hasattr(cb, 'cpp_name')):
+                continue
+            cb_names = {m.name.lower() for m in cb.members
+                        if hasattr(m, 'name') and m.name}
+            if not (cb_names & common_data_names):
+                continue
+
+            # Emit declarations for COMMON members referenced by DATA
+            for m in cb.members:
+                mn = _safe_ident(m.name.lower())
+                if mn not in common_data_names or mn in existing_names:
+                    continue
+                if m.is_array and m.array_extents:
+                    elem = m.type or CppFundamentalType("f2c_integer", 4)
+                    data_common_body.append(CppVarDecl(
+                        name=mn,
+                        type=CppArrayType(element_type=elem,
+                                         extents=list(m.array_extents))))
+                else:
+                    mt_name = m.type.name if (hasattr(m.type, 'name') and m.type.name) else "f2c_integer"
+                    data_common_body.append(CppVarDecl(
+                        name=mn,
+                        type=CppNamedType(name=f"f2c::common_ref<{mt_name}>"),
+                        init="{}"))
+
+            # Emit F2C_COMMON binding
+            bind_names = [cbn for cbn in cb_names if cbn in common_data_names]
+            if bind_names:
+                existing_binding = any(
+                    isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'text')
+                    and f"F2C_COMMON({cb.cpp_name.rstrip('_')})" in s.expr_obj.text
+                    for s in body
+                )
+                if not existing_binding:
+                    data_common_body.append(CppExprStmt(
+                        expr_obj=CppRawExpr(
+                            text=f"F2C_COMMON({cb.cpp_name.rstrip('_')}), "
+                                 f"{', '.join(bind_names)}")))
+
+        if not data_common_body:
+            return
+
+        # Prepend COMMON declarations before existing body
+        body[:] = data_common_body + body
+
+        # Find where to inject DATA init (after F2C_COMMON bindings)
+        split_idx = 0
+        for i, s in enumerate(body):
+            if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'text'):
+                if "F2C_COMMON(" in s.expr_obj.text:
+                    split_idx = i + 1
+
+        if split_idx > 0:
+            body[split_idx:split_idx] = prelude
+        else:
+            body[:0] = prelude

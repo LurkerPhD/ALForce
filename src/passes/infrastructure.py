@@ -38,6 +38,23 @@ from src.diagnostics import DiagnosticCollector
 
 
 # ═══════════════════════════════════════════════════════════════════
+# Utility
+# ═══════════════════════════════════════════════════════════════════
+
+def is_void_cpp_type(t) -> bool:
+    """Check if a CppType is void/None.
+
+    CppArrayType, CppStringType etc. do NOT have a ``.name`` attribute.
+    Only CppFundamentalType has ``.name``.  This helper handles both cases.
+    """
+    if t is None:
+        return True
+    if hasattr(t, 'name') and t.name in (None, 'void', ''):
+        return True
+    return False
+
+
+# ═══════════════════════════════════════════════════════════════════
 # Pass result
 # ═══════════════════════════════════════════════════════════════════
 
@@ -162,6 +179,8 @@ class PassPipeline:
     """
 
     passes: List[Pass] = field(default_factory=list)
+    debug: bool = False
+    debug_dir: str = "."
 
     def add(self, p: Pass):
         self.passes.append(p)
@@ -178,13 +197,49 @@ class PassPipeline:
         Returns:
             The final PassResult.
         """
+        import json, os, sys
         data = initial_input
-        for p in self.passes:
+        for i, p in enumerate(self.passes):
+            if self.debug:
+                self._dump_debug_snapshot(p.name, i, ctx, data)
             result = p.run(ctx, data)
             if not result.ok and fail_fast:
                 return result
             data = result.output
         return PassResult.success(data)
+
+    def _dump_debug_snapshot(self, pass_name: str, idx: int,
+                             ctx: PassContext, data: Any):
+        """Dump intermediate JSON snapshot for debugging."""
+        import json, os
+        os.makedirs(self.debug_dir, exist_ok=True)
+        fname = f"pass_{idx:02d}_{pass_name}.json"
+        fpath = os.path.join(self.debug_dir, fname)
+        # Collect dumpable ctx attributes (summary counts, not full data)
+        ctx_summary = {}
+        for key in sorted(dir(ctx)):
+            if key.startswith('_'):
+                val = getattr(ctx, key, None)
+                if val is None:
+                    continue
+                if isinstance(val, dict):
+                    ctx_summary[key] = f"<dict len={len(val)}>"
+                elif isinstance(val, list):
+                    ctx_summary[key] = f"<list len={len(val)}>"
+                elif isinstance(val, (str, int, float, bool)):
+                    ctx_summary[key] = val
+                else:
+                    ctx_summary[key] = f"<{type(val).__name__}>"
+        dump = {
+            "pass": pass_name,
+            "index": idx,
+            "ctx": ctx_summary,
+        }
+        try:
+            with open(fpath, 'w') as f:
+                json.dump(dump, f, indent=2, default=str)
+        except Exception:
+            pass
 
     def validate(self) -> List[str]:
         """Check that pass input/output types are compatible.

@@ -18,7 +18,7 @@ from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector, SourceLocation
 from src.hir.nodes import (
     HirUnit, HirUnitKind, HirSymbol, HirParam, HirEntry, HirDim,
-    HirStmt, HirAssignment, HirCall, HirIf, HirElseIf,
+    HirStmt, HirAssignment, HirCall, HirCallArg, HirIf, HirElseIf,
     HirArithmeticIf, HirDoLoop, HirGoto, HirReturn, HirStop,
     HirContinue, HirCycle, HirExit, HirSelectCase, HirCase,
     HirCaseSelector, HirIoStmt, HirFormat, HirDataStmt, HirDataPair,
@@ -226,7 +226,7 @@ class FortranASTToHIRPass(Pass):
         if tt == "Call":
             return HirCall(
                 name=node.get("name", "").lower(),
-                args=[self._convert_expr(a) for a in node.get("args", [])
+                args=[HirCallArg(expr=self._convert_expr(a)) for a in node.get("args", [])
                       if isinstance(a, dict)],
                 alt_return_labels=node.get("alternate_return_labels", []),
                 label=label,
@@ -714,7 +714,7 @@ class FortranASTToHIRPass(Pass):
             is_intrin = node.get("is_intrinsic", False) or raw_name.upper() in INTRINSIC_NAMES
             return HirFunctionCall(
                 name=raw_name.lower(),
-                args=[self._convert_expr(a) for a in node.get("args", [])],
+                args=[HirCallArg(expr=self._convert_expr(a)) for a in node.get("args", [])],
                 is_intrinsic=is_intrin,
             )
 

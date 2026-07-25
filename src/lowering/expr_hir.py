@@ -52,6 +52,9 @@ class LowerContext:
     int_width: int = 4
     real_width: int = 4
 
+    # ── Pre-computed analysis data (populated by upstream passes) ──
+    call_arg_counts: Dict[str, int] = field(default_factory=dict)
+
     # ── ASSIGN statement tracking ──
     f2c_assign_vars: Set[str] = field(default_factory=set)  # vars used in ASSIGN label TO var
 

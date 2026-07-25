@@ -73,6 +73,7 @@ class LowerToCppIRPass(Pass):
         Called at the start of lowering each unit/entry, so the context
         always reflects the correct current unit name, params, etc.
         """
+        ctx_pass: PassContext = getattr(self, '_ctx', None)
         return LowerContext(
             unit_name=getattr(self, '_current_unit_name', ''),
             entry_names=getattr(self, '_current_entry_names', set()).copy(),
@@ -83,6 +84,7 @@ class LowerToCppIRPass(Pass):
             all_func_names=getattr(self, '_all_func_names', set()).copy(),
             stmt_func_names=getattr(self, '_stmt_func_names', set()).copy(),
             contained_names=getattr(self, '_current_contained_names', set()).copy(),
+            call_arg_counts=getattr(ctx_pass, 'call_arg_counts', {}),
         )
 
     # ── Analysis: survey HIR units before lowering ────────────────────
@@ -134,6 +136,7 @@ class LowerToCppIRPass(Pass):
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         self._dc = DiagnosticCollector()
+        self._ctx = ctx  # preserved for _build_lower_ctx
 
         # ── Direct HIR lowering (ONLY path) ──
         hir_units = getattr(ctx, 'hir_units', None)

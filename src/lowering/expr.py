@@ -201,13 +201,9 @@ def _transform_array_ref(node: dict, symtab=None,
     """Transform an array reference ``A(i, j)`` or substring ``S(i:j)``."""
     name = _safe_ident(node.get("name", "").lower())
     indices = node.get("indices", [])
-    import sys as _s
-    if name == 'datbuf':
-        print(f"[DBG_ARRAY] node={node.get('__type__','')} name={name} indices={indices} symtab={symtab is not None}", file=_s.stderr)
+
     # Check if this is a substring reference (range index on CHARACTER var)
     v_sym = symtab.lookup(name) if symtab else None
-    if name == 'datbuf':
-        print(f"[DBG_ARRAY] v_sym={v_sym} is_char={v_sym is not None and isinstance(v_sym.cpp_type, CppStringType)}", file=_s.stderr)
     is_char_var = v_sym is not None and isinstance(v_sym.cpp_type, CppStringType)
 
     if is_char_var:
@@ -266,15 +262,18 @@ def _transform_substring_ref(node: dict, symtab=None,
     end = node.get("end")
     lo = expr_str(start, symtab, contained_lambda_names) if start else None
     hi = expr_str(end, symtab, contained_lambda_names) if end else None
-    import sys as _s
-    print(f"[DBG_SUBSTR] node_type=SubstringRef name={name} lo={lo} hi={hi} symtab={symtab is not None}", file=_s.stderr)
-    # Check if name is a CHARACTER variable (has CppStringType in symtab)
-    from src.cpp_ir.cpp_types import CppStringType
+    # Check if name is a CHARACTER variable (has CppStringType in symtab,
+    # but NOT CppArrayType whose element_type is CppStringType — those are
+    # arrays of characters, accessed as array elements, not substrings).
+    from src.cpp_ir.cpp_types import CppStringType, CppArrayType
     is_char = False
     if symtab:
         vs = symtab.lookup(name)
         if vs and isinstance(vs.cpp_type, CppStringType):
             is_char = True
+        elif vs and isinstance(vs.cpp_type, CppArrayType):
+            # Array of CHARACTER — not a CHARACTER variable; use array access
+            is_char = False
     if is_char:
         if lo and hi:
             return CppRawExpr(text=f"{name}.substr({lo}, {hi})")

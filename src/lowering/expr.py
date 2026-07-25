@@ -120,8 +120,8 @@ def _transform_literal(node, symtab=None) -> Optional[CppExpression]:
         m = re.match(r'(\d+)[Hh](.*)', val_str)
         if m:
             text = m.group(2)
-            return CppRawExpr(text=f'f2c::hollerith<f2c_integer>("{text}")')
-        return CppRawExpr(text=f'f2c::hollerith<f2c_integer>("{val_str}")')
+            return CppStringLiteral(value=f'"{text}"')
+        return CppStringLiteral(value=f'"{val_str}"')
     return CppRawExpr(text=str(value))
 
 

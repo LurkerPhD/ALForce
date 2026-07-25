@@ -190,6 +190,7 @@ class LowerToCppIRPass(Pass):
             # Build forward declarations from all generated functions
             from src.abi.calling import param_void_ptr_name
             seen_fwd = set()
+            seen_fwd_names = set()  # track function names for dedup
             for block in extern_blocks:
                 for func in block.functions:
                     if func.name == "main":
@@ -198,12 +199,21 @@ class LowerToCppIRPass(Pass):
                     if sig and sig not in seen_fwd:
                         forward_decls.append(sig)
                         seen_fwd.add(sig)
+                        # Extract function name for dedup (e.g. "F2C_ABI_PROC(show)" from "void F2C_ABI_PROC(show)(...);")
+                        fname = sig.split('(')[0].strip().split()[-1] if '(' in sig else ''
+                        if fname:
+                            seen_fwd_names.add(fname)
 
             # Pre-computed external/cross-file forward decls (from ForwardDeclPass)
             curr_source_normalized = os.path.normpath(source_path)
             ext_decls = getattr(ctx, '_external_fwd_decls', {}).get(curr_source_normalized, [])
             for decl in ext_decls:
                 if decl not in seen_fwd:
+                    # Also dedup by function name (ForwardDeclPass generates all-void* signatures
+                    # which differ from the correctly-typed signatures from _build_fwd_decl)
+                    decl_fname = decl.split('(')[0].strip().split()[-1] if '(' in decl else ''
+                    if decl_fname and decl_fname in seen_fwd_names:
+                        continue
                     forward_decls.append(decl)
                     seen_fwd.add(decl)
 
@@ -244,8 +254,6 @@ class LowerToCppIRPass(Pass):
         """
         from src.hir.nodes import (HirUnitKind, HirEntry)
         from src.cpp_ir.cpp_types import CppArrayType as _CppArrType
-        # Reset emitted labels per unit to avoid cross-unit interference
-        self._emitted_labels = set()
 
         is_func = hu.kind == HirUnitKind.FUNCTION
         is_prog = hu.kind == HirUnitKind.PROGRAM
@@ -254,11 +262,25 @@ class LowerToCppIRPass(Pass):
 
         # Make global symbols available to _hir_expr_str for type-aware lowering
         self._global_symbols = getattr(ctx, 'global_symbols', {})
-        self._stmt_func_names: set = set()  # track statement function names for var decl removal
+        # Statement function names — pre-computed by StatementFunctionPass (Pass layer)
+        self._stmt_func_names: set = getattr(ctx, 'stmt_func_names', set()).copy()
         self._current_unit_name = hu.name.lower() if hu.name else ""
         self._current_unit_params = {hp.name.lower() for hp in hu.params}
         self._current_entry_names = {e.name.lower() for e in hu.entries}
         self._current_hu = hu
+
+        # Pre-load flow analysis for this unit (from FlowAnalysisPass)
+        flow_info_all = getattr(ctx, 'flow_info', {}) or {}
+        self._unit_flow = flow_info_all.get(name)
+        # Build quick lookup: (var_name, terminal_label) → DoLoopFlowInfo
+        self._do_flow_by_key: dict = {}
+        self._shared_terminal_labels: set = set()
+        if self._unit_flow:
+            for dl in self._unit_flow.do_loops:
+                key = (dl.var_name, dl.terminal_label)
+                self._do_flow_by_key[key] = dl
+                if dl.is_shared_terminal and dl.terminal_label:
+                    self._shared_terminal_labels.add(dl.terminal_label)
 
         # ── Pre-populate function params → don't re-declare them ──
 
@@ -277,18 +299,15 @@ class LowerToCppIRPass(Pass):
         # Store as instance attr for use in downstream processing
         pass  # call targets now stored in _all_call_targets at file level
 
-        # ── Pre-populate implicit variables ──
+        # ── Pre-populate declared from global_symbols (single source for types) ──
+        gs = getattr(ctx, 'global_symbols', {})
         implicit_types = getattr(ctx, 'implicit_types', {}) or {}
         unit_implicit = implicit_types.get((file_id, hu.name), {})
-        gs = getattr(ctx, 'global_symbols', {})
-        for vname, cpp_type in unit_implicit.items():
+        for vname in unit_implicit:
             if vname.lower() not in declared:
-                # Check if global_symbols has a more specific type (e.g. Cray pointer vars)
                 gs_sym = gs.get(vname.lower())
-                if gs_sym and gs_sym.cpp_type and getattr(gs_sym.cpp_type, 'name', '') != 'void':
+                if gs_sym and not is_void_cpp_type(gs_sym.cpp_type):
                     declared[vname.lower()] = gs_sym.cpp_type
-                else:
-                    declared[vname.lower()] = cpp_type
 
         # ── Lower body ──
         # For units with ENTRY points, the main function body includes ALL code
@@ -334,12 +353,7 @@ class LowerToCppIRPass(Pass):
                 # The return variable name collides with the function's mangled
                 # C name (fun_ = fun_). Avoid by prepending return prefix.
                 ret_var_name = f"_ret_{name}_"
-            ret_type = hu.return_type if hu.return_type else CppFundamentalType("void", 0)
-            if is_func and (hu.return_type is None or (hasattr(hu.return_type, 'name') and hu.return_type.name == 'void')):
-                gs = getattr(ctx, 'global_symbols', {})
-                gs_sym = gs.get(name)
-                if gs_sym and gs_sym.cpp_type:
-                    ret_type = gs_sym.cpp_type
+            ret_type = hu.return_type if hu.return_type and not is_void_cpp_type(hu.return_type) else CppFundamentalType("void", 0)
             # Check if body already has a CppVarDecl for the return var with mangled name
             has_ret_decl = any(isinstance(s, CppVarDecl) and s.name == ret_var_name for s in body)
             if not has_ret_decl:
@@ -470,24 +484,11 @@ class LowerToCppIRPass(Pass):
                         new_body.append(s)
                 body = new_body
 
-        # ── Parameters (hp.cpp_type pre-resolved by ParamTypeResolutionPass) ──
-        assumed_char = getattr(ctx, 'assumed_char_params', {}) or {}
-        func_assumed = assumed_char.get(name, [])
+        # ── Parameters (hp.cpp_type + is_assumed_char pre-resolved by prior passes) ──
         params = []
-        gs = getattr(ctx, 'global_symbols', {})
         for i, hp in enumerate(hu.params):
-            cpp_type = hp.cpp_type
-            # Fallback: if pass didn't resolve, try global_symbols
-            if is_void_cpp_type(cpp_type):
-                gs_sym = gs.get(hp.name.lower())
-                if gs_sym and not is_void_cpp_type(gs_sym.cpp_type):
-                    cpp_type = gs_sym.cpp_type
-            if is_void_cpp_type(cpp_type):
-                # Last resort: implicit typing
-                first = hp.name[0].lower() if hp.name else 'i'
-                type_name = "f2c_integer" if first in 'ijklmn' else "f2c_real"
-                cpp_type = CppFundamentalType(type_name, ctx.int_width if first in 'ijklmn' else ctx.real_width)
-            is_ac = hp.is_assumed_char or i in func_assumed
+            cpp_type = hp.cpp_type or CppFundamentalType("void", 0)
+            is_ac = hp.is_assumed_char
             params.append(CppParam(name=hp.name.lower(), type=cpp_type,
                                    is_void_ptr=True,
                                    is_assumed_char=is_ac))
@@ -515,13 +516,7 @@ class LowerToCppIRPass(Pass):
                     type=CppFundamentalType("void", 0),
                     is_void_ptr=True))
 
-        ret_type = hu.return_type if is_func and hu.return_type else CppFundamentalType("void", 0)
-        if is_func and (hu.return_type is None or (hasattr(hu.return_type, 'name') and hu.return_type.name == 'void')):
-            # Fall back to global_symbols for function return type
-            gs = getattr(ctx, 'global_symbols', {})
-            gs_sym = gs.get(name)
-            if gs_sym and gs_sym.cpp_type:
-                ret_type = gs_sym.cpp_type
+        ret_type = hu.return_type if is_func and hu.return_type and not is_void_cpp_type(hu.return_type) else CppFundamentalType("void", 0)
 
         func_name = "main" if is_prog else (
             f"{name}_" if is_func else f"F2C_ABI_PROC({name})")
@@ -623,9 +618,6 @@ class LowerToCppIRPass(Pass):
         # Lower body from entry point onward
         entry_body: List[CppStatement] = []
         entry_declared: Dict[str, CppType] = dict(declared)
-        # Use a fresh emitted_labels set so entry labels are independent
-        saved_labels = set(getattr(self, '_emitted_labels', set()))
-        self._emitted_labels = set()
         # Set current entry return name so RETURN uses entry name not parent name
         saved_entry_return = getattr(self, '_current_entry_return_name', '')
         self._current_entry_return_name = ename
@@ -675,16 +667,17 @@ class LowerToCppIRPass(Pass):
         entry_implicit_decls: List[CppStatement] = []
         entry_param_names_lower = {hp.name.lower() for hp in entry.params}
         parent_func_name = hu.name.lower() if is_func else ""
-        for vname, cpp_type in unit_implicit.items():
+        gs = getattr(ctx, 'global_symbols', {})
+        for vname in unit_implicit:
             if vname.lower() not in existing_var_names and vname.lower() not in entry_param_names_lower:
-                # Check global_symbols for array info (DIMENSION-only decls are not HirDeclaration)
-                gs = getattr(ctx, 'global_symbols', {})
                 gs_sym = gs.get(vname.lower())
-                if gs_sym and getattr(gs_sym, 'is_array', False) and gs_sym.dimensions:
+                cpp_type = gs_sym.cpp_type if gs_sym else None
+                if is_void_cpp_type(cpp_type):
+                    continue
+                if gs_sym and gs_sym.is_array and gs_sym.dimensions:
                     from src.cpp_ir.cpp_types import CppArrayType as CArrType
                     extents = [str(d.upper) if d.upper and d.upper > 0 else "0" for d in gs_sym.dimensions]
-                    arr_type = CArrType(element_type=cpp_type or CppFundamentalType("f2c_real", ctx.real_width),
-                                       extents=extents)
+                    arr_type = CArrType(element_type=cpp_type, extents=extents)
                     entry_implicit_decls.append(CppVarDecl(
                         name=_safe_ident(vname.lower()),
                         type=arr_type,
@@ -871,21 +864,21 @@ class LowerToCppIRPass(Pass):
             HirIoStmt, HirArithmeticIf, HirSelectCase, HirDataStmt,
             HirAllocate, HirDeallocate, HirUnitKind)
 
-        # Handle labels (only at top level, not recursive)
+        # Handle labels — dedup driven by flow analysis (shared DO terminals)
         if stmt.label:
-            # Track emitted labels per unit to avoid duplicates (DO loop + CONTINUE)
-            if not hasattr(self, '_emitted_labels'):
-                self._emitted_labels = set()
-            if stmt.label not in self._emitted_labels:
-                self._emitted_labels.add(stmt.label)
-                from src.hir.nodes import HirFormat
-                if isinstance(stmt, HirFormat):
-                    return None
-                lbl_stmt = CppLabel(label=stmt.label)
-                inner = self._lower_hir_stmt(stmt, hu, ctx, declared)
-                if inner:
-                    return [lbl_stmt] + (inner if isinstance(inner, list) else [inner])
-                return [lbl_stmt]
+            shared_labels = getattr(self, '_shared_terminal_labels', set())
+            is_continue = isinstance(stmt, HirContinue)
+            # For shared terminals: only emit label on the CONTINUE, skip on DO
+            if stmt.label in shared_labels and not is_continue:
+                return self._lower_hir_stmt(stmt, hu, ctx, declared)
+            from src.hir.nodes import HirFormat
+            if isinstance(stmt, HirFormat):
+                return None
+            lbl_stmt = CppLabel(label=stmt.label)
+            inner = self._lower_hir_stmt(stmt, hu, ctx, declared)
+            if inner:
+                return [lbl_stmt] + (inner if isinstance(inner, list) else [inner])
+            return [lbl_stmt]
 
         if isinstance(stmt, HirDeclaration):
             return self._lower_hir_decl(stmt, ctx, declared)
@@ -1031,7 +1024,13 @@ class LowerToCppIRPass(Pass):
                     continue
 
             # Use pre-resolved cpp_type and cpp_name from HirSymbol
-            cpp_type = sym.cpp_type or gs_sym.cpp_type if gs_sym else None
+            # Prefer gs_sym.cpp_type (processed by DeclResolutionPass with array wrapping)
+            # over sym.cpp_type (raw HirDeclaration type) when both are available.
+            from src.passes.infrastructure import is_void_cpp_type as _is_void
+            if gs_sym and not _is_void(gs_sym.cpp_type):
+                cpp_type = gs_sym.cpp_type
+            else:
+                cpp_type = sym.cpp_type
             if cpp_type is None:
                 cpp_type = CppFundamentalType("f2c_real", ctx.real_width if hasattr(ctx, 'real_width') else 4)
             safe_name = gs_sym.cpp_name if gs_sym and gs_sym.cpp_name else _safe_ident(vname)
@@ -1163,16 +1162,16 @@ class LowerToCppIRPass(Pass):
     def _lower_hir_assign(self, stmt, ctx):
         """Lower HirAssignment to CppExprStmt.
 
-        Detects statement functions (Fortran one-line F(x) = expr) where
-        the target is an array reference on an undeclared variable.
-        Emits them as C++ lambdas.
+        Statement functions are detected by StatementFunctionPass (runs earlier)
+        and marked via stmt.is_stmt_func.  This method only does mechanical
+        translation — no semantic analysis.
 
         Also renames function return value assignments: if the target is the
         function name itself (e.g. `fun = 'x'` in function `fun`), the C++
         return variable uses the mangled name (`fun_`).
         """
         from src.hir.nodes import HirArrayRef, HirSubstringRef, HirVariable
-        is_stmt_func = False
+        is_stmt_func = getattr(stmt, 'is_stmt_func', False)
         
         # Check for array slice assignment: target has range indices
         is_slice = False
@@ -1186,13 +1185,7 @@ class LowerToCppIRPass(Pass):
         
         if is_slice:
             return self._lower_hir_slice_assign(stmt, ctx)
-        
-        if isinstance(stmt.target, HirArrayRef):
-            name = stmt.target.name.lower()
-            gs = getattr(self, '_global_symbols', {})
-            sym = gs.get(name)
-            if sym is None or not getattr(sym, 'is_array', False):
-                is_stmt_func = True
+        # Statement function check: StatementFunctionPass (earlier) sets is_stmt_func flag.
 
         if is_stmt_func:
             name = stmt.target.name.lower()
@@ -1461,7 +1454,9 @@ class LowerToCppIRPass(Pass):
             if vname.lower() in stmt_funcs or vname.lower() in body_var_names:
                 continue
             gs_sym = gs.get(vname.lower())
-            cpp_type = gs_sym.cpp_type if gs_sym and gs_sym.cpp_type else unit_implicit.get(vname)
+            cpp_type = gs_sym.cpp_type if gs_sym else None
+            if is_void_cpp_type(cpp_type):
+                continue  # type not resolved by prior passes — skip
             use_as_array = False
             if gs_sym and gs_sym.is_array and gs_sym.dimensions:
                 local_decl = any(
@@ -1603,23 +1598,10 @@ class LowerToCppIRPass(Pass):
         if start is None or end is None:
             return None
 
-        # Check if the loop has a GOTO that exits to outside the loop body.
-        # If so, hoist the loop variable to function scope so it's accessible
-        # at the target label.
-        has_exit_goto = False
-        def _check_exit_goto(stmts):
-            nonlocal has_exit_goto
-            for s in stmts:
-                if isinstance(s, CppGoto):
-                    has_exit_goto = True
-                    return
-                if hasattr(s, 'body') and isinstance(s.body, list):
-                    _check_exit_goto(s.body)
-                if hasattr(s, 'then_body') and isinstance(s.then_body, list):
-                    _check_exit_goto(s.then_body)
-                if hasattr(s, 'else_body') and isinstance(s.else_body, list):
-                    _check_exit_goto(s.else_body)
-        _check_exit_goto(body)
+        # Flow analysis: does this DO have GOTOs that exit the loop?
+        do_key = (var, stmt.terminal_label)
+        do_flow = self._do_flow_by_key.get(do_key)
+        has_exit_goto = bool(do_flow and do_flow.exit_gotos)
 
         if has_exit_goto:
             # Hoist: declare loop variable before loop, use simple init
@@ -1982,6 +1964,7 @@ class LowerToCppIRPass(Pass):
             op_map = {"+": "+", "-": "-", "*": "*", "/": "/", "**": "pow",
                       ".EQ.": "==", ".NE.": "!=", ".LT.": "<", ".LE.": "<=",
                       ".GT.": ">", ".GE.": ">=", ".AND.": "&&", ".OR.": "||",
+                      ".EQV.": "==", ".NEQV.": "!=",
                       "//": "+", "/=": "!="}
             cpp_op = op_map.get(op, op)
             if op == "**":
@@ -2167,19 +2150,21 @@ class LowerToCppIRPass(Pass):
                 return f"f2c_complex({re_val}, {im_val})"
             return str(value)
         elif lit_type == "HOLLERITH":
-            # Hollerith constant: Ntext → f2c::hollerith<T>("text")
+            # Hollerith constant: Ntext → string literal (Hollerith is fundamentally character data)
+            # The integer encoding f2c::hollerith<T>() is only used when storing in INTEGER variables,
+            # but by default we emit the text as a string literal.
             h_str = str(value)
             m = re.match(r'(\d+)(.*)', h_str)
             if m:
-                count = int(m.group(1))
                 raw = m.group(2)
                 # Strip the Hollerith marker letter (H/h)
                 if raw and raw[0].upper() == 'H':
                     raw = raw[1:]
+                count = int(m.group(1))
                 # Truncate or pad to exactly count characters
                 text = raw[:count].ljust(count)
-                # Determine the integer type size based on the hollerith length
-                int_size = 4  # default for i4
-                return f"f2c::hollerith<f2c_integer>(\"{text}\")"
+                # Escape for C++ string literal
+                text_escaped = text.replace("\\", "\\\\").replace('"', '\\"')
+                return f'"{text_escaped}"'
             return str(value)
         return str(value)

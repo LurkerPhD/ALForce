@@ -34,12 +34,22 @@ class CallABIClassifierPass(Pass):
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         h_units = getattr(ctx, 'hir_units', []) or []
         gs = getattr(ctx, 'global_symbols', {})
-        assumed_char = getattr(ctx, 'assumed_char_params', {}) or {}
         unit_names = {hu.name.lower() for hu in h_units if hu.name}
-        # Also ENTRY names
         for hu in h_units:
             for entry in getattr(hu, 'entries', []):
                 unit_names.add(entry.name.lower())
+
+        # Build assumed-char index from HirUnit params (not ctx.assumed_char_params)
+        # ac_index[callee_name] = set of param indices that are CHARACTER*(*)
+        ac_index: Dict[str, set] = {}
+        for hu in h_units:
+            ac_set = {i for i, hp in enumerate(hu.params) if hp.is_assumed_char}
+            if ac_set:
+                ac_index[hu.name.lower()] = ac_set
+            for entry in getattr(hu, 'entries', []):
+                entry_ac = {i for i, hp in enumerate(entry.params) if hp.is_assumed_char}
+                if entry_ac:
+                    ac_index[entry.name.lower()] = entry_ac
 
         # Collect all unit param names for dummy-arg detection
         all_params: Dict[str, set] = {}
@@ -47,34 +57,31 @@ class CallABIClassifierPass(Pass):
             all_params[hu.name.lower()] = {hp.name.lower() for hp in hu.params}
 
         for hu in h_units:
-            self._classify_unit(hu, gs, assumed_char, unit_names, all_params)
+            self._classify_unit(hu, gs, unit_names, all_params, ac_index)
 
         return PassResult.success(input_data)
 
-    def _classify_unit(self, hu: HirUnit, gs, assumed_char, unit_names, all_params):
-        """Classify all call args in a single HIR unit."""
+    def _classify_unit(self, hu: HirUnit, gs, unit_names, all_params, ac_index):
         current_params = {hp.name.lower() for hp in hu.params}
         current_name = hu.name.lower()
-
         for stmt in hu.body:
-            self._classify_stmt(stmt, gs, assumed_char, unit_names,
-                                current_params, current_name, all_params)
+            self._classify_stmt(stmt, gs, unit_names, current_params, current_name,
+                                all_params, ac_index)
 
-    def _classify_stmt(self, node, gs, assumed_char, unit_names,
-                        current_params, current_name, all_params):
-        """Recursively classify call args in HIR statements."""
+    def _classify_stmt(self, node, gs, unit_names, current_params, current_name,
+                        all_params, ac_index):
         if isinstance(node, HirCall):
-            ac_set = set(assumed_char.get(node.name.lower(), []))
+            ac_set = ac_index.get(node.name.lower(), set())
             for i, a in enumerate(node.args):
                 if not isinstance(a, HirCallArg):
                     continue
-                a.arg_abi = self._classify_arg(a.expr, i, ac_set, gs, assumed_char,
+                a.arg_abi = self._classify_arg(a.expr, i, ac_set, gs,
                                                unit_names, current_params, all_params)
                 if a.arg_abi == "char_star":
                     a.char_len = self._get_char_len(a.expr, gs)
 
         if isinstance(node, HirFunctionCall):
-            ac_set = set(assumed_char.get(node.name.lower(), []))
+            ac_set = ac_index.get(node.name.lower(), set())
             for i, a in enumerate(node.args):
                 if not isinstance(a, HirCallArg):
                     continue
@@ -84,16 +91,16 @@ class CallABIClassifierPass(Pass):
         # Recurse into children
         for attr in ('body', 'then_body', 'else_body'):
             for s in getattr(node, attr, []) or []:
-                self._classify_stmt(s, gs, assumed_char, unit_names,
-                                    current_params, current_name, all_params)
+                self._classify_stmt(s, gs, unit_names,
+                                    current_params, current_name, all_params, ac_index)
         if hasattr(node, 'args'):
             for a in node.args:
                 ea = a.expr if isinstance(a, HirCallArg) else a
                 if isinstance(ea, HirFunctionCall):
-                    self._classify_stmt(ea, gs, assumed_char, unit_names,
-                                        current_params, current_name, all_params)
+                    self._classify_stmt(ea, gs, unit_names,
+                                        current_params, current_name, all_params, ac_index)
 
-    def _classify_arg(self, expr, idx, ac_set, gs, assumed_char,
+    def _classify_arg(self, expr, idx, ac_set, gs,
                        unit_names, current_params, all_params) -> str:
         """Classify a single call argument's ABI."""
         if expr is None:
@@ -122,15 +129,7 @@ class CallABIClassifierPass(Pass):
         if sym and sym.is_array:
             return "array"
 
-        # CHARACTER variable → char_star (via assumed_char_params lookup)
-        for callee_name, indices in assumed_char.items():
-            for i in indices:
-                # Check all units' params
-                for hu_name, params in all_params.items():
-                    params_list = list(params)
-                    if i < len(params_list) and params_list[i] == name:
-                        return "char_star"
-
+        # Default: scalar (pass by pointer)
         return "scalar"
 
     @staticmethod

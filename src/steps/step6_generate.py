@@ -164,6 +164,12 @@ def run_generate(work_dir, output_dir,
     from src.passes.cray_pointer_resolver import CrayPointerResolverPass
     from src.passes.call_abi_classifier import CallABIClassifierPass
     from src.passes.decl_resolution import DeclResolutionPass
+    from src.passes.param_resolution import ParamTypeResolutionPass
+    from src.passes.flow_analysis import FlowAnalysisPass
+    from src.passes.forward_decls import ForwardDeclPass
+    from src.passes.cray_fixup import CrayPointerFixupPass
+    from src.passes.common_data_init import CommonDataInitPass
+    from src.passes.stmt_func_detect import StatementFunctionPass
     from src.diagnostics import DiagnosticCollector
 
     # ── Full pipeline: HIR passes → lowering → CppIR ──
@@ -175,6 +181,7 @@ def run_generate(work_dir, output_dir,
         SymbolCollectorPass(),        # global symbols, COMMON blocks
         CrayPointerResolverPass(),    # Cray pointee → HirSymbol fields
         ImplicitResolverPass(),       # implicit type resolution
+        StatementFunctionPass(),      # detect stmt funcs BEFORE lowering
         EntryExpanderPass(),          # ENTRY point detection
         CommonLayoutPass(),           # COMMON byte offsets
         CommonLoweringPass(),         # COMMON → CppIR nodes
@@ -182,16 +189,21 @@ def run_generate(work_dir, output_dir,
         BlockDataPass(),              # BlockData DATA init
         TypeDeclPass(),               # type declaration collection
         DeclResolutionPass(),         # resolve all decls → HirSymbol.cpp_type
+        ParamTypeResolutionPass(),    # resolve param types (needed for void* deref)
         FormatCollectorPass(),        # FORMAT label→string mapping
         CrossFileMapPass(),           # function→file mapping
         CharLenPass(),                # CHARACTER*(*) detection + HirSymbol
         CallArgCountPass(),           # max args per callee
+        FlowAnalysisPass(),           # DO loop flow analysis
         CallABIClassifierPass(),      # classify call arg ABI → HirCallArg
+        ForwardDeclPass(),            # cross-file forward declarations
         CrossFileIncludePass(),       # cross-file #include directives
         SaveParamPass(),              # SAVE/PARAMETER symtab registration
         ParamCollectPass(),           # PARAMETER constant collection
         BlockDataGenPass(),           # BlockData constructor generation
         LowerToCppIRPass(),           # Fortran→CppIR lowering
+        CrayPointerFixupPass(),       # Cray pointer fixup (post-lowering)
+        CommonDataInitPass(),         # COMMON data initialization
     ])
     pipeline_result = pipeline.run(ctx, parse_result)
     dc = pipeline_result.diagnostics

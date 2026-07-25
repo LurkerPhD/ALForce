@@ -84,11 +84,20 @@ class ImplicitResolverPass(Pass):
         ctx.implicit_types = implicit_types
 
         # ── Write implicit types into ctx.global_symbols (HirSymbol.cpp_type) ──
+        from src.hir.nodes import HirSymbol
         gs = getattr(ctx, 'global_symbols', {})
         for (file_id, uname), var_types in implicit_types.items():
             for vname, cpp_type in var_types.items():
                 sym = gs.get(vname)
-                if sym and sym.cpp_type is None:
+                if sym is None:
+                    # Create a new HirSymbol for implicitly-typed variables
+                    # that were not collected by SymbolCollectorPass
+                    sym = HirSymbol(
+                        name=vname, cpp_name=vname,
+                        cpp_type=cpp_type,
+                    )
+                    gs[vname] = sym
+                elif sym.cpp_type is None:
                     sym.cpp_type = cpp_type  # fill in type for lowering
 
         return PassResult.success(input_data)

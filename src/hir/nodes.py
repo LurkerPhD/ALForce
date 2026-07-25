@@ -146,9 +146,16 @@ class HirStmt:
 
 @dataclass
 class HirAssignment(HirStmt):
-    """Variable = Expression."""
+    """Variable = Expression.
+
+    ``is_stmt_func`` is set by StatementFunctionPass when this assignment
+    is actually a Fortran statement function definition (e.g. F(X) = X+1).
+    In that case, ``target`` is an ArrayRef whose indices are the dummy
+    arguments, and ``value`` is the function body expression.
+    """
     target: HirExpr = None
     value: HirExpr = None
+    is_stmt_func: bool = False  # set by StatementFunctionPass
 
 
 @dataclass

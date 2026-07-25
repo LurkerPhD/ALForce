@@ -84,9 +84,11 @@ def main():
     from src.passes.decl_resolution import DeclResolutionPass
     from src.passes.forward_decls import ForwardDeclPass
     from src.passes.param_resolution import ParamTypeResolutionPass
+    from src.passes.flow_analysis import FlowAnalysisPass
     from src.passes.lower_to_cppir import LowerToCppIRPass
     from src.passes.cray_fixup import CrayPointerFixupPass
     from src.passes.common_data_init import CommonDataInitPass
+    from src.passes.stmt_func_detect import StatementFunctionPass
 
     ctx = PassContext.from_config({
         "int_width": 8 if args.int8 else 4,
@@ -102,6 +104,7 @@ def main():
         SymbolCollectorPass(),
         CrayPointerResolverPass(),
         ImplicitResolverPass(),
+        StatementFunctionPass(),     # detect stmt funcs BEFORE lowering
         EntryExpanderPass(),
         CommonLayoutPass(),
         CommonLoweringPass(),
@@ -114,6 +117,7 @@ def main():
         CrossFileMapPass(),
         CharLenPass(),
         CallArgCountPass(),
+        FlowAnalysisPass(),
         CallABIClassifierPass(),
         ForwardDeclPass(),
         CrossFileIncludePass(),

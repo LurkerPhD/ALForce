@@ -120,6 +120,11 @@ class CommonLayoutPass(Pass):
                         # Apply implicit typing: I-N → INTEGER, others → REAL
                         vtype = 'INTEGER' if vname and vname[0] in 'ijklmn' else 'REAL'
                     mdims = vi.get("dimension", [])
+                # Also merge parse-tree dimension info for COMMON members
+                # (sym.is_array may be False if dimensions come from COMMON declaration only)
+                parse_dims = vi.get("dimension", [])
+                if parse_dims and not mdims:
+                    mdims = parse_dims
                 # Compute element size
                 elem_size = self._fort_type_size(vtype, flags)
                 # Handle arrays

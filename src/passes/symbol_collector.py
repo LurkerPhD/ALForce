@@ -359,6 +359,18 @@ class SymbolCollectorPass(Pass):
                 # Preserve existing type/array info from prior REAL/INTEGER declarations
                 if vname in self._symbols:
                     sym = self._symbols[vname]
+                    # Update array dimensions from COMMON declaration if present
+                    # (e.g. INTEGER vals + COMMON /com/ vals(2) → vals is array of 2)
+                    dims_raw = vi.get("dimension", [])
+                    if dims_raw:
+                        dims = self._parse_dims(dims_raw, getattr(self, '_param_values', {}))
+                        sym.is_array = len(dims) > 0
+                        if dims:
+                            sym.dimensions = dims
+                            # Update cpp_type to array type if currently scalar
+                            if sym.cpp_type and not isinstance(sym.cpp_type, CppArrayType):
+                                extents = [str(d.upper) if d.upper else "0" for d in dims]
+                                sym.cpp_type = CppArrayType(element_type=sym.cpp_type, extents=extents)
                 else:
                     ft = vi.get("type", "")
                     # Apply implicit typing for COMMON members without explicit types

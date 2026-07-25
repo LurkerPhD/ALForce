@@ -61,6 +61,7 @@ class LowerContext:
 
     # ── ASSIGN statement tracking ──
     f2c_assign_vars: Set[str] = field(default_factory=set)  # vars used in ASSIGN label TO var
+    assigned_targets: Dict[str, Set[int]] = field(default_factory=dict)  # var_name → {label_N, ...}
 
 
 # ═══════════════════════════════════════════════════════════════════

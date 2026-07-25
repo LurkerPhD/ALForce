@@ -305,10 +305,13 @@ class FortranASTToHIRPass(Pass):
 
         # ── GOTO ──
         if tt in ("Goto", "ComputedGoto"):
+            # Goto stores label list in "allowed_labels" (parser field);
+            # ComputedGoto stores them in "labels".  Unify into computed_labels.
+            labels = node.get("labels", []) or node.get("allowed_labels", [])
             return HirGoto(
                 target_label=node.get("target_label", 0),
                 is_computed=(tt == "ComputedGoto"),
-                computed_labels=node.get("labels", []),
+                computed_labels=labels,
                 computed_expr=self._convert_expr(node.get("expression")),
                 is_assigned=node.get("is_assigned", False),
                 label_variable=node.get("label_variable", ""),

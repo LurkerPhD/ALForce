@@ -74,6 +74,11 @@ class LowerToCppIRPass(Pass):
         always reflects the correct current unit name, params, etc.
         """
         ctx_pass: PassContext = getattr(self, '_ctx', None)
+        # Flow analysis — assigned GOTO label targets
+        assigned_targets: Dict[str, Set[int]] = {}
+        unit_flow = getattr(self, '_unit_flow', None)
+        if unit_flow:
+            assigned_targets = getattr(unit_flow, 'assigned_targets', {})
         return LowerContext(
             unit_name=getattr(self, '_current_unit_name', ''),
             entry_names=getattr(self, '_current_entry_names', set()).copy(),
@@ -87,6 +92,7 @@ class LowerToCppIRPass(Pass):
             call_arg_counts=getattr(ctx_pass, 'call_arg_counts', {}),
             has_alt_return=getattr(self, '_current_has_alt_return', False),
             param_globals=getattr(ctx_pass, 'param_globals', []) or [],
+            assigned_targets=assigned_targets,
         )
 
     # ── Analysis: survey HIR units before lowering ────────────────────

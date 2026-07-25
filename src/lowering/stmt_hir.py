@@ -648,7 +648,7 @@ def _lower_hir_goto(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
 
         return [CppSwitch(expr_obj=expr_obj, cases=cases)]
 
-    # ── Assigned GOTO: GOTO var, (L1, L2, ..., Ln) ──
+    # ── Assigned GOTO with label list: GOTO var, (L1, L2, ..., Ln) ──
     if stmt.is_assigned and stmt.computed_labels:
         label_var = stmt.label_variable or "unknown"
         assign_var = f"_f2c_assign_{label_var}"
@@ -663,6 +663,31 @@ def _lower_hir_goto(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
                 body=[CppGoto(label=lbl), CppExprStmt(expr_obj=CppLiteral(value="break"))],
             ))
 
+        return [CppSwitch(expr_obj=expr_obj, cases=cases)]
+
+    # ── Assigned GOTO without label list: GOTO var ──
+    if stmt.is_assigned:
+        label_var = stmt.label_variable or "unknown"
+        assign_var = f"_f2c_assign_{label_var}"
+        ctx.f2c_assign_vars.add(label_var)
+        expr_obj = CppVariableRef(name=assign_var)
+
+        # Collect all possible label targets from flow analysis
+        targets = ctx.assigned_targets.get(label_var, set())
+        if not targets:
+            # No targets known — emit empty switch (should not happen in valid Fortran)
+            return [CppSwitch(expr_obj=expr_obj, cases=[
+                CppCase(value="", body=[CppBreak()], is_default=True),
+            ])]
+
+        cases = []
+        for lbl in sorted(targets):
+            cases.append(CppCase(
+                value=str(lbl),
+                body=[CppGoto(label=lbl)],
+            ))
+        # Add default case with break to avoid empty-body C++ error
+        cases.append(CppCase(value="", body=[CppBreak()], is_default=True))
         return [CppSwitch(expr_obj=expr_obj, cases=cases)]
 
     return None

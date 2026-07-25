@@ -16,6 +16,7 @@ from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.nodes import (
     HirUnit, HirStmt, HirDoLoop, HirGoto, HirContinue,
     HirArithmeticIf, HirReturn, HirIf, HirSelectCase,
+    HirAssignment, HirLiteral,
 )
 
 
@@ -157,9 +158,9 @@ class FlowAnalysisPass(Pass):
                             if target not in dl.exit_gotos:
                                 dl.exit_gotos.append(target)
 
-                # Assigned GOTO
+                # Assigned GOTO — initialise (if not already populated by ASSIGN)
                 if stmt.is_assigned and stmt.label_variable:
-                    info.assigned_targets[stmt.label_variable.lower()] = set()
+                    info.assigned_targets.setdefault(stmt.label_variable.lower(), set())
 
                 # Computed GOTO
                 if stmt.is_computed:
@@ -169,6 +170,18 @@ class FlowAnalysisPass(Pass):
                         "expr": expr_str,
                         "labels": list(stmt.computed_labels),
                     })
+
+            # ASSIGN label TO var → record label value
+            # (separate if, not elif — compound stmts may also be HirGoto etc.)
+            if isinstance(stmt, HirAssignment) and stmt.is_assign_stmt:
+                var_name = ""
+                if hasattr(stmt.target, 'name'):
+                    var_name = stmt.target.name.lower()
+                # Extract the label integer from HirLiteral value
+                if var_name and isinstance(stmt.value, HirLiteral):
+                    label_val = stmt.value.value
+                    if isinstance(label_val, int):
+                        info.assigned_targets.setdefault(var_name, set()).add(label_val)
 
             elif isinstance(stmt, HirArithmeticIf):
                 enclosing_do = self._enclosing_do(info, i)
@@ -189,7 +202,36 @@ class FlowAnalysisPass(Pass):
                         "alt_var": stmt.alternate_var,
                     })
 
+        # Pass 5: recursively scan compound bodies for nested ASSIGN stmts
+        self._collect_assign_targets(hu.body, info)
+
         return info
+
+    @staticmethod
+    def _collect_assign_targets(body: List[HirStmt], info: FlowUnitInfo):
+        """Recursively scan *body* for ASSIGN-label statements inside
+        compound constructs (IF/ELSE blocks, DO loops, etc.)."""
+        for stmt in body:
+            if isinstance(stmt, HirAssignment) and stmt.is_assign_stmt:
+                var_name = ""
+                if hasattr(stmt.target, 'name'):
+                    var_name = stmt.target.name.lower()
+                if var_name and isinstance(stmt.value, HirLiteral):
+                    label_val = stmt.value.value
+                    if isinstance(label_val, int):
+                        info.assigned_targets.setdefault(var_name, set()).add(label_val)
+            # Recurse into compound bodies
+            for attr in ('body', 'then_body', 'else_body'):
+                nested = getattr(stmt, attr, None)
+                if isinstance(nested, list):
+                    FlowAnalysisPass._collect_assign_targets(nested, info)
+            # HirIf.else_if_blocks is a list of HirElseIf objects
+            elif_blocks = getattr(stmt, 'else_if_blocks', None)
+            if isinstance(elif_blocks, list):
+                for eif in elif_blocks:
+                    eif_body = getattr(eif, 'body', None)
+                    if isinstance(eif_body, list):
+                        FlowAnalysisPass._collect_assign_targets(eif_body, info)
 
     def _mark_do_body(self, info: FlowUnitInfo, body: List[HirStmt],
                       do_idx: int, start_offset: int):

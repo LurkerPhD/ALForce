@@ -369,6 +369,8 @@ class HirDataPair:
     """A single variable-initializer pair from DATA."""
     target: str = ""       # variable name
     target_offset: int = 0 # byte offset (for array elements)
+    target_substr_lo: HirExpr = None  # substring low bound (for s4(lo:hi))
+    target_substr_hi: HirExpr = None  # substring high bound
     value: HirExpr = None
     array_values: List[HirExpr] = field(default_factory=list)  # for array init
 

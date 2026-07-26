@@ -955,6 +955,18 @@ def _lower_hir_data(stmt, hu, ctx: LowerContext) -> Optional[List[CppStatement]]
                 ctx._common_data_init[target_base] = val_str
             continue
 
+        # ── Substring DATA: s4(lo:hi) /val/ → s4.write_substr(lo, hi, val) ──
+        if pair.target_substr_lo is not None and pair.target_substr_hi is not None:
+            lo_expr = lower_expr(pair.target_substr_lo, ctx)
+            hi_expr = lower_expr(pair.target_substr_hi, ctx)
+            val_expr = lower_expr(pair.value, ctx)
+            if lo_expr is not None and hi_expr is not None and val_expr is not None:
+                from src.cpp_ir.expressions import CppFunctionCall
+                stmts.append(CppExprStmt(expr_obj=CppFunctionCall(
+                    name=f"{pair.target}.write_substr",
+                    args=[lo_expr, hi_expr, val_expr])))
+            continue
+
         if pair.array_values:
             val_exprs = [lower_expr(av, ctx) for av in pair.array_values if av]
             val_exprs = [e for e in val_exprs if e is not None]

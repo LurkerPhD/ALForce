@@ -530,6 +530,9 @@ class FortranASTToHIRPass(Pass):
                 if isinstance(t, dict) and t.get("__type__") == "ArrayRef":
                     idx_strs = []
                     for idx in t.get("indices", []):
+                        if isinstance(idx, list):
+                            # Range index (substring lo:hi) — skip, handled separately
+                            continue
                         if isinstance(idx, dict) and idx.get("__type__") == "Literal":
                             idx_strs.append(str(idx.get("value", 1)))
                         elif isinstance(idx, dict):
@@ -545,7 +548,30 @@ class FortranASTToHIRPass(Pass):
                 elif isinstance(t, dict) and t.get("__type__") == "ImpliedDo":
                     body = t.get("body", {})
                     tname = body.get("name", "").lower() if isinstance(body, dict) else ""
+                elif isinstance(t, dict) and t.get("__type__") == "SubstringRef":
+                    # s(lo:hi) or arr(i)(lo:hi) — extract base name from inner target
+                    inner = t.get("target", {})
+                    if isinstance(inner, dict) and inner.get("__type__") == "ArrayRef":
+                        tname = _target_name(inner)
+                    elif isinstance(inner, dict):
+                        tname = inner.get("name", "").lower()
                 return tname
+
+            def _get_substring_bounds(t: dict):
+                """Extract (lo, hi) HirExpr from substring range, or (None, None)."""
+                if not isinstance(t, dict):
+                    return None, None
+                if t.get("__type__") == "ArrayRef":
+                    for idx in t.get("indices", []):
+                        if isinstance(idx, list) and len(idx) == 2:
+                            lo = self._convert_expr(idx[0]) if isinstance(idx[0], dict) else None
+                            hi = self._convert_expr(idx[1]) if isinstance(idx[1], dict) else None
+                            return lo, hi
+                elif t.get("__type__") == "SubstringRef":
+                    lo = self._convert_expr(t.get("start")) if isinstance(t.get("start"), dict) else None
+                    hi = self._convert_expr(t.get("end")) if isinstance(t.get("end"), dict) else None
+                    return lo, hi
+                return None, None
 
             def _target_value_count(t: dict) -> int:
                 """Number of values this target consumes."""
@@ -579,6 +605,7 @@ class FortranASTToHIRPass(Pass):
                             break
                         t = targets[target_idx]
                         tname = _target_name(t)
+                        t_lo, t_hi = _get_substring_bounds(t)
                         if not tname:
                             vi += 1
                             remaining_targets_in_group -= 1
@@ -614,14 +641,17 @@ class FortranASTToHIRPass(Pass):
                                              if isinstance(v, dict) and self._convert_expr(v) is not None]
                                 if len(remaining) > 1:
                                     pairs.append(HirDataPair(target=tname, value=remaining[0],
+                                                             target_substr_lo=t_lo, target_substr_hi=t_hi,
                                                              array_values=remaining))
                                 elif remaining:
-                                    pairs.append(HirDataPair(target=tname, value=remaining[0]))
+                                    pairs.append(HirDataPair(target=tname, value=remaining[0],
+                                                             target_substr_lo=t_lo, target_substr_hi=t_hi))
                             vi += remaining_values
                         else:
                             ve = self._convert_expr(values[vi]) if isinstance(values[vi], dict) else None
                             if ve is not None:
-                                pairs.append(HirDataPair(target=tname, value=ve))
+                                pairs.append(HirDataPair(target=tname, value=ve,
+                                                         target_substr_lo=t_lo, target_substr_hi=t_hi))
                             vi += 1
                         remaining_targets_in_group -= 1
                     group_target_start += nt
@@ -629,6 +659,7 @@ class FortranASTToHIRPass(Pass):
                 # Fallback: sequential pairing
                 for ti, t in enumerate(targets):
                     tname = _target_name(t)
+                    t_lo, t_hi = _get_substring_bounds(t)
                     vcount = _target_value_count(t)
                     if not tname:
                         vi += vcount
@@ -652,15 +683,18 @@ class FortranASTToHIRPass(Pass):
                         if len(remaining) > 1 and is_bare_ident:
                             ve = remaining[0]
                             pairs.append(HirDataPair(target=tname, value=ve,
+                                                     target_substr_lo=t_lo, target_substr_hi=t_hi,
                                                      array_values=remaining))
                         else:
                             ve = self._convert_expr(values[vi]) if isinstance(values[vi], dict) else None
                             if ve is not None:
-                                pairs.append(HirDataPair(target=tname, value=ve))
+                                pairs.append(HirDataPair(target=tname, value=ve,
+                                                         target_substr_lo=t_lo, target_substr_hi=t_hi))
                     elif vi < len(values):
                         ve = self._convert_expr(values[vi]) if isinstance(values[vi], dict) else None
                         if ve is not None:
-                            pairs.append(HirDataPair(target=tname, value=ve))
+                            pairs.append(HirDataPair(target=tname, value=ve,
+                                                     target_substr_lo=t_lo, target_substr_hi=t_hi))
                     vi += 1
             if pairs:
                 return HirDataStmt(pairs=pairs, label=label)

@@ -464,7 +464,7 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     common_entry_decls, _, _ = build_common_bindings(
         common_blocks, entry_skip_names, entry_param_names_all,
         unit_common_block_names=entry_common_block_names)
-    entry_body = common_entry_decls + entry_body
+    entry_early_decls = common_entry_decls
 
     # ── ASSIGN tracking variable declarations ──
     from src.hir.nodes import HirGoto as _HirGoto
@@ -502,6 +502,7 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
         name=func_name,
         return_type=ret_type,
         params=entry_params,
+        early_decls=entry_early_decls,
         body=entry_body,
     )
 

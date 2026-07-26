@@ -868,7 +868,21 @@ class LowerToCppIRPass(Pass):
         # (COMMON section already declares them)
         body = [s for s in body
                 if not (isinstance(s, CppVarDecl) and s.name.lower() in (safe_comm_names - param_names))]
-        body = common_body + body
+
+        # Move COMMON bindings to early_decls so they are emitted BEFORE the
+        # void* dereference block (which may reference COMMON variables).
+        early_decls = common_body
+        _remaining = []
+        for _s in body:
+            _ctype = getattr(_s, 'type', None)
+            if (isinstance(_s, CppVarDecl) and isinstance(_ctype, CppArrayType) and
+                    any(_ext in safe_comm_names for _ext in _ctype.extents)):
+                # Defer array decls whose extents reference COMMON variables
+                # so they appear after early_decls (which includes COMMON bindings).
+                early_decls.append(_s)
+            else:
+                _remaining.append(_s)
+        body = _remaining
 
         # Deduplicate CppVarDecls (may come from both implicit_decls and lowered body)
         seen_var_decls = set()
@@ -1058,6 +1072,7 @@ class LowerToCppIRPass(Pass):
             name=func_name,
             return_type=ret_type,
             params=params,
+            early_decls=early_decls,
             body=body,
             is_program=is_prog,
         )]

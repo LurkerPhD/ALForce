@@ -101,6 +101,33 @@ def _run_claude(prompt: str, env: Optional[dict] = None,
     return _stream_process(proc)
 
 
+def _run_opencode(prompt: str, env: Optional[dict] = None,
+                  cwd: Optional[str] = None,
+                  continue_session: bool = True) -> int:
+    """调用 opencode run 非交互模式。"""
+    cmd = ["opencode", "run", prompt, "--format", "default"]
+    if continue_session:
+        cmd.append("--continue")
+    print(f"Running opencode with cmd: {' '.join(cmd)}")
+    proc_env = None
+    if env:
+        base = dict(__import__('os').environ)
+        base.update(env)
+        proc_env = base
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
+        text=True,
+        bufsize=1,
+        universal_newlines=True,
+        env=proc_env,
+        cwd=cwd,
+    )
+    return _stream_process(proc)
+
+
 def _run_codex(prompt: str, env: Optional[dict] = None,
                cwd: Optional[str] = None,
                continue_session: bool = True,
@@ -179,9 +206,11 @@ def run_agent(prompt: str, *, agent: str = "codex",
         return _run_codex(prompt, env=merged_env if merged_env else None, cwd=cwd, **kwargs)
     elif agent == "claude":
         return _run_claude(prompt, env=merged_env if merged_env else None, cwd=cwd, **kwargs)
+    elif agent == "opencode":
+        return _run_opencode(prompt, env=merged_env if merged_env else None, cwd=cwd, **kwargs)
     else:
         raise ValueError(
-            f"Unknown agent: {agent!r}. Expected 'copilot', 'codex', or 'claude'."
+            f"Unknown agent: {agent!r}. Expected 'copilot', 'codex', 'claude', or 'opencode'."
         )
 
 
@@ -191,7 +220,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="通用 Agent 接口")
     ap.add_argument("prompt", help="发送给 agent 的提示文本")
     ap.add_argument("--agent", default="codex",
-                    choices=("copilot", "codex", "claude"),
+                    choices=("copilot", "codex", "claude", "opencode"),
                     help="后端 agent (默认: copilot)")
     ap.add_argument("--sandbox", default="workspace-write",
                     help="codex sandbox 策略 (默认: workspace-write)")

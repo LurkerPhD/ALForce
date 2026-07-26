@@ -1247,25 +1247,26 @@ def _lower_hir_data(stmt, hu, ctx: LowerContext) -> Optional[List[CppStatement]]
                 from src.cpp_ir.expressions import CppFortranArrayRef
                 gs = ctx.global_symbols
                 tsym = gs.get(target_base) if gs else None
+                target_name = tsym.cpp_name if tsym and tsym.cpp_name else pair.target
                 use_element_assign = (tsym and isinstance(tsym.cpp_type, _CArrDt))
                 if use_element_assign:
                     for vi, ve in enumerate(val_exprs):
                         idx = CppLiteral(value=str(vi + 1), lit_type="INTEGER")
                         stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
-                            left=CppFortranArrayRef(name=pair.target, indices=[idx]),
+                            left=CppFortranArrayRef(name=target_name, indices=[idx]),
                             op=" = ",
                             right=ve)))
                 else:
-                    from src.cpp_ir.expressions import CppInitializerList
                     stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
-                        left=CppVariableRef(name=pair.target),
+                        left=CppVariableRef(name=target_name),
                         op=" = ",
                         right=CppInitializerList(elements=val_exprs))))
         else:
             val_expr = lower_expr(pair.value, ctx)
             if val_expr is not None:
+                target_name = tsym.cpp_name if tsym and tsym.cpp_name else pair.target
                 stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
-                    left=CppVariableRef(name=pair.target),
+                    left=CppVariableRef(name=target_name),
                     op=" = ",
                     right=val_expr)))
     return stmts if stmts else None

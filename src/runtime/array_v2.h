@@ -76,7 +76,23 @@ struct arr {
     arr() { _lb.fill(1); }
     arr(const arr&) = default;
     arr(arr&&) = default;
-    arr& operator=(const arr&) = default;
+
+    arr& operator=(const arr& other) {
+        if ((const void*)this == (const void*)&other) return *this;
+        _dims = other._dims;
+        _lb = other._lb;
+        if (_is_view()) {
+            // View: write other's elements INTO the view's memory
+            int total = capacity();
+            const T* src = other._is_view() ? other._view_ptr : other._data.data();
+            std::copy(src, src + total, _view_ptr);
+        } else {
+            // Owning: deep-copy data
+            _data = other._data;
+            _view_ptr = nullptr;
+        }
+        return *this;
+    }
     arr& operator=(arr&&) = default;
 
     // Owning: construct with dimensions, zero-initialized

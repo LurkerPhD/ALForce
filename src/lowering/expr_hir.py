@@ -18,7 +18,7 @@ from src.cpp_ir.expressions import (
     CppMemberAccess, CppSubstringRef, CppSliceRef,
     CppInitializerList, CppParenExpr, CppDataRef, CppAddrOf,
     CppReinterpretCast, CppStringLen, CppFortranArrayRef,
-    CppCommaExpr,
+    CppCommaExpr, CppLambdaExpr,
 )
 from src.cpp_ir.cpp_types import CppStringType, CppFundamentalType, CppType
 from src.abi.mangle import safe_ident as _safe_ident
@@ -546,33 +546,52 @@ def _lower_array_constructor(expr, ctx: LowerContext) -> CppExpression:
 
 
 def _lower_implied_do(expr, ctx: LowerContext) -> CppExpression:
-    """Convert HirImpliedDo — expand at compile time if bounds are literal."""
+    """Convert HirImpliedDo to f2c::ido(...) runtime call.
+
+    Generates::
+
+        f2c::ido(start, end, [&](int i){ return body_expr; })
+        f2c::ido(start, end, step, [&](int i){ return body_expr; })
+
+    The runtime ``f2c::ido`` helper (``f2c_implied_do.h``) wraps a callable
+    with ``for_each()``, which integrates with the ``f2c::write()`` chain to
+    stream values one by one.
+    """
     body_exprs = [lower_expr(e, ctx) for e in expr.body]
     if not body_exprs and expr.var:
+        # Bare variable like (i, i=1,5) — loop variable is the value
         body_exprs = [CppVariableRef(name=expr.var.lower())]
 
     start = lower_expr(expr.start, ctx)
     end = lower_expr(expr.end, ctx)
     step = lower_expr(expr.step, ctx) if expr.step else None
 
-    if start and end and body_exprs:
-        try:
-            s_val = int(start.render())
-            e_val = int(end.render())
-            s_step = int(step.render()) if step else 1
-            expanded: List[str] = []
-            for val in range(s_val, e_val + 1, s_step):
-                for be in body_exprs:
-                    be_str = be.render()
-                    expanded.append(be_str.replace(expr.var.lower(), str(val)))
-            # Compile-time expanded list → return as literal list text
-            return CppLiteral(value=", ".join(expanded))
-        except (ValueError, TypeError):
-            pass
-        be_str = ", ".join(b.render() for b in body_exprs)
-        return CppLiteral(value=f"/* implied do: {expr.var}={start.render()},{end.render()} */ {be_str}")
+    if not (start and end and body_exprs):
+        return CppLiteral(value="0")
 
-    return CppLiteral(value="0")
+    # Build lambda body: single expr → return it; multiple → std::make_tuple
+    if len(body_exprs) == 1:
+        body_inner = body_exprs[0]
+    else:
+        args = ", ".join(b.render() for b in body_exprs)
+        body_inner = CppLiteral(value=f"std::make_tuple({args})")
+
+    # Lambda: [&](int i){ return body; }
+    lam = CppLambdaExpr(
+        capture="&",
+        params=[f"int {expr.var.lower()}"],
+        body=body_inner,
+    )
+
+    # f2c::ido(start, end, lambda) or f2c::ido(start, end, step, lambda)
+    ido_args = [start, end]
+    if step:
+        step_val = step.render()
+        if step_val != "1":
+            ido_args.append(step)
+    ido_args.append(lam)
+
+    return CppFunctionCall(name="f2c::ido", args=ido_args)
 
 
 def _lower_member_access(expr, ctx: LowerContext) -> CppExpression:

@@ -453,6 +453,25 @@ class CppPtrAdd(CppExpression):
 
 
 @dataclass
+class CppLambdaExpr(CppExpression):
+    """Inline C++ lambda: [&](params) { return body; }.
+
+    Used for f2c::ido() and other cases where a runtime callable
+    argument is needed.  Captures by reference (``[&]``) by default.
+    """
+    capture: str = "&"
+    params: List[str] = field(default_factory=list)
+    body: Optional[CppExpression] = None
+    return_type: str = ""
+
+    def render(self, emit_type: EmitTypeFn = None) -> str:
+        param_str = ", ".join(self.params)
+        body_str = self.body.render(emit_type) if self.body else ""
+        ret = f" -> {self.return_type}" if self.return_type else ""
+        return f"[{self.capture}]({param_str}){ret}{{ return {body_str}; }}"
+
+
+@dataclass
 class CppCommaExpr(CppExpression):
     """(a, b) — comma expression (for subroutine ENTRY calls returning void)."""
     left: CppExpression = None

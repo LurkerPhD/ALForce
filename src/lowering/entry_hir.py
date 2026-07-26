@@ -137,8 +137,7 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     pass_inst._current_unit_params = {hp.name.lower() for hp in entry.params}
     # Temporarily override has_alt_return for entry context (restore later)
     saved_has_alt_return = getattr(pass_inst, '_current_has_alt_return', False)
-    if has_alt_return:
-        pass_inst._current_has_alt_return = True
+    pass_inst._current_has_alt_return = has_alt_return
     if body_index < 0 or body_index >= len(hu.body):
         body_index = len(hu.body)
     for i in range(body_index, end_idx):
@@ -271,7 +270,7 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     # Inherit parent params as local variables
     for hp in hu.params:
         pname = hp.name.lower()
-        if pname in skip_names or pname in existing_var_names:
+        if not pname or pname in skip_names or pname in existing_var_names:
             continue
         ptype = hp.cpp_type
         if ptype is None or (hasattr(ptype, 'name') and ptype.name == 'void'):
@@ -373,6 +372,9 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
         if lbl and lbl in all_entry_targets and lbl not in entry_body_labels:
             pre_body_label_positions.append((i, lbl))
     pre_body_label_positions.sort()
+    # Save context for entry body - these labels go into the entry function
+    _saved_label_har = getattr(pass_inst, '_current_has_alt_return', False)
+    pass_inst._current_has_alt_return = has_alt_return
     for idx, (pos, lbl_val) in enumerate(pre_body_label_positions):
         # Range end: next label position, or body_index
         if idx + 1 < len(pre_body_label_positions):
@@ -391,6 +393,8 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                     label_stmts.extend(lowered)
                 else:
                     label_stmts.append(lowered)
+    # Restore context for parent body processing
+    pass_inst._current_has_alt_return = _saved_label_har
 
     entry_body = inherited_decls + entry_implicit_decls + entry_body + label_stmts
 

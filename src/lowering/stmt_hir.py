@@ -650,7 +650,10 @@ def _lower_hir_return(stmt, hu, ctx: LowerContext) -> List[CppStatement]:
 
     # ── Alternate return ──
     if stmt.alternate_index > 0:
-        return [CppReturn(value=str(stmt.alternate_index))]
+        if ctx.has_alt_return:
+            return [CppReturn(value=str(stmt.alternate_index))]
+        # ENTRY point without alt-return capability: treat as plain return
+        return [CppReturn(value="")]
     if stmt.alternate_var and (is_func or ctx.has_alt_return):
         # Variable alternate return: return <var>;
         # Only emit for functions/alt-return contexts (not void subroutine dead code)

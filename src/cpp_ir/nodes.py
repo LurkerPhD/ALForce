@@ -352,6 +352,8 @@ class CppWriteStmt(CppStatement):
     advance: str = ""
     rec: Optional[str] = None
     internal_file: Optional[str] = None
+    internal_file_lo: Optional[int] = None   # substring range start (1-based)
+    internal_file_hi: Optional[int] = None   # substring range end (1-based, inclusive)
     nml_group: str = ""
     namelist_vars: List[str] = field(default_factory=list)
     unformatted: bool = False

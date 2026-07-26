@@ -190,12 +190,24 @@ def lower_io(stmt, ctx: LowerContext,
     # ── Internal file detection ──
     internal_file = stmt.internal_file
     internal_file_str = ""
+    internal_file_lo = None
+    internal_file_hi = None
     if internal_file is not None:
         if hasattr(internal_file, 'name'):
             iname = internal_file.name.lower()
             if _is_char_var(iname, ctx):
-                # Character array internal file: use first element (record 1)
-                if _is_char_array(iname, ctx):
+                # Check for substring range
+                indices = getattr(internal_file, 'indices', None)
+                if indices and len(indices) == 1 and isinstance(indices[0], (list, tuple)) and len(indices[0]) == 2:
+                    # Substring range: buf(lo:hi) — only handle constant bounds
+                    lo_hir, hi_hir = indices[0]
+                    if hasattr(lo_hir, 'value') and hasattr(hi_hir, 'value'):
+                        internal_file_lo = int(lo_hir.value)
+                        internal_file_hi = int(hi_hir.value)
+                        internal_file_str = iname
+                    else:
+                        internal_file_str = iname  # fallback: whole-string
+                elif _is_char_array(iname, ctx):
                     internal_file_str = f"{iname}(1)"
                 else:
                     internal_file_str = iname
@@ -206,7 +218,19 @@ def lower_io(stmt, ctx: LowerContext,
             if iname:
                 iname_lower = iname.lower()
                 if _is_char_var(iname_lower, ctx):
-                    if _is_char_array(iname_lower, ctx):
+                    # Check for substring range: ArrayRef with 2-element index
+                    indices = internal_file.get('indices', [])
+                    if len(indices) == 1 and isinstance(indices[0], (list, tuple)) and len(indices[0]) == 2:
+                        lo_node, hi_node = indices[0]
+                        # Only handle compile-time constant bounds (Literal nodes with 'value')
+                        if isinstance(lo_node, dict) and isinstance(hi_node, dict) \
+                           and 'value' in lo_node and 'value' in hi_node:
+                            internal_file_lo = int(lo_node['value'])
+                            internal_file_hi = int(hi_node['value'])
+                            internal_file_str = iname_lower
+                        else:
+                            internal_file_str = iname_lower  # fallback: whole-string
+                    elif _is_char_array(iname_lower, ctx):
                         internal_file_str = f"{iname_lower}(1)"
                     else:
                         internal_file_str = iname_lower
@@ -237,7 +261,8 @@ def lower_io(stmt, ctx: LowerContext,
     if io_type in ("WRITE", "PRINT"):
         return _lower_write(stmt, ctx, unit, fmt, item_exprs,
                            iostat_var, err_label, end_label, advance,
-                           rec_str, internal_file_str)
+                           rec_str, internal_file_str,
+                           internal_file_lo, internal_file_hi)
     elif io_type == "READ":
         return _lower_read(stmt, ctx, unit, fmt, item_exprs,
                           iostat_var, err_label, end_label,
@@ -275,7 +300,9 @@ def _lower_write(stmt, ctx: LowerContext,
                  item_exprs: List[CppExpression],
                  iostat_var: str, err_label: int,
                  end_label: int, advance: str,
-                 rec_str: str, internal_file_str: str) -> List[CppStatement]:
+                 rec_str: str, internal_file_str: str,
+                 internal_file_lo: Optional[int] = None,
+                 internal_file_hi: Optional[int] = None) -> List[CppStatement]:
     """Lower WRITE/PRINT to CppWriteStmt."""
     is_print = stmt.io_type.upper() == "PRINT"
     actual_unit = "6" if is_print else unit
@@ -302,6 +329,8 @@ def _lower_write(stmt, ctx: LowerContext,
         advance=advance,
         rec=rec_str if rec_str else None,
         internal_file=internal_file_str if internal_file_str else None,
+        internal_file_lo=internal_file_lo,
+        internal_file_hi=internal_file_hi,
         nml_group=nml_group,
         namelist_vars=namelist_vars,
         unformatted=unformatted,

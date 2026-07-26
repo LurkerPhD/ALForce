@@ -2556,12 +2556,18 @@ struct sprintf_builder {
     char _buf[512];
     size_t _pos;
     bool parsed = false;
+    bool is_range = false;            // true → write to substring range
+    size_t _range_lo = 1;             // substring start (1-based)
+    size_t _range_hi = N;             // substring end (1-based, inclusive)
     int nspec = 0;
     int spec_idx = 0;
     std::string specs[32];
 
     sprintf_builder(fstring<N>& t, const char* f)
         : target(t), fmt(f), _pos(0) { _buf[0] = '\0'; }
+
+    sprintf_builder(fstring<N>& t, size_t lo, size_t hi, const char* f)
+        : target(t), fmt(f), _pos(0), is_range(true), _range_lo(lo), _range_hi(hi) { _buf[0] = '\0'; }
 
     sprintf_builder(const sprintf_builder&) = delete;
     sprintf_builder& operator=(const sprintf_builder&) = delete;
@@ -2719,17 +2725,29 @@ struct sprintf_builder {
 
     // ── Destructor: copy to target ──
     ~sprintf_builder() {
-        // Use _pos (bytes written including A format binary data) instead of
-        // strlen, because A format may write NUL bytes into the buffer.
-        std::memset(target.data(), ' ', N);
-        size_t copy = _pos < N ? _pos : N;
-        std::memcpy(target.data(), _buf, copy);
+        if (is_range) {
+            // Substring mode: only overwrite target[_range_lo.._range_hi]
+            target.write_substr(_range_lo, _range_hi, _buf, _pos);
+        } else {
+            // Whole-variable mode: space-pad then copy formatted content
+            std::memset(target.data(), ' ', N);
+            size_t copy = _pos < N ? _pos : N;
+            std::memcpy(target.data(), _buf, copy);
+        }
     }
 };
 
 template<size_t N>
 inline sprintf_builder<N> sprintf(fstring<N>& target, const char* fmt) {
     return sprintf_builder<N>(target, fmt);
+}
+
+// Substring range sprintf: f2c::sprintf(buf, lo, hi, "(i3)"), val;
+// Overwrites only target[lo..hi] (1-based, inclusive), preserving
+// characters outside the range.
+template<size_t N>
+inline sprintf_builder<N> sprintf(fstring<N>& target, size_t lo, size_t hi, const char* fmt) {
+    return sprintf_builder<N>(target, lo, hi, fmt);
 }
 
 // ── List-directed sprintf (no format string) ──

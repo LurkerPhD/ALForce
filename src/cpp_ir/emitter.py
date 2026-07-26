@@ -52,7 +52,13 @@ def _c_fmt(fmt: str) -> str:
         return fmt
     # Fortran single-quoted literal → C++ double-quoted string
     if fmt.startswith("'") and fmt.endswith("'"):
-        return '"' + fmt[1:-1] + '"'
+        inner = fmt[1:-1]
+        # Unescape '' → ' (Fortran string literal escaping).
+        # The runtime's fortran_format_to_printf expects raw format
+        # content, not Fortran-escaped string delimiters.  Without
+        # this, '' → empty string literal instead of one ' char.
+        inner = inner.replace("''", "'")
+        return '"' + inner + '"'
     # Parenthesized or bare format string from FORMAT label → wrap in quotes
     return '"' + fmt + '"'
 
@@ -195,10 +201,17 @@ def _emit_write(stmt: CppWriteStmt, lines: List[str], indent: int):
     fmt = _c_fmt(fmt)  # Fortran single-quoted → C++ double-quoted
     if stmt.internal_file:
         # Internal WRITE: f2c::sprintf(char_var, fmt), items;
-        if not fmt or fmt == "*":
-            chain = f"f2c::sprintf({stmt.internal_file})"
+        # OR for substring: f2c::sprintf(char_var, lo, hi, fmt), items;
+        if stmt.internal_file_lo is not None and stmt.internal_file_hi is not None:
+            if not fmt or fmt == "*":
+                chain = f"f2c::sprintf({stmt.internal_file}, {stmt.internal_file_lo}, {stmt.internal_file_hi})"
+            else:
+                chain = f'f2c::sprintf({stmt.internal_file}, {stmt.internal_file_lo}, {stmt.internal_file_hi}, {fmt})'
         else:
-            chain = f'f2c::sprintf({stmt.internal_file}, {fmt})'
+            if not fmt or fmt == "*":
+                chain = f"f2c::sprintf({stmt.internal_file})"
+            else:
+                chain = f'f2c::sprintf({stmt.internal_file}, {fmt})'
         item_renders = [item.render(emit_type) for item in stmt.items if item is not None]
         if item_renders:
             lines.append(I + f"{chain}, {', '.join(item_renders)};")

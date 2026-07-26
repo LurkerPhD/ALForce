@@ -156,13 +156,12 @@ def _lower_literal(expr) -> CppExpression:
 
     elif lit_type == "HOLLERITH":
         # Hollerith constants: pack into f2c::hollerith<f2c_integer>("text")
-        # The runtime template handles INTEGER / CHARACTER context transparently.
+        # The runtime template handles INTEGER padding transparently.
         h_str = str(value)
         m = re.match(r'(\d+)H(.*)', h_str, re.IGNORECASE)
         if m:
             count = int(m.group(1))
             chars = m.group(2)[:count]
-            chars = chars[:8].ljust(8, ' ')  # pad to 8 bytes (f2c_integer width)
             chars = chars.replace("\\", "\\\\").replace('"', '\\"')
             return CppFunctionCall(
                 name="f2c::hollerith<f2c_integer>",

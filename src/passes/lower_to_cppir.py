@@ -663,7 +663,16 @@ class LowerToCppIRPass(Pass):
 
         # Inject declarations for implicit vars that were not explicitly declared
         # Filter out vars already in declared (e.g. from module USE imports)
-        filtered_implicit = {k: v for k, v in unit_implicit.items() if k not in declared}
+        # Also filter out ENTRY-only params (they belong to entry points, not main body)
+        entry_only_params: Set[str] = set()
+        if hu.entries:
+            main_param_names = {hp.name.lower() for hp in hu.params if hp.name}
+            for entry in hu.entries:
+                for hp in entry.params:
+                    if hp.name and hp.name.lower() not in main_param_names:
+                        entry_only_params.add(hp.name.lower())
+        skip_implicit = set(declared.keys()) | entry_only_params
+        filtered_implicit = {k: v for k, v in unit_implicit.items() if k not in skip_implicit}
         implicit_decls = self._build_implicit_decls(filtered_implicit, hu.body, body, ctx)
         body = implicit_decls + body
 

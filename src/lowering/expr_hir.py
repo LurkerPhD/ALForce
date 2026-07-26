@@ -379,6 +379,7 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
             # (more reliable than the global_symbol which may be overwritten
             # by a scalar declaration in a different unit).
             is_assumed_ptr = False
+            _param_is_arr = False
             for hu in ctx.all_hir_units:
                 if hu.name.lower() == ctx.unit_name:
                     for hp in getattr(hu, 'params', []):
@@ -386,6 +387,7 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
                             _p_type = getattr(hp, 'cpp_type', None)
                             if isinstance(_p_type, _CAT):
                                 is_assumed_ptr = getattr(_p_type, 'is_assumed_size', False)
+                                _param_is_arr = True
                             break
                     break
             if not is_assumed_ptr:
@@ -396,6 +398,14 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
                 )
             if is_assumed_ptr:
                 return CppArrayRef(name=name, indices=adj_indices)
+            # Non-assumed-size array params are wrapped in f2c::arr by
+            # the void* deref block → use operator() via CppFortranArrayRef.
+            # Use HirParam type (more reliable than global_symbols which may
+            # be contaminated by ENTRY params with different types).
+            if not _param_is_arr:
+                _param_is_arr = isinstance(_cpp_t, _CAT)
+            if _param_is_arr:
+                return CppFortranArrayRef(name=safe_name, indices=indices)
             return CppArrayRef(name=f"(&{name})", indices=adj_indices)
         return CppArrayRef(name=safe_name, indices=adj_indices)
 

@@ -206,9 +206,13 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                     if hasattr(cb, 'members')
                     for m in cb.members if hasattr(m, 'name') and m.name}
     entry_param_names = {hp.name.lower() for hp in entry.params}
+    # Skip variables that are params of the parent subroutine but NOT of this
+    # ENTRY — they belong to the main entry, not inherited into the ENTRY function.
+    parent_param_names = {hp.name.lower() for hp in hu.params if hp.name}
+    parent_only_params = parent_param_names - entry_param_names
     # SAVE'd variables hoisted to file-level statics — skip local redecl
     static_names = {gv.name.lower() for gv in file_static_vars}
-    skip_names_raw = common_names | entry_param_names | static_names
+    skip_names_raw = common_names | entry_param_names | static_names | parent_only_params
     # Also include safe-identified variants (e.g. C++ keyword 'int' → 'int_')
     # since _lower_hir_decl produces CppVarDecl names via _safe_ident()
     skip_names = skip_names_raw | {_safe_ident(n) for n in skip_names_raw}

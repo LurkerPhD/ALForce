@@ -199,8 +199,11 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
         # Skip function/entry names — they are return variables, not locals
         if vname_lower == parent_func_name_lower or vname_lower in all_entry_names_lower:
             continue
-        if vname_lower not in existing_var_names and vname_lower not in entry_param_names_lower:
-            gs_sym = gs.get(vname_lower)
+        # Use cpp_name from DeclResolutionPass (handles intrinsic name collisions
+        # like ALL → all_), fall back to safe_ident for C++ keyword safety.
+        gs_sym = gs.get(vname_lower)
+        safe_name = gs_sym.cpp_name if gs_sym and gs_sym.cpp_name else _safe_ident(vname_lower)
+        if safe_name.lower() not in existing_var_names and vname_lower not in entry_param_names_lower:
             cpp_type = gs_sym.cpp_type if gs_sym else None
             if is_void_cpp_type(cpp_type):
                 continue
@@ -208,10 +211,11 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                 extents = [str(d.upper) if d.upper and d.upper > 0 else "0" for d in gs_sym.dimensions]
                 arr_type = CppArrayType(element_type=cpp_type, extents=extents)
                 entry_implicit_decls.append(CppVarDecl(
-                    name=_safe_ident(vname_lower), type=arr_type))
+                    name=safe_name, type=arr_type))
             else:
                 entry_implicit_decls.append(CppVarDecl(
-                    name=_safe_ident(vname_lower), type=cpp_type, init="{0}"))
+                    name=safe_name, type=cpp_type, init="{0}"))
+            existing_var_names.add(safe_name.lower())
             existing_var_names.add(vname_lower)
 
     # Add parent function's return variable
@@ -232,7 +236,6 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
             continue
         ptype = hp.cpp_type
         if ptype is None or (hasattr(ptype, 'name') and ptype.name == 'void'):
-            gs = getattr(ctx, 'global_symbols', {})
             gs_sym = gs.get(pname)
             if gs_sym and gs_sym.cpp_type:
                 ptype = gs_sym.cpp_type
@@ -240,13 +243,21 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                 first = pname[0] if pname else 'i'
                 type_name = "f2c_integer" if first in 'ijklmn' else "f2c_real"
                 ptype = CppFundamentalType(type_name, ctx.int_width if first in 'ijklmn' else ctx.real_width)
+        # Use cpp_name from DeclResolutionPass when available (handles intrinsic
+        # name collisions like INDEX → index_), fall back to safe_ident for
+        # C++ keyword safety.
+        gs_sym = gs.get(pname)
+        safe_name = gs_sym.cpp_name if gs_sym and gs_sym.cpp_name else _safe_ident(pname)
+        if safe_name.lower() in existing_var_names:
+            continue
         # For array types, use constructor-based init with extents (no brace init)
         if isinstance(ptype, CppArrayType) and ptype.extents:
             entry_implicit_decls.append(CppVarDecl(
-                name=_safe_ident(pname), type=ptype))
+                name=safe_name, type=ptype))
         else:
             entry_implicit_decls.append(CppVarDecl(
-                name=_safe_ident(pname), type=ptype, init="{0}"))
+                name=safe_name, type=ptype, init="{0}"))
+        existing_var_names.add(safe_name.lower())
         existing_var_names.add(pname)
 
     # ── Label definitions referenced from entry body ──

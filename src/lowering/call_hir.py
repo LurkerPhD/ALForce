@@ -67,10 +67,11 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
         ea = _expr(a)
         arg_expr = _lower_arg_expr(ea, ctx)
         abi = getattr(a, 'arg_abi', '') or "scalar"
+        chl = getattr(a, 'char_len', 0)
 
         wrapped, xtra, temp_counter, second = wrap_call_arg(
             abi, arg_expr, ea, temp_counter,
-            char_len=getattr(a, 'char_len', 0))
+            char_len=chl)
         extra_stmts.extend(xtra)
         call_args.append(wrapped)
         if second is not None:
@@ -87,10 +88,16 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
 
     func_hu = next((hu for hu in ctx.all_hir_units if hu.name.lower() == name), None)
     if func_hu:
-        # Count only non-alt-return params (alt returns use return-value mechanism)
+        # Count only non-alt-return params (alt returns use return-value mechanism).
+        # Account for hidden CHARACTER*(*) length params that are injected after
+        # their corresponding argument in the call args list.
         real_param_count = sum(1 for hp in func_hu.params
                                if hp.name and not hp.is_alternate_return)
-        for _ in range(max(0, real_param_count - len(call_args))):
+        # Add hidden CHARACTER*(*) length params to the expected count
+        hidden_count = sum(1 for hp in func_hu.params
+                          if hp.name and hp.is_assumed_char)
+        expected_count = real_param_count + hidden_count
+        for _ in range(max(0, expected_count - len(call_args))):
             call_args.append(_NULLPTR)
     call_counts = getattr(ctx, 'call_arg_counts', {}) or {}
     max_args = call_counts.get(name, -1)

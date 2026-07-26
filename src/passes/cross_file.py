@@ -95,7 +95,7 @@ class CrossFileIncludePass(Pass):
         for stmt in body:
             if not isinstance(stmt, dict):
                 continue
-            if stmt.get("__type__") == "Call":
+            if stmt.get("__type__") in ("Call", "FunctionCall"):
                 cname = stmt.get("name", "").lower()
                 # Skip call targets that are dummy arguments (function pointers)
                 if cname in unit_param_names:
@@ -109,7 +109,7 @@ class CrossFileIncludePass(Pass):
                     if hdr and hdr not in includes:
                         includes.append(f'"{hdr}"')
                 elif not def_fid:
-                    # Skip intrinsic subroutine names
+                    # Skip intrinsic subroutine/function names
                     from src.ast_nodes import INTRINSIC_NAMES
                     if cname.upper() in INTRINSIC_NAMES:
                         continue
@@ -124,15 +124,13 @@ class CrossFileIncludePass(Pass):
                         fdecl = f"f2c_integer {cname}_(void)"
                     if fdecl not in forward_decls:
                         forward_decls.append(fdecl)
-            # Recurse into nested bodies
+            # Recurse into all dict/list children to find nested calls
             for val in stmt.values():
                 if isinstance(val, list):
                     self._scan_body(val, current_fid, includes, forward_decls,
                                     func_def_file, file_id_to_header, call_arg_counts,
                                     unit_param_names, interface_map)
-                elif isinstance(val, dict) and "body" in val:
-                    blist = val["body"]
-                    if isinstance(blist, list):
-                        self._scan_body(blist, current_fid, includes, forward_decls,
-                                        func_def_file, file_id_to_header, call_arg_counts,
-                                        unit_param_names, interface_map)
+                elif isinstance(val, dict):
+                    self._scan_body([val], current_fid, includes, forward_decls,
+                                    func_def_file, file_id_to_header, call_arg_counts,
+                                    unit_param_names, interface_map)

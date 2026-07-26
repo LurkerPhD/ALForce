@@ -116,6 +116,7 @@ class FortranASTToHIRPass(Pass):
                         vname = vi.get("name", "").lower()
                         if has_dim_attr or vi.get("dimension", []) or dimensions:
                             self._known_arrays.add(vname)
+
             # Also handle DIMENSION-only statements
             if isinstance(node, dict) and node.get("__type__") == "Dimension":
                 for vi in node.get("variables", []):

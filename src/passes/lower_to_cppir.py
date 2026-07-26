@@ -491,15 +491,10 @@ class LowerToCppIRPass(Pass):
         # Store as instance attr for use in downstream processing
         pass  # call targets now stored in _all_call_targets at file level
 
-        # ── Pre-populate declared from global_symbols (single source for types) ──
+        # ── Capture implicit types for this unit (used later by build_implicit_decls) ──
         gs = getattr(ctx, 'global_symbols', {})
         implicit_types = getattr(ctx, 'implicit_types', {}) or {}
         unit_implicit = implicit_types.get((file_id, hu.name), {})
-        for vname in unit_implicit:
-            if vname.lower() not in declared:
-                gs_sym = gs.get(vname.lower())
-                if gs_sym and not is_void_cpp_type(gs_sym.cpp_type):
-                    declared[vname.lower()] = gs_sym.cpp_type
 
         # ── Pre-populate declared from module USE imports ──
         if not is_mod:
@@ -522,9 +517,15 @@ class LowerToCppIRPass(Pass):
         self._current_has_alt_return = has_alt_return
 
         # ── Lower body ──
-        # For units with ENTRY points, the main function body includes ALL code
-        # (not trimmed) so labels jumped to from the main entry are defined.
-        main_body = hu.body
+        # If unit has ENTRY points, trim main body to before the first entry
+        # so entry-specific code (which references entry-only params) is not
+        # included in the main function body. Each entry point gets its own
+        # standalone C++ function via lower_entry() below.
+        if hu.entries:
+            first_entry_idx = min(e.body_index for e in hu.entries)
+            main_body = hu.body[:first_entry_idx]
+        else:
+            main_body = hu.body
 
         body = self._lower_hir_body(main_body, hu, ctx, declared)
 
@@ -537,9 +538,6 @@ class LowerToCppIRPass(Pass):
             if hasattr(s, 'is_assigned') and s.is_assigned:
                 if hasattr(s, 'label_variable') and s.label_variable:
                     f2c_assign_vars.add(s.label_variable.lower())
-
-        # If unit has ENTRY points, trim main body to before the first entry
-        # (now done above at HIR level before lowering)
 
         # Deduplicate CppVarDecls: PARAMETER wins over previous declarations.
         seen_var_decls = set()

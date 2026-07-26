@@ -283,6 +283,30 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
             adj_indices.append(CppLiteral(value=f"({r} - 1)"))
         return CppArrayRef(name=name, indices=adj_indices)
 
+    # Use C-style array subscript for variables whose C++ type is NOT an
+    # f2c::arr wrapper (scalar fundamental types like f2c_integer&).
+    # These are typically dummy array arguments passed as scalar refs
+    # via void* ABI — they don't support operator().
+    from src.cpp_ir.cpp_types import CppArrayType as _CAT
+    _cpp_t = getattr(sym, 'cpp_type', None) if sym else None
+    is_param = name in ctx.unit_params
+    use_cstyle = (
+        _cpp_t is None
+        or (not isinstance(_cpp_t, _CAT)
+            and getattr(_cpp_t, 'name', '') not in ('', 'void')
+            and 'arr' not in getattr(_cpp_t, 'name', ''))
+        or (isinstance(_cpp_t, _CAT) and is_param)
+    )
+    if use_cstyle:
+        adj_indices = []
+        for idx in indices:
+            r = idx.render()
+            adj_indices.append(CppLiteral(value=f"({r} - 1)"))
+        # For parameters, use pointer arithmetic: (&name)[idx]
+        if is_param:
+            return CppArrayRef(name=f"(&{safe_name})", indices=adj_indices)
+        return CppArrayRef(name=safe_name, indices=adj_indices)
+
     return CppFortranArrayRef(
         name=safe_name,
         indices=indices,

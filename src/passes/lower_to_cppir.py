@@ -368,13 +368,55 @@ class LowerToCppIRPass(Pass):
         # ── MODULE ──
         # Module itself is not a callable — process its CONTAINS subprograms
         # and wrap them in a namespace.
+        # Also emit module-level variables as file-scope globals.
         if is_mod:
+            from src.hir.nodes import HirDataStmt, HirDeclaration as _HirD
             mod_funcs = []
+            # ── Emit module-level variables as file-scope globals ──
+            module_vars = getattr(ctx, 'module_vars', {}) or {}
+            mv_list = module_vars.get(name, [])
+            module_global_names = set()
+            # First pass: collect DATA initial values
+            data_inits = {}
+            for stmt in hu.body:
+                if isinstance(stmt, HirDataStmt):
+                    for pair in stmt.pairs:
+                        target_low = pair.target.lower()
+                        target_base = target_low.split('(')[0] if '(' in target_low else target_low
+                        if pair.value is not None and hasattr(pair.value, 'value'):
+                            v = pair.value.value
+                            data_inits[target_base] = str(v)
+            # Second pass: emit globals with DATA inits where available
+            for mv_info in mv_list:
+                vname = mv_info["name"]
+                if vname in module_global_names:
+                    continue
+                module_global_names.add(vname)
+                cpp_type = mv_info["cpp_type"]
+                is_param = mv_info.get("is_parameter", False)
+                init_val = mv_info.get("init_value")
+                # Check DATA init first (overrides default)
+                init_str = data_inits.get(vname)
+                if init_str is None and is_param and init_val is not None:
+                    if hasattr(init_val, 'value'):
+                        init_str = str(init_val.value)
+                if init_str:
+                    file_static_vars.append(CppGlobalVar(
+                        name=vname, type=cpp_type,
+                        is_static=False, init=init_str,
+                    ))
+                else:
+                    # Regular variable: file-scope global with zero-init
+                    file_static_vars.append(CppGlobalVar(
+                        name=vname, type=cpp_type,
+                        is_static=False, init="{0}",
+                    ))
+                # Register in declared so contained subprograms can see it
+                declared[vname] = cpp_type
             for child_hu in hu.contains:
                 child_funcs = self._lower_hir_unit_full(child_hu, ctx, [], [], [], "", "")
                 mod_funcs.extend(child_funcs)
             if mod_funcs:
-                # Wrap first function in a comment-marked namespace block
                 mod_funcs[0].comment = f"namespace {name}:"
                 mod_funcs[-1].comment = f"end namespace {name}"
             return mod_funcs
@@ -430,6 +472,17 @@ class LowerToCppIRPass(Pass):
                 gs_sym = gs.get(vname.lower())
                 if gs_sym and not is_void_cpp_type(gs_sym.cpp_type):
                     declared[vname.lower()] = gs_sym.cpp_type
+
+        # ── Pre-populate declared from module USE imports ──
+        if not is_mod:
+            module_use_map = getattr(ctx, 'module_use_map', {}) or {}
+            import_key = (file_id, name)
+            imported_names = module_use_map.get(import_key, [])
+            for vname in imported_names:
+                if vname not in declared:
+                    gs_sym = gs.get(vname)
+                    if gs_sym and not is_void_cpp_type(gs_sym.cpp_type):
+                        declared[vname] = gs_sym.cpp_type
 
         # Detect alternate returns from params only (body scan conflates ENTRY bodies
         # where the parent unit has no alt-return params but entry points do).
@@ -510,7 +563,9 @@ class LowerToCppIRPass(Pass):
                         body.insert(0, CppVarDecl(name=entry_ret_name, type=ret_type))
 
         # Inject declarations for implicit vars that were not explicitly declared
-        implicit_decls = self._build_implicit_decls(unit_implicit, hu.body, body, ctx)
+        # Filter out vars already in declared (e.g. from module USE imports)
+        filtered_implicit = {k: v for k, v in unit_implicit.items() if k not in declared}
+        implicit_decls = self._build_implicit_decls(filtered_implicit, hu.body, body, ctx)
         body = implicit_decls + body
 
         # Add declarations for vars whose safe_ident differs from their declared name

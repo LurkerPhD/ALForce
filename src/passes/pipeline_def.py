@@ -41,6 +41,7 @@ from src.passes.cross_file import CrossFileIncludePass
 from src.passes.save_param_pass import SaveParamPass
 from src.passes.param_collect_pass import ParamCollectPass
 from src.passes.blockdata_gen_pass import BlockDataGenPass
+from src.passes.module_use_pass import ModuleUsePass
 from src.passes.lower_to_cppir import LowerToCppIRPass
 from src.passes.char_to_hollerith import CharToHollerithPass
 from src.passes.cray_fixup import CrayPointerFixupPass
@@ -60,6 +61,7 @@ def create_full_pipeline() -> PassPipeline:
         # ── Phase 1: AST → HIR ──
         FortranASTToHIRPass(),         # dict AST → typed HIR nodes
         SymbolCollectorPass(),         # global symbols, COMMON blocks
+        ModuleUsePass(),               # module variables + USE import mapping
         CrayPointerResolverPass(),     # Cray pointee → HirSymbol fields
         ImplicitResolverPass(),        # implicit type resolution
         StatementFunctionPass(),       # detect stmt funcs BEFORE lowering

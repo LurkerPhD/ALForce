@@ -114,8 +114,8 @@ class CommonDataInitPass(Pass):
             bind_names = [cbn for cbn in cb_names if cbn in common_data_names]
             if bind_names:
                 existing_binding = any(
-                    isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'text')
-                    and f"F2C_COMMON({cb.cpp_name.rstrip('_')})" in s.expr_obj.text
+                    isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render')
+                    and f"F2C_COMMON({cb.cpp_name.rstrip('_')})" in s.expr_obj.render()
                     for s in body
                 )
                 if not existing_binding:
@@ -124,17 +124,15 @@ class CommonDataInitPass(Pass):
                             block_name=cb.cpp_name,
                             members=list(bind_names))))
 
-        if not data_common_body:
-            return
-
-        # Prepend COMMON declarations before existing body
-        body[:] = data_common_body + body
+        # Prepend COMMON declarations before existing body (if any new ones needed)
+        if data_common_body:
+            body[:] = data_common_body + body
 
         # Find where to inject DATA init (after F2C_COMMON bindings)
         split_idx = 0
         for i, s in enumerate(body):
-            if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'text'):
-                if "F2C_COMMON(" in s.expr_obj.text:
+            if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
+                if "F2C_COMMON(" in s.expr_obj.render():
                     split_idx = i + 1
 
         if split_idx > 0:

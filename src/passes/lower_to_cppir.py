@@ -1062,9 +1062,20 @@ class LowerToCppIRPass(Pass):
             ctx._common_data_init = {}
             common_data = ctx._common_data_init
         # Always overwrite: last DATA for a COMMON var wins
-        val_str = expr_to_str(pair.value, self._build_lower_ctx())
-        if val_str:
-            common_data[target_base] = val_str
+        # Handle both scalar and array DATA (array_values for aggregate init)
+        array_vals = getattr(pair, 'array_values', None) or []
+        if array_vals:
+            val_strs = []
+            for v in array_vals:
+                vs = expr_to_str(v, self._build_lower_ctx())
+                if vs:
+                    val_strs.append(vs)
+            if val_strs:
+                common_data[target_base] = "{" + ", ".join(val_strs) + "}"
+        else:
+            val_str = expr_to_str(pair.value, self._build_lower_ctx())
+            if val_str:
+                common_data[target_base] = val_str
 
 
     def _build_implicit_decls(self, unit_implicit, hir_body, body, ctx):

@@ -763,6 +763,18 @@ class LowerToCppIRPass(Pass):
             for entry in hu.entries:
                 for hp in entry.params:
                     entry_param_names.add(hp.name.lower())
+        # Collect init values from body declarations before removal.
+        # CppVarDecl.__post_init__ converts raw str init → init_expr, then clears init.
+        body_init_values: Dict[str, str] = {}
+        for s in body:
+            if isinstance(s, CppVarDecl):
+                if s.init_expr is not None:
+                    try:
+                        body_init_values[s.name.lower()] = s.init_expr.render()
+                    except Exception:
+                        body_init_values[s.name.lower()] = "{0}"
+                else:
+                    body_init_values[s.name.lower()] = "{0}"
         # Hoist SAVE-d variables to file scope with static storage
         # Skip module-imported vars (already emitted by module codegen) and
         # vars already in file_static_vars (e.g. from a prior module).
@@ -784,11 +796,27 @@ class LowerToCppIRPass(Pass):
                 pass
             file_static_vars.append(CppGlobalVar(
                 name=safe_vname, type=cpp_type,
-                is_static=True, init="{0}",
+                is_static=True, init=body_init_values.get(safe_vname.lower(), "{0}"),
             ))
+        # Also track which SAVE variables had non-empty init values
+        # so we can remove redundant assignments from main body.
+        # init is auto-converted to init_expr by __post_init__, so check init_expr.
+        save_vars_with_init: set = set()
+        for s in body:
+            if isinstance(s, CppVarDecl) and s.name.lower() in shared_var_names and s.init_expr is not None:
+                init_str = s.init_expr.render()
+                if init_str and init_str != "{0}":
+                    save_vars_with_init.add(s.name.lower())
         # Remove shared var declarations from main body
         body = [s for s in body
                 if not (isinstance(s, CppVarDecl) and s.name.lower() in shared_var_names)]
+        # Remove redundant assignments for SAVE variables that have init values
+        # (the init is already in the file-scope static declaration)
+        body = [s for s in body
+                if not (isinstance(s, CppExprStmt)
+                        and isinstance(getattr(s, 'expr_obj', None), CppBinaryOp)
+                        and isinstance(getattr(s.expr_obj, 'left', None), CppVariableRef)
+                        and s.expr_obj.left.name.lower() in save_vars_with_init)]
 
         # ── EQUIVALENCE aliases ──
         if equiv_groups:

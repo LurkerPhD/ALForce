@@ -1972,11 +1972,11 @@ class FortranParser(_ExprMixin):
                                 self.advance()
                                 dims.append([":"])
                             else:
-                                bound = self.parse_expression()
+                                bound = self._read_dim_expr()
                                 if bound is not None:
                                     if self.match(TokenKind.DELIMITER, ":"):
                                         self.advance()
-                                        upper = self.parse_expression()
+                                        upper = self._read_dim_expr()
                                         dims.append([bound, upper if upper is not None else ":"])
                                     else:
                                         dims.append([bound])
@@ -2010,6 +2010,13 @@ class FortranParser(_ExprMixin):
         # Parse variable list
         self._parse_variable_list(decl)
 
+        # Propagate declaration-level DIMENSION to per-variable dimensions
+        # (e.g., integer, dimension(3) :: num → each variable gets dims)
+        if decl.dimension:
+            for vi in decl.variables:
+                if not vi.dimension:
+                    vi.dimension = list(decl.dimension)
+
         # Store PARAMETER values for later KIND resolution
         if "PARAMETER" in captured_attrs:
             for _vi in decl.variables:
@@ -2034,6 +2041,22 @@ class FortranParser(_ExprMixin):
                 )
 
         return decl
+
+    def _read_dim_expr(self):
+        """Read dimension expression tokens until delimiter. Returns int or str."""
+        parts = []
+        while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
+            tok = self.peek()
+            if tok.kind == TokenKind.DELIMITER and tok.value in (",", ")", ":"):
+                break
+            parts.append(self.advance().value)
+        if not parts:
+            return None
+        combined = "".join(parts)
+        try:
+            return int(combined)
+        except ValueError:
+            return combined
 
     def _parse_variable_list(self, decl: Declaration):
         """Parse comma-separated variable list with optional dimensions."""

@@ -1355,6 +1355,11 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
             gs_sym = ctx.global_symbols.get(vname)
             if gs_sym and not is_void_cpp_type(gs_sym.cpp_type):
                 cpp_type = gs_sym.cpp_type
+                # If this variable's own declaration is scalar but global_symbols
+                # picked up an array type from a different unit, unwrap to element type.
+                sym_has_array = sym.is_array and sym.dimensions
+                if isinstance(cpp_type, _CppArrType) and not sym_has_array:
+                    cpp_type = cpp_type.element_type
                 # Also pick up is_array/dimensions from global_symbols
                 if gs_sym.is_array and gs_sym.dimensions and not (sym.is_array and sym.dimensions):
                     sym.is_array = True

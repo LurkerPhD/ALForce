@@ -105,9 +105,32 @@ class CommonLayoutPass(Pass):
                     # table to pick up array dimensions from type decls.
                     parse_dims = vi.get("dimension", None)
                     if parse_dims is not None and len(parse_dims) > 0:
-                        # Parse tree explicitly lists non-empty dimensions
-                        # ([[2]] = array of 2)
-                        mdims = parse_dims
+                        # Check if parse tree dimensions contain symbolic
+                        # (string) entries (e.g. PARAMETER references like
+                        # "ld"). If so, use the resolved HIR symbol
+                        # dimensions instead.
+                        has_symbolic = False
+                        for d in parse_dims:
+                            if isinstance(d, list):
+                                for sub in d:
+                                    if isinstance(sub, str):
+                                        has_symbolic = True
+                                        break
+                            elif isinstance(d, str):
+                                has_symbolic = True
+                        if has_symbolic and sym and sym.is_array and sym.dimensions:
+                            mdims = []
+                            for d in sym.dimensions:
+                                if d.upper is not None:
+                                    mdims.append([d.upper])
+                                elif d.lower is not None:
+                                    mdims.append([d.lower])
+                                else:
+                                    mdims.append([])
+                        else:
+                            # Parse tree explicitly lists non-empty dimensions
+                            # ([[2]] = array of 2)
+                            mdims = parse_dims
                     elif sym and sym.is_array:
                         mdims = []
                         for d in sym.dimensions:

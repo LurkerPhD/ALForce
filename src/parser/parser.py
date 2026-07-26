@@ -2565,7 +2565,12 @@ class FortranParser(_ExprMixin):
         if self.match(TokenKind.EOL) or self.match(TokenKind.EOF):
             self.skip_to_eol()
             # SAVE without list means save all eligible variables
-            return ASTNode(NodeType.DECLARATION)
+            from src.ast_nodes import Declaration as DeclNode
+            node = DeclNode()
+            node.__dict__["__type__"] = "Declaration"
+            node.__dict__["var_type"] = "SAVE"
+            node.__dict__["variables"] = []
+            return node
         # SAVE with list: save a, b, c
         from src.ast_nodes import Declaration as DeclNode
         vars_list = []

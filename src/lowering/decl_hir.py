@@ -33,12 +33,18 @@ def build_implicit_decls(unit_implicit: set, hir_body: list,
         if sym.is_cray_pointee and sym.cray_pointer_name
     }
 
+    # PARAMETER globals are emitted as file-scope variables — skip local decls
+    param_global_names = {p[0] for p in ctx.param_globals}
+
     body_var_names = {d.name.lower() for d in body if isinstance(d, CppVarDecl)}
     cray_ptr_decls: List[CppStatement] = []
     pointee_decls: List[CppStatement] = []
     other_decls: List[CppStatement] = []
 
     for vname in unit_implicit:
+        # Skip PARAMETER globals (emitted as file-scope globals)
+        if vname.lower() in param_global_names:
+            continue
         if vname.upper() in FORTRAN_INTRINSIC_TO_C or vname.upper() in INTRINSIC_NAMES:
             # Intrinsic name collision. Declare it only if DeclResolutionPass
             # assigned a cpp_name (meaning this is a real Fortran variable,

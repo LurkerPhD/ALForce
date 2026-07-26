@@ -368,13 +368,12 @@ class LowerToCppIRPass(Pass):
                     forward_decls.append(decl)
                     seen_fwd.add(decl)
 
-            # ENTRY shared statics (PARAMETERs emitted locally, not globally)
-            global_vars.extend(file_level_static_vars)
-
             # ── PARAMETER constants → file-scope globals ──
             # Use extern globals (not constexpr) so &param yields non-const
             # void* for Fortran ABI compatibility.  The definition goes in
             # the .cpp file, the extern declaration in the .h file.
+            # Must come BEFORE SAVE statics that reference PARAMETER names
+            # to avoid static initialization order fiasco.
             param_globals = ctx.param_globals or []
             for pname, ptype, pinit in param_globals:
                 # Skip parameters with no init value
@@ -386,6 +385,9 @@ class LowerToCppIRPass(Pass):
                     is_extern=True,     # extern in header
                     init=pinit,         # non-None init → definition in .cpp
                 ))
+
+            # ENTRY shared statics (PARAMETERs emitted locally, not globally)
+            global_vars.extend(file_level_static_vars)
 
             # COMMON block refs
             for cb in local_commons:

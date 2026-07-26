@@ -35,6 +35,7 @@ class SaveParamPass(Pass):
 
     def _scan(self, unit: dict, ctx: PassContext):
         body = unit.get("body", [])
+        bare_save = False
         for stmt in body:
             if not isinstance(stmt, dict):
                 continue
@@ -42,15 +43,34 @@ class SaveParamPass(Pass):
                 continue
             vt = stmt.get("var_type", "")
             if vt == "SAVE":
-                for vi in stmt.get("variables", []):
-                    vname = vi.get("name", "").lower()
-                    if vname and vname in ctx.global_symbols:
-                        ctx.global_symbols[vname].is_save = True
+                vars_list = stmt.get("variables", [])
+                if not vars_list:
+                    # Bare SAVE: mark all eligible local variables
+                    bare_save = True
+                else:
+                    for vi in vars_list:
+                        vname = vi.get("name", "").lower()
+                        if vname and vname in ctx.global_symbols:
+                            ctx.global_symbols[vname].is_save = True
             elif vt == "PARAMETER":
                 for vi in stmt.get("variables", []):
                     vname = vi.get("name", "").lower()
                     if vname and vname in ctx.global_symbols:
                         ctx.global_symbols[vname].is_parameter = True
+
+        if bare_save:
+            # Mark all local variables (not PARAMETER, not COMMON, not
+            # EXTERNAL, not function params) as SAVE'd.
+            unit_name = unit.get("name", "").lower() if unit.get("name") else ""
+            param_names = {hp.get("name", "").lower() for hp in unit.get("params", []) if hp.get("name")}
+            for vname, sym in ctx.global_symbols.items():
+                if vname in param_names:
+                    continue
+                if sym.is_parameter or sym.is_common or sym.is_external:
+                    continue
+                if vname == unit_name:
+                    continue
+                sym.is_save = True
 
         for child in unit.get("contains", []):
             self._scan(child, ctx)

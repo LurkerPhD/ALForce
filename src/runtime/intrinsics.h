@@ -191,7 +191,8 @@ inline f2c_dcomplex cmplx_double(f2c_double r, f2c_double i = 0) { return {r, i}
 
 // ── CONJG — complex conjugate ──────────────────────────────────
 
-inline f2c_complex  conjg(const f2c_complex& z)  { return {z.r, -z.i}; }
+inline f2c_complex  conjg(const f2c_complex& z)   { return {z.r, -z.i}; }
+inline f2c_dcomplex conjg(const f2c_dcomplex& z)  { return {z.r, -z.i}; }
 inline f2c_dcomplex dconjg(const f2c_dcomplex& z) { return {z.r, -z.i}; }
 
 // ── AIMAG — imaginary part ─────────────────────────────────────

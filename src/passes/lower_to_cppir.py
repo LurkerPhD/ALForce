@@ -582,73 +582,10 @@ class LowerToCppIRPass(Pass):
         self._current_has_alt_return = has_alt_return
 
         # ── Lower body ──
-        # If unit has ENTRY points, trim main body to before the first entry
-        # so entry-specific code (which references entry-only params) is not
-        # included in the main function body. Each entry point gets its own
-        # standalone C++ function via lower_entry() below.
-        # Also include shared code referenced via GOTO or when the main entry
-        # has no body of its own (all code is shared via ENTRY).
-        if hu.entries:
-            first_entry_idx = min(e.body_index for e in hu.entries)
-            main_body = hu.body[:first_entry_idx]
-            from src.hir.nodes import HirGoto as _HirGoto
-            from src.hir.nodes import HirArithmeticIf as _HirArithIf
-            from src.hir.nodes import HirCall as _HirCall
-            from src.hir.nodes import HirReturn as _HirReturn
-            from src.hir.nodes import HirDeclaration as _HirDeclaration
-            from src.hir.nodes import HirIf as _HirIf
-            from src.hir.nodes import HirDoLoop as _HirDoLoop
-            from src.hir.nodes import HirSelectCase as _HirSelectCase
-            # Collect all GOTO targets from main body (recursively)
-            _main_goto_targets: set = set()
-            def _scan_hir_goto_targets(stmts, targets):
-                for _s in stmts:
-                    if isinstance(_s, _HirGoto):
-                        if _s.target_label:
-                            targets.add(_s.target_label)
-                        if _s.computed_labels:
-                            targets.update(_s.computed_labels)
-                    elif isinstance(_s, _HirArithIf):
-                        targets.update([_s.neg_label, _s.zero_label, _s.pos_label])
-                    elif isinstance(_s, _HirCall) and _s.alt_return_labels:
-                        targets.update(_s.alt_return_labels)
-                    elif isinstance(_s, _HirIf):
-                        _scan_hir_goto_targets(_s.then_body, targets)
-                        for _eb in _s.else_if_blocks:
-                            _scan_hir_goto_targets(_eb.body, targets)
-                        _scan_hir_goto_targets(_s.else_body, targets)
-                    elif isinstance(_s, _HirDoLoop):
-                        _scan_hir_goto_targets(_s.body, targets)
-                    elif isinstance(_s, _HirSelectCase):
-                        for _c in _s.cases:
-                            _scan_hir_goto_targets(_c.body, targets)
-            _scan_hir_goto_targets(main_body, _main_goto_targets)
-            # When main entry has only declarations and no code of its own,
-            # include the full shared body (all entries share the same code).
-            _has_stmts = any(not isinstance(_s, _HirDeclaration) for _s in main_body)
-            _extra_indices: set = set()
-            _visited: set = set()
-            if not _has_stmts:
-                # Main entry has no code — include the entire shared body
-                _extra_indices = set(range(first_entry_idx, len(hu.body)))
-            else:
-                _changed = True
-                while _changed:
-                    _changed = False
-                    for _i in range(first_entry_idx, len(hu.body)):
-                        _lbl = getattr(hu.body[_i], 'label', 0)
-                        if _lbl in _main_goto_targets and _lbl not in _visited:
-                            _visited.add(_lbl)
-                            for _j in range(_i, len(hu.body)):
-                                _extra_indices.add(_j)
-                                _scan_hir_goto_targets([hu.body[_j]], _main_goto_targets)
-                                if isinstance(hu.body[_j], _HirReturn):
-                                    break
-                            _changed = True
-            _extra = [hu.body[_i] for _i in sorted(_extra_indices)]
-            main_body = main_body + _extra
-        else:
-            main_body = hu.body
+        # The main Fortran entry executes the entire body from start to end,
+        # falling through entry markers. Entry-specific functions are created
+        # separately by lower_entry() with bodies trimmed to their own range.
+        main_body = hu.body
 
         body = self._lower_hir_body(main_body, hu, ctx, declared)
 
@@ -1069,6 +1006,8 @@ class LowerToCppIRPass(Pass):
         # when function name == return variable name).
         if is_func:
             body.append(CppReturn(value=f"_ret_{name}_"))
+        elif has_alt_return:
+            body.append(CppReturn(value="0"))
 
         functions = [CppFunction(
             name=func_name,

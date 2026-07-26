@@ -124,12 +124,28 @@ class LowerToCppIRPass(Pass):
         cur_unit = getattr(self, '_current_unit_name', '')
         shadowed_by_unit = getattr(self, '_shadowed_vars_by_unit', {})
         cur_result_name = getattr(self, '_current_result_name', '')
+
+        # Build per-unit set of CHARACTER variable names from current unit's
+        # HIR declarations.  This is needed because ctx.global_symbols is a
+        # flat dict shared across ALL units and may have its type overwritten
+        # by another unit's same-named variable.
+        cur_hu = getattr(self, '_current_hu', None)
+        unit_char_vars: set = set()
+        if cur_hu is not None:
+            from src.hir.nodes import HirDeclaration as _HirDecl
+            for _s in cur_hu.body:
+                if isinstance(_s, _HirDecl) and _s.var_type.upper() == "CHARACTER":
+                    for _v in _s.variables:
+                        if _v.name:
+                            unit_char_vars.add(_v.name.lower())
+
         return LowerContext(
             unit_name=cur_unit,
             result_name=cur_result_name,
             entry_names=getattr(self, '_current_entry_names', set()).copy(),
             unit_params=getattr(self, '_current_unit_params', set()).copy(),
             optional_params=getattr(self, '_current_optional_params', set()).copy(),
+            unit_char_vars=unit_char_vars,
             global_symbols=getattr(self, '_global_symbols', {}),
             all_hir_units=getattr(self, '_all_hir_units', []),
             all_unit_names=getattr(self, '_all_unit_names', set()).copy(),

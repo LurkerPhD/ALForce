@@ -59,6 +59,9 @@ class LowerContext:
     call_arg_counts: Dict[str, int] = field(default_factory=dict)
     param_globals: List[tuple] = field(default_factory=list)  # (name, cpp_type, init_str)
 
+    # ── Per-unit character variables ──
+    unit_char_vars: Set[str] = field(default_factory=set)  # CHARACTER var names in current unit
+
     # ── Alternate return tracking ──
     has_alt_return: bool = False  # subroutine uses RETURN N (alt return mechanism)
 

@@ -126,11 +126,20 @@ def _resolve_fmt(fmt, fmt_label: int, format_labels: Dict[int, str],
 
 
 def _is_char_var(name: str, ctx: LowerContext) -> bool:
-    """Check if a name refers to a CHARACTER variable (for internal I/O disambiguation)."""
+    """Check if a name refers to a CHARACTER variable (for internal I/O disambiguation).
+
+    Checks per-unit ``unit_char_vars`` first (populated from HIR declarations),
+    then falls back to ``global_symbols`` (which is flat and may have its type
+    overwritten by other units).
+    """
     if not name:
         return False
+    name_low = name.lower()
+    # Per-unit declarations are authoritative (avoid global_symbols overwrite issue)
+    if name_low in ctx.unit_char_vars:
+        return True
     gs = ctx.global_symbols
-    sym = gs.get(name.lower())
+    sym = gs.get(name_low)
     if sym is None:
         return False
     cpp_type = getattr(sym, 'cpp_type', None)

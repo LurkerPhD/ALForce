@@ -137,6 +137,10 @@ struct f2c_logical {
     friend f2c_logical operator||(f2c_logical a, bool b) { return f2c_logical(a.val || b ? -1 : 0); }
     friend f2c_logical operator==(f2c_logical a, f2c_logical b) { return f2c_logical(a.val == b.val ? -1 : 0); }
     friend f2c_logical operator!=(f2c_logical a, f2c_logical b) { return f2c_logical(a.val != b.val ? -1 : 0); }
+    friend f2c_logical operator==(f2c_logical a, bool b) { return f2c_logical(static_cast<bool>(a) == b ? -1 : 0); }
+    friend f2c_logical operator!=(f2c_logical a, bool b) { return f2c_logical(static_cast<bool>(a) != b ? -1 : 0); }
+    friend f2c_logical operator==(bool a, f2c_logical b) { return f2c_logical(a == static_cast<bool>(b) ? -1 : 0); }
+    friend f2c_logical operator!=(bool a, f2c_logical b) { return f2c_logical(a != static_cast<bool>(b) ? -1 : 0); }
 };
 
 using f2c_l1      = int8_t;      // LOGICAL*1

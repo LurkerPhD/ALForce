@@ -581,7 +581,7 @@ class LowerToCppIRPass(Pass):
         unit_common_block_names: Set[str] = set()
         for s in hu.body:
             if isinstance(s, _HirD) and s.var_type == "COMMON":
-                cn = s.common_name.lower() if s.common_name else "_BLANK_"
+                cn = s.common_name.lower() if s.common_name else "_blank_"
                 unit_common_block_names.add(cn)
             if hasattr(s, 'variables'):
                 for v in s.variables:

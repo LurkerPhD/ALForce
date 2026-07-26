@@ -53,7 +53,7 @@ class CommonLayoutPass(Pass):
                 continue
             common_name = stmt.get("common_name", "")
             cpp_name = "__BLNK__" if not common_name else f"{common_name.lower()}_"
-            key = common_name.lower() if common_name else "_BLANK_"
+            key = common_name.lower() if common_name else "_blank_"
 
             members = []
             offset = 0

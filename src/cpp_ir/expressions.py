@@ -365,7 +365,12 @@ class CppF2CCommonBind(CppExpression):
     def __post_init__(self):
         if not self.safe_block:
             from src.abi.mangle import safe_ident
-            self.safe_block = safe_ident(self.block_name.rstrip('_'))
+            # Strip exactly ONE trailing underscore (the ABI suffix),
+            # so F2C_COMMON(x) → common_binder(x_) matches the symbol.
+            name = self.block_name
+            if name.endswith('_'):
+                name = name[:-1]
+            self.safe_block = safe_ident(name)
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
         return f"F2C_COMMON({self.safe_block}), {', '.join(self.members)}"

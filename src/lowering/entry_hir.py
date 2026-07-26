@@ -305,7 +305,7 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     entry_common_block_names: Set[str] = set()
     for s in hu.body:
         if isinstance(s, _HirD) and s.var_type == "COMMON":
-            cn = s.common_name.lower() if s.common_name else "_BLANK_"
+            cn = s.common_name.lower() if s.common_name else "_blank_"
             entry_common_block_names.add(cn)
     entry_param_names_all = {hp.name.lower() for hp in entry.params} | {hp.name.lower() for hp in hu.params}
     common_entry_decls, _, _ = build_common_bindings(

@@ -1056,12 +1056,18 @@ class LowerToCppIRPass(Pass):
         return isinstance(expr, HirVariable)
 
     def _collect_common_data(self, ctx: PassContext, pair, target_base: str):
-        """Collect COMMON DATA init for emission in main()."""
+        """Collect COMMON DATA init for emission in main().
+
+        Stores ALL values per COMMON variable in order (1st DATA = idx 0).
+        CommonDataInitPass selects the compiler-appropriate entry:
+          gfortran → idx 0 (first DATA wins)
+          ifort    → idx -1 (last DATA wins, default)
+        """
+        from collections import defaultdict
         common_data = ctx._common_data_init
         if common_data is None:
-            ctx._common_data_init = {}
+            ctx._common_data_init = defaultdict(list)
             common_data = ctx._common_data_init
-        # Always overwrite: last DATA for a COMMON var wins
         # Handle both scalar and array DATA (array_values for aggregate init)
         array_vals = getattr(pair, 'array_values', None) or []
         if array_vals:
@@ -1071,11 +1077,11 @@ class LowerToCppIRPass(Pass):
                 if vs:
                     val_strs.append(vs)
             if val_strs:
-                common_data[target_base] = "{" + ", ".join(val_strs) + "}"
+                common_data[target_base].append("{" + ", ".join(val_strs) + "}")
         else:
             val_str = expr_to_str(pair.value, self._build_lower_ctx())
             if val_str:
-                common_data[target_base] = val_str
+                common_data[target_base].append(val_str)
 
 
     def _build_implicit_decls(self, unit_implicit, hir_body, body, ctx):

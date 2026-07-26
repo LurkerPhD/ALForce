@@ -49,26 +49,40 @@ class CommonDataInitPass(Pass):
 
         common_blocks_ir = ctx.common_blocks_ir or []
 
+        fc = ctx.fortran_compiler
         for tu in cpp_units:
             for block in tu.extern_c_blocks:
                 for func in block.functions:
                     if func.is_program:
                         self._inject_common_data(func, common_data,
-                                                 common_blocks_ir)
+                                                 common_blocks_ir, fc)
                         break
 
         return PassResult.success(input_data)
 
     def _inject_common_data(self, func: CppFunction,
                             common_data: dict,
-                            common_blocks_ir: list):
-        """Inject COMMON DATA declarations and init into main body."""
+                            common_blocks_ir: list,
+                            fortran_compiler: str = "gfortran"):
+        """Inject COMMON DATA declarations and init into main body.
+
+        When multiple subprograms declare DATA for the same COMMON variable,
+        the effective value is compiler-dependent:
+          gfortran → first DATA wins (idx 0)
+          ifort    → last  DATA wins (idx -1, default fallback)
+        """
         body = func.body
+
+        # Select compiler-appropriate value for each COMMON variable
+        pick_idx = 0 if fortran_compiler == "gfortran" else -1
 
         # Build DATA init prelude
         prelude: List[CppStatement] = []
         common_data_names: set = set()
-        for vname, val_str in common_data.items():
+        for vname, val_list in common_data.items():
+            if not val_list:
+                continue
+            val_str = val_list[pick_idx] if pick_idx < len(val_list) else val_list[-1]
             prelude.append(CppExprStmt(expr_obj=CppBinaryOp(
                 left=CppVariableRef(name=vname),
                 op=" = ",

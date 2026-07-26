@@ -420,23 +420,13 @@ class LowerToCppIRPass(Pass):
                 if gs_sym and not is_void_cpp_type(gs_sym.cpp_type):
                     declared[vname.lower()] = gs_sym.cpp_type
 
-        # Detect alternate returns BEFORE lowering body (needed by _build_lower_ctx)
-        has_alt_return = False
-        if not is_func and not is_prog and not is_mod:
-            from src.hir.nodes import HirReturn as _HirReturn
-
-            def _scan_for_alt_return(body_list):
-                for s in body_list:
-                    if isinstance(s, _HirReturn) and s.alternate_index > 0:
-                        return True
-                    for attr_name in ('body', 'then_body', 'else_body', 'stmts'):
-                        sub = getattr(s, attr_name, None)
-                        if isinstance(sub, list):
-                            if _scan_for_alt_return(sub):
-                                return True
-                return False
-
-            has_alt_return = _scan_for_alt_return(hu.body)
+        # Detect alternate returns from params only (body scan conflates ENTRY bodies
+        # where the parent unit has no alt-return params but entry points do).
+        has_alt_return = (
+            any(hp.is_alternate_return for hp in hu.params)
+            if not is_func and not is_prog and not is_mod
+            else False
+        )
         self._current_has_alt_return = has_alt_return
 
         # ── Lower body ──

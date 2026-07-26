@@ -77,7 +77,22 @@ class CppF2CArg(CppExpression):
     inner: CppExpression = None
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
-        return f"f2c_arg({self.inner.render(emit_type)})"
+        inner_str = self.inner.render(emit_type)
+        # Wrap bare integer literals in f2c_integer() to ensure the ABI
+        # temporary has the correct width (prevents int → f2c_integer
+        # size mismatch when F2C_INTEGER_IS_I8).
+        if self._is_integer_literal(inner_str):
+            return f"f2c_arg(f2c_integer({inner_str}))"
+        return f"f2c_arg({inner_str})"
+
+    @staticmethod
+    def _is_integer_literal(s: str) -> bool:
+        """Check if a string is a bare integer literal."""
+        if not s:
+            return False
+        if s[0] == '-':
+            s = s[1:]
+        return s.isdigit()
 
 
 _CPP_BINOP_PRECEDENCE = {

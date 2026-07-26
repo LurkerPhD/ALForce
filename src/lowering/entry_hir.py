@@ -71,9 +71,12 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
         if gs_sym and gs_sym.cpp_type:
             ret_type = gs_sym.cpp_type
 
-    # ── Entry params ──
+    # ── Entry params: skip alt-return markers ──
+    has_alt_return = any(hp.is_alternate_return for hp in entry.params)
     entry_params = []
     for hp in entry.params:
+        if not hp.name or hp.is_alternate_return:
+            continue  # alt returns use return value, not void* params
         pname = hp.name.lower()
         gs = getattr(ctx, 'global_symbols', {})
         gs_sym = gs.get(pname)
@@ -98,6 +101,10 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     entry_declared: Dict[str, CppType] = dict(declared)
     saved_entry_return = getattr(pass_inst, '_current_entry_return_name', '')
     pass_inst._current_entry_return_name = ename
+    # Temporarily override has_alt_return for entry context (restore later)
+    saved_has_alt_return = getattr(pass_inst, '_current_has_alt_return', False)
+    if has_alt_return:
+        pass_inst._current_has_alt_return = True
     if body_index < 0 or body_index >= len(hu.body):
         body_index = len(hu.body)
     for i in range(body_index, len(hu.body)):
@@ -108,6 +115,8 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                 entry_body.extend(result)
             else:
                 entry_body.append(result)
+    # Restore original has_alt_return
+    pass_inst._current_has_alt_return = saved_has_alt_return
 
     # ── Implicit variable declarations for entry body ──
     implicit_types = getattr(ctx, 'implicit_types', {}) or {}
@@ -336,8 +345,14 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     # ── Trailing return ──
     if is_func:
         entry_body.append(CppReturn(value=f"_ret_{ename}_"))
+    elif has_alt_return:
+        # Subroutine with alt returns: return 0 (normal, no alternate selected)
+        entry_body.append(CppReturn(value="0"))
 
     func_name = emit_abi_func_name(ename)
+
+    if has_alt_return:
+        ret_type = CppFundamentalType("f2c_integer", 4)
 
     return CppFunction(
         name=func_name,

@@ -108,20 +108,28 @@ class CrayPointerFixupPass(Pass):
                 safe_pointee = _safe_ident(pointee_name)
                 self._fixup_malloc_pointer(body, safe_ptr, safe_pointee)
 
-        # Phase 2: add set_ptr calls after subsequent LOCs (not caught by
-        # Phase 1 because they have complex args like loc(b(2,2))).
-        # These LOCs still have f2c::loc(...) form since Phase 1 only
-        # rewrites simple loc(word) patterns.
+        # Phase 2: add set_ptr calls after every cray pointer assignment.
+        # Handles both:
+        #   - LOCs with complex args (loc(b(2,2))) — not matched by Phase 1
+        #   - Non-LOC pointer reassignments (ib = ia + 2*sizeof(i))
         for i in range(len(body) - 1, -1, -1):
             s = body[i]
             if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
                 rendered = s.expr_obj.render() if callable(s.expr_obj.render) else ""
-                m = re.match(r'(\w+)\s*=\s*f2c::loc\s*\(', rendered)
+                # Match: ptr_name = <expr>  (any assignment to a cray pointer)
+                m = re.match(r'(\w+)\s*=\s*(.*\S)', rendered)
                 if m:
                     pn = m.group(1).lower()
                     if pn in ptr_to_pointee:
                         ptee_name = ptr_to_pointee[pn]
                         if not self._is_scalar_pointee(ptee_name):
+                            # Check if the NEXT statement is already a set_ptr
+                            # for this pointee — skip if so (avoids double-insert).
+                            if (i + 1 < len(body)) and isinstance(body[i + 1], CppExprStmt):
+                                next_rendered = (body[i + 1].expr_obj.render()
+                                                 if callable(body[i + 1].expr_obj.render) else "")
+                                if _safe_ident(ptee_name) in next_rendered and "set_ptr" in next_rendered:
+                                    continue
                             set_ptr_stmt = self._build_pointee_set_ptr(
                                 ptee_name, _safe_ident(pn))
                             if set_ptr_stmt:

@@ -110,10 +110,21 @@ def build_implicit_decls(unit_implicit: set, hir_body: list,
 
     # ── Cray pointer declarations not in unit_implicit ──
     # With IMPLICIT NONE, Cray pointer variables (introduced via PointerStmt)
-    # are not in unit_implicit but still need declarations.  Only add those
-    # that are actually referenced in the current unit's HIR body.
+    # are not in unit_implicit but still need declarations.  Add those whose
+    # pointee is active in the current unit (the pointee may have moved into
+    # this subroutine via INTERFACE or cross-file resolution, and the fixup
+    # pass will rewrite the pointee to dereference through the pointer).
     if cray_ptr_names:
+        # Build pointer → [pointees] reverse map from global_symbols
+        ptr_to_pointees: Dict[str, set] = {}
+        for name, sym in gs.items():
+            if sym.is_cray_pointee and sym.cray_pointer_name:
+                pn = sym.cray_pointer_name.lower()
+                ptr_to_pointees.setdefault(pn, set()).add(name.lower())
+
         hir_var_names = _collect_hir_var_names(hir_body)
+        implicit_var_names = set(unit_implicit)  # dict → set of keys
+        all_unit_vars = implicit_var_names | hir_var_names | body_var_names
         for ptr_name in sorted(cray_ptr_names):
             if ptr_name in ctx.unit_params:
                 continue  # params get void* deref, not local decl
@@ -121,7 +132,9 @@ def build_implicit_decls(unit_implicit: set, hir_body: list,
             safe_name = _safe_ident(ptr_lower)
             if safe_name in body_var_names or ptr_lower in body_var_names:
                 continue  # already declared
-            if ptr_lower in hir_var_names:
+            # Declare pointer if any of its pointees is in this unit
+            pointees = ptr_to_pointees.get(ptr_lower, set())
+            if pointees & all_unit_vars:
                 cray_ptr_decls.append(CppVarDecl(
                     name=safe_name, type=CppFundamentalType("f2c_i8", 8), init="{0}"))
 

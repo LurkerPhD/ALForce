@@ -554,6 +554,14 @@ class FortranParser(_ExprMixin):
                         stmt.construct_name = construct_name
                 body.append(stmt)
             else:
+                if label:
+                    # Labeled END statement (e.g. "99 END PROGRAM name").
+                    # parse_statement() doesn't handle END, but the label
+                    # needs a target for GOTO.  Create a CONTINUE node to
+                    # preserve the label.
+                    cont = ASTNode(NodeType.CONTINUE)
+                    cont.label = label
+                    body.append(cont)
                 self.skip_to_eol()
 
     def _parse_do_body(self, body: list, end_label: int = 0):

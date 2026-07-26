@@ -40,6 +40,16 @@ from src.lowering.io_hir import lower_io as _lower_io
 from src.passes.hir_utils import collect_func_calls
 
 
+def _build_struct_type_map(ctx_pass) -> Dict[str, List[str]]:
+    """Build ``{struct_name: [member_name, ...]}`` from ``ctx_pass.struct_defs``."""
+    result: Dict[str, List[str]] = {}
+    sd_dict = getattr(ctx_pass, 'struct_defs', {}) or {}
+    for file_defs in sd_dict.values():
+        for sd in file_defs:
+            result[sd.name] = [m.name for m in sd.members]
+    return result
+
+
 class _SymtabWrapper:
     """Minimal symtab adapter for equiv_hir (architecture audit N-2)."""
     __slots__ = ('_d',)
@@ -93,6 +103,7 @@ class LowerToCppIRPass(Pass):
             has_alt_return=getattr(self, '_current_has_alt_return', False),
             param_globals=getattr(ctx_pass, 'param_globals', []) or [],
             assigned_targets=assigned_targets,
+            struct_types=_build_struct_type_map(ctx_pass),
         )
 
     # ── Analysis: survey HIR units before lowering ────────────────────
@@ -231,7 +242,7 @@ class LowerToCppIRPass(Pass):
             local_commons_all = list(getattr(ctx, 'common_blocks_ir', []) or [])
             if local_commons_all and '"common_blocks.h"' not in includes:
                 includes.append('"common_blocks.h"')
-            struct_defs = []
+            struct_defs = list(getattr(ctx, 'struct_defs', {}).get(file_id, []))
             file_level_static_vars: List[CppGlobalVar] = []
 
             for hu in units:

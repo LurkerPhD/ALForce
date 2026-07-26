@@ -63,6 +63,9 @@ class LowerContext:
     f2c_assign_vars: Set[str] = field(default_factory=set)  # vars used in ASSIGN label TO var
     assigned_targets: Dict[str, Set[int]] = field(default_factory=dict)  # var_name → {label_N, ...}
 
+    # ── Derived type info for struct constructors ──
+    struct_types: Dict[str, List[str]] = field(default_factory=dict)  # struct_name → [member_name, ...]
+
 
 # ═══════════════════════════════════════════════════════════════════
 # Main dispatcher
@@ -259,8 +262,18 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
         else:
             indices.append(s)
 
+    raw_name = expr.name.lower()
+    # Dotted name → struct member access with plain C array: s.flags[0]
+    if "." in raw_name:
+        # Fortran is 1-based, C++ is 0-based: subtract 1
+        adj_indices = []
+        for idx in indices:
+            r = idx.render()
+            adj_indices.append(CppLiteral(value=f"({r} - 1)"))
+        return CppArrayRef(name=raw_name, indices=adj_indices)
+
     return CppFortranArrayRef(
-        name=_safe_array_name(expr.name.lower()),
+        name=_safe_array_name(raw_name),
         indices=indices,
     )
 
@@ -397,6 +410,10 @@ def _lower_function_call(expr, ctx: LowerContext) -> CppExpression:
     if sym and sym.is_array:
         return _lower_array_as_call(name, raw_args, ctx)
 
+    # ── Derived type constructor (structure constructor) ──
+    if name in ctx.struct_types:
+        return _lower_struct_constructor(name, raw_args, ctx)
+
     # ── General user-defined function call ──
     return _lower_user_call(name, raw_args, ctx)
 
@@ -521,6 +538,45 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext) -> CppExpress
 
     # ── Normal ABI call ──
     return CppF2CAbiCall(name=name, args=args_with_len)
+
+
+def _lower_struct_constructor(name: str, raw_args: list, ctx: LowerContext) -> CppExpression:
+    """Lower a structure constructor like config(mode=2, ...) to CppInitializerList.
+
+    Keyword args (BinaryOp ``=``) are reordered to match struct member declaration order.
+    Positional args are used as-is in declaration order.
+    """
+    from src.hir.nodes import HirBinaryOp, HirVariable, HirLiteral
+    member_names = ctx.struct_types.get(name, [])
+    # Build keyword→value map for keyword-style args
+    kw_map: Dict[str, HirExpr] = {}
+    positional_values: List[HirExpr] = []
+    for a in raw_args:
+        if isinstance(a, HirBinaryOp) and a.op == "=" and isinstance(a.left, HirVariable):
+            kw_map[a.left.name.lower()] = a.right
+        else:
+            positional_values.append(a)
+
+    # Reorder values to match struct member order
+    ordered: List[HirExpr] = []
+    seen_keywords = set()
+    # First use positional args for initial members
+    pos_idx = 0
+    for mn in member_names:
+        if mn in kw_map:
+            ordered.append(kw_map[mn])
+            seen_keywords.add(mn)
+        elif pos_idx < len(positional_values):
+            ordered.append(positional_values[pos_idx])
+            pos_idx += 1
+        else:
+            # Member without explicit value — insert zero
+            # C++ brace-init doesn't skip members; use 0 as placeholder
+            ordered.append(HirLiteral(value=0, lit_type="INTEGER"))
+
+    # Lower to CppExpression
+    elements = [(lower_expr(e, ctx) or CppLiteral(value="0")) for e in ordered]
+    return CppInitializerList(elements=elements)
 
 
 def _is_subroutine_entry(name: str, ctx: LowerContext) -> bool:

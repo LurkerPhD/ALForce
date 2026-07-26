@@ -1047,7 +1047,14 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
         elif sym.init_value_str:
             stmts.append(CppVarDecl(name=safe_name, type=cpp_type, init=sym.init_value_str))
         else:
-            init_val = expr_to_str(sym.init_value, ctx) if sym.init_value else "{0}"
+            # For struct/derived types, skip {0} — use member initializers
+            is_struct_type = isinstance(cpp_type, CppNamedType) and cpp_type.name in ctx.struct_types
+            if sym.init_value:
+                init_val = expr_to_str(sym.init_value, ctx)
+            elif is_struct_type:
+                init_val = None
+            else:
+                init_val = "{0}"
             stmts.append(CppVarDecl(name=safe_name, type=cpp_type, init=init_val))
             # Track for DATA merging
             if sym.init_value and init_val:

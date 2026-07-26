@@ -38,13 +38,17 @@ class TypeDeclPass(Pass):
 
         ctx.type_decls = type_decls
 
-        # ── Collect derived type / STRUCTURE definitions ──
-        all_struct_defs: List[CppStructDef] = []
+        # ── Collect derived type / STRUCTURE definitions per file ──
+        all_struct_defs: Dict[str, List[CppStructDef]] = {}
         for finfo in files:
             if finfo.get("status") != "ok":
                 continue
+            file_id = finfo.get("id", "")
+            file_defs: List[CppStructDef] = []
             for unit in finfo.get("units", []):
-                all_struct_defs.extend(self._collect_struct_defs(unit, flags))
+                file_defs.extend(self._collect_struct_defs(unit, flags))
+            if file_defs:
+                all_struct_defs[file_id] = file_defs
         ctx.struct_defs = all_struct_defs
 
         # ── Collect INTERFACE blocks (generic → specific procedure map) ──
@@ -182,7 +186,7 @@ class TypeDeclPass(Pass):
                 if not isinstance(m, dict):
                     continue
                 mname = m.get("name", "").lower()
-                mtype = m.get("type", "INTEGER")
+                mtype = m.get("var_type", "INTEGER")
                 mkind = m.get("kind", 0)
                 mdims = m.get("dimension", [])
                 minit = m.get("initial_value")
@@ -198,12 +202,10 @@ class TypeDeclPass(Pass):
                         extents.append(str(d[0]))
                     elif isinstance(d, (int, float)):
                         extents.append(str(int(d)))
-                init_str = None
-                if minit and isinstance(minit, dict) and minit.get("__type__") == "Literal":
-                    init_str = str(minit.get("value", ""))
+                init_str = self._init_value_to_str(minit)
                 members.append(CppStructMember(
                     name=mname,
-                    type=cpp_ft if not extents else CppArrayType(element_type=cpp_ft, extents=extents),
+                    type=cpp_ft,  # element type only; array_extents drives [N] syntax
                     array_extents=extents,
                     init=init_str,
                 ))
@@ -211,6 +213,33 @@ class TypeDeclPass(Pass):
         for child in unit.get("contains", []):
             result.extend(self._collect_struct_defs(child, flags))
         return result
+
+    @staticmethod
+    def _init_value_to_str(minit) -> str | None:
+        """Convert a TypeMember initial_value to a C++ initializer string."""
+        if not minit or not isinstance(minit, dict):
+            return None
+        tt = minit.get("__type__", "")
+        if tt == "Literal":
+            val = minit.get("value")
+            lit_type = minit.get("lit_type", "")
+            if lit_type == "LOGICAL":
+                return str(val).lower()  # True→true, False→false
+            return str(val)
+        elif tt == "ArrayConstructor":
+            values = minit.get("values", [])
+            parts = []
+            for v in values:
+                if isinstance(v, dict) and v.get("__type__") == "Literal":
+                    pv = v.get("value")
+                    lt = v.get("lit_type", "")
+                    if lt == "LOGICAL":
+                        parts.append(str(pv).lower())
+                    else:
+                        parts.append(str(pv))
+            if parts:
+                return "{" + ", ".join(parts) + "}"
+        return None
 
     @staticmethod
     def _collect_interfaces(unit: dict, result: Dict[str, List[str]]):

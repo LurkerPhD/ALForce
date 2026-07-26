@@ -860,6 +860,16 @@ class FortranASTToHIRPass(Pass):
                 member=node.get("member", "").lower(),
             )
 
+        if tt == "MemberArrayRef":
+            # Derived type member + array subscript: s%flags(1) → s.flags[0]
+            target_name = node.get("target_name", "").lower()
+            member = node.get("member", "").lower()
+            name = f"{target_name}.{member}"
+            return HirArrayRef(
+                name=name,
+                indices=[self._convert_expr(i) for i in node.get("indices", [])],
+            )
+
         if tt == "ImpliedDo":
             raw_body = node.get("body", [])
             if isinstance(raw_body, dict):

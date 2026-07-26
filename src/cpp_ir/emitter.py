@@ -633,10 +633,10 @@ def emit_header(tu: CppTranslationUnit) -> str:
             lines.append(f"struct {sd.name}" + " {")
             for m in sd.members:
                 mtype = emit_type(m.type)
+                init = f" = {m.init}" if m.init else ""
                 if m.array_extents:
-                    lines.append(f"    {mtype} {m.name}[{']['.join(m.array_extents)}];")
+                    lines.append(f"    {mtype} {m.name}[{']['.join(m.array_extents)}]{init};")
                 else:
-                    init = f" = {m.init}" if m.init else ""
                     lines.append(f"    {mtype} {m.name}{init};")
             lines.append("};")
             lines.append("")

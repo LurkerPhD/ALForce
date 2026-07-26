@@ -149,6 +149,7 @@ class PassContext:
     stmt_func_names: set = field(default_factory=set)
     module_vars: Dict[str, Any] = field(default_factory=dict)
     module_use_map: Dict[str, Any] = field(default_factory=dict)
+    module_proc_map: Dict[str, str] = field(default_factory=dict)  # proc_name_lower → module_name_lower
 
     # ── Internal fields (_ prefix: implementation detail) ──
     _cray_pointer_map: Dict[str, str] = field(default_factory=dict)

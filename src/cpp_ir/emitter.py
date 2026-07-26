@@ -680,6 +680,8 @@ def _emit_function(func: CppFunction, lines: List[str], indent: int):
         params_str = ", ".join(_param_str(p, used_names) for p in func.params)
     if func.is_program:
         fn = "main"
+    elif func.module_name:
+        fn = f"F2C_ABI_MODULE({func.module_name}, {func.name[:-1] if func.name.endswith('_') and len(func.name) > 1 else func.name})"
     elif func.name.endswith('_') and len(func.name) > 1:
         fn = f"F2C_ABI_PROC({func.name[:-1]})"
     else:
@@ -902,8 +904,11 @@ def emit_translation_unit(tu: CppTranslationUnit) -> str:
             used.add(pname)
             params.append(f"void* {pname}")
         fn = func.name
-        # Use F2C_ABI_PROC macro for ABI-consistent declarations
-        if not func.is_program and fn.endswith('_') and len(fn) > 1:
+        # Use F2C_ABI_PROC/F2C_ABI_MODULE macro for ABI-consistent declarations
+        if func.module_name:
+            base = func.name[:-1] if func.name.endswith('_') and len(func.name) > 1 else func.name
+            fn = f"F2C_ABI_MODULE({func.module_name}, {base})"
+        elif not func.is_program and fn.endswith('_') and len(fn) > 1:
             base = fn[:-1]
             fn = f"F2C_ABI_PROC({base})"
         fwd_text = f"{emit_type(func.return_type)} {fn}({', '.join(params)});"
@@ -980,7 +985,14 @@ def emit_fwd_decl(func, param_void_ptr_name) -> str:
                 pname = f"{pname}_{i}"
             used_names.add(pname)
             params.append(f"{emit_type(p.type)} {pname}")
-    return f"{ret} {func.name}({', '.join(params)});"
+    if func.module_name:
+        base = func.name[:-1] if func.name.endswith('_') and len(func.name) > 1 else func.name
+        fname = f"F2C_ABI_MODULE({func.module_name}, {base})"
+    elif func.name.endswith('_') and len(func.name) > 1:
+        fname = f"F2C_ABI_PROC({func.name[:-1]})"
+    else:
+        fname = func.name
+    return f"{ret} {fname}({', '.join(params)});"
 
 
 class CppEmitter:

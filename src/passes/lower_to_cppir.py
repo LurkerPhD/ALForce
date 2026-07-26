@@ -99,6 +99,7 @@ class LowerToCppIRPass(Pass):
         "hir_units", "global_symbols", "common_blocks_ir", "equiv_groups",
         "flow_info", "param_globals", "file_includes", "struct_defs",
         "stmt_func_names", "implicit_types", "module_vars", "module_use_map",
+        "module_proc_map",
         "_external_fwd_decls", "format_labels", "fmt_pad_info",
         "call_arg_counts", "entry_info",
     }
@@ -160,6 +161,7 @@ class LowerToCppIRPass(Pass):
             struct_types=_build_struct_type_map(ctx_pass),
             format_labels=ctx_pass.format_labels or {},
             fmt_pad_info=ctx_pass.fmt_pad_info or {},
+            module_proc_map=ctx_pass.module_proc_map or {},
         )
 
     # ── Analysis: survey HIR units before lowering ────────────────────
@@ -499,6 +501,9 @@ class LowerToCppIRPass(Pass):
                 declared[vname] = cpp_type
             for child_hu in hu.contains:
                 child_funcs = self._lower_hir_unit_full(child_hu, ctx, [], [], [], "", "")
+                for cf in child_funcs:
+                    if not cf.module_name:
+                        cf.module_name = name
                 mod_funcs.extend(child_funcs)
             if mod_funcs:
                 mod_funcs[0].comment = f"namespace {name}:"

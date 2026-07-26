@@ -28,7 +28,7 @@ class ModuleUsePass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"hir_units", "global_symbols"}
-    produces: Set[str] = {"module_vars", "module_use_map"}
+    produces: Set[str] = {"module_vars", "module_use_map", "module_proc_map"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         # ── Phase 1: Collect module-level variables from HIR ──
@@ -140,4 +140,17 @@ class ModuleUsePass(Pass):
 
         ctx.module_vars = module_vars
         ctx.module_use_map = module_use_map
+
+        # ── Phase 3: Build module_proc_map: procedure → parent module ──
+        module_proc_map: Dict[str, str] = {}
+        for hu in h_units:
+            from src.hir.nodes import HirUnitKind
+            if hu.kind != HirUnitKind.MODULE:
+                continue
+            mname = hu.name.lower()
+            for child in hu.contains:
+                if child.name:
+                    module_proc_map[child.name.lower()] = mname
+        ctx.module_proc_map = module_proc_map
+
         return PassResult.success(input_data)

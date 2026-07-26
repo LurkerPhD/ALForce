@@ -16,6 +16,7 @@ from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.nodes import (
     HirUnit, HirUnitKind, HirStmt, HirCall, HirCallArg,
     HirFunctionCall, HirExpr, HirVariable, HirLiteral,
+    HirArrayRef,
 )
 
 
@@ -177,7 +178,7 @@ class CallABIClassifierPass(Pass):
         """Get CHARACTER length for a HirExpr.
 
         Prefers the callee's declared parameter length; falls back to
-        the actual argument's declared length for simple variable refs.
+        the actual argument's declared length for variable and array element refs.
         """
         if declared_char_len > 0:
             return declared_char_len
@@ -185,4 +186,10 @@ class CallABIClassifierPass(Pass):
             sym = gs.get(expr.name.lower())
             if sym and sym.cpp_type and hasattr(sym.cpp_type, 'length'):
                 return sym.cpp_type.length
+        if isinstance(expr, HirArrayRef):
+            sym = gs.get(expr.name.lower())
+            if sym and sym.cpp_type:
+                from src.cpp_ir.cpp_types import CppArrayType
+                if isinstance(sym.cpp_type, CppArrayType) and hasattr(sym.cpp_type.element_type, 'length'):
+                    return sym.cpp_type.element_type.length
         return 0

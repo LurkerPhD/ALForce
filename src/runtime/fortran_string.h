@@ -478,6 +478,18 @@ public:
         return data_[i - 1];
     }
 
+    // ── Bracket indexing (0-based, for assumed-size character arrays) ──
+    // In CHARACTER*(*) arr(*), each element is len_ chars long.
+    // operator[] returns a mutable view of the i-th element.
+    fstring_view operator[](size_t i) {
+        char* ptr = data_ + i * len_;
+        return fstring_view(ptr, len_);
+    }
+    fstring_view operator[](size_t i) const {
+        const char* ptr = data_ + i * len_;
+        return fstring_view(const_cast<char*>(ptr), len_);
+    }
+
     // ── Fortran assignment: copy src into this buffer, space-padded ──
 
     // Core assign: copy n chars from s, pad rest with spaces

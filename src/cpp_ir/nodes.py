@@ -73,6 +73,7 @@ class CppFunction:
     entry_shift: int = 0                 # label offset for ENTRY dispatch
     comment: str = ""                    # Fortran source signature for annotation
     is_constructor: bool = False         # True for BlockData __attribute__((constructor))
+    module_name: str = ""                # parent module name for ABI mangling (F2C_ABI_MODULE)
 
 
 @dataclass

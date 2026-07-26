@@ -184,12 +184,15 @@ class CppFunctionCall(CppExpression):
 
 @dataclass
 class CppF2CAbiCall(CppExpression):
-    """F2C_ABI_PROC(name)(args) — ABI-mangled function call."""
+    """F2C_ABI_PROC(name)(args) or F2C_ABI_MODULE(mod, name)(args) — ABI-mangled function call."""
     name: str = ""
     args: List[CppExpression] = field(default_factory=list)
+    mod_name: str = ""                   # parent module name (non-empty → F2C_ABI_MODULE)
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
         rendered_args = [a.render(emit_type) for a in self.args]
+        if self.mod_name:
+            return f"F2C_ABI_MODULE({self.mod_name}, {self.name})({', '.join(rendered_args)})"
         return f"F2C_ABI_PROC({self.name})({', '.join(rendered_args)})"
 
 

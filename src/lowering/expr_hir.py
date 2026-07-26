@@ -76,6 +76,9 @@ class LowerContext:
     format_labels: Dict[int, str] = field(default_factory=dict)  # label → format string
     fmt_pad_info: Dict[int, str] = field(default_factory=dict)  # label → format string with padding
 
+    # ── Module procedure mapping ──
+    module_proc_map: Dict[str, str] = field(default_factory=dict)  # proc_name → module_name
+
 
 # ═══════════════════════════════════════════════════════════════════
 # Main dispatcher
@@ -745,7 +748,8 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext) -> CppExpress
 
     # ── Subroutine ENTRY (returns void) → wrap in comma expression ──
     if _is_subroutine_entry(name, ctx):
-        call = CppF2CAbiCall(name=name, args=args_with_len)
+        mod_name = ctx.module_proc_map.get(name, "")
+        call = CppF2CAbiCall(name=name, args=args_with_len, mod_name=mod_name)
         return CppCommaExpr(left=call, right=CppLiteral(value="0"))
 
     # ── Function pointer parameter ──
@@ -763,7 +767,8 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext) -> CppExpress
         return CppFunctionCall(name=name, args=args_with_len)
 
     # ── Normal ABI call ──
-    return CppF2CAbiCall(name=name, args=args_with_len)
+    mod_name = ctx.module_proc_map.get(name, "")
+    return CppF2CAbiCall(name=name, args=args_with_len, mod_name=mod_name)
 
 
 def _lower_struct_constructor(name: str, raw_args: list, ctx: LowerContext) -> CppExpression:

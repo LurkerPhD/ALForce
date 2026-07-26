@@ -26,6 +26,7 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
                   temp_counter: int = 0,
                   char_len: int = 0,
                   is_raw_ptr: bool = False,
+                  callee_is_assumed_char: bool = False,
                   ) -> Tuple[CppExpression, List[CppStatement], int, Optional[CppExpression]]:
     """Wrap a lowered call argument with ABI-appropriate CppIR wrappers.
 
@@ -39,6 +40,8 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         char_len: Declared CHARACTER length (for ``char_star`` simple-var case).
         is_raw_ptr: If True, the expression is already a raw T* pointer
             (assumed-size array param) — pass through without wrapping.
+        callee_is_assumed_char: If True, the callee parameter is CHARACTER*(*)
+            and needs an explicit hidden length argument.
 
     Returns:
         (wrapped_expr, extra_stmts, new_temp_counter, second_arg)
@@ -53,37 +56,40 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
     tc = temp_counter
     second_arg: Optional[CppExpression] = None
 
-    if abi == "char_star" and not _is_simple_var(ea):
-        tc += 1
-        temp_name = f"_f2c_cat_{tc}"
-        if char_len > 0:
-            # Fixed-length CHARACTER: create fstring<N> temporary which
-            # matches the callee's fstring<N>& layout exactly.
-            # deepf2c void* ABI encodes the length in the fstring<N> type,
-            # so no hidden length argument is needed.
-            extra_stmts.append(CppVarDecl(
-                name=temp_name,
-                type=CppFundamentalType("auto", 0),
-                init_expr=CppFunctionCall(
-                    name=f"f2c::fstring<{char_len}>",
-                    args=[arg_expr])))
-            wrapped = CppAddrOf(inner=CppVariableRef(name=temp_name))
-            second_arg = None
+    if abi == "char_star":
+        if _is_simple_var(ea) or _is_array_elem_var(ea):
+            # Addressable lvalue: pass pointer into the actual storage.
+            # No temporary copy needed — the callee reads/writes the original.
+            wrapped = CppDataRef(inner=arg_expr)
+            if callee_is_assumed_char and char_len > 0:
+                # CHARACTER*(*) callee: explicitly pass the element length
+                # so the callee's resolve_len uses the correct stride.
+                second_arg = CppLiteral(value=str(char_len))
+            else:
+                # Fixed-length callee: no hidden length needed.
+                # For assumed-length callee with unknown actual length,
+                # the default = -1 causes resolve_len to use strlen.
+                second_arg = None
         else:
-            # CHARACTER*(*): use std::string for dynamic length
-            extra_stmts.append(CppVarDecl(
-                name=temp_name,
-                type=CppFundamentalType("auto", 0),
-                init_expr=CppFunctionCall(name="std::string", args=[arg_expr])))
-            wrapped = CppDataRef(inner=CppVariableRef(name=temp_name))
-            second_arg = CppFunctionCall(name=f"{temp_name}.size", args=[])
-        return wrapped, extra_stmts, tc, second_arg
-
-    elif abi == "char_star":
-        wrapped = CppDataRef(inner=arg_expr)
-        # Fixed-length CHARACTER needs no hidden length in deepf2c void* ABI.
-        # Only assumed-length (CHARACTER*(*), char_len == 0) needs it.
-        second_arg = None if char_len > 0 else CppLiteral(value=str(char_len))
+            # Non-addressable: need a temporary copy
+            tc += 1
+            temp_name = f"_f2c_cat_{tc}"
+            if char_len > 0:
+                extra_stmts.append(CppVarDecl(
+                    name=temp_name,
+                    type=CppFundamentalType("auto", 0),
+                    init_expr=CppFunctionCall(
+                        name=f"f2c::fstring<{char_len}>",
+                        args=[arg_expr])))
+                wrapped = CppAddrOf(inner=CppVariableRef(name=temp_name))
+                second_arg = None
+            else:
+                extra_stmts.append(CppVarDecl(
+                    name=temp_name,
+                    type=CppFundamentalType("auto", 0),
+                    init_expr=CppFunctionCall(name="std::string", args=[arg_expr])))
+                wrapped = CppDataRef(inner=CppVariableRef(name=temp_name))
+                second_arg = CppFunctionCall(name=f"{temp_name}.size", args=[])
         return wrapped, extra_stmts, tc, second_arg
 
     elif abi == "scalar":
@@ -128,3 +134,9 @@ def _is_simple_var(expr) -> bool:
     """Check if a HIR expression is a simple variable reference."""
     from src.hir.nodes import HirVariable
     return isinstance(expr, HirVariable)
+
+
+def _is_array_elem_var(expr) -> bool:
+    """Check if a HIR expression is an array element reference (addressable lvalue)."""
+    from src.hir.nodes import HirArrayRef
+    return isinstance(expr, HirArrayRef)

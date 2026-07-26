@@ -141,7 +141,8 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
         # Contained function → direct lambda call (no ABI mangling)
         call_expr = CppFunctionCall(name=name, args=call_args)
     else:
-        call_expr = CppF2CAbiCall(name=name, args=call_args)
+        mod_name = ctx.module_proc_map.get(name, "")
+        call_expr = CppF2CAbiCall(name=name, args=call_args, mod_name=mod_name)
 
     # ── Alternate return handling ──
     if alt_returns:

@@ -28,7 +28,7 @@ from src.cpp_ir.expressions import (
     CppReinterpretCast, CppStaticCast, CppDataRef, CppVariableRef,
     CppBinaryOp, CppUnaryOp, CppFunctionCall, CppArrayRef,
     CppTemplateInstantiation, CppLiteral, CppDeref,
-    CppAddrOf, CppMemberAccess, CppExpression)
+    CppAddrOf, CppMemberAccess, CppExpression, CppLambdaExpr)
 from src.abi.mangle import safe_ident as _safe_ident
 
 
@@ -338,6 +338,10 @@ class CrayPointerFixupPass(Pass):
                 self._replace_var_ref(a, pointee_lower, safe_ptr, pointee_type) for a in expr.ctor_args]
         elif isinstance(expr, CppMemberAccess):
             expr.target = self._replace_var_ref(expr.target, pointee_lower, safe_ptr, pointee_type)
+        elif isinstance(expr, CppLambdaExpr):
+            if expr.body is not None:
+                expr.body = self._replace_var_ref(expr.body, pointee_lower,
+                                                   safe_ptr, pointee_type)
 
         return expr
 
@@ -439,10 +443,15 @@ class CrayPointerFixupPass(Pass):
         if not set_ptr_stmt:
             return
 
-        # Insert after malloc/alloc statement
+        # Insert after malloc/alloc statement, or at the pointee's
+        # declaration position if no malloc is found (e.g. COMMON-based
+        # Cray pointers where the pointer is set by another function).
         insert_pos = None
+        pointee_pos = None
         for i in range(len(body) - 1, -1, -1):
             s = body[i]
+            if isinstance(s, CppVarDecl) and s.name.lower() == safe_pointee.lower():
+                pointee_pos = i + 1  # insert right after pointee decl
             if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
                 text = s.expr_obj.render() if callable(s.expr_obj.render) else str(s.expr_obj)
                 if text.startswith(f"{safe_ptr} = f2c::fortran_malloc") or \
@@ -450,5 +459,6 @@ class CrayPointerFixupPass(Pass):
                    text.startswith(f"{safe_ptr} = f2c::malloc"):
                     insert_pos = i + 1
                     break
-        if insert_pos is not None:
-            body.insert(insert_pos, set_ptr_stmt)
+        target_pos = insert_pos if insert_pos is not None else pointee_pos
+        if target_pos is not None:
+            body.insert(target_pos, set_ptr_stmt)

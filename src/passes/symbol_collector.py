@@ -309,7 +309,10 @@ class SymbolCollectorPass(Pass):
                         self._symbols[pname] = HirSymbol(
                             name=pname, cpp_name=pname,
                             is_array=True, dimensions=hdims,
-                            cpp_type=CppFundamentalType("f2c_integer", flags.int_width),
+                            # Don't set cpp_type — let ImplicitResolverPass apply
+                            # correct Fortran implicit typing rules (I-N → INTEGER,
+                            # others → REAL). Hardcoding f2c_integer here would
+                            # override implicit REAL for names starting with A-H.
                         )
                     elif pname:
                         # Pointee already exists — upgrade to array with proper dimensions

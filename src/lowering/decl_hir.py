@@ -28,9 +28,15 @@ def build_implicit_decls(unit_implicit: set, hir_body: list,
         sym.cray_pointer_name for sym in gs.values()
         if sym.is_cray_pointee and sym.cray_pointer_name
     }
+    cray_pointee_names = {
+        name for name, sym in gs.items()
+        if sym.is_cray_pointee and sym.cray_pointer_name
+    }
 
     body_var_names = {d.name.lower() for d in body if isinstance(d, CppVarDecl)}
-    decls: List[CppStatement] = []
+    cray_ptr_decls: List[CppStatement] = []
+    pointee_decls: List[CppStatement] = []
+    other_decls: List[CppStatement] = []
 
     for vname in unit_implicit:
         if vname.upper() in FORTRAN_INTRINSIC_TO_C or vname.upper() in INTRINSIC_NAMES:
@@ -43,6 +49,28 @@ def build_implicit_decls(unit_implicit: set, hir_body: list,
         gs_sym = gs.get(vname.lower())
         cpp_type = gs_sym.cpp_type if gs_sym else None
         if is_void_cpp_type(cpp_type):
+            continue
+
+        # Cray pointer variables must be declared before pointees (which
+        # reference them after CrayPointerFixupPass rewrites their inits).
+        if vname.lower() in cray_ptr_names:
+            cpp_type = CppFundamentalType("f2c_i8", 8)
+            cray_ptr_decls.append(CppVarDecl(
+                name=_safe_ident(vname.lower()), type=cpp_type, init="{0}"))
+            continue
+
+        # Emit Cray pointee declarations after their pointer variables,
+        # to avoid use-before-decl of the pointer in the generated init.
+        if vname.lower() in cray_pointee_names:
+            if isinstance(cpp_type, CppArrayType) and cpp_type.extents:
+                # Array pointee — declared with type (emitter handles ctor init)
+                pointee_decls.append(CppVarDecl(
+                    name=_safe_ident(vname.lower()), type=cpp_type))
+            else:
+                # Scalar pointee — kept as CppVarDecl so CrayPointerFixupPass
+                # can rewrite its init to dereference through the pointer.
+                pointee_decls.append(CppVarDecl(
+                    name=_safe_ident(vname.lower()), type=cpp_type, init="{0}"))
             continue
 
         use_as_array = False
@@ -61,17 +89,13 @@ def build_implicit_decls(unit_implicit: set, hir_body: list,
                 arr_type = CppArrayType(
                     element_type=cpp_type or CppFundamentalType("f2c_integer", 4),
                     extents=extents)
-            decls.append(CppVarDecl(name=_safe_ident(vname.lower()), type=arr_type))
+            other_decls.append(CppVarDecl(name=_safe_ident(vname.lower()), type=arr_type))
         else:
             if isinstance(cpp_type, CppArrayType) and cpp_type.extents:
                 # Array type without local declaration — use constructor init
-                decls.append(CppVarDecl(name=_safe_ident(vname.lower()), type=cpp_type))
-            elif vname.lower() in cray_ptr_names:
-                cpp_type = CppFundamentalType("f2c_i8", 8)
-                decls.append(CppVarDecl(
-                    name=_safe_ident(vname.lower()), type=cpp_type, init="{0}"))
+                other_decls.append(CppVarDecl(name=_safe_ident(vname.lower()), type=cpp_type))
             else:
-                decls.append(CppVarDecl(
+                other_decls.append(CppVarDecl(
                     name=_safe_ident(vname.lower()), type=cpp_type, init="{0}"))
 
-    return decls
+    return cray_ptr_decls + pointee_decls + other_decls

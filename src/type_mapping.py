@@ -253,7 +253,13 @@ def _map_type(ft: FortranType, flags: TypeMappingFlags) -> CppType:
     # Scalar → CppFundamentalType
     # If kind is explicitly set (e.g. INTEGER*2, REAL*8), use it directly.
     if ft.kind:
-        kind_key = f"{clean_base}*{ft.kind}"
+        # For COMPLEX, the kind field stores the component kind (e.g. kind=8 for
+        # COMPLEX*16), but _BASE_MAP/_SIZE_MAP keys use total byte size
+        # (e.g. "COMPLEX*16"). Multiply by 2 to get the correct lookup key.
+        if clean_base == "COMPLEX":
+            kind_key = f"COMPLEX*{ft.kind * 2}"
+        else:
+            kind_key = f"{clean_base}*{ft.kind}"
         cpp_name = _BASE_MAP.get(kind_key)
         cpp_size = _SIZE_MAP.get(kind_key)
         if cpp_name and cpp_size:

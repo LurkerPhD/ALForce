@@ -783,14 +783,31 @@ class LowerToCppIRPass(Pass):
     def _lower_hir_body(self, body_stmts: list, hu, ctx: PassContext,
                         declared: Dict[str, CppType]) -> List[CppStatement]:
         """Lower a list of HirStmt to CppStatement list."""
+        from src.hir.nodes import HirDataStmt
+
         result: List[CppStatement] = []
+        data_stmts: List[CppStatement] = []
+
         for stmt in body_stmts:
+            is_data = isinstance(stmt, HirDataStmt)
             r = self._lower_hir_stmt(stmt, hu, ctx, declared)
             if r:
-                if isinstance(r, list):
-                    result.extend(r)
+                items = r if isinstance(r, list) else [r]
+                if is_data:
+                    data_stmts.extend(items)
                 else:
-                    result.append(r)
+                    result.extend(items)
+
+        # Insert DATA initializations after the last declaration so that
+        # variables are declared before they are assigned (DATA can precede
+        # DIMENSION in Fortran source, but C++ requires declaration first).
+        if data_stmts:
+            last_decl = -1
+            for i, s in enumerate(result):
+                if isinstance(s, CppVarDecl):
+                    last_decl = i
+            result[last_decl + 1:last_decl + 1] = data_stmts
+
         return result
 
     def _lower_hir_stmt(self, stmt, hu, ctx: PassContext,

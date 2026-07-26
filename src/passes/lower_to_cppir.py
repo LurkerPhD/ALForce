@@ -368,7 +368,8 @@ class LowerToCppIRPass(Pass):
                         forward_decls.append(sig)
                         seen_fwd.add(sig)
                         # Extract function name for dedup (e.g. "F2C_ABI_PROC(show)" from "void F2C_ABI_PROC(show)(...);")
-                        fname = sig.split('(')[0].strip().split()[-1] if '(' in sig else ''
+                        m = re.search(r'F2C_ABI_PROC\((\w+)\)', sig)
+                        fname = m.group(1) if m else ''
                         if fname:
                             seen_fwd_names.add(fname)
 
@@ -377,12 +378,9 @@ class LowerToCppIRPass(Pass):
             ext_decls = ctx._external_fwd_decls.get(curr_source_normalized, [])
             for decl in ext_decls:
                 if decl not in seen_fwd:
-                    # Normalize F2C_ABI_PROC(name) → name_ for dedup
-                    decl_fname = decl.split('(')[0].strip().split()[-1] if '(' in decl else ''
-                    import re as _re
-                    m = _re.match(r'F2C_ABI_PROC\((\w+)\)', decl_fname)
-                    if m:
-                        decl_fname = f"{m.group(1)}_"
+                    # Normalize F2C_ABI_PROC(name) → name for dedup
+                    m = re.search(r'F2C_ABI_PROC\((\w+)\)', decl)
+                    decl_fname = m.group(1) if m else ''
                     if decl_fname and decl_fname in seen_fwd_names:
                         continue
                     forward_decls.append(decl)

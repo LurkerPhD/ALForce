@@ -716,12 +716,17 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext) -> CppExpress
         elif hasattr(a, 'name'):
             a_gs = gs.get(a.name.lower())
             if a_gs and a_gs.is_array:
-                # Assumed-size array params are raw T* pointers — pass directly
-                from src.cpp_ir.cpp_types import CppArrayType as _CAT
-                if a_gs.cpp_type and isinstance(a_gs.cpp_type, _CAT) and getattr(a_gs.cpp_type, 'is_assumed_size', False):
-                    args_with_len.append(arg_expr)
+                from src.hir.nodes import HirVariable as _HirVar
+                if isinstance(a, _HirVar):
+                    # Whole array variable → pass data pointer (.data())
+                    from src.cpp_ir.cpp_types import CppArrayType as _CAT
+                    if a_gs.cpp_type and isinstance(a_gs.cpp_type, _CAT) and getattr(a_gs.cpp_type, 'is_assumed_size', False):
+                        args_with_len.append(arg_expr)
+                    else:
+                        args_with_len.append(CppDataRef(inner=arg_expr))
                 else:
-                    args_with_len.append(CppDataRef(inner=arg_expr))
+                    # Array element/slice → f2c_arg (pass by address)
+                    args_with_len.append(CppF2CArg(inner=arg_expr))
             elif a_gs and a_gs.is_assumed_char:
                 args_with_len.append(CppDataRef(inner=arg_expr))
             else:

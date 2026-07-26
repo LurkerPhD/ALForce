@@ -19,6 +19,11 @@ from src.cpp_ir.emitter import emit_abi_fwd_decl
 from src.hir.nodes import HirUnitKind
 from src.passes.hir_utils import collect_func_calls
 
+# Names handled by lowering.call_hir._lower_builtin_runtime() — lowered to
+# direct C++ calls (fflush, std::exit, etc.), not to ABI-wrapped extern "C"
+# functions. These must NOT get forward declarations.
+BUILTIN_RUNTIME_NAMES = frozenset({"free", "flush", "fortran_flush", "exit"})
+
 
 class ForwardDeclPass(Pass):
     """Resolve forward declarations for external/cross-file calls.
@@ -74,9 +79,6 @@ class ForwardDeclPass(Pass):
         for name, sym in gs.items():
             if getattr(sym, 'is_external', False) and name not in all_param_names:
                 all_units_lower.add(name)
-        for intrinsic in ('flush',):
-            if intrinsic not in {hu.name.lower() for hu in h_units if hu.name}:
-                all_units_lower.discard(intrinsic)
 
         # ── Collect all call targets ──
         interface_map: Dict[str, list] = getattr(ctx, 'interface_map', {}) or {}
@@ -90,6 +92,7 @@ class ForwardDeclPass(Pass):
         # Remove interface names — they are not real callable functions
         call_targets -= set(interface_map.keys())
         call_targets -= {n.lower() for n in INTRINSIC_NAMES}
+        call_targets -= BUILTIN_RUNTIME_NAMES
 
         # ── Build source_path → file_id map ──
         file_id_map = {}

@@ -8,6 +8,7 @@ from __future__ import annotations
 from typing import Dict, List, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.passes.forward_decls import BUILTIN_RUNTIME_NAMES
 
 
 class CrossFileIncludePass(Pass):
@@ -111,6 +112,9 @@ class CrossFileIncludePass(Pass):
                     # Skip intrinsic subroutine names
                     from src.ast_nodes import INTRINSIC_NAMES
                     if cname.upper() in INTRINSIC_NAMES:
+                        continue
+                    # Skip builtin runtime names lowered directly (fflush, etc.)
+                    if cname in BUILTIN_RUNTIME_NAMES:
                         continue
                     nargs = call_arg_counts.get(cname, 0)
                     if nargs > 0:

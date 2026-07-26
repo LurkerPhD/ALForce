@@ -5,10 +5,11 @@ Populates ``ctx.param_globals``: List of (name, cpp_type, init_value) tuples.
 """
 
 from __future__ import annotations
-from typing import List
+from typing import List, Optional
+import re
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.cpp_ir.cpp_types import CppType, CppFundamentalType
+from src.cpp_ir.cpp_types import CppType, CppFundamentalType, CppArrayType
 from src.type_mapping import TypeMappingFlags
 
 
@@ -73,9 +74,8 @@ class ParamCollectPass(Pass):
                 if vname in seen:
                     continue
                 seen.add(vname)
-                init_str = self._resolve_init(init_val, flags)
 
-                # Use pre-resolved type from global_symbols
+                # Determine target cpp_type FIRST (needed for HOLLERITH handling)
                 sym = ctx.global_symbols.get(vname) if ctx else None
                 if sym and sym.cpp_type:
                     cpp_type = sym.cpp_type
@@ -93,6 +93,8 @@ class ParamCollectPass(Pass):
                     else:
                         ft_obj = FortranType.from_decl(ft if ft not in ("PARAMETER",) else "INTEGER", stmt.get("kind", 0), cl)
                         cpp_type = fortran_to_cpp_type(ft_obj, flags)
+
+                init_str = self._resolve_init(init_val, flags, cpp_type)
 
                 result.append((vname, cpp_type, init_str))
 
@@ -125,7 +127,7 @@ class ParamCollectPass(Pass):
             return self._has_non_constexpr_dep(node.get("operand", {}))
         return False
 
-    def _resolve_init(self, init_val, flags) -> str:
+    def _resolve_init(self, init_val, flags, target_cpp_type: Optional[Any] = None) -> str:
         if isinstance(init_val, dict):
             tt = init_val.get("__type__", "")
             lit_type = init_val.get("lit_type", "INTEGER")
@@ -175,5 +177,23 @@ class ParamCollectPass(Pass):
                 return "true" if str(value).upper() in (".TRUE.", ".T.", "TRUE") else "false"
             if lit_type == "CHARACTER":
                 return f'"{self._fortran_char_to_cpp(str(value))}"'
+            if lit_type == "HOLLERITH":
+                # HOLLERITH → f2c::hollerith<T>("text")
+                h_str = str(value)
+                m = re.match(r'(\d+)[Hh](.*)', h_str)
+                if m:
+                    count = int(m.group(1))
+                    chars = m.group(2)[:count]
+                    chars = chars.replace("\\", "\\\\").replace('"', '\\"')
+                    # Determine template type from target variable's cpp_type
+                    template_type = "f2c_integer"
+                    if target_cpp_type is not None:
+                        ct = target_cpp_type
+                        if isinstance(ct, CppArrayType):
+                            ct = ct.element_type
+                        if isinstance(ct, CppFundamentalType) and ct.name:
+                            template_type = ct.name
+                    return f'f2c::hollerith<{template_type}>("{chars}")'
+                return str(value)
             return str(value)
         return str(init_val)

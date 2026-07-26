@@ -25,6 +25,45 @@ from src.passes.infrastructure import PassContext, is_void_cpp_type
 from src.abi.mangle import safe_ident as _safe_ident
 
 
+def _hir_scan_goto_targets(hir_stmts: list, targets: set):
+    """Recursively collect GOTO/alt-return label targets from HIR statements.
+
+    Descends into HirIf (then_body, else_if_blocks, else_body),
+    HirDoLoop (body), HirSelectCase (cases), HirArithmeticIf,
+    and HirCall alt-return labels.
+    """
+    from src.hir.nodes import HirGoto, HirArithmeticIf, HirCall
+    for s in hir_stmts:
+        if isinstance(s, HirGoto):
+            if s.target_label:
+                targets.add(s.target_label)
+            if s.computed_labels:
+                targets.update(s.computed_labels)
+        elif isinstance(s, HirArithmeticIf):
+            if s.neg_label:
+                targets.add(s.neg_label)
+            if s.zero_label:
+                targets.add(s.zero_label)
+            if s.pos_label:
+                targets.add(s.pos_label)
+        elif isinstance(s, HirCall) and s.alt_return_labels:
+            targets.update(s.alt_return_labels)
+        if hasattr(s, 'then_body') and isinstance(s.then_body, list):
+            _hir_scan_goto_targets(s.then_body, targets)
+        if hasattr(s, 'else_body') and isinstance(s.else_body, list):
+            _hir_scan_goto_targets(s.else_body, targets)
+        if hasattr(s, 'else_if_blocks') and isinstance(s.else_if_blocks, list):
+            for eif in s.else_if_blocks:
+                if hasattr(eif, 'body') and isinstance(eif.body, list):
+                    _hir_scan_goto_targets(eif.body, targets)
+        if hasattr(s, 'body') and isinstance(s.body, list):
+            _hir_scan_goto_targets(s.body, targets)
+        if hasattr(s, 'cases') and isinstance(s.cases, list):
+            for c in s.cases:
+                if hasattr(c, 'body') and isinstance(c.body, list):
+                    _hir_scan_goto_targets(c.body, targets)
+
+
 def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                 declared: Dict[str, CppType],
                 common_blocks: List[CppCommonBlock],
@@ -156,18 +195,7 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     # the shared tail switch (preventing infinite loops).
     from src.hir.nodes import HirCall as _HirCallLocal
     _entry_goto_targets = set()
-    for _s in hu.body[body_index:end_idx]:
-        if isinstance(_s, HirGoto):
-            if _s.target_label:
-                _entry_goto_targets.add(_s.target_label)
-            if _s.computed_labels:
-                _entry_goto_targets.update(_s.computed_labels)
-        if isinstance(_s, HirArithmeticIf):
-            _entry_goto_targets.add(_s.neg_label)
-            _entry_goto_targets.add(_s.zero_label)
-            _entry_goto_targets.add(_s.pos_label)
-        if isinstance(_s, _HirCallLocal) and _s.alt_return_labels:
-            _entry_goto_targets.update(_s.alt_return_labels)
+    _hir_scan_goto_targets(hu.body[body_index:end_idx], _entry_goto_targets)
     _first_tail = -1
     for _i in range(end_idx, len(hu.body)):
         if getattr(hu.body[_i], 'label', 0) in _entry_goto_targets:
@@ -326,36 +354,12 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     _scan_goto_targets(entry_body, entry_label_targets)
     entry_hir_targets = set()
     from src.hir.nodes import HirCall as _HirCall
-    # Scan primary entry body range
-    for i in range(body_index, end_idx):
-        s = hu.body[i]
-        if isinstance(s, HirGoto) and s.target_label:
-            entry_hir_targets.add(s.target_label)
-        if isinstance(s, HirGoto) and s.computed_labels:
-            entry_hir_targets.update(s.computed_labels)
-        if isinstance(s, HirArithmeticIf):
-            entry_hir_targets.add(s.neg_label)
-            entry_hir_targets.add(s.zero_label)
-            entry_hir_targets.add(s.pos_label)
-        if isinstance(s, _HirCall) and s.alt_return_labels:
-            for lbl in s.alt_return_labels:
-                entry_hir_targets.add(lbl)
+    # Scan primary entry body range (recursively into nested bodies)
+    _hir_scan_goto_targets(hu.body[body_index:end_idx], entry_hir_targets)
     # Also scan shared tail section for goto targets
     _tail_start = getattr(pass_inst, '_entry_first_tail', -1)
     if _tail_start >= 0:
-        for i in range(_tail_start, len(hu.body)):
-            s = hu.body[i]
-            if isinstance(s, HirGoto) and s.target_label:
-                entry_hir_targets.add(s.target_label)
-            if isinstance(s, HirGoto) and s.computed_labels:
-                entry_hir_targets.update(s.computed_labels)
-            if isinstance(s, HirArithmeticIf):
-                entry_hir_targets.add(s.neg_label)
-                entry_hir_targets.add(s.zero_label)
-                entry_hir_targets.add(s.pos_label)
-            if isinstance(s, _HirCall) and s.alt_return_labels:
-                for lbl in s.alt_return_labels:
-                    entry_hir_targets.add(lbl)
+        _hir_scan_goto_targets(hu.body[_tail_start:], entry_hir_targets)
 
     label_stmts: List[CppStatement] = []
     all_entry_targets = entry_label_targets | entry_hir_targets

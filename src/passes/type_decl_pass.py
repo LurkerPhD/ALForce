@@ -121,13 +121,13 @@ class TypeDeclPass(Pass):
 
             if dims and new_type is not None:
                 elem = new_type
-                # Deferred-shape dimensions (":") → use "0" as extent
+                # Deferred-shape (":") or assumed-size ("*") → use "0" as extent
                 ext_strs = []
                 for d in dims:
                     if isinstance(d, list):
-                        val = str(d[-1]) if d[-1] != ":" else "0"
+                        val = "0" if d[-1] in (":", "*") else str(d[-1])
                     else:
-                        val = str(d)
+                        val = "0" if str(d) in (":", "*") else str(d)
                     ext_strs.append(val.lower())
                 new_type = CppArrayType(
                     element_type=elem,
@@ -149,9 +149,13 @@ class TypeDeclPass(Pass):
                 if not has_explicit_type and isinstance(new_type, CppArrayType):
                     # This is a bare DIMENSION: wrap existing type in array if not already
                     if not isinstance(existing, CppArrayType) and dims:
+                        def _dim_to_extent(d):
+                            if isinstance(d, list):
+                                return "0" if d[-1] in (":", "*") else str(d[-1])
+                            return "0" if str(d) in (":", "*") else str(d)
                         declared[vname] = CppArrayType(
                             element_type=existing,
-                            extents=[(str(d[-1]) if isinstance(d, list) else str(d)).lower() for d in dims],
+                            extents=[_dim_to_extent(d).lower() for d in dims],
                         )
                 elif has_explicit_type and isinstance(existing, CppArrayType) and not dims:
                     # Existing has array but new decl is scalar — keep the array type

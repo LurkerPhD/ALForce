@@ -112,8 +112,12 @@ class ParamTypeResolutionPass(Pass):
                             lo = d.lower if d.lower is not None else 1
                             extents.append(str(d.upper - lo + 1))
                         elif d.dim_expr:
-                            # Symbolic dimension expression (e.g. another variable name)
-                            extents.append(d.dim_expr)
+                            if d.dim_expr == "*":
+                                # Assumed-size: unknown extent → use "0" (we only need stride)
+                                extents.append("0")
+                            else:
+                                # Symbolic dimension expression (e.g. another variable name)
+                                extents.append(d.dim_expr)
                         else:
                             extents.append("0")
                     hp.cpp_type = CppArrayType(element_type=elem_type, extents=extents)

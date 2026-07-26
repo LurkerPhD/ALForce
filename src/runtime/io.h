@@ -184,14 +184,14 @@ public:
                 std::string _s = status_ ? status_ : "";
                 for (auto& _c : _s) _c = toupper((unsigned char)_c);
                 if (_s == "NEW") {
-#ifdef F2C_FC_GFORTRAN
+#ifdef F2C_COMPILER_GFORTRAN
                     iostat_ptr_.assign(17);        // file exists (gfortran: 17)
 #else
                     iostat_ptr_.assign(10);        // file exists (ifort: 10)
 #endif
                 }
                 else if (_s == "OLD") {
-#ifdef F2C_FC_GFORTRAN
+#ifdef F2C_COMPILER_GFORTRAN
                     iostat_ptr_.assign(2);         // file not found (gfortran: 2)
 #else
                     iostat_ptr_.assign(29);        // file not found (ifort: 29)
@@ -688,7 +688,7 @@ struct read_builder {
             // No file attached: reading from an unopened unit.
             // gfortran: sequential → END= branch (end_of_file), direct → ERR= branch (read_error)
             // ifort:   always → ERR= branch (read_error)
-#if defined(F2C_FC_GFORTRAN)
+#if defined(F2C_COMPILER_GFORTRAN)
             if (rec_num == 0) {
                 end_of_file = true;
                 read_error = false;
@@ -831,7 +831,7 @@ struct read_builder {
                 if (_next) {
                     _record_offset = _x_skip;
                 } else {
-#if defined(F2C_FC_GFORTRAN)
+#if defined(F2C_COMPILER_GFORTRAN)
                     // gfortran internal files: no more records → re-read from
                     // the existing buffer (padding with spaces). Set offset
                     // past end so all subsequent reads get full padding.
@@ -887,7 +887,7 @@ struct read_builder {
                         // ifort: always rightmost cap chars.
                         // gfortran: if field was padded (copy_len < w) → leftmost;
                         //           if not padded → rightmost (Fortran standard).
-#if defined(F2C_FC_GFORTRAN) && !defined(F2C_COMPILER_IFORT)
+#if defined(F2C_COMPILER_GFORTRAN) && !defined(F2C_COMPILER_IFORT)
                         if (copy_len < w)
                             std::memcpy(val.data(), _field, cap);
                         else
@@ -1003,7 +1003,7 @@ struct read_builder {
                             } else {
                                 // gfortran internal files: all-blank field from
                                 // padding is treated as zero, not an error.
-#if defined(F2C_FC_GFORTRAN)
+#if defined(F2C_COMPILER_GFORTRAN)
                                 if (unit_num == 0 && processed[0] == '\0') {
                                     val = static_cast<T>(0);
                                     n = 1;
@@ -1225,7 +1225,7 @@ struct read_builder {
                 // gfortran internal files: EOF after successful reads is NOT an error.
                 // The records are padded with spaces (PAD='YES'), so reads succeed
                 // even if the underlying stream is exhausted.
-#if defined(F2C_FC_GFORTRAN)
+#if defined(F2C_COMPILER_GFORTRAN)
                 if (unit_num == 0 && !read_error) {
                     iostat_ptr.assign(0);
                 } else

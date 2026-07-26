@@ -54,8 +54,12 @@ class ParamCollectPass(Pass):
             for vi in stmt.get("variables", []):
                 vname = vi.get("name", "").lower()
                 init_val = vi.get("initial_value")
-                if vname and isinstance(init_val, dict) and init_val.get("__type__") == "Literal" and init_val.get("lit_type") == "INTEGER":
-                    self._param_values[vname] = init_val.get("value", 0)
+                if vname and isinstance(init_val, dict):
+                    vt = init_val.get("__type__", "")
+                    if vt == "Literal" and init_val.get("lit_type") == "INTEGER":
+                        self._param_values[vname] = init_val.get("value", 0)
+                    elif vt == "FunctionCall":
+                        self._param_values[vname] = None  # known but can't arithmetic-eval
         # Second pass: collect all PARAMETER values (with expression resolution)
         for stmt in body:
             if not isinstance(stmt, dict):
@@ -135,7 +139,10 @@ class ParamCollectPass(Pass):
             if tt == "Identifier":
                 name = init_val.get("name", "").lower()
                 if name in self._param_values:
-                    return str(self._param_values[name])
+                    val = self._param_values[name]
+                    if val is not None:
+                        return str(val)
+                    return name  # known PARAMETER with function-call value — reference file-scope global
                 return ""  # unknown reference — leave empty
             if tt == "BinaryOp":
                 left = init_val.get("left", {})
@@ -195,5 +202,15 @@ class ParamCollectPass(Pass):
                             template_type = ct.name
                     return f'f2c::hollerith<{template_type}>("{chars}")'
                 return str(value)
+            if tt == "FunctionCall":
+                name = init_val.get("name", "").upper()
+                from src.intrinsics import FORTRAN_INTRINSIC_TO_C
+                c_name = FORTRAN_INTRINSIC_TO_C.get(name)
+                if c_name:
+                    args = init_val.get("args", [])
+                    resolved_args = [self._resolve_init(a, flags) for a in args]
+                    if all(resolved_args):
+                        return f"{c_name}({', '.join(resolved_args)})"
+                return ""
             return str(value)
         return str(init_val)

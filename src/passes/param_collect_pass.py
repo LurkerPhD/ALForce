@@ -46,11 +46,15 @@ class ParamCollectPass(Pass):
         if seen is None:
             seen = set()
         body = unit.get("body", [])
+        def _is_param(stmt):
+            return ("PARAMETER" in [a.upper() for a in stmt.get("attributes", [])]
+                    or stmt.get("var_type") == "PARAMETER")
+
         # Collect known PARAMETER simple values first
         for stmt in body:
             if not isinstance(stmt, dict): continue
             if stmt.get("__type__") != "Declaration": continue
-            if stmt.get("var_type") != "PARAMETER": continue
+            if not _is_param(stmt): continue
             for vi in stmt.get("variables", []):
                 vname = vi.get("name", "").lower()
                 init_val = vi.get("initial_value")
@@ -66,7 +70,7 @@ class ParamCollectPass(Pass):
                 continue
             if stmt.get("__type__") != "Declaration":
                 continue
-            if stmt.get("var_type") != "PARAMETER":
+            if not _is_param(stmt):
                 continue
 
             for vi in stmt.get("variables", []):

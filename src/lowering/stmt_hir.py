@@ -1320,6 +1320,16 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
                 stmts[:] = [s for s in stmts
                             if not (isinstance(s, CppVarDecl) and s.name == safe_name)]
             else:
+                # Already declared — only apply initial value if present
+                if sym.init_value:
+                    gs_sym = ctx.global_symbols.get(vname)
+                    safe_name = gs_sym.cpp_name if (gs_sym and gs_sym.cpp_name) else _safe_ident(vname)
+                    val_expr = lower_expr(sym.init_value, ctx)
+                    if val_expr:
+                        stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
+                            left=CppVariableRef(name=safe_name),
+                            op=" = ",
+                            right=val_expr)))
                 continue
         # Skip COMMON
         if sym.is_common:

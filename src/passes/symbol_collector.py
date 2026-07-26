@@ -232,7 +232,11 @@ class SymbolCollectorPass(Pass):
         # ── Process body declarations (collect PARAMETER first for dim resolution)
         body = unit.get("body", [])
         for stmt in body:
-            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration" and stmt.get("var_type") == "PARAMETER":
+            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+                is_param = ("PARAMETER" in [a.upper() for a in stmt.get("attributes", [])]
+                            or stmt.get("var_type") == "PARAMETER")
+                if not is_param:
+                    continue
                 if not hasattr(self, '_param_values'):
                     self._param_values = {}
                 for vi in stmt.get("variables", []):

@@ -42,6 +42,7 @@ class SaveParamPass(Pass):
             if stmt.get("__type__") != "Declaration":
                 continue
             vt = stmt.get("var_type", "")
+            attributes = stmt.get("attributes", [])
             if vt == "SAVE":
                 vars_list = stmt.get("variables", [])
                 if not vars_list:
@@ -52,7 +53,7 @@ class SaveParamPass(Pass):
                         vname = vi.get("name", "").lower()
                         if vname and vname in ctx.global_symbols:
                             ctx.global_symbols[vname].is_save = True
-            elif vt == "PARAMETER":
+            if vt == "PARAMETER" or "PARAMETER" in [a.upper() for a in attributes]:
                 for vi in stmt.get("variables", []):
                     vname = vi.get("name", "").lower()
                     if vname and vname in ctx.global_symbols:

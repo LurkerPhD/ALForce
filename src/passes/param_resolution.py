@@ -53,6 +53,8 @@ class ParamTypeResolutionPass(Pass):
         # ── Collect explicitly declared variable types from HirDeclarations ──
         # Build a map: var_name → (cpp_type, is_array, dimensions)
         from src.hir.nodes import HirDeclaration
+        from src.ast_nodes import FortranType
+        from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
         declared_types: Dict[str, CppType] = {}
 
         for stmt in hu.body:
@@ -61,6 +63,17 @@ class ParamTypeResolutionPass(Pass):
                     vname = sym.name.lower()
                     if not is_void_cpp_type(sym.cpp_type):
                         declared_types[vname] = sym.cpp_type
+                    elif sym.fortran_type:
+                        # Resolve cpp_type from fortran_type string (e.g. "INTEGER", "REAL")
+                        # when cpp_type is None. This is needed for subroutine params that
+                        # share the same param name across multiple subroutines, where the
+                        # flat global_symbols dict has its type overwritten by the last
+                        # subroutine processed.
+                        flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width)
+                        ft = FortranType.from_decl(sym.fortran_type, stmt.kind, stmt.length)
+                        resolved = fortran_to_cpp_type(ft, flags)
+                        if not is_void_cpp_type(resolved):
+                            declared_types[vname] = resolved
 
         # ── Collect implicit types for this unit ──
         unit_implicit = impl_types.get((file_id, hu.name), {})

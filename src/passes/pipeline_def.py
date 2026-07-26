@@ -38,6 +38,7 @@ from src.passes.flow_analysis import FlowAnalysisPass
 from src.passes.call_abi_classifier import CallABIClassifierPass
 from src.passes.forward_decls import ForwardDeclPass
 from src.passes.cross_file import CrossFileIncludePass
+from src.passes.generic_interface_resolve import GenericInterfaceResolvePass
 from src.passes.save_param_pass import SaveParamPass
 from src.passes.param_collect_pass import ParamCollectPass
 from src.passes.blockdata_gen_pass import BlockDataGenPass
@@ -83,6 +84,7 @@ def create_full_pipeline() -> PassPipeline:
         # ── Phase 3: Flow & ABI analysis ──
         FlowAnalysisPass(),            # DO loop flow analysis
         CallABIClassifierPass(),       # classify call arg ABI → HirCallArg
+        GenericInterfaceResolvePass(), # resolve generic interface calls → specific procs
         ForwardDeclPass(),             # cross-file forward declarations
         CrossFileIncludePass(),        # cross-file #include directives
 

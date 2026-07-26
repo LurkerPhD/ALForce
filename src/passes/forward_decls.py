@@ -79,6 +79,7 @@ class ForwardDeclPass(Pass):
                 all_units_lower.discard(intrinsic)
 
         # ── Collect all call targets ──
+        interface_map: Dict[str, list] = getattr(ctx, 'interface_map', {}) or {}
         call_targets: Set[str] = set()
         for hu in h_units:
             for s in hu.body:
@@ -86,6 +87,8 @@ class ForwardDeclPass(Pass):
                 if nm == 'HirCall' and hasattr(s, 'name'):
                     call_targets.add(s.name.lower())
                 collect_func_calls(s, call_targets)
+        # Remove interface names — they are not real callable functions
+        call_targets -= set(interface_map.keys())
         call_targets -= {n.lower() for n in INTRINSIC_NAMES}
 
         # ── Build source_path → file_id map ──

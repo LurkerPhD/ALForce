@@ -30,6 +30,7 @@ class CrossFileIncludePass(Pass):
         func_def_file = getattr(ctx, 'func_def_file', {}) or {}
         file_id_to_header = getattr(ctx, 'file_id_to_header', {}) or {}
         call_arg_counts = getattr(ctx, 'call_arg_counts', {}) or {}
+        interface_map = getattr(ctx, 'interface_map', {}) or {}
         file_includes: Dict[str, dict] = {}
 
         files = input_data.get("files", [])
@@ -42,7 +43,8 @@ class CrossFileIncludePass(Pass):
 
             for unit in finfo.get("units", []):
                 self._scan_unit(unit, file_id, includes, forward_decls,
-                                func_def_file, file_id_to_header, call_arg_counts)
+                                func_def_file, file_id_to_header, call_arg_counts,
+                                interface_map)
 
             file_includes[file_id] = {
                 "includes": list(set(includes)),
@@ -56,8 +58,11 @@ class CrossFileIncludePass(Pass):
                     includes: List[str], forward_decls: List[str],
                     func_def_file: Dict[str, str],
                     file_id_to_header: Dict[str, str],
-                    call_arg_counts: Dict[str, int]):
+                    call_arg_counts: Dict[str, int],
+                    interface_map: Dict[str, list] = None):
         """Scan a unit body for cross-file CALL references."""
+        if interface_map is None:
+            interface_map = {}
         # Collect param names — call targets that are params are dummy
         # function pointers, not real external functions.
         unit_param_names = {
@@ -68,20 +73,24 @@ class CrossFileIncludePass(Pass):
         body = unit.get("body", [])
         self._scan_body(body, current_fid, includes, forward_decls,
                          func_def_file, file_id_to_header, call_arg_counts,
-                         unit_param_names)
+                         unit_param_names, interface_map)
         for child in unit.get("contains", []):
             self._scan_unit(child, current_fid, includes, forward_decls,
-                            func_def_file, file_id_to_header, call_arg_counts)
+                            func_def_file, file_id_to_header, call_arg_counts,
+                            interface_map)
 
     def _scan_body(self, body: list, current_fid: str,
                     includes: List[str], forward_decls: List[str],
                     func_def_file: Dict[str, str],
                     file_id_to_header: Dict[str, str],
                     call_arg_counts: Dict[str, int],
-                    unit_param_names: Set[str] = None):
+                    unit_param_names: Set[str] = None,
+                    interface_map: Dict[str, list] = None):
         """Recursively scan for CALL statements referencing cross-file functions."""
         if unit_param_names is None:
             unit_param_names = set()
+        if interface_map is None:
+            interface_map = {}
         for stmt in body:
             if not isinstance(stmt, dict):
                 continue
@@ -89,6 +98,9 @@ class CrossFileIncludePass(Pass):
                 cname = stmt.get("name", "").lower()
                 # Skip call targets that are dummy arguments (function pointers)
                 if cname in unit_param_names:
+                    continue
+                # Skip generic interface names — they are not real callable functions
+                if cname in interface_map:
                     continue
                 def_fid = func_def_file.get(cname)
                 if def_fid and def_fid != current_fid:
@@ -113,10 +125,10 @@ class CrossFileIncludePass(Pass):
                 if isinstance(val, list):
                     self._scan_body(val, current_fid, includes, forward_decls,
                                     func_def_file, file_id_to_header, call_arg_counts,
-                                    unit_param_names)
+                                    unit_param_names, interface_map)
                 elif isinstance(val, dict) and "body" in val:
                     blist = val["body"]
                     if isinstance(blist, list):
                         self._scan_body(blist, current_fid, includes, forward_decls,
                                         func_def_file, file_id_to_header, call_arg_counts,
-                                        unit_param_names)
+                                        unit_param_names, interface_map)

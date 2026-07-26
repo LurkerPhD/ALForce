@@ -77,7 +77,11 @@ def build_common_bindings(common_blocks: List[CppCommonBlock],
                 var_decls.append(CppVarDecl(
                     name=safe_mname, type=CppArrayType(element_type=elem, extents=list(m.array_extents))))
             else:
-                mt_name = m.type.name if (hasattr(m.type, 'name') and m.type.name) else "f2c_integer"
+                from src.cpp_ir.cpp_types import CppStringType as _CppStringType
+                if isinstance(m.type, _CppStringType):
+                    mt_name = f"f2c::fstring<{m.type.length}>"
+                else:
+                    mt_name = m.type.name if (hasattr(m.type, 'name') and m.type.name) else "f2c_integer"
                 var_decls.append(CppVarDecl(
                     name=safe_mname, type=CppNamedType(name=f"f2c::common_ref<{mt_name}>"),
                     init="{}"))

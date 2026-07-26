@@ -93,18 +93,20 @@ class CommonLayoutPass(Pass):
                             vtype = 'INTEGER'
                     else:
                         vtype = 'INTEGER' if vname and vname[0] in 'ijklmn' else 'REAL'
-                    # For COMMON block members, always use dimension info
+                    # For COMMON block members, prefer dimension info
                     # from the actual declaration statement (parse tree).
-                    # The same variable name may appear in multiple COMMON
-                    # blocks with different dimensions (e.g. scalar in
-                    # /cmn1/, array in /cmn2/), so global_symbols is NOT
-                    # authoritative for COMMON member dimensions.
+                    # A variable may appear in multiple COMMON blocks with
+                    # different dimensions (e.g. scalar in /cmn1/, array in
+                    # /cmn2/), so global_symbols is NOT authoritative.
+                    # However, when the COMMON statement omits dimensions
+                    # (``[]`` in the parse tree), fall back to the symbol
+                    # table to pick up array dimensions from type decls.
                     parse_dims = vi.get("dimension", None)
-                    if parse_dims is not None:
-                        # Parse tree explicitly lists dimensions
-                        # ([] = scalar, [[2]] = array of 2)
+                    if parse_dims is not None and len(parse_dims) > 0:
+                        # Parse tree explicitly lists non-empty dimensions
+                        # ([[2]] = array of 2)
                         mdims = parse_dims
-                    elif sym.is_array:
+                    elif sym and sym.is_array:
                         mdims = []
                         for d in sym.dimensions:
                             if d.upper is not None:

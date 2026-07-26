@@ -982,11 +982,8 @@ def _lower_hir_data(stmt, hu, ctx: LowerContext) -> Optional[List[CppStatement]]
         is_common = tsym is not None and getattr(tsym, 'is_common', False)
 
         if is_common and hu.kind != HirUnitKind.PROGRAM:
-            # COMMON DATA init collected elsewhere
-            val_str = expr_to_str(pair.value, ctx)
-            if val_str:
-                ctx._common_data_init = ctx._common_data_init or {}
-                ctx._common_data_init[target_base] = val_str
+            # COMMON DATA init collected at PassContext level
+            # by _lower_hir_stmt in lower_to_cppir.py — skip here
             continue
 
         # ── Substring DATA: s4(lo:hi) /val/ → s4.write_substr(lo, hi, val) ──

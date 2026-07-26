@@ -371,6 +371,7 @@ class LowerToCppIRPass(Pass):
                 includes=includes, extern_c_blocks=extern_blocks,
                 global_vars=global_vars, common_blocks=common_refs,
                 forward_decls=forward_decls, struct_defs=struct_defs,
+                constructor_functions=ctx.blockdata_constructors or [],
             )
             # ── Validate IR (2.11: errors are fatal, not warnings) ──
             validate_translation_unit(tu)
@@ -1009,7 +1010,7 @@ class LowerToCppIRPass(Pass):
                 gs = ctx.global_symbols
                 tsym = gs.get(target_base)
                 is_common = tsym is not None and getattr(tsym, 'is_common', False)
-                if is_common and hu.kind != HirUnitKind.PROGRAM:
+                if is_common and hu.kind not in (HirUnitKind.PROGRAM, HirUnitKind.BLOCK_DATA):
                     self._collect_common_data(ctx, pair, target_base)
 
         # ── Delegate to stmt_hir ──

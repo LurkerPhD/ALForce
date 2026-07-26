@@ -774,7 +774,7 @@ class LowerToCppIRPass(Pass):
             if ((vname in all_names or safe_name in all_names)
                     and vname not in unit_shadowed and safe_name not in unit_shadowed):
                 continue
-            if safe_name != vname:
+            if safe_name != vname and vname in declared:
                 already_in_body = any(isinstance(s, CppVarDecl) and s.name.lower() == safe_name.lower() for s in body)
                 if not already_in_body and not is_void_cpp_type(gs_sym.cpp_type):
                     body.insert(0, CppVarDecl(name=safe_name, type=gs_sym.cpp_type, init="{0}"))

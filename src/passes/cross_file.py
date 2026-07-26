@@ -27,7 +27,8 @@ class CrossFileIncludePass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"func_def_file", "file_id_to_header", "call_arg_counts",
-                          "interface_map", "stmt_func_names", "struct_defs"}
+                          "interface_map", "stmt_func_names", "struct_defs",
+                          "global_symbols"}
     produces: Set[str] = {"file_includes"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -40,6 +41,13 @@ class CrossFileIncludePass(Pass):
         for file_defs in (ctx.struct_defs or {}).values():
             for sd in file_defs:
                 struct_names.add(sd.name.lower())
+        # Known variable names from global symbol table.
+        # FunctionCall nodes whose name matches a known variable (not EXTERNAL)
+        # are actually array references, not real function calls.
+        local_var_names: Set[str] = {
+            name for name, sym in (ctx.global_symbols or {}).items()
+            if not getattr(sym, 'is_external', False)
+        }
         file_includes: Dict[str, dict] = {}
 
         files = input_data.get("files", [])
@@ -53,7 +61,8 @@ class CrossFileIncludePass(Pass):
             for unit in finfo.get("units", []):
                 self._scan_unit(unit, file_id, includes, forward_decls,
                                 func_def_file, file_id_to_header, call_arg_counts,
-                                interface_map, stmt_func_names, struct_names)
+                                interface_map, stmt_func_names, struct_names,
+                                local_var_names)
 
             file_includes[file_id] = {
                 "includes": list(set(includes)),
@@ -70,12 +79,15 @@ class CrossFileIncludePass(Pass):
                     call_arg_counts: Dict[str, int],
                     interface_map: Dict[str, list] = None,
                     stmt_func_names: Set[str] = None,
-                    struct_names: Set[str] = None):
+                    struct_names: Set[str] = None,
+                    local_var_names: Set[str] = None):
         """Scan a unit body for cross-file CALL references."""
         if interface_map is None:
             interface_map = {}
         if stmt_func_names is None:
             stmt_func_names = set()
+        if local_var_names is None:
+            local_var_names = set()
         # Collect param names — call targets that are params are dummy
         # function pointers, not real external functions.
         unit_param_names = {
@@ -87,11 +99,12 @@ class CrossFileIncludePass(Pass):
         self._scan_body(body, current_fid, includes, forward_decls,
                          func_def_file, file_id_to_header, call_arg_counts,
                          unit_param_names, interface_map, stmt_func_names,
-                         struct_names)
+                         struct_names, local_var_names)
         for child in unit.get("contains", []):
             self._scan_unit(child, current_fid, includes, forward_decls,
                             func_def_file, file_id_to_header, call_arg_counts,
-                            interface_map, stmt_func_names, struct_names)
+                            interface_map, stmt_func_names, struct_names,
+                            local_var_names)
 
     def _scan_body(self, body: list, current_fid: str,
                     includes: List[str], forward_decls: List[str],
@@ -101,7 +114,8 @@ class CrossFileIncludePass(Pass):
                     unit_param_names: Set[str] = None,
                     interface_map: Dict[str, list] = None,
                     stmt_func_names: Set[str] = None,
-                    struct_names: Set[str] = None):
+                    struct_names: Set[str] = None,
+                    local_var_names: Set[str] = None):
         """Recursively scan for CALL statements referencing cross-file functions."""
         if unit_param_names is None:
             unit_param_names = set()
@@ -111,6 +125,8 @@ class CrossFileIncludePass(Pass):
             stmt_func_names = set()
         if struct_names is None:
             struct_names = set()
+        if local_var_names is None:
+            local_var_names = set()
         for stmt in body:
             if not isinstance(stmt, dict):
                 continue
@@ -124,6 +140,10 @@ class CrossFileIncludePass(Pass):
                     continue
                 # Skip statement function names — they are lambdas, not real functions
                 if cname in stmt_func_names:
+                    continue
+                # Skip known variable names — FunctionCall nodes whose name matches
+                # a declared variable are actually array references, not function calls.
+                if cname in local_var_names:
                     continue
                 def_fid = func_def_file.get(cname)
                 if def_fid and def_fid != current_fid:
@@ -155,9 +175,9 @@ class CrossFileIncludePass(Pass):
                     self._scan_body(val, current_fid, includes, forward_decls,
                                     func_def_file, file_id_to_header, call_arg_counts,
                                     unit_param_names, interface_map, stmt_func_names,
-                                    struct_names)
+                                    struct_names, local_var_names)
                 elif isinstance(val, dict):
                     self._scan_body([val], current_fid, includes, forward_decls,
                                     func_def_file, file_id_to_header, call_arg_counts,
                                     unit_param_names, interface_map, stmt_func_names,
-                                    struct_names)
+                                    struct_names, local_var_names)

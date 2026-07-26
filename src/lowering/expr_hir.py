@@ -48,6 +48,7 @@ class LowerContext:
     all_func_names: Set[str] = field(default_factory=set)
     stmt_func_names: Set[str] = field(default_factory=set)
     contained_names: Set[str] = field(default_factory=set)  # CONTAINS subprogram names
+    shadowed_vars: Set[str] = field(default_factory=set)  # vars whose names shadow function names
 
     # ── ABI / type system ──
     int_width: int = 4

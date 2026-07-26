@@ -5,7 +5,107 @@ Pure functions for traversing and collecting information
 from HIR trees.  No Pass state dependencies.
 """
 
-from typing import Set
+from typing import Set, List
+
+
+def collect_hir_var_names(body: list) -> Set[str]:
+    """Collect all variable names referenced in an HIR statement body.
+
+    Returns names of variables used as DATA targets, HirVariable refs,
+    HirArrayRef names, assignment targets, and call argument names —
+    i.e. any name that is referenced as a *variable* (not as a function).
+    This is used to detect variable names that shadow function/subroutine
+    names in the same file.
+    """
+    from src.hir.nodes import (HirDataStmt, HirVariable, HirArrayRef,
+                                HirSubstringRef, HirAssignment, HirCall,
+                                HirCallArg, HirFunctionCall, HirIoStmt)
+
+    names: Set[str] = set()
+
+    def _visit_stmt(stmt):
+        # DATA statement target names
+        if isinstance(stmt, HirDataStmt):
+            for pair in getattr(stmt, 'pairs', []):
+                tgt = getattr(pair, 'target', None)
+                if isinstance(tgt, str) and tgt:
+                    names.add(tgt.lower())
+
+        # HirCall argument names (variable references passed as args)
+        if isinstance(stmt, HirCall):
+            for arg in getattr(stmt, 'args', []):
+                if isinstance(arg, HirCallArg):
+                    _visit_expr(arg.expr)
+
+        # HirFunctionCall — these are function calls, not variable refs
+        # (skip — they go in call_targets, not variable names)
+
+        # HirAssignment — the target may be a variable name
+        if isinstance(stmt, HirAssignment):
+            _visit_expr(stmt.target)
+            _visit_expr(stmt.value)
+
+        # HirIoStmt — io_list contains variable names
+        if isinstance(stmt, HirIoStmt):
+            for item in getattr(stmt, 'io_list', []):
+                if isinstance(item, str):
+                    names.add(item.lower())
+                elif hasattr(item, 'name') and item.name:
+                    names.add(item.name.lower())
+
+        # Recursion into sub-blocks
+        for attr in ('body', 'then_body', 'else_body', 'elseif_bodies',
+                     'elsewhere_body', 'where_body'):
+            block = getattr(stmt, attr, None)
+            if isinstance(block, list):
+                for s in block:
+                    _visit_stmt(s)
+
+    def _visit_expr(expr):
+        if expr is None:
+            return
+        if isinstance(expr, HirVariable):
+            name = expr.name.lower()
+            if name:
+                names.add(name)
+        elif isinstance(expr, HirArrayRef):
+            name = expr.name.lower()
+            if name:
+                names.add(name)
+            for idx in getattr(expr, 'indices', []):
+                _visit_expr(idx)
+        elif isinstance(expr, HirSubstringRef):
+            name = expr.name.lower()
+            if name:
+                names.add(name)
+            _visit_expr(expr.start)
+            _visit_expr(expr.end)
+        # Skip HirFunctionCall — those are function calls, not variable refs
+        elif hasattr(expr, 'left') and hasattr(expr, 'right'):
+            _visit_expr(expr.left)
+            _visit_expr(expr.right)
+        elif hasattr(expr, 'operand'):
+            _visit_expr(expr.operand)
+        elif hasattr(expr, 'target'):
+            _visit_expr(expr.target)
+        elif hasattr(expr, 'base'):
+            _visit_expr(expr.base)
+            for idx in getattr(expr, 'indices', []):
+                _visit_expr(idx)
+        # MemberAccess — target object
+        if hasattr(expr, 'member') and hasattr(expr, 'target'):
+            _visit_expr(expr.target)
+        # ImpliedDo
+        if hasattr(expr, 'var') and isinstance(getattr(expr, 'var'), str):
+            names.add(expr.var.lower())
+        if hasattr(expr, 'body') and isinstance(expr.body, list):
+            for e in expr.body:
+                _visit_expr(e)
+
+    for stmt in body:
+        _visit_stmt(stmt)
+
+    return names
 
 
 def collect_func_calls(node, result: Set[str]):

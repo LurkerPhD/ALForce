@@ -121,8 +121,10 @@ class LowerToCppIRPass(Pass):
         unit_flow = getattr(self, '_unit_flow', None)
         if unit_flow:
             assigned_targets = getattr(unit_flow, 'assigned_targets', {})
+        cur_unit = getattr(self, '_current_unit_name', '')
+        shadowed_by_unit = getattr(self, '_shadowed_vars_by_unit', {})
         return LowerContext(
-            unit_name=getattr(self, '_current_unit_name', ''),
+            unit_name=cur_unit,
             entry_names=getattr(self, '_current_entry_names', set()).copy(),
             unit_params=getattr(self, '_current_unit_params', set()).copy(),
             optional_params=getattr(self, '_current_optional_params', set()).copy(),
@@ -132,6 +134,7 @@ class LowerToCppIRPass(Pass):
             all_func_names=getattr(self, '_all_func_names', set()).copy(),
             stmt_func_names=getattr(self, '_stmt_func_names', set()).copy(),
             contained_names=getattr(self, '_current_contained_names', set()).copy(),
+            shadowed_vars=shadowed_by_unit.get(cur_unit, set()).copy(),
             call_arg_counts=ctx_pass.call_arg_counts,
             has_alt_return=getattr(self, '_current_has_alt_return', False),
             param_globals=ctx_pass.param_globals or [],
@@ -151,6 +154,7 @@ class LowerToCppIRPass(Pass):
         so analysis and lowering are distinct phases.
         """
         from src.hir.nodes import HirUnitKind
+        from src.passes.hir_utils import collect_hir_var_names
 
         self._all_hir_units = h_units
         self._all_unit_names = {hu.name.lower() for hu in h_units if hu.name}
@@ -178,13 +182,35 @@ class LowerToCppIRPass(Pass):
         for intrinsic in ('flush',):
             if intrinsic not in {hu.name.lower() for hu in h_units if hu.name}:
                 self._all_unit_names.discard(intrinsic)
-        # Collect call targets
+        # Collect call targets — per-unit AND file-level
         self._all_call_targets: Set[str] = set()
+        self._per_unit_call_targets: Dict[str, Set[str]] = {}
         for hu in h_units:
+            uname = hu.name.lower()
+            unit_calls: Set[str] = set()
             for s in hu.body:
                 if type(s).__name__ == 'HirCall' and hasattr(s, 'name'):
-                    self._all_call_targets.add(s.name.lower())
-                collect_func_calls(s, self._all_call_targets)
+                    tgt = s.name.lower()
+                    unit_calls.add(tgt)
+                    self._all_call_targets.add(tgt)
+                collect_func_calls(s, unit_calls)
+            self._all_call_targets.update(unit_calls)
+            self._per_unit_call_targets[uname] = unit_calls
+
+        # ── Compute shadowed variables per unit ──
+        # A variable name "shadows" a function name when the name exists
+        # as a function/subroutine/entry but is used ONLY as a variable
+        # reference within the current unit (never called as a function).
+        # In that case, the guard in build_implicit_decls must NOT skip it.
+        self._shadowed_vars_by_unit: Dict[str, Set[str]] = {}
+        for hu in h_units:
+            uname = hu.name.lower()
+            var_refs = collect_hir_var_names(hu.body)
+            unit_calls = self._per_unit_call_targets.get(uname, set())
+            # Names that match a function name AND are used as variables
+            # but NOT called as functions in this unit
+            shadowed = (var_refs & self._all_unit_names) - unit_calls
+            self._shadowed_vars_by_unit[uname] = shadowed
 
     # ── run ──────────────────────────────────────────────────────────
 
@@ -699,9 +725,14 @@ class LowerToCppIRPass(Pass):
             if vname in stmt_func_names_safe:
                 continue  # statement function — emitted as lambda
             safe_name = _safe_ident(vname)
-            # Skip if the variable (or its safe version) is a known function
+            # Skip if the variable (or its safe version) is a known function.
+            # But allow it through if the name is a shadowed variable in this unit
+            # (used as a variable, not called as a function).
             all_names = getattr(self, '_all_unit_names', set())
-            if vname in all_names or safe_name in all_names:
+            shadowed_by_unit = getattr(self, '_shadowed_vars_by_unit', {})
+            unit_shadowed = shadowed_by_unit.get(name, set())
+            if ((vname in all_names or safe_name in all_names)
+                    and vname not in unit_shadowed and safe_name not in unit_shadowed):
                 continue
             if safe_name != vname:
                 already_in_body = any(isinstance(s, CppVarDecl) and s.name.lower() == safe_name.lower() for s in body)

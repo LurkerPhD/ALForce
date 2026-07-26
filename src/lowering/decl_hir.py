@@ -46,7 +46,7 @@ def build_implicit_decls(unit_implicit: set, hir_body: list,
             gs_sym = gs.get(vname.lower())
             if not (gs_sym and gs_sym.cpp_name):
                 continue
-        if vname.lower() in ctx.all_unit_names:
+        if vname.lower() in ctx.all_unit_names and vname.lower() not in ctx.shadowed_vars:
             continue
         if vname.lower() in ctx.stmt_func_names or vname.lower() in body_var_names:
             continue

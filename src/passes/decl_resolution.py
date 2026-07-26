@@ -12,6 +12,20 @@ from __future__ import annotations
 from typing import Dict
 
 from src.passes.infrastructure import Pass, PassContext, PassResult, is_void_cpp_type
+
+def _resolve_dim_expr(dim_expr: str, gs: dict) -> str:
+    """Resolve a symbolic dimension expression through global_symbols cpp_name.
+
+    Fortran variables that collide with intrinsic names (e.g. ``dim``, ``size``)
+    have ``cpp_name`` with a trailing ``_``.  Dimension extents must use the
+    resolved name so declarations and references are consistent.
+    """
+    if not dim_expr or dim_expr == "*":
+        return dim_expr
+    sym = gs.get(dim_expr.lower())
+    return sym.cpp_name if (sym and sym.cpp_name) else dim_expr
+
+
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppStringType, CppNamedType,
 )
@@ -74,6 +88,19 @@ class DeclResolutionPass(Pass):
                 if not sym.cpp_name.endswith('_'):
                     sym.cpp_name = sym.cpp_name + '_'
 
+        # ── Fix up CppArrayType extents that contain raw Fortran names ──
+        # Passes before DeclResolutionPass (e.g. TypeDeclPass) may have wrapped
+        # types in CppArrayType using raw dimension expression strings.  After
+        # cpp_name resolution above, replace any extent that matches a renamed
+        # variable with its cpp_name (e.g. "dim" → "dim_" for intrinsic collision).
+        for _sym in gs.values():
+            _ct = getattr(_sym, 'cpp_type', None)
+            if isinstance(_ct, CppArrayType) and _ct.extents:
+                for i, _ext in enumerate(_ct.extents):
+                    _repl = gs.get(_ext.lower()) if _ext else None
+                    if _repl and _repl.cpp_name and _repl.cpp_name != _ext:
+                        _ct.extents[i] = _repl.cpp_name
+
         # ── PARAMETER constants → init_value_str ──
         for vname, (pn, pt, pinit) in param_map.items():
             sym = gs.get(vname)
@@ -102,9 +129,10 @@ class DeclResolutionPass(Pass):
                             elif lb != 1:
                                 # Symbolic upper bound with non-1 lower bound.
                                 # Extent = (upper_expr) - lb + 1
-                                extents.append(f"({d.dim_expr})-({lb})+1")
+                                dim_name = _resolve_dim_expr(d.dim_expr, gs)
+                                extents.append(f"({dim_name})-({lb})+1")
                             else:
-                                extents.append(d.dim_expr)
+                                extents.append(_resolve_dim_expr(d.dim_expr, gs))
                         else:
                             extents.append("0")
                         lower_bounds.append(str(lb))
@@ -132,9 +160,10 @@ class DeclResolutionPass(Pass):
                             if d.dim_expr == "*":
                                 extents.append("0")
                             elif lb != 1:
-                                extents.append(f"({d.dim_expr})-({lb})+1")
+                                dim_name = _resolve_dim_expr(d.dim_expr, gs)
+                                extents.append(f"({dim_name})-({lb})+1")
                             else:
-                                extents.append(d.dim_expr)
+                                extents.append(_resolve_dim_expr(d.dim_expr, gs))
                         else:
                             extents.append("0")
                         lower_bounds.append(str(lb))
@@ -175,9 +204,10 @@ class DeclResolutionPass(Pass):
                             if d.dim_expr == "*":
                                 extents.append("0")
                             elif lo != 1:
-                                extents.append(f"({d.dim_expr})-({lo})+1")
+                                dim_name = _resolve_dim_expr(d.dim_expr, gs)
+                                extents.append(f"({dim_name})-({lo})+1")
                             else:
-                                extents.append(d.dim_expr)
+                                extents.append(_resolve_dim_expr(d.dim_expr, gs))
                         else:
                             extents.append("0")
                 else:

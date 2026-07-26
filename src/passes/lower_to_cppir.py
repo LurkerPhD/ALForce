@@ -399,8 +399,12 @@ class LowerToCppIRPass(Pass):
                 # Skip parameters with no init value
                 if not pinit:
                     continue
+                # Use cpp_name from global_symbols (handles intrinsic name collisions)
+                gs = getattr(ctx, 'global_symbols', {})
+                gs_sym = gs.get(pname)
+                resolved_name = gs_sym.cpp_name if (gs_sym and gs_sym.cpp_name) else pname
                 global_vars.append(CppGlobalVar(
-                    name=pname,
+                    name=resolved_name,
                     type=ptype,
                     is_extern=True,     # extern in header
                     init=pinit,         # non-None init → definition in .cpp

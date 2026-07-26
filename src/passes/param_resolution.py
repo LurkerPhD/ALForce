@@ -86,9 +86,12 @@ class ParamTypeResolutionPass(Pass):
                                     if d.dim_expr == "*":
                                         extents.append("0")
                                     elif lb != 1:
-                                        extents.append(f"({d.dim_expr})-({lb})+1")
+                                        _s = gs.get(d.dim_expr)
+                                        _name = _s.cpp_name if (_s and _s.cpp_name) else d.dim_expr
+                                        extents.append(f"({_name})-({lb})+1")
                                     else:
-                                        extents.append(d.dim_expr)
+                                        _s = gs.get(d.dim_expr)
+                                        extents.append(_s.cpp_name if (_s and _s.cpp_name) else d.dim_expr)
                                 else:
                                     extents.append("0")
                                 lower_bounds.append(str(lb))
@@ -147,9 +150,12 @@ class ParamTypeResolutionPass(Pass):
                                         if d.dim_expr == "*":
                                             extents.append("0")
                                         elif lb != 1:
-                                            extents.append(f"({d.dim_expr})-({lb})+1")
+                                            _s = gs.get(d.dim_expr)
+                                            _name = _s.cpp_name if (_s and _s.cpp_name) else d.dim_expr
+                                            extents.append(f"({_name})-({lb})+1")
                                         else:
-                                            extents.append(d.dim_expr)
+                                            _s = gs.get(d.dim_expr)
+                                            extents.append(_s.cpp_name if (_s and _s.cpp_name) else d.dim_expr)
                                     else:
                                         extents.append("0")
                                     lower_bounds.append(str(lb))
@@ -225,12 +231,15 @@ class ParamTypeResolutionPass(Pass):
                                 # Assumed-size: unknown extent → use "0" (we only need stride)
                                 extents.append("0")
                             elif lb != 1:
+                                _s = gs.get(d.dim_expr)
+                                _name = _s.cpp_name if (_s and _s.cpp_name) else d.dim_expr
                                 # Symbolic upper bound expression with non-1 lower bound.
                                 # Extent = (upper_expr) - lb + 1, e.g. (-1:sz-2) → (sz-2)-(-1)+1
-                                extents.append(f"({d.dim_expr})-({lb})+1")
+                                extents.append(f"({_name})-({lb})+1")
                             else:
+                                _s = gs.get(d.dim_expr)
                                 # Symbolic dimension expression (e.g. "sz" for dimension nums(sz))
-                                extents.append(d.dim_expr)
+                                extents.append(_s.cpp_name if (_s and _s.cpp_name) else d.dim_expr)
                         else:
                             extents.append("0")
                         lower_bounds.append(str(lb))

@@ -849,6 +849,8 @@ def _lower_hir_pointer_assign(stmt, ctx: LowerContext) -> Optional[List[CppState
         tname = stmt.target.name.lower()
         gs = ctx.global_symbols
         tsym = gs.get(tname)
+        # Use cpp_name from DeclResolutionPass for intrinsic-safe naming
+        tsafe = tsym.cpp_name if tsym and tsym.cpp_name else _safe_array_name(tname)
         # Check if pointer is an arr<T,N> type → use .bind_to() / .bind_slice()
         psym = gs.get(pname.lower())
         p_is_arr = psym and psym.cpp_type and isinstance(psym.cpp_type, CppArrayType)
@@ -863,20 +865,20 @@ def _lower_hir_pointer_assign(stmt, ctx: LowerContext) -> Optional[List[CppState
                 return [CppExprStmt(expr_obj=CppFunctionCall(
                     name=f"{safe_p_arr}.bind_slice",
                     args=[
-                        CppVariableRef(name=_safe_ident(tname)),
+                        CppVariableRef(name=tsafe),
                         CppInitializerList(elements=[lo_expr, hi_expr])
                     ]))]
             # Array pointer: p => target → p.bind_to(target);
             return [CppExprStmt(expr_obj=CppFunctionCall(
                 name=f"{safe_p_arr}.bind_to",
-                args=[CppVariableRef(name=_safe_ident(tname))]))]
+                args=[CppVariableRef(name=tsafe)]))]
         elif tsym and tsym.is_array and not stmt.is_array:
             # Scalar pointer to array: p => arr → p = &arr[1];
             stmts = [CppExprStmt(expr_obj=CppBinaryOp(
                 left=CppVariableRef(name=safe_p),
                 op=" = ",
                 right=CppAddrOf(inner=CppFortranArrayRef(
-                    name=_safe_array_name(tname),
+                    name=tsafe,
                     indices=[CppLiteral(value="1")]))))]
             return stmts
         elif tsym and tsym.is_array:
@@ -885,7 +887,7 @@ def _lower_hir_pointer_assign(stmt, ctx: LowerContext) -> Optional[List[CppState
                 left=CppVariableRef(name=safe_p),
                 op=" = ",
                 right=CppAddrOf(inner=CppFortranArrayRef(
-                    name=_safe_array_name(tname),
+                    name=tsafe,
                     indices=[CppLiteral(value="1")]))))]
             return stmts
         else:
@@ -1071,11 +1073,12 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
         if is_void_cpp_type(cpp_type):
             continue
 
-        safe_name = _safe_ident(vname)
-        # Consistency with _lower_variable: append _ for intrinsic name collision
-        from src.ast_nodes import FORTRAN_INTRINSIC_TO_C as _FITC, INTRINSIC_NAMES as _IN
-        if vname.upper() in _FITC or vname.upper() in _IN:
-            safe_name = safe_name + "_"
+        # Use cpp_name from global_symbols (computed by DeclResolutionPass)
+        gs_sym = ctx.global_symbols.get(vname)
+        if gs_sym and gs_sym.cpp_name:
+            safe_name = gs_sym.cpp_name
+        else:
+            safe_name = _safe_ident(vname)
 
         if sym.is_array and sym.dimensions:
             from src.cpp_ir.cpp_types import CppArrayType as CArrType

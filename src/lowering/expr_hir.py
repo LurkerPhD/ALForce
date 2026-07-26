@@ -200,7 +200,7 @@ def _lower_variable(expr, ctx: LowerContext) -> CppExpression:
     Handles:
     - Function return variable mapping (fun → _ret_fun_)
     - ENTRY return variable mapping
-    - Intrinsic name collision avoidance (name → name_)
+    - Intrinsic name collision avoidance (via DeclResolutionPass cpp_name)
     """
     name = expr.name.lower()
 
@@ -213,7 +213,12 @@ def _lower_variable(expr, ctx: LowerContext) -> CppExpression:
     if name in ctx.unit_params:
         return CppVariableRef(name=name)
 
-    # Avoid collision with Fortran intrinsic function names
+    # Use cpp_name from global_symbols (computed by DeclResolutionPass)
+    sym = ctx.global_symbols.get(name)
+    if sym and sym.cpp_name:
+        return CppVariableRef(name=sym.cpp_name)
+
+    # Fallback: avoid collision with Fortran intrinsic function names
     from src.ast_nodes import FORTRAN_INTRINSIC_TO_C as _FITC, INTRINSIC_NAMES as _IN
     if name.upper() in _FITC or name.upper() in _IN:
         return CppVariableRef(name=f"{name}_")
@@ -230,11 +235,14 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
     indices: List[CppExpression] = []
     has_range = any(isinstance(i, (list, tuple)) for i in expr.indices)
 
+    name = expr.name.lower()
+    sym = ctx.global_symbols.get(name)
+    # Use cpp_name from DeclResolutionPass if available
+    safe_name = sym.cpp_name if sym and sym.cpp_name else _safe_array_name(name)
+
     if has_range:
         # Multi-dimensional slice: .slice({lo1, hi1}, {lo2, hi2})
         slice_args: List[str] = []
-        name = expr.name.lower()
-        sym = ctx.global_symbols.get(name)
         for dim_pos, i in enumerate(expr.indices):
             if isinstance(i, (list, tuple)):
                 lo = lower_expr(i[0], ctx) if i and i[0] is not None else None
@@ -256,7 +264,7 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
                 s = lower_expr(i, ctx)
                 ss = s.render() if s else "1"
                 slice_args.append(f"{{{ss}, {ss}}}")
-        return CppSliceRef(name=_safe_array_name(name), slices=slice_args)
+        return CppSliceRef(name=safe_name, slices=slice_args)
 
     # Scalar indices
     for i in expr.indices:
@@ -266,18 +274,17 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
         else:
             indices.append(s)
 
-    raw_name = expr.name.lower()
     # Dotted name → struct member access with plain C array: s.flags[0]
-    if "." in raw_name:
+    if "." in name:
         # Fortran is 1-based, C++ is 0-based: subtract 1
         adj_indices = []
         for idx in indices:
             r = idx.render()
             adj_indices.append(CppLiteral(value=f"({r} - 1)"))
-        return CppArrayRef(name=raw_name, indices=adj_indices)
+        return CppArrayRef(name=name, indices=adj_indices)
 
     return CppFortranArrayRef(
-        name=_safe_array_name(raw_name),
+        name=safe_name,
         indices=indices,
     )
 
@@ -315,8 +322,8 @@ def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
     indices = [lower_expr(idx, ctx) for idx in expr.indices if idx is not None]
     indices = [i for i in indices if i is not None]
 
-    # Intrinsic name collision
-    sname = _safe_array_name(expr.name.lower())
+    # Use cpp_name from DeclResolutionPass if available
+    sname = sym.cpp_name if sym and sym.cpp_name else _safe_array_name(expr.name.lower())
 
     if is_char:
         return CppSubstringRef(name=sname, lo=lo, hi=hi, is_char_array=False, indices=indices)
@@ -454,6 +461,8 @@ def _lower_array_as_call(name: str, raw_args: list, ctx: LowerContext) -> CppExp
     """Lower array access that was parsed as a function call."""
     gs = ctx.global_symbols
     args_exprs = [lower_expr(a, ctx) or CppLiteral(value="0") for a in raw_args]
+    sym = gs.get(name)
+    safe_name = sym.cpp_name if sym and sym.cpp_name else _safe_array_name(name)
 
     # Check for vector subscript
     has_vector_arg = False
@@ -466,10 +475,10 @@ def _lower_array_as_call(name: str, raw_args: list, ctx: LowerContext) -> CppExp
     if has_vector_arg:
         return CppFunctionCall(
             name="f2c::vector_subscript",
-            args=[CppVariableRef(name=name)] + args_exprs,
+            args=[CppVariableRef(name=safe_name)] + args_exprs,
         )
 
-    return CppFortranArrayRef(name=_safe_array_name(name), indices=args_exprs)
+    return CppFortranArrayRef(name=safe_name, indices=args_exprs)
 
 
 def _lower_user_call(name: str, raw_args: list, ctx: LowerContext) -> CppExpression:

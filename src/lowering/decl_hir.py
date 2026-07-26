@@ -40,7 +40,12 @@ def build_implicit_decls(unit_implicit: set, hir_body: list,
 
     for vname in unit_implicit:
         if vname.upper() in FORTRAN_INTRINSIC_TO_C or vname.upper() in INTRINSIC_NAMES:
-            continue
+            # Intrinsic name collision. Declare it only if DeclResolutionPass
+            # assigned a cpp_name (meaning this is a real Fortran variable,
+            # not an intrinsic function reference). Use the renamed name.
+            gs_sym = gs.get(vname.lower())
+            if not (gs_sym and gs_sym.cpp_name):
+                continue
         if vname.lower() in ctx.all_unit_names:
             continue
         if vname.lower() in ctx.stmt_func_names or vname.lower() in body_var_names:
@@ -51,12 +56,17 @@ def build_implicit_decls(unit_implicit: set, hir_body: list,
         if is_void_cpp_type(cpp_type):
             continue
 
+        # Use cpp_name from DeclResolutionPass when available (handles intrinsic
+        # name collisions like INDEX → index_), fall back to safe_ident for
+        # C++ keyword safety.
+        safe_name = gs_sym.cpp_name if gs_sym and gs_sym.cpp_name else _safe_ident(vname.lower())
+
         # Cray pointer variables must be declared before pointees (which
         # reference them after CrayPointerFixupPass rewrites their inits).
         if vname.lower() in cray_ptr_names:
             cpp_type = CppFundamentalType("f2c_i8", 8)
             cray_ptr_decls.append(CppVarDecl(
-                name=_safe_ident(vname.lower()), type=cpp_type, init="{0}"))
+                name=safe_name, type=cpp_type, init="{0}"))
             continue
 
         # Emit Cray pointee declarations after their pointer variables,
@@ -65,12 +75,12 @@ def build_implicit_decls(unit_implicit: set, hir_body: list,
             if isinstance(cpp_type, CppArrayType) and cpp_type.extents:
                 # Array pointee — declared with type (emitter handles ctor init)
                 pointee_decls.append(CppVarDecl(
-                    name=_safe_ident(vname.lower()), type=cpp_type))
+                    name=safe_name, type=cpp_type))
             else:
                 # Scalar pointee — kept as CppVarDecl so CrayPointerFixupPass
                 # can rewrite its init to dereference through the pointer.
                 pointee_decls.append(CppVarDecl(
-                    name=_safe_ident(vname.lower()), type=cpp_type, init="{0}"))
+                    name=safe_name, type=cpp_type, init="{0}"))
             continue
 
         use_as_array = False
@@ -89,14 +99,14 @@ def build_implicit_decls(unit_implicit: set, hir_body: list,
                 arr_type = CppArrayType(
                     element_type=cpp_type or CppFundamentalType("f2c_integer", 4),
                     extents=extents)
-            other_decls.append(CppVarDecl(name=_safe_ident(vname.lower()), type=arr_type))
+            other_decls.append(CppVarDecl(name=safe_name, type=arr_type))
         else:
             if isinstance(cpp_type, CppArrayType) and cpp_type.extents:
                 # Array type without local declaration — use constructor init
-                other_decls.append(CppVarDecl(name=_safe_ident(vname.lower()), type=cpp_type))
+                other_decls.append(CppVarDecl(name=safe_name, type=cpp_type))
             else:
                 other_decls.append(CppVarDecl(
-                    name=_safe_ident(vname.lower()), type=cpp_type, init="{0}"))
+                    name=safe_name, type=cpp_type, init="{0}"))
 
     # ── Cray pointer declarations not in unit_implicit ──
     # With IMPLICIT NONE, Cray pointer variables (introduced via PointerStmt)

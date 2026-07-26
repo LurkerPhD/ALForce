@@ -63,14 +63,16 @@ class DeclResolutionPass(Pass):
                     if not sym.cpp_name:
                         sym.cpp_name = safe_ident(vname)
 
-        # ── Set cpp_name for all remaining symbols ──
+        # ── Set cpp_name for all symbols (including intrinsic name collisions) ──
         from src.ast_nodes import FORTRAN_INTRINSIC_TO_C, INTRINSIC_NAMES
         for vname, sym in gs.items():
             if not sym.cpp_name:
-                safe = safe_ident(vname)
-                if vname.upper() in FORTRAN_INTRINSIC_TO_C or vname.upper() in INTRINSIC_NAMES:
-                    safe = f"{vname}_"
-                sym.cpp_name = safe
+                sym.cpp_name = safe_ident(vname)
+            # Ensure _ suffix when Fortran variable name collides with an intrinsic
+            if vname.upper() in FORTRAN_INTRINSIC_TO_C or vname.upper() in INTRINSIC_NAMES:
+                safe = sym.cpp_name if sym.cpp_name else vname
+                if not safe.endswith('_'):
+                    sym.cpp_name = safe + '_'
 
         # ── PARAMETER constants → init_value_str ──
         for vname, (pn, pt, pinit) in param_map.items():

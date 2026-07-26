@@ -63,7 +63,7 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
                     name=f"f2c::fstring<{char_len}>",
                     args=[arg_expr])))
             wrapped = CppAddrOf(inner=CppVariableRef(name=temp_name))
-            second_arg = None  # No hidden length needed — callee knows N
+            second_arg = CppLiteral(value=str(char_len))  # Pass fixed length as hidden param
         else:
             # CHARACTER*(*): use std::string for dynamic length
             extra_stmts.append(CppVarDecl(

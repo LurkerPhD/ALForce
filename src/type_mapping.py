@@ -212,6 +212,10 @@ def _map_type(ft: FortranType, flags: TypeMappingFlags) -> CppType:
             if m:
                 return CppStringType(length=int(m.group(1)))
             # Bare CHARACTER or CHARACTER*(*) → length from ft or default 1
+            if ft.length < 0:
+                # CHARACTER*(*) — assumed-length (dynamic); use length=0
+                # so call_site generates std::string temp + .size() hidden param.
+                return CppStringType(length=0)
             length = ft.length if ft.length > 0 else 1
             return CppStringType(length=length)
 

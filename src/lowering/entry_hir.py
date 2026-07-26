@@ -294,22 +294,23 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
 
     # ── COMMON refs ──
     from src.lowering.common_hir import build_common_bindings
+    from src.hir.nodes import HirDeclaration as _HirD
     entry_skip_names = set()
     for s in entry_body:
         if isinstance(s, CppVarDecl) and s.name:
             entry_skip_names.add(s.name.lower())
     entry_skip_names |= {hp.name.lower() for hp in hu.params}
     entry_skip_names |= {hp.name.lower() for hp in entry.params}
-    # Include COMMON block member names so build_common_bindings knows
-    # which blocks this entry function references (must match parent)
-    for cb in common_blocks:
-        if hasattr(cb, 'members'):
-            for m in cb.members:
-                if hasattr(m, 'name') and m.name:
-                    entry_skip_names.add(m.name.lower())
+    # Collect COMMON block names declared by parent unit
+    entry_common_block_names: Set[str] = set()
+    for s in hu.body:
+        if isinstance(s, _HirD) and s.var_type == "COMMON":
+            cn = s.common_name.lower() if s.common_name else "_BLANK_"
+            entry_common_block_names.add(cn)
     entry_param_names_all = {hp.name.lower() for hp in entry.params} | {hp.name.lower() for hp in hu.params}
     common_entry_decls, _, _ = build_common_bindings(
-        common_blocks, entry_skip_names, entry_param_names_all)
+        common_blocks, entry_skip_names, entry_param_names_all,
+        unit_common_block_names=entry_common_block_names)
     entry_body = common_entry_decls + entry_body
 
     # ── ASSIGN tracking variable declarations ──

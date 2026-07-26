@@ -93,7 +93,18 @@ class CommonLayoutPass(Pass):
                             vtype = 'INTEGER'
                     else:
                         vtype = 'INTEGER' if vname and vname[0] in 'ijklmn' else 'REAL'
-                    if sym.is_array:
+                    # For COMMON block members, always use dimension info
+                    # from the actual declaration statement (parse tree).
+                    # The same variable name may appear in multiple COMMON
+                    # blocks with different dimensions (e.g. scalar in
+                    # /cmn1/, array in /cmn2/), so global_symbols is NOT
+                    # authoritative for COMMON member dimensions.
+                    parse_dims = vi.get("dimension", None)
+                    if parse_dims is not None:
+                        # Parse tree explicitly lists dimensions
+                        # ([] = scalar, [[2]] = array of 2)
+                        mdims = parse_dims
+                    elif sym.is_array:
                         mdims = []
                         for d in sym.dimensions:
                             if d.upper is not None:
@@ -109,10 +120,6 @@ class CommonLayoutPass(Pass):
                     if not vtype:
                         vtype = 'INTEGER' if vname and vname[0] in 'ijklmn' else 'REAL'
                     mdims = vi.get("dimension", [])
-                # Also merge parse-tree dimension info for COMMON members
-                parse_dims = vi.get("dimension", [])
-                if parse_dims and not mdims:
-                    mdims = parse_dims
                 # For Cray pointer variables in COMMON, use f2c_i8 (8 bytes) type
                 # instead of the Fortran implicit type (REAL/INTEGER, 4 bytes).
                 if sym and hasattr(sym, 'cpp_type') and sym.cpp_type and \

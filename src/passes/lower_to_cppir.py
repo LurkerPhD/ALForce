@@ -576,13 +576,19 @@ class LowerToCppIRPass(Pass):
                                symtab=symtab, int_width=ctx.int_width)
 
         # ── COMMON refs (filter to only blocks this unit references) ──
+        from src.hir.nodes import HirDeclaration as _HirD
         unit_declared_names = {vname.lower() for vname in declared}
+        unit_common_block_names: Set[str] = set()
         for s in hu.body:
+            if isinstance(s, _HirD) and s.var_type == "COMMON":
+                cn = s.common_name.lower() if s.common_name else "_BLANK_"
+                unit_common_block_names.add(cn)
             if hasattr(s, 'variables'):
                 for v in s.variables:
                     unit_declared_names.add(v.name.lower())
         common_body, unit_commons, safe_comm_names = self._build_common_bindings(
-            common_blocks, unit_declared_names, param_names)
+            common_blocks, unit_declared_names, param_names,
+            unit_common_block_names)
 
         # Remove body-declared CppVarDecls that overlap with COMMON member names
         # (COMMON section already declares them)
@@ -891,9 +897,11 @@ class LowerToCppIRPass(Pass):
         return _build_implicit_decls(unit_implicit, hir_body, body, self._build_lower_ctx())
 
     @staticmethod
-    def _build_common_bindings(common_blocks, declared_names, param_names):
+    def _build_common_bindings(common_blocks, declared_names, param_names,
+                               unit_common_block_names=None):
         """Emit COMMON block member declarations — delegates to common_hir."""
-        return _build_common_bindings(common_blocks, declared_names, param_names)
+        return _build_common_bindings(common_blocks, declared_names, param_names,
+                                      unit_common_block_names)
 
     def _lower_hir_if(self, stmt, hu, ctx, declared):
         """Lower HirIf — delegates to stmt_hir."""

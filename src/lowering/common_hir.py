@@ -5,7 +5,7 @@ Extracted from ``LowerToCppIRPass._build_common_bindings``.
 """
 
 from __future__ import annotations
-from typing import Dict, List, Set
+from typing import Dict, List, Optional, Set
 
 from src.cpp_ir.nodes import (
     CppStatement, CppVarDecl, CppExprStmt, CppCommonBlock,
@@ -17,8 +17,13 @@ from src.abi.mangle import safe_ident as _safe_ident
 
 def build_common_bindings(common_blocks: List[CppCommonBlock],
                           declared_names: Set[str],
-                          param_names: Set[str]) -> tuple:
+                          param_names: Set[str],
+                          unit_common_block_names: Optional[Set[str]] = None) -> tuple:
     """Emit COMMON block member declarations and F2C_COMMON bindings.
+
+    When ``unit_common_block_names`` is provided, only COMMON blocks whose
+    name appears in that set are included.  Otherwise, blocks are matched by
+    member name overlap with ``declared_names`` (heuristic fallback).
 
     Returns:
         (var_decls, unit_commons, safe_names)
@@ -32,9 +37,21 @@ def build_common_bindings(common_blocks: List[CppCommonBlock],
     for cb in common_blocks:
         if not (hasattr(cb, 'members') and hasattr(cb, 'cpp_name')):
             continue
-        cb_names = {m.name.lower() for m in cb.members if hasattr(m, 'name') and m.name}
-        if cb_names & declared_names:
-            unit_commons.append(cb)
+
+        # When the unit explicitly declares COMMON block names, use exact
+        # block-name matching to avoid false positives from name overlap
+        # (e.g. ``num2`` appearing in both ``/cmn1/`` and ``/cmn2/``).
+        if unit_common_block_names is not None:
+            cb_key = cb.name.lower() if cb.name else "_BLANK_"
+            if cb_key not in unit_common_block_names:
+                continue
+        else:
+            # Fallback: match by member name overlap (original behavior)
+            cb_names = {m.name.lower() for m in cb.members if hasattr(m, 'name') and m.name}
+            if not (cb_names & declared_names):
+                continue
+
+        unit_commons.append(cb)
 
     safe_names: Set[str] = set()
     for cb in unit_commons:

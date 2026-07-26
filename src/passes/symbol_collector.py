@@ -498,6 +498,8 @@ class SymbolCollectorPass(Pass):
         # Regular type declaration
         is_save = "SAVE" in [a.upper() for a in attributes]
         is_param = "PARAMETER" in [a.upper() for a in attributes]
+        is_pointer = "POINTER" in [a.upper() for a in attributes]
+        is_target = "TARGET" in [a.upper() for a in attributes]
         for vi in stmt.get("variables", []):
             vname = vi.get("name", "").lower()
             if not vname:
@@ -523,6 +525,8 @@ class SymbolCollectorPass(Pass):
             sym.dimensions = dims if len(dims) > 0 else (sym.dimensions if had_dims else [])
             sym.is_save = sym.is_save or is_save
             sym.is_parameter = is_param
+            sym.is_f90_pointer = sym.is_f90_pointer or is_pointer
+            sym.is_f90_target = sym.is_f90_target or is_target
             self._symbols[vname] = sym
 
     # ── Helpers ───────────────────────────────────────────────

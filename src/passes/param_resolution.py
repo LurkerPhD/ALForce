@@ -184,15 +184,19 @@ class ParamTypeResolutionPass(Pass):
         # ── Resolve each param ──
         for hp in hu.params:
             pname = hp.name.lower()
+            gs_sym = gs.get(pname)
 
             # 1) Check explicit declaration in unit body (from HirDeclarations)
             dt = declared_types.get(pname)
             if dt is not None:
                 hp.cpp_type = dt
+                # F90 POINTER override: use global_symbols cpp_type (DeclResolutionPass
+                # rewrote it to scalar_ptr<T> or ptr_array<T>).
+                if gs_sym and gs_sym.is_f90_pointer and gs_sym.cpp_type is not None:
+                    hp.cpp_type = gs_sym.cpp_type
                 continue
 
             # 2) Check global_symbols for array info (param declared with DIMENSION)
-            gs_sym = gs.get(pname)
             if gs_sym and gs_sym.is_array and gs_sym.dimensions:
                 local_dim = pname in body_array_info
                 if local_dim:

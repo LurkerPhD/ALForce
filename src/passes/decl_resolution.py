@@ -13,7 +13,7 @@ from typing import Dict
 
 from src.passes.infrastructure import Pass, PassContext, PassResult, is_void_cpp_type
 from src.cpp_ir.cpp_types import (
-    CppType, CppFundamentalType, CppArrayType, CppStringType,
+    CppType, CppFundamentalType, CppArrayType, CppStringType, CppNamedType,
 )
 from src.abi.mangle import safe_ident
 
@@ -175,5 +175,27 @@ class DeclResolutionPass(Pass):
                             ext = str(d.upper - lo + 1)
                             break
                 sym.cpp_type = CppArrayType(element_type=elem, extents=[ext])
+
+        # ── F90 POINTER type wrapping ──
+        # Scalar POINTER: real, pointer :: p → f2c::scalar_ptr<f2c_real>
+        # Array  POINTER: real, pointer :: p(:) → f2c::ptr_array<f2c_real>
+        # Must run AFTER array wrapping above, and must clear is_array/dimensions
+        # so that lowering does not re-wrap ptr_array in CppArrayType.
+        for vname, sym in gs.items():
+            if sym.is_f90_pointer and sym.cpp_type is not None and not sym.is_cray_pointee:
+                from src.abi.types import type_to_string
+                elem_str = type_to_string(sym.cpp_type)
+                if sym.is_array:
+                    # Array pointer — use ptr_array<T>
+                    # Strip any array wrapper if present (keep element type)
+                    if isinstance(sym.cpp_type, CppArrayType):
+                        elem_str = type_to_string(sym.cpp_type.element_type)
+                    sym.cpp_type = CppNamedType(name=f"f2c::ptr_array<{elem_str}>")
+                    # ptr_array is self-contained — prevent re-wrapping by lowering
+                    sym.is_array = False
+                    sym.dimensions = []
+                else:
+                    # Scalar pointer — use scalar_ptr<T>
+                    sym.cpp_type = CppNamedType(name=f"f2c::scalar_ptr<{elem_str}>")
 
         return PassResult.success(input_data)

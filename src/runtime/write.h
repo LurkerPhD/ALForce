@@ -2146,6 +2146,23 @@ struct write_builder {
         return *this;
     }
 
+    // ── operator, for f2c::scalar_ptr (F90 scalar POINTER) ──
+    // Auto-dereference to the underlying value for write.
+    template<typename T>
+    write_builder& operator,(const f2c::scalar_ptr<T>& ptr) {
+        if (!fp) return *this;
+        const T& val = *static_cast<const T*>(ptr.data());
+        if (is_unformatted) {
+            _unformatted_begin_record();
+            fwrite(&val, sizeof(T), 1, fp);
+        } else if (fmt) {
+            write_one_fmt(val);
+        } else {
+            write_one_default(val);
+        }
+        return *this;
+    }
+
     // ── operator, for implied-DO with external var ref ──
     template<typename T>
     write_builder& operator,(const implied_do_ref<T>& ido) {

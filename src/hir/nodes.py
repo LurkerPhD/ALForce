@@ -96,6 +96,9 @@ class HirSymbol:
     equiv_base: str = ""               # base variable for EQUIVALENCE alias
     equiv_offset: int = 0              # byte offset from base
     is_external: bool = False          # EXTERNAL attribute (function defined elsewhere)
+    # ── F90 POINTER / TARGET ──
+    is_f90_pointer: bool = False       # POINTER attribute (F90 pointer)
+    is_f90_target: bool = False        # TARGET attribute (can be pointed to)
     # ── Cray pointer ──
     is_cray_pointee: bool = False      # pointee of a Cray pointer
     cray_pointer_name: str = ""        # name of the Cray pointer variable

@@ -91,7 +91,36 @@ struct ptr_array {
         size_ = 0;
     }
 
-    // Shrink-to-fit no-op (compatibility with codegen nullify)
+    // Fortran F90 pointer assignment: p => target  →  p.bind_to(target)
+    void bind_to(T& target) {
+        data_ = &target;
+        size_ = 1;
+    }
+
+    // Fortran array pointer to slice: p => arr(lo:hi)  →  p.bind_slice(arr, {lo, hi})
+    // Accepts any type with .data() returning a pointer (f2c::arr<T>, std::vector, etc.)
+    // Expects initializer_list with [lo, hi]
+    template<typename U>
+    void bind_slice(U& arr, std::initializer_list<int> range) {
+        if (range.size() >= 2) {
+            auto it = range.begin();
+            int lo = *it++;
+            int hi = *it;
+            data_ = arr.data() + (lo - 1);  // Fortran is 1-based
+            size_ = static_cast<std::size_t>(hi - lo + 1);
+        }
+    }
+
+    // Alternative: bind to raw [first, last) — non-owning view (already exists as assign)
+    void bind_to(T* first, T* last) { assign(first, last); }
+
+    // Fortran NULLIFY: p => NULL()  →  p.nullify()
+    void nullify() {
+        data_ = nullptr;
+        size_ = 0;
+    }
+
+    // Shrink-to-fit no-op (compatibility with codegen fallback)
     void shrink_to_fit() {}
 };
 

@@ -879,7 +879,8 @@ def _lower_hir_forall(stmt, hu, ctx: LowerContext, declared: dict,
 def _lower_hir_pointer_assign(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower HirPointerAssignment to CppExprStmt.
 
-    Scalar: p => target → p = &target;
+    Scalar: p => target → p = &target;  (if target is not an F90 pointer)
+    Pointer: p => q  → p = q;           (if both are F90 pointers — copy scalar_ptr)
     Array:  p => target → p.bind_to(target);
     """
     pname = stmt.pointer_name
@@ -897,9 +898,16 @@ def _lower_hir_pointer_assign(stmt, ctx: LowerContext) -> Optional[List[CppState
         tsym = gs.get(tname)
         # Use cpp_name from DeclResolutionPass for intrinsic-safe naming
         tsafe = tsym.cpp_name if tsym and tsym.cpp_name else _safe_array_name(tname)
-        # Check if pointer is an arr<T,N> type → use .bind_to() / .bind_slice()
+        # Check if pointer is an arr<T,N> or ptr_array<T> type → use .bind_to() / .bind_slice()
         psym = gs.get(pname.lower())
-        p_is_arr = psym and psym.cpp_type and isinstance(psym.cpp_type, CppArrayType)
+        p_is_arr = False
+        if psym and psym.cpp_type:
+            from src.cpp_ir.cpp_types import CppArrayType as _CArrType, CppNamedType as _CppNamedType
+            p_is_arr = isinstance(psym.cpp_type, _CArrType) or (
+                isinstance(psym.cpp_type, _CppNamedType) and 'ptr_array' in psym.cpp_type.name
+            )
+        # Check if target is also an F90 pointer — skip CppAddrOf when it is
+        t_is_ptr = tsym and tsym.is_f90_pointer
 
         if p_is_arr:
             safe_p_arr = _safe_ident(pname)
@@ -936,6 +944,13 @@ def _lower_hir_pointer_assign(stmt, ctx: LowerContext) -> Optional[List[CppState
                     name=tsafe,
                     indices=[CppLiteral(value="1")]))))]
             return stmts
+        elif t_is_ptr:
+            # Both are F90 scalar pointers: p => q → p = q;  (copy scalar_ptr internals)
+            stmts = [CppExprStmt(expr_obj=CppBinaryOp(
+                left=CppVariableRef(name=safe_p),
+                op=" = ",
+                right=CppVariableRef(name=tsafe)))]
+            return stmts
         else:
             # Scalar pointer to scalar: p => target → p = &target;
             stmts = [CppExprStmt(expr_obj=CppBinaryOp(
@@ -953,15 +968,21 @@ def _lower_hir_pointer_assign(stmt, ctx: LowerContext) -> Optional[List[CppState
 def _lower_hir_nullify(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower HirNullify to clear pointer variable.
 
-    For arr<T,N> array pointers: call p.nullify()
-    For raw scalar pointers:     p = nullptr;
+    For arr<T,N> / ptr_array<T> array pointers: call p.nullify()
+    For scalar_ptr<T> / raw scalar pointers:     p = nullptr;
     """
     stmts = []
     gs = ctx.global_symbols
     for name in stmt.names:
         sym = gs.get(name.lower())
-        if sym and sym.cpp_type and isinstance(sym.cpp_type, CppArrayType):
-            # arr<T,N> array pointer → p.nullify()
+        is_ptr_array = False
+        if sym and sym.cpp_type:
+            from src.cpp_ir.cpp_types import CppArrayType as _CArrType, CppNamedType as _CppNamedType
+            is_ptr_array = isinstance(sym.cpp_type, _CArrType) or (
+                isinstance(sym.cpp_type, _CppNamedType) and 'ptr_array' in sym.cpp_type.name
+            )
+        if is_ptr_array:
+            # arr<T,N> or ptr_array<T> array pointer → p.nullify()
             safe = _safe_ident(name)
             stmts.append(CppExprStmt(expr_obj=CppFunctionCall(
                 name=f"{safe}.nullify")))
@@ -1163,14 +1184,15 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
         else:
             safe_name = _safe_ident(vname)
 
-        if sym.is_array and sym.dimensions:
-            from src.cpp_ir.cpp_types import CppArrayType as CArrType
-            if isinstance(cpp_type, CArrType):
+        # Skip array wrapping for F90 POINTER types (ptr_array<T> is self-contained)
+        _is_ptr_array = isinstance(cpp_type, CppNamedType) and 'ptr_array' in cpp_type.name
+        if sym.is_array and sym.dimensions and not _is_ptr_array:
+            if isinstance(cpp_type, _CppArrType):
                 # Already wrapped by DeclResolutionPass — use as-is
                 arr_type = cpp_type
             else:
                 extents = [str(d.upper) if d.upper and d.upper > 0 else "0" for d in sym.dimensions]
-                arr_type = CArrType(element_type=cpp_type, extents=extents)
+                arr_type = _CppArrType(element_type=cpp_type, extents=extents)
             stmts.append(CppVarDecl(name=safe_name, type=arr_type))
             # Array with initial value — fill all elements via scalar assignment
             if sym.init_value:
@@ -1188,9 +1210,13 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
         else:
             # For struct/derived types, skip {0} — use member initializers
             is_struct_type = isinstance(cpp_type, CppNamedType) and cpp_type.name in ctx.struct_types
+            # For F90 pointer types (scalar_ptr, ptr_array), use default init
+            _is_ptr_type = isinstance(cpp_type, CppNamedType) and (
+                'scalar_ptr' in cpp_type.name or 'ptr_array' in cpp_type.name
+            )
             if sym.init_value:
                 init_val = expr_to_str(sym.init_value, ctx)
-            elif is_struct_type:
+            elif is_struct_type or _is_ptr_type:
                 init_val = None
             else:
                 init_val = "{0}"

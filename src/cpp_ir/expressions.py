@@ -492,7 +492,7 @@ class CppFunctionPtrCall(CppExpression):
     call_args: List[CppExpression] = field(default_factory=list)
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
-        void_sig = ", ".join(["void*"] * max(self.n_args, 1))
+        void_sig = ", ".join(["void*"] * self.n_args) if self.n_args else ""
         rendered = ", ".join(a.render(emit_type) for a in self.call_args)
         return (f"(*reinterpret_cast<{self.return_type}(*)({void_sig})>"
                 f"({self.ptr_name}))({rendered})")

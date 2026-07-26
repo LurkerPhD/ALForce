@@ -61,6 +61,11 @@ class ParamTypeResolutionPass(Pass):
 
         for stmt in hu.body:
             if isinstance(stmt, HirDeclaration):
+                # Skip EXTERNAL declarations — they declare subroutine/function
+                # pointers, not typed variables. The param type is resolved by
+                # step 3 (is_external → void*) in the param resolution below.
+                if stmt.var_type == 'EXTERNAL':
+                    continue
                 for sym in stmt.variables:
                     vname = sym.name.lower()
                     if not is_void_cpp_type(sym.cpp_type):

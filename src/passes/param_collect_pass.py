@@ -104,6 +104,8 @@ class ParamCollectPass(Pass):
 
                 init_str = self._resolve_init(init_val, flags, cpp_type)
 
+                if init_str:
+                    self._param_values[vname] = init_str
                 result.append((vname, cpp_type, init_str))
 
         for child in unit.get("contains", []):
@@ -216,5 +218,12 @@ class ParamCollectPass(Pass):
                     if all(resolved_args):
                         return f"{c_name}({', '.join(resolved_args)})"
                 return ""
+            if lit_type == "COMPLEX":
+                if isinstance(value, list) and len(value) >= 2:
+                    re_str = self._resolve_init(value[0], flags)
+                    im_str = self._resolve_init(value[1], flags)
+                    if re_str and im_str:
+                        return f"f2c_complex{{{re_str}, {im_str}}}"
+                return str(value)
             return str(value)
         return str(init_val)

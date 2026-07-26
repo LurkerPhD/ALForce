@@ -19,7 +19,7 @@ from src.cpp_ir.expressions import (
     CppExpression, CppBinaryOp, CppVariableRef, CppLiteral,
     CppFunctionCall, CppF2CAbiCall, CppStringLiteral,
     CppFortranArrayRef, CppInitializerList, CppAddrOf, CppDataRef,
-    CppSubstringRef, CppSliceRef,
+    CppSubstringRef, CppSliceRef, CppRowRef, CppColRef,
 )
 from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType
 from src.lowering.expr_hir import lower_expr, expr_to_str, LowerContext, _safe_array_name
@@ -326,12 +326,37 @@ def _lower_hir_slice_assign(stmt, ctx: LowerContext) -> Optional[List[CppStateme
 
     # ── 1D slice with array constructor RHS → use slice() + initializer list ──
     if len(range_indices) == 1:
+        tgt_name = tgt.name.lower()
+
+        # ── 2D+ mixed scalar+range → use .row() / .col() (writable proxy) ──
+        sym = ctx.global_symbols.get(tgt_name)
+        ndims = len(sym.dimensions) if (sym and hasattr(sym, 'dimensions')
+                                         and sym.dimensions) else 0
+        if ndims >= 2 and len(tgt.indices) >= 2:
+            (ri, (lo_expr, hi_expr)) = range_indices[0]
+            val_expr = lower_expr(stmt.value, ctx)
+            if val_expr is not None:
+                if ri == 1:
+                    # Row slice: arr(scalar_row, :) → arr.row(scalar_row)
+                    scalar_expr = lower_expr(tgt.indices[0], ctx)
+                    if scalar_expr is not None:
+                        return [CppExprStmt(expr_obj=CppBinaryOp(
+                            left=CppRowRef(name=tgt_name, row_index=scalar_expr),
+                            op=" = ", right=val_expr))]
+                elif ri == 0:
+                    # Col slice: arr(:, scalar_col) → arr.col(scalar_col)
+                    scalar_expr = lower_expr(tgt.indices[1], ctx)
+                    if scalar_expr is not None:
+                        return [CppExprStmt(expr_obj=CppBinaryOp(
+                            left=CppColRef(name=tgt_name, col_index=scalar_expr),
+                            op=" = ", right=val_expr))]
+
+        # Fall through to original 1D slice logic
         from src.hir.nodes import HirArrayConstructor
         if isinstance(stmt.value, HirArrayConstructor):
             (ri, (lo_expr, hi_expr)) = range_indices[0]
             lo_s = expr_to_str(lo_expr, ctx) if lo_expr else "1"
             hi_s = expr_to_str(hi_expr, ctx) if hi_expr else lo_s
-            tgt_name = tgt.name.lower()
             val_expr = lower_expr(stmt.value, ctx)
             if val_expr is not None:
                 slice_ref = CppSliceRef(name=tgt_name, slices=[f"{{{lo_s}, {hi_s}}}"])

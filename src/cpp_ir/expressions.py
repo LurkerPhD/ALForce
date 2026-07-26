@@ -276,6 +276,48 @@ class CppSliceRef(CppExpression):
 
 
 @dataclass
+class CppRowRef(CppExpression):
+    """2D array row access: name.row(i).
+
+    Writable row proxy — Fortran ``arr(i, :)`` maps to ``arr.row(i)``.
+    Runtime ``row_proxy`` supports assignment from initializer list and 1D arrays.
+    """
+    name: str = ""
+    safe_name: str = ""                  # precomputed in __post_init__
+    row_index: Optional[CppExpression] = None
+
+    def __post_init__(self):
+        if not self.safe_name:
+            from src.abi.mangle import safe_ident
+            self.safe_name = safe_ident(self.name)
+
+    def render(self, emit_type: EmitTypeFn = None) -> str:
+        idx = self.row_index.render(emit_type) if self.row_index else "1"
+        return f"{self.safe_name}.row({idx})"
+
+
+@dataclass
+class CppColRef(CppExpression):
+    """2D array column access: name.col(j).
+
+    Writable column proxy — Fortran ``arr(:, j)`` maps to ``arr.col(j)``.
+    Runtime ``col_proxy`` supports assignment from initializer list and 1D arrays.
+    """
+    name: str = ""
+    safe_name: str = ""                  # precomputed in __post_init__
+    col_index: Optional[CppExpression] = None
+
+    def __post_init__(self):
+        if not self.safe_name:
+            from src.abi.mangle import safe_ident
+            self.safe_name = safe_ident(self.name)
+
+    def render(self, emit_type: EmitTypeFn = None) -> str:
+        idx = self.col_index.render(emit_type) if self.col_index else "1"
+        return f"{self.safe_name}.col({idx})"
+
+
+@dataclass
 class CppInitializerList(CppExpression):
     """Brace-enclosed initializer: {a, b, c}."""
     elements: List[CppExpression] = field(default_factory=list)

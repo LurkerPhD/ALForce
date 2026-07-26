@@ -227,18 +227,30 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
     if has_range:
         # Multi-dimensional slice: .slice({lo1, hi1}, {lo2, hi2})
         slice_args: List[str] = []
-        for i in expr.indices:
+        name = expr.name.lower()
+        sym = ctx.global_symbols.get(name)
+        for dim_pos, i in enumerate(expr.indices):
             if isinstance(i, (list, tuple)):
                 lo = lower_expr(i[0], ctx) if i and i[0] is not None else None
-                hi = lower_expr(i[1], ctx) if len(i) > 1 and i[1] is not None else lo
+                if len(i) > 1 and i[1] is not None:
+                    hi = lower_expr(i[1], ctx)
+                    hi_s = hi.render() if hi else "1"
+                else:
+                    # : (all elements) → use dimension extent
+                    hi_s = "1"
+                    if sym and sym.is_array and hasattr(sym, 'dimensions'):
+                        dims = sym.dimensions
+                        if dim_pos < len(dims):
+                            d = dims[dim_pos]
+                            if d.upper is not None:
+                                hi_s = str(d.upper)
                 lo_s = lo.render() if lo else "1"
-                hi_s = hi.render() if hi else lo_s
                 slice_args.append(f"{{{lo_s}, {hi_s}}}")
             else:
                 s = lower_expr(i, ctx)
                 ss = s.render() if s else "1"
                 slice_args.append(f"{{{ss}, {ss}}}")
-        return CppSliceRef(name=_safe_array_name(expr.name.lower()), slices=slice_args)
+        return CppSliceRef(name=_safe_array_name(name), slices=slice_args)
 
     # Scalar indices
     for i in expr.indices:

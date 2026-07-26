@@ -634,14 +634,28 @@ class LowerToCppIRPass(Pass):
                 if hasattr(s, 'label_variable') and s.label_variable:
                     f2c_assign_vars.add(s.label_variable.lower())
 
-        # Deduplicate CppVarDecls: PARAMETER wins over previous declarations.
-        seen_var_decls = set()
+        # Deduplicate CppVarDecls: array type wins over scalar, otherwise first wins.
+        seen_var_decls = {}
         deduped_body = []
         for s in body:
-            if isinstance(s, CppVarDecl) and s.name.lower() in seen_var_decls:
-                continue  # skip duplicate
             if isinstance(s, CppVarDecl):
-                seen_var_decls.add(s.name.lower())
+                key = s.name.lower()
+                if key in seen_var_decls:
+                    prev_type = seen_var_decls[key]
+                    # If previous was scalar and current is array-type, upgrade
+                    from src.cpp_ir.cpp_types import CppArrayType as _CAT2
+                    from src.passes.infrastructure import is_void_cpp_type as _isvoid
+                    cur_is_arr = isinstance(s.type, _CAT2)
+                    prev_is_arr = isinstance(prev_type, _CAT2)
+                    if cur_is_arr and not prev_is_arr:
+                        # Replace previous scalar decl with array decl
+                        for j, ps in enumerate(deduped_body):
+                            if isinstance(ps, CppVarDecl) and ps.name.lower() == key:
+                                deduped_body[j] = s
+                                seen_var_decls[key] = s.type
+                                break
+                    continue  # skip adding current (already handled above)
+                seen_var_decls[key] = s.type
             deduped_body.append(s)
         body = deduped_body
 

@@ -20,6 +20,7 @@ from src.cpp_ir.expressions import (
     CppFunctionCall, CppF2CAbiCall, CppStringLiteral,
     CppFortranArrayRef, CppInitializerList, CppAddrOf, CppDataRef,
     CppSubstringRef, CppSliceRef, CppRowRef, CppColRef,
+    CppArrayRef,
 )
 from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType
 from src.lowering.expr_hir import lower_expr, expr_to_str, LowerContext, _safe_array_name
@@ -310,6 +311,32 @@ def _lower_hir_slice_assign(stmt, ctx: LowerContext) -> Optional[List[CppStateme
                     incr=f"++{loop_var}",
                     body=body)]
             else:
+                from src.cpp_ir.cpp_types import CppArrayType as _CppArrType2
+                from src.cpp_ir.cpp_types import CppStringType as _CppStrType2
+                is_char_arr = (
+                    sym is not None
+                    and isinstance(sym.cpp_type, _CppArrType2)
+                    and isinstance(sym.cpp_type.element_type, _CppStrType2)
+                )
+                if is_char_arr:
+                    # Character element array (e.g. character*1 x(*)): raw pointer
+                    # from void* ABI — no .slice() available. Use element-wise
+                    # for-loop with 0-based direct array access.
+                    lhs_ref = CppArrayRef(
+                        name=sname,
+                        indices=[CppLiteral(value=f"({loop_var} - 1)")])
+                    body = [CppExprStmt(expr_obj=CppBinaryOp(
+                        left=lhs_ref,
+                        op=" = ",
+                        right=val_expr))]
+                    return [CppFor(
+                        init=f"f2c_integer {loop_var} = {lo_s}",
+                        cond_obj=CppBinaryOp(
+                            left=CppVariableRef(name=loop_var),
+                            op=" <= ",
+                            right=CppLiteral(value=hi_s)),
+                        incr=f"++{loop_var}",
+                        body=body)]
                 # Array slice: arr(lo:hi) = rhs
                 # Check if RHS is an array constructor → use slice() + initializer list
                 from src.hir.nodes import HirArrayConstructor
@@ -1005,11 +1032,26 @@ def _lower_hir_data(stmt, hu, ctx: LowerContext) -> Optional[List[CppStatement]]
             val_exprs = [lower_expr(av, ctx) for av in pair.array_values if av]
             val_exprs = [e for e in val_exprs if e is not None]
             if val_exprs:
-                from src.cpp_ir.expressions import CppInitializerList
-                stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
-                    left=CppVariableRef(name=pair.target),
-                    op=" = ",
-                    right=CppInitializerList(elements=val_exprs))))
+                # Check if target is an f2c::arr (not assignable from initializer_list).
+                # Use individual element assignments: x(1) = v1; x(2) = v2; ...
+                from src.cpp_ir.cpp_types import CppArrayType as _CArrDt
+                from src.cpp_ir.expressions import CppFortranArrayRef
+                gs = ctx.global_symbols
+                tsym = gs.get(target_base) if gs else None
+                use_element_assign = (tsym and isinstance(tsym.cpp_type, _CArrDt))
+                if use_element_assign:
+                    for vi, ve in enumerate(val_exprs):
+                        idx = CppLiteral(value=str(vi + 1), lit_type="INTEGER")
+                        stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
+                            left=CppFortranArrayRef(name=pair.target, indices=[idx]),
+                            op=" = ",
+                            right=ve)))
+                else:
+                    from src.cpp_ir.expressions import CppInitializerList
+                    stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
+                        left=CppVariableRef(name=pair.target),
+                        op=" = ",
+                        right=CppInitializerList(elements=val_exprs))))
         else:
             val_expr = lower_expr(pair.value, ctx)
             if val_expr is not None:
@@ -1055,7 +1097,11 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
             continue
         # Skip already-declared (but allow DIMENSION-only to upgrade scalar to array)
         if vname in declared:
-            if stmt.var_type == "DIMENSION" and sym.is_array and sym.dimensions:
+            # DIMENSION-only declarations have var_type="" in the AST, not "DIMENSION".
+            # Detect by: var_type is empty AND variable has array dimensions.
+            is_dim_only = bool(stmt.var_type in ("", "DIMENSION")
+                               and sym.is_array and sym.dimensions)
+            if is_dim_only:
                 safe_name = _safe_ident(vname)
                 # Remove previous scalar CppVarDecl from stmts; will re-declare as array
                 stmts[:] = [s for s in stmts
@@ -1076,6 +1122,17 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
             continue
 
         cpp_type = sym.cpp_type
+        if not is_void_cpp_type(cpp_type):
+            # HirDeclaration's sym.cpp_type may be scalar (e.g. CppStringType)
+            # even when the variable is an array (is_array=True, dimensions set).
+            # Check global_symbols for the properly wrapped CppArrayType from
+            # DeclResolutionPass.
+            if (sym.is_array and sym.dimensions
+                    and not isinstance(cpp_type, _CppArrType)):
+                gs_sym = ctx.global_symbols.get(vname)
+                if (gs_sym and not is_void_cpp_type(gs_sym.cpp_type)
+                        and isinstance(gs_sym.cpp_type, _CppArrType)):
+                    cpp_type = gs_sym.cpp_type
         if is_void_cpp_type(cpp_type):
             # Fallback: look up from global_symbols (DeclResolutionPass writes there)
             gs_sym = ctx.global_symbols.get(vname)

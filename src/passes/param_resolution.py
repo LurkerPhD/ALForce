@@ -69,7 +69,36 @@ class ParamTypeResolutionPass(Pass):
                 for sym in stmt.variables:
                     vname = sym.name.lower()
                     if not is_void_cpp_type(sym.cpp_type):
-                        declared_types[vname] = sym.cpp_type
+                        dt = sym.cpp_type
+                        # Wrap scalar type in CppArrayType if the declaration
+                        # has array dimensions (e.g. character*1 x(*) where
+                        # cpp_type is CppStringType but the variable is an array).
+                        dims = getattr(sym, 'dimensions', [])
+                        if (getattr(sym, 'is_array', False) and dims
+                                and not isinstance(dt, CppArrayType)):
+                            extents = []
+                            lower_bounds = []
+                            for d in dims:
+                                lb = d.lower if d.lower is not None else 1
+                                if d.upper is not None:
+                                    extents.append(str(d.upper - lb + 1))
+                                elif d.dim_expr:
+                                    if d.dim_expr == "*":
+                                        extents.append("0")
+                                    elif lb != 1:
+                                        extents.append(f"({d.dim_expr})-({lb})+1")
+                                    else:
+                                        extents.append(d.dim_expr)
+                                else:
+                                    extents.append("0")
+                                lower_bounds.append(str(lb))
+                            is_assumed = any(d.dim_expr == "*" for d in dims)
+                            dt = CppArrayType(
+                                element_type=dt,
+                                extents=extents,
+                                lower_bounds=lower_bounds,
+                                is_assumed_size=is_assumed)
+                        declared_types[vname] = dt
                     elif sym.fortran_type:
                         # DIMENSION-only declarations carry "DIMENSION" as
                         # fortran_type, which is not a real Fortran type.

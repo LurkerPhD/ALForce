@@ -438,12 +438,20 @@ def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
     """
     lo = lower_expr(expr.start, ctx) if expr.start is not None else None
     hi = lower_expr(expr.end, ctx) if expr.end is not None else None
+    lo_s = lo.render() if lo and hasattr(lo, 'render') else "1"
+    hi_s = hi.render() if hi and hasattr(hi, 'render') else "1"
 
     gs = ctx.global_symbols
     sym = gs.get(expr.name.lower())
     is_char = bool(sym and sym.is_assumed_char)
     if not is_char and sym and sym.cpp_type:
         is_char = isinstance(sym.cpp_type, CppStringType) and not sym.is_array
+    # Also check character-element array (e.g. character*1 x(*) → CppArrayType with CppStringType element)
+    is_char_arr = False
+    if not is_char and sym and sym.cpp_type:
+        from src.cpp_ir.cpp_types import CppArrayType as _CppArrType
+        if isinstance(sym.cpp_type, _CppArrType):
+            is_char_arr = isinstance(sym.cpp_type.element_type, CppStringType)
 
     # Lower array indices for arr(i)(start:end)
     indices = [lower_expr(idx, ctx) for idx in expr.indices if idx is not None]
@@ -454,6 +462,25 @@ def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
 
     if is_char:
         return CppSubstringRef(name=sname, lo=lo, hi=hi, is_char_array=False, indices=indices)
+    if is_char_arr and lo is not None:
+        # Character-element array accessed via substring: y(1:1)
+        # For assumed-size char arrays (raw pointer), deref as y[lo-1].
+        # Check both global_symbols AND the current unit's param type.
+        from src.cpp_ir.cpp_types import CppArrayType as _CppArrType2
+        is_assumed = (isinstance(sym.cpp_type, _CppArrType2)
+                      and getattr(sym.cpp_type, 'is_assumed_size', False))
+        if not is_assumed and ctx.unit_name:
+            for hu in ctx.all_hir_units:
+                if hu.name.lower() == ctx.unit_name:
+                    for hp in hu.params:
+                        if hp.name.lower() == sname and isinstance(hp.cpp_type, _CppArrType2):
+                            is_assumed = getattr(hp.cpp_type, 'is_assumed_size', False)
+                            break
+                    break
+        if is_assumed:
+            idx = CppLiteral(value=f"({lo_s} - 1)")
+            return CppArrayRef(name=sname, indices=[idx])
+        return CppSubstringRef(name=sname, lo=lo, hi=hi, is_char_array=True)
     # Array slice (no indices for slices)
     return CppSubstringRef(name=sname, lo=lo, hi=hi, is_char_array=True)
 

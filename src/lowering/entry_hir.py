@@ -170,7 +170,10 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     entry_param_names = {hp.name.lower() for hp in entry.params}
     # SAVE'd variables hoisted to file-level statics — skip local redecl
     static_names = {gv.name.lower() for gv in file_static_vars}
-    skip_names = common_names | entry_param_names | static_names
+    skip_names_raw = common_names | entry_param_names | static_names
+    # Also include safe-identified variants (e.g. C++ keyword 'int' → 'int_')
+    # since _lower_hir_decl produces CppVarDecl names via _safe_ident()
+    skip_names = skip_names_raw | {_safe_ident(n) for n in skip_names_raw}
     for i in range(0, body_index):
         stmt = hu.body[i]
         if isinstance(stmt, HirDeclaration):

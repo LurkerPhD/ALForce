@@ -345,6 +345,20 @@ class HirIoStmt(HirStmt):
     err_label: int = 0
     end_label: int = 0
     iostat_var: str = ""
+    # ── INQUIRE-specific specifiers (propagated from IoStatement) ──
+    exist_var: Any = None
+    opened_var: Any = None
+    named_var: Any = None
+    number_var: Any = None
+    recl_var: Any = None
+    nextrec_var: Any = None
+    name_var: Any = None
+    sequential_var: Any = None
+    direct_var: Any = None
+    access_var: Any = None
+    blank_var: Any = None
+    formatted_var: Any = None
+    form_var: Any = None
     # ── NAMELIST ──
     nml_group: str = ""
     namelist_vars: List[str] = field(default_factory=list)

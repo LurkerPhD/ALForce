@@ -909,6 +909,12 @@ inline void getarg(f2c_integer idx, fstring_view buf) {
     }
 }
 
+// Template overload for fstring<N>& (compile-time known length)
+template<size_t N>
+inline void getarg(f2c_integer idx, fstring<N>& buf) {
+    getarg(idx, fstring_view(buf.data(), buf.capacity()));
+}
+
 // ── SYSTEM — Fortran SYSTEM intrinsic ────────────────────────────
 // Executes a shell command and returns the exit status.
 // Converts the fstring command to a null-terminated C string for std::system().

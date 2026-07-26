@@ -229,6 +229,9 @@ def _lower_builtin_runtime(name: str, stmt, ctx: LowerContext) -> Optional[List[
             a_gs = ctx.global_symbols.get(ea.name.lower()) if hasattr(ea, 'name') else None
             args.append(CppDataRef(inner=e) if (a_gs and a_gs.is_array) else CppAddrOf(inner=e))
         return [CppExprStmt(expr_obj=CppFunctionCall(name="f2c::idate", args=args))]
+    if name == "getarg":
+        args = [_lower_arg_expr(_expr(a), ctx) for a in stmt.args]
+        return [CppExprStmt(expr_obj=CppFunctionCall(name="f2c::getarg", args=args))]
     return None
 
 

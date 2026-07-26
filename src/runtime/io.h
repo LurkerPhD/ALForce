@@ -1333,6 +1333,7 @@ struct inquire_unit_builder {
     int   formatted_len = 0;
     int*  recl_    = nullptr;
     int*  nextrec_ = nullptr;
+    iostat_var iostat_ptr_;
 
     explicit inquire_unit_builder(int u) : unit(u) {}
     inquire_unit_builder(const inquire_unit_builder&) = delete;
@@ -1362,6 +1363,8 @@ struct inquire_unit_builder {
     inquire_unit_builder& direct(char* buf, int len) { direct_ = buf; direct_len = len; return *this; }
     inquire_unit_builder& blank(char* buf, int len)  { blank_ = buf; blank_len = len; return *this; }
     inquire_unit_builder& formatted(char* buf, int len) { formatted_ = buf; formatted_len = len; return *this; }
+    template<typename T>
+    inquire_unit_builder& iostat(T& v) { iostat_ptr_.bind(v); return *this; }
 
     static void _inq_copy(char* buf, int buflen, const std::string& val) {
         if (!buf || buflen <= 0) return;
@@ -1372,6 +1375,7 @@ struct inquire_unit_builder {
 
     ~inquire_unit_builder() {
         auto& info = units().get_info(unit);
+        bool ok = true;
         if (exist_)  *exist_  = f2c_logical(info.fp != nullptr ? -1 : 0);
         if (opened_) *opened_ = f2c_logical(info.is_open ? -1 : 0);
         if (number_) *number_ = unit;
@@ -1422,6 +1426,9 @@ struct inquire_unit_builder {
             std::string val = (info3.form == "UNFORMATTED") ? "NO" : "YES";
             _inq_copy(formatted_, formatted_len, val);
         }
+        if (iostat_ptr_.is_bound()) {
+            iostat_ptr_.assign(ok ? 0 : 5001);
+        }
     }
 };
 
@@ -1451,6 +1458,7 @@ struct inquire_file_builder {
     int   blank_len  = 0;
     char* formatted_buf = nullptr;
     int   formatted_len = 0;
+    iostat_var iostat_ptr_;
 
     inquire_file_builder(const char* f) : filename(f) {}
     inquire_file_builder(const fstring_view& f) : filename(f.data()) {}
@@ -1482,6 +1490,8 @@ struct inquire_file_builder {
     inquire_file_builder& sequential(char* buf, int len) { sequential_buf = buf; sequential_len = len; return *this; }
     inquire_file_builder& blank(char* buf, int len)  { blank_buf = buf; blank_len = len; return *this; }
     inquire_file_builder& formatted(char* buf, int len) { formatted_buf = buf; formatted_len = len; return *this; }
+    template<typename T>
+    inquire_file_builder& iostat(T& v) { iostat_ptr_.bind(v); return *this; }
 
     // Copy a string value into a fixed-length buffer (space-padded)
     static void _inq_copy(char* buf, int buflen, const std::string& val) {
@@ -1559,6 +1569,9 @@ struct inquire_file_builder {
             _inq_copy(sequential_buf, sequential_len, "NO");
             _inq_copy(blank_buf, blank_len, "UNDEFINED");
             _inq_copy(formatted_buf, formatted_len, "UNDEFINED");
+        }
+        if (iostat_ptr_.is_bound()) {
+            iostat_ptr_.assign(0);
         }
     }
 };

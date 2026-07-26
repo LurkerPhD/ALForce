@@ -228,17 +228,26 @@ class CrayPointerFixupPass(Pass):
     def _build_pointee_set_ptr(self, pointee_name: str,
                                 safe_ptr: str) -> Optional[CppExprStmt]:
         """Build a.set_ptr(reinterpret_cast<T*>(ptr1), {dims}) expression."""
+        from src.abi.types import type_to_string as _type_to_str
         sym = self._gs.get(pointee_name.lower())
         if not sym:
             return None
         if self._is_scalar_pointee(pointee_name):
             return None  # Scalar pointees use dereference, not set_ptr
 
-        elem_name = self._get_pointee_type_name(pointee_name) or "f2c_integer"
-
-        # Get extents from pointee's cpp_type (set by SymbolCollectorPass).
-        # Resolve symbolic dimension expressions (e.g. "maxproc" → 512).
+        # Compute proper element type name for the reinterpret_cast target.
+        # Unlike _get_pointee_type_name (which returns "char" for CppStringType
+        # for scalar deref), we need the full C++ type like "f2c::fstring<N>"
+        # so set_ptr's T* matches the array element type.
         pointee_type = getattr(sym, 'cpp_type', None)
+        if isinstance(pointee_type, CppArrayType):
+            elem_type = pointee_type.element_type
+        else:
+            elem_type = pointee_type
+        if elem_type is not None:
+            elem_name = _type_to_str(elem_type)
+        else:
+            elem_name = "f2c_integer"
         if isinstance(pointee_type, CppArrayType) and pointee_type.extents:
             raw_extents = pointee_type.extents
         else:

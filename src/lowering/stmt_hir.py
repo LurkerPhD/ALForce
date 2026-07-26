@@ -1117,6 +1117,16 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
         # Skip Cray pointee (handled by CrayPointerFixupPass)
         if sym.is_cray_pointee:
             continue
+        # Also check global_symbols — HirDeclaration's HirSymbol may not have
+        # is_cray_pointee set (only CrayPointerResolverPass writes it to gs).
+        _gs_psym = ctx.global_symbols.get(vname) if ctx.global_symbols else None
+        if _gs_psym and getattr(_gs_psym, 'is_cray_pointee', False):
+            # Use global_symbols cpp_type for proper CppArrayType emission
+            _gs_ptype = _gs_psym.cpp_type
+            if _gs_ptype is not None and not is_void_cpp_type(_gs_ptype):
+                cpp_type = _gs_ptype
+                sym.is_array = True
+                sym.dimensions = _gs_psym.dimensions or sym.dimensions
         # Skip PARAMETERs (emitted as file-scope constexpr globals)
         if vname in param_global_names:
             continue

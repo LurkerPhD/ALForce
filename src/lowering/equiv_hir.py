@@ -176,15 +176,17 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                     and prim_type.length != alias_type.length):
                 char_equiv_groups.add((primary_low, mlow))
                 # Only remove the primary's declaration when it has no indices.
-                # The char_equiv re-declaration path (line 395) handles cases
-                # without indices by creating a buffer + re-declaring both primary
-                # and alias. When the primary has indices (e.g. C(1)), the alias
-                # is handled by other code paths that still reference the primary
-                # by name — removing its declaration would cause undefined-variable
-                # errors in the generated C++.
+                # The char_equiv re-declaration path handles cases without indices
+                # by creating a buffer + re-declaring both primary and alias.
+                # When the primary has indices (e.g. C(1)), the alias is handled
+                # by other code paths that still reference the primary by name.
+                # NOTE: When the alias is actually an array element (e.g. C(1)
+                # where C is CHARACTER(2)*3), the alias_type may be CppStringType
+                # because sym.is_array is False despite having dimensions. In that
+                # case the char_equiv detection matches, and the alias_is_arr path
+                # (line 389+) handles it by creating a shared buffer.
                 if not primary_idx:
                     aliased_names.add(primary_low)
-
     # Remove CppVarDecl for aliased names (they become reference aliases)
     body_stmts[:] = [s for s in body_stmts
                      if not (isinstance(s, CppVarDecl) and s.name.lower() in aliased_names)]
@@ -385,22 +387,86 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                         ctor_args=[CppLiteral(value=d) for d in dim_strs])
                                 ])))
                     else:
-                        alias_stmts.append(CppVarDecl(
-                            name=safe_mlow, type=CppFundamentalType("auto", 0),
-                            init_expr=CppTemplateInstantiation(
-                                template_name="f2c::arr_view",
-                                template_args=[cpp_name, str(rank)],
-                                ctor_args=[
-                                    CppReinterpretCast(
-                                        target_type=f"{cpp_name}*",
-                                        inner=CppReinterpretCast(
-                                            target_type="char*",
-                                            inner=CppAddrOf(inner=CppVariableRef(name=safe_primary_name)))),
-                                    CppTemplateInstantiation(
-                                        template_name="std::array",
-                                        template_args=["int", str(rank)],
-                                        ctor_args=[CppLiteral(value=d) for d in dim_strs])
-                                ])))
+                        if primary_low in aliased_names:
+                            # Primary's CppVarDecl was removed due to
+                            # CHARACTER length mismatch (char_equiv_groups).
+                            # The alias is an array view, so we need a shared
+                            # buffer for both the primary and the array alias.
+                            _prim_type = declared.get(primary_low)
+                            _p_len = (_prim_type.length
+                                      if hasattr(_prim_type, 'length') else int_width)
+                            _alias_total = 1
+                            for _ds in dim_strs:
+                                try:
+                                    _alias_total *= int(_ds)
+                                except (ValueError, TypeError):
+                                    _alias_total = 1
+                                    break
+                            _elem_sz = int_width
+                            if isinstance(mtype, CppArrayType):
+                                _et = mtype.element_type
+                                _elem_sz = (_et.length
+                                            if hasattr(_et, 'length') else int_width)
+                            _buf_size = max(_p_len,
+                                            _alias_total * _elem_sz)
+                            _buf_name = f"_f2c_equiv_{primary_low}_{mlow}"
+                            if not any(_buf_name in str(s)
+                                       for s in alias_stmts):
+                                alias_stmts.insert(0, CppVarDecl(
+                                    name=_buf_name,
+                                    type=CppArrayType(
+                                        element_type=CppFundamentalType(
+                                            "char", 1),
+                                        extents=[str(_buf_size)])))
+                            _buf_data = f"{_buf_name}.data()"
+                            # Re-declare primary as reference to buffer
+                            _p_type_name = _cpp_type_name(_prim_type)
+                            alias_stmts.append(_make_ref_decl(
+                                _p_type_name, safe_primary_name,
+                                CppVariableRef(name=_buf_data)))
+                            # Create arr_view alias into buffer
+                            alias_stmts.append(CppVarDecl(
+                                name=safe_mlow,
+                                type=CppFundamentalType("auto", 0),
+                                init_expr=CppTemplateInstantiation(
+                                    template_name="f2c::arr_view",
+                                    template_args=[cpp_name, str(rank)],
+                                    ctor_args=[
+                                        CppReinterpretCast(
+                                            target_type=f"{cpp_name}*",
+                                            inner=CppReinterpretCast(
+                                                target_type="char*",
+                                                inner=CppVariableRef(
+                                                    name=_buf_data))),
+                                        CppTemplateInstantiation(
+                                            template_name="std::array",
+                                            template_args=["int",
+                                                           str(rank)],
+                                            ctor_args=[CppLiteral(value=d)
+                                                       for d in dim_strs])
+                                    ])))
+                        else:
+                            alias_stmts.append(CppVarDecl(
+                                name=safe_mlow,
+                                type=CppFundamentalType("auto", 0),
+                                init_expr=CppTemplateInstantiation(
+                                    template_name="f2c::arr_view",
+                                    template_args=[cpp_name, str(rank)],
+                                    ctor_args=[
+                                        CppReinterpretCast(
+                                            target_type=f"{cpp_name}*",
+                                            inner=CppReinterpretCast(
+                                                target_type="char*",
+                                                inner=CppAddrOf(
+                                                    inner=CppVariableRef(
+                                                        name=safe_primary_name)))),
+                                        CppTemplateInstantiation(
+                                            template_name="std::array",
+                                            template_args=["int",
+                                                           str(rank)],
+                                            ctor_args=[CppLiteral(value=d)
+                                                       for d in dim_strs])
+                                    ])))
                 elif (primary_low, mlow) in char_equiv_groups:
                     prim_type = declared.get(primary_low)
                     alias_type = declared.get(mlow)
@@ -502,6 +568,78 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                         alias_stmts.append(_make_ref_decl(
                             cpp_name, safe_mlow,
                             CppAddrOf(inner=CppVariableRef(name=safe_primary_name))))
+
+    # ── Post-loop: handle aliased_names primaries whose members were ──
+    # already emitted by other groups (transitive EQUIVALENCE).
+    # Collect names already re-declared in alias_stmts
+    _redeclared_names = set()
+    for _s in alias_stmts:
+        if isinstance(_s, CppVarDecl):
+            _redeclared_names.add(_s.name.lower())
+
+    for _group in equiv_groups:
+        if len(_group) < 2:
+            continue
+        _primary = _group[0].get("name", "") if isinstance(_group[0], dict) else ""
+        _primary_low = _primary.lower()
+        if _primary_low not in aliased_names:
+            continue
+        if _primary_low in _redeclared_names:
+            continue
+        # Primary's declaration was removed but not re-declared.
+        # Find the first member with indices to compute byte offset.
+        _member = _group[1] if len(_group) > 1 else None
+        if not isinstance(_member, dict):
+            continue
+        _mn = _member.get("name", "")
+        _mi = _member.get("indices", [])
+        if not _mn or not _mi:
+            continue
+        _mlow = _mn.lower()
+        # Find the base primary that backs this member's alias.
+        # Scan other groups for one that emitted this member's alias.
+        _base_name = None
+        for _g2 in equiv_groups:
+            if len(_g2) < 2:
+                continue
+            _p2 = _g2[0].get("name", "") if isinstance(_g2[0], dict) else ""
+            _p2_low = _p2.lower()
+            if _p2_low == _primary_low:
+                continue  # Not the same group
+            if _p2_low not in _redeclared_names and _p2_low not in aliased_names:
+                # This primary keeps its declaration — check if its
+                # member is the same as our member
+                for _m2 in _g2[1:]:
+                    _m2n = _m2.get("name", "") if isinstance(_m2, dict) else ""
+                    if _m2n.lower() == _mlow:
+                        _base_name = _p2_low
+                        break
+            elif _p2_low in _redeclared_names:
+                # This primary was re-declared — check if it backs
+                # the same member
+                for _m2 in _g2[1:]:
+                    _m2n = _m2.get("name", "") if isinstance(_m2, dict) else ""
+                    if _m2n.lower() == _mlow:
+                        _base_name = _p2_low
+                        break
+            if _base_name:
+                break
+        if not _base_name:
+            continue
+        # Member's CppType for sizeof calculation
+        _mtype = declared.get(_mlow)
+        _mtype_name = _cpp_type_name(_mtype) if _mtype else "f2c_integer"
+        # Primary's CppType for the reference type
+        _ptype = declared.get(_primary_low)
+        _ptype_name = _cpp_type_name(_ptype) if _ptype else "f2c_integer"
+        _m0 = _expr_val(_mi[0])
+        alias_stmts.append(_make_ref_decl(
+            _ptype_name, _primary_low,
+            CppPtrAdd(
+                base=CppReinterpretCast(
+                    target_type="char*",
+                    inner=CppAddrOf(inner=CppVariableRef(name=_base_name))),
+                offset=f"({_m0} - 1) * static_cast<int>(sizeof({_mtype_name}))")))
 
     # Insert after declarations
     for i, s in enumerate(alias_stmts):

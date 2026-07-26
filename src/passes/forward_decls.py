@@ -37,7 +37,8 @@ class ForwardDeclPass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"global_symbols", "hir_units", "implicit_types",
-                          "interface_map", "stmt_func_names", "struct_defs"}
+                          "interface_map", "stmt_func_names", "struct_defs",
+                          "unit_implicit_rules"}
     produces: Set[str] = {"_external_fwd_decls"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -107,12 +108,21 @@ class ForwardDeclPass(Pass):
         for finfo in input_data.get("files", []):
             file_id_map[finfo.get("source_path", "")] = finfo.get("id", "")
 
+        # ── Pre-compute per-file IMPLICIT rules ──
+        unit_rules = ctx.unit_implicit_rules or {}
+
         # ── Build decls per source file ──
         result: Dict[str, List[str]] = {}
         # Group h_units by source_path
         sources = sorted({hu.source_file or "_unknown_" for hu in h_units})
         for source_path in sources:
             curr_norm = os.path.normpath(source_path)
+            file_id = file_id_map.get(source_path, "")
+            # Collect IMPLICIT rules for all units in this source file
+            file_rules: Dict[str, str] = {}
+            for (_fid, _uname), rules in unit_rules.items():
+                if _fid == file_id:
+                    file_rules.update(rules)
             decls: List[str] = []
             seen: Set[str] = set()
 
@@ -127,7 +137,7 @@ class ForwardDeclPass(Pass):
                 # Skip if locally defined (the function body provides the correct impl)
                 if name in h_unit_names:
                     continue
-                ret = self._resolve_ret_type(name, sym, gs, impl_types, h_units)
+                ret = self._resolve_ret_type(name, sym, gs, impl_types, h_units, file_rules)
                 n_args = call_arg_counts.get(name, 1)
                 sig = emit_abi_fwd_decl(ret, name, n_args)
                 if sig not in seen:
@@ -151,7 +161,7 @@ class ForwardDeclPass(Pass):
                     continue
                 if cname in struct_names:
                     continue
-                ret = self._resolve_ret_type(cname, gs.get(cname), gs, impl_types, h_units)
+                ret = self._resolve_ret_type(cname, gs.get(cname), gs, impl_types, h_units, file_rules)
                 n_args = call_arg_counts.get(cname, 1)
                 sig = emit_abi_fwd_decl(ret, cname, n_args)
                 decls.append(sig)
@@ -164,7 +174,7 @@ class ForwardDeclPass(Pass):
 
     @staticmethod
     def _resolve_ret_type(name: str, sym, gs: dict, impl_types: dict,
-                          h_units: list) -> str:
+                          h_units: list, file_rules: dict = None) -> str:
         """Determine the C++ return type for a function name."""
         from src.cpp_ir.cpp_types import CppStringType
 
@@ -190,7 +200,20 @@ class ForwardDeclPass(Pass):
                 if hasattr(ct, 'name') and ct.name:
                     return ct.name
 
-        # 4) Implicit typing: I-N → integer, others → real
+        # 4) From calling unit's IMPLICIT rules (stored by ImplicitResolverPass)
+        if file_rules and name:
+            first = name[0].lower()
+            fort_type = file_rules.get(first)
+            if fort_type == "INTEGER":
+                return "f2c_integer"
+            if fort_type == "REAL":
+                return "f2c_real"
+            if fort_type in ("DOUBLE PRECISION", "DOUBLE"):
+                return "f2c_double"
+            if fort_type == "LOGICAL":
+                return "f2c_logical"
+
+        # 5) Implicit typing: I-N → integer, others → real
         return "f2c_integer" if name and name[0] in 'ijklmn' else "f2c_real"
 
     @staticmethod

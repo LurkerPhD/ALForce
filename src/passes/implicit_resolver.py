@@ -71,6 +71,8 @@ class ImplicitResolverPass(Pass):
 
         # Storage: {(file_id, unit_name): {var_name_lower: CppType}}
         implicit_types: Dict[tuple, Dict[str, CppType]] = {}
+        # Storage for IMPLICIT rules per unit (for later passes)
+        unit_rules: Dict[tuple, Dict[str, str]] = {}
 
         files = input_data.get("files", [])
         for finfo in files:
@@ -81,10 +83,11 @@ class ImplicitResolverPass(Pass):
             units = finfo.get("units", [])
             for unit in units:
                 self._resolve_unit(unit, file_id, source_path,
-                                   implicit_types, flags)
+                                   implicit_types, unit_rules, flags)
 
         # Store in context
         ctx.implicit_types = implicit_types
+        ctx.unit_implicit_rules = unit_rules
 
         # ── Write implicit types into ctx.global_symbols (HirSymbol.cpp_type) ──
         from src.hir.nodes import HirSymbol
@@ -158,6 +161,7 @@ class ImplicitResolverPass(Pass):
 
     def _resolve_unit(self, unit: dict, file_id: str, source_path: str,
                        result: Dict[tuple, Dict[str, CppType]],
+                       unit_rules: Dict[tuple, Dict[str, str]],
                        flags: TypeMappingFlags):
         """Resolve implicit types for a single program unit."""
         utype = unit.get("__type__", "")
@@ -184,11 +188,14 @@ class ImplicitResolverPass(Pass):
                     elif isinstance(ir, dict) and ir:
                         rules.update(ir)
 
+        # Store IMPLICIT rules for this unit
+        unit_rules[(file_id, uname)] = dict(rules)
+
         if is_implicit_none:
             # No implicit typing — everything must be declared
             result[(file_id, uname)] = {}
             for child in unit.get("contains", []):
-                self._resolve_unit(child, file_id, source_path, result, flags)
+                self._resolve_unit(child, file_id, source_path, result, unit_rules, flags)
             return
 
         # Step 2: Collect explicitly declared variable names
@@ -241,7 +248,7 @@ class ImplicitResolverPass(Pass):
 
         # Recurse into CONTAINS
         for child in unit.get("contains", []):
-            self._resolve_unit(child, file_id, source_path, result, flags)
+            self._resolve_unit(child, file_id, source_path, result, unit_rules, flags)
 
     # ── Variable reference collection ─────────────────────────
 

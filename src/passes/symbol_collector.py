@@ -285,16 +285,14 @@ class SymbolCollectorPass(Pass):
                         for d in dims_raw:
                             if isinstance(d, list):
                                 # Multi-dimensional: d = ["N"] or ["*"] or [10]
-                                upper = None
                                 inner = d[0] if d else None
                                 if isinstance(inner, int):
-                                    upper = inner
+                                    hdims.append(HirDim(lower=1, upper=inner))
                                 elif isinstance(inner, str) and inner != "*":
-                                    # Symbolic dimension like maxproc — use 0 as placeholder
-                                    upper = 0
+                                    # Symbolic dimension like maxproc
+                                    hdims.append(HirDim(lower=None, upper=None, dim_expr=inner))
                                 else:
-                                    upper = 0  # "*" or unknown → 0
-                                hdims.append(HirDim(lower=1, upper=upper))
+                                    hdims.append(HirDim(lower=None, upper=None))  # "*" → assumed-size
                             elif isinstance(d, int):
                                 hdims.append(HirDim(lower=1, upper=d))
                     # Register Cray pointer variable as INTEGER (address-sized)

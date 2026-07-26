@@ -1329,6 +1329,13 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
         # Skip Cray pointee (handled by CrayPointerFixupPass)
         if sym.is_cray_pointee:
             continue
+        # Skip Cray pointer variables (handled by build_implicit_decls)
+        if gs:
+            _is_cray_ptr = any(
+                s.is_cray_pointee and s.cray_pointer_name == vname
+                for s in gs.values())
+            if _is_cray_ptr:
+                continue
         # Also check global_symbols — HirDeclaration's HirSymbol may not have
         # is_cray_pointee set (only CrayPointerResolverPass writes it to gs).
         _gs_psym = ctx.global_symbols.get(vname) if ctx.global_symbols else None

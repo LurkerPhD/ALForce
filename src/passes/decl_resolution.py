@@ -159,20 +159,30 @@ class DeclResolutionPass(Pass):
                     # Scalar pointee — keep original scalar type
                     # (The CrayPointerFixupPass will handle the dereference)
                     continue
-                # Array pointee — wrap in CppArrayType as before
+                # Array pointee — wrap in CppArrayType with ALL dimensions
                 elem = sym.cpp_type
                 if isinstance(elem, CppArrayType):
                     elem = elem.element_type
                 if elem is None:
                     elem = CppFundamentalType("f2c_integer", 4)
-                ext = "0"
+                extents = []
                 if sym.dimensions:
                     for d in sym.dimensions:
-                        if d.upper and d.upper > 0:
-                            lo = d.lower if d.lower is not None else 1
-                            ext = str(d.upper - lo + 1)
-                            break
-                sym.cpp_type = CppArrayType(element_type=elem, extents=[ext])
+                        lo = d.lower if d.lower is not None else 1
+                        if d.upper is not None and d.upper > 0:
+                            extents.append(str(d.upper - lo + 1))
+                        elif d.dim_expr:
+                            if d.dim_expr == "*":
+                                extents.append("0")
+                            elif lo != 1:
+                                extents.append(f"({d.dim_expr})-({lo})+1")
+                            else:
+                                extents.append(d.dim_expr)
+                        else:
+                            extents.append("0")
+                else:
+                    extents.append("0")
+                sym.cpp_type = CppArrayType(element_type=elem, extents=extents)
 
         # ── F90 POINTER type wrapping ──
         # Scalar POINTER: real, pointer :: p → f2c::scalar_ptr<f2c_real>

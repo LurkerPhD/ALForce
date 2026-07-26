@@ -479,6 +479,60 @@ struct arr {
         return result;
     }
 
+    // 3D slice: arr.slice({1, 3}, {2, 4}, {5, 6})
+    template<int M = N, std::enable_if_t<M >= 3, int> = 0>
+    arr<T, 1> slice(range r0, range r1, range r2) {
+        int cnt0 = r0.end - r0.start + 1;
+        int cnt1 = r1.end - r1.start + 1;
+        int cnt2 = r2.end - r2.start + 1;
+        arr<T, 1> result(cnt0 * cnt1 * cnt2);
+        int out_idx = 0;
+        for (int k = r2.start; k <= r2.end; ++k) {
+            for (int j = r1.start; j <= r1.end; ++j) {
+                for (int i = r0.start; i <= r0.end; ++i) {
+                    int idx = (k - _lb[2]) * _dims[1] * _dims[0]
+                            + (j - _lb[1]) * _dims[0]
+                            + (i - _lb[0]);
+                    if (_is_view()) {
+                        result(++out_idx) = _view_ptr[idx];
+                    } else {
+                        result(++out_idx) = _data.data()[idx];
+                    }
+                }
+            }
+        }
+        return result;
+    }
+
+    // 4D slice: arr.slice({1, 3}, {2, 4}, {5, 6}, {7, 8})
+    template<int M = N, std::enable_if_t<M >= 4, int> = 0>
+    arr<T, 1> slice(range r0, range r1, range r2, range r3) {
+        int cnt0 = r0.end - r0.start + 1;
+        int cnt1 = r1.end - r1.start + 1;
+        int cnt2 = r2.end - r2.start + 1;
+        int cnt3 = r3.end - r3.start + 1;
+        arr<T, 1> result(cnt0 * cnt1 * cnt2 * cnt3);
+        int out_idx = 0;
+        for (int l = r3.start; l <= r3.end; ++l) {
+            for (int k = r2.start; k <= r2.end; ++k) {
+                for (int j = r1.start; j <= r1.end; ++j) {
+                    for (int i = r0.start; i <= r0.end; ++i) {
+                        int idx = (l - _lb[3]) * _dims[2] * _dims[1] * _dims[0]
+                                + (k - _lb[2]) * _dims[1] * _dims[0]
+                                + (j - _lb[1]) * _dims[0]
+                                + (i - _lb[0]);
+                        if (_is_view()) {
+                            result(++out_idx) = _view_ptr[idx];
+                        } else {
+                            result(++out_idx) = _data.data()[idx];
+                        }
+                    }
+                }
+            }
+        }
+        return result;
+    }
+
     // Fortran 1-based row/column access (2D only)
     template<int M = N, std::enable_if_t<M == 2, int> = 0>
     row_proxy row(int i) {

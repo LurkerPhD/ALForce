@@ -316,8 +316,12 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
             r = idx.render()
             adj_indices.append(CppLiteral(value=f"({r} - 1)"))
         # For parameters, use pointer arithmetic: (&name)[idx]
+        # Use original name (not cpp_name) to match void* deref block —
+        # decl_resolution.py may add _ suffix for intrinsic collision
+        # avoidance (e.g. parameter DATE → date_), but the deref block
+        # always uses the original param name (e.g. date).
         if is_param:
-            return CppArrayRef(name=f"(&{safe_name})", indices=adj_indices)
+            return CppArrayRef(name=f"(&{name})", indices=adj_indices)
         return CppArrayRef(name=safe_name, indices=adj_indices)
 
     return CppFortranArrayRef(

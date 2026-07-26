@@ -312,6 +312,15 @@ struct arr {
         _dims = src._dims;
         _lb.fill(1);
     }
+    // Fortran p => a(lo:hi): bind as non-owning view of array slice (1D only)
+    template<int M = N, std::enable_if_t<M == 1, int> = 0>
+    void bind_slice(arr<T, 1>& src, range r) {
+        int idx = r.start - src._lb[0];
+        int cnt = r.end - r.start + 1;
+        _view_ptr = src.data() + idx;
+        _dims = {cnt};
+        _lb.fill(1);
+    }
     void shrink_to_fit() {}
     void resize_if_needed(int n) { if (!_is_view() && _data.size() != n) _data.resize(n); }
 

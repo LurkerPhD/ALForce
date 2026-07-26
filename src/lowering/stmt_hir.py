@@ -844,13 +844,24 @@ def _lower_hir_pointer_assign(stmt, ctx: LowerContext) -> Optional[List[CppState
         tname = stmt.target.name.lower()
         gs = ctx.global_symbols
         tsym = gs.get(tname)
-        # Check if pointer is an arr<T,N> type → use .bind_to()
+        # Check if pointer is an arr<T,N> type → use .bind_to() / .bind_slice()
         psym = gs.get(pname.lower())
         p_is_arr = psym and psym.cpp_type and isinstance(psym.cpp_type, CppArrayType)
 
         if p_is_arr:
-            # Array pointer: p => target → p.bind_to(target);
             safe_p_arr = _safe_ident(pname)
+            if stmt.is_array and stmt.array_bounds:
+                # Array pointer to array slice: p => a(lo:hi) → p.bind_slice(a, {lo, hi});
+                lo_expr = lower_expr(stmt.array_bounds[0], ctx)
+                hi_expr = lower_expr(stmt.array_bounds[1], ctx)
+                from src.cpp_ir.expressions import CppInitializerList
+                return [CppExprStmt(expr_obj=CppFunctionCall(
+                    name=f"{safe_p_arr}.bind_slice",
+                    args=[
+                        CppVariableRef(name=_safe_ident(tname)),
+                        CppInitializerList(elements=[lo_expr, hi_expr])
+                    ]))]
+            # Array pointer: p => target → p.bind_to(target);
             return [CppExprStmt(expr_obj=CppFunctionCall(
                 name=f"{safe_p_arr}.bind_to",
                 args=[CppVariableRef(name=_safe_ident(tname))]))]

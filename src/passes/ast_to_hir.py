@@ -470,11 +470,25 @@ class FortranASTToHIRPass(Pass):
         if tt == "PointerAssignment":
             pointer_name = node.get("target", {}).get("name", "").lower()
             value = node.get("value", {})
-            bounds = node.get("bounds", [])  # array section bounds
+            # Detect array section target: p => a(lo:hi)
+            if isinstance(value, dict) and value.get("__type__", "") == "ArrayRef":
+                raw_indices = value.get("indices", [])
+                if raw_indices and isinstance(raw_indices[0], list) and len(raw_indices) == 1:
+                    range_pair = raw_indices[0]
+                    tgt_name = value.get("name", "").lower()
+                    lo_expr = self._convert_expr(range_pair[0]) if len(range_pair) > 0 and isinstance(range_pair[0], dict) else None
+                    hi_expr = self._convert_expr(range_pair[1]) if len(range_pair) > 1 and isinstance(range_pair[1], dict) else None
+                    return HirPointerAssignment(
+                        pointer_name=pointer_name,
+                        target=HirVariable(name=tgt_name),
+                        is_array=True,
+                        array_bounds=[lo_expr, hi_expr] if lo_expr and hi_expr else [],
+                        label=label,
+                    )
             return HirPointerAssignment(
                 pointer_name=pointer_name,
                 target=self._convert_expr(value),
-                is_array=bool(bounds),
+                is_array=False,
                 label=label,
             )
 

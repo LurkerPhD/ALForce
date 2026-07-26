@@ -196,7 +196,8 @@ def _lower_builtin_runtime(name: str, stmt, ctx: LowerContext) -> Optional[List[
             ea = _expr(a)
             e = _lower_arg_expr(ea, ctx)
             a_gs = ctx.global_symbols.get(ea.name.lower()) if hasattr(ea, 'name') else None
-            args.append(CppDataRef(inner=e) if (a_gs and a_gs.is_array) else e)
+            is_char = a_gs and a_gs.fortran_type and a_gs.fortran_type.upper().startswith("CHARACTER")
+            args.append(CppDataRef(inner=e) if (a_gs and (a_gs.is_array or is_char)) else e)
         return [CppExprStmt(expr_obj=CppFunctionCall(name="f2c::date_and_time", args=args))]
     return None
 

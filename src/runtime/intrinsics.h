@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <ctime>
+#include <chrono>
 #include <random>
 #include <algorithm>
 #include <complex>
@@ -721,11 +722,23 @@ inline f2c_real rand(int32_t seed) {
 #endif
 
 // DATE_AND_TIME — Fortran 90 intrinsic subroutine
+// Fortran TIME format: hhmmss.sss (10 chars)
 inline void date_and_time(char* date, char* time, char* zone, f2c_integer* values) {
-    std::time_t t = std::time(nullptr);
+    auto now = std::chrono::system_clock::now();
+    std::time_t t = std::chrono::system_clock::to_time_t(now);
     std::tm* tm = std::localtime(&t);
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        now - std::chrono::system_clock::from_time_t(t)).count();
     if (date) std::strftime(date, 9, "%Y%m%d", tm);
-    if (time) std::strftime(time, 11, "%H%M%S.%f", tm);
+    if (time) {
+        // Format hhmmss.sss — 10 chars + null = 11 byte buffer
+        // strftime gives hhmmss, then we append .sss manually
+        std::strftime(time, 11, "%H%M%S", tm);
+        int len = static_cast<int>(std::strlen(time));
+        if (len < 10) {
+            std::snprintf(time + len, 11 - len, ".%03d", static_cast<int>(ms));
+        }
+    }
     if (zone) std::strftime(zone, 6, "%z", tm);
     if (values) {
         values[0] = tm->tm_year + 1900;
@@ -734,8 +747,8 @@ inline void date_and_time(char* date, char* time, char* zone, f2c_integer* value
         values[3] = tm->tm_hour;
         values[4] = tm->tm_min;
         values[5] = tm->tm_sec;
-        values[6] = 0;  // milliseconds (not available from std::tm)
-        values[7] = 0;  // microseconds (not available from std::tm)
+        values[6] = static_cast<f2c_integer>(ms);
+        values[7] = 0;  // microseconds (not available from std::chrono)
     }
 }
 

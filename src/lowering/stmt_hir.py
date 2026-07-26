@@ -176,6 +176,8 @@ def _lower_hir_assign(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
             tgt = CppVariableRef(name=f"_ret_{ctx.unit_name}_")
         elif raw_name in ctx.entry_names:
             tgt = CppVariableRef(name=f"_ret_{raw_name}_")
+        elif ctx.result_name and raw_name == ctx.result_name:
+            tgt = CppVariableRef(name=f"_ret_{ctx.unit_name}_")
 
     # Complex → real part extraction: if target is REAL but value is COMPLEX, extract .r
     if isinstance(stmt.target, HirVariable):
@@ -1298,6 +1300,9 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
 
         # Skip function return variable
         if hu_name and vname == hu_name:
+            continue
+        # Skip RESULT variable (maps to function return var)
+        if ctx.result_name and vname == ctx.result_name:
             continue
         # Skip parameters (declared in function signature)
         if vname in param_names:

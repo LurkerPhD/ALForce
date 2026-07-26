@@ -38,6 +38,7 @@ from src.passes.flow_analysis import FlowAnalysisPass
 from src.passes.call_abi_classifier import CallABIClassifierPass
 from src.passes.forward_decls import ForwardDeclPass
 from src.passes.cross_file import CrossFileIncludePass
+from src.passes.operator_overload_resolve import OperatorOverloadResolvePass
 from src.passes.generic_interface_resolve import GenericInterfaceResolvePass
 from src.passes.save_param_pass import SaveParamPass
 from src.passes.param_collect_pass import ParamCollectPass
@@ -83,6 +84,7 @@ def create_full_pipeline() -> PassPipeline:
         CallArgCountPass(),            # max args per callee
 
         # ── Phase 3: Flow & ABI analysis ──
+        OperatorOverloadResolvePass(), # resolve operator/assignment overloads → specific procs
         FlowAnalysisPass(),            # DO loop flow analysis
         CallABIClassifierPass(),       # classify call arg ABI → HirCallArg
         GenericInterfaceResolvePass(), # resolve generic interface calls → specific procs

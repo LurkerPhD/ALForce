@@ -31,7 +31,7 @@ from src.hir.nodes import (
     HirImpliedDo, HirArrayConstructor,
 )
 from src.cpp_ir.cpp_types import (
-    CppType, CppFundamentalType, CppArrayType, CppStringType,
+    CppType, CppFundamentalType, CppArrayType, CppStringType, CppNamedType,
 )
 
 
@@ -256,6 +256,9 @@ class FortranASTToHIRPass(Pass):
                 m = re.match(r'CHARACTER\*(\d+)', ret_type, re.IGNORECASE)
                 length = int(m.group(1)) if m else 1
                 hir.return_type = CppStringType(length=length)
+            elif ret_type.startswith("TYPE(") and ret_type.endswith(")"):
+                type_name = ret_type[5:-1].strip().lower()
+                hir.return_type = CppNamedType(name=type_name)
             elif not ret_type:
                 # No explicit return type in function header — scan body
                 # declarations for a variable matching the function name.
@@ -267,7 +270,10 @@ class FortranASTToHIRPass(Pass):
                         for vi in item.get("variables", []):
                             vname = vi.get("name", "").lower()
                             if vname == func_name or vname == result_name:
-                                if var_type == "CHARACTER":
+                                if var_type.startswith("TYPE(") and var_type.endswith(")"):
+                                    type_name = var_type[5:-1].strip().lower()
+                                    hir.return_type = CppNamedType(name=type_name)
+                                elif var_type == "CHARACTER":
                                     char_len = vi.get("char_len", 1) or 1
                                     hir.return_type = CppStringType(length=char_len)
                                 elif var_type == "INTEGER":
@@ -279,6 +285,11 @@ class FortranASTToHIRPass(Pass):
                                 elif var_type == "LOGICAL":
                                     hir.return_type = CppFundamentalType("f2c_logical", 4)
                                 break
+
+        # Store result_name for RESULT clause handling in lowering
+        result_name = unit.get("result_name", "").lower()
+        if result_name:
+            hir.result_name = result_name
 
         # CONTAINS (recursive)
         for child in unit.get("contains", []):

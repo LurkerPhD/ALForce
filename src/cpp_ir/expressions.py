@@ -97,6 +97,8 @@ class CppF2CArg(CppExpression):
         # size mismatch when F2C_INTEGER_IS_I8).
         if self._is_integer_literal(inner_str):
             return f"f2c_arg(f2c_integer({inner_str}))"
+        if self._is_float_literal(inner_str):
+            return f"f2c_arg(f2c_real({inner_str}))"
         return f"f2c_arg({inner_str})"
 
     @staticmethod
@@ -107,6 +109,12 @@ class CppF2CArg(CppExpression):
         if s[0] == '-':
             s = s[1:]
         return s.isdigit()
+
+    @staticmethod
+    def _is_float_literal(s: str) -> bool:
+        """Check if a string is a bare float literal (e.g. 5.0f, 1.5e-10f)."""
+        import re
+        return bool(re.match(r'^-?\d+\.\d+([eE][+-]?\d+)?f$', s.strip()))
 
 
 _CPP_BINOP_PRECEDENCE = {

@@ -48,6 +48,7 @@ class HirUnit:
     # ── Parameters (for SUBROUTINE / FUNCTION) ──
     params: List[HirParam] = field(default_factory=list)
     return_type: Optional[CppType] = None  # FUNCTION only
+    result_name: str = ""  # RESULT variable name (empty if none)
     is_elemental: bool = False
     is_recursive: bool = False
     # ── Body ──

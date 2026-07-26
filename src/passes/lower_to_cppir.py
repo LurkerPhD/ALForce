@@ -123,8 +123,10 @@ class LowerToCppIRPass(Pass):
             assigned_targets = getattr(unit_flow, 'assigned_targets', {})
         cur_unit = getattr(self, '_current_unit_name', '')
         shadowed_by_unit = getattr(self, '_shadowed_vars_by_unit', {})
+        cur_result_name = getattr(self, '_current_result_name', '')
         return LowerContext(
             unit_name=cur_unit,
+            result_name=cur_result_name,
             entry_names=getattr(self, '_current_entry_names', set()).copy(),
             unit_params=getattr(self, '_current_unit_params', set()).copy(),
             optional_params=getattr(self, '_current_optional_params', set()).copy(),
@@ -496,6 +498,7 @@ class LowerToCppIRPass(Pass):
         self._current_optional_params = {hp.name.lower() for hp in hu.params if hp.is_optional}
         self._current_entry_names = {e.name.lower() for e in hu.entries}
         self._current_contained_names = {c.name.lower() for c in getattr(hu, 'contains', []) if c.name}
+        self._current_result_name = getattr(hu, 'result_name', '').lower() if hasattr(hu, 'result_name') else ''
         self._current_hu = hu
 
         # Pre-load flow analysis for this unit (from FlowAnalysisPass)
@@ -948,6 +951,7 @@ class LowerToCppIRPass(Pass):
             saved_optional_params = self._current_optional_params
             saved_entry_names = self._current_entry_names
             saved_contained_names = self._current_contained_names
+            saved_result_name = self._current_result_name
             saved_ret_type = ret_type
             for child_hu in hu.contains:
                 c_name = child_hu.name.lower()
@@ -959,6 +963,7 @@ class LowerToCppIRPass(Pass):
                 self._current_unit_params = {hp.name.lower() for hp in child_hu.params}
                 self._current_optional_params = {hp.name.lower() for hp in child_hu.params if hp.is_optional}
                 self._current_entry_names = set()
+                self._current_result_name = getattr(child_hu, 'result_name', '').lower() if hasattr(child_hu, 'result_name') else ''
                 # Child has no own contained functions (nested contains not supported)
                 self._current_contained_names = set()
 
@@ -1010,6 +1015,7 @@ class LowerToCppIRPass(Pass):
             self._current_optional_params = saved_optional_params
             self._current_entry_names = saved_entry_names
             self._current_contained_names = saved_contained_names
+            self._current_result_name = saved_result_name
             ret_type = saved_ret_type
             # Insert lambda declarations after all variable declarations,
             # so captured host variables (like `cc`) are in scope.

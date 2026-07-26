@@ -37,7 +37,7 @@ class ForwardDeclPass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"global_symbols", "hir_units", "implicit_types",
-                          "interface_map", "stmt_func_names"}
+                          "interface_map", "stmt_func_names", "struct_defs"}
     produces: Set[str] = {"_external_fwd_decls"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -46,6 +46,10 @@ class ForwardDeclPass(Pass):
         h_units = ctx.hir_units or []
         impl_types = ctx.implicit_types or {}
         stmt_func_names = ctx.stmt_func_names or set()
+        struct_names: Set[str] = set()
+        for file_defs in (ctx.struct_defs or {}).values():
+            for sd in file_defs:
+                struct_names.add(sd.name.lower())
 
         # ── Build call arg counts ──
         call_arg_counts: Dict[str, int] = {}
@@ -144,6 +148,8 @@ class ForwardDeclPass(Pass):
                 if cname in stmt_func_names:
                     continue  # statement function (lambda, not an ABI-exported function)
                 if any(cname in s for s in seen):
+                    continue
+                if cname in struct_names:
                     continue
                 ret = self._resolve_ret_type(cname, gs.get(cname), gs, impl_types, h_units)
                 n_args = call_arg_counts.get(cname, 1)

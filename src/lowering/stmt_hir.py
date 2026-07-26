@@ -826,25 +826,211 @@ def _lower_hir_deallocate(stmt) -> Optional[List[CppStatement]]:
 # WHERE construct
 # ═══════════════════════════════════════════════════════════════════
 
+def _make_element_wise(expr, ctx: LowerContext, index_var: str = "_f2c_wi"):
+    """Transform HIR expression for element-wise evaluation in WHERE context.
+
+    Replaces ``HirVariable(name)`` with ``HirArrayRef(name, [HirVariable(index_var)])``
+    for array variables, so the lowered expression uses element-wise index access.
+    Recurses into expression children (binary ops, function calls, etc.).
+    """
+    from src.hir.nodes import (
+        HirVariable, HirArrayRef, HirBinaryOp, HirUnaryOp,
+        HirFunctionCall, HirLiteral, HirMemberAccess, HirSubstringRef,
+        HirArrayConstructor, HirImpliedDo, HirCallArg, HirWhere,
+    )
+
+    if isinstance(expr, HirVariable):
+        name = expr.name.lower()
+        sym = ctx.global_symbols.get(name)
+        if sym and sym.is_array:
+            return HirArrayRef(name=name, indices=[HirVariable(name=index_var)], symbol=sym)
+        return expr
+
+    if isinstance(expr, HirBinaryOp):
+        return HirBinaryOp(
+            op=expr.op,
+            left=_make_element_wise(expr.left, ctx, index_var) if expr.left else None,
+            right=_make_element_wise(expr.right, ctx, index_var) if expr.right else None,
+        )
+
+    if isinstance(expr, HirUnaryOp):
+        return HirUnaryOp(
+            op=expr.op,
+            operand=_make_element_wise(expr.operand, ctx, index_var) if expr.operand else None,
+        )
+
+    if isinstance(expr, HirFunctionCall):
+        new_args = []
+        for a in expr.args:
+            if isinstance(a, HirCallArg):
+                new_expr = _make_element_wise(a.expr, ctx, index_var) if a.expr else None
+                new_args.append(HirCallArg(expr=new_expr, arg_abi=a.arg_abi, char_len=a.char_len))
+            else:
+                new_args.append(_make_element_wise(a, ctx, index_var))
+        return HirFunctionCall(
+            name=expr.name, args=new_args,
+            is_intrinsic=expr.is_intrinsic,
+            cpp_intrinsic_name=expr.cpp_intrinsic_name,
+        )
+
+    if isinstance(expr, HirArrayRef):
+        new_indices = [_make_element_wise(i, ctx, index_var) for i in expr.indices]
+        return HirArrayRef(name=expr.name, indices=new_indices, symbol=expr.symbol)
+
+    if isinstance(expr, HirSubstringRef):
+        return HirSubstringRef(
+            name=expr.name,
+            start=_make_element_wise(expr.start, ctx, index_var) if expr.start else None,
+            end=_make_element_wise(expr.end, ctx, index_var) if expr.end else None,
+            indices=[_make_element_wise(i, ctx, index_var) for i in expr.indices],
+            symbol=expr.symbol,
+        )
+
+    if isinstance(expr, HirMemberAccess):
+        return HirMemberAccess(
+            target=_make_element_wise(expr.target, ctx, index_var) if expr.target else None,
+            member=expr.member,
+        )
+
+    # HirLiteral, HirArrayConstructor, HirImpliedDo — pass through
+    return expr
+
+
+def _find_where_loop_bound(stmt, ctx: LowerContext) -> str:
+    """Find the loop bound expression from arrays in a WHERE construct.
+
+    Returns ``<first_array_cpp_name>.size()`` or empty string if no arrays found.
+    """
+    from src.hir.nodes import (
+        HirVariable, HirArrayRef, HirBinaryOp, HirUnaryOp,
+        HirFunctionCall, HirCallArg, HirWhere, HirLiteral,
+    )
+
+    def _first_array_name(expr) -> Optional[str]:
+        """Walk HIR expression and return cpp_name of first array variable."""
+        if isinstance(expr, HirVariable):
+            sym = ctx.global_symbols.get(expr.name.lower())
+            if sym and sym.is_array:
+                return sym.cpp_name if sym.cpp_name else expr.name.lower()
+        if isinstance(expr, HirArrayRef):
+            sym = ctx.global_symbols.get(expr.name.lower())
+            if sym and sym.is_array:
+                return sym.cpp_name if sym.cpp_name else expr.name.lower()
+            for idx in expr.indices:
+                r = _first_array_name(idx)
+                if r:
+                    return r
+        if isinstance(expr, HirBinaryOp):
+            return _first_array_name(expr.left) or _first_array_name(expr.right)
+        if isinstance(expr, HirUnaryOp):
+            return _first_array_name(expr.operand)
+        if isinstance(expr, HirFunctionCall):
+            for a in expr.args:
+                a_expr = a.expr if isinstance(a, HirCallArg) else a
+                r = _first_array_name(a_expr)
+                if r:
+                    return r
+        return None
+
+    # Search mask → body → elsewhere
+    for source in [stmt.mask] + stmt.body:
+        if isinstance(source, HirWhere):
+            continue
+        r = _first_array_name(source)
+        if r:
+            return f"{r}.size()"
+    for ew in stmt.elsewhere:
+        if ew.mask:
+            r = _first_array_name(ew.mask)
+            if r:
+                return f"{r}.size()"
+        for s in ew.body:
+            if isinstance(s, HirWhere):
+                continue
+            r = _first_array_name(s)
+            if r:
+                return f"{r}.size()"
+    return ""
+
+
+def _lower_where_body(body_stmts, hu, ctx: LowerContext, declared: dict,
+                       call_lowerer, flow_info, index_var: str) -> List[CppStatement]:
+    """Lower a WHERE body with element-wise transformation applied.
+
+    Nested WHERE constructs are lowered as if-else chains (no loop).
+    """
+    from src.hir.nodes import HirWhere, HirAssignment, HirCall
+
+    result = []
+    for s in body_stmts:
+        if isinstance(s, HirWhere):
+            # Nested WHERE: lower as if-else chain (no loop)
+            nested = _lower_hir_where(s, hu, ctx, declared, call_lowerer, flow_info, is_nested=True)
+            if nested:
+                result.extend(nested)
+        elif isinstance(s, HirAssignment):
+            ew_target = _make_element_wise(s.target, ctx, index_var)
+            ew_value = _make_element_wise(s.value, ctx, index_var)
+            ew_stmt = HirAssignment(
+                target=ew_target, value=ew_value,
+                is_stmt_func=s.is_stmt_func, is_assign_stmt=s.is_assign_stmt,
+            )
+            lowered = lower_stmt(ew_stmt, hu, ctx, declared, call_lowerer, flow_info)
+            if lowered:
+                result.extend(lowered)
+        else:
+            # For other statement types, lower normally
+            lowered = lower_stmt(s, hu, ctx, declared, call_lowerer, flow_info)
+            if lowered:
+                result.extend(lowered)
+    return result
+
+
 def _lower_hir_where(stmt, hu, ctx: LowerContext, declared: dict,
-                     call_lowerer=None, flow_info=None) -> Optional[List[CppStatement]]:
+                     call_lowerer=None, flow_info=None,
+                     is_nested: bool = False) -> Optional[List[CppStatement]]:
     """Lower HirWhere to CppWhereStmt.
 
-    Emits a for-loop with element-wise mask checking::
+    Outer WHERE (``is_nested=False``) emits a for-loop with element-wise mask checking::
         { f2c_integer const _f2c_where_n = N;
           for (f2c_integer _f2c_wi = 1; _f2c_wi <= _f2c_where_n; _f2c_wi++) {
               if (mask_ew) { body_ew; }
           }
         }
-    The element-wise transformation of mask/body is done by the caller (pass-level).
+
+    Nested WHERE (``is_nested=True``) emits just the if-else chain
+    reusing the outer loop variable — no new loop is introduced.
     """
-    body_stmts = _lower_body(stmt.body, hu, ctx, declared, call_lowerer, flow_info)
+    index_var = "_f2c_wi"
+
+    # Transform mask expression to element-wise form
+    ew_mask = _make_element_wise(stmt.mask, ctx, index_var)
+    mask_s = expr_to_str(ew_mask, ctx) if ew_mask else ""
+
+    # For nested WHERE, skip loop bound to emit if-else chain only
+    loop_bound = "" if is_nested else _find_where_loop_bound(stmt, ctx)
+
+    # Lower body with element-wise array access
+    body_stmts = _lower_where_body(stmt.body, hu, ctx, declared, call_lowerer, flow_info, index_var)
+
+    # Lower ELSEWHERE branches
     elsewhere_list = []
     for ew in stmt.elsewhere:
-        ew_body = _lower_body(ew.body, hu, ctx, declared, call_lowerer, flow_info)
-        elsewhere_list.append(
-            CppElsewhere(mask=None, body=ew_body))  # mask expression handled at pass level
-    return [CppWhereStmt(body=body_stmts, elsewhere=elsewhere_list)]
+        ew_mask_expr = None
+        if ew.mask is not None:
+            ew_mask_x = _make_element_wise(ew.mask, ctx, index_var)
+            ew_mask_expr = expr_to_str(ew_mask_x, ctx)
+
+        ew_body = _lower_where_body(ew.body, hu, ctx, declared, call_lowerer, flow_info, index_var)
+        elsewhere_list.append(CppElsewhere(mask=ew_mask_expr, body=ew_body))
+
+    return [CppWhereStmt(
+        loop_bound=loop_bound,
+        mask_var=mask_s,
+        loop_var=index_var,
+        body=body_stmts,
+        elsewhere=elsewhere_list,
+    )]
 
 
 # ═══════════════════════════════════════════════════════════════════

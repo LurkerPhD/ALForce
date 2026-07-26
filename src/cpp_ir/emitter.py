@@ -470,23 +470,70 @@ def _emit_endfile(stmt: CppEndfileStmt, lines: List[str], indent: int):
 
 
 def _emit_where(stmt: CppWhereStmt, lines: List[str], indent: int):
-    """Emit a WHERE construct as a for-loop with element-wise masking."""
+    """Emit a WHERE construct as a for-loop with element-wise masking.
+
+    Outer WHERE (``loop_bound`` non-empty)::
+        { f2c_integer const _f2c_where_n = <loop_bound>;
+          for (f2c_integer _f2c_wi = 1; _f2c_wi <= _f2c_where_n; _f2c_wi++) {
+              if (<mask_var>) {
+                  <body>
+              } else if (<elsewhere_mask>) {
+                  <elsewhere_body>
+              } else {
+                  <elsewhere_body>
+              }
+          }
+        }
+
+    Nested WHERE (``loop_bound`` empty — inside another WHERE):
+        just the if-else chain without the for-loop wrapper.
+    """
     I = "    " * indent
     iv = stmt.loop_var
-    lines.append(I + "{")
-    # Emit outer scope — the caller provides the loop variable
-    lines.append(I + f"    for (f2c_integer {iv} = 1; {iv} <= _f2c_where_n; {iv}++) {{")
-    for s in stmt.body:
-        _emit_statement(s, lines, indent + 2)
-    for ew in stmt.elsewhere:
-        if ew.mask:
-            lines.append(I + f"    }} else if ({ew.mask}) {{")
-        else:
-            lines.append(I + f"    }} else {{")
-        for s in ew.body:
-            _emit_statement(s, lines, indent + 2)
-    lines.append(I + "    }")
-    lines.append(I + "}")
+
+    if stmt.loop_bound:
+        # ── Outer WHERE: wrap in for-loop ──
+        lines.append(I + "{")
+        lines.append(I + f"    f2c_integer const _f2c_where_n = {stmt.loop_bound};")
+        lines.append(I + f"    for (f2c_integer {iv} = 1; {iv} <= _f2c_where_n; {iv}++) {{")
+
+        if stmt.mask_var:
+            lines.append(I + f"        if ({stmt.mask_var}) {{")
+
+        for s in stmt.body:
+            _emit_statement(s, lines, indent + 3 if stmt.mask_var else indent + 2)
+
+        for ew in stmt.elsewhere:
+            if ew.mask:
+                lines.append(I + f"        }} else if ({ew.mask}) {{")
+            else:
+                lines.append(I + f"        }} else {{")
+            for s in ew.body:
+                _emit_statement(s, lines, indent + 3)
+
+        if stmt.mask_var:
+            lines.append(I + "        }")
+
+        lines.append(I + "    }")
+        lines.append(I + "}")
+    else:
+        # ── Nested WHERE: if-else chain only (no loop) ──
+        if stmt.mask_var:
+            lines.append(I + f"if ({stmt.mask_var}) {{")
+
+        for s in stmt.body:
+            _emit_statement(s, lines, indent + 1 if stmt.mask_var else indent)
+
+        for ew in stmt.elsewhere:
+            if ew.mask:
+                lines.append(I + f"}} else if ({ew.mask}) {{")
+            else:
+                lines.append(I + f"}} else {{")
+            for s in ew.body:
+                _emit_statement(s, lines, indent + 1)
+
+        if stmt.mask_var:
+            lines.append(I + "}")
 
 
 def _emit_forall(stmt: CppForallStmt, lines: List[str], indent: int):

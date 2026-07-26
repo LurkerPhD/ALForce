@@ -595,7 +595,14 @@ class FortranASTToHIRPass(Pass):
                 if isinstance(eb, dict):
                     else_mask = self._convert_expr(eb.get("mask_expr"))
                     else_body = self._convert_body(eb.get("body", []))
-                    elsewhere_list.append(HirElsewhere(mask=else_mask, body=else_body))
+                elif isinstance(eb, (list, tuple)) and len(eb) == 2:
+                    # Parser produces [mask_expr_or_null, [stmts]] tuples
+                    else_mask = self._convert_expr(eb[0]) if eb[0] is not None else None
+                    else_body = self._convert_body(eb[1]) if isinstance(eb[1], (list, tuple)) else []
+                else:
+                    else_mask = None
+                    else_body = []
+                elsewhere_list.append(HirElsewhere(mask=else_mask, body=else_body))
             return HirWhere(
                 mask=self._convert_expr(node.get("mask_expr")),
                 body=self._convert_body(node.get("body", [])),

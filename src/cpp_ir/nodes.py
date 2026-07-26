@@ -487,8 +487,12 @@ class CppWhereStmt(CppStatement):
 
     Generates::
         for (i = 1; i <= N; i++) if (mask[i]) { body[i]; }
+
+    When ``loop_bound`` is empty (nested WHERE), the loop is omitted
+    and only the if-else chain is emitted.
     """
-    mask_var: str = ""                # loop index variable name
+    loop_bound: str = ""              # _f2c_where_n = <this expression> (empty = nested WHERE)
+    mask_var: str = ""                # element-wise mask expression (inside the loop)
     loop_var: str = "_f2c_wi"         # loop index variable name
     body: List[CppStatement] = field(default_factory=list)
     elsewhere: List['CppElsewhere'] = field(default_factory=list)

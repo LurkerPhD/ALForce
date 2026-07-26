@@ -855,6 +855,17 @@ def emit_translation_unit(tu: CppTranslationUnit) -> str:
             lines.append(fds)
         lines.append("")
 
+    # COMMON block storage (self-contained weak symbols so each .cpp is linkable)
+    if tu.common_blocks:
+        lines.append('extern "C" {')
+        for cb in tu.common_blocks:
+            sym = cb.cpp_name
+            sz = cb.size or 8
+            lines.append(f"    // COMMON /{cb.name}/ ({sz} bytes)")
+            lines.append(f"    char {sym}[{sz}] __attribute__((weak));")
+        lines.append("} // extern \"C\"")
+        lines.append("")
+
     # Global vars: definitions in .cpp (extern+init or static)
     for gv in tu.global_vars:
         if gv.is_constexpr:

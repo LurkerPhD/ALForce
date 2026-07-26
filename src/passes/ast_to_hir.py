@@ -153,9 +153,11 @@ class FortranASTToHIRPass(Pass):
                 body_pos = len(body_stmts)  # position in the body where entry starts
                 entry_list.append(HirEntry(name=ename, params=entry_params,
                                           body_index=body_pos))
-                # Don't add the Subroutine node itself — it'll be a marker for lowering
-                # The body after this point belongs to the entry
-            body_stmts.append(node)
+                # Don't add the Subroutine node itself — _convert_body will filter it out
+                # (Subroutine/Function returns None from _convert_stmt).
+                # The body after this point belongs to the entry.
+            else:
+                body_stmts.append(node)
 
         hir = HirUnit(
             kind=kind,

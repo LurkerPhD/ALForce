@@ -73,11 +73,23 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
 
     # ── Entry params: skip alt-return markers ──
     has_alt_return = any(hp.is_alternate_return for hp in entry.params)
+
+    # Scan parent body declarations for CHARACTER*(*) entry params
+    # so we can set is_assumed_char and add _f2c_len_ hidden params.
+    from src.hir.nodes import HirDeclaration as _HirDeclaration
+    assumed_char_entry_params: set = set()
+    for s in hu.body:
+        if isinstance(s, _HirDeclaration) and s.var_type == "CHARACTER" and s.length == -1:
+            for v in s.variables:
+                if v.name.lower() in {hp.name.lower() for hp in entry.params}:
+                    assumed_char_entry_params.add(v.name.lower())
+
     entry_params = []
     for hp in entry.params:
         if not hp.name or hp.is_alternate_return:
             continue  # alt returns use return value, not void* params
         pname = hp.name.lower()
+        is_ac = pname in assumed_char_entry_params
         gs = getattr(ctx, 'global_symbols', {})
         gs_sym = gs.get(pname)
         if gs_sym and gs_sym.cpp_type:
@@ -91,23 +103,44 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
             first = pname[0] if pname else 'i'
             type_name = "f2c_integer" if first in 'ijklmn' else "f2c_real"
             ptype = CppFundamentalType(type_name, ctx.int_width if first in 'ijklmn' else ctx.real_width)
-        entry_params.append(CppParam(name=pname, type=ptype, is_void_ptr=True))
+        entry_params.append(CppParam(name=pname, type=ptype, is_void_ptr=True,
+                                    is_assumed_char=is_ac))
+        if is_ac:
+            entry_params.append(CppParam(
+                name=f"_f2c_len_{pname}",
+                type=CppFundamentalType("f2c_len", 4),
+                is_void_ptr=False, is_assumed_char=False))
 
     # Pad ENTRY parameters to match max call args
     pass_inst._finalize_params(entry_params, ename, ctx)
+
+    # ── Determine body range: entry point to its own RETURN ──
+    # Each ENTRY section terminates at the next HirReturn.  This range
+    # excludes subsequent entry sections entirely.
+    from src.hir.nodes import HirReturn as _HirReturn
+    end_idx = len(hu.body)
+    for i in range(body_index, len(hu.body)):
+        if isinstance(hu.body[i], _HirReturn):
+            end_idx = i  # stop BEFORE this return (we'll append our own)
+            break
 
     # ── Lower body from entry point onward ──
     entry_body: List[CppStatement] = []
     entry_declared: Dict[str, CppType] = dict(declared)
     saved_entry_return = getattr(pass_inst, '_current_entry_return_name', '')
     pass_inst._current_entry_return_name = ename
+    # Set unit context to entry name so HirReturn resolves to _ret_{ename}_
+    saved_unit_name = getattr(pass_inst, '_current_unit_name', '')
+    pass_inst._current_unit_name = ename
+    saved_unit_params = getattr(pass_inst, '_current_unit_params', set())
+    pass_inst._current_unit_params = {hp.name.lower() for hp in entry.params}
     # Temporarily override has_alt_return for entry context (restore later)
     saved_has_alt_return = getattr(pass_inst, '_current_has_alt_return', False)
     if has_alt_return:
         pass_inst._current_has_alt_return = True
     if body_index < 0 or body_index >= len(hu.body):
         body_index = len(hu.body)
-    for i in range(body_index, len(hu.body)):
+    for i in range(body_index, end_idx):
         stmt = hu.body[i]
         result = pass_inst._lower_hir_stmt(stmt, hu, ctx, entry_declared)
         if result:
@@ -115,8 +148,10 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                 entry_body.extend(result)
             else:
                 entry_body.append(result)
-    # Restore original has_alt_return
+    # Restore original context
     pass_inst._current_has_alt_return = saved_has_alt_return
+    pass_inst._current_unit_params = saved_unit_params
+    pass_inst._current_unit_name = saved_unit_name
 
     # ── Implicit variable declarations for entry body ──
     implicit_types = getattr(ctx, 'implicit_types', {}) or {}
@@ -235,7 +270,7 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     _scan_goto_targets(entry_body, entry_label_targets)
     entry_hir_targets = set()
     from src.hir.nodes import HirCall as _HirCall
-    for i in range(body_index, len(hu.body)):
+    for i in range(body_index, end_idx):
         s = hu.body[i]
         if isinstance(s, HirGoto) and s.target_label:
             entry_hir_targets.add(s.target_label)

@@ -100,6 +100,11 @@ class CallABIClassifierPass(Pass):
                     self._classify_stmt(ea, gs, unit_names,
                                         current_params, current_name, all_params, ac_index)
 
+        # Also descend into HirAssignment values (which may contain HirFunctionCall)
+        if hasattr(node, 'value') and node.value is not None:
+            self._classify_stmt(node.value, gs, unit_names,
+                                current_params, current_name, all_params, ac_index)
+
     def _classify_arg(self, expr, idx, ac_set, gs,
                        unit_names, current_params, all_params) -> str:
         """Classify a single call argument's ABI."""

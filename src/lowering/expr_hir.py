@@ -474,6 +474,16 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext) -> CppExpress
 
     # Find callee HIR unit for parameter type info
     callee_hu = next((hu for hu in ctx.all_hir_units if hu.name.lower() == name), None)
+    # For ENTRY points, look up entry params in the parent HirUnit
+    callee_entry_params = None
+    if callee_hu is None:
+        for hu in ctx.all_hir_units:
+            for entry in getattr(hu, 'entries', []):
+                if entry.name.lower() == name:
+                    callee_entry_params = entry.params
+                    break
+            if callee_entry_params is not None:
+                break
     is_stmt_func = name in ctx.stmt_func_names
 
     args_with_len: List[CppExpression] = []
@@ -484,7 +494,9 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext) -> CppExpress
             arg_expr = CppLiteral(value="")
 
         is_char_callee = bool(
-            callee_hu and i < len(callee_hu.params) and callee_hu.params[i].is_assumed_char
+            (callee_hu and i < len(callee_hu.params) and callee_hu.params[i].is_assumed_char)
+            or (callee_entry_params is not None and i < len(callee_entry_params)
+                and callee_entry_params[i].is_assumed_char)
         )
 
         if is_stmt_func:

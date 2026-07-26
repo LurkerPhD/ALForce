@@ -80,6 +80,31 @@ class ParamTypeResolutionPass(Pass):
                         ft = FortranType.from_decl(sym.fortran_type, stmt.kind, stmt.length)
                         resolved = fortran_to_cpp_type(ft, flags)
                         if not is_void_cpp_type(resolved):
+                            # Wrap in CppArrayType if the declaration has array dimensions
+                            dims = getattr(sym, 'dimensions', [])
+                            if getattr(sym, 'is_array', False) and dims:
+                                extents = []
+                                lower_bounds = []
+                                for d in dims:
+                                    lb = d.lower if d.lower is not None else 1
+                                    if d.upper is not None:
+                                        extents.append(str(d.upper - lb + 1))
+                                    elif d.dim_expr:
+                                        if d.dim_expr == "*":
+                                            extents.append("0")
+                                        elif lb != 1:
+                                            extents.append(f"({d.dim_expr})-({lb})+1")
+                                        else:
+                                            extents.append(d.dim_expr)
+                                    else:
+                                        extents.append("0")
+                                    lower_bounds.append(str(lb))
+                                is_assumed = any(d.dim_expr == "*" for d in dims)
+                                resolved = CppArrayType(
+                                    element_type=resolved,
+                                    extents=extents,
+                                    lower_bounds=lower_bounds,
+                                    is_assumed_size=is_assumed)
                             declared_types[vname] = resolved
 
         # ── Collect implicit types for this unit ──
@@ -151,8 +176,10 @@ class ParamTypeResolutionPass(Pass):
                         else:
                             extents.append("0")
                         lower_bounds.append(str(lb))
+                    is_assumed = any(d.dim_expr == "*" for d in local_dims)
                     hp.cpp_type = CppArrayType(element_type=elem_type, extents=extents,
-                                              lower_bounds=lower_bounds)
+                                              lower_bounds=lower_bounds,
+                                              is_assumed_size=is_assumed)
                     continue
 
             # 3) EXTERNAL function → void* (function pointer via void* ABI)

@@ -130,15 +130,25 @@ class TypeDeclPass(Pass):
                 elem = new_type
                 # Deferred-shape (":") or assumed-size ("*") → use "0" as extent
                 ext_strs = []
+                lb_strs = []
+                is_assumed = False
                 for d in dims:
                     if isinstance(d, list):
                         val = "0" if d[-1] in (":", "*") else str(d[-1])
+                        # Extract lower bound if specified (e.g. [0, "*"] → lb=0)
+                        lb = str(d[0]) if len(d) >= 2 else "1"
                     else:
                         val = "0" if str(d) in (":", "*") else str(d)
+                        lb = "1"
                     ext_strs.append(val.lower())
+                    lb_strs.append(lb)
+                    if str(d[-1] if isinstance(d, list) else d) == "*":
+                        is_assumed = True
                 new_type = CppArrayType(
                     element_type=elem,
                     extents=ext_strs,
+                    lower_bounds=lb_strs,
+                    is_assumed_size=is_assumed,
                 )
             elif dims and new_type is None:
                 # Bare DIMENSION: type unknown — leave unset.
@@ -156,13 +166,22 @@ class TypeDeclPass(Pass):
                 if not has_explicit_type and isinstance(new_type, CppArrayType):
                     # This is a bare DIMENSION: wrap existing type in array if not already
                     if not isinstance(existing, CppArrayType) and dims:
-                        def _dim_to_extent(d):
+                        def _dim_info(d):
                             if isinstance(d, list):
-                                return "0" if d[-1] in (":", "*") else str(d[-1])
-                            return "0" if str(d) in (":", "*") else str(d)
+                                extent = "0" if d[-1] in (":", "*") else str(d[-1])
+                                lb = str(d[0]) if len(d) >= 2 else "1"
+                                is_assumed_dim = d[-1] == "*"
+                            else:
+                                extent = "0" if str(d) in (":", "*") else str(d)
+                                lb = "1"
+                                is_assumed_dim = str(d) == "*"
+                            return extent.lower(), lb, is_assumed_dim
+                        ext_info = [_dim_info(d) for d in dims]
                         declared[vname] = CppArrayType(
                             element_type=existing,
-                            extents=[_dim_to_extent(d).lower() for d in dims],
+                            extents=[ei[0] for ei in ext_info],
+                            lower_bounds=[ei[1] for ei in ext_info],
+                            is_assumed_size=any(ei[2] for ei in ext_info),
                         )
                 elif has_explicit_type and isinstance(existing, CppArrayType) and not dims:
                     # Existing has array but new decl is scalar — keep the array type

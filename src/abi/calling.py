@@ -92,6 +92,13 @@ def expand_void_params(params) -> tuple:
         used_void_names.add(vname)
         safe_pname = p.name if p.name not in CXX_KEYWORDS else p.name + "_"
         elem_type = _emit_type_str(p.type.element_type)
+
+        # Phase 2a: assumed-size arrays → raw pointer cast (no f2c::arr wrapper)
+        if getattr(p.type, 'is_assumed_size', False):
+            deref_lines.append(
+                f"{elem_type}* {safe_pname} = static_cast<{elem_type}*>({vname});")
+            continue
+
         n = len(p.type.extents)
         dim_exprs = ", ".join(p.type.extents)
         # Check if any dimension has non-standard lower bound (not 1)

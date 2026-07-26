@@ -372,7 +372,15 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
         # decl_resolution.py may add _ suffix for intrinsic collision
         # avoidance (e.g. parameter DATE → date_), but the deref block
         # always uses the original param name (e.g. date).
+        # For assumed-size array params (raw T* pointer), use name[idx-1]
+        # directly instead of (&name)[idx-1].
         if is_param:
+            is_assumed_ptr = (
+                isinstance(_cpp_t, _CAT)
+                and getattr(_cpp_t, 'is_assumed_size', False)
+            )
+            if is_assumed_ptr:
+                return CppArrayRef(name=name, indices=adj_indices)
             return CppArrayRef(name=f"(&{name})", indices=adj_indices)
         return CppArrayRef(name=safe_name, indices=adj_indices)
 
@@ -644,7 +652,12 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext) -> CppExpress
         elif hasattr(a, 'name'):
             a_gs = gs.get(a.name.lower())
             if a_gs and a_gs.is_array:
-                args_with_len.append(CppDataRef(inner=arg_expr))
+                # Assumed-size array params are raw T* pointers — pass directly
+                from src.cpp_ir.cpp_types import CppArrayType as _CAT
+                if a_gs.cpp_type and isinstance(a_gs.cpp_type, _CAT) and getattr(a_gs.cpp_type, 'is_assumed_size', False):
+                    args_with_len.append(arg_expr)
+                else:
+                    args_with_len.append(CppDataRef(inner=arg_expr))
             elif a_gs and a_gs.is_assumed_char:
                 args_with_len.append(CppDataRef(inner=arg_expr))
             else:

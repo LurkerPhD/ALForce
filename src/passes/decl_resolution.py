@@ -11,7 +11,7 @@ After this pass, _lower_hir_decl becomes a trivial CppVarDecl emitter.
 from __future__ import annotations
 from typing import Dict
 
-from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.passes.infrastructure import Pass, PassContext, PassResult, is_void_cpp_type
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppStringType,
 )
@@ -87,6 +87,8 @@ class DeclResolutionPass(Pass):
                 sym.storage_class = "PARAM"
 
         # ── Array type wrapping (if is_array + dimensions but cpp_type is not CppArrayType) ──
+        from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
+        from src.ast_nodes import FortranType
         for vname, sym in gs.items():
             if sym.is_array and sym.dimensions and sym.cpp_type is not None:
                 if not isinstance(sym.cpp_type, CppArrayType):
@@ -108,8 +110,40 @@ class DeclResolutionPass(Pass):
                         else:
                             extents.append("0")
                         lower_bounds.append(str(lb))
+                    is_assumed = any(d.dim_expr == "*" for d in sym.dimensions)
                     sym.cpp_type = CppArrayType(element_type=sym.cpp_type, extents=extents,
-                                                lower_bounds=lower_bounds)
+                                                lower_bounds=lower_bounds,
+                                                is_assumed_size=is_assumed)
+
+        # ── Also handle arrays where cpp_type is None but fortran_type is set ──
+        # (e.g. subroutine params declared as "complex :: x(*)" which leave cpp_type=None)
+        for vname, sym in gs.items():
+            if (sym.is_array and sym.dimensions and sym.cpp_type is None
+                    and sym.fortran_type):
+                flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width)
+                ft = FortranType.from_decl(sym.fortran_type, "", 0)
+                elem_type = fortran_to_cpp_type(ft, flags)
+                if not is_void_cpp_type(elem_type):
+                    extents = []
+                    lower_bounds = []
+                    for d in sym.dimensions:
+                        lb = d.lower if d.lower is not None else 1
+                        if d.upper is not None:
+                            extents.append(str(d.upper - lb + 1))
+                        elif d.dim_expr:
+                            if d.dim_expr == "*":
+                                extents.append("0")
+                            elif lb != 1:
+                                extents.append(f"({d.dim_expr})-({lb})+1")
+                            else:
+                                extents.append(d.dim_expr)
+                        else:
+                            extents.append("0")
+                        lower_bounds.append(str(lb))
+                    is_assumed = any(d.dim_expr == "*" for d in sym.dimensions)
+                    sym.cpp_type = CppArrayType(
+                        element_type=elem_type, extents=extents,
+                        lower_bounds=lower_bounds, is_assumed_size=is_assumed)
 
         # ── Cray pointee view type ──
         # Only wrap pointees with actual array dimensions as CppArrayType.

@@ -25,6 +25,7 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
                   ea: object = None,
                   temp_counter: int = 0,
                   char_len: int = 0,
+                  is_raw_ptr: bool = False,
                   ) -> Tuple[CppExpression, List[CppStatement], int, Optional[CppExpression]]:
     """Wrap a lowered call argument with ABI-appropriate CppIR wrappers.
 
@@ -36,6 +37,8 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         ea: Original HIR expression (needed for ``char_star`` temp detection).
         temp_counter: Running counter for temporary variable names.
         char_len: Declared CHARACTER length (for ``char_star`` simple-var case).
+        is_raw_ptr: If True, the expression is already a raw T* pointer
+            (assumed-size array param) — pass through without wrapping.
 
     Returns:
         (wrapped_expr, extra_stmts, new_temp_counter, second_arg)
@@ -88,7 +91,10 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         return wrapped, extra_stmts, tc, None
 
     elif abi == "array":
-        wrapped = CppDataRef(inner=arg_expr)
+        if is_raw_ptr:
+            wrapped = arg_expr  # raw T* pointer — pass through directly
+        else:
+            wrapped = CppDataRef(inner=arg_expr)
         return wrapped, extra_stmts, tc, None
 
     elif abi == "external_func":

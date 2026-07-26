@@ -19,7 +19,7 @@ from src.cpp_ir.expressions import (
     CppLiteral, CppFunctionCall, CppFunctionPtrCall, CppStringLen,
     CppBinaryOp, CppF2CArg,
 )
-from src.cpp_ir.cpp_types import CppFundamentalType
+from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType as _CppArrType
 from src.lowering.expr_hir import lower_expr, LowerContext
 from src.abi.call_lowering import wrap_call_arg
 
@@ -69,9 +69,17 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
         abi = getattr(a, 'arg_abi', '') or "scalar"
         chl = getattr(a, 'char_len', 0)
 
+        # Check if this is an assumed-size array param (raw T* pointer)
+        is_raw_ptr = False
+        if hasattr(ea, 'name'):
+            a_gs = ctx.global_symbols.get(ea.name.lower())
+            if a_gs and a_gs.is_array and a_gs.cpp_type:
+                if isinstance(a_gs.cpp_type, _CppArrType) and getattr(a_gs.cpp_type, 'is_assumed_size', False):
+                    is_raw_ptr = True
+
         wrapped, xtra, temp_counter, second = wrap_call_arg(
             abi, arg_expr, ea, temp_counter,
-            char_len=chl)
+            char_len=chl, is_raw_ptr=is_raw_ptr)
         extra_stmts.extend(xtra)
         call_args.append(wrapped)
         if second is not None:

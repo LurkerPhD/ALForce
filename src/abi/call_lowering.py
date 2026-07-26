@@ -53,12 +53,25 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
     if abi == "char_star" and not _is_simple_var(ea):
         tc += 1
         temp_name = f"_f2c_cat_{tc}"
-        extra_stmts.append(CppVarDecl(
-            name=temp_name,
-            type=CppFundamentalType("auto", 0),
-            init_expr=CppFunctionCall(name="std::string", args=[arg_expr])))
-        wrapped = CppDataRef(inner=CppVariableRef(name=temp_name))
-        second_arg = CppFunctionCall(name=f"{temp_name}.size", args=[])
+        if char_len > 0:
+            # Fixed-length CHARACTER: create fstring<N> temporary which
+            # matches the callee's fstring<N>& layout exactly.
+            extra_stmts.append(CppVarDecl(
+                name=temp_name,
+                type=CppFundamentalType("auto", 0),
+                init_expr=CppFunctionCall(
+                    name=f"f2c::fstring<{char_len}>",
+                    args=[arg_expr])))
+            wrapped = CppAddrOf(inner=CppVariableRef(name=temp_name))
+            second_arg = None  # No hidden length needed — callee knows N
+        else:
+            # CHARACTER*(*): use std::string for dynamic length
+            extra_stmts.append(CppVarDecl(
+                name=temp_name,
+                type=CppFundamentalType("auto", 0),
+                init_expr=CppFunctionCall(name="std::string", args=[arg_expr])))
+            wrapped = CppDataRef(inner=CppVariableRef(name=temp_name))
+            second_arg = CppFunctionCall(name=f"{temp_name}.size", args=[])
         return wrapped, extra_stmts, tc, second_arg
 
     elif abi == "char_star":

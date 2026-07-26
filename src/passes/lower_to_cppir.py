@@ -40,6 +40,30 @@ from src.lowering.io_hir import lower_io as _lower_io
 from src.passes.hir_utils import collect_func_calls
 
 
+def _fortran_to_cpp_string(s: str) -> str:
+    """Convert a Fortran character literal to a C++ string literal.
+
+    Handles single-quoted Fortran strings: strips outer quotes,
+    collapses doubled quotes, and wraps in C++ double quotes.
+    Returns the original string if it doesn't look like a Fortran literal.
+    """
+    if len(s) < 2:
+        return s
+    # Single-quoted Fortran literal: 'hello' → "hello"
+    if s[0] == "'" and s[-1] == "'":
+        inner = s[1:-1]
+        # Collapse doubled single quotes: it''s → it's
+        inner = inner.replace("''", "'")
+        # Escape backslashes, double quotes
+        inner = inner.replace("\\", "\\\\")
+        inner = inner.replace('"', '\\"')
+        return f'"{inner}"'
+    # Double-quoted Fortran literal: "hello" → "hello" (same in C++)
+    if s[0] == '"' and s[-1] == '"':
+        return s
+    return s
+
+
 def _build_struct_type_map(ctx_pass) -> Dict[str, List[str]]:
     """Build ``{struct_name: [member_name, ...]}`` from ``ctx_pass.struct_defs``."""
     result: Dict[str, List[str]] = {}
@@ -401,9 +425,11 @@ class LowerToCppIRPass(Pass):
                     if hasattr(init_val, 'value'):
                         init_str = str(init_val.value)
                 if init_str:
+                    # Convert Fortran character literals to C++ string literals
+                    cpp_init = _fortran_to_cpp_string(init_str) if isinstance(init_str, str) else init_str
                     file_static_vars.append(CppGlobalVar(
                         name=vname, type=cpp_type,
-                        is_static=False, init=init_str,
+                        is_static=False, init=cpp_init,
                     ))
                 else:
                     # Regular variable: file-scope global with zero-init
@@ -606,8 +632,13 @@ class LowerToCppIRPass(Pass):
                 for hp in entry.params:
                     entry_param_names.add(hp.name.lower())
         # Hoist SAVE-d variables to file scope with static storage
+        # Skip module-imported vars (already emitted by module codegen) and
+        # vars already in file_static_vars (e.g. from a prior module).
+        existing_fsv_names = {fsv.name.lower() for fsv in file_static_vars}
         for vname, cpp_type in declared.items():
             if vname in entry_param_names:
+                continue
+            if vname in existing_fsv_names:
                 continue
             # Check if this is a SAVE'd variable via global_symbols
             gs = getattr(ctx, 'global_symbols', {})
@@ -616,6 +647,7 @@ class LowerToCppIRPass(Pass):
                 continue
             safe_vname = _safe_ident(vname)
             shared_var_names.add(safe_vname)
+            existing_fsv_names.add(safe_vname)
             if cpp_type and hasattr(cpp_type, 'extents') and cpp_type.extents:
                 pass
             file_static_vars.append(CppGlobalVar(

@@ -21,6 +21,7 @@ from src.cpp_ir.cpp_types import (
 )
 from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
 from src.ast_nodes import FortranType
+from src.abi.mangle import safe_ident
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -95,7 +96,7 @@ class ImplicitResolverPass(Pass):
                     # Create a new HirSymbol for implicitly-typed variables
                     # that were not collected by SymbolCollectorPass
                     sym = HirSymbol(
-                        name=vname, cpp_name=vname,
+                        name=vname, cpp_name=safe_ident(vname),
                         cpp_type=cpp_type,
                     )
                     gs[vname] = sym

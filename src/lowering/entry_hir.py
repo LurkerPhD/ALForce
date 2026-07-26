@@ -103,7 +103,8 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
             first = pname[0] if pname else 'i'
             type_name = "f2c_integer" if first in 'ijklmn' else "f2c_real"
             ptype = CppFundamentalType(type_name, ctx.int_width if first in 'ijklmn' else ctx.real_width)
-        entry_params.append(CppParam(name=pname, type=ptype, is_void_ptr=True,
+        safe_pname = _safe_ident(pname)
+        entry_params.append(CppParam(name=safe_pname, type=ptype, is_void_ptr=True,
                                     is_assumed_char=is_ac))
         if is_ac:
             entry_params.append(CppParam(

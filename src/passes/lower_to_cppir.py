@@ -539,18 +539,33 @@ class LowerToCppIRPass(Pass):
             from src.hir.nodes import HirCall as _HirCall
             from src.hir.nodes import HirReturn as _HirReturn
             from src.hir.nodes import HirDeclaration as _HirDeclaration
-            # Collect all GOTO targets from main body
+            from src.hir.nodes import HirIf as _HirIf
+            from src.hir.nodes import HirDoLoop as _HirDoLoop
+            from src.hir.nodes import HirSelectCase as _HirSelectCase
+            # Collect all GOTO targets from main body (recursively)
             _main_goto_targets: set = set()
-            for _s in main_body:
-                if isinstance(_s, _HirGoto):
-                    if _s.target_label:
-                        _main_goto_targets.add(_s.target_label)
-                    if _s.computed_labels:
-                        _main_goto_targets.update(_s.computed_labels)
-                if isinstance(_s, _HirArithIf):
-                    _main_goto_targets.update([_s.neg_label, _s.zero_label, _s.pos_label])
-                if isinstance(_s, _HirCall) and _s.alt_return_labels:
-                    _main_goto_targets.update(_s.alt_return_labels)
+            def _scan_hir_goto_targets(stmts, targets):
+                for _s in stmts:
+                    if isinstance(_s, _HirGoto):
+                        if _s.target_label:
+                            targets.add(_s.target_label)
+                        if _s.computed_labels:
+                            targets.update(_s.computed_labels)
+                    elif isinstance(_s, _HirArithIf):
+                        targets.update([_s.neg_label, _s.zero_label, _s.pos_label])
+                    elif isinstance(_s, _HirCall) and _s.alt_return_labels:
+                        targets.update(_s.alt_return_labels)
+                    elif isinstance(_s, _HirIf):
+                        _scan_hir_goto_targets(_s.then_body, targets)
+                        for _eb in _s.else_if_blocks:
+                            _scan_hir_goto_targets(_eb.body, targets)
+                        _scan_hir_goto_targets(_s.else_body, targets)
+                    elif isinstance(_s, _HirDoLoop):
+                        _scan_hir_goto_targets(_s.body, targets)
+                    elif isinstance(_s, _HirSelectCase):
+                        for _c in _s.cases:
+                            _scan_hir_goto_targets(_c.body, targets)
+            _scan_hir_goto_targets(main_body, _main_goto_targets)
             # When main entry has only declarations and no code of its own,
             # include the full shared body (all entries share the same code).
             _has_stmts = any(not isinstance(_s, _HirDeclaration) for _s in main_body)
@@ -569,11 +584,7 @@ class LowerToCppIRPass(Pass):
                             _visited.add(_lbl)
                             for _j in range(_i, len(hu.body)):
                                 _extra_indices.add(_j)
-                                if isinstance(hu.body[_j], _HirGoto):
-                                    if hu.body[_j].target_label:
-                                        _main_goto_targets.add(hu.body[_j].target_label)
-                                    if hu.body[_j].computed_labels:
-                                        _main_goto_targets.update(hu.body[_j].computed_labels)
+                                _scan_hir_goto_targets([hu.body[_j]], _main_goto_targets)
                                 if isinstance(hu.body[_j], _HirReturn):
                                     break
                             _changed = True
@@ -812,7 +823,8 @@ class LowerToCppIRPass(Pass):
                 continue  # alt returns use return value, not void* params
             cpp_type = hp.cpp_type or CppFundamentalType("void", 0)
             is_ac = hp.is_assumed_char
-            params.append(CppParam(name=hp.name.lower(), type=cpp_type,
+            from src.abi.mangle import safe_ident as _si
+            params.append(CppParam(name=_si(hp.name.lower()), type=cpp_type,
                                    is_void_ptr=True,
                                    is_assumed_char=is_ac))
             if is_ac:
@@ -875,7 +887,7 @@ class LowerToCppIRPass(Pass):
                 for hp in child_hu.params:
                     ptype = hp.cpp_type or CppFundamentalType("void", 0)
                     child_params.append(CppParam(
-                        name=hp.name.lower(), type=ptype, is_void_ptr=True))
+                        name=_si(hp.name.lower()), type=ptype, is_void_ptr=True))
                 self._finalize_params(child_params, c_name, ctx)
 
                 # Lambda return

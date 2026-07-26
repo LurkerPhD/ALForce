@@ -625,8 +625,12 @@ class LowerToCppIRPass(Pass):
         # Remove CppVarDecl for statement function names (they are emitted as lambdas)
         stmt_func_names = getattr(self, '_stmt_func_names', set())
         if stmt_func_names:
+            from src.abi.mangle import safe_ident as _si_sf
+            stmt_func_safe = {_si_sf(n) for n in stmt_func_names}
             body = [s for s in body
-                    if not (isinstance(s, CppVarDecl) and s.name.lower() in stmt_func_names)]
+                    if not (isinstance(s, CppVarDecl)
+                            and (s.name.lower() in stmt_func_names
+                                 or s.name in stmt_func_safe))]
 
         # Add return variable if this is a function (mangled name: fun_)
         if is_func:
@@ -673,6 +677,7 @@ class LowerToCppIRPass(Pass):
                     if hasattr(m, 'name') and m.name:
                         common_names_set.add(m.name.lower())
         skip_names = param_names_set | common_names_set
+        stmt_func_names_safe = getattr(self, '_stmt_func_names', set())
         for vname, gs_sym in gs.items():
             if not gs_sym:
                 continue
@@ -680,6 +685,8 @@ class LowerToCppIRPass(Pass):
                 continue
             if getattr(gs_sym, 'is_external', False):
                 continue  # EXTERNAL functions — not local variables
+            if vname in stmt_func_names_safe:
+                continue  # statement function — emitted as lambda
             safe_name = _safe_ident(vname)
             # Skip if the variable (or its safe version) is a known function
             all_names = getattr(self, '_all_unit_names', set())

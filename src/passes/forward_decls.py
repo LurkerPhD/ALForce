@@ -36,7 +36,8 @@ class ForwardDeclPass(Pass):
     description = "Pre-compute external/cross-file forward declarations"
     input_type = dict
     output_type = dict
-    requires: Set[str] = {"global_symbols", "hir_units", "implicit_types", "interface_map"}
+    requires: Set[str] = {"global_symbols", "hir_units", "implicit_types",
+                          "interface_map", "stmt_func_names"}
     produces: Set[str] = {"_external_fwd_decls"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -44,6 +45,7 @@ class ForwardDeclPass(Pass):
         gs = ctx.global_symbols or {}
         h_units = ctx.hir_units or []
         impl_types = ctx.implicit_types or {}
+        stmt_func_names = ctx.stmt_func_names or set()
 
         # ── Build call arg counts ──
         call_arg_counts: Dict[str, int] = {}
@@ -139,6 +141,8 @@ class ForwardDeclPass(Pass):
                     continue  # contained function (lambda, not ABI-exported)
                 if cname in all_param_names:
                     continue  # dummy argument (function pointer), not a real function
+                if cname in stmt_func_names:
+                    continue  # statement function (lambda, not an ABI-exported function)
                 if any(cname in s for s in seen):
                     continue
                 ret = self._resolve_ret_type(cname, gs.get(cname), gs, impl_types, h_units)

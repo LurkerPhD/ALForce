@@ -26,7 +26,8 @@ class CrossFileIncludePass(Pass):
     description = "Pre-compute cross-file #include directives"
     input_type = dict
     output_type = dict
-    requires: Set[str] = {"func_def_file", "file_id_to_header", "call_arg_counts", "interface_map"}
+    requires: Set[str] = {"func_def_file", "file_id_to_header", "call_arg_counts",
+                          "interface_map", "stmt_func_names"}
     produces: Set[str] = {"file_includes"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -34,6 +35,7 @@ class CrossFileIncludePass(Pass):
         file_id_to_header = ctx.file_id_to_header or {}
         call_arg_counts = ctx.call_arg_counts or {}
         interface_map = ctx.interface_map or {}
+        stmt_func_names = ctx.stmt_func_names or set()
         file_includes: Dict[str, dict] = {}
 
         files = input_data.get("files", [])
@@ -47,7 +49,7 @@ class CrossFileIncludePass(Pass):
             for unit in finfo.get("units", []):
                 self._scan_unit(unit, file_id, includes, forward_decls,
                                 func_def_file, file_id_to_header, call_arg_counts,
-                                interface_map)
+                                interface_map, stmt_func_names)
 
             file_includes[file_id] = {
                 "includes": list(set(includes)),
@@ -62,10 +64,13 @@ class CrossFileIncludePass(Pass):
                     func_def_file: Dict[str, str],
                     file_id_to_header: Dict[str, str],
                     call_arg_counts: Dict[str, int],
-                    interface_map: Dict[str, list] = None):
+                    interface_map: Dict[str, list] = None,
+                    stmt_func_names: Set[str] = None):
         """Scan a unit body for cross-file CALL references."""
         if interface_map is None:
             interface_map = {}
+        if stmt_func_names is None:
+            stmt_func_names = set()
         # Collect param names — call targets that are params are dummy
         # function pointers, not real external functions.
         unit_param_names = {
@@ -76,11 +81,11 @@ class CrossFileIncludePass(Pass):
         body = unit.get("body", [])
         self._scan_body(body, current_fid, includes, forward_decls,
                          func_def_file, file_id_to_header, call_arg_counts,
-                         unit_param_names, interface_map)
+                         unit_param_names, interface_map, stmt_func_names)
         for child in unit.get("contains", []):
             self._scan_unit(child, current_fid, includes, forward_decls,
                             func_def_file, file_id_to_header, call_arg_counts,
-                            interface_map)
+                            interface_map, stmt_func_names)
 
     def _scan_body(self, body: list, current_fid: str,
                     includes: List[str], forward_decls: List[str],
@@ -88,12 +93,15 @@ class CrossFileIncludePass(Pass):
                     file_id_to_header: Dict[str, str],
                     call_arg_counts: Dict[str, int],
                     unit_param_names: Set[str] = None,
-                    interface_map: Dict[str, list] = None):
+                    interface_map: Dict[str, list] = None,
+                    stmt_func_names: Set[str] = None):
         """Recursively scan for CALL statements referencing cross-file functions."""
         if unit_param_names is None:
             unit_param_names = set()
         if interface_map is None:
             interface_map = {}
+        if stmt_func_names is None:
+            stmt_func_names = set()
         for stmt in body:
             if not isinstance(stmt, dict):
                 continue
@@ -104,6 +112,9 @@ class CrossFileIncludePass(Pass):
                     continue
                 # Skip generic interface names — they are not real callable functions
                 if cname in interface_map:
+                    continue
+                # Skip statement function names — they are lambdas, not real functions
+                if cname in stmt_func_names:
                     continue
                 def_fid = func_def_file.get(cname)
                 if def_fid and def_fid != current_fid:
@@ -131,8 +142,8 @@ class CrossFileIncludePass(Pass):
                 if isinstance(val, list):
                     self._scan_body(val, current_fid, includes, forward_decls,
                                     func_def_file, file_id_to_header, call_arg_counts,
-                                    unit_param_names, interface_map)
+                                    unit_param_names, interface_map, stmt_func_names)
                 elif isinstance(val, dict):
                     self._scan_body([val], current_fid, includes, forward_decls,
                                     func_def_file, file_id_to_header, call_arg_counts,
-                                    unit_param_names, interface_map)
+                                    unit_param_names, interface_map, stmt_func_names)

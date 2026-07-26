@@ -965,9 +965,15 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
         # Skip parameters (declared in function signature)
         if vname in param_names:
             continue
-        # Skip already-declared
+        # Skip already-declared (but allow DIMENSION-only to upgrade scalar to array)
         if vname in declared:
-            continue
+            if stmt.var_type == "DIMENSION" and sym.is_array and sym.dimensions:
+                safe_name = _safe_ident(vname)
+                # Remove previous scalar CppVarDecl from stmts; will re-declare as array
+                stmts[:] = [s for s in stmts
+                            if not (isinstance(s, CppVarDecl) and s.name == safe_name)]
+            else:
+                continue
         # Skip COMMON
         if sym.is_common:
             continue
@@ -984,10 +990,13 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
         cpp_type = sym.cpp_type
         if is_void_cpp_type(cpp_type):
             # Fallback: look up from global_symbols (DeclResolutionPass writes there)
-            gs = ctx.global_symbols
-            gs_sym = gs.get(vname)
+            gs_sym = ctx.global_symbols.get(vname)
             if gs_sym and not is_void_cpp_type(gs_sym.cpp_type):
                 cpp_type = gs_sym.cpp_type
+                # Also pick up is_array/dimensions from global_symbols
+                if gs_sym.is_array and gs_sym.dimensions and not (sym.is_array and sym.dimensions):
+                    sym.is_array = True
+                    sym.dimensions = gs_sym.dimensions
 
         if is_void_cpp_type(cpp_type):
             continue

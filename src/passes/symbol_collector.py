@@ -430,7 +430,7 @@ class SymbolCollectorPass(Pass):
                     )
             return
 
-        if not var_type or var_type in ("IMPLICIT", "NAMELIST"):
+        if not var_type or var_type in ("IMPLICIT", "NAMELIST", "DIMENSION"):
             # Standalone DIMENSION statement: dim num(7) → create or update
             for vi in stmt.get("variables", []):
                 vname = vi.get("name", "").lower()

@@ -557,6 +557,19 @@ inline f2c_complex pow(f2c_complex x, f2c_real y) {
     return {static_cast<f2c_r4>(r_y * std::cos(theta_y)), static_cast<f2c_r4>(r_y * std::sin(theta_y))};
 }
 
+// Complex base with f2c_double exponent (needed when C++ double literal 1.E0/3.E0
+// doesn't match f2c_real=float; in i8 mode f2c_real=double already handles it).
+#ifndef F2C_REAL_IS_DOUBLE
+inline f2c_complex pow(f2c_complex x, f2c_double y) {
+    f2c_double r = std::sqrt(static_cast<f2c_double>(x.r) * static_cast<f2c_double>(x.r) +
+                             static_cast<f2c_double>(x.i) * static_cast<f2c_double>(x.i));
+    f2c_double theta = std::atan2(static_cast<f2c_double>(x.i), static_cast<f2c_double>(x.r));
+    f2c_double r_y = std::pow(r, y);
+    f2c_double theta_y = theta * y;
+    return {static_cast<f2c_r4>(r_y * std::cos(theta_y)), static_cast<f2c_r4>(r_y * std::sin(theta_y))};
+}
+#endif
+
 // Complex base with integer exponent — use binary exponentiation
 // (pow_int) to match Fortran COMPLEX**INTEGER semantics, which does
 // repeated multiplication, not polar-form exp(m * log(x)).

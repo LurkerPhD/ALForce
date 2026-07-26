@@ -1358,6 +1358,8 @@ struct inquire_unit_builder {
     int*  recl_    = nullptr;
     int*  nextrec_ = nullptr;
     iostat_var iostat_ptr_;
+    bool _executed = false;
+    bool _ok = true;
 
     explicit inquire_unit_builder(int u) : unit(u) {}
     inquire_unit_builder(const inquire_unit_builder&) = delete;
@@ -1397,9 +1399,12 @@ struct inquire_unit_builder {
         std::memset(buf + copy, ' ', buflen - copy);  // ensure null termination for safety
     }
 
-    ~inquire_unit_builder() {
+    /// Execute the inquire operation and return success status.
+    bool exec() {
+        if (_executed) return _ok;
+        _executed = true;
         auto& info = units().get_info(unit);
-        bool ok = true;
+        _ok = true;
         if (exist_)  *exist_  = f2c_logical(info.fp != nullptr ? -1 : 0);
         if (opened_) *opened_ = f2c_logical(info.is_open ? -1 : 0);
         if (number_) *number_ = unit;
@@ -1451,8 +1456,13 @@ struct inquire_unit_builder {
             _inq_copy(formatted_, formatted_len, val);
         }
         if (iostat_ptr_.is_bound()) {
-            iostat_ptr_.assign(ok ? 0 : 5001);
+            iostat_ptr_.assign(_ok ? 0 : 5001);
         }
+        return _ok;
+    }
+
+    ~inquire_unit_builder() {
+        if (!_executed) exec();
     }
 };
 
@@ -1483,6 +1493,8 @@ struct inquire_file_builder {
     char* formatted_buf = nullptr;
     int   formatted_len = 0;
     iostat_var iostat_ptr_;
+    bool _executed = false;
+    bool _ok = true;
 
     inquire_file_builder(const char* f) : filename(f) {}
     inquire_file_builder(const fstring_view& f) : filename(f.data()) {}
@@ -1536,7 +1548,10 @@ struct inquire_file_builder {
         return p;
     }
 
-    ~inquire_file_builder() {
+    /// Execute the inquire operation and return success status.
+    bool exec() {
+        if (_executed) return _ok;
+        _executed = true;
         bool found = false;
         int unit_num = -1;
         std::string query_path = _norm_path(filename ? filename : "");
@@ -1556,6 +1571,7 @@ struct inquire_file_builder {
             FILE* f = fopen(filename, "r");
             if (f) { found = true; fclose(f); }
         }
+        _ok = found;
         if (exist_)  *exist_  = f2c_logical(found ? -1 : 0);
         if (opened_) *opened_ = f2c_logical(unit_num > 0 ? -1 : 0);
         if (named_)  *named_  = f2c_logical(filename && *filename ? -1 : 0);
@@ -1597,6 +1613,11 @@ struct inquire_file_builder {
         if (iostat_ptr_.is_bound()) {
             iostat_ptr_.assign(0);
         }
+        return _ok;
+    }
+
+    ~inquire_file_builder() {
+        if (!_executed) exec();
     }
 };
 

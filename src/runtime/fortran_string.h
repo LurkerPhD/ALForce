@@ -864,6 +864,22 @@ inline size_t len_trim(const fstring<N>& s) {
     return s.len_trim();
 }
 
+// ── LEN() — Fortran LEN intrinsic ──
+// Returns the declared/actual length of a character variable.
+// For fstring<N>: compile-time constant N.
+// For fstring_view: runtime length from hidden parameter.
+// Fallback for const char*: strlen (for compatibility).
+inline f2c_len len(const fstring_view& s) {
+    return static_cast<f2c_len>(s.capacity());
+}
+template<size_t N>
+inline f2c_len len(const fstring<N>&) {
+    return static_cast<f2c_len>(N);
+}
+inline f2c_len len(const char* s) {
+    return static_cast<f2c_len>(std::strlen(s));
+}
+
 // ── Out-of-line fstring<N>::operator=(const fstring_view&) ─────
 // (must be defined after fstring_view is fully declared)
 

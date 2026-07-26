@@ -413,9 +413,10 @@ def _emit_inquire(stmt: CppInquireStmt, lines: List[str], indent: int):
 
     if stmt.iostat_var:
         chain += f".iostat({stmt.iostat_var})"
-    lines.append(I + chain + ";")
     if stmt.err_label:
-        lines.append(I + f"if (!{chain.split('(')[0]}.ok()) goto label_{stmt.err_label};")
+        lines.append(I + f"if (!{chain}.exec()) goto label_{stmt.err_label};")
+    else:
+        lines.append(I + chain + ";")
 
 
 def _emit_rewind(stmt: CppRewindStmt, lines: List[str], indent: int):

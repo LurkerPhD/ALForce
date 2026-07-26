@@ -833,6 +833,13 @@ class FortranASTToHIRPass(Pass):
         raw_length = node.get("length", 0)
         if var_type.upper() == "CHARACTER" and raw_length == "*":
             raw_length = -1
+        # Also check variable-level char_len: CHARACTER s*(*) sets char_len=-1 on
+        # each variable but declaration length may stay 0.
+        if raw_length != -1 and var_type.upper() == "CHARACTER":
+            for vi in node.get("variables", []):
+                if isinstance(vi, dict) and vi.get("char_len", 0) == -1:
+                    raw_length = -1
+                    break
 
         decl = HirDeclaration(
             var_type=var_type,

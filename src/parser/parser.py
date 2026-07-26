@@ -4439,7 +4439,11 @@ class FortranParser(_ExprMixin):
         token_kind = self.peek().kind
 
         if token_kind == TokenKind.STRING_LIT:
-            val = self.advance().value.strip("'\"")
+            val = self.advance().value
+            # For FILE/NAME, preserve Fortran quotes to distinguish string
+            # literals from variable references (matching _parse_io_specifier_value).
+            if spec.upper() not in ("FILE", "NAME"):
+                val = val.strip("'\"")
         elif token_kind == TokenKind.INTEGER_LIT:
             val = int(self.advance().value)
         elif token_kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):

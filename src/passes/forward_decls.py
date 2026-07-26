@@ -129,6 +129,8 @@ class ForwardDeclPass(Pass):
                     continue  # defined in another file (cross-file include handles it)
                 if cname in all_units_lower:
                     continue  # contained function (lambda, not ABI-exported)
+                if cname in all_param_names:
+                    continue  # dummy argument (function pointer), not a real function
                 if any(cname in s for s in seen):
                     continue
                 ret = self._resolve_ret_type(cname, gs.get(cname), gs, impl_types, h_units)

@@ -58,9 +58,17 @@ class CrossFileIncludePass(Pass):
                     file_id_to_header: Dict[str, str],
                     call_arg_counts: Dict[str, int]):
         """Scan a unit body for cross-file CALL references."""
+        # Collect param names — call targets that are params are dummy
+        # function pointers, not real external functions.
+        unit_param_names = {
+            p.get("name", "").lower()
+            for p in unit.get("params", [])
+            if p.get("name", "")
+        }
         body = unit.get("body", [])
         self._scan_body(body, current_fid, includes, forward_decls,
-                         func_def_file, file_id_to_header, call_arg_counts)
+                         func_def_file, file_id_to_header, call_arg_counts,
+                         unit_param_names)
         for child in unit.get("contains", []):
             self._scan_unit(child, current_fid, includes, forward_decls,
                             func_def_file, file_id_to_header, call_arg_counts)
@@ -69,13 +77,19 @@ class CrossFileIncludePass(Pass):
                     includes: List[str], forward_decls: List[str],
                     func_def_file: Dict[str, str],
                     file_id_to_header: Dict[str, str],
-                    call_arg_counts: Dict[str, int]):
+                    call_arg_counts: Dict[str, int],
+                    unit_param_names: Set[str] = None):
         """Recursively scan for CALL statements referencing cross-file functions."""
+        if unit_param_names is None:
+            unit_param_names = set()
         for stmt in body:
             if not isinstance(stmt, dict):
                 continue
             if stmt.get("__type__") == "Call":
                 cname = stmt.get("name", "").lower()
+                # Skip call targets that are dummy arguments (function pointers)
+                if cname in unit_param_names:
+                    continue
                 def_fid = func_def_file.get(cname)
                 if def_fid and def_fid != current_fid:
                     hdr = file_id_to_header.get(def_fid)
@@ -98,9 +112,11 @@ class CrossFileIncludePass(Pass):
             for val in stmt.values():
                 if isinstance(val, list):
                     self._scan_body(val, current_fid, includes, forward_decls,
-                                    func_def_file, file_id_to_header, call_arg_counts)
+                                    func_def_file, file_id_to_header, call_arg_counts,
+                                    unit_param_names)
                 elif isinstance(val, dict) and "body" in val:
                     blist = val["body"]
                     if isinstance(blist, list):
                         self._scan_body(blist, current_fid, includes, forward_decls,
-                                        func_def_file, file_id_to_header, call_arg_counts)
+                                        func_def_file, file_id_to_header, call_arg_counts,
+                                        unit_param_names)

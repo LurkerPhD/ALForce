@@ -745,14 +745,21 @@ class FortranASTToHIRPass(Pass):
             dims = []
             for d in vi.get("dimension", []):
                 if isinstance(d, list):
-                    lo = d[0] if len(d) > 0 and isinstance(d[0], int) else None
-                    hi = d[-1] if len(d) > 0 and isinstance(d[-1], int) else None
-                    # Preserve symbolic dimension expression
-                    raw = d[-1] if len(d) > 0 and isinstance(d[-1], str) else ""
+                    lo = None
+                    hi = None
+                    raw = ""
+                    if len(d) == 1:
+                        # Fortran DIMENSION A(N) or A(*) — single extent or assumed-size
+                        hi = d[0] if isinstance(d[0], int) else None
+                        raw = str(d[0]).lower() if isinstance(d[0], str) and hi is None else ""
+                    else:
+                        # Fortran DIMENSION A(lo:hi) — explicit bounds
+                        lo = d[0] if isinstance(d[0], int) else None
+                        hi = d[-1] if isinstance(d[-1], int) else None
+                        raw = d[-1] if isinstance(d[-1], str) and hi is None else ""
                     if lo is None and hi is None and raw:
                         dims.append(HirDim(dim_expr=raw.lower()))
                     else:
-                        # Store upper/dim_expr even when lower is set (e.g. 0:*, -1:sz-2)
                         dims.append(HirDim(lower=lo, upper=hi, dim_expr=raw.lower() if raw else ""))
                 elif isinstance(d, int):
                     dims.append(HirDim(lower=None, upper=d))

@@ -81,6 +81,12 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
             inner=CppAddrOf(inner=CppVariableRef(name=f"{ea_name}_")))
         return wrapped, extra_stmts, tc, None
 
+    elif abi == "external_dummy":
+        # Dummy argument that is a function pointer — pass void* param directly
+        ea_name = ea.name.lower() if hasattr(ea, 'name') else ""
+        wrapped = CppVariableRef(name=f"_p_{ea_name}")
+        return wrapped, extra_stmts, tc, None
+
     elif abi == "literal":
         wrapped = CppF2CArg(inner=arg_expr)
         return wrapped, extra_stmts, tc, None

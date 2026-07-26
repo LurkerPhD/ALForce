@@ -135,25 +135,25 @@ class ParamTypeResolutionPass(Pass):
                                               lower_bounds=lower_bounds)
                     continue
 
-            # 3) Check global_symbols for cpp_type
-            if gs_sym and not is_void_cpp_type(gs_sym.cpp_type):
-                hp.cpp_type = gs_sym.cpp_type
-                continue
-
-            # 4) Check implicit types
-            imp_type = unit_implicit.get(pname)
-            if imp_type is not None:
-                hp.cpp_type = imp_type
-                continue
-
-            # 5) EXTERNAL function → void*
+            # 3) EXTERNAL function → void* (function pointer via void* ABI)
             if gs_sym and gs_sym.is_external:
                 hp.cpp_type = CppFundamentalType("void", 0)
                 continue
 
-            # 6) Call target → void* (function pointer)
+            # 4) Call target → void* (function pointer)
             if pname in call_target_names:
                 hp.cpp_type = CppFundamentalType("void", 0)
+                continue
+
+            # 5) Check global_symbols for cpp_type
+            if gs_sym and not is_void_cpp_type(gs_sym.cpp_type):
+                hp.cpp_type = gs_sym.cpp_type
+                continue
+
+            # 6) Check implicit types
+            imp_type = unit_implicit.get(pname)
+            if imp_type is not None:
+                hp.cpp_type = imp_type
                 continue
 
             # 7) Implicit typing: I-N → INTEGER, others → REAL

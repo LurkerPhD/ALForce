@@ -126,6 +126,9 @@ class CallABIClassifierPass(Pass):
 
         # EXTERNAL function → external_func
         if sym and sym.is_external:
+            if name in current_params:
+                # Dummy argument that is a function pointer — pass void* directly
+                return "external_dummy"
             return "external_func"
         if name in unit_names:
             return "external_func"

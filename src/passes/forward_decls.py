@@ -196,9 +196,9 @@ class ForwardDeclPass(Pass):
     @staticmethod
     def _count_call_args(hu, result: dict):
         """Count max call args per function name."""
-        from src.hir.nodes import HirFunctionCall
+        from src.hir.nodes import HirCall, HirFunctionCall
         def _scan(n):
-            if isinstance(n, HirFunctionCall):
+            if isinstance(n, (HirCall, HirFunctionCall)):
                 nm = n.name.lower()
                 cnt = len(n.args)
                 if nm not in result or cnt > result[nm]:

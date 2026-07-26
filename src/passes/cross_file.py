@@ -26,7 +26,7 @@ class CrossFileIncludePass(Pass):
     description = "Pre-compute cross-file #include directives"
     input_type = dict
     output_type = dict
-    requires: Set[str] = {"func_def_file", "file_id_to_header", "call_arg_counts",
+    requires: Set[str] = {"func_def_file", "file_id_to_header",
                           "interface_map", "stmt_func_names", "struct_defs",
                           "global_symbols"}
     produces: Set[str] = {"file_includes"}
@@ -34,7 +34,6 @@ class CrossFileIncludePass(Pass):
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         func_def_file = ctx.func_def_file or {}
         file_id_to_header = ctx.file_id_to_header or {}
-        call_arg_counts = ctx.call_arg_counts or {}
         interface_map = ctx.interface_map or {}
         stmt_func_names = ctx.stmt_func_names or set()
         struct_names: Set[str] = set()
@@ -60,7 +59,7 @@ class CrossFileIncludePass(Pass):
 
             for unit in finfo.get("units", []):
                 self._scan_unit(unit, file_id, includes, forward_decls,
-                                func_def_file, file_id_to_header, call_arg_counts,
+                                func_def_file, file_id_to_header,
                                 interface_map, stmt_func_names, struct_names,
                                 local_var_names)
 
@@ -76,7 +75,6 @@ class CrossFileIncludePass(Pass):
                     includes: List[str], forward_decls: List[str],
                     func_def_file: Dict[str, str],
                     file_id_to_header: Dict[str, str],
-                    call_arg_counts: Dict[str, int],
                     interface_map: Dict[str, list] = None,
                     stmt_func_names: Set[str] = None,
                     struct_names: Set[str] = None,
@@ -97,12 +95,12 @@ class CrossFileIncludePass(Pass):
         }
         body = unit.get("body", [])
         self._scan_body(body, current_fid, includes, forward_decls,
-                         func_def_file, file_id_to_header, call_arg_counts,
+                         func_def_file, file_id_to_header,
                          unit_param_names, interface_map, stmt_func_names,
                          struct_names, local_var_names)
         for child in unit.get("contains", []):
             self._scan_unit(child, current_fid, includes, forward_decls,
-                            func_def_file, file_id_to_header, call_arg_counts,
+                            func_def_file, file_id_to_header,
                             interface_map, stmt_func_names, struct_names,
                             local_var_names)
 
@@ -110,7 +108,6 @@ class CrossFileIncludePass(Pass):
                     includes: List[str], forward_decls: List[str],
                     func_def_file: Dict[str, str],
                     file_id_to_header: Dict[str, str],
-                    call_arg_counts: Dict[str, int],
                     unit_param_names: Set[str] = None,
                     interface_map: Dict[str, list] = None,
                     stmt_func_names: Set[str] = None,
@@ -161,23 +158,18 @@ class CrossFileIncludePass(Pass):
                     # Skip struct constructor names (handled inline by _lower_struct_constructor)
                     if cname in struct_names:
                         continue
-                    nargs = call_arg_counts.get(cname, 0)
-                    if nargs > 0:
-                        param_names = [f"void* _p_{ai}" for ai in range(nargs)]
-                        fdecl = f"f2c_integer {cname}_({', '.join(param_names)})"
-                    else:
-                        fdecl = f"f2c_integer {cname}_(void)"
-                    if fdecl not in forward_decls:
-                        forward_decls.append(fdecl)
+                    # Forward declarations for external functions are handled by ForwardDeclPass.
+                    # Do NOT generate them here to avoid conflicting with the properly-resolved
+                    # F2C_ABI_PROC declarations (different return types, same symbol).
             # Recurse into all dict/list children to find nested calls
             for val in stmt.values():
                 if isinstance(val, list):
                     self._scan_body(val, current_fid, includes, forward_decls,
-                                    func_def_file, file_id_to_header, call_arg_counts,
+                                    func_def_file, file_id_to_header,
                                     unit_param_names, interface_map, stmt_func_names,
                                     struct_names, local_var_names)
                 elif isinstance(val, dict):
                     self._scan_body([val], current_fid, includes, forward_decls,
-                                    func_def_file, file_id_to_header, call_arg_counts,
+                                    func_def_file, file_id_to_header,
                                     unit_param_names, interface_map, stmt_func_names,
                                     struct_names, local_var_names)

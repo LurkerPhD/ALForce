@@ -122,6 +122,9 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     implicit_types = getattr(ctx, 'implicit_types', {}) or {}
     unit_implicit = implicit_types.get((file_id, hu.name), {})
     existing_var_names = {s.name.lower() for s in entry_body if isinstance(s, CppVarDecl)}
+    # Collect all entry names (including the current one) for filtering
+    all_entry_names_lower = {e.name.lower() for e in hu.entries}
+    parent_func_name_lower = hu.name.lower() if is_func else ""
 
     # Inherit HirDeclaration statements from before entry point
     inherited_decls = []
@@ -130,7 +133,9 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                     if hasattr(cb, 'members')
                     for m in cb.members if hasattr(m, 'name') and m.name}
     entry_param_names = {hp.name.lower() for hp in entry.params}
-    skip_names = common_names | entry_param_names
+    # SAVE'd variables hoisted to file-level statics — skip local redecl
+    static_names = {gv.name.lower() for gv in file_static_vars}
+    skip_names = common_names | entry_param_names | static_names
     for i in range(0, body_index):
         stmt = hu.body[i]
         if isinstance(stmt, HirDeclaration):
@@ -152,8 +157,12 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     parent_func_name = hu.name.lower() if is_func else ""
     gs = getattr(ctx, 'global_symbols', {})
     for vname in unit_implicit:
-        if vname.lower() not in existing_var_names and vname.lower() not in entry_param_names_lower:
-            gs_sym = gs.get(vname.lower())
+        vname_lower = vname.lower()
+        # Skip function/entry names — they are return variables, not locals
+        if vname_lower == parent_func_name_lower or vname_lower in all_entry_names_lower:
+            continue
+        if vname_lower not in existing_var_names and vname_lower not in entry_param_names_lower:
+            gs_sym = gs.get(vname_lower)
             cpp_type = gs_sym.cpp_type if gs_sym else None
             if is_void_cpp_type(cpp_type):
                 continue
@@ -161,15 +170,18 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                 extents = [str(d.upper) if d.upper and d.upper > 0 else "0" for d in gs_sym.dimensions]
                 arr_type = CppArrayType(element_type=cpp_type, extents=extents)
                 entry_implicit_decls.append(CppVarDecl(
-                    name=_safe_ident(vname.lower()), type=arr_type))
+                    name=_safe_ident(vname_lower), type=arr_type))
             else:
                 entry_implicit_decls.append(CppVarDecl(
-                    name=_safe_ident(vname.lower()), type=cpp_type, init="{0}"))
-            existing_var_names.add(vname.lower())
+                    name=_safe_ident(vname_lower), type=cpp_type, init="{0}"))
+            existing_var_names.add(vname_lower)
 
     # Add parent function's return variable
     if is_func and parent_func_name:
+        # Use same naming convention as main function (with _ret_ prefix)
         parent_ret_name = f"{parent_func_name}_"
+        if parent_ret_name == emit_abi_func_name(parent_func_name):
+            parent_ret_name = f"_ret_{parent_func_name}_"
         if parent_ret_name not in existing_var_names:
             entry_implicit_decls.append(CppVarDecl(
                 name=parent_ret_name, type=ret_type, init="{0}"))
@@ -289,6 +301,11 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     # ── Return variable declaration ──
     if is_func:
         ret_var_name = f"{ename}_"
+        # Check collision: function's mangled name (e.g. ifunc_) may collide
+        # with the return variable name.  If so, use _ret_{ename}_ prefix
+        # (same approach as _lower_hir_unit_full in LowerToCppIRPass).
+        if ret_var_name == emit_abi_func_name(ename):
+            ret_var_name = f"_ret_{ename}_"
         has_ret_decl = any(isinstance(s, CppVarDecl) and s.name == ret_var_name for s in entry_body)
         if not has_ret_decl:
             entry_body.insert(0, CppVarDecl(name=ret_var_name, type=ret_type))

@@ -503,6 +503,8 @@ class LowerToCppIRPass(Pass):
             if hu.entries:
                 for entry in hu.entries:
                     entry_ret_name = f"{entry.name.lower()}_"
+                    if entry_ret_name == emit_abi_func_name(entry.name.lower()):
+                        entry_ret_name = f"_ret_{entry.name.lower()}_"
                     has_entry_ret = any(isinstance(s, CppVarDecl) and s.name == entry_ret_name for s in body)
                     if not has_entry_ret:
                         body.insert(0, CppVarDecl(name=entry_ret_name, type=ret_type))

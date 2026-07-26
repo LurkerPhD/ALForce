@@ -241,6 +241,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
 
             prim_sym2 = symtab.lookup(primary_low) if symtab else None
             prim_is_arr = prim_sym2 and (prim_sym2.is_array or primary_low in common_member_dims)
+            prim_is_common = prim_sym2 and getattr(prim_sym2, 'is_common', False)
 
             if primary_idx and member_idx and alias_is_arr and alias_dims:
                 alias_dim_strs = []
@@ -337,11 +338,21 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                     addr_expr = CppVariableRef(name=f"{safe_primary_name}._ptr")
                 else:
                     addr_expr = CppAddrOf(inner=CppVariableRef(name=safe_primary_name))
+                # Use the primary's element type for stride calculation.
+                # When the primary is an array with an index (e.g. s3(2)),
+                # the offset is (index-1) * sizeof(element), NOT sizeof(member).
+                stride_name = cpp_name
+                if prim_sym2 and prim_sym2.cpp_type:
+                    pt = prim_sym2.cpp_type
+                    if isinstance(pt, CppArrayType) and hasattr(pt.element_type, 'length'):
+                        stride_name = f"f2c::fstring<{pt.element_type.length}>"
+                    elif isinstance(pt, CppArrayType) and hasattr(pt.element_type, 'name') and pt.element_type.name:
+                        stride_name = pt.element_type.name
                 alias_stmts.append(_make_ref_decl(
                     cpp_name, safe_mlow,
                     CppPtrAdd(
                         base=CppReinterpretCast(target_type="char*", inner=addr_expr),
-                        offset=f"({p0} - 1) * static_cast<int>(sizeof({cpp_name}))")))
+                        offset=f"({p0} - 1) * static_cast<int>(sizeof({stride_name}))")))
             else:
                 if alias_is_arr and alias_dims:
                     dim_strs = [_dim_to_str(d) for d in alias_dims]
@@ -431,22 +442,41 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                 cpp_name, safe_mlow,
                                 CppVariableRef(name=buf_data)))
                     else:
-                        max_len = max(prim_type.length if hasattr(prim_type, 'length') else 0,
-                                      mtype.length if hasattr(mtype, 'length') else 0)
-                        buf_name = f"_f2c_equiv_{primary_low}_{mlow}"
-                        if not any(buf_name in str(s) for s in alias_stmts):
-                            alias_stmts.insert(0, CppVarDecl(
-                                name=buf_name,
-                                type=CppArrayType(
-                                    element_type=CppFundamentalType("char", 1),
-                                    extents=[str(max_len)])))
-                        buf_data = f"{buf_name}.data()"
-                        alias_stmts.append(_make_ref_decl(
-                            _cpp_type_name(prim_type), safe_primary_name,
-                            CppVariableRef(name=buf_data)))
-                        alias_stmts.append(_make_ref_decl(
-                            cpp_name, safe_mlow,
-                            CppVariableRef(name=buf_data)))
+                        # CHARACTER variables of different lengths sharing storage.
+                        # For COMMON-backed primaries, alias directly to COMMON
+                        # memory instead of creating an unlinked buffer.
+                        if prim_is_common:
+                            if prim_is_arr:
+                                alias_stmts.append(_make_ref_decl(
+                                    cpp_name, safe_mlow,
+                                    CppDataRef(inner=CppVariableRef(name=safe_primary_name))))
+                            elif isinstance(prim_type, CppNamedType) and 'common_ref<' in prim_type.name:
+                                alias_stmts.append(_make_ref_decl(
+                                    cpp_name, safe_mlow,
+                                    CppReinterpretCast(
+                                        target_type="char*",
+                                        inner=CppVariableRef(name=f"{safe_primary_name}._ptr"))))
+                            else:
+                                alias_stmts.append(_make_ref_decl(
+                                    cpp_name, safe_mlow,
+                                    CppAddrOf(inner=CppVariableRef(name=safe_primary_name))))
+                        else:
+                            max_len = max(prim_type.length if hasattr(prim_type, 'length') else 0,
+                                          mtype.length if hasattr(mtype, 'length') else 0)
+                            buf_name = f"_f2c_equiv_{primary_low}_{mlow}"
+                            if not any(buf_name in str(s) for s in alias_stmts):
+                                alias_stmts.insert(0, CppVarDecl(
+                                    name=buf_name,
+                                    type=CppArrayType(
+                                        element_type=CppFundamentalType("char", 1),
+                                        extents=[str(max_len)])))
+                            buf_data = f"{buf_name}.data()"
+                            alias_stmts.append(_make_ref_decl(
+                                _cpp_type_name(prim_type), safe_primary_name,
+                                CppVariableRef(name=buf_data)))
+                            alias_stmts.append(_make_ref_decl(
+                                cpp_name, safe_mlow,
+                                CppVariableRef(name=buf_data)))
                 else:
                     prim_type = declared.get(primary_low)
                     if prim_is_arr:

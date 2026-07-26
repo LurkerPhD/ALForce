@@ -227,15 +227,18 @@ def _emit_write(stmt: CppWriteStmt, lines: List[str], indent: int):
                 lines.append(I + f"if ({stmt.iostat_var} < 0) goto label_{stmt.end_label};")
         else:
             # No IOSTAT: hold builder via universal ref to extend lifetime,
-            # check ok() after writing.
+            # check ok() after writing.  Use block scope so multiple such
+            # statements in the same scope don't conflict on variable name.
             var = "_f2c_w"
-            lines.append(I + f"auto&& {var} = {chain};")
+            lines.append(I + "{")
+            lines.append(I + f"    auto&& {var} = {chain};")
             if item_renders:
-                lines.append(I + f"{var}, {', '.join(item_renders)};")
+                lines.append(I + f"    {var}, {', '.join(item_renders)};")
             if stmt.err_label:
-                lines.append(I + f"if (!{var}.ok()) goto label_{stmt.err_label};")
+                lines.append(I + f"    if (!{var}.ok()) goto label_{stmt.err_label};")
             if stmt.end_label:
-                lines.append(I + f"if ({var}.end()) goto label_{stmt.end_label};")
+                lines.append(I + f"    if ({var}.end()) goto label_{stmt.end_label};")
+            lines.append(I + "}")
     elif item_renders:
         lines.append(I + f"{chain}, {', '.join(item_renders)};")
     else:
@@ -272,14 +275,17 @@ def _emit_read(stmt: CppReadStmt, lines: List[str], indent: int):
             chain += f".iostat({stmt.iostat_var})"
         item_renders = [item.render(emit_type) for item in stmt.items if item is not None]
         if stmt.err_label or stmt.end_label:
+            # Use block scope so multiple internal READs can coexist.
             var = "_f2c_rd"
-            lines.append(I + f"auto {var} = {chain};")
+            lines.append(I + "{")
+            lines.append(I + f"    auto {var} = {chain};")
             if item_renders:
-                lines.append(I + f"{var}, {', '.join(item_renders)};")
+                lines.append(I + f"    {var}, {', '.join(item_renders)};")
             if stmt.err_label:
-                lines.append(I + f"if (!{var}.ok()) goto label_{stmt.err_label};")
+                lines.append(I + f"    if (!{var}.ok()) goto label_{stmt.err_label};")
             if stmt.end_label:
-                lines.append(I + f"if ({var}.was_eof()) goto label_{stmt.end_label};")
+                lines.append(I + f"    if ({var}.was_eof()) goto label_{stmt.end_label};")
+            lines.append(I + "}")
         elif item_renders:
             lines.append(I + f"{chain}, {', '.join(item_renders)};")
         else:
@@ -305,16 +311,20 @@ def _emit_read(stmt: CppReadStmt, lines: List[str], indent: int):
 
     has_err = bool(stmt.err_label or stmt.end_label)
     if has_err:
+        # Use block scope so multiple READs with err/end in the same
+        # function scope can each use the same builder variable name.
         var = "_f2c_r"
-        lines.append(I + f"auto {var} = {chain};")
+        lines.append(I + "{")
+        lines.append(I + f"    auto {var} = {chain};")
         if item_renders:
-            lines.append(I + f"{var}, {', '.join(item_renders)};")
+            lines.append(I + f"    {var}, {', '.join(item_renders)};")
         else:
-            lines.append(I + f"{var}._consume_record();")
+            lines.append(I + f"    {var}._consume_record();")
         if stmt.err_label:
-            lines.append(I + f"if (!{var}.ok()) goto label_{stmt.err_label};")
+            lines.append(I + f"    if (!{var}.ok()) goto label_{stmt.err_label};")
         if stmt.end_label:
-            lines.append(I + f"if ({var}.was_eof()) goto label_{stmt.end_label};")
+            lines.append(I + f"    if ({var}.was_eof()) goto label_{stmt.end_label};")
+        lines.append(I + "}")
     elif item_renders:
         lines.append(I + f"{chain}, {', '.join(item_renders)};")
     else:

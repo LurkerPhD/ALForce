@@ -469,7 +469,7 @@ class FortranASTToHIRPass(Pass):
                 delim=node.get("delim", "") or "",
                 pad=node.get("pad", "") or "",
                 blank=node.get("blank", "") or "",
-                pos=node.get("pos", 0) or 0,
+                pos=node.get("pos"),
                 # ── INQUIRE specifiers ──
                 exist_var=node.get("exist_var"),
                 opened_var=node.get("opened_var"),

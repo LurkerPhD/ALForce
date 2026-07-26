@@ -190,6 +190,17 @@ def _lower_hir_assign(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
                 if 'f2c_complex' in val_render or 'f2c_dcomplex' in val_render or 'cmplx' in val_render:
                     val = CppDataRef(inner=val)
 
+    # char ← string-literal conversion: if target is `char` and value is
+    # a single-character string literal, emit `'c'` instead of `"c"`.
+    if isinstance(stmt.target, HirVariable):
+        raw_name = stmt.target.name.lower()
+        sym = ctx.global_symbols.get(raw_name)
+        if sym and isinstance(sym.cpp_type, CppFundamentalType) and sym.cpp_type.name == "char":
+            if isinstance(val, CppStringLiteral):
+                raw = val.value.strip('"')
+                if len(raw) == 1:
+                    val = CppLiteral(value=f"'{raw}'", lit_type="CHAR")
+
     return [CppExprStmt(expr_obj=CppBinaryOp(left=tgt, op=" = ", right=val))]
 
 

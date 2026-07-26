@@ -71,14 +71,39 @@ class ParamTypeResolutionPass(Pass):
                     if not is_void_cpp_type(sym.cpp_type):
                         declared_types[vname] = sym.cpp_type
                     elif sym.fortran_type:
-                        # Resolve cpp_type from fortran_type string (e.g. "INTEGER", "REAL")
-                        # when cpp_type is None. This is needed for subroutine params that
-                        # share the same param name across multiple subroutines, where the
-                        # flat global_symbols dict has its type overwritten by the last
-                        # subroutine processed.
-                        flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width)
-                        ft = FortranType.from_decl(sym.fortran_type, stmt.kind, stmt.length)
-                        resolved = fortran_to_cpp_type(ft, flags)
+                        # DIMENSION-only declarations carry "DIMENSION" as
+                        # fortran_type, which is not a real Fortran type.
+                        # Look up the element type from global_symbols or
+                        # implicit rules instead.
+                        if sym.fortran_type == 'DIMENSION':
+                            gs_sym = gs.get(vname)
+                            if gs_sym and gs_sym.cpp_type and not is_void_cpp_type(gs_sym.cpp_type):
+                                # Get element type from global symbol (may be CppArrayType wrapper)
+                                elem_cpp = gs_sym.cpp_type
+                                if isinstance(elem_cpp, CppArrayType):
+                                    elem_cpp = elem_cpp.element_type
+                                resolved = elem_cpp
+                            else:
+                                # Fall back to per-unit implicit types
+                                unit_impl = impl_types.get((file_id, hu.name), {})
+                                imp_type = unit_impl.get(vname)
+                                if imp_type is not None:
+                                    resolved = imp_type
+                                else:
+                                    # Default implicit rules
+                                    first = vname[0] if vname else 'i'
+                                    dflt = "f2c_integer" if first in 'ijklmn' else "f2c_real"
+                                    dw = ctx.int_width if first in 'ijklmn' else ctx.real_width
+                                    resolved = CppFundamentalType(dflt, dw)
+                        else:
+                            # Resolve cpp_type from fortran_type string (e.g. "INTEGER", "REAL")
+                            # when cpp_type is None. This is needed for subroutine params that
+                            # share the same param name across multiple subroutines, where the
+                            # flat global_symbols dict has its type overwritten by the last
+                            # subroutine processed.
+                            flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width)
+                            ft = FortranType.from_decl(sym.fortran_type, stmt.kind, stmt.length)
+                            resolved = fortran_to_cpp_type(ft, flags)
                         if not is_void_cpp_type(resolved):
                             # Wrap in CppArrayType if the declaration has array dimensions
                             dims = getattr(sym, 'dimensions', [])

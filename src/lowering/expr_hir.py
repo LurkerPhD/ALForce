@@ -375,10 +375,25 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
         # For assumed-size array params (raw T* pointer), use name[idx-1]
         # directly instead of (&name)[idx-1].
         if is_param:
-            is_assumed_ptr = (
-                isinstance(_cpp_t, _CAT)
-                and getattr(_cpp_t, 'is_assumed_size', False)
-            )
+            # Check is_assumed_size from the param's HirParam.cpp_type
+            # (more reliable than the global_symbol which may be overwritten
+            # by a scalar declaration in a different unit).
+            is_assumed_ptr = False
+            for hu in ctx.all_hir_units:
+                if hu.name.lower() == ctx.unit_name:
+                    for hp in getattr(hu, 'params', []):
+                        if hp.name.lower() == name:
+                            _p_type = getattr(hp, 'cpp_type', None)
+                            if isinstance(_p_type, _CAT):
+                                is_assumed_ptr = getattr(_p_type, 'is_assumed_size', False)
+                            break
+                    break
+            if not is_assumed_ptr:
+                # Fallback: check global symbol
+                is_assumed_ptr = (
+                    isinstance(_cpp_t, _CAT)
+                    and getattr(_cpp_t, 'is_assumed_size', False)
+                )
             if is_assumed_ptr:
                 return CppArrayRef(name=name, indices=adj_indices)
             return CppArrayRef(name=f"(&{name})", indices=adj_indices)

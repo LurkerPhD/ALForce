@@ -98,15 +98,18 @@ class TypeDeclPass(Pass):
                          "EXTERNAL", "NAMELIST"):
             return
 
-        # Even bare DIMENSION statements (no explicit var_type) carry dimensions.
+        # DIMENSION-only statements carry array dimensions but NO type info.
+        # Treat them like bare DIMENSION (var_type="") to prevent mapping
+        # "DIMENSION" as a Fortran type (which incorrectly gives f2c_integer).
         # Also handle SAVE-like declarations that may have dimension attributes.
-        has_explicit_type = var_type not in ("",)
+        effective_vt = "" if var_type == "DIMENSION" else var_type
+        has_explicit_type = effective_vt not in ("",)
 
         for vi in stmt.get("variables", []):
             vname = vi.get("name", "").lower()
             if not vname:
                 continue
-            ft = vi.get("type", var_type) if has_explicit_type else var_type
+            ft = vi.get("type", effective_vt) if has_explicit_type else effective_vt
             dims = vi.get("dimension", [])
             cl = vi.get("char_len", 0) or length
 

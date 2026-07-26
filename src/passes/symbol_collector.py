@@ -268,6 +268,10 @@ class SymbolCollectorPass(Pass):
                     if vname and vname not in self._symbols:
                         self._symbols[vname] = HirSymbol(name=vname, cpp_name=vname)
 
+        # Track variables that had DIMENSION-only declarations in THIS unit,
+        # so the type declaration path doesn't inherit array info from symbols
+        # set by DIMENSION in a DIFFERENT program unit (global symbol table issue).
+        self._unit_dim_vars: set = set()
         for stmt in body:
             self._collect_declaration(stmt, file_id, flags)
             # Also handle Cray pointer statements
@@ -308,6 +312,7 @@ class SymbolCollectorPass(Pass):
                     if pname and ptr_name:
                         self._cray_pointer_map[pname] = ptr_name
                     if pname and pname not in self._symbols:
+                        self._unit_dim_vars.add(pname)
                         self._symbols[pname] = HirSymbol(
                             name=pname, cpp_name=pname,
                             is_array=True, dimensions=hdims,
@@ -317,6 +322,7 @@ class SymbolCollectorPass(Pass):
                             # override implicit REAL for names starting with A-H.
                         )
                     elif pname:
+                        self._unit_dim_vars.add(pname)
                         # Pointee already exists — upgrade to array with proper dimensions
                         sym = self._symbols[pname]
                         sym.is_array = True
@@ -442,6 +448,9 @@ class SymbolCollectorPass(Pass):
                 dims_raw = vi.get("dimension", [])
                 if vname and dims_raw:
                     dims = self._parse_dims(dims_raw, getattr(self, '_param_values', {}))
+                    # Track in per-unit set so type declarations in the same unit
+                    # can inherit array info, but declarations in other units don't.
+                    self._unit_dim_vars.add(vname)
                     if vname in self._symbols:
                         sym = self._symbols[vname]
                         sym.is_array = True
@@ -453,18 +462,36 @@ class SymbolCollectorPass(Pass):
                             elem_type = self._fort_to_cpp(ir_type_name, 0, flags)
                             sym.cpp_type = elem_type
                         if elem_type and not isinstance(elem_type, CppArrayType):
-                            extents = [str(d.upper) if d.upper else "1" for d in dims]
-                            sym.cpp_type = CppArrayType(element_type=elem_type, extents=extents)
+                            extents = []
+                            for d in dims:
+                                if d.dim_expr == "*":
+                                    extents.append("0")
+                                elif d.upper is not None:
+                                    extents.append(str(d.upper))
+                                else:
+                                    extents.append("1")
+                            is_assumed = any(d.dim_expr == "*" for d in dims)
+                            sym.cpp_type = CppArrayType(element_type=elem_type, extents=extents,
+                                                        is_assumed_size=is_assumed)
                     else:
                         # Create symbol with default type; ImplicitResolverPass will refine
                         ir_type_name = self._implicit_rules.get(vname[0], "REAL") if vname else "REAL"
                         elem_type = self._fort_to_cpp(ir_type_name, 0, flags)
-                        extents = [str(d.upper) if d.upper else "0" for d in dims]
+                        extents = []
+                        for d in dims:
+                            if d.dim_expr == "*":
+                                extents.append("0")
+                            elif d.upper is not None:
+                                extents.append(str(d.upper))
+                            else:
+                                extents.append("0")
+                        is_assumed = any(d.dim_expr == "*" for d in dims)
                         sym = HirSymbol(name=vname, cpp_name=vname,
                                         is_array=True, dimensions=dims,
                                         cpp_type=CppArrayType(
                                             element_type=elem_type,
-                                            extents=extents))
+                                            extents=extents,
+                                            is_assumed_size=is_assumed))
                         self._symbols[vname] = sym
             return
 
@@ -485,8 +512,11 @@ class SymbolCollectorPass(Pass):
 
             sym = self._symbols.get(vname, HirSymbol(name=vname, cpp_name=vname))
             # Preserve array flag if already set by PointerStmt or DIMENSION
-            was_array = sym.is_array
-            had_dims = bool(sym.dimensions)
+            # IN THIS UNIT only — the global symbol table is shared across all
+            # program units, so we must avoid inheriting array info from symbols
+            # that were set by DIMENSION/PointerStmt in a different scope.
+            was_array = sym.is_array and vname in self._unit_dim_vars
+            had_dims = bool(sym.dimensions) and vname in self._unit_dim_vars
             sym.cpp_type = cpp_type
             sym.fortran_type = ft
             sym.is_array = len(dims) > 0 or was_array

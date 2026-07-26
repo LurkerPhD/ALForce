@@ -641,3 +641,10 @@ inline U transfer(const T& src, const U& /*mold*/) {
 }
 
 } // namespace f2c
+
+// ── Undefine C macros that conflict with common Fortran variable names ──
+// <cerrno> defines errno as a macro (e.g. (*__errno_location())), which
+// prevents using "errno" as a Fortran variable name in generated code.
+#ifdef errno
+#undef errno
+#endif

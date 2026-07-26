@@ -45,6 +45,7 @@ from src.passes.blockdata_gen_pass import BlockDataGenPass
 from src.passes.module_use_pass import ModuleUsePass
 from src.passes.lower_to_cppir import LowerToCppIRPass
 from src.passes.char_to_hollerith import CharToHollerithPass
+from src.passes.hollerith_resolve_pass import HollerithResolvePass
 from src.passes.cray_fixup import CrayPointerFixupPass
 from src.passes.common_data_init import CommonDataInitPass
 from src.passes.emit_pass import EmitPass
@@ -93,6 +94,7 @@ def create_full_pipeline() -> PassPipeline:
         ParamCollectPass(),            # PARAMETER constant collection
         BlockDataGenPass(),            # BlockData constructor generation
         CharToHollerithPass(),         # CHARACTER→INTEGER → Hollerith (before lowering)
+        HollerithResolvePass(),        # HOLLERITH→CHARACTER for CHARACTER targets
         LowerToCppIRPass(),            # Fortran → CppIR lowering
 
         # ── Phase 5: Post-lowering fixups ──

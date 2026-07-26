@@ -158,7 +158,17 @@ def _emit_global_var(stmt: CppGlobalVar, lines: List[str], indent: int):
     elif stmt.is_extern:
         prefix = "extern "
     type_str = emit_type(stmt.type)
-    init = f" = {stmt.init}" if stmt.init else ""
+    cpp_type = stmt.type
+    # Handle array types with known extents: use (extent) constructor syntax
+    # instead of = {0} (which fails because arr's initializer-list ctor is explicit).
+    if isinstance(cpp_type, CppArrayType) and cpp_type.extents:
+        dim_args = ", ".join(cpp_type.extents)
+        if stmt.init and stmt.init != "{0}":
+            init = f" = {stmt.init}"
+        else:
+            init = f"({dim_args})"
+    else:
+        init = f" = {stmt.init}" if stmt.init else ""
     lines.append("    " * indent + f"{prefix}{type_str} {stmt.name}{init};")
 
 
@@ -704,7 +714,16 @@ def emit_header(tu: CppTranslationUnit) -> str:
         if gv.is_extern and gv.init:
             lines.append(f"{prefix}{emit_type(gv.type)} {gv.name};")
         else:
-            init = f" = {gv.init}" if gv.init else ""
+            # Handle array types with known extents in header decl
+            gv_type = gv.type
+            if isinstance(gv_type, CppArrayType) and gv_type.extents:
+                dim_args = ", ".join(gv_type.extents)
+                if gv.init and gv.init != "{0}":
+                    init = f" = {gv.init}"
+                else:
+                    init = f"({dim_args})"
+            else:
+                init = f" = {gv.init}" if gv.init else ""
             lines.append(f"{prefix}{emit_type(gv.type)} {gv.name}{init};")
     lines.append(f"#endif // {guard}")
     return "\n".join(lines)
@@ -786,7 +805,17 @@ def emit_translation_unit(tu: CppTranslationUnit) -> str:
         prefix = ""
         if gv.is_static:
             prefix = "static "
-        init_str = f" = {gv.init}" if gv.init else " = {0}"
+        # Handle array types with known extents: use (extent) constructor syntax
+        # instead of = {0} (arr's initializer-list ctor is explicit).
+        gv_type = gv.type
+        if isinstance(gv_type, CppArrayType) and gv_type.extents:
+            dim_args = ", ".join(gv_type.extents)
+            if gv.init and gv.init != "{0}":
+                init_str = f" = {gv.init}"
+            else:
+                init_str = f"({dim_args})"
+        else:
+            init_str = f" = {gv.init}" if gv.init else " = {0}"
         lines.append(f"{prefix}{emit_type(gv.type)} {gv.name}{init_str};")
     if any(gv.is_static or (gv.init and not gv.is_constexpr) for gv in tu.global_vars):
         lines.append("")

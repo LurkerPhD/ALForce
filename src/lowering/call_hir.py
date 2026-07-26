@@ -63,7 +63,20 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     call_args: List[CppExpression] = []
     temp_counter = 0
 
-    for a in stmt.args:
+    # Build callee param info for assumed-shape detection
+    _callee_hu = next((hu for hu in ctx.all_hir_units
+                       if hu.name.lower() == name), None)
+    if _callee_hu is None:
+        # Search contained procedures too
+        for hu in ctx.all_hir_units:
+            for child in getattr(hu, 'contains', []):
+                if child.name.lower() == name:
+                    _callee_hu = child
+                    break
+            if _callee_hu is not None:
+                break
+
+    for i, a in enumerate(stmt.args):
         ea = _expr(a)
         arg_expr = _lower_arg_expr(ea, ctx)
         abi = getattr(a, 'arg_abi', '') or "scalar"
@@ -84,6 +97,17 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
         call_args.append(wrapped)
         if second is not None:
             call_args.append(second)
+
+        # Add hidden dimension arguments for assumed-shape callee params
+        if _callee_hu and i < len(_callee_hu.params) and hasattr(ea, 'name'):
+            _hp = _callee_hu.params[i]
+            if (isinstance(_hp.cpp_type, _CppArrType)
+                    and _hp.cpp_type.is_assumed_shape):
+                for di in range(len(_hp.cpp_type.extents)):
+                    dim_call = CppFunctionCall(
+                        name=f"{ea.name.lower()}.extent",
+                        args=[CppLiteral(value=str(di))])
+                    call_args.append(dim_call)
 
     # ── Alternate return labels ──
     alt_returns = getattr(stmt, 'alt_return_labels', []) or []

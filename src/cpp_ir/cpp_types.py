@@ -82,6 +82,7 @@ class CppArrayType(CppType):
     lower_bounds: List[str] = field(default_factory=list)
     is_view: bool = False  # True → arr_view (non-owning), False → arr (owning)
     is_assumed_size: bool = False
+    is_assumed_shape: bool = False  # True → Fortran assumed-shape (:), extent unknown
 
 
 # ── String types ────────────────────────────────────────────────────

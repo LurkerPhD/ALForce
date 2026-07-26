@@ -83,7 +83,7 @@ class ParamTypeResolutionPass(Pass):
                                 if d.upper is not None:
                                     extents.append(str(d.upper - lb + 1))
                                 elif d.dim_expr:
-                                    if d.dim_expr == "*":
+                                    if d.dim_expr in ("*", ":"):
                                         extents.append("0")
                                     elif lb != 1:
                                         _s = gs.get(d.dim_expr)
@@ -96,11 +96,13 @@ class ParamTypeResolutionPass(Pass):
                                     extents.append("0")
                                 lower_bounds.append(str(lb))
                             is_assumed = any(d.dim_expr == "*" for d in dims)
+                            is_assumed_shape_flag = any(d.dim_expr == ":" for d in dims)
                             dt = CppArrayType(
                                 element_type=dt,
                                 extents=extents,
                                 lower_bounds=lower_bounds,
-                                is_assumed_size=is_assumed)
+                                is_assumed_size=is_assumed,
+                                is_assumed_shape=is_assumed_shape_flag)
                         declared_types[vname] = dt
                     elif sym.fortran_type:
                         # DIMENSION-only declarations carry "DIMENSION" as
@@ -147,7 +149,7 @@ class ParamTypeResolutionPass(Pass):
                                     if d.upper is not None:
                                         extents.append(str(d.upper - lb + 1))
                                     elif d.dim_expr:
-                                        if d.dim_expr == "*":
+                                        if d.dim_expr in ("*", ":"):
                                             extents.append("0")
                                         elif lb != 1:
                                             _s = gs.get(d.dim_expr)
@@ -160,11 +162,13 @@ class ParamTypeResolutionPass(Pass):
                                         extents.append("0")
                                     lower_bounds.append(str(lb))
                                 is_assumed = any(d.dim_expr == "*" for d in dims)
+                                is_assumed_shape_flag = any(d.dim_expr == ":" for d in dims)
                                 resolved = CppArrayType(
                                     element_type=resolved,
                                     extents=extents,
                                     lower_bounds=lower_bounds,
-                                    is_assumed_size=is_assumed)
+                                    is_assumed_size=is_assumed,
+                                    is_assumed_shape=is_assumed_shape_flag)
                             declared_types[vname] = resolved
 
         # ── Collect implicit types for this unit ──
@@ -227,8 +231,8 @@ class ParamTypeResolutionPass(Pass):
                         if d.upper is not None:
                             extents.append(str(d.upper - lb + 1))
                         elif d.dim_expr:
-                            if d.dim_expr == "*":
-                                # Assumed-size: unknown extent → use "0" (we only need stride)
+                            if d.dim_expr in ("*", ":"):
+                                # Assumed-size or assumed-shape: unknown extent → use "0"
                                 extents.append("0")
                             elif lb != 1:
                                 _s = gs.get(d.dim_expr)
@@ -244,9 +248,11 @@ class ParamTypeResolutionPass(Pass):
                             extents.append("0")
                         lower_bounds.append(str(lb))
                     is_assumed = any(d.dim_expr == "*" for d in local_dims)
+                    is_assumed_shape_flag = any(d.dim_expr == ":" for d in local_dims)
                     hp.cpp_type = CppArrayType(element_type=elem_type, extents=extents,
                                               lower_bounds=lower_bounds,
-                                              is_assumed_size=is_assumed)
+                                              is_assumed_size=is_assumed,
+                                              is_assumed_shape=is_assumed_shape_flag)
                     continue
 
             # 3) EXTERNAL function → void* (function pointer via void* ABI)

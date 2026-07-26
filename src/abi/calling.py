@@ -100,6 +100,27 @@ def expand_void_params(params) -> tuple:
             continue
 
         n = len(p.type.extents)
+
+        # Phase 2b: assumed-shape arrays → f2c::arr with hidden dim params
+        if getattr(p.type, 'is_assumed_shape', False):
+            dim_args = ", ".join(
+                f"_f2c_dim_{p.name}_{di}" for di in range(n))
+            lbs = getattr(p.type, 'lower_bounds', []) or []
+            has_non_std_lb = any(lb != "1" for lb in lbs)
+            if has_non_std_lb and len(lbs) == n:
+                lb_exprs = ", ".join(lbs)
+                deref_lines.append(
+                    f"f2c::arr<{elem_type}, {n}> "
+                    f"{safe_pname}(static_cast<{elem_type}*>({vname}), "
+                    f"std::array<int, {n}>{{{dim_args}}}, "
+                    f"std::array<int, {n}>{{{lb_exprs}}});")
+            else:
+                deref_lines.append(
+                    f"f2c::arr<{elem_type}, {n}> "
+                    f"{safe_pname}(static_cast<{elem_type}*>({vname}), "
+                    f"std::array<int, {n}>{{{dim_args}}});")
+            continue
+
         dim_exprs = ", ".join(p.type.extents)
         # Check if any dimension has non-standard lower bound (not 1)
         lbs = getattr(p.type, 'lower_bounds', []) or []

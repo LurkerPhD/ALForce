@@ -696,6 +696,26 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext) -> CppExpress
                     break
             if callee_entry_params is not None:
                 break
+    # Also search contained procedures (module procedures)
+    callee_contained_params = None
+    if callee_hu is None and callee_entry_params is None:
+        for hu in ctx.all_hir_units:
+            for child in getattr(hu, 'contains', []):
+                if child.name.lower() == name:
+                    callee_contained_params = child.params
+                    break
+            if callee_contained_params is not None:
+                break
+    # Merge: prefer callee_hu.params, then entry params, then contained params
+    def _get_callee_param(i):
+        if callee_hu and i < len(callee_hu.params):
+            return callee_hu.params[i]
+        if callee_entry_params is not None and i < len(callee_entry_params):
+            return callee_entry_params[i]
+        if callee_contained_params is not None and i < len(callee_contained_params):
+            return callee_contained_params[i]
+        return None
+
     is_stmt_func = name in ctx.stmt_func_names
 
     args_with_len: List[CppExpression] = []
@@ -705,11 +725,8 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext) -> CppExpress
         if arg_expr is None:
             arg_expr = CppLiteral(value="")
 
-        is_char_callee = bool(
-            (callee_hu and i < len(callee_hu.params) and callee_hu.params[i].is_assumed_char)
-            or (callee_entry_params is not None and i < len(callee_entry_params)
-                and callee_entry_params[i].is_assumed_char)
-        )
+        _cp_char = _get_callee_param(i)
+        is_char_callee = bool(_cp_char is not None and _cp_char.is_assumed_char)
 
         if is_stmt_func:
             args_with_len.append(arg_expr)
@@ -727,6 +744,17 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext) -> CppExpress
                 else:
                     # Array element/slice → f2c_arg (pass by address)
                     args_with_len.append(CppF2CArg(inner=arg_expr))
+            # Hidden dimension args for assumed-shape callee params
+            _cp_dims = _get_callee_param(i)
+            if (_cp_dims is not None
+                    and isinstance(_cp_dims.cpp_type, _CAT)
+                    and _cp_dims.cpp_type.is_assumed_shape
+                    and hasattr(a, 'name')):
+                _an = a.name.lower()
+                for _di in range(len(_cp_dims.cpp_type.extents)):
+                    args_with_len.append(CppFunctionCall(
+                        name=f"{_an}.extent",
+                        args=[CppLiteral(value=str(_di))]))
             elif a_gs and a_gs.is_assumed_char:
                 args_with_len.append(CppDataRef(inner=arg_expr))
             else:

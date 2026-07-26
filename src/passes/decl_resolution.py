@@ -20,7 +20,7 @@ def _resolve_dim_expr(dim_expr: str, gs: dict) -> str:
     have ``cpp_name`` with a trailing ``_``.  Dimension extents must use the
     resolved name so declarations and references are consistent.
     """
-    if not dim_expr or dim_expr == "*":
+    if not dim_expr or dim_expr in ("*", ":"):
         return dim_expr
     sym = gs.get(dim_expr.lower())
     return sym.cpp_name if (sym and sym.cpp_name) else dim_expr
@@ -124,7 +124,7 @@ class DeclResolutionPass(Pass):
                         if d.upper is not None:
                             extents.append(str(d.upper - lb + 1))
                         elif d.dim_expr:
-                            if d.dim_expr == "*":
+                            if d.dim_expr in ("*", ":"):
                                 extents.append("0")
                             elif lb != 1:
                                 # Symbolic upper bound with non-1 lower bound.
@@ -137,9 +137,11 @@ class DeclResolutionPass(Pass):
                             extents.append("0")
                         lower_bounds.append(str(lb))
                     is_assumed = any(d.dim_expr == "*" for d in sym.dimensions)
+                    is_assumed_shape_flag = any(d.dim_expr == ":" for d in sym.dimensions)
                     sym.cpp_type = CppArrayType(element_type=sym.cpp_type, extents=extents,
                                                 lower_bounds=lower_bounds,
-                                                is_assumed_size=is_assumed)
+                                                is_assumed_size=is_assumed,
+                                                is_assumed_shape=is_assumed_shape_flag)
 
         # ── Also handle arrays where cpp_type is None but fortran_type is set ──
         # (e.g. subroutine params declared as "complex :: x(*)" which leave cpp_type=None)
@@ -157,7 +159,7 @@ class DeclResolutionPass(Pass):
                         if d.upper is not None:
                             extents.append(str(d.upper - lb + 1))
                         elif d.dim_expr:
-                            if d.dim_expr == "*":
+                            if d.dim_expr in ("*", ":"):
                                 extents.append("0")
                             elif lb != 1:
                                 dim_name = _resolve_dim_expr(d.dim_expr, gs)
@@ -168,9 +170,11 @@ class DeclResolutionPass(Pass):
                             extents.append("0")
                         lower_bounds.append(str(lb))
                     is_assumed = any(d.dim_expr == "*" for d in sym.dimensions)
+                    is_assumed_shape_flag = any(d.dim_expr == ":" for d in sym.dimensions)
                     sym.cpp_type = CppArrayType(
                         element_type=elem_type, extents=extents,
-                        lower_bounds=lower_bounds, is_assumed_size=is_assumed)
+                        lower_bounds=lower_bounds, is_assumed_size=is_assumed,
+                        is_assumed_shape=is_assumed_shape_flag)
 
         # ── Cray pointee view type ──
         # Only wrap pointees with actual array dimensions as CppArrayType.

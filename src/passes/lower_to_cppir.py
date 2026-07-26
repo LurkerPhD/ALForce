@@ -904,6 +904,13 @@ class LowerToCppIRPass(Pass):
                     name=f"_f2c_len_{hp.name.lower()}",
                     type=CppFundamentalType("f2c_len", 4),
                     is_void_ptr=False, is_assumed_char=False))
+            # Assumed-shape: add hidden dimension parameters
+            if isinstance(cpp_type, CppArrayType) and cpp_type.is_assumed_shape:
+                for di in range(len(cpp_type.extents)):
+                    params.append(CppParam(
+                        name=f"_f2c_dim_{hp.name.lower()}_{di}",
+                        type=CppFundamentalType("f2c_integer", ctx.int_width),
+                        is_void_ptr=False, is_assumed_char=False))
 
         self._finalize_params(params, name, ctx)
 

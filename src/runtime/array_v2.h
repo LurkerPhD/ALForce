@@ -413,6 +413,11 @@ struct arr {
             for (int i = 0; i < n; i++) _start[i] = src(i + 1);
             return *this;
         }
+        // Scalar assignment: arr(2:4) = val → broadcasts scalar to all elements
+        slice_proxy& operator=(T val) {
+            for (int i = 0; i < _count; i++) _start[i] = val;
+            return *this;
+        }
         int size() const { return _count; }
         int capacity() const { return _count; }
         T* data() { return _start; }

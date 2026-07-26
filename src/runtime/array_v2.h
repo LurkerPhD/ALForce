@@ -261,6 +261,20 @@ struct arr {
     const T* data() const { return _is_view() ? _view_ptr : _data.data(); }
     T* data() { return _is_view() ? _view_ptr : _data.data(); }
 
+    // ── View pointer rebind (Cray pointer support) ──
+    // Update view pointer + dimensions to point to new memory.
+    // The array remains a non-owning view after this call.
+    void set_ptr(T* src, std::array<int, N> dims) {
+        _view_ptr = src;
+        _dims = dims;
+        _lb.fill(1);
+    }
+
+    // Overload: update view pointer only, keep existing dimensions.
+    void set_ptr(T* src) {
+        _view_ptr = src;
+    }
+
     // ── Resize (owning only) ──
     int resize(int n) {
         if (_is_view()) return 1;

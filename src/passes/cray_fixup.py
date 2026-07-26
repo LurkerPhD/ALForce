@@ -23,15 +23,13 @@ from typing import List, Optional, Any
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.nodes import (CppTranslationUnit, CppFunction,
     CppVarDecl, CppExprStmt, CppStatement, CppWriteStmt)
-from src.cpp_ir.cpp_types import (CppFundamentalType, CppArrayType,
-    CppType as CppTypeClass)
+from src.cpp_ir.cpp_types import CppArrayType
 from src.cpp_ir.expressions import (
     CppReinterpretCast, CppStaticCast, CppDataRef, CppVariableRef,
     CppBinaryOp, CppUnaryOp, CppFunctionCall, CppArrayRef,
     CppTemplateInstantiation, CppLiteral, CppDeref,
     CppAddrOf, CppMemberAccess, CppExpression)
 from src.abi.mangle import safe_ident as _safe_ident
-from src.cpp_ir.emitter import emit_type
 
 
 class CrayPointerFixupPass(Pass):
@@ -85,6 +83,9 @@ class CrayPointerFixupPass(Pass):
                 if m:
                     loc_targets[m.group(1).lower()] = m.group(2).lower()
 
+        ptr_to_pointee = {pn: n for n, pn in cray_entries}
+
+        # Phase 1a: handle primary pointer fixups
         for pointee_name, ptr_name in cray_entries:
             safe_ptr = _safe_ident(ptr_name)
             safe_pointee = _safe_ident(pointee_name)
@@ -94,6 +95,35 @@ class CrayPointerFixupPass(Pass):
                                         ptr_name, loc_targets)
             else:
                 self._fixup_malloc_pointer(body, safe_ptr, safe_pointee)
+
+        # Phase 1b: for array pointees with LOC, also insert set_ptr after
+        # the malloc statement (if any) BEFORE the first LOC. This handles
+        # the pattern: ptr1 = malloc(...); ... ; ptr1 = loc(b) where the
+        # pointee is used between malloc and the first LOC.
+        for pointee_name, ptr_name in cray_entries:
+            if not self._is_scalar_pointee(pointee_name) and ptr_name.lower() in loc_targets:
+                safe_ptr = _safe_ident(ptr_name)
+                safe_pointee = _safe_ident(pointee_name)
+                self._fixup_malloc_pointer(body, safe_ptr, safe_pointee)
+
+        # Phase 2: add set_ptr calls after subsequent LOCs (not caught by
+        # Phase 1 because they have complex args like loc(b(2,2))).
+        # These LOCs still have f2c::loc(...) form since Phase 1 only
+        # rewrites simple loc(word) patterns.
+        for i in range(len(body) - 1, -1, -1):
+            s = body[i]
+            if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
+                rendered = s.expr_obj.render() if callable(s.expr_obj.render) else ""
+                m = re.match(r'(\w+)\s*=\s*f2c::loc\s*\(', rendered)
+                if m:
+                    pn = m.group(1).lower()
+                    if pn in ptr_to_pointee:
+                        ptee_name = ptr_to_pointee[pn]
+                        if not self._is_scalar_pointee(ptee_name):
+                            set_ptr_stmt = self._build_pointee_set_ptr(
+                                ptee_name, _safe_ident(pn))
+                            if set_ptr_stmt:
+                                body.insert(i + 1, set_ptr_stmt)
 
     def _is_scalar_pointee(self, pointee_name: str) -> bool:
         """Check if a Cray pointee is a scalar (no real array dimensions).
@@ -169,6 +199,73 @@ class CrayPointerFixupPass(Pass):
         if hasattr(ct, 'name') and ct.name:
             return ct.name
         return "f2c_integer"
+
+    def _resolve_symbolic_dim(self, dim_expr: str) -> Optional[str]:
+        """Resolve a symbolic dimension expression (e.g. a PARAMETER name)
+        to its numeric value from the symbol table.
+        
+        For example, maxproc=512 is stored as a PARAMETER in global_symbols.
+        """
+        if not dim_expr:
+            return None
+        sym = self._gs.get(dim_expr.lower())
+        if sym and sym.is_parameter and sym.init_value is not None:
+            iv = sym.init_value
+            if isinstance(iv, (int, str)):
+                return str(iv)
+        return None
+
+    def _build_pointee_set_ptr(self, pointee_name: str,
+                                safe_ptr: str) -> Optional[CppExprStmt]:
+        """Build a.set_ptr(reinterpret_cast<T*>(ptr1), {dims}) expression."""
+        sym = self._gs.get(pointee_name.lower())
+        if not sym:
+            return None
+        if self._is_scalar_pointee(pointee_name):
+            return None  # Scalar pointees use dereference, not set_ptr
+
+        elem_name = self._get_pointee_type_name(pointee_name) or "f2c_integer"
+
+        # Get extents from pointee's cpp_type (set by SymbolCollectorPass).
+        # Resolve symbolic dimension expressions (e.g. "maxproc" → 512).
+        pointee_type = getattr(sym, 'cpp_type', None)
+        if isinstance(pointee_type, CppArrayType) and pointee_type.extents:
+            raw_extents = pointee_type.extents
+        else:
+            raw_extents = ["0"]
+
+        # Try to resolve symbolic extents using HirDim.dim_expr
+        hdims = getattr(sym, 'dimensions', None)
+        extents = []
+        for i, e in enumerate(raw_extents):
+            if e == "0" and hdims and i < len(hdims):
+                de = getattr(hdims[i], 'dim_expr', '')
+                if de:
+                    resolved = self._resolve_symbolic_dim(de)
+                    if resolved:
+                        extents.append(resolved)
+                        continue
+            extents.append(e)
+
+        # Build pointer expression:
+        # reinterpret_cast<T*>(static_cast<std::intptr_t>(ptr1))
+        ptr_expr = CppReinterpretCast(
+            target_type=f"{elem_name}*",
+            inner=CppStaticCast(
+                target_type="std::intptr_t",
+                inner=CppVariableRef(name=safe_ptr)))
+
+        # Build dims expression: std::array<int, N>{ext0, ext1, ...}
+        dim_expr = CppTemplateInstantiation(
+            template_name="std::array",
+            template_args=["int", str(len(extents))],
+            ctor_args=[CppLiteral(value=e) for e in extents])
+
+        # Build: a.set_ptr(ptr_expr, dim_expr)
+        safe_pointee = _safe_ident(pointee_name)
+        return CppExprStmt(expr_obj=CppFunctionCall(
+            name=f"{safe_pointee}.set_ptr",
+            args=[ptr_expr, dim_expr]))
 
     def _replace_pointee_refs_in_body(self, body: list,
                                        pointee_name: str, safe_ptr: str):
@@ -278,23 +375,10 @@ class CrayPointerFixupPass(Pass):
             self._replace_pointee_refs_in_body(body, safe_pointee, safe_ptr)
             return
 
-        # ── Array pointee (existing logic) ──
-        pointee_decl = next((s for s in body
-            if isinstance(s, CppVarDecl) and s.name.lower() == safe_pointee.lower()), None)
-        if not pointee_decl:
-            return
-
-        if isinstance(pointee_decl.type, CppArrayType):
-            elem_t = pointee_decl.type.element_type
-            extent = pointee_decl.type.extents[0] if pointee_decl.type.extents else "1"
-        else:
-            elem_t = CppFundamentalType("f2c_integer", 4)
-            extent = "1"
-
-        elem_name = emit_type(elem_t)
-
-        # Remove owning declaration
-        body[:] = [s for s in body if s is not pointee_decl]
+        # ── Array pointee ──
+        # Keep the original f2c::arr<..., N> a; declaration in place.
+        # After the LOC rewrite, insert a.set_ptr(reinterpret_cast<T*>(ptr1), dims)
+        # to bind the array view to the new pointer location.
 
         # Rewrite LOC: p = f2c::loc(buf) → reinterpret_cast
         for s in body:
@@ -318,33 +402,21 @@ class CrayPointerFixupPass(Pass):
                                 inner=CppAddrOf(
                                     inner=CppVariableRef(name=safe_target))))
 
-        # Insert view declaration after the LOC rewrite
-        view_decl = CppVarDecl(
-            name=safe_pointee,
-            type=CppFundamentalType("auto", 0),
-            init_expr=CppTemplateInstantiation(
-                template_name="f2c::arr",
-                template_args=[elem_name, "1"],
-                ctor_args=[
-                    CppReinterpretCast(
-                        target_type=f"{elem_name}*",
-                        inner=CppStaticCast(
-                            target_type="std::intptr_t",
-                            inner=CppVariableRef(name=safe_ptr))),
-                    CppTemplateInstantiation(
-                        template_name="std::array",
-                        template_args=["int", "1"],
-                        ctor_args=[CppLiteral(value=extent)])
-                ]))
-        loc_pos = -1
-        for i, s in enumerate(body):
-            if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
-                rendered = s.expr_obj.render() if callable(s.expr_obj.render) else ""
-                if isinstance(rendered, str) and rendered.startswith(
-                        f"{safe_ptr} = reinterpret_cast<f2c_i8>({safe_target}.data())"):
-                    loc_pos = i + 1
-                    break
-        body.insert(loc_pos if loc_pos > 0 else 0, view_decl)
+        # Insert set_ptr after the LOC rewrite so the view uses the new pointer
+        set_ptr_stmt = self._build_pointee_set_ptr(safe_pointee, safe_ptr)
+        if set_ptr_stmt:
+            loc_pos = -1
+            for i, s in enumerate(body):
+                if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
+                    rendered = s.expr_obj.render() if callable(s.expr_obj.render) else ""
+                    if isinstance(rendered, str) and (
+                            rendered.startswith(
+                                f"{safe_ptr} = reinterpret_cast<f2c_i8>({safe_target}.data())")
+                            or rendered.startswith(
+                                f"{safe_ptr} = reinterpret_cast<f2c_i8>(&{safe_target})")):
+                        loc_pos = i + 1
+                        break
+            body.insert(loc_pos if loc_pos > 0 else 0, set_ptr_stmt)
 
     def _fixup_malloc_pointer(self, body: list, safe_ptr: str, safe_pointee: str):
         """Fixup a Cray pointer assigned via malloc/alloc."""
@@ -356,16 +428,16 @@ class CrayPointerFixupPass(Pass):
         # For scalar pointees, replace references with derefs through the pointer.
         # This handles the case where the pointer is set externally (e.g., via COMMON
         # by a subroutine call) — every use of the pointee reads through the pointer.
-        if self._is_scalar_pointee(safe_pointee) or not pointee_decl.init:
+        if self._is_scalar_pointee(safe_pointee):
             self._replace_pointee_refs_in_body(body, safe_pointee, safe_ptr)
             return
 
-        fixup_stmt = CppExprStmt(expr_obj=CppBinaryOp(
-            left=CppVariableRef(name=safe_ptr),
-            op=" = ",
-            right=CppReinterpretCast(
-                target_type="f2c_i8",
-                inner=CppDataRef(inner=CppVariableRef(name=safe_pointee)))))
+        # ── Array pointee ──
+        # Keep the original f2c::arr<..., N> a; declaration in place.
+        # Insert a.set_ptr(reinterpret_cast<T*>(ptr1), dims) after malloc/alloc.
+        set_ptr_stmt = self._build_pointee_set_ptr(safe_pointee, safe_ptr)
+        if not set_ptr_stmt:
+            return
 
         # Insert after malloc/alloc statement
         insert_pos = None
@@ -374,8 +446,9 @@ class CrayPointerFixupPass(Pass):
             if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
                 text = s.expr_obj.render() if callable(s.expr_obj.render) else str(s.expr_obj)
                 if text.startswith(f"{safe_ptr} = f2c::fortran_malloc") or \
-                   text.startswith(f"{safe_ptr} = f2c::fortran_alloc"):
+                   text.startswith(f"{safe_ptr} = f2c::fortran_alloc") or \
+                   text.startswith(f"{safe_ptr} = f2c::malloc"):
                     insert_pos = i + 1
                     break
         if insert_pos is not None:
-            body.insert(insert_pos, fixup_stmt)
+            body.insert(insert_pos, set_ptr_stmt)

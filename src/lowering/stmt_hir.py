@@ -531,14 +531,37 @@ def _lower_hir_do(stmt, hu, ctx: LowerContext, declared: dict,
     if stmt.terminal_label and not is_shared and not body_has_goto_to(body, stmt.terminal_label):
         body = [s for s in body if not (isinstance(s, CppLabel) and s.label == stmt.terminal_label)]
 
+    # Helper: wrap for-construct in construct-name labels for CYCLE/EXIT.
+    # For counted DO (for-loop):  { loop; f2c_exit_{name}: ; } f2c_continue_{name}: ;
+    #   - EXIT goto f2c_exit_{name} → exits scoped loop
+    #   - CYCLE goto f2c_continue_{name} → goes past scope (pre-existing, may be suboptimal for FOR)
+    def _wrap_construct_name_for(stmts: List[CppStatement], cname: str) -> List[CppStatement]:
+        if not cname:
+            return stmts
+        scope_body = stmts + [CppLabel(name=f"f2c_exit_{cname}"), CppExprStmt(expr_obj=CppLiteral(value=""))]
+        return [CppCompound(stmts=scope_body), CppLabel(name=f"f2c_continue_{cname}")]
+
+    # Helper: wrap while-construct in construct-name labels for CYCLE/EXIT.
+    # For while loops:  f2c_continue_{name}: ; while(...){ } f2c_exit_{name}: ;
+    #   - CYCLE goto f2c_continue_{name} → jumps to start of loop (re-evaluates condition)
+    #   - EXIT  goto f2c_exit_{name} → jumps past loop
+    def _wrap_construct_name_while(stmts: List[CppStatement], cname: str) -> List[CppStatement]:
+        if not cname:
+            return stmts
+        return ([CppLabel(name=f"f2c_continue_{cname}")]
+                + stmts
+                + [CppLabel(name=f"f2c_exit_{cname}"), CppExprStmt(expr_obj=CppLiteral(value=""))])
+
     # DO WHILE
     if stmt.is_do_while and stmt.while_condition:
         cond = lower_expr(stmt.while_condition, ctx)
-        return [CppWhile(cond_obj=cond or CppLiteral(value="true"), body=body)]
+        result = [CppWhile(cond_obj=cond or CppLiteral(value="true"), body=body)]
+        return _wrap_construct_name_while(result, stmt.construct_name)
 
     # Infinite DO (no loop variable) → while (true)
     if not stmt.var_name:
-        return [CppWhile(cond_obj=CppLiteral(value="true"), body=body)]
+        result = [CppWhile(cond_obj=CppLiteral(value="true"), body=body)]
+        return _wrap_construct_name_while(result, stmt.construct_name)
 
     var = stmt.var_name.lower()
     start_s = expr_to_str(stmt.start, ctx) if stmt.start else "1"
@@ -580,14 +603,7 @@ def _lower_hir_do(stmt, hu, ctx: LowerContext, declared: dict,
         loop = CppFor(init=init, cond_obj=loop_cond, incr=incr, body=body)
         result = [loop]
 
-    # Wrap in construct-name scope if applicable
-    cname = stmt.construct_name
-    if cname:
-        # Scope: { loop; f2c_exit_{name}: ; } f2c_continue_{name}: ;
-        scope_body = result + [CppLabel(name=f"f2c_exit_{cname}"), CppExprStmt(expr_obj=CppLiteral(value=""))]
-        result = [CppCompound(stmts=scope_body), CppLabel(name=f"f2c_continue_{cname}")]
-
-    return result
+    return _wrap_construct_name_for(result, stmt.construct_name)
 
 
 def _lower_hir_select_case(stmt, hu, ctx: LowerContext, declared: dict,

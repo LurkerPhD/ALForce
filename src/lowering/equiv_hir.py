@@ -164,6 +164,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
             continue
         primary = group[0].get("name", "") if isinstance(group[0], dict) else ""
         primary_low = primary.lower()
+        primary_idx = group[0].get("indices", []) if isinstance(group[0], dict) else []
         for member in group[1:]:
             mname = member.get("name", "") if isinstance(member, dict) else ""
             if not mname:
@@ -174,7 +175,15 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
             if (isinstance(prim_type, CppStringType) and isinstance(alias_type, CppStringType)
                     and prim_type.length != alias_type.length):
                 char_equiv_groups.add((primary_low, mlow))
-                aliased_names.add(primary_low)
+                # Only remove the primary's declaration when it has no indices.
+                # The char_equiv re-declaration path (line 395) handles cases
+                # without indices by creating a buffer + re-declaring both primary
+                # and alias. When the primary has indices (e.g. C(1)), the alias
+                # is handled by other code paths that still reference the primary
+                # by name — removing its declaration would cause undefined-variable
+                # errors in the generated C++.
+                if not primary_idx:
+                    aliased_names.add(primary_low)
 
     # Remove CppVarDecl for aliased names (they become reference aliases)
     body_stmts[:] = [s for s in body_stmts

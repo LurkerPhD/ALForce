@@ -1,5 +1,6 @@
 """
-HollerithResolvePass — convert HOLLERITH to CHARACTER for CHARACTER targets.
+HollerithResolvePass — convert HOLLERITH to CHARACTER for CHARACTER targets;
+annotate HOLLERITH with target cpp_type for numeric targets.
 
 In Fortran, a Hollerith constant (``nH...``) can initialize both INTEGER and
 CHARACTER variables:
@@ -8,8 +9,10 @@ CHARACTER variables:
   (handled by ``CharToHollerithPass`` + runtime ``f2c::hollerith<T>``).
 * For CHARACTER targets: the content is just a plain string literal.
 
-This pass scans DATA statement pairs and converts HOLLERITH literals to
-CHARACTER literals when the target variable is of CHARACTER type.
+This pass scans DATA statement pairs and:
+  - Converts HOLLERITH literals to CHARACTER literals for CHARACTER targets.
+  - Annotates HOLLERITH literals with the target cpp_type for numeric targets,
+    so lowering produces ``f2c::hollerith<f2c_real>(...)`` when appropriate.
 
 Must run after ``CharToHollerithPass`` (which handles the reverse:
 CHARACTER→INTEGER → HOLLERITH) and before ``LowerToCppIRPass``.
@@ -23,7 +26,7 @@ from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.nodes import (
     HirUnit, HirDataStmt, HirDataPair, HirLiteral,
 )
-from src.cpp_ir.cpp_types import CppStringType, CppArrayType
+from src.cpp_ir.cpp_types import CppStringType, CppArrayType, CppFundamentalType
 
 
 # ── Helpers ──────────────────────────────────────────────────────
@@ -39,6 +42,15 @@ def _is_character_type(cpp_type: Any) -> bool:
     if isinstance(cpp_type, CppArrayType):
         return _is_character_type(cpp_type.element_type)
     return False
+
+
+def _is_numeric_fundamental(cpp_type: Any) -> bool:
+    """Check if a CppType is a numeric fundamental type (integer or float)."""
+    if not isinstance(cpp_type, CppFundamentalType):
+        return False
+    name = cpp_type.name or ""
+    return (name in ("f2c_integer",) or name.startswith("f2c_i") or
+            name.startswith("f2c_r") or name == "f2c_double")
 
 
 def _is_hollerith_literal(expr: Any) -> bool:
@@ -68,9 +80,13 @@ def _hollerith_to_character(expr: HirLiteral) -> HirLiteral:
 
 
 def _resolve_pair(pair: HirDataPair, global_symbols: dict) -> bool:
-    """Resolve HOLLERITH literals for a DATA pair targeting a CHARACTER var.
+    """Resolve HOLLERITH literals for a DATA pair.
 
-    Returns True if any conversion was performed.
+    For CHARACTER targets: convert HOLLERITH→CHARACTER literal.
+    For numeric targets (INTEGER/REAL): annotate HOLLERITH with target cpp_type
+    so lowering uses the correct template parameter.
+
+    Returns True if any conversion/annotation was performed.
     """
     target_base = pair.target.split('(')[0].lower() if '(' in pair.target else pair.target.lower()
     sym = global_symbols.get(target_base)
@@ -78,26 +94,39 @@ def _resolve_pair(pair: HirDataPair, global_symbols: dict) -> bool:
         return False
 
     cpp_type = getattr(sym, 'cpp_type', None)
-    if cpp_type is None or not _is_character_type(cpp_type):
+    if cpp_type is None:
         return False
 
     converted = False
 
-    # Convert single value
-    if pair.value is not None and _is_hollerith_literal(pair.value):
-        pair.value = _hollerith_to_character(pair.value)
-        converted = True
+    if _is_character_type(cpp_type):
+        # CHARACTER target: convert HOLLERITH → CHARACTER
+        if pair.value is not None and _is_hollerith_literal(pair.value):
+            pair.value = _hollerith_to_character(pair.value)
+            converted = True
 
-    # Convert array values
-    if pair.array_values:
-        new_vals = []
-        for av in pair.array_values:
-            if _is_hollerith_literal(av):
-                new_vals.append(_hollerith_to_character(av))
-                converted = True
-            else:
-                new_vals.append(av)
-        pair.array_values = new_vals
+        # Convert array values
+        if pair.array_values:
+            new_vals = []
+            for av in pair.array_values:
+                if _is_hollerith_literal(av):
+                    new_vals.append(_hollerith_to_character(av))
+                    converted = True
+                else:
+                    new_vals.append(av)
+            pair.array_values = new_vals
+
+    elif _is_numeric_fundamental(cpp_type):
+        # Numeric target: annotate HOLLERITH with target cpp_type
+        if pair.value is not None and _is_hollerith_literal(pair.value):
+            pair.value.cpp_type = cpp_type
+            converted = True
+
+        if pair.array_values:
+            for av in pair.array_values:
+                if _is_hollerith_literal(av):
+                    av.cpp_type = cpp_type
+                    converted = True
 
     return converted
 

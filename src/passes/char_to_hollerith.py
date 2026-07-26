@@ -1,32 +1,36 @@
 """
-CharToHollerithPass — detect CHARACTER literal → INTEGER assignment.
+CharToHollerithPass — detect CHARACTER literal → INTEGER/REAL assignment or
+comparison, and convert the CHARACTER literal to a HOLLERITH literal.
 
-In Fortran, assigning a character literal to an integer variable is a
+In Fortran, assigning a character literal to an integer or real variable is a
 Hollerith-style assignment: the character bytes are packed into the
-integer variable's storage.  For example::
+variable's storage.  For example::
 
     INTEGER NM1
-    NM1 = 'RBE1'   ! pack "RBE1" into the integer
+    NM1 = 'RBE1'     ! pack "RBE1" into the integer
+    REAL RA
+    RA = "4H1234"    ! pack "1234" into the real
+    IF (RA == "4H1234") THEN ... ENDIF
 
-This pass detects such assignments in the HIR and converts the
+This pass detects such assignments and comparisons in the HIR and converts the
 CHARACTER literal to a HOLLERITH literal so the downstream lowering
-produces ``f2c::hollerith<f2c_integer>("RBE1")``.
+produces ``f2c::hollerith<T>("...")`` with the correct type T.
 
 Must run after ``DeclResolutionPass`` — all ``HirSymbol.cpp_type``
 must be fully resolved.  Runs before ``LowerToCppIRPass``.
 """
 
 from __future__ import annotations
-from typing import Any
+from typing import Any, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.nodes import (
-    HirUnit, HirAssignment, HirLiteral, HirVariable, HirExpr,
+    HirUnit, HirAssignment, HirLiteral, HirVariable, HirExpr, HirBinaryOp,
 )
 from src.cpp_ir.cpp_types import CppFundamentalType
 
 
-# ── Helper ─────────────────────────────────────────────────────────
+# ── Type helpers ──────────────────────────────────────────────────
 
 def _is_integer_fundamental(cpp_type: Any) -> bool:
     """Check if a CppType is a fundamental integer type."""
@@ -37,12 +41,28 @@ def _is_integer_fundamental(cpp_type: Any) -> bool:
     return name in ("f2c_integer",) or name.startswith("f2c_i")
 
 
-def _is_hollerith_candidate(assignment: HirAssignment,
-                            global_symbols: dict) -> bool:
-    """Check if this assignment is a CHARACTER→INTEGER Hollerith candidate.
+def _is_float_fundamental(cpp_type: Any) -> bool:
+    """Check if a CppType is a fundamental floating-point type."""
+    if not isinstance(cpp_type, CppFundamentalType):
+        return False
+    name = cpp_type.name or ""
+    # f2c_real, f2c_r4, f2c_r8, f2c_r16, f2c_double
+    return name.startswith("f2c_r") or name == "f2c_double"
+
+
+def _is_numeric_fundamental(cpp_type: Any) -> bool:
+    """Check if a CppType is a numeric (integer or float) type."""
+    return _is_integer_fundamental(cpp_type) or _is_float_fundamental(cpp_type)
+
+
+# ── Assignment check ──────────────────────────────────────────────
+
+def _is_hollerith_assignment_candidate(assignment: HirAssignment,
+                                       global_symbols: dict) -> bool:
+    """Check if this assignment is a CHARACTER→numeric Hollerith candidate.
 
     Returns True when:
-      - target is a HirVariable with an integer cpp_type
+      - target is a HirVariable with a numeric (integer or float) cpp_type
       - value is a HirLiteral with lit_type == "CHARACTER"
     """
     target = assignment.target
@@ -58,16 +78,68 @@ def _is_hollerith_candidate(assignment: HirAssignment,
     if lit_type != "CHARACTER":
         return False
 
-    # Check target symbol: must be an integer type
+    # Check target symbol: must be a numeric type (integer or float)
     raw_name = target.name.lower()
     sym = global_symbols.get(raw_name)
     if sym is None:
         return False
-    if not _is_integer_fundamental(sym.cpp_type):
+    if not _is_numeric_fundamental(sym.cpp_type):
         return False
 
     return True
 
+
+# ── Expression check (binary ops) ─────────────────────────────────
+
+def _is_hollerith_expr_candidate(binop: HirBinaryOp,
+                                 global_symbols: dict) -> bool:
+    """Check if a HirBinaryOp has a CHARACTER literal vs numeric variable.
+
+    Returns True when one operand is a HirVariable with numeric type and
+    the other is a HirLiteral with CHARACTER type.
+    """
+    left, right = binop.left, binop.right
+
+    # (numeric var OP character literal)
+    if isinstance(left, HirVariable) and isinstance(right, HirLiteral):
+        lit_type = (right.lit_type or "").upper()
+        if lit_type != "CHARACTER":
+            return False
+        raw_name = left.name.lower()
+        sym = global_symbols.get(raw_name)
+        if sym is not None and _is_numeric_fundamental(sym.cpp_type):
+            return True
+
+    # (character literal OP numeric var)
+    if isinstance(right, HirVariable) and isinstance(left, HirLiteral):
+        lit_type = (left.lit_type or "").upper()
+        if lit_type != "CHARACTER":
+            return False
+        raw_name = right.name.lower()
+        sym = global_symbols.get(raw_name)
+        if sym is not None and _is_numeric_fundamental(sym.cpp_type):
+            return True
+
+    return False
+
+
+def _get_expr_target_type(binop: HirBinaryOp,
+                          global_symbols: dict) -> CppFundamentalType:
+    """Get the numeric target cpp_type from the variable side of a binary op.
+
+    Assumes _is_hollerith_expr_candidate returned True.
+    """
+    left, right = binop.left, binop.right
+    for side in (left, right):
+        if isinstance(side, HirVariable):
+            raw_name = side.name.lower()
+            sym = global_symbols.get(raw_name)
+            if sym is not None and _is_numeric_fundamental(sym.cpp_type):
+                return sym.cpp_type
+    return None
+
+
+# ── Literal transformation ────────────────────────────────────────
 
 def _char_value_to_hollerith(char_literal: HirLiteral) -> str:
     """Convert a CHARACTER literal value to ``NHRBE1`` Hollerith format.
@@ -88,38 +160,79 @@ def _char_value_to_hollerith(char_literal: HirLiteral) -> str:
     return f"{count}H{s}"
 
 
-def _transform_assignment(assignment: HirAssignment, global_symbols: dict) -> None:
-    """Transform a CHARACTER→INTEGER assignment in-place.
+def _transform_literal(literal: HirLiteral, target_cpp_type: CppFundamentalType) -> None:
+    """Transform a CHARACTER HirLiteral to HOLLERITH in-place.
 
-    Changes the value ``HirLiteral.lit_type`` from ``"CHARACTER"`` to
-    ``"HOLLERITH"`` and reformats the value to ``NHRBE1`` format so the
-    downstream lowering produces ``f2c::hollerith<f2c_integer>(...)``.
+    Sets ``lit_type`` to ``"HOLLERITH"``, reformats the value, and
+    stores the target ``cpp_type`` so lowering picks the right template.
     """
+    literal.lit_type = "HOLLERITH"
+    literal.value = _char_value_to_hollerith(literal)
+    literal.cpp_type = target_cpp_type
+
+
+def _transform_assignment(assignment: HirAssignment, global_symbols: dict) -> None:
+    """Transform a CHARACTER→numeric assignment in-place."""
     value = assignment.value
     if not isinstance(value, HirLiteral):
         return
 
-    value.lit_type = "HOLLERITH"
-    value.value = _char_value_to_hollerith(value)
+    raw_name = assignment.target.name.lower()
+    sym = global_symbols.get(raw_name)
+    if sym is None:
+        return
+
+    _transform_literal(value, sym.cpp_type)
+
+
+# ── Expression walk ───────────────────────────────────────────────
+
+def _walk_expr(expr: HirExpr, global_symbols: dict) -> int:
+    """Recursively walk an expression, converting CHARACTER literals in
+    binary operations that have a numeric operand.
+
+    Returns the number of conversions performed.
+    """
+    if isinstance(expr, HirBinaryOp):
+        if _is_hollerith_expr_candidate(expr, global_symbols):
+            target_type = _get_expr_target_type(expr, global_symbols)
+            # Find the CHARACTER literal side and convert it
+            left, right = expr.left, expr.right
+            for side in (left, right):
+                if isinstance(side, HirLiteral) and \
+                   (side.lit_type or "").upper() == "CHARACTER":
+                    _transform_literal(side, target_type)
+                    return 1
+        # Recurse into both sides
+        result = 0
+        result += _walk_expr(expr.left, global_symbols)
+        result += _walk_expr(expr.right, global_symbols)
+        return result
+    return 0
 
 
 # ── Pass ──────────────────────────────────────────────────────────
 
 class CharToHollerithPass(Pass):
-    """Detect CHARACTER→INTEGER assignments and convert to Hollerith constants.
+    """Detect CHARACTER→INTEGER/REAL assignments/comparisons and convert
+    to Hollerith constants.
 
     In Fortran::
 
         INTEGER nm1
         nm1 = 'RBE1'   ! Hollerith: pack "RBE1" into integer storage
+        REAL ra
+        ra = "4H1234"  ! Hollerith: pack "1234" into real storage
+        IF (ra == "4H1234") THEN ... ENDIF
 
     After this pass, the HIR literal is tagged ``HOLLERITH`` and the
-    lowering ``_lower_literal`` produces ``f2c::hollerith<f2c_integer>("RBE1")``.
+    lowering ``_lower_literal`` produces ``f2c::hollerith<T>("...")``
+    where T matches the target variable type.
     """
 
     name = "char-to-hollerith"
     description = (
-        "Detect CHARACTER literal → INTEGER assignment "
+        "Detect CHARACTER literal → INTEGER/REAL assignment or comparison "
         "and convert to HOLLERITH representation"
     )
     input_type = dict
@@ -129,7 +242,7 @@ class CharToHollerithPass(Pass):
     preserves: Set[str] = set()
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
-        """Walk HIR units and transform CHARACTER→INTEGER assignments."""
+        """Walk HIR units and transform CHARACTER→numeric assignments/comparisons."""
         hir_units: list = ctx.hir_units
         global_symbols = ctx.global_symbols
 
@@ -139,13 +252,30 @@ class CharToHollerithPass(Pass):
         transformed = 0
 
         def _walk_body(body: list) -> None:
-            """Recursively walk a body list, transforming assignments."""
+            """Recursively walk a body list, transforming statements and expressions."""
             nonlocal transformed
             for stmt in body:
+                # Handle assignments
                 if isinstance(stmt, HirAssignment):
-                    if _is_hollerith_candidate(stmt, global_symbols):
+                    if _is_hollerith_assignment_candidate(stmt, global_symbols):
                         _transform_assignment(stmt, global_symbols)
                         transformed += 1
+                # Walk expressions embedded in statements (e.g., IF conditions)
+                for attr in ('condition', 'start', 'end', 'step',
+                             'while_condition', 'computed_expr',
+                             'expression', 'low', 'high',
+                             'target_substr_lo', 'target_substr_hi',
+                             'file_expr'):
+                    child_expr = getattr(stmt, attr, None)
+                    if isinstance(child_expr, HirExpr):
+                        transformed += _walk_expr(child_expr, global_symbols)
+                # Walk expression lists (I/O lists, etc.)
+                for attr in ('io_list',):
+                    expr_list = getattr(stmt, attr, None)
+                    if isinstance(expr_list, list):
+                        for child_expr in expr_list:
+                            if isinstance(child_expr, HirExpr):
+                                transformed += _walk_expr(child_expr, global_symbols)
                 # Walk nested bodies (IF blocks, DO loops, etc.)
                 for attr in ('then_body', 'else_body', 'body'):
                     children = getattr(stmt, attr, None)
@@ -159,6 +289,6 @@ class CharToHollerithPass(Pass):
                 _walk_body(contained.body)
 
         if transformed:
-            print(f"  [char-to-hollerith] {transformed} assignment(s) converted")
+            print(f"  [char-to-hollerith] {transformed} assignment(s)/expr(s) converted")
 
         return PassResult.success(input_data)

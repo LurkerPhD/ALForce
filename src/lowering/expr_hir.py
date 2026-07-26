@@ -122,6 +122,31 @@ def lower_expr(expr, ctx: LowerContext) -> Optional[CppExpression]:
 # Literal
 # ═══════════════════════════════════════════════════════════════════
 
+def _get_hollerith_template_type(expr) -> str:
+    """Determine the C++ template type for a HOLLERITH literal.
+
+    Uses the ``cpp_type`` field on the HirLiteral (set by upstream passes)
+    to pick the correct template parameter for ``f2c::hollerith<T>``.
+
+    The runtime template has specializations for both integral types
+    (bit shifts) and floating-point types (memcpy), so using the exact
+    type name is always correct.
+
+    Falls back to ``f2c_integer`` when no type info is available.
+    """
+    from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType
+    cpp_type = getattr(expr, 'cpp_type', None)
+    if cpp_type is not None:
+        # Unwrap array types to get the element type
+        if isinstance(cpp_type, CppArrayType):
+            cpp_type = cpp_type.element_type
+        if isinstance(cpp_type, CppFundamentalType):
+            name = cpp_type.name or ""
+            if name:
+                return name
+    return "f2c_integer"
+
+
 def _lower_literal(expr) -> CppExpression:
     """Convert HirLiteral to CppLiteral / CppStringLiteral."""
     lit_type = expr.lit_type.upper() if expr.lit_type else "INTEGER"
@@ -163,16 +188,19 @@ def _lower_literal(expr) -> CppExpression:
         return CppLiteral(value=str(value))
 
     elif lit_type == "HOLLERITH":
-        # Hollerith constants: pack into f2c::hollerith<f2c_integer>("text")
-        # The runtime template handles INTEGER padding transparently.
+        # Hollerith constants: pack into f2c::hollerith<T>("text")
+        # The runtime template handles INTEGER/REAL via specialization.
+        # Template type T is determined from expr.cpp_type (set by upstream passes).
         h_str = str(value)
         m = re.match(r'(\d+)H(.*)', h_str, re.IGNORECASE)
         if m:
+            # Determine template parameter from the literal's cpp_type
+            template_type = _get_hollerith_template_type(expr)
             count = int(m.group(1))
             chars = m.group(2)[:count]
             chars = chars.replace("\\", "\\\\").replace('"', '\\"')
             return CppFunctionCall(
-                name="f2c::hollerith<f2c_integer>",
+                name=f"f2c::hollerith<{template_type}>",
                 args=[CppStringLiteral(value=f'"{chars}"')])
         # Fallback: treat as raw value
         return CppLiteral(value=str(value))

@@ -116,6 +116,9 @@ class TypeDeclPass(Pass):
                 new_type = None
             elif ft == "CHARACTER" and cl > 0:
                 new_type = CppStringType(length=cl)
+            elif ft == "CHARACTER" and cl < 0:
+                # CHARACTER*(*) — assumed-length
+                new_type = CppStringType(length=0)
             elif ft == "CHARACTER":
                 new_type = CppFundamentalType("char", 1)
             else:

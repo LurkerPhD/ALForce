@@ -180,6 +180,13 @@ def lower_io(stmt, ctx: LowerContext,
             if _is_char_var(iname, ctx):
                 internal_file_str = iname
             # else: INTEGER variable used as unit, not internal
+        elif isinstance(internal_file, dict):
+            # Raw AST dict from ast_to_hir — extract name via key lookup
+            iname = internal_file.get('name', '') or ''
+            if iname:
+                iname_lower = iname.lower()
+                if _is_char_var(iname_lower, ctx):
+                    internal_file_str = iname_lower
         elif isinstance(internal_file, str):
             if _is_char_var(internal_file, ctx):
                 internal_file_str = internal_file.lower()

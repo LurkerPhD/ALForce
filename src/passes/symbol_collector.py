@@ -637,6 +637,9 @@ class SymbolCollectorPass(Pass):
         """Map a declaration type to CppType, including CHARACTER length."""
         if fort_type == "CHARACTER" and char_len > 0:
             return CppStringType(length=char_len)
+        if fort_type == "CHARACTER" and char_len < 0:
+            # CHARACTER*(*) — assumed-length
+            return CppStringType(length=0)
         if fort_type == "CHARACTER":
             return CppFundamentalType("char", 1)
         return SymbolCollectorPass._fort_to_cpp(fort_type, kind, flags)

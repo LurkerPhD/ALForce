@@ -99,7 +99,10 @@ class FortranASTToHIRPass(Pass):
         self._current_unit_params = {p.get("name", "").lower() for p in unit.get("params", []) if isinstance(p, dict)}
 
         # Pre-scan body for array declarations to disambiguate ArrayRef vs FunctionCall
+        # AND statement function definitions (so FunctionCall to stmt func names
+        # is NOT marked as intrinsic — they shadow the intrinsic).
         self._known_arrays: set = set()
+        self._unit_stmt_funcs: set = set()
         body_nodes = unit.get("body", [])
         for node in body_nodes:
             if isinstance(node, dict) and node.get("__type__") == "Declaration":
@@ -124,6 +127,19 @@ class FortranASTToHIRPass(Pass):
                     pname = pair.get("pointee", "").lower()
                     if pname:
                         self._known_arrays.add(pname)
+            # Statement function definition: name(args) = expr where name is not a known array
+            if isinstance(node, dict) and node.get("__type__") == "Assignment":
+                target = node.get("target", {})
+                if target.get("__type__") == "ArrayRef":
+                    name = target.get("name", "").lower()
+                    if not name or name in self._known_arrays:
+                        continue
+                    indices = target.get("indices", [])
+                    if indices and all(
+                        isinstance(idx, dict) and idx.get("__type__") == "Identifier"
+                        for idx in indices
+                    ):
+                        self._unit_stmt_funcs.add(name)
 
         # Scan body for ENTRY points (Subroutine nodes embedded in Function/Subroutine body)
         body_nodes = unit.get("body", [])
@@ -847,7 +863,11 @@ class FortranASTToHIRPass(Pass):
                     indices=[self._convert_expr(a) for a in raw_indices],
                 )
             from src.ast_nodes import INTRINSIC_NAMES
-            is_intrin = node.get("is_intrinsic", False) or raw_name.upper() in INTRINSIC_NAMES
+            # If the name shadows an intrinsic via a statement function definition,
+            # do NOT mark it as intrinsic — the statement function takes precedence.
+            is_intrin = node.get("is_intrinsic", False)
+            if raw_name.lower() not in self._unit_stmt_funcs:
+                is_intrin = is_intrin or raw_name.upper() in INTRINSIC_NAMES
             return HirFunctionCall(
                 name=raw_name.lower(),
                 args=[HirCallArg(expr=self._convert_expr(a)) for a in node.get("args", [])],

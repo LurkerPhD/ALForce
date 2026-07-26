@@ -12,8 +12,10 @@ emit lambdas without doing semantic analysis.
 Detection rules for statement functions:
   1. Target must be an ArrayRef (not a plain variable)
   2. Target name must NOT be a known array (not in global_symbols as is_array)
-  3. Target name must NOT be explicitly declared in the unit body
-  4. All indices must be simple Identifiers (the dummy arguments)
+  3. All indices must be simple Identifiers (the dummy arguments)
+
+Note: A statement function's return type may be declared (e.g. ``real*8 f``
+before ``f(x) = ...``), so we do NOT require the name to be undeclared.
 
 After this pass:
   - Affected HirAssignment nodes have ``is_stmt_func = True``
@@ -21,10 +23,10 @@ After this pass:
 """
 
 from __future__ import annotations
-from typing import Dict, Set
+from typing import Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.hir.nodes import HirAssignment, HirArrayRef, HirVariable, HirDeclaration
+from src.hir.nodes import HirAssignment, HirArrayRef, HirVariable
 
 
 class StatementFunctionPass(Pass):
@@ -46,13 +48,6 @@ class StatementFunctionPass(Pass):
         stmt_func_names: Set[str] = set()
 
         for hu in h_units:
-            # Collect explicitly declared variable names from this unit's body
-            declared: Set[str] = set()
-            for s in hu.body:
-                if isinstance(s, HirDeclaration):
-                    for sym in s.variables:
-                        declared.add(sym.name.lower())
-
             # Scan body for statement function assignments
             for s in hu.body:
                 if not isinstance(s, HirAssignment):
@@ -69,11 +64,7 @@ class StatementFunctionPass(Pass):
                 if sym is not None and getattr(sym, 'is_array', False):
                     continue
 
-                # Rule 2: Not explicitly declared in this unit
-                if name in declared:
-                    continue
-
-                # Rule 3: All indices are simple identifiers (dummy args)
+                # Rule 2: All indices are simple identifiers (dummy args)
                 all_idents = True
                 for idx in s.target.indices:
                     if not isinstance(idx, HirVariable):

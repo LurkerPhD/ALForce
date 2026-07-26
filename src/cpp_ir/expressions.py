@@ -72,6 +72,20 @@ class CppVoidPtrRef(CppExpression):
 
 
 @dataclass
+class CppPtrDeref(CppExpression):
+    """*static_cast<T*>(ptr) — dereference a typed pointer from void*.
+    
+    Used for OPTIONAL parameters: preserves the void* for PRESENT()
+    checks while enabling type-safe dereference when the value is needed.
+    """
+    ptr_name: str = ""       # void* pointer name (e.g. "_p_y")
+    target_type: str = ""    # C++ type (e.g. "f2c_real")
+
+    def render(self, emit_type: EmitTypeFn = None) -> str:
+        return f"*static_cast<{self.target_type}*>({self.ptr_name})"
+
+
+@dataclass
 class CppF2CArg(CppExpression):
     """f2c_arg(expr) — ABI argument wrapper for literals/expressions."""
     inner: CppExpression = None

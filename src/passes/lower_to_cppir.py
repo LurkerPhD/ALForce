@@ -125,6 +125,7 @@ class LowerToCppIRPass(Pass):
             unit_name=getattr(self, '_current_unit_name', ''),
             entry_names=getattr(self, '_current_entry_names', set()).copy(),
             unit_params=getattr(self, '_current_unit_params', set()).copy(),
+            optional_params=getattr(self, '_current_optional_params', set()).copy(),
             global_symbols=getattr(self, '_global_symbols', {}),
             all_hir_units=getattr(self, '_all_hir_units', []),
             all_unit_names=getattr(self, '_all_unit_names', set()).copy(),
@@ -464,6 +465,7 @@ class LowerToCppIRPass(Pass):
         self._stmt_func_names: set = ctx.stmt_func_names.copy()
         self._current_unit_name = hu.name.lower() if hu.name else ""
         self._current_unit_params = {hp.name.lower() for hp in hu.params}
+        self._current_optional_params = {hp.name.lower() for hp in hu.params if hp.is_optional}
         self._current_entry_names = {e.name.lower() for e in hu.entries}
         self._current_contained_names = {c.name.lower() for c in getattr(hu, 'contains', []) if c.name}
         self._current_hu = hu
@@ -834,7 +836,8 @@ class LowerToCppIRPass(Pass):
             from src.abi.mangle import safe_ident as _si
             params.append(CppParam(name=_si(hp.name.lower()), type=cpp_type,
                                    is_void_ptr=True,
-                                   is_assumed_char=is_ac))
+                                   is_assumed_char=is_ac,
+                                   is_optional=hp.is_optional))
             if is_ac:
                 params.append(CppParam(
                     name=f"_f2c_len_{hp.name.lower()}",
@@ -858,6 +861,7 @@ class LowerToCppIRPass(Pass):
             # Save parent context (naming + ret_type + contained)
             saved_unit_name = self._current_unit_name
             saved_unit_params = self._current_unit_params
+            saved_optional_params = self._current_optional_params
             saved_entry_names = self._current_entry_names
             saved_contained_names = self._current_contained_names
             saved_ret_type = ret_type
@@ -869,6 +873,7 @@ class LowerToCppIRPass(Pass):
                 # Set naming context to child for return variable mapping
                 self._current_unit_name = c_name
                 self._current_unit_params = {hp.name.lower() for hp in child_hu.params}
+                self._current_optional_params = {hp.name.lower() for hp in child_hu.params if hp.is_optional}
                 self._current_entry_names = set()
                 # Child has no own contained functions (nested contains not supported)
                 self._current_contained_names = set()
@@ -895,7 +900,8 @@ class LowerToCppIRPass(Pass):
                 for hp in child_hu.params:
                     ptype = hp.cpp_type or CppFundamentalType("void", 0)
                     child_params.append(CppParam(
-                        name=_si(hp.name.lower()), type=ptype, is_void_ptr=True))
+                        name=_si(hp.name.lower()), type=ptype, is_void_ptr=True,
+                        is_optional=hp.is_optional))
                 self._finalize_params(child_params, c_name, ctx)
 
                 # Lambda return
@@ -916,6 +922,7 @@ class LowerToCppIRPass(Pass):
             # Restore parent naming context
             self._current_unit_name = saved_unit_name
             self._current_unit_params = saved_unit_params
+            self._current_optional_params = saved_optional_params
             self._current_entry_names = saved_entry_names
             self._current_contained_names = saved_contained_names
             ret_type = saved_ret_type

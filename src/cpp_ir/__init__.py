@@ -46,6 +46,7 @@ from src.cpp_ir.expressions import (
     CppLiteral,
     CppVariableRef,
     CppVoidPtrRef,
+    CppPtrDeref,
     CppF2CArg,
     CppBinaryOp,
     CppUnaryOp,

@@ -18,7 +18,7 @@ from src.cpp_ir.expressions import (
     CppMemberAccess, CppSubstringRef, CppSliceRef,
     CppInitializerList, CppParenExpr, CppDataRef, CppAddrOf,
     CppReinterpretCast, CppStringLen, CppFortranArrayRef,
-    CppCommaExpr, CppLambdaExpr,
+    CppCommaExpr, CppLambdaExpr, CppPtrDeref,
 )
 from src.cpp_ir.cpp_types import CppStringType, CppFundamentalType, CppType
 from src.abi.mangle import safe_ident as _safe_ident
@@ -39,6 +39,7 @@ class LowerContext:
     unit_name: str = ""                     # lowercased Fortran unit name
     entry_names: Set[str] = field(default_factory=set)  # ENTRY point names
     unit_params: Set[str] = field(default_factory=set)   # current unit param names
+    optional_params: Set[str] = field(default_factory=set)  # OPTIONAL param names
 
     # ── Global knowledge ──
     global_symbols: Dict[str, Any] = field(default_factory=dict)
@@ -201,8 +202,25 @@ def _lower_variable(expr, ctx: LowerContext) -> CppExpression:
     - Function return variable mapping (fun → _ret_fun_)
     - ENTRY return variable mapping
     - Intrinsic name collision avoidance (via DeclResolutionPass cpp_name)
+    - OPTIONAL parameters: emit *static_cast<T*>(_p_name) inline
     """
     name = expr.name.lower()
+
+    # OPTIONAL param reference: emit inline dereference from void* pointer.
+    # These params were NOT dereferenced in the function prologue (to avoid
+    # crashing on nullptr), so we generate the cast at each use site.
+    if name in ctx.optional_params:
+        from src.abi.calling import param_void_ptr_name as _pvn
+        from src.abi.mangle import safe_ident as _si
+        from src.cpp_ir.nodes import CppParam as _CppParam
+        from src.cpp_ir.cpp_types import CppFundamentalType as _CFT
+        sym = ctx.global_symbols.get(name)
+        if sym and sym.cpp_type:
+            target_type = _emit_type_str(sym.cpp_type)
+        else:
+            target_type = "f2c_real"  # safe default
+        ptr_name = _pvn(_CppParam(name=_si(name), type=_CFT("void", 0), is_void_ptr=True))
+        return CppPtrDeref(ptr_name=ptr_name, target_type=target_type)
 
     # Map function name to mangled return variable
     if name == ctx.unit_name or name in ctx.entry_names:
@@ -224,6 +242,12 @@ def _lower_variable(expr, ctx: LowerContext) -> CppExpression:
         return CppVariableRef(name=f"{name}_")
 
     return CppVariableRef(name=name)
+
+
+def _emit_type_str(cpp_type) -> str:
+    """Helper: convert a CppType to its C++ type name string."""
+    from src.abi.types import type_to_string as _ts
+    return _ts(cpp_type)
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -501,6 +525,24 @@ def _lower_intrinsic_call(name: str, expr, raw_args: list, ctx: LowerContext) ->
                 if a_sym and a_sym.is_assumed_char:
                     return CppStringLen(inner=lower_expr(a_expr, ctx) or CppVariableRef(name=a_name))
         return CppFunctionCall(name="strlen", args=args_exprs, is_intrinsic=True)
+
+    # PRESENT intrinsic: pass the void* pointer directly, not the dereferenced
+    # typed reference (which doesn't exist for optional params).
+    if c_name == "present_":
+        present_args = []
+        for i, a in enumerate(raw_args):
+            a_name = a.name.lower() if hasattr(a, 'name') else None
+            if a_name and a_name in ctx.optional_params:
+                # Use void* pointer name (_p_<name>) directly
+                from src.abi.calling import param_void_ptr_name as _pvn
+                from src.abi.mangle import safe_ident as _si
+                from src.cpp_ir.nodes import CppParam as _CppParam
+                from src.cpp_ir.cpp_types import CppFundamentalType as _CFT
+                ptr_name = _pvn(_CppParam(name=_si(a_name), type=_CFT("void", 0), is_void_ptr=True))
+                present_args.append(CppVariableRef(name=ptr_name))
+            else:
+                present_args.append(args_exprs[i])
+        return CppFunctionCall(name="present_", args=present_args, is_intrinsic=True)
 
     if c_name:
         return CppFunctionCall(name=c_name, args=args_exprs, is_intrinsic=True)

@@ -12,7 +12,7 @@ subsequent passes that consume the typed HIR.
 """
 
 from __future__ import annotations
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Set, Any, Optional
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector, SourceLocation
@@ -191,11 +191,14 @@ class FortranASTToHIRPass(Pass):
         body_nodes = unit.get("body", [])
         entry_list = []
         body_stmts = []
+        # Collect optional param names from declarations (before body filtering)
+        optional_names = self._collect_optional_param_names(body_nodes)
         for node in body_nodes:
             if isinstance(node, dict) and node.get("__type__") in ("Subroutine", "Function"):
                 # This is an ENTRY point embedded in the function body
                 ename = node.get("name", "").lower()
-                entry_params = self._convert_params(node.get("params", []))
+                entry_params = self._convert_params(node.get("params", []),
+                                                     optional_names)
                 body_pos = len(body_stmts)  # position in the body where entry starts
                 entry_list.append(HirEntry(name=ename, params=entry_params,
                                           body_index=body_pos))
@@ -211,7 +214,7 @@ class FortranASTToHIRPass(Pass):
             source_file=source_file,
             is_elemental=unit.get("is_elemental", False),
             is_recursive=unit.get("is_recursive", False),
-            params=self._convert_params(unit.get("params", [])),
+            params=self._convert_params(unit.get("params", []), optional_names),
             body=self._convert_body(body_stmts),
         )
         hir.entries = entry_list
@@ -232,7 +235,8 @@ class FortranASTToHIRPass(Pass):
                     continue
                 hir.entries.append(HirEntry(
                     name=entry.get("name", ""),
-                    params=self._convert_params(entry.get("params", [])),
+                    params=self._convert_params(entry.get("params", []),
+                                                optional_names),
                     body_index=corrected_pos,
                 ))
 
@@ -284,17 +288,38 @@ class FortranASTToHIRPass(Pass):
 
         return hir
 
-    def _convert_params(self, params: list) -> List[HirParam]:
+    def _convert_params(self, params: list,
+                        optional_names: Set[str] = None) -> List[HirParam]:
         result = []
+        if optional_names is None:
+            optional_names = set()
         for p in params:
             if isinstance(p, dict):
+                pname = p.get("name", "")
                 result.append(HirParam(
-                    name=p.get("name", ""),
+                    name=pname,
                     is_alternate_return=(p.get("type") == "alt_return"),
+                    is_optional=(pname.lower() in optional_names),
                 ))
             elif isinstance(p, str) and p == "*":
                 result.append(HirParam(name="", is_alternate_return=True))
         return result
+
+    def _collect_optional_param_names(self, body: list) -> Set[str]:
+        """Scan declaration statements for OPTIONAL attribute."""
+        optional_names: Set[str] = set()
+        for node in body:
+            if not isinstance(node, dict):
+                continue
+            if node.get("__type__") == "Declaration":
+                attrs = [a.upper() for a in node.get("attributes", [])]
+                if "OPTIONAL" in attrs:
+                    for vi in node.get("variables", []):
+                        if isinstance(vi, dict):
+                            vname = vi.get("name", "").lower()
+                            if vname:
+                                optional_names.add(vname)
+        return optional_names
 
     # ═══════════════════════════════════════════════════════════════
     # Body / statement conversion

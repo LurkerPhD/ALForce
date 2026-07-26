@@ -116,6 +116,7 @@ class HirParam:
     cpp_type: Optional[CppType] = None
     is_alternate_return: bool = False  # * label parameter
     is_assumed_char: bool = False      # CHARACTER*(*)
+    is_optional: bool = False           # OPTIONAL attribute
 
 
 @dataclass

@@ -82,6 +82,7 @@ class CppParam:
     type: CppType = field(default_factory=lambda: CppFundamentalType("void", 0))
     is_void_ptr: bool = True             # wrapped in void* for ABI
     is_assumed_char: bool = False        # character*(*): needs hidden length + fstring_view
+    is_optional: bool = False            # OPTIONAL attribute (may be nullptr)
     default_value: Optional[str] = None  # default value in function signature
 
 

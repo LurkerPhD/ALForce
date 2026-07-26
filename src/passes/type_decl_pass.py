@@ -9,11 +9,12 @@ from typing import Dict, List
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.cpp_types import (
-    CppType, CppFundamentalType, CppArrayType, CppStringType,
+    CppType, CppFundamentalType, CppArrayType, CppStringType, CppNamedType,
 )
 from src.cpp_ir.nodes import CppStructDef, CppStructMember
 from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
 from src.ast_nodes import FortranType
+from src.abi.types import type_to_string
 
 
 class TypeDeclPass(Pass):
@@ -194,6 +195,22 @@ class TypeDeclPass(Pass):
                 mkind = m.get("kind", 0)
                 mdims = m.get("dimension", [])
                 minit = m.get("initial_value")
+                is_pointer = m.get("is_pointer", False)
+
+                # Pointer member with deferred-shape dimension: use ptr_array<T>
+                if is_pointer and mdims:
+                    ft = FortranType.from_decl(mtype, mkind, 0)
+                    cpp_elem = fortran_to_cpp_type(ft, flags)
+                    elem_name = type_to_string(cpp_elem)
+                    ptr_type = CppNamedType(name=f"f2c::ptr_array<{elem_name}>")
+                    members.append(CppStructMember(
+                        name=mname,
+                        type=ptr_type,
+                        array_extents=[],
+                        init=None,  # default-constructs to null
+                    ))
+                    continue
+
                 ft = FortranType.from_decl(mtype, mkind, 0)
                 cpp_ft = fortran_to_cpp_type(ft, flags)
                 extents = []

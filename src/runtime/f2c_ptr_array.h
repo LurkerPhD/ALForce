@@ -14,7 +14,9 @@
 #pragma once
 #include <cstddef>
 #include <cassert>
+#include <algorithm>
 #include <new>        // for std::nothrow
+#include <initializer_list>
 
 namespace f2c {
 
@@ -46,6 +48,17 @@ struct ptr_array {
     T* end() { return data_ + size_; }
     const T* begin() const { return data_; }
     const T* end() const { return data_ + size_; }
+
+    // Fortran array constructor assignment: p = {1.0, 2.0, 3.0}
+    ptr_array& operator=(std::initializer_list<T> il) {
+        delete[] data_;
+        size_ = il.size();
+        data_ = new (std::nothrow) T[size_]();
+        if (data_) {
+            std::copy(il.begin(), il.end(), data_);
+        }
+        return *this;
+    }
 
     // Alias to [first, last) — non-owning view
     void assign(T* first, T* last) {

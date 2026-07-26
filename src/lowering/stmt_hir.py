@@ -758,16 +758,21 @@ def _lower_hir_allocate(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]
     stmts = []
     for alloc in stmt.allocations:
         dim_exprs = [lower_expr(s, ctx) or CppLiteral(value="0") for s in alloc.shape]
+        # Replace Fortran % with C++ . for struct member access
+        safe_name = alloc.name.lower().replace('%', '.')
         stmts.append(CppExprStmt(expr_obj=CppFunctionCall(
-            name=f"{alloc.name.lower()}.resize", args=dim_exprs)))
+            name=f"{safe_name}.resize", args=dim_exprs)))
     return stmts if stmts else None
 
 
 def _lower_hir_deallocate(stmt) -> Optional[List[CppStatement]]:
     """Lower HirDeallocate."""
     if stmt.names:
+        # Replace Fortran % with C++ . for struct member access;
+        # use .deallocate() to properly free memory (ptr_array::deallocate)
+        safe_name = stmt.names[0].lower().replace('%', '.')
         return [CppExprStmt(expr_obj=CppFunctionCall(
-            name=f"{stmt.names[0].lower()}.clear", args=[]))]
+            name=f"{safe_name}.deallocate", args=[]))]
     return None
 
 

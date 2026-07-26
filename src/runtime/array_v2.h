@@ -300,6 +300,7 @@ struct arr {
     void clear() { if (!_is_view()) { _data.resize(0); _dims.fill(0); } }
 
     // Fortran NULLIFY: disassociate pointer (view or owning)
+    void deallocate() { clear(); }
     void nullify() {
         _view_ptr = nullptr;
         _dims.fill(0);

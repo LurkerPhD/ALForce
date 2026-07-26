@@ -567,6 +567,27 @@ class FortranASTToHIRPass(Pass):
                             vi += 1
                             remaining_targets_in_group -= 1
                             continue
+                        # Handle ImpliedDo: expand to individual assignments
+                        if isinstance(t, dict) and t.get("__type__") == "ImpliedDo":
+                            vcount = _target_value_count(t)
+                            arr_name = t.get("body", {}).get("name", "").lower() if isinstance(t.get("body"), dict) else ""
+                            start_val = t.get("start", {}).get("value", 1) if isinstance(t.get("start"), dict) else 1
+                            if ti_in_group == nt - 1 or ti_in_group >= nv - 1:
+                                # Last target: consume remaining values
+                                n_consume = nv - (ti_in_group)
+                                if ti_in_group >= nv:
+                                    n_consume = 0
+                            else:
+                                n_consume = min(vcount, nv - ti_in_group)
+                            if n_consume > 0 and arr_name:
+                                for j in range(n_consume):
+                                    ve = self._convert_expr(values[vi + j]) if vi + j < len(values) and isinstance(values[vi + j], dict) else None
+                                    if ve is not None:
+                                        idx = int(start_val) + j if isinstance(start_val, int) else j + 1
+                                        pairs.append(HirDataPair(target=f"{arr_name}({idx})", value=ve))
+                            vi += n_consume
+                            remaining_targets_in_group -= 1
+                            continue
                         if ti_in_group == nt - 1 or ti_in_group >= nv - 1:
                             # Last target in group, or no more values: consume remaining
                             remaining_values = nv - (ti_in_group)

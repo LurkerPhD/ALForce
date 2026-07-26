@@ -274,6 +274,19 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
         else:
             indices.append(s)
 
+    # ── Vector subscript ──
+    # a(idx) where idx is itself an array variable → f2c::vector_subscript(a, idx)
+    from src.hir.nodes import HirVariable as _HirVar
+    for idx in expr.indices:
+        if isinstance(idx, _HirVar):
+            idx_name = idx.name.lower()
+            idx_sym = ctx.global_symbols.get(idx_name)
+            if idx_sym and getattr(idx_sym, 'is_array', False):
+                return CppFunctionCall(
+                    name="f2c::vector_subscript",
+                    args=[CppVariableRef(name=safe_name)] + indices,
+                )
+
     # Dotted name → struct member access with plain C array: s.flags[0]
     if "." in name:
         # Fortran is 1-based, C++ is 0-based: subtract 1

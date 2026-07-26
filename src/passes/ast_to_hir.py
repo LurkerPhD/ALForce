@@ -69,6 +69,43 @@ class FortranASTToHIRPass(Pass):
     def __init__(self):
         self._dc = DiagnosticCollector()
 
+    @staticmethod
+    def _compute_array_size(dims: list) -> Optional[int]:
+        """Compute total element count from a Fortran dimension list.
+
+        Returns None if any dimension is non-constant (symbolic or runtime).
+        """
+        if not dims:
+            return None
+        total = 1
+        for d in dims:
+            if isinstance(d, list):
+                if len(d) == 1:
+                    # Single extent [N]: array(N)
+                    val = d[0]
+                    if isinstance(val, (int, float)):
+                        total *= int(val)
+                    elif isinstance(val, dict) and val.get("__type__") == "Literal":
+                        vv = val.get("value", 1)
+                        total *= int(vv) if isinstance(vv, (int, float)) else 1
+                    else:
+                        return None
+                elif len(d) == 2:
+                    # Explicit bounds [lo, hi]: array(lo:hi)
+                    lo = d[0].get("value") if isinstance(d[0], dict) else d[0]
+                    hi = d[1].get("value") if isinstance(d[1], dict) else d[1]
+                    if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
+                        total *= max(0, int(hi) - int(lo) + 1)
+                    else:
+                        return None
+                else:
+                    return None
+            elif isinstance(d, (int, float)):
+                total *= int(d)
+            else:
+                return None
+        return total
+
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         self._dc = DiagnosticCollector()
         all_units: List[HirUnit] = []
@@ -104,6 +141,7 @@ class FortranASTToHIRPass(Pass):
         # AND statement function definitions (so FunctionCall to stmt func names
         # is NOT marked as intrinsic — they shadow the intrinsic).
         self._known_arrays: set = set()
+        self._known_array_sizes: dict = {}
         self._unit_stmt_funcs: set = set()
         body_nodes = unit.get("body", [])
         for node in body_nodes:
@@ -118,6 +156,11 @@ class FortranASTToHIRPass(Pass):
                         vname = vi.get("name", "").lower()
                         if has_dim_attr or vi.get("dimension", []) or dimensions:
                             self._known_arrays.add(vname)
+                            # Track array element count for DATA distribution
+                            dims = vi.get("dimension", []) or dimensions
+                            elem_count = self._compute_array_size(dims)
+                            if elem_count is not None:
+                                self._known_array_sizes[vname] = elem_count
 
             # Also handle DIMENSION-only statements
             if isinstance(node, dict) and node.get("__type__") == "Dimension":
@@ -603,6 +646,12 @@ class FortranASTToHIRPass(Pass):
                         ev = end_n.get("value", 1) if end_n.get("__type__") == "Literal" else 1
                         if isinstance(sv, (int, float)) and isinstance(ev, (int, float)):
                             return int(ev) - int(sv) + 1
+                    return 1
+                # Bare array identifier (e.g. DATA a /1,2,3/ where a is dimension(3))
+                if isinstance(t, dict) and t.get("__type__") == "Identifier":
+                    name = t.get("name", "").lower()
+                    if name in self._known_array_sizes:
+                        return self._known_array_sizes[name]
                 return 1
 
             pairs = []
@@ -616,9 +665,8 @@ class FortranASTToHIRPass(Pass):
                 for gi in range(len(target_groups)):
                     nt = target_groups[gi]
                     nv = value_groups[gi]
-                    # If nt <= nv, first nt-1 targets get 1 value each, last gets the rest
-                    # If nt > nv, first nv targets get 1 value each
-                    remaining_targets_in_group = nt
+                    # Track how many values have been consumed in this group
+                    group_values_consumed = 0
                     for ti_in_group in range(nt):
                         target_idx = group_target_start + ti_in_group
                         if target_idx >= len(targets) or vi >= len(values):
@@ -628,20 +676,19 @@ class FortranASTToHIRPass(Pass):
                         t_lo, t_hi = _get_substring_bounds(t)
                         if not tname:
                             vi += 1
-                            remaining_targets_in_group -= 1
+                            group_values_consumed += 1
                             continue
+                        # Determine how many values this target needs
+                        vcount = _target_value_count(t)
                         # Handle ImpliedDo: expand to individual assignments
                         if isinstance(t, dict) and t.get("__type__") == "ImpliedDo":
-                            vcount = _target_value_count(t)
                             arr_name = t.get("body", {}).get("name", "").lower() if isinstance(t.get("body"), dict) else ""
                             start_val = t.get("start", {}).get("value", 1) if isinstance(t.get("start"), dict) else 1
-                            if ti_in_group == nt - 1 or ti_in_group >= nv - 1:
-                                # Last target: consume remaining values
-                                n_consume = nv - (ti_in_group)
-                                if ti_in_group >= nv:
-                                    n_consume = 0
+                            if ti_in_group == nt - 1:
+                                # Last target: consume remaining values in group
+                                n_consume = nv - group_values_consumed
                             else:
-                                n_consume = min(vcount, nv - ti_in_group)
+                                n_consume = min(vcount, nv - group_values_consumed)
                             if n_consume > 0 and arr_name:
                                 for j in range(n_consume):
                                     ve = self._convert_expr(values[vi + j]) if vi + j < len(values) and isinstance(values[vi + j], dict) else None
@@ -649,31 +696,26 @@ class FortranASTToHIRPass(Pass):
                                         idx = int(start_val) + j if isinstance(start_val, int) else j + 1
                                         pairs.append(HirDataPair(target=f"{arr_name}({idx})", value=ve))
                             vi += n_consume
-                            remaining_targets_in_group -= 1
+                            group_values_consumed += n_consume
                             continue
-                        if ti_in_group == nt - 1 or ti_in_group >= nv - 1:
-                            # Last target in group, or no more values: consume remaining
-                            remaining_values = nv - (ti_in_group)
-                            if ti_in_group >= nv:
-                                remaining_values = 0
-                            if remaining_values > 0:
-                                remaining = [self._convert_expr(v) for v in values[vi:vi+remaining_values]
-                                             if isinstance(v, dict) and self._convert_expr(v) is not None]
-                                if len(remaining) > 1:
-                                    pairs.append(HirDataPair(target=tname, value=remaining[0],
-                                                             target_substr_lo=t_lo, target_substr_hi=t_hi,
-                                                             array_values=remaining))
-                                elif remaining:
-                                    pairs.append(HirDataPair(target=tname, value=remaining[0],
-                                                             target_substr_lo=t_lo, target_substr_hi=t_hi))
-                            vi += remaining_values
+                        # Non-ImpliedDo targets
+                        if ti_in_group == nt - 1:
+                            # Last target in group: consume remaining values
+                            n_consume = nv - group_values_consumed
                         else:
-                            ve = self._convert_expr(values[vi]) if isinstance(values[vi], dict) else None
-                            if ve is not None:
-                                pairs.append(HirDataPair(target=tname, value=ve,
+                            n_consume = min(vcount, nv - group_values_consumed)
+                        if n_consume > 0:
+                            consumed = [self._convert_expr(v) for v in values[vi:vi+n_consume]
+                                         if isinstance(v, dict) and self._convert_expr(v) is not None]
+                            if len(consumed) > 1:
+                                pairs.append(HirDataPair(target=tname, value=consumed[0],
+                                                         target_substr_lo=t_lo, target_substr_hi=t_hi,
+                                                         array_values=consumed))
+                            elif len(consumed) == 1:
+                                pairs.append(HirDataPair(target=tname, value=consumed[0],
                                                          target_substr_lo=t_lo, target_substr_hi=t_hi))
-                            vi += 1
-                        remaining_targets_in_group -= 1
+                        vi += n_consume
+                        group_values_consumed += n_consume
                     group_target_start += nt
             else:
                 # Fallback: sequential pairing

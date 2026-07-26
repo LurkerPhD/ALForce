@@ -108,16 +108,12 @@ def _unit_str(unit) -> str:
     return str(unit)
 
 
-def _resolve_fmt(fmt, fmt_label: int, format_labels: Dict[int, str],
-                 fmt_pad_info: Dict[int, str] = None) -> str:
+def _resolve_fmt(fmt, fmt_label: int, format_labels: Dict[int, str]) -> str:
     """Resolve a format specifier.  If a label reference, look up the format string.
-    Apply Hollerith conversion when possible.  Use F2C_FMT_PAD for fixed-format padding."""
+    Apply Hollerith conversion when possible."""
     if fmt_label and format_labels:
         resolved = format_labels.get(fmt_label)
         if resolved:
-            # Check for F2C_FMT_PAD first
-            if fmt_pad_info and fmt_label in fmt_pad_info:
-                return fmt_pad_info[fmt_label]
             return convert_hollerith_format(resolved)
     raw = fmt or "*"
     if raw and raw != "*":
@@ -176,8 +172,7 @@ def _is_char_array(name: str, ctx: LowerContext) -> bool:
 def lower_io(stmt, ctx: LowerContext,
              format_labels: dict = None,
              cat_counter: int = 0,
-             hir_units: list = None,
-             fmt_pad_info: dict = None) -> Optional[List[CppStatement]]:
+             hir_units: list = None) -> Optional[List[CppStatement]]:
     """Lower a HirIoStmt to typed CppStatement(s).
 
     Routes to the appropriate handler based on ``io_type``.
@@ -189,7 +184,7 @@ def lower_io(stmt, ctx: LowerContext,
     io_type = stmt.io_type.upper()
     unit = _unit_str(stmt.unit)
     fmt_raw = stmt.fmt or "*"
-    fmt = _resolve_fmt(fmt_raw, stmt.fmt_label, format_labels, fmt_pad_info)
+    fmt = _resolve_fmt(fmt_raw, stmt.fmt_label, format_labels)
     io_items = stmt.io_list or []
 
     # ── Build item expressions ──

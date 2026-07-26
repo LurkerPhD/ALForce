@@ -74,7 +74,6 @@ class LowerContext:
 
     # ── FORMAT labels (populated by FormatCollectorPass) ──
     format_labels: Dict[int, str] = field(default_factory=dict)  # label → format string
-    fmt_pad_info: Dict[int, str] = field(default_factory=dict)  # label → format string with padding
 
     # ── Module procedure mapping ──
     module_proc_map: Dict[str, str] = field(default_factory=dict)  # proc_name → module_name

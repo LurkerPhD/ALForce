@@ -100,7 +100,7 @@ class LowerToCppIRPass(Pass):
         "flow_info", "param_globals", "file_includes", "struct_defs",
         "stmt_func_names", "implicit_types", "module_vars", "module_use_map",
         "module_proc_map",
-        "_external_fwd_decls", "format_labels", "fmt_pad_info",
+        "_external_fwd_decls", "format_labels",
         "call_arg_counts", "entry_info",
     }
     produces: Set[str] = {"_cpp_units", "_shared_headers", "_lower_errors", "_common_data_init"}
@@ -160,7 +160,6 @@ class LowerToCppIRPass(Pass):
             assigned_targets=assigned_targets,
             struct_types=_build_struct_type_map(ctx_pass),
             format_labels=ctx_pass.format_labels or {},
-            fmt_pad_info=ctx_pass.fmt_pad_info or {},
             module_proc_map=ctx_pass.module_proc_map or {},
         )
 
@@ -1202,7 +1201,6 @@ class LowerToCppIRPass(Pass):
         """Lower HirIoStmt — delegates to io_hir."""
         return _lower_io(stmt, self._build_lower_ctx(),
                         format_labels=ctx.format_labels or {},
-                        fmt_pad_info=ctx.fmt_pad_info or {},
                         cat_counter=getattr(self, '_io_cat_counter', 0),
                         hir_units=ctx.hir_units)
 

@@ -1280,8 +1280,7 @@ def _lower_hir_io(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower HirIoStmt — delegates to io_hir with format_labels."""
     from src.lowering.io_hir import lower_io
     return lower_io(stmt, ctx,
-                    format_labels=ctx.format_labels or {},
-                    fmt_pad_info=ctx.fmt_pad_info or {})
+                    format_labels=ctx.format_labels or {})
 
 def _all_numeric_dims(dimensions) -> bool:
     """Check if all HirDim dimensions have numeric upper bounds."""

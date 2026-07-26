@@ -1105,6 +1105,14 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
                 extents = [str(d.upper) if d.upper and d.upper > 0 else "0" for d in sym.dimensions]
                 arr_type = CArrType(element_type=cpp_type, extents=extents)
             stmts.append(CppVarDecl(name=safe_name, type=arr_type))
+            # Array with initial value — fill all elements via scalar assignment
+            if sym.init_value:
+                val_expr = lower_expr(sym.init_value, ctx)
+                if val_expr:
+                    stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
+                        left=CppVariableRef(name=safe_name),
+                        op=" = ",
+                        right=val_expr)))
         elif sym.is_parameter:
             stmts.append(CppVarDecl(name=safe_name, type=cpp_type, is_constexpr=True,
                                     init=expr_to_str(sym.init_value, ctx) if sym.init_value else None))

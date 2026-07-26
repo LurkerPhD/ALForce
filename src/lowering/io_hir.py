@@ -136,12 +136,28 @@ def _is_char_var(name: str, ctx: LowerContext) -> bool:
     cpp_type = getattr(sym, 'cpp_type', None)
     if cpp_type is None:
         return False
-    from src.cpp_ir.cpp_types import CppStringType, CppArrayType
+    from src.cpp_ir.cpp_types import CppStringType
     if isinstance(cpp_type, CppStringType):
         return True
+    from src.cpp_ir.cpp_types import CppArrayType
     if isinstance(cpp_type, CppArrayType) and isinstance(cpp_type.element_type, CppStringType):
         return True
     return False
+
+
+def _is_char_array(name: str, ctx: LowerContext) -> bool:
+    """Check if a name refers to a CHARACTER array (for internal I/O)."""
+    if not name:
+        return False
+    gs = ctx.global_symbols
+    sym = gs.get(name.lower())
+    if sym is None:
+        return False
+    cpp_type = getattr(sym, 'cpp_type', None)
+    if cpp_type is None:
+        return False
+    from src.cpp_ir.cpp_types import CppArrayType, CppStringType
+    return isinstance(cpp_type, CppArrayType) and isinstance(cpp_type.element_type, CppStringType)
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -178,7 +194,11 @@ def lower_io(stmt, ctx: LowerContext,
         if hasattr(internal_file, 'name'):
             iname = internal_file.name.lower()
             if _is_char_var(iname, ctx):
-                internal_file_str = iname
+                # Character array internal file: use first element (record 1)
+                if _is_char_array(iname, ctx):
+                    internal_file_str = f"{iname}(1)"
+                else:
+                    internal_file_str = iname
             # else: INTEGER variable used as unit, not internal
         elif isinstance(internal_file, dict):
             # Raw AST dict from ast_to_hir — extract name via key lookup
@@ -186,10 +206,16 @@ def lower_io(stmt, ctx: LowerContext,
             if iname:
                 iname_lower = iname.lower()
                 if _is_char_var(iname_lower, ctx):
-                    internal_file_str = iname_lower
+                    if _is_char_array(iname_lower, ctx):
+                        internal_file_str = f"{iname_lower}(1)"
+                    else:
+                        internal_file_str = iname_lower
         elif isinstance(internal_file, str):
             if _is_char_var(internal_file, ctx):
-                internal_file_str = internal_file.lower()
+                if _is_char_array(internal_file, ctx):
+                    internal_file_str = f"{internal_file.lower()}(1)"
+                else:
+                    internal_file_str = internal_file.lower()
 
     # ── Extract specifier values ──
     rec_raw = stmt.rec

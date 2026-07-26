@@ -33,13 +33,15 @@ class CommonLoweringPass(Pass):
     description = "Build CppCommonBlock IR from computed layouts"
     input_type = dict
     output_type = dict
+    requires: Set[str] = {"common_layouts", "implicit_types", "global_symbols"}
+    produces: Set[str] = {"common_blocks_ir"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         dc = DiagnosticCollector()
         flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width)
-        layouts = getattr(ctx, 'common_layouts', {}) or {}
-        implicit_types = getattr(ctx, 'implicit_types', {}) or {}
-        global_symbols = getattr(ctx, 'global_symbols', {}) or {}
+        layouts = ctx.common_layouts or {}
+        implicit_types = ctx.implicit_types or {}
+        global_symbols = ctx.global_symbols or {}
 
         common_blocks: List[CppCommonBlock] = []
 

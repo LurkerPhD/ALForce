@@ -35,17 +35,19 @@ class CommonDataInitPass(Pass):
     description = "Post-lowering COMMON DATA injection into main()"
     input_type = dict
     output_type = dict
+    requires: Set[str] = {"_common_data_init", "_cpp_units", "common_blocks_ir"}
+    produces: Set[str] = set()
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
-        common_data = getattr(ctx, '_common_data_init', None)
+        common_data = ctx._common_data_init
         if not common_data:
             return PassResult.success(input_data)
 
-        cpp_units: List[CppTranslationUnit] = getattr(ctx, '_cpp_units', []) or []
+        cpp_units: List[CppTranslationUnit] = ctx._cpp_units or []
         if not cpp_units:
             return PassResult.success(input_data)
 
-        common_blocks_ir = getattr(ctx, 'common_blocks_ir', []) or []
+        common_blocks_ir = ctx.common_blocks_ir or []
 
         for tu in cpp_units:
             for block in tu.extern_c_blocks:

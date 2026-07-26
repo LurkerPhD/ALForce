@@ -57,7 +57,7 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     is_func = hu.kind == HirUnitKind.FUNCTION
     ret_type = hu.return_type if is_func and hu.return_type else None
     if ret_type is None and is_func:
-        gs = getattr(ctx, 'global_symbols', {})
+        gs = ctx.global_symbols
         parent_gs = gs.get(hu.name.lower())
         if parent_gs and not is_void_cpp_type(parent_gs.cpp_type):
             ret_type = parent_gs.cpp_type
@@ -66,7 +66,7 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     if ret_type is None:
         ret_type = CppFundamentalType("void", 0)
     if is_func:
-        gs = getattr(ctx, 'global_symbols', {})
+        gs = ctx.global_symbols
         gs_sym = gs.get(ename)
         if gs_sym and gs_sym.cpp_type:
             ret_type = gs_sym.cpp_type
@@ -90,7 +90,7 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
             continue  # alt returns use return value, not void* params
         pname = hp.name.lower()
         is_ac = pname in assumed_char_entry_params
-        gs = getattr(ctx, 'global_symbols', {})
+        gs = ctx.global_symbols
         gs_sym = gs.get(pname)
         if gs_sym and gs_sym.cpp_type:
             ptype = gs_sym.cpp_type
@@ -148,13 +148,51 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                 entry_body.extend(result)
             else:
                 entry_body.append(result)
+    # ── Shared tail for ENTRY functions ──
+    # Labels defined after end_idx that are GOTO targets from this entry body
+    # must also be included (they are shared code reachable via GOTO).
+    # Include from end_idx (the RETURN position) so the return stmt itself
+    # is included — needed when a label in the entry body falls through to
+    # the shared tail switch (preventing infinite loops).
+    from src.hir.nodes import HirCall as _HirCallLocal
+    _entry_goto_targets = set()
+    for _s in hu.body[body_index:end_idx]:
+        if isinstance(_s, HirGoto):
+            if _s.target_label:
+                _entry_goto_targets.add(_s.target_label)
+            if _s.computed_labels:
+                _entry_goto_targets.update(_s.computed_labels)
+        if isinstance(_s, HirArithmeticIf):
+            _entry_goto_targets.add(_s.neg_label)
+            _entry_goto_targets.add(_s.zero_label)
+            _entry_goto_targets.add(_s.pos_label)
+        if isinstance(_s, _HirCallLocal) and _s.alt_return_labels:
+            _entry_goto_targets.update(_s.alt_return_labels)
+    _first_tail = -1
+    for _i in range(end_idx, len(hu.body)):
+        if getattr(hu.body[_i], 'label', 0) in _entry_goto_targets:
+            _first_tail = _i
+            break
+    if _first_tail >= 0:
+        # Include from end_idx to capture the RETURN at end_idx that terminates
+        # the entry body's section and any shared tail code after it.
+        for _i in range(end_idx, len(hu.body)):
+            _s2 = hu.body[_i]
+            _r2 = pass_inst._lower_hir_stmt(_s2, hu, ctx, entry_declared)
+            if _r2:
+                if isinstance(_r2, list):
+                    entry_body.extend(_r2)
+                else:
+                    entry_body.append(_r2)
+    # Stash tail start for label scanning below
+    pass_inst._entry_first_tail = _first_tail
     # Restore original context
     pass_inst._current_has_alt_return = saved_has_alt_return
     pass_inst._current_unit_params = saved_unit_params
     pass_inst._current_unit_name = saved_unit_name
 
     # ── Implicit variable declarations for entry body ──
-    implicit_types = getattr(ctx, 'implicit_types', {}) or {}
+    implicit_types = ctx.implicit_types or {}
     unit_implicit = implicit_types.get((file_id, hu.name), {})
     existing_var_names = {s.name.lower() for s in entry_body if isinstance(s, CppVarDecl)}
     # Collect all entry names (including the current one) for filtering
@@ -193,7 +231,7 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     entry_implicit_decls: List[CppStatement] = []
     entry_param_names_lower = {hp.name.lower() for hp in entry.params}
     parent_func_name = hu.name.lower() if is_func else ""
-    gs = getattr(ctx, 'global_symbols', {})
+    gs = ctx.global_symbols
     for vname in unit_implicit:
         vname_lower = vname.lower()
         # Skip function/entry names — they are return variables, not locals
@@ -284,10 +322,13 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     _scan_goto_targets(entry_body, entry_label_targets)
     entry_hir_targets = set()
     from src.hir.nodes import HirCall as _HirCall
+    # Scan primary entry body range
     for i in range(body_index, end_idx):
         s = hu.body[i]
         if isinstance(s, HirGoto) and s.target_label:
             entry_hir_targets.add(s.target_label)
+        if isinstance(s, HirGoto) and s.computed_labels:
+            entry_hir_targets.update(s.computed_labels)
         if isinstance(s, HirArithmeticIf):
             entry_hir_targets.add(s.neg_label)
             entry_hir_targets.add(s.zero_label)
@@ -295,6 +336,22 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
         if isinstance(s, _HirCall) and s.alt_return_labels:
             for lbl in s.alt_return_labels:
                 entry_hir_targets.add(lbl)
+    # Also scan shared tail section for goto targets
+    _tail_start = getattr(pass_inst, '_entry_first_tail', -1)
+    if _tail_start >= 0:
+        for i in range(_tail_start, len(hu.body)):
+            s = hu.body[i]
+            if isinstance(s, HirGoto) and s.target_label:
+                entry_hir_targets.add(s.target_label)
+            if isinstance(s, HirGoto) and s.computed_labels:
+                entry_hir_targets.update(s.computed_labels)
+            if isinstance(s, HirArithmeticIf):
+                entry_hir_targets.add(s.neg_label)
+                entry_hir_targets.add(s.zero_label)
+                entry_hir_targets.add(s.pos_label)
+            if isinstance(s, _HirCall) and s.alt_return_labels:
+                for lbl in s.alt_return_labels:
+                    entry_hir_targets.add(lbl)
 
     label_stmts: List[CppStatement] = []
     all_entry_targets = entry_label_targets | entry_hir_targets
@@ -374,6 +431,14 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     for s in entry_body:
         if isinstance(s, CppVarDecl) and s.name:
             entry_skip_names.add(s.name.lower())
+    # Include inherited declaration names and COMMON member names so COMMON
+    # bindings for inherited variables (e.g. COMMON members referenced in
+    # entry/tail code) are built properly.
+    entry_skip_names |= {k.lower() for k in inherited_declared}
+    for cb in common_blocks:
+        for m in getattr(cb, 'members', []):
+            if getattr(m, 'name', None):
+                entry_skip_names.add(m.name.lower())
     entry_skip_names |= {hp.name.lower() for hp in hu.params}
     entry_skip_names |= {hp.name.lower() for hp in entry.params}
     # Collect COMMON block names declared by parent unit

@@ -20,6 +20,8 @@ class SaveParamPass(Pass):
     description = "Register SAVE and PARAMETER symbol attributes"
     input_type = dict
     output_type = dict
+    requires: Set[str] = {"global_symbols", "parse_result"}
+    produces: Set[str] = set()
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         files = input_data.get("files", [])

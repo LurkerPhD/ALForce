@@ -71,9 +71,11 @@ class FlowAnalysisPass(Pass):
     description = "Analyse DO labels, GOTOs, shared terminals"
     input_type = dict
     output_type = dict
+    requires: Set[str] = {"hir_units"}
+    produces: Set[str] = {"flow_info"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
-        h_units: List[HirUnit] = getattr(ctx, 'hir_units', []) or []
+        h_units: List[HirUnit] = ctx.hir_units or []
         flow_info: Dict[str, FlowUnitInfo] = {}
 
         for hu in h_units:

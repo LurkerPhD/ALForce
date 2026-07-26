@@ -67,7 +67,7 @@ def _fortran_to_cpp_string(s: str) -> str:
 def _build_struct_type_map(ctx_pass) -> Dict[str, List[str]]:
     """Build ``{struct_name: [member_name, ...]}`` from ``ctx_pass.struct_defs``."""
     result: Dict[str, List[str]] = {}
-    sd_dict = getattr(ctx_pass, 'struct_defs', {}) or {}
+    sd_dict = ctx_pass.struct_defs or {}
     for file_defs in sd_dict.values():
         for sd in file_defs:
             result[sd.name] = [m.name for m in sd.members]
@@ -95,6 +95,14 @@ class LowerToCppIRPass(Pass):
     description = "Lower Fortran AST to CppIR via src.lowering.* modules"
     input_type = dict
     output_type = dict
+    requires: Set[str] = {
+        "hir_units", "global_symbols", "common_blocks_ir", "equiv_groups",
+        "flow_info", "param_globals", "file_includes", "struct_defs",
+        "stmt_func_names", "implicit_types", "module_vars", "module_use_map",
+        "_external_fwd_decls", "format_labels", "fmt_pad_info",
+        "call_arg_counts", "entry_info",
+    }
+    produces: Set[str] = {"_cpp_units", "_shared_headers", "_lower_errors", "_common_data_init"}
 
     def __init__(self):
         self._dc = DiagnosticCollector()
@@ -123,13 +131,13 @@ class LowerToCppIRPass(Pass):
             all_func_names=getattr(self, '_all_func_names', set()).copy(),
             stmt_func_names=getattr(self, '_stmt_func_names', set()).copy(),
             contained_names=getattr(self, '_current_contained_names', set()).copy(),
-            call_arg_counts=getattr(ctx_pass, 'call_arg_counts', {}),
+            call_arg_counts=ctx_pass.call_arg_counts,
             has_alt_return=getattr(self, '_current_has_alt_return', False),
-            param_globals=getattr(ctx_pass, 'param_globals', []) or [],
+            param_globals=ctx_pass.param_globals or [],
             assigned_targets=assigned_targets,
             struct_types=_build_struct_type_map(ctx_pass),
-            format_labels=getattr(ctx_pass, 'format_labels', {}) or {},
-            fmt_pad_info=getattr(ctx_pass, 'fmt_pad_info', {}) or {},
+            format_labels=ctx_pass.format_labels or {},
+            fmt_pad_info=ctx_pass.fmt_pad_info or {},
         )
 
     # ── Analysis: survey HIR units before lowering ────────────────────
@@ -161,7 +169,7 @@ class LowerToCppIRPass(Pass):
         for hu in h_units:
             for hp in hu.params:
                 all_param_names.add(hp.name.lower())
-        gs = getattr(ctx, 'global_symbols', {})
+        gs = ctx.global_symbols
         for name, sym in gs.items():
             if getattr(sym, 'is_external', False) and name not in all_param_names:
                 self._all_unit_names.add(name)
@@ -184,7 +192,7 @@ class LowerToCppIRPass(Pass):
         self._ctx = ctx  # preserved for _build_lower_ctx
 
         # ── Direct HIR lowering (ONLY path) ──
-        hir_units = getattr(ctx, 'hir_units', None)
+        hir_units = ctx.hir_units or None
         if not hir_units:
             self._dc.error("E040", "No HIR units available — cannot lower",
                            SourceLocation(file="<pipeline>"))
@@ -217,7 +225,7 @@ class LowerToCppIRPass(Pass):
                     seen.add(cb.cpp_name)
                     uq.append(cb)
             # Extract BD-initialized COMMON block names from BlockDataPass
-            bd_inits = ctx.bd_inits if hasattr(ctx, 'bd_inits') else getattr(ctx, 'blockdata_inits', [])
+            bd_inits = ctx.blockdata_inits
             bd_blocks = {entry.get("common_name", "") for entry in bd_inits}
             shared["common_blocks.h"] = emitter.emit_common_blocks_header(uq)
             shared["common_blocks.cpp"] = emitter.emit_common_blocks_source(uq, bd_blocks)
@@ -240,7 +248,7 @@ class LowerToCppIRPass(Pass):
         errors = []
 
         # ── Phase 1: Survey — collect names, call targets, group by file ──
-        h_units = getattr(ctx, 'hir_units', [])
+        h_units = ctx.hir_units
         self._survey_units(ctx, h_units)
 
         # Group units by source file
@@ -262,27 +270,27 @@ class LowerToCppIRPass(Pass):
             extern_blocks = []
             global_vars = []
             common_refs = []
-            includes = list(getattr(ctx, 'file_includes', {}).get(file_id, {}).get('includes', []))
-            forward_decls = list(getattr(ctx, 'file_includes', {}).get(file_id, {}).get('forward_decls', []))
+            includes = list(ctx.file_includes.get(file_id, {}).get('includes', []))
+            forward_decls = list(ctx.file_includes.get(file_id, {}).get('forward_decls', []))
             # Add common_blocks.h if this file has COMMON blocks
-            local_commons_all = list(getattr(ctx, 'common_blocks_ir', []) or [])
+            local_commons_all = list(ctx.common_blocks_ir or [])
             if local_commons_all and '"common_blocks.h"' not in includes:
                 includes.append('"common_blocks.h"')
-            struct_defs = list(getattr(ctx, 'struct_defs', {}).get(file_id, []))
+            struct_defs = list(ctx.struct_defs.get(file_id, []))
             file_level_static_vars: List[CppGlobalVar] = []
 
             for hu in units:
                 try:
                     # Get EQUIVALENCE groups for this unit
                     equiv_groups = []
-                    eq_map = getattr(ctx, 'equiv_groups', {}) or {}
+                    eq_map = ctx.equiv_groups or {}
                     for (fid, uname), groups in eq_map.items():
                         if fid == file_id and uname.lower() == hu.name.lower():
                             equiv_groups = groups
                             break
 
                     # Get COMMON blocks (CppCommonBlock objects from CommonLoweringPass)
-                    local_commons = list(getattr(ctx, 'common_blocks_ir', []) or [])
+                    local_commons = list(ctx.common_blocks_ir or [])
 
                     funcs = self._lower_hir_unit_full(hu, ctx, equiv_groups, local_commons, file_level_static_vars, file_id, source_path)
                     if not funcs:
@@ -319,7 +327,7 @@ class LowerToCppIRPass(Pass):
 
             # Pre-computed external/cross-file forward decls (from ForwardDeclPass)
             curr_source_normalized = os.path.normpath(source_path)
-            ext_decls = getattr(ctx, '_external_fwd_decls', {}).get(curr_source_normalized, [])
+            ext_decls = ctx._external_fwd_decls.get(curr_source_normalized, [])
             for decl in ext_decls:
                 if decl not in seen_fwd:
                     # Normalize F2C_ABI_PROC(name) → name_ for dedup
@@ -340,7 +348,7 @@ class LowerToCppIRPass(Pass):
             # Use extern globals (not constexpr) so &param yields non-const
             # void* for Fortran ABI compatibility.  The definition goes in
             # the .cpp file, the extern declaration in the .h file.
-            param_globals = getattr(ctx, 'param_globals', []) or []
+            param_globals = ctx.param_globals or []
             for pname, ptype, pinit in param_globals:
                 # Skip parameters with no init value
                 if not pinit:
@@ -399,7 +407,7 @@ class LowerToCppIRPass(Pass):
             from src.hir.nodes import HirDataStmt, HirDeclaration as _HirD
             mod_funcs = []
             # ── Emit module-level variables as file-scope globals ──
-            module_vars = getattr(ctx, 'module_vars', {}) or {}
+            module_vars = ctx.module_vars or {}
             mv_list = module_vars.get(name, [])
             module_global_names = set()
             # First pass: collect DATA initial values
@@ -450,9 +458,9 @@ class LowerToCppIRPass(Pass):
             return mod_funcs
 
         # Make global symbols available to LowerContext for lowering
-        self._global_symbols = getattr(ctx, 'global_symbols', {})
+        self._global_symbols = ctx.global_symbols
         # Statement function names — pre-computed by StatementFunctionPass (Pass layer)
-        self._stmt_func_names: set = getattr(ctx, 'stmt_func_names', set()).copy()
+        self._stmt_func_names: set = ctx.stmt_func_names.copy()
         self._current_unit_name = hu.name.lower() if hu.name else ""
         self._current_unit_params = {hp.name.lower() for hp in hu.params}
         self._current_entry_names = {e.name.lower() for e in hu.entries}
@@ -460,7 +468,7 @@ class LowerToCppIRPass(Pass):
         self._current_hu = hu
 
         # Pre-load flow analysis for this unit (from FlowAnalysisPass)
-        flow_info_all = getattr(ctx, 'flow_info', {}) or {}
+        flow_info_all = ctx.flow_info or {}
         self._unit_flow = flow_info_all.get(name)
         # Build quick lookup: (var_name, terminal_label) → DoLoopFlowInfo
         self._do_flow_by_key: dict = {}
@@ -492,13 +500,13 @@ class LowerToCppIRPass(Pass):
         pass  # call targets now stored in _all_call_targets at file level
 
         # ── Capture implicit types for this unit (used later by build_implicit_decls) ──
-        gs = getattr(ctx, 'global_symbols', {})
-        implicit_types = getattr(ctx, 'implicit_types', {}) or {}
+        gs = ctx.global_symbols
+        implicit_types = ctx.implicit_types or {}
         unit_implicit = implicit_types.get((file_id, hu.name), {})
 
         # ── Pre-populate declared from module USE imports ──
         if not is_mod:
-            module_use_map = getattr(ctx, 'module_use_map', {}) or {}
+            module_use_map = ctx.module_use_map or {}
             import_key = (file_id, name)
             imported_names = module_use_map.get(import_key, [])
             for vname in imported_names:
@@ -521,9 +529,56 @@ class LowerToCppIRPass(Pass):
         # so entry-specific code (which references entry-only params) is not
         # included in the main function body. Each entry point gets its own
         # standalone C++ function via lower_entry() below.
+        # Also include shared code referenced via GOTO or when the main entry
+        # has no body of its own (all code is shared via ENTRY).
         if hu.entries:
             first_entry_idx = min(e.body_index for e in hu.entries)
             main_body = hu.body[:first_entry_idx]
+            from src.hir.nodes import HirGoto as _HirGoto
+            from src.hir.nodes import HirArithmeticIf as _HirArithIf
+            from src.hir.nodes import HirCall as _HirCall
+            from src.hir.nodes import HirReturn as _HirReturn
+            from src.hir.nodes import HirDeclaration as _HirDeclaration
+            # Collect all GOTO targets from main body
+            _main_goto_targets: set = set()
+            for _s in main_body:
+                if isinstance(_s, _HirGoto):
+                    if _s.target_label:
+                        _main_goto_targets.add(_s.target_label)
+                    if _s.computed_labels:
+                        _main_goto_targets.update(_s.computed_labels)
+                if isinstance(_s, _HirArithIf):
+                    _main_goto_targets.update([_s.neg_label, _s.zero_label, _s.pos_label])
+                if isinstance(_s, _HirCall) and _s.alt_return_labels:
+                    _main_goto_targets.update(_s.alt_return_labels)
+            # When main entry has only declarations and no code of its own,
+            # include the full shared body (all entries share the same code).
+            _has_stmts = any(not isinstance(_s, _HirDeclaration) for _s in main_body)
+            _extra_indices: set = set()
+            _visited: set = set()
+            if not _has_stmts:
+                # Main entry has no code — include the entire shared body
+                _extra_indices = set(range(first_entry_idx, len(hu.body)))
+            else:
+                _changed = True
+                while _changed:
+                    _changed = False
+                    for _i in range(first_entry_idx, len(hu.body)):
+                        _lbl = getattr(hu.body[_i], 'label', 0)
+                        if _lbl in _main_goto_targets and _lbl not in _visited:
+                            _visited.add(_lbl)
+                            for _j in range(_i, len(hu.body)):
+                                _extra_indices.add(_j)
+                                if isinstance(hu.body[_j], _HirGoto):
+                                    if hu.body[_j].target_label:
+                                        _main_goto_targets.add(hu.body[_j].target_label)
+                                    if hu.body[_j].computed_labels:
+                                        _main_goto_targets.update(hu.body[_j].computed_labels)
+                                if isinstance(hu.body[_j], _HirReturn):
+                                    break
+                            _changed = True
+            _extra = [hu.body[_i] for _i in sorted(_extra_indices)]
+            main_body = main_body + _extra
         else:
             main_body = hu.body
 
@@ -641,7 +696,7 @@ class LowerToCppIRPass(Pass):
             if vname in existing_fsv_names:
                 continue
             # Check if this is a SAVE'd variable via global_symbols
-            gs = getattr(ctx, 'global_symbols', {})
+            gs = ctx.global_symbols
             gs_sym = gs.get(vname)
             if not (gs_sym and getattr(gs_sym, 'is_save', False)):
                 continue
@@ -709,7 +764,7 @@ class LowerToCppIRPass(Pass):
                     ))
 
         if not is_prog:
-            local_data_inits = getattr(ctx, '_local_data_inits', {}) or {}
+            local_data_inits = ctx._local_data_inits or {}
             if local_data_inits:
                 new_body = []
                 for s in body:
@@ -742,7 +797,7 @@ class LowerToCppIRPass(Pass):
 
         # Apply DATA initializers to SAVE static variables (hoisted to file_static_vars)
         if not is_prog:
-            local_data_inits = getattr(ctx, '_local_data_inits', {}) or {}
+            local_data_inits = ctx._local_data_inits or {}
             if local_data_inits and file_static_vars:
                 for fsv in file_static_vars:
                     dinit = local_data_inits.get(fsv.name.lower())
@@ -939,7 +994,7 @@ class LowerToCppIRPass(Pass):
             for pair in stmt.pairs:
                 target_low = pair.target.lower()
                 target_base = target_low.split('(')[0] if '(' in target_low else target_low
-                gs = getattr(ctx, 'global_symbols', {})
+                gs = ctx.global_symbols
                 tsym = gs.get(target_base)
                 is_common = tsym is not None and getattr(tsym, 'is_common', False)
                 if is_common and hu.kind != HirUnitKind.PROGRAM:
@@ -989,7 +1044,7 @@ class LowerToCppIRPass(Pass):
 
     def _collect_common_data(self, ctx: PassContext, pair, target_base: str):
         """Collect COMMON DATA init for emission in main()."""
-        common_data = getattr(ctx, '_common_data_init', None)
+        common_data = ctx._common_data_init
         if common_data is None:
             ctx._common_data_init = {}
             common_data = ctx._common_data_init
@@ -1027,10 +1082,10 @@ class LowerToCppIRPass(Pass):
     def _lower_hir_io(self, stmt, ctx):
         """Lower HirIoStmt — delegates to io_hir."""
         return _lower_io(stmt, self._build_lower_ctx(),
-                        format_labels=getattr(ctx, 'format_labels', {}) or {},
-                        fmt_pad_info=getattr(ctx, 'fmt_pad_info', {}) or {},
+                        format_labels=ctx.format_labels or {},
+                        fmt_pad_info=ctx.fmt_pad_info or {},
                         cat_counter=getattr(self, '_io_cat_counter', 0),
-                        hir_units=getattr(ctx, 'hir_units', []))
+                        hir_units=ctx.hir_units)
 
     def _lower_hir_select_case(self, stmt, hu, ctx, declared):
         """Lower HirSelectCase — delegates to stmt_hir."""
@@ -1056,7 +1111,7 @@ class LowerToCppIRPass(Pass):
                 break
 
         # Pad to match max call args
-        call_counts = getattr(ctx, 'call_arg_counts', {}) or {}
+        call_counts = ctx.call_arg_counts or {}
         max_args = call_counts.get(name, -1)
         if max_args > len(params):
             for pi in range(len(params), max_args):

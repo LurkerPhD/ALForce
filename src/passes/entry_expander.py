@@ -34,6 +34,8 @@ class EntryExpanderPass(Pass):
     description = "Detect and annotate ENTRY points for expansion"
     input_type = dict
     output_type = dict
+    requires: Set[str] = {"parse_result"}
+    produces: Set[str] = {"entry_info"}
 
     def __init__(self):
         self._dc = DiagnosticCollector()

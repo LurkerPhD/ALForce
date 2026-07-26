@@ -63,6 +63,8 @@ class FortranASTToHIRPass(Pass):
     description = "Convert Fortran dict AST to typed HIR units"
     input_type = dict
     output_type = dict
+    requires: Set[str] = {"parse_result"}
+    produces: Set[str] = {"hir_units"}
 
     def __init__(self):
         self._dc = DiagnosticCollector()
@@ -433,6 +435,7 @@ class FortranASTToHIRPass(Pass):
             return HirFormat(
                 format_string=node.get("format_string", ""),
                 label=label,
+                string_lits=node.get("_string_lits"),
             )
 
         # ── SELECT CASE ──
@@ -740,10 +743,15 @@ class FortranASTToHIRPass(Pass):
                 return None
             var_type = "DIMENSION"
 
+        # Normalize CHARACTER*(*) length: "*" → -1
+        raw_length = node.get("length", 0)
+        if var_type.upper() == "CHARACTER" and raw_length == "*":
+            raw_length = -1
+
         decl = HirDeclaration(
             var_type=var_type,
             kind=node.get("kind", 0),
-            length=node.get("length", 0),
+            length=raw_length,
             common_name=node.get("common_name", ""),
             implicit_rules=dict(node.get("implicit_rules", {})),
             attributes=list(node.get("attributes", [])),

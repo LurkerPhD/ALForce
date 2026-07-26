@@ -696,7 +696,7 @@ def _lower_hir_goto(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
 
     # ── Assigned GOTO with label list: GOTO var, (L1, L2, ..., Ln) ──
     if stmt.is_assigned and stmt.computed_labels:
-        label_var = stmt.label_variable or "unknown"
+        label_var = (stmt.label_variable or "unknown").lower()
         assign_var = f"_f2c_assign_{label_var}"
         ctx.f2c_assign_vars.add(label_var)
         expr_obj = CppVariableRef(name=assign_var)
@@ -713,7 +713,7 @@ def _lower_hir_goto(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
 
     # ── Assigned GOTO without label list: GOTO var ──
     if stmt.is_assigned:
-        label_var = stmt.label_variable or "unknown"
+        label_var = (stmt.label_variable or "unknown").lower()
         assign_var = f"_f2c_assign_{label_var}"
         ctx.f2c_assign_vars.add(label_var)
         expr_obj = CppVariableRef(name=assign_var)
@@ -969,7 +969,7 @@ def _lower_hir_data(stmt, hu, ctx: LowerContext) -> Optional[List[CppStatement]]
             # COMMON DATA init collected elsewhere
             val_str = expr_to_str(pair.value, ctx)
             if val_str:
-                ctx._common_data_init = getattr(ctx, '_common_data_init', {}) or {}
+                ctx._common_data_init = ctx._common_data_init or {}
                 ctx._common_data_init[target_base] = val_str
             continue
 
@@ -1012,8 +1012,8 @@ def _lower_hir_io(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower HirIoStmt — delegates to io_hir with format_labels."""
     from src.lowering.io_hir import lower_io
     return lower_io(stmt, ctx,
-                    format_labels=getattr(ctx, 'format_labels', {}) or {},
-                    fmt_pad_info=getattr(ctx, 'fmt_pad_info', {}) or {})
+                    format_labels=ctx.format_labels or {},
+                    fmt_pad_info=ctx.fmt_pad_info or {})
 
 def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Optional[List[CppStatement]]:
     """Lower HirDeclaration to CppVarDecl list."""
@@ -1026,7 +1026,7 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
     hu_name = ctx.unit_name
     gs = ctx.global_symbols
     # PARAMETER globals are emitted as file-scope constexpr — skip local decls
-    param_global_names = {p[0] for p in getattr(ctx, 'param_globals', [])}
+    param_global_names = {p[0] for p in ctx.param_globals}
 
     for sym in stmt.variables:
         vname = sym.name.lower()

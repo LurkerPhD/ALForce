@@ -124,14 +124,14 @@ class CharToHollerithPass(Pass):
     )
     input_type = dict
     output_type = dict
-
-    requires = ["decl-resolution"]
-    preserves = []
+    requires: Set[str] = {"hir_units", "global_symbols"}
+    produces: Set[str] = set()
+    preserves: Set[str] = set()
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         """Walk HIR units and transform CHARACTER→INTEGER assignments."""
-        hir_units: list = getattr(ctx, 'hir_units', [])
-        global_symbols = getattr(ctx, 'global_symbols', {})
+        hir_units: list = ctx.hir_units
+        global_symbols = ctx.global_symbols
 
         if not hir_units:
             return PassResult.success(input_data)

@@ -25,13 +25,15 @@ class CrayPointerResolverPass(Pass):
     description = "Write Cray pointee info onto HirSymbol nodes"
     input_type = dict
     output_type = dict
+    requires: Set[str] = {"_cray_pointer_map", "global_symbols"}
+    produces: Set[str] = set()
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
-        cray_map = getattr(ctx, '_cray_pointer_map', {})
+        cray_map = ctx._cray_pointer_map
         if not cray_map:
             return PassResult.success(input_data)
 
-        gs = getattr(ctx, 'global_symbols', {})
+        gs = ctx.global_symbols
         for pointee_name, ptr_name in cray_map.items():
             sym = gs.get(pointee_name.lower())
             if sym:

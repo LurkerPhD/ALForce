@@ -356,6 +356,7 @@ class HirFormat(HirStmt):
     label: int = 0  # FORMAT label (used as key)
     format_string: str = ""  # the format specification
     runtime_fmt: str = ""    # C++ runtime format string (after lowering)
+    string_lits: Optional[List[str]] = None  # raw string literals from lexer (for FMT_PAD)
 
 
 @dataclass

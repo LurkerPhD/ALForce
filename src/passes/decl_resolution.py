@@ -30,15 +30,17 @@ class DeclResolutionPass(Pass):
     description = "Resolve Fortran declarations → HirSymbol.cpp_type + cpp_name + init_value_str"
     input_type = dict
     output_type = dict
+    requires: Set[str] = {"global_symbols", "type_decls", "implicit_types"}
+    produces: Set[str] = set()
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
-        gs = getattr(ctx, 'global_symbols', {})
+        gs = ctx.global_symbols
         if not gs:
             return PassResult.success(input_data)
 
-        type_decls = getattr(ctx, 'type_decls', {}) or {}
-        implicit_types = getattr(ctx, 'implicit_types', {}) or {}
-        param_globals = getattr(ctx, 'param_globals', []) or []
+        type_decls = ctx.type_decls or {}
+        implicit_types = ctx.implicit_types or {}
+        param_globals = ctx.param_globals or []
         param_map = {v[0]: v for v in param_globals}  # name → (name, type, init_str)
 
         # ── Merge type_decls into HirSymbol ──

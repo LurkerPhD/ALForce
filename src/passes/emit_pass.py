@@ -26,12 +26,13 @@ class EmitPass(Pass):
 
     name = "emit"
     description = "Emit CppIR → .cpp/.h source text"
-    requires = ["lower-to-cppir"]
     input_type = dict
     output_type = dict
+    requires: Set[str] = {"_cpp_units"}
+    produces: Set[str] = {"_emitted"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
-        cpp_units = getattr(ctx, '_cpp_units', [])
+        cpp_units = ctx._cpp_units
         emitted = {}
 
         for tu in cpp_units:

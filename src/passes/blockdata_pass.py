@@ -17,6 +17,8 @@ class BlockDataPass(Pass):
     description = "Extract BlockData DATA initialization info"
     input_type = dict
     output_type = dict
+    requires: Set[str] = {"parse_result"}
+    produces: Set[str] = {"blockdata_inits"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         blockdata_inits = []

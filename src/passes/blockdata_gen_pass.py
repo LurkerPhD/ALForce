@@ -22,9 +22,11 @@ class BlockDataGenPass(Pass):
     description = "Generate BlockData constructor functions"
     input_type = dict
     output_type = dict
+    requires: Set[str] = {"blockdata_inits"}
+    produces: Set[str] = {"blockdata_constructors"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
-        inits = getattr(ctx, 'blockdata_inits', []) or []
+        inits = ctx.blockdata_inits or []
         constructors = []
 
         for bd in inits:

@@ -36,12 +36,14 @@ class ForwardDeclPass(Pass):
     description = "Pre-compute external/cross-file forward declarations"
     input_type = dict
     output_type = dict
+    requires: Set[str] = {"global_symbols", "hir_units", "implicit_types", "interface_map"}
+    produces: Set[str] = {"_external_fwd_decls"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         from src.ast_nodes import INTRINSIC_NAMES
-        gs = getattr(ctx, 'global_symbols', {}) or {}
-        h_units = getattr(ctx, 'hir_units', []) or []
-        impl_types = getattr(ctx, 'implicit_types', {}) or {}
+        gs = ctx.global_symbols or {}
+        h_units = ctx.hir_units or []
+        impl_types = ctx.implicit_types or {}
 
         # ── Build call arg counts ──
         call_arg_counts: Dict[str, int] = {}
@@ -81,7 +83,7 @@ class ForwardDeclPass(Pass):
                 all_units_lower.add(name)
 
         # ── Collect all call targets ──
-        interface_map: Dict[str, list] = getattr(ctx, 'interface_map', {}) or {}
+        interface_map: Dict[str, list] = ctx.interface_map or {}
         call_targets: Set[str] = set()
         for hu in h_units:
             for s in hu.body:

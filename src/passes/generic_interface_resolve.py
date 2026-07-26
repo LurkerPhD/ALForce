@@ -33,14 +33,16 @@ class GenericInterfaceResolvePass(Pass):
     description = "Resolve generic interface calls to specific procedures"
     input_type = dict
     output_type = dict
+    requires: Set[str] = {"interface_map", "hir_units", "global_symbols"}
+    produces: Set[str] = set()
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
-        interface_map: Dict[str, List[str]] = getattr(ctx, 'interface_map', {}) or {}
+        interface_map: Dict[str, List[str]] = ctx.interface_map or {}
         if not interface_map:
             return PassResult.success(input_data)
 
-        h_units = getattr(ctx, 'hir_units', []) or []
-        gs = getattr(ctx, 'global_symbols', {}) or {}
+        h_units = ctx.hir_units or []
+        gs = ctx.global_symbols or {}
 
         # ── Index contained subprograms for type lookup ──
         contained_index: Dict[str, HirUnit] = {}

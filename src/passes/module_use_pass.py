@@ -27,10 +27,12 @@ class ModuleUsePass(Pass):
     description = "Collect module variables and USE statement imports"
     input_type = dict
     output_type = dict
+    requires: Set[str] = {"hir_units", "global_symbols"}
+    produces: Set[str] = {"module_vars", "module_use_map"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         # ── Phase 1: Collect module-level variables from HIR ──
-        h_units = getattr(ctx, 'hir_units', [])
+        h_units = ctx.hir_units
         module_vars: Dict[str, List[Dict]] = {}
 
         for hu in h_units:
@@ -46,7 +48,7 @@ class ModuleUsePass(Pass):
                     vname = sym.name.lower()
                     if not vname:
                         continue
-                    gs = getattr(ctx, 'global_symbols', {})
+                    gs = ctx.global_symbols
                     gs_sym = gs.get(vname)
                     cpp_type = None
                     if gs_sym and gs_sym.cpp_type:

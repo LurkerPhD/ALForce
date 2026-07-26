@@ -30,10 +30,12 @@ class CallABIClassifierPass(Pass):
     description = "Classify CALL/function argument ABI (scalar/array/char_star/etc.)"
     input_type = dict
     output_type = dict
+    requires: Set[str] = {"hir_units", "global_symbols"}
+    produces: Set[str] = set()
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
-        h_units = getattr(ctx, 'hir_units', []) or []
-        gs = getattr(ctx, 'global_symbols', {})
+        h_units = ctx.hir_units or []
+        gs = ctx.global_symbols
         unit_names = {hu.name.lower() for hu in h_units if hu.name}
         for hu in h_units:
             for entry in getattr(hu, 'entries', []):

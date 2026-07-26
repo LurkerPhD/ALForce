@@ -26,12 +26,14 @@ class CrossFileIncludePass(Pass):
     description = "Pre-compute cross-file #include directives"
     input_type = dict
     output_type = dict
+    requires: Set[str] = {"func_def_file", "file_id_to_header", "call_arg_counts", "interface_map"}
+    produces: Set[str] = {"file_includes"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
-        func_def_file = getattr(ctx, 'func_def_file', {}) or {}
-        file_id_to_header = getattr(ctx, 'file_id_to_header', {}) or {}
-        call_arg_counts = getattr(ctx, 'call_arg_counts', {}) or {}
-        interface_map = getattr(ctx, 'interface_map', {}) or {}
+        func_def_file = ctx.func_def_file or {}
+        file_id_to_header = ctx.file_id_to_header or {}
+        call_arg_counts = ctx.call_arg_counts or {}
+        interface_map = ctx.interface_map or {}
         file_includes: Dict[str, dict] = {}
 
         files = input_data.get("files", [])

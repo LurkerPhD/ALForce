@@ -24,6 +24,8 @@ class TypeDeclPass(Pass):
     description = "Collect explicit type declarations per unit"
     input_type = dict
     output_type = dict
+    requires: Set[str] = {"parse_result"}
+    produces: Set[str] = {"type_decls", "struct_defs", "interface_map"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width)

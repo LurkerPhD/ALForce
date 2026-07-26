@@ -60,6 +60,8 @@ class SymbolCollectorPass(Pass):
     description = "Collect Fortran symbols into global symbol table"
     input_type = dict
     output_type = dict
+    requires: Set[str] = {"parse_result"}
+    produces: Set[str] = {"global_symbols", "common_blocks", "_cray_pointer_map"}
 
     def __init__(self):
         self._symbols: Dict[str, HirSymbol] = {}

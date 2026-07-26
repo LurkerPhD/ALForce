@@ -32,9 +32,14 @@ Usage::
 from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Type
+from typing import Any, Dict, List, Optional, Set, Tuple, Type, TYPE_CHECKING
 
 from src.diagnostics import DiagnosticCollector
+
+if TYPE_CHECKING:
+    from src.hir.nodes import HirUnit, HirSymbol
+    from src.cpp_ir.nodes import CppCommonBlock, CppTranslationUnit
+    from src.passes.flow_analysis import FlowUnitInfo
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -90,7 +95,11 @@ class PassContext:
 
     Carries configuration, cross-file information, and the
     global symbol table that accumulates across passes.
+
+    All fields are explicitly declared — no dynamic ``ctx.xxx = ...``.
+    Passes read/write these fields directly; no ``getattr`` needed.
     """
+
     # ── Compiler flags ──
     int_width: int = 4
     real_width: int = 8
@@ -98,17 +107,58 @@ class PassContext:
     name_suffix: str = "_"
     fno_automatic: bool = False
 
-    # ── Cross-file data ──
-    global_symbols: Dict[str, Any] = field(default_factory=dict)
-    common_blocks: Dict[str, Any] = field(default_factory=dict)
-    call_graph: List[Dict[str, str]] = field(default_factory=list)
-
     # ── Working directory ──
     work_dir: str = ".f2c_work"
     output_dir: str = ".f2c_output"
 
     # ── Optional features ──
     enable_o1: bool = False  # O1 optimization pipeline
+
+    # ── Cross-file data (populated by passes) ──
+    global_symbols: Dict[str, Any] = field(default_factory=dict)
+    common_blocks: Dict[str, Any] = field(default_factory=dict)
+    call_graph: List[Dict[str, str]] = field(default_factory=list)
+
+    # ── Phase 1: AST → HIR ──
+    hir_units: List[Any] = field(default_factory=list)  # List[HirUnit]
+
+    # ── Phase 2: Cross-unit analysis ──
+    implicit_types: Dict[tuple, Dict[str, Any]] = field(default_factory=dict)
+    common_layouts: Dict[str, Dict] = field(default_factory=dict)
+    common_blocks_ir: List[Any] = field(default_factory=list)  # List[CppCommonBlock]
+    equiv_groups: Dict[tuple, list] = field(default_factory=dict)
+    blockdata_inits: List[dict] = field(default_factory=list)
+    type_decls: Dict[tuple, Dict] = field(default_factory=dict)
+    struct_defs: Dict[str, list] = field(default_factory=dict)
+    interface_map: Dict[str, Any] = field(default_factory=dict)
+    entry_info: Dict[tuple, list] = field(default_factory=dict)
+    format_labels: Dict[int, str] = field(default_factory=dict)
+    fmt_pad_info: Dict[int, Any] = field(default_factory=dict)
+    assumed_char_params: Dict[str, list] = field(default_factory=dict)
+    call_arg_counts: Dict[str, int] = field(default_factory=dict)
+    func_def_file: Dict[str, str] = field(default_factory=dict)
+    file_id_to_header: Dict[str, str] = field(default_factory=dict)
+    file_includes: Dict[str, Dict] = field(default_factory=dict)
+
+    # ── Phase 3: Flow & ABI analysis ──
+    flow_info: Dict[str, Any] = field(default_factory=dict)  # Dict[str, FlowUnitInfo]
+
+    # ── Phase 4: Storage & lowering ──
+    param_globals: List[tuple] = field(default_factory=list)
+    blockdata_constructors: list = field(default_factory=list)
+    stmt_func_names: set = field(default_factory=set)
+    module_vars: Dict[str, Any] = field(default_factory=dict)
+    module_use_map: Dict[str, Any] = field(default_factory=dict)
+
+    # ── Internal fields (_ prefix: implementation detail) ──
+    _cray_pointer_map: Dict[str, str] = field(default_factory=dict)
+    _cpp_units: List[Any] = field(default_factory=list)  # List[CppTranslationUnit]
+    _shared_headers: Dict[str, str] = field(default_factory=dict)
+    _emitted: Dict[str, Dict] = field(default_factory=dict)
+    _lower_errors: List[tuple] = field(default_factory=list)
+    _external_fwd_decls: Dict[str, list] = field(default_factory=dict)
+    _common_data_init: Any = None
+    _local_data_inits: Dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_config(cls, config: dict) -> 'PassContext':
@@ -137,9 +187,10 @@ class Pass(ABC):
 
         class MyPass(Pass):
             name = "my-pass"
-            requires = ["symbol-collect", "common-layout"]   # must run before me
-            preserves = ["format-labels"]                     # I don't invalidate these
-            optional = False                                  # skip if deps unmet?
+            requires = {"hir_units", "global_symbols"}     # ctx fields I read
+            produces = {"entry_info"}                       # ctx fields I write
+            preserves = {"format_labels"}                   # I don't invalidate these
+            optional = False                                # skip if deps unmet?
     """
 
     name: str = ""
@@ -148,8 +199,9 @@ class Pass(ABC):
     output_type: Type = object
 
     # ── Dependency metadata (LLVM-style) ──
-    requires: List[str] = []    # Pass names that MUST have run before this one
-    preserves: List[str] = []   # Analysis results this pass does NOT invalidate
+    requires: Set[str] = field(default_factory=set)   # ctx fields this pass reads
+    produces: Set[str] = field(default_factory=set)   # ctx fields this pass writes
+    preserves: Set[str] = field(default_factory=set)  # ctx fields this pass does NOT invalidate
     optional: bool = False      # If True, skip when dependencies are unmet
 
     @abstractmethod
@@ -203,6 +255,7 @@ class PassPipeline:
 
     # ── Internal tracking ──
     _completed: set = field(default_factory=set, repr=False)
+    _produced: set = field(default_factory=set, repr=False)  # ctx fields produced so far
 
     def add(self, p: Pass):
         self.passes.append(p)
@@ -212,7 +265,7 @@ class PassPipeline:
         """Execute all passes in sequence.
 
         Before running, validates dependency declarations.
-        During execution, tracks completed passes and warns/skips
+        During execution, tracks produced ctx fields and warns/skips
         when dependencies are unmet.
 
         Args:
@@ -223,7 +276,7 @@ class PassPipeline:
         Returns:
             The final PassResult.
         """
-        import json, os, sys
+        import sys
 
         # ── Validate dependencies before running ──
         dep_errors = self._validate_deps()
@@ -233,18 +286,19 @@ class PassPipeline:
                 print(f"  • {e}", file=sys.stderr)
 
         self._completed = set()
+        self._produced = {"parse_result"}  # initial input is always available
         data = initial_input
         for i, p in enumerate(self.passes):
             # Check dependencies
             unmet = self._unmet_deps(p)
             if unmet:
                 if p.optional:
-                    print(f"[SKIP] {p.name} (unmet deps: {', '.join(unmet)})",
+                    print(f"[SKIP] {p.name} (unmet deps: {', '.join(sorted(unmet))})",
                           file=sys.stderr)
                     continue
                 else:
                     print(f"[WARN] {p.name} running with unmet deps: "
-                          f"{', '.join(unmet)}", file=sys.stderr)
+                          f"{', '.join(sorted(unmet))}", file=sys.stderr)
 
             if self.debug:
                 self._dump_debug_snapshot(p.name, i, ctx, data)
@@ -252,26 +306,32 @@ class PassPipeline:
             if not result.ok and fail_fast:
                 return result
             self._completed.add(p.name)
+            self._produced.update(p.produces)
             data = result.output
         return PassResult.success(data)
 
-    def _unmet_deps(self, p: Pass) -> List[str]:
-        """Return list of required pass names that have not yet run."""
-        return [r for r in p.requires if r not in self._completed]
+    def _unmet_deps(self, p: Pass) -> Set[str]:
+        """Return set of required ctx fields that have not yet been produced."""
+        return p.requires - self._produced
 
     def _validate_deps(self) -> List[str]:
-        """Check that all declared dependencies exist in the pipeline.
+        """Check that all declared dependencies are produced by some pass.
 
         Returns a list of error messages (empty = valid).
         """
         errors = []
+        # Collect all fields produced by any pass in the pipeline
+        all_produced: Set[str] = {"parse_result"}  # initial input
         pass_names = {p.name for p in self.passes}
         for p in self.passes:
-            for req in p.requires:
-                if req not in pass_names:
-                    errors.append(
-                        f"{p.name}: requires '{req}' which is not in pipeline"
-                    )
+            all_produced.update(p.produces)
+
+        for p in self.passes:
+            missing = p.requires - all_produced
+            for field in sorted(missing):
+                errors.append(
+                    f"{p.name}: requires '{field}' which no pass produces"
+                )
         return errors
 
     def _dump_debug_snapshot(self, pass_name: str, idx: int,

@@ -99,7 +99,7 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
         expected_count = real_param_count + hidden_count
         for _ in range(max(0, expected_count - len(call_args))):
             call_args.append(_NULLPTR)
-    call_counts = getattr(ctx, 'call_arg_counts', {}) or {}
+    call_counts = ctx.call_arg_counts or {}
     max_args = call_counts.get(name, -1)
     for _ in range(max(0, max_args - len(call_args))):
         call_args.append(_NULLPTR)

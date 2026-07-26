@@ -5,12 +5,17 @@ Populates:
   - ``ctx.assumed_char_params`` — {func_name_lower: [param_index, ...]}
   - ``ctx.global_symbols[name].is_assumed_char = True``
   - ``HirParam.is_assumed_char = True`` on hir_units params
+
+Reads from ``ctx.hir_units`` (typed HIR) — no raw AST dict access.
 """
 
 from __future__ import annotations
 from typing import Dict, List
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.hir.nodes import (
+    HirUnit, HirUnitKind, HirDeclaration, HirParam, HirStmt,
+)
 
 
 class CharLenPass(Pass):
@@ -20,22 +25,20 @@ class CharLenPass(Pass):
     description = "Detect CHARACTER*(*) parameters needing hidden length args"
     input_type = dict
     output_type = dict
+    requires: Set[str] = {"global_symbols", "hir_units"}
+    produces: Set[str] = {"assumed_char_params"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         result: Dict[str, List[int]] = {}
 
-        files = input_data.get("files", [])
-        for finfo in files:
-            if finfo.get("status") != "ok":
-                continue
-            for unit in finfo.get("units", []):
-                self._scan(unit, result)
+        for hu in ctx.hir_units:
+            self._scan_units(hu, result)
 
         ctx.assumed_char_params = result
 
         # ── Write is_assumed_char onto HirSymbol and HirParam nodes ──
-        gs = getattr(ctx, 'global_symbols', {})
-        h_units = getattr(ctx, 'hir_units', []) or []
+        gs = ctx.global_symbols
+        h_units = ctx.hir_units or []
         for func_name, param_indexes in result.items():
             found = False
             for hu in h_units:
@@ -64,59 +67,64 @@ class CharLenPass(Pass):
 
         return PassResult.success(input_data)
 
-    def _scan(self, unit: dict, result: Dict[str, List[int]]):
-        utype = unit.get("__type__", "")
-        uname = unit.get("name", "").lower()
-        if utype not in ("Subroutine", "Function"):
+    def _scan_units(self, hu: HirUnit, result: Dict[str, List[int]]):
+        """Scan a HirUnit (and its contains) for CHARACTER*(*) params."""
+        if hu.kind in (HirUnitKind.SUBROUTINE, HirUnitKind.FUNCTION):
+            self._scan_unit(hu, result)
+            self._scan_entries(hu, result)
+        for child in hu.contains:
+            self._scan_units(child, result)
+
+    def _scan_unit(self, hu: HirUnit, result: Dict[str, List[int]]):
+        """Scan a single Subroutine/Function unit for CHARACTER*(*) params."""
+        uname = hu.name.lower()
+        param_index = self._build_param_index(hu.params)
+        if not param_index:
             return
-        params = unit.get("params", [])
-        if not params:
-            return
-        param_index = {}
-        for pi, p in enumerate(params):
-            pname = p.get("name", "") if isinstance(p, dict) else str(p)
-            if pname:
-                param_index[pname.lower()] = pi
-        assumed_indexes = []
-        for stmt in unit.get("body", []):
-            if not (isinstance(stmt, dict) and stmt.get("__type__") == "Declaration"):
-                continue
-            if stmt.get("var_type") == "PARAMETER":
-                continue
-            for vi in stmt.get("variables", []):
-                vname = vi.get("name", "").lower()
-                char_len = vi.get("char_len", 0)
-                if char_len == -1 and vname in param_index:
-                    assumed_indexes.append(param_index[vname])
-        if assumed_indexes:
-            result[uname] = sorted(set(assumed_indexes))
-        # ── Also scan ENTRY point params ──
-        for stmt in unit.get("body", []):
-            if not (isinstance(stmt, dict) and stmt.get("__type__") == "Subroutine"):
-                continue
-            ename = stmt.get("name", "").lower()
+        assumed = self._find_assumed_char_params(hu.body, param_index)
+        if assumed:
+            result[uname] = sorted(set(assumed))
+
+    def _scan_entries(self, hu: HirUnit, result: Dict[str, List[int]]):
+        """Scan ENTRY points within a unit for CHARACTER*(*) params."""
+        for entry in hu.entries:
+            ename = entry.name.lower()
             if not ename:
                 continue
-            eparams = stmt.get("params", [])
-            if not eparams:
+            eparam_index = self._build_param_index(entry.params)
+            if not eparam_index:
                 continue
-            eparam_index = {}
-            for epi, ep in enumerate(eparams):
-                epname = ep.get("name", "") if isinstance(ep, dict) else str(ep)
-                if epname:
-                    eparam_index[epname.lower()] = epi
-            eassumed = []
-            for stmt2 in unit.get("body", []):
-                if not (isinstance(stmt2, dict) and stmt2.get("__type__") == "Declaration"):
-                    continue
-                if stmt2.get("var_type") == "PARAMETER":
-                    continue
-                for vi in stmt2.get("variables", []):
-                    vname = vi.get("name", "").lower()
-                    char_len = vi.get("char_len", 0)
-                    if char_len == -1 and vname in eparam_index:
-                        eassumed.append(eparam_index[vname])
+            eassumed = self._find_assumed_char_params(hu.body, eparam_index)
             if eassumed:
                 result[ename] = sorted(set(eassumed))
-        for child in unit.get("contains", []):
-            self._scan(child, result)
+
+    @staticmethod
+    def _build_param_index(params: List[HirParam]) -> Dict[str, int]:
+        """Build {param_name_lower: index} map from HirParam list."""
+        result: Dict[str, int] = {}
+        for pi, hp in enumerate(params):
+            if hp.name:
+                result[hp.name.lower()] = pi
+        return result
+
+    @staticmethod
+    def _find_assumed_char_params(body: List[HirStmt],
+                                   param_index: Dict[str, int]) -> List[int]:
+        """Find CHARACTER*(*) params in a HIR body.
+
+        CHARACTER*(*) is signalled by HirDeclaration.length == -1
+        (normalized by AST→HIR conversion).
+        """
+        assumed: List[int] = []
+        for stmt in body:
+            if not isinstance(stmt, HirDeclaration):
+                continue
+            if stmt.var_type.upper() != "CHARACTER":
+                continue
+            if stmt.length != -1:
+                continue
+            for sym in stmt.variables:
+                pname = sym.name.lower()
+                if pname in param_index:
+                    assumed.append(param_index[pname])
+        return assumed

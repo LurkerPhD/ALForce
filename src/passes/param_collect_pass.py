@@ -19,6 +19,8 @@ class ParamCollectPass(Pass):
     description = "Collect PARAMETER constants for file-scope emission"
     input_type = dict
     output_type = dict
+    requires: Set[str] = {"parse_result"}
+    produces: Set[str] = {"param_globals"}
 
     def __init__(self):
         self._param_values = {}

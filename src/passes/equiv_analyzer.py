@@ -17,6 +17,8 @@ class EquivAnalyzerPass(Pass):
     description = "Collect EQUIVALENCE groups from all units"
     input_type = dict
     output_type = dict
+    requires: Set[str] = {"parse_result"}
+    produces: Set[str] = {"equiv_groups"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         equiv_groups: Dict[tuple, List[list]] = {}

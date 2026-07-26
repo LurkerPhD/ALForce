@@ -20,6 +20,8 @@ class CrossFileMapPass(Pass):
     description = "Build function → file mapping for cross-file references"
     input_type = dict
     output_type = dict
+    requires: Set[str] = {"parse_result"}
+    produces: Set[str] = {"func_def_file", "file_id_to_header"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         func_def_file: Dict[str, str] = {}

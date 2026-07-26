@@ -27,11 +27,13 @@ class ParamTypeResolutionPass(Pass):
     description = "Resolve HirParam types before lowering"
     input_type = dict
     output_type = dict
+    requires: Set[str] = {"hir_units", "global_symbols", "implicit_types"}
+    produces: Set[str] = set()
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
-        h_units = getattr(ctx, 'hir_units', []) or []
-        gs = getattr(ctx, 'global_symbols', {}) or {}
-        impl_types = getattr(ctx, 'implicit_types', {}) or {}
+        h_units = ctx.hir_units or []
+        gs = ctx.global_symbols or {}
+        impl_types = ctx.implicit_types or {}
 
         # Build file_id → source_path map
         file_id_map = {}

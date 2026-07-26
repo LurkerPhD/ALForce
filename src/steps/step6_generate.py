@@ -87,15 +87,15 @@ def run_generate(work_dir, output_dir,
         print(f"  [WARN] Pipeline: {dc.error_count} error(s), {dc.warning_count} warning(s)",
               file=sys.stderr)
 
-    n_implicit = sum(len(v) for v in getattr(ctx, 'implicit_types', {}).values())
-    n_entries = sum(len(v) for v in getattr(ctx, 'entry_info', {}).values())
-    n_symbols = len(getattr(ctx, 'global_symbols', {}))
+    n_implicit = sum(len(v) for v in ctx.implicit_types.values())
+    n_entries = sum(len(v) for v in ctx.entry_info.values())
+    n_symbols = len(ctx.global_symbols)
     print(f"  [HIR] {n_symbols} symbols, {n_implicit} implicit vars, {n_entries} entry points")
 
     # ── Emitted source text (already produced by EmitPass in pipeline) ──
-    emitted = getattr(ctx, '_emitted', {})
-    shared = getattr(ctx, '_shared_headers', {})
-    lower_errors = getattr(ctx, '_lower_errors', [])
+    emitted = ctx._emitted
+    shared = ctx._shared_headers
+    lower_errors = ctx._lower_errors
     errors = list(lower_errors)
 
     # Files that produced no output — log as errors

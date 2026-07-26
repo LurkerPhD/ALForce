@@ -24,12 +24,14 @@ class CommonLayoutPass(Pass):
     description = "Compute COMMON block byte offsets and member types"
     input_type = dict
     output_type = dict
+    requires: Set[str] = {"global_symbols", "parse_result"}
+    produces: Set[str] = {"common_layouts"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         dc = DiagnosticCollector()
         layouts: Dict[str, dict] = {}
         flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width)
-        symbols = getattr(ctx, 'global_symbols', {})
+        symbols = ctx.global_symbols
 
         files = input_data.get("files", [])
         for finfo in files:

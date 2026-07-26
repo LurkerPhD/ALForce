@@ -43,17 +43,19 @@ class CrayPointerFixupPass(Pass):
     description = "Post-lowering Cray pointer body fixups"
     input_type = dict
     output_type = dict
+    requires: Set[str] = {"_cpp_units", "global_symbols"}
+    produces: Set[str] = set()
 
     def __init__(self):
         super().__init__()
         self._gs: dict = {}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
-        cpp_units: List[CppTranslationUnit] = getattr(ctx, '_cpp_units', []) or []
+        cpp_units: List[CppTranslationUnit] = ctx._cpp_units or []
         if not cpp_units:
             return PassResult.success(input_data)
 
-        self._gs = getattr(ctx, 'global_symbols', {}) or {}
+        self._gs = ctx.global_symbols or {}
         # Find all Cray pointee→pointer pairs
         cray_entries = [(name, sym.cray_pointer_name)
                         for name, sym in self._gs.items()

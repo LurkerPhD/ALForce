@@ -54,6 +54,8 @@ class ImplicitResolverPass(Pass):
     description = "Apply Fortran implicit typing rules (I-N→INTEGER, etc.)"
     input_type = dict
     output_type = dict
+    requires: Set[str] = {"global_symbols", "hir_units", "parse_result"}
+    produces: Set[str] = {"implicit_types"}
 
     def __init__(self):
         self._dc = DiagnosticCollector()
@@ -85,7 +87,7 @@ class ImplicitResolverPass(Pass):
 
         # ── Write implicit types into ctx.global_symbols (HirSymbol.cpp_type) ──
         from src.hir.nodes import HirSymbol
-        gs = getattr(ctx, 'global_symbols', {})
+        gs = ctx.global_symbols
         for (file_id, uname), var_types in implicit_types.items():
             for vname, cpp_type in var_types.items():
                 sym = gs.get(vname)
@@ -104,7 +106,7 @@ class ImplicitResolverPass(Pass):
         # FUNCTION units without explicit return_type get their type from
         # the function name's first letter and the unit's IMPLICIT rules.
         # Re-derive rules from the dict AST to handle custom IMPLICIT statements.
-        hir_units = getattr(ctx, 'hir_units', [])
+        hir_units = ctx.hir_units
         _rules_cache: Dict[str, Dict[str, str]] = {}
 
         def _get_rules_for_unit(unit_name: str) -> Dict[str, str]:

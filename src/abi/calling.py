@@ -87,11 +87,23 @@ def expand_void_params(params) -> tuple:
         used_void_names.add(vname)
         safe_pname = p.name if p.name not in CXX_KEYWORDS else p.name + "_"
         elem_type = _emit_type_str(p.type.element_type)
+        n = len(p.type.extents)
         dim_exprs = ", ".join(p.type.extents)
-        deref_lines.append(
-            f"f2c::arr<{elem_type}, {len(p.type.extents)}> "
-            f"{safe_pname}(static_cast<{elem_type}*>({vname}), "
-            f"std::array<int, {len(p.type.extents)}>{{{dim_exprs}}});")
+        # Check if any dimension has non-standard lower bound (not 1)
+        lbs = getattr(p.type, 'lower_bounds', []) or []
+        has_non_std_lb = any(lb != "1" for lb in lbs)
+        if has_non_std_lb and len(lbs) == n:
+            lb_exprs = ", ".join(lbs)
+            deref_lines.append(
+                f"f2c::arr<{elem_type}, {n}> "
+                f"{safe_pname}(static_cast<{elem_type}*>({vname}), "
+                f"std::array<int, {n}>{{{dim_exprs}}}, "
+                f"std::array<int, {n}>{{{lb_exprs}}});")
+        else:
+            deref_lines.append(
+                f"f2c::arr<{elem_type}, {n}> "
+                f"{safe_pname}(static_cast<{elem_type}*>({vname}), "
+                f"std::array<int, {n}>{{{dim_exprs}}});")
 
     for p in assumed_char_params:
         vname = param_void_ptr_name(p, used_void_names)

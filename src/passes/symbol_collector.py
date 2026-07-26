@@ -524,7 +524,8 @@ class SymbolCollectorPass(Pass):
             if expr and lo is None and hi is None:
                 result.append(HirDim(dim_expr=expr))
             else:
-                result.append(HirDim(lower=lo, upper=hi))
+                # Preserve dim_expr even when lower bound is set (e.g. 0:*, -1:sz-2)
+                result.append(HirDim(lower=lo, upper=hi, dim_expr=expr))
         return result
 
     @staticmethod

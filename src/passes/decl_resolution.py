@@ -87,16 +87,25 @@ class DeclResolutionPass(Pass):
             if sym.is_array and sym.dimensions and sym.cpp_type is not None:
                 if not isinstance(sym.cpp_type, CppArrayType):
                     extents = []
+                    lower_bounds = []
                     for d in sym.dimensions:
+                        lb = d.lower if d.lower is not None else 1
                         if d.upper is not None:
-                            lo = d.lower if d.lower is not None else 1
-                            extents.append(str(d.upper - lo + 1))
+                            extents.append(str(d.upper - lb + 1))
                         elif d.dim_expr:
-                            # Symbolic dimension expression (e.g. another variable name)
-                            extents.append(d.dim_expr)
+                            if d.dim_expr == "*":
+                                extents.append("0")
+                            elif lb != 1:
+                                # Symbolic upper bound with non-1 lower bound.
+                                # Extent = (upper_expr) - lb + 1
+                                extents.append(f"({d.dim_expr})-({lb})+1")
+                            else:
+                                extents.append(d.dim_expr)
                         else:
                             extents.append("0")
-                    sym.cpp_type = CppArrayType(element_type=sym.cpp_type, extents=extents)
+                        lower_bounds.append(str(lb))
+                    sym.cpp_type = CppArrayType(element_type=sym.cpp_type, extents=extents,
+                                                lower_bounds=lower_bounds)
 
         # ── Cray pointee view type ──
         # Only wrap pointees with actual array dimensions as CppArrayType.

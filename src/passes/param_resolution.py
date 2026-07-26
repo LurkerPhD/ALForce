@@ -106,21 +106,33 @@ class ParamTypeResolutionPass(Pass):
                             elem_type = CppFundamentalType("f2c_integer", ctx.int_width)
                         else:
                             elem_type = CppFundamentalType("f2c_real", ctx.real_width)
+                    # Use the per-unit body's dimensions (body_array_info) instead of
+                    # gs_sym.dimensions, because global_symbols is a flat dict shared
+                    # across all program units — params with the same name get
+                    # overwritten by the last unit processed (e.g. 'nums' in check/sub1/.../sub6).
+                    local_dims = body_array_info[pname]
                     extents = []
-                    for d in gs_sym.dimensions:
+                    lower_bounds = []
+                    for d in local_dims:
+                        lb = d.lower if d.lower is not None else 1
                         if d.upper is not None:
-                            lo = d.lower if d.lower is not None else 1
-                            extents.append(str(d.upper - lo + 1))
+                            extents.append(str(d.upper - lb + 1))
                         elif d.dim_expr:
                             if d.dim_expr == "*":
                                 # Assumed-size: unknown extent → use "0" (we only need stride)
                                 extents.append("0")
+                            elif lb != 1:
+                                # Symbolic upper bound expression with non-1 lower bound.
+                                # Extent = (upper_expr) - lb + 1, e.g. (-1:sz-2) → (sz-2)-(-1)+1
+                                extents.append(f"({d.dim_expr})-({lb})+1")
                             else:
-                                # Symbolic dimension expression (e.g. another variable name)
+                                # Symbolic dimension expression (e.g. "sz" for dimension nums(sz))
                                 extents.append(d.dim_expr)
                         else:
                             extents.append("0")
-                    hp.cpp_type = CppArrayType(element_type=elem_type, extents=extents)
+                        lower_bounds.append(str(lb))
+                    hp.cpp_type = CppArrayType(element_type=elem_type, extents=extents,
+                                              lower_bounds=lower_bounds)
                     continue
 
             # 3) Check global_symbols for cpp_type

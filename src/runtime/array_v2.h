@@ -126,6 +126,10 @@ struct arr {
     arr(T* src, std::array<int, N> dims)
         : _view_ptr(src), _dims(dims) { _lb.fill(1); }
 
+    // Non-owning: construct from pointer + dims + lower bounds (view, no copy)
+    arr(T* src, std::array<int, N> dims, std::array<int, N> lb)
+        : _view_ptr(src), _dims(dims), _lb(lb) {}
+
     // Move from storage (owning)
     arr(Storage&& data, std::array<int, N> dims)
         : _data(std::move(data)), _dims(dims) { _lb.fill(1); }

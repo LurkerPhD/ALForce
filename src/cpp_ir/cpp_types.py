@@ -72,9 +72,14 @@ class CppArrayType(CppType):
 
     ``extents`` holds the dimension-size expressions as strings
     (e.g. ``["10", "n", "*"]``).  Empty extents means assumed-size.
+
+    ``lower_bounds`` holds per-dimension lower-bound expressions
+    (e.g. ``["0", "1"]`` for Fortran ``dimension a(0:*, :)``).
+    Default 1-based: all entries are ``"1"``.
     """
     element_type: CppType = field(default_factory=CppFundamentalType)
     extents: List[str] = field(default_factory=list)
+    lower_bounds: List[str] = field(default_factory=list)
     is_view: bool = False  # True → arr_view (non-owning), False → arr (owning)
     is_assumed_size: bool = False
 

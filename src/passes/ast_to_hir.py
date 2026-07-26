@@ -750,7 +750,8 @@ class FortranASTToHIRPass(Pass):
                     if lo is None and hi is None and raw:
                         dims.append(HirDim(dim_expr=raw.lower()))
                     else:
-                        dims.append(HirDim(lower=lo, upper=hi))
+                        # Store upper/dim_expr even when lower is set (e.g. 0:*, -1:sz-2)
+                        dims.append(HirDim(lower=lo, upper=hi, dim_expr=raw.lower() if raw else ""))
                 elif isinstance(d, int):
                     dims.append(HirDim(lower=None, upper=d))
                 else:

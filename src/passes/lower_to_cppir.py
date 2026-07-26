@@ -952,6 +952,7 @@ class LowerToCppIRPass(Pass):
                         name=ret_var, type=child_ret, init="{0}"))
 
                 # Build child params (void* ABI)
+                from src.abi.mangle import safe_ident as _si
                 child_params = []
                 for hp in child_hu.params:
                     ptype = hp.cpp_type or CppFundamentalType("void", 0)

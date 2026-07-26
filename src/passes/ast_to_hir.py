@@ -438,11 +438,16 @@ class FortranASTToHIRPass(Pass):
             if isinstance(raw_file, dict):
                 file_expr = self._convert_expr(raw_file)
                 raw_file = ""  # expression handled via file_expr
-            elif raw_file and len(raw_file) >= 2:
+            elif raw_file:
                 # Strip Fortran string delimiters ('...' or "...") — parser retains them
+                # for FILE/name attributes to distinguish string literals from variable refs.
                 if (raw_file[0] == "'" and raw_file[-1] == "'") or \
                    (raw_file[0] == '"' and raw_file[-1] == '"'):
-                    raw_file = raw_file[1:-1]
+                    raw_file = raw_file[1:-1] if len(raw_file) >= 2 else raw_file
+                else:
+                    # Bare string without Fortran quotes = variable reference
+                    file_expr = self._convert_expr({"__type__": "Identifier", "name": raw_file})
+                    raw_file = ""
 
             return HirIoStmt(
                 io_type=node.get("io_type", ""),

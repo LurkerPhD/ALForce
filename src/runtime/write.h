@@ -1260,6 +1260,8 @@ struct write_builder {
     // ── Unformatted record markers ──
     long _unformatted_data_start = -1;  // ftell at start of unformatted record data (after header marker)
 
+    bool _moved_out = false;  // true after move construction — destructor skips file ops
+
     bool _is_stream() const {
         if (unit_num <= 0) return false;
         try { auto& _i = units().get_info(unit_num); return strcasecmp(_i.access.c_str(), "STREAM") == 0; }
@@ -1330,6 +1332,49 @@ struct write_builder {
 
     write_builder(const write_builder&) = delete;
     write_builder& operator=(const write_builder&) = delete;
+
+    // ── Move constructor ──
+    write_builder(write_builder&& other) noexcept
+        : fp(other.fp), unit_num(other.unit_num), fmt(other.fmt),
+          advance_val(other.advance_val), is_unformatted(other.is_unformatted),
+          fmt_parsed(other.fmt_parsed), _nested(other._nested),
+          first(other.first), prev_char(other.prev_char),
+          item_index(other.item_index), col_pos(other.col_pos),
+          pf_full(std::move(other.pf_full)),
+          nspec(other.nspec), _fmt_no_data(other._fmt_no_data),
+          trailing(std::move(other.trailing)),
+          trailing_emitted(other.trailing_emitted),
+          ever_wrapped(other.ever_wrapped),
+          data_spec_start(other.data_spec_start),
+          skip_prefix(other.skip_prefix),
+          _outer_prefix(std::move(other._outer_prefix)),
+          group_break_spec(other.group_break_spec),
+          group_break2_spec(other.group_break2_spec),
+          has_repeat_group(other.has_repeat_group),
+          group_start_spec(other.group_start_spec),
+          group_size(other.group_size),
+          iter_trailing(std::move(other.iter_trailing)),
+          ngroups(other.ngroups), cur_group(other.cur_group),
+          group_item_count(other.group_item_count),
+          iostat_ptr(other.iostat_ptr),
+          write_error(other.write_error),
+          rec_num(other.rec_num),
+          direct_seek_done(other.direct_seek_done),
+          _unformatted_data_start(other._unformatted_data_start)
+    {
+        // Move specs arrays
+        for (int i = 0; i < 32; i++) {
+            specs[i] = std::move(other.specs[i]);
+            spec_prefixes[i] = std::move(other.spec_prefixes[i]);
+        }
+        for (int i = 0; i < 16; i++) {
+            group_trailing[i] = std::move(other.group_trailing[i]);
+        }
+        // Mark source as moved-out so its destructor won't do file I/O
+        other.fp = nullptr;
+        other._moved_out = true;
+        other.iostat_ptr = {};
+    }
 
     // ── Chainable options ──
     write_builder& advance(const char* v) { advance_val = v; return *this; }
@@ -2263,6 +2308,7 @@ struct write_builder {
     // ── Destructor: finalize output ──
     ~write_builder() {
         f2c_write_depth--;
+        if (_moved_out) { return; }
         if (_nested) {
             f2c_nested_write_occurred = true;
             iostat_ptr.assign(0);

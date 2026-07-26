@@ -214,16 +214,28 @@ def _emit_write(stmt: CppWriteStmt, lines: List[str], indent: int):
     item_renders = [item.render(emit_type) for item in stmt.items if item is not None]
 
     if stmt.err_label or stmt.end_label:
-        var = "_f2c_w"
-        lines.append(I + f"auto {var} = {chain};")
-        if item_renders:
-            lines.append(I + f"{var}, {', '.join(item_renders)};")
-        if stmt.iostat_var and not stmt.err_label:
-            pass  # iostat already in chain
-        if stmt.err_label:
-            lines.append(I + f"if (!{var}.ok()) goto label_{stmt.err_label};")
-        if stmt.end_label:
-            lines.append(I + f"if ({var}.end()) goto label_{stmt.end_label};")
+        if stmt.iostat_var:
+            # With IOSTAT: destructor sets iostat_var at end of full expression.
+            # Use the chain inline; after the semicolon, iostat_var has been set.
+            if item_renders:
+                lines.append(I + f"{chain}, {', '.join(item_renders)};")
+            else:
+                lines.append(I + f"{chain};")
+            if stmt.err_label:
+                lines.append(I + f"if ({stmt.iostat_var} != 0) goto label_{stmt.err_label};")
+            if stmt.end_label:
+                lines.append(I + f"if ({stmt.iostat_var} < 0) goto label_{stmt.end_label};")
+        else:
+            # No IOSTAT: hold builder via universal ref to extend lifetime,
+            # check ok() after writing.
+            var = "_f2c_w"
+            lines.append(I + f"auto&& {var} = {chain};")
+            if item_renders:
+                lines.append(I + f"{var}, {', '.join(item_renders)};")
+            if stmt.err_label:
+                lines.append(I + f"if (!{var}.ok()) goto label_{stmt.err_label};")
+            if stmt.end_label:
+                lines.append(I + f"if ({var}.end()) goto label_{stmt.end_label};")
     elif item_renders:
         lines.append(I + f"{chain}, {', '.join(item_renders)};")
     else:

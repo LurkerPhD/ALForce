@@ -605,13 +605,13 @@ struct read_builder {
         return true;
     }
 
-    read_builder& rec(int r) { rec_num = r; return *this; }
-    read_builder& pos(f2c_integer p) { 
+    read_builder&& rec(int r) { rec_num = r; return std::move(*this); }
+    read_builder&& pos(f2c_integer p) { 
         // Fortran stream POS= is 1-based byte position → C: seek to (p-1)
         if (fp && p > 0) { fseeko(fp, (off_t)(p - 1), SEEK_SET); clearerr(fp); }
-        return *this; 
+        return std::move(*this); 
     }
-    read_builder& unformatted() { is_unformatted = true; return *this; }
+    read_builder&& unformatted() { is_unformatted = true; return std::move(*this); }
 
     // ── Before reading unformatted data: read the header marker (4-byte data size) ──
     // STREAM access has no record markers — skip entirely.
@@ -629,10 +629,10 @@ struct read_builder {
         _unformatted_rec_start_pos = ftell(fp);  // position right after header marker
         if (_unformatted_rec_start_pos < 0) _unformatted_rec_start_pos = 0;
     }
-    read_builder& end(int lbl) { end_label = lbl; return *this; }
-    read_builder& err(int lbl) { err_label = lbl; return *this; }
+    read_builder&& end(int lbl) { end_label = lbl; return std::move(*this); }
+    read_builder&& err(int lbl) { err_label = lbl; return std::move(*this); }
     template<typename T>
-    read_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
+    read_builder&& iostat(T& v) { iostat_ptr.bind(v); return std::move(*this); }
 
     // ── Direct-access seek ──
     void _seek_to_record() {

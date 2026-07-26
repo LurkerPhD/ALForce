@@ -56,6 +56,8 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         if char_len > 0:
             # Fixed-length CHARACTER: create fstring<N> temporary which
             # matches the callee's fstring<N>& layout exactly.
+            # deepf2c void* ABI encodes the length in the fstring<N> type,
+            # so no hidden length argument is needed.
             extra_stmts.append(CppVarDecl(
                 name=temp_name,
                 type=CppFundamentalType("auto", 0),
@@ -63,7 +65,7 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
                     name=f"f2c::fstring<{char_len}>",
                     args=[arg_expr])))
             wrapped = CppAddrOf(inner=CppVariableRef(name=temp_name))
-            second_arg = CppLiteral(value=str(char_len))  # Pass fixed length as hidden param
+            second_arg = None
         else:
             # CHARACTER*(*): use std::string for dynamic length
             extra_stmts.append(CppVarDecl(
@@ -76,7 +78,9 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
 
     elif abi == "char_star":
         wrapped = CppDataRef(inner=arg_expr)
-        second_arg = CppLiteral(value=str(char_len))
+        # Fixed-length CHARACTER needs no hidden length in deepf2c void* ABI.
+        # Only assumed-length (CHARACTER*(*), char_len == 0) needs it.
+        second_arg = None if char_len > 0 else CppLiteral(value=str(char_len))
         return wrapped, extra_stmts, tc, second_arg
 
     elif abi == "scalar":

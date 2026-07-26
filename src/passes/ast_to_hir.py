@@ -890,8 +890,11 @@ class FortranASTToHIRPass(Pass):
 
             cl = vi.get("char_len", 0) or node.get("length", 0)
             cpp_type = None
-            if var_type.upper() == "CHARACTER" and cl > 0:
-                cpp_type = CppStringType(length=cl)
+            if var_type.upper() == "CHARACTER":
+                if cl == 0:
+                    cl = 1  # bare CHARACTER → character*1
+                if cl > 0:
+                    cpp_type = CppStringType(length=cl)
 
             decl.variables.append(HirSymbol(
                 name=vname,

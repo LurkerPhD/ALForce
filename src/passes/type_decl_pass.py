@@ -120,7 +120,8 @@ class TypeDeclPass(Pass):
                 # CHARACTER*(*) — assumed-length
                 new_type = CppStringType(length=0)
             elif ft == "CHARACTER":
-                new_type = CppFundamentalType("char", 1)
+                # bare CHARACTER → character*1
+                new_type = CppStringType(length=1)
             else:
                 ft_obj = FortranType.from_decl(ft, kind, cl)
                 new_type = fortran_to_cpp_type(ft_obj, flags)

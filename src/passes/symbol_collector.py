@@ -641,7 +641,8 @@ class SymbolCollectorPass(Pass):
             # CHARACTER*(*) — assumed-length
             return CppStringType(length=0)
         if fort_type == "CHARACTER":
-            return CppFundamentalType("char", 1)
+            # bare CHARACTER → character*1
+            return CppStringType(length=1)
         return SymbolCollectorPass._fort_to_cpp(fort_type, kind, flags)
 
     @staticmethod

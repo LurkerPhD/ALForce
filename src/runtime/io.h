@@ -246,10 +246,34 @@ inline close_builder close(int unit) {
 // ═══════════════════════════════════════════════════════════════
 struct rewind_builder {
     int unit;
+    int err_label = 0;
+    iostat_var iostat_ptr;
+    bool _executed = false;
+    bool _ok = true;
+
     explicit rewind_builder(int u) : unit(u) {}
     rewind_builder(const rewind_builder&) = delete;
     rewind_builder& operator=(const rewind_builder&) = delete;
-    ~rewind_builder() { units().rewind_unit(unit); }
+
+    rewind_builder& err(int lbl) { err_label = lbl; return *this; }
+    template<typename T>
+    rewind_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
+
+    /// Execute rewind silently and return success.
+    bool exec() {
+        if (_executed) return _ok;
+        _executed = true;
+        _ok = units().rewind_unit(unit);
+        if (iostat_ptr.is_bound()) iostat_ptr.assign(_ok ? 0 : 5001);
+        return _ok;
+    }
+
+    ~rewind_builder() {
+        if (!_executed) {
+            _ok = units().rewind_unit(unit);
+            if (iostat_ptr.is_bound()) iostat_ptr.assign(_ok ? 0 : 5001);
+        }
+    }
 };
 
 inline rewind_builder rewind(int unit) {

@@ -263,9 +263,14 @@ public:
     }
 
     // ── REWIND ──
-    void rewind_unit(int unit) {
+    // Fortran REWIND: position to beginning of file.
+    // Returns true on success, false on error.
+    bool rewind_unit(int unit) {
         FILE* fp = get_fp(unit);
-        if (fp) rewind(fp);
+        if (!fp) return false;
+        clearerr(fp);
+        rewind(fp);
+        return true;
     }
 
     // ── BACKSPACE ──

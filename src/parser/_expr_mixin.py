@@ -164,15 +164,22 @@ class _ExprMixin:
             if self.match(TokenKind.DELIMITER, "("):
                 self.advance()
                 if self.match(TokenKind.DELIMITER, ":"):
-                    indices = [Literal(value=1, lit_type="INTEGER")]
+                    self.advance()  # consume ':'
+                    # Fortran section shorthand: B(:j1) or B(:) or B(::stride)
+                    # Always produces a range pair [lo, hi{, stride}] for proper
+                    # substring/slice handling downstream.
+                    indices = []
+                    range_pair = [Literal(value=1, lit_type="INTEGER")]  # lo=1
                     second = self.parse_expression()
                     if second is not None:
-                        indices.append(second)
+                        range_pair.append(second)  # hi
+                    else:
+                        range_pair.append(None)
                     if self.match(TokenKind.DELIMITER, ":"):
                         self.advance()
                         third = self.parse_expression()
-                        if third is not None:
-                            indices.append(third)
+                        range_pair.append(third if third is not None else None)  # stride
+                    indices.append(range_pair)
                     self.expect(TokenKind.DELIMITER, ")")
                     return ArrayRef(name=name, indices=indices)
                 first = self.parse_expression()

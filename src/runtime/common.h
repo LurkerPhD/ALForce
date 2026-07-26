@@ -411,6 +411,18 @@ struct common_ref {
     // Only enabled when T has a len() method
     template<typename U = T>
     auto len() const -> decltype(std::declval<U>().len(), size_t()) { return _ptr->len(); }
+
+    // Forward substr() for string types (e.g. common_ref<fstring<N>>)
+    template<typename U = T>
+    auto substr(size_t lo, size_t hi) -> decltype(std::declval<U>().substr(lo, hi)) {
+        return _ptr->substr(lo, hi);
+    }
+
+    // Forward substr_from() for string types
+    template<typename U = T>
+    auto substr_from(size_t lo) -> decltype(std::declval<U>().substr_from(lo)) {
+        return _ptr->substr_from(lo);
+    }
 };
 
 // common_ref<T> overloads for intrinsics that use template argument deduction.

@@ -406,6 +406,15 @@ def _lower_binary_op(expr, ctx: LowerContext) -> Optional[CppExpression]:
     if op == "=" and right:
         return right
 
+    # String concatenation: fold consecutive string literals at compile time.
+    # This avoids invalid C++ like "Open" + "AI" (const char* + const char*).
+    if op == "//":
+        if isinstance(left, CppStringLiteral) and isinstance(right, CppStringLiteral):
+            l_val = left.value.strip('"')
+            r_val = right.value.strip('"')
+            return CppStringLiteral(value=f'"{l_val}{r_val}"')
+        return CppBinaryOp(left=left, op=" + ", right=right)
+
     cpp_op = _FORTRAN_OP_MAP.get(op)
     if cpp_op is None:
         return None

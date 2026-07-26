@@ -27,6 +27,7 @@ class ParamCollectPass(Pass):
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         result = []
+        seen = set()  # deduplicate param names across units
         flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width)
         self._param_values = {}
 
@@ -35,12 +36,14 @@ class ParamCollectPass(Pass):
             if finfo.get("status") != "ok":
                 continue
             for unit in finfo.get("units", []):
-                self._scan_unit(unit, result, flags, ctx)
+                self._scan_unit(unit, result, flags, ctx, seen)
 
         ctx.param_globals = result
         return PassResult.success(input_data)
 
-    def _scan_unit(self, unit: dict, result: list, flags: TypeMappingFlags, ctx: PassContext = None):
+    def _scan_unit(self, unit: dict, result: list, flags: TypeMappingFlags, ctx: PassContext = None, seen: set = None):
+        if seen is None:
+            seen = set()
         body = unit.get("body", [])
         # Collect known PARAMETER simple values first
         for stmt in body:
@@ -66,6 +69,10 @@ class ParamCollectPass(Pass):
                 init_val = vi.get("initial_value")
                 if not vname or init_val is None:
                     continue
+                # Skip duplicate PARAMETER names (same name in multiple units)
+                if vname in seen:
+                    continue
+                seen.add(vname)
                 init_str = self._resolve_init(init_val, flags)
 
                 # Use pre-resolved type from global_symbols
@@ -90,7 +97,7 @@ class ParamCollectPass(Pass):
                 result.append((vname, cpp_type, init_str))
 
         for child in unit.get("contains", []):
-            self._scan_unit(child, result, flags, ctx)
+            self._scan_unit(child, result, flags, ctx, seen)
 
     @staticmethod
     def _fortran_char_to_cpp(s: str) -> str:

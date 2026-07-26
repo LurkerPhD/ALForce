@@ -1007,9 +1007,11 @@ def _lower_hir_data(stmt, hu, ctx: LowerContext) -> Optional[List[CppStatement]]
 # ═══════════════════════════════════════════════════════════════════
 
 def _lower_hir_io(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
-    """Lower HirIoStmt — delegates to io_hir."""
+    """Lower HirIoStmt — delegates to io_hir with format_labels."""
     from src.lowering.io_hir import lower_io
-    return lower_io(stmt, ctx)
+    return lower_io(stmt, ctx,
+                    format_labels=getattr(ctx, 'format_labels', {}) or {},
+                    fmt_pad_info=getattr(ctx, 'fmt_pad_info', {}) or {})
 
 def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Optional[List[CppStatement]]:
     """Lower HirDeclaration to CppVarDecl list."""
@@ -1070,6 +1072,10 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
             continue
 
         safe_name = _safe_ident(vname)
+        # Consistency with _lower_variable: append _ for intrinsic name collision
+        from src.ast_nodes import FORTRAN_INTRINSIC_TO_C as _FITC, INTRINSIC_NAMES as _IN
+        if vname.upper() in _FITC or vname.upper() in _IN:
+            safe_name = safe_name + "_"
 
         if sym.is_array and sym.dimensions:
             from src.cpp_ir.cpp_types import CppArrayType as CArrType

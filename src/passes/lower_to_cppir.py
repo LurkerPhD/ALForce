@@ -128,6 +128,8 @@ class LowerToCppIRPass(Pass):
             param_globals=getattr(ctx_pass, 'param_globals', []) or [],
             assigned_targets=assigned_targets,
             struct_types=_build_struct_type_map(ctx_pass),
+            format_labels=getattr(ctx_pass, 'format_labels', {}) or {},
+            fmt_pad_info=getattr(ctx_pass, 'fmt_pad_info', {}) or {},
         )
 
     # ── Analysis: survey HIR units before lowering ────────────────────

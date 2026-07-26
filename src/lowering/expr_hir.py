@@ -66,6 +66,10 @@ class LowerContext:
     # ── Derived type info for struct constructors ──
     struct_types: Dict[str, List[str]] = field(default_factory=dict)  # struct_name → [member_name, ...]
 
+    # ── FORMAT labels (populated by FormatCollectorPass) ──
+    format_labels: Dict[int, str] = field(default_factory=dict)  # label → format string
+    fmt_pad_info: Dict[int, str] = field(default_factory=dict)  # label → format string with padding
+
 
 # ═══════════════════════════════════════════════════════════════════
 # Main dispatcher

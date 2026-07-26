@@ -40,13 +40,21 @@ def _c_fmt(fmt: str) -> str:
     but C++ requires double quotes for string literals.  If *fmt* is
     already a C string (double-quoted), a label number, or ``*``, it is
     returned unchanged.
+
+    Parenthesized format strings from FORMAT labels (e.g. ``(13X,'...')``)
+    are wrapped in double quotes so the runtime ``write.h`` parser receives
+    them as a C string literal.
     """
     if not fmt or fmt == "*":
+        return fmt
+    # Already a C++ string literal
+    if fmt.startswith('"') and fmt.endswith('"'):
         return fmt
     # Fortran single-quoted literal → C++ double-quoted string
     if fmt.startswith("'") and fmt.endswith("'"):
         return '"' + fmt[1:-1] + '"'
-    return fmt
+    # Parenthesized or bare format string from FORMAT label → wrap in quotes
+    return '"' + fmt + '"'
 
 
 def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int):

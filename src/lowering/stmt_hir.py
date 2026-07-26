@@ -1283,6 +1283,14 @@ def _lower_hir_io(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
                     format_labels=ctx.format_labels or {},
                     fmt_pad_info=ctx.fmt_pad_info or {})
 
+def _all_numeric_dims(dimensions) -> bool:
+    """Check if all HirDim dimensions have numeric upper bounds."""
+    for d in dimensions:
+        if d.upper is None or d.upper <= 0:
+            return False
+    return True
+
+
 def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Optional[List[CppStatement]]:
     """Lower HirDeclaration to CppVarDecl list."""
     from src.cpp_ir.cpp_types import CppNamedType, CppArrayType as _CppArrType
@@ -1362,11 +1370,8 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
             continue
 
         cpp_type = sym.cpp_type
+        _gs_fallback = False
         if not is_void_cpp_type(cpp_type):
-            # HirDeclaration's sym.cpp_type may be scalar (e.g. CppStringType)
-            # even when the variable is an array (is_array=True, dimensions set).
-            # Check global_symbols for the properly wrapped CppArrayType from
-            # DeclResolutionPass.
             if (sym.is_array and sym.dimensions
                     and not isinstance(cpp_type, _CppArrType)):
                 gs_sym = ctx.global_symbols.get(vname)
@@ -1374,16 +1379,13 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
                         and isinstance(gs_sym.cpp_type, _CppArrType)):
                     cpp_type = gs_sym.cpp_type
         if is_void_cpp_type(cpp_type):
-            # Fallback: look up from global_symbols (DeclResolutionPass writes there)
             gs_sym = ctx.global_symbols.get(vname)
             if gs_sym and not is_void_cpp_type(gs_sym.cpp_type):
                 cpp_type = gs_sym.cpp_type
-                # If this variable's own declaration is scalar but global_symbols
-                # picked up an array type from a different unit, unwrap to element type.
+                _gs_fallback = True
                 sym_has_array = sym.is_array and sym.dimensions
                 if isinstance(cpp_type, _CppArrType) and not sym_has_array:
                     cpp_type = cpp_type.element_type
-                # Also pick up is_array/dimensions from global_symbols
                 if gs_sym.is_array and gs_sym.dimensions and not (sym.is_array and sym.dimensions):
                     sym.is_array = True
                     sym.dimensions = gs_sym.dimensions
@@ -1391,19 +1393,21 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
         if is_void_cpp_type(cpp_type):
             continue
 
-        # Use cpp_name from global_symbols (computed by DeclResolutionPass)
         gs_sym = ctx.global_symbols.get(vname)
         if gs_sym and gs_sym.cpp_name:
             safe_name = gs_sym.cpp_name
         else:
             safe_name = _safe_ident(vname)
 
-        # Skip array wrapping for F90 POINTER types (ptr_array<T> is self-contained)
         _is_ptr_array = isinstance(cpp_type, CppNamedType) and 'ptr_array' in cpp_type.name
         if sym.is_array and sym.dimensions and not _is_ptr_array:
             if isinstance(cpp_type, _CppArrType):
-                # Already wrapped by DeclResolutionPass — use as-is
-                arr_type = cpp_type
+                if _gs_fallback and _all_numeric_dims(sym.dimensions):
+                    extents = [str(d.upper) for d in sym.dimensions]
+                    arr_type = _CppArrType(
+                        element_type=cpp_type.element_type, extents=extents)
+                else:
+                    arr_type = cpp_type
             else:
                 extents = [str(d.upper) if d.upper and d.upper > 0 else "0" for d in sym.dimensions]
                 arr_type = _CppArrType(element_type=cpp_type, extents=extents)

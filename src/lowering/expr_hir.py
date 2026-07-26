@@ -464,11 +464,18 @@ def _lower_binary_op(expr, ctx: LowerContext) -> Optional[CppExpression]:
 
     # String concatenation: fold consecutive string literals at compile time.
     # This avoids invalid C++ like "Open" + "AI" (const char* + const char*).
+    # For non-folded cases, wrap string literals in std::string() so that
+    # mixed-type concatenation (e.g. const char* + fstring<N>) always goes
+    # through std::string/fstring overloads rather than relying on ADL alone.
     if op == "//":
         if isinstance(left, CppStringLiteral) and isinstance(right, CppStringLiteral):
             l_val = left.value.strip('"')
             r_val = right.value.strip('"')
             return CppStringLiteral(value=f'"{l_val}{r_val}"')
+        if isinstance(left, CppStringLiteral):
+            left = CppFunctionCall(name="std::string", args=[left])
+        if isinstance(right, CppStringLiteral):
+            right = CppFunctionCall(name="std::string", args=[right])
         return CppBinaryOp(left=left, op=" + ", right=right)
 
     cpp_op = _FORTRAN_OP_MAP.get(op)

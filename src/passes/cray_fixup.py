@@ -23,7 +23,7 @@ from typing import List, Optional, Any
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.nodes import (CppTranslationUnit, CppFunction,
     CppVarDecl, CppExprStmt, CppStatement, CppWriteStmt)
-from src.cpp_ir.cpp_types import CppArrayType
+from src.cpp_ir.cpp_types import CppArrayType, CppFundamentalType
 from src.cpp_ir.expressions import (
     CppReinterpretCast, CppStaticCast, CppDataRef, CppVariableRef,
     CppBinaryOp, CppUnaryOp, CppFunctionCall, CppArrayRef,
@@ -478,6 +478,49 @@ class CrayPointerFixupPass(Pass):
                    text.startswith(f"{safe_ptr} = f2c::malloc"):
                     insert_pos = i + 1
                     break
-        target_pos = insert_pos if insert_pos is not None else pointee_pos
+
+        # Determine equivalence-backed pointer info for better positioning.
+        # When the pointer is an equivalence alias (e.g. dynworkoff0ptr is a
+        # reference to xnstrnptrs(1)), set_ptr must be placed AFTER all
+        # assignments to the equivalence primary so the pointer variable
+        # holds a valid address.
+        ptr_lower = safe_ptr.lower()
+        equiv_alias_idx = None
+        equiv_primary_name = None
+        for j, s in enumerate(body):
+            if isinstance(s, CppVarDecl) and s.name.lower() == ptr_lower:
+                if isinstance(s.type, CppFundamentalType) and '&' in s.type.name:
+                    equiv_alias_idx = j
+                    if s.init_expr and hasattr(s.init_expr, 'render'):
+                        try:
+                            _rendered = s.init_expr.render() if callable(s.init_expr.render) else str(s.init_expr)
+                            _m = re.search(r'reinterpret_cast<char\*>\s*\(\s*(\w+)\.data\(\)', _rendered)
+                            if _m:
+                                equiv_primary_name = _m.group(1).lower()
+                        except Exception:
+                            pass
+                break
+
+        if insert_pos is not None:
+            target_pos = insert_pos
+        elif equiv_alias_idx is not None:
+            # Equivalence-backed: position AFTER all the primary's assignments
+            # and the alias declaration itself.
+            target_pos = equiv_alias_idx + 1
+            if equiv_primary_name:
+                _last_assign = target_pos
+                for _j in range(target_pos, len(body)):
+                    _s = body[_j]
+                    if isinstance(_s, CppExprStmt) and hasattr(_s.expr_obj, 'render'):
+                        _text = _s.expr_obj.render() if callable(_s.expr_obj.render) else str(_s.expr_obj)
+                        _m2 = re.match(
+                            rf'{re.escape(equiv_primary_name)}\s*\([^)]*\)\s*=\s*.+',
+                            _text)
+                        if _m2:
+                            _last_assign = _j + 1
+                target_pos = max(target_pos, _last_assign)
+        else:
+            target_pos = pointee_pos
+
         if target_pos is not None:
             body.insert(target_pos, set_ptr_stmt)

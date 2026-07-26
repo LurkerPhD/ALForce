@@ -19,6 +19,7 @@ from src.cpp_ir.expressions import (
     CppFortranArrayRef,
 )
 from src.abi.mangle import safe_ident
+from src.passes.infrastructure import is_void_cpp_type
 
 
 def _cpp_type_name(t: CppType) -> str:
@@ -242,7 +243,13 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
 
             mtype = declared.get(mlow)
             if mtype is None:
-                mtype = CppFundamentalType("f2c_integer", int_width)
+                # Check symbol table for Cray pointer variables (always f2c_i8)
+                # or other known types before falling back to default integer.
+                _alias_sym = symtab.lookup(mlow) if symtab else None
+                if _alias_sym and _alias_sym.cpp_type and not is_void_cpp_type(_alias_sym.cpp_type):
+                    mtype = _alias_sym.cpp_type
+                else:
+                    mtype = CppFundamentalType("f2c_integer", int_width)
 
             cpp_name = _cpp_type_name(mtype)
 

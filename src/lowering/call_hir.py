@@ -169,7 +169,7 @@ def _lower_builtin_runtime(name: str, stmt, ctx: LowerContext) -> Optional[List[
 
     if name == "free":
         args = [_lower_arg_expr(_expr(a), ctx) for a in stmt.args]
-        return [CppExprStmt(expr_obj=CppFunctionCall(name="f2c::fortran_free", args=args))]
+        return [CppExprStmt(expr_obj=CppFunctionCall(name="f2c::free", args=args))]
     if name in ("flush", "fortran_flush"):
         if name not in ctx.all_unit_names:
             u = _lower_arg_expr(_expr(stmt.args[0]), ctx) if stmt.args else CppLiteral(value="6")

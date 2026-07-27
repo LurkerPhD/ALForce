@@ -28,7 +28,7 @@ class CrossFileIncludePass(Pass):
     output_type = dict
     requires: Set[str] = {"func_def_file", "file_id_to_header",
                           "interface_map", "stmt_func_names", "struct_defs",
-                          "global_symbols"}
+                          "global_symbols", "entry_info"}
     produces: Set[str] = {"file_includes"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -40,13 +40,21 @@ class CrossFileIncludePass(Pass):
         for file_defs in (ctx.struct_defs or {}).values():
             for sd in file_defs:
                 struct_names.add(sd.name.lower())
+        # Collect ENTRY point names — they are callable targets,
+        # not local variables, even if registered in global_symbols.
+        entry_names: Set[str] = set()
+        for key, entries in (ctx.entry_info or {}).items():
+            for e in entries:
+                if e.get('name'):
+                    entry_names.add(e['name'].lower())
         # Known variable names from global symbol table.
         # FunctionCall nodes whose name matches a known variable (not EXTERNAL)
         # are actually array references, not real function calls.
+        # Exclude ENTRY point names — they are callable, not variables.
         local_var_names: Set[str] = {
             name for name, sym in (ctx.global_symbols or {}).items()
             if not getattr(sym, 'is_external', False)
-        }
+        } - entry_names
         file_includes: Dict[str, dict] = {}
 
         files = input_data.get("files", [])

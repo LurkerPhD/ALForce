@@ -118,7 +118,7 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     # ── Alternate return labels ──
     alt_returns = getattr(stmt, 'alt_return_labels', []) or []
 
-    # ── Pad with nullptrs ──
+    # ── Pad with nullptrs / defaults ──
     if not call_args and not alt_returns:
         if name in ctx.contained_names:
             return [CppExprStmt(expr_obj=CppFunctionCall(name=name, args=[]))]
@@ -133,17 +133,29 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
 
     func_hu = next((hu for hu in ctx.all_hir_units if hu.name.lower() == name), None)
     if func_hu:
-        # Count only non-alt-return params (alt returns use return-value mechanism).
-        # Account for hidden CHARACTER*(*) length params that are injected after
-        # their corresponding argument in the call args list.
-        real_param_count = sum(1 for hp in func_hu.params
-                               if hp.name and not hp.is_alternate_return)
-        # Add hidden CHARACTER*(*) length params to the expected count
-        hidden_count = sum(1 for hp in func_hu.params
-                          if hp.name and hp.is_assumed_char)
-        expected_count = real_param_count + hidden_count
-        for _ in range(max(0, expected_count - len(call_args))):
-            call_args.append(_NULLPTR)
+        # Rebuild call_args interleaving hidden CHARACTER*(*) length params
+        # correctly: after each assumed_char param, there is an implicit
+        # f2c_len argument.  Use 0 (int-compatible) instead of nullptr
+        # so the generated C++ compiles against the typed forward declaration.
+        real_params = [hp for hp in func_hu.params
+                       if hp.name and not hp.is_alternate_return]
+        old_args = list(call_args)
+        call_args = []
+        arg_iter = iter(old_args)
+        for hp in real_params:
+            try:
+                call_args.append(next(arg_iter))
+            except StopIteration:
+                call_args.append(_NULLPTR)
+            if hp.is_assumed_char:
+                try:
+                    call_args.append(next(arg_iter))
+                except StopIteration:
+                    # f2c_len-typed slot: use 0 (null pointer constant + int)
+                    call_args.append(CppLiteral(value="0"))
+        # Consume any remaining old_args (extra padding not in definition)
+        for remaining in arg_iter:
+            call_args.append(remaining)
     call_counts = ctx.call_arg_counts or {}
     max_args = call_counts.get(name, -1)
     for _ in range(max(0, max_args - len(call_args))):

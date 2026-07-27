@@ -171,7 +171,7 @@ class ForwardDeclPass(Pass):
                     if cname in struct_names:
                         continue
                 ret = self._resolve_ret_type(cname, gs.get(cname), gs, impl_types, h_units, file_rules)
-                n_args = call_arg_counts.get(cname, 1)
+                n_args = self._get_param_count(cname, h_units, call_arg_counts)
                 sig = emit_abi_fwd_decl(ret, cname, n_args)
                 decls.append(sig)
                 seen.add(sig)
@@ -195,11 +195,12 @@ class ForwardDeclPass(Pass):
             if hasattr(sym.cpp_type, 'name'):
                 return sym.cpp_type.name
 
-        # 2) Check if it's a SUBROUTINE with alternate returns → f2c_integer
+        # 2) Check if it's a SUBROUTINE (with or without alternate returns)
         for hu in h_units:
             if hu.kind == HirUnitKind.SUBROUTINE and hu.name and hu.name.lower() == name:
                 if any(hp.is_alternate_return for hp in hu.params):
                     return "f2c_integer"
+                return "void"  # Regular subroutine → void
 
         # 3) Check if it's a SUBROUTINE ENTRY → void
         for hu in h_units:
@@ -230,6 +231,29 @@ class ForwardDeclPass(Pass):
 
         # 6) Implicit typing: I-N → integer, others → real
         return "f2c_integer" if name and name[0] in 'ijklmn' else "f2c_real"
+
+    @staticmethod
+    def _get_param_count(name: str, h_units: list, call_arg_counts: dict) -> int:
+        """Get param count for a function/subroutine from its definition.
+
+        Uses the HirUnit definition when available, otherwise falls back
+        to call-site counts.  Includes hidden CHARACTER*(*) length params.
+        """
+        name = name.lower()
+        for hu in h_units:
+            if hu.name and hu.name.lower() == name:
+                real_params = [hp for hp in hu.params
+                               if hp.name and not hp.is_alternate_return]
+                hidden = sum(1 for hp in hu.params if hp.name and hp.is_assumed_char)
+                return len(real_params) + hidden
+        for hu in h_units:
+            for entry in getattr(hu, 'entries', []):
+                if entry.name.lower() == name:
+                    real_params = [hp for hp in entry.params
+                                   if hp.name and not hp.is_alternate_return]
+                    hidden = sum(1 for hp in entry.params if hp.name and hp.is_assumed_char)
+                    return len(real_params) + hidden
+        return call_arg_counts.get(name, 1)
 
     @staticmethod
     def _count_call_args(hu, result: dict, gs: dict = None):

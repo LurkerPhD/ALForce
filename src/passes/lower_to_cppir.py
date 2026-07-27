@@ -380,6 +380,12 @@ class LowerToCppIRPass(Pass):
             # Pre-computed external/cross-file forward decls (from ForwardDeclPass)
             curr_source_normalized = os.path.normpath(source_path)
             ext_decls = ctx._external_fwd_decls.get(curr_source_normalized, [])
+            # Build set of already-included header base names — these provide
+            # properly-typed declarations (emit_fwd_decl), so redundant
+            # void*-based ABI decls (emit_abi_fwd_decl) would conflict.
+            func_def_file = ctx.func_def_file or {}
+            file_id_to_header = ctx.file_id_to_header or {}
+            included_headers = {inc.strip('"') for inc in includes}
             for decl in ext_decls:
                 if decl not in seen_fwd:
                     # Normalize F2C_ABI_PROC(name) → name for dedup
@@ -387,6 +393,14 @@ class LowerToCppIRPass(Pass):
                     decl_fname = m.group(1) if m else ''
                     if decl_fname and decl_fname in seen_fwd_names:
                         continue
+                    # Skip if this function's definition header is already included
+                    # (the properly-typed decl from that header is authoritative)
+                    if decl_fname:
+                        def_fid = func_def_file.get(decl_fname)
+                        if def_fid:
+                            def_hdr = file_id_to_header.get(def_fid, "")
+                            if def_hdr in included_headers:
+                                continue
                     forward_decls.append(decl)
                     seen_fwd.add(decl)
 

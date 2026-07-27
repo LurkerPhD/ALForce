@@ -116,6 +116,11 @@ class FortranASTToHIRPass(Pass):
         """
         if bound_vars is None:
             bound_vars = {}
+        if isinstance(t, list):
+            results = []
+            for item in t:
+                results.extend(FortranASTToHIRPass._expand_implied_do_target(item, bound_vars))
+            return results
         tt = t.get("__type__", "") if isinstance(t, dict) else ""
 
         if tt == "ImpliedDo":
@@ -796,7 +801,7 @@ class FortranASTToHIRPass(Pass):
                         tname = _target_name(t)
                         t_lo, t_hi = _get_substring_bounds(t)
                         if not tname:
-                            if isinstance(t, dict) and t.get("__type__") == "ImpliedDo" and isinstance(t.get("body"), dict) and t["body"].get("__type__") in ("ImpliedDo", "FunctionCall"):
+                            if isinstance(t, dict) and t.get("__type__") == "ImpliedDo" and (isinstance(t.get("body"), list) or (isinstance(t.get("body"), dict) and t["body"].get("__type__") in ("ImpliedDo", "FunctionCall"))):
                                 expanded = self._expand_implied_do_target(t)
                                 n_consume = len(expanded)
                                 if ti_in_group != nt - 1:
@@ -858,7 +863,7 @@ class FortranASTToHIRPass(Pass):
                     t_lo, t_hi = _get_substring_bounds(t)
                     vcount = _target_value_count(t)
                     if not tname:
-                        if isinstance(t, dict) and t.get("__type__") == "ImpliedDo" and isinstance(t.get("body"), dict) and t["body"].get("__type__") in ("ImpliedDo", "FunctionCall"):
+                        if isinstance(t, dict) and t.get("__type__") == "ImpliedDo" and (isinstance(t.get("body"), list) or (isinstance(t.get("body"), dict) and t["body"].get("__type__") in ("ImpliedDo", "FunctionCall"))):
                             expanded = self._expand_implied_do_target(t)
                             n_consume = len(expanded)
                             if n_consume > 0 and vi + n_consume <= len(values):

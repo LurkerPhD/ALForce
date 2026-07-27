@@ -198,11 +198,12 @@ def _lower_literal(expr) -> CppExpression:
         s = s.replace("\\", "\\\\").replace('"', '\\"')
         return CppStringLiteral(value=f'"{s}"')
 
-    elif lit_type == "COMPLEX":
+    elif lit_type in ("COMPLEX", "DOUBLE_COMPLEX"):
         if isinstance(value, list) and len(value) >= 2:
             re_val = _extract_complex_part(value[0])
             im_val = _extract_complex_part(value[1])
-            return CppFunctionCall(name="f2c_complex", args=[CppLiteral(value=re_val), CppLiteral(value=im_val)])
+            func_name = "f2c_dcomplex" if lit_type == "DOUBLE_COMPLEX" else "f2c_complex"
+            return CppFunctionCall(name=func_name, args=[CppLiteral(value=re_val), CppLiteral(value=im_val)])
         return CppLiteral(value=str(value))
 
     elif lit_type == "HOLLERITH":

@@ -3136,10 +3136,12 @@ class FortranParser(_ExprMixin):
                             self.advance()  # consume (
                             re_val, im_val = None, None
                             re_sign = ""
+                            re_is_double = False
                             if self.match(TokenKind.OPERATOR, "+") or self.match(TokenKind.OPERATOR, "-"):
                                 re_sign = self.advance().value
                             if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
                                                      TokenKind.DOUBLE_LIT):
+                                re_is_double = (self.peek().kind == TokenKind.DOUBLE_LIT)
                                 re_lit = self.parse_literal()
                                 re_val = (re_sign + str(re_lit.value)) if re_sign else re_lit.value
                             elif self.peek().kind == TokenKind.IDENTIFIER:
@@ -3147,10 +3149,12 @@ class FortranParser(_ExprMixin):
                             if re_val is not None and self.match(TokenKind.DELIMITER, ","):
                                 self.advance()  # consume ,
                                 im_sign = ""
+                                im_is_double = False
                                 if self.match(TokenKind.OPERATOR, "+") or self.match(TokenKind.OPERATOR, "-"):
                                     im_sign = self.advance().value
                                 if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
                                                          TokenKind.DOUBLE_LIT):
+                                    im_is_double = (self.peek().kind == TokenKind.DOUBLE_LIT)
                                     im_lit = self.parse_literal()
                                     im_val = (im_sign + str(im_lit.value)) if im_sign else im_lit.value
                                 elif self.peek().kind == TokenKind.IDENTIFIER:
@@ -3176,7 +3180,7 @@ class FortranParser(_ExprMixin):
                                             im_val = "-" + im_val
                                     else:
                                         im_val = -im_val
-                                    lit_type = "DOUBLE_COMPLEX" if ("d" in str(re_val).lower() or "d" in str(im_val).lower()) else "COMPLEX"
+                                    lit_type = "DOUBLE_COMPLEX" if (re_is_double or im_is_double) else "COMPLEX"
                                     for _ in range(repeat_count):
                                         ds.values.append(Literal(
                                             value=(re_val, im_val),
@@ -3202,10 +3206,12 @@ class FortranParser(_ExprMixin):
                         re_val, im_val = None, None
                         # Handle optional sign before real part: (+1.2, ...) or (-1.2, ...)
                         re_sign = ""
+                        re_is_double = False
                         if self.match(TokenKind.OPERATOR, "+") or self.match(TokenKind.OPERATOR, "-"):
                             re_sign = self.advance().value
                         if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
                                                  TokenKind.DOUBLE_LIT):
+                            re_is_double = (self.peek().kind == TokenKind.DOUBLE_LIT)
                             re_lit = self.parse_literal()
                             re_val = (re_sign + str(re_lit.value)) if re_sign else re_lit.value
                         elif self.peek().kind == TokenKind.IDENTIFIER:
@@ -3214,17 +3220,19 @@ class FortranParser(_ExprMixin):
                             self.advance()  # consume ,
                             # Handle optional sign before imag part: (..., +3.4) or (..., -3.4)
                             im_sign = ""
+                            im_is_double = False
                             if self.match(TokenKind.OPERATOR, "+") or self.match(TokenKind.OPERATOR, "-"):
                                 im_sign = self.advance().value
                             if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
                                                      TokenKind.DOUBLE_LIT):
+                                im_is_double = (self.peek().kind == TokenKind.DOUBLE_LIT)
                                 im_lit = self.parse_literal()
                                 im_val = (im_sign + str(im_lit.value)) if im_sign else im_lit.value
                             elif self.peek().kind == TokenKind.IDENTIFIER:
                                 im_val = self.advance().value  # PARAMETER name
                             if im_val is not None and self.match(TokenKind.DELIMITER, ")"):
                                 self.advance()  # consume )
-                                lit_type = "DOUBLE_COMPLEX" if ("d" in str(re_val).lower() or "d" in str(im_val).lower()) else "COMPLEX"
+                                lit_type = "DOUBLE_COMPLEX" if (re_is_double or im_is_double) else "COMPLEX"
                                 for _ in range(repeat_count):
                                     ds.values.append(Literal(
                                         value=(re_val, im_val),

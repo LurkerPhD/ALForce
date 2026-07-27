@@ -98,3 +98,30 @@ def dedup_stmt_by_text(
     buffer name would be emitted multiple times.
     """
     return any(match_text in str(s) for s in stmts)
+
+
+# ── Cray pointer text pattern matchers ──────────────────────────
+
+import re as _re
+
+
+def match_loc_assignment(rendered: str):
+    """Match ``name = f2c::loc(ptr)`` in rendered statement text.
+
+    Returns ``(lhs_name, rhs_name)`` or ``None``.
+    """
+    m = _re.match(r'(\w+)\s*=\s*f2c::loc\s*\((\w+)\)', rendered)
+    if m:
+        return (m.group(1).lower(), m.group(2).lower())
+    return None
+
+
+def match_malloc_call(rendered: str, ptr_name: str) -> bool:
+    """Check if rendered text starts with a f2c::malloc/f2c::fortran_malloc
+    assignment for the given pointer name.
+    """
+    safe = ptr_name.lower()
+    return any(
+        rendered.startswith(f"{safe} = f2c::{name}")
+        for name in ("fortran_malloc", "fortran_alloc", "malloc")
+    )

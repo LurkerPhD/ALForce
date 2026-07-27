@@ -81,9 +81,10 @@ class CrayPointerFixupPass(Pass):
         for s in body:
             if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
                 rendered = s.expr_obj.render() if callable(s.expr_obj.render) else ""
-                m = re.match(r'(\w+)\s*=\s*f2c::loc\s*\((\w+)\)', rendered)
+                from src.cpp_ir.transform import match_loc_assignment
+                m = match_loc_assignment(rendered)
                 if m:
-                    loc_targets[m.group(1).lower()] = m.group(2).lower()
+                    loc_targets[m[0]] = m[1]
 
         ptr_to_pointee = {pn: n for n, pn in cray_entries}
 
@@ -473,9 +474,8 @@ class CrayPointerFixupPass(Pass):
                 pointee_pos = i + 1  # insert right after pointee decl
             if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
                 text = s.expr_obj.render() if callable(s.expr_obj.render) else str(s.expr_obj)
-                if text.startswith(f"{safe_ptr} = f2c::fortran_malloc") or \
-                   text.startswith(f"{safe_ptr} = f2c::fortran_alloc") or \
-                   text.startswith(f"{safe_ptr} = f2c::malloc"):
+                from src.cpp_ir.transform import match_malloc_call
+                if match_malloc_call(text, safe_ptr):
                     insert_pos = i + 1
                     break
 

@@ -129,7 +129,7 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
                 name=name, type=CppFundamentalType("void", 0), is_void_ptr=True))
             return [CppExprStmt(expr_obj=CppFunctionPtrCall(
                 ptr_name=ptr_name, return_type="void", n_args=0, call_args=[]))]
-        return [CppExprStmt(expr_obj=CppF2CAbiCall(name=name, args=[]))]
+        return [CppExprStmt(expr_obj=CppF2CAbiCall(name=name, args=[], mod_name=ctx.module_proc_map.get(name, "")))]
 
     func_hu = next((hu for hu in ctx.all_hir_units if hu.name.lower() == name), None)
     if func_hu:

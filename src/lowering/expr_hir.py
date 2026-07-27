@@ -806,17 +806,17 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext) -> CppExpress
                 else:
                     # Array element/slice → f2c_arg (pass by address)
                     args_with_len.append(CppF2CArg(inner=arg_expr))
-            # Hidden dimension args for assumed-shape callee params
-            _cp_dims = _get_callee_param(i)
-            if (_cp_dims is not None
-                    and isinstance(_cp_dims.cpp_type, _CAT)
-                    and _cp_dims.cpp_type.is_assumed_shape
-                    and hasattr(a, 'name')):
-                _an = a.name.lower()
-                for _di in range(len(_cp_dims.cpp_type.extents)):
-                    args_with_len.append(CppFunctionCall(
-                        name=f"{_an}.extent",
-                        args=[CppLiteral(value=str(_di))]))
+                # Hidden dimension args for assumed-shape callee params
+                _cp_dims = _get_callee_param(i)
+                if (_cp_dims is not None
+                        and isinstance(_cp_dims.cpp_type, _CAT)
+                        and _cp_dims.cpp_type.is_assumed_shape
+                        and hasattr(a, 'name')):
+                    _an = a.name.lower()
+                    for _di in range(len(_cp_dims.cpp_type.extents)):
+                        args_with_len.append(CppFunctionCall(
+                            name=f"{_an}.extent",
+                            args=[CppLiteral(value=str(_di))]))
             elif a_gs and a_gs.is_assumed_char:
                 args_with_len.append(CppDataRef(inner=arg_expr))
             else:

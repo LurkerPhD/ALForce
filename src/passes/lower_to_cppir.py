@@ -534,7 +534,14 @@ class LowerToCppIRPass(Pass):
         self._current_optional_params = {hp.name.lower() for hp in hu.params if hp.is_optional}
         self._current_entry_names = {e.name.lower() for e in hu.entries}
         self._current_contained_names = {c.name.lower() for c in getattr(hu, 'contains', []) if c.name}
-        self._current_result_name = getattr(hu, 'result_name', '').lower() if hasattr(hu, 'result_name') else ''
+        raw_result_name = getattr(hu, 'result_name', '').lower() if hasattr(hu, 'result_name') else ''
+        # Array result variables must NOT be remapped to _ret_<func>_ (scalar).
+        # They need their own declaration as local arrays in the function body.
+        if raw_result_name:
+            _rsym = ctx.global_symbols.get(raw_result_name)
+            if _rsym and _rsym.is_array:
+                raw_result_name = ''
+        self._current_result_name = raw_result_name
         self._current_hu = hu
 
         # Pre-load flow analysis for this unit (from FlowAnalysisPass)
@@ -954,7 +961,12 @@ class LowerToCppIRPass(Pass):
                 self._current_unit_params = {hp.name.lower() for hp in child_hu.params}
                 self._current_optional_params = {hp.name.lower() for hp in child_hu.params if hp.is_optional}
                 self._current_entry_names = set()
-                self._current_result_name = getattr(child_hu, 'result_name', '').lower() if hasattr(child_hu, 'result_name') else ''
+                _c_result_name = getattr(child_hu, 'result_name', '').lower() if hasattr(child_hu, 'result_name') else ''
+                if _c_result_name:
+                    _c_rsym = ctx.global_symbols.get(_c_result_name)
+                    if _c_rsym and _c_rsym.is_array:
+                        _c_result_name = ''
+                self._current_result_name = _c_result_name
                 # Child has no own contained functions (nested contains not supported)
                 self._current_contained_names = set()
 

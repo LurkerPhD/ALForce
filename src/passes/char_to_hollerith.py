@@ -24,6 +24,7 @@ from __future__ import annotations
 from typing import Any, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.diagnostics import DiagnosticCollector
 from src.hir.nodes import (
     HirUnit, HirAssignment, HirLiteral, HirVariable, HirExpr, HirBinaryOp,
 )
@@ -243,11 +244,12 @@ class CharToHollerithPass(Pass):
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         """Walk HIR units and transform CHARACTER→numeric assignments/comparisons."""
+        dc = DiagnosticCollector()
         hir_units: list = ctx.hir_units
         global_symbols = ctx.global_symbols
 
         if not hir_units:
-            return PassResult.success(input_data)
+            return PassResult.success(input_data, diagnostics=dc)
 
         transformed = 0
 
@@ -289,6 +291,6 @@ class CharToHollerithPass(Pass):
                 _walk_body(contained.body)
 
         if transformed:
-            print(f"  [char-to-hollerith] {transformed} assignment(s)/expr(s) converted")
+            dc.note("N005", f"Transformed {transformed} CHARACTER→Hollerith assignment(s)/expr(s)")
 
-        return PassResult.success(input_data)
+        return PassResult.success(input_data, diagnostics=dc)

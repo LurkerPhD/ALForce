@@ -23,6 +23,7 @@ import re
 from typing import Any, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.diagnostics import DiagnosticCollector
 from src.hir.nodes import (
     HirUnit, HirDataStmt, HirDataPair, HirLiteral,
     HirCall, HirFunctionCall, HirCallArg,
@@ -209,11 +210,12 @@ class HollerithResolvePass(Pass):
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         """Walk HIR units and resolve HOLLERITH → CHARACTER for CHAR targets."""
+        dc = DiagnosticCollector()
         hir_units: list = ctx.hir_units
         global_symbols = ctx.global_symbols
 
         if not hir_units:
-            return PassResult.success(input_data)
+            return PassResult.success(input_data, diagnostics=dc)
 
         total_converted = 0
 
@@ -224,6 +226,6 @@ class HollerithResolvePass(Pass):
                 total_converted += _walk_body(contained.body, global_symbols)
 
         if total_converted:
-            print(f"  [hollerith-resolve] {total_converted} HOLLERITH literal(s) converted to CHARACTER")
+            dc.note("N004", f"Converted {total_converted} HOLLERITH literal(s) to CHARACTER")
 
-        return PassResult.success(input_data)
+        return PassResult.success(input_data, diagnostics=dc)

@@ -76,7 +76,23 @@ def run_transpile(work_dir, output_dir,
     from src.passes.pipeline_def import create_full_pipeline
     from src.diagnostics import DiagnosticCollector
 
-    # ── Run full 28-pass pipeline: parse.json → C++ source text ──
+    # ── Pre-pipeline: collect metadata and generate module stubs ──
+    # (AST parse_result is needed here; it will be unreachable after pipeline)
+    source_paths = []
+    file_parse_ok = set()
+    module_stubs: Dict[str, str] = {}
+    for fi in parse_result.get("files", []):
+        sp = fi.get("source_path", "")
+        if fi.get("status") == "ok":
+            source_paths.append(sp)
+            file_parse_ok.add(sp)
+        for unit in fi.get("units", []):
+            if unit.get("__type__") == "Module":
+                stub = _generate_module_stub(unit)
+                module_stubs[unit.get("name", "").lower()] = stub
+
+    # ── Run full 33-pass pipeline: parse.json → C++ source text ──
+    # After this, parse_result must NOT be accessed anymore.
     ctx = PassContext.from_config(config)
     ctx.work_dir = work_dir
     ctx.output_dir = output_dir
@@ -87,18 +103,16 @@ def run_transpile(work_dir, output_dir,
         import traceback
         traceback.print_exc()
         print(f"  [F2C_ERROR] Pipeline crashed: {e}", file=sys.stderr)
-        # Ensure a non-empty error list so the error path below fires
-        errors = [(sp, str(e)) for sp in {finfo.get("source_path", "")
-                  for finfo in parse_result.get("files", [])
-                  if finfo.get("status") == "ok"}] or [("<pipeline>", str(e))]
-        # Still attempt to collect any emitted output
+        errors = [(sp, str(e)) for sp in source_paths] or [("<pipeline>", str(e))]
         emitted = ctx._emitted
         shared = ctx._shared_headers
-        # Print error summary and exit
         for sp, err in errors:
             print(f"  [WARN] {sp}: {err}", file=sys.stderr)
         print(f"  [F2C_ERROR] {len(errors)} conversion error(s)", file=sys.stderr)
         sys.exit(1)
+
+    # parse_result is no longer needed — pipeline has ctx.hir_units
+    del parse_result
 
     dc = pipeline_result.diagnostics
     if dc.has_errors or dc.warning_count:
@@ -116,20 +130,13 @@ def run_transpile(work_dir, output_dir,
     errors = list(lower_errors)
 
     # Files that produced no output — log as errors
-    for finfo in parse_result.get("files", []):
-        if finfo.get("status") != "ok":
-            continue
-        sp = finfo.get("source_path", "")
-        base = os.path.splitext(os.path.basename(sp))[0]
-        if sp not in emitted:
+    for sp in source_paths:
+        if sp not in emitted and sp in file_parse_ok:
             errors.append((sp, "no output from pipeline"))
 
     if errors:
         for sp, err in errors:
             print(f"  [WARN] {sp}: {err}", file=sys.stderr)
-        # Propagate failure to build system: exit non-zero so
-        # CMake/Ninja correctly marks the convert step as FAILED
-        # and _todo_parse_build_status classifies it as fail_f2c.
         print(f"  [F2C_ERROR] {len(errors)} conversion error(s)", file=sys.stderr)
         sys.exit(1)
 
@@ -162,14 +169,11 @@ def run_transpile(work_dir, output_dir,
         os.makedirs(os.path.dirname(p), exist_ok=True)
         with open(p, "w") as f: f.write(content); outputs.append(p)
 
-    # ── Module stubs (Fortran modules not yet converted by deepf2c) ──
-    for fi in parse_result.get("files", []):
-        for unit in fi.get("units", []):
-            if unit.get("__type__") == "Module":
-                stub = _generate_module_stub(unit)
-                stub_path = os.path.join(output_dir, f"{unit['name']}_stub.f90")
-                os.makedirs(os.path.dirname(stub_path), exist_ok=True)
-                with open(stub_path, "w") as f: f.write(stub); outputs.append(stub_path)
+    # ── Module stubs (generated from AST BEFORE pipeline ran) ──
+    for mname, stub in module_stubs.items():
+        stub_path = os.path.join(output_dir, f"{mname}_stub.f90")
+        os.makedirs(os.path.dirname(stub_path), exist_ok=True)
+        with open(stub_path, "w") as f: f.write(stub); outputs.append(stub_path)
 
     result = {"files": result_files, "shared": shared,
               "diagnostics": dc.to_json()}

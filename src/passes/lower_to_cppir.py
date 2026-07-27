@@ -444,8 +444,6 @@ class LowerToCppIRPass(Pass):
 
             tu = CppTranslationUnit(
                 source_path=source_path, header_name=f"{base}.h",
-                compiler=ctx.fortran_compiler,
-                int_width=ctx.int_width, real_width=ctx.real_width,
                 includes=includes, extern_c_blocks=extern_blocks,
                 global_vars=global_vars, common_blocks=common_refs,
                 forward_decls=forward_decls, struct_defs=struct_defs,

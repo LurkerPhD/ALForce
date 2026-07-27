@@ -38,7 +38,12 @@ class EmitPass(Pass):
         for tu in cpp_units:
             sp = tu.source_path
             emitted[sp] = {
-                "cpp": emit_translation_unit(tu),
+                "cpp": emit_translation_unit(
+                    tu,
+                    compiler=ctx.fortran_compiler,
+                    int_width=ctx.int_width,
+                    real_width=ctx.real_width,
+                ),
                 "h": emit_header(tu),
             }
 

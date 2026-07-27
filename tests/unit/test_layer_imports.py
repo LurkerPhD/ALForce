@@ -171,3 +171,19 @@ def test_cppir_node_construction_in_transform_py():
         f"inline.  Delegate to src/cpp_ir/transform.py or lowering/.  "
         f"Violations: {violations}"
     )
+
+
+def test_cpp_translation_unit_no_fortran_fields():
+    """CppTranslationUnit must not carry Fortran-specific fields.
+
+    Fields like ``compiler``, ``int_width``, ``real_width`` are Fortran
+    concepts and belong to AbiTarget / PassContext, not in CppIR.
+    """
+    from src.cpp_ir.nodes import CppTranslationUnit
+    import dataclasses
+    forbidden = {"compiler", "int_width", "real_width", "fortran_compiler"}
+    found = {f.name for f in dataclasses.fields(CppTranslationUnit)} & forbidden
+    assert not found, (
+        f"CppTranslationUnit must not carry Fortran-specific fields: {found}.  "
+        f"Pass compiler/ABI info via emitter parameters instead."
+    )

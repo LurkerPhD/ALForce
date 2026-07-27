@@ -366,11 +366,31 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                         stride_name = f"f2c::fstring<{pt.element_type.length}>"
                     elif isinstance(pt, CppArrayType) and hasattr(pt.element_type, 'name') and pt.element_type.name:
                         stride_name = pt.element_type.name
-                alias_stmts.append(_make_ref_decl(
-                    cpp_name, safe_mlow,
-                    CppPtrAdd(
-                        base=CppReinterpretCast(target_type="char*", inner=addr_expr),
-                        offset=f"({p0} - 1) * static_cast<int>(sizeof({stride_name}))")))
+                if alias_is_arr and alias_dims:
+                    dim_strs = [_dim_to_str(d) for d in alias_dims]
+                    rank = len(dim_strs)
+                    alias_stmts.append(CppVarDecl(
+                        name=safe_mlow, type=CppFundamentalType("auto", 0),
+                        init_expr=CppTemplateInstantiation(
+                            template_name="f2c::arr_view",
+                            template_args=[cpp_name, str(rank)],
+                            ctor_args=[
+                                CppReinterpretCast(
+                                    target_type=f"{cpp_name}*",
+                                    inner=CppPtrAdd(
+                                        base=CppReinterpretCast(target_type="char*", inner=addr_expr),
+                                        offset=f"({p0} - 1) * static_cast<int>(sizeof({stride_name}))")),
+                                CppTemplateInstantiation(
+                                    template_name="std::array",
+                                    template_args=["int", str(rank)],
+                                    ctor_args=[CppLiteral(value=d) for d in dim_strs])
+                            ])))
+                else:
+                    alias_stmts.append(_make_ref_decl(
+                        cpp_name, safe_mlow,
+                        CppPtrAdd(
+                            base=CppReinterpretCast(target_type="char*", inner=addr_expr),
+                            offset=f"({p0} - 1) * static_cast<int>(sizeof({stride_name}))")))
             else:
                 if alias_is_arr and alias_dims:
                     dim_strs = [_dim_to_str(d) for d in alias_dims]

@@ -176,6 +176,8 @@ def _lower_hir_assign(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
             tgt = CppVariableRef(name=f"_ret_{ctx.unit_name}_")
         elif raw_name in ctx.entry_names:
             tgt = CppVariableRef(name=f"_ret_{raw_name}_")
+        elif ctx.parent_unit_name and raw_name == ctx.parent_unit_name:
+            tgt = CppVariableRef(name=f"_ret_{raw_name}_")
         elif ctx.result_name and raw_name == ctx.result_name:
             tgt = CppVariableRef(name=f"_ret_{ctx.unit_name}_")
 

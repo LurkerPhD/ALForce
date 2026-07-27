@@ -142,6 +142,7 @@ class LowerToCppIRPass(Pass):
 
         return LowerContext(
             unit_name=cur_unit,
+            parent_unit_name=getattr(self, '_current_parent_unit_name', ''),
             result_name=cur_result_name,
             entry_names=getattr(self, '_current_entry_names', set()).copy(),
             unit_params=getattr(self, '_current_unit_params', set()).copy(),

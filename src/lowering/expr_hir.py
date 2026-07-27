@@ -37,6 +37,7 @@ class LowerContext:
 
     # ── Current unit identity ──
     unit_name: str = ""                     # lowercased Fortran unit name
+    parent_unit_name: str = ""              # parent function name (for ENTRY context)
     result_name: str = ""                   # RESULT clause variable (empty if none)
     entry_names: Set[str] = field(default_factory=set)  # ENTRY point names
     unit_params: Set[str] = field(default_factory=set)   # current unit param names
@@ -262,6 +263,9 @@ def _lower_variable(expr, ctx: LowerContext) -> CppExpression:
 
     # Map function name to mangled return variable
     if name == ctx.unit_name or name in ctx.entry_names:
+        return CppVariableRef(name=f"_ret_{name}_")
+    # In ENTRY context, parent function's name maps to its return variable
+    if ctx.parent_unit_name and name == ctx.parent_unit_name:
         return CppVariableRef(name=f"_ret_{name}_")
 
     # RESULT variable → use function's return variable

@@ -119,7 +119,7 @@ def collect_func_calls(node, result: Set[str]):
         node: A HIR statement or expression node.
         result: Mutable set to accumulate function names (lowercased).
     """
-    from src.hir.nodes import HirFunctionCall, HirAssignment, HirIf, HirDoLoop
+    from src.hir.nodes import HirFunctionCall, HirAssignment, HirIf, HirDoLoop, HirIoStmt
     from src.ast_nodes import INTRINSIC_NAMES
 
     if isinstance(node, HirFunctionCall):
@@ -139,6 +139,9 @@ def collect_func_calls(node, result: Set[str]):
         collect_func_calls(node.end, result)
         for s in node.body:
             collect_func_calls(s, result)
+    if isinstance(node, HirIoStmt):
+        for item in getattr(node, 'io_list', []):
+            collect_func_calls(item, result)
     if hasattr(node, 'body') and isinstance(node.body, list):
         for s in node.body:
             collect_func_calls(s, result)

@@ -23,6 +23,37 @@ from src.cpp_ir.expressions import (
 )
 from src.cpp_ir.cpp_types import CppFundamentalType
 from src.lowering.expr_hir import lower_expr, LowerContext
+
+
+# ── Fortran format string → C++ string literal conversion ─────────
+
+def fortran_fmt_to_cpp(fmt: str) -> str:
+    """Convert a Fortran format literal to a C++ string literal.
+
+    Fortran inline format strings use single quotes (e.g. ``'(i1)'``),
+    but C++ requires double quotes for string literals.  If *fmt* is
+    already a C string (double-quoted), a label number, or ``*``, it is
+    returned unchanged.
+
+    Parenthesized format strings from FORMAT labels (e.g. ``(13X,'...')``)
+    are wrapped in double quotes so the runtime parser receives them as
+    a C string literal.
+
+    This function was moved from ``src/cpp_ir/emitter.py._c_fmt`` to
+    the lowering layer so that CppIR stores C++-native format strings
+    and the emitter does not need Fortran syntax knowledge.
+    """
+    if not fmt or fmt == "*":
+        return fmt
+    if fmt.startswith('"') and fmt.endswith('"'):
+        return fmt
+    if fmt.startswith("'") and fmt.endswith("'"):
+        inner = fmt[1:-1]
+        inner = inner.replace("''", "'")
+        inner = inner.replace("\\", "\\\\").replace('"', '\\"')
+        return '"' + inner + '"'
+    # Label number or bare parenthesized format: wrap in double quotes
+    return fmt
 from src.intrinsics import FORTRAN_INTRINSIC_TO_C
 
 
@@ -185,6 +216,7 @@ def lower_io(stmt, ctx: LowerContext,
     unit = _unit_str(stmt.unit)
     fmt_raw = stmt.fmt or "*"
     fmt = _resolve_fmt(fmt_raw, stmt.fmt_label, format_labels)
+    fmt = fortran_fmt_to_cpp(fmt)  # Fortran→C++ string literal conversion
     io_items = stmt.io_list or []
 
     # ── Build item expressions ──

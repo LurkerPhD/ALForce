@@ -36,33 +36,14 @@ from src.abi.types import type_to_string as emit_type
 def _c_fmt(fmt: str) -> str:
     """Convert a Fortran format literal to a C++ string literal.
 
-    Fortran inline format strings use single quotes (e.g. ``'(i1)'``),
-    but C++ requires double quotes for string literals.  If *fmt* is
-    already a C string (double-quoted), a label number, or ``*``, it is
-    returned unchanged.
-
-    Parenthesized format strings from FORMAT labels (e.g. ``(13X,'...')``)
-    are wrapped in double quotes so the runtime ``write.h`` parser receives
-    them as a C string literal.
+    Delegates to ``src.lowering.io_hir.fortran_fmt_to_cpp``.
+    The emitter should not contain Fortran syntax conversion logic.
     """
-    if not fmt or fmt == "*":
-        return fmt
-    # Already a C++ string literal
-    if fmt.startswith('"') and fmt.endswith('"'):
-        return fmt
-    # Fortran single-quoted literal → C++ double-quoted string
-    if fmt.startswith("'") and fmt.endswith("'"):
-        inner = fmt[1:-1]
-        # Unescape '' → ' (Fortran string literal escaping).
-        # The runtime's fortran_format_to_printf expects raw format
-        # content, not Fortran-escaped string delimiters.  Without
-        # this, '' → empty string literal instead of one ' char.
-        inner = inner.replace("''", "'")
-        # Escape C++ special characters so the format string forms a
-        # valid C++ string literal.  Backslash must be escaped first
-        # to avoid double-escaping the backslashes from '"' → '\\"'.
-        inner = inner.replace("\\", "\\\\").replace('"', '\\"')
-        return '"' + inner + '"'
+    from src.lowering.io_hir import fortran_fmt_to_cpp
+    return fortran_fmt_to_cpp(fmt)
+
+
+# NOTE: Lines 68+ continue with emit_* functions.
     # Parenthesized or bare format string from FORMAT label → wrap in quotes.
     # Escape C++ special characters (see above for ordering rationale).
     escaped = fmt.replace("\\", "\\\\").replace('"', '\\"')

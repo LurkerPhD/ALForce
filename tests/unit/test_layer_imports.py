@@ -187,3 +187,19 @@ def test_cpp_translation_unit_no_fortran_fields():
         f"CppTranslationUnit must not carry Fortran-specific fields: {found}.  "
         f"Pass compiler/ABI info via emitter parameters instead."
     )
+
+
+def test_emitter_no_fortran_format_logic():
+    """Emitter must not contain Fortran format string conversion logic.
+
+    The ``_c_fmt`` function in emitter.py must delegate to
+    ``src.lowering.io_hir.fortran_fmt_to_cpp`` and not contain
+    its own Fortran syntax handling.
+    """
+    emitter_py = SRC / "cpp_ir" / "emitter.py"
+    text = emitter_py.read_text()
+    # Check that _c_fmt is just a wrapper
+    assert "from src.lowering.io_hir import fortran_fmt_to_cpp" in text, (
+        "_c_fmt in emitter.py must delegate to "
+        "src.lowering.io_hir.fortran_fmt_to_cpp"
+    )

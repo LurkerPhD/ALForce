@@ -226,14 +226,17 @@ class LowerToCppIRPass(Pass):
         # as a function/subroutine/entry but is used ONLY as a variable
         # reference within the current unit (never called as a function).
         # In that case, the guard in build_implicit_decls must NOT skip it.
+        # The current unit's own name is never shadowed — it always refers
+        # to the function return variable.  Same for ENTRY point names.
         self._shadowed_vars_by_unit: Dict[str, Set[str]] = {}
         for hu in h_units:
             uname = hu.name.lower()
             var_refs = collect_hir_var_names(hu.body)
             unit_calls = self._per_unit_call_targets.get(uname, set())
+            entry_names = {e.name.lower() for e in hu.entries}
             # Names that match a function name AND are used as variables
             # but NOT called as functions in this unit
-            shadowed = (var_refs & self._all_unit_names) - unit_calls
+            shadowed = (var_refs & self._all_unit_names) - unit_calls - {uname} - entry_names
             self._shadowed_vars_by_unit[uname] = shadowed
 
     # ── run ──────────────────────────────────────────────────────────

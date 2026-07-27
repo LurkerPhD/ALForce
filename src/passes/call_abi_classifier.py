@@ -83,12 +83,13 @@ class CallABIClassifierPass(Pass):
     def _classify_unit(self, hu: HirUnit, gs, unit_names, all_params, ac_index, char_index):
         current_params = {hp.name.lower() for hp in hu.params}
         current_name = hu.name.lower()
+        current_entry_names = {e.name.lower() for e in hu.entries}
         for stmt in hu.body:
             self._classify_stmt(stmt, gs, unit_names, current_params, current_name,
-                                all_params, ac_index, char_index)
+                                all_params, ac_index, char_index, current_entry_names)
 
     def _classify_stmt(self, node, gs, unit_names, current_params, current_name,
-                        all_params, ac_index, char_index):
+                        all_params, ac_index, char_index, entry_names: set = None):
         if isinstance(node, HirCall):
             callee_char_dict = char_index.get(node.name.lower(), {})
             ac_set = ac_index.get(node.name.lower(), set())
@@ -97,8 +98,10 @@ class CallABIClassifierPass(Pass):
                     continue
                 declared_char_len = callee_char_dict.get(i, 0)
                 a.arg_abi = self._classify_arg(a.expr, i, ac_set, gs,
-                                               unit_names, current_params, all_params,
-                                               declared_char_len=declared_char_len)
+                                                unit_names, current_params, all_params,
+                                                declared_char_len=declared_char_len,
+                                                current_name=current_name,
+                                                entry_names=entry_names)
                 if a.arg_abi == "char_star":
                     a.char_len = self._get_char_len(a.expr, gs, declared_char_len)
 
@@ -110,32 +113,36 @@ class CallABIClassifierPass(Pass):
                     continue
                 declared_char_len = callee_char_dict.get(i, 0)
                 a.arg_abi = self._classify_arg(a.expr, i, ac_set, gs,
-                                               unit_names, current_params, all_params,
-                                               declared_char_len=declared_char_len)
+                                                unit_names, current_params, all_params,
+                                                declared_char_len=declared_char_len,
+                                                current_name=current_name,
+                                                entry_names=entry_names)
 
         # Recurse into children
         for attr in ('body', 'then_body', 'else_body'):
             for s in getattr(node, attr, []) or []:
                 self._classify_stmt(s, gs, unit_names,
                                     current_params, current_name, all_params,
-                                    ac_index, char_index)
+                                    ac_index, char_index, entry_names)
         if hasattr(node, 'args'):
             for a in node.args:
                 ea = a.expr if isinstance(a, HirCallArg) else a
                 if isinstance(ea, HirFunctionCall):
                     self._classify_stmt(ea, gs, unit_names,
                                         current_params, current_name, all_params,
-                                        ac_index, char_index)
+                                        ac_index, char_index, entry_names)
 
         # Also descend into HirAssignment values (which may contain HirFunctionCall)
         if hasattr(node, 'value') and node.value is not None:
             self._classify_stmt(node.value, gs, unit_names,
                                 current_params, current_name, all_params,
-                                ac_index, char_index)
+                                ac_index, char_index, entry_names)
 
     def _classify_arg(self, expr, idx, ac_set, gs,
                        unit_names, current_params, all_params,
-                       declared_char_len: int = 0) -> str:
+                       declared_char_len: int = 0,
+                       current_name: str = "",
+                       entry_names: set = None) -> str:
         """Classify a single call argument's ABI."""
         if expr is None:
             return "scalar"
@@ -164,6 +171,8 @@ class CallABIClassifierPass(Pass):
                 return "external_dummy"
             return "external_func"
         if name in unit_names:
+            if name == current_name or (entry_names and name in entry_names):
+                return "scalar"  # function name in own body → return variable
             return "external_func"
 
         # Array → array

@@ -584,7 +584,7 @@ class FortranASTToHIRPass(Pass):
                         pointer_name=pointer_name,
                         target=HirVariable(name=tgt_name),
                         is_array=True,
-                        array_bounds=[lo_expr, hi_expr] if lo_expr and hi_expr else [],
+                        array_bounds=[lo_expr, hi_expr],
                         label=label,
                     )
             return HirPointerAssignment(

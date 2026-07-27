@@ -462,7 +462,7 @@ class HirPointerAssignment(HirStmt):
     pointer_name: str = ""
     target: HirExpr = None
     is_array: bool = False          # True if pointer is an array pointer
-    array_bounds: List[HirExpr] = field(default_factory=list)  # lo,hi for array sections
+    array_bounds: List[Optional[HirExpr]] = field(default_factory=list)  # lo,hi for array sections; None = open end
 
 
 @dataclass

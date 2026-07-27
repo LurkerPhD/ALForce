@@ -139,6 +139,39 @@ struct ptr_array {
         size_ = 0;
     }
 
+    // Fortran array slice view: p(2:4) → p.slice({2, 4}) returns slice_view.
+    // Compatible with write_builder generic template (has size() and operator[]).
+    struct slice_view {
+        T* _start;
+        int _count;
+        slice_view(T* start, int count) : _start(start), _count(count) {}
+        int size() const { return _count; }
+        T& operator[](int i) { return _start[i]; }
+        const T& operator[](int i) const { return _start[i]; }
+        T* data() { return _start; }
+        const T* data() const { return _start; }
+        slice_view& operator=(T val) {
+            for (int i = 0; i < _count; i++) _start[i] = val;
+            return *this;
+        }
+        slice_view& operator=(std::initializer_list<T> il) {
+            int n = static_cast<int>(il.size()) < _count ? static_cast<int>(il.size()) : _count;
+            std::copy(il.begin(), il.begin() + n, _start);
+            return *this;
+        }
+    };
+
+    // 1D slice: p.slice({2, 4}) → elements 2..4 of the pointer array
+    slice_view slice(std::initializer_list<int> range) {
+        if (range.size() >= 2) {
+            auto it = range.begin();
+            int lo = *it++;
+            int hi = *it;
+            return {data_ + (lo - 1), hi - lo + 1};
+        }
+        return {nullptr, 0};
+    }
+
     // Shrink-to-fit no-op (compatibility with codegen fallback)
     void shrink_to_fit() {}
 };

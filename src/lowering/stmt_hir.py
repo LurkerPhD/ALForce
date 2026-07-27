@@ -1101,17 +1101,27 @@ def _lower_hir_pointer_assign(stmt, ctx: LowerContext) -> Optional[List[CppState
 
         if p_is_arr:
             safe_p_arr = _safe_ident(pname)
-            if stmt.is_array and stmt.array_bounds:
+            if stmt.is_array and stmt.array_bounds and len(stmt.array_bounds) >= 2:
                 # Array pointer to array slice: p => a(lo:hi) → p.bind_slice(a, {lo, hi});
-                lo_expr = lower_expr(stmt.array_bounds[0], ctx)
-                hi_expr = lower_expr(stmt.array_bounds[1], ctx)
-                from src.cpp_ir.expressions import CppInitializerList
-                return [CppExprStmt(expr_obj=CppFunctionCall(
-                    name=f"{safe_p_arr}.bind_slice",
-                    args=[
-                        CppVariableRef(name=tsafe),
-                        CppInitializerList(elements=[lo_expr, hi_expr])
-                    ]))]
+                lo_expr = lower_expr(stmt.array_bounds[0], ctx) if stmt.array_bounds[0] else None
+                hi_expr = lower_expr(stmt.array_bounds[1], ctx) if stmt.array_bounds[1] else None
+                # Resolve open-ended upper bound from symbol table dimension
+                if hi_expr is None and tsym and tsym.is_array and tsym.dimensions:
+                    dim = tsym.dimensions[0]
+                    if dim.upper is not None:
+                        from src.cpp_ir.expressions import CppLiteral as _CppLit
+                        hi_expr = _CppLit(value=str(dim.upper))
+                if hi_expr is not None:
+                    if lo_expr is None:
+                        from src.cpp_ir.expressions import CppLiteral as _CppLit
+                        lo_expr = _CppLit(value="1")
+                    from src.cpp_ir.expressions import CppInitializerList
+                    return [CppExprStmt(expr_obj=CppFunctionCall(
+                        name=f"{safe_p_arr}.bind_slice",
+                        args=[
+                            CppVariableRef(name=tsafe),
+                            CppInitializerList(elements=[lo_expr, hi_expr])
+                        ]))]
             # Array pointer: p => target → p.bind_to(target);
             return [CppExprStmt(expr_obj=CppFunctionCall(
                 name=f"{safe_p_arr}.bind_to",

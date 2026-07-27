@@ -335,8 +335,14 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
 
     name = resolve_rename(expr.name.lower(), ctx)
     sym = ctx.global_symbols.get(name)
-    # Use cpp_name from DeclResolutionPass if available
-    safe_name = sym.cpp_name if sym and sym.cpp_name else _safe_array_name(name)
+    is_param = name in ctx.unit_params
+    # For parameters, use original name to match void* deref block.
+    # For non-params, use cpp_name (which may add _ suffix for
+    # intrinsic name collision avoidance).
+    if is_param:
+        safe_name = name
+    else:
+        safe_name = sym.cpp_name if sym and sym.cpp_name else _safe_array_name(name)
 
     if has_range:
         # Multi-dimensional slice: .slice({lo1, hi1}, {lo2, hi2})
@@ -399,7 +405,6 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
     # These are typically dummy array arguments passed as scalar refs
     # via void* ABI — they don't support operator().
     _cpp_t = getattr(sym, 'cpp_type', None) if sym else None
-    is_param = name in ctx.unit_params
 
     # ── Helper: flatten multi-dimensional indices for C-style [] access ──
     # Fortran is column-major: first index varies fastest.
@@ -470,7 +475,11 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
             if not _param_is_arr:
                 _param_is_arr = isinstance(_cpp_t, _CAT)
             if _param_is_arr:
-                return CppFortranArrayRef(name=safe_name, indices=indices)
+                # Use original name to match void* deref block —
+                # decl_resolution.py may add _ suffix for intrinsic
+                # collision avoidance, but the deref block always
+                # uses the original param name.
+                return CppFortranArrayRef(name=name, indices=indices)
             return CppArrayRef(name=f"(&{name})", indices=adj_indices)
         _ext = getattr(_cpp_t, 'extents', []) if isinstance(_cpp_t, _CAT) else []
         return CppArrayRef(name=safe_name, indices=_flatten_adj(adj_indices, _ext))

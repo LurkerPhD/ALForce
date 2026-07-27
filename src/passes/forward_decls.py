@@ -111,10 +111,8 @@ class ForwardDeclPass(Pass):
             all_alias_names.update(unit_renames.keys())
         call_targets -= all_alias_names
 
-        # ── Build source_path → file_id map ──
-        file_id_map = {}
-        for finfo in input_data.get("files", []):
-            file_id_map[finfo.get("source_path", "")] = finfo.get("id", "")
+        # ── file_id is available directly on each HirUnit ──
+        file_id_map = {hu.source_file: hu.file_id for hu in h_units if hu.source_file}
 
         # ── Pre-compute per-file IMPLICIT rules ──
         unit_rules = ctx.unit_implicit_rules or {}

@@ -35,13 +35,11 @@ class ParamTypeResolutionPass(Pass):
         gs = ctx.global_symbols or {}
         impl_types = ctx.implicit_types or {}
 
-        # Build file_id → source_path map
-        file_id_map = {}
-        for finfo in input_data.get("files", []):
-            file_id_map[finfo.get("source_path", "")] = finfo.get("id", "")
+        # file_id is now available directly on each HirUnit via hu.file_id,
+        # populated during FortranASTToHIRPass.  No need to read input_data.
 
         for hu in h_units:
-            file_id = file_id_map.get(hu.source_file or "", "")
+            file_id = hu.file_id
             self._resolve_unit_params(hu, file_id, gs, impl_types, ctx)
             # Also resolve params for contained functions
             for child in getattr(hu, 'contains', []):

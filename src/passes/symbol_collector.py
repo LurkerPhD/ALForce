@@ -1,12 +1,8 @@
 """
 Symbol collection pass.
 
-Walks the Fortran AST (dict-based, from parse.json) and populates
-the global symbol table.  This is the first HIR pass — it does NOT
-modify the AST, only collects information.
-
-This is the canonical symbol collection path — the old semantic
-analyzer has been removed (architecture audit C-3).
+Walks ``ctx.hir_units`` (typed HIR nodes) and populates the
+global symbol table.  No longer reads the raw AST dict.
 """
 
 from __future__ import annotations
@@ -17,7 +13,7 @@ from src.diagnostics import DiagnosticCollector, SourceLocation, DiagnosticSever
 from src.cpp_ir.cpp_types import CppFundamentalType
 from src.hir.nodes import (
     HirSymbol, HirDim, HirCommonBlock, HirCommonMember,
-    HirUnitKind,
+    HirUnitKind, HirDeclaration, HirCrayPointerStmt, HirEntry,
 )
 from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType, CppStringType
 
@@ -37,30 +33,29 @@ def _cpp_type_name(tp) -> str:
         return f"character(len={tp.length})"
     return str(tp)
 from src.cpp_ir.cpp_types import (
-    CppType, CppFundamentalType, CppArrayType, CppStringType,
+    CppType, CppFundamentalType, CppArrayType, CppStringType, CppNamedType,
 )
 from src.type_mapping import fortran_to_cpp_type, fortran_type_str_to_cpp, TypeMappingFlags
 
 
 class SymbolCollectorPass(Pass):
-    """Collect all symbols from Fortran AST into a global symbol table.
+    """Collect all symbols from HIR units into a global symbol table.
 
     This pass:
-    1. Walks all program units in parse.json format
+    1. Walks all HIR units
     2. Extracts variable declarations (type, dimensions, COMMON, SAVE, etc.)
     3. Extracts subroutine/function signatures
     4. Builds COMMON block layouts (preliminary — sizes refined later)
     5. Populates ``ctx.global_symbols`` and ``ctx.common_blocks``
 
-    Input:  parse_result dict (from parse.json)
-    Output: same parse_result dict, unmodified (side effect on ctx)
+    Reads from ``ctx.hir_units`` (HIR) instead of the raw AST dict.
     """
 
     name = "symbol-collect"
     description = "Collect Fortran symbols into global symbol table"
     input_type = dict
     output_type = dict
-    requires: Set[str] = {"parse_result"}
+    requires: Set[str] = {"hir_units"}
     produces: Set[str] = {"global_symbols", "common_blocks", "_cray_pointer_map"}
 
     def __init__(self):
@@ -83,14 +78,8 @@ class SymbolCollectorPass(Pass):
             name_suffix=ctx.name_suffix,
         )
 
-        files = input_data.get("files", [])
-        for finfo in files:
-            if finfo.get("status") != "ok":
-                continue
-            file_id = finfo.get("id", "")
-            units = finfo.get("units", [])
-            for unit in units:
-                self._collect_unit(unit, file_id, flags)
+        for hu in ctx.hir_units:
+            self._collect_from_hir_unit(hu, flags)
 
         # Merge COMMON blocks
         self._merge_common_blocks()
@@ -115,485 +104,342 @@ class SymbolCollectorPass(Pass):
 
         return PassResult.success(input_data)
 
-    # ── Unit-level collection ─────────────────────────────────
+    # ── HIR-based unit collection ───────────────────────────
 
-    def _eval_param_expr(self, node) -> Optional[int]:
-        """Evaluate a PARAMETER initializer expression to an integer if possible."""
-        if node is None:
-            return None
-        if isinstance(node, (int, float)):
-            return int(node)
-        if not isinstance(node, dict):
-            try:
-                return int(node)
-            except (ValueError, TypeError):
-                return None
-        tt = node.get("__type__", "")
-        if tt == "Literal" and node.get("lit_type") in ("INTEGER",):
-            val = node.get("value")
-            return int(val) if isinstance(val, (int, float)) else None
-        if tt == "Literal":
-            return None
-        if tt == "Identifier":
-            name = node.get("name", "").lower()
-            pv = getattr(self, '_param_values', {})
-            return pv.get(name)
-        if tt == "UnaryOp":
-            op = node.get("op", "").upper()
-            operand = self._eval_param_expr(node.get("operand"))
-            if operand is None:
-                return None
-            if op == "-":
-                return -operand
-            if op == "+":
-                return operand
-            return None
-        if tt == "BinaryOp":
-            left = self._eval_param_expr(node.get("left"))
-            right = self._eval_param_expr(node.get("right"))
-            if left is None or right is None:
-                return None
-            op = node.get("op", "").strip()
-            if op == "+":
-                return left + right
-            if op == "-":
-                return left - right
-            if op == "*":
-                return left * right
-            if op == "/":
-                return left // right if right != 0 else None
-            if op == "**":
-                return left ** right
-            return None
-        return None
+    def _collect_from_hir_unit(self, hu, flags: TypeMappingFlags):
+        """Collect symbols from a single HIR unit."""
+        uname = hu.name.lower() if hu.name else ""
 
-    def _collect_unit(self, unit: dict, file_id: str, flags: TypeMappingFlags):
-        """Collect symbols from a single program unit."""
-        utype = unit.get("__type__", "")
-        uname = unit.get("name", "")
-
-        if utype == "Subroutine":
-            is_elemental = unit.get("is_elemental", False)
-            if uname.lower() not in self._symbols:
-                self._symbols[uname.lower()] = HirSymbol(
-                    name=uname.lower(), cpp_name=uname.lower() + "_",
-                    is_elemental=is_elemental,
+        # ── Register unit symbols ──
+        if hu.kind == HirUnitKind.SUBROUTINE:
+            if uname not in self._symbols:
+                self._symbols[uname] = HirSymbol(
+                    name=uname, cpp_name=uname + "_",
+                    is_elemental=hu.is_elemental,
                 )
-            elif is_elemental:
-                self._symbols[uname.lower()].is_elemental = True
-            for p in unit.get("params", []):
-                if isinstance(p, dict) and p.get("type") == "variable":
-                    pname = p.get("name", "")
-                    if pname:
-                        plow = pname.lower()
-                        if plow not in self._symbols:
-                            self._symbols[plow] = HirSymbol(
-                                name=plow, cpp_name=plow,
-                            )
-            for entry in unit.get("entries", []):
-                ename = entry.get("name", "")
+            elif hu.is_elemental:
+                self._symbols[uname].is_elemental = True
+            for p in hu.params:
+                if p.name and not p.is_alternate_return:
+                    plow = p.name.lower()
+                    if plow not in self._symbols:
+                        self._symbols[plow] = HirSymbol(name=plow, cpp_name=plow)
+            for entry in hu.entries:
+                ename = entry.name.lower()
                 if ename:
-                    self._symbols[ename.lower()] = HirSymbol(
-                        name=ename.lower(), cpp_name=ename.lower() + "_",
-                    )
-        elif utype == "Function":
-            ret_type = unit.get("return_type", "")
-            ret_kind = unit.get("return_kind", 0)
-            is_elemental = unit.get("is_elemental", False)
-            if uname.lower() not in self._symbols:
-                self._symbols[uname.lower()] = HirSymbol(
-                    name=uname.lower(), cpp_name=uname.lower() + "_",
-                    fortran_type=ret_type,
-                    cpp_type=self._fort_to_cpp(ret_type, ret_kind, flags),
-                    is_elemental=is_elemental,
+                    self._symbols[ename] = HirSymbol(name=ename, cpp_name=ename + "_")
+
+        elif hu.kind == HirUnitKind.FUNCTION:
+            ret_type_name = _cpp_type_name(hu.return_type) if hu.return_type else ""
+            if uname not in self._symbols:
+                self._symbols[uname] = HirSymbol(
+                    name=uname, cpp_name=uname + "_",
+                    fortran_type=ret_type_name,
+                    cpp_type=hu.return_type,
+                    is_elemental=hu.is_elemental,
                 )
-            elif is_elemental:
-                self._symbols[uname.lower()].is_elemental = True
-            for p in unit.get("params", []):
-                if isinstance(p, dict) and p.get("type") == "variable":
-                    pname = p.get("name", "")
-                    if pname:
-                        plow = pname.lower()
-                        if plow not in self._symbols:
-                            self._symbols[plow] = HirSymbol(
-                                name=plow, cpp_name=plow,
-                            )
-            # Also register ENTRY point params from Subroutine nodes in the body
-            for stmt in unit.get("body", []):
-                if isinstance(stmt, dict) and stmt.get("__type__") == "Subroutine":
-                    ename = stmt.get("name", "").lower()
-                    # Register the entry function name as a function symbol
-                    if ename and ename not in self._symbols:
-                        self._symbols[ename] = HirSymbol(
-                            name=ename, cpp_name=ename + "_",
-                            fortran_type=ret_type,
-                            cpp_type=self._fort_to_cpp(ret_type, ret_kind, flags),
-                        )
-                    for ep in stmt.get("params", []):
-                        if isinstance(ep, dict) and ep.get("type") in ("variable", "param"):
-                            epname = ep.get("name", "")
-                            if epname and epname.lower() not in self._symbols:
-                                self._symbols[epname.lower()] = HirSymbol(
-                                    name=epname.lower(), cpp_name=epname.lower(),
-                                )
+            elif hu.is_elemental:
+                self._symbols[uname].is_elemental = True
+            for p in hu.params:
+                if p.name and not p.is_alternate_return:
+                    plow = p.name.lower()
+                    if plow not in self._symbols:
+                        self._symbols[plow] = HirSymbol(name=plow, cpp_name=plow)
+            # ENTRY points inside Function body
+            for stmt in hu.body:
+                if isinstance(stmt, HirCrayPointerStmt):
+                    continue  # handled below
+            for entry in hu.entries:
+                ename = entry.name.lower()
+                if ename and ename not in self._symbols:
+                    self._symbols[ename] = HirSymbol(
+                        name=ename, cpp_name=ename + "_",
+                        fortran_type=ret_type_name,
+                        cpp_type=hu.return_type,
+                    )
 
-        # Recurse into CONTAINS
-        for child in unit.get("contains", []):
-            self._collect_unit(child, file_id, flags)
-
-        # ── Process body declarations (collect PARAMETER first for dim resolution)
-        body = unit.get("body", [])
-        for stmt in body:
-            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
-                is_param = ("PARAMETER" in [a.upper() for a in stmt.get("attributes", [])]
-                            or stmt.get("var_type") == "PARAMETER")
-                if not is_param:
-                    continue
-                if not hasattr(self, '_param_values'):
-                    self._param_values = {}
-                for vi in stmt.get("variables", []):
-                    vname = vi.get("name", "").lower()
+        # ── Collect PARAMETER values for dim resolution ──
+        if not hasattr(self, '_param_values'):
+            self._param_values = {}
+        for stmt in hu.body:
+            if isinstance(stmt, HirDeclaration) and (
+                stmt.var_type == "PARAMETER" or
+                "PARAMETER" in [a.upper() for a in stmt.attributes]
+            ):
+                for sym in stmt.variables:
+                    vname = sym.name.lower()
                     if not vname:
                         continue
-                    init_val = vi.get("initial_value")
-                    val = self._eval_param_expr(init_val)
-                    if isinstance(val, (int, float)):
-                        self._param_values[vname] = int(val)
+                    init_val = sym.init_value
+                    if init_val is not None:
+                        from src.hir.nodes import HirLiteral
+                        if isinstance(init_val, HirLiteral) and init_val.lit_type == "INTEGER":
+                            val = init_val.value
+                            if isinstance(val, (int, float)):
+                                self._param_values[vname] = int(val)
 
-        # Collect IMPLICIT rules for type resolution
-        # Start with defaults (F77: I-N → INTEGER, A-H/O-Z → REAL)
+        # ── Collect IMPLICIT rules ──
         self._implicit_rules = {}
         for _c in range(ord('a'), ord('z') + 1):
             _letter = chr(_c)
-            if _letter in 'ijklmn':
-                self._implicit_rules[_letter] = "INTEGER"
-            else:
-                self._implicit_rules[_letter] = "REAL"
-        for stmt in body:
-            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration" and stmt.get("var_type") == "IMPLICIT":
-                ir = stmt.get("implicit_rules", {})
-                if isinstance(ir, dict):
-                    self._implicit_rules.update(ir)
+            self._implicit_rules[_letter] = "INTEGER" if _letter in 'ijklmn' else "REAL"
+        for stmt in hu.body:
+            if isinstance(stmt, HirDeclaration) and stmt.var_type == "IMPLICIT":
+                self._implicit_rules.update(stmt.implicit_rules)
 
-        # Pre-register function params as symbols BEFORE body declarations
-        # (so EXTERNAL declarations on params can see them)
-        for stmt in body:
-            if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration" and stmt.get("var_type") == "EXTERNAL":
-                for vi in stmt.get("variables", []):
-                    vname = vi.get("name", "").lower()
+        # ── Pre-register EXTERNAL symbols ──
+        for stmt in hu.body:
+            if isinstance(stmt, HirDeclaration) and stmt.var_type == "EXTERNAL":
+                for sym in stmt.variables:
+                    vname = sym.name.lower()
                     if vname and vname not in self._symbols:
                         self._symbols[vname] = HirSymbol(name=vname, cpp_name=vname)
 
-        # Track variables that had DIMENSION-only declarations in THIS unit,
-        # so the type declaration path doesn't inherit array info from symbols
-        # set by DIMENSION in a DIFFERENT program unit (global symbol table issue).
+        # ── Process body declarations ──
         self._unit_dim_vars: set = set()
-        # Track variables that were explicitly declared in THIS unit (via COMMON,
-        # type declaration, SAVE, EXTERNAL) — used to prevent DIMENSION-only
-        # declarations from polluting symbols established by a different unit.
         self._unit_declared_vars: set = set()
-        for stmt in body:
-            self._collect_declaration(stmt, file_id, flags)
-            # Also handle Cray pointer statements
-            if isinstance(stmt, dict) and stmt.get("__type__") == "PointerStmt":
-                for pair in stmt.get("pairs", []):
-                    pname = pair.get("pointee", "").lower()
-                    ptr_name = pair.get("pointer", "").lower()
-                    dims_raw = pair.get("dims", [])
-                    hdims = []
-                    if dims_raw:
-                        for d in dims_raw:
-                            if isinstance(d, list):
-                                # Multi-dimensional: d = ["N"] or ["*"] or [10]
-                                inner = d[0] if d else None
-                                if isinstance(inner, int):
-                                    hdims.append(HirDim(lower=1, upper=inner))
-                                elif isinstance(inner, str) and inner != "*":
-                                    # Symbolic dimension like maxproc
-                                    hdims.append(HirDim(lower=None, upper=None, dim_expr=inner))
-                                else:
-                                    hdims.append(HirDim(lower=None, upper=None))  # "*" → assumed-size
-                            elif isinstance(d, int):
-                                hdims.append(HirDim(lower=1, upper=d))
-                    # Register Cray pointer variable as INTEGER (address-sized)
-                    if ptr_name:
-                        if ptr_name not in self._symbols:
-                            self._symbols[ptr_name] = HirSymbol(
-                                name=ptr_name, cpp_name=ptr_name,
-                                cpp_type=CppFundamentalType("f2c_i8", 8),
-                            )
-                        elif ptr_name in self._symbols and self._symbols[ptr_name].cpp_type is None:
-                            # Cray pointer already registered (e.g. from params) but
-                            # without a proper type — update to address-sized integer.
-                            self._symbols[ptr_name].cpp_type = CppFundamentalType("f2c_i8", 8)
-                    # Record Cray pointer→pointee mapping
-                    if pname and ptr_name:
-                        self._cray_pointer_map[pname] = ptr_name
-                    if pname and pname not in self._symbols:
-                        self._unit_dim_vars.add(pname)
-                        self._symbols[pname] = HirSymbol(
-                            name=pname, cpp_name=pname,
-                            is_array=True, dimensions=hdims,
-                            # Don't set cpp_type — let ImplicitResolverPass apply
-                            # correct Fortran implicit typing rules (I-N → INTEGER,
-                            # others → REAL). Hardcoding f2c_integer here would
-                            # override implicit REAL for names starting with A-H.
-                        )
-                    elif pname:
-                        self._unit_dim_vars.add(pname)
-                        # Pointee already exists — upgrade to array with proper dimensions
-                        sym = self._symbols[pname]
-                        sym.is_array = True
-                        if hdims:
-                            sym.dimensions = hdims
-                        # Also update cpp_type to array type
-                        elem_type = sym.cpp_type
-                        if elem_type and not isinstance(elem_type, CppArrayType):
-                            if hdims:
-                                extents = [str(d.upper) if d.upper else "0" for d in hdims]
-                                sym.cpp_type = CppArrayType(
-                                    element_type=elem_type,
-                                    extents=extents)
+        for stmt in hu.body:
+            self._collect_hir_declaration(stmt, flags)
+
+        # ── Cray pointer statements ──
+        for stmt in hu.body:
+            if not isinstance(stmt, HirCrayPointerStmt):
+                continue
+            for pair in stmt.pairs:
+                pname = pair.pointee_name.lower()
+                ptr_name = pair.pointer_name.lower()
+                dims_raw = pair.pointee_dims
+                hdims = []
+                if dims_raw:
+                    for d in dims_raw:
+                        if isinstance(d, list):
+                            inner = d[0] if d else None
+                            if isinstance(inner, int):
+                                hdims.append(HirDim(lower=1, upper=inner))
+                            elif isinstance(inner, str) and inner != "*":
+                                hdims.append(HirDim(lower=None, upper=None, dim_expr=inner))
                             else:
-                                sym.cpp_type = CppArrayType(
-                                    element_type=elem_type or CppFundamentalType("f2c_integer", flags.int_width),
-                                    extents=["0"])
+                                hdims.append(HirDim(lower=None, upper=None))
+                        elif isinstance(d, int):
+                            hdims.append(HirDim(lower=1, upper=d))
+                if ptr_name:
+                    if ptr_name not in self._symbols:
+                        self._symbols[ptr_name] = HirSymbol(
+                            name=ptr_name, cpp_name=ptr_name,
+                            cpp_type=CppFundamentalType("f2c_i8", 8),
+                        )
+                    elif ptr_name in self._symbols and self._symbols[ptr_name].cpp_type is None:
+                        self._symbols[ptr_name].cpp_type = CppFundamentalType("f2c_i8", 8)
+                if pname and ptr_name:
+                    self._cray_pointer_map[pname] = ptr_name
+                if pname and pname not in self._symbols:
+                    self._unit_dim_vars.add(pname)
+                    self._symbols[pname] = HirSymbol(
+                        name=pname, cpp_name=pname,
+                        is_array=True, dimensions=hdims,
+                    )
+                elif pname:
+                    self._unit_dim_vars.add(pname)
+                    sym = self._symbols[pname]
+                    sym.is_array = True
+                    if hdims:
+                        sym.dimensions = hdims
+                    elem_type = sym.cpp_type
+                    if elem_type and not isinstance(elem_type, CppArrayType):
+                        if hdims:
+                            extents = [str(d.upper) if d.upper else "0" for d in hdims]
+                            sym.cpp_type = CppArrayType(element_type=elem_type, extents=extents)
+                        else:
+                            sym.cpp_type = CppArrayType(
+                                element_type=elem_type or CppFundamentalType("f2c_integer", flags.int_width),
+                                extents=["0"])
 
-    def _collect_declaration(self, stmt: dict, file_id: str,
-                              flags: TypeMappingFlags):
-        """Extract symbols from a single declaration statement."""
-        if not isinstance(stmt, dict) or stmt.get("__type__") != "Declaration":
+        # ── Recurse into CONTAINS ──
+        for child in getattr(hu, 'contains', []):
+            self._collect_from_hir_unit(child, flags)
+
+    def _collect_hir_declaration(self, stmt, flags: TypeMappingFlags):
+        """Extract symbols from a HIR Declaration statement."""
+        if not isinstance(stmt, HirDeclaration):
             return
-
-        var_type = stmt.get("var_type", "")
-        common_name = stmt.get("common_name", "")
-        kind = stmt.get("kind", 0)
-        length = stmt.get("length", 0)
-        attributes = stmt.get("attributes", [])
+        var_type = stmt.var_type
+        common_name = stmt.common_name
+        kind = stmt.kind
+        length = stmt.length
+        attributes = stmt.attributes
 
         if var_type == "PARAMETER":
-            return  # handled by a separate pass
+            return  # handled by separate pass
 
         if var_type == "COMMON":
             block_name = common_name or "_BLANK_"
             if block_name not in self._common_blocks:
                 self._common_blocks[block_name] = HirCommonBlock(
-                    name=block_name,
-                    cpp_name=self._common_cpp_name(block_name, flags),
+                    name=common_name, cpp_name=common_name.lower() + "_" if common_name else "__BLNK__",
                 )
-            for vi in stmt.get("variables", []):
-                vname = vi.get("name", "").lower()
+            for sym in stmt.variables:
+                vname = sym.name.lower()
                 if not vname:
                     continue
-                # If this variable name already belongs to a DIFFERENT common block,
-                # it's a separate entity (same name, different COMMON storage).
-                # Don't overwrite the existing symbol; track it separately.
-                if vname in self._symbols and self._symbols[vname].is_common \
-                   and self._symbols[vname].common_name \
-                   and self._symbols[vname].common_name != block_name:
-                    ft = vi.get("type", "")
-                    if not ft:
-                        if self._implicit_rules:
-                            ft = self._implicit_rules.get(vname[0], "REAL") if vname else "REAL"
-                        else:
-                            ft = "INTEGER" if vname and vname[0] in 'ijklmn' else "REAL"
-                    dims_raw = vi.get("dimension", [])
-                    dims = self._parse_dims(dims_raw, getattr(self, '_param_values', {}))
-                    cl = vi.get("char_len", 0) or length
-                    cpp_type = self._decl_to_cpp(ft, kind, cl, dims, flags)
-                    extra_sym = HirSymbol(name=vname, cpp_name=vname, cpp_type=cpp_type,
-                                          fortran_type=ft, is_array=len(dims) > 0,
-                                          dimensions=dims, is_common=True,
-                                          common_name=block_name)
-                    self._extra_common_syms[(block_name, vname)] = extra_sym
-                    self._unit_declared_vars.add(vname)
-                else:
-                    # Preserve existing type/array info from prior REAL/INTEGER declarations
-                    if vname in self._symbols:
-                        sym = self._symbols[vname]
-                        # Update array dimensions from COMMON declaration if present
-                        # (e.g. INTEGER vals + COMMON /com/ vals(2) → vals is array of 2)
-                        dims_raw = vi.get("dimension", [])
-                        if dims_raw:
-                            dims = self._parse_dims(dims_raw, getattr(self, '_param_values', {}))
-                            sym.is_array = len(dims) > 0
-                            if dims:
-                                sym.dimensions = dims
-                                # Update cpp_type to array type if currently scalar
-                                if sym.cpp_type and not isinstance(sym.cpp_type, CppArrayType):
-                                    extents = [str(d.upper) if d.upper else "0" for d in dims]
-                                    sym.cpp_type = CppArrayType(element_type=sym.cpp_type, extents=extents)
-                    else:
-                        ft = vi.get("type", "")
-                        # Apply implicit typing for COMMON members without explicit types
-                        if not ft:
-                            # Use explicit IMPLICIT rules if present, else apply Fortran default
-                            if self._implicit_rules:
-                                ft = self._implicit_rules.get(vname[0], "REAL") if vname else "REAL"
-                            else:
-                                ft = "INTEGER" if vname and vname[0] in 'ijklmn' else "REAL"
-                        dims_raw = vi.get("dimension", [])
-                        dims = self._parse_dims(dims_raw, getattr(self, '_param_values', {}))
-                        cl = vi.get("char_len", 0) or length
-                        cpp_type = self._decl_to_cpp(ft, kind, cl, dims, flags)
-                        sym = HirSymbol(name=vname, cpp_name=vname, cpp_type=cpp_type,
-                                        fortran_type=ft, is_array=len(dims) > 0,
-                                        dimensions=dims)
-                    sym.is_common = True
-                    sym.common_name = block_name
-                    self._symbols[vname] = sym
-                    self._unit_declared_vars.add(vname)
-            return
-
-        if var_type == "EXTERNAL":
-            for vi in stmt.get("variables", []):
-                vname = vi.get("name", "").lower()
-                if vname:
-                    if vname in self._symbols:
-                        self._symbols[vname].is_common = False
-                        self._symbols[vname].is_external = True
-                        # Set cpp_type from implicit rules if not already set
-                        if self._symbols[vname].cpp_type is None:
-                            ftype = self._implicit_rules.get(vname[0], "REAL") if vname else "REAL"
-                            self._symbols[vname].cpp_type = self._fort_to_cpp(ftype, 0, flags)
-                    else:
-                        ftype = self._implicit_rules.get(vname[0], "REAL") if vname else "REAL"
-                        cpp_type = self._fort_to_cpp(ftype, 0, flags)
-                        self._symbols[vname] = HirSymbol(
-                            name=vname, cpp_name=vname,
-                            is_external=True,
-                            cpp_type=cpp_type,
-                        )
-                    self._unit_declared_vars.add(vname)
-            return
-
-        if var_type == "SAVE":
-            for vi in stmt.get("variables", []):
-                vname = vi.get("name", "").lower()
-                if not vname:
-                    continue
-                if vname in self._symbols:
-                    self._symbols[vname].is_save = True
-                else:
-                    # Create symbol with implicit type
-                    ir_type_name = self._implicit_rules.get(vname[0], "REAL") if vname else "REAL"
+                self._unit_declared_vars.add(vname)
+                # Register in global symbols
+                existing = self._symbols.get(vname)
+                if existing is None:
                     self._symbols[vname] = HirSymbol(
                         name=vname, cpp_name=vname,
-                        is_save=True,
-                        cpp_type=self._fort_to_cpp(ir_type_name, 0, flags),
+                        storage_class="COMMON",
+                        common_name=common_name,
+                        is_common=True,
                     )
-                self._unit_declared_vars.add(vname)
-            return
+                else:
+                    existing.storage_class = "COMMON"
+                    existing.common_name = common_name
+                    existing.is_common = True
+                # Register in common block structure
+                ft = sym.fortran_type or "INTEGER"
+                hdims = sym.dimensions if sym.is_array else []
+                offset = self._common_blocks[block_name].size
+                element_size = self._fort_size(ft, flags)
+                total = element_size
+                for d in hdims:
+                    size = (d.upper - d.lower + 1) if (d.upper is not None and d.lower is not None) else 1
+                    if size < 1:
+                        size = 1
+                    total *= int(size)
+                self._common_blocks[block_name].members.append(HirCommonMember(
+                    name=vname,
+                    cpp_type=sym.cpp_type,
+                    offset=offset,
+                    is_array=sym.is_array,
+                    dimensions=hdims,
+                ))
+                self._common_blocks[block_name].size += total
 
-        if not var_type or var_type in ("IMPLICIT", "NAMELIST", "DIMENSION"):
-            # Standalone DIMENSION statement: dim num(7) → create or update
-            for vi in stmt.get("variables", []):
-                vname = vi.get("name", "").lower()
-                dims_raw = vi.get("dimension", [])
-                if vname and dims_raw:
-                    dims = self._parse_dims(dims_raw, getattr(self, '_param_values', {}))
-                    # Track in per-unit set so type declarations in the same unit
-                    # can inherit array info, but declarations in other units don't.
-                    self._unit_dim_vars.add(vname)
-                    if vname in self._symbols:
-                        # Only update the global symbol if the current unit
-                        # has already declared this variable (via COMMON, type
-                        # declaration, etc.). Otherwise, this DIMENSION-only
-                        # declaration is for a LOCAL variable shadowing a
-                        # different unit's symbol — don't pollute the global table.
-                        if vname in self._unit_declared_vars:
-                            sym = self._symbols[vname]
-                            sym.is_array = True
-                            sym.dimensions = dims
-                            elem_type = sym.cpp_type
-                            if elem_type is None:
-                                # Use implicit rules if symbol has no type yet
-                                ir_type_name = self._implicit_rules.get(vname[0], "REAL") if vname else "REAL"
-                                elem_type = self._fort_to_cpp(ir_type_name, 0, flags)
-                                sym.cpp_type = elem_type
-                                if elem_type and not isinstance(elem_type, CppArrayType):
-                                    extents = []
-                                    lower_bounds = []
-                                    for d in dims:
-                                        if d.dim_expr == "*":
-                                            extents.append("0")
-                                            lower_bounds.append("1")
-                                        elif d.upper is not None:
-                                            _lb = d.lower if d.lower is not None else 1
-                                            extents.append(str(d.upper - _lb + 1))
-                                            lower_bounds.append(str(_lb))
-                                        else:
-                                            extents.append(d.dim_expr if d.dim_expr else "1")
-                                            lower_bounds.append("1")
-                                    is_assumed = any(d.dim_expr == "*" for d in dims)
-                                    sym.cpp_type = CppArrayType(element_type=elem_type, extents=extents,
-                                                                lower_bounds=lower_bounds,
-                                                                is_assumed_size=is_assumed)
+        elif var_type == "EXTERNAL":
+            for sym in stmt.variables:
+                vname = sym.name.lower()
+                if vname:
+                    self._unit_declared_vars.add(vname)
+                    self._add_or_update_symbol(vname, is_external=True, cpp_name=vname)
+
+        elif var_type == "SAVE":
+            for sym in stmt.variables:
+                vname = sym.name.lower()
+                if vname:
+                    self._unit_declared_vars.add(vname)
+                    existing = self._symbols.get(vname)
+                    if existing:
+                        existing.is_save = True
                     else:
-                        # Create symbol with default type; ImplicitResolverPass will refine
-                        ir_type_name = self._implicit_rules.get(vname[0], "REAL") if vname else "REAL"
-                        elem_type = self._fort_to_cpp(ir_type_name, 0, flags)
-                        extents = []
-                        lower_bounds = []
-                        for d in dims:
-                            if d.dim_expr == "*":
-                                extents.append("0")
-                                lower_bounds.append("1")
-                            elif d.upper is not None:
-                                _lb = d.lower if d.lower is not None else 1
-                                extents.append(str(d.upper - _lb + 1))
-                                lower_bounds.append(str(_lb))
-                            else:
-                                extents.append(d.dim_expr if d.dim_expr else "0")
-                                lower_bounds.append("1")
-                        is_assumed = any(d.dim_expr == "*" for d in dims)
-                        sym = HirSymbol(name=vname, cpp_name=vname,
-                                        is_array=True, dimensions=dims,
-                                        cpp_type=CppArrayType(
-                                            element_type=elem_type,
-                                            extents=extents,
-                                            lower_bounds=lower_bounds,
-                                            is_assumed_size=is_assumed))
-                        self._symbols[vname] = sym
-                        self._unit_declared_vars.add(vname)
-            return
+                        self._symbols[vname] = HirSymbol(name=vname, cpp_name=vname, is_save=True)
 
-        # Regular type declaration
-        is_save = "SAVE" in [a.upper() for a in attributes]
-        is_param = "PARAMETER" in [a.upper() for a in attributes]
-        is_pointer = "POINTER" in [a.upper() for a in attributes]
-        is_target = "TARGET" in [a.upper() for a in attributes]
-        for vi in stmt.get("variables", []):
-            vname = vi.get("name", "").lower()
-            if not vname:
-                continue
-            ft = vi.get("type", var_type) or (var_type if var_type and var_type != "DIMENSION" else "")
-            if not ft:
-                ft = self._implicit_rules.get(vname[0], "REAL") if vname else "REAL"
-            dims_raw = vi.get("dimension", [])
-            dims = self._parse_dims(dims_raw, getattr(self, '_param_values', {}))
-            cl = vi.get("char_len", 0) or length
-            cpp_type = self._decl_to_cpp(ft, kind, cl, dims, flags)
+        elif var_type in ("IMPLICIT", "NAMELIST"):
+            for sym in stmt.variables:
+                vname = sym.name.lower()
+                if vname:
+                    self._add_or_update_symbol(vname)
 
-            sym = self._symbols.get(vname, HirSymbol(name=vname, cpp_name=vname))
-            # Preserve array flag if already set by PointerStmt or DIMENSION
-            # IN THIS UNIT only — the global symbol table is shared across all
-            # program units, so we must avoid inheriting array info from symbols
-            # that were set by DIMENSION/PointerStmt in a different scope.
-            was_array = sym.is_array and vname in self._unit_dim_vars
-            had_dims = bool(sym.dimensions) and vname in self._unit_dim_vars
-            sym.cpp_type = cpp_type
-            sym.fortran_type = ft
-            sym.is_array = len(dims) > 0 or was_array
-            sym.dimensions = dims if len(dims) > 0 else (sym.dimensions if had_dims else [])
-            sym.is_save = sym.is_save or is_save
-            sym.is_parameter = is_param
-            sym.is_f90_pointer = sym.is_f90_pointer or is_pointer
-            sym.is_f90_target = sym.is_f90_target or is_target
-            self._symbols[vname] = sym
-            self._unit_declared_vars.add(vname)
+        else:
+            # Regular type declaration (INTEGER, REAL, CHARACTER, TYPE, DIMENSION, etc.)
+            for sym in stmt.variables:
+                vname = sym.name.lower()
+                if not vname:
+                    continue
+                self._unit_declared_vars.add(vname)
+                ft = sym.fortran_type or var_type
+                # Handle TYPE(name) declarations
+                if ft.startswith("TYPE(") and ft.endswith(")"):
+                    type_name = ft[5:-1].strip().lower()
+                    cpp_type = CppNamedType(name=type_name)
+                else:
+                    # Map type to CppType
+                    cpp_type = sym.cpp_type
+                    if cpp_type is None and ft:
+                        ft_obj = None
+                        try:
+                            from src.ast_nodes import FortranType
+                            from src.type_mapping import fortran_to_cpp_type
+                            ft_obj = FortranType.from_decl(ft, kind, length)
+                            cpp_type = fortran_to_cpp_type(ft_obj, flags)
+                        except Exception:
+                            pass
+                if cpp_type is None:
+                    imp_type = self._implicit_rules.get(vname[0]) if vname else "REAL"
+                    if imp_type == "INTEGER":
+                        cpp_type = CppFundamentalType("f2c_integer", flags.int_width)
+                    else:
+                        cpp_type = CppFundamentalType("f2c_real", flags.real_width)
 
-    # ── Helpers ───────────────────────────────────────────────
+                existing = self._symbols.get(vname)
+                if existing is None:
+                    self._symbols[vname] = HirSymbol(
+                        name=vname, cpp_name=vname,
+                        fortran_type=ft if ft != var_type else "",
+                        cpp_type=cpp_type,
+                        is_array=sym.is_array,
+                        dimensions=sym.dimensions if sym.is_array else [],
+                        is_save="SAVE" in [a.upper() for a in attributes],
+                        is_f90_pointer="POINTER" in [a.upper() for a in attributes],
+                        is_f90_target="TARGET" in [a.upper() for a in attributes],
+                    )
+                else:
+                    if ft and not existing.fortran_type:
+                        existing.fortran_type = ft
+                    if cpp_type and existing.cpp_type is None:
+                        existing.cpp_type = cpp_type
+                    if sym.is_array and not existing.is_array:
+                        existing.is_array = True
+                        existing.dimensions = sym.dimensions
+                    if "SAVE" in [a.upper() for a in attributes]:
+                        existing.is_save = True
+
+    def _add_or_update_symbol(self, name: str, **kwargs):
+        if name in self._symbols:
+            for k, v in kwargs.items():
+                setattr(self._symbols[name], k, v)
+        else:
+            self._symbols[name] = HirSymbol(name=name, cpp_name=name, **kwargs)
+
+    @staticmethod
+    def _fort_size(ftype: str, flags: TypeMappingFlags) -> int:
+        if ftype == "INTEGER":
+            return flags.int_width
+        if ftype == "REAL":
+            return flags.real_width
+        if ftype in ("DOUBLE PRECISION", "DOUBLE"):
+            return 8
+        if ftype == "COMPLEX":
+            return flags.real_width * 2
+        if ftype == "LOGICAL":
+            return flags.int_width
+        if ftype == "CHARACTER":
+            return 1
+        if ftype.startswith("CHARACTER*"):
+            import re
+            m = re.search(r'\*(\d+)', ftype)
+            return int(m.group(1)) if m else 1
+        return flags.int_width
+
+    # ── Old AST-based methods (kept only during transition) ──
+
+    def _collect_unit(self, unit: dict, file_id: str, flags: TypeMappingFlags):
+        """Legacy: kept only for reference. Not called when hir_units is used."""
+        pass
+
+    def _collect_declaration(self, stmt: dict, file_id: str, flags: TypeMappingFlags):
+        """Legacy: kept only for reference."""
+        pass
+
+
+# ═══════════════════════════════════════════════════════════════
+# Old AST-based COMMON, type resolution, and dimension helpers
+# (kept for reference during migration)
+# ═══════════════════════════════════════════════════════════════
+
+    @staticmethod
+    def _dim_to_hir(dims: list, param_values: dict = None) -> List[HirDim]:
+        """Convert raw dimension list to HirDim list. Legacy stub."""
+        return []
 
     @staticmethod
     def _parse_dims(dims_raw: list, param_values: dict = None) -> List[HirDim]:

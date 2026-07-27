@@ -6,25 +6,26 @@ subroutine.  This pass detects subroutines with ENTRY points and
 splits them into multiple logical units — one for the main entry
 and one for each ENTRY point.
 
-The actual expansion to C++ functions is done by the transformer;
-this pass prepares the AST by annotating entry boundaries and
-resolving parameter scopes.
+The ENTRY metadata is read from ``ctx.hir_units`` (HIR), not from
+the raw AST dict, because HIR already captures ``HirEntry`` nodes
+during ``FortranASTToHIRPass``.
 """
 
 from __future__ import annotations
-from typing import Dict, List, Any
+from typing import Dict, List, Any, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector, SourceLocation
+from src.hir.nodes import HirUnitKind
 
 
 class EntryExpanderPass(Pass):
     """Detect and annotate ENTRY points in program units.
 
-    Input:  parse_result dict (from parse.json)
-    Output: same parse_result dict (side effect: ctx.entry_info populated)
+    Input:  ``ctx.hir_units`` (populated by FortranASTToHIRPass)
+    Output: ``ctx.entry_info`` populated
 
-    Stores in ``ctx.entry_info``:
+    Stores in ``ctx.entry_info``::
         {(file_id, parent_name): [
             {"name": entry_name, "body_pos": int, "params": [...], "alt_returns": int}
         ]}
@@ -34,7 +35,7 @@ class EntryExpanderPass(Pass):
     description = "Detect and annotate ENTRY points for expansion"
     input_type = dict
     output_type = dict
-    requires: Set[str] = {"parse_result"}
+    requires: Set[str] = {"hir_units"}
     produces: Set[str] = {"entry_info"}
 
     def __init__(self):
@@ -43,14 +44,9 @@ class EntryExpanderPass(Pass):
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         self._dc = DiagnosticCollector()
         entry_info: Dict[tuple, List[dict]] = {}
-        files = input_data.get("files", [])
-        for finfo in files:
-            if finfo.get("status") != "ok":
-                continue
-            file_id = finfo.get("id", "")
-            units = finfo.get("units", [])
-            for unit in units:
-                self._scan_unit(unit, file_id, entry_info)
+
+        for hu in ctx.hir_units:
+            self._scan_hir_unit(hu, entry_info)
 
         ctx.entry_info = entry_info
         if entry_info:
@@ -60,29 +56,31 @@ class EntryExpanderPass(Pass):
 
         return PassResult.success(input_data)
 
-    def _scan_unit(self, unit: dict, file_id: str,
-                    result: Dict[tuple, List[dict]]):
-        """Scan a unit for ENTRY statements."""
-        utype = unit.get("__type__", "")
-        uname = unit.get("name", "")
-        if utype != "Subroutine":
+    def _scan_hir_unit(self, hu, result: Dict[tuple, List[dict]]):
+        """Scan a HIR unit for ENTRY points."""
+        if hu.kind != HirUnitKind.SUBROUTINE:
+            # Recurse into modules and other containers
+            for child in hu.contains:
+                self._scan_hir_unit(child, result)
             return
 
-        entries = unit.get("entries", [])
-        if not entries:
+        if not hu.entries:
+            for child in hu.contains:
+                self._scan_hir_unit(child, result)
             return
 
-        key = (file_id, uname)
+        key = (hu.file_id, hu.name)
         result[key] = []
-        for entry in entries:
-            ename = entry.get("name", "")
+        for entry in hu.entries:
+            alt_returns = sum(1 for p in entry.params if p.is_alternate_return)
             result[key].append({
-                "name": ename,
-                "body_pos": entry.get("body_pos", -1),
-                "params": entry.get("params", []),
-                "alt_returns": entry.get("alternate_returns", 0),
+                "name": entry.name,
+                "body_pos": entry.body_index,
+                "params": [{"name": p.name, "type": "alt_return" if p.is_alternate_return else "var"}
+                          for p in entry.params],
+                "alt_returns": alt_returns,
             })
 
         # Recurse into CONTAINS
-        for child in unit.get("contains", []):
-            self._scan_unit(child, file_id, result)
+        for child in hu.contains:
+            self._scan_hir_unit(child, result)

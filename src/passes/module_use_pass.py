@@ -20,6 +20,7 @@ from typing import Dict, List, Tuple, Any, Optional
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.cpp_types import CppFundamentalType
+from src.hir.nodes import HirUnitKind, HirDeclaration, HirUseStmt
 
 
 class ModuleUsePass(Pass):
@@ -38,7 +39,6 @@ class ModuleUsePass(Pass):
         module_vars: Dict[str, List[Dict]] = {}
 
         for hu in h_units:
-            from src.hir.nodes import HirUnitKind, HirDeclaration
             if hu.kind != HirUnitKind.MODULE:
                 continue
             mname = hu.name.lower()
@@ -79,79 +79,12 @@ class ModuleUsePass(Pass):
                     from src.hir.nodes import HirSymbol
                     gs[mname] = HirSymbol(name=mname, cpp_name=mname)
 
-        # ── Phase 2: Scan AST bodies for USE statements ──
+        # ── Phase 2: Scan HIR bodies for USE statements ──
         module_use_map: Dict[Tuple[str, str], List[str]] = {}
         module_rename_map: Dict[Tuple[str, str], Dict[str, str]] = {}
 
-        files = input_data.get("files", [])
-        for finfo in files:
-            if finfo.get("status") != "ok":
-                continue
-            file_id = finfo.get("id", "")
-            for unit in finfo.get("units", []):
-                uname = unit.get("name", "").lower()
-                if not uname:
-                    continue
-                utype = unit.get("__type__", "")
-                if utype not in ("Program", "Subroutine", "Function", "Module"):
-                    continue
-                body = unit.get("body", [])
-                for stmt in body:
-                    if not isinstance(stmt, dict):
-                        continue
-                    if stmt.get("__type__") != "UseStmt":
-                        continue
-                    module_name = stmt.get("module_name", "").lower()
-                    # Rename pairs: only_flag + [(local_name, original_name), ...]
-                    only_flag = stmt.get("only_flag", False)
-                    rename_pairs = stmt.get("rename_pairs", [])
-                    # Get module variables
-                    mod_vars = module_vars.get(module_name, [])
-                    if only_flag and rename_pairs:
-                        # ONLY clause with specific names
-                        imported = []
-                        local_to_orig = {}
-                        for pair in rename_pairs:
-                            if isinstance(pair, (list, tuple)) and len(pair) >= 2:
-                                local_to_orig[pair[0].lower()] = pair[1].lower()
-                        # Determine which original names to import
-                        only_names = set(local_to_orig.values())
-                        for mv in mod_vars:
-                            if mv["name"] in only_names:
-                                imported.append(mv["name"])
-                            # Also check if any local name maps to this var
-                            for local_n, orig_n in local_to_orig.items():
-                                if orig_n == mv["name"] and local_n not in imported:
-                                    imported.append(local_n)
-                        # Store rename mapping for later resolution in lowering
-                        rkey = (file_id, uname)
-                        if rkey not in module_rename_map:
-                            module_rename_map[rkey] = {}
-                        module_rename_map[rkey].update(local_to_orig)
-                    elif rename_pairs:
-                        # USE with rename but no ONLY
-                        imported = [mv["name"] for mv in mod_vars]
-                        # Add local names from renames
-                        for pair in rename_pairs:
-                            if isinstance(pair, (list, tuple)) and len(pair) >= 2:
-                                imported.append(pair[0].lower())
-                        # Store rename mapping
-                        rkey = (file_id, uname)
-                        if rkey not in module_rename_map:
-                            module_rename_map[rkey] = {}
-                        for pair in rename_pairs:
-                            if isinstance(pair, (list, tuple)) and len(pair) >= 2:
-                                module_rename_map[rkey][pair[0].lower()] = pair[1].lower()
-                    else:
-                        # Plain USE — import all module variables
-                        imported = [mv["name"] for mv in mod_vars]
-                    if imported:
-                        key = (file_id, uname)
-                        if key not in module_use_map:
-                            module_use_map[key] = []
-                        for vn in imported:
-                            if vn not in module_use_map[key]:
-                                module_use_map[key].append(vn)
+        for hu in h_units:
+            self._scan_hir_use(hu, module_use_map, module_rename_map, module_vars)
 
         ctx.module_vars = module_vars
         ctx.module_use_map = module_use_map
@@ -160,7 +93,6 @@ class ModuleUsePass(Pass):
         # ── Phase 3: Build module_proc_map: procedure → parent module ──
         module_proc_map: Dict[str, str] = {}
         for hu in h_units:
-            from src.hir.nodes import HirUnitKind
             if hu.kind != HirUnitKind.MODULE:
                 continue
             mname = hu.name.lower()
@@ -170,3 +102,60 @@ class ModuleUsePass(Pass):
         ctx.module_proc_map = module_proc_map
 
         return PassResult.success(input_data)
+
+    def _scan_hir_use(self, hu,
+                       module_use_map: Dict[Tuple[str, str], List[str]],
+                       module_rename_map: Dict[Tuple[str, str], Dict[str, str]],
+                       module_vars: Dict[str, List[Dict]]):
+        """Recursively scan a HIR unit (and its CONTAINS) for USE statements."""
+        from src.hir.nodes import HirUseStmt
+        fid = hu.file_id
+        uname = hu.name.lower()
+        key = (fid, uname)
+
+        for stmt in hu.body:
+            if not isinstance(stmt, HirUseStmt):
+                continue
+            module_name = stmt.module_name
+            only_flag = stmt.only_flag
+            rename_pairs = stmt.rename_pairs
+            mod_vars = module_vars.get(module_name, [])
+            imported = []
+            rename_dict: Dict[str, str] = {}
+
+            if only_flag and rename_pairs:
+                local_to_orig = {}
+                for lname, oname in rename_pairs:
+                    local_to_orig[lname] = oname
+                only_names = set(local_to_orig.values())
+                for mv in mod_vars:
+                    if mv["name"] in only_names:
+                        imported.append(mv["name"])
+                    for local_n, orig_n in local_to_orig.items():
+                        if orig_n == mv["name"] and local_n not in imported:
+                            imported.append(local_n)
+                if local_to_orig:
+                    if key not in module_rename_map:
+                        module_rename_map[key] = {}
+                    module_rename_map[key].update(local_to_orig)
+            elif rename_pairs:
+                imported = [mv["name"] for mv in mod_vars]
+                for lname, oname in rename_pairs:
+                    if lname not in imported:
+                        imported.append(lname)
+                    if key not in module_rename_map:
+                        module_rename_map[key] = {}
+                    module_rename_map[key][lname] = oname
+            else:
+                imported = [mv["name"] for mv in mod_vars]
+
+            if imported:
+                if key not in module_use_map:
+                    module_use_map[key] = []
+                for vn in imported:
+                    if vn not in module_use_map[key]:
+                        module_use_map[key].append(vn)
+
+        # Recurse into CONTAINS
+        for child in getattr(hu, 'contains', []):
+            self._scan_hir_use(child, module_use_map, module_rename_map, module_vars)

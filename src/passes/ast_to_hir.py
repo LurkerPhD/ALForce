@@ -175,9 +175,10 @@ class FortranASTToHIRPass(Pass):
             if finfo.get("status") != "ok":
                 continue
             source_path = finfo.get("source_path", "")
+            file_id = finfo.get("id", "")
             units = finfo.get("units", [])
             for unit_dict in units:
-                hir_unit = self._convert_unit(unit_dict, source_path)
+                hir_unit = self._convert_unit(unit_dict, source_path, file_id)
                 if hir_unit is not None:
                     all_units.append(hir_unit)
 
@@ -189,7 +190,7 @@ class FortranASTToHIRPass(Pass):
     # Unit conversion
     # ═══════════════════════════════════════════════════════════════
 
-    def _convert_unit(self, unit: dict, source_file: str) -> Optional[HirUnit]:
+    def _convert_unit(self, unit: dict, source_file: str, file_id: str = "") -> Optional[HirUnit]:
         utype = unit.get("__type__", "")
         kind = _UNIT_KIND_MAP.get(utype)
         if kind is None:
@@ -272,6 +273,7 @@ class FortranASTToHIRPass(Pass):
             kind=kind,
             name=unit.get("name", ""),
             source_file=source_file,
+            file_id=file_id,
             is_elemental=unit.get("is_elemental", False),
             is_recursive=unit.get("is_recursive", False),
             params=self._convert_params(unit.get("params", []), optional_names),
@@ -303,20 +305,26 @@ class FortranASTToHIRPass(Pass):
         # Return type for functions
         if kind == HirUnitKind.FUNCTION:
             ret_type = unit.get("return_type", "")
+            ret_kind = unit.get("return_kind", 0)
+            # Use return_kind to set proper size for non-default kind types
             if ret_type == "INTEGER":
-                hir.return_type = CppFundamentalType("f2c_integer", 4)
+                size = ret_kind if ret_kind > 0 else 4
+                hir.return_type = CppFundamentalType("f2c_integer", size)
             elif ret_type in ("REAL",):
-                hir.return_type = CppFundamentalType("f2c_real", 4)
+                size = ret_kind if ret_kind > 0 else 4
+                hir.return_type = CppFundamentalType("f2c_real", size)
             elif ret_type in ("COMPLEX",):
-                hir.return_type = CppFundamentalType("f2c_complex", 8)
+                size = (ret_kind if ret_kind > 0 else 4) * 2
+                hir.return_type = CppFundamentalType("f2c_complex", size)
             elif ret_type in ("DOUBLE PRECISION", "DOUBLE"):
                 hir.return_type = CppFundamentalType("f2c_double", 8)
             elif ret_type == "LOGICAL":
-                hir.return_type = CppFundamentalType("f2c_logical", 4)
+                size = ret_kind if ret_kind > 0 else 4
+                hir.return_type = CppFundamentalType("f2c_logical", size)
             elif ret_type.upper().startswith("CHARACTER"):
                 import re
                 m = re.match(r'CHARACTER\*(\d+)', ret_type, re.IGNORECASE)
-                length = int(m.group(1)) if m else 1
+                length = int(m.group(1)) if m else (ret_kind if ret_kind > 0 else 1)
                 hir.return_type = CppStringType(length=length)
             elif ret_type.startswith("TYPE(") and ret_type.endswith(")"):
                 type_name = ret_type[5:-1].strip().lower()
@@ -339,15 +347,23 @@ class FortranASTToHIRPass(Pass):
                                     char_len = vi.get("char_len", 1) or 1
                                     hir.return_type = CppStringType(length=char_len)
                                 elif var_type == "INTEGER":
-                                    hir.return_type = CppFundamentalType("f2c_integer", 4)
+                                    vkind = vi.get("kind", 0)
+                                    size = vkind if vkind > 0 else 4
+                                    hir.return_type = CppFundamentalType("f2c_integer", size)
                                 elif var_type == "REAL":
-                                    hir.return_type = CppFundamentalType("f2c_real", 4)
+                                    vkind = vi.get("kind", 0)
+                                    size = vkind if vkind > 0 else 4
+                                    hir.return_type = CppFundamentalType("f2c_real", size)
                                 elif var_type == "COMPLEX":
-                                    hir.return_type = CppFundamentalType("f2c_complex", 8)
+                                    vkind = vi.get("kind", 0)
+                                    size = (vkind if vkind > 0 else 4) * 2
+                                    hir.return_type = CppFundamentalType("f2c_complex", size)
                                 elif var_type in ("DOUBLE PRECISION", "DOUBLE"):
                                     hir.return_type = CppFundamentalType("f2c_double", 8)
                                 elif var_type == "LOGICAL":
-                                    hir.return_type = CppFundamentalType("f2c_logical", 4)
+                                    vkind = vi.get("kind", 0)
+                                    size = vkind if vkind > 0 else 4
+                                    hir.return_type = CppFundamentalType("f2c_logical", size)
                                 break
 
         # Store result_name for RESULT clause handling in lowering
@@ -357,7 +373,7 @@ class FortranASTToHIRPass(Pass):
 
         # CONTAINS (recursive)
         for child in unit.get("contains", []):
-            child_hir = self._convert_unit(child, source_file)
+            child_hir = self._convert_unit(child, source_file, file_id)
             if child_hir:
                 hir.contains.append(child_hir)
 
@@ -704,8 +720,18 @@ class FortranASTToHIRPass(Pass):
             )
 
         # ── Pointer statement (Cray pointer: pointer(ptr, a(5))) ──
-        # Silently skip — handled by lower_to_cppir via global_symbols.
         if tt == "PointerStmt":
+            from src.hir.nodes import HirCrayPointerStmt, HirCrayPointerPair
+            pairs = []
+            for pair in node.get("pairs", []):
+                if isinstance(pair, dict):
+                    pairs.append(HirCrayPointerPair(
+                        pointer_name=pair.get("pointer", "").lower(),
+                        pointee_name=pair.get("pointee", "").lower(),
+                        pointee_dims=pair.get("dims", []),
+                    ))
+            if pairs:
+                return HirCrayPointerStmt(pairs=pairs, label=label)
             return None
 
         # ── DATA statement ──
@@ -911,9 +937,67 @@ class FortranASTToHIRPass(Pass):
                 return HirDataStmt(pairs=pairs, label=label)
             return None
 
+        # ── Equivalence ──
+        if tt == "Equivalence":
+            from src.hir.nodes import HirEquivStmt, HirEquivMember
+            groups = []
+            for raw_group in node.get("groups", []):
+                members = []
+                for m in raw_group:
+                    if isinstance(m, dict):
+                        members.append(HirEquivMember(
+                            name=m.get("name", "").lower(),
+                            indices=m.get("indices", []),
+                            offset=m.get("offset", 0),
+                        ))
+                if len(members) >= 2:
+                    groups.append(members)
+            if groups:
+                return HirEquivStmt(groups=groups, label=label)
+            return None
+
+        # ── UseStmt ──
+        if tt == "UseStmt":
+            from src.hir.nodes import HirUseStmt
+            module_name = node.get("module_name", "").lower()
+            only_flag = node.get("only_flag", False)
+            raw_pairs = node.get("rename_pairs", [])
+            pairs = []
+            for p in raw_pairs:
+                if isinstance(p, (list, tuple)) and len(p) >= 2:
+                    pairs.append((p[0].lower(), p[1].lower()))
+                elif isinstance(p, str):
+                    pairs.append((p.lower(), p.lower()))
+            return HirUseStmt(module_name=module_name, only_flag=only_flag,
+                              rename_pairs=pairs, label=label)
+
         # ── Declaration ──
         if tt == "Declaration":
             return self._convert_declaration(node, label)
+
+        # ── Structure / Type declaration ──
+        if tt in ("TypeDeclaration", "StructureDeclaration"):
+            from src.hir.nodes import HirStructureDef, HirStructureMember
+            name = node.get("name", "").lower()
+            members = []
+            for m in node.get("members", []):
+                if isinstance(m, dict):
+                    members.append(HirStructureMember(
+                        name=m.get("name", "").lower(),
+                        var_type=m.get("var_type", "INTEGER"),
+                        kind=m.get("kind", 0),
+                        dimension=m.get("dimension", []),
+                        initial_value=m.get("initial_value"),
+                        is_pointer=m.get("is_pointer", False),
+                    ))
+            return HirStructureDef(name=name, members=members, label=label)
+
+        # ── Interface block ──
+        if tt == "InterfaceBlock":
+            from src.hir.nodes import HirInterfaceBlock
+            name = node.get("name", "").lower()
+            procs = [p.lower() for p in node.get("procedures", [])]
+            return HirInterfaceBlock(name=name, procedures=procs, label=label)
 
         # ── Unsupported / pass-through ──
         return None

@@ -161,6 +161,31 @@ class PassContext:
     _common_data_init: Any = None
     _local_data_inits: Dict[str, Any] = field(default_factory=dict)
 
+    # ── AST lifecycle — once HIR is ready, the raw dict AST must die ──
+    _raw_parse_result_snapshot: Any = None  # DEPRECATED: temporary escape hatch
+    _purged: bool = False                   # True after _purge_ast_after_hir_conversion()
+
+    def _purge_ast_after_hir_conversion(self, parse_result: Any) -> None:
+        """Destroy the raw AST dict after HIR is complete.
+
+        ╔══════════════════════════════════════════════════════════════════════╗
+        ║  Once HIR (ctx.hir_units) is populated, the raw dict AST must be   ║
+        ║  discarded.  ALL subsequent analysis must operate on HIR or the    ║
+        ║  context fields derived from it.  Keeping the AST alive creates    ║
+        ║  a dual-representation anti-pattern where passes can silently      ║
+        ║  bypass HIR, leading to inconsistencies when the two              ║
+        ║  representations drift.                                           ║
+        ║                                                                    ║
+        ║  This method bears an intentionally verbose, self-documenting     ║
+        ║  name so that any future agent or developer encountering the      ║
+        ║  purge understands WHY the AST was removed — and does NOT         ║
+        ║  attempt to restore it without first migrating the consumer       ║
+        ║  to HIR.                                                          ║
+        ╚══════════════════════════════════════════════════════════════════════╝
+        """
+        self._raw_parse_result_snapshot = parse_result  # migration-period snapshot
+        self._purged = True
+
     @classmethod
     def from_config(cls, config: dict) -> 'PassContext':
         """Create a PassContext from a config dict."""
@@ -254,6 +279,11 @@ class PassPipeline:
     debug: bool = False
     debug_dir: str = "."
 
+    # ── AST lifecycle ──
+    # After Phase 1 (AST→HIR) completes, the raw AST dict must be destroyed.
+    # Set this to the number of Phase 1 passes (currently 7) to enable.
+    purge_ast_after_n_passes: int = 0  # 0 = disabled
+
     # ── Internal tracking ──
     _completed: set = field(default_factory=set, repr=False)
     _produced: set = field(default_factory=set, repr=False)  # ctx fields produced so far
@@ -309,6 +339,11 @@ class PassPipeline:
             self._completed.add(p.name)
             self._produced.update(p.produces)
             data = result.output
+
+            # ── Phase boundary: destroy raw AST after HIR is ready ──
+            if self.purge_ast_after_n_passes and i == self.purge_ast_after_n_passes - 1:
+                ctx._purge_ast_after_hir_conversion(data)
+                data = None  # AST consumed; Phase 2+ passes MUST use ctx.hir_units
         return PassResult.success(data)
 
     def _unmet_deps(self, p: Pass) -> Set[str]:

@@ -315,11 +315,12 @@ class LowerToCppIRPass(Pass):
         for source_path, units in file_units.items():
             base = os.path.splitext(os.path.basename(source_path))[0]
 
-            # ── Map file_id → source_path from parse_result ──
-            file_id_map = {}
-            for finfo in input_data.get("files", []):
-                file_id_map[finfo.get("source_path", "")] = finfo.get("id", "")
-            file_id = file_id_map.get(source_path, "")
+            # ── Map file_id → source_path from ctx.hir_units ──
+            file_id = ""
+            for hu in ctx.hir_units:
+                if hu.source_file == source_path:
+                    file_id = hu.file_id
+                    break
 
             extern_blocks = []
             global_vars = []

@@ -2,12 +2,14 @@
 BlockDataPass — extract BlockData DATA initialization information.
 
 Populates ``ctx.blockdata_inits``: [{common_name, vars, inits}, ...]
+Reads from ``ctx.hir_units`` (HIR) instead of the raw AST dict.
 """
 
 from __future__ import annotations
 from typing import Dict, List, Any
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.hir.nodes import HirUnitKind, HirDeclaration, HirDataStmt, HirDataPair
 
 
 class BlockDataPass(Pass):
@@ -17,72 +19,69 @@ class BlockDataPass(Pass):
     description = "Extract BlockData DATA initialization info"
     input_type = dict
     output_type = dict
-    requires: Set[str] = {"parse_result"}
+    requires: Set[str] = {"hir_units"}
     produces: Set[str] = {"blockdata_inits"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         blockdata_inits = []
 
-        files = input_data.get("files", [])
-        for finfo in files:
-            if finfo.get("status") != "ok":
+        for hu in ctx.hir_units:
+            if hu.kind != HirUnitKind.BLOCK_DATA:
                 continue
-            for unit in finfo.get("units", []):
-                if unit.get("__type__") != "BlockData":
-                    continue
-                body = unit.get("body", [])
-                common_name = ""
-                common_vars = []
-                data_inits = {}
+            common_name = ""
+            common_vars = []
+            data_inits: Dict[str, str] = {}
 
-                for stmt in body:
-                    if not isinstance(stmt, dict):
-                        continue
-                    if stmt.get("__type__") == "Declaration" and stmt.get("var_type") == "COMMON":
-                        common_name = stmt.get("common_name", "")
-                        for vi in stmt.get("variables", []):
-                            vname = vi.get("name", "").lower()
-                            vtype = vi.get("type", "INTEGER")
-                            vdims = vi.get("dimension", [])
-                            vkind = vi.get("kind", 0)
-                            if vkind:
-                                kind_map = {"INTEGER": {1: "*1", 2: "*2", 4: "", 8: "*8"},
-                                            "REAL": {4: "", 8: "*8", 16: "*16"}}
-                                suffix = kind_map.get(vtype, {}).get(vkind, "")
-                                vtype = f"{vtype}{suffix}" if suffix else vtype
-                            common_vars.append((vname, vtype, vdims))
-                    elif stmt.get("__type__") == "DataStmt":
-                        self._collect_data(stmt, data_inits)
+            for stmt in hu.body:
+                if isinstance(stmt, HirDeclaration) and stmt.var_type == "COMMON":
+                    common_name = stmt.common_name
+                    for sym in stmt.variables:
+                        vname = sym.name.lower()
+                        vtype = sym.fortran_type or "INTEGER"
+                        vdims = []
+                        for d in sym.dimensions:
+                            lo = d.lower if d.lower is not None else 1
+                            ub = d.upper if d.upper is not None else 0
+                            if d.dim_expr:
+                                ub = 0
+                            vdims.append([lo, ub])
+                        common_vars.append((vname, vtype, vdims))
+                elif isinstance(stmt, HirDataStmt):
+                    self._collect_hir_data(stmt, data_inits)
 
-                if data_inits and common_name:
-                    blockdata_inits.append({
-                        "common_name": common_name,
-                        "vars": common_vars,
-                        "inits": data_inits,
-                    })
+            if data_inits and common_name:
+                blockdata_inits.append({
+                    "common_name": common_name,
+                    "vars": common_vars,
+                    "inits": data_inits,
+                })
 
         ctx.blockdata_inits = blockdata_inits
         return PassResult.success(input_data)
 
     @staticmethod
-    def _collect_data(stmt: dict, data_map: Dict[str, str]):
-        targets = stmt.get("targets", [])
-        values = stmt.get("values", [])
-        if len(targets) == 1 and len(values) > 1:
-            t = targets[0]
-            if isinstance(t, dict):
-                tname = t.get("name", "").lower()
-                all_vals = []
-                for v in values:
-                    if isinstance(v, dict):
-                        lit = v.get("value", str(v))
-                        all_vals.append(str(lit) if not isinstance(lit, (list, tuple)) else "0")
-                if tname and all_vals:
-                    data_map[tname] = "{" + ", ".join(all_vals) + "}"
+    def _collect_hir_data(stmt: HirDataStmt, data_map: Dict[str, str]):
+        """Extract DATA initializer pairs from a HIR DataStmt."""
+        pairs = stmt.pairs
+        if not pairs:
+            return
+        # If single target with multiple values, combine as array init
+        if len(pairs) > 1 and all(p.target == pairs[0].target for p in pairs):
+            tname = pairs[0].target.lower()
+            all_vals = []
+            for p in pairs:
+                val = p.value
+                if hasattr(val, 'value'):
+                    all_vals.append(str(val.value))
+                elif hasattr(val, 'lit_type') and val.lit_type:
+                    all_vals.append(str(val.value))
+            if all_vals:
+                data_map[tname] = "{" + ", ".join(all_vals) + "}"
         else:
-            for t, v in zip(targets, values):
-                if isinstance(t, dict) and isinstance(v, dict):
-                    tname = t.get("name", "").lower()
-                    lit = v.get("value", str(v))
-                    if tname:
-                        data_map[tname] = str(lit) if not isinstance(lit, (list, tuple)) else "0"
+            for p in pairs:
+                tname = p.target.lower()
+                val = p.value
+                if hasattr(val, 'value'):
+                    data_map[tname] = str(val.value)
+                elif hasattr(val, 'lit_type') and val.lit_type:
+                    data_map[tname] = str(val.value)

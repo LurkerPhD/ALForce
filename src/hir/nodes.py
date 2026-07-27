@@ -45,6 +45,7 @@ class HirUnit:
     kind: HirUnitKind = HirUnitKind.PROGRAM
     name: str = ""
     source_file: str = ""
+    file_id: str = ""                      # parse result file identifier
     # ── Parameters (for SUBROUTINE / FUNCTION) ──
     params: List[HirParam] = field(default_factory=list)
     return_type: Optional[CppType] = None  # FUNCTION only
@@ -288,6 +289,39 @@ class HirDeclaration(HirStmt):
 
 
 @dataclass
+class HirStructureMember:
+    """A single member in a STRUCTURE / TYPE definition."""
+    name: str = ""
+    var_type: str = "INTEGER"
+    kind: int = 0
+    dimension: list = field(default_factory=list)  # raw dimension specifiers
+    initial_value: Any = None
+    is_pointer: bool = False
+
+
+@dataclass
+class HirStructureDef(HirStmt):
+    """A STRUCTURE / TYPE definition (F77 STRUCTURE or F90 TYPE)."""
+    name: str = ""
+    members: List[HirStructureMember] = field(default_factory=list)
+
+
+@dataclass
+class HirInterfaceBlock(HirStmt):
+    """An INTERFACE block mapping a generic name to specific procedures."""
+    name: str = ""                       # generic interface name
+    procedures: List[str] = field(default_factory=list)  # specific procedure names
+
+
+@dataclass
+class HirUseStmt(HirStmt):
+    """A Fortran USE statement importing a module's public symbols."""
+    module_name: str = ""                # lowercased module name
+    only_flag: bool = False              # True if ONLY: clause present
+    rename_pairs: List[tuple] = field(default_factory=list)  # [(local_name, original_name), ...]
+
+
+@dataclass
 class HirCycle(HirStmt):
     """CYCLE [construct_name]."""
     construct_name: str = ""
@@ -395,6 +429,34 @@ class HirDataPair:
     target_substr_hi: HirExpr = None  # substring high bound
     value: HirExpr = None
     array_values: List[HirExpr] = field(default_factory=list)  # for array init
+
+
+@dataclass
+class HirCrayPointerPair:
+    """A single Cray pointer pair: POINTER (pointer, pointee(dims))."""
+    pointer_name: str = ""
+    pointee_name: str = ""
+    pointee_dims: list = field(default_factory=list)  # raw dimension list
+
+
+@dataclass
+class HirCrayPointerStmt(HirStmt):
+    """Cray pointer statement: POINTER (ptr, arr(d)) [, ...]."""
+    pairs: List[HirCrayPointerPair] = field(default_factory=list)
+
+
+@dataclass
+class HirEquivMember:
+    """A single variable in an EQUIVALENCE group."""
+    name: str = ""              # variable name (lowercased)
+    indices: list = field(default_factory=list)  # array indices (raw strings for now)
+    offset: int = 0             # byte offset within the group
+
+
+@dataclass
+class HirEquivStmt(HirStmt):
+    """EQUIVALENCE statement — one or more groups of aliased variables."""
+    groups: List[List[HirEquivMember]] = field(default_factory=list)
 
 
 @dataclass

@@ -1,13 +1,15 @@
 """
 SaveParamPass — register SAVE and PARAMETER attributes in symtab.
 
-Walks all units to find SAVE and PARAMETER declarations and
+Walks all HIR units to find SAVE and PARAMETER declarations and
 marks corresponding symbols in ctx.global_symbols.
+Reads from ``ctx.hir_units`` (HIR) instead of the raw AST dict.
 """
 
 from __future__ import annotations
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.hir.nodes import HirUnitKind, HirDeclaration, HirDataStmt
 
 
 class SaveParamPass(Pass):
@@ -20,67 +22,56 @@ class SaveParamPass(Pass):
     description = "Register SAVE and PARAMETER symbol attributes"
     input_type = dict
     output_type = dict
-    requires: Set[str] = {"global_symbols", "parse_result"}
+    requires: Set[str] = {"global_symbols", "hir_units"}
     produces: Set[str] = set()
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
-        files = input_data.get("files", [])
-        for finfo in files:
-            if finfo.get("status") != "ok":
-                continue
-            for unit in finfo.get("units", []):
-                self._scan(unit, ctx)
+        for hu in ctx.hir_units:
+            self._scan_hir(hu, ctx)
 
         return PassResult.success(input_data)
 
-    def _scan(self, unit: dict, ctx: PassContext):
-        body = unit.get("body", [])
+    def _scan_hir(self, hu, ctx: PassContext):
+        body = hu.body
         bare_save = False
+
         for stmt in body:
-            if not isinstance(stmt, dict):
+            if not isinstance(stmt, HirDeclaration):
                 continue
-            if stmt.get("__type__") != "Declaration":
-                continue
-            vt = stmt.get("var_type", "")
-            attributes = stmt.get("attributes", [])
+            vt = stmt.var_type
+            attributes = [a.upper() for a in stmt.attributes]
+
             if vt == "SAVE":
-                vars_list = stmt.get("variables", [])
-                if not vars_list:
-                    # Bare SAVE: mark all eligible local variables
+                if not stmt.variables:
                     bare_save = True
                 else:
-                    for vi in vars_list:
-                        vname = vi.get("name", "").lower()
+                    for sym in stmt.variables:
+                        vname = sym.name.lower()
                         if vname and vname in ctx.global_symbols:
                             ctx.global_symbols[vname].is_save = True
-            if vt == "PARAMETER" or "PARAMETER" in [a.upper() for a in attributes]:
-                for vi in stmt.get("variables", []):
-                    vname = vi.get("name", "").lower()
+            if vt == "PARAMETER" or "PARAMETER" in attributes:
+                for sym in stmt.variables:
+                    vname = sym.name.lower()
                     if vname and vname in ctx.global_symbols:
                         ctx.global_symbols[vname].is_parameter = True
 
         if bare_save:
-            # Mark all local variables (not PARAMETER, not COMMON, not
-            # EXTERNAL, not function params) as SAVE'd.
-            # Per Fortran standard, bare SAVE only applies to variables
-            # local to the current unit scope — not global symbols from
-            # other units.
-            unit_name = unit.get("name", "").lower() if unit.get("name") else ""
-            param_names = {hp.get("name", "").lower() for hp in unit.get("params", []) if hp.get("name")}
-            result_name = unit.get("result_name", "").lower() if unit.get("result_name") else ""
-            # Collect local variable names from declaration statements
+            unit_name = hu.name.lower() if hu.name else ""
+            param_names = {p.name.lower() for p in hu.params if p.name}
+            result_name = hu.result_name.lower() if hu.result_name else ""
+
             local_var_names = set()
             for stmt in body:
-                if not isinstance(stmt, dict) or stmt.get("__type__") != "Declaration":
+                if not isinstance(stmt, HirDeclaration):
                     continue
-                vt = stmt.get("var_type", "").upper()
+                vt = stmt.var_type.upper()
                 if vt in ("EXTERNAL", "PARAMETER", "COMMON", "IMPLICIT", "NAMELIST"):
                     continue
-                for vi in stmt.get("variables", []):
-                    vname = vi.get("name", "").lower()
+                for sym in stmt.variables:
+                    vname = sym.name.lower()
                     if vname:
                         local_var_names.add(vname)
-            # Exclude params and function result name
+
             local_var_names -= param_names
             local_var_names.discard(unit_name)
             local_var_names.discard(result_name)
@@ -92,41 +83,21 @@ class SaveParamPass(Pass):
                     continue
                 sym.is_save = True
 
-        # DATA statements implicitly imply SAVE (Fortran standard).
-        # Variables initialized via DATA retain their values across calls.
+        # DATA statements implicitly imply SAVE
         for stmt in body:
-            if not isinstance(stmt, dict):
+            if not isinstance(stmt, HirDataStmt):
                 continue
-            if stmt.get("__type__") != "DataStmt":
-                continue
-            for t in stmt.get("targets", []):
-                vname = None
-                if isinstance(t, str):
-                    vname = t.lower()
-                elif isinstance(t, dict):
-                    tt = t.get("__type__", "")
-                    if tt == "Identifier":
-                        vname = t.get("name", "").lower()
-                    elif tt == "ArrayRef":
-                        vname = t.get("name", "").lower()
-                    elif tt == "SubstringRef":
-                        inner = t.get("target", {})
-                        if isinstance(inner, dict):
-                            vname = inner.get("name", "").lower()
-                    elif tt == "ImpliedDo":
-                        body_n = t.get("body", {})
-                        if isinstance(body_n, dict):
-                            vname = body_n.get("name", "").lower()
+            for pair in stmt.pairs:
+                vname = pair.target.lower()
                 if vname and vname in ctx.global_symbols:
                     ctx.global_symbols[vname].is_save = True
 
-        # ── -fno-automatic: all local variables are implicitly SAVE'd ──
+        # -fno-automatic
         if ctx.fno_automatic:
-            _utype = unit.get("__type__", "")
-            if _utype in ("Subroutine", "Function"):
-                param_names = {hp.get("name", "").lower() for hp in unit.get("params", []) if hp.get("name")}
-                unit_name = unit.get("name", "").lower() if unit.get("name") else ""
-                result_name = unit.get("result_name", "").lower() if unit.get("result_name") else ""
+            if hu.kind in (HirUnitKind.SUBROUTINE, HirUnitKind.FUNCTION):
+                param_names = {p.name.lower() for p in hu.params if p.name}
+                unit_name = hu.name.lower() if hu.name else ""
+                result_name = hu.result_name.lower() if hu.result_name else ""
                 for vname, sym in list(ctx.global_symbols.items()):
                     if sym is None:
                         continue
@@ -138,5 +109,5 @@ class SaveParamPass(Pass):
                         continue
                     sym.is_save = True
 
-        for child in unit.get("contains", []):
-            self._scan(child, ctx)
+        for child in getattr(hu, 'contains', []):
+            self._scan_hir(child, ctx)

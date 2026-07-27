@@ -401,7 +401,13 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     # Restore context for parent body processing
     pass_inst._current_has_alt_return = _saved_label_har
 
-    entry_body = inherited_decls + entry_implicit_decls + entry_body + label_stmts
+    # Order declarations: scalars before arrays (arrays may use scalar dim vars)
+    from src.cpp_ir.cpp_types import CppArrayType as _CppArrTypeCheck
+    _non_arr_decls = [d for d in inherited_decls
+                      if not (isinstance(d, CppVarDecl) and isinstance(d.type, _CppArrTypeCheck))]
+    _arr_decls = [d for d in inherited_decls
+                  if isinstance(d, CppVarDecl) and isinstance(d.type, _CppArrTypeCheck)]
+    entry_body = entry_implicit_decls + _non_arr_decls + _arr_decls + entry_body + label_stmts
 
     # ── Deduplicate CppVarDecls in entry body ──
     seen_var_names: Set[str] = set()

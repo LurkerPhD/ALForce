@@ -107,7 +107,7 @@ struct open_builder {
     std::string filename_;
     const char* status_   = "UNKNOWN";
     const char* access_   = "SEQUENTIAL";
-    const char* form_     = "FORMATTED";
+    const char* form_     = nullptr;
     const char* blank_    = nullptr;
     const char* position_ = nullptr;
     const char* action_   = nullptr;
@@ -175,8 +175,13 @@ public:
     open_builder& pad(const char* p)    { pad_ = p;     return *this; }
 
     ~open_builder() {
+        // Resolve Fortran default for FORM:
+        //   - ACCESS='DIRECT' → default 'UNFORMATTED'
+        //   - Otherwise → default 'FORMATTED'
+        const char* _form = form_ ? form_
+                           : (strcasecmp(access_, "DIRECT") == 0 ? "UNFORMATTED" : "FORMATTED");
         bool _ok = units().open_unit(unit, filename_.empty() ? "" : filename_.c_str(),
-                                     access_, form_, status_, action_,
+                                     access_, _form, status_, action_,
                                      blank_, position_, recl_, delim_, pad_);
         if (iostat_ptr_.is_bound()) {
             if (!_ok) {

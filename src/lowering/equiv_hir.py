@@ -247,7 +247,10 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                 except (ValueError, TypeError):
                     alias_total = 0
                     break
-            if alias_total > prim_extent and alias_total > 0:
+            _p0_val = int(_expr_val(pidx[0])) if pidx else 1
+            _m0_val = int(_expr_val(midx[0])) if midx else 1
+            _buf_off = _p0_val - _m0_val
+            if (_buf_off + alias_total > prim_extent or _buf_off < 0) and alias_total > 0:
                 _buffer_redirect_primaries.add(plow)
                 aliased_names.add(plow)
                 break
@@ -452,9 +455,14 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                     break
                         elif isinstance(pt, CppArrayType):
                             prim_extent = 0
-                    if alias_total > prim_extent and alias_total > 0:
+                    if (alias_total > prim_extent or int(p0) - int(m0) < 0) and alias_total > 0:
+                        buf_off = int(p0) - int(m0)
+                        if buf_off >= 0:
+                            buf_needed = max(prim_extent, buf_off + alias_total)
+                        else:
+                            buf_needed = max(prim_extent - buf_off, alias_total)
                         buf_name = f"_f2c_equiv_{primary_low}_{mlow}"
-                        buf_size = f"{alias_total} * sizeof({cpp_name})"
+                        buf_size = f"{buf_needed} * sizeof({cpp_name})"
                         if not any(buf_name in str(s) for s in alias_stmts):
                             alias_stmts.insert(0, CppVarDecl(
                                 name=buf_name,
@@ -472,7 +480,10 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                     _prim_dims = [str(e) for e in _prim_ptype.extents]
                                 if _prim_dims:
                                     _prim_rank = len(_prim_dims)
-                                    _p_off = f"({_expr_val(primary_idx[0])} - 1) * static_cast<int>(sizeof({_prim_tname}))"
+                                    if buf_off < 0:
+                                        _p_off = f"{-buf_off} * static_cast<int>(sizeof({_prim_tname}))"
+                                    else:
+                                        _p_off = "0"
                                     alias_stmts.append(CppVarDecl(
                                         name=safe_primary_name,
                                         type=CppFundamentalType("auto", 0),
@@ -493,6 +504,12 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                                     ctor_args=[CppLiteral(value=d) for d in _prim_dims])
                                             ])))
                         addr_prim = f"{buf_name}.data()"
+                        if buf_off >= 0:
+                            _alias_off = f"({p0} - {m0}) * static_cast<int>(sizeof({cpp_name}))"
+                        else:
+                            _alias_off = "0"
+                    else:
+                        _alias_off = f"({p0} - {m0}) * static_cast<int>(sizeof({cpp_name}))"
                 alias_stmts.append(CppVarDecl(
                     name=safe_mlow,
                     type=CppFundamentalType("auto", 0),
@@ -506,7 +523,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                     base=CppReinterpretCast(
                                         target_type="char*",
                                         inner=CppVariableRef(name=addr_prim)),
-                                    offset=f"({p0} - {m0}) * static_cast<int>(sizeof({cpp_name}))")),
+                                    offset=_alias_off)),
                             CppTemplateInstantiation(
                                 template_name="std::array",
                                 template_args=["int", str(len(alias_dim_strs))],

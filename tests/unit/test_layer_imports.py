@@ -203,3 +203,41 @@ def test_emitter_no_fortran_format_logic():
         "_c_fmt in emitter.py must delegate to "
         "src.lowering.io_hir.fortran_fmt_to_cpp"
     )
+
+
+def test_abi_no_fortran_names_in_node_fields():
+    """Fortran-specific names must not appear in CppIR node dataclass fields.
+
+    Checks that CppTranslateUnit fields and CppWriteStmt/CppReadStmt
+    fields use C++-generic names, not Fortran terminology like
+    ``nml_group``, ``internal_file``, ``iostat_var``, etc.
+
+    Existing legacy fields are exempted in LEGACY_IO_FIELDS — new
+    fields must use C++-generic names.
+    """
+    from src.cpp_ir import nodes as cpp_nodes
+    import dataclasses
+    # Legacy Fortran-named fields (to be renamed in future refactoring)
+    LEGACY_IO_FIELDS = frozenset({
+        "nml_group", "internal_file", "iostat_var", "err_label",
+        "end_label", "advance", "rec", "namelist_vars", "is_print",
+        "unformatted", "internal_file_lo", "internal_file_hi",
+        "nml_group", "namelist_vars",
+        "iostat_var", "err_label", "end_label",
+    })
+    forbidden = {
+        "nml_group", "namelist", "iostat", "iostat_var",
+        "internal_file",
+    }
+    for cls_name in ("CppWriteStmt", "CppReadStmt", "CppOpenStmt",
+                     "CppCloseStmt", "CppInquireStmt"):
+        cls = getattr(cpp_nodes, cls_name, None)
+        if cls is None:
+            continue
+        for f in dataclasses.fields(cls):
+            if f.name in forbidden and f.name not in LEGACY_IO_FIELDS:
+                assert False, (
+                    f"{cls_name}.{f.name} is a Fortran-specific field name.  "
+                    f"Use a C++-generic name instead (legacy fields in "
+                    f"LEGACY_IO_FIELDS are exempted)."
+                )

@@ -169,6 +169,16 @@ class ParamCollectPass(Pass):
                     if op == "**": return str(li ** ri) if ri >= 0 else ""
                 except (ValueError, TypeError):
                     pass
+                try:
+                    lf = float(lv)
+                    rf = float(rv)
+                    if op == "+": return str(lf + rf)
+                    if op == "-": return str(lf - rf)
+                    if op == "*": return str(lf * rf)
+                    if op == "/": return str(lf / rf)
+                    if op == "**": return str(lf ** rf)
+                except (ValueError, TypeError):
+                    pass
                 return ""
             if tt == "UnaryOp":
                 op = init_val.get("op", "").strip()
@@ -178,6 +188,12 @@ class ParamCollectPass(Pass):
                     oi = int(ov)
                     if op == "-": return str(-oi)
                     if op == "+": return str(oi)
+                except (ValueError, TypeError):
+                    pass
+                try:
+                    of = float(ov)
+                    if op == "-": return str(-of)
+                    if op == "+": return str(of)
                 except (ValueError, TypeError):
                     pass
                 return ""

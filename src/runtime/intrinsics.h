@@ -543,6 +543,19 @@ inline f2c_real pow(f2c_real x, f2c_integer m) {
     return pow_int(x, m);
 }
 
+// Disambiguates f2c::pow(f2c_real, int) when the second arg is a plain
+// int literal.  Without this, overload resolution between
+// pow(f2c_real, f2c_real) and pow(f2c_real, f2c_integer) is ambiguous
+// because int → f2c_real (floating-integral) and int → f2c_integer
+// (integral) conversions have equal rank.
+// Only needed when f2c_integer != int (i.e. F2C_INTEGER_IS_I8), otherwise
+// pow(f2c_real, f2c_integer) already matches pow(f2c_real, int).
+#ifdef F2C_INTEGER_IS_I8
+inline f2c_real pow(f2c_real x, int m) {
+    return pow_int(x, static_cast<f2c_integer>(m));
+}
+#endif
+
 // gfortran -r8: f2c_double = long double ≠ f2c_real = double, so these
 // overloads are NOT redundant and must be emitted.
 #if !defined(F2C_REAL_IS_DOUBLE) || defined(F2C_FC_GFORTRAN)

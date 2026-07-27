@@ -336,6 +336,69 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
             insert_pos += 1
             declared[primary_low] = _prim_type
 
+        # Pre-emit bridge alias for bridge primaries before processing
+        # members, so member aliases can safely reference the primary.
+        _pre_emitted_bridge = False
+        if primary_low in bridge_primaries:
+            for _bm in group[1:]:
+                _bmn = _bm.get("name", "") if isinstance(_bm, dict) else ""
+                _bml = _bmn.lower()
+                if _bml in alias_member_base:
+                    _base_prim, _bpi, _bmi = alias_member_base[_bml]
+                    if _base_prim.lower() != primary_low:
+                        try:
+                            _bp0 = int(_expr_val(_bpi[0])) if _bpi else 1
+                            _bm0 = int(_expr_val(_bmi[0])) if _bmi else 1
+                            _m0 = int(_expr_val(_bm.get("indices", [])[0])) if _bm.get("indices", []) else 1
+                            _p0 = int(_expr_val(primary_idx[0])) if primary_idx else 1
+                        except (ValueError, TypeError):
+                            continue
+                        _byte_off = (_bp0 - _bm0 + _m0 - _p0)
+                        _ptype = declared.get(primary_low)
+                        _ptype_name = _cpp_type_name(_ptype) if _ptype else "f2c_integer"
+                        _psym = symtab.lookup(primary_low) if symtab else None
+                        _p_is_arr = _psym and _psym.is_array and _psym.dimensions
+                        _base_type = declared.get(_base_prim)
+                        _base_is_common_ref = isinstance(_base_type, CppNamedType) and 'common_ref<' in _base_type.name
+                        if _p_is_arr:
+                            _dims = [_dim_to_str(d) for d in _psym.dimensions]
+                            _rank = len(_dims)
+                            _base_sym = symtab.lookup(_base_prim) if symtab else None
+                            if _base_sym and _base_sym.is_array:
+                                _addr_expr = CppDataRef(inner=CppVariableRef(name=safe_ident(_base_prim)))
+                            elif _base_is_common_ref:
+                                _addr_expr = CppVariableRef(name=f"{safe_ident(_base_prim)}._ptr")
+                            else:
+                                _addr_expr = CppAddrOf(inner=CppVariableRef(name=safe_ident(_base_prim)))
+                            alias_stmts.append(CppVarDecl(
+                                name=safe_ident(primary_low), type=CppFundamentalType("auto", 0),
+                                init_expr=CppTemplateInstantiation(
+                                    template_name="f2c::arr_view",
+                                    template_args=[_ptype_name, str(_rank)],
+                                    ctor_args=[
+                                        CppReinterpretCast(
+                                            target_type=f"{_ptype_name}*",
+                                            inner=CppPtrAdd(
+                                                base=CppReinterpretCast(target_type="char*", inner=_addr_expr),
+                                                offset=f"({_byte_off}) * static_cast<int>(sizeof({_ptype_name}))")),
+                                        CppTemplateInstantiation(
+                                            template_name="std::array",
+                                            template_args=["int", str(_rank)],
+                                            ctor_args=[CppLiteral(value=d) for d in _dims])
+                                    ])))
+                        else:
+                            if _base_is_common_ref:
+                                _addr_expr = CppVariableRef(name=f"{safe_ident(_base_prim)}._ptr")
+                            else:
+                                _addr_expr = CppAddrOf(inner=CppVariableRef(name=safe_ident(_base_prim)))
+                            alias_stmts.append(_make_ref_decl(
+                                _ptype_name, safe_ident(primary_low),
+                                CppPtrAdd(
+                                    base=CppReinterpretCast(target_type="char*", inner=_addr_expr),
+                                    offset=f"({_byte_off}) * static_cast<int>(sizeof({_ptype_name}))")))
+                        _pre_emitted_bridge = True
+                        break
+
         for member in group[1:]:
             mname = member.get("name", "") if isinstance(member, dict) else ""
             member_idx = member.get("indices", []) if isinstance(member, dict) else []
@@ -348,7 +411,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                 # previous group.  If the current primary is a bridge
                 # primary (its declaration was removed), create a
                 # transitive alias pointing to the base primary.
-                if primary_low in bridge_primaries and mlow in alias_member_base:
+                if primary_low in bridge_primaries and not _pre_emitted_bridge and mlow in alias_member_base:
                     _base_prim, _bpi, _bmi = alias_member_base[mlow]
                     if _base_prim.lower() != primary_low:
                         try:

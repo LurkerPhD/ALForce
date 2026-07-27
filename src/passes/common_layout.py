@@ -95,6 +95,19 @@ class CommonLayoutPass(Pass):
                             vtype = 'INTEGER'
                     else:
                         vtype = 'INTEGER' if vname and vname[0] in 'ijklmn' else 'REAL'
+                    # Encode kind info from cpp_type into vtype for non-default
+                    # kinds (e.g. INTEGER*2 → "INTEGER*2") so that downstream
+                    # passes compute correct sizes and C++ type mappings.
+                    if sym and hasattr(sym, 'cpp_type') and sym.cpp_type:
+                        ct = sym.cpp_type
+                        # CppArrayType wraps the element type; extract it
+                        if hasattr(ct, 'element_type'):
+                            ct = ct.element_type
+                        if hasattr(ct, 'size') and hasattr(ct, 'name'):
+                            if vtype == "INTEGER" and ct.size != flags.int_width:
+                                vtype = f"INTEGER*{ct.size}"
+                            elif vtype == "REAL" and ct.size != flags.real_width:
+                                vtype = f"REAL*{ct.size}"
                     # For COMMON block members, prefer dimension info
                     # from the actual declaration statement (parse tree).
                     # A variable may appear in multiple COMMON blocks with
@@ -189,6 +202,7 @@ class CommonLayoutPass(Pass):
 
     @staticmethod
     def _fort_type_size(ftype: str, flags: TypeMappingFlags) -> int:
+        import re
         if ftype in ("INTEGER",):
             return flags.int_width
         if ftype in ("REAL",):
@@ -202,9 +216,12 @@ class CommonLayoutPass(Pass):
         if ftype == "CHARACTER":
             return 1
         if ftype.startswith("CHARACTER*"):
-            import re
             m = re.search(r'\*(\d+)', ftype)
             if m:
                 return int(m.group(1))
             return 1
+        # Handle kind-suffixed types like INTEGER*2, REAL*4, COMPLEX*8, LOGICAL*1
+        m = re.match(r'(INTEGER|REAL|COMPLEX|LOGICAL)\*(\d+)', ftype)
+        if m:
+            return int(m.group(2))
         return flags.int_width

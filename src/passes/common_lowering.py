@@ -97,6 +97,27 @@ class CommonLoweringPass(Pass):
         # declaration (e.g. ``INTEGER a``) and are authoritative over
         # implicit types from other units (which may have different
         # implicit rules for the same variable name).
+        # Handle kind-suffixed types (INTEGER*2, REAL*4, etc.)
+        import re
+        m = re.match(r'(INTEGER)\*(\d+)', fort_type)
+        if m:
+            sz = int(m.group(2))
+            name_map = {2: 'f2c_i2', 4: 'f2c_i4', 8: 'f2c_i8'}
+            return CppFundamentalType(name_map.get(sz, 'f2c_integer'), sz)
+        m = re.match(r'(REAL)\*(\d+)', fort_type)
+        if m:
+            sz = int(m.group(2))
+            return CppFundamentalType('f2c_r8' if sz == 8 else 'f2c_r4', sz)
+        m = re.match(r'(LOGICAL)\*(\d+)', fort_type)
+        if m:
+            sz = int(m.group(2))
+            name_map = {1: 'f2c_l1', 2: 'f2c_l2', 4: 'f2c_logical'}
+            return CppFundamentalType(name_map.get(sz, 'f2c_logical'), sz)
+        m = re.match(r'(COMPLEX)\*(\d+)', fort_type)
+        if m:
+            sz = int(m.group(2))
+            name_map = {8: 'f2c_complex', 16: 'f2c_dcomplex'}
+            return CppFundamentalType(name_map.get(sz, 'f2c_complex'), sz)
         if fort_type in ("INTEGER",):
             return CppFundamentalType("f2c_integer", flags.int_width)
         if fort_type in ("REAL",):
@@ -108,7 +129,6 @@ class CommonLoweringPass(Pass):
         if fort_type in ("LOGICAL",):
             return CppFundamentalType("f2c_logical", flags.int_width)
         if fort_type.startswith("CHARACTER"):
-            import re
             m = re.search(r'\*(\d+)', fort_type)
             if m:
                 return CppStringType(length=int(m.group(1)))

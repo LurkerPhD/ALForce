@@ -108,6 +108,8 @@ class HirSymbol:
     # ── Array ──
     is_array: bool = False
     dimensions: List[HirDim] = field(default_factory=list)
+    # ── Elemental ──
+    is_elemental: bool = False           # ELEMENTAL function
     # ── Initial value ──
     init_value: Optional[HirExpr] = None
     init_value_str: str = ""            # pre-formatted C++ initializer string

@@ -171,10 +171,14 @@ class SymbolCollectorPass(Pass):
         uname = unit.get("name", "")
 
         if utype == "Subroutine":
+            is_elemental = unit.get("is_elemental", False)
             if uname.lower() not in self._symbols:
                 self._symbols[uname.lower()] = HirSymbol(
                     name=uname.lower(), cpp_name=uname.lower() + "_",
+                    is_elemental=is_elemental,
                 )
+            elif is_elemental:
+                self._symbols[uname.lower()].is_elemental = True
             for p in unit.get("params", []):
                 if isinstance(p, dict) and p.get("type") == "variable":
                     pname = p.get("name", "")
@@ -193,12 +197,16 @@ class SymbolCollectorPass(Pass):
         elif utype == "Function":
             ret_type = unit.get("return_type", "")
             ret_kind = unit.get("return_kind", 0)
+            is_elemental = unit.get("is_elemental", False)
             if uname.lower() not in self._symbols:
                 self._symbols[uname.lower()] = HirSymbol(
                     name=uname.lower(), cpp_name=uname.lower() + "_",
                     fortran_type=ret_type,
                     cpp_type=self._fort_to_cpp(ret_type, ret_kind, flags),
+                    is_elemental=is_elemental,
                 )
+            elif is_elemental:
+                self._symbols[uname.lower()].is_elemental = True
             for p in unit.get("params", []):
                 if isinstance(p, dict) and p.get("type") == "variable":
                     pname = p.get("name", "")

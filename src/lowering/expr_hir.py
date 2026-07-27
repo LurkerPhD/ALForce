@@ -669,6 +669,10 @@ def _lower_function_call(expr, ctx: LowerContext) -> CppExpression:
     if sym and sym.is_array:
         return _lower_array_as_call(name, raw_args, ctx)
 
+    # ── Elemental function with array arguments ──
+    if sym and sym.is_elemental and _has_array_arg(raw_args, ctx):
+        return _lower_elemental_expr_call(name, raw_args, ctx)
+
     # ── Derived type constructor (structure constructor) ──
     if name in ctx.struct_types:
         return _lower_struct_constructor(name, raw_args, ctx)
@@ -680,6 +684,75 @@ def _lower_function_call(expr, ctx: LowerContext) -> CppExpression:
 def _call_args_exprs(args) -> list:
     """Extract HirExpr list from HirCallArg list."""
     return [(a.expr if hasattr(a, 'expr') else a) for a in args]
+
+
+# ── Elemental function helpers ──────────────────────────────────
+
+def _has_array_arg(raw_args: list, ctx: LowerContext) -> bool:
+    """Check if any argument is a whole-array reference."""
+    gs = ctx.global_symbols
+    from src.hir.nodes import HirVariable as _HirVar
+    for a in raw_args:
+        if isinstance(a, _HirVar) and a.name:
+            sym = gs.get(a.name.lower())
+            if sym and sym.is_array:
+                return True
+    return False
+
+
+def _lower_elemental_expr_call(name: str, raw_args: list, ctx: LowerContext) -> CppExpression:
+    """Lower an elemental function call with array args → f2c::ido wrapper."""
+    from src.hir.nodes import HirVariable as _HirVar
+
+    gs = ctx.global_symbols
+    loop_var = CppVariableRef(name="_i")
+
+    # Determine loop size from first array argument
+    array_size = 0
+    for a in raw_args:
+        if isinstance(a, _HirVar) and a.name:
+            sym = gs.get(a.name.lower())
+            if sym and sym.is_array and sym.dimensions:
+                d = sym.dimensions[0]
+                if d.upper is not None and d.lower is not None:
+                    array_size = d.upper - d.lower + 1
+                elif d.upper is not None:
+                    array_size = d.upper
+                if array_size > 0:
+                    break
+
+    if array_size <= 0:
+        # Fallback: emit normal call
+        return _lower_user_call(name, raw_args, ctx)
+
+    # Build ABI call args: array args get indexed by loop var, scalars as-is
+    call_args = []
+    for a in raw_args:
+        if isinstance(a, _HirVar) and a.name:
+            sym = gs.get(a.name.lower())
+            if sym and sym.is_array:
+                call_args.append(CppF2CArg(
+                    inner=CppFortranArrayRef(name=a.name, indices=[loop_var])))
+                continue
+        lowered = lower_expr(a, ctx) or CppLiteral(value="")
+        call_args.append(CppF2CArg(inner=lowered))
+
+    mod_name = ctx.module_proc_map.get(name, "")
+    call_expr = CppF2CAbiCall(name=name, args=call_args, mod_name=mod_name)
+
+    lambda_body = CppLambdaExpr(
+        capture="&",
+        params=["int _i"],
+        body=call_expr,
+        return_type="auto",
+    )
+
+    return CppFunctionCall(
+        name="f2c::ido",
+        args=[CppLiteral(value="1"),
+              CppLiteral(value=str(array_size)),
+              lambda_body],
+    )
 
 
 def _lower_intrinsic_call(name: str, expr, raw_args: list, ctx: LowerContext) -> CppExpression:

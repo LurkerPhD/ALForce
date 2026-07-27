@@ -209,9 +209,11 @@ def _lower_builtin_runtime(name: str, stmt, ctx: LowerContext) -> Optional[List[
     def _expr(a):
         return a.expr if hasattr(a, 'expr') else a
 
+    from src.intrinsics import runtime_name as _rn
+
     if name == "free":
         args = [_lower_arg_expr(_expr(a), ctx) for a in stmt.args]
-        return [CppExprStmt(expr_obj=CppFunctionCall(name="f2c::free", args=args))]
+        return [CppExprStmt(expr_obj=CppFunctionCall(name=_rn("free"), args=args))]
     if name in ("flush", "fortran_flush"):
         if name not in ctx.all_unit_names:
             u = _lower_arg_expr(_expr(stmt.args[0]), ctx) if stmt.args else CppLiteral(value="6")
@@ -224,28 +226,28 @@ def _lower_builtin_runtime(name: str, stmt, ctx: LowerContext) -> Optional[List[
             e = _lower_arg_expr(ea, ctx)
             a_gs = ctx.global_symbols.get(ea.name.lower()) if hasattr(ea, 'name') else None
             args.append(CppDataRef(inner=e) if (a_gs and a_gs.is_array) else CppAddrOf(inner=e))
-        return [CppExprStmt(expr_obj=CppFunctionCall(name="f2c::etime", args=args))]
+        return [CppExprStmt(expr_obj=CppFunctionCall(name=_rn("etime"), args=args))]
     if name == "date":
         e = _lower_arg_expr(_expr(stmt.args[0]), ctx) if stmt.args else CppLiteral(value="")
         return [CppExprStmt(expr_obj=CppFunctionCall(
-            name="f2c::date", args=[CppDataRef(inner=e), CppStringLen(inner=e)]))]
+            name=_rn("date"), args=[CppDataRef(inner=e), CppStringLen(inner=e)]))]
     if name == "time":
         e = _lower_arg_expr(_expr(stmt.args[0]), ctx) if stmt.args else CppLiteral(value="")
         return [CppExprStmt(expr_obj=CppFunctionCall(
-            name="f2c::time", args=[CppDataRef(inner=e), CppStringLen(inner=e)]))]
+            name=_rn("time"), args=[CppDataRef(inner=e), CppStringLen(inner=e)]))]
     if name == "cpu_time":
         e = _lower_arg_expr(_expr(stmt.args[0]), ctx) if stmt.args else CppLiteral(value="")
-        return [CppExprStmt(expr_obj=CppFunctionCall(name="f2c::cpu_time", args=[e]))]
+        return [CppExprStmt(expr_obj=CppFunctionCall(name=_rn("cpu_time"), args=[e]))]
     if name == "getenv":
         n = _lower_arg_expr(_expr(stmt.args[0]), ctx) if stmt.args else CppLiteral(value="")
         v = _lower_arg_expr(_expr(stmt.args[1]), ctx) if len(stmt.args) > 1 else CppLiteral(value="")
-        return [CppExprStmt(expr_obj=CppFunctionCall(name="f2c::getenv", args=[n, v]))]
+        return [CppExprStmt(expr_obj=CppFunctionCall(name=_rn("getenv"), args=[n, v]))]
     if name == "exit":
         e = _lower_arg_expr(_expr(stmt.args[0]), ctx) if stmt.args else CppLiteral(value="0")
-        return [CppExprStmt(expr_obj=CppFunctionCall(name="std::exit", args=[e]))]
+        return [CppExprStmt(expr_obj=CppFunctionCall(name=_rn("exit"), args=[e]))]
     if name == "random_number":
         e = _lower_arg_expr(_expr(stmt.args[0]), ctx) if stmt.args else CppLiteral(value="")
-        return [CppExprStmt(expr_obj=CppFunctionCall(name="f2c::random_number", args=[e]))]
+        return [CppExprStmt(expr_obj=CppFunctionCall(name=_rn("random_number"), args=[e]))]
     if name == "date_and_time":
         args = []
         for a in stmt.args:
@@ -254,7 +256,7 @@ def _lower_builtin_runtime(name: str, stmt, ctx: LowerContext) -> Optional[List[
             a_gs = ctx.global_symbols.get(ea.name.lower()) if hasattr(ea, 'name') else None
             is_char = a_gs and a_gs.fortran_type and a_gs.fortran_type.upper().startswith("CHARACTER")
             args.append(CppDataRef(inner=e) if (a_gs and (a_gs.is_array or is_char)) else e)
-        return [CppExprStmt(expr_obj=CppFunctionCall(name="f2c::date_and_time", args=args))]
+        return [CppExprStmt(expr_obj=CppFunctionCall(name=_rn("date_and_time"), args=args))]
     if name == "itime":
         args = []
         for a in stmt.args:
@@ -262,7 +264,7 @@ def _lower_builtin_runtime(name: str, stmt, ctx: LowerContext) -> Optional[List[
             e = _lower_arg_expr(ea, ctx)
             a_gs = ctx.global_symbols.get(ea.name.lower()) if hasattr(ea, 'name') else None
             args.append(CppDataRef(inner=e) if (a_gs and a_gs.is_array) else CppAddrOf(inner=e))
-        return [CppExprStmt(expr_obj=CppFunctionCall(name="f2c::itime", args=args))]
+        return [CppExprStmt(expr_obj=CppFunctionCall(name=_rn("itime"), args=args))]
     if name == "idate":
         args = []
         for a in stmt.args:
@@ -270,10 +272,10 @@ def _lower_builtin_runtime(name: str, stmt, ctx: LowerContext) -> Optional[List[
             e = _lower_arg_expr(ea, ctx)
             a_gs = ctx.global_symbols.get(ea.name.lower()) if hasattr(ea, 'name') else None
             args.append(CppDataRef(inner=e) if (a_gs and a_gs.is_array) else CppAddrOf(inner=e))
-        return [CppExprStmt(expr_obj=CppFunctionCall(name="f2c::idate", args=args))]
+        return [CppExprStmt(expr_obj=CppFunctionCall(name=_rn("idate"), args=args))]
     if name == "getarg":
         args = [_lower_arg_expr(_expr(a), ctx) for a in stmt.args]
-        return [CppExprStmt(expr_obj=CppFunctionCall(name="f2c::getarg", args=args))]
+        return [CppExprStmt(expr_obj=CppFunctionCall(name=_rn("getarg"), args=args))]
     return None
 
 

@@ -718,12 +718,12 @@ def _lower_hir_stop(stmt) -> List[CppStatement]:
         try:
             code = int(stmt.message)
             return [CppExprStmt(expr_obj=CppFunctionCall(
-                name="f2c::stop", args=[CppLiteral(value=str(code))]))]
+                name=_rn("stop"), args=[CppLiteral(value=str(code))]))]
         except ValueError:
             msg_escaped = stmt.message.replace('"', '\\"')
             return [CppExprStmt(expr_obj=CppFunctionCall(
-                name="f2c::stop", args=[CppStringLiteral(value=f'"{msg_escaped}"')]))]
-    return [CppExprStmt(expr_obj=CppFunctionCall(name="f2c::stop", args=[]))]
+                name=_rn("stop"), args=[CppStringLiteral(value=f'"{msg_escaped}"')]))]
+    return [CppExprStmt(expr_obj=CppFunctionCall(name=_rn("stop"), args=[]))]
 
 
 def _lower_hir_goto(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:

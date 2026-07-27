@@ -166,6 +166,29 @@ FORTRAN_INTRINSIC_TO_C = {
     "ENDFILE":    "f2c::endfile",
     "WRITE":      "f2c::write",
     "READ":       "f2c::read",
+    # ── Additional intrinsics (lowered by call_hir / expr_hir) ──
+    "FREE":        "f2c::free",
+    "ETIME":       "f2c::etime",
+    "DATE":        "f2c::date",
+    "TIME":        "f2c::time",
+    "CPU_TIME":    "f2c::cpu_time",
+    "GETENV":      "f2c::getenv",
+    "RANDOM_NUMBER": "f2c::random_number",
+    "DATE_AND_TIME": "f2c::date_and_time",
+    "ITIME":       "f2c::itime",
+    "IDATE":       "f2c::idate",
+    "GETARG":      "f2c::getarg",
+    "POW":         "f2c::pow",
+    "STOP":        "f2c::stop",
+    "IDO":         "f2c::ido",
+    "VECTOR_SUBSCRIPT": "f2c::vector_subscript",
+    # ── I/O helper names (used by emitter, not direct intrinsic mapping) ──
+    "_WRITE_NAMELIST": "f2c::write_namelist",
+    "_READ_NAMELIST":  "f2c::read_namelist",
+    "_SPRINTF":        "f2c::sprintf",
+    "_READ_STR":       "f2c::read_str",
+    "_INQUIRE_FILE":   "f2c::inquire_file",
+    "_INQUIRE":        "f2c::inquire",
 }
 
 # ── Complete set of Fortran intrinsic names handled by deepf2c ────
@@ -180,3 +203,16 @@ INTRINSIC_NAMES: frozenset = frozenset().union(
      "DATE", "TIME", "CPU_TIME", "GETENV", "KIND", "SELECTED_INT_KIND",
      "RANDOM_NUMBER", "DATE_AND_TIME", "GETARG", "FLUSH", "FORTRAN_FLUSH"},
 )
+
+
+def runtime_name(fortran_name: str) -> str:
+    """Return the C++ runtime function name for a Fortran intrinsic.
+
+    Args:
+        fortran_name: The Fortran intrinsic name (case-insensitive).
+
+    Returns:
+        The C++ runtime function name (e.g. "f2c::abs", "std::sqrt"),
+        or the original name if not found in the table.
+    """
+    return FORTRAN_INTRINSIC_TO_C.get(fortran_name.upper(), fortran_name)

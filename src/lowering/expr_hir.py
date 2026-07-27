@@ -401,7 +401,7 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
             idx_sym = ctx.global_symbols.get(idx_name)
             if idx_sym and getattr(idx_sym, 'is_array', False):
                 return CppFunctionCall(
-                    name="f2c::vector_subscript",
+                    name=_rn("vector_subscript"),
                     args=[CppVariableRef(name=safe_name)] + indices,
                 )
 
@@ -592,7 +592,7 @@ def _lower_binary_op(expr, ctx: LowerContext) -> Optional[CppExpression]:
     # Power: f2c::pow()
     if op == "**":
         return CppFunctionCall(
-            name="f2c::pow",
+            name=_rn("pow"),
             args=[left, right],
             is_intrinsic=True,
         )
@@ -740,7 +740,7 @@ def _lower_elemental_expr_call(name: str, raw_args: list, ctx: LowerContext) -> 
     )
 
     return CppFunctionCall(
-        name="f2c::ido",
+        name=_rn("ido"),
         args=[CppLiteral(value="1"),
               CppLiteral(value=str(array_size)),
               lambda_body],
@@ -805,7 +805,7 @@ def _lower_array_as_call(name: str, raw_args: list, ctx: LowerContext) -> CppExp
 
     if has_vector_arg:
         return CppFunctionCall(
-            name="f2c::vector_subscript",
+            name=_rn("vector_subscript"),
             args=[CppVariableRef(name=safe_name)] + args_exprs,
         )
 
@@ -1037,7 +1037,7 @@ def _lower_implied_do(expr, ctx: LowerContext) -> CppExpression:
             ido_args.append(step)
     ido_args.append(lam)
 
-    return CppFunctionCall(name="f2c::ido", args=ido_args)
+    return CppFunctionCall(name=_rn("ido"), args=ido_args)
 
 
 def _lower_member_access(expr, ctx: LowerContext) -> CppExpression:

@@ -170,7 +170,7 @@ class ParamTypeResolutionPass(Pass):
                             declared_types[vname] = resolved
 
         # ── Collect implicit types for this unit ──
-        unit_implicit = impl_types.get((file_id, hu.name), {})
+        unit_implicit = impl_types.get((file_id, hu.name.lower()), {})
 
         # ── Also check for DIMENSION-only declarations in body ──
         # (some params are declared as DIMENSION A(N) without explicit type)

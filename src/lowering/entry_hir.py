@@ -223,7 +223,7 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
 
     # ── Implicit variable declarations for entry body ──
     implicit_types = ctx.implicit_types or {}
-    unit_implicit = implicit_types.get((file_id, hu.name), {})
+    unit_implicit = implicit_types.get((file_id, hu.name.lower()), {})
     existing_var_names = {s.name.lower() for s in entry_body if isinstance(s, CppVarDecl)}
     # Collect all entry names (including the current one) for filtering
     all_entry_names_lower = {e.name.lower() for e in hu.entries}

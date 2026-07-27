@@ -605,7 +605,7 @@ class LowerToCppIRPass(Pass):
         # ── Capture implicit types for this unit (used later by build_implicit_decls) ──
         gs = ctx.global_symbols
         implicit_types = ctx.implicit_types or {}
-        unit_implicit = implicit_types.get((file_id, hu.name), {})
+        unit_implicit = implicit_types.get((file_id, hu.name.lower()), {})
 
         # ── Pre-populate declared from module USE imports ──
         if not is_mod:

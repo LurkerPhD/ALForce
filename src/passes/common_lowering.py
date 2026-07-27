@@ -86,13 +86,17 @@ class CommonLoweringPass(Pass):
     def _resolve_type(vname: str, fort_type: str,
                        implicit_types: Dict[tuple, Dict[str, CppType]],
                        flags: TypeMappingFlags) -> CppType:
-        """Resolve a COMMON member's CppType from its Fortran type string."""
-        # Try implicit types first
-        for unit_types in implicit_types.values():
-            if vname in unit_types:
-                return unit_types[vname]
+        """Resolve a COMMON member's CppType from its Fortran type string.
 
-        # Map known Fortran types
+        Priority:
+        1. Explicit fort_type (if known, not default "REAL")
+        2. Implicit types from the same file/unit (future: pass unit key)
+        3. Fortran type mapping fallback
+        """
+        # Map explicit Fortran types FIRST — they come from the actual
+        # declaration (e.g. ``INTEGER a``) and are authoritative over
+        # implicit types from other units (which may have different
+        # implicit rules for the same variable name).
         if fort_type in ("INTEGER",):
             return CppFundamentalType("f2c_integer", flags.int_width)
         if fort_type in ("REAL",):
@@ -104,12 +108,16 @@ class CommonLoweringPass(Pass):
         if fort_type in ("LOGICAL",):
             return CppFundamentalType("f2c_logical", flags.int_width)
         if fort_type.startswith("CHARACTER"):
-            # Try to extract length from CHARACTER*N
             import re
             m = re.search(r'\*(\d+)', fort_type)
             if m:
                 return CppStringType(length=int(m.group(1)))
             return CppFundamentalType("char", 1)
+
+        # Fallback: try implicit types (for default-typed variables)
+        for unit_types in implicit_types.values():
+            if vname in unit_types:
+                return unit_types[vname]
 
         return CppFundamentalType("f2c_real", flags.real_width)
 

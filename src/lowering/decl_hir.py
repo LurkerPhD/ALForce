@@ -90,18 +90,34 @@ def build_implicit_decls(unit_implicit: set, hir_body: list,
             continue
 
         use_as_array = False
+        arr_dimensions = []
         if gs_sym and gs_sym.is_array and gs_sym.dimensions:
             local_decl = any(
                 hasattr(s, 'variables') and any(v.name.lower() == vname.lower() for v in s.variables)
                 for s in hir_body)
             use_as_array = local_decl
+            if use_as_array:
+                arr_dimensions = gs_sym.dimensions
+        if not use_as_array:
+            # Check HIR body for DIMENSION-only declarations — per-unit array
+            # info that may not be reflected in the global symbol (due to the
+            # flat global symbol table sharing across all program units).
+            from src.hir.nodes import HirDeclaration as _HirDecl
+            for s in hir_body:
+                if isinstance(s, _HirDecl) and s.var_type == "DIMENSION":
+                    for v in s.variables:
+                        if v.name.lower() == vname.lower() and v.is_array and v.dimensions:
+                            use_as_array = True
+                            arr_dimensions = v.dimensions
+                            break
+                if use_as_array:
+                    break
 
         if use_as_array:
             if isinstance(cpp_type, CppArrayType):
-                # Already wrapped by DeclResolutionPass — use as-is
                 arr_type = cpp_type
             else:
-                extents = [str(d.upper) if d.upper and d.upper > 0 else "0" for d in gs_sym.dimensions]
+                extents = [str(d.upper) if d.upper and d.upper > 0 else "0" for d in arr_dimensions]
                 arr_type = CppArrayType(
                     element_type=cpp_type or CppFundamentalType("f2c_integer", 4),
                     extents=extents)

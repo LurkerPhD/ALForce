@@ -286,6 +286,10 @@ class SymbolCollectorPass(Pass):
         # so the type declaration path doesn't inherit array info from symbols
         # set by DIMENSION in a DIFFERENT program unit (global symbol table issue).
         self._unit_dim_vars: set = set()
+        # Track variables that were explicitly declared in THIS unit (via COMMON,
+        # type declaration, SAVE, EXTERNAL) — used to prevent DIMENSION-only
+        # declarations from polluting symbols established by a different unit.
+        self._unit_declared_vars: set = set()
         for stmt in body:
             self._collect_declaration(stmt, file_id, flags)
             # Also handle Cray pointer statements
@@ -413,6 +417,7 @@ class SymbolCollectorPass(Pass):
                 sym.is_common = True
                 sym.common_name = block_name
                 self._symbols[vname] = sym
+                self._unit_declared_vars.add(vname)
             return
 
         if var_type == "EXTERNAL":
@@ -434,6 +439,7 @@ class SymbolCollectorPass(Pass):
                             is_external=True,
                             cpp_type=cpp_type,
                         )
+                    self._unit_declared_vars.add(vname)
             return
 
         if var_type == "SAVE":
@@ -451,6 +457,7 @@ class SymbolCollectorPass(Pass):
                         is_save=True,
                         cpp_type=self._fort_to_cpp(ir_type_name, 0, flags),
                     )
+                self._unit_declared_vars.add(vname)
             return
 
         if not var_type or var_type in ("IMPLICIT", "NAMELIST", "DIMENSION"):
@@ -464,33 +471,39 @@ class SymbolCollectorPass(Pass):
                     # can inherit array info, but declarations in other units don't.
                     self._unit_dim_vars.add(vname)
                     if vname in self._symbols:
-                        sym = self._symbols[vname]
-                        sym.is_array = True
-                        sym.dimensions = dims
-                        elem_type = sym.cpp_type
-                        if elem_type is None:
-                            # Use implicit rules if symbol has no type yet
-                            ir_type_name = self._implicit_rules.get(vname[0], "REAL") if vname else "REAL"
-                            elem_type = self._fort_to_cpp(ir_type_name, 0, flags)
-                            sym.cpp_type = elem_type
-                            if elem_type and not isinstance(elem_type, CppArrayType):
-                                extents = []
-                                lower_bounds = []
-                                for d in dims:
-                                    if d.dim_expr == "*":
-                                        extents.append("0")
-                                        lower_bounds.append("1")
-                                    elif d.upper is not None:
-                                        _lb = d.lower if d.lower is not None else 1
-                                        extents.append(str(d.upper - _lb + 1))
-                                        lower_bounds.append(str(_lb))
-                                    else:
-                                        extents.append(d.dim_expr if d.dim_expr else "1")
-                                        lower_bounds.append("1")
-                                is_assumed = any(d.dim_expr == "*" for d in dims)
-                                sym.cpp_type = CppArrayType(element_type=elem_type, extents=extents,
-                                                            lower_bounds=lower_bounds,
-                                                            is_assumed_size=is_assumed)
+                        # Only update the global symbol if the current unit
+                        # has already declared this variable (via COMMON, type
+                        # declaration, etc.). Otherwise, this DIMENSION-only
+                        # declaration is for a LOCAL variable shadowing a
+                        # different unit's symbol — don't pollute the global table.
+                        if vname in self._unit_declared_vars:
+                            sym = self._symbols[vname]
+                            sym.is_array = True
+                            sym.dimensions = dims
+                            elem_type = sym.cpp_type
+                            if elem_type is None:
+                                # Use implicit rules if symbol has no type yet
+                                ir_type_name = self._implicit_rules.get(vname[0], "REAL") if vname else "REAL"
+                                elem_type = self._fort_to_cpp(ir_type_name, 0, flags)
+                                sym.cpp_type = elem_type
+                                if elem_type and not isinstance(elem_type, CppArrayType):
+                                    extents = []
+                                    lower_bounds = []
+                                    for d in dims:
+                                        if d.dim_expr == "*":
+                                            extents.append("0")
+                                            lower_bounds.append("1")
+                                        elif d.upper is not None:
+                                            _lb = d.lower if d.lower is not None else 1
+                                            extents.append(str(d.upper - _lb + 1))
+                                            lower_bounds.append(str(_lb))
+                                        else:
+                                            extents.append(d.dim_expr if d.dim_expr else "1")
+                                            lower_bounds.append("1")
+                                    is_assumed = any(d.dim_expr == "*" for d in dims)
+                                    sym.cpp_type = CppArrayType(element_type=elem_type, extents=extents,
+                                                                lower_bounds=lower_bounds,
+                                                                is_assumed_size=is_assumed)
                     else:
                         # Create symbol with default type; ImplicitResolverPass will refine
                         ir_type_name = self._implicit_rules.get(vname[0], "REAL") if vname else "REAL"
@@ -517,6 +530,7 @@ class SymbolCollectorPass(Pass):
                                             lower_bounds=lower_bounds,
                                             is_assumed_size=is_assumed))
                         self._symbols[vname] = sym
+                        self._unit_declared_vars.add(vname)
             return
 
         # Regular type declaration
@@ -552,6 +566,7 @@ class SymbolCollectorPass(Pass):
             sym.is_f90_pointer = sym.is_f90_pointer or is_pointer
             sym.is_f90_target = sym.is_f90_target or is_target
             self._symbols[vname] = sym
+            self._unit_declared_vars.add(vname)
 
     # ── Helpers ───────────────────────────────────────────────
 

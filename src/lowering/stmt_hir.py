@@ -1428,8 +1428,7 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
         if sym.is_array and sym.dimensions and not _is_ptr_array:
             if isinstance(cpp_type, _CppArrType):
                 if _gs_fallback and _all_numeric_dims(sym.dimensions):
-                    gs_sym = ctx.global_symbols.get(vname) if ctx.global_symbols else None
-                    _src_dims = gs_sym.dimensions if (gs_sym and gs_sym.dimensions) else sym.dimensions
+                    _src_dims = sym.dimensions
                     extents = []
                     lower_bounds = []
                     for d in _src_dims:

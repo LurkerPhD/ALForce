@@ -827,6 +827,13 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext) -> CppExpress
                     args_with_len.append(CppLiteral(value="0"))
             else:
                 args_with_len.append(CppLiteral(value="0"))
+        elif (not callee_hu and not callee_entry_params and not callee_contained_params
+              and hasattr(a, 'name')):
+            # EXTERNAL function — no callee params visible.
+            # If the actual argument is CHARACTER, pass hidden length (0 = runtime-determined).
+            a_sym = gs.get(a.name.lower())
+            if a_sym and isinstance(a_sym.cpp_type, CppStringType):
+                args_with_len.append(CppLiteral(value="0"))
 
     # ── Statement function call ──
     if is_stmt_func:

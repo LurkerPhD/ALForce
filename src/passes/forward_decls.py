@@ -55,7 +55,7 @@ class ForwardDeclPass(Pass):
         # ── Build call arg counts ──
         call_arg_counts: Dict[str, int] = {}
         for hu in h_units:
-            self._count_call_args(hu, call_arg_counts)
+            self._count_call_args(hu, call_arg_counts, gs)
 
         # ── Build source file maps ──
         hs_sources: Dict[str, str] = {}
@@ -225,13 +225,22 @@ class ForwardDeclPass(Pass):
         return "f2c_integer" if name and name[0] in 'ijklmn' else "f2c_real"
 
     @staticmethod
-    def _count_call_args(hu, result: dict):
-        """Count max call args per function name."""
+    def _count_call_args(hu, result: dict, gs: dict = None):
+        """Count max call args per function name, including hidden CHARACTER lengths."""
         from src.hir.nodes import HirCall, HirFunctionCall
+        from src.cpp_ir.cpp_types import CppStringType
         def _scan(n):
             if isinstance(n, (HirCall, HirFunctionCall)):
                 nm = n.name.lower()
                 cnt = len(n.args)
+                # Each CHARACTER argument adds a hidden length parameter
+                if gs:
+                    for a in n.args:
+                        ea = a.expr if hasattr(a, 'expr') else a
+                        if hasattr(ea, 'name'):
+                            a_sym = gs.get(ea.name.lower())
+                            if a_sym and isinstance(a_sym.cpp_type, CppStringType):
+                                cnt += 1
                 if nm not in result or cnt > result[nm]:
                     result[nm] = cnt
             if hasattr(n, 'args'):

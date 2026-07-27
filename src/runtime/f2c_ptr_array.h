@@ -20,6 +20,8 @@
 
 namespace f2c {
 
+template<typename T, int N> struct arr;
+
 template<typename T>
 struct ptr_array {
     T* data_ = nullptr;
@@ -42,6 +44,16 @@ struct ptr_array {
     const T& operator[](std::size_t i) const {
         assert(data_ != nullptr || size_ == 0);
         return data_[i];
+    }
+
+    // Fortran 1-based () indexing
+    T& operator()(int i) {
+        assert(data_ != nullptr || size_ == 0);
+        return data_[i - 1];
+    }
+    const T& operator()(int i) const {
+        assert(data_ != nullptr || size_ == 0);
+        return data_[i - 1];
     }
 
     T* begin() { return data_; }
@@ -95,6 +107,13 @@ struct ptr_array {
     void bind_to(T& target) {
         data_ = &target;
         size_ = 1;
+    }
+
+    // Fortran array pointer to array: p => arr  →  p.bind_to(arr)
+    template<int N>
+    void bind_to(arr<T, N>& target) {
+        data_ = target.data();
+        size_ = static_cast<std::size_t>(target.capacity());
     }
 
     // Fortran array pointer to slice: p => arr(lo:hi)  →  p.bind_slice(arr, {lo, hi})

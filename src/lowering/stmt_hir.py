@@ -268,19 +268,19 @@ def _lower_hir_slice_assign(stmt, ctx: LowerContext) -> Optional[List[CppStateme
 
         # For char array element substrings: arr(i)(1:5)
         if tgt.indices:
-            # Build target ref as CppSubstringRef with indices (for LHS target)
-            from src.lowering.expr_hir import _lower_substring_ref
-            lhs_ref = _lower_substring_ref(tgt, ctx)
-
-            # Build RHS: check if value is also a substring ref
+            # Build RHS value
             val = lower_expr(stmt.value, ctx)
             if val is None:
                 return None
-            # Single assignment via .write_substr() is simpler:
-            return [CppExprStmt(expr_obj=CppBinaryOp(
-                left=lhs_ref,
-                op=" = ",
-                right=val))]
+            # Use CppSubstringWrite with array indices for LHS
+            idx_exprs = []
+            for _idx in tgt.indices:
+                ie = lower_expr(_idx, ctx)
+                if ie is not None:
+                    idx_exprs.append(ie)
+            from src.cpp_ir.expressions import CppSubstringWrite as _CppSubstringWrite
+            return [CppExprStmt(expr_obj=_CppSubstringWrite(
+                name=tgt.name.lower(), lo=lo, hi=hi, value=val, indices=idx_exprs))]
         else:
             # Simple substring: str(lo:hi) = rhs
             val_expr = lower_expr(stmt.value, ctx)
@@ -295,25 +295,34 @@ def _lower_hir_slice_assign(stmt, ctx: LowerContext) -> Optional[List[CppStateme
                 is_string = isinstance(sym.cpp_type, CppStringType)
 
             loop_var = "_lv"
-            sname = tgt.name.lower()
+
+            # Function return value renaming: `fun(1:1) = expr` → `_ret_fun_.substr(1, 1) = expr`
+            raw_name = tgt.name.lower()
+            if raw_name == ctx.unit_name:
+                sname = f"_ret_{ctx.unit_name}_"
+            elif raw_name in ctx.entry_names:
+                sname = f"_ret_{raw_name}_"
+            elif ctx.parent_unit_name and raw_name == ctx.parent_unit_name:
+                sname = f"_ret_{raw_name}_"
+            elif ctx.result_name and raw_name == ctx.result_name:
+                sname = f"_ret_{ctx.unit_name}_"
+            else:
+                sname = raw_name
+
+            # When sname was remapped to a return variable, determine its type
+            # from the function's return type (not in global_symbols).
+            if not is_string and sname != raw_name:
+                from src.cpp_ir.cpp_types import CppStringType as _CppStrType
+                for _hu in ctx.all_hir_units:
+                    if _hu.name.lower() == ctx.unit_name:
+                        is_string = isinstance(_hu.return_type, _CppStrType)
+                        break
 
             if is_string:
-                # String: s.substr(lo, hi) = rhs -> char-by-char
-                lhs_lo = CppSubstringRef(name=sname, lo=lo, hi=hi, is_char_array=False)
-                lhs_ref = lhs_lo
-                body = [CppExprStmt(expr_obj=CppBinaryOp(
-                    left=lhs_ref,
-                    op=" = ",
-                    right=val_expr))]
-
-                return [CppFor(
-                    init=f"f2c_integer {loop_var} = {lo_s}",
-                    cond_obj=CppBinaryOp(
-                        left=CppVariableRef(name=loop_var),
-                        op=" <= ",
-                        right=CppLiteral(value=hi_s)),
-                    incr=f"++{loop_var}",
-                    body=body)]
+                # String: s.write_substr(lo, hi, rhs) — bulk substring write
+                from src.cpp_ir.expressions import CppSubstringWrite as _CppSubstringWrite
+                return [CppExprStmt(expr_obj=_CppSubstringWrite(
+                    name=sname, lo=lo, hi=hi, value=val_expr))]
             else:
                 from src.cpp_ir.cpp_types import CppArrayType as _CppArrType2
                 from src.cpp_ir.cpp_types import CppStringType as _CppStrType2

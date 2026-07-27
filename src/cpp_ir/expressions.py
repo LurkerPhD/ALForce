@@ -285,6 +285,38 @@ class CppSubstringRef(CppExpression):
 
 
 @dataclass
+class CppSubstringWrite(CppExpression):
+    """Substring write: name.write_substr(lo, hi, value).
+
+    The correct way to assign to a substring range (unlike CppSubstringRef
+    which is read-only).  Renders as: name.write_substr(lo, hi, value).
+    With array indices: arr[i-1].write_substr(lo, hi, value).
+    """
+    name: str = ""
+    safe_name: str = ""
+    lo: Optional[CppExpression] = None
+    hi: Optional[CppExpression] = None
+    value: CppExpression = None
+    indices: List[CppExpression] = field(default_factory=list)
+
+    def __post_init__(self):
+        if not self.safe_name:
+            from src.abi.mangle import safe_ident
+            self.safe_name = safe_ident(self.name)
+
+    def render(self, emit_type: EmitTypeFn = None) -> str:
+        lo_s = self.lo.render(emit_type) if self.lo else "1"
+        hi_s = self.hi.render(emit_type) if self.hi else "1"
+        val_s = self.value.render(emit_type) if self.value else ""
+        prefix = self.safe_name
+        if self.indices:
+            idx_strs = [idx.render(emit_type) for idx in self.indices]
+            c_indices = [f"({s}) - 1" if s.isdigit() else f"({s}) - 1" for s in idx_strs]
+            prefix = prefix + "".join(f"[{ci}]" for ci in c_indices)
+        return f"{prefix}.write_substr({lo_s}, {hi_s}, {val_s})"
+
+
+@dataclass
 class CppSliceRef(CppExpression):
     """Array slice: name.slice({lo1, hi1}, {lo2, hi2}, ...)."""
     name: str = ""

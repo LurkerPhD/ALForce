@@ -161,6 +161,7 @@ class LowerToCppIRPass(Pass):
             struct_types=_build_struct_type_map(ctx_pass),
             format_labels=ctx_pass.format_labels or {},
             module_proc_map=ctx_pass.module_proc_map or {},
+            all_call_targets=getattr(self, '_all_call_targets', set()).copy(),
         )
 
     # ── Analysis: survey HIR units before lowering ────────────────────

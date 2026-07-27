@@ -906,7 +906,7 @@ def emit_translation_unit(tu: CppTranslationUnit) -> str:
     # Forward declarations for non-main functions (so main() can see them
     # when it's outside extern "C").
     from src.abi.calling import param_void_ptr_name as _pvn
-    fwd_seen = set()
+    fwd_seen = set(tu.forward_decls)
     for func in cblock_funcs:
         params = []
         used = set()

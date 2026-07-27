@@ -1344,6 +1344,10 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
         # Skip EXTERNAL function names
         if vname in all_names:
             continue
+        # Skip names that are used as function call targets in this unit
+        # (bare type declarations like INTEGER XFUNC used as XFUNC(...))
+        if vname in ctx.all_call_targets:
+            continue
         # Skip Cray pointee (handled by CrayPointerFixupPass)
         if sym.is_cray_pointee:
             continue

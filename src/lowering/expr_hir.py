@@ -78,6 +78,9 @@ class LowerContext:
     # ── Module procedure mapping ──
     module_proc_map: Dict[str, str] = field(default_factory=dict)  # proc_name → module_name
 
+    # ── Function call targets (for distinguishing function decls from vars) ──
+    all_call_targets: Set[str] = field(default_factory=set)
+
 
 # ═══════════════════════════════════════════════════════════════════
 # Main dispatcher

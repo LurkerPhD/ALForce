@@ -25,6 +25,7 @@ from typing import Any, Set
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.nodes import (
     HirUnit, HirDataStmt, HirDataPair, HirLiteral,
+    HirCall, HirFunctionCall, HirCallArg,
 )
 from src.cpp_ir.cpp_types import CppStringType, CppArrayType, CppFundamentalType
 
@@ -131,19 +132,56 @@ def _resolve_pair(pair: HirDataPair, global_symbols: dict) -> bool:
     return converted
 
 
+def _resolve_call_arg(arg: HirCallArg) -> bool:
+    """Resolve HOLLERITH literals in call arguments.
+
+    When a HOLLERITH literal is passed to a CHARACTER dummy parameter
+    (identified by ``arg_abi == "char_star"``), convert it to a CHARACTER
+    literal so lowering emits a plain string instead of
+    ``f2c::hollerith<T>(...)``.
+    """
+    if arg.arg_abi == "char_star" and _is_hollerith_literal(arg.expr):
+        arg.expr = _hollerith_to_character(arg.expr)
+        return True
+    return False
+
+
+def _walk_call_args(node: Any) -> int:
+    """Walk call/function-call args, resolving HOLLERITH for CHARACTER params."""
+    converted = 0
+    args = getattr(node, 'args', [])
+    for a in args:
+        if isinstance(a, HirCallArg):
+            if _resolve_call_arg(a):
+                converted += 1
+            # Recurse into nested HirFunctionCall args
+            if isinstance(a.expr, HirFunctionCall):
+                converted += _walk_call_args(a.expr)
+    return converted
+
+
 def _walk_body(body: list, global_symbols: dict) -> int:
-    """Recursively walk HIR body, resolving HOLLERITH in DATA pairs."""
+    """Recursively walk HIR body, resolving HOLLERITH in DATA pairs and call args."""
     converted = 0
     for stmt in body:
         if isinstance(stmt, HirDataStmt):
             for pair in stmt.pairs:
                 if _resolve_pair(pair, global_symbols):
                     converted += 1
+        elif isinstance(stmt, HirCall):
+            converted += _walk_call_args(stmt)
+        elif isinstance(stmt, HirFunctionCall):
+            converted += _walk_call_args(stmt)
         # Walk nested bodies
         for attr in ('then_body', 'else_body', 'body'):
             children = getattr(stmt, attr, None)
             if isinstance(children, list):
                 converted += _walk_body(children, global_symbols)
+        # Descend into assignment values (may contain HirFunctionCall)
+        if hasattr(stmt, 'value') and stmt.value is not None:
+            val = stmt.value
+            if isinstance(val, HirFunctionCall):
+                converted += _walk_call_args(val)
     return converted
 
 

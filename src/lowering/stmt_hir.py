@@ -24,6 +24,7 @@ from src.cpp_ir.expressions import (
 )
 from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType
 from src.lowering.expr_hir import lower_expr, expr_to_str, LowerContext, _safe_array_name
+from src.intrinsics import runtime_name as _rn
 from src.abi.mangle import safe_ident as _safe_ident
 from src.cpp_ir.analysis import body_has_goto_to
 

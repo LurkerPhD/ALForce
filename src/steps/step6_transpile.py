@@ -101,9 +101,8 @@ def run_transpile(work_dir, output_dir,
         sys.exit(1)
 
     dc = pipeline_result.diagnostics
-    if dc.has_errors:
-        print(f"  [WARN] Pipeline: {dc.error_count} error(s), {dc.warning_count} warning(s)",
-              file=sys.stderr)
+    if dc.has_errors or dc.warning_count:
+        print(dc.report(), file=sys.stderr)
 
     n_implicit = sum(len(v) for v in ctx.implicit_types.values())
     n_entries = sum(len(v) for v in ctx.entry_info.values())

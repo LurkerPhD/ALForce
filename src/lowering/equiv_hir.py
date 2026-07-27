@@ -433,6 +433,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                     except (ValueError, TypeError):
                         alias_total = 0
                         break
+                _alias_off = f"({p0} - {m0}) * static_cast<int>(sizeof({cpp_name}))"
                 if prim_is_arr and not prim_is_common_ref and not prim_is_common and alias_total > 0:
                     prim_extent = 1
                     if prim_sym2 and hasattr(prim_sym2, 'cpp_type'):
@@ -452,6 +453,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                             buf_needed = max(prim_extent, buf_off + alias_total)
                         else:
                             buf_needed = max(prim_extent - buf_off, alias_total)
+                            _alias_off = "0"
                         buf_name = f"_f2c_equiv_{primary_low}_{mlow}"
                         buf_size = f"{buf_needed} * sizeof({cpp_name})"
                         if not dedup_stmt_by_text(alias_stmts, buf_name):
@@ -495,12 +497,6 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                                     ctor_args=[CppLiteral(value=d) for d in _prim_dims])
                                             ])))
                         addr_prim = f"{buf_name}.data()"
-                        if buf_off >= 0:
-                            _alias_off = f"({p0} - {m0}) * static_cast<int>(sizeof({cpp_name}))"
-                        else:
-                            _alias_off = "0"
-                    else:
-                        _alias_off = f"({p0} - {m0}) * static_cast<int>(sizeof({cpp_name}))"
                 alias_stmts.append(CppVarDecl(
                     name=safe_mlow,
                     type=CppFundamentalType("auto", 0),

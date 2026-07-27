@@ -666,12 +666,4 @@ class HirEquivalenceGroup:
     byte offset of the anchor (the variable with the smallest
     offset from its storage base).
     """
-    members: List[HirEquivMember] = field(default_factory=list)
-
-
-@dataclass
-class HirEquivMember:
-    """A single variable in an EQUIVALENCE group."""
-    name: str = ""
-    base: str = ""             # underlying storage base (COMMON var or local)
-    offset: int = 0            # byte offset from base
+    members: List = field(default_factory=list)

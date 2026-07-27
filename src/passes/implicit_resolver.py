@@ -146,6 +146,8 @@ class ImplicitResolverPass(Pass):
                 hu.return_type = CppFundamentalType("f2c_integer", 4)
             elif ft == "REAL":
                 hu.return_type = CppFundamentalType("f2c_real", 4)
+            elif ft == "COMPLEX":
+                hu.return_type = CppFundamentalType("f2c_complex", flags.real_width * 2)
             elif ft in ("DOUBLE PRECISION", "DOUBLE"):
                 hu.return_type = CppFundamentalType("f2c_double", 8)
             elif ft == "LOGICAL":

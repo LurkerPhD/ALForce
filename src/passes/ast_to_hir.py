@@ -247,6 +247,8 @@ class FortranASTToHIRPass(Pass):
                 hir.return_type = CppFundamentalType("f2c_integer", 4)
             elif ret_type in ("REAL",):
                 hir.return_type = CppFundamentalType("f2c_real", 4)
+            elif ret_type in ("COMPLEX",):
+                hir.return_type = CppFundamentalType("f2c_complex", 8)
             elif ret_type in ("DOUBLE PRECISION", "DOUBLE"):
                 hir.return_type = CppFundamentalType("f2c_double", 8)
             elif ret_type == "LOGICAL":
@@ -280,6 +282,8 @@ class FortranASTToHIRPass(Pass):
                                     hir.return_type = CppFundamentalType("f2c_integer", 4)
                                 elif var_type == "REAL":
                                     hir.return_type = CppFundamentalType("f2c_real", 4)
+                                elif var_type == "COMPLEX":
+                                    hir.return_type = CppFundamentalType("f2c_complex", 8)
                                 elif var_type in ("DOUBLE PRECISION", "DOUBLE"):
                                     hir.return_type = CppFundamentalType("f2c_double", 8)
                                 elif var_type == "LOGICAL":

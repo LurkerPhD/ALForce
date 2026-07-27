@@ -44,7 +44,8 @@ class CommonLoweringPass(Pass):
         common_blocks: List[CppCommonBlock] = []
 
         for block_key, layout in layouts.items():
-            cpp_name = layout.get("cpp_name", f"{block_key}_")
+            from src.cpp_ir.emitter import emit_abi_func_name
+            cpp_name = layout.get("cpp_name", emit_abi_func_name(block_key))
             members = []
             for m in layout.get("members", []):
                 mname = m["name"]

@@ -36,6 +36,7 @@ from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppStringType, CppNamedType,
 )
 from src.type_mapping import fortran_to_cpp_type, fortran_type_str_to_cpp, TypeMappingFlags
+from src.cpp_ir.emitter import emit_abi_func_name
 
 
 class SymbolCollectorPass(Pass):
@@ -114,7 +115,7 @@ class SymbolCollectorPass(Pass):
         if hu.kind == HirUnitKind.SUBROUTINE:
             if uname not in self._symbols:
                 self._symbols[uname] = HirSymbol(
-                    name=uname, cpp_name=uname + "_",
+                    name=uname, cpp_name=emit_abi_func_name(uname),
                     is_elemental=hu.is_elemental,
                 )
             elif hu.is_elemental:
@@ -127,13 +128,13 @@ class SymbolCollectorPass(Pass):
             for entry in hu.entries:
                 ename = entry.name.lower()
                 if ename:
-                    self._symbols[ename] = HirSymbol(name=ename, cpp_name=ename + "_")
+                    self._symbols[ename] = HirSymbol(name=ename, cpp_name=emit_abi_func_name(ename))
 
         elif hu.kind == HirUnitKind.FUNCTION:
             ret_type_name = _cpp_type_name(hu.return_type) if hu.return_type else ""
             if uname not in self._symbols:
                 self._symbols[uname] = HirSymbol(
-                    name=uname, cpp_name=uname + "_",
+                    name=uname, cpp_name=emit_abi_func_name(uname),
                     fortran_type=ret_type_name,
                     cpp_type=hu.return_type,
                     is_elemental=hu.is_elemental,
@@ -153,7 +154,7 @@ class SymbolCollectorPass(Pass):
                 ename = entry.name.lower()
                 if ename and ename not in self._symbols:
                     self._symbols[ename] = HirSymbol(
-                        name=ename, cpp_name=ename + "_",
+                        name=ename, cpp_name=emit_abi_func_name(ename),
                         fortran_type=ret_type_name,
                         cpp_type=hu.return_type,
                     )
@@ -275,7 +276,7 @@ class SymbolCollectorPass(Pass):
             block_name = common_name or "_BLANK_"
             if block_name not in self._common_blocks:
                 self._common_blocks[block_name] = HirCommonBlock(
-                    name=common_name, cpp_name=common_name.lower() + "_" if common_name else "__BLNK__",
+                    name=common_name, cpp_name=emit_abi_func_name(common_name) if common_name else "__BLNK__",
                 )
             for sym in stmt.variables:
                 vname = sym.name.lower()

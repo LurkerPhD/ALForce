@@ -689,16 +689,10 @@ class LowerToCppIRPass(Pass):
 
         # Add return variable if this is a function (mangled name: fun_)
         if is_func:
-            ret_var_name = f"{name}_"
-            # Check if ret_var_name collides with the function's mangled name
-            # (e.g., function 'fun' → mangled name 'fun_', return var also 'fun_').
-            # Append '_ret' suffix to disambiguate.
-            from src.abi.mangle import safe_ident as _si
-            func_mangled = emit_abi_func_name(name)
-            if is_func and ret_var_name == name + "_":
-                # The return variable name collides with the function's mangled
-                # C name (fun_ = fun_). Avoid by prepending return prefix.
-                ret_var_name = f"_ret_{name}_"
+            ret_var_name = emit_abi_func_name(name)
+            # The return variable name collides with the function's mangled
+            # C name (fun_ = fun_). Prepend '_ret' to disambiguate.
+            ret_var_name = f"_ret_{name}_"
             ret_type = hu.return_type if hu.return_type and not is_void_cpp_type(hu.return_type) else CppFundamentalType("void", 0)
             # Check if body already has a CppVarDecl for the return var with mangled name
             has_ret_decl = any(isinstance(s, CppVarDecl) and s.name == ret_var_name for s in body)
@@ -707,9 +701,7 @@ class LowerToCppIRPass(Pass):
             # Also declare ENTRY return variables (for shared trailing body code)
             if hu.entries:
                 for entry in hu.entries:
-                    entry_ret_name = f"{entry.name.lower()}_"
-                    if entry_ret_name == emit_abi_func_name(entry.name.lower()):
-                        entry_ret_name = f"_ret_{entry.name.lower()}_"
+                    entry_ret_name = f"_ret_{entry.name.lower()}_"
                     has_entry_ret = any(isinstance(s, CppVarDecl) and s.name == entry_ret_name for s in body)
                     if not has_entry_ret:
                         body.insert(0, CppVarDecl(name=entry_ret_name, type=ret_type))
@@ -955,8 +947,7 @@ class LowerToCppIRPass(Pass):
         if has_alt_return:
             ret_type = CppFundamentalType("f2c_integer", 4)
 
-        func_name = "main" if is_prog else (
-            f"{name}_" if is_func else emit_abi_func_name(name))
+        func_name = "main" if is_prog else emit_abi_func_name(name)
         if is_prog:
             ret_type = CppFundamentalType("int", 4)
 

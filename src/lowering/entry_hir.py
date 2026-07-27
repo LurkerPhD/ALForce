@@ -292,9 +292,7 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     # Add parent function's return variable
     if is_func and parent_func_name:
         # Use same naming convention as main function (with _ret_ prefix)
-        parent_ret_name = f"{parent_func_name}_"
-        if parent_ret_name == emit_abi_func_name(parent_func_name):
-            parent_ret_name = f"_ret_{parent_func_name}_"
+        parent_ret_name = f"_ret_{parent_func_name}_"
         if parent_ret_name not in existing_var_names:
             entry_implicit_decls.append(CppVarDecl(
                 name=parent_ret_name, type=ret_type, init="{0}"))
@@ -426,12 +424,7 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
 
     # ── Return variable declaration ──
     if is_func:
-        ret_var_name = f"{ename}_"
-        # Check collision: function's mangled name (e.g. ifunc_) may collide
-        # with the return variable name.  If so, use _ret_{ename}_ prefix
-        # (same approach as _lower_hir_unit_full in LowerToCppIRPass).
-        if ret_var_name == emit_abi_func_name(ename):
-            ret_var_name = f"_ret_{ename}_"
+        ret_var_name = f"_ret_{ename}_"
         has_ret_decl = any(isinstance(s, CppVarDecl) and s.name == ret_var_name for s in entry_body)
         if not has_ret_decl:
             entry_body.insert(0, CppVarDecl(name=ret_var_name, type=ret_type))

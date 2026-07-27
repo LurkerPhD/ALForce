@@ -635,8 +635,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                             _buf_size = max(_p_len,
                                             _alias_total * _elem_sz)
                             _buf_name = f"_f2c_equiv_{primary_low}_{mlow}"
-                            if not dedup_stmt_by_text(alias_stmts, _buf_name)
-                                       for s in alias_stmts):
+                            if not dedup_stmt_by_text(alias_stmts, _buf_name):
                                 alias_stmts.insert(0, CppVarDecl(
                                     name=_buf_name,
                                     type=CppArrayType(

@@ -57,7 +57,8 @@ class BlockDataGenPass(Pass):
                 offsets[vname] = offset
                 offset += var_size
 
-            cb_sym = f"{cname}_"
+            from src.cpp_ir.emitter import emit_abi_func_name
+            cb_sym = emit_abi_func_name(cname)
             init_stmts = []
             for var_name, init_val in data_inits.items():
                 var_offset = offsets.get(var_name.lower(), 0)

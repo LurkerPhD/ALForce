@@ -84,7 +84,7 @@ class DeclResolutionPass(Pass):
             # Ensure _ suffix when Fortran variable name collides with an intrinsic
             if vname.upper() in FORTRAN_INTRINSIC_TO_C or vname.upper() in INTRINSIC_NAMES:
                 if not sym.cpp_name.endswith('_'):
-                    sym.cpp_name = sym.cpp_name + '_'
+                    sym.cpp_name = safe_ident(sym.cpp_name)
 
         # ── Fix up CppArrayType extents that contain raw Fortran names ──
         # Passes before DeclResolutionPass (e.g. TypeDeclPass) may have wrapped

@@ -71,7 +71,8 @@ class CommonLayoutPass(Pass):
             if stmt.var_type != "COMMON":
                 continue
             common_name = stmt.common_name
-            cpp_name = "__BLNK__" if not common_name else f"{common_name.lower()}_"
+            from src.cpp_ir.emitter import emit_abi_func_name
+            cpp_name = "__BLNK__" if not common_name else emit_abi_func_name(common_name)
             key = common_name.lower() if common_name else "_blank_"
 
             members = []

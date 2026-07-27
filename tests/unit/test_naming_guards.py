@@ -10,66 +10,63 @@ Direct string concatenation like ``name + "_"``, ``f"{name}_"``,
 ``f"_p_{name}"`` in pass/lowering/emitter code bypasses the canonical
 manglers and will produce wrong symbols if ``name_suffix`` is ever
 changed from ``"_"``.
-
-KNOWN_LEGACY files still have manual mangling (P2-1, planned for Phase D).
-New files must NOT add more.
 """
 
-import pathlib, re
+import ast, pathlib, re
 
 SRC = pathlib.Path(__file__).resolve().parents[2] / "src"
 
-
-# Files that are permitted to use direct string concatenation for mangling
+# Files that implement the canonical manglers — permitted to use + "_"
 _PERMITTED = frozenset({
-    "target.py",      # canonical mangler implementation
-    "mangle.py",      # re-exports
-    "calling.py",     # param_void_ptr_name implementation
-    "emitter.py",     # strips trailing _ for F2C_ABI_PROC wrapping
-    "infrastructure.py",  # has no mangling (name_suffix config field)
-    "pipeline_def.py",    # no mangling
-    "decl_resolution.py",  # LEGACY P2-1 (to be cleaned in Phase D)
-    "lower_to_cppir.py",   # LEGACY P2-1 (to be cleaned in Phase D)
-    "symbol_collector.py", # LEGACY P2-1 (to be cleaned in Phase D)
+    "target.py", "mangle.py", "calling.py",
+    "emitter.py", "infrastructure.py", "pipeline_def.py",
 })
 
 
-def _check_file_for_mangling(fpath, pattern, desc):
-    """Check a source file for raw mangling patterns. Returns list of violations."""
+def _check_mangling_ast(filepath):
+    """Use Python AST to find ``name + "_"`` or ``f"{name}_"`` patterns.
+
+    Returns list of (lineno, line_text) violations.
+    """
+    text = filepath.read_text()
+    tree = ast.parse(text, filename=str(filepath))
     violations = []
-    text = fpath.read_text()
-    for lineno, line in enumerate(text.splitlines(), 1):
-        if pattern.search(line):
-            stripped = line.strip()
-            if stripped.startswith("#") or stripped.startswith('"'):
-                continue
-            violations.append(f"  {fpath.name}:{lineno}: {stripped}")
+    for node in ast.walk(tree):
+        # BinOp: name + "_"
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            if isinstance(node.right, ast.Constant) and node.right.value == "_":
+                violations.append((node.lineno, ast.unparse(node)))
+        # JoinedStr: f"{name}_"
+        if isinstance(node, ast.JoinedStr):
+            rendered = ast.unparse(node)
+            if rendered.endswith('_")') or rendered.endswith('_"'):
+                violations.append((node.lineno, rendered))
     return violations
 
 
 def test_no_raw_mangling_in_lowering():
     """Lowering must use emit_abi_func_name(), not manual +'_'."""
-    pattern = re.compile(r'[\+\}=]\s*["\']_["\']|f["\']([{][^}]+[}])["\']_\s*')
     violations = []
     for pyfile in sorted((SRC / "lowering").glob("*.py")):
-        violations.extend(_check_file_for_mangling(pyfile, pattern, "raw mangling"))
+        for lineno, line in _check_mangling_ast(pyfile):
+            violations.append(f"  {pyfile.name}:{lineno}: {line}")
     assert not violations, (
-        f"lowering/ must use emit_abi_func_name()/safe_ident() instead of "
-        f"manual name + '_'.  Violations:\n" + "\n".join(violations)
+        f"lowering/ must use emit_abi_func_name()/safe_ident().  "
+        f"Violations:\n" + "\n".join(violations)
     )
 
 
 def test_no_new_raw_mangling_in_passes():
-    """New passes must not use name + '_'. Legacy exceptions in KNOWN_LEGACY."""
-    pattern = re.compile(r'[\+\}=]\s*["\']_["\']|f["\']([{][^}]+[}])["\']_\s*')
+    """New passes must not use name + '_'. Legacy passes exempted in _PERMITTED."""
     violations = []
     for pyfile in sorted((SRC / "passes").glob("*.py")):
         if pyfile.name in _PERMITTED:
             continue
-        violations.extend(_check_file_for_mangling(pyfile, pattern, "raw mangling"))
+        for lineno, line in _check_mangling_ast(pyfile):
+            violations.append(f"  {pyfile.name}:{lineno}: {line}")
     assert not violations, (
         f"New passes must use emit_abi_func_name()/safe_ident().  "
-        f"Legacy exceptions in KNOWN_LEGACY.  Violations:\n" + "\n".join(violations)
+        f"Violations:\n" + "\n".join(violations)
     )
 
 

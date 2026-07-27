@@ -105,9 +105,10 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
 
     elif abi == "external_func":
         ea_name = ea.name.lower() if hasattr(ea, 'name') else ""
+        from src.cpp_ir.emitter import emit_abi_func_name
         wrapped = CppReinterpretCast(
             target_type="void*",
-            inner=CppAddrOf(inner=CppVariableRef(name=f"{ea_name}_")))
+            inner=CppAddrOf(inner=CppVariableRef(name=emit_abi_func_name(ea_name))))
         return wrapped, extra_stmts, tc, None
 
     elif abi == "external_dummy":

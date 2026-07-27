@@ -326,7 +326,8 @@ def _lower_variable(expr, ctx: LowerContext) -> CppExpression:
     # Fallback: avoid collision with Fortran intrinsic function names
     from src.ast_nodes import FORTRAN_INTRINSIC_TO_C as _FITC, INTRINSIC_NAMES as _IN
     if name.upper() in _FITC or name.upper() in _IN:
-        return CppVariableRef(name=f"{name}_")
+        from src.cpp_ir.emitter import emit_abi_func_name
+        return CppVariableRef(name=emit_abi_func_name(name))
 
     return CppVariableRef(name=name)
 
@@ -501,7 +502,8 @@ def _safe_array_name(name: str) -> str:
     """Avoid collision with Fortran intrinsic names."""
     from src.ast_nodes import FORTRAN_INTRINSIC_TO_C as _FITC, INTRINSIC_NAMES as _IN
     if name.upper() in _FITC or name.upper() in _IN:
-        return f"{name}_"
+        from src.cpp_ir.emitter import emit_abi_func_name
+        return emit_abi_func_name(name)
     return name
 
 

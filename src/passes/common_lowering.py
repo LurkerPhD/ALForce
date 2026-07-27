@@ -24,7 +24,7 @@ from src.type_mapping import TypeMappingFlags
 class CommonLoweringPass(Pass):
     """Build CppCommonBlock IR from pre-computed layouts and types.
 
-    Input:  parse_result dict (reads ctx.common_layouts, ctx.implicit_types)
+    Input:  ctx.hir_units (typed HIR nodes)
     Output: same dict (side effect: ctx.common_blocks_ir populated)
     """
 

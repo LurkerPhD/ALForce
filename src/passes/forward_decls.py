@@ -28,7 +28,7 @@ BUILTIN_RUNTIME_NAMES = frozenset({"free", "flush", "fortran_flush", "exit"})
 class ForwardDeclPass(Pass):
     """Resolve forward declarations for external/cross-file calls.
 
-    Input:  parse_result dict
+    Input:  ctx.hir_units (typed HIR nodes)
     Output: same (side effect: ctx._external_fwd_decls populated)
     """
 

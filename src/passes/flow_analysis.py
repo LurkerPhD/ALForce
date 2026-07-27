@@ -63,7 +63,7 @@ class FlowUnitInfo:
 class FlowAnalysisPass(Pass):
     """Analyse Fortran flow-control: DO labels, GOTO, computed/assigned GOTO.
 
-    Input:  parse_result dict
+    Input:  ctx.hir_units (typed HIR nodes)
     Output: same (side effect: ctx.flow_info populated)
     """
 

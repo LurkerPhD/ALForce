@@ -23,7 +23,7 @@ from src.hir.nodes import (
 class CallABIClassifierPass(Pass):
     """Classify call argument ABI onto HirCallArg.arg_abi.
 
-    Input:  parse_result dict
+    Input:  ctx.hir_units (typed HIR nodes)
     Output: same (side effect: HirCallArg.arg_abi set on all units)
     """
 

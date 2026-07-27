@@ -32,7 +32,7 @@ from src.hir.nodes import HirAssignment, HirArrayRef, HirVariable
 class StatementFunctionPass(Pass):
     """Detect Fortran statement functions and mark them on HirAssignment nodes.
 
-    Input:  parse_result dict (reads ctx.hir_units)
+    Input:  ctx.hir_units (typed HIR nodes)
     Output: same (side effect: HirAssignment.is_stmt_func, ctx.stmt_func_names)
     """
 

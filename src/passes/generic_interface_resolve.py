@@ -25,7 +25,7 @@ from src.hir.nodes import (
 class GenericInterfaceResolvePass(Pass):
     """Resolve generic interface calls to specific procedures.
 
-    Input:  parse_result dict
+    Input:  ctx.hir_units (typed HIR nodes)
     Output: same (side effect: HirCall.name / HirFunctionCall.name rewritten)
     """
 

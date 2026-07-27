@@ -19,7 +19,7 @@ from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
 class ParamTypeResolutionPass(Pass):
     """Resolve HirParam.cpp_type from HIR declarations.
 
-    Input:  parse_result dict
+    Input:  ctx.hir_units (typed HIR nodes)
     Output: same (side effect: hu.params[i].cpp_type resolved)
     """
 

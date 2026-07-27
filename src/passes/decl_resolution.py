@@ -36,7 +36,7 @@ class DeclResolutionPass(Pass):
     """Resolve all declarations: write final cpp_type, cpp_name, init_value_str
     onto HirSymbols in ctx.global_symbols.
 
-    Input:  parse_result dict
+    Input:  ctx.hir_units (typed HIR nodes)
     Output: same (side effect: ctx.global_symbols updated)
     """
 

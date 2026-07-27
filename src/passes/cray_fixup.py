@@ -35,7 +35,7 @@ from src.abi.mangle import safe_ident as _safe_ident
 class CrayPointerFixupPass(Pass):
     """Apply Cray pointer fixups to generated CppIR.
 
-    Input:  parse_result dict (reads ctx._cpp_units)
+    Input:  ctx.hir_units (typed HIR nodes)
     Output: same (ctx._cpp_units modified in-place)
     """
 

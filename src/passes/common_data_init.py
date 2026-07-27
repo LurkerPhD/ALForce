@@ -27,7 +27,7 @@ from src.abi.mangle import safe_ident as _safe_ident
 class CommonDataInitPass(Pass):
     """Inject COMMON DATA initialization into main().
 
-    Input:  parse_result dict (reads ctx._cpp_units, ctx._common_data_init)
+    Input:  ctx.hir_units (typed HIR nodes)
     Output: same (ctx._cpp_units modified in-place)
     """
 

@@ -17,7 +17,7 @@ from src.passes.infrastructure import Pass, PassContext, PassResult
 class CrayPointerResolverPass(Pass):
     """Resolve Cray pointer relationships onto HirSymbol nodes.
 
-    Input:  parse_result dict (unmodified)
+    Input:  ctx.hir_units (typed HIR nodes)
     Output: same (side effect: ctx.global_symbols updated)
     """
 

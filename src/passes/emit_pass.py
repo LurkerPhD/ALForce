@@ -16,7 +16,7 @@ from src.cpp_ir.emitter import emit_translation_unit, emit_header
 class EmitPass(Pass):
     """Emit CppTranslationUnit nodes to C++ source text.
 
-    Input:  parse_result dict (ignored; reads ctx._cpp_units)
+    Input:  ctx.hir_units (typed HIR nodes)
     Output: same dict (side effect: ctx._emitted populated)
 
     After this pass, ``ctx._emitted`` contains::

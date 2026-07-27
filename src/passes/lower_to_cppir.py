@@ -87,7 +87,7 @@ class LowerToCppIRPass(Pass):
     This class is now a thin orchestration layer.  All expression, statement,
     declaration, and COMMON lowering logic lives in ``src/lowering/``.
 
-    Input:  parse_result dict (from prior passes, with ctx populated)
+    Input:  ctx.hir_units (typed HIR nodes)
     Output: (parse_result, List[CppTranslationUnit])
     """
 

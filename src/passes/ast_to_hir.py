@@ -106,6 +106,61 @@ class FortranASTToHIRPass(Pass):
                 return None
         return total
 
+    @staticmethod
+    def _expand_implied_do_target(t: dict, bound_vars: Optional[Dict[str, int]] = None) -> List[str]:
+        """
+        Recursively expand a (possibly nested) ImpliedDo into flat target strings.
+
+        For ((nums(i,j),j=1,3),i=1,2) with bound_vars={}:
+        Returns ["nums(1,1)", "nums(1,2)", "nums(1,3)", "nums(2,1)", "nums(2,2)", "nums(2,3)"]
+        """
+        if bound_vars is None:
+            bound_vars = {}
+        tt = t.get("__type__", "") if isinstance(t, dict) else ""
+
+        if tt == "ImpliedDo":
+            var = t.get("var", "")
+            start_raw = t.get("start", {})
+            end_raw = t.get("end", {})
+            step_raw = t.get("step")
+
+            start = start_raw.get("value", 1) if isinstance(start_raw, dict) else int(start_raw)
+            end = end_raw.get("value", 1) if isinstance(end_raw, dict) else int(end_raw)
+            step = step_raw.get("value", 1) if isinstance(step_raw, dict) else (int(step_raw) if step_raw else 1)
+
+            body = t.get("body", {})
+
+            results = []
+            val = start
+            while val <= end:
+                new_vars = dict(bound_vars)
+                new_vars[var] = val
+                results.extend(FortranASTToHIRPass._expand_implied_do_target(body, new_vars))
+                val += step
+            return results
+
+        if tt == "FunctionCall":
+            name = t.get("name", "").lower()
+            args = t.get("args", [])
+            idx_strs = []
+            for arg in args:
+                if isinstance(arg, dict):
+                    arg_tt = arg.get("__type__", "")
+                    if arg_tt == "Identifier":
+                        var_name = arg.get("name", "").lower()
+                        idx_strs.append(str(bound_vars.get(var_name, var_name)))
+                    elif arg_tt == "Literal":
+                        idx_strs.append(str(arg.get("value", "")))
+                    else:
+                        idx_strs.append("?")
+                else:
+                    idx_strs.append(str(arg))
+            if idx_strs:
+                return [f"{name}({', '.join(idx_strs)})"]
+            return [name]
+
+        return []
+
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         self._dc = DiagnosticCollector()
         all_units: List[HirUnit] = []
@@ -741,6 +796,19 @@ class FortranASTToHIRPass(Pass):
                         tname = _target_name(t)
                         t_lo, t_hi = _get_substring_bounds(t)
                         if not tname:
+                            if isinstance(t, dict) and t.get("__type__") == "ImpliedDo" and isinstance(t.get("body"), dict) and t["body"].get("__type__") in ("ImpliedDo", "FunctionCall"):
+                                expanded = self._expand_implied_do_target(t)
+                                n_consume = len(expanded)
+                                if ti_in_group != nt - 1:
+                                    n_consume = min(n_consume, nv - group_values_consumed)
+                                if n_consume > 0:
+                                    for j in range(n_consume):
+                                        ve = self._convert_expr(values[vi + j]) if vi + j < len(values) and isinstance(values[vi + j], dict) else None
+                                        if ve is not None:
+                                            pairs.append(HirDataPair(target=expanded[j], value=ve))
+                                vi += n_consume
+                                group_values_consumed += n_consume
+                                continue
                             vi += 1
                             group_values_consumed += 1
                             continue
@@ -790,6 +858,16 @@ class FortranASTToHIRPass(Pass):
                     t_lo, t_hi = _get_substring_bounds(t)
                     vcount = _target_value_count(t)
                     if not tname:
+                        if isinstance(t, dict) and t.get("__type__") == "ImpliedDo" and isinstance(t.get("body"), dict) and t["body"].get("__type__") in ("ImpliedDo", "FunctionCall"):
+                            expanded = self._expand_implied_do_target(t)
+                            n_consume = len(expanded)
+                            if n_consume > 0 and vi + n_consume <= len(values):
+                                for j in range(n_consume):
+                                    ve = self._convert_expr(values[vi + j]) if isinstance(values[vi + j], dict) else None
+                                    if ve is not None:
+                                        pairs.append(HirDataPair(target=expanded[j], value=ve))
+                            vi += n_consume
+                            continue
                         vi += vcount
                         continue
                     if isinstance(t, dict) and t.get("__type__") == "ImpliedDo":

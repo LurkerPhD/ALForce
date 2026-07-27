@@ -1291,8 +1291,16 @@ def _lower_hir_data(stmt, hu, ctx: LowerContext) -> Optional[List[CppStatement]]
             val_expr = lower_expr(pair.value, ctx)
             if val_expr is not None:
                 target_name = tsym.cpp_name if tsym and tsym.cpp_name else pair.target
+                if '(' in pair.target and target_name == pair.target.split('(')[0].lower():
+                    from src.cpp_ir.expressions import CppFunctionCall as _CppFC
+                    inner = pair.target[pair.target.index('(')+1:pair.target.rindex(')')]
+                    idx_strs = [s.strip() for s in inner.split(',')]
+                    idx_exprs = [CppLiteral(value=s, lit_type="INTEGER") for s in idx_strs]
+                    left_expr = _CppFC(name=target_name, args=idx_exprs)
+                else:
+                    left_expr = CppVariableRef(name=target_name)
                 stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
-                    left=CppVariableRef(name=target_name),
+                    left=left_expr,
                     op=" = ",
                     right=val_expr)))
     return stmts if stmts else None

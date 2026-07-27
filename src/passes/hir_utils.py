@@ -109,19 +109,22 @@ def collect_hir_var_names(body: list) -> Set[str]:
 
 
 def collect_func_calls(node, result: Set[str]):
-    """Recursively collect HirFunctionCall names from HIR nodes.
+    """Recursively collect HirFunctionCall and HirCall names from HIR nodes.
 
     Traverses HirAssignment, HirIf, HirDoLoop, and generic
-    body/target/value/args attributes to find all function
+    body/target/value/args attributes to find all function/subroutine
     calls in an expression tree.
 
     Args:
         node: A HIR statement or expression node.
-        result: Mutable set to accumulate function names (lowercased).
+        result: Mutable set to accumulate function/subroutine names (lowercased).
     """
-    from src.hir.nodes import HirFunctionCall, HirAssignment, HirIf, HirDoLoop, HirIoStmt
+    from src.hir.nodes import HirFunctionCall, HirCall, HirAssignment, HirIf, HirDoLoop, HirIoStmt
     from src.ast_nodes import INTRINSIC_NAMES
 
+    if isinstance(node, HirCall):
+        if node.name.upper() not in INTRINSIC_NAMES:
+            result.add(node.name.lower())
     if isinstance(node, HirFunctionCall):
         if not node.is_intrinsic and node.name.upper() not in INTRINSIC_NAMES:
             result.add(node.name.lower())

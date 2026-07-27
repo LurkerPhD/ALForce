@@ -157,18 +157,19 @@ class ForwardDeclPass(Pass):
                 def_source = hs_sources.get(cname)
                 if def_source and os.path.normpath(def_source) == curr_norm:
                     continue  # defined locally
-                if def_source and os.path.normpath(def_source) != curr_norm:
-                    continue  # defined in another file (cross-file include handles it)
-                if cname in all_units_lower:
-                    continue  # contained function (lambda, not ABI-exported)
-                if cname in all_param_names:
-                    continue  # dummy argument (function pointer), not a real function
-                if cname in stmt_func_names:
-                    continue  # statement function (lambda, not an ABI-exported function)
-                if any(cname in s for s in seen):
-                    continue
-                if cname in struct_names:
-                    continue
+                is_cross_file = bool(def_source and os.path.normpath(def_source) != curr_norm)
+                # Cross-file calls: emit forward decl (no cross-file include mechanism exists yet)
+                if not is_cross_file:
+                    if cname in all_units_lower:
+                        continue  # contained function (lambda, not ABI-exported)
+                    if cname in all_param_names:
+                        continue  # dummy argument (function pointer)
+                    if cname in stmt_func_names:
+                        continue  # statement function (lambda)
+                    if any(cname in s for s in seen):
+                        continue
+                    if cname in struct_names:
+                        continue
                 ret = self._resolve_ret_type(cname, gs.get(cname), gs, impl_types, h_units, file_rules)
                 n_args = call_arg_counts.get(cname, 1)
                 sig = emit_abi_fwd_decl(ret, cname, n_args)
@@ -194,21 +195,27 @@ class ForwardDeclPass(Pass):
             if hasattr(sym.cpp_type, 'name'):
                 return sym.cpp_type.name
 
-        # 2) Check if it's a SUBROUTINE ENTRY → void
+        # 2) Check if it's a SUBROUTINE with alternate returns → f2c_integer
+        for hu in h_units:
+            if hu.kind == HirUnitKind.SUBROUTINE and hu.name and hu.name.lower() == name:
+                if any(hp.is_alternate_return for hp in hu.params):
+                    return "f2c_integer"
+
+        # 3) Check if it's a SUBROUTINE ENTRY → void
         for hu in h_units:
             if hu.kind == HirUnitKind.SUBROUTINE:
                 for entry in getattr(hu, 'entries', []):
                     if entry.name.lower() == name:
                         return "void"
 
-        # 3) From implicit_types
+        # 4) From implicit_types
         for (_fid, _uname), types in impl_types.items():
             if name in types:
                 ct = types[name]
                 if hasattr(ct, 'name') and ct.name:
                     return ct.name
 
-        # 4) From calling unit's IMPLICIT rules (stored by ImplicitResolverPass)
+        # 5) From calling unit's IMPLICIT rules (stored by ImplicitResolverPass)
         if file_rules and name:
             first = name[0].lower()
             fort_type = file_rules.get(first)
@@ -221,7 +228,7 @@ class ForwardDeclPass(Pass):
             if fort_type == "LOGICAL":
                 return "f2c_logical"
 
-        # 5) Implicit typing: I-N → integer, others → real
+        # 6) Implicit typing: I-N → integer, others → real
         return "f2c_integer" if name and name[0] in 'ijklmn' else "f2c_real"
 
     @staticmethod

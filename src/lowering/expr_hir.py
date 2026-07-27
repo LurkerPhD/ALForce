@@ -286,7 +286,7 @@ def _lower_variable(expr, ctx: LowerContext) -> CppExpression:
         if sym and sym.cpp_type:
             target_type = _emit_type_str(sym.cpp_type)
         else:
-            target_type = "f2c_real"  # safe default
+            target_type = "f2c_integer"  # fallback; actual type unknown
         ptr_name = _pvn(_CppParam(name=_si(name), type=_CFT("void", 0), is_void_ptr=True))
         return CppPtrDeref(ptr_name=ptr_name, target_type=target_type)
 

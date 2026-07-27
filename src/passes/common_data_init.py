@@ -130,9 +130,11 @@ class CommonDataInitPass(Pass):
             # Emit F2C_COMMON binding
             bind_names = [cbn for cbn in cb_names if cbn in common_data_names]
             if bind_names:
+                from src.cpp_ir.expressions import CppF2CCommonBind
                 existing_binding = any(
-                    isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render')
-                    and f"F2C_COMMON({cb.cpp_name.rstrip('_')})" in s.expr_obj.render()
+                    isinstance(s, CppExprStmt)
+                    and isinstance(s.expr_obj, CppF2CCommonBind)
+                    and s.expr_obj.block_name.rstrip('_') == cb.cpp_name.rstrip('_')
                     for s in _all_stmts
                 )
                 if not existing_binding:
@@ -148,9 +150,9 @@ class CommonDataInitPass(Pass):
         # Find where to inject DATA init (after F2C_COMMON bindings)
         split_idx = 0
         for i, s in enumerate(body):
-            if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
-                if "F2C_COMMON(" in s.expr_obj.render():
-                    split_idx = i + 1
+            from src.cpp_ir.expressions import CppF2CCommonBind
+            if isinstance(s, CppExprStmt) and isinstance(s.expr_obj, CppF2CCommonBind):
+                split_idx = i + 1
 
         if split_idx > 0:
             body[split_idx:split_idx] = prelude

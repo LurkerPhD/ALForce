@@ -182,7 +182,7 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
         ret_var = "_f2c_ret"
         ret_decl = CppVarDecl(
             name=ret_var,
-            type=CppFundamentalType("f2c_integer", 4),
+            type=CppFundamentalType("f2c_integer", ctx.int_width),
             init_expr=call_expr)
         alt_stmts: List[CppStatement] = [ret_decl]
         for idx, lbl in enumerate(alt_returns, start=1):
@@ -314,7 +314,7 @@ def _lower_elemental_call(name: str, stmt, ctx: LowerContext) -> Optional[List[C
     # Elemental: wrap in f2c::ido
     call_expr = CppF2CAbiCall(name=name, args=[CppF2CArg(inner=a) for a in arg_exprs])
     return [CppExprStmt(expr_obj=CppFunctionCall(
-        name="f2c::elemental",
+        name=_rn("elemental"),
         args=[CppLiteral(value="1"), CppLiteral(value="0"),
               CppLambda(name="", params=[],
                         body=[CppExprStmt(expr_obj=call_expr)],

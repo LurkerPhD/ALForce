@@ -129,6 +129,49 @@ def match_malloc_call(rendered: str, ptr_name: str) -> bool:
     )
 
 
+def match_any_assignment(rendered: str, target_names: set):
+    """Match ``name = <expr>`` where ``name`` is in ``target_names``.
+
+    Returns ``(matched_name, rhs_expr)`` or ``None``.
+    """
+    m = _re.match(r'(\w+)\s*=\s*(.*\S)', rendered)
+    if m and m.group(1).lower() in target_names:
+        return (m.group(1).lower(), m.group(2))
+    return None
+
+
+def match_loc_call(rendered: str, equivalent_map: dict):
+    """Match ``name = f2c::loc(ptr)`` with known pointer targets.
+
+    Returns ``(name, ptr_name)`` or ``None``.
+    """
+    m = _re.match(r'(\w+)\s*=\s*f2c::loc\((\w+)\)', rendered)
+    if m:
+        uname = m.group(1).lower()
+        if uname in equivalent_map:
+            return (uname, m.group(2).lower())
+    return None
+
+
+def match_reinterpret_to_data(rendered: str):
+    """Match ``reinterpret_cast<char*>(var.data())`` pattern.
+
+    Returns the variable name or ``None``.
+    """
+    m = _re.search(r'reinterpret_cast<char\*>\s*\(\s*(\w+)\.data\(\)', rendered)
+    if m:
+        return m.group(1).lower()
+    return None
+
+
+def match_equiv_assignment(rendered: str, equiv_name: str):
+    """Match ``equiv_name(args) = <expr>`` pattern.
+
+    Returns ``True`` if the pattern matches.
+    """
+    return bool(_re.match(rf'{_re.escape(equiv_name)}\s*\([^)]*\)\s*=\s*.+', rendered))
+
+
 # ── DATA initialization rewrite ────────────────────────────────
 
 from typing import Dict

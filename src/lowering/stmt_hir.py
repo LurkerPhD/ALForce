@@ -222,8 +222,7 @@ def _lower_hir_stmt_func(stmt, ctx: LowerContext) -> Optional[List[CppStatement]
             pname = idx.name.lower()
             params.append(pname)
             first = pname[0] if pname else 'i'
-            ptype = "f2c_integer" if first in 'ijklmn' else "f2c_real"
-            param_types[pname] = ptype
+            ptype = "f2c_integer"
 
     val_expr = lower_expr(stmt.value, ctx)
     if val_expr is None:

@@ -17,7 +17,6 @@ This runs AFTER LowerToCppIRPass but BEFORE emission.
 """
 
 from __future__ import annotations
-import re
 from typing import List, Optional, Any
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
@@ -117,8 +116,8 @@ class CrayPointerFixupPass(Pass):
             s = body[i]
             if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
                 rendered = s.expr_obj.render() if callable(s.expr_obj.render) else ""
-                # Match: ptr_name = <expr>  (any assignment to a cray pointer)
-                m = re.match(r'(\w+)\s*=\s*(.*\S)', rendered)
+                from src.cpp_ir.transform import match_any_assignment
+                m = match_any_assignment(rendered, set(ptr_to_pointee.keys()))
                 if m:
                     pn = m.group(1).lower()
                     if pn in ptr_to_pointee:
@@ -383,8 +382,9 @@ class CrayPointerFixupPass(Pass):
             for s in body:
                 if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
                     txt = s.expr_obj.render() if callable(s.expr_obj.render) else ""
-                    m = re.match(r'(\w+)\s*=\s*f2c::loc\((\w+)\)', txt)
-                    if m and m.group(1).lower() == ptr_name.lower():
+                    from src.cpp_ir.transform import match_loc_assignment as _mla
+                    m = _mla(txt)
+                    if m and m[0] == ptr_name.lower():
                         inner_expr = (CppDataRef(inner=CppVariableRef(name=safe_target))
                                       if target_is_array
                                       else CppAddrOf(inner=CppVariableRef(name=safe_target)))
@@ -408,8 +408,9 @@ class CrayPointerFixupPass(Pass):
         for s in body:
             if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
                 txt = s.expr_obj.render() if callable(s.expr_obj.render) else ""
-                m = re.match(r'(\w+)\s*=\s*f2c::loc\((\w+)\)', txt)
-                if m and m.group(1).lower() == ptr_name.lower():
+                from src.cpp_ir.transform import match_loc_assignment as _mla
+                m = _mla(txt)
+                if m and m[0] == ptr_name.lower():
                     if target_is_array:
                         s.expr_obj = CppBinaryOp(
                             left=CppVariableRef(name=safe_ptr),
@@ -494,7 +495,8 @@ class CrayPointerFixupPass(Pass):
                     if s.init_expr and hasattr(s.init_expr, 'render'):
                         try:
                             _rendered = s.init_expr.render() if callable(s.init_expr.render) else str(s.init_expr)
-                            _m = re.search(r'reinterpret_cast<char\*>\s*\(\s*(\w+)\.data\(\)', _rendered)
+                            from src.cpp_ir.transform import match_reinterpret_to_data as _mrd
+                            _m = _mrd(_rendered)
                             if _m:
                                 equiv_primary_name = _m.group(1).lower()
                         except Exception:
@@ -513,9 +515,8 @@ class CrayPointerFixupPass(Pass):
                     _s = body[_j]
                     if isinstance(_s, CppExprStmt) and hasattr(_s.expr_obj, 'render'):
                         _text = _s.expr_obj.render() if callable(_s.expr_obj.render) else str(_s.expr_obj)
-                        _m2 = re.match(
-                            rf'{re.escape(equiv_primary_name)}\s*\([^)]*\)\s*=\s*.+',
-                            _text)
+                        from src.cpp_ir.transform import match_equiv_assignment as _mea
+                        _m2 = _mea(_text, equiv_primary_name)
                         if _m2:
                             _last_assign = _j + 1
                 target_pos = max(target_pos, _last_assign)

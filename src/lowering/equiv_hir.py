@@ -311,9 +311,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
         # Ensure primary variable is declared (may be implicitly typed via EQUIVALENCE)
         if primary_low not in declared and primary_low not in aliased_names:
             first = primary_low[0] if primary_low else 'x'
-            _prim_cpp_type = (CppFundamentalType("f2c_integer", int_width)
-                              if first in 'ijklmn'
-                              else CppFundamentalType("f2c_real", 4 if int_width == 4 else 8))
+            _prim_cpp_type = CppFundamentalType("f2c_integer", int_width)
             _msym = symtab.lookup(primary_low) if symtab else None
             if _msym and _msym.is_array and _msym.dimensions:
                 extents = [str(d.upper) if d.upper and d.upper > 0 else "0" for d in _msym.dimensions]

@@ -140,8 +140,8 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                     ptype = CppArrayType(element_type=elem, extents=extents)
         else:
             first = pname[0] if pname else 'i'
-            type_name = "f2c_integer" if first in 'ijklmn' else "f2c_real"
-            ptype = CppFundamentalType(type_name, ctx.int_width if first in 'ijklmn' else ctx.real_width)
+            type_name = "f2c_integer"
+            ptype = CppFundamentalType(type_name, ctx.int_width)
         safe_pname = _safe_ident(pname)
         _cpp_name = gs_sym.cpp_name if (gs_sym and gs_sym.cpp_name) else safe_pname
         entry_params.append(CppParam(name=safe_pname, cpp_name=_cpp_name, type=ptype, is_void_ptr=True,
@@ -310,8 +310,8 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                 ptype = gs_sym.cpp_type
             else:
                 first = pname[0] if pname else 'i'
-                type_name = "f2c_integer" if first in 'ijklmn' else "f2c_real"
-                ptype = CppFundamentalType(type_name, ctx.int_width if first in 'ijklmn' else ctx.real_width)
+                type_name = "f2c_integer"
+                ptype = CppFundamentalType(type_name, ctx.int_width)
         # Use cpp_name from DeclResolutionPass when available (handles intrinsic
         # name collisions like INDEX → index_), fall back to safe_ident for
         # C++ keyword safety.
@@ -482,7 +482,7 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
             if not any(isinstance(s, CppVarDecl) and s.name == safe for s in entry_body):
                 entry_body.insert(0, CppVarDecl(
                     name=safe,
-                    type=CppFundamentalType("f2c_integer", 4),
+                    type=CppFundamentalType("f2c_integer", ctx.int_width),
                     init="{0}",
                 ))
 
@@ -496,7 +496,7 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     func_name = emit_abi_func_name(ename)
 
     if has_alt_return:
-        ret_type = CppFundamentalType("f2c_integer", 4)
+        ret_type = CppFundamentalType("f2c_integer", ctx.int_width)
 
     return CppFunction(
         name=func_name,

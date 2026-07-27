@@ -287,18 +287,11 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                 if not primary_idx:
                     aliased_names.add(primary_low)
     # Remove CppVarDecl for aliased names (they become reference aliases)
-    body_stmts[:] = [s for s in body_stmts
-                     if not (isinstance(s, CppVarDecl) and s.name.lower() in aliased_names)]
+    from src.cpp_ir.transform import remove_cpp_var_decls, find_var_decl_insert_pos, dedup_stmt_by_text
+    body_stmts[:] = remove_cpp_var_decls(body_stmts, aliased_names)
 
     # Find position after the initial block of CppVarDecls.
-    # Stops at the first non-declaration to avoid being pushed past
-    # executable statements by later CppVarDecls (e.g. DO loop variables).
-    insert_pos = 0
-    for i, s in enumerate(body_stmts):
-        if isinstance(s, CppVarDecl):
-            insert_pos = i + 1
-        else:
-            break
+    insert_pos = find_var_decl_insert_pos(body_stmts)
 
     alias_stmts: List[CppStatement] = []
     emitted_aliases: set = set()
@@ -463,7 +456,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                             buf_needed = max(prim_extent - buf_off, alias_total)
                         buf_name = f"_f2c_equiv_{primary_low}_{mlow}"
                         buf_size = f"{buf_needed} * sizeof({cpp_name})"
-                        if not any(buf_name in str(s) for s in alias_stmts):
+                        if not dedup_stmt_by_text(alias_stmts, buf_name):
                             alias_stmts.insert(0, CppVarDecl(
                                 name=buf_name,
                                 type=CppArrayType(
@@ -642,7 +635,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                             _buf_size = max(_p_len,
                                             _alias_total * _elem_sz)
                             _buf_name = f"_f2c_equiv_{primary_low}_{mlow}"
-                            if not any(_buf_name in str(s)
+                            if not dedup_stmt_by_text(alias_stmts, _buf_name)
                                        for s in alias_stmts):
                                 alias_stmts.insert(0, CppVarDecl(
                                     name=_buf_name,
@@ -724,7 +717,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                         m_len = mtype.length if hasattr(mtype, 'length') else 0
                         buf_size = max(p_off + p_len, m_off + m_len) + 1
                         buf_name = f"_f2c_equiv_{primary_low}_{mlow}"
-                        if not any(buf_name in str(s) for s in alias_stmts):
+                        if not dedup_stmt_by_text(alias_stmts, buf_name):
                             alias_stmts.insert(0, CppVarDecl(
                                 name=buf_name,
                                 type=CppArrayType(
@@ -771,7 +764,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                             max_len = max(prim_type.length if hasattr(prim_type, 'length') else 0,
                                           mtype.length if hasattr(mtype, 'length') else 0)
                             buf_name = f"_f2c_equiv_{primary_low}_{mlow}"
-                            if not any(buf_name in str(s) for s in alias_stmts):
+                            if not dedup_stmt_by_text(alias_stmts, buf_name):
                                 alias_stmts.insert(0, CppVarDecl(
                                     name=buf_name,
                                     type=CppArrayType(

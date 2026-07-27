@@ -15,11 +15,12 @@ return a transformed CppIR tree.  No mutable state, no pass context.
 """
 
 from __future__ import annotations
-from typing import List, Optional
+from typing import List, Optional, Set
 
 from src.cpp_ir.expressions import (
     CppExpression, CppStringLiteral, CppBinaryOp, CppFunctionCall,
 )
+from src.cpp_ir.nodes import CppStatement, CppVarDecl
 
 
 def constant_fold_string_concat(
@@ -56,3 +57,44 @@ def constant_fold_string_concat(
         return CppBinaryOp(left=wrapped_left, op=" + ", right=wrapped_right)
 
     return None
+
+
+def remove_cpp_var_decls(
+    body: List[CppStatement], remove_names: Set[str]
+) -> List[CppStatement]:
+    """Remove ``CppVarDecl`` nodes whose lowercased name is in ``remove_names``.
+
+    Used by EQUIVALENCE lowering: aliased variables get reference aliases
+    instead of their own storage, so their declarations must be removed.
+    """
+    return [
+        s for s in body
+        if not (isinstance(s, CppVarDecl) and s.name.lower() in remove_names)
+    ]
+
+
+def find_var_decl_insert_pos(body: List[CppStatement]) -> int:
+    """Find insertion position after the last ``CppVarDecl`` in the initial block.
+
+    Stops at the first non-declaration statement to avoid being pushed
+    past executable statements by later declarations (e.g. DO loop vars).
+    Returns index in ``[0, len(body)]``.
+    """
+    pos = 0
+    for i, s in enumerate(body):
+        if isinstance(s, CppVarDecl):
+            pos = i + 1
+        else:
+            break
+    return pos
+
+
+def dedup_stmt_by_text(
+    stmts: List[CppStatement], match_text: str
+) -> bool:
+    """Check if any statement's rendered text contains ``match_text``.
+
+    Used to prevent duplicate alias declarations when the same
+    buffer name would be emitted multiple times.
+    """
+    return any(match_text in str(s) for s in stmts)

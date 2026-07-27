@@ -20,7 +20,7 @@ from src.cpp_ir.expressions import (
     CppReinterpretCast, CppStringLen, CppFortranArrayRef,
     CppCommaExpr, CppLambdaExpr, CppPtrDeref,
 )
-from src.cpp_ir.cpp_types import CppStringType, CppFundamentalType, CppType
+from src.cpp_ir.cpp_types import CppStringType, CppFundamentalType, CppType, CppArrayType as _CAT
 from src.abi.mangle import safe_ident as _safe_ident
 
 
@@ -398,7 +398,6 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
     # f2c::arr wrapper (scalar fundamental types like f2c_integer&).
     # These are typically dummy array arguments passed as scalar refs
     # via void* ABI — they don't support operator().
-    from src.cpp_ir.cpp_types import CppArrayType as _CAT
     _cpp_t = getattr(sym, 'cpp_type', None) if sym else None
     is_param = name in ctx.unit_params
 
@@ -791,7 +790,6 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext) -> CppExpress
                 from src.hir.nodes import HirVariable as _HirVar
                 if isinstance(a, _HirVar):
                     # Whole array variable → pass data pointer (.data())
-                    from src.cpp_ir.cpp_types import CppArrayType as _CAT
                     if a_gs.cpp_type and isinstance(a_gs.cpp_type, _CAT) and getattr(a_gs.cpp_type, 'is_assumed_size', False):
                         args_with_len.append(arg_expr)
                     else:

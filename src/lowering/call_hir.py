@@ -90,9 +90,15 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
                 if isinstance(a_gs.cpp_type, _CppArrType) and getattr(a_gs.cpp_type, 'is_assumed_size', False):
                     is_raw_ptr = True
 
+        # Determine if callee param at this index is CHARACTER*(*)
+        callee_is_ac = False
+        if _callee_hu and i < len(_callee_hu.params):
+            callee_is_ac = _callee_hu.params[i].is_assumed_char
+
         wrapped, xtra, temp_counter, second = wrap_call_arg(
             abi, arg_expr, ea, temp_counter,
-            char_len=chl, is_raw_ptr=is_raw_ptr)
+            char_len=chl, is_raw_ptr=is_raw_ptr,
+            callee_is_assumed_char=callee_is_ac)
         extra_stmts.extend(xtra)
         call_args.append(wrapped)
         if second is not None:
@@ -137,7 +143,7 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
                           if hp.name and hp.is_assumed_char)
         expected_count = real_param_count + hidden_count
         for _ in range(max(0, expected_count - len(call_args))):
-            call_args.append(_NULLPTR)
+            call_args.append(CppLiteral(value="-1"))
     call_counts = ctx.call_arg_counts or {}
     max_args = call_counts.get(name, -1)
     for _ in range(max(0, max_args - len(call_args))):

@@ -911,9 +911,19 @@ def emit_translation_unit(tu: CppTranslationUnit) -> str:
         params = []
         used = set()
         for p in func.params:
-            pname = _pvn(p, used)
-            used.add(pname)
-            params.append(f"void* {pname}")
+            if p.is_void_ptr:
+                pname = _pvn(p, used)
+                used.add(pname)
+                params.append(f"void* {pname}")
+            else:
+                pname = p.name
+                if pname in used:
+                    i = 1
+                    while f"{pname}_{i}" in used:
+                        i += 1
+                    pname = f"{pname}_{i}"
+                used.add(pname)
+                params.append(f"{emit_type(p.type)} {pname}")
         fn = func.name
         # Use F2C_ABI_PROC/F2C_ABI_MODULE macro for ABI-consistent declarations
         if func.module_name:

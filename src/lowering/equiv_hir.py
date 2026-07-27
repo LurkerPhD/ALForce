@@ -199,6 +199,59 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
     for _p in bridge_primaries:
         aliased_names.add(_p)
 
+    # Pre-scan: detect equiv groups where an alias array is larger than
+    # the primary, requiring a shared buffer.  The primary must also
+    # point into the buffer so DATA initialization writes to shared memory.
+    _buffer_redirect_primaries: set = set()
+    for group in equiv_groups:
+        if len(group) < 2:
+            continue
+        primary = group[0] if isinstance(group[0], dict) else {}
+        pname = primary.get("name", "")
+        pidx = primary.get("indices", [])
+        plow = pname.lower()
+        if not pname or not pidx:
+            continue
+        psym = symtab.lookup(plow) if symtab else None
+        if not (psym and psym.is_array):
+            continue
+        if getattr(psym, 'is_common', False):
+            continue
+        ptype = declared.get(plow)
+        if isinstance(ptype, CppNamedType) and 'common_ref<' in (ptype.name if hasattr(ptype, 'name') else ''):
+            continue
+        prim_extent = 1
+        if isinstance(ptype, CppArrayType) and ptype.extents:
+            for e in ptype.extents:
+                try:
+                    prim_extent *= int(e)
+                except (ValueError, TypeError):
+                    prim_extent = 0
+                    break
+        if prim_extent == 0:
+            continue
+        for member in group[1:]:
+            mname = member.get("name", "") if isinstance(member, dict) else ""
+            midx = member.get("indices", [])
+            if not mname or not midx:
+                continue
+            mlow = mname.lower()
+            msym = symtab.lookup(mlow) if symtab else None
+            if not (msym and msym.is_array and msym.dimensions):
+                continue
+            alias_total = 1
+            for d in msym.dimensions:
+                try:
+                    ds = _dim_to_str(d)
+                    alias_total *= int(ds)
+                except (ValueError, TypeError):
+                    alias_total = 0
+                    break
+            if alias_total > prim_extent and alias_total > 0:
+                _buffer_redirect_primaries.add(plow)
+                aliased_names.add(plow)
+                break
+
     # Detect EQUIVALENCE groups where CHARACTER variables of different
     # sizes share storage.
     char_equiv_groups: set = set()
@@ -408,6 +461,37 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                 type=CppArrayType(
                                     element_type=CppFundamentalType("char", 1),
                                     extents=[buf_size])))
+                            # Redirect primary to the same shared buffer
+                            if primary_low in _buffer_redirect_primaries:
+                                _prim_ptype = declared.get(primary_low)
+                                _prim_tname = _cpp_type_name(_prim_ptype) if _prim_ptype else "f2c_integer"
+                                _prim_dims = []
+                                if prim_sym2 and prim_sym2.dimensions:
+                                    _prim_dims = [_dim_to_str(d) for d in prim_sym2.dimensions]
+                                elif isinstance(_prim_ptype, CppArrayType) and _prim_ptype.extents:
+                                    _prim_dims = [str(e) for e in _prim_ptype.extents]
+                                if _prim_dims:
+                                    _prim_rank = len(_prim_dims)
+                                    _p_off = f"({_expr_val(primary_idx[0])} - 1) * static_cast<int>(sizeof({_prim_tname}))"
+                                    alias_stmts.append(CppVarDecl(
+                                        name=safe_primary_name,
+                                        type=CppFundamentalType("auto", 0),
+                                        init_expr=CppTemplateInstantiation(
+                                            template_name="f2c::arr_view",
+                                            template_args=[_prim_tname, str(_prim_rank)],
+                                            ctor_args=[
+                                                CppReinterpretCast(
+                                                    target_type=f"{_prim_tname}*",
+                                                    inner=CppPtrAdd(
+                                                        base=CppReinterpretCast(
+                                                            target_type="char*",
+                                                            inner=CppVariableRef(name=f"{buf_name}.data()")),
+                                                        offset=_p_off)),
+                                                CppTemplateInstantiation(
+                                                    template_name="std::array",
+                                                    template_args=["int", str(_prim_rank)],
+                                                    ctor_args=[CppLiteral(value=d) for d in _prim_dims])
+                                            ])))
                         addr_prim = f"{buf_name}.data()"
                 alias_stmts.append(CppVarDecl(
                     name=safe_mlow,

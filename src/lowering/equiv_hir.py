@@ -70,6 +70,8 @@ def _dim_to_str(d) -> str:
             return str(d.upper)
         if d.lower is not None:
             return str(d.lower)
+        if d.dim_expr:
+            return d.dim_expr
         return "0"
     if isinstance(d, (int, float)):
         return str(int(d))
@@ -173,6 +175,13 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
             elif mlow in member_to_first_group:
                 pgi = member_to_first_group[mlow]
                 if pgi != gi:
+                    # Skip false bridge: same primary in both groups
+                    _prev_prim = (equiv_groups[pgi][0].get("name", "") if
+                                  isinstance(equiv_groups[pgi][0], dict) else "").lower()
+                    _curr_prim = (group[0].get("name", "") if
+                                  isinstance(group[0], dict) else "").lower()
+                    if _prev_prim and _prev_prim == _curr_prim:
+                        continue
                     # Member appears in multiple groups — bridge.
                     # The group processed first has the COMMON anchor.
                     current_primary = group[0].get("name", "") if isinstance(group[0], dict) else ""
@@ -247,8 +256,11 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                 except (ValueError, TypeError):
                     alias_total = 0
                     break
-            _p0_val = int(_expr_val(pidx[0])) if pidx else 1
-            _m0_val = int(_expr_val(midx[0])) if midx else 1
+            try:
+                _p0_val = int(_expr_val(pidx[0])) if pidx else 1
+                _m0_val = int(_expr_val(midx[0])) if midx else 1
+            except (ValueError, TypeError):
+                continue
             _buf_off = _p0_val - _m0_val
             if (_buf_off + alias_total > prim_extent or _buf_off < 0) and alias_total > 0:
                 _buffer_redirect_primaries.add(plow)
@@ -339,10 +351,13 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                 if primary_low in bridge_primaries and mlow in alias_member_base:
                     _base_prim, _bpi, _bmi = alias_member_base[mlow]
                     if _base_prim.lower() != primary_low:
-                        _bp0 = int(_expr_val(_bpi[0])) if _bpi else 1
-                        _bm0 = int(_expr_val(_bmi[0])) if _bmi else 1
-                        _m0 = int(_expr_val(member_idx[0])) if member_idx else 1
-                        _p0 = int(_expr_val(primary_idx[0])) if primary_idx else 1
+                        try:
+                            _bp0 = int(_expr_val(_bpi[0])) if _bpi else 1
+                            _bm0 = int(_expr_val(_bmi[0])) if _bmi else 1
+                            _m0 = int(_expr_val(member_idx[0])) if member_idx else 1
+                            _p0 = int(_expr_val(primary_idx[0])) if primary_idx else 1
+                        except (ValueError, TypeError):
+                            continue
                         _byte_off = (_bp0 - _bm0 + _m0 - _p0)
                         _ptype = declared.get(primary_low)
                         _ptype_name = _cpp_type_name(_ptype) if _ptype else "f2c_integer"
@@ -447,8 +462,15 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                     break
                         elif isinstance(pt, CppArrayType):
                             prim_extent = 0
-                    if (alias_total > prim_extent or int(p0) - int(m0) < 0) and alias_total > 0:
-                        buf_off = int(p0) - int(m0)
+                    try:
+                        _offset_check = int(p0) - int(m0)
+                    except (ValueError, TypeError):
+                        _offset_check = 0
+                    if (alias_total > prim_extent or _offset_check < 0) and alias_total > 0:
+                        try:
+                            buf_off = int(p0) - int(m0)
+                        except (ValueError, TypeError):
+                            buf_off = 0
                         if buf_off >= 0:
                             buf_needed = max(prim_extent, buf_off + alias_total)
                         else:

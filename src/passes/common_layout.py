@@ -48,6 +48,26 @@ class CommonLayoutPass(Pass):
                     symbols: dict = None):
         """Scan a unit body for COMMON declarations."""
         body = unit.get("body", [])
+
+        # Pre-scan the unit body for DIMENSION declarations and type declarations
+        # with array dimensions. This gives per-unit dimensions for COMMON variables
+        # that are declared via standalone DIMENSION statements, avoiding reliance on
+        # the flat global_symbols table which may have dimensions from a different unit.
+        unit_var_dims: Dict[str, list] = {}
+        for stmt in body:
+            if not (isinstance(stmt, dict) and stmt.get("__type__") == "Declaration"):
+                continue
+            vt = stmt.get("var_type", "")
+            if vt in ("COMMON", "PARAMETER", "IMPLICIT", "EXTERNAL", "SAVE"):
+                continue
+            for vi in stmt.get("variables", []):
+                vn = vi.get("name", "").lower()
+                if not vn:
+                    continue
+                dims = vi.get("dimension")
+                if dims and len(dims) > 0:
+                    unit_var_dims[vn] = dims
+
         for stmt in body:
             if not (isinstance(stmt, dict) and stmt.get("__type__") == "Declaration"):
                 continue
@@ -114,8 +134,9 @@ class CommonLayoutPass(Pass):
                     # different dimensions (e.g. scalar in /cmn1/, array in
                     # /cmn2/), so global_symbols is NOT authoritative.
                     # However, when the COMMON statement omits dimensions
-                    # (``[]`` in the parse tree), fall back to the symbol
-                    # table to pick up array dimensions from type decls.
+                    # (``[]`` in the parse tree), fall back first to the
+                    # per-unit DIMENSION declarations, then to the symbol
+                    # table.
                     parse_dims = vi.get("dimension", None)
                     if parse_dims is not None and len(parse_dims) > 0:
                         # Check if parse tree dimensions contain symbolic
@@ -146,6 +167,11 @@ class CommonLayoutPass(Pass):
                             # Parse tree explicitly lists non-empty dimensions
                             # ([[2]] = array of 2)
                             mdims = parse_dims
+                    elif vname in unit_var_dims:
+                        # Use per-unit DIMENSION declaration dimensions,
+                        # which are authoritative for this unit regardless
+                        # of what global_symbols says from a different unit.
+                        mdims = unit_var_dims[vname]
                     elif sym and sym.is_array:
                         # Only inherit array dimensions from global_symbols if the
                         # symbol belongs to the SAME common block. If it belongs to

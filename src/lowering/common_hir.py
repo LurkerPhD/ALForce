@@ -18,7 +18,8 @@ from src.abi.mangle import safe_ident as _safe_ident
 def build_common_bindings(common_blocks: List[CppCommonBlock],
                           declared_names: Set[str],
                           param_names: Set[str],
-                          unit_common_block_names: Optional[Set[str]] = None) -> tuple:
+                          unit_common_block_names: Optional[Set[str]] = None,
+                          unit_var_extents: Optional[Dict[str, List[str]]] = None) -> tuple:
     """Emit COMMON block member declarations and F2C_COMMON bindings.
 
     When ``unit_common_block_names`` is provided, only COMMON blocks whose
@@ -68,7 +69,12 @@ def build_common_bindings(common_blocks: List[CppCommonBlock],
                 cb_bindings.append(mname)
                 continue
             safe_mname = _safe_ident(mname)
-            if m.is_array and m.array_extents:
+            # Use per-unit extents when available (each subroutine may declare
+            # the same COMMON variable with different dimensions). Fall back to
+            # the merged max extents from the common block layout.
+            per_unit_extents = (unit_var_extents or {}).get(mname)
+            extents = per_unit_extents if per_unit_extents else m.array_extents
+            if m.is_array and extents:
                 from src.cpp_ir.cpp_types import CppStringType
                 if isinstance(m.type, CppStringType):
                     elem = m.type
@@ -76,7 +82,7 @@ def build_common_bindings(common_blocks: List[CppCommonBlock],
                     elem = m.type if (hasattr(m.type, 'name') and m.type.name) else CppFundamentalType("f2c_integer", 4)
                 var_decls.append(CppVarDecl(
                     name=safe_mname, type=CppArrayType(
-                        element_type=elem, extents=list(m.array_extents),
+                        element_type=elem, extents=list(extents),
                         lower_bounds=list(getattr(m, 'lower_bounds', [])))))
             else:
                 from src.cpp_ir.cpp_types import CppStringType as _CppStringType

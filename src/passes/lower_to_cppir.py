@@ -828,19 +828,42 @@ class LowerToCppIRPass(Pass):
                                symtab=symtab, int_width=ctx.int_width)
 
         # ── COMMON refs (filter to only blocks this unit references) ──
-        from src.hir.nodes import HirDeclaration as _HirD
+        from src.hir.nodes import HirDeclaration as _HirD, HirDim as _HirDim
         unit_declared_names = {vname.lower() for vname in declared}
         unit_common_block_names: Set[str] = set()
+        # Collect per-unit DIMENSION declarations so COMMON variables in this
+        # unit use their own declared array size, not the merged max from
+        # CommonLayoutPass (which may aggregate sizes across all units).
+        unit_var_extents: Dict[str, List[str]] = {}
         for s in hu.body:
-            if isinstance(s, _HirD) and s.var_type == "COMMON":
-                cn = s.common_name.lower() if s.common_name else "_blank_"
-                unit_common_block_names.add(cn)
+            if isinstance(s, _HirD):
+                if s.var_type == "COMMON":
+                    cn = s.common_name.lower() if s.common_name else "_blank_"
+                    unit_common_block_names.add(cn)
+                elif s.var_type not in ("COMMON", "PARAMETER", "IMPLICIT", "EXTERNAL", "SAVE"):
+                    for v in s.variables:
+                        vn = v.name.lower()
+                        if v.dimensions:
+                            extents = []
+                            for d in v.dimensions:
+                                if isinstance(d, _HirDim) and d.upper is not None:
+                                    lb = d.lower if d.lower is not None else 1
+                                    extents.append(str(d.upper - lb + 1))
+                                else:
+                                    extents.append("0")
+                            if extents and extents != ["0"]:
+                                unit_var_extents[vn] = extents
+                        if hasattr(v, 'cpp_type') and v.cpp_type:
+                            from src.cpp_ir.cpp_types import CppArrayType as _CppArrT
+                            ct = v.cpp_type
+                            if isinstance(ct, _CppArrT) and ct.extents and vn not in unit_var_extents:
+                                unit_var_extents[vn] = list(ct.extents)
             if hasattr(s, 'variables'):
                 for v in s.variables:
                     unit_declared_names.add(v.name.lower())
         common_body, unit_commons, safe_comm_names = self._build_common_bindings(
             common_blocks, unit_declared_names, param_names,
-            unit_common_block_names)
+            unit_common_block_names, unit_var_extents)
 
         # Remove body-declared CppVarDecls that overlap with COMMON member names
         # (COMMON section already declares them)
@@ -1237,10 +1260,11 @@ class LowerToCppIRPass(Pass):
 
     @staticmethod
     def _build_common_bindings(common_blocks, declared_names, param_names,
-                               unit_common_block_names=None):
+                               unit_common_block_names=None,
+                               unit_var_extents=None):
         """Emit COMMON block member declarations — delegates to common_hir."""
         return _build_common_bindings(common_blocks, declared_names, param_names,
-                                      unit_common_block_names)
+                                      unit_common_block_names, unit_var_extents)
 
     def _lower_hir_if(self, stmt, hu, ctx, declared):
         """Lower HirIf — delegates to stmt_hir."""

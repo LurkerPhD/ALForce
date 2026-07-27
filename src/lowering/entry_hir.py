@@ -271,7 +271,10 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
         # like ALL → all_), fall back to safe_ident for C++ keyword safety.
         gs_sym = gs.get(vname_lower)
         safe_name = gs_sym.cpp_name if gs_sym and gs_sym.cpp_name else _safe_ident(vname_lower)
-        if safe_name.lower() not in existing_var_names and vname_lower not in entry_param_names_lower:
+        if (safe_name.lower() not in existing_var_names
+                and vname_lower not in entry_param_names_lower
+                and vname_lower not in static_names
+                and safe_name.lower() not in static_names):
             cpp_type = gs_sym.cpp_type if gs_sym else None
             if is_void_cpp_type(cpp_type):
                 continue

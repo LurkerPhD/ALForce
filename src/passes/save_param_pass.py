@@ -120,5 +120,23 @@ class SaveParamPass(Pass):
                 if vname and vname in ctx.global_symbols:
                     ctx.global_symbols[vname].is_save = True
 
+        # ── -fno-automatic: all local variables are implicitly SAVE'd ──
+        if ctx.fno_automatic:
+            _utype = unit.get("__type__", "")
+            if _utype in ("Subroutine", "Function"):
+                param_names = {hp.get("name", "").lower() for hp in unit.get("params", []) if hp.get("name")}
+                unit_name = unit.get("name", "").lower() if unit.get("name") else ""
+                result_name = unit.get("result_name", "").lower() if unit.get("result_name") else ""
+                for vname, sym in list(ctx.global_symbols.items()):
+                    if sym is None:
+                        continue
+                    if vname in param_names:
+                        continue
+                    if vname == unit_name or vname == result_name:
+                        continue
+                    if sym.is_parameter or sym.is_common or sym.is_external:
+                        continue
+                    sym.is_save = True
+
         for child in unit.get("contains", []):
             self._scan(child, ctx)

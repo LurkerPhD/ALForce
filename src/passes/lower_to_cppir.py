@@ -710,6 +710,10 @@ class LowerToCppIRPass(Pass):
         filtered_implicit = {k: v for k, v in unit_implicit.items() if k not in skip_implicit}
         implicit_decls = self._build_implicit_decls(filtered_implicit, hu.body, body, ctx)
         body = implicit_decls + body
+        # Register implicit var names in declared so SAVE hoisting can find them
+        for vname in filtered_implicit:
+            if vname not in declared:
+                declared[vname] = filtered_implicit[vname]
 
         # Add declarations for vars whose safe_ident differs from their declared name
         # (e.g., C++ keyword 'int' → 'int_') — these were skipped by _lower_hir_decl

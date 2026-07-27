@@ -99,7 +99,7 @@ class LowerToCppIRPass(Pass):
         "hir_units", "global_symbols", "common_blocks_ir", "equiv_groups",
         "flow_info", "param_globals", "file_includes", "struct_defs",
         "stmt_func_names", "implicit_types", "module_vars", "module_use_map",
-        "module_proc_map",
+        "module_proc_map", "module_rename_map",
         "_external_fwd_decls", "format_labels",
         "call_arg_counts", "entry_info",
     }
@@ -123,6 +123,7 @@ class LowerToCppIRPass(Pass):
         if unit_flow:
             assigned_targets = getattr(unit_flow, 'assigned_targets', {})
         cur_unit = getattr(self, '_current_unit_name', '')
+        cur_file_id = getattr(self, '_current_file_id', '')
         shadowed_by_unit = getattr(self, '_shadowed_vars_by_unit', {})
         cur_result_name = getattr(self, '_current_result_name', '')
 
@@ -142,6 +143,7 @@ class LowerToCppIRPass(Pass):
 
         return LowerContext(
             unit_name=cur_unit,
+            file_id=cur_file_id,
             parent_unit_name=getattr(self, '_current_parent_unit_name', ''),
             result_name=cur_result_name,
             entry_names=getattr(self, '_current_entry_names', set()).copy(),
@@ -162,6 +164,7 @@ class LowerToCppIRPass(Pass):
             struct_types=_build_struct_type_map(ctx_pass),
             format_labels=ctx_pass.format_labels or {},
             module_proc_map=ctx_pass.module_proc_map or {},
+            module_rename_map=ctx_pass.module_rename_map or {},
             all_call_targets=getattr(self, '_all_call_targets', set()).copy(),
         )
 
@@ -463,6 +466,9 @@ class LowerToCppIRPass(Pass):
             module_vars = ctx.module_vars or {}
             mv_list = module_vars.get(name, [])
             module_global_names = set()
+            # PARAMETER constants are already handled by ParamCollectPass →
+            # emitted at file level.  Skip them here to avoid duplicate defs.
+            param_global_names = {p[0].lower() for p in (ctx.param_globals or [])}
             # First pass: collect DATA initial values
             data_inits = {}
             for stmt in hu.body:
@@ -479,14 +485,19 @@ class LowerToCppIRPass(Pass):
                 if vname in module_global_names:
                     continue
                 module_global_names.add(vname)
+                # Skip PARAMETERs — already emitted by param_globals at file level
+                if vname in param_global_names:
+                    declared[vname] = mv_info["cpp_type"]
+                    continue
                 cpp_type = mv_info["cpp_type"]
-                is_param = mv_info.get("is_parameter", False)
                 init_val = mv_info.get("init_value")
                 # Check DATA init first (overrides default)
                 init_str = data_inits.get(vname)
-                if init_str is None and is_param and init_val is not None:
+                if init_str is None and init_val is not None:
                     if hasattr(init_val, 'value'):
                         init_str = str(init_val.value)
+                    elif isinstance(init_val, str):
+                        init_str = init_val
                 if init_str:
                     # Convert Fortran character literals to C++ string literals
                     cpp_init = _fortran_to_cpp_string(init_str) if isinstance(init_str, str) else init_str
@@ -518,6 +529,7 @@ class LowerToCppIRPass(Pass):
         # Statement function names — pre-computed by StatementFunctionPass (Pass layer)
         self._stmt_func_names: set = ctx.stmt_func_names.copy()
         self._current_unit_name = hu.name.lower() if hu.name else ""
+        self._current_file_id = file_id
         self._current_unit_params = {hp.name.lower() for hp in hu.params}
         self._current_optional_params = {hp.name.lower() for hp in hu.params if hp.is_optional}
         self._current_entry_names = {e.name.lower() for e in hu.entries}

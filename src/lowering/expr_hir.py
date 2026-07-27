@@ -79,6 +79,10 @@ class LowerContext:
     # ── Module procedure mapping ──
     module_proc_map: Dict[str, str] = field(default_factory=dict)  # proc_name → module_name
 
+    # ── Module rename map (USE rename: local → original) ──
+    file_id: str = ""  # current unit's file_id for rename map lookup
+    module_rename_map: Dict[Tuple[str, str], Dict[str, str]] = field(default_factory=dict)
+
     # ── Function call targets (for distinguishing function decls from vars) ──
     all_call_targets: Set[str] = field(default_factory=set)
 
@@ -230,6 +234,22 @@ def _extract_complex_part(v) -> str:
     return raw
 
 
+def resolve_rename(name: str, ctx: LowerContext) -> str:
+    """Resolve a USE-rename alias to its original module name.
+
+    When a program does ``use mod, only: new => old``, the local name
+    ``new`` is an alias for ``old``.  This function looks up ``name``
+    in the current unit's rename map and returns the original name
+    if found, or the original ``name`` unchanged.
+    """
+    if name and ctx.module_rename_map:
+        rkey = (ctx.file_id, ctx.unit_name)
+        unit_renames = ctx.module_rename_map.get(rkey, {})
+        if name in unit_renames:
+            return unit_renames[name]
+    return name
+
+
 # ═══════════════════════════════════════════════════════════════════
 # Variable reference
 # ═══════════════════════════════════════════════════════════════════
@@ -277,6 +297,14 @@ def _lower_variable(expr, ctx: LowerContext) -> CppExpression:
     if name in ctx.unit_params:
         return CppVariableRef(name=name)
 
+    # Resolve USE-rename alias to original module name
+    orig_name = resolve_rename(name, ctx)
+    if orig_name != name:
+        sym = ctx.global_symbols.get(orig_name)
+        if sym and sym.cpp_name:
+            return CppVariableRef(name=sym.cpp_name)
+        return CppVariableRef(name=orig_name)
+
     # Use cpp_name from global_symbols (computed by DeclResolutionPass)
     sym = ctx.global_symbols.get(name)
     if sym and sym.cpp_name:
@@ -305,7 +333,7 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
     indices: List[CppExpression] = []
     has_range = any(isinstance(i, (list, tuple)) for i in expr.indices)
 
-    name = expr.name.lower()
+    name = resolve_rename(expr.name.lower(), ctx)
     sym = ctx.global_symbols.get(name)
     # Use cpp_name from DeclResolutionPass if available
     safe_name = sym.cpp_name if sym and sym.cpp_name else _safe_array_name(name)
@@ -593,7 +621,7 @@ def _lower_function_call(expr, ctx: LowerContext) -> CppExpression:
     - Character argument hidden length parameters
     - Function pointer calls (via reinterpret_cast)
     """
-    name = expr.name.lower()
+    name = resolve_rename(expr.name.lower(), ctx)
     gs = ctx.global_symbols
     sym = gs.get(name)
 

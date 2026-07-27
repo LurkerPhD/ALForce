@@ -20,7 +20,7 @@ from src.cpp_ir.expressions import (
     CppBinaryOp, CppF2CArg,
 )
 from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType as _CppArrType
-from src.lowering.expr_hir import lower_expr, LowerContext
+from src.lowering.expr_hir import lower_expr, LowerContext, resolve_rename
 from src.abi.call_lowering import wrap_call_arg
 
 
@@ -42,7 +42,7 @@ def _lower_arg_expr(ea, ctx: LowerContext) -> CppExpression:
 def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower a HirCall to CppStatement(s) with typed ABI wrapping."""
 
-    name = stmt.name.lower()
+    name = resolve_rename(stmt.name.lower(), ctx)
 
     def _expr(a):
         return a.expr if hasattr(a, 'expr') else a

@@ -9,8 +9,10 @@ Three responsibilities (pure analysis — no transformations):
 Populates:
   - ctx.module_vars: ``Dict[str, List[Dict]]``
       module_name_lower → [{name, cpp_type, is_parameter, init_value}, ...]
-  - ctx.module_use_map: ``Dict[Tuple[str, str], List[str]]``
-      (file_id, unit_name_lower) → [var_name_lower, ...]
+   - ctx.module_use_map: ``Dict[Tuple[str, str], List[str]]``
+       (file_id, unit_name_lower) → [var_name_lower, ...]
+   - ctx.module_rename_map: ``Dict[Tuple[str, str], Dict[str, str]]``
+       (file_id, unit_name_lower) → {local_name: original_name, ...}
 """
 
 from __future__ import annotations
@@ -28,7 +30,7 @@ class ModuleUsePass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"hir_units", "global_symbols"}
-    produces: Set[str] = {"module_vars", "module_use_map", "module_proc_map"}
+    produces: Set[str] = {"module_vars", "module_use_map", "module_proc_map", "module_rename_map"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         # ── Phase 1: Collect module-level variables from HIR ──
@@ -79,6 +81,7 @@ class ModuleUsePass(Pass):
 
         # ── Phase 2: Scan AST bodies for USE statements ──
         module_use_map: Dict[Tuple[str, str], List[str]] = {}
+        module_rename_map: Dict[Tuple[str, str], Dict[str, str]] = {}
 
         files = input_data.get("files", [])
         for finfo in files:
@@ -112,7 +115,7 @@ class ModuleUsePass(Pass):
                             if isinstance(pair, (list, tuple)) and len(pair) >= 2:
                                 local_to_orig[pair[0].lower()] = pair[1].lower()
                         # Determine which original names to import
-                        only_names = set(local_to_orig.keys()) | set(local_to_orig.values())
+                        only_names = set(local_to_orig.values())
                         for mv in mod_vars:
                             if mv["name"] in only_names:
                                 imported.append(mv["name"])
@@ -120,6 +123,11 @@ class ModuleUsePass(Pass):
                             for local_n, orig_n in local_to_orig.items():
                                 if orig_n == mv["name"] and local_n not in imported:
                                     imported.append(local_n)
+                        # Store rename mapping for later resolution in lowering
+                        rkey = (file_id, uname)
+                        if rkey not in module_rename_map:
+                            module_rename_map[rkey] = {}
+                        module_rename_map[rkey].update(local_to_orig)
                     elif rename_pairs:
                         # USE with rename but no ONLY
                         imported = [mv["name"] for mv in mod_vars]
@@ -127,6 +135,13 @@ class ModuleUsePass(Pass):
                         for pair in rename_pairs:
                             if isinstance(pair, (list, tuple)) and len(pair) >= 2:
                                 imported.append(pair[0].lower())
+                        # Store rename mapping
+                        rkey = (file_id, uname)
+                        if rkey not in module_rename_map:
+                            module_rename_map[rkey] = {}
+                        for pair in rename_pairs:
+                            if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                                module_rename_map[rkey][pair[0].lower()] = pair[1].lower()
                     else:
                         # Plain USE — import all module variables
                         imported = [mv["name"] for mv in mod_vars]
@@ -140,6 +155,7 @@ class ModuleUsePass(Pass):
 
         ctx.module_vars = module_vars
         ctx.module_use_map = module_use_map
+        ctx.module_rename_map = module_rename_map
 
         # ── Phase 3: Build module_proc_map: procedure → parent module ──
         module_proc_map: Dict[str, str] = {}

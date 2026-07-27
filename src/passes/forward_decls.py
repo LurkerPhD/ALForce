@@ -38,7 +38,7 @@ class ForwardDeclPass(Pass):
     output_type = dict
     requires: Set[str] = {"global_symbols", "hir_units", "implicit_types",
                           "interface_map", "stmt_func_names", "struct_defs",
-                          "unit_implicit_rules"}
+                          "unit_implicit_rules", "module_rename_map"}
     produces: Set[str] = {"_external_fwd_decls"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -102,6 +102,14 @@ class ForwardDeclPass(Pass):
         call_targets -= set(interface_map.keys())
         call_targets -= {n.lower() for n in INTRINSIC_NAMES}
         call_targets -= BUILTIN_RUNTIME_NAMES
+        # Remove USE-rename aliases (e.g. "process => long_subroutine_name" —
+        # 'process' is a local alias, not an external function name).
+        # The rename resolution in lowering will translate it to the original name.
+        rename_map = ctx.module_rename_map or {}
+        all_alias_names = set()
+        for unit_renames in rename_map.values():
+            all_alias_names.update(unit_renames.keys())
+        call_targets -= all_alias_names
 
         # ── Build source_path → file_id map ──
         file_id_map = {}

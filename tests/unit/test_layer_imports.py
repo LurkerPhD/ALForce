@@ -27,26 +27,34 @@ def _get_imports(filepath):
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                imports.add(alias.name.split(".")[0])
+                imports.add(alias.name)
         elif isinstance(node, ast.ImportFrom):
             if node.level and node.level > 0:
-                continue  # relative imports
-            imports.add(node.module.split(".")[0] if node.module else "")
-    imports.discard("")
+                continue
+            if node.module:
+                imports.add(node.module)
     return imports
 
 
 def test_lowering_never_imports_passes():
-    """lowering/ must not import from passes/ — uses LowerContext instead."""
+    """lowering/ must not import from passes/ — uses LowerContext instead.
+
+    Exception: ``src.passes.infrastructure`` utility functions like
+    ``is_void_cpp_type`` may be imported (they are type utilities,
+    not pass logic).  Full Pass classes and pass context must not
+    be imported.
+    """
     lowering_dir = SRC / "lowering"
     violations = []
     for fpath in sorted(lowering_dir.glob("*.py")):
         for imp in _get_imports(fpath):
-            if imp.startswith("passes") or imp.startswith("src.passes"):
+            if imp.startswith("src.passes") and "infrastructure" not in imp:
+                violations.append(f"{fpath.name} -> {imp}")
+            elif imp == "passes":
                 violations.append(f"{fpath.name} -> {imp}")
     assert not violations, (
-        f"lowering/ must not import from passes/.  "
-        f"Use LowerContext (from expressions.py) instead.  "
+        f"lowering/ must not import from passes/ (except utilities).  "
+        f"Use LowerContext instead.  "
         f"Violations: {violations}"
     )
 
@@ -57,7 +65,7 @@ def test_cppir_never_imports_hir():
     violations = []
     for fpath in sorted(cppir_dir.glob("*.py")):
         for imp in _get_imports(fpath):
-            if imp.startswith("hir") or imp.startswith("src.hir"):
+            if imp.startswith("src.hir") or imp == "hir":
                 violations.append(f"{fpath.name} -> {imp}")
     assert not violations, (
         f"cpp_ir/ must not import from hir/.  "
@@ -72,7 +80,7 @@ def test_cppir_never_imports_passes():
     violations = []
     for fpath in sorted(cppir_dir.glob("*.py")):
         for imp in _get_imports(fpath):
-            if imp.startswith("passes") or imp.startswith("src.passes"):
+            if imp.startswith("src.passes") or imp == "passes":
                 violations.append(f"{fpath.name} -> {imp}")
     assert not violations, (
         f"cpp_ir/ must not import from passes/.  "
@@ -91,12 +99,32 @@ def test_passes_never_imports_lowering():
     violations = []
     for fpath in sorted(passes_dir.glob("*.py")):
         if fpath.name == "lower_to_cppir.py":
-            continue  # orchestrator — by-design delegation
+            continue
         for imp in _get_imports(fpath):
-            if imp.startswith("lowering") or imp.startswith("src.lowering"):
+            if imp.startswith("src.lowering") or imp == "lowering":
                 violations.append(f"{fpath.name} -> {imp}")
     assert not violations, (
         f"passes/ (except lower_to_cppir.py) must not import from lowering/.  "
         f"Use ctx fields to pass data between passes.  "
+        f"Violations: {violations}"
+    )
+
+
+def test_no_raw_ast_recursion_in_passes():
+    """No pass should recursively walk dict values looking for '__type__'.
+
+    This was the old pattern (dict AST).  All analysis now operates on
+    typed HIR nodes.  This pattern indicates a regression to raw AST
+    traversal.
+    """
+    passes_dir = SRC / "passes"
+    violations = []
+    for fpath in sorted(passes_dir.glob("*.py")):
+        text = fpath.read_text()
+        if 'stmt.get("__type__")' in text or 'stmt.items()' in text:
+            violations.append(fpath.name)
+    assert not violations, (
+        f"No pass should walk raw AST dict (stmt.get('__type__')).  "
+        f"Use typed HIR node isinstance() dispatch.  "
         f"Violations: {violations}"
     )

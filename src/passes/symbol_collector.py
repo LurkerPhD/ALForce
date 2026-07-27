@@ -390,7 +390,7 @@ class SymbolCollectorPass(Pass):
                 else:
                     # Map type to CppType
                     cpp_type = sym.cpp_type
-                    if cpp_type is None and ft:
+                    if cpp_type is None and ft and ft.upper() not in ("DIMENSION", "SAVE", "EXTERNAL", "NAMELIST", "PARAMETER"):
                         ft_obj = None
                         try:
                             from src.ast_nodes import FortranType

@@ -10,7 +10,6 @@ from __future__ import annotations
 from typing import Dict, List, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.passes.forward_decls import BUILTIN_RUNTIME_NAMES
 from src.hir.nodes import (HirUnitKind, HirCall, HirFunctionCall, HirStmt,
                             HirAssignment, HirIf, HirDoLoop, HirSelectCase,
                             HirWhere, HirForall, HirArithmeticIf, HirCase)
@@ -346,8 +345,6 @@ class CrossFileIncludePass(Pass):
         # Skip intrinsic subroutine/function names
         from src.ast_nodes import INTRINSIC_NAMES
         if cname_lower.upper() in INTRINSIC_NAMES:
-            return
-        if cname_lower in BUILTIN_RUNTIME_NAMES:
             return
         if cname_lower in struct_names:
             return

@@ -207,9 +207,10 @@ class LowerToCppIRPass(Pass):
             if getattr(sym, 'is_external', False) and name not in all_param_names:
                 self._all_unit_names.add(name)
         # Remove intrinsic names not defined as user subroutines
-        for intrinsic in ('flush',):
-            if intrinsic not in {hu.name.lower() for hu in h_units if hu.name}:
-                self._all_unit_names.discard(intrinsic)
+        from src.ast_nodes import INTRINSIC_NAMES as _INTRINSICS
+        for intrinsic in _INTRINSICS:
+            if intrinsic.lower() not in {hu.name.lower() for hu in h_units if hu.name}:
+                self._all_unit_names.discard(intrinsic.lower())
         # Collect call targets — per-unit AND file-level
         self._all_call_targets: Set[str] = set()
         self._per_unit_call_targets: Dict[str, Set[str]] = {}

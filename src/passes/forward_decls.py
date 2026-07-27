@@ -21,8 +21,8 @@ from src.passes.hir_utils import collect_func_calls
 
 # Names handled by lowering.call_hir._lower_builtin_runtime() — lowered to
 # direct C++ calls (fflush, std::exit, etc.), not to ABI-wrapped extern "C"
-# functions. These must NOT get forward declarations.
-BUILTIN_RUNTIME_NAMES = frozenset({"free", "flush", "fortran_flush", "exit"})
+# functions.  These are listed in INTRINSIC_NAMES in src/intrinsics.py,
+# so they are already excluded from forward declarations at line 103 below.
 
 
 class ForwardDeclPass(Pass):
@@ -101,7 +101,6 @@ class ForwardDeclPass(Pass):
         # Remove interface names — they are not real callable functions
         call_targets -= set(interface_map.keys())
         call_targets -= {n.lower() for n in INTRINSIC_NAMES}
-        call_targets -= BUILTIN_RUNTIME_NAMES
         # Remove USE-rename aliases (e.g. "process => long_subroutine_name" —
         # 'process' is a local alias, not an external function name).
         # The rename resolution in lowering will translate it to the original name.

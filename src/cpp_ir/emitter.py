@@ -901,7 +901,10 @@ def emit_translation_unit(tu: CppTranslationUnit) -> str:
             else:
                 init_str = f"({dim_args})"
         else:
-            init_str = f" = {gv.init}" if gv.init else " = {0}"
+            if gv.init and gv.init != "{0}":
+                init_str = f" = {gv.init}"
+            else:
+                init_str = " = {}"
         lines.append(f"{prefix}{emit_type(gv.type)} {gv.name}{init_str};")
     if any(gv.is_static or (gv.init and not gv.is_constexpr) for gv in tu.global_vars):
         lines.append("")

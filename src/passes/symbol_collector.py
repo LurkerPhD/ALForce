@@ -68,11 +68,13 @@ class SymbolCollectorPass(Pass):
         self._common_blocks: Dict[str, HirCommonBlock] = {}
         self._dc = DiagnosticCollector()
         self._cray_pointer_map: Dict[str, str] = {}  # pointee → pointer
+        self._extra_common_syms: Dict[tuple, HirSymbol] = {}  # (block_name, vname) for duplicated names
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         self._symbols = {}
         self._common_blocks = {}
         self._cray_pointer_map = {}
+        self._extra_common_syms = {}
         self._dc = DiagnosticCollector()
 
         flags = TypeMappingFlags(
@@ -383,26 +385,14 @@ class SymbolCollectorPass(Pass):
                 vname = vi.get("name", "").lower()
                 if not vname:
                     continue
-                # Preserve existing type/array info from prior REAL/INTEGER declarations
-                if vname in self._symbols:
-                    sym = self._symbols[vname]
-                    # Update array dimensions from COMMON declaration if present
-                    # (e.g. INTEGER vals + COMMON /com/ vals(2) → vals is array of 2)
-                    dims_raw = vi.get("dimension", [])
-                    if dims_raw:
-                        dims = self._parse_dims(dims_raw, getattr(self, '_param_values', {}))
-                        sym.is_array = len(dims) > 0
-                        if dims:
-                            sym.dimensions = dims
-                            # Update cpp_type to array type if currently scalar
-                            if sym.cpp_type and not isinstance(sym.cpp_type, CppArrayType):
-                                extents = [str(d.upper) if d.upper else "0" for d in dims]
-                                sym.cpp_type = CppArrayType(element_type=sym.cpp_type, extents=extents)
-                else:
+                # If this variable name already belongs to a DIFFERENT common block,
+                # it's a separate entity (same name, different COMMON storage).
+                # Don't overwrite the existing symbol; track it separately.
+                if vname in self._symbols and self._symbols[vname].is_common \
+                   and self._symbols[vname].common_name \
+                   and self._symbols[vname].common_name != block_name:
                     ft = vi.get("type", "")
-                    # Apply implicit typing for COMMON members without explicit types
                     if not ft:
-                        # Use explicit IMPLICIT rules if present, else apply Fortran default
                         if self._implicit_rules:
                             ft = self._implicit_rules.get(vname[0], "REAL") if vname else "REAL"
                         else:
@@ -411,13 +401,48 @@ class SymbolCollectorPass(Pass):
                     dims = self._parse_dims(dims_raw, getattr(self, '_param_values', {}))
                     cl = vi.get("char_len", 0) or length
                     cpp_type = self._decl_to_cpp(ft, kind, cl, dims, flags)
-                    sym = HirSymbol(name=vname, cpp_name=vname, cpp_type=cpp_type,
-                                    fortran_type=ft, is_array=len(dims) > 0,
-                                    dimensions=dims)
-                sym.is_common = True
-                sym.common_name = block_name
-                self._symbols[vname] = sym
-                self._unit_declared_vars.add(vname)
+                    extra_sym = HirSymbol(name=vname, cpp_name=vname, cpp_type=cpp_type,
+                                          fortran_type=ft, is_array=len(dims) > 0,
+                                          dimensions=dims, is_common=True,
+                                          common_name=block_name)
+                    self._extra_common_syms[(block_name, vname)] = extra_sym
+                    self._unit_declared_vars.add(vname)
+                else:
+                    # Preserve existing type/array info from prior REAL/INTEGER declarations
+                    if vname in self._symbols:
+                        sym = self._symbols[vname]
+                        # Update array dimensions from COMMON declaration if present
+                        # (e.g. INTEGER vals + COMMON /com/ vals(2) → vals is array of 2)
+                        dims_raw = vi.get("dimension", [])
+                        if dims_raw:
+                            dims = self._parse_dims(dims_raw, getattr(self, '_param_values', {}))
+                            sym.is_array = len(dims) > 0
+                            if dims:
+                                sym.dimensions = dims
+                                # Update cpp_type to array type if currently scalar
+                                if sym.cpp_type and not isinstance(sym.cpp_type, CppArrayType):
+                                    extents = [str(d.upper) if d.upper else "0" for d in dims]
+                                    sym.cpp_type = CppArrayType(element_type=sym.cpp_type, extents=extents)
+                    else:
+                        ft = vi.get("type", "")
+                        # Apply implicit typing for COMMON members without explicit types
+                        if not ft:
+                            # Use explicit IMPLICIT rules if present, else apply Fortran default
+                            if self._implicit_rules:
+                                ft = self._implicit_rules.get(vname[0], "REAL") if vname else "REAL"
+                            else:
+                                ft = "INTEGER" if vname and vname[0] in 'ijklmn' else "REAL"
+                        dims_raw = vi.get("dimension", [])
+                        dims = self._parse_dims(dims_raw, getattr(self, '_param_values', {}))
+                        cl = vi.get("char_len", 0) or length
+                        cpp_type = self._decl_to_cpp(ft, kind, cl, dims, flags)
+                        sym = HirSymbol(name=vname, cpp_name=vname, cpp_type=cpp_type,
+                                        fortran_type=ft, is_array=len(dims) > 0,
+                                        dimensions=dims)
+                    sym.is_common = True
+                    sym.common_name = block_name
+                    self._symbols[vname] = sym
+                    self._unit_declared_vars.add(vname)
             return
 
         if var_type == "EXTERNAL":
@@ -742,6 +767,16 @@ class SymbolCollectorPass(Pass):
                         cpp_type=sym.cpp_type,
                         is_array=sym.is_array,
                         dimensions=sym.dimensions,
+                    ))
+            # Also include extra common symbols from same-named variables in
+            # different common blocks
+            for (cb_name, vname), extra_sym in self._extra_common_syms.items():
+                if cb_name == block_name:
+                    members.append(HirCommonMember(
+                        name=vname,
+                        cpp_type=extra_sym.cpp_type,
+                        is_array=extra_sym.is_array,
+                        dimensions=extra_sym.dimensions,
                     ))
 
             # Sort by name for deterministic layout

@@ -131,7 +131,9 @@ class CommonLayoutPass(Pass):
                                         break
                             elif isinstance(d, str):
                                 has_symbolic = True
-                        if has_symbolic and sym and sym.is_array and sym.dimensions:
+                        if has_symbolic and sym and sym.is_array and sym.dimensions \
+                           and not (hasattr(sym, 'common_name') and sym.common_name \
+                                    and sym.common_name != key):
                             mdims = []
                             for d in sym.dimensions:
                                 if d.upper is not None:
@@ -145,14 +147,22 @@ class CommonLayoutPass(Pass):
                             # ([[2]] = array of 2)
                             mdims = parse_dims
                     elif sym and sym.is_array:
-                        mdims = []
-                        for d in sym.dimensions:
-                            if d.upper is not None:
-                                mdims.append([d.upper])
-                            elif d.lower is not None:
-                                mdims.append([d.lower])
-                            else:
-                                mdims.append([])
+                        # Only inherit array dimensions from global_symbols if the
+                        # symbol belongs to the SAME common block. If it belongs to
+                        # a DIFFERENT common block, it's a separate variable with
+                        # the same name — treat as scalar.
+                        if hasattr(sym, 'common_name') and sym.common_name \
+                           and sym.common_name != key:
+                            mdims = []
+                        else:
+                            mdims = []
+                            for d in sym.dimensions:
+                                if d.upper is not None:
+                                    mdims.append([d.upper])
+                                elif d.lower is not None:
+                                    mdims.append([d.lower])
+                                else:
+                                    mdims.append([])
                     else:
                         mdims = []
                 else:

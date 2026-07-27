@@ -283,12 +283,38 @@ class SymbolCollectorPass(Pass):
                 if not vname:
                     continue
                 self._unit_declared_vars.add(vname)
+                hdims = sym.dimensions if sym.is_array else []
+                # Resolve type from explicit declaration or implicit rules.
+                # sym.fortran_type may be the declaration's var_type (e.g. "COMMON")
+                # rather than an actual Fortran type — treat those as non-informative.
+                ft_raw = (sym.fortran_type or "").upper() if hasattr(sym, 'fortran_type') else ""
+                if ft_raw in ("", "COMMON", "DIMENSION", "SAVE", "EXTERNAL", "NAMELIST", "PARAMETER"):
+                    ft_sym = ""
+                else:
+                    ft_sym = ft_raw
+                cpp_type = None
+                if ft_sym and ft_sym not in ("", "INTEGER", "REAL"):
+                    try:
+                        from src.ast_nodes import FortranType
+                        from src.type_mapping import fortran_to_cpp_type
+                        ft_obj = FortranType.from_decl(ft_sym, stmt.kind, stmt.length)
+                        cpp_type = fortran_to_cpp_type(ft_obj, flags)
+                    except Exception:
+                        cpp_type = None
+                if cpp_type is None:
+                    imp_type = self._implicit_rules.get(vname[0], "REAL")
+                    if imp_type == "INTEGER":
+                        cpp_type = CppFundamentalType("f2c_integer", flags.int_width)
+                    else:
+                        cpp_type = CppFundamentalType("f2c_real", flags.real_width)
+                    ft_sym = imp_type
                 # Register in global symbols
                 existing = self._symbols.get(vname)
-                hdims = sym.dimensions if sym.is_array else []
                 if existing is None:
                     self._symbols[vname] = HirSymbol(
                         name=vname, cpp_name=vname,
+                        fortran_type=ft_sym,
+                        cpp_type=cpp_type,
                         storage_class="COMMON",
                         common_name=common_name,
                         is_common=True,
@@ -299,11 +325,15 @@ class SymbolCollectorPass(Pass):
                     existing.storage_class = "COMMON"
                     existing.common_name = common_name
                     existing.is_common = True
+                    if ft_sym and not existing.fortran_type:
+                        existing.fortran_type = ft_sym
+                    if existing.cpp_type is None:
+                        existing.cpp_type = cpp_type
                     if hdims:
                         existing.is_array = True
                         existing.dimensions = hdims
                 # Register in common block structure
-                ft = sym.fortran_type or "INTEGER"
+                ft = ft_sym
                 offset = self._common_blocks[block_name].size
                 element_size = self._fort_size(ft, flags)
                 total = element_size
@@ -314,7 +344,7 @@ class SymbolCollectorPass(Pass):
                     total *= int(size)
                 self._common_blocks[block_name].members.append(HirCommonMember(
                     name=vname,
-                    cpp_type=sym.cpp_type,
+                    cpp_type=cpp_type,
                     offset=offset,
                     is_array=sym.is_array,
                     dimensions=hdims,

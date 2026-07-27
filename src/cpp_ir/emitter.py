@@ -13,6 +13,7 @@ from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType,
     CppStringType, CppPointerType, CppNamedType,
 )
+from src.intrinsics import runtime_name as _RN
 from src.cpp_ir.nodes import (
     CppTranslationUnit, CppExternBlock,
     CppFunction, CppParam,
@@ -216,7 +217,7 @@ def _emit_write(stmt: CppWriteStmt, lines: List[str], indent: int):
 
     # ── NAMELIST write ──
     if stmt.nml_group:
-        nml_parts = [f'f2c::write_namelist({unit}, "{stmt.nml_group}")']
+        nml_parts = [f'{_RN('_WRITE_NAMELIST')}({unit}, "{stmt.nml_group}")']
         for vn in stmt.namelist_vars:
             nml_parts.append(f'.add("{vn}", {vn})')
         lines.append(I + "".join(nml_parts) + ";")
@@ -229,14 +230,14 @@ def _emit_write(stmt: CppWriteStmt, lines: List[str], indent: int):
         # OR for substring: f2c::sprintf(char_var, lo, hi, fmt), items;
         if stmt.internal_file_lo is not None and stmt.internal_file_hi is not None:
             if not fmt or fmt == "*":
-                chain = f"f2c::sprintf({stmt.internal_file}, {stmt.internal_file_lo}, {stmt.internal_file_hi})"
+                chain = f"{_RN('_SPRINTF')}({stmt.internal_file}, {stmt.internal_file_lo}, {stmt.internal_file_hi})"
             else:
-                chain = f'f2c::sprintf({stmt.internal_file}, {stmt.internal_file_lo}, {stmt.internal_file_hi}, {fmt})'
+                chain = f'{_RN('_SPRINTF')}({stmt.internal_file}, {stmt.internal_file_lo}, {stmt.internal_file_hi}, {fmt})'
         else:
             if not fmt or fmt == "*":
-                chain = f"f2c::sprintf({stmt.internal_file})"
+                chain = f"{_RN('_SPRINTF')}({stmt.internal_file})"
             else:
-                chain = f'f2c::sprintf({stmt.internal_file}, {fmt})'
+                chain = f'{_RN('_SPRINTF')}({stmt.internal_file}, {fmt})'
         item_renders = [item.render(emit_type) for item in stmt.items if item is not None]
         if item_renders:
             lines.append(I + f"{chain}, {', '.join(item_renders)};")
@@ -245,7 +246,7 @@ def _emit_write(stmt: CppWriteStmt, lines: List[str], indent: int):
         return
 
     # ── External (file) WRITE ──
-    chain = f"f2c::write({unit}"
+    chain = f"{_RN('write')}({unit}"
     if fmt and fmt != "*":
         chain += f", {fmt}"
     chain += ")"
@@ -305,7 +306,7 @@ def _emit_read(stmt: CppReadStmt, lines: List[str], indent: int):
 
     # ── NAMELIST read ──
     if stmt.nml_group:
-        nml_parts = [f'f2c::read_namelist({unit}, "{stmt.nml_group}")']
+        nml_parts = [f'{_RN('_READ_NAMELIST')}({unit}, "{stmt.nml_group}")']
         for vn in stmt.namelist_vars:
             nml_parts.append(f'.add("{vn}", {vn})')
         if stmt.iostat_var:
@@ -316,9 +317,9 @@ def _emit_read(stmt: CppReadStmt, lines: List[str], indent: int):
     # ── Internal READ ──
     if stmt.internal_file:
         if not fmt or fmt == "*":
-            chain = "f2c::sscanf(" + stmt.internal_file + ")"
+            chain = _RN("_READ_STR") + "(" + stmt.internal_file + ")"
         else:
-            chain = f"f2c::sscanf({stmt.internal_file}, {fmt})"
+            chain = f_RN("_READ_STR") + "({stmt.internal_file}, {fmt})"
         if stmt.iostat_var:
             chain += f".iostat({stmt.iostat_var})"
         item_renders = [item.render(emit_type) for item in stmt.items if item is not None]
@@ -341,7 +342,7 @@ def _emit_read(stmt: CppReadStmt, lines: List[str], indent: int):
         return
 
     # ── External (file) READ ──
-    chain = f"f2c::read({unit}"
+    chain = f"{_RN('read')}({unit}"
     if fmt and fmt != "*":
         chain += f", {fmt}"
     chain += ")"
@@ -383,11 +384,11 @@ def _emit_open(stmt: CppOpenStmt, lines: List[str], indent: int):
     """Emit an OPEN statement as a method chain."""
     I = "    " * indent
     if stmt.newunit_var:
-        parts = [f"f2c::open().newunit({stmt.newunit_var})"]
+        parts = [f"{_RN('open')}().newunit({stmt.newunit_var})"]
     elif stmt.unit:
-        parts = [f"f2c::open({stmt.unit})"]
+        parts = [f"{_RN('open')}({stmt.unit})"]
     else:
-        parts = ["f2c::open(6)"]
+        parts = [_RN("open") + "(6)"]
 
     if stmt.file_expr:
         parts.append(f".file({stmt.file_expr.render()})")
@@ -424,18 +425,18 @@ def _emit_close(stmt: CppCloseStmt, lines: List[str], indent: int):
     """Emit a CLOSE statement."""
     I = "    " * indent
     if stmt.status:
-        lines.append(I + f'f2c::close({stmt.unit}).status("{stmt.status}");')
+        lines.append(I + f'{_RN('close')}({stmt.unit}).status("{stmt.status}");')
     else:
-        lines.append(I + f"f2c::close({stmt.unit});")
+        lines.append(I + f"{_RN('close')}({stmt.unit});")
 
 
 def _emit_inquire(stmt: CppInquireStmt, lines: List[str], indent: int):
     """Emit an INQUIRE statement."""
     I = "    " * indent
     if stmt.file:
-        chain = f'f2c::inquire_file("{stmt.file}")'
+        chain = f'{_RN('_INQUIRE_FILE')}("{stmt.file}")'
     elif stmt.unit:
-        chain = f"f2c::inquire({stmt.unit})"
+        chain = f"{_RN('_INQUIRE')}({stmt.unit})"
     else:
         lines.append(I + "// INQUIRE: no unit or file")
         return
@@ -474,14 +475,14 @@ def _emit_rewind(stmt: CppRewindStmt, lines: List[str], indent: int):
     has_iostat = bool(stmt.iostat_var)
     if has_err:
         # Use builder with exec() so goto can check result in caller scope
-        chain = f"f2c::rewind({stmt.unit})"
+        chain = f"{_RN('rewind')}({stmt.unit})"
         if has_iostat:
             chain += f".iostat({stmt.iostat_var})"
         lines.append(I + f"if (!{chain}.exec()) goto label_{stmt.err_label};")
     elif has_iostat:
-        lines.append(I + f"f2c::rewind({stmt.unit}).iostat({stmt.iostat_var});")
+        lines.append(I + f"{_RN('rewind')}({stmt.unit}).iostat({stmt.iostat_var});")
     else:
-        lines.append(I + f"f2c::rewind({stmt.unit});")
+        lines.append(I + f"{_RN('rewind')}({stmt.unit});")
 
 
 def _emit_backspace(stmt: CppBackspaceStmt, lines: List[str], indent: int):
@@ -491,20 +492,20 @@ def _emit_backspace(stmt: CppBackspaceStmt, lines: List[str], indent: int):
     has_iostat = bool(stmt.iostat_var)
     if has_err:
         # Use builder with exec() so goto can check result in caller scope
-        chain = f"f2c::backspace({stmt.unit})"
+        chain = f"{_RN('backspace')}({stmt.unit})"
         if has_iostat:
             chain += f".iostat({stmt.iostat_var})"
         lines.append(I + f"if (!{chain}.exec()) goto label_{stmt.err_label};")
     elif has_iostat:
-        lines.append(I + f"f2c::backspace({stmt.unit}).iostat({stmt.iostat_var});")
+        lines.append(I + f"{_RN('backspace')}({stmt.unit}).iostat({stmt.iostat_var});")
     else:
-        lines.append(I + f"f2c::backspace({stmt.unit});")
+        lines.append(I + f"{_RN('backspace')}({stmt.unit});")
 
 
 def _emit_endfile(stmt: CppEndfileStmt, lines: List[str], indent: int):
     """Emit an ENDFILE statement."""
     I = "    " * indent
-    lines.append(I + f"f2c::endfile({stmt.unit});")
+    lines.append(I + f"{_RN('endfile')}({stmt.unit});")
 
 
 def _emit_where(stmt: CppWhereStmt, lines: List[str], indent: int):

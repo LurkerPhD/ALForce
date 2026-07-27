@@ -32,7 +32,7 @@ class CommonLoweringPass(Pass):
     description = "Build CppCommonBlock IR from computed layouts"
     input_type = dict
     output_type = dict
-    requires: Set[str] = {"common_layouts", "implicit_types", "global_symbols"}
+    requires: Set[str] = {"common_layouts", "implicit_types", "global_symbols", "equiv_groups"}
     produces: Set[str] = {"common_blocks_ir"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -40,6 +40,7 @@ class CommonLoweringPass(Pass):
         layouts = ctx.common_layouts or {}
         implicit_types = ctx.implicit_types or {}
         global_symbols = ctx.global_symbols or {}
+        equiv_groups_all = ctx.equiv_groups or {}
 
         common_blocks: List[CppCommonBlock] = []
 
@@ -68,16 +69,122 @@ class CommonLoweringPass(Pass):
                     lower_bounds=[str(self._dim_lower(d)) for d in dims],
                 ))
 
+            # Adjust COMMON block size for EQUIVALENCE: if any equivalence
+            # group references a member of this COMMON block, compute the
+            # max byte extent needed across all aliases.
+            block_member_names = {m["name"].lower() for m in layout.get("members", [])}
+            base_size = layout.get("size", 0)
+            max_extent = base_size
+            for _groups in equiv_groups_all.values():
+                for group in _groups:
+                    if not group:
+                        continue
+                    _common_idx = -1
+                    for mi, member in enumerate(group):
+                        mname = member.get("name", "").lower() if isinstance(member, dict) else ""
+                        if mname in block_member_names:
+                            _common_idx = mi
+                            break
+                    if _common_idx < 0:
+                        continue
+                    comm_member = group[_common_idx] if isinstance(group[_common_idx], dict) else {}
+                    comm_name = comm_member.get("name", "").lower()
+                    comm_indices = comm_member.get("indices", [])
+                    comm_gs = global_symbols.get(comm_name)
+                    comm_elem_size = self._get_elem_size(comm_gs, flags)
+                    comm_first_idx = self._parse_int_index(comm_indices, 0, 1)
+                    for mi, member in enumerate(group):
+                        if mi == _common_idx:
+                            continue
+                        if not isinstance(member, dict):
+                            continue
+                        mname = member.get("name", "").lower()
+                        mindices = member.get("indices", [])
+                        mgs = global_symbols.get(mname)
+                        m_elem_size = self._get_elem_size(mgs, flags)
+                        m_first_idx = self._parse_int_index(mindices, 0, 1)
+                        # Compute byte offset from COMMON member to this alias
+                        byte_off = (m_first_idx - comm_first_idx) * m_elem_size
+                        # Compute COMMON member's own base offset within the block
+                        comm_base_off = (comm_first_idx - 1) * comm_elem_size
+                        total_off = comm_base_off + byte_off
+                        if total_off < 0:
+                            total_off = 0
+                        # Compute total byte size of this alias
+                        alias_byte_size = self._alias_byte_extent(mgs, flags)
+                        if alias_byte_size > 0:
+                            extent = total_off + alias_byte_size
+                            if extent > max_extent:
+                                max_extent = extent
+            cb_size = max_extent
+
             cb = CppCommonBlock(
                 name=block_key,
                 cpp_name=cpp_name,
-                size=layout.get("size", 0),
+                size=cb_size,
                 members=members,
             )
             common_blocks.append(cb)
 
         ctx.common_blocks_ir = common_blocks
         return PassResult.success(input_data)
+
+    @staticmethod
+    def _get_elem_size(gs_sym, flags: TypeMappingFlags) -> int:
+        """Get element byte size from a global symbol or default."""
+        if gs_sym and hasattr(gs_sym, 'cpp_type') and gs_sym.cpp_type:
+            ct = gs_sym.cpp_type
+            if hasattr(ct, 'element_type'):
+                ct = ct.element_type
+            if hasattr(ct, 'size'):
+                return ct.size
+            if hasattr(ct, 'name'):
+                if ct.name in ('f2c_integer', 'f2c_logical'):
+                    return flags.int_width
+                if ct.name in ('f2c_real',):
+                    return flags.real_width
+                if ct.name in ('f2c_double',):
+                    return 8
+                if ct.name in ('f2c_i8',):
+                    return 8
+        return flags.int_width
+
+    @staticmethod
+    def _parse_int_index(indices, default, default2) -> int:
+        """Extract first integer index from indices list, with fallback."""
+        if indices and len(indices) > 0:
+            v = indices[0]
+            if isinstance(v, (int, float)):
+                return int(v)
+            if isinstance(v, dict):
+                return int(v.get("value", default2))
+        return default2
+
+    @staticmethod
+    def _alias_byte_extent(gs_sym, flags: TypeMappingFlags) -> int:
+        """Compute total byte extent of an alias variable."""
+        if not gs_sym:
+            return 0
+        elem_size = CommonLoweringPass._get_elem_size(gs_sym, flags)
+        if getattr(gs_sym, 'is_array', False) and getattr(gs_sym, 'dimensions', None):
+            total_elems = 1
+            for d in gs_sym.dimensions:
+                try:
+                    if d.upper is not None and d.lower is not None:
+                        sz = d.upper - d.lower + 1
+                    elif d.upper is not None:
+                        sz = d.upper
+                    else:
+                        sz = 1
+                    if sz < 1:
+                        sz = 1
+                    total_elems *= int(sz)
+                except (ValueError, TypeError):
+                    total_elems = 0
+                    break
+            if total_elems > 0:
+                return total_elems * elem_size
+        return elem_size
 
     # ── Type resolution ───────────────────────────────────────
 

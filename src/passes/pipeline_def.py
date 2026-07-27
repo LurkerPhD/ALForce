@@ -88,8 +88,8 @@ def create_full_pipeline() -> PassPipeline:
 
             # ── Phase 2: Cross-unit analysis (11 passes) ──
             CommonLayoutPass(),            # 7  COMMON byte offsets and member types
-            CommonLoweringPass(),          # 8  COMMON → CppIR nodes
-            EquivAnalyzerPass(),           # 9  EQUIVALENCE group collection
+            EquivAnalyzerPass(),           # 8  EQUIVALENCE group collection
+            CommonLoweringPass(),          # 9  COMMON → CppIR nodes (after equiv)
             BlockDataPass(),               # 10 BlockData DATA init
             TypeDeclPass(),                # 11 type declaration collection
             DeclResolutionPass(),          # 12 resolve all decls → HirSymbol.cpp_type

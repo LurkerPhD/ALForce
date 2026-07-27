@@ -285,20 +285,25 @@ class SymbolCollectorPass(Pass):
                 self._unit_declared_vars.add(vname)
                 # Register in global symbols
                 existing = self._symbols.get(vname)
+                hdims = sym.dimensions if sym.is_array else []
                 if existing is None:
                     self._symbols[vname] = HirSymbol(
                         name=vname, cpp_name=vname,
                         storage_class="COMMON",
                         common_name=common_name,
                         is_common=True,
+                        is_array=len(hdims) > 0,
+                        dimensions=hdims,
                     )
                 else:
                     existing.storage_class = "COMMON"
                     existing.common_name = common_name
                     existing.is_common = True
+                    if hdims:
+                        existing.is_array = True
+                        existing.dimensions = hdims
                 # Register in common block structure
                 ft = sym.fortran_type or "INTEGER"
-                hdims = sym.dimensions if sym.is_array else []
                 offset = self._common_blocks[block_name].size
                 element_size = self._fort_size(ft, flags)
                 total = element_size

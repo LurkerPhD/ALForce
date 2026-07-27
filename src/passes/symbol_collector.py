@@ -160,6 +160,8 @@ class SymbolCollectorPass(Pass):
                 return left * right
             if op == "/":
                 return left // right if right != 0 else None
+            if op == "**":
+                return left ** right
             return None
         return None
 
@@ -463,36 +465,48 @@ class SymbolCollectorPass(Pass):
                             ir_type_name = self._implicit_rules.get(vname[0], "REAL") if vname else "REAL"
                             elem_type = self._fort_to_cpp(ir_type_name, 0, flags)
                             sym.cpp_type = elem_type
-                        if elem_type and not isinstance(elem_type, CppArrayType):
-                            extents = []
-                            for d in dims:
-                                if d.dim_expr == "*":
-                                    extents.append("0")
-                                elif d.upper is not None:
-                                    extents.append(str(d.upper))
-                                else:
-                                    extents.append("1")
-                            is_assumed = any(d.dim_expr == "*" for d in dims)
-                            sym.cpp_type = CppArrayType(element_type=elem_type, extents=extents,
-                                                        is_assumed_size=is_assumed)
+                            if elem_type and not isinstance(elem_type, CppArrayType):
+                                extents = []
+                                lower_bounds = []
+                                for d in dims:
+                                    if d.dim_expr == "*":
+                                        extents.append("0")
+                                        lower_bounds.append("1")
+                                    elif d.upper is not None:
+                                        _lb = d.lower if d.lower is not None else 1
+                                        extents.append(str(d.upper - _lb + 1))
+                                        lower_bounds.append(str(_lb))
+                                    else:
+                                        extents.append(d.dim_expr if d.dim_expr else "1")
+                                        lower_bounds.append("1")
+                                is_assumed = any(d.dim_expr == "*" for d in dims)
+                                sym.cpp_type = CppArrayType(element_type=elem_type, extents=extents,
+                                                            lower_bounds=lower_bounds,
+                                                            is_assumed_size=is_assumed)
                     else:
                         # Create symbol with default type; ImplicitResolverPass will refine
                         ir_type_name = self._implicit_rules.get(vname[0], "REAL") if vname else "REAL"
                         elem_type = self._fort_to_cpp(ir_type_name, 0, flags)
                         extents = []
+                        lower_bounds = []
                         for d in dims:
                             if d.dim_expr == "*":
                                 extents.append("0")
+                                lower_bounds.append("1")
                             elif d.upper is not None:
-                                extents.append(str(d.upper))
+                                _lb = d.lower if d.lower is not None else 1
+                                extents.append(str(d.upper - _lb + 1))
+                                lower_bounds.append(str(_lb))
                             else:
-                                extents.append("0")
+                                extents.append(d.dim_expr if d.dim_expr else "0")
+                                lower_bounds.append("1")
                         is_assumed = any(d.dim_expr == "*" for d in dims)
                         sym = HirSymbol(name=vname, cpp_name=vname,
                                         is_array=True, dimensions=dims,
                                         cpp_type=CppArrayType(
                                             element_type=elem_type,
                                             extents=extents,
+                                            lower_bounds=lower_bounds,
                                             is_assumed_size=is_assumed))
                         self._symbols[vname] = sym
             return

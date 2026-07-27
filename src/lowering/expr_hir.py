@@ -401,6 +401,23 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
     from src.cpp_ir.cpp_types import CppArrayType as _CAT
     _cpp_t = getattr(sym, 'cpp_type', None) if sym else None
     is_param = name in ctx.unit_params
+
+    # ── Helper: flatten multi-dimensional indices for C-style [] access ──
+    # Fortran is column-major: first index varies fastest.
+    # C++ [] only accepts one index — compute flat index using dim extents.
+    def _flatten_adj(adj, extents):
+        if len(adj) <= 1:
+            return adj
+        flat = adj[0].render()
+        stride = "1"
+        for d in range(1, len(adj)):
+            ext = extents[d-1] if d-1 < len(extents) else "1"
+            if ext in ("0", "*", ""):
+                ext = "1"
+            stride = f"({stride}) * ({ext})"
+            flat = f"({adj[d].render()}) * ({stride}) + ({flat})"
+        return [CppLiteral(value=flat)]
+
     use_cstyle = (
         _cpp_t is None
         or (not isinstance(_cpp_t, _CAT)
@@ -420,6 +437,7 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
         # always uses the original param name (e.g. date).
         # For assumed-size array params (raw T* pointer), use name[idx-1]
         # directly instead of (&name)[idx-1].
+        _param_extents: List[str] = []
         if is_param:
             # Check is_assumed_size from the param's HirParam.cpp_type
             # (more reliable than the global_symbol which may be overwritten
@@ -434,6 +452,7 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
                             if isinstance(_p_type, _CAT):
                                 is_assumed_ptr = getattr(_p_type, 'is_assumed_size', False)
                                 _param_is_arr = True
+                                _param_extents = _p_type.extents
                             break
                     break
             if not is_assumed_ptr:
@@ -443,7 +462,8 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
                     and getattr(_cpp_t, 'is_assumed_size', False)
                 )
             if is_assumed_ptr:
-                return CppArrayRef(name=name, indices=adj_indices)
+                _ext = _param_extents or (getattr(_cpp_t, 'extents', []) if isinstance(_cpp_t, _CAT) else [])
+                return CppArrayRef(name=name, indices=_flatten_adj(adj_indices, _ext))
             # Non-assumed-size array params are wrapped in f2c::arr by
             # the void* deref block → use operator() via CppFortranArrayRef.
             # Use HirParam type (more reliable than global_symbols which may
@@ -453,7 +473,8 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
             if _param_is_arr:
                 return CppFortranArrayRef(name=safe_name, indices=indices)
             return CppArrayRef(name=f"(&{name})", indices=adj_indices)
-        return CppArrayRef(name=safe_name, indices=adj_indices)
+        _ext = getattr(_cpp_t, 'extents', []) if isinstance(_cpp_t, _CAT) else []
+        return CppArrayRef(name=safe_name, indices=_flatten_adj(adj_indices, _ext))
 
     return CppFortranArrayRef(
         name=safe_name,

@@ -92,5 +92,33 @@ class SaveParamPass(Pass):
                     continue
                 sym.is_save = True
 
+        # DATA statements implicitly imply SAVE (Fortran standard).
+        # Variables initialized via DATA retain their values across calls.
+        for stmt in body:
+            if not isinstance(stmt, dict):
+                continue
+            if stmt.get("__type__") != "DataStmt":
+                continue
+            for t in stmt.get("targets", []):
+                vname = None
+                if isinstance(t, str):
+                    vname = t.lower()
+                elif isinstance(t, dict):
+                    tt = t.get("__type__", "")
+                    if tt == "Identifier":
+                        vname = t.get("name", "").lower()
+                    elif tt == "ArrayRef":
+                        vname = t.get("name", "").lower()
+                    elif tt == "SubstringRef":
+                        inner = t.get("target", {})
+                        if isinstance(inner, dict):
+                            vname = inner.get("name", "").lower()
+                    elif tt == "ImpliedDo":
+                        body_n = t.get("body", {})
+                        if isinstance(body_n, dict):
+                            vname = body_n.get("name", "").lower()
+                if vname and vname in ctx.global_symbols:
+                    ctx.global_symbols[vname].is_save = True
+
         for child in unit.get("contains", []):
             self._scan(child, ctx)

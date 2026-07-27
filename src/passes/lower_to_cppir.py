@@ -573,7 +573,8 @@ class LowerToCppIRPass(Pass):
             # Stash shared labels into the flow_info dict for lowering access
             self._do_flow_by_key['_shared'] = self._shared_terminal_labels
 
-        # ── Pre-populate function params → don't re-declare them ──
+        # ── Clear per-unit DATA init mapping ──
+        ctx._local_data_inits = {}
 
         # ── Pre-populate function params → don't re-declare them ──
         for hp in hu.params:
@@ -893,7 +894,7 @@ class LowerToCppIRPass(Pass):
                                 right=CppLiteral(value=local_data_inits[s.name.lower()]))))
                         else:
                             s.is_static = True
-                            s.init = local_data_inits[s.name.lower()]
+                            s.init_expr = CppLiteral(value=local_data_inits[s.name.lower()])
                             new_body.append(s)
                     elif isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
                         # Dedup: skip simple `name = literal;` already covered by DATA init
@@ -1143,6 +1144,13 @@ class LowerToCppIRPass(Pass):
                 is_common = tsym is not None and getattr(tsym, 'is_common', False)
                 if is_common and hu.kind not in (HirUnitKind.PROGRAM, HirUnitKind.BLOCK_DATA):
                     self._collect_common_data(ctx, pair, target_base)
+                elif (not is_common and hu.kind not in
+                      (HirUnitKind.PROGRAM, HirUnitKind.BLOCK_DATA, HirUnitKind.MODULE)
+                      and pair.target == target_base and pair.value and not pair.array_values):
+                    lctx = self._build_lower_ctx()
+                    val_cpp = lower_expr(pair.value, lctx)
+                    if val_cpp is not None:
+                        ctx._local_data_inits[target_base] = val_cpp.render()
 
         # ── Delegate to stmt_hir ──
         flow_info = getattr(self, '_unit_flow', {}) or {}

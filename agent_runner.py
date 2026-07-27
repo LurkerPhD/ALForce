@@ -13,6 +13,7 @@
 """
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -105,7 +106,10 @@ def _run_opencode(prompt: str, env: Optional[dict] = None,
                   cwd: Optional[str] = None,
                   continue_session: bool = True) -> int:
     """调用 opencode run 非交互模式。"""
-    cmd = ["opencode", "run", prompt, "--format", "default"]
+    opencode_path = os.path.expanduser("~/.opencode/bin/opencode")
+    if not os.path.isfile(opencode_path):
+        opencode_path = "opencode"
+    cmd = [opencode_path, "run", prompt, "--format", "default", "--auto"]
     if continue_session:
         cmd.append("--continue")
     print(f"Running opencode with cmd: {' '.join(cmd)}")

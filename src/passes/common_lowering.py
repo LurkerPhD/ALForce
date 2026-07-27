@@ -14,7 +14,6 @@ from __future__ import annotations
 from typing import Dict, List, Any
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.diagnostics import DiagnosticCollector
 from src.cpp_ir.nodes import CppCommonBlock, CppCommonMember
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppStringType,
@@ -37,7 +36,6 @@ class CommonLoweringPass(Pass):
     produces: Set[str] = {"common_blocks_ir"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
-        dc = DiagnosticCollector()
         flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width)
         layouts = ctx.common_layouts or {}
         implicit_types = ctx.implicit_types or {}

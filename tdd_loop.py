@@ -115,9 +115,9 @@ def find_first_todo(todo_path: str = "todo.md") -> Optional[list]:
 
 def main():
     ap = argparse.ArgumentParser(description="DeepF2C 迭代修复循环")
-    ap.add_argument("--agent", default="copilot",
+    ap.add_argument("--agent", default="opencode",
                     choices=("copilot", "codex", "claude", "opencode"),
-                    help='后端 agent: copilot、codex、claude 或 opencode (默认: copilot)')
+                    help='后端 agent: copilot、codex、claude 或 opencode (默认: opencode)')
     args = ap.parse_args()
     me = subprocess.run(
         ['git', 'config', 'user.name'], capture_output=True, text=True,

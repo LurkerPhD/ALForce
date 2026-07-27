@@ -289,7 +289,7 @@ class LowerToCppIRPass(Pass):
         ctx._lower_errors = errors
         if errors:
             return PassResult.failure(self._dc, partial_output=input_data)
-        return PassResult.success(input_data)
+        return PassResult.success(input_data, diagnostics=self._dc)
 
     # ── Path 1: Direct HIR lowering ──────────────────────────────────
 

@@ -36,7 +36,7 @@ class CppExpression:
 class CppLiteral(CppExpression):
     """A literal value (number, string, etc.)"""
     value: str = ""
-    lit_type: str = "INTEGER"
+    lit_type: str = ""
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
         return self.value

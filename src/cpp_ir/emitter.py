@@ -316,9 +316,9 @@ def _emit_read(stmt: CppReadStmt, lines: List[str], indent: int):
     # ── Internal READ ──
     if stmt.internal_file:
         if not fmt or fmt == "*":
-            chain = f"f2c::read_str({stmt.internal_file})"
+            chain = "f2c::sscanf(" + stmt.internal_file + ")"
         else:
-            chain = f'f2c::read_str({stmt.internal_file}, {fmt})'
+            chain = f"f2c::sscanf({stmt.internal_file}, {fmt})"
         if stmt.iostat_var:
             chain += f".iostat({stmt.iostat_var})"
         item_renders = [item.render(emit_type) for item in stmt.items if item is not None]

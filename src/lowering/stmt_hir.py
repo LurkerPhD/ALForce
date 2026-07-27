@@ -581,14 +581,17 @@ def _lower_hir_do(stmt, hu, ctx: LowerContext, declared: dict,
         body = [s for s in body if not (isinstance(s, CppLabel) and s.label == stmt.terminal_label)]
 
     # Helper: wrap for-construct in construct-name labels for CYCLE/EXIT.
-    # For counted DO (for-loop):  { loop; f2c_exit_{name}: ; } f2c_continue_{name}: ;
-    #   - EXIT goto f2c_exit_{name} → exits scoped loop
-    #   - CYCLE goto f2c_continue_{name} → goes past scope (pre-existing, may be suboptimal for FOR)
+    # For counted DO (for-loop):  { loop; f2c_continue_{name}: ; } f2c_exit_{name}: ;
+    #   - EXIT  goto f2c_exit_{name}  → jumps past loop
+    #   - CYCLE goto f2c_continue_{name} → jumps to end of for-body → next iteration
     def _wrap_construct_name_for(stmts: List[CppStatement], cname: str) -> List[CppStatement]:
         if not cname:
             return stmts
+        for s in stmts:
+            if isinstance(s, CppFor):
+                s.body.append(CppLabel(name=f"f2c_continue_{cname}"))
         scope_body = stmts + [CppLabel(name=f"f2c_exit_{cname}"), CppExprStmt(expr_obj=CppLiteral(value=""))]
-        return [CppCompound(stmts=scope_body), CppLabel(name=f"f2c_continue_{cname}")]
+        return [CppCompound(stmts=scope_body)]
 
     # Helper: wrap while-construct in construct-name labels for CYCLE/EXIT.
     # For while loops:  f2c_continue_{name}: ; while(...){ } f2c_exit_{name}: ;

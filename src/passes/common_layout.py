@@ -39,7 +39,7 @@ class CommonLayoutPass(Pass):
             self._scan_hir_unit(hu, layouts, flags, symbols)
 
         ctx.common_layouts = layouts
-        return PassResult.success(input_data)
+        return PassResult.success(input_data, diagnostics=self._dc)
 
     def _scan_hir_unit(self, hu, layouts: Dict[str, dict],
                         flags: TypeMappingFlags, symbols: dict = None):

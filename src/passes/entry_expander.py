@@ -54,7 +54,7 @@ class EntryExpanderPass(Pass):
             self._dc.note("N002",
                 f"Found {total_entries} ENTRY point(s) in {len(entry_info)} unit(s)")
 
-        return PassResult.success(input_data)
+        return PassResult.success(input_data, diagnostics=self._dc)
 
     def _scan_hir_unit(self, hu, result: Dict[tuple, List[dict]]):
         """Scan a HIR unit for ENTRY points."""

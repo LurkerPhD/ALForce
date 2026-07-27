@@ -110,7 +110,7 @@ class ImplicitResolverPass(Pass):
             else:
                 hu.return_type = CppFundamentalType("f2c_real", 4)
 
-        return PassResult.success(input_data)
+        return PassResult.success(input_data, diagnostics=self._dc)
 
     def _resolve_hir_unit(self, hu,
                            result: Dict[tuple, Dict[str, CppType]],

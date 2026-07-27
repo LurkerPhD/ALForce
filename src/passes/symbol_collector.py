@@ -102,7 +102,7 @@ class SymbolCollectorPass(Pass):
             for name, cb in self._common_blocks.items()
         }
 
-        return PassResult.success(input_data)
+        return PassResult.success(input_data, diagnostics=self._dc)
 
     # ── HIR-based unit collection ───────────────────────────
 

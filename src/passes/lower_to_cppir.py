@@ -253,7 +253,7 @@ class LowerToCppIRPass(Pass):
             ctx._cpp_units = []
             ctx._shared_headers = {}
             ctx._lower_errors = [("<pipeline>", "No HIR units")]
-            return PassResult.success(input_data)
+            return PassResult.failure(self._dc, partial_output=input_data)
 
         cpp_units, errors = self._lower_hir_units(ctx, input_data)
 
@@ -447,7 +447,11 @@ class LowerToCppIRPass(Pass):
                 constructor_functions=ctx.blockdata_constructors or [],
             )
             # ── Validate IR (2.11: errors are fatal, not warnings) ──
-            validate_translation_unit(tu)
+            v_diags = validate_translation_unit(tu)
+            if v_diags:
+                for d in v_diags:
+                    self._dc.emit(d)
+                    errors.append((source_path, f"IR validation {d.code}: {d.message}"))
             cpp_units.append(tu)
 
         return cpp_units, errors

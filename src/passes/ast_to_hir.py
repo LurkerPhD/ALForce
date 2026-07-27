@@ -184,7 +184,7 @@ class FortranASTToHIRPass(Pass):
 
         ctx.hir_units = all_units
         self._dc.note("N003", f"Converted {len(all_units)} unit(s) to typed HIR")
-        return PassResult.success(input_data)
+        return PassResult.success(input_data, diagnostics=self._dc)
 
     # ═══════════════════════════════════════════════════════════════
     # Unit conversion

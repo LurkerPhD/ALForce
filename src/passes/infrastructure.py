@@ -34,7 +34,22 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple, Type, TYPE_CHECKING
 
-from src.diagnostics import DiagnosticCollector
+from src.diagnostics import DiagnosticCollector, Diagnostic
+
+
+def _absorb(dst: DiagnosticCollector, src: DiagnosticCollector) -> None:
+    """Copy diagnostic records from ``src`` into ``dst``.
+
+    Uses the public ``emit`` interface on ``DiagnosticCollector`` so that
+    internal storage representation changes do not break this.
+    """
+    if src is None or src is dst:
+        return
+    for d in list(getattr(src, 'diagnostics', []) or []):
+        try:
+            dst.emit(d)
+        except Exception:
+            pass
 
 if TYPE_CHECKING:
     from src.hir.nodes import HirUnit, HirSymbol
@@ -76,13 +91,20 @@ class PassResult:
     diagnostics: DiagnosticCollector = field(default_factory=DiagnosticCollector)
 
     @classmethod
-    def success(cls, output: Any) -> 'PassResult':
-        return cls(ok=True, output=output)
+    def success(cls, output: Any,
+                diagnostics: Optional[DiagnosticCollector] = None) -> 'PassResult':
+        return cls(ok=True, output=output,
+                   diagnostics=diagnostics or DiagnosticCollector())
 
     @classmethod
     def failure(cls, diagnostics: DiagnosticCollector,
                 partial_output: Any = None) -> 'PassResult':
         return cls(ok=False, output=partial_output, diagnostics=diagnostics)
+
+    def diagnostics_nonempty(self) -> bool:
+        """True if this result carries any diagnostic records."""
+        d = self.diagnostics
+        return bool(getattr(d, 'diagnostics', None))
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -319,6 +341,7 @@ class PassPipeline:
         self._completed = set()
         self._produced = {"parse_result"}  # initial input is always available
         data = initial_input
+        agg_dc = DiagnosticCollector()
         for i, p in enumerate(self.passes):
             # Check dependencies
             unmet = self._unmet_deps(p)
@@ -334,6 +357,8 @@ class PassPipeline:
             if self.debug:
                 self._dump_debug_snapshot(p.name, i, ctx, data)
             result = p.run(ctx, data)
+            if result.diagnostics is not None:
+                _absorb(agg_dc, result.diagnostics)
             if not result.ok and fail_fast:
                 return result
             self._completed.add(p.name)
@@ -344,7 +369,7 @@ class PassPipeline:
             if self.purge_ast_after_n_passes and i == self.purge_ast_after_n_passes - 1:
                 ctx._purge_ast_after_hir_conversion(data)
                 data = None  # AST consumed; Phase 2+ passes MUST use ctx.hir_units
-        return PassResult.success(data)
+        return PassResult.success(data, diagnostics=agg_dc)
 
     def _unmet_deps(self, p: Pass) -> Set[str]:
         """Return set of required ctx fields that have not yet been produced."""
@@ -380,18 +405,19 @@ class PassPipeline:
         # Collect dumpable ctx attributes (summary counts, not full data)
         ctx_summary = {}
         for key in sorted(dir(ctx)):
-            if key.startswith('_'):
-                val = getattr(ctx, key, None)
-                if val is None:
-                    continue
-                if isinstance(val, dict):
-                    ctx_summary[key] = f"<dict len={len(val)}>"
-                elif isinstance(val, list):
-                    ctx_summary[key] = f"<list len={len(val)}>"
-                elif isinstance(val, (str, int, float, bool)):
-                    ctx_summary[key] = val
-                else:
-                    ctx_summary[key] = f"<{type(val).__name__}>"
+            if key.startswith('__'):
+                continue
+            val = getattr(ctx, key, None)
+            if val is None or callable(val):
+                continue
+            if isinstance(val, dict):
+                ctx_summary[key] = f"<dict len={len(val)}>"
+            elif isinstance(val, list):
+                ctx_summary[key] = f"<list len={len(val)}>"
+            elif isinstance(val, (str, int, float, bool)):
+                ctx_summary[key] = val
+            else:
+                ctx_summary[key] = f"<{type(val).__name__}>"
         dump = {
             "pass": pass_name,
             "index": idx,

@@ -6,7 +6,7 @@ Eliminates duplicate pipeline definitions.
 
 Pipeline::
 
-    Fortran AST (dict) → [28 passes] → C++ source text (ctx._emitted)
+    Fortran AST (dict) → [33 passes] → C++ source text (ctx._emitted)
 
 Adding a new pass?  Add it ONCE here and all consumers pick it up.
 """

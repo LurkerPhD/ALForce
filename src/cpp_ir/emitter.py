@@ -107,6 +107,13 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int):
 
     comment = f"  // {stmt.comment}" if stmt.comment else ""
     lines.append("    " * indent + f"{prefix}{cpp_type_str} {stmt.name}{init};{comment}")
+    # Non-standard lower bounds → emit set_lbound calls after declaration
+    if isinstance(cpp_type, CppArrayType) and cpp_type.extents:
+        lbs = cpp_type.lower_bounds
+        if lbs and any(lb != "1" for lb in lbs):
+            for dim_idx, lb in enumerate(lbs):
+                if lb != "1":
+                    lines.append("    " * indent + f"{stmt.name}.set_lbound({dim_idx}, {lb});")
 
 
 def _emit_for(stmt: CppFor, lines: List[str], indent: int):

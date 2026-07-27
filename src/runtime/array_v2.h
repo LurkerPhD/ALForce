@@ -137,9 +137,8 @@ struct arr {
     // ── Ownership query ──
     bool _is_view() const { return _view_ptr != nullptr; }
 
-    // ── 1-based Fortran indexing ──
+    // ── 1-based Fortran indexing (also provides flat access for any ND) ──
     T& operator()(int i) {
-        static_assert(N == 1, "1-arg call requires 1D array");
         int _idx = i - _lb[0];
         if (_is_view()) {
             if (_idx < 0) { static T _sink{}; return _sink; }
@@ -149,7 +148,6 @@ struct arr {
         return _data.data()[_idx];
     }
     const T& operator()(int i) const {
-        static_assert(N == 1, "1-arg call requires 1D array");
         int _idx = i - _lb[0];
         if (_is_view()) {
             if (_idx < 0) { static T _sink{}; return _sink; }

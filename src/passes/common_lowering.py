@@ -59,12 +59,14 @@ class CommonLoweringPass(Pass):
                 else:
                     cpp_type = self._resolve_type(mname, m.get("fortran_type", "REAL"),
                                                    implicit_types, flags)
+                dims = m.get("dimensions", [])
                 members.append(CppCommonMember(
                     name=mname,
                     type=cpp_type,
                     offset=m.get("offset", 0),
-                    is_array=bool(m.get("dimensions")),
-                    array_extents=[str(self._dim_size(d)) for d in m.get("dimensions", [])],
+                    is_array=bool(dims),
+                    array_extents=[str(self._dim_size(d)) for d in dims],
+                    lower_bounds=[str(self._dim_lower(d)) for d in dims],
                 ))
 
             cb = CppCommonBlock(
@@ -123,4 +125,13 @@ class CommonLoweringPass(Pass):
                 return int(d[-1])
         if isinstance(d, (int, float)):
             return int(d)
+        return 1
+
+    @staticmethod
+    def _dim_lower(d) -> int:
+        """Extract lower bound from a dimension descriptor (default 1)."""
+        if isinstance(d, list) and len(d) >= 2:
+            lo = d[0]
+            if isinstance(lo, (int, float)):
+                return int(lo)
         return 1

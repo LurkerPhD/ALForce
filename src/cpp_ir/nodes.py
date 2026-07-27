@@ -293,6 +293,7 @@ class CppCommonMember:
     offset: int = 0
     is_array: bool = False
     array_extents: List[str] = field(default_factory=list)
+    lower_bounds: List[str] = field(default_factory=list)
 
 
 # ═══════════════════════════════════════════════════════════════════

@@ -26,7 +26,7 @@ class CharLenPass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"global_symbols", "hir_units"}
-    produces: Set[str] = {"assumed_char_params"}
+    produces: Set[str] = {"assumed_char_params", "global_symbols", "hir_units"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         result: Dict[str, List[int]] = {}

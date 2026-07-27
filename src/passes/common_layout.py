@@ -12,7 +12,6 @@ from __future__ import annotations
 from typing import Dict
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.diagnostics import DiagnosticCollector
 from src.type_mapping import TypeMappingFlags
 from src.hir.nodes import HirUnitKind, HirDeclaration, HirSymbol, HirDim
 
@@ -27,9 +26,6 @@ class CommonLayoutPass(Pass):
     requires: Set[str] = {"global_symbols", "hir_units"}
     produces: Set[str] = {"common_layouts"}
 
-    def __init__(self):
-        self._dc = DiagnosticCollector()
-
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         layouts: Dict[str, dict] = {}
         flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width)
@@ -39,7 +35,7 @@ class CommonLayoutPass(Pass):
             self._scan_hir_unit(hu, layouts, flags, symbols)
 
         ctx.common_layouts = layouts
-        return PassResult.success(input_data, diagnostics=self._dc)
+        return PassResult.success(input_data)
 
     def _scan_hir_unit(self, hu, layouts: Dict[str, dict],
                         flags: TypeMappingFlags, symbols: dict = None):

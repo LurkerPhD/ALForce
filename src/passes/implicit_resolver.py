@@ -50,7 +50,7 @@ class ImplicitResolverPass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"global_symbols", "hir_units"}
-    produces: Set[str] = {"implicit_types", "unit_implicit_rules"}
+    produces: Set[str] = {"implicit_types", "unit_implicit_rules", "global_symbols"}
 
     def __init__(self):
         self._dc = DiagnosticCollector()

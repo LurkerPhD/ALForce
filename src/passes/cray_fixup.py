@@ -44,7 +44,7 @@ class CrayPointerFixupPass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"_cpp_units", "global_symbols"}
-    produces: Set[str] = set()
+    produces: Set[str] = {"_cpp_units"}
 
     def __init__(self):
         super().__init__()

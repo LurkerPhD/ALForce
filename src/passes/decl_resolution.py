@@ -45,7 +45,7 @@ class DeclResolutionPass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"global_symbols", "type_decls", "implicit_types"}
-    produces: Set[str] = set()
+    produces: Set[str] = {"global_symbols"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         gs = ctx.global_symbols
@@ -54,8 +54,6 @@ class DeclResolutionPass(Pass):
 
         type_decls = ctx.type_decls or {}
         implicit_types = ctx.implicit_types or {}
-        param_globals = ctx.param_globals or []
-        param_map = {v[0]: v for v in param_globals}  # name → (name, type, init_str)
 
         # ── Merge type_decls into HirSymbol ──
         for (file_id, uname), decls in type_decls.items():
@@ -100,16 +98,6 @@ class DeclResolutionPass(Pass):
                     _repl = gs.get(_ext.lower()) if _ext else None
                     if _repl and _repl.cpp_name and _repl.cpp_name != _ext:
                         _ct.extents[i] = _repl.cpp_name
-
-        # ── PARAMETER constants → init_value_str ──
-        for vname, (pn, pt, pinit) in param_map.items():
-            sym = gs.get(vname)
-            if sym:
-                if sym.cpp_type is None:
-                    sym.cpp_type = pt
-                sym.init_value_str = pinit
-                sym.is_parameter = True
-                sym.storage_class = "PARAM"
 
         # ── Array type wrapping (if is_array + dimensions but cpp_type is not CppArrayType) ──
         from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags

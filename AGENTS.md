@@ -61,6 +61,22 @@ dict AST ──[analysis]──→ HIR ──[lowering]──→ CppIR ──[em
 | **Transform** | HIR + `ctx.*` | CppIR nodes in `ctx._cpp_units` | `LowerToCppIRPass` |
 | **Emit** | CppIR nodes | `.cpp`/`.h` text in `ctx._emitted` | `EmitPass` |
 
+### Pass Metadata (`requires` / `produces` / `preserves`)
+
+**`produces` semantics (LLVM-style):** A pass must declare in `produces` every ctx field
+it writes — whether by assignment (`ctx.X = ...`) OR by in-place mutation
+(`ctx.X[key] = val`, `ctx.X.attr = val`).  In-place mutation IS writing.
+
+**`preserves` semantics:** Fields listed in `preserves` are NOT invalidated by this pass.
+If a pass reads but does NOT mutate a field, it must list it in `preserves`.
+Currently unused — reserved for future analysis-invalidation tracking.
+
+**Phase 1 invariant:** After the AST→HIR bridge (`FortranASTToHIRPass`), the raw dict AST
+is destroyed via `PassPipeline.purge_ast_after_n_passes=7`.  Any Phase 2+ pass that reads
+`input_data` gets `None` and must fail.  The only pass permitted to access the raw AST
+is `ast_to_hir.py`.  Enforcement: `test_only_ast_to_hir_reads_input_data()` in
+`tests/unit/test_pass_diagnostics.py`.
+
 ## 1. Think Before Coding
 
 **Don't assume. Don't hide confusion. Surface tradeoffs.**

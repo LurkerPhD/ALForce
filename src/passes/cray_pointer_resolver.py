@@ -26,7 +26,7 @@ class CrayPointerResolverPass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"_cray_pointer_map", "global_symbols"}
-    produces: Set[str] = set()
+    produces: Set[str] = {"global_symbols"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         cray_map = ctx._cray_pointer_map

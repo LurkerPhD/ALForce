@@ -391,6 +391,23 @@ class PassPipeline:
                 errors.append(
                     f"{p.name}: requires '{field}' which no pass produces"
                 )
+
+        # ── Check topological ordering: at least one producer must run before consumer ──
+        # Build index map: field → first index that produces it (satisfies dependency)
+        first_producer: Dict[str, int] = {}
+        for i, p in enumerate(self.passes):
+            for f in p.produces:
+                if f not in first_producer:
+                    first_producer[f] = i
+        for i, p in enumerate(self.passes):
+            for f in p.requires:
+                prod_idx = first_producer.get(f)
+                if prod_idx is not None and prod_idx > i:
+                    errors.append(
+                        f"{p.name}: requires '{f}' first produced by pass at index {prod_idx}, "
+                        f"but {p.name} runs at index {i} (all producers run AFTER)"
+                    )
+
         return errors
 
     def _dump_debug_snapshot(self, pass_name: str, idx: int,

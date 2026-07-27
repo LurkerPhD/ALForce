@@ -101,7 +101,7 @@ class LowerToCppIRPass(Pass):
         "stmt_func_names", "implicit_types", "module_vars", "module_use_map",
         "module_proc_map", "module_rename_map",
         "_external_fwd_decls", "format_labels",
-        "call_arg_counts", "entry_info",
+        "call_arg_counts", "blockdata_inits", "blockdata_constructors",
     }
     produces: Set[str] = {"_cpp_units", "_shared_headers", "_lower_errors", "_common_data_init"}
 

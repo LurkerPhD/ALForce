@@ -31,7 +31,7 @@ class ModuleUsePass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"hir_units", "global_symbols"}
-    produces: Set[str] = {"module_vars", "module_use_map", "module_proc_map", "module_rename_map"}
+    produces: Set[str] = {"module_vars", "module_use_map", "module_proc_map", "module_rename_map", "global_symbols"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         # ── Phase 1: Collect module-level variables from HIR ──

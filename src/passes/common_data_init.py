@@ -36,7 +36,7 @@ class CommonDataInitPass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"_common_data_init", "_cpp_units", "common_blocks_ir"}
-    produces: Set[str] = set()
+    produces: Set[str] = {"_cpp_units"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         common_data = ctx._common_data_init

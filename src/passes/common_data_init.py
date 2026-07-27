@@ -93,8 +93,11 @@ class CommonDataInitPass(Pass):
             return
 
         # Find which COMMON blocks reference these variables
+        # Check BOTH body and early_decls for existing declarations/bindings
+        # (lowering may have moved COMMON bindings to early_decls).
+        _all_stmts = list(body) + list(func.early_decls)
         existing_names = {
-            s.name.lower() for s in body if isinstance(s, CppVarDecl)
+            s.name.lower() for s in _all_stmts if isinstance(s, CppVarDecl)
         }
         data_common_body: List[CppStatement] = []
 
@@ -130,7 +133,7 @@ class CommonDataInitPass(Pass):
                 existing_binding = any(
                     isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render')
                     and f"F2C_COMMON({cb.cpp_name.rstrip('_')})" in s.expr_obj.render()
-                    for s in body
+                    for s in _all_stmts
                 )
                 if not existing_binding:
                     data_common_body.append(CppExprStmt(

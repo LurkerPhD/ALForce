@@ -20,7 +20,9 @@ from typing import List, Optional, Set
 from src.cpp_ir.expressions import (
     CppExpression, CppStringLiteral, CppBinaryOp, CppFunctionCall,
 )
-from src.cpp_ir.nodes import CppStatement, CppVarDecl
+from src.cpp_ir.nodes import CppStatement, CppVarDecl, CppExprStmt
+from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType
+from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral
 
 
 def constant_fold_string_concat(
@@ -125,3 +127,90 @@ def match_malloc_call(rendered: str, ptr_name: str) -> bool:
         rendered.startswith(f"{safe} = f2c::{name}")
         for name in ("fortran_malloc", "fortran_alloc", "malloc")
     )
+
+
+# ── DATA initialization rewrite ────────────────────────────────
+
+from typing import Dict
+
+
+def dedup_cpp_var_decls(body: List[CppStatement]) -> List[CppStatement]:
+    """Remove duplicate ``CppVarDecl`` nodes (same name, keep first)."""
+    seen: Set[str] = set()
+    result = []
+    for s in body:
+        if isinstance(s, CppVarDecl) and s.name.lower() in seen:
+            continue
+        if isinstance(s, CppVarDecl):
+            seen.add(s.name.lower())
+        result.append(s)
+    return result
+
+
+def apply_data_inits(
+    body: List[CppStatement],
+    local_data_inits: Dict[str, str],
+    is_commontype_fn=None,
+) -> List[CppStatement]:
+    """Apply DATA initializer values to local variable declarations.
+
+    For each ``CppVarDecl`` whose lowercased name matches a DATA init key:
+    - If the variable is a COMMON member (checked by ``is_commontype_fn``):
+      emit a separate assignment **after** the declaration.
+    - Otherwise: set the declaration's ``init_expr`` to the DATA literal
+      and mark it ``is_static=True``.
+
+    Also deduplicates simple ``name = literal;`` statements that are already
+    covered by DATA initialization.
+
+    ``is_commontype_fn`` is a callable ``(cpp_type) -> bool`` that returns
+    True if the type is a COMMON reference type.  Defaults to always False.
+    """
+    if is_commontype_fn is None:
+        is_commontype_fn = lambda _: False
+    if not local_data_inits:
+        return body
+
+    new_body: List[CppStatement] = []
+    for s in body:
+        if isinstance(s, CppVarDecl) and s.name.lower() in local_data_inits:
+            vn = s.name.lower()
+            dv = local_data_inits[vn]
+            if is_commontype_fn(s.type) or isinstance(s.type, CppArrayType):
+                new_body.append(s)
+                new_body.append(CppExprStmt(expr_obj=CppBinaryOp(
+                    left=CppVariableRef(name=s.name),
+                    op=" = ",
+                    right=CppLiteral(value=dv))))
+            else:
+                s.is_static = True
+                s.init_expr = CppLiteral(value=dv)
+                new_body.append(s)
+        elif isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
+            text = s.expr_obj.render() if callable(s.expr_obj.render) else str(s.expr_obj)
+            text = text.strip().rstrip(';')
+            import re as _re2
+            m = _re2.match(r'^(\w+)\s*=\s*([^(\s][^,;]*)$', text)
+            if m and m.group(1).lower() in local_data_inits:
+                if m.group(2).strip() == local_data_inits[m.group(1).lower()]:
+                    continue  # skip — already covered by DATA init
+            new_body.append(s)
+        else:
+            new_body.append(s)
+    return new_body
+
+
+def insert_assign_tracking_var(
+    body: List[CppStatement], var_name: str
+) -> List[CppStatement]:
+    """Insert an ASSIGN tracking variable declaration if not already present."""
+    safe = f"_f2c_assign_{var_name}"
+    for s in body:
+        if isinstance(s, CppVarDecl) and s.name == safe:
+            return body  # already present
+    body.insert(0, CppVarDecl(
+        name=safe,
+        type=CppFundamentalType("f2c_integer", 4),
+        init="{0}",
+    ))
+    return body

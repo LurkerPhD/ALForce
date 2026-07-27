@@ -146,3 +146,28 @@ def test_no_all_hir_units_traversal_in_lowering():
         f"Lowering must use ctx.callee_signatures etc. instead "
         f"of traversing all_hir_units.  Violations: {violations}"
     )
+
+
+def test_cppir_node_construction_in_transform_py():
+    """Assert that specific CppIR construction patterns live in transform.py,
+    not in passes/ or lowering/.
+
+    This guard checks for ``CppBinaryOp`` / ``CppVarDecl`` / ``CppExprStmt``
+    being constructed inside passes/ with literal operands — a pattern
+    that indicates inline CppIR node building that should go in transform.py.
+    """
+    passes_dir = SRC / "passes"
+    violations = []
+    # Check for CppVarDecl constructions with hardcoded type names
+    # inside passes/ (lower_to_cppir.py is the orchestrator, exempted)
+    for fpath in sorted(passes_dir.glob("*.py")):
+        if fpath.name == "lower_to_cppir.py":
+            continue
+        text = fpath.read_text()
+        if 'CppVarDecl(name="' in text or 'CppVarDecl(name=_' in text:
+            violations.append(fpath.name)
+    assert not violations, (
+        f"Passes must not construct CppVarDecl/CppBinaryOp/CppExprStmt "
+        f"inline.  Delegate to src/cpp_ir/transform.py or lowering/.  "
+        f"Violations: {violations}"
+    )

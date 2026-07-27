@@ -895,58 +895,20 @@ class LowerToCppIRPass(Pass):
         body = _remaining
 
         # Deduplicate CppVarDecls (may come from both implicit_decls and lowered body)
-        seen_var_decls = set()
-        deduped_body = []
-        for s in body:
-            if isinstance(s, CppVarDecl) and s.name.lower() in seen_var_decls:
-                continue
-            if isinstance(s, CppVarDecl):
-                seen_var_decls.add(s.name.lower())
-            deduped_body.append(s)
-        body = deduped_body
+        from src.cpp_ir.transform import dedup_cpp_var_decls, apply_data_inits, insert_assign_tracking_var
+        body = dedup_cpp_var_decls(body)
 
         # ── ASSIGN tracking variable declarations ──
         if f2c_assign_vars:
             for var_name in sorted(f2c_assign_vars):
-                safe = f"_f2c_assign_{var_name}"
-                if not any(isinstance(s, CppVarDecl) and s.name == safe for s in body):
-                    body.insert(0, CppVarDecl(
-                        name=safe,
-                        type=CppFundamentalType("f2c_integer", 4),
-                        init="{0}",
-                    ))
+                body = insert_assign_tracking_var(body, var_name)
 
         if not is_prog:
             local_data_inits = ctx._local_data_inits or {}
             if local_data_inits:
-                new_body = []
-                for s in body:
-                    if isinstance(s, CppVarDecl) and s.name.lower() in local_data_inits:
-                        # Check if this is a COMMON member (common_ref or CppArrayType)
-                        is_commontype = isinstance(s.type, CppNamedType) and 'common_ref' in s.type.name
-                        if is_commontype or isinstance(s.type, _CppArrType):
-                            # COMMON members can't be init'd with DATA values directly
-                            new_body.append(s)
-                            new_body.append(CppExprStmt(expr_obj=CppBinaryOp(
-                                left=CppVariableRef(name=s.name),
-                                op=" = ",
-                                right=CppLiteral(value=local_data_inits[s.name.lower()]))))
-                        else:
-                            s.is_static = True
-                            s.init_expr = CppLiteral(value=local_data_inits[s.name.lower()])
-                            new_body.append(s)
-                    elif isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
-                        # Dedup: skip simple `name = literal;` already covered by DATA init
-                        text = s.expr_obj.render()
-                        text = text.strip().rstrip(';')
-                        m = re.match(r'^(\w+)\s*=\s*([^(\s][^,;]*)$', text)
-                        if m and m.group(1).lower() in local_data_inits:
-                            if m.group(2).strip() == local_data_inits[m.group(1).lower()]:
-                                continue
-                        new_body.append(s)
-                    else:
-                        new_body.append(s)
-                body = new_body
+                def _is_commontype(t):
+                    return isinstance(t, CppNamedType) and 'common_ref' in t.name
+                body = apply_data_inits(body, local_data_inits, _is_commontype)
 
         # Apply DATA initializers to SAVE static variables (hoisted to file_static_vars)
         if not is_prog:

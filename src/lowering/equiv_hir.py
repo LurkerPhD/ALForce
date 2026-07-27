@@ -234,11 +234,15 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
     body_stmts[:] = [s for s in body_stmts
                      if not (isinstance(s, CppVarDecl) and s.name.lower() in aliased_names)]
 
-    # Find position after the last CppVarDecl
+    # Find position after the initial block of CppVarDecls.
+    # Stops at the first non-declaration to avoid being pushed past
+    # executable statements by later CppVarDecls (e.g. DO loop variables).
     insert_pos = 0
     for i, s in enumerate(body_stmts):
         if isinstance(s, CppVarDecl):
             insert_pos = i + 1
+        else:
+            break
 
     alias_stmts: List[CppStatement] = []
     emitted_aliases: set = set()

@@ -38,6 +38,7 @@ from src.passes.flow_analysis import FlowAnalysisPass
 from src.passes.call_abi_classifier import CallABIClassifierPass
 from src.passes.forward_decls import ForwardDeclPass
 from src.passes.cross_file import CrossFileIncludePass
+from src.passes.callee_signature_pass import CalleeSignaturePass
 from src.passes.operator_overload_resolve import OperatorOverloadResolvePass
 from src.passes.generic_interface_resolve import GenericInterfaceResolvePass
 from src.passes.save_param_pass import SaveParamPass
@@ -53,7 +54,7 @@ from src.passes.emit_pass import EmitPass
 
 
 def create_full_pipeline() -> PassPipeline:
-    """Return the canonical 33-pass pipeline: Fortran AST → C++ source text.
+    """Return the canonical 34-pass pipeline: Fortran AST → C++ source text.
 
     Phase layout:
       1: passes 0-6   = AST→HIR  (7 analysis passes)
@@ -97,9 +98,10 @@ def create_full_pipeline() -> PassPipeline:
             CrossFileMapPass(),            # 15 function → defining file mapping
             CharLenPass(),                 # 16 CHARACTER*(*) detection + HirSymbol
             CallArgCountPass(),            # 17 max args per callee
+            CalleeSignaturePass(),         # 18 pre-compute callee parameter types
 
             # ── Phase 3: Flow & ABI analysis (6 passes) ──
-            OperatorOverloadResolvePass(), # 18 resolve operator/assignment overloads
+            OperatorOverloadResolvePass(), # 19 resolve operator/assignment overloads
             FlowAnalysisPass(),            # 19 DO loop flow analysis
             CallABIClassifierPass(),       # 20 classify call arg ABI → HirCallArg
             GenericInterfaceResolvePass(), # 21 resolve generic interface calls

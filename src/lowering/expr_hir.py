@@ -79,6 +79,11 @@ class LowerContext:
     # ── Module procedure mapping ──
     module_proc_map: Dict[str, str] = field(default_factory=dict)  # proc_name → module_name
 
+    # ── Pre-computed callee metadata (from CalleeSignaturePass) ──
+    callee_signatures: Dict[str, Any] = field(default_factory=dict)
+    subroutine_entry_names: Set[str] = field(default_factory=set)
+    param_assumed_size: Dict[tuple, dict] = field(default_factory=dict)
+
     # ── Module rename map (USE rename: local → original) ──
     file_id: str = ""  # current unit's file_id for rename map lookup
     module_rename_map: Dict[Tuple[str, str], Dict[str, str]] = field(default_factory=dict)
@@ -456,17 +461,11 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
             # by a scalar declaration in a different unit).
             is_assumed_ptr = False
             _param_is_arr = False
-            for hu in ctx.all_hir_units:
-                if hu.name.lower() == ctx.unit_name:
-                    for hp in getattr(hu, 'params', []):
-                        if hp.name.lower() == name:
-                            _p_type = getattr(hp, 'cpp_type', None)
-                            if isinstance(_p_type, _CAT):
-                                is_assumed_ptr = getattr(_p_type, 'is_assumed_size', False)
-                                _param_is_arr = True
-                                _param_extents = _p_type.extents
-                            break
-                    break
+            _param_extents = []
+            _psz = ctx.param_assumed_size.get((ctx.unit_name, name), {})
+            is_assumed_ptr = _psz.get("is_assumed_size", False)
+            _param_is_arr = bool(_psz.get("extents", []))
+            _param_extents = _psz.get("extents", [])
             if not is_assumed_ptr:
                 # Fallback: check global symbol
                 is_assumed_ptr = (
@@ -552,13 +551,8 @@ def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
         is_assumed = (isinstance(sym.cpp_type, _CppArrType2)
                       and getattr(sym.cpp_type, 'is_assumed_size', False))
         if not is_assumed and ctx.unit_name:
-            for hu in ctx.all_hir_units:
-                if hu.name.lower() == ctx.unit_name:
-                    for hp in hu.params:
-                        if hp.name.lower() == sname and isinstance(hp.cpp_type, _CppArrType2):
-                            is_assumed = getattr(hp.cpp_type, 'is_assumed_size', False)
-                            break
-                    break
+            _psz = ctx.param_assumed_size.get((ctx.unit_name, sname), {})
+            is_assumed = _psz.get("is_assumed_size", False)
         if is_assumed:
             idx = CppLiteral(value=f"({lo_s} - 1)")
             return CppArrayRef(name=sname, indices=[idx])
@@ -820,36 +814,16 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext) -> CppExpress
     """Lower a user-defined function/subroutine call with ABI wrapping."""
     gs = ctx.global_symbols
 
-    # Find callee HIR unit for parameter type info
-    callee_hu = next((hu for hu in ctx.all_hir_units if hu.name.lower() == name), None)
-    # For ENTRY points, look up entry params in the parent HirUnit
-    callee_entry_params = None
-    if callee_hu is None:
-        for hu in ctx.all_hir_units:
-            for entry in getattr(hu, 'entries', []):
-                if entry.name.lower() == name:
-                    callee_entry_params = entry.params
-                    break
-            if callee_entry_params is not None:
-                break
-    # Also search contained procedures (module procedures)
-    callee_contained_params = None
-    if callee_hu is None and callee_entry_params is None:
-        for hu in ctx.all_hir_units:
-            for child in getattr(hu, 'contains', []):
-                if child.name.lower() == name:
-                    callee_contained_params = child.params
-                    break
-            if callee_contained_params is not None:
-                break
+    # Look up callee signature from pre-computed data (CalleeSignaturePass)
+    callee_info = ctx.callee_signatures.get(name, {})
+    callee_params = callee_info.get("params", [])
+    is_callee_entry = callee_info.get("is_entry", False)
+    is_callee_contained = callee_info.get("is_contained", False)
     # Merge: prefer callee_hu.params, then entry params, then contained params
     def _get_callee_param(i):
-        if callee_hu and i < len(callee_hu.params):
-            return callee_hu.params[i]
-        if callee_entry_params is not None and i < len(callee_entry_params):
-            return callee_entry_params[i]
-        if callee_contained_params is not None and i < len(callee_contained_params):
-            return callee_contained_params[i]
+        if callee_params and i < len(callee_params):
+            return callee_params[i]
+        return None
         return None
 
     is_stmt_func = name in ctx.stmt_func_names
@@ -909,8 +883,7 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext) -> CppExpress
                     args_with_len.append(CppLiteral(value="0"))
             else:
                 args_with_len.append(CppLiteral(value="0"))
-        elif (not callee_hu and not callee_entry_params and not callee_contained_params
-              and hasattr(a, 'name')):
+        elif (not callee_info and hasattr(a, 'name')):
             # EXTERNAL function — no callee params visible.
             # If the actual argument is CHARACTER, pass hidden length (0 = runtime-determined).
             a_sym = gs.get(a.name.lower())
@@ -992,13 +965,7 @@ def _lower_struct_constructor(name: str, raw_args: list, ctx: LowerContext) -> C
 
 def _is_subroutine_entry(name: str, ctx: LowerContext) -> bool:
     """Check if name is an ENTRY point of a SUBROUTINE (returns void)."""
-    from src.hir.nodes import HirUnitKind
-    for hu in ctx.all_hir_units:
-        if hu.kind == HirUnitKind.SUBROUTINE:
-            for entry in getattr(hu, 'entries', []):
-                if entry.name.lower() == name.lower():
-                    return True
-    return False
+    return name.lower() in ctx.subroutine_entry_names
 
 
 # ═══════════════════════════════════════════════════════════════════

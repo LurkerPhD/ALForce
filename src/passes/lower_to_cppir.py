@@ -102,6 +102,7 @@ class LowerToCppIRPass(Pass):
         "module_proc_map", "module_rename_map",
         "_external_fwd_decls", "format_labels",
         "call_arg_counts", "blockdata_inits", "blockdata_constructors",
+        "callee_signatures", "entry_names", "param_assumed_size",
     }
     produces: Set[str] = {"_cpp_units", "_shared_headers", "_lower_errors", "_common_data_init"}
 
@@ -165,6 +166,9 @@ class LowerToCppIRPass(Pass):
             format_labels=ctx_pass.format_labels or {},
             module_proc_map=ctx_pass.module_proc_map or {},
             module_rename_map=ctx_pass.module_rename_map or {},
+            callee_signatures=ctx_pass.callee_signatures or {},
+            subroutine_entry_names=ctx_pass.entry_names or set(),
+            param_assumed_size=ctx_pass.param_assumed_size or {},
             all_call_targets=getattr(self, '_all_call_targets', set()).copy(),
         )
 

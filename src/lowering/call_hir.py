@@ -64,17 +64,8 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     temp_counter = 0
 
     # Build callee param info for assumed-shape detection
-    _callee_hu = next((hu for hu in ctx.all_hir_units
-                       if hu.name.lower() == name), None)
-    if _callee_hu is None:
-        # Search contained procedures too
-        for hu in ctx.all_hir_units:
-            for child in getattr(hu, 'contains', []):
-                if child.name.lower() == name:
-                    _callee_hu = child
-                    break
-            if _callee_hu is not None:
-                break
+    callee_info = ctx.callee_signatures.get(name, {})
+    callee_params = callee_info.get("params", [])
 
     for i, a in enumerate(stmt.args):
         ea = _expr(a)
@@ -92,8 +83,8 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
 
         # Determine if callee param at this index is CHARACTER*(*)
         callee_is_ac = False
-        if _callee_hu and i < len(_callee_hu.params):
-            callee_is_ac = _callee_hu.params[i].is_assumed_char
+        if callee_params and i < len(callee_params):
+            callee_is_ac = callee_params[i].is_assumed_char
 
         wrapped, xtra, temp_counter, second = wrap_call_arg(
             abi, arg_expr, ea, temp_counter,
@@ -105,8 +96,8 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
             call_args.append(second)
 
         # Add hidden dimension arguments for assumed-shape callee params
-        if _callee_hu and i < len(_callee_hu.params) and hasattr(ea, 'name'):
-            _hp = _callee_hu.params[i]
+        if callee_params and i < len(callee_params) and hasattr(ea, 'name'):
+            _hp = callee_params[i]
             if (isinstance(_hp.cpp_type, _CppArrType)
                     and _hp.cpp_type.is_assumed_shape):
                 for di in range(len(_hp.cpp_type.extents)):
@@ -131,13 +122,13 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
                 ptr_name=ptr_name, return_type="void", n_args=0, call_args=[]))]
         return [CppExprStmt(expr_obj=CppF2CAbiCall(name=name, args=[], mod_name=ctx.module_proc_map.get(name, "")))]
 
-    func_hu = next((hu for hu in ctx.all_hir_units if hu.name.lower() == name), None)
-    if func_hu:
+    func_hu_params = ctx.callee_signatures.get(name, {}).get("params", [])
+    if func_hu_params:
         # Rebuild call_args interleaving hidden CHARACTER*(*) length params
         # correctly: after each assumed_char param, there is an implicit
         # f2c_len argument.  Use 0 (int-compatible) instead of nullptr
         # so the generated C++ compiles against the typed forward declaration.
-        real_params = [hp for hp in func_hu.params
+        real_params = [hp for hp in func_hu_params
                        if hp.name and not hp.is_alternate_return]
         old_args = list(call_args)
         call_args = []

@@ -172,6 +172,9 @@ class PassContext:
     module_use_map: Dict[str, Any] = field(default_factory=dict)
     module_proc_map: Dict[str, str] = field(default_factory=dict)  # proc_name_lower → module_name_lower
     module_rename_map: Dict[Tuple[str, str], Dict[str, str]] = field(default_factory=dict)  # (file_id, unit) → {local: original}
+    callee_signatures: Dict[str, Any] = field(default_factory=dict)  # callee_name_lower → {params, ...}
+    entry_names: Set[str] = field(default_factory=set)  # subroutine ENTRY point names
+    param_assumed_size: Dict[tuple, dict] = field(default_factory=dict)  # (unit_name, param_name) → {is_assumed_size, extents}
 
     # ── Internal fields (_ prefix: implementation detail) ──
     _cray_pointer_map: Dict[str, str] = field(default_factory=dict)

@@ -313,10 +313,9 @@ def _lower_hir_slice_assign(stmt, ctx: LowerContext) -> Optional[List[CppStateme
             # from the function's return type (not in global_symbols).
             if not is_string and sname != raw_name:
                 from src.cpp_ir.cpp_types import CppStringType as _CppStrType
-                for _hu in ctx.all_hir_units:
-                    if _hu.name.lower() == ctx.unit_name:
-                        is_string = isinstance(_hu.return_type, _CppStrType)
-                        break
+                _info = ctx.callee_signatures.get(ctx.unit_name, {})
+                _ret_type = _info.get("return_type") if _info else None
+                is_string = isinstance(_ret_type, _CppStrType)
 
             if is_string:
                 # String: s.write_substr(lo, hi, rhs) — bulk substring write

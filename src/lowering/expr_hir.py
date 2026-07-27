@@ -851,8 +851,13 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext) -> CppExpress
         from src.cpp_ir.nodes import CppParam as _CppParam
         from src.cpp_ir.expressions import CppFunctionPtrCall
         ptr_name = _pvn(_CppParam(name=name, type=CppFundamentalType("void", 0), is_void_ptr=True))
+        # Determine return type from the function's declared type
+        sym = ctx.global_symbols.get(name)
+        ret_type = "f2c_real"  # Fortran default (I-N → integer, else real)
+        if sym and sym.cpp_type:
+            ret_type = _emit_type_str(sym.cpp_type)
         return CppFunctionPtrCall(
-            ptr_name=ptr_name, return_type="f2c_real",
+            ptr_name=ptr_name, return_type=ret_type,
             n_args=max(len(args_with_len), 1), call_args=args_with_len)
 
     # ── Contained function → direct lambda call (no ABI mangling) ──

@@ -751,6 +751,8 @@ class LowerToCppIRPass(Pass):
         # vars already in file_static_vars (e.g. from a prior module).
         existing_fsv_names = {fsv.name.lower() for fsv in file_static_vars}
         for vname, cpp_type in declared.items():
+            if vname in param_names:
+                continue
             if vname in entry_param_names:
                 continue
             if vname in existing_fsv_names:

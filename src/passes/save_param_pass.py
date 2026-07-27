@@ -62,14 +62,33 @@ class SaveParamPass(Pass):
         if bare_save:
             # Mark all local variables (not PARAMETER, not COMMON, not
             # EXTERNAL, not function params) as SAVE'd.
+            # Per Fortran standard, bare SAVE only applies to variables
+            # local to the current unit scope — not global symbols from
+            # other units.
             unit_name = unit.get("name", "").lower() if unit.get("name") else ""
             param_names = {hp.get("name", "").lower() for hp in unit.get("params", []) if hp.get("name")}
-            for vname, sym in ctx.global_symbols.items():
-                if vname in param_names:
+            result_name = unit.get("result_name", "").lower() if unit.get("result_name") else ""
+            # Collect local variable names from declaration statements
+            local_var_names = set()
+            for stmt in body:
+                if not isinstance(stmt, dict) or stmt.get("__type__") != "Declaration":
+                    continue
+                vt = stmt.get("var_type", "").upper()
+                if vt in ("EXTERNAL", "PARAMETER", "COMMON", "IMPLICIT", "NAMELIST"):
+                    continue
+                for vi in stmt.get("variables", []):
+                    vname = vi.get("name", "").lower()
+                    if vname:
+                        local_var_names.add(vname)
+            # Exclude params and function result name
+            local_var_names -= param_names
+            local_var_names.discard(unit_name)
+            local_var_names.discard(result_name)
+            for vname in local_var_names:
+                sym = ctx.global_symbols.get(vname)
+                if sym is None:
                     continue
                 if sym.is_parameter or sym.is_common or sym.is_external:
-                    continue
-                if vname == unit_name:
                     continue
                 sym.is_save = True
 

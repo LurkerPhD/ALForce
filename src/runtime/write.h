@@ -38,11 +38,7 @@ constexpr int F2C_SIGD_R8 = 15;
 static thread_local int f2c_write_depth = 0;
 
 // ── Nested-write detection for record advance ──
-// When a function call in an I/O list performs a nested write (depth > 1),
-// this flag is set so the outer write_builder can advance the record
-// (emit newline) before writing the function's return value, matching
-// ifort's behavior of starting a new record after a nested I/O call.
-static thread_local bool f2c_nested_write_occurred = false;
+
 
 // ── Fortran list-directed real formatting ─────────────────────
 // Matches gfortran's list-directed REAL output format.
@@ -1207,7 +1203,7 @@ struct write_builder {
     const char* advance_val = "YES";
     bool is_unformatted = false;
     bool fmt_parsed = false;             // have we parsed fmt into specs yet?
-    bool _nested = false;                // true → this is a nested (suppressed) write
+
 
     // ── List-directed state ──
     bool first = true;
@@ -1296,9 +1292,6 @@ struct write_builder {
             }
         }
         f2c_write_depth++;
-        if (f2c_write_depth > 1) {
-            _nested = true;
-        }
         // Check write access at construction time (not just destructor) so that
         // ok() and iostat are available before the full expression ends.
         if (f && u > 0 && !units().can_write(u)) {
@@ -1309,9 +1302,6 @@ struct write_builder {
     // ── List-directed constructor ──
     explicit write_builder(FILE* f, int u = 0) : fp(f), unit_num(u) {
         f2c_write_depth++;
-        if (f2c_write_depth > 1) {
-            _nested = true;
-        }
         // Check write access at construction time
         if (f && u > 0 && !units().can_write(u)) {
             write_error = true;
@@ -1321,9 +1311,6 @@ struct write_builder {
     // ── List-directed constructor (with unformatted flag) ──
     explicit write_builder(FILE* f, int u, bool uf) : fp(f), unit_num(u), is_unformatted(uf) {
         f2c_write_depth++;
-        if (f2c_write_depth > 1) {
-            _nested = true;
-        }
         // Check write access at construction time
         if (f && u > 0 && !units().can_write(u)) {
             write_error = true;
@@ -1337,7 +1324,7 @@ struct write_builder {
     write_builder(write_builder&& other) noexcept
         : fp(other.fp), unit_num(other.unit_num), fmt(other.fmt),
           advance_val(other.advance_val), is_unformatted(other.is_unformatted),
-          fmt_parsed(other.fmt_parsed), _nested(other._nested),
+          fmt_parsed(other.fmt_parsed),
           first(other.first), prev_char(other.prev_char),
           item_index(other.item_index), col_pos(other.col_pos),
           pf_full(std::move(other.pf_full)),
@@ -2228,17 +2215,7 @@ struct write_builder {
     // subsequent writes (gap_xcsa_2 cross-file type mismatch).
     template<typename T>
     write_builder& operator,(T val) {
-        if (!fp || _nested || write_error) return *this;
-        // If a nested write occurred since the last comma (e.g. from a
-        // function call in the I/O list), advance the record to match
-        // ifort behavior where the outer write starts a new record.
-        if (f2c_nested_write_occurred) {
-            f2c_nested_write_occurred = false;
-            write_end_record_fp(fp);
-            first = true;
-            col_pos = 0;
-            prev_char = false;
-        }
+        if (!fp || write_error) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
             if constexpr (std::is_array_v<std::decay_t<T>>) {
@@ -2292,14 +2269,7 @@ struct write_builder {
 
     template<size_t N>
     write_builder& operator,(const char (&val)[N]) {
-        if (!fp || _nested || write_error) return *this;
-        if (f2c_nested_write_occurred) {
-            f2c_nested_write_occurred = false;
-            write_end_record_fp(fp);
-            first = true;
-            col_pos = 0;
-            prev_char = false;
-        }
+        if (!fp || write_error) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
             fwrite(val, 1, N - 1, fp);
@@ -2326,11 +2296,6 @@ struct write_builder {
     ~write_builder() {
         f2c_write_depth--;
         if (_moved_out) { return; }
-        if (_nested) {
-            f2c_nested_write_occurred = true;
-            iostat_ptr.assign(0);
-            return;
-        }
         if (!fp) { write_error = true; iostat_ptr.assign(5007); return; }
         // Check write access
         if (!units().can_write(unit_num)) {

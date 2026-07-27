@@ -650,6 +650,65 @@ class FortranParser(_ExprMixin):
 
         prog = Program(name=name, source_file=self.source_file)
         self._parse_remaining_into_body(prog.body)
+        # Handle CONTAINS section (F90 nested subprograms)
+        if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "CONTAINS":
+            self.advance()
+            self.skip_to_eol()
+            self.skip_eol()
+            while self.peek().kind not in (TokenKind.EOF,):
+                if self.match(TokenKind.KEYWORD, "END"):
+                    break
+                if self.peek().kind != TokenKind.KEYWORD:
+                    self.skip_to_eol()
+                    self.skip_eol()
+                    continue
+                is_elemental, is_recursive = self._skip_func_prefixes()
+                if self.peek().kind != TokenKind.KEYWORD:
+                    continue
+                kw = self.peek().value.upper()
+                if kw == "SUBROUTINE":
+                    child = self.parse_subroutine()
+                    child.is_elemental = is_elemental
+                    child.is_recursive = child.is_recursive or is_recursive
+                    prog.contains.append(child)
+                    self.skip_eol()
+                elif kw == "FUNCTION":
+                    child = self.parse_function()
+                    child.is_elemental = is_elemental
+                    child.is_recursive = child.is_recursive or is_recursive
+                    prog.contains.append(child)
+                    self.skip_eol()
+                elif kw in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX"):
+                    save = self.pos
+                    self.advance()
+                    is_func = False
+                    if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "FUNCTION":
+                        is_func = True
+                    self.pos = save
+                    if is_func:
+                        child = self._parse_typed_function()
+                        child.is_elemental = is_elemental
+                        child.is_recursive = child.is_recursive or is_recursive
+                        prog.contains.append(child)
+                        self.skip_eol()
+                    else:
+                        self.advance()
+                        self.skip_to_eol()
+                        self.skip_eol()
+                else:
+                    self.advance()
+                    self.skip_to_eol()
+                    self.skip_eol()
+            # Consume the END PROGRAM [name]
+            if self.match(TokenKind.KEYWORD, "END"):
+                self.advance()
+                if self.peek().kind == TokenKind.KEYWORD:
+                    self.advance()
+                if self.peek().kind == TokenKind.IDENTIFIER:
+                    self.advance()
+                self.skip_to_eol()
+                while self.peek().kind == TokenKind.IDENTIFIER:
+                    self.advance()
         return prog
 
     def _read_spaced_name(self) -> str:

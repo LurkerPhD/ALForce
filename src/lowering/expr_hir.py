@@ -292,9 +292,13 @@ def _lower_variable(expr, ctx: LowerContext) -> CppExpression:
     if ctx.result_name and name == ctx.result_name:
         return CppVariableRef(name=f"_ret_{ctx.unit_name}_")
 
-    # Do NOT mangle known parameters/local variables even if they collide
-    # with intrinsic names (e.g. subroutine param 'size' vs intrinsic SIZE).
+    # Use cpp_name for known parameters too (consistent with extent resolution
+    # in DeclResolutionPass, which resolves array extents using cpp_name).
+    # E.g. subroutine param 'size' collides with intrinsic SIZE → use 'size_'.
     if name in ctx.unit_params:
+        sym = ctx.global_symbols.get(name)
+        if sym and sym.cpp_name:
+            return CppVariableRef(name=sym.cpp_name)
         return CppVariableRef(name=name)
 
     # Resolve USE-rename alias to original module name

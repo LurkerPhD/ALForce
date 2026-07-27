@@ -912,7 +912,10 @@ class LowerToCppIRPass(Pass):
             cpp_type = hp.cpp_type or CppFundamentalType("void", 0)
             is_ac = hp.is_assumed_char
             from src.abi.mangle import safe_ident as _si
-            params.append(CppParam(name=_si(hp.name.lower()), type=cpp_type,
+            _pname = _si(hp.name.lower())
+            _sym = ctx.global_symbols.get(_pname)
+            _cpp_name = _sym.cpp_name if (_sym and _sym.cpp_name) else _pname
+            params.append(CppParam(name=_pname, cpp_name=_cpp_name, type=cpp_type,
                                    is_void_ptr=True,
                                    is_assumed_char=is_ac,
                                    is_optional=hp.is_optional))
@@ -992,8 +995,11 @@ class LowerToCppIRPass(Pass):
                 child_params = []
                 for hp in child_hu.params:
                     ptype = hp.cpp_type or CppFundamentalType("void", 0)
+                    _cpname = _si(hp.name.lower())
+                    _csym = ctx.global_symbols.get(_cpname)
+                    _ccpp_name = _csym.cpp_name if (_csym and _csym.cpp_name) else _cpname
                     child_params.append(CppParam(
-                        name=_si(hp.name.lower()), type=ptype, is_void_ptr=True,
+                        name=_cpname, cpp_name=_ccpp_name, type=ptype, is_void_ptr=True,
                         is_optional=hp.is_optional))
                 self._finalize_params(child_params, c_name, ctx)
 

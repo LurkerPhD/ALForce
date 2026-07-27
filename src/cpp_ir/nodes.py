@@ -80,6 +80,7 @@ class CppFunction:
 class CppParam:
     """A function parameter (always ``void*`` for ABI, with typed alias)."""
     name: str = ""
+    cpp_name: str = ""                   # resolved C++ variable name (handles intrinsic collisions)
     type: CppType = field(default_factory=lambda: CppFundamentalType("void", 0))
     is_void_ptr: bool = True             # wrapped in void* for ABI
     is_assumed_char: bool = False        # character*(*): needs hidden length + fstring_view

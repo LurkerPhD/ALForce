@@ -30,6 +30,13 @@ def param_void_ptr_name(p, used_names: set = None) -> str:
     return base
 
 
+def _safe_param_name(p) -> str:
+    """Return the C++-safe name for a parameter, using cpp_name if available."""
+    if p.cpp_name:
+        return p.cpp_name
+    return p.name if p.name not in CXX_KEYWORDS else p.name + "_"
+
+
 def expand_void_params(params) -> tuple:
     """Produce the void* dereference block lines and param declarations.
 
@@ -49,7 +56,7 @@ def expand_void_params(params) -> tuple:
         if p.is_void_ptr:
             decl_lines.append(f"void* {param_void_ptr_name(p)}")
         else:
-            safe_name = p.name if p.name not in CXX_KEYWORDS else p.name + "_"
+            safe_name = _safe_param_name(p)
             decl_lines.append(f"{_emit_type_str(p.type)} {safe_name}")
 
     # If no void params and no assumed char, no deref block needed
@@ -75,7 +82,7 @@ def expand_void_params(params) -> tuple:
             continue
         vname = param_void_ptr_name(p, used_void_names)
         used_void_names.add(vname)
-        safe_pname = p.name if p.name not in CXX_KEYWORDS else p.name + "_"
+        safe_pname = _safe_param_name(p)
         deref_lines.append(
             f"{cpp_type_name}& {safe_pname} = *static_cast<{cpp_type_name}*>({vname});")
 
@@ -90,7 +97,7 @@ def expand_void_params(params) -> tuple:
             continue  # already handled in phase 1
         vname = param_void_ptr_name(p, used_void_names)
         used_void_names.add(vname)
-        safe_pname = p.name if p.name not in CXX_KEYWORDS else p.name + "_"
+        safe_pname = _safe_param_name(p)
         elem_type = _emit_type_str(p.type.element_type)
 
         # Phase 2a: assumed-size arrays → raw pointer cast (no f2c::arr wrapper)
@@ -141,7 +148,7 @@ def expand_void_params(params) -> tuple:
     for p in assumed_char_params:
         vname = param_void_ptr_name(p, used_void_names)
         used_void_names.add(vname)
-        safe_pname = p.name if p.name not in CXX_KEYWORDS else p.name + "_"
+        safe_pname = _safe_param_name(p)
         len_var = f"_f2c_len_{safe_pname}"
         # If hidden length is -1 (unspecified), compute from strlen
         deref_lines.append(

@@ -58,9 +58,15 @@ def _c_fmt(fmt: str) -> str:
         # content, not Fortran-escaped string delimiters.  Without
         # this, '' → empty string literal instead of one ' char.
         inner = inner.replace("''", "'")
+        # Escape C++ special characters so the format string forms a
+        # valid C++ string literal.  Backslash must be escaped first
+        # to avoid double-escaping the backslashes from '"' → '\\"'.
+        inner = inner.replace("\\", "\\\\").replace('"', '\\"')
         return '"' + inner + '"'
-    # Parenthesized or bare format string from FORMAT label → wrap in quotes
-    return '"' + fmt + '"'
+    # Parenthesized or bare format string from FORMAT label → wrap in quotes.
+    # Escape C++ special characters (see above for ordering rationale).
+    escaped = fmt.replace("\\", "\\\\").replace('"', '\\"')
+    return '"' + escaped + '"'
 
 
 def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int):

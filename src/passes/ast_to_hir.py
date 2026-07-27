@@ -1105,6 +1105,12 @@ class FortranASTToHIRPass(Pass):
                         conv = self._convert_expr(idx)
                         if conv is not None:
                             indices.append(conv)
+                elif t_tt == "FunctionCall":
+                    name = target.get("name", name).lower()
+                    for idx in target.get("args", []):
+                        conv = self._convert_expr(idx)
+                        if conv is not None:
+                            indices.append(conv)
             return HirSubstringRef(
                 name=name,
                 start=self._convert_expr(node.get("start")),

@@ -184,8 +184,12 @@ class CallABIClassifierPass(Pass):
             return declared_char_len
         if isinstance(expr, HirVariable):
             sym = gs.get(expr.name.lower())
-            if sym and sym.cpp_type and hasattr(sym.cpp_type, 'length'):
-                return sym.cpp_type.length
+            if sym and sym.cpp_type:
+                if hasattr(sym.cpp_type, 'length'):
+                    return sym.cpp_type.length
+                from src.cpp_ir.cpp_types import CppArrayType
+                if isinstance(sym.cpp_type, CppArrayType) and hasattr(sym.cpp_type.element_type, 'length'):
+                    return sym.cpp_type.element_type.length
         if isinstance(expr, HirArrayRef):
             sym = gs.get(expr.name.lower())
             if sym and sym.cpp_type:

@@ -805,10 +805,12 @@ class LowerToCppIRPass(Pass):
         # so we can remove redundant assignments from main body.
         # init is auto-converted to init_expr by __post_init__, so check init_expr.
         save_vars_with_init: set = set()
+        local_data_inits_early = ctx._local_data_inits or {}
         for s in body:
-            if isinstance(s, CppVarDecl) and s.name.lower() in shared_var_names and s.init_expr is not None:
-                init_str = s.init_expr.render()
-                if init_str and init_str != "{0}":
+            if isinstance(s, CppVarDecl) and s.name.lower() in shared_var_names:
+                has_data_init = s.name.lower() in local_data_inits_early
+                has_nonzero_init = s.init_expr is not None and s.init_expr.render() not in ("", "{0}")
+                if has_data_init or has_nonzero_init:
                     save_vars_with_init.add(s.name.lower())
         # Remove shared var declarations from main body
         body = [s for s in body
@@ -895,21 +897,18 @@ class LowerToCppIRPass(Pass):
             for var_name in sorted(f2c_assign_vars):
                 body = insert_assign_tracking_var(body, var_name)
 
-        if not is_prog:
-            local_data_inits = ctx._local_data_inits or {}
-            if local_data_inits:
-                def _is_commontype(t):
-                    return isinstance(t, CppNamedType) and 'common_ref' in t.name
-                body = apply_data_inits(body, local_data_inits, _is_commontype)
+        local_data_inits = ctx._local_data_inits or {}
+        if local_data_inits:
+            def _is_commontype(t):
+                return isinstance(t, CppNamedType) and 'common_ref' in t.name
+            body = apply_data_inits(body, local_data_inits, _is_commontype)
 
         # Apply DATA initializers to SAVE static variables (hoisted to file_static_vars)
-        if not is_prog:
-            local_data_inits = ctx._local_data_inits or {}
-            if local_data_inits and file_static_vars:
-                for fsv in file_static_vars:
-                    dinit = local_data_inits.get(fsv.name.lower())
-                    if dinit is not None:
-                        fsv.init = dinit
+        if local_data_inits and file_static_vars:
+            for fsv in file_static_vars:
+                dinit = local_data_inits.get(fsv.name.lower())
+                if dinit is not None:
+                    fsv.init = dinit
 
         # ── Parameters (hp.cpp_type + is_assumed_char pre-resolved by prior passes) ──
         # Skip unnamed (alternate return) params when using return-value mechanism
@@ -1138,7 +1137,7 @@ class LowerToCppIRPass(Pass):
                 if is_common and hu.kind not in (HirUnitKind.PROGRAM, HirUnitKind.BLOCK_DATA):
                     self._collect_common_data(ctx, pair, target_base)
                 elif (not is_common and hu.kind not in
-                      (HirUnitKind.PROGRAM, HirUnitKind.BLOCK_DATA, HirUnitKind.MODULE)
+                      (HirUnitKind.BLOCK_DATA, HirUnitKind.MODULE)
                       and pair.target == target_base and pair.value and not pair.array_values):
                     lctx = self._build_lower_ctx()
                     val_cpp = lower_expr(pair.value, lctx)

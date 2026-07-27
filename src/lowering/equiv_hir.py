@@ -134,13 +134,52 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                 m for i, m in enumerate(group) if i != common_primary_idx
             ]
 
-    # Recalculate aliased names from potentially reordered groups
+    # Group-level sort: COMMON-primary groups come FIRST so their
+    # memory becomes the anchor when a variable bridges groups.
+    equiv_groups.sort(key=lambda g: (
+        1 if not (symtab and (
+            (g[0] if isinstance(g[0], dict) else {}).get("name", "")
+            and getattr(symtab.lookup(
+                (g[0] if isinstance(g[0], dict) else {}).get("name", "").lower()),
+                'is_common', False)))
+        else 0,
+    ))
+
+    # Compute aliased names from potentially reordered groups
     aliased_names = set()
     for group in equiv_groups:
         for member in group[1:]:
             mname = member.get("name", "") if isinstance(member, dict) else ""
             if mname:
                 aliased_names.add(mname.lower())
+
+    # Bridge detection: find members that appear in multiple groups.
+    # When a bridge variable connects a COMMON-backed group with a
+    # local group, the local primary must share COMMON memory.
+    # We mark the local primary as aliased so its CppVarDecl is
+    # removed — the bridge alias will be emitted later.
+    bridge_primaries: set = set()
+    member_to_first_group: Dict[str, int] = {}
+    for gi, group in enumerate(equiv_groups):
+        if len(group) < 2:
+            continue
+        for member in group[1:]:
+            mname = member.get("name", "") if isinstance(member, dict) else ""
+            if not mname:
+                continue
+            mlow = mname.lower()
+            if mlow not in member_to_first_group:
+                member_to_first_group[mlow] = gi
+            elif mlow in member_to_first_group:
+                pgi = member_to_first_group[mlow]
+                if pgi != gi:
+                    # Member appears in multiple groups — bridge.
+                    # The group processed first has the COMMON anchor.
+                    current_primary = group[0].get("name", "") if isinstance(group[0], dict) else ""
+                    current_primary_low = current_primary.lower()
+                    if current_primary_low not in aliased_names:
+                        bridge_primaries.add(current_primary_low)
+                        aliased_names.add(current_primary_low)
 
     # Topological sort: groups where a member's primary is also an alias
     # in another group must be emitted after that group.
@@ -156,6 +195,9 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
             mname = member.get("name", "") if isinstance(member, dict) else ""
             if mname:
                 aliased_names.add(mname.lower())
+    # Re-add bridge primaries (overwritten by recalculation above)
+    for _p in bridge_primaries:
+        aliased_names.add(_p)
 
     # Detect EQUIVALENCE groups where CHARACTER variables of different
     # sizes share storage.
@@ -200,6 +242,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
 
     alias_stmts: List[CppStatement] = []
     emitted_aliases: set = set()
+    alias_member_base: Dict[str, tuple] = {}  # mlow → (base_primary_low, base_pidx, base_midx)
 
     for group in equiv_groups:
         if len(group) < 2:
@@ -213,7 +256,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
         safe_primary_name = safe_ident(primary_name)
 
         # Ensure primary variable is declared (may be implicitly typed via EQUIVALENCE)
-        if primary_low not in declared:
+        if primary_low not in declared and primary_low not in aliased_names:
             first = primary_low[0] if primary_low else 'x'
             _prim_cpp_type = (CppFundamentalType("f2c_integer", int_width)
                               if first in 'ijklmn'
@@ -238,8 +281,65 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
             mlow = mname.lower()
             safe_mlow = safe_ident(mlow)
             if mlow in emitted_aliases:
+                # Bridge variable: this member was already aliased by a
+                # previous group.  If the current primary is a bridge
+                # primary (its declaration was removed), create a
+                # transitive alias pointing to the base primary.
+                if primary_low in bridge_primaries and mlow in alias_member_base:
+                    _base_prim, _bpi, _bmi = alias_member_base[mlow]
+                    if _base_prim.lower() != primary_low:
+                        _bp0 = int(_expr_val(_bpi[0])) if _bpi else 1
+                        _bm0 = int(_expr_val(_bmi[0])) if _bmi else 1
+                        _m0 = int(_expr_val(member_idx[0])) if member_idx else 1
+                        _p0 = int(_expr_val(primary_idx[0])) if primary_idx else 1
+                        _byte_off = (_bp0 - _bm0 + _m0 - _p0)
+                        _ptype = declared.get(primary_low)
+                        _ptype_name = _cpp_type_name(_ptype) if _ptype else "f2c_integer"
+                        _psym = symtab.lookup(primary_low) if symtab else None
+                        _p_is_arr = _psym and _psym.is_array and _psym.dimensions
+                        _base_type = declared.get(_base_prim)
+                        _base_is_common_ref = isinstance(_base_type, CppNamedType) and 'common_ref<' in _base_type.name
+                        if _p_is_arr:
+                            _dims = [_dim_to_str(d) for d in _psym.dimensions]
+                            _rank = len(_dims)
+                            _base_sym = symtab.lookup(_base_prim) if symtab else None
+                            if _base_sym and _base_sym.is_array:
+                                _addr_expr = CppDataRef(inner=CppVariableRef(name=safe_ident(_base_prim)))
+                            elif _base_is_common_ref:
+                                _addr_expr = CppVariableRef(name=f"{safe_ident(_base_prim)}._ptr")
+                            else:
+                                _addr_expr = CppAddrOf(inner=CppVariableRef(name=safe_ident(_base_prim)))
+                            alias_stmts.append(CppVarDecl(
+                                name=safe_ident(primary_low), type=CppFundamentalType("auto", 0),
+                                init_expr=CppTemplateInstantiation(
+                                    template_name="f2c::arr_view",
+                                    template_args=[_ptype_name, str(_rank)],
+                                    ctor_args=[
+                                        CppReinterpretCast(
+                                            target_type=f"{_ptype_name}*",
+                                            inner=CppPtrAdd(
+                                                base=CppReinterpretCast(target_type="char*", inner=_addr_expr),
+                                                offset=f"({_byte_off}) * static_cast<int>(sizeof({_ptype_name}))")),
+                                        CppTemplateInstantiation(
+                                            template_name="std::array",
+                                            template_args=["int", str(_rank)],
+                                            ctor_args=[CppLiteral(value=d) for d in _dims])
+                                    ])))
+                        else:
+                            if _base_is_common_ref:
+                                _addr_expr = CppVariableRef(name=f"{safe_ident(_base_prim)}._ptr")
+                            else:
+                                _addr_expr = CppAddrOf(inner=CppVariableRef(name=safe_ident(_base_prim)))
+                            alias_stmts.append(_make_ref_decl(
+                                _ptype_name, safe_ident(primary_low),
+                                CppPtrAdd(
+                                    base=CppReinterpretCast(target_type="char*", inner=_addr_expr),
+                                    offset=f"({_byte_off}) * static_cast<int>(sizeof({_ptype_name}))")))
                 continue
             emitted_aliases.add(mlow)
+            alias_member_base[mlow] = (primary_low, primary_idx, member_idx)
+
+            mtype = declared.get(mlow)
 
             mtype = declared.get(mlow)
             if mtype is None:

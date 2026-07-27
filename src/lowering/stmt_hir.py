@@ -625,23 +625,15 @@ def _lower_hir_do(stmt, hu, ctx: LowerContext, declared: dict,
     cond_s = f"{var} {comp_op} {end_s}"
     incr = f"{var} += {step_s}" if step_s else f"++{var}"
 
-    # Flow analysis: does this DO have GOTOs that exit the loop?
-    do_key = (var, stmt.terminal_label)
-    do_flow = flow_info.get(do_key) if flow_info else None
-    has_exit_goto = bool(do_flow and do_flow.exit_gotos)
-
-    # Build the CppFor node
-    if has_exit_goto:
-        init = f"{var} = {start_s}"
-        decl = CppVarDecl(name=var, type=CppFundamentalType("f2c_integer", ctx.int_width))
-        loop_cond = CppBinaryOp(left=CppVariableRef(name=var), op=comp_op, right=CppLiteral(value=end_s))
-        loop = CppFor(init=init, cond_obj=loop_cond, incr=incr, body=body)
-        result = [decl, loop]
-    else:
-        init = f"f2c_integer {var} = {start_s}"
-        loop_cond = CppBinaryOp(left=CppVariableRef(name=var), op=comp_op, right=CppLiteral(value=end_s))
-        loop = CppFor(init=init, cond_obj=loop_cond, incr=incr, body=body)
-        result = [loop]
+    # Fortran semantics: DO loop variable retains its value after loop ends.
+    # Always declare it OUTSIDE the for-loop (function-scoped) so it's
+    # accessible and holds the correct final value after loop termination.
+    # The CppVarDecl is deduplicated later against implicit/explicit decls.
+    init = f"{var} = {start_s}"
+    decl = CppVarDecl(name=var, type=CppFundamentalType("f2c_integer", ctx.int_width))
+    loop_cond = CppBinaryOp(left=CppVariableRef(name=var), op=comp_op, right=CppLiteral(value=end_s))
+    loop = CppFor(init=init, cond_obj=loop_cond, incr=incr, body=body)
+    result = [decl, loop]
 
     return _wrap_construct_name_for(result, stmt.construct_name)
 

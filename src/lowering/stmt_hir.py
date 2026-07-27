@@ -1256,17 +1256,17 @@ def _lower_hir_data(stmt, hu, ctx: LowerContext) -> Optional[List[CppStatement]]
                 # Check if target is an f2c::arr (not assignable from initializer_list).
                 # Use individual element assignments.
                 from src.cpp_ir.cpp_types import CppArrayType as _CArrDt
-                from src.cpp_ir.expressions import CppArrayRef
+                from src.cpp_ir.expressions import CppFunctionCall
                 gs = ctx.global_symbols
                 tsym = gs.get(target_base) if gs else None
                 target_name = tsym.cpp_name if tsym and tsym.cpp_name else pair.target
                 use_element_assign = (tsym and isinstance(tsym.cpp_type, _CArrDt))
                 if use_element_assign:
                     for vi, ve in enumerate(val_exprs):
-                        # CppArrayRef with 0-based flat index: ignores _lb, storage-order access
-                        idx = CppLiteral(value=str(vi), lit_type="INTEGER")
+                        # CppFunctionCall with 1-based flat index: matches Fortran () semantics
+                        idx = CppLiteral(value=str(vi + 1), lit_type="INTEGER")
                         stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
-                            left=CppArrayRef(name=target_name, indices=[idx]),
+                            left=CppFunctionCall(name=target_name, args=[idx]),
                             op=" = ",
                             right=ve)))
                 else:

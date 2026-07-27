@@ -383,7 +383,7 @@ class FortranASTToHIRPass(Pass):
             for eb in node.get("else_if_blocks", []):
                 hir_if.else_if_blocks.append(HirElseIf(
                     condition=self._convert_expr(eb.get("condition")),
-                    body=self._convert_body(eb.get("body", [])),
+                    body=self._convert_body(eb.get("then_body", [])),
                 ))
             hir_if.else_body = self._convert_body(node.get("else_body", []))
             hir_if.endif_label = node.get("endif_label", 0)

@@ -544,6 +544,15 @@ def _lower_hir_if(stmt, hu, ctx: LowerContext, declared: dict,
     then_body = _lower_body(stmt.then_body, hu, ctx, declared, call_lowerer, flow_info)
     else_body = _lower_body(stmt.else_body, hu, ctx, declared, call_lowerer, flow_info)
 
+    # Build nested else-if chain from all else_if_blocks (processed in reverse
+    # so the first elseif ends up as the outermost wrapper).
+    for eif in reversed(stmt.else_if_blocks):
+        eif_cond = lower_expr(eif.condition, ctx)
+        if eif_cond is None:
+            continue
+        eif_body = _lower_body(eif.body, hu, ctx, declared, call_lowerer, flow_info)
+        else_body = [CppIf(cond_obj=eif_cond, then_body=eif_body, else_body=else_body)]
+
     if else_body:
         result = [CppIf(cond_obj=cond, then_body=then_body, else_body=else_body)]
     else:

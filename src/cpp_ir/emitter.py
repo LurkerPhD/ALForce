@@ -147,10 +147,41 @@ def _emit_if(stmt: CppIf, lines: List[str], indent: int):
     for s in stmt.then_body:
         _emit_statement(s, lines, indent + 1)
     if stmt.else_body:
-        lines.append("    " * indent + "} else {")
-        for s in stmt.else_body:
+        # Single CppIf in else_body → emit as `} else if (cond) {` for readability
+        if len(stmt.else_body) == 1 and isinstance(stmt.else_body[0], CppIf):
+            eif = stmt.else_body[0]
+            econd = eif.cond_obj.render(emit_type) if eif.cond_obj else ""
+            lines.append("    " * indent + f"}} else if ({econd})" + " {")
+            for s in eif.then_body:
+                _emit_statement(s, lines, indent + 1)
+            # Flatten remaining else chain
+            _emit_else_chain(eif.else_body, lines, indent)
+        else:
+            lines.append("    " * indent + "} else {")
+            for s in stmt.else_body:
+                _emit_statement(s, lines, indent + 1)
+            lines.append("    " * indent + "}")
+    else:
+        lines.append("    " * indent + "}")
+
+
+def _emit_else_chain(else_body: List, lines: List[str], indent: int):
+    """Emit the tail of an else-if chain (else / else if ...)."""
+    if not else_body:
+        lines.append("    " * indent + "}")
+        return
+    if len(else_body) == 1 and isinstance(else_body[0], CppIf):
+        eif = else_body[0]
+        econd = eif.cond_obj.render(emit_type) if eif.cond_obj else ""
+        lines.append("    " * indent + f"}} else if ({econd})" + " {")
+        for s in eif.then_body:
             _emit_statement(s, lines, indent + 1)
-    lines.append("    " * indent + "}")
+        _emit_else_chain(eif.else_body, lines, indent)
+    else:
+        lines.append("    " * indent + "} else {")
+        for s in else_body:
+            _emit_statement(s, lines, indent + 1)
+        lines.append("    " * indent + "}")
 
 
 def _emit_switch(stmt: CppSwitch, lines: List[str], indent: int):

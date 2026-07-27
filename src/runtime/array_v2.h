@@ -252,6 +252,20 @@ struct arr {
         std::copy(il.begin(), il.begin() + n, dest);
     }
 
+    // Implied-DO assignment: fill array from f2c::ido(...)
+    template<typename Func>
+    arr& operator=(const implied_do<Func>& ido) {
+        int idx = 0;
+        int cap = capacity();
+        T* dest = _is_view() ? _view_ptr : _data.data();
+        ido.for_each([&](auto val) {
+            if (idx < cap) {
+                dest[idx++] = static_cast<T>(val);
+            }
+        });
+        return *this;
+    }
+
     // write.h compatibility
     int capacity() const {
         if (_is_view() || _data.size() == 0) {

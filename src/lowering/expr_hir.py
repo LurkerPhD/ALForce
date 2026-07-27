@@ -914,7 +914,16 @@ def _is_subroutine_entry(name: str, ctx: LowerContext) -> bool:
 # ═══════════════════════════════════════════════════════════════════
 
 def _lower_array_constructor(expr, ctx: LowerContext) -> CppExpression:
-    """Convert HirArrayConstructor to CppInitializerList."""
+    """Convert HirArrayConstructor to CppInitializerList.
+
+    When all elements are scalar expressions, wraps in a CppInitializerList
+    (e.g. {1, 2, 3}). When the sole element is an implied-DO, returns the
+    f2c::ido() call directly (no braces) so that the runtime operator=
+    accepting implied_do can handle it.
+    """
+    from src.hir.nodes import HirImpliedDo
+    if len(expr.elements) == 1 and isinstance(expr.elements[0], HirImpliedDo):
+        return lower_expr(expr.elements[0], ctx) or CppLiteral(value="0")
     elements = [lower_expr(v, ctx) or CppLiteral(value="0") for v in expr.elements]
     return CppInitializerList(elements=elements)
 
@@ -950,9 +959,11 @@ def _lower_implied_do(expr, ctx: LowerContext) -> CppExpression:
         args = ", ".join(b.render() for b in body_exprs)
         body_inner = CppLiteral(value=f"std::make_tuple({args})")
 
-    # Lambda: [&](int i){ return body; }
+    # Lambda: [=](int i){ return body; }
+    # Use value-capture [=] so that nested implied-DO lambdas capture
+    # outer loop variables by value, avoiding dangling references.
     lam = CppLambdaExpr(
-        capture="&",
+        capture="=",
         params=[f"int {expr.var.lower()}"],
         body=body_inner,
     )

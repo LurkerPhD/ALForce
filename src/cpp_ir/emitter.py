@@ -847,13 +847,10 @@ def emit_common_blocks_source(common_blocks: list, bd_blocks: set = None) -> str
     for cb in common_blocks:
         sym = cb.cpp_name
         sz = cb.size or 8
-        is_bd = cb.name.lower() in {b.lower() for b in bd_blocks}
-        # BD-initialized blocks: always weak so Fortran BLOCK DATA can override.
-        # Non-BD blocks: also weak to allow multiple files to define the same
-        # COMMON block without linker conflicts.  The linker picks the largest.
-        attr = " __attribute__((weak))" if is_bd else " __attribute__((weak))"
         lines.append(f"    // COMMON /{cb.name}/ ({sz} bytes)")
-        lines.append(f"    char {sym}[{sz}]{attr};")
+        # All COMMON blocks use weak linkage so the linker picks the largest
+        # definition across translation units without conflicts.
+        lines.append(f"    char {sym}[{sz}] __attribute__((weak));")
     lines.append("} // extern \"C\"")
     return "\n".join(lines)
 

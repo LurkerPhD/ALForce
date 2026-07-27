@@ -182,8 +182,11 @@ def _lower_literal(expr) -> CppExpression:
         return CppLiteral(value=v, lit_type="REAL")
 
     elif lit_type == "LOGICAL":
-        v = str(value).upper()
-        val = "true" if v in (".TRUE.", "TRUE", "T", ".T.") else "false"
+        if isinstance(value, (int, float)):
+            val = "true" if value else "false"
+        else:
+            v = str(value).upper()
+            val = "true" if v in (".TRUE.", "TRUE", "T", ".T.") else "false"
         return CppLiteral(value=val, lit_type="LOGICAL")
 
     elif lit_type == "CHARACTER":

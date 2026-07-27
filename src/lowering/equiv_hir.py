@@ -386,7 +386,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                     except (ValueError, TypeError):
                         alias_total = 0
                         break
-                if prim_is_arr and not prim_is_common_ref and alias_total > 0:
+                if prim_is_arr and not prim_is_common_ref and not prim_is_common and alias_total > 0:
                     prim_extent = 1
                     if prim_sym2 and hasattr(prim_sym2, 'cpp_type'):
                         pt = prim_sym2.cpp_type

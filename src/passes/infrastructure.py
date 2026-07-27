@@ -184,10 +184,9 @@ class PassContext:
     _local_data_inits: Dict[str, Any] = field(default_factory=dict)
 
     # ── AST lifecycle — once HIR is ready, the raw dict AST must die ──
-    _raw_parse_result_snapshot: Any = None  # DEPRECATED: temporary escape hatch
     _purged: bool = False                   # True after _purge_ast_after_hir_conversion()
 
-    def _purge_ast_after_hir_conversion(self, parse_result: Any) -> None:
+    def _purge_ast_after_hir_conversion(self) -> None:
         """Destroy the raw AST dict after HIR is complete.
 
         ╔══════════════════════════════════════════════════════════════════════╗
@@ -205,7 +204,6 @@ class PassContext:
         ║  to HIR.                                                          ║
         ╚══════════════════════════════════════════════════════════════════════╝
         """
-        self._raw_parse_result_snapshot = parse_result  # migration-period snapshot
         self._purged = True
 
     @classmethod
@@ -367,7 +365,7 @@ class PassPipeline:
 
             # ── Phase boundary: destroy raw AST after HIR is ready ──
             if self.purge_ast_after_n_passes and i == self.purge_ast_after_n_passes - 1:
-                ctx._purge_ast_after_hir_conversion(data)
+                ctx._purge_ast_after_hir_conversion()
                 data = None  # AST consumed; Phase 2+ passes MUST use ctx.hir_units
         return PassResult.success(data, diagnostics=agg_dc)
 

@@ -42,7 +42,7 @@ class GenericInterfaceResolvePass(Pass):
             return PassResult.success(input_data)
 
         h_units = ctx.hir_units or []
-        gs = ctx.global_symbols or {}
+        gs = ctx.global_symbols
 
         # ── Index contained subprograms for type lookup ──
         contained_index: Dict[str, HirUnit] = {}

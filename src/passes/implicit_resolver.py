@@ -74,7 +74,7 @@ class ImplicitResolverPass(Pass):
         ctx.unit_implicit_rules = unit_rules
 
         # ── Write implicit types into ctx.global_symbols ──
-        gs = ctx.global_symbols or {}
+        gs = ctx.global_symbols
         for (file_id, uname), var_types in implicit_types.items():
             for vname, cpp_type in var_types.items():
                 sym = gs.get(vname)

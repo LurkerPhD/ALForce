@@ -39,7 +39,7 @@ class CommonLoweringPass(Pass):
         flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width)
         layouts = ctx.common_layouts or {}
         implicit_types = ctx.implicit_types or {}
-        global_symbols = ctx.global_symbols or {}
+        global_symbols = ctx.global_symbols
         equiv_groups_all = ctx.equiv_groups or {}
 
         common_blocks: List[CppCommonBlock] = []

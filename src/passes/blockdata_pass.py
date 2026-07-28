@@ -40,7 +40,7 @@ class BlockDataPass(Pass):
                         vtype = sym.fortran_type or "INTEGER"
                         # Resolve actual type from global_symbols (COMMON decl vars
                         # have fortran_type="COMMON", not the underlying Fortran type)
-                        global_sym = (ctx.global_symbols or {}).get(vname)
+                        global_sym = ctx.global_symbols.get(vname)
                         if global_sym and hasattr(global_sym, 'fortran_type') and global_sym.fortran_type:
                             resolved = global_sym.fortran_type
                             if resolved not in ("COMMON", "DIMENSION", ""):

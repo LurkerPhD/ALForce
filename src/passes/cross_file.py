@@ -52,7 +52,7 @@ class CrossFileIncludePass(Pass):
                     entry_names.add(e['name'].lower())
         # Known variable names from global symbol table.
         local_var_names: Set[str] = {
-            name for name, sym in (ctx.global_symbols or {}).items()
+            name for name, sym in ctx.global_symbols.items()
             if not getattr(sym, 'is_external', False)
         } - entry_names
         file_includes: Dict[str, dict] = {}

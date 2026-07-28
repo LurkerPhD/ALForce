@@ -38,7 +38,7 @@ class OperatorOverloadResolvePass(Pass):
             return PassResult.success(input_data)
 
         h_units = ctx.hir_units or []
-        gs = ctx.global_symbols or {}
+        gs = ctx.global_symbols
 
         contained_index: Dict[str, HirUnit] = {}
         for hu in h_units:

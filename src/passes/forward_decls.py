@@ -43,7 +43,7 @@ class ForwardDeclPass(Pass):
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         from src.ast_nodes import INTRINSIC_NAMES
-        gs = ctx.global_symbols or {}
+        gs = ctx.global_symbols
         h_units = ctx.hir_units or []
         impl_types = ctx.implicit_types or {}
         stmt_func_names = ctx.stmt_func_names or set()

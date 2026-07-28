@@ -32,7 +32,7 @@ class ParamTypeResolutionPass(Pass):
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         h_units = ctx.hir_units or []
-        gs = ctx.global_symbols or {}
+        gs = ctx.global_symbols
         impl_types = ctx.implicit_types or {}
 
         # file_id is now available directly on each HirUnit via hu.file_id,

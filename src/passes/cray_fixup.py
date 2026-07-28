@@ -54,7 +54,7 @@ class CrayPointerFixupPass(Pass):
         if not cpp_units:
             return PassResult.success(input_data)
 
-        self._gs = ctx.global_symbols or {}
+        self._gs = ctx.global_symbols
         # Find all Cray pointee→pointer pairs
         cray_entries = [(name, sym.cray_pointer_name)
                         for name, sym in self._gs.items()

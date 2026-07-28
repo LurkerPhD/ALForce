@@ -145,11 +145,13 @@ class CommonLayoutPass(Pass):
                 elif isinstance(ct, CppArrayType) and isinstance(ct.element_type, CppStringType) and ct.element_type.length > 1:
                     vtype = f"CHARACTER*{ct.element_type.length}"
         elif gs_sym and gs_sym.cpp_type:
-            from src.cpp_ir.cpp_types import CppArrayType
+            from src.cpp_ir.cpp_types import CppArrayType, CppStringType
             ct = gs_sym.cpp_type
             if isinstance(ct, CppArrayType):
                 ct = ct.element_type
-            if hasattr(ct, 'name') and ct and ct.name:
+            if isinstance(ct, CppStringType):
+                vtype = f"CHARACTER*{ct.length}" if ct.length > 1 else "CHARACTER"
+            elif hasattr(ct, 'name') and ct and ct.name:
                 cn = ct.name
                 if cn in ('f2c_integer', 'f2c_i8', 'int', 'long'):
                     vtype = 'INTEGER'

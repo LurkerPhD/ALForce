@@ -293,6 +293,7 @@ class SymbolCollectorPass(Pass):
                 else:
                     ft_sym = ft_raw
                 cpp_type = None
+                imp_type = ""
                 if ft_sym and ft_sym not in ("", "INTEGER", "REAL"):
                     try:
                         from src.ast_nodes import FortranType
@@ -307,13 +308,12 @@ class SymbolCollectorPass(Pass):
                         cpp_type = CppFundamentalType("f2c_integer", flags.int_width)
                     else:
                         cpp_type = CppFundamentalType("f2c_real", flags.real_width)
-                    ft_sym = imp_type
                 # Register in global symbols
                 existing = self._symbols.get(vname)
                 if existing is None:
                     self._symbols[vname] = HirSymbol(
                         name=vname, cpp_name=vname,
-                        fortran_type=ft_sym,
+                        fortran_type=ft_sym or imp_type,
                         cpp_type=cpp_type,
                         storage_class="COMMON",
                         common_name=common_name,
@@ -325,15 +325,21 @@ class SymbolCollectorPass(Pass):
                     existing.storage_class = "COMMON"
                     existing.common_name = common_name
                     existing.is_common = True
-                    if ft_sym and not existing.fortran_type:
-                        existing.fortran_type = ft_sym
                     if existing.cpp_type is None:
                         existing.cpp_type = cpp_type
                     if hdims:
                         existing.is_array = True
                         existing.dimensions = hdims
                 # Register in common block structure
-                ft = ft_sym
+                # Derive ft (fortran type string for size computation) from the
+                # best available source: existing symbol > cpp_type > ft_sym > imp_type
+                if existing is not None and existing.fortran_type:
+                    ft = existing.fortran_type
+                elif existing is not None and existing.cpp_type:
+                    cn = existing.cpp_type.name if hasattr(existing.cpp_type, 'name') else ""
+                    ft = "INTEGER" if cn in ('f2c_integer', 'f2c_i8', 'f2c_i4', 'f2c_i2', 'int', 'long') else "REAL"
+                else:
+                    ft = ft_sym or imp_type or "INTEGER"
                 offset = self._common_blocks[block_name].size
                 element_size = self._fort_size(ft, flags)
                 total = element_size
@@ -342,9 +348,10 @@ class SymbolCollectorPass(Pass):
                     if size < 1:
                         size = 1
                     total *= int(size)
+                common_cpp_type = existing.cpp_type if existing is not None else cpp_type
                 self._common_blocks[block_name].members.append(HirCommonMember(
                     name=vname,
-                    cpp_type=cpp_type,
+                    cpp_type=common_cpp_type,
                     offset=offset,
                     is_array=sym.is_array,
                     dimensions=hdims,

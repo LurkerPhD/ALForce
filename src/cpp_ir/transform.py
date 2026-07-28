@@ -20,7 +20,8 @@ from typing import List, Optional, Set
 from src.cpp_ir.expressions import (
     CppExpression, CppStringLiteral, CppBinaryOp, CppFunctionCall,
 )
-from src.cpp_ir.nodes import CppStatement, CppVarDecl, CppExprStmt
+from src.cpp_ir.nodes import (CppStatement, CppVarDecl, CppExprStmt,
+                               CppFor, CppWhile, CppIf, CppCompound)
 from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType
 from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral
 
@@ -177,15 +178,33 @@ def match_equiv_assignment(rendered: str, equiv_name: str):
 from typing import Dict
 
 
-def dedup_cpp_var_decls(body: List[CppStatement]) -> List[CppStatement]:
-    """Remove duplicate ``CppVarDecl`` nodes (same name, keep first)."""
-    seen: Set[str] = set()
+def dedup_cpp_var_decls(body: List[CppStatement],
+                        _seen: Optional[Set[str]] = None) -> List[CppStatement]:
+    """Remove duplicate ``CppVarDecl`` nodes (same name, keep first).
+
+    Recursively traverses into ``CppFor.body``, ``CppWhile.body``,
+    ``CppIf.then_body``/``else_body``, and ``CppCompound.stmts``
+    so that DO loop variable declarations nested inside loop bodies
+    are removed when an outer declaration already exists (Fortran
+    has no block scoping — all variables are function-scoped).
+    """
+    if _seen is None:
+        _seen = set()
     result = []
     for s in body:
-        if isinstance(s, CppVarDecl) and s.name.lower() in seen:
+        if isinstance(s, CppVarDecl) and s.name.lower() in _seen:
             continue
         if isinstance(s, CppVarDecl):
-            seen.add(s.name.lower())
+            _seen.add(s.name.lower())
+        elif isinstance(s, CppFor):
+            s.body = dedup_cpp_var_decls(s.body, _seen)
+        elif isinstance(s, CppWhile):
+            s.body = dedup_cpp_var_decls(s.body, _seen)
+        elif isinstance(s, CppIf):
+            s.then_body = dedup_cpp_var_decls(s.then_body, _seen)
+            s.else_body = dedup_cpp_var_decls(s.else_body, _seen)
+        elif isinstance(s, CppCompound):
+            s.stmts = dedup_cpp_var_decls(s.stmts, _seen)
         result.append(s)
     return result
 

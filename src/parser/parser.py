@@ -4281,7 +4281,8 @@ class FortranParser(_ExprMixin):
             elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                 # Check if identifier is followed by '(' → function call as format
                 save_pos = self.pos
-                fmt_name = self.advance().value
+                fmt_tok = self.advance()
+                fmt_name = fmt_tok.value.lower() if fmt_tok.kind == TokenKind.KEYWORD else fmt_tok.value
                 if self.match(TokenKind.DELIMITER, "("):
                     # Function call as format: print func(args), items
                     self.pos = save_pos

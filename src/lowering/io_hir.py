@@ -227,8 +227,14 @@ def lower_io(stmt, ctx: LowerContext,
             if label in format_labels:
                 fmt_raw = format_labels[label]
                 stmt.fmt_label = label
-    fmt = _resolve_fmt(fmt_raw, stmt.fmt_label, format_labels)
-    fmt = fortran_fmt_to_cpp(fmt)  # Fortran→C++ string literal conversion
+    # If fmt_expr is set (function-call-as-format), lower it and skip string resolution
+    fmt_expr = None
+    if stmt.fmt_expr is not None:
+        fmt_expr = lower_expr(stmt.fmt_expr, ctx)
+        fmt = ""  # fmt string is just the function name, not usable directly
+    else:
+        fmt = _resolve_fmt(fmt_raw, stmt.fmt_label, format_labels)
+        fmt = fortran_fmt_to_cpp(fmt)  # Fortran→C++ string literal conversion
     io_items = stmt.io_list or []
 
     # ── Build item expressions ──
@@ -325,7 +331,8 @@ def lower_io(stmt, ctx: LowerContext,
         return _lower_write(stmt, ctx, unit, fmt, item_exprs,
                            iostat_var, err_label, end_label, advance,
                            rec_str, internal_file_str,
-                           internal_file_lo, internal_file_hi)
+                           internal_file_lo, internal_file_hi,
+                           fmt_expr=fmt_expr)
     elif io_type == "READ":
         return _lower_read(stmt, ctx, unit, fmt, item_exprs,
                           iostat_var, err_label, end_label,
@@ -365,7 +372,8 @@ def _lower_write(stmt, ctx: LowerContext,
                  end_label: int, advance: str,
                  rec_str: str, internal_file_str: str,
                  internal_file_lo: Optional[Union[int, CppExpression]] = None,
-                 internal_file_hi: Optional[Union[int, CppExpression]] = None) -> List[CppStatement]:
+                 internal_file_hi: Optional[Union[int, CppExpression]] = None,
+                 fmt_expr: Optional[CppExpression] = None) -> List[CppStatement]:
     """Lower WRITE/PRINT to CppWriteStmt."""
     is_print = stmt.io_type.upper() == "PRINT"
     actual_unit = "6" if is_print else unit
@@ -377,7 +385,9 @@ def _lower_write(stmt, ctx: LowerContext,
     # Detect unformatted
     unformatted = not fmt or fmt == "*"  # Only list-directed matters; empty fmt → unformatted
     # Actually, unformatted means fmt="" and no "*"
-    if fmt == "*" or (fmt.startswith("(") or fmt.startswith("'")):
+    if fmt_expr is not None:
+        unformatted = False  # Format expression → formatted output
+    elif fmt == "*" or (fmt.startswith("(") or fmt.startswith("'")):
         unformatted = False
     elif not fmt:
         unformatted = True
@@ -385,6 +395,7 @@ def _lower_write(stmt, ctx: LowerContext,
     return [CppWriteStmt(
         unit=actual_unit,
         fmt=fmt,
+        fmt_expr=fmt_expr,
         items=item_exprs,
         iostat_var=iostat_var if iostat_var else None,
         err_label=err_label if err_label else None,

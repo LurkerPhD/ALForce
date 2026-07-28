@@ -603,11 +603,14 @@ class FortranASTToHIRPass(Pass):
                     file_expr = self._convert_expr({"__type__": "Identifier", "name": raw_file})
                     raw_file = ""
 
+            fmt_expr_raw = node.get("fmt_expr")
+            fmt_expr = self._convert_expr(fmt_expr_raw) if isinstance(fmt_expr_raw, dict) else None
             return HirIoStmt(
                 io_type=node.get("io_type", ""),
                 unit=raw_unit,
                 fmt=str(node.get("fmt", "")),
                 fmt_label=node.get("fmt_label", 0),
+                fmt_expr=fmt_expr,
                 rec=node.get("rec"),
                 internal_file=internal_file,
                 io_list=[self._convert_expr(i) for i in io_list_raw

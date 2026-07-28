@@ -225,6 +225,9 @@ def _emit_write(stmt: CppWriteStmt, lines: List[str], indent: int):
 
     # ── Build the write chain ──
     fmt = _c_fmt(fmt)  # Fortran single-quoted → C++ double-quoted
+    # Use fmt_expr (function call / expression) if present, else string fmt
+    if stmt.fmt_expr is not None:
+        fmt = stmt.fmt_expr.render(emit_type)
     if stmt.internal_file:
         # Internal WRITE: f2c::sprintf(char_var, fmt), items;
         # OR for substring: f2c::sprintf(char_var, lo, hi, fmt), items;
@@ -321,7 +324,7 @@ def _emit_read(stmt: CppReadStmt, lines: List[str], indent: int):
         if not fmt or fmt == "*":
             chain = _RN("_READ_STR") + "(" + stmt.internal_file + ")"
         else:
-            chain = f_RN("_READ_STR") + "({stmt.internal_file}, {fmt})"
+            chain = f"{_RN('_READ_STR')}({stmt.internal_file}, {fmt})"
         if stmt.iostat_var:
             chain += f".iostat({stmt.iostat_var})"
         item_renders = [item.render(emit_type) for item in stmt.items if item is not None]

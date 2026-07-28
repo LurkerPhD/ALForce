@@ -347,6 +347,7 @@ class CppWriteStmt(CppStatement):
     """
     unit: str = "6"
     fmt: str = "*"
+    fmt_expr: Optional['CppExpression'] = None
     items: List['CppExpression'] = field(default_factory=list)
     iostat_var: Optional[str] = None
     err_label: Optional[int] = None

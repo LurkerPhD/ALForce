@@ -365,8 +365,9 @@ class HirIoStmt(HirStmt):
     """
     io_type: str = ""  # "READ", "WRITE", "PRINT", "OPEN", "CLOSE", etc.
     unit: Any = None                     # resolved unit number
-    fmt: str = ""                        # format string or "*"
+    fmt: str = ""                        # format string, variable name, or "*"
     fmt_label: int = 0                   # FORMAT label reference
+    fmt_expr: Optional[HirExpr] = None   # FunctionCall as format (e.g. dynfmt(i))
     rec: Any = None                      # direct-access record number
     pos: Optional[int] = None            # stream position (POS=; None = not specified)
     io_list: List[HirExpr] = field(default_factory=list)

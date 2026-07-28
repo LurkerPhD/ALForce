@@ -301,6 +301,12 @@ class SymbolCollectorPass(Pass):
                     imp_type = self._implicit_rules.get(vname[0], "REAL")
                     if imp_type == "INTEGER":
                         cpp_type = CppFundamentalType("f2c_integer", flags.int_width)
+                    elif imp_type == "COMPLEX":
+                        cpp_type = CppFundamentalType("f2c_complex", flags.real_width * 2)
+                    elif imp_type in ("DOUBLE PRECISION", "DOUBLE"):
+                        cpp_type = CppFundamentalType("f2c_double", 8)
+                    elif imp_type == "LOGICAL":
+                        cpp_type = CppFundamentalType("f2c_logical", flags.int_width)
                     else:
                         cpp_type = CppFundamentalType("f2c_real", flags.real_width)
                 # Register in global symbols
@@ -405,6 +411,12 @@ class SymbolCollectorPass(Pass):
                     imp_type = self._implicit_rules.get(vname[0]) if vname else "REAL"
                     if imp_type == "INTEGER":
                         cpp_type = CppFundamentalType("f2c_integer", flags.int_width)
+                    elif imp_type == "COMPLEX":
+                        cpp_type = CppFundamentalType("f2c_complex", flags.real_width * 2)
+                    elif imp_type in ("DOUBLE PRECISION", "DOUBLE"):
+                        cpp_type = CppFundamentalType("f2c_double", 8)
+                    elif imp_type == "LOGICAL":
+                        cpp_type = CppFundamentalType("f2c_logical", flags.int_width)
                     else:
                         cpp_type = CppFundamentalType("f2c_real", flags.real_width)
 

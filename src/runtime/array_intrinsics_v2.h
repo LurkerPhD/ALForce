@@ -168,7 +168,45 @@ inline arr<T, 2> reshape(const arr<T, 1>& source, std::initializer_list<int> sha
     for (int i = 0; i < nr * nc; i++) r._data[i] = (i < m) ? source.data()[i] : T(0);
     return r;
 }
-template<typename T, typename P>
+// 3-arg overload: dispatches on arg3.size() to distinguish PAD (1 elem) vs ORDER (2 elem).
+// This avoids C++ overload ambiguity when source element type is int (f2c_integer),
+// where both PAD (init_list<T>) and ORDER (init_list<int>) have the same type.
+template<typename T>
+inline arr<T, 2> reshape(const arr<T, 1>& source, std::initializer_list<int> shape,
+                          std::initializer_list<int> arg3) {
+    if (arg3.size() <= 1) {
+        T pad_val = arg3.size() > 0 ? static_cast<T>(*arg3.begin()) : T(0);
+        if (shape.size() < 2) return arr<T, 2>(source.data(), {1, 1});
+        auto it = shape.begin();
+        int nr = *it++, nc = *it++;
+        arr<T, 2> r; r._dims = {nr, nc}; r._data.resize(nr * nc); r._data.setConstant(pad_val);
+        int m = source.capacity();
+        for (int i = 0; i < nr * nc; i++) r._data[i] = (i < m) ? source.data()[i] : pad_val;
+        return r;
+    } else {
+        if (shape.size() < 2) return arr<T, 2>(source.data(), {1, 1});
+        auto sit = shape.begin();
+        int nr = *sit++, nc = *sit++;
+        arr<T, 2> r; r._dims = {nr, nc}; r._data.resize(nr * nc);
+        auto oit = arg3.begin();
+        int o1 = *oit++;
+        int o2 = *oit;
+        int m = source.capacity();
+        int idx = 0;
+        for (int c = 0; c < nc; c++)
+            for (int rw = 0; rw < nr; rw++) {
+                int fi = (o1 == 1 ? rw : c) + (o1 == 1 ? c : rw) * (o1 == 1 ? nr : nc);
+                int cm = (o2 == 1 ? rw : c) + (o2 == 1 ? c : rw) * (o2 == 1 ? nr : nc);
+                r._data[idx++] = (fi < m) ? source.data()[fi] : T(0);
+            }
+        return r;
+    }
+}
+// PAD overload for non-init_list<int> pad types (e.g., init_list<double> for
+// real source, or scalar pad).  SFINAE-disabled for init_list<int> to avoid
+// ambiguity with the combined dispatch overload above.
+template<typename T, typename P,
+         std::enable_if_t<!std::is_same_v<std::decay_t<P>, std::initializer_list<int>>, int> = 0>
 inline arr<T, 2> reshape(const arr<T, 1>& source, std::initializer_list<int> shape, P pad) {
     if (shape.size() < 2) return arr<T, 2>(source.data(), {1, 1});
     auto it = shape.begin();
@@ -176,28 +214,6 @@ inline arr<T, 2> reshape(const arr<T, 1>& source, std::initializer_list<int> sha
     arr<T, 2> r; r._dims = {nr, nc}; r._data.resize(nr * nc); r._data.setConstant(static_cast<T>(pad));
     int m = source.capacity();
     for (int i = 0; i < nr * nc; i++) r._data[i] = (i < m) ? source.data()[i] : static_cast<T>(pad);
-    return r;
-}
-template<typename T>
-inline arr<T, 2> reshape(const arr<T, 1>& source, std::initializer_list<int> shape,
-                          std::initializer_list<int> order) {
-    if (shape.size() < 2) return arr<T, 2>(source.data(), {1, 1});
-    auto sit = shape.begin();
-    int nr = *sit++, nc = *sit++;
-    arr<T, 2> r; r._dims = {nr, nc}; r._data.resize(nr * nc);
-    auto oit = order.begin();
-    int o1 = *oit++;
-    int o2 = *oit;
-    // Column-major: Fortran order o1, o2
-    int m = source.capacity();
-    int idx = 0;
-    for (int c = 0; c < nc; c++)
-        for (int rw = 0; rw < nr; rw++) {
-            int fi = (o1 == 1 ? rw : c) + (o1 == 1 ? c : rw) * (o1 == 1 ? nr : nc);
-            // Convert to column-major flat index:
-            int cm = (o2 == 1 ? rw : c) + (o2 == 1 ? c : rw) * (o2 == 1 ? nr : nc);
-            r._data[idx++] = (fi < m) ? source.data()[fi] : T(0);
-        }
     return r;
 }
 
@@ -208,18 +224,19 @@ inline arr<T, 2> reshape(std::initializer_list<T> source, std::initializer_list<
     src = source;
     return reshape(static_cast<const arr<T, 1>&>(src), shape);
 }
-template<typename T, typename P>
+template<typename T>
+inline arr<T, 2> reshape(std::initializer_list<T> source, std::initializer_list<int> shape,
+                          std::initializer_list<int> arg3) {
+    arr<T, 1> src(std::array<int, 1>{static_cast<int>(source.size())});
+    src = source;
+    return reshape(static_cast<const arr<T, 1>&>(src), shape, arg3);
+}
+template<typename T, typename P,
+         std::enable_if_t<!std::is_same_v<std::decay_t<P>, std::initializer_list<int>>, int> = 0>
 inline arr<T, 2> reshape(std::initializer_list<T> source, std::initializer_list<int> shape, P pad) {
     arr<T, 1> src(std::array<int, 1>{static_cast<int>(source.size())});
     src = source;
     return reshape(static_cast<const arr<T, 1>&>(src), shape, pad);
-}
-template<typename T>
-inline arr<T, 2> reshape(std::initializer_list<T> source, std::initializer_list<int> shape,
-                          std::initializer_list<int> order) {
-    arr<T, 1> src(std::array<int, 1>{static_cast<int>(source.size())});
-    src = source;
-    return reshape(static_cast<const arr<T, 1>&>(src), shape, order);
 }
 
 } // namespace f2c

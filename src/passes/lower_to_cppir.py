@@ -844,13 +844,19 @@ class LowerToCppIRPass(Pass):
         # Remove shared var declarations from main body
         body = [s for s in body
                 if not (isinstance(s, CppVarDecl) and s.name.lower() in shared_var_names)]
-        # Remove redundant assignments for SAVE variables that have init values
-        # (the init is already in the file-scope static declaration)
+        # Remove redundant DATA assignments for SAVE variables that have init values
+        # (the init is already in the file-scope static declaration).
+        # Only remove assignments whose right side is a literal matching the DATA init value,
+        # NOT regular runtime assignments like `num = num + 1`.
+        from src.cpp_ir.expressions import CppLiteral
         body = [s for s in body
                 if not (isinstance(s, CppExprStmt)
                         and isinstance(getattr(s, 'expr_obj', None), CppBinaryOp)
                         and isinstance(getattr(s.expr_obj, 'left', None), CppVariableRef)
-                        and s.expr_obj.left.name.lower() in save_vars_with_init)]
+                        and s.expr_obj.left.name.lower() in save_vars_with_init
+                        and isinstance(getattr(s.expr_obj, 'right', None), CppLiteral)
+                        and s.expr_obj.right.render().strip()
+                            == local_data_inits_early.get(s.expr_obj.left.name.lower(), None))]
 
         # ── EQUIVALENCE aliases ──
         if equiv_groups:

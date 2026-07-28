@@ -158,7 +158,7 @@ class ImplicitResolverPass(Pass):
                 for sym in stmt.variables:
                     if sym.name:
                         declared.add(sym.name.lower())
-            elif vt not in ("PARAMETER", "IMPLICIT", ""):
+            elif vt not in ("PARAMETER", "IMPLICIT", "", "SAVE"):
                 for sym in stmt.variables:
                     if sym.name:
                         declared.add(sym.name.lower())

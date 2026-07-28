@@ -275,10 +275,10 @@ def _emit_write(stmt: CppWriteStmt, lines: List[str], indent: int):
                 lines.append(I + f"{chain}, {', '.join(item_renders)};")
             else:
                 lines.append(I + f"{chain};")
-            if stmt.err_label:
-                lines.append(I + f"if ({stmt.iostat_var} != 0) goto label_{stmt.err_label};")
             if stmt.end_label:
                 lines.append(I + f"if ({stmt.iostat_var} < 0) goto label_{stmt.end_label};")
+            if stmt.err_label:
+                lines.append(I + f"if ({stmt.iostat_var} != 0) goto label_{stmt.err_label};")
         else:
             # No IOSTAT: hold builder via universal ref to extend lifetime,
             # check ok() after writing.  Use block scope so multiple such
@@ -288,10 +288,10 @@ def _emit_write(stmt: CppWriteStmt, lines: List[str], indent: int):
             lines.append(I + f"    auto&& {var} = {chain};")
             if item_renders:
                 lines.append(I + f"    {var}, {', '.join(item_renders)};")
+            if stmt.end_label:
+                lines.append(I + f"    if ({var}.was_eof()) goto label_{stmt.end_label};")
             if stmt.err_label:
                 lines.append(I + f"    if (!{var}.ok()) goto label_{stmt.err_label};")
-            if stmt.end_label:
-                lines.append(I + f"    if ({var}.end()) goto label_{stmt.end_label};")
             lines.append(I + "}")
     elif item_renders:
         lines.append(I + f"{chain}, {', '.join(item_renders)};")
@@ -335,10 +335,10 @@ def _emit_read(stmt: CppReadStmt, lines: List[str], indent: int):
             lines.append(I + f"    auto {var} = {chain};")
             if item_renders:
                 lines.append(I + f"    {var}, {', '.join(item_renders)};")
-            if stmt.err_label:
-                lines.append(I + f"    if (!{var}.ok()) goto label_{stmt.err_label};")
             if stmt.end_label:
                 lines.append(I + f"    if ({var}.was_eof()) goto label_{stmt.end_label};")
+            if stmt.err_label:
+                lines.append(I + f"    if (!{var}.ok()) goto label_{stmt.err_label};")
             lines.append(I + "}")
         elif item_renders:
             lines.append(I + f"{chain}, {', '.join(item_renders)};")
@@ -374,10 +374,10 @@ def _emit_read(stmt: CppReadStmt, lines: List[str], indent: int):
             lines.append(I + f"    {var}, {', '.join(item_renders)};")
         else:
             lines.append(I + f"    {var}._consume_record();")
-        if stmt.err_label:
-            lines.append(I + f"    if (!{var}.ok()) goto label_{stmt.err_label};")
         if stmt.end_label:
             lines.append(I + f"    if ({var}.was_eof()) goto label_{stmt.end_label};")
+        if stmt.err_label:
+            lines.append(I + f"    if (!{var}.ok()) goto label_{stmt.err_label};")
         lines.append(I + "}")
     elif item_renders:
         lines.append(I + f"{chain}, {', '.join(item_renders)};")

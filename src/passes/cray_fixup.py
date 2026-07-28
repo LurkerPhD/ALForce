@@ -119,7 +119,7 @@ class CrayPointerFixupPass(Pass):
                 from src.cpp_ir.transform import match_any_assignment
                 m = match_any_assignment(rendered, set(ptr_to_pointee.keys()))
                 if m:
-                    pn = m.group(1).lower()
+                    pn = m[0]
                     if pn in ptr_to_pointee:
                         ptee_name = ptr_to_pointee[pn]
                         if not self._is_scalar_pointee(ptee_name):

@@ -534,6 +534,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                         alias_total = 0
                         break
                 _alias_off = f"({p0} - {m0}) * static_cast<int>(sizeof({cpp_name}))"
+                _use_typed = False
                 if prim_is_arr and not prim_is_common_ref and not prim_is_common and alias_total > 0:
                     prim_extent = 1
                     if prim_sym2 and hasattr(prim_sym2, 'cpp_type'):

@@ -234,7 +234,8 @@ class ImplicitResolverPass(Pass):
             elif isinstance(stmt, HirDataStmt):
                 for pair in stmt.pairs:
                     if pair.target:
-                        result.add(pair.target.lower())
+                        name = pair.target.lower().split('(')[0]
+                        result.add(name)
 
             elif isinstance(stmt, HirIoStmt):
                 for item in stmt.io_list:

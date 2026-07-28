@@ -60,7 +60,7 @@ class DeclResolutionPass(Pass):
             for vname, cpp_type in decls.items():
                 sym = gs.get(vname)
                 if sym:
-                    if cpp_type is not None or sym.cpp_type is None:
+                    if cpp_type is not None and sym.cpp_type is None:
                         sym.cpp_type = cpp_type
                     # else: cpp_type is None but sym has a type already
                     # (from SymbolCollectorPass) — keep existing type

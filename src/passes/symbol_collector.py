@@ -426,9 +426,9 @@ class SymbolCollectorPass(Pass):
                         is_f90_target="TARGET" in [a.upper() for a in attributes],
                     )
                 else:
-                    if ft and not existing.fortran_type:
+                    if ft and (not existing.fortran_type or existing.is_common):
                         existing.fortran_type = ft
-                    if cpp_type and existing.cpp_type is None:
+                    if cpp_type and (existing.cpp_type is None or existing.is_common):
                         existing.cpp_type = cpp_type
                     if sym.is_array and not existing.is_array:
                         existing.is_array = True

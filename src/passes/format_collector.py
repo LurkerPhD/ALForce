@@ -49,7 +49,14 @@ def _merge_adjacent_strings(fmt_str: str, str_lits: List[str]) -> str:
 
 
 class FormatCollectorPass(Pass):
-    """Collect FORMAT statement label → format string mappings."""
+    """Collect FORMAT statement label → format string mappings.
+
+    FORMAT labels are scoped per program unit in Fortran (each unit has
+    its own label namespace).  We store ``{unit_name: {label: format_string}}``
+    so that lowering can look up format labels using the current unit's
+    context — preventing collisions when different units reuse the same
+    label number with different format strings.
+    """
 
     name = "format-collector"
     description = "Collect FORMAT label → format string mappings"
@@ -59,12 +66,15 @@ class FormatCollectorPass(Pass):
     produces: Set[str] = {"format_labels"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
-        format_labels: Dict[int, str] = {}
+        format_labels: Dict[str, Dict[int, str]] = {}
 
         for hu in ctx.hir_units:
-            self._scan_hir_body(hu.body, format_labels)
+            unit_labels: Dict[int, str] = {}
+            self._scan_hir_body(hu.body, unit_labels)
             for child in hu.contains:
-                self._scan_hir_body(child.body, format_labels)
+                self._scan_hir_body(child.body, unit_labels)
+            if unit_labels:
+                format_labels[hu.name.lower()] = unit_labels
 
         ctx.format_labels = format_labels
         return PassResult.success(input_data)

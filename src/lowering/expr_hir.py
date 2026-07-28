@@ -74,7 +74,7 @@ class LowerContext:
     # ── Derived type info for struct constructors ──
     struct_types: Dict[str, List[str]] = field(default_factory=dict)  # struct_name → [member_name, ...]
 
-    # ── FORMAT labels (populated by FormatCollectorPass) ──
+    # ── FORMAT labels for current unit (subset from FormatCollectorPass) ──
     format_labels: Dict[int, str] = field(default_factory=dict)  # label → format string
 
     # ── Module procedure mapping ──

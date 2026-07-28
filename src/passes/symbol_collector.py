@@ -423,9 +423,10 @@ class SymbolCollectorPass(Pass):
                 else:
                     if ft and (not existing.fortran_type or existing.is_common):
                         existing.fortran_type = ft
-                    if cpp_type and (existing.cpp_type is None or existing.is_common):
+                    _type_was_set = cpp_type and (existing.cpp_type is None or existing.is_common)
+                    if _type_was_set:
                         existing.cpp_type = cpp_type
-                    if sym.is_array and not existing.is_array:
+                    if sym.is_array and not existing.is_array and _type_was_set:
                         existing.is_array = True
                         existing.dimensions = sym.dimensions
                     if "SAVE" in [a.upper() for a in attributes]:

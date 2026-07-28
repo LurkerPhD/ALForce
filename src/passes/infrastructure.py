@@ -154,7 +154,7 @@ class PassContext:
     struct_defs: Dict[str, list] = field(default_factory=dict)
     interface_map: Dict[str, Any] = field(default_factory=dict)
     entry_info: Dict[tuple, list] = field(default_factory=dict)
-    format_labels: Dict[int, str] = field(default_factory=dict)
+    format_labels: Dict[str, Dict[int, str]] = field(default_factory=dict)
     assumed_char_params: Dict[str, list] = field(default_factory=dict)
     call_arg_counts: Dict[str, int] = field(default_factory=dict)
     func_def_file: Dict[str, str] = field(default_factory=dict)

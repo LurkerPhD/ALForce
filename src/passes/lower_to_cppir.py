@@ -163,7 +163,7 @@ class LowerToCppIRPass(Pass):
             param_globals=ctx_pass.param_globals or [],
             assigned_targets=assigned_targets,
             struct_types=_build_struct_type_map(ctx_pass),
-            format_labels=ctx_pass.format_labels or {},
+            format_labels=(ctx_pass.format_labels or {}).get(cur_unit, {}),
             module_proc_map=ctx_pass.module_proc_map or {},
             module_rename_map=ctx_pass.module_rename_map or {},
             callee_signatures=ctx_pass.callee_signatures or {},
@@ -1288,8 +1288,9 @@ class LowerToCppIRPass(Pass):
 
     def _lower_hir_io(self, stmt, ctx):
         """Lower HirIoStmt — delegates to io_hir."""
-        return _lower_io(stmt, self._build_lower_ctx(),
-                        format_labels=ctx.format_labels or {},
+        lower_ctx = self._build_lower_ctx()
+        return _lower_io(stmt, lower_ctx,
+                        format_labels=lower_ctx.format_labels,
                         cat_counter=getattr(self, '_io_cat_counter', 0),
                         hir_units=ctx.hir_units)
 

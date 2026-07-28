@@ -645,7 +645,62 @@ class LowerToCppIRPass(Pass):
         # The main Fortran entry executes the entire body from start to end,
         # falling through entry markers. Entry-specific functions are created
         # separately by lower_entry() with bodies trimmed to their own range.
-        main_body = hu.body
+        # When ENTRY points exist, trim the main body to exclude code that
+        # belongs exclusively to entry points (dead code in main context).
+        from src.hir.nodes import HirDeclaration as _HirDecl, HirEntry as _HirEntry
+        from src.hir.nodes import HirReturn as _HirReturn
+        from src.hir.nodes import HirGoto as _HirGoto
+        from src.hir.nodes import HirArithmeticIf as _HirArithIf
+        from src.hir.nodes import HirCall as _HirCall
+        if hu.entries:
+            first_entry_idx = min(e.body_index for e in hu.entries)
+            main_body = hu.body[:first_entry_idx]
+            _has_stmts = any(not isinstance(_s, _HirDecl) for _s in main_body)
+            _ends_with_return = main_body and isinstance(main_body[-1], _HirReturn)
+            _extra_indices: set = set()
+            _visited: set = set()
+            if not _has_stmts:
+                # Main entry has declarations only — include the entire shared body
+                _extra_indices = set(range(first_entry_idx, len(hu.body)))
+            elif not _ends_with_return:
+                # Main body has executable code but no return — execution falls
+                # through the entry marker into shared code.  Include all entry
+                # body code (entry functions handle their own trimmed ranges).
+                _extra_indices = set(range(first_entry_idx, len(hu.body)))
+            else:
+                # Main body ends with RETURN — entry-only code is unreachable
+                # from the main entry.  Only include shared code that is a GOTO
+                # target from statements in the main body.
+                def _scan_goto_targets(stmts, targets):
+                    for _s in stmts:
+                        if isinstance(_s, _HirGoto):
+                            if _s.target_label:
+                                targets.add(_s.target_label)
+                            if _s.computed_labels:
+                                targets.update(_s.computed_labels)
+                        elif isinstance(_s, _HirArithIf):
+                            targets.update([_s.neg_label, _s.zero_label, _s.pos_label])
+                        elif isinstance(_s, _HirCall) and _s.alt_return_labels:
+                            targets.update(_s.alt_return_labels)
+                _main_goto_targets: set = set()
+                _scan_goto_targets(main_body, _main_goto_targets)
+                _changed = True
+                while _changed:
+                    _changed = False
+                    for _i in range(first_entry_idx, len(hu.body)):
+                        _lbl = getattr(hu.body[_i], 'label', 0)
+                        if _lbl in _main_goto_targets and _lbl not in _visited:
+                            _visited.add(_lbl)
+                            for _j in range(_i, len(hu.body)):
+                                _extra_indices.add(_j)
+                                _scan_goto_targets([hu.body[_j]], _main_goto_targets)
+                                if isinstance(hu.body[_j], _HirReturn):
+                                    break
+                            _changed = True
+            _extra = [hu.body[_i] for _i in sorted(_extra_indices)]
+            main_body = main_body + _extra
+        else:
+            main_body = hu.body
 
         body = self._lower_hir_body(main_body, hu, ctx, declared)
 
@@ -710,10 +765,19 @@ class LowerToCppIRPass(Pass):
             has_ret_decl = any(isinstance(s, CppVarDecl) and s.name == ret_var_name for s in body)
             if not has_ret_decl:
                 body.insert(0, CppVarDecl(name=ret_var_name, type=ret_type))
-            # Also declare ENTRY return variables (for shared trailing body code)
+            # Also declare ENTRY return variables that are referenced in the body
+            # (e.g. shared tail code reachable via GOTO from main body).
             if hu.entries:
+                _body_text = ' '.join(
+                    getattr(s, 'name', '') for s in body
+                ) + ' '.join(
+                    getattr(getattr(s, 'expr_obj', None), 'render', lambda: '')()
+                    for s in body if hasattr(s, 'expr_obj')
+                )
                 for entry in hu.entries:
                     entry_ret_name = f"_ret_{entry.name.lower()}_"
+                    if entry_ret_name not in _body_text:
+                        continue
                     has_entry_ret = any(isinstance(s, CppVarDecl) and s.name == entry_ret_name for s in body)
                     if not has_entry_ret:
                         body.insert(0, CppVarDecl(name=entry_ret_name, type=ret_type))

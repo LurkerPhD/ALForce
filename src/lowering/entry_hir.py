@@ -415,6 +415,17 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     from src.cpp_ir.transform import dedup_cpp_var_decls
     entry_body = dedup_cpp_var_decls(entry_body)
 
+    # ── Remove unused CppVarDecls (e.g. parent return var not referenced in entry body) ──
+    from src.cpp_ir.cpp_types import CppArrayType as _CppArrTypeCheck2
+    _non_decl_render = '\n'.join(
+        s.render() if hasattr(s, 'render') else str(s)
+        for s in entry_body if not isinstance(s, CppVarDecl)
+    ).lower()
+    entry_body = [s for s in entry_body
+                  if not (isinstance(s, CppVarDecl)
+                          and s.name.lower() not in _non_decl_render
+                          and not isinstance(s.type, _CppArrTypeCheck2))]
+
     # ── Return variable declaration ──
     if is_func:
         ret_var_name = f"_ret_{ename}_"

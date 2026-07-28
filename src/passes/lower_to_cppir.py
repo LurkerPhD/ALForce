@@ -776,6 +776,16 @@ class LowerToCppIRPass(Pass):
                         body_init_values[s.name.lower()] = "{0}"
                 else:
                     body_init_values[s.name.lower()] = "{0}"
+        # Collect EQUIVALENCE'd variable names — these will get aliases
+        # from emit_equiv_aliases below, so they must NOT be hoisted to
+        # file-scope statics here (which would create dead storage).
+        equiv_var_names: set = set()
+        for group in equiv_groups:
+            for member in group:
+                mname = member.get("name", "") if isinstance(member, dict) else ""
+                if mname:
+                    equiv_var_names.add(mname.lower())
+
         # Hoist SAVE-d variables to file scope with static storage
         # Skip module-imported vars (already emitted by module codegen) and
         # vars already in file_static_vars (e.g. from a prior module).
@@ -786,6 +796,10 @@ class LowerToCppIRPass(Pass):
             if vname in entry_param_names:
                 continue
             if vname in existing_fsv_names:
+                continue
+            # Skip EQUIVALENCE'd variables — equivalence lowering handles
+            # them separately via arr_view/alias into shared buffers.
+            if vname in equiv_var_names:
                 continue
             # Check if this is a SAVE'd variable via global_symbols
             gs = ctx.global_symbols

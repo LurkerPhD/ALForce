@@ -98,6 +98,16 @@ def _make_ref_decl(type_name: str, var_name: str, addr_expr) -> CppVarDecl:
             inner=addr_expr)))
 
 
+def _offset_str(offset_val: str, elem_sizeof: str) -> str:
+    """Generate a byte offset expression, simplified to '0' for zero offset."""
+    try:
+        if int(offset_val) == 0:
+            return "0"
+    except (ValueError, TypeError):
+        pass
+    return f"({offset_val}) * static_cast<int>(sizeof({elem_sizeof}))"
+
+
 def emit_equiv_aliases(body_stmts: List[CppStatement],
                        equiv_groups: List[list],
                        declared: Dict[str, CppType],
@@ -385,7 +395,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                     target_type=f"{_ptype_name}*",
                                     inner=CppPtrAdd(
                                         base=CppReinterpretCast(target_type="char*", inner=_addr_expr),
-                                        offset=f"({_byte_off}) * static_cast<int>(sizeof({_ptype_name}))"))
+                                        offset=_offset_str(str(_byte_off), _ptype_name)))
                             alias_stmts.append(CppVarDecl(
                                 name=safe_ident(primary_low), type=CppFundamentalType("auto", 0),
                                 init_expr=CppTemplateInstantiation(
@@ -407,7 +417,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                 _ptype_name, safe_ident(primary_low),
                                 CppPtrAdd(
                                     base=CppReinterpretCast(target_type="char*", inner=_addr_expr),
-                                    offset=f"({_byte_off}) * static_cast<int>(sizeof({_ptype_name}))")))
+                                    offset=_offset_str(str(_byte_off), _ptype_name))))
                         _pre_emitted_bridge = True
                         break
 
@@ -460,7 +470,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                     target_type=f"{_ptype_name}*",
                                     inner=CppPtrAdd(
                                         base=CppReinterpretCast(target_type="char*", inner=_addr_expr),
-                                        offset=f"({_byte_off}) * static_cast<int>(sizeof({_ptype_name}))"))
+                                        offset=_offset_str(str(_byte_off), _ptype_name)))
                             alias_stmts.append(CppVarDecl(
                                 name=safe_ident(primary_low), type=CppFundamentalType("auto", 0),
                                 init_expr=CppTemplateInstantiation(
@@ -482,7 +492,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                 _ptype_name, safe_ident(primary_low),
                                 CppPtrAdd(
                                     base=CppReinterpretCast(target_type="char*", inner=_addr_expr),
-                                    offset=f"({_byte_off}) * static_cast<int>(sizeof({_ptype_name}))")))
+                                    offset=_offset_str(str(_byte_off), _ptype_name))))
 
 
 
@@ -533,7 +543,11 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                     except (ValueError, TypeError):
                         alias_total = 0
                         break
-                _alias_off = f"({p0} - {m0}) * static_cast<int>(sizeof({cpp_name}))"
+                try:
+                    _off_val = int(p0) - int(m0)
+                    _alias_off = _offset_str(str(_off_val), cpp_name)
+                except (ValueError, TypeError):
+                    _alias_off = f"({p0} - {m0}) * static_cast<int>(sizeof({cpp_name}))"
                 _use_typed = False
                 if prim_is_arr and not prim_is_common_ref and not prim_is_common and alias_total > 0:
                     prim_extent = 1
@@ -680,6 +694,10 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                         stride_name = f"f2c::fstring<{pt.element_type.length}>"
                     elif isinstance(pt, CppArrayType) and hasattr(pt.element_type, 'name') and pt.element_type.name:
                         stride_name = pt.element_type.name
+                try:
+                    _p0_off = _offset_str(str(int(p0) - 1), stride_name)
+                except (ValueError, TypeError):
+                    _p0_off = f"({p0} - 1) * static_cast<int>(sizeof({stride_name}))"
                 if alias_is_arr and alias_dims:
                     dim_strs = [_dim_to_str(d) for d in alias_dims]
                     rank = len(dim_strs)
@@ -693,7 +711,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                     target_type=f"{cpp_name}*",
                                     inner=CppPtrAdd(
                                         base=CppReinterpretCast(target_type="char*", inner=addr_expr),
-                                        offset=f"({p0} - 1) * static_cast<int>(sizeof({stride_name}))")),
+                                        offset=_p0_off)),
                                 CppTemplateInstantiation(
                                     template_name="std::array",
                                     template_args=["int", str(rank)],
@@ -704,7 +722,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                         cpp_name, safe_mlow,
                         CppPtrAdd(
                             base=CppReinterpretCast(target_type="char*", inner=addr_expr),
-                            offset=f"({p0} - 1) * static_cast<int>(sizeof({stride_name}))")))
+                            offset=_p0_off)))
             else:
                 if alias_is_arr and alias_dims:
                     dim_strs = [_dim_to_str(d) for d in alias_dims]
@@ -973,13 +991,17 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
         _ptype = declared.get(_primary_low)
         _ptype_name = _cpp_type_name(_ptype) if _ptype else "f2c_integer"
         _m0 = _expr_val(_mi[0])
+        try:
+            _m0_off = _offset_str(str(int(_m0) - 1), _mtype_name)
+        except (ValueError, TypeError):
+            _m0_off = f"({_m0} - 1) * static_cast<int>(sizeof({_mtype_name}))"
         alias_stmts.append(_make_ref_decl(
             _ptype_name, _primary_low,
             CppPtrAdd(
                 base=CppReinterpretCast(
                     target_type="char*",
                     inner=CppAddrOf(inner=CppVariableRef(name=_base_name))),
-                offset=f"({_m0} - 1) * static_cast<int>(sizeof({_mtype_name}))")))
+                offset=_m0_off)))
 
     # Insert after declarations
     for i, s in enumerate(alias_stmts):

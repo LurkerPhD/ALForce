@@ -117,7 +117,7 @@ def build_implicit_decls(unit_implicit: set, hir_body: list,
             if isinstance(cpp_type, CppArrayType):
                 arr_type = cpp_type
             else:
-                extents = [str(d.upper) if d.upper and d.upper > 0 else "0" for d in arr_dimensions]
+                extents = [str(d.upper) if d.upper and d.upper > 0 else (d.dim_expr if d.dim_expr else "0") for d in arr_dimensions]
                 arr_type = CppArrayType(
                     element_type=cpp_type or CppFundamentalType("f2c_integer", 4),
                     extents=extents)

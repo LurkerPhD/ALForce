@@ -68,6 +68,7 @@ class FortranASTToHIRPass(Pass):
 
     def __init__(self):
         self._dc = DiagnosticCollector()
+        self._param_values: Dict[str, Any] = {}
 
     @staticmethod
     def _compute_array_size(dims: list) -> Optional[int]:
@@ -197,6 +198,7 @@ class FortranASTToHIRPass(Pass):
             return None
 
         self._current_unit_params = {p.get("name", "").lower() for p in unit.get("params", []) if isinstance(p, dict)}
+        self._param_values.clear()
 
         # Pre-scan body for array declarations to disambiguate ArrayRef vs FunctionCall
         # AND statement function definitions (so FunctionCall to stmt func names
@@ -205,6 +207,24 @@ class FortranASTToHIRPass(Pass):
         self._known_array_sizes: dict = {}
         self._unit_stmt_funcs: set = set()
         body_nodes = unit.get("body", [])
+
+        # Pre-collect PARAMETER values for dimension/DATA resolution
+        for node in body_nodes:
+            if isinstance(node, dict) and node.get("__type__") == "Declaration":
+                var_type = node.get("var_type", "").upper()
+                if var_type == "PARAMETER":
+                    for vi in node.get("variables", []):
+                        if isinstance(vi, dict):
+                            vname = vi.get("name", "").lower()
+                            raw_init = vi.get("initial_value")
+                            if raw_init is not None:
+                                if isinstance(raw_init, (int, float)):
+                                    self._param_values[vname] = raw_init
+                                elif isinstance(raw_init, dict) and raw_init.get("__type__") == "Literal":
+                                    vv = raw_init.get("value")
+                                    if isinstance(vv, (int, float)):
+                                        self._param_values[vname] = vv
+
         for node in body_nodes:
             if isinstance(node, dict) and node.get("__type__") == "Declaration":
                 var_type = node.get("var_type", "")
@@ -220,6 +240,24 @@ class FortranASTToHIRPass(Pass):
                             # Track array element count for DATA distribution
                             dims = vi.get("dimension", []) or dimensions
                             elem_count = self._compute_array_size(dims)
+                            if elem_count is None:
+                                total = 1
+                                all_resolved = True
+                                for d in dims:
+                                    if isinstance(d, list) and len(d) == 1:
+                                        val = d[0]
+                                        if isinstance(val, str) and val in self._param_values:
+                                            total *= int(self._param_values[val])
+                                        else:
+                                            all_resolved = False
+                                            break
+                                    elif isinstance(d, (int, float)):
+                                        total *= int(d)
+                                    else:
+                                        all_resolved = False
+                                        break
+                                if all_resolved:
+                                    elem_count = total
                             if elem_count is not None:
                                 self._known_array_sizes[vname] = elem_count
 
@@ -811,6 +849,36 @@ class FortranASTToHIRPass(Pass):
             # Use target_groups/value_groups from parser to determine grouping
             target_groups = node.get("target_groups", [])
             value_groups = node.get("value_groups", [])
+
+            # Expand DataRepeatCount values using known PARAMETER values
+            if any(isinstance(v, dict) and v.get("__type__") == "DataRepeatCount" for v in values):
+                new_values = []
+                new_value_groups = []
+                vi_exp = 0
+                for vg in value_groups:
+                    cnt_in_group = 0
+                    for _ in range(vg):
+                        if vi_exp < len(values):
+                            v = values[vi_exp]
+                            if isinstance(v, dict) and v.get("__type__") == "DataRepeatCount":
+                                cnt_name = v.get("count_name", "")
+                                cnt_val = self._param_values.get(cnt_name, 1)
+                                try:
+                                    cnt_val = int(cnt_val)
+                                except (ValueError, TypeError):
+                                    cnt_val = 1
+                                inner_v = v.get("value")
+                                for _ in range(cnt_val):
+                                    new_values.append(inner_v)
+                                cnt_in_group += cnt_val
+                            else:
+                                new_values.append(v)
+                                cnt_in_group += 1
+                            vi_exp += 1
+                    new_value_groups.append(cnt_in_group)
+                values = new_values
+                value_groups = new_value_groups
+
             if target_groups and value_groups and len(target_groups) == len(value_groups):
                 # Proper grouped DATA: each group has N targets and M values
                 group_target_start = 0

@@ -113,7 +113,7 @@ class TypeDeclPass(Pass):
                     lb_strs = []
                     is_assumed = False
                     for d in dims:
-                        ub = str(d.upper) if d.upper is not None else ("0" if d.dim_expr else "0")
+                        ub = str(d.upper) if d.upper is not None else (d.dim_expr if d.dim_expr else "0")
                         lb = str(d.lower) if d.lower is not None else "1"
                         ext_strs.append(ub.lower())
                         lb_strs.append(lb)
@@ -136,7 +136,7 @@ class TypeDeclPass(Pass):
                         if not isinstance(existing, CppArrayType) and dims:
                             ext_info = []
                             for d in dims:
-                                ub = str(d.upper) if d.upper is not None else ("0" if d.dim_expr else "0")
+                                ub = str(d.upper) if d.upper is not None else (d.dim_expr if d.dim_expr else "0")
                                 lb = str(d.lower) if d.lower is not None else "1"
                                 ext_info.append((ub.lower(), lb, d.upper is None and not d.dim_expr))
                             declared[vname] = CppArrayType(

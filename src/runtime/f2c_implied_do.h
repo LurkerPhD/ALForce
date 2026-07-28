@@ -55,7 +55,7 @@ struct implied_do {
     template<typename Visitor>
     void for_each(Visitor&& visit) const {
         for (int _i = start; _i <= end; _i += step) {
-            auto val = func(_i);
+            decltype(auto) val = func(_i);
             visit_implied_value(val, visit);
         }
     }

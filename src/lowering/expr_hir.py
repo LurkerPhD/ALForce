@@ -92,6 +92,9 @@ class LowerContext:
     # ── Function call targets (for distinguishing function decls from vars) ──
     all_call_targets: Set[str] = field(default_factory=set)
 
+    # ── I/O context: True when lowering items within a READ statement ──
+    is_read_context: bool = False
+
 
 # ═══════════════════════════════════════════════════════════════════
 # Main dispatcher
@@ -1032,11 +1035,11 @@ def _lower_implied_do(expr, ctx: LowerContext) -> CppExpression:
         args = ", ".join(b.render() for b in body_exprs)
         body_inner = CppLiteral(value=f"std::make_tuple({args})")
 
-    # Lambda: [=](int i){ return body; }
-    # Use value-capture [=] so that nested implied-DO lambdas capture
-    # outer loop variables by value, avoiding dangling references.
+    # Lambda: [&](int i){ return body; } for READ (need to write into captured
+    # references), [=](int i){ return body; } for WRITE/PRINT (value capture
+    # avoids dangling references for nested implied-DO).
     lam = CppLambdaExpr(
-        capture="=",
+        capture="&" if ctx.is_read_context else "=",
         params=[f"int {expr.var.lower()}"],
         body=body_inner,
     )

@@ -238,7 +238,13 @@ def lower_io(stmt, ctx: LowerContext,
     io_items = stmt.io_list or []
 
     # ── Build item expressions ──
+    # READ context: implied-DO lambdas must capture by reference so that
+    # values are read INTO the original array elements.
+    if io_type == "READ":
+        ctx.is_read_context = True
     item_exprs = [lower_expr(item, ctx) for item in io_items]
+    if io_type == "READ":
+        ctx.is_read_context = False
     item_exprs = [e for e in item_exprs if e is not None]
 
     # ── Internal file detection ──

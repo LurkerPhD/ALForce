@@ -976,7 +976,7 @@ class LowerToCppIRPass(Pass):
                 for di in range(len(cpp_type.extents)):
                     params.append(CppParam(
                         name=f"_f2c_dim_{hp.name.lower()}_{di}",
-                        type=CppFundamentalType("f2c_integer", ctx.int_width),
+                        type=CppFundamentalType("int", 4),
                         is_void_ptr=False, is_assumed_char=False))
 
         self._finalize_params(params, name, ctx)

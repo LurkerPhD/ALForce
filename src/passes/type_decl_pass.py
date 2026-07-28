@@ -117,7 +117,7 @@ class TypeDeclPass(Pass):
                         lb = str(d.lower) if d.lower is not None else "1"
                         ext_strs.append(ub.lower())
                         lb_strs.append(lb)
-                        if d.upper is None and not d.dim_expr:
+                        if d.upper is None and (not d.dim_expr or d.dim_expr == "*"):
                             is_assumed = True
                     new_type = CppArrayType(
                         element_type=new_type,

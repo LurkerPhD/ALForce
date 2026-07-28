@@ -103,8 +103,8 @@ class CommonLoweringPass(Pass):
                         mgs = global_symbols.get(mname)
                         m_elem_size = self._get_elem_size(mgs, flags)
                         m_first_idx = self._parse_int_index(mindices, 0, 1)
-                        # Compute byte offset from COMMON member to this alias
-                        byte_off = (m_first_idx - comm_first_idx) * m_elem_size
+                        # Compute byte offset from equivalence point to this alias's first element
+                        byte_off = (1 - m_first_idx) * m_elem_size
                         # Compute COMMON member's own base offset within the block
                         comm_base_off = (comm_first_idx - 1) * comm_elem_size
                         total_off = comm_base_off + byte_off

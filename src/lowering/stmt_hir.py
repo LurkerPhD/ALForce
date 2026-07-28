@@ -1374,8 +1374,8 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
         # Skip COMMON
         if sym.is_common:
             continue
-        # Skip EXTERNAL function names
-        if vname in all_names:
+        # Skip EXTERNAL function names (but not shadowed local variables)
+        if vname in all_names and vname not in ctx.shadowed_vars:
             continue
         # Skip names that are used as function call targets in this unit
         # (bare type declarations like INTEGER XFUNC used as XFUNC(...))

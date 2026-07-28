@@ -4386,6 +4386,8 @@ class FortranParser(_ExprMixin):
                         elif ident_value.lower() in self._namelist_groups:
                             # F77-style namelist group: write(unit, groupname)
                             io.nml_group = ident_value
+                        else:
+                            io.fmt = ident_value  # positional format variable
                     elif self.peek().kind == TokenKind.STRING_LIT:
                         io.fmt = self.advance().value
                     elif self.match(TokenKind.DELIMITER, ","):

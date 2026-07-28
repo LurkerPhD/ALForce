@@ -218,6 +218,15 @@ def lower_io(stmt, ctx: LowerContext,
     io_type = stmt.io_type.upper()
     unit = _unit_str(stmt.unit)
     fmt_raw = stmt.fmt or "*"
+    # Resolve ASSIGN-format variable to its compile-time format string
+    if (fmt_raw and fmt_raw != "*" and not stmt.fmt_label and
+        fmt_raw.lower() in ctx.assigned_targets):
+        targets = ctx.assigned_targets[fmt_raw.lower()]
+        if len(targets) == 1:
+            label = next(iter(targets))
+            if label in format_labels:
+                fmt_raw = format_labels[label]
+                stmt.fmt_label = label
     fmt = _resolve_fmt(fmt_raw, stmt.fmt_label, format_labels)
     fmt = fortran_fmt_to_cpp(fmt)  # Fortran→C++ string literal conversion
     io_items = stmt.io_list or []

@@ -173,6 +173,12 @@ class CallABIClassifierPass(Pass):
         if name in unit_names:
             if name == current_name or (entry_names and name in entry_names):
                 return "scalar"  # function name in own body → return variable
+            # When a variable name shadows a subroutine name, the name
+            # appears in both global_symbols (as a variable) and unit_names
+            # (as a subroutine).  If the symbol exists and is NOT external,
+            # it's a variable reference, not a function pointer.
+            if sym is not None and not sym.is_external:
+                return "scalar"
             return "external_func"
 
         # Array → array

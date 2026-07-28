@@ -244,6 +244,20 @@ class LowerToCppIRPass(Pass):
             shadowed = (var_refs & self._all_unit_names) - unit_calls - {uname} - entry_names
             self._shadowed_vars_by_unit[uname] = shadowed
 
+        # ── Resolve shadowed variable name collisions with ABI function names ──
+        # When a shadowed variable's safe_ident (e.g. "case" → "case_" because
+        # "case" is a C++ keyword) collides with a function's ABI-mangled name
+        # (e.g. SUBROUTINE case → "case_"), rename the variable with "_var"
+        # suffix to avoid the collision.
+        self._abi_unit_names = {emit_abi_func_name(n) for n in self._all_unit_names}
+        for _uname, _shadowed_vars in self._shadowed_vars_by_unit.items():
+            for _var_name in _shadowed_vars:
+                _safe_name = _safe_ident(_var_name)
+                if _safe_name in self._abi_unit_names:
+                    _gs = ctx.global_symbols.get(_var_name)
+                    if _gs and _gs.cpp_name:
+                        _gs.cpp_name = _safe_name + "var"
+
     # ── run ──────────────────────────────────────────────────────────
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -741,6 +755,7 @@ class LowerToCppIRPass(Pass):
             if vname in stmt_func_names_safe:
                 continue  # statement function — emitted as lambda
             safe_name = _safe_ident(vname)
+            decl_name = gs_sym.cpp_name if gs_sym.cpp_name else safe_name
             # Skip if the variable (or its safe version) is a known function.
             # But allow it through if the name is a shadowed variable in this unit
             # (used as a variable, not called as a function).
@@ -751,9 +766,9 @@ class LowerToCppIRPass(Pass):
                     and vname not in unit_shadowed and safe_name not in unit_shadowed):
                 continue
             if safe_name != vname and vname in declared:
-                already_in_body = any(isinstance(s, CppVarDecl) and s.name.lower() == safe_name.lower() for s in body)
+                already_in_body = any(isinstance(s, CppVarDecl) and s.name.lower() == decl_name.lower() for s in body)
                 if not already_in_body and not is_void_cpp_type(gs_sym.cpp_type):
-                    body.insert(0, CppVarDecl(name=safe_name, type=gs_sym.cpp_type, init="{0}"))
+                    body.insert(0, CppVarDecl(name=decl_name, type=gs_sym.cpp_type, init="{0}"))
 
         # ── Hoist SAVE-d variables to file statics ──
         shared_var_names: set = set()
@@ -806,7 +821,7 @@ class LowerToCppIRPass(Pass):
             gs_sym = gs.get(vname)
             if not (gs_sym and getattr(gs_sym, 'is_save', False)):
                 continue
-            safe_vname = _safe_ident(vname)
+            safe_vname = gs_sym.cpp_name if gs_sym.cpp_name else _safe_ident(vname)
             shared_var_names.add(safe_vname)
             existing_fsv_names.add(safe_vname)
             if cpp_type and hasattr(cpp_type, 'extents') and cpp_type.extents:
@@ -1187,7 +1202,8 @@ class LowerToCppIRPass(Pass):
                     lctx = self._build_lower_ctx()
                     val_cpp = lower_expr(pair.value, lctx)
                     if val_cpp is not None:
-                        ctx._local_data_inits[target_base] = val_cpp.render()
+                        data_key = tsym.cpp_name if tsym and tsym.cpp_name else target_base
+                        ctx._local_data_inits[data_key] = val_cpp.render()
 
         # ── Delegate to stmt_hir ──
         flow_info = getattr(self, '_unit_flow', {}) or {}

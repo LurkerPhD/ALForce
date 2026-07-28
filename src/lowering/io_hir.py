@@ -52,7 +52,10 @@ def fortran_fmt_to_cpp(fmt: str) -> str:
         inner = inner.replace("''", "'")
         inner = inner.replace("\\", "\\\\").replace('"', '\\"')
         return '"' + inner + '"'
-    # Label number or bare parenthesized format: wrap in double quotes
+    # Bare parenthesized format: wrap in double quotes (e.g. "(1H1,20A4)" → "\"(1H1,20A4)\"")
+    if fmt.startswith("(") and fmt.endswith(")"):
+        return '"' + fmt + '"'
+    # Label number: return as-is (will be looked up later)
     return fmt
 from src.intrinsics import FORTRAN_INTRINSIC_TO_C
 

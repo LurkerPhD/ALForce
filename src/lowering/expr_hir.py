@@ -22,6 +22,7 @@ from src.cpp_ir.expressions import (
 )
 from src.cpp_ir.cpp_types import CppStringType, CppFundamentalType, CppType, CppArrayType as _CAT
 from src.abi.mangle import safe_ident as _safe_ident
+from src.intrinsics import runtime_name as _rn
 
 
 # ═══════════════════════════════════════════════════════════════════

@@ -26,7 +26,7 @@ from src.cpp_ir.nodes import (CppTranslationUnit, CppExternBlock,
     CppCommonBlock, CppStructDef, CppLabel, CppSwitch, CppCase, CppLambda)
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
     CppArrayType, CppStringType, CppNamedType)
-from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral
+from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral, CppF2CCommonBind
 from src.cpp_ir.emitter import emit_abi_func_name, emit_fwd_decl
 from src.abi.mangle import safe_ident as _safe_ident
 
@@ -1130,15 +1130,20 @@ class LowerToCppIRPass(Pass):
                 else:
                     result.extend(items)
 
-        # Insert DATA initializations after the last declaration so that
-        # variables are declared before they are assigned (DATA can precede
-        # DIMENSION in Fortran source, but C++ requires declaration first).
+        # Insert DATA initializations after the LAST prologue declaration
+        # (before any executable statement).  Only declarations in the
+        # prologue block are considered — DO-loop variables declared later
+        # must not pull DATA stmts past executable code.
         if data_stmts:
-            last_decl = -1
+            insert_pos = 0
             for i, s in enumerate(result):
                 if isinstance(s, CppVarDecl):
-                    last_decl = i
-            result[last_decl + 1:last_decl + 1] = data_stmts
+                    insert_pos = i + 1
+                elif isinstance(s, CppExprStmt) and isinstance(getattr(s, 'expr_obj', None), CppF2CCommonBind):
+                    insert_pos = i + 1
+                else:
+                    break
+            result[insert_pos:insert_pos] = data_stmts
 
         return result
 

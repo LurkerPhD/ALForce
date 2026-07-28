@@ -12,7 +12,7 @@ from src.cpp_ir.cpp_types import CppFundamentalType
 from src.cpp_ir.nodes import (
     CppFunction, CppVarDecl, CppExprStmt, CppIf,
 )
-from src.cpp_ir.expressions import CppUnaryOp, CppBinaryOp, CppVariableRef, CppLiteral, CppReinterpretCast
+from src.cpp_ir.expressions import CppUnaryOp, CppBinaryOp, CppVariableRef, CppLiteral, CppReinterpretCast, CppStringLiteral
 
 
 class BlockDataGenPass(Pass):
@@ -67,6 +67,11 @@ class BlockDataGenPass(Pass):
                     if vn == var_name.lower():
                         cpp_type_str = self._cpp_type(vt)
                         break
+                is_char = cpp_type_str.startswith("f2c::fstring")
+                if is_char:
+                    right_expr = CppStringLiteral(value=self._fortran_char_to_cpp(init_val))
+                else:
+                    right_expr = CppLiteral(value=str(init_val))
                 init_stmts.append(
                     CppExprStmt(expr_obj=CppBinaryOp(
                         left=CppUnaryOp(op="*", operand=CppReinterpretCast(
@@ -76,7 +81,7 @@ class BlockDataGenPass(Pass):
                                 op=" + ",
                                 right=CppLiteral(value=str(var_offset))))),
                         op=" = ",
-                        right=CppLiteral(value=str(init_val))))
+                        right=right_expr))
                 )
 
             if init_stmts:
@@ -109,6 +114,8 @@ class BlockDataGenPass(Pass):
         if ftype in ("REAL",): return 4
         if ftype in ("DOUBLE PRECISION",): return 8
         if ftype in ("COMPLEX",): return 8
+        if ftype.startswith("CHARACTER*"):
+            return int(ftype.split("*")[1])
         return 4
 
     @staticmethod
@@ -118,3 +125,15 @@ class BlockDataGenPass(Pass):
         if ftype in ("DOUBLE PRECISION",): return "f2c_double"
         if ftype == "COMPLEX": return "f2c_complex"
         if ftype == "LOGICAL": return "f2c_logical"
+        if ftype.startswith("CHARACTER*"):
+            return f"f2c::fstring<{ftype.split('*')[1]}>"
+
+    @staticmethod
+    def _fortran_char_to_cpp(val: str) -> str:
+        s = str(val)
+        if (s.startswith("'") and s.endswith("'")) or (s.startswith('"') and s.endswith('"')):
+            quote = s[0]
+            s = s[1:-1]
+            s = s.replace(quote * 2, quote)
+        s = s.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{s}"'

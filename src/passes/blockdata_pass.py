@@ -19,7 +19,7 @@ class BlockDataPass(Pass):
     description = "Extract BlockData DATA initialization info"
     input_type = dict
     output_type = dict
-    requires: Set[str] = {"hir_units"}
+    requires: Set[str] = {"hir_units", "global_symbols"}
     produces: Set[str] = {"blockdata_inits"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -38,6 +38,26 @@ class BlockDataPass(Pass):
                     for sym in stmt.variables:
                         vname = sym.name.lower()
                         vtype = sym.fortran_type or "INTEGER"
+                        # Resolve actual type from global_symbols (COMMON decl vars
+                        # have fortran_type="COMMON", not the underlying Fortran type)
+                        global_sym = (ctx.global_symbols or {}).get(vname)
+                        if global_sym and hasattr(global_sym, 'fortran_type') and global_sym.fortran_type:
+                            resolved = global_sym.fortran_type
+                            if resolved not in ("COMMON", "DIMENSION", ""):
+                                vtype = resolved
+                        # Augment CHARACTER type with length from cpp_type
+                        if vtype == "CHARACTER" and hasattr(sym, 'cpp_type') and sym.cpp_type:
+                            ct = sym.cpp_type
+                            if hasattr(ct, 'element_type'):
+                                ct = ct.element_type
+                            if hasattr(ct, 'length') and ct.length > 1:
+                                vtype = f"CHARACTER*{ct.length}"
+                            elif hasattr(global_sym, 'cpp_type') and global_sym.cpp_type:
+                                gct = global_sym.cpp_type
+                                if hasattr(gct, 'element_type'):
+                                    gct = gct.element_type
+                                if hasattr(gct, 'length') and gct.length > 1:
+                                    vtype = f"CHARACTER*{gct.length}"
                         vdims = []
                         for d in sym.dimensions:
                             lo = d.lower if d.lower is not None else 1

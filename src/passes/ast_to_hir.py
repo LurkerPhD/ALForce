@@ -169,6 +169,7 @@ class FortranASTToHIRPass(Pass):
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         self._dc = DiagnosticCollector()
+        self._ctx = ctx
         all_units: List[HirUnit] = []
 
         files = input_data.get("files", [])
@@ -1161,13 +1162,31 @@ class FortranASTToHIRPass(Pass):
             if raw_init is not None:
                 init_val = self._convert_expr(raw_init)
 
-            cl = vi.get("char_len", 0) or node.get("length", 0)
             cpp_type = None
-            if var_type.upper() == "CHARACTER":
+            vt_upper = var_type.upper()
+            if vt_upper == "CHARACTER":
+                cl = vi.get("char_len", 0) or node.get("length", 0)
                 if cl == 0:
                     cl = 1  # bare CHARACTER → character*1
                 if cl > 0:
                     cpp_type = CppStringType(length=cl)
+            elif vt_upper and vt_upper not in (
+                "DIMENSION", "SAVE", "EXTERNAL", "NAMELIST", "PARAMETER", "",
+            ):
+                from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
+                from src.ast_nodes import FortranType
+                flags = TypeMappingFlags(
+                    int_width=self._ctx.int_width,
+                    real_width=self._ctx.real_width,
+                )
+                kind = node.get("kind", 0) or vi.get("kind", 0)
+                raw_length = node.get("length", 0)
+                try:
+                    ft_obj = FortranType.from_decl(var_type, kind, raw_length,
+                                                   vi.get("dimension", []))
+                    cpp_type = fortran_to_cpp_type(ft_obj, flags)
+                except Exception:
+                    pass
 
             decl.variables.append(HirSymbol(
                 name=vname,

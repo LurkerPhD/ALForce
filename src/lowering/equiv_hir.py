@@ -305,6 +305,48 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                     _propagated_redirects.add(_gp)
                     break
 
+    # ── Filter buffer redirect: skip primaries that connect to COMMON ──
+    # A bridge primary whose member bridges to a COMMON-backed primary
+    # should NOT get a local buffer — the bridge alias emission redirects
+    # it directly to COMMON storage, which is always adequately sized.
+    if _buffer_redirect_primaries and bridge_primaries:
+        _bridge_var_to_primaries: Dict[str, List[str]] = {}
+        for _gi, _group in enumerate(equiv_groups):
+            if len(_group) < 2:
+                continue
+            _gp = _group[0].get("name", "").lower() if isinstance(_group[0], dict) else ""
+            if not _gp:
+                continue
+            for _member in _group[1:]:
+                _mn = _member.get("name", "").lower() if isinstance(_member, dict) else ""
+                if not _mn:
+                    continue
+                if _mn not in _bridge_var_to_primaries:
+                    _bridge_var_to_primaries[_mn] = []
+                if _gp not in _bridge_var_to_primaries[_mn]:
+                    _bridge_var_to_primaries[_mn].append(_gp)
+        for _bp in list(_buffer_redirect_primaries):
+            if _bp not in bridge_primaries:
+                continue
+            for _group in equiv_groups:
+                _gp = _group[0].get("name", "").lower() if isinstance(_group[0], dict) else ""
+                if _gp != _bp:
+                    continue
+                for _member in _group[1:]:
+                    _mn = _member.get("name", "").lower() if isinstance(_member, dict) else ""
+                    if not _mn or _mn not in _bridge_var_to_primaries:
+                        continue
+                    for _other_prim in _bridge_var_to_primaries[_mn]:
+                        if _other_prim == _bp:
+                            continue
+                        _other_sym = symtab.lookup(_other_prim) if symtab else None
+                        if _other_sym and getattr(_other_sym, 'is_common', False):
+                            _buffer_redirect_primaries.discard(_bp)
+                            break
+                    if _bp not in _buffer_redirect_primaries:
+                        break
+                break
+
     # Detect EQUIVALENCE groups where CHARACTER variables of different
     # sizes share storage.
     char_equiv_groups: set = set()

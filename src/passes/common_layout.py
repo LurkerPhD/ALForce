@@ -144,22 +144,29 @@ class CommonLayoutPass(Pass):
                     vtype = f"CHARACTER*{ct.length}"
                 elif isinstance(ct, CppArrayType) and isinstance(ct.element_type, CppStringType) and ct.element_type.length > 1:
                     vtype = f"CHARACTER*{ct.element_type.length}"
-        elif gs_sym and hasattr(gs_sym.cpp_type, 'name') and gs_sym.cpp_type and gs_sym.cpp_type.name:
-            cn = gs_sym.cpp_type.name
-            if cn in ('f2c_integer', 'f2c_i8', 'int', 'long'):
-                vtype = 'INTEGER'
-            elif cn in ('f2c_real', 'float'):
-                vtype = 'REAL'
-            elif cn in ('f2c_double', 'double'):
-                vtype = 'DOUBLE PRECISION'
-            elif cn in ('f2c_logical', 'bool'):
-                vtype = 'LOGICAL'
-            elif cn.startswith('f2c_complex'):
-                vtype = 'COMPLEX'
-            elif cn.startswith('char'):
-                vtype = 'CHARACTER'
+        elif gs_sym and gs_sym.cpp_type:
+            from src.cpp_ir.cpp_types import CppArrayType
+            ct = gs_sym.cpp_type
+            if isinstance(ct, CppArrayType):
+                ct = ct.element_type
+            if hasattr(ct, 'name') and ct and ct.name:
+                cn = ct.name
+                if cn in ('f2c_integer', 'f2c_i8', 'int', 'long'):
+                    vtype = 'INTEGER'
+                elif cn in ('f2c_real', 'float'):
+                    vtype = 'REAL'
+                elif cn in ('f2c_double', 'double'):
+                    vtype = 'DOUBLE PRECISION'
+                elif cn in ('f2c_logical', 'bool'):
+                    vtype = 'LOGICAL'
+                elif cn.startswith('f2c_complex'):
+                    vtype = 'COMPLEX'
+                elif cn.startswith('char'):
+                    vtype = 'CHARACTER'
+                else:
+                    vtype = 'INTEGER'
             else:
-                vtype = 'INTEGER'
+                vtype = 'INTEGER' if vname and vname[0] in 'ijklmn' else 'REAL'
         else:
             vtype = 'INTEGER' if vname and vname[0] in 'ijklmn' else 'REAL'
 

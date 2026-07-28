@@ -229,7 +229,7 @@ class SymbolCollectorPass(Pass):
                             name=ptr_name, cpp_name=ptr_name,
                             cpp_type=CppFundamentalType("f2c_i8", 8),
                         )
-                    elif ptr_name in self._symbols and self._symbols[ptr_name].cpp_type is None:
+                    elif ptr_name in self._symbols:
                         self._symbols[ptr_name].cpp_type = CppFundamentalType("f2c_i8", 8)
                 if pname and ptr_name:
                     self._cray_pointer_map[pname] = ptr_name

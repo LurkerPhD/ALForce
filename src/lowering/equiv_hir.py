@@ -39,6 +39,11 @@ def _cpp_type_name(t: CppType) -> str:
     return "f2c_integer"
 
 
+def _is_typed_equiv_type(cpp_name: str) -> bool:
+    """Check if type can use a typed equivalence buffer (not char)."""
+    return cpp_name and "::" not in cpp_name and cpp_name != "auto"
+
+
 def _expr_val(node) -> str:
     """Extract a simple value from an equiv group index expression.
 
@@ -364,23 +369,30 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                             _dims = [_dim_to_str(d) for d in _psym.dimensions]
                             _rank = len(_dims)
                             _base_sym = symtab.lookup(_base_prim) if symtab else None
-                            if _base_sym and _base_sym.is_array:
-                                _addr_expr = CppDataRef(inner=CppVariableRef(name=safe_ident(_base_prim)))
-                            elif _base_is_common_ref:
-                                _addr_expr = CppVariableRef(name=f"{safe_ident(_base_prim)}._ptr")
+                            _base_is_typed = _is_typed_equiv_type(_ptype_name) and _base_sym and _base_sym.is_array
+                            if _base_is_typed:
+                                _alias_ptr = CppPtrAdd(
+                                    base=CppDataRef(inner=CppVariableRef(name=safe_ident(_base_prim))),
+                                    offset=str(_byte_off))
                             else:
-                                _addr_expr = CppAddrOf(inner=CppVariableRef(name=safe_ident(_base_prim)))
+                                if _base_sym and _base_sym.is_array:
+                                    _addr_expr = CppDataRef(inner=CppVariableRef(name=safe_ident(_base_prim)))
+                                elif _base_is_common_ref:
+                                    _addr_expr = CppVariableRef(name=f"{safe_ident(_base_prim)}._ptr")
+                                else:
+                                    _addr_expr = CppAddrOf(inner=CppVariableRef(name=safe_ident(_base_prim)))
+                                _alias_ptr = CppReinterpretCast(
+                                    target_type=f"{_ptype_name}*",
+                                    inner=CppPtrAdd(
+                                        base=CppReinterpretCast(target_type="char*", inner=_addr_expr),
+                                        offset=f"({_byte_off}) * static_cast<int>(sizeof({_ptype_name}))"))
                             alias_stmts.append(CppVarDecl(
                                 name=safe_ident(primary_low), type=CppFundamentalType("auto", 0),
                                 init_expr=CppTemplateInstantiation(
                                     template_name="f2c::arr_view",
                                     template_args=[_ptype_name, str(_rank)],
                                     ctor_args=[
-                                        CppReinterpretCast(
-                                            target_type=f"{_ptype_name}*",
-                                            inner=CppPtrAdd(
-                                                base=CppReinterpretCast(target_type="char*", inner=_addr_expr),
-                                                offset=f"({_byte_off}) * static_cast<int>(sizeof({_ptype_name}))")),
+                                        _alias_ptr,
                                         CppTemplateInstantiation(
                                             template_name="std::array",
                                             template_args=["int", str(_rank)],
@@ -432,23 +444,30 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                             _dims = [_dim_to_str(d) for d in _psym.dimensions]
                             _rank = len(_dims)
                             _base_sym = symtab.lookup(_base_prim) if symtab else None
-                            if _base_sym and _base_sym.is_array:
-                                _addr_expr = CppDataRef(inner=CppVariableRef(name=safe_ident(_base_prim)))
-                            elif _base_is_common_ref:
-                                _addr_expr = CppVariableRef(name=f"{safe_ident(_base_prim)}._ptr")
+                            _base_is_typed = _is_typed_equiv_type(_ptype_name) and _base_sym and _base_sym.is_array
+                            if _base_is_typed:
+                                _alias_ptr = CppPtrAdd(
+                                    base=CppDataRef(inner=CppVariableRef(name=safe_ident(_base_prim))),
+                                    offset=str(_byte_off))
                             else:
-                                _addr_expr = CppAddrOf(inner=CppVariableRef(name=safe_ident(_base_prim)))
+                                if _base_sym and _base_sym.is_array:
+                                    _addr_expr = CppDataRef(inner=CppVariableRef(name=safe_ident(_base_prim)))
+                                elif _base_is_common_ref:
+                                    _addr_expr = CppVariableRef(name=f"{safe_ident(_base_prim)}._ptr")
+                                else:
+                                    _addr_expr = CppAddrOf(inner=CppVariableRef(name=safe_ident(_base_prim)))
+                                _alias_ptr = CppReinterpretCast(
+                                    target_type=f"{_ptype_name}*",
+                                    inner=CppPtrAdd(
+                                        base=CppReinterpretCast(target_type="char*", inner=_addr_expr),
+                                        offset=f"({_byte_off}) * static_cast<int>(sizeof({_ptype_name}))"))
                             alias_stmts.append(CppVarDecl(
                                 name=safe_ident(primary_low), type=CppFundamentalType("auto", 0),
                                 init_expr=CppTemplateInstantiation(
                                     template_name="f2c::arr_view",
                                     template_args=[_ptype_name, str(_rank)],
                                     ctor_args=[
-                                        CppReinterpretCast(
-                                            target_type=f"{_ptype_name}*",
-                                            inner=CppPtrAdd(
-                                                base=CppReinterpretCast(target_type="char*", inner=_addr_expr),
-                                                offset=f"({_byte_off}) * static_cast<int>(sizeof({_ptype_name}))")),
+                                        _alias_ptr,
                                         CppTemplateInstantiation(
                                             template_name="std::array",
                                             template_args=["int", str(_rank)],
@@ -464,6 +483,9 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                 CppPtrAdd(
                                     base=CppReinterpretCast(target_type="char*", inner=_addr_expr),
                                     offset=f"({_byte_off}) * static_cast<int>(sizeof({_ptype_name}))")))
+
+
+
                 continue
             emitted_aliases.add(mlow)
             alias_member_base[mlow] = (primary_low, primary_idx, member_idx)
@@ -540,13 +562,16 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                             buf_needed = max(prim_extent - buf_off, alias_total)
                             _alias_off = "0"
                         buf_name = f"_f2c_equiv_{primary_low}_{mlow}"
-                        buf_size = f"{buf_needed} * sizeof({cpp_name})"
+                        _use_typed = _is_typed_equiv_type(cpp_name)
+                        buf_elem_count = str(buf_needed)
                         if not dedup_stmt_by_text(alias_stmts, buf_name):
+                            _buf_elem_type = CppFundamentalType(cpp_name, 0) if _use_typed else CppFundamentalType("char", 1)
+                            _buf_extent = buf_elem_count if _use_typed else f"{buf_needed} * sizeof({cpp_name})"
                             alias_stmts.insert(0, CppVarDecl(
                                 name=buf_name,
                                 type=CppArrayType(
-                                    element_type=CppFundamentalType("char", 1),
-                                    extents=[buf_size])))
+                                    element_type=_buf_elem_type,
+                                    extents=[_buf_extent])))
                             # Redirect primary to the same shared buffer
                             if primary_low in _buffer_redirect_primaries:
                                 _prim_ptype = declared.get(primary_low)
@@ -558,10 +583,20 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                     _prim_dims = [str(e) for e in _prim_ptype.extents]
                                 if _prim_dims:
                                     _prim_rank = len(_prim_dims)
-                                    if buf_off < 0:
-                                        _p_off = f"{-buf_off} * static_cast<int>(sizeof({_prim_tname}))"
+                                    if _use_typed:
+                                        _p_off = str(-buf_off) if buf_off < 0 else "0"
+                                        _prim_addr = CppPtrAdd(
+                                            base=CppVariableRef(name=f"{buf_name}.data()"),
+                                            offset=_p_off)
                                     else:
-                                        _p_off = "0"
+                                        _p_off = f"{-buf_off} * static_cast<int>(sizeof({_prim_tname}))" if buf_off < 0 else "0"
+                                        _prim_addr = CppReinterpretCast(
+                                            target_type=f"{_prim_tname}*",
+                                            inner=CppPtrAdd(
+                                                base=CppReinterpretCast(
+                                                    target_type="char*",
+                                                    inner=CppVariableRef(name=f"{buf_name}.data()")),
+                                                offset=_p_off))
                                     alias_stmts.append(CppVarDecl(
                                         name=safe_primary_name,
                                         type=CppFundamentalType("auto", 0),
@@ -569,19 +604,26 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                             template_name="f2c::arr_view",
                                             template_args=[_prim_tname, str(_prim_rank)],
                                             ctor_args=[
-                                                CppReinterpretCast(
-                                                    target_type=f"{_prim_tname}*",
-                                                    inner=CppPtrAdd(
-                                                        base=CppReinterpretCast(
-                                                            target_type="char*",
-                                                            inner=CppVariableRef(name=f"{buf_name}.data()")),
-                                                        offset=_p_off)),
+                                                _prim_addr,
                                                 CppTemplateInstantiation(
                                                     template_name="std::array",
                                                     template_args=["int", str(_prim_rank)],
                                                     ctor_args=[CppLiteral(value=d) for d in _prim_dims])
                                             ])))
                         addr_prim = f"{buf_name}.data()"
+                if _use_typed:
+                    _alias_off_val = int(p0) - int(m0)
+                    _alias_ptr = CppPtrAdd(
+                        base=CppVariableRef(name=addr_prim),
+                        offset=str(_alias_off_val))
+                else:
+                    _alias_ptr = CppReinterpretCast(
+                        target_type=f"{cpp_name}*",
+                        inner=CppPtrAdd(
+                            base=CppReinterpretCast(
+                                target_type="char*",
+                                inner=CppVariableRef(name=addr_prim)),
+                            offset=_alias_off))
                 alias_stmts.append(CppVarDecl(
                     name=safe_mlow,
                     type=CppFundamentalType("auto", 0),
@@ -589,13 +631,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                         template_name="f2c::arr_view",
                         template_args=[cpp_name, str(len(alias_dim_strs))],
                         ctor_args=[
-                            CppReinterpretCast(
-                                target_type=f"{cpp_name}*",
-                                inner=CppPtrAdd(
-                                    base=CppReinterpretCast(
-                                        target_type="char*",
-                                        inner=CppVariableRef(name=addr_prim)),
-                                    offset=_alias_off)),
+                            _alias_ptr,
                             CppTemplateInstantiation(
                                 template_name="std::array",
                                 template_args=["int", str(len(alias_dim_strs))],

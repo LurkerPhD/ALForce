@@ -780,4 +780,14 @@ inline f2c_logical associated(const arr<T, N>& a) {
     return f2c_logical(a.capacity() > 0 ? -1 : 0);
 }
 
+// ── EQUIVALENCE: wire a non-owning view into an owning array ──
+template<typename T>
+inline void equivalence(arr<T, 1>& view, arr<T, 1>& source, int start_elem, int count) {
+    view.set_ptr(source.data() + (start_elem - 1), std::array<int, 1>{count});
+}
+template<typename T>
+inline void equivalence(arr<T, 1>& view, arr<T, 1>& source, int start_elem) {
+    view.set_ptr(source.data() + (start_elem - 1));
+}
+
 } // namespace f2c

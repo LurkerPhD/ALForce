@@ -843,6 +843,32 @@ class LowerToCppIRPass(Pass):
             symtab = _SymtabWrapper(ctx.global_symbols)
             emit_equiv_aliases(body, equiv_groups, declared,
                                symtab=symtab, int_width=ctx.int_width)
+            # Hoist equivalence BUFFER to file scope when any member is
+            # SAVE'd (e.g. DATA-initialized).  The buffer provides shared
+            # static storage; local arr_view aliases point into it.
+            # Individual SAVE'd members must NOT be hoisted separately
+            # (equiv_var_names check in SAVE hoisting above prevents that).
+            if equiv_var_names:
+                _any_equiv_save = any(
+                    ctx.global_symbols.get(vn) is not None and
+                    getattr(ctx.global_symbols[vn], 'is_save', False)
+                    for vn in equiv_var_names
+                )
+                if _any_equiv_save:
+                    _new_body = []
+                    for _s in body:
+                        if isinstance(_s, CppVarDecl) and _s.name.startswith('_f2c_equiv_'):
+                            _init_s = ""
+                            if _s.init_expr is not None:
+                                try: _init_s = _s.init_expr.render()
+                                except Exception: pass
+                            file_static_vars.append(CppGlobalVar(
+                                name=_s.name, type=_s.type,
+                                is_static=True, is_extern=False, init=_init_s,
+                            ))
+                            continue
+                        _new_body.append(_s)
+                    body = _new_body
 
         # ── COMMON refs (filter to only blocks this unit references) ──
         from src.hir.nodes import HirDeclaration as _HirD, HirDim as _HirDim

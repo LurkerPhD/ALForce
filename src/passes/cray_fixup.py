@@ -297,14 +297,10 @@ class CrayPointerFixupPass(Pass):
         safe_pointee = _safe_ident(pointee_name)
         pointee_lower = pointee_name.lower() if pointee_name else ""
         pointee_type = self._get_pointee_type_name(pointee_name)
-
         for i, s in enumerate(body):
             if isinstance(s, CppVarDecl) and s.name.lower() == pointee_lower:
-                # Keep declaration but change init to read through pointer
-                deref_expr = self._build_scalar_deref_expr(safe_ptr, pointee_type)
-                s.init = None
-                s.init_expr = deref_expr
-            elif isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
+                continue
+            if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
                 s.expr_obj = self._replace_var_ref(s.expr_obj, pointee_lower, safe_ptr,
                                                     pointee_type)
             elif isinstance(s, CppWriteStmt):

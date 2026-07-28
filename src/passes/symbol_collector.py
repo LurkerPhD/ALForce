@@ -246,14 +246,9 @@ class SymbolCollectorPass(Pass):
                     if hdims:
                         sym.dimensions = hdims
                     elem_type = sym.cpp_type
-                    if elem_type and not isinstance(elem_type, CppArrayType):
-                        if hdims:
-                            extents = [str(d.upper) if d.upper else "0" for d in hdims]
-                            sym.cpp_type = CppArrayType(element_type=elem_type, extents=extents)
-                        else:
-                            sym.cpp_type = CppArrayType(
-                                element_type=elem_type or CppFundamentalType("f2c_integer", flags.int_width),
-                                extents=["0"])
+                    if elem_type and not isinstance(elem_type, CppArrayType) and hdims:
+                        extents = [str(d.upper) if d.upper else "0" for d in hdims]
+                        sym.cpp_type = CppArrayType(element_type=elem_type, extents=extents)
 
         # ── Recurse into CONTAINS ──
         for child in getattr(hu, 'contains', []):

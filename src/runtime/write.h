@@ -615,8 +615,8 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                 if (c == ',') { p++; continue; }
                 // Slash: newline
                 if (c == '/') { result += "\n"; p++; continue; }
-                // Colon: stop if no more items (runtime handles this)
-                if (c == ':') { p++; continue; }
+                // Colon: stop if no more items (runtime handles via \x05 marker)
+                if (c == ':') { result += '\x05'; p++; continue; }
                 // Dollar: suppress newline
                 if (c == '$') { p++; continue; }
 
@@ -1241,6 +1241,10 @@ struct write_builder {
     int ngroups = 0;                     // number of tracked groups
     int cur_group = 0;                   // current group index being processed
     int group_item_count = 0;            // items consumed in current group
+    // Colon tracking: colon_spec is the spec index AFTER a ':' position.
+    // colon_satisfied = true if items arrived and consumed that spec.
+    int colon_spec = -1;
+    bool colon_satisfied = false;
 
     // ── IOSTAT ──
     iostat_var iostat_ptr;
@@ -1468,7 +1472,7 @@ struct write_builder {
             std::string current_prefix;
             const char* s = pf_full.c_str();
             // First collect any prefix before first % or special markers
-            while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
+            while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x05' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
             while (*s && nspec < 32) {
                 if (*s == '%') {
                     const char* start = s++;
@@ -1507,7 +1511,7 @@ struct write_builder {
                     // The outer prefix must only appear on the first record, not
                     // on wrapped records.
                     _outer_prefix = current_prefix;
-                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
+                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x05' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
                 } else if (*s == '\x03') {
                     // Group start marker: top-level group with repeat=1.
                     // The LAST top-level group is always the reversion point,
@@ -1517,21 +1521,21 @@ struct write_builder {
                     group_start_spec = nspec;
                     group_size = 0;
                     _outer_prefix = current_prefix;
-                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x06') current_prefix += *s++;
+                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x05' && *s != '\x06') current_prefix += *s++;
                 } else if (*s == '\x06') {
                     // Group start marker: nested group with repeat=1.
                     // Never serves as a reversion point.
                     s++;
                     group_start_spec = nspec;
                     group_size = 0;
-                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
+                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x05' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
                 } else if (*s == '\x07') {
                     // Group start marker: nested group with repeat>1.
                     // Not used as format reversion point (would skip outer items).
                     s++;
                     group_start_spec = nspec;
                     group_size = 0;
-                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
+                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x05' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
                 } else if (*s == '\x04') {
                     // Between-iteration boundary marker: save iteration trailing
                     // for group completion output on wrapped records.
@@ -1540,7 +1544,13 @@ struct write_builder {
                         iter_trailing = current_prefix;
                         group_size = nspec - group_start_spec;
                     }
-                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
+                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x05' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
+                } else if (*s == '\x05') {
+                    // Colon marker: record the spec index where colon appears
+                    // (the colon is just before spec `nspec`).
+                    s++;
+                    if (colon_spec < 0) colon_spec = nspec;
+                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x05' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
                 } else {
                     current_prefix += *s;
                     s++;
@@ -1569,6 +1579,10 @@ struct write_builder {
         }
 
         if (item_index < nspec) {
+            // Colon check: if we're about to consume the spec AFTER the colon,
+            // items have passed the colon point — mark colon_satisfied.
+            if (colon_spec >= 0 && item_index == colon_spec)
+                colon_satisfied = true;
             if (!skip_prefix) {
                 if (item_index == 0 && !spec_prefixes[0].empty())
                     fprintf(fp, "%s", spec_prefixes[0].c_str());
@@ -2375,7 +2389,7 @@ struct write_builder {
                     std::string clean;
                     for (size_t _i = 0; _i < pf_full.size(); ) {
                         char c = pf_full[_i];
-                        if (c == '\x02' || c == '\x03' || c == '\x04' || c == '\x06' || c == '\x07') {
+                        if (c == '\x02' || c == '\x03' || c == '\x04' || c == '\x05' || c == '\x06' || c == '\x07') {
                             _i++;
                         } else if (c == '%') {
                             // Skip the entire printf format specifier: %[flags][width][.precision]spec
@@ -2412,37 +2426,45 @@ struct write_builder {
                 if (!trailing.empty()) fprintf(fp, "%s", trailing.c_str());
             } else if (fmt_parsed && item_index < nspec) {
                 // Fewer values than format specifiers.
-                // Output any remaining spec's prefix since Fortran always
-                // outputs string literals that precede an unfilled data
-                // descriptor — regardless of wrap state. The old guard
-                // When there are remaining (unfilled) format specifiers, output
-                // the next spec's prefix. For non-grouped formats (group_size==0),
-                // always output the prefix for any remaining spec (matches
-                // Fortran reversion where all remaining prefixes are emitted).
-                // For grouped formats, only emit the prefix at iteration
-                // boundaries (consumed % group_size == 0), since partial
-                // group iterations should not emit the next spec's prefix.
-                // Additionally, skip the prefix if it matches iter_trailing
-                // (literal text that will be output separately), to avoid
-                // duplicating it in the destructor.
-                bool _at_group_boundary = (group_size == 0) ||
-                    ((item_index - data_spec_start) % group_size == 0);
-                if (_at_group_boundary && !spec_prefixes[item_index].empty()) {
-                    bool _is_iter_literal = !iter_trailing.empty() &&
-                        spec_prefixes[item_index] == iter_trailing &&
-                        group_size > 0;
-                    if (!_is_iter_literal)
-                        fprintf(fp, "%s", spec_prefixes[item_index].c_str());
+                // Colon check: if we consumed up to the colon but no items
+                // arrived to satisfy it (colon_satisfied=false), the colon
+                // stops format processing — skip remaining prefix/trailing.
+                if (colon_spec >= 0 && !colon_satisfied && item_index == colon_spec) {
+                    // Colon triggered: no more items after colon → stop.
+                    // Do NOT output any remaining prefixes or trailing text.
+                } else {
+                    // Output any remaining spec's prefix since Fortran always
+                    // outputs string literals that precede an unfilled data
+                    // descriptor — regardless of wrap state. The old guard
+                    // When there are remaining (unfilled) format specifiers, output
+                    // the next spec's prefix. For non-grouped formats (group_size==0),
+                    // always output the prefix for any remaining spec (matches
+                    // Fortran reversion where all remaining prefixes are emitted).
+                    // For grouped formats, only emit the prefix at iteration
+                    // boundaries (consumed % group_size == 0), since partial
+                    // group iterations should not emit the next spec's prefix.
+                    // Additionally, skip the prefix if it matches iter_trailing
+                    // (literal text that will be output separately), to avoid
+                    // duplicating it in the destructor.
+                    bool _at_group_boundary = (group_size == 0) ||
+                        ((item_index - data_spec_start) % group_size == 0);
+                    if (_at_group_boundary && !spec_prefixes[item_index].empty()) {
+                        bool _is_iter_literal = !iter_trailing.empty() &&
+                            spec_prefixes[item_index] == iter_trailing &&
+                            group_size > 0;
+                        if (!_is_iter_literal)
+                            fprintf(fp, "%s", spec_prefixes[item_index].c_str());
+                    }
+                    // Output trailing text only if the group iteration is
+                    // complete (consumed items = group_size when applicable,
+                    // or all remaining specs are filled for non-group formats).
+                    bool incomplete_iter = ever_wrapped && (
+                        (group_size > 0 && (item_index - data_spec_start) % group_size != 0) ||
+                        (group_size == 0 && item_index < nspec)
+                    );
+                    if (!trailing.empty() && !trailing_emitted && !incomplete_iter)
+                        fprintf(fp, "%s", trailing.c_str());
                 }
-                // Output trailing text only if the group iteration is
-                // complete (consumed items = group_size when applicable,
-                // or all remaining specs are filled for non-group formats).
-                bool incomplete_iter = ever_wrapped && (
-                    (group_size > 0 && (item_index - data_spec_start) % group_size != 0) ||
-                    (group_size == 0 && item_index < nspec)
-                );
-                if (!trailing.empty() && !trailing_emitted && !incomplete_iter)
-                    fprintf(fp, "%s", trailing.c_str());
             } else if (fmt_parsed && !trailing.empty() && item_index >= nspec) {
                 fprintf(fp, "%s", trailing.c_str());
             } else if (ever_wrapped && group_size > 0 && !iter_trailing.empty()) {

@@ -229,10 +229,12 @@ def _emit_write(stmt: CppWriteStmt, lines: List[str], indent: int):
         # Internal WRITE: f2c::sprintf(char_var, fmt), items;
         # OR for substring: f2c::sprintf(char_var, lo, hi, fmt), items;
         if stmt.internal_file_lo is not None and stmt.internal_file_hi is not None:
+            lo_str = str(stmt.internal_file_lo) if isinstance(stmt.internal_file_lo, int) else stmt.internal_file_lo.render(emit_type)
+            hi_str = str(stmt.internal_file_hi) if isinstance(stmt.internal_file_hi, int) else stmt.internal_file_hi.render(emit_type)
             if not fmt or fmt == "*":
-                chain = f"{_RN('_SPRINTF')}({stmt.internal_file}, {stmt.internal_file_lo}, {stmt.internal_file_hi})"
+                chain = f"{_RN('_SPRINTF')}({stmt.internal_file}, {lo_str}, {hi_str})"
             else:
-                chain = f'{_RN('_SPRINTF')}({stmt.internal_file}, {stmt.internal_file_lo}, {stmt.internal_file_hi}, {fmt})'
+                chain = f'{_RN('_SPRINTF')}({stmt.internal_file}, {lo_str}, {hi_str}, {fmt})'
         else:
             if not fmt or fmt == "*":
                 chain = f"{_RN('_SPRINTF')}({stmt.internal_file})"

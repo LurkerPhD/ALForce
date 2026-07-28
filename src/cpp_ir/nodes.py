@@ -8,7 +8,9 @@ a C++ language construct that can appear in the generated output.
 
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import List, Optional, Dict, Any, Union
+from typing import List, Optional, Dict, Any, Union, TYPE_CHECKING
+if TYPE_CHECKING:
+    from src.cpp_ir.expressions import CppExpression
 from src.cpp_ir.cpp_types import CppType, CppFundamentalType
 
 
@@ -352,8 +354,8 @@ class CppWriteStmt(CppStatement):
     advance: str = ""
     rec: Optional[str] = None
     internal_file: Optional[str] = None
-    internal_file_lo: Optional[int] = None   # substring range start (1-based)
-    internal_file_hi: Optional[int] = None   # substring range end (1-based, inclusive)
+    internal_file_lo: Union[int, 'CppExpression', None] = None  # substring range start (1-based)
+    internal_file_hi: Union[int, 'CppExpression', None] = None  # substring range end (1-based, inclusive)
     nml_group: str = ""
     namelist_vars: List[str] = field(default_factory=list)
     unformatted: bool = False

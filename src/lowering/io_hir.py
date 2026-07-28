@@ -8,7 +8,7 @@ Covers: WRITE, PRINT, READ, OPEN, CLOSE, INQUIRE, REWIND, BACKSPACE, ENDFILE.
 """
 
 from __future__ import annotations
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Union
 import re
 
 from src.cpp_ir.nodes import (
@@ -247,14 +247,22 @@ def lower_io(stmt, ctx: LowerContext,
                 # Check for substring range
                 indices = getattr(internal_file, 'indices', None)
                 if indices and len(indices) == 1 and isinstance(indices[0], (list, tuple)) and len(indices[0]) == 2:
-                    # Substring range: buf(lo:hi) — only handle constant bounds
+                    # Substring range: buf(lo:hi)
                     lo_hir, hi_hir = indices[0]
                     if hasattr(lo_hir, 'value') and hasattr(hi_hir, 'value'):
                         internal_file_lo = int(lo_hir.value)
                         internal_file_hi = int(hi_hir.value)
                         internal_file_str = iname
                     else:
-                        internal_file_str = iname  # fallback: whole-string
+                        # Variable bounds: may be raw dicts or HIR nodes
+                        lo_name = lo_hir.get('name', '') if isinstance(lo_hir, dict) else getattr(lo_hir, 'name', '')
+                        hi_name = hi_hir.get('name', '') if isinstance(hi_hir, dict) else getattr(hi_hir, 'name', '')
+                        if lo_name and hi_name:
+                            internal_file_lo = CppVariableRef(name=lo_name.lower())
+                            internal_file_hi = CppVariableRef(name=hi_name.lower())
+                            internal_file_str = iname
+                        else:
+                            internal_file_str = iname  # fallback: whole-string
                 elif _is_char_array(iname, ctx):
                     internal_file_str = f"{iname}(1)"
                 else:
@@ -270,14 +278,21 @@ def lower_io(stmt, ctx: LowerContext,
                     indices = internal_file.get('indices', [])
                     if len(indices) == 1 and isinstance(indices[0], (list, tuple)) and len(indices[0]) == 2:
                         lo_node, hi_node = indices[0]
-                        # Only handle compile-time constant bounds (Literal nodes with 'value')
                         if isinstance(lo_node, dict) and isinstance(hi_node, dict) \
                            and 'value' in lo_node and 'value' in hi_node:
                             internal_file_lo = int(lo_node['value'])
                             internal_file_hi = int(hi_node['value'])
                             internal_file_str = iname_lower
                         else:
-                            internal_file_str = iname_lower  # fallback: whole-string
+                            # Variable bounds: extract name from raw Identifier dict
+                            lo_name = lo_node.get('name', '') if isinstance(lo_node, dict) else ''
+                            hi_name = hi_node.get('name', '') if isinstance(hi_node, dict) else ''
+                            if lo_name and hi_name:
+                                internal_file_lo = CppVariableRef(name=lo_name.lower())
+                                internal_file_hi = CppVariableRef(name=hi_name.lower())
+                                internal_file_str = iname_lower
+                            else:
+                                internal_file_str = iname_lower  # fallback: whole-string
                     elif _is_char_array(iname_lower, ctx):
                         internal_file_str = f"{iname_lower}(1)"
                     else:
@@ -349,8 +364,8 @@ def _lower_write(stmt, ctx: LowerContext,
                  iostat_var: str, err_label: int,
                  end_label: int, advance: str,
                  rec_str: str, internal_file_str: str,
-                 internal_file_lo: Optional[int] = None,
-                 internal_file_hi: Optional[int] = None) -> List[CppStatement]:
+                 internal_file_lo: Optional[Union[int, CppExpression]] = None,
+                 internal_file_hi: Optional[Union[int, CppExpression]] = None) -> List[CppStatement]:
     """Lower WRITE/PRINT to CppWriteStmt."""
     is_print = stmt.io_type.upper() == "PRINT"
     actual_unit = "6" if is_print else unit

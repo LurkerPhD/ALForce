@@ -1129,11 +1129,19 @@ class FortranASTToHIRPass(Pass):
                         # Fortran DIMENSION A(N) or A(*) — single extent or assumed-size
                         hi = d[0] if isinstance(d[0], int) else None
                         raw = str(d[0]).lower() if isinstance(d[0], str) and hi is None else ""
+                        if hi is None and raw and raw in self._param_values:
+                            hi = int(self._param_values[raw])
+                            raw = ""
                     else:
                         # Fortran DIMENSION A(lo:hi) — explicit bounds
                         lo = d[0] if isinstance(d[0], int) else None
                         hi = d[-1] if isinstance(d[-1], int) else None
                         raw = d[-1] if isinstance(d[-1], str) and hi is None else ""
+                        if lo is None and isinstance(d[0], str) and d[0].lower() in self._param_values:
+                            lo = int(self._param_values[d[0].lower()])
+                        if hi is None and raw and raw in self._param_values:
+                            hi = int(self._param_values[raw])
+                            raw = ""
                     if lo is None and hi is None and raw:
                         dims.append(HirDim(dim_expr=raw.lower()))
                     else:
@@ -1141,7 +1149,11 @@ class FortranASTToHIRPass(Pass):
                 elif isinstance(d, int):
                     dims.append(HirDim(lower=None, upper=d))
                 else:
-                    dims.append(HirDim(dim_expr=str(d).lower() if isinstance(d, str) else ""))
+                    raw_dim = str(d).lower() if isinstance(d, str) else ""
+                    if raw_dim and raw_dim in self._param_values:
+                        dims.append(HirDim(lower=None, upper=int(self._param_values[raw_dim])))
+                    else:
+                        dims.append(HirDim(dim_expr=raw_dim))
 
             # Resolve initial value
             init_val = None

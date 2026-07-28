@@ -378,7 +378,16 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
                             if d.upper is not None:
                                 hi_s = str(d.upper)
                 lo_s = lo.render() if lo else "1"
-                slice_args.append(f"{{{lo_s}, {hi_s}}}")
+                # Stride
+                if len(i) > 2 and i[2] is not None:
+                    step = lower_expr(i[2], ctx)
+                    step_s = step.render() if step else "1"
+                    if step_s != "1":
+                        slice_args.append(f"{{{lo_s}, {hi_s}, {step_s}}}")
+                    else:
+                        slice_args.append(f"{{{lo_s}, {hi_s}}}")
+                else:
+                    slice_args.append(f"{{{lo_s}, {hi_s}}}")
             else:
                 s = lower_expr(i, ctx)
                 ss = s.render() if s else "1"
@@ -518,10 +527,12 @@ def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
     Handles:
       - str(1:5)          -> str.substr(1, 5)
       - arr(1:5)          -> arr.slice({1, 5})       (char array slice)
+      - arr(1:5:2)        -> arr.slice({1, 5, 2})    (strided array slice)
       - arr(i)(1:5)       -> arr[i-1].substr(1, 5)   (char array element substring)
     """
     lo = lower_expr(expr.start, ctx) if expr.start is not None else None
     hi = lower_expr(expr.end, ctx) if expr.end is not None else None
+    step = lower_expr(expr.step, ctx) if expr.step is not None else None
     lo_s = lo.render() if lo and hasattr(lo, 'render') else "1"
     hi_s = hi.render() if hi and hasattr(hi, 'render') else "1"
 
@@ -545,7 +556,7 @@ def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
     sname = sym.cpp_name if sym and sym.cpp_name else _safe_array_name(expr.name.lower())
 
     if is_char:
-        return CppSubstringRef(name=sname, lo=lo, hi=hi, is_char_array=False, indices=indices)
+        return CppSubstringRef(name=sname, lo=lo, hi=hi, step=step, is_char_array=False, indices=indices)
     if is_char_arr and lo is not None:
         # Character-element array accessed via substring: y(1:1)
         # For assumed-size char arrays (raw pointer), deref as y[lo-1].
@@ -559,9 +570,9 @@ def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
         if is_assumed:
             idx = CppLiteral(value=f"({lo_s} - 1)")
             return CppArrayRef(name=sname, indices=[idx])
-        return CppSubstringRef(name=sname, lo=lo, hi=hi, is_char_array=True)
+        return CppSubstringRef(name=sname, lo=lo, hi=hi, step=step, is_char_array=True)
     # Array slice (no indices for slices)
-    return CppSubstringRef(name=sname, lo=lo, hi=hi, is_char_array=True)
+    return CppSubstringRef(name=sname, lo=lo, hi=hi, step=step, is_char_array=True)
 
 
 # ═══════════════════════════════════════════════════════════════════

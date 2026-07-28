@@ -25,8 +25,10 @@ namespace f2c {
 struct range {
     int start;
     int end;
-    range() : start(1), end(0) {}             // empty range
-    range(int s, int e) : start(s), end(e) {} // {s, e} via init-list
+    int step;
+    range() : start(1), end(0), step(1) {}             // empty range
+    range(int s, int e) : start(s), end(e), step(1) {} // {s, e} via init-list
+    range(int s, int e, int st) : start(s), end(e), step(st) {} // {s, e, st} strided
 };
 
 template<typename T, int N = 1> struct arr;
@@ -458,13 +460,26 @@ struct arr {
         return result;
     }
 
-    // 1D slice: arr.slice({3, 10}) → elements 3..10
+    // 1D slice: arr.slice({3, 10}) → elements 3..10 (contiguous)
     template<int M = N, std::enable_if_t<M == 1, int> = 0>
     slice_proxy slice(range r) {
         int idx = r.start - _lb[0];
         int cnt = r.end - r.start + 1;
         if (_is_view()) return {_view_ptr + idx, cnt};
         return {_data.data() + idx, cnt};
+    }
+
+    // Strided 1D slice: arr.slice_stride({1, 10, 3}) → elements 1, 4, 7, 10
+    template<int M = N, std::enable_if_t<M == 1, int> = 0>
+    arr<T, 1> slice_stride(range r) {
+        int cnt = (r.end - r.start) / r.step + 1;
+        arr<T, 1> result(cnt);
+        int out = 0;
+        for (int i = r.start; i <= r.end; i += r.step) {
+            int flat = i - _lb[0];
+            result._data[out++] = _is_view() ? _view_ptr[flat] : _data.data()[flat];
+        }
+        return result;
     }
 
     // Multi-dimensional slice: arr.slice({1, 3}, {2, 4})

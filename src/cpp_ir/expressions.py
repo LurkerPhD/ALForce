@@ -243,11 +243,13 @@ class CppSubstringRef(CppExpression):
     """Character substring: s.substr(lo, hi) or s.substr_from(lo).
 
     With indices: arr[i].substr(lo, hi) for character array element substring.
+    For array slices: .slice({lo, hi}) or .slice({lo, hi, step}) with stride.
     """
     name: str = ""
     safe_name: str = ""                  # precomputed in __post_init__
     lo: Optional[CppExpression] = None   # 1-based start index
     hi: Optional[CppExpression] = None   # 1-based end index (None = to end)
+    step: Optional[CppExpression] = None  # stride for array section slices
     is_char_array: bool = False          # True → .slice({lo, hi}) instead of .substr
     indices: List[CppExpression] = field(default_factory=list)  # arr indices for arr(i)(start:end)
 
@@ -260,6 +262,7 @@ class CppSubstringRef(CppExpression):
         sn = self.safe_name
         lo_s = self.lo.render(emit_type) if self.lo else "1"
         hi_s = self.hi.render(emit_type) if self.hi else None
+        step_s = self.step.render(emit_type) if self.step else None
 
         # Build array index prefix: arr[i][j]... → prefix is "arr[i][j]"
         prefix = sn
@@ -271,6 +274,8 @@ class CppSubstringRef(CppExpression):
 
         if self.is_char_array:
             if lo_s and hi_s:
+                if step_s and step_s != "1":
+                    return f"{prefix}.slice_stride({{{lo_s}, {hi_s}, {step_s}}})"
                 return f"{prefix}.slice({{{lo_s}, {hi_s}}})"
             return prefix
 

@@ -575,6 +575,7 @@ class HirSubstringRef(HirExpr):
     name: str = ""
     start: Optional[HirExpr] = None
     end: Optional[HirExpr] = None
+    step: Optional[HirExpr] = None   # stride for array section slices
     symbol: Optional[HirSymbol] = None
     indices: List[HirExpr] = field(default_factory=list)  # array indices for arr(i)(start:end)
 

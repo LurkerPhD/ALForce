@@ -1239,9 +1239,10 @@ class FortranASTToHIRPass(Pass):
                     # 1D slice: a(1:2) → HirSubstringRef (used for both strings and array slices)
                     start = self._convert_expr(range_pair[0]) if len(range_pair) > 0 else None
                     end = self._convert_expr(range_pair[1]) if len(range_pair) > 1 else None
+                    step = self._convert_expr(range_pair[2]) if len(range_pair) > 2 and range_pair[2] is not None else None
                     return HirSubstringRef(
                         name=name,
-                        start=start, end=end,
+                        start=start, end=end, step=step,
                     )
                 # Multi-dimensional slice: a(1:2, 3) → HirArrayRef with mixed indices
                 conv_indices = []

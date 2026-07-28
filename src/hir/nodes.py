@@ -294,6 +294,7 @@ class HirStructureMember:
     name: str = ""
     var_type: str = "INTEGER"
     kind: int = 0
+    char_len: int = 0
     dimension: list = field(default_factory=list)  # raw dimension specifiers
     initial_value: Any = None
     is_pointer: bool = False

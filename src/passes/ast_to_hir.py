@@ -1054,6 +1054,7 @@ class FortranASTToHIRPass(Pass):
                         name=m.get("name", "").lower(),
                         var_type=m.get("var_type", "INTEGER"),
                         kind=m.get("kind", 0),
+                        char_len=m.get("char_len", 0),
                         dimension=m.get("dimension", []),
                         initial_value=m.get("initial_value"),
                         is_pointer=m.get("is_pointer", False),
@@ -1305,9 +1306,33 @@ class FortranASTToHIRPass(Pass):
             target_name = node.get("target_name", "").lower()
             member = node.get("member", "").lower()
             name = f"{target_name}.{member}"
+            raw_indices = node.get("indices", [])
+            # Detect range/slice: indices[i] is a list → items(1:2) style
+            if raw_indices and isinstance(raw_indices[0], list):
+                if len(raw_indices) == 1:
+                    range_pair = raw_indices[0]
+                    start = self._convert_expr(range_pair[0]) if len(range_pair) > 0 else None
+                    end = self._convert_expr(range_pair[1]) if len(range_pair) > 1 else None
+                    return HirSubstringRef(name=name, start=start, end=end)
+                conv_indices = []
+                for idx in raw_indices:
+                    if isinstance(idx, list):
+                        conv_indices.append([self._convert_expr(i) for i in idx])
+                    else:
+                        conv_indices.append(self._convert_expr(idx))
+                return HirArrayRef(name=name, indices=conv_indices)
+            has_any_range = any(isinstance(i, list) for i in raw_indices)
+            if has_any_range:
+                conv_indices = []
+                for idx in raw_indices:
+                    if isinstance(idx, list):
+                        conv_indices.append([self._convert_expr(i) for i in idx])
+                    else:
+                        conv_indices.append(self._convert_expr(idx))
+                return HirArrayRef(name=name, indices=conv_indices)
             return HirArrayRef(
                 name=name,
-                indices=[self._convert_expr(i) for i in node.get("indices", [])],
+                indices=[self._convert_expr(i) for i in raw_indices],
             )
 
         if tt == "ImpliedDo":

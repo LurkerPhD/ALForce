@@ -1046,6 +1046,32 @@ def _lower_member_access(expr, ctx: LowerContext) -> CppExpression:
     target = lower_expr(expr.target, ctx)
     if target is None:
         return CppMemberAccess(target=CppVariableRef(name="/* ? */"), member=expr.member)
+    # Member access on array slice: o%items(1:3)%value
+    # Emit f2c::ido() to iterate the slice and project the member
+    if isinstance(target, CppSubstringRef) and target.is_char_array:
+        lo = target.lo.render() if target.lo else "1"
+        hi = target.hi.render() if target.hi else None
+        if hi and "." in target.name:
+            body = CppMemberAccess(
+                target=CppArrayRef(
+                    name=target.name,
+                    indices=[CppLiteral(value=f"(_i - 1)", lit_type="INTEGER")],
+                ),
+                member=expr.member,
+            )
+            lam = CppLambdaExpr(
+                capture="&",
+                params=["int _i"],
+                body=body,
+            )
+            return CppFunctionCall(
+                name=_rn("ido"),
+                args=[
+                    CppLiteral(value=lo, lit_type="INTEGER"),
+                    CppLiteral(value=hi, lit_type="INTEGER"),
+                    lam,
+                ],
+            )
     return CppMemberAccess(target=target, member=expr.member)
 
 

@@ -158,7 +158,7 @@ class TypeDeclPass(Pass):
                 continue
             members = []
             for m in stmt.members:
-                ft = FortranType.from_decl(m.var_type, m.kind, 0)
+                ft = FortranType.from_decl(m.var_type, m.kind, m.char_len)
                 cpp_elem = fortran_to_cpp_type(ft, flags)
                 extents = []
                 for d in m.dimension:

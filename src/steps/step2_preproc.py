@@ -171,23 +171,25 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
       but continuation fragments that join within a string literal are not
       stripped (to avoid treating ! inside a string as an inline comment).
     """
-    # Step 1: normalize, handle $, truncate at 72.
+    # Step 1: normalize, handle $, truncate at 132.
     # Tabs are kept as-is during truncation (they count as 1 char each).
-    # Tab expansion happens later in the lexer, AFTER column-72 truncation.
-    _truncate_at_72 = True
+    # Tab expansion happens later in the lexer, AFTER column-132 truncation.
+    # Standard fixed-format is 72, but most compilers accept 80+ lines.
+    # NASTRAN sources sometimes exceed 72, so we use 132 (common default).
+    _TRUNCATE_AT = 132
     processed = []
     for line in lines:
         stripped = line.rstrip('\n\r')
         # Strip VMS $ terminator at end of line (acts as statement separator
         # in VMS fixed-format Fortran). Only strip $ when it appears at the
         # end (possibly trailing whitespace), not inside string literals.
-        # When $ is present, skip the fixed-format 72-char truncation because
+        # When $ is present, skip the fixed-format truncation because
         # VMS systems didn't have the punch-card column limit.
         had_dollar = stripped.rstrip('\n\r').endswith('$')
         stripped = stripped.rstrip('\n\r').rstrip('$')
-        # Fixed-format: cols 73+ are ignored (unless $ was present)
-        if not had_dollar and len(stripped) > 72:
-            stripped = stripped[:72]
+        # Fixed-format: cols beyond limit are ignored (unless $ was present)
+        if not had_dollar and len(stripped) > _TRUNCATE_AT:
+            stripped = stripped[:_TRUNCATE_AT]
         processed.append(stripped)
 
     # Step 2: remove trailing empty line
@@ -215,9 +217,9 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
                 # Tab-format: reconstruct with standard 6-column prefix
                 after_tab = line[tab_pos + 1:]
                 line = '      ' + after_tab  # 6 spaces + statement content
-                # Re-truncate at 72 after reconstruction
-                if len(line) > 72:
-                    line = line[:72]
+                # Re-truncate after reconstruction
+                if len(line) > _TRUNCATE_AT:
+                    line = line[:_TRUNCATE_AT]
 
         if len(line) < 7:
             # Short line: pad to at least 7 chars by appending spaces on the right,
@@ -233,8 +235,8 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
         if is_comment:
             continue
 
-        # Save original length before column-72 padding so we can compute
-        # how much filler was added (72 - orig_len).  This matters for
+        # Save original length before padding so we can compute
+        # how much filler was added.  This matters for
         # string-literal continuations: ifort does NOT preserve trailing
         # column-filler spaces inside continued character literals, so we
         # must strip them when joining inside a string.
@@ -244,9 +246,11 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
         # (66 chars). Lines shorter than 72 cols are padded with spaces
         # before concatenation — this is essential for token splitting
         # across continuation lines (e.g., DIMENSION + NUMS → DIMENSION NUMS).
+        # Padding is always to 72 regardless of truncation limit, because
+        # it's about continuation-line token alignment, not truncation.
         if len(line) < 72:
             line = line + ' ' * (72 - len(line))
-        cur_pad = 72 - orig_len
+        cur_pad = max(0, 72 - orig_len)
 
         cont_char = line[5]
         if cont_char not in (' ', '0', '\t') and result:

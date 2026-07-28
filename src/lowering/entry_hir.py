@@ -412,15 +412,8 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     entry_body = entry_implicit_decls + _non_arr_decls + _arr_decls + entry_body + label_stmts
 
     # ── Deduplicate CppVarDecls in entry body ──
-    seen_var_names: Set[str] = set()
-    deduped_body: List[CppStatement] = []
-    for s in entry_body:
-        if isinstance(s, CppVarDecl) and s.name.lower() in seen_var_names:
-            continue
-        if isinstance(s, CppVarDecl):
-            seen_var_names.add(s.name.lower())
-        deduped_body.append(s)
-    entry_body = deduped_body
+    from src.cpp_ir.transform import dedup_cpp_var_decls
+    entry_body = dedup_cpp_var_decls(entry_body)
 
     # ── Return variable declaration ──
     if is_func:

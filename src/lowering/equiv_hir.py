@@ -278,8 +278,12 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                 continue
             _buf_off = _p0_val - _m0_val
             if (_buf_off + alias_total > prim_extent or _buf_off < 0) and alias_total > 0:
-                _buffer_redirect_primaries.add(plow)
-                aliased_names.add(plow)
+                # Skip buffer redirect & alias tracking for bridge primaries —
+                # the bridge alias mechanism redirects them to the backing
+                # primary's storage.
+                if plow not in bridge_primaries:
+                    _buffer_redirect_primaries.add(plow)
+                    aliased_names.add(plow)
                 break
 
     # Propagate buffer redirect through bridge variables:

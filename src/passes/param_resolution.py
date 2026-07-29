@@ -101,6 +101,18 @@ class ParamTypeResolutionPass(Pass):
                                 lower_bounds=lower_bounds,
                                 is_assumed_size=is_assumed,
                                 is_assumed_shape=is_assumed_shape_flag)
+                        elif (isinstance(dt, CppArrayType) and dims
+                              and getattr(sym, 'is_array', False)):
+                            if any(d.dim_expr == ":" for d in dims):
+                                dt.is_assumed_shape = True
+                            if any(d.dim_expr == "*" for d in dims):
+                                dt.is_assumed_size = True
+                            lbs = []
+                            for d in dims:
+                                lb = d.lower if d.lower is not None else 1
+                                lbs.append(str(lb))
+                            if lbs:
+                                dt.lower_bounds = lbs
                         declared_types[vname] = dt
                     elif sym.fortran_type:
                         # DIMENSION-only declarations carry "DIMENSION" as

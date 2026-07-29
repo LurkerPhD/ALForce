@@ -130,6 +130,17 @@ class DeclResolutionPass(Pass):
                                                 lower_bounds=lower_bounds,
                                                 is_assumed_size=is_assumed,
                                                 is_assumed_shape=is_assumed_shape_flag)
+                elif isinstance(sym.cpp_type, CppArrayType):
+                    if any(d.dim_expr == ":" for d in sym.dimensions):
+                        sym.cpp_type.is_assumed_shape = True
+                    if any(d.dim_expr == "*" for d in sym.dimensions):
+                        sym.cpp_type.is_assumed_size = True
+                    lbs = []
+                    for d in sym.dimensions:
+                        lb = d.lower if d.lower is not None else 1
+                        lbs.append(str(lb))
+                    if lbs:
+                        sym.cpp_type.lower_bounds = lbs
 
         # ── Also handle arrays where cpp_type is None but fortran_type is set ──
         # (e.g. subroutine params declared as "complex :: x(*)" which leave cpp_type=None)

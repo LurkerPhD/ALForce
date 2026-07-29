@@ -49,9 +49,18 @@ def fortran_fmt_to_cpp(fmt: str) -> str:
         return fmt
     if fmt.startswith("'") and fmt.endswith("'"):
         inner = fmt[1:-1]
-        inner = inner.replace("''", "'")
-        inner = inner.replace("\\", "\\\\").replace('"', '\\"')
-        return '"' + inner + '"'
+        # If inner starts with '(', it's an inline format specifier like '(I5)'.
+        # Strip the Fortran single quotes and wrap in C++ double quotes.
+        # If inner does NOT start with '(', it's a Hollerith literal like 'b'
+        # or 'dE' — preserve the single quotes as content so the runtime
+        # parses them as a FORMAT string literal and outputs the raw characters.
+        if inner.startswith('('):
+            inner = inner.replace("''", "'")
+            inner = inner.replace("\\", "\\\\").replace('"', '\\"')
+            return '"' + inner + '"'
+        else:
+            escaped = fmt.replace("\\", "\\\\").replace('"', '\\"')
+            return '"' + escaped + '"'
     # Bare parenthesized format: wrap in double quotes (e.g. "(1H1,20A4)" → "\"(1H1,20A4)\"")
     # Must C-escape backslashes and double quotes inside the format string
     # so that e.g. ('Text with "quote" \ and \ backslashes.') becomes
@@ -155,7 +164,17 @@ def _resolve_fmt(fmt, fmt_label: int, format_labels: Dict[int, str]) -> str:
             return convert_hollerith_format(resolved)
     raw = fmt or "*"
     if raw and raw != "*":
-        return convert_hollerith_format(raw)
+        # Strip outer Fortran-style single quotes before Hollerith conversion,
+        # so convert_hollerith_format always operates on a clean format spec.
+        # Inline format strings like '(1hb)' come from the parser WITH their
+        # outer quotes; we strip them here and let fortran_fmt_to_cpp
+        # re-add the C++ string delimiters.
+        clean = raw
+        if clean.startswith("'") and clean.endswith("'"):
+            clean = clean[1:-1].replace("''", "'")
+        elif clean.startswith('"') and clean.endswith('"'):
+            clean = clean[1:-1]
+        return convert_hollerith_format(clean)
     return raw
 
 
@@ -221,7 +240,10 @@ def lower_io(stmt, ctx: LowerContext,
 
     io_type = stmt.io_type.upper()
     unit = _unit_str(stmt.unit)
-    fmt_raw = (stmt.fmt or "*").lower()
+    # Keep the original case for Hollerith string preservation; the
+    # assign-targets check needs lowercase (Fortran is case-insensitive).
+    fmt_raw_orig = stmt.fmt or "*"
+    fmt_raw = fmt_raw_orig.lower()
     # Resolve ASSIGN-format variable to its compile-time format string
     if (fmt_raw and fmt_raw != "*" and not stmt.fmt_label and
         fmt_raw in ctx.assigned_targets):
@@ -231,6 +253,9 @@ def lower_io(stmt, ctx: LowerContext,
             if label in format_labels:
                 fmt_raw = format_labels[label]
                 stmt.fmt_label = label
+    else:
+        # Inline format: preserve original case (Hollerith strings etc.)
+        fmt_raw = fmt_raw_orig
     # If fmt_expr is set (function-call-as-format), lower it and skip string resolution
     fmt_expr = None
     if stmt.fmt_expr is not None:

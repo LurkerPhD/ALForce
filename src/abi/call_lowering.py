@@ -87,7 +87,7 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
                 extra_stmts.append(CppVarDecl(
                     name=temp_name,
                     type=CppFundamentalType("auto", 0),
-                    init_expr=CppFunctionCall(name="std::string", args=[arg_expr])))
+                    init_expr=arg_expr))
                 wrapped = CppDataRef(inner=CppVariableRef(name=temp_name))
                 second_arg = CppFunctionCall(name=f"{temp_name}.size", args=[])
         return wrapped, extra_stmts, tc, second_arg

@@ -22,6 +22,20 @@ from src.abi.mangle import safe_ident
 from src.passes.infrastructure import is_void_cpp_type
 
 
+def _elem_byte_size(t: Optional[CppType]) -> int:
+    """Get element byte size from a CppType. Falls back to 4 if unknown."""
+    if t is None:
+        return 4
+    if isinstance(t, CppArrayType):
+        et = t.element_type
+        return _elem_byte_size(et)
+    if hasattr(t, 'size') and t.size and t.size > 0:
+        return t.size
+    if hasattr(t, 'length') and t.length and t.length > 0:
+        return t.length
+    return 4
+
+
 def _cpp_type_name(t: CppType) -> str:
     """Get C++ type name from a CppType."""
     if t is None:
@@ -279,6 +293,8 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                     break
         if prim_extent == 0:
             continue
+        prim_elem_size = _elem_byte_size(ptype)
+        prim_byte_extent = prim_extent * prim_elem_size
         for member in group[1:]:
             mname = member.get("name", "") if isinstance(member, dict) else ""
             midx = member.get("indices", [])
@@ -301,8 +317,11 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                 _m0_val = int(_expr_val(midx[0])) if midx else 1
             except (ValueError, TypeError):
                 continue
-            _buf_off = _p0_val - _m0_val
-            if (_buf_off + alias_total > prim_extent or _buf_off < 0) and alias_total > 0:
+            alias_type = declared.get(mlow)
+            alias_elem_size = _elem_byte_size(alias_type)
+            alias_byte_total = alias_total * alias_elem_size
+            _byte_off = (_p0_val - 1) * prim_elem_size - (_m0_val - 1) * alias_elem_size
+            if (_byte_off + alias_byte_total > prim_byte_extent or _byte_off < 0) and alias_byte_total > 0:
                 # Skip buffer redirect & alias tracking for bridge primaries —
                 # the bridge alias mechanism redirects them to the backing
                 # primary's storage.
@@ -445,13 +464,15 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                             break
                     if _changed:
                         break
-            # Compute total buffer extent: iterate all groups where
+            # Compute total buffer byte extent: iterate all groups where
             # any chain-primary is the group's primary.
-            # Track the lowest offset and highest extent to determine
+            # Track the lowest byte offset and highest byte extent to determine
             # the full span of all variables in the equivalence chain.
             _chain_low = 0
             _chain_high = 0
             _chain_cpp_name = "f2c_integer"
+            _all_types_same = True
+            _chain_elem_size = None
             for _cg in equiv_groups:
                 if len(_cg) < 2:
                     continue
@@ -467,8 +488,14 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                         except (ValueError, TypeError):
                             _cg_prim_ext = 0
                             break
+                _cg_prim_elem_size = _elem_byte_size(_cg_ptype)
+                _cg_prim_byte_extent = _cg_prim_ext * _cg_prim_elem_size
                 if _cg_prim_ext > 0:
-                    _chain_high = max(_chain_high, _cg_prim_ext)
+                    _chain_high = max(_chain_high, _cg_prim_byte_extent)
+                if _chain_elem_size is None:
+                    _chain_elem_size = _cg_prim_elem_size
+                elif _chain_elem_size != _cg_prim_elem_size:
+                    _all_types_same = False
                 _cg_prim_idx = _cg[0].get("indices", []) if isinstance(_cg[0], dict) else []
                 _cg_sym = symtab.lookup(_cgp) if symtab else None
                 for _cmem in _cg[1:]:
@@ -491,16 +518,25 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                         _m0 = int(_expr_val(_cmi[0])) if _cmi else 1
                     except (ValueError, TypeError):
                         continue
-                    _off = _p0 - _m0
-                    _chain_low = min(_chain_low, _off)
-                    _chain_high = max(_chain_high, _off + _cat)
+                    _cmn_type = declared.get(_cmn)
+                    _cmn_elem_size = _elem_byte_size(_cmn_type)
+                    _byte_off = (_p0 - 1) * _cg_prim_elem_size - (_m0 - 1) * _cmn_elem_size
+                    _byte_total = _cat * _cmn_elem_size
+                    _chain_low = min(_chain_low, _byte_off)
+                    _chain_high = max(_chain_high, _byte_off + _byte_total)
                     _chain_cpp_name = _cpp_type_name(
-                        declared.get(_cmn, declared.get(_cgp, CppFundamentalType("f2c_integer", 4))))
+                        _cmn_type if _cmn_type else declared.get(_cgp, CppFundamentalType("f2c_integer", 4)))
+                    if _chain_elem_size is None:
+                        _chain_elem_size = _cmn_elem_size
+                    elif _chain_elem_size != _cmn_elem_size:
+                        _all_types_same = False
             _chain_extent = _chain_high - _chain_low
             if _chain_extent < 1:
                 _chain_extent = 1
-            # Compute the cpp_name for the buffer type
-            _buf_cpp_name = _chain_cpp_name
+            # When element types differ in the chain, force a char buffer.
+            # A typed buffer would make the primary redirect use the wrong
+            # element type for the view, causing incorrect element sizing.
+            _buf_cpp_name = _chain_cpp_name if _all_types_same else None
             if not _is_typed_equiv_type(_buf_cpp_name):
                 _buf_cpp_name = None
             _buf_name = f"_f2c_equiv_{_root}"
@@ -851,19 +887,27 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                     break
                         elif isinstance(pt, CppArrayType):
                             prim_extent = 0
+                    prim_elem_size = _elem_byte_size(pt) if pt else 4
+                    prim_byte_extent = prim_extent * prim_elem_size
+                    alias_type = declared.get(mlow)
+                    alias_elem_size = _elem_byte_size(alias_type)
+                    alias_byte_total = alias_total * alias_elem_size
                     try:
-                        _offset_check = int(p0) - int(m0)
+                        _p0v = int(p0)
+                        _m0v = int(m0)
                     except (ValueError, TypeError):
-                        _offset_check = 0
-                    if (_offset_check + alias_total > prim_extent or _offset_check < 0) and alias_total > 0:
+                        _p0v = 1
+                        _m0v = 1
+                    _byte_off = (_p0v - 1) * prim_elem_size - (_m0v - 1) * alias_elem_size
+                    if (_byte_off + alias_byte_total > prim_byte_extent or _byte_off < 0) and alias_byte_total > 0:
                         try:
                             buf_off = int(p0) - int(m0)
                         except (ValueError, TypeError):
                             buf_off = 0
-                        if buf_off >= 0:
-                            buf_needed = max(prim_extent, buf_off + alias_total)
+                        if _byte_off >= 0:
+                            buf_needed_byte = max(prim_byte_extent, _byte_off + alias_byte_total)
                         else:
-                            buf_needed = max(prim_extent - buf_off, alias_total)
+                            buf_needed_byte = max(prim_byte_extent - _byte_off, alias_byte_total)
                             _alias_off = "0"
                         # Check if a pre-created shared buffer exists for this chain
                         _shared_buf = _chain_buffers.get(primary_low) or _chain_buffers.get(mlow)
@@ -878,11 +922,10 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                 addr_prim = f"{buf_name}.data()"
                         else:
                             buf_name = f"_f2c_equiv_{primary_low}_{mlow}"
-                            _use_typed = _is_typed_equiv_type(cpp_name)
-                            buf_elem_count = str(buf_needed)
+                            _use_typed = False  # byte-sized char buffer for cross-type equiv
                             if not dedup_stmt_by_text(alias_stmts, buf_name):
-                                _buf_elem_type = CppFundamentalType(cpp_name, 0) if _use_typed else CppFundamentalType("char", 1)
-                                _buf_extent = buf_elem_count if _use_typed else f"{buf_needed} * sizeof({cpp_name})"
+                                _buf_elem_type = CppFundamentalType("char", 1)
+                                _buf_extent = str(buf_needed_byte)
                                 alias_stmts.insert(0, CppVarDecl(
                                     name=buf_name,
                                     type=CppArrayType(
@@ -905,7 +948,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                                 base=CppVariableRef(name=f"{buf_name}.data()"),
                                                 offset=_p_off)
                                         else:
-                                            _p_off = f"{-buf_off} * static_cast<int>(sizeof({_prim_tname}))" if buf_off < 0 else "0"
+                                            _p_off = str(int(-_byte_off)) if _byte_off < 0 else "0"
                                             _prim_addr = CppReinterpretCast(
                                                 target_type=f"{_prim_tname}*",
                                                 inner=CppPtrAdd(
@@ -926,10 +969,10 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                                         template_args=["int", str(_prim_rank)],
                                                         ctor_args=[CppLiteral(value=d) for d in _prim_dims])
                                                 ])))
-                            if buf_off < 0:
-                                addr_prim = f"{buf_name}.data() + {int(-buf_off)}"
-                            else:
+                            if _byte_off < 0:
                                 addr_prim = f"{buf_name}.data()"
+                            else:
+                                addr_prim = f"{buf_name}.data() + {int(_byte_off)}"
                 if _use_typed:
                     _alias_off_val = int(p0) - int(m0)
                     _alias_ptr = CppPtrAdd(

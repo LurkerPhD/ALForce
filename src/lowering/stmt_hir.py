@@ -1408,12 +1408,18 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
         cpp_type = sym.cpp_type
         _gs_fallback = False
         if not is_void_cpp_type(cpp_type):
+            gs_sym = ctx.global_symbols.get(vname)
             if (sym.is_array and sym.dimensions
                     and not isinstance(cpp_type, _CppArrType)):
-                gs_sym = ctx.global_symbols.get(vname)
                 if (gs_sym and not is_void_cpp_type(gs_sym.cpp_type)
                         and isinstance(gs_sym.cpp_type, _CppArrType)):
                     cpp_type = gs_sym.cpp_type
+            # F90 POINTER overrides from global_symbols (DeclResolutionPass
+            # rewrote cpp_type to scalar_ptr<T> or ptr_array<T>).
+            if (gs_sym and gs_sym.is_f90_pointer
+                    and not is_void_cpp_type(gs_sym.cpp_type)
+                    and isinstance(gs_sym.cpp_type, CppNamedType)):
+                cpp_type = gs_sym.cpp_type
         if is_void_cpp_type(cpp_type):
             gs_sym = ctx.global_symbols.get(vname)
             if gs_sym and not is_void_cpp_type(gs_sym.cpp_type):

@@ -443,6 +443,10 @@ class SymbolCollectorPass(Pass):
                         existing.dimensions = sym.dimensions
                     if "SAVE" in [a.upper() for a in attributes]:
                         existing.is_save = True
+                    if "POINTER" in [a.upper() for a in attributes]:
+                        existing.is_f90_pointer = True
+                    if "TARGET" in [a.upper() for a in attributes]:
+                        existing.is_f90_target = True
 
     def _add_or_update_symbol(self, name: str, **kwargs):
         if name in self._symbols:

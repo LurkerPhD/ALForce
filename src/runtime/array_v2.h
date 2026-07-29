@@ -116,15 +116,16 @@ struct arr {
         else std::fill(_data.begin(), _data.end(), T{});
     }
 
-    // Fill constructor: create array of given size, fill all elements with val
-    template<typename U = T, std::enable_if_t<_is_eigen_type_v<U>, int> = 0>
+    // Fill constructor: create 1D array of given size, fill all elements with val
+    // Constrained to N==1 so multi-dim variadic constructor is not shadowed.
+    template<typename U = T, std::enable_if_t<_is_eigen_type_v<U> && N == 1, int> = 0>
     arr(int d1, U fill_val) : _dims{d1} {
         int s = d1;
         _data.resize(s);
         _lb.fill(1);
         _data.setConstant(fill_val);
     }
-    template<typename U = T, std::enable_if_t<!_is_eigen_type_v<U>, int> = 0>
+    template<typename U = T, std::enable_if_t<!_is_eigen_type_v<U> && N == 1, int> = 0>
     arr(int d1, const U& fill_val) : _dims{d1} {
         int s = d1;
         _data.resize(s);

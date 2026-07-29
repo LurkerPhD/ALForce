@@ -149,7 +149,7 @@ FORTRAN_INTRINSIC_TO_C = {
     "LLE":    "f2c::lle",
     "LLT":    "f2c::llt",
     "SNGL":   "f2c::sngl",
-    "SIZEOF": "sizeof",
+    "SIZEOF": "f2c::size_of",
     "HUGE":   "f2c::huge",
     "PRESENT": "present_",
     "SYSTEM":  "f2c::system",

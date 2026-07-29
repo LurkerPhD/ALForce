@@ -239,4 +239,10 @@ inline arr<T, 2> reshape(std::initializer_list<T> source, std::initializer_list<
     return reshape(static_cast<const arr<T, 1>&>(src), shape, pad);
 }
 
+// ── SIZEOF — storage size of an array ───────────────────────────
+template<typename T, int N>
+inline size_t size_of(const arr<T, N>& a) {
+    return static_cast<size_t>(a.size()) * sizeof(T);
+}
+
 } // namespace f2c

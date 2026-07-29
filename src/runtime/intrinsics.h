@@ -673,6 +673,16 @@ inline T huge(T) {
     return std::numeric_limits<T>::max();
 }
 
+// ── SIZEOF(x) — storage size of a value ──────────────────────────
+// Returns the Fortran SIZEOF semantics: total byte storage of the
+// argument.  Generic overload handles scalars via sizeof(T); the
+// array overload in array_intrinsics_v2.h handles f2c::arr<T,N>
+// by multiplying element count by element size.
+template<typename T>
+inline size_t size_of(const T&) {
+    return sizeof(T);
+}
+
 // ── Command-line argument intrinsic: IARGC ─────────────────────
 // Global storage for command-line arguments (set by init_command_args from main())
 inline int _f2c_argc = 0;

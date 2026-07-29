@@ -142,6 +142,12 @@ class LowerToCppIRPass(Pass):
                         if _v.name:
                             unit_char_vars.add(_v.name.lower())
 
+        fmt_labels = (ctx_pass.format_labels or {}).get(cur_unit, {})
+        if not fmt_labels:
+            _parent_unit_fmt = getattr(self, '_current_parent_unit_name', '')
+            if _parent_unit_fmt:
+                fmt_labels = (ctx_pass.format_labels or {}).get(_parent_unit_fmt, {})
+
         return LowerContext(
             unit_name=cur_unit,
             file_id=cur_file_id,
@@ -165,7 +171,7 @@ class LowerToCppIRPass(Pass):
             param_globals=ctx_pass.param_globals or [],
             assigned_targets=assigned_targets,
             struct_types=_build_struct_type_map(ctx_pass),
-            format_labels=(ctx_pass.format_labels or {}).get(cur_unit, {}),
+            format_labels=fmt_labels,
             module_proc_map=ctx_pass.module_proc_map or {},
             module_rename_map=ctx_pass.module_rename_map or {},
             callee_signatures=ctx_pass.callee_signatures or {},

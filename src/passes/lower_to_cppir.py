@@ -857,7 +857,11 @@ class LowerToCppIRPass(Pass):
         # Register implicit var names in declared so SAVE hoisting can find them
         for vname in filtered_implicit:
             if vname not in declared:
-                declared[vname] = filtered_implicit[vname]
+                gs_sym = gs.get(vname)
+                if gs_sym and gs_sym.cpp_type and not is_void_cpp_type(gs_sym.cpp_type):
+                    declared[vname] = gs_sym.cpp_type
+                else:
+                    declared[vname] = filtered_implicit[vname]
 
         # Add declarations for vars whose safe_ident differs from their declared name
         # (e.g., C++ keyword 'int' → 'int_') — these were skipped by _lower_hir_decl

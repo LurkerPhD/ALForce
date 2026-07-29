@@ -494,7 +494,7 @@ class CrayPointerFixupPass(Pass):
                             from src.cpp_ir.transform import match_reinterpret_to_data as _mrd
                             _m = _mrd(_rendered)
                             if _m:
-                                equiv_primary_name = _m.group(1).lower()
+                                equiv_primary_name = _m
                         except Exception:
                             pass
                 break

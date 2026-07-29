@@ -27,6 +27,7 @@ from src.diagnostics import DiagnosticCollector
 from src.hir.nodes import (
     HirUnit, HirDataStmt, HirDataPair, HirLiteral,
     HirCall, HirFunctionCall, HirCallArg,
+    HirBinaryOp, HirAssignment, HirVariable, HirExpr,
 )
 from src.cpp_ir.cpp_types import CppStringType, CppArrayType, CppFundamentalType
 
@@ -147,6 +148,99 @@ def _resolve_call_arg(arg: HirCallArg) -> bool:
     return False
 
 
+def _is_char_hollerith_binop_candidate(binop: HirBinaryOp,
+                                      global_symbols: dict) -> bool:
+    """Check if a HirBinaryOp has a HOLLERITH literal vs CHARACTER variable.
+
+    When a HOLLERITH constant is compared with a CHARACTER variable, the
+    HOLLERITH should be converted to a CHARACTER literal for correct
+    character-string comparison semantics.
+
+    Returns True when one operand is a HirVariable with CHARACTER type and
+    the other is a HirLiteral with HOLLERITH type.
+    """
+    left, right = binop.left, binop.right
+
+    # (char var OP hollerith literal)
+    if isinstance(left, HirVariable) and isinstance(right, HirLiteral):
+        if not _is_hollerith_literal(right):
+            return False
+        raw_name = left.name.lower()
+        sym = global_symbols.get(raw_name)
+        if sym is not None and _is_character_type(sym.cpp_type):
+            return True
+
+    # (hollerith literal OP char var)
+    if isinstance(right, HirVariable) and isinstance(left, HirLiteral):
+        if not _is_hollerith_literal(left):
+            return False
+        raw_name = right.name.lower()
+        sym = global_symbols.get(raw_name)
+        if sym is not None and _is_character_type(sym.cpp_type):
+            return True
+
+    return False
+
+
+def _is_hollerith_char_assignment_candidate(assignment: HirAssignment,
+                                            global_symbols: dict) -> bool:
+    """Check if assignment target is CHARACTER and value is HOLLERITH literal.
+
+    In Fortran, ``CHARACTER_VAR = 4HABCD`` assigns the string content
+    directly.  This detects HOLLERITH assigned to CHARACTER and converts
+    the HOLLERITH literal to a CHARACTER literal.
+    """
+    target = assignment.target
+    value = assignment.value
+
+    if not isinstance(target, HirVariable):
+        return False
+    if not isinstance(value, HirLiteral):
+        return False
+    if not _is_hollerith_literal(value):
+        return False
+
+    raw_name = target.name.lower()
+    sym = global_symbols.get(raw_name)
+    if sym is None:
+        return False
+    if not _is_character_type(sym.cpp_type):
+        return False
+
+    return True
+
+
+def _transform_hollerith_to_character_inplace(literal: HirLiteral) -> None:
+    """Convert a HOLLERITH HirLiteral to CHARACTER in-place."""
+    h_str = str(literal.value)
+    m = re.match(r'(\d+)H(.*)', h_str, re.IGNORECASE)
+    if m:
+        count = int(m.group(1))
+        literal.value = m.group(2)[:count]
+    literal.lit_type = "CHARACTER"
+    literal.cpp_type = None
+
+
+def _walk_expr(expr: HirExpr, global_symbols: dict) -> int:
+    """Recursively walk an expression, converting HOLLERITH literals in
+    binary operations that have a CHARACTER operand.
+
+    Returns the number of conversions performed.
+    """
+    if isinstance(expr, HirBinaryOp):
+        if _is_char_hollerith_binop_candidate(expr, global_symbols):
+            left, right = expr.left, expr.right
+            for side in (left, right):
+                if _is_hollerith_literal(side):
+                    _transform_hollerith_to_character_inplace(side)
+                    return 1
+        result = 0
+        result += _walk_expr(expr.left, global_symbols)
+        result += _walk_expr(expr.right, global_symbols)
+        return result
+    return 0
+
+
 def _walk_call_args(node: Any) -> int:
     """Walk call/function-call args, resolving HOLLERITH for CHARACTER params."""
     converted = 0
@@ -162,7 +256,8 @@ def _walk_call_args(node: Any) -> int:
 
 
 def _walk_body(body: list, global_symbols: dict) -> int:
-    """Recursively walk HIR body, resolving HOLLERITH in DATA pairs and call args."""
+    """Recursively walk HIR body, resolving HOLLERITH in DATA pairs, call args,
+    assignments, and binary expressions."""
     converted = 0
     for stmt in body:
         if isinstance(stmt, HirDataStmt):
@@ -173,6 +268,26 @@ def _walk_body(body: list, global_symbols: dict) -> int:
             converted += _walk_call_args(stmt)
         elif isinstance(stmt, HirFunctionCall):
             converted += _walk_call_args(stmt)
+        elif isinstance(stmt, HirAssignment):
+            if _is_hollerith_char_assignment_candidate(stmt, global_symbols):
+                _transform_hollerith_to_character_inplace(stmt.value)
+                converted += 1
+        # Walk expressions embedded in statements (e.g., IF conditions)
+        for attr in ('condition', 'start', 'end', 'step',
+                     'while_condition', 'computed_expr',
+                     'expression', 'low', 'high',
+                     'target_substr_lo', 'target_substr_hi',
+                     'file_expr'):
+            child_expr = getattr(stmt, attr, None)
+            if isinstance(child_expr, HirExpr):
+                converted += _walk_expr(child_expr, global_symbols)
+        # Walk expression lists (I/O lists, etc.)
+        for attr in ('io_list',):
+            expr_list = getattr(stmt, attr, None)
+            if isinstance(expr_list, list):
+                for child_expr in expr_list:
+                    if isinstance(child_expr, HirExpr):
+                        converted += _walk_expr(child_expr, global_symbols)
         # Walk nested bodies
         for attr in ('then_body', 'else_body', 'body'):
             children = getattr(stmt, attr, None)
@@ -200,7 +315,8 @@ class HollerithResolvePass(Pass):
     name = "hollerith-resolve"
     description = (
         "Convert HOLLERITH literals to CHARACTER literals "
-        "when the DATA target is a CHARACTER variable"
+        "when the target is a CHARACTER variable "
+        "(DATA pairs, assignments, binary expressions)"
     )
     input_type = dict
     output_type = dict

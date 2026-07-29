@@ -96,14 +96,17 @@ class SaveParamPass(Pass):
                     if vname and vname in ctx.global_symbols:
                         ctx.global_symbols[vname].is_save = True
 
-        # DATA statements implicitly imply SAVE
+        # DATA statements implicitly imply SAVE (but not for COMMON variables)
         for stmt in body:
             if not isinstance(stmt, HirDataStmt):
                 continue
             for pair in stmt.pairs:
                 vname = pair.target.lower()
                 if vname and vname in ctx.global_symbols:
-                    ctx.global_symbols[vname].is_save = True
+                    gs_sym = ctx.global_symbols[vname]
+                    if gs_sym.is_common:
+                        continue
+                    gs_sym.is_save = True
 
         # -fno-automatic
         if ctx.fno_automatic:

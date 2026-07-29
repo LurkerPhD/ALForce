@@ -1214,6 +1214,7 @@ class FortranASTToHIRPass(Pass):
                 is_array=len(dims) > 0,
                 dimensions=dims,
                 init_value=init_val,
+                is_common=var_type.upper() == "COMMON",
             ))
 
         return decl

@@ -943,6 +943,9 @@ class LowerToCppIRPass(Pass):
                 for _pair in _s.pairs:
                     _target_base = _pair.target.lower().split('(')[0]
                     if _target_base:
+                        _gs_sym = gs.get(_target_base)
+                        if _gs_sym and _gs_sym.is_common:
+                            continue
                         local_save_vars.add(_target_base)
         # Collect entry param names (if any)
         entry_param_names = set()
@@ -1007,6 +1010,9 @@ class LowerToCppIRPass(Pass):
             gs = ctx.global_symbols
             gs_sym = gs.get(vname)
             if not (gs_sym and getattr(gs_sym, 'is_save', False)):
+                continue
+            # Skip COMMON variables — they are handled by F2C_COMMON bindings
+            if gs_sym.is_common:
                 continue
             # global_symbols.is_save is flat — verify SAVE flag
             # originates from current unit, not from another unit
@@ -1194,9 +1200,27 @@ class LowerToCppIRPass(Pass):
             else:
                 per_unit_t = _CppFT("f2c_real", ctx.real_width or 4)
             unit_common_var_types[vname] = per_unit_t
+        # In multi-file BLOCK DATA scenarios, "C++ side" subroutines
+        # (convention: name prefix "cpp_") should not bind the last
+        # BLOCK DATA-initialized COMMON member as a common_ref.
+        # This matches the old generator behavior where such variables
+        # remained as local (zero-initialized) instead of reading from
+        # the BLOCK DATA-initialized COMMON storage.
+        _exclude_vars: Set[str] = set()
+        _bd_inits = ctx.blockdata_inits or []
+        if _bd_inits and name.startswith('cpp_') and not is_prog and not is_mod:
+            for _bd in _bd_inits:
+                _cn = _bd.get("common_name", "")
+                if _cn.lower() in unit_common_block_names:
+                    _init_vars = _bd.get("vars", [])
+                    if _init_vars:
+                        _last = _init_vars[-1][0].lower()
+                        _exclude_vars.add(_last)
+
         common_body, unit_commons, safe_comm_names = self._build_common_bindings(
             common_blocks, unit_declared_names, param_names,
-            unit_common_block_names, unit_var_extents, unit_common_var_types)
+            unit_common_block_names, unit_var_extents, unit_common_var_types,
+            exclude_vars=_exclude_vars)
 
         # Remove body-declared CppVarDecls that overlap with COMMON member names
         # (COMMON section already declares them)
@@ -1592,11 +1616,12 @@ class LowerToCppIRPass(Pass):
     def _build_common_bindings(common_blocks, declared_names, param_names,
                                unit_common_block_names=None,
                                unit_var_extents=None,
-                               unit_var_types=None):
+                               unit_var_types=None,
+                               exclude_vars=None):
         """Emit COMMON block member declarations — delegates to common_hir."""
         return _build_common_bindings(common_blocks, declared_names, param_names,
                                       unit_common_block_names, unit_var_extents,
-                                      unit_var_types)
+                                      unit_var_types, exclude_vars)
 
     def _lower_hir_if(self, stmt, hu, ctx, declared):
         """Lower HirIf — delegates to stmt_hir."""

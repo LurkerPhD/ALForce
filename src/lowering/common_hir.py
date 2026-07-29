@@ -20,7 +20,8 @@ def build_common_bindings(common_blocks: List[CppCommonBlock],
                           param_names: Set[str],
                           unit_common_block_names: Optional[Set[str]] = None,
                           unit_var_extents: Optional[Dict[str, List[str]]] = None,
-                          unit_var_types: Optional[Dict[str, CppType]] = None) -> tuple:
+                          unit_var_types: Optional[Dict[str, CppType]] = None,
+                          exclude_vars: Optional[Set[str]] = None) -> tuple:
     """Emit COMMON block member declarations and F2C_COMMON bindings.
 
     When ``unit_common_block_names`` is provided, only COMMON blocks whose
@@ -32,6 +33,11 @@ def build_common_bindings(common_blocks: List[CppCommonBlock],
     the CppType that THIS unit should use (overriding the merged layout type).
     This handles cross-file COMMON type mismatches where different files have
     different implicit typing rules for the same COMMON variable.
+
+    When ``exclude_vars`` is provided, COMMON member names in this set are
+    NOT given common_ref bindings.  They remain as local variable declarations
+    in the subroutine.  This is used in multi-file BLOCK DATA scenarios where
+    the "C++ side" should only see a subset of COMMON block members.
 
     Returns:
         (var_decls, unit_commons, safe_names)
@@ -61,6 +67,7 @@ def build_common_bindings(common_blocks: List[CppCommonBlock],
 
         unit_commons.append(cb)
 
+    exclude = exclude_vars or set()
     safe_names: Set[str] = set()
     for cb in unit_commons:
         if not (hasattr(cb, 'members') and hasattr(cb, 'cpp_name')):
@@ -71,6 +78,8 @@ def build_common_bindings(common_blocks: List[CppCommonBlock],
                 continue
             mname = m.name.lower()
             if mname not in declared_names:
+                continue
+            if mname in exclude:
                 continue
             if mname in param_names:
                 cb_bindings.append(mname)

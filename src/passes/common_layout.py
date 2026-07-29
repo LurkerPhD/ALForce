@@ -198,6 +198,8 @@ class CommonLayoutPass(Pass):
                     mdims.append([d.upper])
                 elif d.lower is not None:
                     mdims.append([d.lower])
+                elif d.dim_expr:
+                    mdims.append([d.dim_expr])
                 else:
                     mdims.append([])
         elif vname in unit_var_dims:

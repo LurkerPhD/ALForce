@@ -284,6 +284,45 @@ class LowerToCppIRPass(Pass):
                 self._dc.error("E030", f"Lowering failed for {sp}: {err}",
                                SourceLocation(file=sp))
 
+        # ── Fix COMMON block sizes for symbolic (PARAMETER-referenced) dims ──
+        _cb_param_map = {}
+        for _pn, _pt, _pi in (ctx.param_globals or []):
+            if _pi:
+                try:
+                    _cb_param_map[_pn.lower()] = int(_pi)
+                except (ValueError, TypeError):
+                    pass
+        if _cb_param_map:
+            for _cb in (ctx.common_blocks_ir or []):
+                if not hasattr(_cb, 'members'):
+                    continue
+                _new_total = 0
+                _fixed = False
+                for _m in _cb.members:
+                    _elem_sz = getattr(_m.type, 'size', 0)
+                    if _elem_sz <= 0:
+                        _elem_sz = 4
+                    _count = 1
+                    _new_extents = []
+                    for _e in _m.array_extents:
+                        try:
+                            _ev = int(_e)
+                            _count *= _ev
+                            _new_extents.append(str(_ev))
+                        except (ValueError, TypeError):
+                            _resolved = _cb_param_map.get(_e.lower())
+                            if _resolved is not None:
+                                _count *= _resolved
+                                _new_extents.append(str(_resolved))
+                                _fixed = True
+                            else:
+                                _new_extents.append(_e)
+                    _new_total += _elem_sz * _count
+                    if _fixed:
+                        _m.array_extents = _new_extents
+                if _fixed and _new_total > _cb.size:
+                    _cb.size = _new_total
+
         # ── Shared headers (COMMON blocks) ──
         from src.cpp_ir.emitter import CppEmitter
         all_cbs = []
@@ -1067,6 +1106,8 @@ class LowerToCppIRPass(Pass):
                                 if isinstance(d, _HirDim) and d.upper is not None:
                                     lb = d.lower if d.lower is not None else 1
                                     extents.append(str(d.upper - lb + 1))
+                                elif isinstance(d, _HirDim) and d.dim_expr:
+                                    extents.append(d.dim_expr if d.dim_expr not in ("*", ":") else "0")
                                 else:
                                     extents.append("0")
                             if extents:
@@ -1082,6 +1123,8 @@ class LowerToCppIRPass(Pass):
                                 if isinstance(d, _HirDim) and d.upper is not None:
                                     lb = d.lower if d.lower is not None else 1
                                     extents.append(str(d.upper - lb + 1))
+                                elif isinstance(d, _HirDim) and d.dim_expr:
+                                    extents.append(d.dim_expr if d.dim_expr not in ("*", ":") else "0")
                                 else:
                                     extents.append("0")
                             if extents and extents != ["0"]:

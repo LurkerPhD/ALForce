@@ -248,17 +248,23 @@ class CommonLoweringPass(Pass):
         return CppFundamentalType("f2c_real", flags.real_width)
 
     @staticmethod
-    def _dim_size(d) -> int:
-        """Compute array size from a dimension descriptor."""
+    def _dim_size(d):
+        """Compute array size from a dimension descriptor. Returns int for
+        resolved sizes or str for symbolic dimension expressions."""
         if isinstance(d, list):
             if len(d) >= 2:
                 lo, hi = d[0], d[-1]
                 if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
                     return int(hi) - int(lo) + 1
-            if len(d) >= 1 and isinstance(d[-1], (int, float)):
-                return int(d[-1])
+            if len(d) >= 1:
+                if isinstance(d[-1], (int, float)):
+                    return int(d[-1])
+                if isinstance(d[-1], str):
+                    return d[-1]  # symbolic dim_expr
         if isinstance(d, (int, float)):
             return int(d)
+        if isinstance(d, str):
+            return d
         return 1
 
     @staticmethod

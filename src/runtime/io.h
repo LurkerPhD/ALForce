@@ -1439,10 +1439,6 @@ struct inquire_unit_builder {
         if (recl_) {
             auto& info2 = units().get_info(unit);
             *recl_ = info2.recl;
-#ifdef F2C_COMPILER_IFORT
-            // ifort uses 4-byte words for RECL; divide bytes by 4
-            *recl_ /= 4;
-#endif
             if (*recl_ <= 0) *recl_ = 40;  // default from test case
         }
         if (nextrec_) {

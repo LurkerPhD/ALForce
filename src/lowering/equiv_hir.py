@@ -392,7 +392,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
     # Pre-create shared buffers for equivalence chains needing buffer redirect.
     # The buffer + root primary redirect are inserted into body_stmts BEFORE
     # any group alias processing so all groups can reference the same buffer.
-    _chain_buffers: Dict[str, tuple] = {}  # primary_low → (buf_name, cpp_name, buf_extent_str)
+    _chain_buffers: Dict[str, tuple] = {}  # primary_low → (buf_name, cpp_name, buf_extent_str, low_offset_str)
     _redirect_decls: List[CppStatement] = []
     if _buffer_redirect_primaries:
         for _bp in list(_buffer_redirect_primaries):
@@ -418,8 +418,11 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                     if _changed:
                         break
             # Compute total buffer extent: iterate all groups where
-            # any chain-primary is the group's primary
-            _chain_extent = 0
+            # any chain-primary is the group's primary.
+            # Track the lowest offset and highest extent to determine
+            # the full span of all variables in the equivalence chain.
+            _chain_low = 0
+            _chain_high = 0
             _chain_cpp_name = "f2c_integer"
             for _cg in equiv_groups:
                 if len(_cg) < 2:
@@ -436,6 +439,8 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                         except (ValueError, TypeError):
                             _cg_prim_ext = 0
                             break
+                if _cg_prim_ext > 0:
+                    _chain_high = max(_chain_high, _cg_prim_ext)
                 _cg_prim_idx = _cg[0].get("indices", []) if isinstance(_cg[0], dict) else []
                 _cg_sym = symtab.lookup(_cgp) if symtab else None
                 for _cmem in _cg[1:]:
@@ -459,15 +464,24 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                     except (ValueError, TypeError):
                         continue
                     _off = _p0 - _m0
-                    _chain_extent = max(_chain_extent, _off + _cat)
+                    _chain_low = min(_chain_low, _off)
+                    _chain_high = max(_chain_high, _off + _cat)
                     _chain_cpp_name = _cpp_type_name(
                         declared.get(_cmn, declared.get(_cgp, CppFundamentalType("f2c_integer", 4))))
+            _chain_extent = _chain_high - _chain_low
+            if _chain_extent < 1:
+                _chain_extent = 1
             # Compute the cpp_name for the buffer type
             _buf_cpp_name = _chain_cpp_name
             if not _is_typed_equiv_type(_buf_cpp_name):
                 _buf_cpp_name = None
             _buf_name = f"_f2c_equiv_{_root}"
-            _chain_buffers[_bp] = (_buf_name, _buf_cpp_name, str(_chain_extent))
+            _chain_buffers[_bp] = (_buf_name, _buf_cpp_name, str(_chain_extent), str(_chain_low))
+            # Build data() expression with offset for negative chain_low
+            if _chain_low < 0:
+                _buf_data_expr = f"{_buf_name}.data() + {-_chain_low}"
+            else:
+                _buf_data_expr = f"{_buf_name}.data()"
             # Create buffer declaration
             if not dedup_stmt_by_text(_redirect_decls, _buf_name):
                 if _buf_cpp_name:
@@ -497,7 +511,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                     target_type=f"{_buf_cpp_name}*",
                                     inner=CppReinterpretCast(
                                         target_type="char*",
-                                        inner=CppVariableRef(name=f"{_buf_name}.data()"))),
+                                        inner=CppVariableRef(name=_buf_data_expr))),
                                 CppTemplateInstantiation(
                                     template_name="std::array",
                                     template_args=["int", str(_rrank)],
@@ -516,7 +530,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                     target_type=f"{_prim_elem_name}*",
                                     inner=CppReinterpretCast(
                                         target_type="char*",
-                                        inner=CppVariableRef(name=f"{_buf_name}.data()"))),
+                                        inner=CppVariableRef(name=_buf_data_expr))),
                                 CppTemplateInstantiation(
                                     template_name="std::array",
                                     template_args=["int", str(_rrank)],
@@ -790,10 +804,14 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                         # Check if a pre-created shared buffer exists for this chain
                         _shared_buf = _chain_buffers.get(primary_low) or _chain_buffers.get(mlow)
                         if _shared_buf:
-                            _sb_name, _sb_cpp_name, _sb_extent = _shared_buf
+                            _sb_name, _sb_cpp_name, _sb_extent, _sb_low = _shared_buf
                             buf_name = _sb_name
                             _use_typed = _is_typed_equiv_type(_sb_cpp_name) if _sb_cpp_name else False
-                            addr_prim = f"{buf_name}.data()"
+                            _sb_low_val = int(_sb_low) if _sb_low.lstrip('-').isdigit() else 0
+                            if _sb_low_val < 0:
+                                addr_prim = f"{buf_name}.data() + {-_sb_low_val}"
+                            else:
+                                addr_prim = f"{buf_name}.data()"
                         else:
                             buf_name = f"_f2c_equiv_{primary_low}_{mlow}"
                             _use_typed = _is_typed_equiv_type(cpp_name)
@@ -844,7 +862,10 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                                         template_args=["int", str(_prim_rank)],
                                                         ctor_args=[CppLiteral(value=d) for d in _prim_dims])
                                                 ])))
-                            addr_prim = f"{buf_name}.data()"
+                            if buf_off < 0:
+                                addr_prim = f"{buf_name}.data() + {int(-buf_off)}"
+                            else:
+                                addr_prim = f"{buf_name}.data()"
                 if _use_typed:
                     _alias_off_val = int(p0) - int(m0)
                     _alias_ptr = CppPtrAdd(

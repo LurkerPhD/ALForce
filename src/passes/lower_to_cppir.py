@@ -541,7 +541,7 @@ class LowerToCppIRPass(Pass):
         # and wrap them in a namespace.
         # Also emit module-level variables as file-scope globals.
         if is_mod:
-            from src.hir.nodes import HirDataStmt, HirDeclaration as _HirD
+            from src.hir.nodes import HirDataStmt, HirArrayConstructor, HirDeclaration as _HirD
             mod_funcs = []
             # ── Emit module-level variables as file-scope globals ──
             module_vars = ctx.module_vars or {}
@@ -579,6 +579,14 @@ class LowerToCppIRPass(Pass):
                         init_str = str(init_val.value)
                     elif isinstance(init_val, str):
                         init_str = init_val
+                    elif isinstance(init_val, HirArrayConstructor):
+                        parts = []
+                        for elem in init_val.elements:
+                            if hasattr(elem, 'value'):
+                                parts.append(str(elem.value))
+                            else:
+                                parts.append('0')
+                        init_str = '{' + ', '.join(parts) + '}'
                 if init_str:
                     # Convert Fortran character literals to C++ string literals
                     cpp_init = _fortran_to_cpp_string(init_str) if isinstance(init_str, str) else init_str

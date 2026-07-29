@@ -94,7 +94,7 @@ class CrayPointerFixupPass(Pass):
 
             if ptr_name.lower() in loc_targets:
                 self._fixup_loc_pointer(body, safe_ptr, safe_pointee,
-                                        ptr_name, loc_targets)
+                                        ptr_name)
             else:
                 self._fixup_malloc_pointer(body, safe_ptr, safe_pointee)
 
@@ -361,83 +361,73 @@ class CrayPointerFixupPass(Pass):
         return expr
 
     def _fixup_loc_pointer(self, body: list, safe_ptr: str, safe_pointee: str,
-                           ptr_name: str, loc_targets: dict):
-        """Fixup a Cray pointer assigned via f2c::loc()."""
-        loc_target = loc_targets[ptr_name.lower()]
-        safe_target = _safe_ident(loc_target)
+                           ptr_name: str):
+        """Fixup a Cray pointer assigned via f2c::loc().
 
-        # Determine if pointee is scalar or array
+        Handles multiple LOC assignments to the same pointer (each with a
+        potentially different target).  Each LOC is rewritten independently
+        and set_ptr is inserted after every LOC for array pointees.
+        """
         is_scalar = self._is_scalar_pointee(safe_pointee)
-        target_is_array = self._is_target_array(loc_target)
+
+        # ── Collect all LOC assignment (index, target) pairs ──
+        loc_indices: list = []
+        for i, s in enumerate(body):
+            if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
+                txt = s.expr_obj.render() if callable(s.expr_obj.render) else ""
+                from src.cpp_ir.transform import match_loc_assignment as _mla
+                m = _mla(txt)
+                if m and m[0] == ptr_name.lower():
+                    loc_indices.append((i, m[1]))
 
         if is_scalar:
             # ── Scalar pointee ──
-            # 1. Rewrite LOC: p = f2c::loc(target) → p = reinterpret_cast<f2c_i8>(&target)
-            #    For array targets: reinterpret_cast<f2c_i8>(target.data())
-            #    For scalar targets: reinterpret_cast<f2c_i8>(&target)
-            for s in body:
-                if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
-                    txt = s.expr_obj.render() if callable(s.expr_obj.render) else ""
-                    from src.cpp_ir.transform import match_loc_assignment as _mla
-                    m = _mla(txt)
-                    if m and m[0] == ptr_name.lower():
-                        inner_expr = (CppDataRef(inner=CppVariableRef(name=safe_target))
-                                      if target_is_array
-                                      else CppAddrOf(inner=CppVariableRef(name=safe_target)))
-                        s.expr_obj = CppBinaryOp(
-                            left=CppVariableRef(name=safe_ptr),
-                            op=" = ",
-                            right=CppReinterpretCast(
-                                target_type="f2c_i8",
-                                inner=inner_expr))
+            # 1. Rewrite each LOC independently with its own target
+            for idx, loc_target in loc_indices:
+                safe_target = _safe_ident(loc_target)
+                target_is_array = self._is_target_array(loc_target)
+                s = body[idx]
+                inner_expr = (CppDataRef(inner=CppVariableRef(name=safe_target))
+                              if target_is_array
+                              else CppAddrOf(inner=CppVariableRef(name=safe_target)))
+                s.expr_obj = CppBinaryOp(
+                    left=CppVariableRef(name=safe_ptr),
+                    op=" = ",
+                    right=CppReinterpretCast(
+                        target_type="f2c_i8",
+                        inner=inner_expr))
 
             # 2. Replace pointee refs in body with dereference through pointer
             self._replace_pointee_refs_in_body(body, safe_pointee, safe_ptr)
             return
 
         # ── Array pointee ──
-        # Keep the original f2c::arr<..., N> a; declaration in place.
-        # After the LOC rewrite, insert a.set_ptr(reinterpret_cast<T*>(ptr1), dims)
-        # to bind the array view to the new pointer location.
+        # Process in reverse so indices remain valid after set_ptr inserts
+        for idx, loc_target in reversed(loc_indices):
+            safe_target = _safe_ident(loc_target)
+            target_is_array = self._is_target_array(loc_target)
 
-        # Rewrite LOC: p = f2c::loc(buf) → reinterpret_cast
-        for s in body:
-            if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
-                txt = s.expr_obj.render() if callable(s.expr_obj.render) else ""
-                from src.cpp_ir.transform import match_loc_assignment as _mla
-                m = _mla(txt)
-                if m and m[0] == ptr_name.lower():
-                    if target_is_array:
-                        s.expr_obj = CppBinaryOp(
-                            left=CppVariableRef(name=safe_ptr),
-                            op=" = ",
-                            right=CppReinterpretCast(
-                                target_type="f2c_i8",
-                                inner=CppDataRef(inner=CppVariableRef(name=safe_target))))
-                    else:
-                        s.expr_obj = CppBinaryOp(
-                            left=CppVariableRef(name=safe_ptr),
-                            op=" = ",
-                            right=CppReinterpretCast(
-                                target_type="f2c_i8",
-                                inner=CppAddrOf(
-                                    inner=CppVariableRef(name=safe_target))))
+            # Rewrite this LOC: p = f2c::loc(buf) → reinterpret_cast
+            s = body[idx]
+            if target_is_array:
+                s.expr_obj = CppBinaryOp(
+                    left=CppVariableRef(name=safe_ptr),
+                    op=" = ",
+                    right=CppReinterpretCast(
+                        target_type="f2c_i8",
+                        inner=CppDataRef(inner=CppVariableRef(name=safe_target))))
+            else:
+                s.expr_obj = CppBinaryOp(
+                    left=CppVariableRef(name=safe_ptr),
+                    op=" = ",
+                    right=CppReinterpretCast(
+                        target_type="f2c_i8",
+                        inner=CppAddrOf(inner=CppVariableRef(name=safe_target))))
 
-        # Insert set_ptr after the LOC rewrite so the view uses the new pointer
-        set_ptr_stmt = self._build_pointee_set_ptr(safe_pointee, safe_ptr)
-        if set_ptr_stmt:
-            loc_pos = -1
-            for i, s in enumerate(body):
-                if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
-                    rendered = s.expr_obj.render() if callable(s.expr_obj.render) else ""
-                    if isinstance(rendered, str) and (
-                            rendered.startswith(
-                                f"{safe_ptr} = reinterpret_cast<f2c_i8>({safe_target}.data())")
-                            or rendered.startswith(
-                                f"{safe_ptr} = reinterpret_cast<f2c_i8>(&{safe_target})")):
-                        loc_pos = i + 1
-                        break
-            body.insert(loc_pos if loc_pos > 0 else 0, set_ptr_stmt)
+            # Insert set_ptr after this LOC so the view tracks the new target
+            set_ptr_stmt = self._build_pointee_set_ptr(safe_pointee, safe_ptr)
+            if set_ptr_stmt:
+                body.insert(idx + 1, set_ptr_stmt)
 
     def _fixup_malloc_pointer(self, body: list, safe_ptr: str, safe_pointee: str):
         """Fixup a Cray pointer assigned via malloc/alloc."""

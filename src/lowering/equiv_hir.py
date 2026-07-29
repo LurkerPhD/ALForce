@@ -590,11 +590,13 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                             _bm0 = int(_expr_val(_bmi[0])) if _bmi else 1
                             _m0 = int(_expr_val(_bm.get("indices", [])[0])) if _bm.get("indices", []) else 1
                             _p0 = int(_expr_val(primary_idx[0])) if primary_idx else 1
+                            _pre_br_mlow = _bml
                         except (ValueError, TypeError):
                             continue
                         _byte_off = (_bp0 - _bm0 + _m0 - _p0)
                         _ptype = declared.get(primary_low)
                         _ptype_name = _cpp_type_name(_ptype) if _ptype else "f2c_integer"
+                        _member_elem_name = _cpp_type_name(declared.get(_pre_br_mlow)) if declared.get(_pre_br_mlow) else _ptype_name
                         _psym = symtab.lookup(primary_low) if symtab else None
                         _p_is_arr = _psym and _psym.is_array and _psym.dimensions
                         _base_type = declared.get(_base_prim)
@@ -621,7 +623,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                     target_type=f"{_ptype_name}*",
                                     inner=CppPtrAdd(
                                         base=CppReinterpretCast(target_type="char*", inner=_addr_expr),
-                                        offset=_offset_str(str(_byte_off), _ptype_name)))
+                                        offset=_offset_str(str(_byte_off), _member_elem_name)))
                             alias_stmts.append(CppVarDecl(
                                 name=safe_ident(primary_low), type=CppFundamentalType("auto", 0),
                                 init_expr=CppTemplateInstantiation(
@@ -643,7 +645,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                 _ptype_name, safe_ident(primary_low),
                                 CppPtrAdd(
                                     base=CppReinterpretCast(target_type="char*", inner=_addr_expr),
-                                    offset=_offset_str(str(_byte_off), _ptype_name))))
+                                    offset=_offset_str(str(_byte_off), _member_elem_name))))
                         _pre_emitted_bridge = True
                         break
 
@@ -672,6 +674,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                         _byte_off = (_bp0 - _bm0 + _m0 - _p0)
                         _ptype = declared.get(primary_low)
                         _ptype_name = _cpp_type_name(_ptype) if _ptype else "f2c_integer"
+                        _member_elem_name = _cpp_type_name(declared.get(mlow)) if declared.get(mlow) else _ptype_name
                         _psym = symtab.lookup(primary_low) if symtab else None
                         _p_is_arr = _psym and _psym.is_array and _psym.dimensions
                         _base_type = declared.get(_base_prim)
@@ -698,7 +701,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                     target_type=f"{_ptype_name}*",
                                     inner=CppPtrAdd(
                                         base=CppReinterpretCast(target_type="char*", inner=_addr_expr),
-                                        offset=_offset_str(str(_byte_off), _ptype_name)))
+                                        offset=_offset_str(str(_byte_off), _member_elem_name)))
                             alias_stmts.append(CppVarDecl(
                                 name=safe_ident(primary_low), type=CppFundamentalType("auto", 0),
                                 init_expr=CppTemplateInstantiation(
@@ -720,8 +723,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                 _ptype_name, safe_ident(primary_low),
                                 CppPtrAdd(
                                     base=CppReinterpretCast(target_type="char*", inner=_addr_expr),
-                                    offset=_offset_str(str(_byte_off), _ptype_name))))
-
+                                    offset=_offset_str(str(_byte_off), _member_elem_name))))
 
 
                 continue

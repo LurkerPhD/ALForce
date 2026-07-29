@@ -435,7 +435,12 @@ class SymbolCollectorPass(Pass):
                 else:
                     if ft and (not existing.fortran_type or existing.is_common):
                         existing.fortran_type = ft
-                    _type_was_set = cpp_type and (existing.cpp_type is None or existing.is_common)
+                    _is_explicit_ft = ft and ft.upper() not in (
+                        "", "DIMENSION", "SAVE", "EXTERNAL", "NAMELIST", "PARAMETER", "IMPLICIT")
+                    _type_was_set = cpp_type and (
+                        existing.cpp_type is None
+                        or existing.is_common
+                        or _is_explicit_ft)
                     if _type_was_set:
                         existing.cpp_type = cpp_type
                     if sym.is_array and not existing.is_array:

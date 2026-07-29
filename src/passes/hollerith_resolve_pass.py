@@ -183,6 +183,37 @@ def _is_char_hollerith_binop_candidate(binop: HirBinaryOp,
     return False
 
 
+def _is_hollerith_numeric_assignment_candidate(assignment: HirAssignment,
+                                               global_symbols: dict) -> bool:
+    """Check if assignment target is numeric and value is HOLLERITH literal.
+
+    In Fortran, ``REAL_VAR = 4HAAAA`` assigns the bit pattern of the
+    Hollerith constant to the numeric variable.  This annotates the
+    HOLLERITH literal with the target's cpp_type so lowering emits
+    ``f2c::hollerith<f2c_real>("AAAA")`` (memcpy) instead of
+    ``f2c::hollerith<f2c_integer>("AAAA")`` (integral bit-shift, which
+    loses the bit pattern on integer→float conversion).
+    """
+    target = assignment.target
+    value = assignment.value
+
+    if not isinstance(target, HirVariable):
+        return False
+    if not isinstance(value, HirLiteral):
+        return False
+    if not _is_hollerith_literal(value):
+        return False
+
+    raw_name = target.name.lower()
+    sym = global_symbols.get(raw_name)
+    if sym is None:
+        return False
+    if not _is_numeric_fundamental(sym.cpp_type):
+        return False
+
+    return True
+
+
 def _is_hollerith_char_assignment_candidate(assignment: HirAssignment,
                                             global_symbols: dict) -> bool:
     """Check if assignment target is CHARACTER and value is HOLLERITH literal.
@@ -273,6 +304,14 @@ def _walk_body(body: list, global_symbols: dict) -> int:
             if _is_hollerith_char_assignment_candidate(stmt, global_symbols):
                 _transform_hollerith_to_character_inplace(stmt.value)
                 converted += 1
+            elif _is_hollerith_numeric_assignment_candidate(stmt, global_symbols):
+                target = stmt.target
+                if isinstance(target, HirVariable):
+                    raw_name = target.name.lower()
+                    sym = global_symbols.get(raw_name)
+                    if sym is not None and sym.cpp_type is not None:
+                        stmt.value.cpp_type = sym.cpp_type
+                        converted += 1
         # Walk expressions embedded in statements (e.g., IF conditions)
         for attr in ('condition', 'start', 'end', 'step',
                      'while_condition', 'computed_expr',

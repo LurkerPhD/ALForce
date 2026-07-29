@@ -402,6 +402,8 @@ class HirIoStmt(HirStmt):
     blank_var: Any = None
     formatted_var: Any = None
     form_var: Any = None
+    # ── OPEN specifiers ──
+    newunit: str = ""
     # ── NAMELIST ──
     nml_group: str = ""
     namelist_vars: List[str] = field(default_factory=list)

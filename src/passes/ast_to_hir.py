@@ -645,6 +645,7 @@ class FortranASTToHIRPass(Pass):
                 err_label=node.get("err_label", 0),
                 end_label=node.get("end_label", 0),
                 iostat_var=node.get("iostat_var", ""),
+                newunit=node.get("newunit", "") or "",
                 nml_group=node.get("nml_group", "") or "",
                 namelist_vars=node.get("namelist_vars", []) or [],
                 label=label,

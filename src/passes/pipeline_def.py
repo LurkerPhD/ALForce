@@ -6,7 +6,7 @@ Eliminates duplicate pipeline definitions.
 
 Pipeline::
 
-    Fortran AST (dict) → [33 passes] → C++ source text (ctx._emitted)
+    Fortran AST (dict) → [35 passes] → C++ source text (ctx._emitted)
 
 Adding a new pass?  Add it ONCE here and all consumers pick it up.
 """
@@ -24,6 +24,7 @@ from src.passes.entry_expander import EntryExpanderPass
 # ── Analysis passes (split into individual files) ──
 from src.passes.common_layout import CommonLayoutPass
 from src.passes.format_collector import FormatCollectorPass
+from src.passes.namelist_resolve_pass import NamelistResolvePass
 from src.passes.cross_file_map import CrossFileMapPass
 from src.passes.char_len import CharLenPass
 from src.passes.call_arg_count import CallArgCountPass
@@ -54,15 +55,15 @@ from src.passes.emit_pass import EmitPass
 
 
 def create_full_pipeline() -> PassPipeline:
-    """Return the canonical 34-pass pipeline: Fortran AST → C++ source text.
+    """Return the canonical 35-pass pipeline: Fortran AST → C++ source text.
 
     Phase layout:
       1: passes 0-6   = AST→HIR  (7 analysis passes)
-      2: passes 7-17  = cross-unit analysis (11 passes)
-      3: passes 18-23 = flow & ABI (6 passes)
-      4: passes 24-29 = storage & lowering (6 passes)
-      5: passes 30-31 = post-lowering fixups (2 passes)
-      6: pass  32     = emission (1 pass)
+      2: passes 7-18  = cross-unit analysis (12 passes)
+      3: passes 19-24 = flow & ABI (6 passes)
+      4: passes 25-30 = storage & lowering (6 passes)
+      5: passes 31-32 = post-lowering fixups (2 passes)
+      6: pass  33     = emission (1 pass)
 
     After all Phase 2+ passes are migrated from raw AST to HIR,
     the AST is automatically purged after Phase 1 (pass index 6)
@@ -86,7 +87,7 @@ def create_full_pipeline() -> PassPipeline:
             StatementFunctionPass(),       # 5  detect stmt funcs BEFORE lowering
             EntryExpanderPass(),           # 6  ENTRY point detection
 
-            # ── Phase 2: Cross-unit analysis (11 passes) ──
+            # ── Phase 2: Cross-unit analysis (12 passes) ──
             CommonLayoutPass(),            # 7  COMMON byte offsets and member types
             EquivAnalyzerPass(),           # 8  EQUIVALENCE group collection
             CommonLoweringPass(),          # 9  COMMON → CppIR nodes (after equiv)
@@ -95,33 +96,34 @@ def create_full_pipeline() -> PassPipeline:
             DeclResolutionPass(),          # 12 resolve all decls → HirSymbol.cpp_type
             ParamTypeResolutionPass(),     # 13 resolve param types (needed for void* deref)
             FormatCollectorPass(),         # 14 FORMAT label → format string mapping
-            CrossFileMapPass(),            # 15 function → defining file mapping
-            CharLenPass(),                 # 16 CHARACTER*(*) detection + HirSymbol
-            CallArgCountPass(),            # 17 max args per callee
-            CalleeSignaturePass(),         # 18 pre-compute callee parameter types
+            NamelistResolvePass(),         # 15 NAMELIST group → variable list resolution
+            CrossFileMapPass(),            # 16 function → defining file mapping
+            CharLenPass(),                 # 17 CHARACTER*(*) detection + HirSymbol
+            CallArgCountPass(),            # 18 max args per callee
+            CalleeSignaturePass(),         # 19 pre-compute callee parameter types
 
             # ── Phase 3: Flow & ABI analysis (6 passes) ──
-            OperatorOverloadResolvePass(), # 19 resolve operator/assignment overloads
-            FlowAnalysisPass(),            # 19 DO loop flow analysis
-            CallABIClassifierPass(),       # 20 classify call arg ABI → HirCallArg
-            GenericInterfaceResolvePass(), # 21 resolve generic interface calls
-            ForwardDeclPass(),             # 22 cross-file forward declarations
-            CrossFileIncludePass(),        # 23 cross-file #include directives
+            OperatorOverloadResolvePass(), # 20 resolve operator/assignment overloads
+            FlowAnalysisPass(),            # 21 DO loop flow analysis
+            CallABIClassifierPass(),       # 22 classify call arg ABI → HirCallArg
+            GenericInterfaceResolvePass(), # 23 resolve generic interface calls
+            ForwardDeclPass(),             # 24 cross-file forward declarations
+            CrossFileIncludePass(),        # 25 cross-file #include directives
 
             # ── Phase 4: Storage & lowering (6 passes) ──
-            SaveParamPass(),               # 24 SAVE/PARAMETER symtab registration
-            ParamCollectPass(),            # 25 PARAMETER constant collection
-            BlockDataGenPass(),            # 26 BlockData constructor generation
-            CharToHollerithPass(),         # 27 CHARACTER→INTEGER → Hollerith
-            HollerithResolvePass(),        # 28 HOLLERITH→CHARACTER for CHARACTER targets
-            LowerToCppIRPass(),            # 29 Fortran → CppIR lowering
+            SaveParamPass(),               # 26 SAVE/PARAMETER symtab registration
+            ParamCollectPass(),            # 27 PARAMETER constant collection
+            BlockDataGenPass(),            # 28 BlockData constructor generation
+            CharToHollerithPass(),         # 29 CHARACTER→INTEGER → Hollerith
+            HollerithResolvePass(),        # 30 HOLLERITH→CHARACTER for CHARACTER targets
+            LowerToCppIRPass(),            # 31 Fortran → CppIR lowering
 
             # ── Phase 5: Post-lowering fixups (2 passes) ──
-            CrayPointerFixupPass(),        # 30 Cray pointer fixup (post-lowering)
-            CommonDataInitPass(),          # 31 COMMON data initialization
+            CrayPointerFixupPass(),        # 32 Cray pointer fixup (post-lowering)
+            CommonDataInitPass(),          # 33 COMMON data initialization
 
             # ── Phase 6: Emission (1 pass) ──
-            EmitPass(),                    # 32 CppIR → .cpp/.h source text
+            EmitPass(),                    # 34 CppIR → .cpp/.h source text
         ]
     )
     # ── AST purge: after Phase 1 completes, raw dict AST is discarded ──

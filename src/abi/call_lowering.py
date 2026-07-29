@@ -81,8 +81,8 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
                     init_expr=CppFunctionCall(
                         name=f"f2c::fstring<{char_len}>",
                         args=[arg_expr])))
-                wrapped = CppAddrOf(inner=CppVariableRef(name=temp_name))
-                second_arg = None
+                wrapped = CppDataRef(inner=CppVariableRef(name=temp_name))
+                second_arg = CppLiteral(value=str(char_len)) if callee_is_assumed_char else None
             else:
                 extra_stmts.append(CppVarDecl(
                     name=temp_name,

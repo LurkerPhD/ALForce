@@ -216,10 +216,19 @@ class CallABIClassifierPass(Pass):
         """Get CHARACTER length for a HirExpr.
 
         Prefers the callee's declared parameter length; falls back to
-        the actual argument's declared length for variable and array element refs.
+        the actual argument's declared length for variable, array element,
+        and string literal refs.
         """
         if declared_char_len > 0:
             return declared_char_len
+        if isinstance(expr, HirLiteral) and expr.lit_type == "CHARACTER":
+            s = str(expr.value)
+            if (s.startswith("'") and s.endswith("'")) or (s.startswith('"') and s.endswith('"')):
+                q = s[0]
+                inner = s[1:-1]
+                inner = inner.replace(q * 2, q)
+                return len(inner)
+            return len(s)
         if isinstance(expr, HirVariable):
             sym = gs.get(expr.name.lower())
             if sym and sym.cpp_type:

@@ -51,6 +51,7 @@ from src.passes.char_to_hollerith import CharToHollerithPass
 from src.passes.hollerith_resolve_pass import HollerithResolvePass
 from src.passes.cray_fixup import CrayPointerFixupPass
 from src.passes.common_data_init import CommonDataInitPass
+from src.passes.write_hoist import WriteFuncHoistPass
 from src.passes.emit_pass import EmitPass
 
 
@@ -118,12 +119,13 @@ def create_full_pipeline() -> PassPipeline:
             HollerithResolvePass(),        # 30 HOLLERITH→CHARACTER for CHARACTER targets
             LowerToCppIRPass(),            # 31 Fortran → CppIR lowering
 
-            # ── Phase 5: Post-lowering fixups (2 passes) ──
+            # ── Phase 5: Post-lowering fixups (3 passes) ──
             CrayPointerFixupPass(),        # 32 Cray pointer fixup (post-lowering)
             CommonDataInitPass(),          # 33 COMMON data initialization
+            WriteFuncHoistPass(),          # 34 hoist func calls from single-item WRITE
 
             # ── Phase 6: Emission (1 pass) ──
-            EmitPass(),                    # 34 CppIR → .cpp/.h source text
+            EmitPass(),                    # 35 CppIR → .cpp/.h source text
         ]
     )
     # ── AST purge: after Phase 1 completes, raw dict AST is discarded ──

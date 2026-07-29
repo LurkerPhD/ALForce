@@ -682,6 +682,20 @@ class LowerToCppIRPass(Pass):
                             targets.update([_s.neg_label, _s.zero_label, _s.pos_label])
                         elif isinstance(_s, _HirCall) and _s.alt_return_labels:
                             targets.update(_s.alt_return_labels)
+                        if hasattr(_s, 'then_body') and isinstance(_s.then_body, list):
+                            _scan_goto_targets(_s.then_body, targets)
+                        if hasattr(_s, 'else_body') and isinstance(_s.else_body, list):
+                            _scan_goto_targets(_s.else_body, targets)
+                        if hasattr(_s, 'else_if_blocks') and isinstance(_s.else_if_blocks, list):
+                            for _eif in _s.else_if_blocks:
+                                if hasattr(_eif, 'body') and isinstance(_eif.body, list):
+                                    _scan_goto_targets(_eif.body, targets)
+                        if hasattr(_s, 'body') and isinstance(_s.body, list):
+                            _scan_goto_targets(_s.body, targets)
+                        if hasattr(_s, 'cases') and isinstance(_s.cases, list):
+                            for _c in _s.cases:
+                                if hasattr(_c, 'body') and isinstance(_c.body, list):
+                                    _scan_goto_targets(_c.body, targets)
                 _main_goto_targets: set = set()
                 _scan_goto_targets(main_body, _main_goto_targets)
                 _changed = True

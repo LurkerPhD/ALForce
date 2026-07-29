@@ -204,7 +204,7 @@ def dedup_cpp_var_decls(body: List[CppStatement],
             s.then_body = dedup_cpp_var_decls(s.then_body, _seen)
             s.else_body = dedup_cpp_var_decls(s.else_body, _seen)
         elif isinstance(s, CppCompound):
-            s.stmts = dedup_cpp_var_decls(s.stmts, _seen)
+            s.stmts = dedup_cpp_var_decls(s.stmts, set(_seen))
         result.append(s)
     return result
 

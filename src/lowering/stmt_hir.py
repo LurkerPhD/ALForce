@@ -662,12 +662,110 @@ def _lower_hir_do(stmt, hu, ctx: LowerContext, declared: dict,
     return _wrap_construct_name_for(result, stmt.construct_name)
 
 
+def _has_open_range_selector(stmt) -> bool:
+    """Check if any case selector has open range (low is None or high is None).
+
+    Open ranges like (: H) or (L :) can't be expressed as C++ switch case labels,
+    so the entire select_case must be lowered to an if-else chain.
+    """
+    for case in stmt.cases:
+        for sel in case.selectors:
+            if sel.is_default:
+                continue
+            if sel.low is None or sel.high is None:
+                return True
+    return False
+
+
+def _build_selector_condition(expr_ref: CppExpression, selectors: list,
+                              ctx: LowerContext) -> Optional[CppExpression]:
+    """Build a boolean CppExpression matching a case's selectors against expr_ref.
+
+    For multiple selectors (e.g. ``CASE (1,2)``), conditions are OR'd together.
+    Returns None if no conditions could be built (should not happen for valid input).
+    """
+    conditions = []
+    for sel in selectors:
+        if sel.is_default:
+            continue
+        lo = lower_expr(sel.low, ctx) if sel.low is not None else None
+        hi = lower_expr(sel.high, ctx) if sel.high is not None else None
+
+        if lo is not None and hi is not None:
+            lo_str = expr_to_str(sel.low, ctx)
+            hi_str = expr_to_str(sel.high, ctx)
+            if lo_str and lo_str == hi_str:
+                conditions.append(CppBinaryOp(left=expr_ref, op=" == ", right=lo))
+            else:
+                ge = CppBinaryOp(left=expr_ref, op=" >= ", right=lo)
+                le = CppBinaryOp(left=expr_ref, op=" <= ", right=hi)
+                conditions.append(CppBinaryOp(left=ge, op=" && ", right=le))
+        elif lo is None and hi is not None:
+            conditions.append(CppBinaryOp(left=expr_ref, op=" <= ", right=hi))
+        elif lo is not None and hi is None:
+            conditions.append(CppBinaryOp(left=expr_ref, op=" >= ", right=lo))
+
+    if not conditions:
+        return None
+    if len(conditions) == 1:
+        return conditions[0]
+    result = conditions[0]
+    for cond in conditions[1:]:
+        result = CppBinaryOp(left=result, op=" || ", right=cond)
+    return result
+
+
+def _lower_select_case_as_if_chain(stmt, expr_obj: CppExpression,
+                                   hu, ctx: LowerContext, declared: dict,
+                                   call_lowerer=None,
+                                   flow_info=None) -> List[CppStatement]:
+    """Lower SELECT CASE with open ranges to if-else chain.
+
+    Fortran ``SELECT CASE`` supports open ranges like ``(: H)`` (<= H)
+    and ``(L :)`` (>= L) that have no C++ switch equivalent, so we
+    emit an if-else chain instead.
+    """
+    temp_name = "_f2c_sw_val"
+    temp_type = CppFundamentalType("f2c_integer", ctx.int_width)
+    temp_decl = CppVarDecl(name=temp_name, type=temp_type, init_expr=expr_obj)
+    expr_ref = CppVariableRef(name=temp_name)
+
+    # Build from the last case backward (innermost else first)
+    inner_else = []
+    if stmt.default_body:
+        inner_else = _lower_body(stmt.default_body, hu, ctx, declared,
+                                 call_lowerer, flow_info)
+
+    for case in reversed(stmt.cases):
+        has_default = any(sel.is_default for sel in case.selectors)
+        if has_default:
+            continue
+        body_stmts = _lower_body(case.body, hu, ctx, declared,
+                                 call_lowerer, flow_info)
+        cond = _build_selector_condition(expr_ref, case.selectors, ctx)
+        if cond is None:
+            if inner_else:
+                body_stmts.extend(inner_else)
+                inner_else = body_stmts
+            continue
+        inner_else = [CppIf(cond_obj=cond, then_body=body_stmts,
+                            else_body=inner_else or None)]
+
+    result = [temp_decl]
+    result.extend(inner_else or [])
+    return result
+
+
 def _lower_hir_select_case(stmt, hu, ctx: LowerContext, declared: dict,
                            call_lowerer=None, flow_info=None) -> Optional[List[CppStatement]]:
-    """Lower HirSelectCase to CppSwitch."""
+    """Lower HirSelectCase to CppSwitch or if-else chain."""
     expr_obj = lower_expr(stmt.expression, ctx)
     if expr_obj is None:
         return None
+
+    if _has_open_range_selector(stmt):
+        return _lower_select_case_as_if_chain(
+            stmt, expr_obj, hu, ctx, declared, call_lowerer, flow_info)
 
     cpp_cases = []
     for case in stmt.cases:
@@ -680,7 +778,8 @@ def _lower_hir_select_case(stmt, hu, ctx: LowerContext, declared: dict,
                 val = expr_to_str(sel.low, ctx)
                 if sel.high is not None:
                     hi = expr_to_str(sel.high, ctx)
-                    val = f"{val} ... {hi}"
+                    if hi != val:
+                        val = f"{val} ... {hi}"
                 cpp_cases.append(CppCase(value=val or "?", body=list(body_stmts)))
 
     if stmt.default_body:

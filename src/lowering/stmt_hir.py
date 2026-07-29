@@ -672,6 +672,7 @@ def _lower_hir_select_case(stmt, hu, ctx: LowerContext, declared: dict,
     cpp_cases = []
     for case in stmt.cases:
         body_stmts = _lower_body(case.body, hu, ctx, declared, call_lowerer, flow_info)
+        body_stmts.append(CppBreak())
         for sel in case.selectors:
             if sel.is_default:
                 cpp_cases.append(CppCase(value="", body=list(body_stmts), is_default=True))

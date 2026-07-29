@@ -473,6 +473,10 @@ class FortranLexer:
                 # DIMENSIONI is NOT correct — it's DIMENSION + I).
                 # Two bare IDENTIFIERs separated by whitespace are always
                 # separate tokens (e.g. "real*8 uvect0 sfdamvect1,psfdamvect1").
+                # Track initial word to detect soft-keyword + keyword merges
+                # that produce invalid compounds (e.g. "case default" →
+                # "casedefault" is not a valid keyword).
+                _initial_j = j
                 while True:
                     k = j
                     while k < len(text) and text[k] in ' \t':
@@ -498,6 +502,15 @@ class FortranLexer:
                 upper = word.upper().replace(' ', '')
                 word = word.replace(' ', '')
                 upper = word.upper()
+                # Roll back merge if a soft keyword was extended with a hard
+                # keyword but the result is not itself a known keyword.
+                # e.g. "case default" → "casedefault" is invalid.
+                if upper not in FORTRAN_KEYWORDS and _initial_j > i:
+                    _initial_word = text[i:_initial_j].upper()
+                    if _initial_word in SOFT_KEYWORDS:
+                        j = _initial_j
+                        word = text[i:j]
+                        upper = word.upper()
 
                 # Check for .KEYWORD. operators
                 if upper in ("EQ", "NE", "LT", "LE", "GT", "GE", "NOT", "AND", "OR", "EQV", "NEQV"):

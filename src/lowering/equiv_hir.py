@@ -108,6 +108,31 @@ def _offset_str(offset_val: str, elem_sizeof: str) -> str:
     return f"({offset_val}) * static_cast<int>(sizeof({elem_sizeof}))"
 
 
+def _linear_offset(indices, dims):
+    """Compute linear (column-major) offset for Fortran 1-based indices.
+    
+    Both indices and dims are lists of int-compatible values.
+    Returns int offset or None if computation fails.
+    """
+    if not indices or not dims:
+        return 0
+    offset = 0
+    stride = 1
+    for i in range(len(dims)):
+        try:
+            d = int(dims[i]) if not isinstance(dims[i], int) else dims[i]
+        except (ValueError, TypeError):
+            return None
+        if i < len(indices):
+            try:
+                idx = int(_expr_val(indices[i]))
+                offset += (idx - 1) * stride
+            except (ValueError, TypeError):
+                return None
+        stride *= d
+    return offset
+
+
 def emit_equiv_aliases(body_stmts: List[CppStatement],
                        equiv_groups: List[list],
                        declared: Dict[str, CppType],
@@ -586,14 +611,31 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                     _base_prim, _bpi, _bmi = alias_member_base[_bml]
                     if _base_prim.lower() != primary_low:
                         try:
-                            _bp0 = int(_expr_val(_bpi[0])) if _bpi else 1
-                            _bm0 = int(_expr_val(_bmi[0])) if _bmi else 1
-                            _m0 = int(_expr_val(_bm.get("indices", [])[0])) if _bm.get("indices", []) else 1
-                            _p0 = int(_expr_val(primary_idx[0])) if primary_idx else 1
                             _pre_br_mlow = _bml
+                            _bpi_tmp, _bmi_tmp = _bpi, _bmi
+                            _curr_mi_tmp = _bm.get("indices", [])
+                            _pmi_tmp = primary_idx
                         except (ValueError, TypeError):
                             continue
-                        _byte_off = (_bp0 - _bm0 + _m0 - _p0)
+                        # Linearize all index dimensions for correct multi-D offset
+                        _bpsym_lo = symtab.lookup(_base_prim) if symtab else None
+                        _bpsym_dims_lo = [int(_dim_to_str(d)) for d in (_bpsym_lo.dimensions if _bpsym_lo and _bpsym_lo.is_array and _bpsym_lo.dimensions else [])]
+                        _psym_lo = symtab.lookup(primary_low) if symtab else None
+                        _psym_dims_lo = [int(_dim_to_str(d)) for d in (_psym_lo.dimensions if _psym_lo and _psym_lo.is_array and _psym_lo.dimensions else [])]
+                        _msym_lo = symtab.lookup(_bml) if symtab else None
+                        _msym_dims_lo = [int(_dim_to_str(d)) for d in (_msym_lo.dimensions if _msym_lo and _msym_lo.is_array and _msym_lo.dimensions else [])]
+                        _bp_lin = _linear_offset(_bpi_tmp, _bpsym_dims_lo)
+                        _p_lin = _linear_offset(_pmi_tmp, _psym_dims_lo)
+                        _bm_lin = _linear_offset(_bmi_tmp, _msym_dims_lo)
+                        _m_lin = _linear_offset(_curr_mi_tmp, _msym_dims_lo)
+                        if _bp_lin is not None and _p_lin is not None and _bm_lin is not None and _m_lin is not None:
+                            _byte_off = _bp_lin - _p_lin + _m_lin - _bm_lin
+                        else:
+                            _bp0 = int(_expr_val(_bpi_tmp[0])) if _bpi_tmp else 1
+                            _bm0 = int(_expr_val(_bmi_tmp[0])) if _bmi_tmp else 1
+                            _m0 = int(_expr_val(_curr_mi_tmp[0])) if _curr_mi_tmp else 1
+                            _p0 = int(_expr_val(_pmi_tmp[0])) if _pmi_tmp else 1
+                            _byte_off = (_bp0 - _bm0 + _m0 - _p0)
                         _ptype = declared.get(primary_low)
                         _ptype_name = _cpp_type_name(_ptype) if _ptype else "f2c_integer"
                         _member_elem_name = _cpp_type_name(declared.get(_pre_br_mlow)) if declared.get(_pre_br_mlow) else _ptype_name
@@ -665,13 +707,30 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                     _base_prim, _bpi, _bmi = alias_member_base[mlow]
                     if _base_prim.lower() != primary_low:
                         try:
-                            _bp0 = int(_expr_val(_bpi[0])) if _bpi else 1
-                            _bm0 = int(_expr_val(_bmi[0])) if _bmi else 1
-                            _m0 = int(_expr_val(member_idx[0])) if member_idx else 1
-                            _p0 = int(_expr_val(primary_idx[0])) if primary_idx else 1
+                            _bpi_tmp2, _bmi_tmp2 = _bpi, _bmi
+                            _curr_mi_tmp2 = member_idx
+                            _pmi_tmp2 = primary_idx
                         except (ValueError, TypeError):
                             continue
-                        _byte_off = (_bp0 - _bm0 + _m0 - _p0)
+                        # Linearize all index dimensions for correct multi-D offset
+                        _bpsym_lo2 = symtab.lookup(_base_prim) if symtab else None
+                        _bpsym_dims_lo2 = [int(_dim_to_str(d)) for d in (_bpsym_lo2.dimensions if _bpsym_lo2 and _bpsym_lo2.is_array and _bpsym_lo2.dimensions else [])]
+                        _psym_lo2 = symtab.lookup(primary_low) if symtab else None
+                        _psym_dims_lo2 = [int(_dim_to_str(d)) for d in (_psym_lo2.dimensions if _psym_lo2 and _psym_lo2.is_array and _psym_lo2.dimensions else [])]
+                        _msym_lo2 = symtab.lookup(mlow) if symtab else None
+                        _msym_dims_lo2 = [int(_dim_to_str(d)) for d in (_msym_lo2.dimensions if _msym_lo2 and _msym_lo2.is_array and _msym_lo2.dimensions else [])]
+                        _bp_lin2 = _linear_offset(_bpi_tmp2, _bpsym_dims_lo2)
+                        _p_lin2 = _linear_offset(_pmi_tmp2, _psym_dims_lo2)
+                        _bm_lin2 = _linear_offset(_bmi_tmp2, _msym_dims_lo2)
+                        _m_lin2 = _linear_offset(_curr_mi_tmp2, _msym_dims_lo2)
+                        if _bp_lin2 is not None and _p_lin2 is not None and _bm_lin2 is not None and _m_lin2 is not None:
+                            _byte_off = _bp_lin2 - _p_lin2 + _m_lin2 - _bm_lin2
+                        else:
+                            _bp0 = int(_expr_val(_bpi_tmp2[0])) if _bpi_tmp2 else 1
+                            _bm0 = int(_expr_val(_bmi_tmp2[0])) if _bmi_tmp2 else 1
+                            _m0 = int(_expr_val(_curr_mi_tmp2[0])) if _curr_mi_tmp2 else 1
+                            _p0 = int(_expr_val(_pmi_tmp2[0])) if _pmi_tmp2 else 1
+                            _byte_off = (_bp0 - _bm0 + _m0 - _p0)
                         _ptype = declared.get(primary_low)
                         _ptype_name = _cpp_type_name(_ptype) if _ptype else "f2c_integer"
                         _member_elem_name = _cpp_type_name(declared.get(mlow)) if declared.get(mlow) else _ptype_name

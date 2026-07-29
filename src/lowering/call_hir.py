@@ -73,13 +73,18 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
         abi = getattr(a, 'arg_abi', '') or "scalar"
         chl = getattr(a, 'char_len', 0)
 
-        # Check if this is an assumed-size array param (raw T* pointer)
+        # Check if this is an assumed-size array param (raw T* pointer).
+        # Only applies when the variable is an actual parameter of the current
+        # unit (dereferenced from void* by the ABI block).  A local arr<T>
+        # variable in the current scope is NOT a raw pointer even if the flat
+        # global symbol table has is_assumed_size from another program unit.
         is_raw_ptr = False
         if hasattr(ea, 'name'):
-            a_gs = ctx.global_symbols.get(ea.name.lower())
-            if a_gs and a_gs.is_array and a_gs.cpp_type:
-                if isinstance(a_gs.cpp_type, _CppArrType) and getattr(a_gs.cpp_type, 'is_assumed_size', False):
-                    is_raw_ptr = True
+            if ea.name.lower() in ctx.unit_params:
+                a_gs = ctx.global_symbols.get(ea.name.lower())
+                if a_gs and a_gs.is_array and a_gs.cpp_type:
+                    if isinstance(a_gs.cpp_type, _CppArrType) and getattr(a_gs.cpp_type, 'is_assumed_size', False):
+                        is_raw_ptr = True
 
         # Determine if callee param at this index is CHARACTER*(*)
         callee_is_ac = False

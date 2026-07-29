@@ -899,6 +899,13 @@ class LowerToCppIRPass(Pass):
             gs_sym = gs.get(vname)
             if not (gs_sym and getattr(gs_sym, 'is_save', False)):
                 continue
+            # Skip assumed-size arrays — they have no compile-time known extent,
+            # and the local declaration (from a DIMENSION or type declaration in
+            # the current unit) provides the correct per-unit type with proper
+            # extents.  Hoisting to file scope with the global symbol's
+            # assumed-size type would produce an unconstructible arr<T, 0>.
+            if isinstance(cpp_type, CppArrayType) and cpp_type.is_assumed_size:
+                continue
             safe_vname = gs_sym.cpp_name if gs_sym.cpp_name else _safe_ident(vname)
             shared_var_names.add(safe_vname)
             existing_fsv_names.add(safe_vname)

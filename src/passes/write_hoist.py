@@ -85,7 +85,7 @@ class WriteFuncHoistPass(Pass):
     def _walk_children(self, stmt: CppStatement) -> None:
         """Recurse into compound statements and process their bodies."""
         if isinstance(stmt, CppCompound):
-            stmt.body = self._process_body(stmt.body)
+            stmt.stmts = self._process_body(stmt.stmts)
         elif isinstance(stmt, CppWhile):
             if stmt.body:
                 stmt.body = self._process_body(stmt.body)

@@ -88,7 +88,8 @@ struct implied_do_ref {
 
     template<typename Visitor>
     void for_each(Visitor&& visit) const {
-        for (var = static_cast<T>(start); var <= static_cast<T>(end); var += static_cast<T>(step)) {
+        var = start;
+        for (; var <= end; var += step) {
             visit(var);
         }
     }

@@ -1019,9 +1019,48 @@ class LowerToCppIRPass(Pass):
             if hasattr(s, 'variables'):
                 for v in s.variables:
                     unit_declared_names.add(v.name.lower())
+        # Per-unit implicit type overrides for COMMON variables.
+        # Each file may have different IMPLICIT rules for the same COMMON
+        # variable (e.g., one file has IMPLICIT INTEGER (A-Z), another
+        # doesn't).  Use per-unit rules for COMMON variables that are NOT
+        # explicitly typed (via a type-declaration statement) in this unit.
+        unit_explicit_declared: Set[str] = set()
+        for s in hu.body:
+            if isinstance(s, _HirD):
+                vt = s.var_type
+                if vt not in ("COMMON", "PARAMETER", "IMPLICIT", "EXTERNAL", "SAVE", "NAMELIST"):
+                    for v in s.variables:
+                        if v.name:
+                            unit_explicit_declared.add(v.name.lower())
+        unit_key = (hu.file_id, hu.name.lower()) if (hu.file_id and hu.name) else None
+        unit_imp_rules = ctx.unit_implicit_rules.get(unit_key, {}) if (unit_key and ctx.unit_implicit_rules) else {}
+        unit_common_member_names = set()
+        for s in hu.body:
+            if isinstance(s, _HirD) and s.var_type == "COMMON":
+                for v in s.variables:
+                    if v.name:
+                        unit_common_member_names.add(v.name.lower())
+        from src.cpp_ir.cpp_types import CppFundamentalType as _CppFT
+        unit_common_var_types: Dict[str, CppType] = {}
+        for vname in unit_common_member_names:
+            if vname in unit_explicit_declared:
+                continue
+            first_letter = vname[0] if vname else 'i'
+            fort_type = unit_imp_rules.get(first_letter, "REAL")
+            if fort_type == "INTEGER":
+                per_unit_t = _CppFT("f2c_integer", ctx.int_width or 4)
+            elif fort_type == "COMPLEX":
+                per_unit_t = _CppFT("f2c_complex", (ctx.real_width or 4) * 2)
+            elif fort_type in ("DOUBLE PRECISION", "DOUBLE"):
+                per_unit_t = _CppFT("f2c_double", 8)
+            elif fort_type == "LOGICAL":
+                per_unit_t = _CppFT("f2c_logical", ctx.int_width or 4)
+            else:
+                per_unit_t = _CppFT("f2c_real", ctx.real_width or 4)
+            unit_common_var_types[vname] = per_unit_t
         common_body, unit_commons, safe_comm_names = self._build_common_bindings(
             common_blocks, unit_declared_names, param_names,
-            unit_common_block_names, unit_var_extents)
+            unit_common_block_names, unit_var_extents, unit_common_var_types)
 
         # Remove body-declared CppVarDecls that overlap with COMMON member names
         # (COMMON section already declares them)
@@ -1388,10 +1427,12 @@ class LowerToCppIRPass(Pass):
     @staticmethod
     def _build_common_bindings(common_blocks, declared_names, param_names,
                                unit_common_block_names=None,
-                               unit_var_extents=None):
+                               unit_var_extents=None,
+                               unit_var_types=None):
         """Emit COMMON block member declarations — delegates to common_hir."""
         return _build_common_bindings(common_blocks, declared_names, param_names,
-                                      unit_common_block_names, unit_var_extents)
+                                      unit_common_block_names, unit_var_extents,
+                                      unit_var_types)
 
     def _lower_hir_if(self, stmt, hu, ctx, declared):
         """Lower HirIf — delegates to stmt_hir."""

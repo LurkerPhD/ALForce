@@ -10,7 +10,7 @@ from typing import Dict, List, Optional, Set
 from src.cpp_ir.nodes import (
     CppStatement, CppVarDecl, CppExprStmt, CppCommonBlock,
 )
-from src.cpp_ir.cpp_types import CppArrayType, CppNamedType, CppFundamentalType
+from src.cpp_ir.cpp_types import CppArrayType, CppNamedType, CppFundamentalType, CppType
 from src.cpp_ir.expressions import CppF2CCommonBind
 from src.abi.mangle import safe_ident as _safe_ident
 
@@ -19,12 +19,19 @@ def build_common_bindings(common_blocks: List[CppCommonBlock],
                           declared_names: Set[str],
                           param_names: Set[str],
                           unit_common_block_names: Optional[Set[str]] = None,
-                          unit_var_extents: Optional[Dict[str, List[str]]] = None) -> tuple:
+                          unit_var_extents: Optional[Dict[str, List[str]]] = None,
+                          unit_var_types: Optional[Dict[str, CppType]] = None) -> tuple:
     """Emit COMMON block member declarations and F2C_COMMON bindings.
 
     When ``unit_common_block_names`` is provided, only COMMON blocks whose
     name appears in that set are included.  Otherwise, blocks are matched by
     member name overlap with ``declared_names`` (heuristic fallback).
+
+    When ``unit_var_types`` is provided, per-unit type overrides for COMMON
+    member variables.  Each key is a lowercase variable name; the value is
+    the CppType that THIS unit should use (overriding the merged layout type).
+    This handles cross-file COMMON type mismatches where different files have
+    different implicit typing rules for the same COMMON variable.
 
     Returns:
         (var_decls, unit_commons, safe_names)
@@ -80,6 +87,9 @@ def build_common_bindings(common_blocks: List[CppCommonBlock],
                     elem = m.type
                 else:
                     elem = m.type if (hasattr(m.type, 'name') and m.type.name) else CppFundamentalType("f2c_integer", 4)
+                per_unit = (unit_var_types or {}).get(mname)
+                if per_unit is not None:
+                    elem = per_unit
                 var_decls.append(CppVarDecl(
                     name=safe_mname, type=CppArrayType(
                         element_type=elem, extents=list(extents),
@@ -90,6 +100,9 @@ def build_common_bindings(common_blocks: List[CppCommonBlock],
                     mt_name = f"f2c::fstring<{m.type.length}>"
                 else:
                     mt_name = m.type.name if (hasattr(m.type, 'name') and m.type.name) else "f2c_integer"
+                per_unit = (unit_var_types or {}).get(mname)
+                if per_unit is not None:
+                    mt_name = per_unit.name
                 var_decls.append(CppVarDecl(
                     name=safe_mname, type=CppNamedType(name=f"f2c::common_ref<{mt_name}>"),
                     init="{}"))

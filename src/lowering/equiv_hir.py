@@ -567,7 +567,9 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                             _dims = [_dim_to_str(d) for d in _psym.dimensions]
                             _rank = len(_dims)
                             _base_sym = symtab.lookup(_base_prim) if symtab else None
-                            _base_is_typed = _is_typed_equiv_type(_ptype_name) and _base_sym and _base_sym.is_array
+                            _base_elem_name = _cpp_type_name(_base_sym.cpp_type) if _base_sym and _base_sym.cpp_type else ""
+                            _base_is_typed = (_is_typed_equiv_type(_ptype_name) and _base_sym and _base_sym.is_array
+                                              and _base_elem_name == _ptype_name)
                             if _base_is_typed:
                                 _alias_ptr = CppPtrAdd(
                                     base=CppDataRef(inner=CppVariableRef(name=safe_ident(_base_prim))),
@@ -642,7 +644,9 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                             _dims = [_dim_to_str(d) for d in _psym.dimensions]
                             _rank = len(_dims)
                             _base_sym = symtab.lookup(_base_prim) if symtab else None
-                            _base_is_typed = _is_typed_equiv_type(_ptype_name) and _base_sym and _base_sym.is_array
+                            _base_elem_name = _cpp_type_name(_base_sym.cpp_type) if _base_sym and _base_sym.cpp_type else ""
+                            _base_is_typed = (_is_typed_equiv_type(_ptype_name) and _base_sym and _base_sym.is_array
+                                              and _base_elem_name == _ptype_name)
                             if _base_is_typed:
                                 _alias_ptr = CppPtrAdd(
                                     base=CppDataRef(inner=CppVariableRef(name=safe_ident(_base_prim))),

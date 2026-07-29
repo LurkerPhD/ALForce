@@ -1261,6 +1261,7 @@ struct write_builder {
     long _unformatted_data_start = -1;  // ftell at start of unformatted record data (after header marker)
 
     bool _moved_out = false;  // true after move construction — destructor skips file ops
+    bool _suppressed = false;  // nested write (depth>1) — suppress output per ifort convention
 
     bool _is_stream() const {
         if (unit_num <= 0) return false;
@@ -1296,6 +1297,7 @@ struct write_builder {
             }
         }
         f2c_write_depth++;
+        if (f2c_write_depth > 1) _suppressed = true;
         // Check write access at construction time (not just destructor) so that
         // ok() and iostat are available before the full expression ends.
         if (f && u > 0 && !units().can_write(u)) {
@@ -1306,6 +1308,7 @@ struct write_builder {
     // ── List-directed constructor ──
     explicit write_builder(FILE* f, int u = 0) : fp(f), unit_num(u) {
         f2c_write_depth++;
+        if (f2c_write_depth > 1) _suppressed = true;
         // Check write access at construction time
         if (f && u > 0 && !units().can_write(u)) {
             write_error = true;
@@ -1315,6 +1318,7 @@ struct write_builder {
     // ── List-directed constructor (with unformatted flag) ──
     explicit write_builder(FILE* f, int u, bool uf) : fp(f), unit_num(u), is_unformatted(uf) {
         f2c_write_depth++;
+        if (f2c_write_depth > 1) _suppressed = true;
         // Check write access at construction time
         if (f && u > 0 && !units().can_write(u)) {
             write_error = true;
@@ -1351,7 +1355,8 @@ struct write_builder {
           write_error(other.write_error),
           rec_num(other.rec_num),
           direct_seek_done(other.direct_seek_done),
-          _unformatted_data_start(other._unformatted_data_start)
+          _unformatted_data_start(other._unformatted_data_start),
+          _suppressed(other._suppressed)
     {
         // Move specs arrays
         for (int i = 0; i < 32; i++) {
@@ -2073,7 +2078,7 @@ struct write_builder {
     // ── Array write (Fortran DIMENSION) ──
     template<typename T, size_t N>
     write_builder& operator,(const T (&arr)[N]) {
-        if (!fp) return *this;
+        if (!fp || _suppressed) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
             fwrite(arr, sizeof(T), N, fp);
@@ -2092,7 +2097,7 @@ struct write_builder {
     // ── operator, for std::vector (allocatable arrays) ──
     template<typename T>
     write_builder& operator,(const std::vector<T>& vec) {
-        if (!fp) return *this;
+        if (!fp || _suppressed) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
             fwrite(vec.data(), sizeof(T), vec.size(), fp);
@@ -2111,7 +2116,7 @@ struct write_builder {
     // ── operator, for f2c::arr (unified Eigen-based array type, owns or view) ──
     template<typename T, int N>
     write_builder& operator,(const f2c::arr<T, N>& arr) {
-        if (!fp) return *this;
+        if (!fp || _suppressed) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
             fwrite(arr.data(), sizeof(T), static_cast<size_t>(arr.capacity()), fp);
@@ -2131,7 +2136,7 @@ struct write_builder {
     // ── operator, for f2c::ptr_array (F90 POINTER arrays) ──
     template<typename T>
     write_builder& operator,(const f2c::ptr_array<T>& parr) {
-        if (!fp) return *this;
+        if (!fp || _suppressed) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
             fwrite(parr.data(), sizeof(T), parr.size(), fp);
@@ -2151,7 +2156,7 @@ struct write_builder {
     // Auto-dereference to the underlying value for write.
     template<typename T>
     write_builder& operator,(const f2c::scalar_ptr<T>& ptr) {
-        if (!fp) return *this;
+        if (!fp || _suppressed) return *this;
         const T& val = *static_cast<const T*>(ptr.data());
         if (is_unformatted) {
             _unformatted_begin_record();
@@ -2167,7 +2172,7 @@ struct write_builder {
     // ── operator, for implied-DO with external var ref ──
     template<typename T>
     write_builder& operator,(const implied_do_ref<T>& ido) {
-        if (!fp) return *this;
+        if (!fp || _suppressed) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
             ido.for_each([this](const T& val) { fwrite(&val, sizeof(T), 1, fp); });
@@ -2184,7 +2189,7 @@ struct write_builder {
     // ── operator, for implied-DO (formatted mode) ──
     template<typename F>
     write_builder& operator,(const implied_do<F>& ido) {
-        if (!fp) return *this;
+        if (!fp || _suppressed) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
             ido.for_each([this](const auto& val) {
@@ -2229,7 +2234,7 @@ struct write_builder {
     // subsequent writes (gap_xcsa_2 cross-file type mismatch).
     template<typename T>
     write_builder& operator,(T val) {
-        if (!fp || write_error) return *this;
+        if (!fp || write_error || _suppressed) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
             if constexpr (std::is_array_v<std::decay_t<T>>) {
@@ -2283,7 +2288,7 @@ struct write_builder {
 
     template<size_t N>
     write_builder& operator,(const char (&val)[N]) {
-        if (!fp || write_error) return *this;
+        if (!fp || write_error || _suppressed) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
             fwrite(val, 1, N - 1, fp);
@@ -2310,6 +2315,19 @@ struct write_builder {
     ~write_builder() {
         f2c_write_depth--;
         if (_moved_out) { return; }
+        if (_suppressed) {
+            // Nested write (depth > 1): output newline for record break
+            // but skip all other finalization.  This matches ifort behavior
+            // where I/O statements inside function calls within WRITE create
+            // a record break without outputting values.
+            if (fp && !fmt) {
+                write_end_record_fp(fp);
+            } else if (fp) {
+                fprintf(fp, "\n");
+            }
+            if (fp) fflush(fp);
+            return;
+        }
         if (!fp) { write_error = true; iostat_ptr.assign(5007); return; }
         // Check write access
         if (!units().can_write(unit_num)) {

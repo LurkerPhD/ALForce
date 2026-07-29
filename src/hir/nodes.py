@@ -457,6 +457,8 @@ class HirEquivMember:
     name: str = ""              # variable name (lowercased)
     indices: list = field(default_factory=list)  # array indices (raw strings for now)
     offset: int = 0             # byte offset within the group
+    substr_start: Any = None   # substring start (dict like {"__type__":"Literal","value":1}) or None
+    substr_end: Any = None     # substring end or None
 
 
 @dataclass

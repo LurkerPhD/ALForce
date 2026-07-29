@@ -1033,6 +1033,8 @@ class FortranASTToHIRPass(Pass):
                             name=m.get("name", "").lower(),
                             indices=m.get("indices", []),
                             offset=m.get("offset", 0),
+                            substr_start=m.get("substr_start"),
+                            substr_end=m.get("substr_end"),
                         ))
                 if len(members) >= 2:
                     groups.append(members)

@@ -44,6 +44,8 @@ class EquivAnalyzerPass(Pass):
                             "name": m.name,
                             "indices": m.indices,
                             "offset": m.offset,
+                            "substr_start": m.substr_start,
+                            "substr_end": m.substr_end,
                         })
                     if len(members) >= 2:
                         groups.append(members)

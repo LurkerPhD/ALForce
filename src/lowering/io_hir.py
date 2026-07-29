@@ -53,8 +53,12 @@ def fortran_fmt_to_cpp(fmt: str) -> str:
         inner = inner.replace("\\", "\\\\").replace('"', '\\"')
         return '"' + inner + '"'
     # Bare parenthesized format: wrap in double quotes (e.g. "(1H1,20A4)" → "\"(1H1,20A4)\"")
+    # Must C-escape backslashes and double quotes inside the format string
+    # so that e.g. ('Text with "quote" \ and \ backslashes.') becomes
+    # "('Text with \"quote\" \\ and \\ backslashes.')"
     if fmt.startswith("(") and fmt.endswith(")"):
-        return '"' + fmt + '"'
+        escaped = fmt.replace("\\", "\\\\").replace('"', '\\"')
+        return '"' + escaped + '"'
     # Label number: return as-is (will be looked up later)
     return fmt
 from src.intrinsics import FORTRAN_INTRINSIC_TO_C

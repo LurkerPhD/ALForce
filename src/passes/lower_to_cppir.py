@@ -887,6 +887,12 @@ class LowerToCppIRPass(Pass):
                     _target_base = _pair.target.lower().split('(')[0]
                     if _target_base:
                         local_save_vars.add(_target_base)
+        # Collect entry param names (if any)
+        entry_param_names = set()
+        if hu.entries:
+            for entry in hu.entries:
+                for hp in entry.params:
+                    entry_param_names.add(hp.name.lower())
         if has_bare_save:
             for _vname in declared:
                 if _vname not in param_names and _vname not in entry_param_names:
@@ -902,12 +908,6 @@ class LowerToCppIRPass(Pass):
 
         # ── Hoist SAVE-d variables to file statics ──
         shared_var_names: set = set()
-        # Collect entry param names (if any)
-        entry_param_names = set()
-        if hu.entries:
-            for entry in hu.entries:
-                for hp in entry.params:
-                    entry_param_names.add(hp.name.lower())
         # Collect init values from body declarations before removal.
         # CppVarDecl.__post_init__ converts raw str init → init_expr, then clears init.
         body_init_values: Dict[str, str] = {}

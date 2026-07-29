@@ -1084,6 +1084,7 @@ def _lower_implied_do(expr, ctx: LowerContext) -> CppExpression:
         capture="&" if ctx.is_read_context else "=",
         params=[f"int {expr.var.lower()}"],
         body=body_inner,
+        return_type="decltype(auto)" if ctx.is_read_context else "",
     )
 
     # f2c::ido(start, end, lambda) or f2c::ido(start, end, step, lambda)

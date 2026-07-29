@@ -88,8 +88,8 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
                     name=temp_name,
                     type=CppFundamentalType("auto", 0),
                     init_expr=arg_expr))
-                wrapped = CppDataRef(inner=CppVariableRef(name=temp_name))
-                second_arg = CppFunctionCall(name=f"{temp_name}.size", args=[])
+                wrapped = CppAddrOf(inner=CppVariableRef(name=temp_name))
+                second_arg = CppLiteral(value="-1")
         return wrapped, extra_stmts, tc, second_arg
 
     elif abi == "scalar":

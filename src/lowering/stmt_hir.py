@@ -227,23 +227,32 @@ def _lower_hir_stmt_func(stmt, ctx: LowerContext) -> Optional[List[CppStatement]
     """Lower a statement function definition to a CppLambda."""
     from src.hir.nodes import HirVariable
     from src.cpp_ir.nodes import CppLambda, CppReturn
+    from src.cpp_ir.cpp_types import CppType
 
     name = stmt.target.name.lower()
     params = []
-    param_types = {}
+    param_types: Dict[str, CppType] = {}
+    gs = ctx.global_symbols
     for idx in stmt.target.indices:
         if isinstance(idx, HirVariable):
             pname = idx.name.lower()
             params.append(pname)
-            first = pname[0] if pname else 'i'
-            ptype = "f2c_integer"
+            sym = gs.get(pname)
+            if sym and hasattr(sym, 'cpp_type') and sym.cpp_type:
+                param_types[pname] = sym.cpp_type
+            else:
+                first = pname[0] if pname else 'i'
+                if first in 'ijklmn':
+                    param_types[pname] = CppFundamentalType("f2c_integer", ctx.int_width)
+                else:
+                    param_types[pname] = CppFundamentalType("f2c_real", ctx.real_width)
 
     val_expr = lower_expr(stmt.value, ctx)
     if val_expr is None:
         return None
 
     lambda_params = [
-        CppParam(name=p, type=CppFundamentalType(param_types.get(p, "f2c_integer"), 4), is_void_ptr=False)
+        CppParam(name=p, type=param_types.get(p, CppFundamentalType("f2c_integer", ctx.int_width)), is_void_ptr=False)
         for p in params
     ]
     return [CppLambda(

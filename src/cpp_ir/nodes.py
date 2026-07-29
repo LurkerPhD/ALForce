@@ -436,9 +436,14 @@ class CppInquireStmt(CppStatement):
     """INQUIRE statement — typed specifiers for file/unit inquiry.
 
     The emitter generates: f2c::inquire(unit).exist(x).opened(y)...;
+
+    ``file`` holds string literal filenames (emitted with quotes).
+    ``file_expr`` holds character expressions (emitted without quotes, e.g. variables).
+    Only one should be set at a time; ``file_expr`` takes precedence.
     """
     unit: str = ""
     file: str = ""
+    file_expr: Optional['CppExpression'] = None
     # Boolean/INTEGER specifiers
     exist_var: str = ""
     opened_var: str = ""

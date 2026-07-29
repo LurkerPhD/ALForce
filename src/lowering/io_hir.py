@@ -348,7 +348,7 @@ def lower_io(stmt, ctx: LowerContext,
     elif io_type == "CLOSE":
         return _lower_close(stmt, unit)
     elif io_type == "INQUIRE":
-        return _lower_inquire(stmt, unit)
+        return _lower_inquire(stmt, unit, ctx)
     elif io_type == "REWIND":
         return _lower_rewind(stmt, unit)
     elif io_type == "BACKSPACE":
@@ -509,7 +509,7 @@ def _lower_close(stmt, unit: str) -> List[CppStatement]:
 # INQUIRE lowering
 # ═══════════════════════════════════════════════════════════════════
 
-def _lower_inquire(stmt, unit: str) -> List[CppStatement]:
+def _lower_inquire(stmt, unit: str, ctx: LowerContext = None) -> List[CppStatement]:
     """Lower INQUIRE to CppInquireStmt with all specifiers."""
     def _var_name(val) -> str:
         """Extract a variable name from a dict or HirExpr."""
@@ -521,9 +521,15 @@ def _lower_inquire(stmt, unit: str) -> List[CppStatement]:
             return val.name.lower()
         return str(val)
 
+    file_expr = None
+    file_raw = getattr(stmt, 'file', '') or ''
+    if hasattr(stmt, 'file_expr') and stmt.file_expr is not None and ctx is not None:
+        file_expr = lower_expr(stmt.file_expr, ctx)
+
     return [CppInquireStmt(
         unit=unit,
-        file=getattr(stmt, 'file', '') or '',
+        file=file_raw,
+        file_expr=file_expr,
         exist_var=_var_name(getattr(stmt, 'exist_var', None)),
         opened_var=_var_name(getattr(stmt, 'opened_var', None)),
         named_var=_var_name(getattr(stmt, 'named_var', None)),

@@ -438,7 +438,9 @@ def _emit_close(stmt: CppCloseStmt, lines: List[str], indent: int):
 def _emit_inquire(stmt: CppInquireStmt, lines: List[str], indent: int):
     """Emit an INQUIRE statement."""
     I = "    " * indent
-    if stmt.file:
+    if stmt.file_expr:
+        chain = f'{_RN('_INQUIRE_FILE')}({stmt.file_expr.render()})'
+    elif stmt.file:
         chain = f'{_RN('_INQUIRE_FILE')}("{stmt.file}")'
     elif stmt.unit:
         chain = f"{_RN('_INQUIRE')}({stmt.unit})"

@@ -285,8 +285,14 @@ def _walk_body(body: list, global_symbols: dict) -> int:
         for attr in ('io_list',):
             expr_list = getattr(stmt, attr, None)
             if isinstance(expr_list, list):
-                for child_expr in expr_list:
+                for i, child_expr in enumerate(expr_list):
                     if isinstance(child_expr, HirExpr):
+                        # Convert standalone HOLLERITH literals to CHARACTER.
+                        # In Fortran, Hollerith constants in I/O statements (WRITE, PRINT)
+                        # are always output as character strings.
+                        if _is_hollerith_literal(child_expr):
+                            _transform_hollerith_to_character_inplace(child_expr)
+                            converted += 1
                         converted += _walk_expr(child_expr, global_symbols)
         # Walk nested bodies
         for attr in ('then_body', 'else_body', 'body'):

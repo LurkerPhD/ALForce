@@ -133,6 +133,8 @@ class CallABIClassifierPass(Pass):
                                                 current_name=current_name,
                                                 entry_names=entry_names,
                                                 local_arrays=local_arrays)
+                if a.arg_abi == "char_star":
+                    a.char_len = self._get_char_len(a.expr, gs, declared_char_len)
 
         # Recurse into children
         for attr in ('body', 'then_body', 'else_body'):

@@ -848,6 +848,7 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
     is_stmt_func = name in ctx.stmt_func_names
 
     args_with_len: List[CppExpression] = []
+    hidden_len_args: List[CppExpression] = []
 
     for i, a in enumerate(raw_args):
         arg_expr = lower_expr(a, ctx)
@@ -890,24 +891,30 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
         else:
             args_with_len.append(CppF2CArg(inner=arg_expr))
 
-        # Hidden CHARACTER length parameter
+        # Hidden CHARACTER length parameter (collected, appended at end)
         if is_char_callee:
             if hasattr(a, 'name'):
                 a_sym = gs.get(a.name.lower())
-                if a_sym and isinstance(a_sym.cpp_type, CppStringType) and hasattr(a_sym.cpp_type, 'length'):
-                    args_with_len.append(CppLiteral(value=str(a_sym.cpp_type.length)))
-                elif a_sym and isinstance(a_sym.cpp_type, CppStringType):
-                    args_with_len.append(CppLiteral(value="0"))
+                if a_sym and isinstance(a_sym.cpp_type, CppStringType):
+                    cpp_len = getattr(a_sym.cpp_type, 'length', 0)
+                    if isinstance(cpp_len, int) and cpp_len > 0:
+                        hidden_len_args.append(CppLiteral(value=str(cpp_len)))
+                    elif a.name.lower() in ctx.unit_params:
+                        hidden_len_args.append(CppVariableRef(
+                            name=f"_f2c_len_{a.name.lower()}_safe"))
+                    else:
+                        hidden_len_args.append(CppLiteral(value="0"))
                 else:
-                    args_with_len.append(CppLiteral(value="0"))
+                    hidden_len_args.append(CppLiteral(value="0"))
             else:
-                args_with_len.append(CppLiteral(value="0"))
+                hidden_len_args.append(CppLiteral(value="0"))
         elif (not callee_info and hasattr(a, 'name')):
-            # EXTERNAL function — no callee params visible.
-            # If the actual argument is CHARACTER, pass hidden length (0 = runtime-determined).
             a_sym = gs.get(a.name.lower())
             if a_sym and isinstance(a_sym.cpp_type, CppStringType):
-                args_with_len.append(CppLiteral(value="0"))
+                hidden_len_args.append(CppLiteral(value="0"))
+
+    # Append hidden CHARACTER length args at end (Fortran ABI convention)
+    args_with_len.extend(hidden_len_args)
 
     # ── Statement function call ──
     if is_stmt_func:

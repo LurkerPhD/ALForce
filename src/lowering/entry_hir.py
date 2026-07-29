@@ -152,6 +152,10 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                 type=CppFundamentalType("f2c_len", 4),
                 is_void_ptr=False, is_assumed_char=False))
 
+    # Reorder params: move _f2c_len_ (hidden CHARACTER length) to end
+    entry_params = ([p for p in entry_params if not p.name.startswith("_f2c_len_")]
+                    + [p for p in entry_params if p.name.startswith("_f2c_len_")])
+
     # Pad ENTRY parameters to match max call args
     pass_inst._finalize_params(entry_params, ename, ctx)
 

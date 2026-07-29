@@ -61,6 +61,7 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     # ── General subroutine call ──
     extra_stmts: List[CppStatement] = []
     call_args: List[CppExpression] = []
+    hidden_args: List[CppExpression] = []
     temp_counter = 0
 
     # Build callee param info for assumed-shape detection
@@ -98,7 +99,7 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
         extra_stmts.extend(xtra)
         call_args.append(wrapped)
         if second is not None:
-            call_args.append(second)
+            hidden_args.append(second)
 
         # Add hidden dimension arguments for assumed-shape callee params
         if callee_params and i < len(callee_params) and hasattr(ea, 'name'):
@@ -110,6 +111,9 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
                         name=f"{ea.name.lower()}.extent",
                         args=[CppLiteral(value=str(di))])
                     call_args.append(dim_call)
+
+    # Append hidden CHARACTER length args at end (Fortran ABI convention)
+    call_args.extend(hidden_args)
 
     # ── Alternate return labels ──
     alt_returns = getattr(stmt, 'alt_return_labels', []) or []
@@ -129,29 +133,24 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
 
     func_hu_params = ctx.callee_signatures.get(name, {}).get("params", [])
     if func_hu_params:
-        # Rebuild call_args interleaving hidden CHARACTER*(*) length params
-        # correctly: after each assumed_char param, there is an implicit
-        # f2c_len argument.  Use 0 (int-compatible) instead of nullptr
-        # so the generated C++ compiles against the typed forward declaration.
+        # Call args are already in Fortran ABI order: visible args first,
+        # then hidden CHARACTER*(*) length args at the end.
         real_params = [hp for hp in func_hu_params
                        if hp.name and not hp.is_alternate_return]
-        old_args = list(call_args)
-        call_args = []
-        arg_iter = iter(old_args)
-        for hp in real_params:
-            try:
-                call_args.append(next(arg_iter))
-            except StopIteration:
+        n_visible = len(real_params)
+        n_hidden = sum(1 for hp in real_params if hp.is_assumed_char)
+        if len(call_args) < n_visible + n_hidden:
+            expected = n_visible + n_hidden
+            old_args = list(call_args)
+            call_args = list(old_args[:n_visible])
+            while len(call_args) < n_visible:
                 call_args.append(_NULLPTR)
-            if hp.is_assumed_char:
-                try:
-                    call_args.append(next(arg_iter))
-                except StopIteration:
-                    # f2c_len-typed slot: use 0 (null pointer constant + int)
-                    call_args.append(CppLiteral(value="0"))
-        # Consume any remaining old_args (extra padding not in definition)
-        for remaining in arg_iter:
-            call_args.append(remaining)
+            hidden_part = list(old_args[n_visible:])
+            while len(hidden_part) < n_hidden:
+                hidden_part.append(CppLiteral(value="0"))
+            call_args.extend(hidden_part)
+            for remaining in old_args[n_visible + n_hidden:]:
+                call_args.append(remaining)
     call_counts = ctx.call_arg_counts or {}
     max_args = call_counts.get(name, -1)
     for _ in range(max(0, max_args - len(call_args))):

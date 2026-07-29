@@ -1182,6 +1182,11 @@ class LowerToCppIRPass(Pass):
                 type=CppFundamentalType("f2c_len", 4),
                 is_void_ptr=False, is_assumed_char=False))
 
+        # Reorder params: move _f2c_len_ (hidden CHARACTER length) to end
+        # to match native Fortran ABI (hidden lengths after all visible args).
+        params = ([p for p in params if not p.name.startswith("_f2c_len_")]
+                  + [p for p in params if p.name.startswith("_f2c_len_")])
+
         self._finalize_params(params, name, ctx)
 
         ret_type = hu.return_type if is_func and hu.return_type and not is_void_cpp_type(hu.return_type) else CppFundamentalType("void", 0)

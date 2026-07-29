@@ -1067,8 +1067,8 @@ inline fstring_view trim(const fstring_view& s) {
     return s.trim();
 }
 template<size_t N>
-inline fstring<N> trim(const fstring<N>& s) {
-    return s.trim();
+inline std::string trim(const fstring<N>& s) {
+    return std::string(s.data(), s.len_trim());
 }
 
 } // namespace f2c

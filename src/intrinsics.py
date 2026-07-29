@@ -83,6 +83,7 @@ FORTRAN_INTRINSIC_TO_C = {
     "IDNINT": "f2c::nint",
     "LEN":    "f2c::len",
     "LEN_TRIM": "f2c::len_trim",
+    "TRIM": "f2c::trim",
     "INDEX":  "f2c::index",
     "ICHAR":  "f2c::ichar",
     "CHAR":   "static_cast<char>",

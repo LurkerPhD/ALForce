@@ -172,6 +172,7 @@ class LowerToCppIRPass(Pass):
             subroutine_entry_names=ctx_pass.entry_names or set(),
             param_assumed_size=ctx_pass.param_assumed_size or {},
             all_call_targets=getattr(self, '_all_call_targets', set()).copy(),
+            assumed_char_returns=ctx_pass.assumed_char_returns,
         )
 
     # ── Analysis: survey HIR units before lowering ────────────────────
@@ -776,11 +777,18 @@ class LowerToCppIRPass(Pass):
             # The return variable name collides with the function's mangled
             # C name (fun_ = fun_). Prepend '_ret' to disambiguate.
             ret_var_name = f"_ret_{name}_"
-            ret_type = hu.return_type if hu.return_type and not is_void_cpp_type(hu.return_type) else CppFundamentalType("void", 0)
-            # Check if body already has a CppVarDecl for the return var with mangled name
-            has_ret_decl = any(isinstance(s, CppVarDecl) and s.name == ret_var_name for s in body)
-            if not has_ret_decl:
-                body.insert(0, CppVarDecl(name=ret_var_name, type=ret_type))
+            is_assumed_char_ret = (isinstance(hu.return_type, CppStringType)
+                                   and hu.return_type.length == -1)
+            if is_assumed_char_ret:
+                # CHARACTER*(*) return: use fstring_view from hidden buffer+length params
+                # The view is inserted via early_decls below (not as a regular CppVarDecl)
+                pass
+            else:
+                ret_type = hu.return_type if hu.return_type and not is_void_cpp_type(hu.return_type) else CppFundamentalType("void", 0)
+                # Check if body already has a CppVarDecl for the return var with mangled name
+                has_ret_decl = any(isinstance(s, CppVarDecl) and s.name == ret_var_name for s in body)
+                if not has_ret_decl:
+                    body.insert(0, CppVarDecl(name=ret_var_name, type=ret_type))
             # Also declare ENTRY return variables that are referenced in the body
             # (e.g. shared tail code reachable via GOTO from main body).
             if hu.entries:
@@ -1158,11 +1166,29 @@ class LowerToCppIRPass(Pass):
                         type=CppFundamentalType("int", 4),
                         is_void_ptr=False, is_assumed_char=False))
 
+        # ── CHARACTER*(*) return: add hidden result buffer + length params ──
+        is_assumed_char_ret = (is_func and isinstance(hu.return_type, CppStringType)
+                               and hu.return_type.length == -1)
+        if is_assumed_char_ret:
+            # Assumed-char return buffer param (like a CHARACTER*(*) param):
+            # expand_void_params will create `fstring_view _ret_{name}_(char*, len)`.
+            params.append(CppParam(
+                name=f"_ret_{name}_",
+                type=CppFundamentalType("void", 0),
+                is_void_ptr=True, is_assumed_char=True))
+            # Hidden length param: expand_void_params expects `_f2c_len__ret_{name}_`
+            params.append(CppParam(
+                name=f"_f2c_len__ret_{name}_",
+                type=CppFundamentalType("f2c_len", 4),
+                is_void_ptr=False, is_assumed_char=False))
+
         self._finalize_params(params, name, ctx)
 
         ret_type = hu.return_type if is_func and hu.return_type and not is_void_cpp_type(hu.return_type) else CppFundamentalType("void", 0)
         if has_alt_return:
             ret_type = CppFundamentalType("f2c_integer", 4)
+        if is_assumed_char_ret:
+            ret_type = CppFundamentalType("void", 0)
 
         func_name = "main" if is_prog else emit_abi_func_name(name)
         if is_prog:
@@ -1265,7 +1291,9 @@ class LowerToCppIRPass(Pass):
         # would use func.name which collides with the return variable name
         # when function name == return variable name).
         # Only add if body doesn't already end with a return (avoid duplicates).
-        if is_func and not (body and isinstance(body[-1], CppReturn)):
+        is_assumed_char_ret = (is_func and isinstance(hu.return_type, CppStringType)
+                               and hu.return_type.length == -1)
+        if is_func and not is_assumed_char_ret and not (body and isinstance(body[-1], CppReturn)):
             body.append(CppReturn(value=f"_ret_{name}_"))
         elif has_alt_return and not (body and isinstance(body[-1], CppReturn)):
             body.append(CppReturn(value="0"))

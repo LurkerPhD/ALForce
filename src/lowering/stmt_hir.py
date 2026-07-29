@@ -163,6 +163,19 @@ def _lower_hir_assign(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
                 right=val))]
         return None
 
+    # ── CHARACTER*(*) return function call: void call with LHS buffer ──
+    from src.hir.nodes import HirFunctionCall as _HirFuncCall
+    if isinstance(stmt.value, _HirFuncCall):
+        _callee = stmt.value.name.lower()
+        if _callee in ctx.assumed_char_returns:
+            if isinstance(stmt.target, HirVariable):
+                _lhs_name = stmt.target.name.lower()
+                from src.lowering.expr_hir import _call_args_exprs, _lower_user_call
+                _raw_args = _call_args_exprs(stmt.value.args)
+                _call_expr = _lower_user_call(_callee, _raw_args, ctx,
+                                              ret_target_name=_lhs_name)
+                return [CppExprStmt(expr_obj=_call_expr)]
+
     # Normal assignment: target = value
     tgt = lower_expr(stmt.target, ctx)
     val = lower_expr(stmt.value, ctx)
@@ -703,6 +716,11 @@ def _lower_hir_return(stmt, hu, ctx: LowerContext) -> List[CppStatement]:
         return [CppReturn(value=stmt.alternate_var)]
 
     if is_func:
+        from src.cpp_ir.cpp_types import CppStringType
+        is_assumed_ret = (isinstance(getattr(hu, 'return_type', None), CppStringType)
+                          and hu.return_type.length == -1)
+        if is_assumed_ret:
+            return [CppReturn(value="")]
         func_name = ctx.unit_name
         return [CppReturn(value=f"_ret_{func_name}_")]
     if is_prog:

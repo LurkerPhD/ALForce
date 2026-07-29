@@ -3,6 +3,7 @@ CharLenPass — Detect CHARACTER*(*) parameters for hidden length arguments.
 
 Populates:
   - ``ctx.assumed_char_params`` — {func_name_lower: [param_index, ...]}
+  - ``ctx.assumed_char_returns`` — set of function names with CHARACTER*(*) return
   - ``ctx.global_symbols[name].is_assumed_char = True``
   - ``HirParam.is_assumed_char = True`` on hir_units params
 
@@ -10,7 +11,7 @@ Reads from ``ctx.hir_units`` (typed HIR) — no raw AST dict access.
 """
 
 from __future__ import annotations
-from typing import Dict, List
+from typing import Dict, List, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.nodes import (
@@ -22,23 +23,27 @@ class CharLenPass(Pass):
     """Detect CHARACTER*(*) parameters needing hidden length args."""
 
     name = "char-len"
-    description = "Detect CHARACTER*(*) parameters needing hidden length args"
+    description = "Detect CHARACTER*(*) parameters and function returns needing hidden length args"
     input_type = dict
     output_type = dict
     requires: Set[str] = {"global_symbols", "hir_units"}
-    produces: Set[str] = {"assumed_char_params", "global_symbols", "hir_units"}
+    produces: Set[str] = {"assumed_char_params", "assumed_char_returns", "global_symbols", "hir_units"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         result: Dict[str, List[int]] = {}
+        char_returns: Set[str] = set()
 
         for hu in ctx.hir_units:
-            self._scan_units(hu, result)
+            self._scan_units(hu, result, char_returns)
 
         ctx.assumed_char_params = result
+        ctx.assumed_char_returns = char_returns
 
         # ── Write is_assumed_char onto HirSymbol and HirParam nodes ──
         gs = ctx.global_symbols
         h_units = ctx.hir_units or []
+
+        # Mark assumed-char params on HirParam and global symbol
         for func_name, param_indexes in result.items():
             found = False
             for hu in h_units:
@@ -65,15 +70,29 @@ class CharLenPass(Pass):
                 if found:
                     break
 
+        # Mark assumed-char return functions on global symbol
+        for func_name in char_returns:
+            if func_name in gs:
+                gs[func_name].is_assumed_char = True
+
         return PassResult.success(input_data)
 
-    def _scan_units(self, hu: HirUnit, result: Dict[str, List[int]]):
-        """Scan a HirUnit (and its contains) for CHARACTER*(*) params."""
+    def _scan_units(self, hu: HirUnit, result: Dict[str, List[int]],
+                    char_returns: Set[str]):
+        """Scan a HirUnit (and its contains) for CHARACTER*(*) params and returns."""
         if hu.kind in (HirUnitKind.SUBROUTINE, HirUnitKind.FUNCTION):
             self._scan_unit(hu, result)
             self._scan_entries(hu, result)
+            self._scan_return(hu, char_returns)
         for child in hu.contains:
-            self._scan_units(child, result)
+            self._scan_units(child, result, char_returns)
+
+    def _scan_return(self, hu: HirUnit, char_returns: Set[str]):
+        """Detect CHARACTER*(*) function return."""
+        from src.cpp_ir.cpp_types import CppStringType
+        if hu.kind == HirUnitKind.FUNCTION:
+            if isinstance(hu.return_type, CppStringType) and hu.return_type.length == -1:
+                char_returns.add(hu.name.lower())
 
     def _scan_unit(self, hu: HirUnit, result: Dict[str, List[int]]):
         """Scan a single Subroutine/Function unit for CHARACTER*(*) params."""

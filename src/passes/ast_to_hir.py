@@ -362,9 +362,15 @@ class FortranASTToHIRPass(Pass):
                 hir.return_type = CppFundamentalType("f2c_logical", size)
             elif ret_type.upper().startswith("CHARACTER"):
                 import re
-                m = re.match(r'CHARACTER\*(\d+)', ret_type, re.IGNORECASE)
-                length = int(m.group(1)) if m else (ret_kind if ret_kind > 0 else 1)
+                m = re.match(r'CHARACTER\*\(?\*\)?', ret_type, re.IGNORECASE)
+                if m:
+                    length = -1
+                else:
+                    m2 = re.match(r'CHARACTER\*(\d+)', ret_type, re.IGNORECASE)
+                    length = int(m2.group(1)) if m2 else (ret_kind if ret_kind > 0 else 1)
                 hir.return_type = CppStringType(length=length)
+
+            # Also handle CHARACTER*(*) via body declaration scan below
             elif ret_type.startswith("TYPE(") and ret_type.endswith(")"):
                 type_name = ret_type[5:-1].strip().lower()
                 hir.return_type = CppNamedType(name=type_name)
@@ -383,7 +389,11 @@ class FortranASTToHIRPass(Pass):
                                     type_name = var_type[5:-1].strip().lower()
                                     hir.return_type = CppNamedType(name=type_name)
                                 elif var_type == "CHARACTER":
-                                    char_len = vi.get("char_len", 1) or 1
+                                    char_len = vi.get("char_len", 1)
+                                    if char_len == -1 or char_len == "*":
+                                        char_len = -1
+                                    elif not char_len or char_len == 0:
+                                        char_len = 1
                                     hir.return_type = CppStringType(length=char_len)
                                 elif var_type == "INTEGER":
                                     vkind = vi.get("kind", 0)

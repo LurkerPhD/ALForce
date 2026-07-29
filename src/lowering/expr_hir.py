@@ -59,6 +59,7 @@ class LowerContext:
 
     # ── Pre-computed analysis data (populated by upstream passes) ──
     call_arg_counts: Dict[str, int] = field(default_factory=dict)
+    assumed_char_returns: Set[str] = field(default_factory=set)
     param_globals: List[tuple] = field(default_factory=list)  # (name, cpp_type, init_str)
 
     # ── Per-unit character variables ──
@@ -819,8 +820,17 @@ def _lower_array_as_call(name: str, raw_args: list, ctx: LowerContext) -> CppExp
     return CppFortranArrayRef(name=safe_name, indices=args_exprs)
 
 
-def _lower_user_call(name: str, raw_args: list, ctx: LowerContext) -> CppExpression:
-    """Lower a user-defined function/subroutine call with ABI wrapping."""
+def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
+                     ret_target_name: str = None) -> CppExpression:
+    """Lower a user-defined function/subroutine call with ABI wrapping.
+
+    Args:
+        name: Function name.
+        raw_args: List of HIR argument expressions.
+        ctx: Lowering context.
+        ret_target_name: For CHARACTER*(*) return functions, the LHS variable
+                         name whose buffer+length are passed as hidden args.
+    """
     gs = ctx.global_symbols
 
     # Look up callee signature from pre-computed data (CalleeSignaturePass)
@@ -927,6 +937,21 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext) -> CppExpress
     # ── Contained function → direct lambda call (no ABI mangling) ──
     if name in ctx.contained_names:
         return CppFunctionCall(name=name, args=args_with_len)
+
+    # ── CHARACTER*(*) return: add hidden result buffer + length ──
+    if name in ctx.assumed_char_returns:
+        from src.cpp_ir.expressions import CppStaticCast as _CppStaticCast
+        if ret_target_name:
+            args_with_len.append(CppDataRef(inner=CppVariableRef(name=ret_target_name)))
+            args_with_len.append(_CppStaticCast(
+                inner=CppFunctionCall(name=f"{ret_target_name}.capacity", args=[]),
+                target_type="f2c_len"))
+        else:
+            # Expression context without LHS: use a temporary buffer.
+            # This is a fallback — the caller should provide ret_target_name.
+            _buf_name = f"_f2c_retbuf_{name}"
+            args_with_len.append(CppVariableRef(name=_buf_name))
+            args_with_len.append(CppLiteral(value="0"))
 
     # ── Normal ABI call ──
     mod_name = ctx.module_proc_map.get(name, "")

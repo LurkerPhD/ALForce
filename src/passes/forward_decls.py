@@ -234,15 +234,22 @@ class ForwardDeclPass(Pass):
         """Get param count for a function/subroutine from its definition.
 
         Uses the HirUnit definition when available, otherwise falls back
-        to call-site counts.  Includes hidden CHARACTER*(*) length params.
+        to call-site counts.  Includes hidden CHARACTER*(*) length params
+        and return buffer+length for CHARACTER*(*) functions.
         """
+        from src.cpp_ir.cpp_types import CppStringType
         name = name.lower()
         for hu in h_units:
             if hu.name and hu.name.lower() == name:
                 real_params = [hp for hp in hu.params
                                if hp.name and not hp.is_alternate_return]
                 hidden = sum(1 for hp in hu.params if hp.name and hp.is_assumed_char)
-                return len(real_params) + hidden
+                extra = 0
+                if (hu.kind == HirUnitKind.FUNCTION
+                        and isinstance(hu.return_type, CppStringType)
+                        and hu.return_type.length == -1):
+                    extra = 2  # hidden return buffer + length
+                return len(real_params) + hidden + extra
         for hu in h_units:
             for entry in getattr(hu, 'entries', []):
                 if entry.name.lower() == name:

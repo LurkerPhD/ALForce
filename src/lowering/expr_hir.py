@@ -1029,21 +1029,31 @@ def _lower_array_constructor(expr, ctx: LowerContext) -> CppExpression:
 
 
 def _lower_implied_do(expr, ctx: LowerContext) -> CppExpression:
-    """Convert HirImpliedDo to f2c::ido(...) runtime call.
+    """Convert HirImpliedDo to f2c::ido(...)/f2c::ido_ref(...) runtime call.
 
     Generates::
 
         f2c::ido(start, end, [&](int i){ return body_expr; })
         f2c::ido(start, end, step, [&](int i){ return body_expr; })
+        f2c::ido_ref(start, end, var)            — bare variable, WRITE
+        f2c::ido_ref(start, end, step, var)      — bare variable, WRITE
 
-    The runtime ``f2c::ido`` helper (``f2c_implied_do.h``) wraps a callable
-    with ``for_each()``, which integrates with the ``f2c::write()`` chain to
-    stream values one by one.
+    The runtime helpers (``f2c_implied_do.h``) wrap a callable or variable
+    reference with ``for_each()``, which integrates with the ``f2c::write()``
+    chain to stream values one by one.
+
+    Bare-variable implied-DO like ``(i, i=2,3)`` uses ``ido_ref`` so that
+    the outer loop variable is updated after the implied-DO, matching Fortran
+    semantics where the loop variable retains its last value (end + step).
     """
     body_exprs = [lower_expr(e, ctx) for e in expr.body]
-    if not body_exprs and expr.var:
-        # Bare variable like (i, i=1,5) — loop variable is the value
-        body_exprs = [CppVariableRef(name=expr.var.lower())]
+
+    # Detect bare variable like (i, i=1,5) — single body item is the loop variable
+    is_bare_var = False
+    if len(body_exprs) == 1 and expr.var:
+        first = body_exprs[0]
+        if isinstance(first, CppVariableRef) and first.name == expr.var.lower():
+            is_bare_var = True
 
     start = lower_expr(expr.start, ctx)
     end = lower_expr(expr.end, ctx)
@@ -1051,6 +1061,14 @@ def _lower_implied_do(expr, ctx: LowerContext) -> CppExpression:
 
     if not (start and end and body_exprs):
         return CppLiteral(value="0")
+
+    # Bare variable + WRITE/PRINT → use ido_ref which updates outer variable
+    if is_bare_var and not ctx.is_read_context:
+        ido_args = [start, end]
+        if step and step.render() != "1":
+            ido_args.append(step)
+        ido_args.append(CppVariableRef(name=expr.var.lower()))
+        return CppFunctionCall(name=_rn("ido_ref"), args=ido_args)
 
     # Build lambda body: single expr → return it; multiple → std::make_tuple
     if len(body_exprs) == 1:

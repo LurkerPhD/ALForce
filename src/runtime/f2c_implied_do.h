@@ -101,6 +101,11 @@ inline implied_do_ref<T> ido_ref(int start, int end, int step, T& var) {
     return implied_do_ref<T>(start, end, step, var);
 }
 
+template<typename T>
+inline implied_do_ref<T> ido_ref(int start, int end, T& var) {
+    return implied_do_ref<T>(start, end, 1, var);
+}
+
 template<typename T> inline constexpr bool is_implied_do_v = is_implied_do<T>::value;
 
 } // namespace f2c

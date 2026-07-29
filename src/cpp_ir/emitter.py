@@ -814,7 +814,12 @@ def emit_header(tu: CppTranslationUnit) -> str:
             if isinstance(gv_type, CppArrayType) and gv_type.extents:
                 dim_args = ", ".join(gv_type.extents)
                 if gv.init and gv.init != "{0}":
-                    init = f" = {gv.init}"
+                    if gv.init.startswith('{'):
+                        init = f" = {gv.init}"
+                    elif len(gv_type.extents) == 1:
+                        init = f"({dim_args}, {gv.init})"
+                    else:
+                        init = f" = {gv.init}"
                 else:
                     init = f"({dim_args})"
             else:
@@ -905,11 +910,17 @@ def emit_translation_unit(tu: CppTranslationUnit, compiler: str = "gfortran",
             prefix = "static "
         # Handle array types with known extents: use (extent) constructor syntax
         # instead of = {0} (arr's initializer-list ctor is explicit).
+        # For F90 init values: braced lists use `= {vals}`, scalar fills use `(dims, val)`.
         gv_type = gv.type
         if isinstance(gv_type, CppArrayType) and gv_type.extents:
             dim_args = ", ".join(gv_type.extents)
             if gv.init and gv.init != "{0}":
-                init_str = f" = {gv.init}"
+                if gv.init.startswith('{'):
+                    init_str = f" = {gv.init}"
+                elif len(gv_type.extents) == 1:
+                    init_str = f"({dim_args}, {gv.init})"
+                else:
+                    init_str = f" = {gv.init}"
             else:
                 init_str = f"({dim_args})"
         else:

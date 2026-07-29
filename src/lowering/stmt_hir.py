@@ -1473,7 +1473,8 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
             else:
                 extents = [str(d.upper) if d.upper and d.upper > 0 else (d.dim_expr if d.dim_expr else "0") for d in sym.dimensions]
                 arr_type = _CppArrType(element_type=cpp_type, extents=extents)
-            stmts.append(CppVarDecl(name=safe_name, type=arr_type))
+            init_str = expr_to_str(sym.init_value, ctx) if sym.init_value else None
+            stmts.append(CppVarDecl(name=safe_name, type=arr_type, init=init_str))
             declared[vname] = arr_type
             # Array with initial value — fill all elements via scalar assignment
             if sym.init_value:

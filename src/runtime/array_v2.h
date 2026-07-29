@@ -116,6 +116,29 @@ struct arr {
         else std::fill(_data.begin(), _data.end(), T{});
     }
 
+    // Fill constructor: create array of given size, fill all elements with val
+    template<typename U = T, std::enable_if_t<_is_eigen_type_v<U>, int> = 0>
+    arr(int d1, U fill_val) : _dims{d1} {
+        int s = d1;
+        _data.resize(s);
+        _lb.fill(1);
+        _data.setConstant(fill_val);
+    }
+    template<typename U = T, std::enable_if_t<!_is_eigen_type_v<U>, int> = 0>
+    arr(int d1, const U& fill_val) : _dims{d1} {
+        int s = d1;
+        _data.resize(s);
+        _lb.fill(1);
+        std::fill(_data.begin(), _data.end(), fill_val);
+    }
+
+    // Initializer-list constructor (1D)
+    arr(std::initializer_list<T> il) : _dims{static_cast<int>(il.size())} {
+        _lb.fill(1);
+        _data.resize(il.size());
+        std::copy(il.begin(), il.end(), _data.data());
+    }
+
     // Owning: construct from const pointer + dims (copies data)
     arr(const T* src, std::array<int, N> dims) : _dims(dims) {
         int s = 1; for (auto d : dims) s *= d;

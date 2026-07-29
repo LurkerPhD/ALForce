@@ -923,6 +923,7 @@ class LowerToCppIRPass(Pass):
         save_vars_with_init: set = set()
         local_data_inits_early = ctx._local_data_inits or {}
         from src.cpp_ir.cpp_types import CppArrayType as _CppArrType
+        save_var_init_vals: Dict[str, str] = dict(local_data_inits_early)
         for s in body:
             if isinstance(s, CppVarDecl) and s.name.lower() in shared_var_names:
                 has_data_init = s.name.lower() in local_data_inits_early
@@ -935,22 +936,27 @@ class LowerToCppIRPass(Pass):
                 has_nonzero_init = s.init_expr is not None and s.init_expr.render() not in ("", "{0}")
                 if has_data_init or has_nonzero_init:
                     save_vars_with_init.add(s.name.lower())
+                # Collect F90 declaration init values for redundant-assignment removal
+                if has_nonzero_init and not has_data_init and s.init_expr is not None:
+                    r = s.init_expr.render()
+                    if r not in ("", "{0}") and s.name.lower() not in local_data_inits_early:
+                        save_var_init_vals[s.name.lower()] = r
         # Remove shared var declarations from main body
         body = [s for s in body
                 if not (isinstance(s, CppVarDecl) and s.name.lower() in shared_var_names)]
-        # Remove redundant DATA assignments for SAVE variables that have init values
+        # Remove redundant assignments for SAVE variables that have init values
         # (the init is already in the file-scope static declaration).
-        # Only remove assignments whose right side is a literal matching the DATA init value,
+        # Only remove assignments whose right side is a literal matching the init value,
         # NOT regular runtime assignments like `num = num + 1`.
-        from src.cpp_ir.expressions import CppLiteral
+        from src.cpp_ir.expressions import CppLiteral, CppInitializerList
         body = [s for s in body
                 if not (isinstance(s, CppExprStmt)
                         and isinstance(getattr(s, 'expr_obj', None), CppBinaryOp)
                         and isinstance(getattr(s.expr_obj, 'left', None), CppVariableRef)
                         and s.expr_obj.left.name.lower() in save_vars_with_init
-                        and isinstance(getattr(s.expr_obj, 'right', None), CppLiteral)
+                        and isinstance(getattr(s.expr_obj, 'right', None), (CppLiteral, CppInitializerList))
                         and s.expr_obj.right.render().strip()
-                            == local_data_inits_early.get(s.expr_obj.left.name.lower(), None))]
+                            == save_var_init_vals.get(s.expr_obj.left.name.lower(), None))]
 
         # ── EQUIVALENCE aliases ──
         if equiv_groups:

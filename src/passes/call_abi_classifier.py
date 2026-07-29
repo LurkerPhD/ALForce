@@ -96,6 +96,11 @@ class CallABIClassifierPass(Pass):
                                 all_params, ac_index, char_index, current_entry_names,
                                 local_arrays)
 
+        # Also process contained procedures (module CONTAINS)
+        for contained in (hu.contains or []):
+            self._classify_unit(contained, gs, unit_names, all_params,
+                                ac_index, char_index)
+
     def _classify_stmt(self, node, gs, unit_names, current_params, current_name,
                         all_params, ac_index, char_index, entry_names: set = None,
                         local_arrays: set = frozenset()):

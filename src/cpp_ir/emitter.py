@@ -848,11 +848,12 @@ def emit_common_blocks_header(common_blocks: list) -> str:
 
 
 def emit_common_blocks_source(common_blocks: list, bd_blocks: set = None) -> str:
-    """Emit common_blocks.cpp with __attribute__((weak)) support.
+    """Emit common_blocks.cpp.
 
-    BD-initialized blocks always use weak so Fortran BLOCK DATA can override.
-    Non-BD blocks use weak by default; multiple .cpp files can define the same
-    COMMON block without linker conflicts, and the linker picks the largest.
+    common_blocks.cpp provides the primary (strong) definition for each COMMON
+    block so it takes precedence over both Fortran common symbols and the weak
+    definitions in individual .cpp files.  BD-initialized blocks use weak so
+    Fortran BLOCK DATA can override.
     """
     if bd_blocks is None:
         bd_blocks = set()
@@ -864,9 +865,8 @@ def emit_common_blocks_source(common_blocks: list, bd_blocks: set = None) -> str
         sym = cb.cpp_name
         sz = cb.size or 8
         lines.append(f"    // COMMON /{cb.name}/ ({sz} bytes)")
-        # All COMMON blocks use weak linkage so the linker picks the largest
-        # definition across translation units without conflicts.
-        lines.append(f"    char {sym}[{sz}] __attribute__((weak));")
+        weak = " __attribute__((weak))" if cb.name in bd_blocks else ""
+        lines.append(f"    char {sym}[{sz}]{weak};")
     lines.append("} // extern \"C\"")
     return "\n".join(lines)
 

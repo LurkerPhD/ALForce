@@ -503,6 +503,25 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                     template_args=["int", str(_rrank)],
                                     ctor_args=[CppLiteral(value=d) for d in _rdims])
                             ])))
+                elif _rdims:
+                    _prim_elem_name = _cpp_type_name(declared.get(_root))
+                    _redirect_decls.append(CppVarDecl(
+                        name=safe_ident(_root),
+                        type=CppFundamentalType("auto", 0),
+                        init_expr=CppTemplateInstantiation(
+                            template_name="f2c::arr_view",
+                            template_args=[_prim_elem_name, str(_rrank)],
+                            ctor_args=[
+                                CppReinterpretCast(
+                                    target_type=f"{_prim_elem_name}*",
+                                    inner=CppReinterpretCast(
+                                        target_type="char*",
+                                        inner=CppVariableRef(name=f"{_buf_name}.data()"))),
+                                CppTemplateInstantiation(
+                                    template_name="std::array",
+                                    template_args=["int", str(_rrank)],
+                                    ctor_args=[CppLiteral(value=d) for d in _rdims])
+                            ])))
     # Insert buffer + root redirect into body_stmts at insert_pos
     for _rd in _redirect_decls:
         body_stmts.insert(insert_pos, _rd)

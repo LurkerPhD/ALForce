@@ -28,6 +28,7 @@ from src.hir.nodes import (
     HirUnit, HirDataStmt, HirDataPair, HirLiteral,
     HirCall, HirFunctionCall, HirCallArg,
     HirBinaryOp, HirAssignment, HirVariable, HirExpr,
+    HirDeclaration,
 )
 from src.cpp_ir.cpp_types import CppStringType, CppArrayType, CppFundamentalType
 
@@ -322,7 +323,8 @@ class HollerithResolvePass(Pass):
     description = (
         "Convert HOLLERITH literals to CHARACTER literals "
         "when the target is a CHARACTER variable "
-        "(DATA pairs, assignments, binary expressions)"
+        "(DATA pairs, declaration initializers, assignments, "
+        "binary expressions, call arguments, I/O lists)"
     )
     input_type = dict
     output_type = dict
@@ -347,6 +349,23 @@ class HollerithResolvePass(Pass):
             for contained in getattr(hu, 'contains', []):
                 total_converted += _walk_body(contained.body, global_symbols)
 
+        # ── Walk declaration init_values (declaration initializers) ──
+        # Declaration initializers like ``CHARACTER*4 var2 / 4HPOOL /`` store
+        # the Hollerith literal as sym.init_value on HirSymbol within
+        # HirDeclaration statements.  These are not DATA statements, so they
+        # are not caught by _walk_body above.
+        for hu in hir_units:
+            for stmt in hu.body:
+                if isinstance(stmt, HirDeclaration):
+                    for sym in stmt.variables:
+                        if _is_hollerith_literal(sym.init_value):
+                            ct = getattr(sym, 'cpp_type', None)
+                            if _is_character_type(ct):
+                                sym.init_value = _hollerith_to_character(sym.init_value)
+                                total_converted += 1
+                            elif _is_numeric_fundamental(ct):
+                                sym.init_value.cpp_type = ct
+                                total_converted += 1
         if total_converted:
             dc.note("N004", f"Converted {total_converted} HOLLERITH literal(s) to CHARACTER")
 

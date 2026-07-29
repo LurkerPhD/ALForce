@@ -175,8 +175,11 @@ def _emit_switch(stmt: CppSwitch, lines: List[str], indent: int):
             lines.append("    " * (indent + 1) + "default:")
         else:
             lines.append("    " * (indent + 1) + f"case {c.value}:")
-        for s in c.body:
-            _emit_statement(s, lines, indent + 2)
+        if c.body:
+            for s in c.body:
+                _emit_statement(s, lines, indent + 2)
+        else:
+            lines.append("    " * (indent + 2) + "break;")
     lines.append("    " * indent + "}")
 
 

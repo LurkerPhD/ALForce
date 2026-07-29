@@ -1187,6 +1187,12 @@ class LowerToCppIRPass(Pass):
         for vname in unit_common_member_names:
             if vname in unit_explicit_declared:
                 continue
+            # Cray pointer variables have cpp_type=f2c_i8 (set by SymbolCollectorPass)
+            # — skip implicit-type override to preserve the correct integer type.
+            _gs = ctx.global_symbols.get(vname) if ctx.global_symbols else None
+            if _gs and getattr(_gs, 'cpp_type', None) and \
+               hasattr(_gs.cpp_type, 'name') and _gs.cpp_type.name == 'f2c_i8':
+                continue
             first_letter = vname[0] if vname else 'i'
             fort_type = unit_imp_rules.get(first_letter, "REAL")
             if fort_type == "INTEGER":

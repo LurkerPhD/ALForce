@@ -217,11 +217,11 @@ def lower_io(stmt, ctx: LowerContext,
 
     io_type = stmt.io_type.upper()
     unit = _unit_str(stmt.unit)
-    fmt_raw = stmt.fmt or "*"
+    fmt_raw = (stmt.fmt or "*").lower()
     # Resolve ASSIGN-format variable to its compile-time format string
     if (fmt_raw and fmt_raw != "*" and not stmt.fmt_label and
-        fmt_raw.lower() in ctx.assigned_targets):
-        targets = ctx.assigned_targets[fmt_raw.lower()]
+        fmt_raw in ctx.assigned_targets):
+        targets = ctx.assigned_targets[fmt_raw]
         if len(targets) == 1:
             label = next(iter(targets))
             if label in format_labels:

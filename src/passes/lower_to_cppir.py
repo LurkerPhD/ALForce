@@ -920,9 +920,16 @@ class LowerToCppIRPass(Pass):
         # init is auto-converted to init_expr by __post_init__, so check init_expr.
         save_vars_with_init: set = set()
         local_data_inits_early = ctx._local_data_inits or {}
+        from src.cpp_ir.cpp_types import CppArrayType as _CppArrType
         for s in body:
             if isinstance(s, CppVarDecl) and s.name.lower() in shared_var_names:
                 has_data_init = s.name.lower() in local_data_inits_early
+                # For array types with function-call DATA inits (e.g. f2c::hollerith),
+                # keep the body assignment — can't use as file-scope static initializer.
+                if has_data_init and isinstance(s.type, _CppArrType):
+                    dinit = local_data_inits_early.get(s.name.lower(), "")
+                    if '(' in dinit.lstrip():
+                        continue  # skip — will remain in body
                 has_nonzero_init = s.init_expr is not None and s.init_expr.render() not in ("", "{0}")
                 if has_data_init or has_nonzero_init:
                     save_vars_with_init.add(s.name.lower())
@@ -1050,10 +1057,15 @@ class LowerToCppIRPass(Pass):
             body = apply_data_inits(body, local_data_inits, _is_commontype)
 
         # Apply DATA initializers to SAVE static variables (hoisted to file_static_vars)
+        # For array types with non-trivial inits (function calls like f2c::hollerith),
+        # don't set file-scope init — let the body assignment handle it.
         if local_data_inits and file_static_vars:
+            from src.cpp_ir.cpp_types import CppArrayType as _CppArrType
             for fsv in file_static_vars:
                 dinit = local_data_inits.get(fsv.name.lower())
                 if dinit is not None:
+                    if isinstance(fsv.type, _CppArrType) and '(' in dinit.lstrip():
+                        continue
                     fsv.init = dinit
 
         # ── Parameters (hp.cpp_type + is_assumed_char pre-resolved by prior passes) ──

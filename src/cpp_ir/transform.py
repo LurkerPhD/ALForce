@@ -240,10 +240,17 @@ def apply_data_inits(
             dv = local_data_inits[vn]
             if is_commontype_fn(s.type) or isinstance(s.type, CppArrayType):
                 new_body.append(s)
-                new_body.append(CppExprStmt(expr_obj=CppBinaryOp(
-                    left=CppVariableRef(name=s.name),
-                    op=" = ",
-                    right=CppLiteral(value=dv))))
+                # For array types with function-call DATA inits (e.g. f2c::hollerith),
+                # don't create a new assignment here — the original _lower_hir_data
+                # assignment will be kept (see elif branch below).  For CppLiteral
+                # inits (e.g. numeric literals), create a new assignment.
+                if '(' in dv.lstrip():
+                    pass  # keep original body assignment
+                else:
+                    new_body.append(CppExprStmt(expr_obj=CppBinaryOp(
+                        left=CppVariableRef(name=s.name),
+                        op=" = ",
+                        right=CppLiteral(value=dv))))
             else:
                 s.is_static = True
                 s.init_expr = CppLiteral(value=dv)
@@ -254,8 +261,15 @@ def apply_data_inits(
             import re as _re2
             m = _re2.match(r'^(\w+)\s*=\s*([^(\s][^,;]*)$', text)
             if m and m.group(1).lower() in local_data_inits:
-                if m.group(2).strip() == local_data_inits[m.group(1).lower()]:
-                    continue  # skip — already covered by DATA init
+                dv = local_data_inits[m.group(1).lower()]
+                if m.group(2).strip() == dv:
+                    # For function-call DATA inits (e.g. f2c::hollerith), keep the
+                    # body assignment.  The declaration may have been hoisted to
+                    # file scope, making the init unavailable as a static initializer.
+                    if '(' in dv.lstrip():
+                        pass  # keep body assignment
+                    else:
+                        continue  # skip — already covered by DATA init
             new_body.append(s)
         else:
             new_body.append(s)

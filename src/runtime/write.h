@@ -2525,6 +2525,48 @@ inline write_builder write(int unit, const char* fmt) {
     return write_builder(units().get_fp(unit), fmt, unit);
 }
 
+// ── Hollerith format (INTEGER variable containing packed chars) ──
+// Fortran:  INTEGER FMT;  DATA FMT/4H(a )/;  WRITE(6, FMT) val
+// C++:      f2c::write(6, f2c_integer{...}), val;
+// Decodes the integer's bytes as characters and builds a format string.
+inline write_builder write(int unit, f2c_integer fmt_val) {
+    static thread_local char _fmt_buf[9];  // max 8 chars + NUL for i8
+    uint64_t val = static_cast<uint64_t>(fmt_val);
+    int len = 0;
+    int last_non_space = -1;
+    for (int i = 0; i < static_cast<int>(sizeof(fmt_val)); ++i) {
+        char c = static_cast<char>((val >> (i * 8)) & 0xFF);
+        if (c == '\0') break;
+        _fmt_buf[i] = c;
+        if (c != ' ') last_non_space = i;
+    }
+    len = last_non_space + 1;
+    _fmt_buf[len] = '\0';
+    f2c_flush_fortran_unit(unit);
+    return write_builder(units().get_fp(unit), _fmt_buf, unit);
+}
+
+// ── Hollerith format from integer array ──
+template<int N>
+inline write_builder write(int unit, const f2c::arr<f2c_integer, N>& fmt_arr) {
+    static thread_local char _fmt_buf[65];  // enough for reasonable format (8 int64 = 64 chars + NUL)
+    int pos = 0;
+    int cap = fmt_arr.capacity();
+    for (int ai = 0; ai < cap && pos < 64; ++ai) {
+        uint64_t val = static_cast<uint64_t>(fmt_arr[ai]);
+        for (int bi = 0; bi < static_cast<int>(sizeof(f2c_integer)) && pos < 64; ++bi) {
+            char c = static_cast<char>((val >> (bi * 8)) & 0xFF);
+            if (c == '\0') break;
+            _fmt_buf[pos++] = c;
+        }
+    }
+    // Trim trailing spaces
+    while (pos > 0 && _fmt_buf[pos - 1] == ' ') --pos;
+    _fmt_buf[pos] = '\0';
+    f2c_flush_fortran_unit(unit);
+    return write_builder(units().get_fp(unit), _fmt_buf, unit);
+}
+
 // ── Unformatted WRITE helper ───────────────────────────────────
 // Usage: f2c::write(10).unformatted(), val;
 // The .unformatted() marks the builder; operator, writes binary.

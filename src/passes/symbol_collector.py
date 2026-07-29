@@ -438,7 +438,7 @@ class SymbolCollectorPass(Pass):
                     _type_was_set = cpp_type and (existing.cpp_type is None or existing.is_common)
                     if _type_was_set:
                         existing.cpp_type = cpp_type
-                    if sym.is_array and not existing.is_array and _type_was_set:
+                    if sym.is_array and not existing.is_array:
                         existing.is_array = True
                         existing.dimensions = sym.dimensions
                     if "SAVE" in [a.upper() for a in attributes]:

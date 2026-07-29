@@ -1468,6 +1468,7 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
                 extents = [str(d.upper) if d.upper and d.upper > 0 else (d.dim_expr if d.dim_expr else "0") for d in sym.dimensions]
                 arr_type = _CppArrType(element_type=cpp_type, extents=extents)
             stmts.append(CppVarDecl(name=safe_name, type=arr_type))
+            declared[vname] = arr_type
             # Array with initial value — fill all elements via scalar assignment
             if sym.init_value:
                 val_expr = lower_expr(sym.init_value, ctx)
@@ -1479,8 +1480,10 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
         elif sym.is_parameter:
             stmts.append(CppVarDecl(name=safe_name, type=cpp_type, is_constexpr=True,
                                     init=expr_to_str(sym.init_value, ctx) if sym.init_value else None))
+            declared[vname] = cpp_type
         elif sym.init_value_str:
             stmts.append(CppVarDecl(name=safe_name, type=cpp_type, init=sym.init_value_str))
+            declared[vname] = cpp_type
         else:
             # For struct/derived types, skip {0} — use member initializers
             is_struct_type = isinstance(cpp_type, CppNamedType) and cpp_type.name in ctx.struct_types
@@ -1495,6 +1498,7 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
             else:
                 init_val = "{0}"
             stmts.append(CppVarDecl(name=safe_name, type=cpp_type, init=init_val))
+            declared[vname] = cpp_type
             # Track for DATA merging
             if sym.init_value and init_val:
                 val_expr = lower_expr(sym.init_value, ctx)
@@ -1503,7 +1507,5 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
                         left=CppVariableRef(name=safe_name),
                         op=" = ",
                         right=val_expr)))
-
-        declared[vname] = cpp_type
 
     return stmts if stmts else None

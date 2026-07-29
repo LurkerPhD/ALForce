@@ -116,7 +116,7 @@ def lower_expr(expr, ctx: LowerContext) -> Optional[CppExpression]:
     )
 
     if isinstance(expr, HirLiteral):
-        return _lower_literal(expr)
+        return _lower_literal(expr, ctx)
     elif isinstance(expr, HirVariable):
         return _lower_variable(expr, ctx)
     elif isinstance(expr, HirArrayRef):
@@ -171,7 +171,7 @@ def _get_hollerith_template_type(expr) -> str:
     return "f2c_integer"
 
 
-def _lower_literal(expr) -> CppExpression:
+def _lower_literal(expr, ctx: LowerContext = None) -> CppExpression:
     """Convert HirLiteral to CppLiteral / CppStringLiteral."""
     lit_type = expr.lit_type.upper() if expr.lit_type else "INTEGER"
     value = expr.value
@@ -187,7 +187,9 @@ def _lower_literal(expr) -> CppExpression:
         if "." not in v and "e" not in v.lower():
             v += ".0"
         if lit_type == "REAL" and "." in v:
-            v += "f"
+            rw = ctx.real_width if ctx else 4
+            if rw <= 4:
+                v += "f"
         return CppLiteral(value=v, lit_type="REAL")
 
     elif lit_type == "LOGICAL":

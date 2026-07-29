@@ -159,6 +159,8 @@ class LowerToCppIRPass(Pass):
             contained_names=getattr(self, '_current_contained_names', set()).copy(),
             shadowed_vars=shadowed_by_unit.get(cur_unit, set()).copy(),
             call_arg_counts=ctx_pass.call_arg_counts,
+            int_width=ctx_pass.int_width,
+            real_width=ctx_pass.real_width,
             has_alt_return=getattr(self, '_current_has_alt_return', False),
             param_globals=ctx_pass.param_globals or [],
             assigned_targets=assigned_targets,

@@ -182,6 +182,18 @@ class ImplicitResolverPass(Pass):
                 SourceLocation(file=hu.source_file),
             )
 
+        # Step 5: Compute implicit types for params (needed by
+        # ParamTypeResolutionPass step 6, which reads unit_types for
+        # params whose global_symbols entry is contaminated by another
+        # unit's same-named variable).
+        for _p in hu.params:
+            if _p.name and not _p.is_alternate_return:
+                _pname = _p.name.lower()
+                if _pname not in unit_types:
+                    _first = _pname[0] if _pname else 'i'
+                    _ft = rules.get(_first, "REAL")
+                    unit_types[_pname] = self._fort_str_to_cpp(_ft, flags)
+
         result[key] = unit_types
 
         for child in getattr(hu, 'contains', []):

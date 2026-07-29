@@ -265,8 +265,17 @@ class ParamTypeResolutionPass(Pass):
 
             # 5) Check global_symbols for cpp_type
             if gs_sym and not is_void_cpp_type(gs_sym.cpp_type):
-                hp.cpp_type = gs_sym.cpp_type
-                continue
+                _gs_type = gs_sym.cpp_type
+                # global_symbols is flat — a param name may share an entry with
+                # another unit's variable that has array dimensions.  If the current
+                # unit has no explicit type declaration (step 1) and no DIMENSION
+                # (step 2) for this param, don't inherit an array type; fall through
+                # to implicit typing instead, which gives the correct scalar type.
+                if isinstance(_gs_type, CppArrayType) and pname not in declared_types and pname not in body_array_info:
+                    pass
+                else:
+                    hp.cpp_type = _gs_type
+                    continue
 
             # 6) Check implicit types
             imp_type = unit_implicit.get(pname)

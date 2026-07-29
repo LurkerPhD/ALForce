@@ -858,6 +858,48 @@ class LowerToCppIRPass(Pass):
                 if not already_in_body and not is_void_cpp_type(gs_sym.cpp_type):
                     body.insert(0, CppVarDecl(name=decl_name, type=gs_sym.cpp_type, init="{0}"))
 
+        # ── Compute per-unit SAVE variable names ──
+        # ctx.global_symbols.is_save is flat across all units, so a
+        # variable name can be marked is_save by one unit's DATA/SAVE
+        # and incorrectly affect another unit's variable with the same
+        # name.  We scan the current unit's body directly to determine
+        # which variables are actually SAVE'd / DATA-initialized here.
+        local_save_vars: Set[str] = set()
+        has_bare_save = False
+        from src.hir.nodes import HirDataStmt as _HirDataStmt
+        for _s in hu.body:
+            if isinstance(_s, _HirDecl):
+                _vt = _s.var_type.upper()
+                if _vt == "SAVE":
+                    if not _s.variables:
+                        has_bare_save = True
+                    else:
+                        for _sym in _s.variables:
+                            if _sym.name:
+                                local_save_vars.add(_sym.name.lower())
+                elif _vt not in ("SAVE", "PARAMETER", "EXTERNAL", "COMMON",
+                                 "IMPLICIT", "NAMELIST", "DIMENSION"):
+                    for _sym in _s.variables:
+                        if _sym.init_value is not None and _sym.name:
+                            local_save_vars.add(_sym.name.lower())
+            elif isinstance(_s, _HirDataStmt):
+                for _pair in _s.pairs:
+                    _target_base = _pair.target.lower().split('(')[0]
+                    if _target_base:
+                        local_save_vars.add(_target_base)
+        if has_bare_save:
+            for _vname in declared:
+                if _vname not in param_names and _vname not in entry_param_names:
+                    local_save_vars.add(_vname)
+        if ctx.fno_automatic:
+            if hu.kind in (HirUnitKind.SUBROUTINE, HirUnitKind.FUNCTION):
+                for _vname in declared:
+                    _gs_sym = gs.get(_vname)
+                    if _gs_sym and (_gs_sym.is_parameter or _gs_sym.is_common or _gs_sym.is_external):
+                        continue
+                    if _vname not in param_names and _vname not in entry_param_names:
+                        local_save_vars.add(_vname)
+
         # ── Hoist SAVE-d variables to file statics ──
         shared_var_names: set = set()
         # Collect entry param names (if any)
@@ -908,6 +950,11 @@ class LowerToCppIRPass(Pass):
             gs = ctx.global_symbols
             gs_sym = gs.get(vname)
             if not (gs_sym and getattr(gs_sym, 'is_save', False)):
+                continue
+            # global_symbols.is_save is flat — verify SAVE flag
+            # originates from current unit, not from another unit
+            # sharing the same variable name.
+            if vname not in local_save_vars:
                 continue
             # Skip assumed-size arrays — they have no compile-time known extent,
             # and the local declaration (from a DIMENSION or type declaration in

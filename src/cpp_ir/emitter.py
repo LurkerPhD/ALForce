@@ -879,12 +879,6 @@ def emit_translation_unit(tu: CppTranslationUnit, compiler: str = "gfortran",
     inc_name = tu.header_name or os.path.splitext(os.path.basename(tu.source_path))[0] + ".h"
     lines.append(f'#include "{inc_name}"')
     lines.append("")
-    # Forward declarations with semicolons
-    if tu.forward_decls:
-        for fd in tu.forward_decls:
-            fds = fd if fd.endswith(';') else fd + ';'
-            lines.append(fds)
-        lines.append("")
 
     # COMMON block storage (self-contained weak symbols so each .cpp is linkable)
     if tu.common_blocks:
@@ -937,10 +931,18 @@ def emit_translation_unit(tu: CppTranslationUnit, compiler: str = "gfortran",
             else:
                 cblock_funcs.append(func)
 
-    # Forward declarations for non-main functions (so main() can see them
-    # when it's outside extern "C").
+    # Collect all extern "C" content: forward decls + function definitions
+    extern_c_lines: List[str] = []
     from src.abi.calling import param_void_ptr_name as _pvn
-    fwd_seen = set(tu.forward_decls)
+    fwd_seen: Set[str] = set(tu.forward_decls) if tu.forward_decls else set()
+
+    # Forward declarations from tu.forward_decls
+    if tu.forward_decls:
+        for fd in tu.forward_decls:
+            fds = fd if fd.endswith(';') else fd + ';'
+            extern_c_lines.append(fds)
+
+    # Forward declarations derived from function definitions
     for func in cblock_funcs:
         params = []
         used = set()
@@ -959,7 +961,6 @@ def emit_translation_unit(tu: CppTranslationUnit, compiler: str = "gfortran",
                 used.add(pname)
                 params.append(f"{emit_type(p.type)} {pname}")
         fn = func.name
-        # Use F2C_ABI_PROC/F2C_ABI_MODULE macro for ABI-consistent declarations
         if func.module_name:
             base = func.name[:-1] if func.name.endswith('_') and len(func.name) > 1 else func.name
             fn = f"F2C_ABI_MODULE({func.module_name}, {base})"
@@ -968,13 +969,15 @@ def emit_translation_unit(tu: CppTranslationUnit, compiler: str = "gfortran",
             fn = f"F2C_ABI_PROC({base})"
         fwd_text = f"{emit_type(func.return_type)} {fn}({', '.join(params)});"
         if fwd_text not in fwd_seen:
-            lines.append(fwd_text)
+            extern_c_lines.append(fwd_text)
             fwd_seen.add(fwd_text)
-    if cblock_funcs:
-        lines.append("")
 
-    if cblock_funcs or tu.forward_decls:
+    if extern_c_lines or cblock_funcs:
         lines.append('extern "C" {')
+        for ecl in extern_c_lines:
+            lines.append(ecl)
+        if extern_c_lines and cblock_funcs:
+            lines.append("")
         for func in cblock_funcs:
             _emit_function(func, lines, 0)
         lines.append("} // extern \"C\"")

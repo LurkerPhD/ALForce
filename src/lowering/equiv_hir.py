@@ -383,8 +383,11 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                 if not primary_idx:
                     aliased_names.add(primary_low)
     # Remove CppVarDecl for aliased names (they become reference aliases)
+    # IMPORTANT: aliased_names uses original Fortran names (e.g. "switch") but
+    # CppVarDecl names use safe_ident (e.g. "switch_"). Convert to safe_ident
+    # so remove_cpp_var_decls matches correctly for keyword-conflicted names.
     from src.cpp_ir.transform import remove_cpp_var_decls, find_var_decl_insert_pos, dedup_stmt_by_text
-    body_stmts[:] = remove_cpp_var_decls(body_stmts, aliased_names)
+    body_stmts[:] = remove_cpp_var_decls(body_stmts, {safe_ident(n) for n in aliased_names})
 
     # Find position after the initial block of CppVarDecls.
     insert_pos = find_var_decl_insert_pos(body_stmts)

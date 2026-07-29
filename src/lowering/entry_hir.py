@@ -197,11 +197,20 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     # ── Determine body range: entry point to its own RETURN ──
     # Each ENTRY section terminates at the next HirReturn.  This range
     # excludes subsequent entry sections entirely.
+    # Plain returns (no alternate_index, no alternate_var) are excluded
+    # and replaced with a generic terminator.  Alternate returns with
+    # values (e.g. RETURN a, RETURN 1) must be preserved in the body.
     from src.hir.nodes import HirReturn as _HirReturn
     end_idx = len(hu.body)
+    _found_alt_return = False
     for i in range(body_index, len(hu.body)):
         if isinstance(hu.body[i], _HirReturn):
-            end_idx = i  # stop BEFORE this return (we'll append our own)
+            _hr = hu.body[i]
+            if _hr.alternate_index > 0 or _hr.alternate_var:
+                end_idx = i + 1  # include this alt return in the body
+                _found_alt_return = True
+            else:
+                end_idx = i  # stop BEFORE plain return (we'll append our own)
             break
 
     # ── Lower body from entry point onward ──
@@ -539,8 +548,9 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     # ── Trailing return ──
     if is_func:
         entry_body.append(CppReturn(value=f"_ret_{ename}_"))
-    elif has_alt_return:
+    elif has_alt_return and not _found_alt_return:
         # Subroutine with alt returns: return 0 (normal, no alternate selected)
+        # Skip if an alternate return with a value was already included in the body.
         entry_body.append(CppReturn(value="0"))
 
     func_name = emit_abi_func_name(ename)

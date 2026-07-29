@@ -851,7 +851,9 @@ class FortranASTToHIRPass(Pass):
                         sv = start_n.get("value", 1) if start_n.get("__type__") == "Literal" else 1
                         ev = end_n.get("value", 1) if end_n.get("__type__") == "Literal" else 1
                         if isinstance(sv, (int, float)) and isinstance(ev, (int, float)):
-                            return int(ev) - int(sv) + 1
+                            step_n = t.get("step", {})
+                            step_v = step_n.get("value", 1) if isinstance(step_n, dict) else 1
+                            return (int(ev) - int(sv)) // int(step_v) + 1
                     return 1
                 # Bare array identifier (e.g. DATA a /1,2,3/ where a is dimension(3))
                 if isinstance(t, dict) and t.get("__type__") == "Identifier":
@@ -939,10 +941,11 @@ class FortranASTToHIRPass(Pass):
                             else:
                                 n_consume = min(vcount, nv - group_values_consumed)
                             if n_consume > 0 and arr_name:
+                                step_val = t.get("step", {}).get("value", 1) if isinstance(t.get("step"), dict) else 1
                                 for j in range(n_consume):
                                     ve = self._convert_expr(values[vi + j]) if vi + j < len(values) and isinstance(values[vi + j], dict) else None
                                     if ve is not None:
-                                        idx = int(start_val) + j if isinstance(start_val, int) else j + 1
+                                        idx = int(start_val) + j * int(step_val) if isinstance(start_val, int) else j + 1
                                         pairs.append(HirDataPair(target=f"{arr_name}({idx})", value=ve))
                             vi += n_consume
                             group_values_consumed += n_consume
@@ -989,10 +992,11 @@ class FortranASTToHIRPass(Pass):
                         arr_name = t.get("body", {}).get("name", "").lower() if isinstance(t.get("body"), dict) else ""
                         if arr_name and vcount > 1 and vi + vcount <= len(values):
                             start_val = t.get("start", {}).get("value", 1) if isinstance(t.get("start"), dict) else 1
+                            step_val = t.get("step", {}).get("value", 1) if isinstance(t.get("step"), dict) else 1
                             for j in range(vcount):
                                 ve = self._convert_expr(values[vi + j]) if isinstance(values[vi + j], dict) else None
                                 if ve is not None:
-                                    idx = int(start_val) + j if isinstance(start_val, int) else j + 1
+                                    idx = int(start_val) + j * int(step_val) if isinstance(start_val, int) else j + 1
                                     pairs.append(HirDataPair(target=f"{arr_name}({idx})", value=ve))
                             vi += vcount
                             continue

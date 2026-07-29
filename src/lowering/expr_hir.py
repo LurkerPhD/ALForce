@@ -632,6 +632,8 @@ def _lower_unary_op(expr, ctx: LowerContext) -> Optional[CppExpression]:
 
     op = expr.op
     if op == "-":
+        if isinstance(operand, CppLiteral) and operand.value.isdigit():
+            return CppLiteral(value=f"-{operand.value}")
         return CppUnaryOp(op="-", operand=operand)
     if op == ".NOT.":
         return CppUnaryOp(op="!", operand=operand)

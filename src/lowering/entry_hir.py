@@ -64,6 +64,41 @@ def _hir_scan_goto_targets(hir_stmts: list, targets: set):
                     _hir_scan_goto_targets(c.body, targets)
 
 
+def _fix_entry_array_extents(atype: CppArrayType,
+                             entry_param_names: set,
+                             existing_var_names: set,
+                             static_names: set) -> CppArrayType:
+    """Replace array extents referencing unknown vars with ``"1"``.
+
+    For ENTRY functions without certain parent dummy args, array extents
+    may reference variables that are not available at runtime (e.g. ``n``
+    in ``dimension a(n,m)`` when the entry doesn't pass ``n,m`` as params).
+    Replace such extents with ``"1"`` so the declaration is always
+    constructable.
+    """
+    if not atype.extents:
+        return atype
+    new_extents = []
+    changed = False
+    for e in atype.extents:
+        if (isinstance(e, str) and e.isidentifier()
+                and not e.isdigit()
+                and e.lower() not in entry_param_names
+                and e.lower() not in existing_var_names
+                and e.lower() not in static_names):
+            new_extents.append("1")
+            changed = True
+        else:
+            new_extents.append(e)
+    if not changed:
+        return atype
+    return CppArrayType(
+        element_type=atype.element_type, extents=new_extents,
+        lower_bounds=atype.lower_bounds, is_view=atype.is_view,
+        is_assumed_size=atype.is_assumed_size,
+        is_assumed_shape=atype.is_assumed_shape)
+
+
 def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                 declared: Dict[str, CppType],
                 common_blocks: List[CppCommonBlock],
@@ -258,6 +293,11 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                     if (isinstance(d, CppVarDecl)
                             and d.name.lower() not in existing_var_names
                             and d.name.lower() not in skip_names):
+                        # Entry may lack dimension variables — replace unknown refs with "1"
+                        if isinstance(d.type, CppArrayType) and d.type.extents:
+                            _fixed = _fix_entry_array_extents(
+                                d.type, entry_param_names, existing_var_names, static_names)
+                            d = CppVarDecl(name=d.name, type=_fixed, init=d.init)
                         inherited_decls.append(d)
                         existing_var_names.add(d.name.lower())
 
@@ -325,8 +365,10 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
             continue
         # For array types, use constructor-based init with extents (no brace init)
         if isinstance(ptype, CppArrayType) and ptype.extents:
+            # Entry may lack dimension variables — replace unknown refs with "1"
+            _fixed = _fix_entry_array_extents(ptype, entry_param_names, existing_var_names, static_names)
             entry_implicit_decls.append(CppVarDecl(
-                name=safe_name, type=ptype))
+                name=safe_name, type=_fixed))
         else:
             entry_implicit_decls.append(CppVarDecl(
                 name=safe_name, type=ptype, init="{0}"))

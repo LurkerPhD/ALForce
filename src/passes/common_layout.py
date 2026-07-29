@@ -198,20 +198,6 @@ class CommonLayoutPass(Pass):
                     mdims.append([])
         elif vname in unit_var_dims:
             mdims = unit_var_dims[vname]
-        elif gs_sym and gs_sym.is_array and gs_sym.dimensions:
-            mdims = []
-            for d in gs_sym.dimensions:
-                if d.upper is not None:
-                    mdims.append([d.upper])
-                elif d.lower is not None:
-                    mdims.append([d.lower])
-                else:
-                    mdims.append([])
-            # If the global_symbol has a different common block,
-            # the dimensions belong to that block, not this one
-            if hasattr(gs_sym, 'common_name') and gs_sym.common_name \
-               and gs_sym.common_name != common_key:
-                mdims = []
         else:
             mdims = []
 

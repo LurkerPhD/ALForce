@@ -998,6 +998,20 @@ class LowerToCppIRPass(Pass):
                 if s.var_type == "COMMON":
                     cn = s.common_name.lower() if s.common_name else "_blank_"
                     unit_common_block_names.add(cn)
+                    for v in s.variables:
+                        vn = v.name.lower()
+                        if v.dimensions:
+                            extents = []
+                            for d in v.dimensions:
+                                if isinstance(d, _HirDim) and d.upper is not None:
+                                    lb = d.lower if d.lower is not None else 1
+                                    extents.append(str(d.upper - lb + 1))
+                                else:
+                                    extents.append("0")
+                            if extents:
+                                unit_var_extents[vn] = extents
+                        elif vn not in unit_var_extents:
+                            unit_var_extents[vn] = []
                 elif s.var_type not in ("COMMON", "PARAMETER", "IMPLICIT", "EXTERNAL", "SAVE"):
                     for v in s.variables:
                         vn = v.name.lower()

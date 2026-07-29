@@ -77,11 +77,19 @@ def build_common_bindings(common_blocks: List[CppCommonBlock],
                 continue
             safe_mname = _safe_ident(mname)
             # Use per-unit extents when available (each subroutine may declare
-            # the same COMMON variable with different dimensions). Fall back to
-            # the merged max extents from the common block layout.
-            per_unit_extents = (unit_var_extents or {}).get(mname)
-            extents = per_unit_extents if per_unit_extents else m.array_extents
-            if m.is_array and extents:
+            # the same COMMON variable with different dimensions). An entry in
+            # unit_var_extents with empty list = explicitly scalar in this unit.
+            # Fall back to the merged layout only when no per-unit info exists.
+            # Use per-unit extents when available (each subroutine may declare
+            # the same COMMON variable with different dimensions). An entry with
+            # empty list = explicitly scalar in this unit.  Fall back to merged
+            # layout only when no per-unit info exists.
+            _per_unit = (unit_var_extents or {}).get(mname)
+            if _per_unit is not None:
+                extents = _per_unit
+            else:
+                extents = m.array_extents
+            if extents:
                 from src.cpp_ir.cpp_types import CppStringType
                 if isinstance(m.type, CppStringType):
                     elem = m.type

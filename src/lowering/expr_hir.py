@@ -356,13 +356,7 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
     name = resolve_rename(expr.name.lower(), ctx)
     sym = ctx.global_symbols.get(name)
     is_param = name in ctx.unit_params
-    # For parameters, use original name to match void* deref block.
-    # For non-params, use cpp_name (which may add _ suffix for
-    # intrinsic name collision avoidance).
-    if is_param:
-        safe_name = name
-    else:
-        safe_name = sym.cpp_name if sym and sym.cpp_name else _safe_array_name(name)
+    safe_name = sym.cpp_name if sym and sym.cpp_name else _safe_array_name(name)
 
     if has_range:
         # Multi-dimensional slice: .slice({lo1, hi1}, {lo2, hi2})
@@ -464,10 +458,10 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
             r = idx.render()
             adj_indices.append(CppLiteral(value=f"({r} - 1)"))
         # For parameters, use pointer arithmetic: (&name)[idx]
-        # Use original name (not cpp_name) to match void* deref block —
-        # decl_resolution.py may add _ suffix for intrinsic collision
-        # avoidance (e.g. parameter DATE → date_), but the deref block
-        # always uses the original param name (e.g. date).
+        # Use cpp_name (set by DeclResolutionPass) which adds _ suffix
+        # for intrinsic collision avoidance (e.g. DATE → date_) to match
+        # the void* deref block (expand_void_params uses _safe_param_name
+        # which returns cpp_name).
         # For assumed-size array params (raw T* pointer), use name[idx-1]
         # directly instead of (&name)[idx-1].
         _param_extents: List[str] = []
@@ -490,7 +484,7 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
                 )
             if is_assumed_ptr:
                 _ext = _param_extents or (getattr(_cpp_t, 'extents', []) if isinstance(_cpp_t, _CAT) else [])
-                return CppArrayRef(name=name, indices=_flatten_adj(adj_indices, _ext))
+                return CppArrayRef(name=safe_name, indices=_flatten_adj(adj_indices, _ext))
             # Non-assumed-size array params are wrapped in f2c::arr by
             # the void* deref block → use operator() via CppFortranArrayRef.
             # Use HirParam type (more reliable than global_symbols which may
@@ -498,12 +492,8 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
             if not _param_is_arr:
                 _param_is_arr = isinstance(_cpp_t, _CAT)
             if _param_is_arr:
-                # Use original name to match void* deref block —
-                # decl_resolution.py may add _ suffix for intrinsic
-                # collision avoidance, but the deref block always
-                # uses the original param name.
-                return CppFortranArrayRef(name=name, indices=indices)
-            return CppArrayRef(name=f"(&{name})", indices=adj_indices)
+                return CppFortranArrayRef(name=safe_name, indices=indices)
+            return CppArrayRef(name=f"(&{safe_name})", indices=adj_indices)
         _ext = getattr(_cpp_t, 'extents', []) if isinstance(_cpp_t, _CAT) else []
         return CppArrayRef(name=safe_name, indices=_flatten_adj(adj_indices, _ext))
 

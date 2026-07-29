@@ -57,7 +57,9 @@ class CommonLayoutPass(Pass):
                 if sym.is_array and sym.dimensions:
                     dim_list = []
                     for d in sym.dimensions:
-                        if d.upper is not None:
+                        if d.lower is not None and d.upper is not None:
+                            dim_list.append([d.lower, d.upper])
+                        elif d.upper is not None:
                             dim_list.append([d.upper])
                         elif d.lower is not None:
                             dim_list.append([d.lower])
@@ -190,7 +192,9 @@ class CommonLayoutPass(Pass):
         if has_hir_dims:
             mdims = []
             for d in sym_dims:
-                if d.upper is not None:
+                if d.lower is not None and d.upper is not None:
+                    mdims.append([d.lower, d.upper])
+                elif d.upper is not None:
                     mdims.append([d.upper])
                 elif d.lower is not None:
                     mdims.append([d.lower])

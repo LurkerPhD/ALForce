@@ -1392,9 +1392,14 @@ def _lower_hir_data(stmt, hu, ctx: LowerContext) -> Optional[List[CppStatement]]
                 target_name = tsym.cpp_name if tsym and tsym.cpp_name else pair.target
                 use_element_assign = (tsym and isinstance(tsym.cpp_type, _CArrDt))
                 if use_element_assign:
+                    arr_lb = 1
+                    if tsym.cpp_type.lower_bounds:
+                        try:
+                            arr_lb = int(tsym.cpp_type.lower_bounds[0])
+                        except (ValueError, IndexError):
+                            arr_lb = 1
                     for vi, ve in enumerate(val_exprs):
-                        # CppFunctionCall with 1-based flat index: matches Fortran () semantics
-                        idx = CppLiteral(value=str(vi + 1), lit_type="INTEGER")
+                        idx = CppLiteral(value=str(arr_lb + vi), lit_type="INTEGER")
                         stmts.append(CppExprStmt(expr_obj=CppBinaryOp(
                             left=CppFunctionCall(name=target_name, args=[idx]),
                             op=" = ",
